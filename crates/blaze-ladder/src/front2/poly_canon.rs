@@ -444,21 +444,34 @@ impl AbiClass {
     pub const fn from_pass(pass: Pass) -> Option<AbiClass> {
         match pass {
             Pass::Ignore => Some(AbiClass::Zst),
-            Pass::Scalar { ty, ext, agg: _ } => match (ty, ext) {
-                (LirTy::I8, Ext::Sext) => Some(AbiClass::Int8Sext),
-                (LirTy::I8, Ext::Zext | Ext::None) => Some(AbiClass::Int8Zext),
-                (LirTy::I16, Ext::Sext) => Some(AbiClass::Int16Sext),
-                (LirTy::I16, Ext::Zext | Ext::None) => Some(AbiClass::Int16Zext),
-                (LirTy::I32, _) => Some(AbiClass::Int32),
-                (LirTy::I64, _) => Some(AbiClass::Int64),
-                (LirTy::PTR, _) => Some(AbiClass::Ptr64),
-                (LirTy::I128, _) => Some(AbiClass::Int128),
-                (LirTy::F16, _) => Some(AbiClass::Float16),
-                (LirTy::F32, _) => Some(AbiClass::Float32),
-                (LirTy::F64, _) => Some(AbiClass::Float64),
-                (LirTy::F128, _) => Some(AbiClass::Float128),
-                _ => None,
-            },
+            Pass::Scalar { ty, ext, agg: _ } => {
+                use blaze_lir::Scalar;
+                // Only exact CPU scalars qualify. A vector or address-space pointer can
+                // have the same element as a scalar with a different register ABI.
+                let elem = ty.elem();
+                if ty.0 != LirTy::scalar(elem).0 {
+                    return None;
+                }
+                match elem {
+                    Scalar::I8 => Some(match ext {
+                        Ext::Sext => AbiClass::Int8Sext,
+                        Ext::Zext | Ext::None => AbiClass::Int8Zext,
+                    }),
+                    Scalar::I16 => Some(match ext {
+                        Ext::Sext => AbiClass::Int16Sext,
+                        Ext::Zext | Ext::None => AbiClass::Int16Zext,
+                    }),
+                    Scalar::I32 => Some(AbiClass::Int32),
+                    Scalar::I64 => Some(AbiClass::Int64),
+                    Scalar::Ptr => Some(AbiClass::Ptr64),
+                    Scalar::I128 => Some(AbiClass::Int128),
+                    Scalar::F16 => Some(AbiClass::Float16),
+                    Scalar::F32 => Some(AbiClass::Float32),
+                    Scalar::F64 => Some(AbiClass::Float64),
+                    Scalar::F128 => Some(AbiClass::Float128),
+                    Scalar::None | Scalar::I1 | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
+                }
+            }
             Pass::Wide { metadata: LirTy::I64 } => Some(AbiClass::WideSlice),
             Pass::Wide { metadata: LirTy::PTR } => Some(AbiClass::WideDyn),
             Pass::Wide { .. } => None,
@@ -614,17 +627,9 @@ impl ArgInfo {
     /// Builds [`ArgInfo`] directly from a [`blaze_build::layout::Layout`] in `ground` and its
     /// `needs_drop` result (`blaze_build::drop_facts::needs_drop`).
     pub fn from_layout(ty: PTy, layout: &Layout, needs_drop: bool, ground: PTys<'_>) -> ArgInfo {
-        let is_foreign = matches!(ground.node(ty), Ok(PNode::Foreign(_)));
-        let thin_pointee = layout.tail == Tail::Sized || is_foreign;
-        let pass = if layout.tail == Tail::Sized { layout.rust_pass(ground).ok() } else { None };
-        let lir_ptr_scalar = matches!(pass, Some(Pass::Scalar { ty: LirTy::PTR, .. }));
-        let shape = pass.and_then(AbiClass::from_pass).map(|abi| LayoutShape {
-            size: layout.size,
-            align: layout.align_bytes(),
-            abi,
-            niche: layout.niche.map(NicheShape::from_niche),
-            uninhabited: layout.uninhabited,
-        });
+        let thin_pointee = layout.tail == Tail::Sized || matches!(ground.node(ty), Ok(PNode::Foreign(_)));
+        let shape = LayoutShape::from_layout(layout, ground);
+        let lir_ptr_scalar = matches!(shape, Some(s) if s.is_thin_pointer());
         ArgInfo { ty, kind: ParamKind::Type, thin_pointee, needs_drop, layout: shape, lir_ptr_scalar }
     }
 
@@ -673,34 +678,11 @@ impl ArgInfo {
     /// `canonicalize_args(u, lift(canonicalize_args(u, args))) == canonicalize_args(u, args)`.
     pub const fn from_canon(ct: CanonTy, placeholder_ty: PTy) -> ArgInfo {
         match ct {
-            CanonTy::Unused => ArgInfo {
-                ty: placeholder_ty,
-                kind: ParamKind::Type,
-                thin_pointee: true,
-                needs_drop: false,
-                layout: Some(LayoutShape::UNIT),
-                lir_ptr_scalar: false,
-            },
-            CanonTy::OpaqueThin => ArgInfo {
-                ty: placeholder_ty,
-                kind: ParamKind::Type,
-                thin_pointee: true,
-                needs_drop: false,
-                layout: None,
-                lir_ptr_scalar: false,
-            },
+            CanonTy::Unused => Self::sized(placeholder_ty, LayoutShape::UNIT, false),
+            CanonTy::OpaqueThin => Self::foreign(placeholder_ty),
             CanonTy::Layout(shape) => Self::sized(placeholder_ty, shape, false),
-            CanonTy::Concrete(ty) => {
-                // Concrete stays concrete on re-canonicalization: mark non-thin, needs_drop, no layout.
-                ArgInfo {
-                    ty,
-                    kind: ParamKind::Type,
-                    thin_pointee: false,
-                    needs_drop: true,
-                    layout: None,
-                    lir_ptr_scalar: false,
-                }
-            }
+            // A concrete argument must stay concrete under the same usage.
+            CanonTy::Concrete(ty) => Self::unsized_ty(ty, true),
         }
     }
 }
@@ -800,59 +782,56 @@ pub fn canonicalize_args<'a>(
     args: &[ArgInfo],
     alloc: Alloc<'a>,
 ) -> Result<CanonicalArgs<'a>, PolyError> {
-    canonicalize_args_planted(usage, args, alloc, NoPlant)
+    map_canonical_args(usage, args, alloc, |u, arg| canonical_arg(u, arg, NoPlant))
 }
 
-fn canonicalize_args_planted<'a>(
-    usage: &[ParamUse],
-    args: &[ArgInfo],
-    alloc: Alloc<'a>,
-    plant: impl Planted<PolyGuardPlant>,
-) -> Result<CanonicalArgs<'a>, PolyError> {
-    if usage.len() != args.len() {
-        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
+fn canonical_arg(u: ParamUse, arg: ArgInfo, plant: impl Planted<PolyGuardPlant>) -> CanonTy {
+    match u.level() {
+        CanonLevel::Unused => CanonTy::Unused,
+        CanonLevel::OpaquePtr | CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
+            if arg.kind == ParamKind::Type && arg.thin_pointee {
+                CanonTy::OpaqueThin
+            } else {
+                CanonTy::Concrete(arg.ty)
+            }
+        }
+        CanonLevel::LayoutOnly => {
+            let drop_blocks = u.contains(ParamUse::DROP_GLUE) && arg.needs_drop
+                && !plant.has(PolyGuardPlant::IgnoreDropGlue);
+            if arg.kind == ParamKind::Type && !drop_blocks {
+                arg.layout.map_or(CanonTy::Concrete(arg.ty), CanonTy::Layout)
+            } else {
+                CanonTy::Concrete(arg.ty)
+            }
+        }
+        CanonLevel::Concrete => CanonTy::Concrete(arg.ty),
     }
+}
+
+fn map_canonical_args<'a, T: Copy>(
+    usage: &[ParamUse],
+    args: &[T],
+    alloc: Alloc<'a>,
+    map: impl Fn(ParamUse, T) -> CanonTy,
+) -> Result<CanonicalArgs<'a>, PolyError> {
+    check_arg_count(usage, args.len())?;
     with alloc = alloc {
         let mut out = Covariant::new(CapVec::with_capacity(args.len()), alloc);
-        let mut canonicalized_count = 0usize;
-        for (&u, &arg) in usage.iter().zip(args.iter()) {
-            let ct = match u.level() {
-                CanonLevel::Unused => CanonTy::Unused,
-                CanonLevel::OpaquePtr => {
-                    if arg.kind == ParamKind::Type && arg.thin_pointee {
-                        CanonTy::OpaqueThin
-                    } else {
-                        CanonTy::Concrete(arg.ty)
-                    }
-                }
-                CanonLevel::LayoutOnly => {
-                    let drop_blocks = u.contains(ParamUse::DROP_GLUE) && arg.needs_drop
-                        && !plant.has(PolyGuardPlant::IgnoreDropGlue);
-                    if arg.kind == ParamKind::Type && !drop_blocks {
-                        match arg.layout {
-                            Some(shape) => CanonTy::Layout(shape),
-                            None => CanonTy::Concrete(arg.ty),
-                        }
-                    } else {
-                        CanonTy::Concrete(arg.ty)
-                    }
-                }
-                CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
-                    if arg.kind == ParamKind::Type && arg.thin_pointee {
-                        CanonTy::OpaqueThin
-                    } else {
-                        CanonTy::Concrete(arg.ty)
-                    }
-                }
-                CanonLevel::Concrete => CanonTy::Concrete(arg.ty),
-            };
-            if ct.is_canonicalized() {
-                canonicalized_count += 1;
-            }
+        let mut canonicalized_count = 0;
+        for (&u, &arg) in usage.iter().zip(args) {
+            let ct = map(u, arg);
+            canonicalized_count += usize::from(ct.is_canonicalized());
             out.push(ct);
         }
         Ok(CanonicalArgs { args: out, canonicalized_count })
     }
+}
+
+fn check_arg_count(usage: &[ParamUse], got: usize) -> Result<(), PolyError> {
+    if usage.len() != got {
+        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got });
+    }
+    Ok(())
 }
 
 /// Re-canonicalizes an already canonicalized argument slice under `usage`.
@@ -864,39 +843,16 @@ pub fn canonicalize_canon<'a>(
     canon: &[CanonTy],
     alloc: Alloc<'a>,
 ) -> Result<CanonicalArgs<'a>, PolyError> {
-    if usage.len() != canon.len() {
-        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: canon.len() });
-    }
-    with alloc = alloc {
-        let mut out = Covariant::new(CapVec::with_capacity(canon.len()), alloc);
-        let mut canonicalized_count = 0usize;
-        for (&u, &ct) in usage.iter().zip(canon.iter()) {
-            let next = match (u.level(), ct) {
-                (CanonLevel::Unused, _) => CanonTy::Unused,
-                (CanonLevel::OpaquePtr, CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_)) => {
-                    CanonTy::OpaqueThin
-                }
-                (CanonLevel::OpaquePtr, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
-                (CanonLevel::LayoutOnly, CanonTy::Layout(shape)) => CanonTy::Layout(shape),
-                (CanonLevel::LayoutOnly, CanonTy::Unused) => CanonTy::Layout(LayoutShape::UNIT),
-                (CanonLevel::LayoutOnly, CanonTy::OpaqueThin) => CanonTy::OpaqueThin,
-                (CanonLevel::LayoutOnly, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
-                (
-                    CanonLevel::WitnessRef | CanonLevel::WitnessByVal,
-                    CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_),
-                ) => CanonTy::OpaqueThin,
-                (CanonLevel::WitnessRef | CanonLevel::WitnessByVal, CanonTy::Concrete(ty)) => {
-                    CanonTy::Concrete(ty)
-                }
-                (CanonLevel::Concrete, other) => other,
-            };
-            if next.is_canonicalized() {
-                canonicalized_count += 1;
-            }
-            out.push(next);
+    map_canonical_args(usage, canon, alloc, |u, ct| match u.level() {
+        CanonLevel::Unused => CanonTy::Unused,
+        CanonLevel::OpaquePtr | CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
+            if ct.is_canonicalized() { CanonTy::OpaqueThin } else { ct }
         }
-        Ok(CanonicalArgs { args: out, canonicalized_count })
-    }
+        CanonLevel::LayoutOnly => {
+            if ct == CanonTy::Unused { CanonTy::Layout(LayoutShape::UNIT) } else { ct }
+        }
+        CanonLevel::Concrete => ct,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,9 +1025,7 @@ pub struct AdtGraphSummary<'a> {
 impl<'a> AdtGraphSummary<'a> {
     /// Looks up `(param_uses, may_have_drop)` for `adt` in `O(log N)`.
     pub fn get(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
-        let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
-        let (_, start, len, has_drop) = self.keys[idx];
-        Some((&self.uses[start as usize..(start + len) as usize], has_drop))
+        AdtGraphView { keys: self.keys.as_slice(), uses: self.uses.as_slice() }.get(adt)
     }
 }
 
@@ -1100,16 +1054,8 @@ pub fn analyze_adt_fields<'a>(
         let mut stack = Covariant::new(CapVec::new(), alloc);
         let mut has_drop = false;
         for &field_ty in input.field_tys {
-            walk_adt_field_ty(
-                field_ty,
-                WalkCtx::ByValue,
-                input.tys,
-                facts,
-                None,
-                &mut out,
-                &mut has_drop,
-                &mut stack,
-            )?;
+            let target = UsageTarget::Fields { out: &mut out, graph: None, has_drop: &mut has_drop };
+            walk_usage(field_ty, WalkCtx::ByValue, input.tys, facts, target, &mut stack)?;
         }
     }
     Ok(out)
@@ -1168,16 +1114,10 @@ pub fn analyze_adt_graph<'a>(
                 scratch_out.extend_from_slice(&uses[start..start + len]);
                 let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
                 for &field_ty in a.field_tys {
-                    walk_adt_field_ty(
-                        field_ty,
-                        WalkCtx::ByValue,
-                        a.tys,
-                        external_facts,
-                        Some(&graph_lookup),
-                        &mut scratch_out,
-                        &mut has_drop,
-                        &mut stack,
-                    )?;
+                    let target = UsageTarget::Fields {
+                        out: &mut scratch_out, graph: Some(&graph_lookup), has_drop: &mut has_drop,
+                    };
+                    walk_usage(field_ty, WalkCtx::ByValue, a.tys, external_facts, target, &mut stack)?;
                 }
                 if has_drop && !keys[pos].3 {
                     keys[pos].3 = true;
@@ -1202,26 +1142,60 @@ struct AdtGraphView<'a> {
     uses: &'a [AdtParamUse],
 }
 
-impl AdtGraphView<'_> {
-    fn get(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+impl<'a> AdtGraphView<'a> {
+    fn get(&self, adt: ItemKey) -> Option<(&'a [AdtParamUse], bool)> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
         let (_, start, len, has_drop) = self.keys[idx];
         Some((&self.uses[start as usize..(start + len) as usize], has_drop))
     }
 }
 
-fn walk_adt_field_ty(
+// A field walk accumulates drop facts. A layout-only call argument must instead
+// keep the parameters of any dropping ADT concrete. Checked bodies walk drop
+// separately, and only the body's type table can contribute direct call edges.
+enum UsageTarget<'s, 'a> {
+    Fields {
+        out: &'s mut [AdtParamUse],
+        graph: Option<&'s AdtGraphView<'s>>,
+        has_drop: &'s mut bool,
+    },
+    Params {
+        out: &'s mut [ParamUse],
+        layout: ParamUse,
+        concrete: ParamUse,
+        source: UsageSource<'s, 'a>,
+    },
+}
+
+enum UsageSource<'s, 'a> {
+    Argument,
+    Signature,
+    Body(&'s mut AVec<'a, CallEdge>),
+}
+
+fn field_pointer_ctx(node: PNode) -> WalkCtx {
+    // Composite pointees embed T by value. Making T an unsized Foreign would
+    // invalidate &[T], &[T; N] and &(u32, T), even without a dereference.
+    if matches!(node, PNode::Param(_) | PNode::Adt(..)) {
+        WalkCtx::BehindThinPtr
+    } else {
+        WalkCtx::ByValue
+    }
+}
+
+fn walk_usage(
     root: PTy,
     root_ctx: WalkCtx,
     tys: PTys<'_>,
     facts: &dyn AnalysisFacts,
-    graph: Option<&AdtGraphView<'_>>,
-    out: &mut [AdtParamUse],
-    has_drop: &mut bool,
+    mut target: UsageTarget<'_, '_>,
     stack: &mut CapVec<(PTy, WalkCtx, bool)>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    let fields = matches!(target, UsageTarget::Fields { .. });
+    let argument = matches!(target, UsageTarget::Params { source: UsageSource::Argument, .. });
+    let checked = !fields && !argument;
     stack.clear();
-    stack.push((root, root_ctx, root_ctx == WalkCtx::ByValue));
+    stack.push((root, root_ctx, !checked && root_ctx == WalkCtx::ByValue));
     let mut visited: usize = 0;
     while let Some((ty, ctx, check_drop)) = stack.pop() {
         visited += 1;
@@ -1238,20 +1212,26 @@ fn walk_adt_field_ty(
             | PNode::Str
             | PNode::Never
             | PNode::Foreign(_) => {}
-            PNode::Param(i) => {
-                let idx = i as usize;
-                let Some(slot) = out.get_mut(idx) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: out.len() as u32 });
-                };
-                slot.join_assign(ctx.to_adt_use());
-            }
-            PNode::ConstParam(i) => {
-                let idx = i as usize;
-                let Some(slot) = out.get_mut(idx) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: out.len() as u32 });
-                };
-                if ctx != WalkCtx::Phantom {
-                    slot.join_assign(AdtParamUse::Concrete);
+            PNode::Param(index) | PNode::ConstParam(index) => {
+                let constant = matches!(node, PNode::ConstParam(_));
+                match &mut target {
+                    UsageTarget::Fields { out, .. } => {
+                        let Some(slot) = out.get_mut(index as usize) else {
+                            return Err(PolyError::ParamOutOfRange { index, param_count: out.len() as u32 });
+                        };
+                        if !constant || ctx != WalkCtx::Phantom {
+                            slot.join_assign(if constant { AdtParamUse::Concrete } else { ctx.to_adt_use() });
+                        }
+                    }
+                    UsageTarget::Params { out, layout, concrete, .. } => {
+                        if constant && ctx == WalkCtx::Phantom {
+                            continue;
+                        }
+                        let Some(slot) = out.get_mut(index as usize) else {
+                            return Err(PolyError::ParamOutOfRange { index, param_count: out.len() as u32 });
+                        };
+                        *slot |= if constant { ParamUse::CONST_PARAM } else { ctx.to_param_use(*layout, *concrete) };
+                    }
                 }
             }
             PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
@@ -1259,15 +1239,8 @@ fn walk_adt_field_ty(
                 let next_ctx = match ctx {
                     WalkCtx::Phantom => WalkCtx::Phantom,
                     WalkCtx::Concrete => WalkCtx::Concrete,
-                    WalkCtx::BehindThinPtr | WalkCtx::ByValue => match inner_node {
-                        // Only a direct pointer to `Param` or an ADT (whose `AdtParamUse` is
-                        // combined below via `combine_adt_ctx`, keeping `ByValue` ADTs at
-                        // `WalkCtx::ByValue`) can be `BehindThinPtr`. Pointees that embed `T`
-                        // directly by value (`&(u32, T)`, `&[T; N]`, `&[T]`) stay `WalkCtx::ByValue`
-                        // so `T` is never substituted with unsized `PNode::Foreign`.
-                        PNode::Param(_) | PNode::Adt(_, _) => WalkCtx::BehindThinPtr,
-                        _ => WalkCtx::ByValue,
-                    },
+                    WalkCtx::BehindThinPtr | WalkCtx::ByValue if fields => field_pointer_ctx(inner_node),
+                    WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
                 };
                 if let PNode::Slice(elem) = inner_node {
                     stack.push((elem, next_ctx, false));
@@ -1314,59 +1287,86 @@ fn walk_adt_field_ty(
             }
             PNode::Adt(k, l) => {
                 let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                if ctx == WalkCtx::Phantom {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom, false));
-                    }
+                let uniform = if ctx == WalkCtx::Phantom || (!fields && ctx == WalkCtx::Concrete) {
+                    ctx
                 } else if facts.phantom_data() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom, false));
-                    }
-                } else if facts.manually_drop() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, ctx, false));
-                    }
+                    WalkCtx::Phantom
+                } else if fields && facts.manually_drop() == Some(k) {
+                    ctx
                 } else if facts.non_null() == Some(k) {
-                    for &arg in args {
-                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
-                            PNode::Param(_) | PNode::Adt(_, _) => WalkCtx::BehindThinPtr,
-                            _ => WalkCtx::ByValue,
-                        };
-                        stack.push((arg, child_ctx, false));
+                    if fields {
+                        for &arg in args {
+                            let node = tys.node(arg).map_err(|_| PolyError::Ty(arg))?;
+                            stack.push((arg, field_pointer_ctx(node), false));
+                        }
+                        continue;
                     }
-                } else if let Some((param_uses, inner_has_drop)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
-                    if check_drop && inner_has_drop {
-                        *has_drop = true;
-                    }
-                    if param_uses.len() == args.len() {
-                        for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
-                            let child_drop = check_drop && pu >= AdtParamUse::ByValue;
+                    WalkCtx::BehindThinPtr
+                } else if argument && facts.manually_drop() == Some(k) {
+                    ctx
+                } else {
+                    let summary = match &target {
+                        UsageTarget::Fields { graph: Some(g), .. } => g.get(k).or_else(|| facts.adt_summary(k)),
+                        UsageTarget::Fields { graph: None, .. } | UsageTarget::Params { .. } => facts.adt_summary(k),
+                    };
+                    if let Some((uses, dropping)) = summary
+                        && uses.len() == args.len()
+                        && !(argument && check_drop && dropping)
+                    {
+                        if check_drop && dropping && let UsageTarget::Fields { has_drop, .. } = &mut target {
+                            **has_drop = true;
+                        }
+                        for (&arg, &pu) in args.iter().zip(uses.iter()) {
+                            let child_drop = check_drop && (pu == AdtParamUse::ByValue
+                                || (fields && pu == AdtParamUse::Concrete));
                             stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
                         }
-                    } else {
-                        *has_drop |= check_drop;
-                        for &arg in args {
-                            stack.push((arg, WalkCtx::Concrete, false));
-                        }
+                        continue;
                     }
-                } else {
-                    *has_drop |= check_drop;
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete, false));
+                    if let UsageTarget::Fields { has_drop, .. } = &mut target {
+                        **has_drop |= check_drop;
                     }
+                    WalkCtx::Concrete
+                };
+                for &arg in args {
+                    stack.push((arg, uniform, false));
                 }
             }
-            // Projections, opaques, trait objects, closures, coroutines, fn items, holes, errors:
-            // conservatively concrete.
-            PNode::FnDef(_, l)
-            | PNode::Alias { args: l, .. }
+            PNode::FnDef(k, l) => {
+                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
+                let child_ctx = if !checked {
+                    WalkCtx::Concrete
+                } else if matches!(ctx, WalkCtx::Phantom | WalkCtx::Concrete) {
+                    ctx
+                } else if let Some(which) = facts.intrinsic_which(k) {
+                    match IntrinsicClass::of(which) {
+                        IntrinsicClass::NoTypeDependence => WalkCtx::Phantom,
+                        IntrinsicClass::OpaquePtr => WalkCtx::BehindThinPtr,
+                        IntrinsicClass::LayoutOnly => WalkCtx::ByValue,
+                        IntrinsicClass::Reflection | IntrinsicClass::ValueOp | IntrinsicClass::UnsizedMeta => WalkCtx::Concrete,
+                    }
+                } else if !facts.is_trait_method(k) && !items.is_empty()
+                    && let UsageTarget::Params { source: UsageSource::Body(edges), .. } = &mut target
+                {
+                    append_edge(edges, k, l, false);
+                    continue;
+                } else {
+                    WalkCtx::Concrete
+                };
+                for &child in items {
+                    stack.push((child, child_ctx, false));
+                }
+            }
+            PNode::Alias { args: l, .. }
             | PNode::Opaque(_, l)
             | PNode::Closure { args: l, .. }
             | PNode::Coroutine { args: l, .. }
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l) => {
                 // These types can hide their drop glue behind normalization or captures.
-                *has_drop |= check_drop && !matches!(node, PNode::FnDef(..) | PNode::ExTrait(..));
+                if let UsageTarget::Fields { has_drop, .. } = &mut target {
+                    **has_drop |= check_drop && !matches!(node, PNode::ExTrait(..));
+                }
                 let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
                     stack.push((child, WalkCtx::Concrete, false));
@@ -1380,7 +1380,9 @@ fn walk_adt_field_ty(
                 stack.push((term, WalkCtx::Concrete, false));
             }
             PNode::Future(_, a, b) => {
-                *has_drop |= check_drop;
+                if let UsageTarget::Fields { has_drop, .. } = &mut target {
+                    **has_drop |= check_drop;
+                }
                 stack.push((a, WalkCtx::Concrete, false));
                 stack.push((b, WalkCtx::Concrete, false));
             }
@@ -1735,100 +1737,27 @@ pub fn propagate_call_graph<'a, 't>(
                             &usage[s as usize..(s + l) as usize]
                         });
 
-                    match callee_slice {
-                        None => {
-                            // External / unanalyzed callee: every param in its args must stay Concrete.
-                            for &arg_ty in edge_args {
-                                propagate_arg_ty(
-                                    arg_ty,
-                                    WalkCtx::Concrete,
-                                    false,
-                                    ParamUse::BY_VALUE,
-                                    ParamUse::UNANALYZED_CALLEE,
-                                    caller_tys,
-                                    facts,
-                                    &mut next_caller,
-                                    &mut stack,
-                                )?;
+                    // Missing and arity-mismatched callees both force every argument concrete.
+                    let known = callee_slice.filter(|uses| uses.len() == edge_args.len());
+                    for (i, &arg) in edge_args.iter().enumerate() {
+                        let flags = known.map_or(ParamUse::UNANALYZED_CALLEE, |uses| uses[i]);
+                        let unknown = ParamUse::UNANALYZED_CALLEE;
+                        let (ctx, layout, concrete) = match flags.level() {
+                            CanonLevel::Unused => continue,
+                            CanonLevel::OpaquePtr => (WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, unknown),
+                            CanonLevel::LayoutOnly => {
+                                let bits = ParamUse::from_bits(flags.bits() & ParamUse::LAYOUT_MASK.bits());
+                                (WalkCtx::ByValue, if bits.is_empty() { ParamUse::BY_VALUE } else { bits }, unknown)
                             }
-                        }
-                        Some(callee_uses) => {
-                            if callee_uses.len() != edge_args.len() {
-                                for &arg_ty in edge_args {
-                                    propagate_arg_ty(
-                                        arg_ty,
-                                        WalkCtx::Concrete,
-                                        false,
-                                        ParamUse::BY_VALUE,
-                                        ParamUse::UNANALYZED_CALLEE,
-                                        caller_tys,
-                                        facts,
-                                        &mut next_caller,
-                                        &mut stack,
-                                    )?;
-                                }
-                                continue;
+                            CanonLevel::WitnessRef | CanonLevel::WitnessByVal | CanonLevel::Concrete => {
+                                let bits = ParamUse::from_bits(flags.bits() & ParamUse::CONCRETE_MASK.bits());
+                                (WalkCtx::Concrete, ParamUse::BY_VALUE, if bits.is_empty() { unknown } else { bits })
                             }
-                            for (&arg_ty, &callee_u) in edge_args.iter().zip(callee_uses.iter()) {
-                                match callee_u.level() {
-                                    CanonLevel::Unused => {
-                                        // Callee ignores this arg (e.g. PhantomData): does not escalate caller.
-                                    }
-                                    CanonLevel::OpaquePtr => {
-                                        propagate_arg_ty(
-                                            arg_ty,
-                                            WalkCtx::BehindThinPtr,
-                                            false,
-                                            ParamUse::OPAQUE_PTR,
-                                            ParamUse::UNANALYZED_CALLEE,
-                                            caller_tys,
-                                            facts,
-                                            &mut next_caller,
-                                            &mut stack,
-                                        )?;
-                                    }
-                                    CanonLevel::LayoutOnly => {
-                                        // Callee requires `!needs_drop(arg_ty)` to canonicalize.
-                                        // Therefore any ADT with `has_drop_impl == true` inside `arg_ty`
-                                        // (outside pointers) will keep the callee concrete -> promote
-                                        // its params to Concrete!
-                                        let layout_bits =
-                                            ParamUse::from_bits(callee_u.bits() & ParamUse::LAYOUT_MASK.bits());
-                                        propagate_arg_ty(
-                                            arg_ty,
-                                            WalkCtx::ByValue,
-                                            true,
-                                            if layout_bits.is_empty() { ParamUse::BY_VALUE } else { layout_bits },
-                                            ParamUse::UNANALYZED_CALLEE,
-                                            caller_tys,
-                                            facts,
-                                            &mut next_caller,
-                                            &mut stack,
-                                        )?;
-                                    }
-                                    CanonLevel::WitnessRef | CanonLevel::WitnessByVal | CanonLevel::Concrete => {
-                                        let concrete_bits =
-                                            ParamUse::from_bits(callee_u.bits() & ParamUse::CONCRETE_MASK.bits());
-                                        let flag = if concrete_bits.is_empty() {
-                                            ParamUse::UNANALYZED_CALLEE
-                                        } else {
-                                            concrete_bits
-                                        };
-                                        propagate_arg_ty(
-                                            arg_ty,
-                                            WalkCtx::Concrete,
-                                            false,
-                                            ParamUse::BY_VALUE,
-                                            flag,
-                                            caller_tys,
-                                            facts,
-                                            &mut next_caller,
-                                            &mut stack,
-                                        )?;
-                                    }
-                                }
-                            }
-                        }
+                        };
+                        let target = UsageTarget::Params {
+                            out: &mut next_caller, layout, concrete, source: UsageSource::Argument,
+                        };
+                        walk_usage(arg, ctx, caller_tys, facts, target, &mut stack)?;
                     }
                 }
 
@@ -1846,173 +1775,6 @@ pub fn propagate_call_graph<'a, 't>(
     }
 }
 
-fn propagate_arg_ty(
-    root: PTy,
-    root_ctx: WalkCtx,
-    check_drop_adts: bool,
-    layout_flag: ParamUse,
-    concrete_flag: ParamUse,
-    tys: PTys<'_>,
-    facts: &dyn AnalysisFacts,
-    out: &mut [ParamUse],
-    stack: &mut CapVec<(PTy, WalkCtx, bool)>,
-) -> Result<(), PolyError> using alloc: Alloc<'_> {
-    stack.clear();
-    stack.push((root, root_ctx, check_drop_adts));
-    let mut visited: usize = 0;
-    while let Some((ty, ctx, check_drop)) = stack.pop() {
-        visited += 1;
-        if visited > MAX_TYPE_WALK_NODES {
-            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-        }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
-        match node {
-            PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Str
-            | PNode::Never
-            | PNode::Foreign(_) => {}
-            PNode::Param(i) => {
-                let Some(slot) = out.get_mut(i as usize) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: out.len() as u32 });
-                };
-                slot.join_assign(ctx.to_param_use(layout_flag, concrete_flag));
-            }
-            PNode::ConstParam(i) => {
-                if ctx != WalkCtx::Phantom {
-                    let Some(slot) = out.get_mut(i as usize) else {
-                        return Err(PolyError::ParamOutOfRange { index: i, param_count: out.len() as u32 });
-                    };
-                    slot.join_assign(ParamUse::CONST_PARAM);
-                }
-            }
-            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                // Behind a reference/pointer, `needs_drop(&T)` is always `false`.
-                let next_ctx = match ctx {
-                    WalkCtx::Phantom => WalkCtx::Phantom,
-                    WalkCtx::Concrete => WalkCtx::Concrete,
-                    WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
-                };
-                let inner_node = tys.node(inner).map_err(|_| PolyError::Ty(inner))?;
-                if let PNode::Slice(elem) = inner_node {
-                    stack.push((elem, next_ctx, false));
-                } else {
-                    stack.push((inner, next_ctx, false));
-                }
-            }
-            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                let child_drop = check_drop && !matches!(node, PNode::Union(_));
-                for &child in items {
-                    stack.push((child, ctx, child_drop));
-                }
-            }
-            PNode::Array(elem, len) => {
-                stack.push((elem, ctx, check_drop));
-                let len_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((len, len_ctx, false));
-            }
-            PNode::Slice(elem) => stack.push((elem, ctx, check_drop)),
-            PNode::Pat(base, ranges) => {
-                stack.push((base, ctx, check_drop));
-                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
-                for &r in items {
-                    stack.push((r, WalkCtx::Concrete, false));
-                }
-            }
-            PNode::ConstValue { ty: cty, .. } => {
-                let c_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((cty, c_ctx, false));
-            }
-            PNode::FnPtr(l, header) => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                let next_ctx = if ctx == WalkCtx::Phantom {
-                    WalkCtx::Phantom
-                } else if ctx == WalkCtx::Concrete || header.abi != Abi::Rust || header.c_variadic {
-                    WalkCtx::Concrete
-                } else {
-                    WalkCtx::ByValue
-                };
-                for &child in items {
-                    stack.push((child, next_ctx, false));
-                }
-            }
-            PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                if ctx == WalkCtx::Phantom {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom, false));
-                    }
-                } else if ctx == WalkCtx::Concrete {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete, false));
-                    }
-                } else if facts.phantom_data() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom, false));
-                    }
-                } else if facts.non_null() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::BehindThinPtr, false));
-                    }
-                } else if facts.manually_drop() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, ctx, false));
-                    }
-                } else if let Some((param_uses, has_drop_impl)) = facts.adt_summary(k) {
-                    if check_drop && has_drop_impl {
-                        // Passing a Drop-implementing ADT (e.g. `Vec<T>`, `Box<T>`) by value to a
-                        // `LayoutOnly` callee keeps the callee concrete (`needs_drop == true`).
-                        for &arg in args {
-                            stack.push((arg, WalkCtx::Concrete, false));
-                        }
-                    } else if param_uses.len() == args.len() {
-                        for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
-                            let child_drop = check_drop && pu == AdtParamUse::ByValue;
-                            stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
-                        }
-                    } else {
-                        for &arg in args {
-                            stack.push((arg, WalkCtx::Concrete, false));
-                        }
-                    }
-                } else {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete, false));
-                    }
-                }
-            }
-            PNode::FnDef(_, l)
-            | PNode::Alias { args: l, .. }
-            | PNode::Opaque(_, l)
-            | PNode::Closure { args: l, .. }
-            | PNode::Coroutine { args: l, .. }
-            | PNode::Dynamic(l)
-            | PNode::ExTrait(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                for &child in items {
-                    stack.push((child, WalkCtx::Concrete, false));
-                }
-            }
-            PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
-                for &child in items {
-                    stack.push((child, WalkCtx::Concrete, false));
-                }
-                stack.push((term, WalkCtx::Concrete, false));
-            }
-            PNode::Future(_, a, b) => {
-                stack.push((a, WalkCtx::Concrete, false));
-                stack.push((b, WalkCtx::Concrete, false));
-            }
-            PNode::ExAuto(_) | PNode::Infer | PNode::Error => {}
-        }
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // Deterministic Canonical Encoding, Symbol Derivation & Ground Representatives
@@ -2206,7 +1968,7 @@ pub fn usage_digest(item: ItemKey, usage: &[ParamUse]) -> ContentId {
 ///   - `UNIT` -> `()`, `NEVER` -> `!`
 ///   - plain scalars -> `u8`/`i8`/`u16`/`i16`/`u32`/`u64`/`u128`/`f16`/`f32`/`f64`/`f128`
 ///   - `bool`, `char`, non-null thin pointer -> `bool`, `char`, `&()`
-///   - wide slice pointers -> `*const [u8]` (no niche) or `&[u8]` (non-null niche)
+///   - wide slice pointers -> `*const [u8]` (no niche) or `&[()]` (non-null niche)
 ///   - plain `Indirect` byte-bags with align in `{1, 2, 4, 8, 16}` -> `[u8/u16/u32/u64/u128; N]`
 ///   - exotic shapes (align > 16, interior niches at offset > 0, `WideDyn`) -> `Ok(None)`
 /// - `Concrete(ty)` -> `Ok(Some(ty))`
@@ -2215,77 +1977,65 @@ pub fn canonical_representative_pty(
     ground: &mut PortableTys<'_>,
 ) -> Result<Option<PTy>, PolyError> {
     let full = |_| PolyError::TableFull;
-    match ct {
-        CanonTy::Concrete(ty) => Ok(Some(ty)),
-        CanonTy::Unused => Ok(Some(ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?)),
-        CanonTy::OpaqueThin => Ok(Some(ground.intern(PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY)).map_err(full)?)),
-        CanonTy::Layout(shape) => {
-            if shape.uninhabited {
-                return if shape.size == 0 && shape.align == 1 && shape.abi == AbiClass::Zst && shape.niche.is_none() {
-                    Ok(Some(ground.intern(PNode::Never).map_err(full)?))
-                } else {
-                    Ok(None)
+    let unit = PNode::Tuple(List::EMPTY);
+    let node = match ct {
+        CanonTy::Concrete(ty) => return Ok(Some(ty)),
+        CanonTy::Unused => unit,
+        CanonTy::OpaqueThin => PNode::Foreign(OPAQUE_THIN_FOREIGN_KEY),
+        CanonTy::Layout(shape) if shape == LayoutShape::NEVER => PNode::Never,
+        CanonTy::Layout(shape) if shape.uninhabited => return Ok(None),
+        CanonTy::Layout(shape) => match (shape.abi, shape.size, shape.align, shape.niche) {
+            (AbiClass::Zst, 0, 1, None) => unit,
+            (AbiClass::Int8Zext, 1, 1, None) => PNode::Uint(UintTy::U8),
+            (AbiClass::Int8Zext, 1, 1, Some(n)) if n == NicheShape::BOOL => PNode::Bool,
+            (AbiClass::Int8Sext, 1, 1, None) => PNode::Int(IntTy::I8),
+            (AbiClass::Int16Zext, 2, 2, None) => PNode::Uint(UintTy::U16),
+            (AbiClass::Int16Sext, 2, 2, None) => PNode::Int(IntTy::I16),
+            (AbiClass::Int32, 4, 4, None) => PNode::Uint(UintTy::U32),
+            (AbiClass::Int32, 4, 4, Some(n)) if n == NicheShape::CHAR => PNode::Char,
+            (AbiClass::Int64, 8, 8, None) => PNode::Uint(UintTy::U64),
+            (AbiClass::Int128, 16, 16, None) => PNode::Uint(UintTy::U128),
+            (AbiClass::Float16, 2, 2, None) => PNode::Float(FloatTy::F16),
+            (AbiClass::Float32, 4, 4, None) => PNode::Float(FloatTy::F32),
+            (AbiClass::Float64, 8, 8, None) => PNode::Float(FloatTy::F64),
+            (AbiClass::Float128, 16, 16, None) => PNode::Float(FloatTy::F128),
+            (AbiClass::Ptr64, 8, 8, None) => PNode::Ptr(Mutbl::Not, ground.intern(unit).map_err(full)?),
+            (AbiClass::Ptr64, 8, 8, Some(n)) if n == NicheShape::NON_NULL_PTR => {
+                PNode::Ref(Mutbl::Not, ground.intern(unit).map_err(full)?)
+            }
+            (AbiClass::WideSlice, 16, 8, None) => {
+                let byte = ground.intern(PNode::Uint(UintTy::U8)).map_err(full)?;
+                PNode::Ptr(Mutbl::Not, ground.intern(PNode::Slice(byte)).map_err(full)?)
+            }
+            (AbiClass::WideSlice, 16, 8, Some(n)) if n == NicheShape::NON_NULL_PTR => {
+                // &[()] emits only NONNULL, avoiding NOALIAS | READONLY for &mut [T] or &[UnsafeCell<T>].
+                let elem = ground.intern(unit).map_err(full)?;
+                PNode::Ref(Mutbl::Not, ground.intern(PNode::Slice(elem)).map_err(full)?)
+            }
+            (AbiClass::Indirect, size, align, None) => {
+                let width = match align {
+                    1 => UintTy::U8,
+                    2 => UintTy::U16,
+                    4 => UintTy::U32,
+                    8 => UintTy::U64,
+                    16 => UintTy::U128,
+                    _ => return Ok(None),
                 };
+                if size % align != 0 {
+                    return Ok(None);
+                }
+                let elem = ground.intern(PNode::Uint(width)).map_err(full)?;
+                let usize_ty = ground.intern(PNode::Uint(UintTy::Usize)).map_err(full)?;
+                let count = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(size / align) }).map_err(full)?;
+                PNode::Array(elem, count)
             }
-            match (shape.abi, shape.size, shape.align, shape.niche) {
-                (AbiClass::Zst, 0, 1, None) => Ok(Some(ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?)),
-                (AbiClass::Int8Zext, 1, 1, None) => Ok(Some(ground.intern(PNode::Uint(UintTy::U8)).map_err(full)?)),
-                (AbiClass::Int8Zext, 1, 1, Some(n)) if n == NicheShape::BOOL => {
-                    Ok(Some(ground.intern(PNode::Bool).map_err(full)?))
-                }
-                (AbiClass::Int8Sext, 1, 1, None) => Ok(Some(ground.intern(PNode::Int(IntTy::I8)).map_err(full)?)),
-                (AbiClass::Int16Zext, 2, 2, None) => Ok(Some(ground.intern(PNode::Uint(UintTy::U16)).map_err(full)?)),
-                (AbiClass::Int16Sext, 2, 2, None) => Ok(Some(ground.intern(PNode::Int(IntTy::I16)).map_err(full)?)),
-                (AbiClass::Int32, 4, 4, None) => Ok(Some(ground.intern(PNode::Uint(UintTy::U32)).map_err(full)?)),
-                (AbiClass::Int32, 4, 4, Some(n)) if n == NicheShape::CHAR => {
-                    Ok(Some(ground.intern(PNode::Char).map_err(full)?))
-                }
-                (AbiClass::Int64, 8, 8, None) => Ok(Some(ground.intern(PNode::Uint(UintTy::U64)).map_err(full)?)),
-                (AbiClass::Ptr64, 8, 8, None) => {
-                    let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?;
-                    Ok(Some(ground.intern(PNode::Ptr(Mutbl::Not, unit)).map_err(full)?))
-                }
-                (AbiClass::Ptr64, 8, 8, Some(n)) if n == NicheShape::NON_NULL_PTR => {
-                    let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?;
-                    Ok(Some(ground.intern(PNode::Ref(Mutbl::Not, unit)).map_err(full)?))
-                }
-                (AbiClass::Int128, 16, 16, None) => Ok(Some(ground.intern(PNode::Uint(UintTy::U128)).map_err(full)?)),
-                (AbiClass::Float16, 2, 2, None) => Ok(Some(ground.intern(PNode::Float(FloatTy::F16)).map_err(full)?)),
-                (AbiClass::Float32, 4, 4, None) => Ok(Some(ground.intern(PNode::Float(FloatTy::F32)).map_err(full)?)),
-                (AbiClass::Float64, 8, 8, None) => Ok(Some(ground.intern(PNode::Float(FloatTy::F64)).map_err(full)?)),
-                (AbiClass::Float128, 16, 16, None) => Ok(Some(ground.intern(PNode::Float(FloatTy::F128)).map_err(full)?)),
-                (AbiClass::WideSlice, 16, 8, None) => {
-                    let u8_ty = ground.intern(PNode::Uint(UintTy::U8)).map_err(full)?;
-                    let slice = ground.intern(PNode::Slice(u8_ty)).map_err(full)?;
-                    Ok(Some(ground.intern(PNode::Ptr(Mutbl::Not, slice)).map_err(full)?))
-                }
-                (AbiClass::WideSlice, 16, 8, Some(n)) if n == NicheShape::NON_NULL_PTR => {
-                    // Use `&[()]` (not `&[u8]`) so `ptr_facts_for_rust_ty` emits only `NONNULL`,
-                    // never asserting `NOALIAS | READONLY` on `&mut [T]` or `&[UnsafeCell<T>]`.
-                    let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?;
-                    let slice = ground.intern(PNode::Slice(unit)).map_err(full)?;
-                    Ok(Some(ground.intern(PNode::Ref(Mutbl::Not, slice)).map_err(full)?))
-                }
-                (AbiClass::Indirect, size, align, None) if matches!(align, 1 | 2 | 4 | 8 | 16) && size % align == 0 => {
-                    let elem_node = match align {
-                        1 => PNode::Uint(UintTy::U8),
-                        2 => PNode::Uint(UintTy::U16),
-                        4 => PNode::Uint(UintTy::U32),
-                        8 => PNode::Uint(UintTy::U64),
-                        16 => PNode::Uint(UintTy::U128),
-                        _ => unreachable!(),
-                    };
-                    let elem = ground.intern(elem_node).map_err(full)?;
-                    let usize_ty = ground.intern(PNode::Uint(UintTy::Usize)).map_err(full)?;
-                    let count = ground
-                        .intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(size / align) })
-                        .map_err(full)?;
-                    Ok(Some(ground.intern(PNode::Array(elem, count)).map_err(full)?))
-                }
-                _ => Ok(None),
-            }
-        }
-    }
+            (AbiClass::Zst | AbiClass::Int8Zext | AbiClass::Int8Sext | AbiClass::Int16Zext
+            | AbiClass::Int16Sext | AbiClass::Int32 | AbiClass::Int64 | AbiClass::Int128
+            | AbiClass::Float16 | AbiClass::Float32 | AbiClass::Float64 | AbiClass::Float128
+            | AbiClass::Ptr64 | AbiClass::WideSlice | AbiClass::WideDyn | AbiClass::Indirect, ..) => return Ok(None),
+        },
+    };
+    ground.intern(node).map(Some).map_err(full)
 }
 
 /// Canonicalizes a concrete ground instantiation `(item, args)` against `usage` and materializes
@@ -2307,40 +2057,74 @@ pub fn canonicalize_instance_to_ground<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<(AVec<'a, CanonTy>, List)>, PolyError> {
-    let canon = canonicalize_args(usage, args, scratch)?;
-    if !canon.is_changed() {
+    check_arg_count(usage, args.len())?;
+    // Skip both buffers if no type argument can change.
+    if !usage.iter().zip(args).any(|(&u, &arg)| {
+        arg.kind == ParamKind::Type && canonical_arg(u, arg, NoPlant).is_canonicalized()
+    }) {
         return Ok(None);
     }
-    let mut reps = Covariant::new(with alloc = scratch { CapVec::with_capacity(args.len()) }, scratch);
-    let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
-    let mut changed_any = false;
-    for (&ct, &orig) in canon.as_slice().iter().zip(args.iter()) {
-        if orig.kind == ParamKind::Const {
-            // Never replace a const generic argument (`PNode::ConstValue`) with a type node.
-            with alloc = scratch { reps.push(orig.ty) }
-            out_canon.push(CanonTy::Concrete(orig.ty));
-            continue;
-        }
-        match canonical_representative_pty(ct, ground)? {
-            Some(rep) => {
-                if rep != orig.ty {
-                    changed_any = true;
+    let instance = ground_args(usage, args, ground, scratch, alloc, NoPlant)?;
+    if !instance.rep_changed {
+        return Ok(None);
+    }
+    let rep_list = ground.intern_list(instance.reps.as_slice()).map_err(|_| PolyError::TableFull)?;
+    Ok(Some((instance.canon, rep_list)))
+}
+
+/// Ground the arguments in one pass. Only the symbol path needs an interned
+/// list when the concrete arguments already equal their representatives.
+struct GroundArgs<'a, 's> {
+    canon: AVec<'a, CanonTy>,
+    reps: Covariant<'s, CapVec<PTy>>,
+    is_canonicalized: bool,
+    lir_signature_invariant: bool,
+    rep_changed: bool,
+}
+
+fn ground_args<'a, 's>(
+    usage: &[ParamUse],
+    args: &[ArgInfo],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'s>,
+    alloc: Alloc<'a>,
+    plant: impl Planted<PolyGuardPlant>,
+) -> Result<GroundArgs<'a, 's>, PolyError> {
+    check_arg_count(usage, args.len())?;
+    let mut canon = Vec::with_capacity_in(args.len(), alloc);
+    with alloc = scratch {
+        let mut reps = Covariant::new(CapVec::with_capacity(args.len()), scratch);
+        let mut is_canonicalized = false;
+        let mut lir_signature_invariant = true;
+        let mut rep_changed = false;
+        for (&u, &orig) in usage.iter().zip(args) {
+            let (u, orig) = planted_arg(u, orig, plant);
+            // A const value must never be replaced with a type, even for Unused.
+            let mut ct = match orig.kind {
+                ParamKind::Const => CanonTy::Concrete(orig.ty),
+                ParamKind::Type => canonical_arg(u, orig, plant),
+            };
+            let rep = match canonical_representative_pty(ct, ground)? {
+                Some(rep) => rep,
+                None => {
+                    // An exotic layout without a built-in representative stays concrete.
+                    ct = CanonTy::Concrete(orig.ty);
+                    orig.ty
                 }
-                with alloc = scratch { reps.push(rep) }
-                out_canon.push(ct);
+            };
+            if let CanonTy::Layout(shape) = ct {
+                lir_signature_invariant &= !matches!(
+                    (shape.abi, orig.lir_ptr_scalar),
+                    (AbiClass::Int64, true) | (AbiClass::Ptr64, false)
+                );
             }
-            None => {
-                // Exotic layout shape (e.g. align > 16 or interior niche): conservatively keep concrete.
-                with alloc = scratch { reps.push(orig.ty) }
-                out_canon.push(CanonTy::Concrete(orig.ty));
-            }
+            is_canonicalized |= ct.is_canonicalized();
+            rep_changed |= rep != orig.ty;
+            reps.push(rep);
+            canon.push(ct);
         }
+        Ok(GroundArgs { canon, reps, is_canonicalized, lir_signature_invariant, rep_changed })
     }
-    if !changed_any {
-        return Ok(None);
-    }
-    let rep_list = ground.intern_list(reps.as_slice()).map_err(|_| PolyError::TableFull)?;
-    Ok(Some((out_canon, rep_list)))
 }
 
 /// Complete canonical layout-erased identity for one generic instantiation `(item, args)`
@@ -2361,10 +2145,8 @@ pub struct CanonicalInstance<'a> {
     /// concrete instantiation and its canonical representative (no `LirTy::PTR` <-> `LirTy::I64`
     /// mismatch for AOT/LTO inlining and verification).
     ///
-    /// Always `true` for `Unused`, `OpaqueThin`, and all `Layout` shapes except `AbiClass::Int64`
-    /// arguments whose Rust-ABI scalar `LirTy` (`PTR` vs `I64`) differs from their canonical
-    /// representative (`u64` = `LirTy::I64` for `niche: None`; `&()` = `LirTy::PTR` for
-    /// `niche: Some(NON_NULL_PTR)`).
+    /// Always `true` for `Unused` and `OpaqueThin`. For integer and pointer layouts,
+    /// the original LIR pointer flag must agree with the representative's ABI class.
     pub lir_signature_invariant: bool,
     /// `true` iff `rep_list` strictly differs from the original concrete `args`.
     pub rep_changed: bool,
@@ -2397,49 +2179,8 @@ fn canonicalize_instance_key_planted<'a>(
     alloc: Alloc<'a>,
     plant: impl Planted<PolyGuardPlant>,
 ) -> Result<CanonicalInstance<'a>, PolyError> {
-    let raw = canonicalize_args_planted(usage, args, scratch, plant)?;
-    let mut reps = Covariant::new(with alloc = scratch { CapVec::with_capacity(args.len()) }, scratch);
-    let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
-    let mut is_canonicalized = false;
-    let mut lir_signature_invariant = true;
-    let mut rep_changed = false;
-
-    for (&ct, &orig) in raw.as_slice().iter().zip(args.iter()) {
-        if orig.kind == ParamKind::Const {
-            with alloc = scratch { reps.push(orig.ty) }
-            out_canon.push(CanonTy::Concrete(orig.ty));
-            continue;
-        }
-        match canonical_representative_pty(ct, ground)? {
-            Some(rep) => {
-                if ct.is_canonicalized() {
-                    is_canonicalized = true;
-                    if let CanonTy::Layout(shape) = ct {
-                        match shape.abi {
-                            AbiClass::Int64 if orig.lir_ptr_scalar => {
-                                lir_signature_invariant = false;
-                            }
-                            AbiClass::Ptr64 if !orig.lir_ptr_scalar => {
-                                lir_signature_invariant = false;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if rep != orig.ty {
-                    rep_changed = true;
-                }
-                with alloc = scratch { reps.push(rep) }
-                out_canon.push(ct);
-            }
-            None => {
-                // Exotic layout shape (align > 16 or interior niche): keep concrete.
-                with alloc = scratch { reps.push(orig.ty) }
-                out_canon.push(CanonTy::Concrete(orig.ty));
-            }
-        }
-    }
-
+    let GroundArgs { canon: out_canon, reps, is_canonicalized, lir_signature_invariant, rep_changed } =
+        ground_args(usage, args, ground, scratch, alloc, plant)?;
     let rep_list = ground.intern_list(reps.as_slice()).map_err(|_| PolyError::TableFull)?;
     let (symbol, shape_key) = with alloc = scratch {
         // Encode the structural forest once for both identities. Only the symbol includes
@@ -2526,6 +2267,29 @@ pub enum PolyGuardPlant {
 
 impl Plants for PolyGuardPlant {}
 
+// Apply the simulation controls at each read, keeping the production arguments
+// borrowed and avoiding a second pair of vectors in the controls.
+#[inline]
+fn planted_arg(mut u: ParamUse, mut arg: ArgInfo, plant: impl Planted<PolyGuardPlant>) -> (ParamUse, ArgInfo) {
+    if plant.has(PolyGuardPlant::IgnoreNominalIdentity) {
+        u = ParamUse::from_bits(u.bits() & !ParamUse::REFLECTION.bits());
+    }
+    if plant.has(PolyGuardPlant::IgnoreTraitDispatch) {
+        u = ParamUse::from_bits(u.bits() & !(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF).bits());
+    }
+    if plant.has(PolyGuardPlant::IgnoreAbiAndNiche) {
+        u = ParamUse::from_bits(u.bits() & !(ParamUse::NON_RUST_ABI | ParamUse::UNSIZED_META).bits());
+        if matches!(u.level(), CanonLevel::LayoutOnly | CanonLevel::OpaquePtr) {
+            arg.thin_pointee = true;
+            if u.is_layout_only() {
+                arg.layout = Some(LayoutShape::INT64);
+                arg.lir_ptr_scalar = false;
+            }
+        }
+    }
+    (u, arg)
+}
+
 /// Evaluate witness-free sharing with one explicit allocator for the decision's lifetime.
 pub fn evaluate_poly_dedup<'a>(
     item: ItemKey,
@@ -2548,47 +2312,14 @@ pub fn evaluate_poly_dedup_planted<'a>(
     opt_tier: OptTier,
     plant: impl Planted<PolyGuardPlant>,
 ) -> Result<PolyDedupDecision<'a>, PolyError> {
-    if args.len() != usage.len() {
-        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
-    }
+    check_arg_count(usage, args.len())?;
     let opt_out = |reason| Ok(PolyDedupDecision::OptOut { reason });
     if !opt_tier.allows_layout_dedup() {
         return opt_out(PolyOptOutReason::HotPgoSpecialization);
     }
 
-    let ignore_nominal = plant.has(PolyGuardPlant::IgnoreNominalIdentity);
-    let ignore_trait = plant.has(PolyGuardPlant::IgnoreTraitDispatch);
-    let ignore_abi = plant.has(PolyGuardPlant::IgnoreAbiAndNiche);
-    let mut planted_usage = Vec::new_in(scratch);
-    let mut planted_args = Vec::new_in(scratch);
-    let (usage, args) = if ignore_nominal || ignore_trait || ignore_abi {
-        for (&u, &arg) in usage.iter().zip(args) {
-            let mut u = u;
-            let mut arg = arg;
-            if ignore_nominal {
-                u = ParamUse::from_bits(u.bits() & !ParamUse::REFLECTION.bits());
-            }
-            if ignore_trait {
-                u = ParamUse::from_bits(u.bits() & !(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF).bits());
-            }
-            if ignore_abi {
-                u = ParamUse::from_bits(u.bits() & !(ParamUse::NON_RUST_ABI | ParamUse::UNSIZED_META).bits());
-                if matches!(u.level(), CanonLevel::LayoutOnly | CanonLevel::OpaquePtr) {
-                    arg.thin_pointee = true;
-                    if u.is_layout_only() {
-                        arg.layout = Some(LayoutShape::INT64);
-                        arg.lir_ptr_scalar = false;
-                    }
-                }
-            }
-            planted_usage.push(u);
-            planted_args.push(arg);
-        }
-        (planted_usage.as_slice(), planted_args.as_slice())
-    } else {
-        (usage, args)
-    };
     for (&u, &arg) in usage.iter().zip(args) {
+        let (u, arg) = planted_arg(u, arg, plant);
         if u.contains(ParamUse::REFLECTION) {
             return opt_out(PolyOptOutReason::NominalIdentity);
         }
@@ -2598,10 +2329,7 @@ pub fn evaluate_poly_dedup_planted<'a>(
         if u.intersects(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF) {
             return opt_out(PolyOptOutReason::MonomorphicTraitDispatch);
         }
-        if u.contains(ParamUse::NON_RUST_ABI) {
-            return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
-        }
-        if u.contains(ParamUse::UNSIZED_META) {
+        if u.intersects(ParamUse::NON_RUST_ABI | ParamUse::UNSIZED_META) {
             return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
         }
         let opaque_ops = ParamUse::VALUE_OP | ParamUse::CONST_PARAM | ParamUse::UNANALYZED_CALLEE;
@@ -2626,11 +2354,12 @@ pub fn evaluate_poly_dedup_planted<'a>(
     if !canonical.lir_signature_invariant {
         return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
     }
-    for (&ct, arg) in canonical.canon.iter().zip(args) {
-        if matches!(ct, CanonTy::Concrete(_)) && arg.kind == ParamKind::Type {
-            // A layout that has no exact representative cannot be silently erased, even when
-            // another parameter of this instance could share.
-            if arg.layout.is_some() {
+    // A type with a known layout but no exact representative cannot be silently
+    // erased, even when another parameter of this instance could share.
+    for ((&ct, &u), &arg) in canonical.canon.iter().zip(usage).zip(args) {
+        if let CanonTy::Concrete(_) = ct {
+            let (_, arg) = planted_arg(u, arg, plant);
+            if arg.kind == ParamKind::Type && arg.layout.is_some() {
                 return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
             }
         }
@@ -2641,7 +2370,7 @@ pub fn evaluate_poly_dedup_planted<'a>(
     Ok(PolyDedupDecision::Deduplicate { item, shape_key: canonical.shape_key, opt_tier, canonical })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 4";
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 5";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
 /// generic function's item text (without whitespace or comments), its optional enclosing `impl`
@@ -2671,32 +2400,20 @@ pub fn poly_body_text_digest(
     }
     // Digest signature input & output types structurally (table-index-independent, Rule 25).
     with alloc = scratch {
-        let mut sig_tys = Covariant::new(CapVec::with_capacity(sig.inputs.len() + 1), alloc);
-        sig_tys.extend_from_slice(sig.inputs);
-        sig_tys.push(sig.output);
         let mut sig_bytes = Covariant::new(CapVec::new(), alloc);
-        encode_sig_types_structural(sig_tys.as_slice(), sig.types, &mut sig_bytes)?;
+        encode_sig_types_structural(sig.inputs, sig.output, sig.types, &mut sig_bytes)?;
         h.part(sig_bytes.as_slice());
     }
 
-    match impl_header {
-        None => {
-            h.update(&[0u8]);
-        }
-        Some(hdr) => {
-            h.update(&[1u8]);
-            let hdr_lexed = LexedStr::new(Edition::Edition2024, hdr);
-            let mut hdr_tokens: u64 = 0;
-            for i in 0..hdr_lexed.len() {
-                if !hdr_lexed.kind(i).is_trivia() {
-                    h.part(hdr_lexed.text(i).as_bytes());
-                    hdr_tokens += 1;
-                }
-            }
-            h.update(&hdr_tokens.to_le_bytes());
-        }
+    h.update(&[u8::from(impl_header.is_some())]);
+    if let Some(header) = impl_header {
+        hash_tokens(&mut h, header);
     }
+    hash_tokens(&mut h, text);
+    Ok(h.finish())
+}
 
+fn hash_tokens(h: &mut Hasher, text: &str) {
     let lexed = LexedStr::new(Edition::Edition2024, text);
     let mut tokens: u64 = 0;
     for i in 0..lexed.len() {
@@ -2706,7 +2423,6 @@ pub fn poly_body_text_digest(
         }
     }
     h.update(&tokens.to_le_bytes());
-    Ok(h.finish())
 }
 
 /// Maximum non-trivia tokens scanned by [`analyze_witness_free_text`] (Rule 18).
@@ -2717,6 +2433,119 @@ enum SigInputKind {
     Other,
     ThinPtr { param: usize, is_raw: bool },
     Phantom { param: usize },
+}
+
+type WitnessTokens<'t> = &'t [(&'t str, SyntaxKind)];
+
+#[derive(Clone, Copy)]
+struct WitnessSyntax<'t> {
+    toks: WitnessTokens<'t>,
+    own_params: &'t [OwnGenericParam<'t>],
+    gen_span: Option<(usize, usize)>,
+    // A rejected tail still permits the text-only analysis to report concrete inline bounds.
+    tail: Option<WitnessTail<'t>>,
+}
+
+#[derive(Clone, Copy)]
+struct WitnessTail<'t> {
+    param_pats: &'t [WitnessParamPat<'t>],
+    header_after_params: WitnessTokens<'t>,
+    body: WitnessTokens<'t>,
+}
+
+enum WitnessSource<'t> {
+    Text(&'t str),
+    Parsed(WitnessSyntax<'t>),
+}
+
+fn witness_tokens<'t>(
+    lexed: &'t LexedStr<'_>,
+    toks: &mut CapVec<(&'t str, SyntaxKind)>,
+    impl_header: bool,
+) -> Option<usize> using alloc: Alloc<'_> {
+    for i in 0..lexed.len() {
+        let kind = lexed.kind(i);
+        if !kind.is_trivia() {
+            let text = lexed.text(i);
+            if toks.len() >= MAX_WITNESS_FREE_TOKENS || (impl_header && text == "{") {
+                return None;
+            }
+            toks.push((text, kind));
+        }
+    }
+    let mut pos = 0;
+    while pos + 1 < toks.len() && toks[pos].0 == "#" && toks[pos + 1].0 == "[" {
+        pos = skip_balanced_delim(toks.as_slice(), pos + 1, "[", "]")? + 1;
+    }
+    Some(pos)
+}
+
+fn witness_syntax<'s, 't>(
+    lexed: &'t LexedStr<'_>,
+    input_count: usize,
+    tokens: &'s mut CapVec<(&'t str, SyntaxKind)>,
+    params: &'s mut CapVec<OwnGenericParam<'t>>,
+    patterns: &'s mut CapVec<WitnessParamPat<'t>>,
+) -> Option<WitnessSyntax<'s>> using alloc: Alloc<'_> {
+    let mut pos = witness_tokens(lexed, tokens, false)?;
+    let toks = tokens.as_slice();
+    if toks.len() < 4 || toks.last()?.0 != "}" {
+        return None;
+    }
+    loop {
+        match toks.get(pos)?.0 {
+            "fn" => break,
+            "pub" => {
+                pos += 1;
+                if toks.get(pos)?.0 == "(" {
+                    pos = skip_balanced_delim(toks, pos, "(", ")")? + 1;
+                }
+            }
+            "default" | "const" | "unsafe" => pos += 1,
+            "extern" => {
+                pos += 1;
+                if toks.get(pos)?.1 == SyntaxKind::STRING {
+                    pos += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if toks.get(pos + 1)?.1 != SyntaxKind::IDENT {
+        return None;
+    }
+    pos += 2;
+    let mut gen_span = None;
+    if toks.get(pos)?.0 == "<" {
+        let end = parse_own_generic_names(toks, pos, params)?;
+        gen_span = Some((pos, end));
+        pos = end + 1;
+    }
+    let tail = witness_tail(toks, pos, input_count, patterns);
+    Some(WitnessSyntax { toks, own_params: params.as_slice(), gen_span, tail })
+}
+
+fn witness_tail<'s, 't>(
+    toks: &'s [(&'t str, SyntaxKind)],
+    pos: usize,
+    input_count: usize,
+    patterns: &'s mut CapVec<WitnessParamPat<'t>>,
+) -> Option<WitnessTail<'s>> using alloc: Alloc<'_> {
+    if toks.get(pos)?.0 != "(" {
+        return None;
+    }
+    let params_end = skip_balanced_delim(toks, pos, "(", ")")?;
+    if !extract_param_patterns(toks.get(pos + 1..params_end)?, patterns) || patterns.len() != input_count {
+        return None;
+    }
+    let body_end = toks.len() - 1;
+    let body_start = find_matching_open_brace(toks, body_end)?;
+    let header_after_params = toks.get(params_end + 1..body_start)?;
+    if header_after_params.iter().any(|(t, _)| *t == "{") {
+        return None;
+    }
+    let body = toks.get(body_start + 1..body_end)?;
+    Some(WitnessTail { param_pats: patterns.as_slice(), header_after_params, body })
 }
 
 /// Pure, sans-IO, worker-order-independent witness-free polymorphization analysis (`Unused` and
@@ -2736,6 +2565,18 @@ pub fn analyze_witness_free_text<'a>(
     abi: blaze_build::Abi,
     is_impl_method: bool,
     text: &str,
+    phantom_data: Option<ItemKey>,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, ParamUse>, PolyError> {
+    witness_text_usage(sig, abi, is_impl_method, WitnessSource::Text(text), phantom_data, scratch, alloc)
+}
+
+fn witness_text_usage<'a>(
+    sig: &blaze_typeck::FnSig<'_>,
+    abi: blaze_build::Abi,
+    is_impl_method: bool,
+    source: WitnessSource<'_>,
     phantom_data: Option<ItemKey>,
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
@@ -2763,7 +2604,7 @@ pub fn analyze_witness_free_text<'a>(
         fill_concrete(&mut usage, ParamUse::NON_RUST_ABI);
         return Ok(usage);
     }
-    if text.is_empty() || own_count == 0 {
+    if matches!(source, WitnessSource::Text("")) || own_count == 0 {
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     }
@@ -2776,168 +2617,77 @@ pub fn analyze_witness_free_text<'a>(
     }
 
     // 1. Walk resolved `FnSig` inputs and output strictly without reading any worker-loaded ADTs.
+    let mut walk = WitnessWalk::new(None, phantom_data, scratch, alloc);
     let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for &in_ty in sig.inputs {
-        let kind = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))? {
-            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
-                PNode::Param(p) if (p as usize) < param_count => {
-                    SigInputKind::ThinPtr { param: p as usize, is_raw: false }
-                }
-                _ => SigInputKind::Other,
-            },
-            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
-                PNode::Param(p) if (p as usize) < param_count => {
-                    SigInputKind::ThinPtr { param: p as usize, is_raw: true }
-                }
-                _ => SigInputKind::Other,
-            },
-            PNode::Adt(k, l) if phantom_data == Some(k) => {
-                let args = sig.types.list(l).map_err(|_| PolyError::TyList(l))?;
-                if args.len() == 1
-                    && let PNode::Param(p) = sig.types.node(args[0]).map_err(|_| PolyError::Ty(args[0]))?
-                    && (p as usize) < param_count
-                {
-                    SigInputKind::Phantom { param: p as usize }
-                } else {
-                    SigInputKind::Other
-                }
+        let node = sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))?;
+        let kind = if let Some((param, is_raw)) = thin_param(sig.types, node, param_count)? {
+            SigInputKind::ThinPtr { param, is_raw }
+        } else if let PNode::Adt(k, l) = node && phantom_data == Some(k) {
+            let args = sig.types.list(l).map_err(|_| PolyError::TyList(l))?;
+            if let &[ty] = args
+                && let PNode::Param(p) = sig.types.node(ty).map_err(|_| PolyError::Ty(ty))?
+                && (p as usize) < param_count
+            {
+                SigInputKind::Phantom { param: p as usize }
+            } else {
+                SigInputKind::Other
             }
-            _ => SigInputKind::Other,
+        } else {
+            SigInputKind::Other
         };
-        with alloc = scratch { input_kinds.push(kind) }
-        with alloc = scratch { witness_free_walk_sig_ty(in_ty, sig.types, phantom_data, true, &mut usage) }?;
+        with alloc = scratch {
+            input_kinds.push(kind);
+            walk.visit(in_ty, sig.types, true, &mut usage)?;
+        }
     }
-
-    let output_thin_ptr: Option<(usize, bool)> =
-        match sig.types.node(sig.output).map_err(|_| PolyError::Ty(sig.output))? {
-            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
-                PNode::Param(p) if (p as usize) < param_count => Some((p as usize, false)),
-                _ => None,
-            },
-            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(inner))? {
-                PNode::Param(p) if (p as usize) < param_count => Some((p as usize, true)),
-                _ => None,
-            },
-            _ => None,
-        };
+    let output = sig.types.node(sig.output).map_err(|_| PolyError::Ty(sig.output))?;
+    let output_thin_ptr = thin_param(sig.types, output, param_count)?;
     // Walk `sig.output` with `allow_phantom = false`: returning `PhantomData<T>` can unify a
     // callee's generic type parameter with `T` via return-type inference without naming `T`.
-    with alloc = scratch { witness_free_walk_sig_ty(sig.output, sig.types, phantom_data, false, &mut usage) }?;
+    with alloc = scratch { walk.visit(sig.output, sig.types, false, &mut usage) }?;
 
     if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
     }
 
-    // 2. Lex immutable item text into bounded non-trivia tokens (Rule 18).
-    let lexed = LexedStr::new(Edition::Edition2024, text);
-    let mut toks = Covariant::new(CapVec::new(), scratch);
-    for i in 0..lexed.len() {
-        let kind = lexed.kind(i);
-        if !kind.is_trivia() {
-            if toks.len() >= MAX_WITNESS_FREE_TOKENS {
+    // Reuse the planner's parse, or parse only when the standalone signature walk needs it.
+    let lexed;
+    let mut tokens = Covariant::new(CapVec::new(), scratch);
+    let mut params = Covariant::new(CapVec::new(), scratch);
+    let mut patterns = Covariant::new(CapVec::new(), scratch);
+    let WitnessSyntax { toks, own_params, gen_span, tail } = match source {
+        WitnessSource::Parsed(parsed) => parsed,
+        WitnessSource::Text(text) => {
+            lexed = LexedStr::new(Edition::Edition2024, text);
+            let Some(parsed) = (with alloc = scratch {
+                witness_syntax(&lexed, sig.inputs.len(), &mut tokens, &mut params, &mut patterns)
+            }) else {
                 fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
                 return Ok(usage);
-            }
-            with alloc = scratch { toks.push((lexed.text(i), kind)) }
+            };
+            parsed
         }
-    }
-    if toks.len() < 4 || toks.last().map(|(t, _)| *t) != Some("}") {
-        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-        return Ok(usage);
-    }
-
-    // 3. Parse function header (`#[attr]* qualifiers fn name <own_generics>? (params) ... { body }`).
-    let mut pos: usize = 0;
-    // Skip outer attributes `#[...]`.
-    while pos + 1 < toks.len() && toks[pos].0 == "#" && toks[pos + 1].0 == "[" {
-        let Some(end) = skip_balanced_delim(toks.as_slice(), pos + 1, "[", "]") else {
-            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-            return Ok(usage);
-        };
-        pos = end + 1;
-    }
-    // Scan fn qualifiers up to `fn`.
-    while pos < toks.len() && toks[pos].0 != "fn" {
-        match toks[pos].0 {
-            "pub" => {
-                pos += 1;
-                if pos < toks.len() && toks[pos].0 == "(" {
-                    let Some(end) = skip_balanced_delim(toks.as_slice(), pos, "(", ")") else {
-                        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-                        return Ok(usage);
-                    };
-                    pos = end + 1;
-                }
-            }
-            "default" | "const" | "unsafe" => pos += 1,
-            "extern" => {
-                pos += 1;
-                if pos < toks.len() && toks[pos].1 == SyntaxKind::STRING {
-                    pos += 1;
-                }
-            }
-            _ => {
-                // Reject `async`, `gen`, or unrecognized qualifiers conservatively.
-                fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-                return Ok(usage);
-            }
-        }
-    }
-    if pos + 2 >= toks.len() || toks[pos].0 != "fn" || toks[pos + 1].1 != SyntaxKind::IDENT {
-        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-        return Ok(usage);
-    }
-    pos += 2; // past `fn <name>`
-
-    // Extract own generic parameter names, declaration indices, and inline bound spans from `<...>`.
-    let mut own_params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
-    let mut gen_span: Option<(usize, usize)> = None;
-    if pos < toks.len() && toks[pos].0 == "<" {
-        let gen_start = pos;
-        let Some(gen_end) = (with alloc = scratch { parse_own_generic_names(toks.as_slice(), gen_start, &mut own_params) }) else {
-            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-            return Ok(usage);
-        };
-        gen_span = Some((gen_start, gen_end));
-        pos = gen_end + 1;
-    }
+    };
     if own_params.len() != own_count {
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     }
     for (idx, param) in own_params.iter().enumerate() {
-        let Some(t_name) = param.name else {
+        if param.name.is_none() {
             usage[parent_count + idx] |= ParamUse::CONST_PARAM;
-            continue;
-        };
-        if let Some((gen_start, gen_end)) = gen_span {
-            let suffix = &toks[param.decl_idx + 1..param.suffix_end];
-            let mentioned_elsewhere = (gen_start + 1..gen_end)
-                .any(|k| k != param.decl_idx && toks[k].0 == t_name);
-            if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
-            }
+        } else if !trivial_generic(param, gen_span, toks, None, None) {
+            usage[parent_count + idx] |= ParamUse::TRAIT_DISPATCH;
         }
     }
     if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
     }
 
-    // Parse parameter list `(...)` aligned with `sig.inputs`.
-    if pos >= toks.len() || toks[pos].0 != "(" {
-        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-        return Ok(usage);
-    }
-    let Some(params_end) = skip_balanced_delim(toks.as_slice(), pos, "(", ")") else {
+    let Some(WitnessTail { param_pats, header_after_params, body }) = tail else {
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     };
-
-    let mut param_pats = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
-    if !(with alloc = scratch { extract_param_patterns(&toks[pos + 1..params_end], &mut param_pats) }) || param_pats.len() != sig.inputs.len() {
-        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-        return Ok(usage);
-    }
     for (k, &in_kind) in input_kinds.iter().enumerate() {
         if matches!(param_pats[k], WitnessParamPat::Complex) {
             match in_kind {
@@ -2949,22 +2699,10 @@ pub fn analyze_witness_free_text<'a>(
         }
     }
 
-    // Find the body `{ ... }` by matching backwards from the final `}` token, and reject any `{`
-    // in return type / `where` clause (e.g. `where const { ... }` or const-generic blocks).
-    let body_end = toks.len() - 1;
-    let Some(body_start) = find_matching_open_brace(toks.as_slice(), body_end) else {
-        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-        return Ok(usage);
-    };
-    if body_start <= params_end || toks[params_end + 1..body_start].iter().any(|(t, _)| *t == "{") {
-        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-        return Ok(usage);
-    }
     // Any own type param mentioned in the `where` clause may participate in trait bounds,
     // associated-type projections, or coercion/drop obligations (`I: IntoIterator<Item = P>`,
     // `F: FnOnce() -> C`, `U: Into<T>`, `T: Drop`), so keep it Concrete.
-    if let Some(where_rel) = toks[params_end + 1..body_start].iter().position(|(t, _)| *t == "where") {
-        let where_toks = &toks[params_end + 1 + where_rel + 1..body_start];
+    if let Some(where_toks) = witness_where(header_after_params) {
         for (idx, param) in own_params.iter().enumerate() {
             let Some(t_name) = param.name else {
                 continue;
@@ -2977,50 +2715,10 @@ pub fn analyze_witness_free_text<'a>(
             return Ok(usage);
         }
     }
-    let body = &toks[body_start + 1..body_end];
 
-    // 4. Whole-body conservative disqualifiers (macros, const blocks, closures, nested items, etc.).
-    for (idx, &(t, _)) in body.iter().enumerate() {
-        if t == "!" && body.get(idx + 1).is_some_and(|(n, _)| matches!(*n, "(" | "[" | "{")) {
-            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-            return Ok(usage);
-        }
-        if t == "const" && body.get(idx + 1).is_some_and(|(n, _)| *n == "{") {
-            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-            return Ok(usage);
-        }
-        if t == "|"
-            || (is_impl_method && t == "Self")
-            || matches!(
-                t,
-                "asm"
-                    | "global_asm"
-                    | "inline"
-                    | "dyn"
-                    | "impl"
-                    | "trait"
-                    | "struct"
-                    | "enum"
-                    | "union"
-                    | "fn"
-                    | "type"
-                    | "static"
-                    | "mod"
-                    | "use"
-                    | "macro_rules"
-                    | "async"
-                    | "await"
-                    | "do"
-                    | "defer"
-                    | "yield"
-                    | "offset_of"
-                    | "format_args"
-                    | "move"
-            )
-        {
-            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
-            return Ok(usage);
-        }
+    if !witness_body_allowed(body, is_impl_method) {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
     }
 
     // 5a. First pass: verify every type parameter identifier `T_name` in `body` (before checking
@@ -3051,19 +2749,11 @@ pub fn analyze_witness_free_text<'a>(
             // `OpaquePtr`: `T_name` may ONLY appear in `as * const T_name` / `as * mut T_name`
             // (never followed by `:` or `<`), either continuing into an `as` chain or directly
             // returned to `output_thin_ptr == Some((p, true))` or ignored via `let _ = ... ;`.
-            let preceded_by_as_ptr = j >= 3
-                && body[j - 3].0 == "as"
-                && body[j - 2].0 == "*"
-                && matches!(body[j - 1].0, "const" | "mut");
-            if !preceded_by_as_ptr {
+            if !is_param_cast(body, j) {
                 ok = false;
                 break;
             }
             let next_tok = body.get(j + 1).map(|(t, _)| *t);
-            if matches!(next_tok, Some(":" | "<")) {
-                ok = false;
-                break;
-            }
             let valid_after = match next_tok {
                 Some("as") => true,
                 None => output_thin_ptr == Some((p, true)),
@@ -3151,7 +2841,7 @@ pub fn analyze_witness_free_text<'a>(
                     idx,
                     is_raw,
                     parent_count,
-                    own_params.as_slice(),
+                    own_params,
                     usage.as_slice(),
                     output_thin_ptr,
                 ) {
@@ -3305,99 +2995,17 @@ pub fn analyze_witness_free_plan<'a>(
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     }
 
-    // 1. Lex immutable item text into bounded non-trivia tokens (Rule 18).
     let lexed = LexedStr::new(Edition::Edition2024, text);
-    let mut toks = Covariant::new(CapVec::new(), scratch);
-    for i in 0..lexed.len() {
-        let kind = lexed.kind(i);
-        if !kind.is_trivia() {
-            if toks.len() >= MAX_WITNESS_FREE_TOKENS {
-                return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-            }
-            with alloc = scratch { toks.push((lexed.text(i), kind)) }
-        }
-    }
-    if toks.len() < 4 || toks.last().map(|(t, _)| *t) != Some("}") {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    }
-
-    // 2. Parse function header (`#[attr]* qualifiers fn name <own_generics>? (params) ... { body }`).
-    let tok_slice = toks.as_slice();
-    let mut pos: usize = 0;
-    while tok_slice.get(pos).map(|(t, _)| *t) == Some("#")
-        && tok_slice.get(pos + 1).map(|(t, _)| *t) == Some("[")
-    {
-        let Some(end) = skip_balanced_delim(tok_slice, pos + 1, "[", "]") else {
-            return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-        };
-        pos = end + 1;
-    }
-    while let Some(&(tok, _)) = tok_slice.get(pos) {
-        if tok == "fn" {
-            break;
-        }
-        match tok {
-            "pub" => {
-                pos += 1;
-                if tok_slice.get(pos).map(|(t, _)| *t) == Some("(") {
-                    let Some(end) = skip_balanced_delim(tok_slice, pos, "(", ")") else {
-                        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-                    };
-                    pos = end + 1;
-                }
-            }
-            "default" | "const" | "unsafe" => pos += 1,
-            "extern" => {
-                pos += 1;
-                if tok_slice.get(pos).map(|(_, k)| *k) == Some(SyntaxKind::STRING) {
-                    pos += 1;
-                }
-            }
-            _ => return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE)),
-        }
-    }
-    if tok_slice.get(pos).map(|(t, _)| *t) != Some("fn")
-        || tok_slice.get(pos + 1).map(|(_, k)| *k) != Some(SyntaxKind::IDENT)
-        || pos + 2 >= tok_slice.len()
-    {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    }
-    pos += 2;
-
-    let mut own_params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
-    let mut gen_span: Option<(usize, usize)> = None;
-    if tok_slice.get(pos).map(|(t, _)| *t) == Some("<") {
-        let gen_start = pos;
-        let Some(gen_end) = (with alloc = scratch { parse_own_generic_names(tok_slice, gen_start, &mut own_params) }) else {
-            return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-        };
-        gen_span = Some((gen_start, gen_end));
-        pos = gen_end + 1;
-    }
-    if tok_slice.get(pos).map(|(t, _)| *t) != Some("(") {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    }
-    let Some(params_end) = skip_balanced_delim(tok_slice, pos, "(", ")") else {
+    let mut tokens = Covariant::new(CapVec::new(), scratch);
+    let mut params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
+    let mut patterns = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    let Some(syntax) = (with alloc = scratch {
+        witness_syntax(&lexed, sig.inputs.len(), &mut tokens, &mut params, &mut patterns)
+    }) else {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     };
-    let Some(param_toks) = tok_slice.get(pos + 1..params_end) else {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    };
-    let mut param_pats = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
-    if !(with alloc = scratch { extract_param_patterns(param_toks, &mut param_pats) }) || param_pats.len() != sig.inputs.len() {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    }
-    let body_end = tok_slice.len() - 1;
-    let Some(body_start) = find_matching_open_brace(tok_slice, body_end) else {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    };
-    let Some(header_after_params) = tok_slice.get(params_end + 1..body_start) else {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    };
-    if header_after_params.iter().any(|(t, _)| *t == "{") {
-        return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
-    }
-    let Some(body) = tok_slice.get(body_start + 1..body_end) else {
+    let WitnessSyntax { toks, own_params, gen_span, tail } = syntax;
+    let Some(WitnessTail { param_pats, header_after_params, body }) = tail else {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     };
 
@@ -3432,10 +3040,10 @@ pub fn analyze_witness_free_plan<'a>(
         impl_gen_span,
         impl_toks.as_slice(),
         impl_where_toks,
-        own_params.as_slice(),
+        own_params,
         gen_span,
-        toks.as_slice(),
-        param_pats.as_slice(),
+        toks,
+        param_pats,
         header_after_params,
         body,
         alloc,
@@ -3446,7 +3054,7 @@ pub fn analyze_witness_free_plan<'a>(
     // 4. Existing free-fn `Unused` / `OpaquePtr` analysis (preserves fast path for `parent_count == 0`).
     let phantom_data = facts.phantom_data();
     if parent_count == 0 {
-        let usage = analyze_witness_free_text(sig, abi, is_impl_method, text, phantom_data, scratch, alloc)?;
+        let usage = witness_text_usage(sig, abi, is_impl_method, WitnessSource::Parsed(syntax), phantom_data, scratch, alloc)?;
         let has_wf_canon = usage.iter().any(|u| matches!(u.level(), CanonLevel::Unused | CanonLevel::OpaquePtr));
         if has_wf_canon {
             return Ok(WitnessFreePlan::Usage {
@@ -3467,10 +3075,10 @@ pub fn analyze_witness_free_plan<'a>(
         impl_gen_span,
         impl_toks.as_slice(),
         impl_where_toks,
-        own_params.as_slice(),
+        own_params,
         gen_span,
-        toks.as_slice(),
-        param_pats.as_slice(),
+        toks,
+        param_pats,
         header_after_params,
         body,
         facts,
@@ -3495,10 +3103,10 @@ pub fn analyze_witness_free_plan<'a>(
         if let Some(layout_usage) = analyze_witness_free_pure_layout(
             sig,
             is_impl_method,
-            own_params.as_slice(),
+            own_params,
             gen_span,
-            toks.as_slice(),
-            param_pats.as_slice(),
+            toks,
+            param_pats,
             header_after_params,
             body,
             scratch,
@@ -3661,34 +3269,64 @@ fn is_param_pty(tys: PTys<'_>, ty: PTy, param: u32) -> bool {
     matches!(tys.node(ty), Ok(PNode::Param(p)) if p == param)
 }
 
-fn has_only_trivial_bounds(
-    own_params: &[OwnGenericParam<'_>],
-    gen_span: Option<(usize, usize)>,
-    toks: &[(&str, parser::SyntaxKind)],
-    header_after_params: &[(&str, parser::SyntaxKind)],
-) -> bool {
-    for param in own_params.iter() {
-        let Some(t_name) = param.name else {
-            return false;
-        };
-        if let Some((gen_start, gen_end)) = gen_span {
-            let Some(suffix) = toks.get(param.decl_idx + 1..param.suffix_end) else {
-                return false;
-            };
-            let mentioned_elsewhere = (gen_start + 1..gen_end)
-                .any(|k| k != param.decl_idx && toks.get(k).map(|(t, _)| *t) == Some(t_name));
-            if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                return false;
-            }
+fn is_param_cast(tokens: WitnessTokens<'_>, j: usize) -> bool {
+    j >= 3 && tokens[j - 3].0 == "as" && tokens[j - 2].0 == "*"
+        && matches!(tokens[j - 1].0, "const" | "mut")
+        && !matches!(tokens.get(j + 1).map(|(t, _)| *t), Some(":" | "<"))
+}
+
+fn tokens_are(tokens: WitnessTokens<'_>, expected: &[&str]) -> bool {
+    tokens.len() == expected.len() && tokens.iter().zip(expected.iter()).all(|((t, _), word)| t == word)
+}
+
+fn witness_where<'t>(header: WitnessTokens<'t>) -> Option<WitnessTokens<'t>> {
+    let pos = header.iter().position(|(t, _)| *t == "where")?;
+    header.get(pos + 1..)
+}
+
+// Only the ADT-aware pass can recognize a whitelisted macro. It also excludes reflection.
+fn witness_body_macros(body: WitnessTokens<'_>, reject_self: bool, reject_reflection: bool) -> Option<bool> {
+    let mut has_macro = false;
+    for (idx, &(t, _)) in body.iter().enumerate() {
+        if matches!(t,
+            "asm" | "global_asm" | "inline" | "dyn" | "impl" | "trait" | "struct" | "enum" | "union"
+            | "fn" | "type" | "static" | "mod" | "use" | "macro_rules" | "async" | "await" | "do"
+            | "defer" | "yield" | "offset_of" | "format_args" | "move" | "|"
+        ) || (reject_self && t == "Self")
+            || (reject_reflection && matches!(t, "TypeId" | "type_id" | "type_name" | "type_name_of_val" | "variant_count"))
+            || (t == "const" && body.get(idx + 1).is_some_and(|(n, _)| *n == "{"))
+        {
+            return None;
         }
-        if let Some(where_rel) = header_after_params.iter().position(|(t, _)| *t == "where")
-            && let Some(where_toks) = header_after_params.get(where_rel + 1..)
-            && !where_clause_trivial_for_param(where_toks, t_name)
+        if t == "!" && body.get(idx + 1).is_some_and(|(n, _)| matches!(*n, "(" | "[" | "{")) {
+            has_macro = true;
+        }
+    }
+    Some(has_macro)
+}
+
+fn witness_body_allowed(body: WitnessTokens<'_>, is_impl_method: bool) -> bool {
+    witness_body_macros(body, is_impl_method, false) == Some(false)
+}
+
+fn trivial_generic(
+    param: &OwnGenericParam<'_>,
+    gen_span: Option<(usize, usize)>,
+    toks: WitnessTokens<'_>,
+    impl_where: Option<WitnessTokens<'_>>,
+    fn_where: Option<WitnessTokens<'_>>,
+) -> bool {
+    let Some(name) = param.name else { return false };
+    if let Some((start, end)) = gen_span {
+        let Some(suffix) = toks.get(param.decl_idx + 1..param.suffix_end) else { return false };
+        if !is_trivial_inline_bounds(suffix)
+            || (start + 1..end).any(|i| i != param.decl_idx && toks.get(i).is_some_and(|(t, _)| *t == name))
         {
             return false;
         }
     }
-    true
+    !impl_where.is_some_and(|wt| !where_clause_trivial_for_param(wt, name))
+        && !fn_where.is_some_and(|wt| !where_clause_trivial_for_param(wt, name))
 }
 
 /// Returns `true` iff `t_name` either does not appear in `where_toks`, or every predicate
@@ -3771,6 +3409,12 @@ fn match_special_witness_free_plan<'a>(
         }
     };
 
+    let fn_where = witness_where(header_after_params);
+    let trivial_parent = parent_params.len() == 1
+        && trivial_generic(&parent_params[0], impl_gen_span, impl_toks, impl_where_toks, fn_where);
+    let trivial_own = own_params.len() == 1
+        && trivial_generic(&own_params[0], gen_span, toks, None, fn_where);
+
     // Case 0: `impl<T> *const/*mut T` trivial identity casts (`{ self as _ }`, `{ self as usize }`).
     if is_impl_method
         && parent_count == 1
@@ -3778,26 +3422,13 @@ fn match_special_witness_free_plan<'a>(
         && sig.inputs.len() == 1
         && is_ptr_to_param(tys, sig.inputs[0], 0)
     {
-        let parent_bounds_ok = parent_params.is_empty()
-            || (parent_params.len() == 1
-                && has_only_trivial_bounds_with_where(
-                    parent_params,
-                    impl_gen_span,
-                    impl_toks,
-                    impl_where_toks,
-                    header_after_params,
-                ));
-        if parent_bounds_ok {
+        if parent_params.is_empty() || trivial_parent {
             let is_cast_out = (own_count == 0 && is_ptr_to_param(tys, sig.output, 0))
                 || (own_count == 1
-                    && own_params.len() == 1
-                    && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+                    && trivial_own
                     && is_ptr_to_param(tys, sig.output, 1));
             if is_cast_out
-                && inner.len() == 3
-                && inner[0].0 == "self"
-                && inner[1].0 == "as"
-                && inner[2].0 == "_"
+                && tokens_are(inner, &["self", "as", "_"])
             {
                 if param_count == 1 {
                     return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
@@ -3807,10 +3438,7 @@ fn match_special_witness_free_plan<'a>(
             }
             if own_count == 0
                 && is_usize_pty(tys, sig.output)
-                && inner.len() == 3
-                && inner[0].0 == "self"
-                && inner[1].0 == "as"
-                && inner[2].0 == "usize"
+                && tokens_are(inner, &["self", "as", "usize"])
             {
                 return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
             }
@@ -3823,14 +3451,7 @@ fn match_special_witness_free_plan<'a>(
     if is_impl_method
         && parent_count == 1
         && own_count == 0
-        && parent_params.len() == 1
-        && has_only_trivial_bounds_with_where(
-            parent_params,
-            impl_gen_span,
-            impl_toks,
-            impl_where_toks,
-            header_after_params,
-        )
+        && trivial_parent
         && sig.inputs.len() == 1
         && is_ref_to_slice_param(tys, sig.inputs[0], 0)
         && let Some(t_name) = parent_params[0].name
@@ -3838,22 +3459,13 @@ fn match_special_witness_free_plan<'a>(
         // `pub const fn len(&self) -> usize { ptr::metadata(self) }`
         if is_usize_pty(tys, sig.output)
             && let Some(("metadata", args)) = match_simple_call(inner)
-            && args.len() == 1
-            && args[0].0 == "self"
+            && tokens_are(args, &["self"])
         {
             return Ok(Some(WitnessFreePlan::SliceThinElem));
         }
         // `pub const fn is_empty(&self) -> bool { self.len() == 0 }` (`==` lexes as `=` `=`).
         if matches!(tys.node(sig.output), Ok(PNode::Bool))
-            && inner.len() == 8
-            && inner[0].0 == "self"
-            && inner[1].0 == "."
-            && inner[2].0 == "len"
-            && inner[3].0 == "("
-            && inner[4].0 == ")"
-            && inner[5].0 == "="
-            && inner[6].0 == "="
-            && inner[7].0 == "0"
+            && tokens_are(inner, &["self", ".", "len", "(", ")", "=", "=", "0"])
         {
             return Ok(Some(WitnessFreePlan::SliceThinElem));
         }
@@ -3874,11 +3486,7 @@ fn match_special_witness_free_plan<'a>(
         && is_unit_pty(tys, sig.output)
         && let WitnessParamPat::Ident(p0) = param_pats[0]
         && let Some(("drop_glue", args)) = match_simple_call(inner)
-        && args.len() == 4
-        && args[0].0 == "&"
-        && args[1].0 == "mut"
-        && args[2].0 == "*"
-        && args[3].0 == p0
+        && tokens_are(args, &["&", "mut", "*", p0])
     {
         return Ok(Some(WitnessFreePlan::DropInPlaceWrapper));
     }
@@ -3890,8 +3498,7 @@ fn match_special_witness_free_plan<'a>(
         && matches!(tys.node(sig.output), Ok(PNode::Alias { .. }))
         && let WitnessParamPat::Ident(p0) = param_pats[0]
         && let Some(("ptr_metadata", args)) = match_simple_call(inner)
-        && args.len() == 1
-        && args[0].0 == p0
+        && tokens_are(args, &[p0])
     {
         return Ok(Some(WitnessFreePlan::PtrMetadata));
     }
@@ -3903,10 +3510,7 @@ fn match_special_witness_free_plan<'a>(
         && is_ptr_to_param(tys, sig.output, 0)
         && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
         && let Some(("aggregate_raw_ptr", args)) = match_simple_call(inner)
-        && args.len() == 3
-        && args[0].0 == p0
-        && args[1].0 == ","
-        && args[2].0 == p1
+        && tokens_are(args, &[p0, ",", p1])
     {
         let u_param = if own_count == 2 && is_ptr_to_param(tys, sig.inputs[0], 1) {
             Some(1)
@@ -3920,8 +3524,7 @@ fn match_special_witness_free_plan<'a>(
 
     // Case 4: `core::ptr::slice_from_raw_parts(_mut)<T>(data: *const/*mut T, len: usize) -> *const/*mut [T]`.
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && sig.inputs.len() == 2
         && is_ptr_to_param(tys, sig.inputs[0], 0)
         && is_usize_pty(tys, sig.inputs[1])
@@ -3930,18 +3533,14 @@ fn match_special_witness_free_plan<'a>(
         && let Some((callee_tok, args)) = match_simple_call(inner)
         && super::witness_spellings::classify_witness_callee(callee_tok)
             == Some(super::witness_spellings::WitnessCalleeSpelling::FromRawParts)
-        && args.len() == 3
-        && args[0].0 == p0
-        && args[1].0 == ","
-        && args[2].0 == p1
+        && tokens_are(args, &[p0, ",", p1])
     {
         return Ok(Some(WitnessFreePlan::PtrSliceFromRawParts));
     }
 
     // Case 5: `core::slice::from_raw_parts(_mut)<'a, T>(data: *const/*mut T, len: usize) -> &'a (mut) [T]`.
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && sig.inputs.len() == 2
         && is_ptr_to_param(tys, sig.inputs[0], 0)
         && is_usize_pty(tys, sig.inputs[1])
@@ -3963,10 +3562,7 @@ fn match_special_witness_free_plan<'a>(
                 (false, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawParts))
                     | (true, Some(super::witness_spellings::WitnessCalleeSpelling::SliceFromRawPartsMut))
             )
-            && args.len() == 3
-            && args[0].0 == p0
-            && args[1].0 == ","
-            && args[2].0 == p1
+            && tokens_are(args, &[p0, ",", p1])
         {
             return Ok(Some(WitnessFreePlan::SliceFromRawParts));
         }
@@ -3974,8 +3570,7 @@ fn match_special_witness_free_plan<'a>(
 
     // Case 6: `core::ptr::null(_mut)` / `without_provenance(_mut)` / `with_exposed_provenance(_mut)` -> `OpaquePtr`.
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && is_ptr_to_param(tys, sig.output, 0)
     {
         // `pub const fn null<T: PointeeSized + Thin>() -> *const T { from_raw_parts(without_provenance::<()>(0), ()) }`
@@ -3994,8 +3589,7 @@ fn match_special_witness_free_plan<'a>(
             && let WitnessParamPat::Ident(p0) = param_pats[0]
         {
             if let Some(("transmute", args)) = match_simple_call(inner)
-                && args.len() == 1
-                && args[0].0 == p0
+                && tokens_are(args, &[p0])
             {
                 return Ok(Some(mk_usage(&[ParamUse::OPAQUE_PTR], true)));
             }
@@ -4026,8 +3620,7 @@ fn match_special_witness_free_plan<'a>(
 
     // Case 8: `core::mem::forget<T>(t: T) { let _ = ManuallyDrop::new(t); }`.
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && sig.inputs.len() == 1
         && is_param_pty(tys, sig.inputs[0], 0)
         && is_unit_pty(tys, sig.output)
@@ -4037,8 +3630,7 @@ fn match_special_witness_free_plan<'a>(
         && inner[1].0 == "_"
         && inner[2].0 == "="
         && let Some(("new", args)) = match_simple_call(&inner[3..])
-        && args.len() == 1
-        && args[0].0 == p0
+        && tokens_are(args, &[p0])
         && inner[3..].iter().any(|(t, _)| *t == "ManuallyDrop")
     {
         return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::DROP_GLUE], false)));
@@ -4046,8 +3638,7 @@ fn match_special_witness_free_plan<'a>(
 
     // Case 9: `core::mem::size_of<T>() -> usize`, `align_of<T>() -> usize`, `needs_drop<T: ?Sized>() -> bool`.
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && sig.inputs.is_empty()
         && let Some(t_name) = own_params[0].name
     {
@@ -4089,26 +3680,21 @@ fn match_special_witness_free_plan<'a>(
 
     // Case 10: `core::mem::swap<T>(x: &mut T, y: &mut T)` (`typed_swap_nonoverlapping`).
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && sig.inputs.len() == 2
         && is_mut_ref_to_param(tys, sig.inputs[0], 0)
         && is_mut_ref_to_param(tys, sig.inputs[1], 0)
         && is_unit_pty(tys, sig.output)
         && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
         && let Some(("typed_swap_nonoverlapping", args)) = match_simple_call(inner)
-        && args.len() == 3
-        && args[0].0 == p0
-        && args[1].0 == ","
-        && args[2].0 == p1
+        && tokens_are(args, &[p0, ",", p1])
     {
         return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
     }
 
     // Case 11: `core::mem::replace<T>(dest: &mut T, src: T) -> T` (`read_via_copy` + `write_via_move`).
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
         && sig.inputs.len() == 2
         && is_mut_ref_to_param(tys, sig.inputs[0], 0)
         && is_param_pty(tys, sig.inputs[1], 0)
@@ -4122,17 +3708,13 @@ fn match_special_witness_free_plan<'a>(
         if let Some(semi1) = inner.iter().position(|(t, _)| *t == ";")
             && let Some(rhs1) = inner.get(3..semi1)
             && let Some(("read_via_copy", r_args)) = match_simple_call(rhs1)
-            && r_args.len() == 1
-            && r_args[0].0 == dest
+            && tokens_are(r_args, &[dest])
             && let Some(after_semi1) = inner.get(semi1 + 1..)
             && let Some(semi2_rel) = after_semi1.iter().position(|(t, _)| *t == ";")
             && let semi2 = semi1 + 1 + semi2_rel
             && let Some(stmt2) = inner.get(semi1 + 1..semi2)
             && let Some(("write_via_move", w_args)) = match_simple_call(stmt2)
-            && w_args.len() == 3
-            && w_args[0].0 == dest
-            && w_args[1].0 == ","
-            && w_args[2].0 == src
+            && tokens_are(w_args, &[dest, ",", src])
             && let Some(&[(tail_ident, _)]) = inner.get(semi2 + 1..)
             && tail_ident == res_ident
         {
@@ -4143,8 +3725,7 @@ fn match_special_witness_free_plan<'a>(
     // Case 12: `core::ptr::read<T>(src: *const T) -> T`, `write<T>(dst: *mut T, src: T)`,
     //          `copy_nonoverlapping<T>`, `copy<T>`, `write_bytes<T>`.
     if own_count == 1
-        && own_params.len() == 1
-        && has_only_trivial_bounds(own_params, gen_span, toks, header_after_params)
+        && trivial_own
     {
         let tail = strip_leading_ub_precondition(inner).unwrap_or(inner);
         let tail = strip_unsafe_and_semi(tail);
@@ -4153,8 +3734,7 @@ fn match_special_witness_free_plan<'a>(
             && is_param_pty(tys, sig.output, 0)
             && let WitnessParamPat::Ident(p0) = param_pats[0]
             && let Some(("read_via_copy", args)) = match_simple_call(tail)
-            && args.len() == 1
-            && args[0].0 == p0
+            && tokens_are(args, &[p0])
         {
             return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
         }
@@ -4164,10 +3744,7 @@ fn match_special_witness_free_plan<'a>(
             && is_unit_pty(tys, sig.output)
             && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
             && let Some(("write_via_move", args)) = match_simple_call(tail)
-            && args.len() == 3
-            && args[0].0 == p0
-            && args[1].0 == ","
-            && args[2].0 == p1
+            && tokens_are(args, &[p0, ",", p1])
         {
             return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
         }
@@ -4187,12 +3764,7 @@ fn match_special_witness_free_plan<'a>(
                 || (super::witness_spellings::classify_witness_callee(callee_tok)
                     == Some(super::witness_spellings::WitnessCalleeSpelling::WriteBytes)
                     && matches!(tys.node(sig.inputs[1]), Ok(PNode::Uint(UintTy::U8)))))
-            && args.len() == 5
-            && args[0].0 == p0
-            && args[1].0 == ","
-            && args[2].0 == p1
-            && args[3].0 == ","
-            && args[4].0 == p2
+            && tokens_are(args, &[p0, ",", p1, ",", p2])
         {
             return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE], false)));
         }
@@ -4249,45 +3821,8 @@ fn analyze_witness_free_pure_layout<'a>(
     let own_count = blaze_own::blaze_int::idx(sig.own_count);
     let param_count = parent_count + own_count;
 
-    // Reject whole-body disqualifiers immediately.
-    for (idx, &(t, _)) in body.iter().enumerate() {
-        if t == "!" && body.get(idx + 1).is_some_and(|(n, _)| matches!(*n, "(" | "[" | "{")) {
-            return Ok(None);
-        }
-        if t == "const" && body.get(idx + 1).is_some_and(|(n, _)| *n == "{") {
-            return Ok(None);
-        }
-        if t == "|"
-            || (is_impl_method && t == "Self")
-            || matches!(
-                t,
-                "asm"
-                    | "global_asm"
-                    | "inline"
-                    | "dyn"
-                    | "impl"
-                    | "trait"
-                    | "struct"
-                    | "enum"
-                    | "union"
-                    | "fn"
-                    | "type"
-                    | "static"
-                    | "mod"
-                    | "use"
-                    | "macro_rules"
-                    | "async"
-                    | "await"
-                    | "do"
-                    | "defer"
-                    | "yield"
-                    | "offset_of"
-                    | "format_args"
-                    | "move"
-            )
-        {
-            return Ok(None);
-        }
+    if !witness_body_allowed(body, is_impl_method) {
+        return Ok(None);
     }
 
     let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
@@ -4295,44 +3830,38 @@ fn analyze_witness_free_pure_layout<'a>(
         usage.push(if i < parent_count { ParamUse::UNANALYZED_CALLEE } else { ParamUse::NONE });
     }
 
-    // Mark inline/where bounds and check whether `T_name` appears anywhere in `body`.
-    let where_toks = header_after_params
-        .iter()
-        .position(|(t, _)| *t == "where")
-        .and_then(|rel| header_after_params.get(rel + 1..));
-    for (idx, param) in own_params.iter().enumerate() {
-        let p = parent_count + idx;
-        let Some(t_name) = param.name else {
-            if let Some(slot) = usage.get_mut(p) {
-                *slot |= ParamUse::CONST_PARAM;
+    // Index each spelling once, keeping the first matching input for tuple checks.
+    // The full body matters for shadowing, but only its stripped tokens are value uses.
+    let inner = strip_unsafe_and_semi(body);
+    let mut names = Covariant::new(blaze_hash::cap::Map::new(), scratch);
+    let mut next_use = Covariant::new(CapVec::new(), scratch);
+    with alloc = scratch {
+        for (i, &pat) in param_pats.iter().enumerate() {
+            if let WitnessParamPat::Ident(name) = pat {
+                names.entry(name).or_insert(LayoutName { input: Some(i), first_use: None });
             }
+        }
+        for &(token, _) in body {
+            names.entry(token).or_insert(LayoutName { input: None, first_use: None });
+        }
+        next_use.resize(inner.len(), None);
+        for (idx, &(token, _)) in inner.iter().enumerate().rev() {
+            if let Some(entry) = names.get_mut(&token) {
+                next_use[idx] = entry.first_use.replace(idx);
+            }
+        }
+    }
+    let names = &names.get().0;
+    let where_toks = witness_where(header_after_params);
+    for (slot, param) in usage[parent_count..].iter_mut().zip(own_params.iter()) {
+        let Some(name) = param.name else {
+            *slot |= ParamUse::CONST_PARAM;
             continue;
         };
-        if let Some((gen_start, gen_end)) = gen_span {
-            let suffix = toks.get(param.decl_idx + 1..param.suffix_end).unwrap_or(&[]);
-            let mentioned_elsewhere = (gen_start + 1..gen_end)
-                .any(|k| k != param.decl_idx && toks.get(k).map(|(t, _)| *t) == Some(t_name));
-            if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                if let Some(slot) = usage.get_mut(p) {
-                    *slot |= ParamUse::TRAIT_DISPATCH;
-                }
-                continue;
-            }
-        }
-        if let Some(wt) = where_toks
-            && !where_clause_trivial_for_param(wt, t_name)
-        {
-            if let Some(slot) = usage.get_mut(p) {
-                *slot |= ParamUse::TRAIT_DISPATCH;
-            }
-            continue;
-        }
-        if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name))
-            || body.iter().any(|(t, _)| *t == t_name)
-        {
-            if let Some(slot) = usage.get_mut(p) {
-                *slot |= ParamUse::UNANALYZED_CALLEE;
-            }
+        if !trivial_generic(param, gen_span, toks, None, where_toks) {
+            *slot |= ParamUse::TRAIT_DISPATCH;
+        } else if names.contains_key(&name) {
+            *slot |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4340,170 +3869,110 @@ fn analyze_witness_free_pure_layout<'a>(
     // `*const/*mut Param(p)`, or tuple of direct `Param(p)`s). Any other appearance stays Concrete.
     let tys = sig.types;
     let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
-    for &in_ty in sig.inputs {
-        let kind = match tys.node(in_ty).map_err(|_| PolyError::Ty(in_ty))? {
-            PNode::Param(p) => {
-                let pi = blaze_own::blaze_int::idx(p);
-                if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
-                    *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-                    Some((pi, false))
-                } else {
-                    mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
-                    None
-                }
-            }
-            PNode::Ptr(_, inner) => match tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
-                PNode::Param(p) => {
-                    let pi = blaze_own::blaze_int::idx(p);
-                    if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
-                        *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-                        Some((pi, true))
-                    } else {
-                        mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
-                        None
-                    }
-                }
-                _ => {
-                    mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
-                    None
-                }
-            },
-            _ => {
-                mark_all_params_in_ty(in_ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
-                None
-            }
+    let mut mark_layout = |ty: PTy, node: PNode, allow_ptr: bool| -> Result<Option<(usize, bool)>, PolyError> {
+        let raw = allow_ptr && matches!(node, PNode::Ptr(..));
+        let target = if allow_ptr && let PNode::Ptr(_, inner) = node {
+            tys.node(inner).map_err(|_| PolyError::Ty(inner))?
+        } else {
+            node
         };
-        with alloc = scratch { input_param.push(kind) }
-    }
-    match tys.node(sig.output).map_err(|_| PolyError::Ty(sig.output))? {
-        PNode::Param(p) => {
+        if let PNode::Param(p) = target {
             let pi = blaze_own::blaze_int::idx(p);
             if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
                 *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-            } else {
-                mark_all_params_in_ty(sig.output, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+                return Ok(Some((pi, raw)));
             }
         }
-        PNode::Tuple(l) => {
-            let elems = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-            for &el in elems {
-                match tys.node(el).map_err(|_| PolyError::Ty(el))? {
-                    PNode::Param(p) => {
-                        let pi = blaze_own::blaze_int::idx(p);
-                        if pi >= parent_count && let Some(slot) = usage.get_mut(pi) {
-                            *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
-                        } else {
-                            mark_all_params_in_ty(el, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
-                        }
-                    }
-                    _ => mark_all_params_in_ty(el, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?,
-                }
-            }
+        mark_all_params_in_ty(ty, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
+        Ok(None)
+    };
+    for &ty in sig.inputs {
+        let kind = mark_layout(ty, tys.node(ty).map_err(|_| PolyError::Ty(ty))?, true)?;
+        with alloc = scratch { input_param.push(kind) }
+    }
+    let output = tys.node(sig.output).map_err(|_| PolyError::Ty(sig.output))?;
+    if let PNode::Tuple(l) = output {
+        for &ty in tys.list(l).map_err(|_| PolyError::TyList(l))? {
+            let _ = mark_layout(ty, tys.node(ty).map_err(|_| PolyError::Ty(ty))?, false)?;
         }
-        _ => mark_all_params_in_ty(sig.output, tys, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?,
+    } else {
+        let _ = mark_layout(sig.output, output, false)?;
     }
 
-    let inner = strip_unsafe_and_semi(body);
-    // Verify each candidate own param `p` against strictly whitelisted pure-move body shapes.
-    for p in parent_count..param_count {
-        if usage.get(p).copied().map(ParamUse::level) != Some(CanonLevel::LayoutOnly) {
+    let tuple_return = is_direct_tuple_return(inner, names, sig);
+    // Inputs already identify their owning generic. Visit only that input's occurrences.
+    for (k, &ip) in input_param.iter().enumerate() {
+        let Some((p, is_raw_ptr)) = ip else { continue };
+        if usage[p].level() != CanonLevel::LayoutOnly {
             continue;
         }
-        let Ok(p_u32) = u32::try_from(p) else {
-            continue;
+        let pname = match param_pats.get(k).copied() {
+            Some(WitnessParamPat::Wildcard) => continue,
+            Some(WitnessParamPat::Ident(n)) => n,
+            Some(WitnessParamPat::Complex) | None => {
+                usage[p] |= ParamUse::UNANALYZED_CALLEE;
+                continue;
+            }
         };
+        let Ok(p_u32) = u32::try_from(p) else { continue };
         let mut ok = true;
-        for (k, &ip) in input_param.iter().enumerate() {
-            let Some((bound_p, is_raw_ptr)) = ip else {
+        let mut saw_any = false;
+        let mut at = names.get(&pname).and_then(|entry| entry.first_use);
+        while let Some(idx) = at {
+            at = next_use[idx];
+            let prev1 = idx.checked_sub(1).and_then(|j| inner.get(j)).map(|(t, _)| *t);
+            let prev2 = idx.checked_sub(2).and_then(|j| inner.get(j)).map(|(t, _)| *t);
+            if prev1 == Some(".") || (prev2 == Some(":") && prev1 == Some(":")) {
                 continue;
-            };
-            if bound_p != p {
+            }
+            saw_any = true;
+            if is_let_discard_var(inner, idx) {
                 continue;
             }
-            let pname = match param_pats.get(k).copied() {
-                Some(WitnessParamPat::Wildcard) => continue,
-                Some(WitnessParamPat::Ident(n)) => n,
-                Some(WitnessParamPat::Complex) | None => {
-                    ok = false;
-                    break;
-                }
-            };
-            // Check every occurrence of `pname` in `inner`.
-            let mut saw_any = false;
-            for (idx, &(tok, _)) in inner.iter().enumerate() {
-                if tok != pname {
+            if !is_raw_ptr {
+                // Direct by-value return `{ x }`, `{ return x; }`, `{ if c { a } else { b } }`.
+                if sig.inputs.get(k) == Some(&sig.output) && is_direct_return_var(inner, idx) {
                     continue;
                 }
-                let prev1 = idx.checked_sub(1).and_then(|j| inner.get(j)).map(|(t, _)| *t);
-                let prev2 = idx.checked_sub(2).and_then(|j| inner.get(j)).map(|(t, _)| *t);
-                if prev1 == Some(".") || (prev2 == Some(":") && prev1 == Some(":")) {
+                // Direct tuple return `{ (a, b) }` where tuple element types match exact input types.
+                if tuple_return && idx > 0 && idx + 1 < inner.len() {
                     continue;
                 }
-                saw_any = true;
-                if is_let_discard_var(inner, idx) {
+                // Direct raw-pointer store `{ unsafe { *dst = src; } }` (2 params: `*mut T`, `T` -> `()`).
+                if sig.inputs.len() == 2
+                    && k == 1
+                    && is_unit_pty(tys, sig.output)
+                    && is_ptr_to_param(tys, sig.inputs[0], p_u32)
+                    && let WitnessParamPat::Ident(dst_name) = param_pats[0]
+                    && tokens_are(inner, &["*", dst_name, "=", pname])
+                {
                     continue;
                 }
-                if !is_raw_ptr {
-                    // Direct by-value return `{ x }`, `{ return x; }`, `{ if c { a } else { b } }`.
-                    if sig.inputs.get(k) == Some(&sig.output) && is_direct_return_var(inner, idx) {
-                        continue;
-                    }
-                    // Direct tuple return `{ (a, b) }` where tuple element types match exact input types.
-                    if is_direct_tuple_return_var(inner, idx, param_pats, sig) {
-                        continue;
-                    }
-                    // Direct raw-pointer store `{ unsafe { *dst = src; } }` (2 params: `*mut T`, `T` -> `()`).
-                    if sig.inputs.len() == 2
-                        && k == 1
-                        && is_unit_pty(tys, sig.output)
-                        && is_ptr_to_param(tys, sig.inputs[0], p_u32)
-                        && let WitnessParamPat::Ident(dst_name) = param_pats[0]
-                        && inner.len() == 4
-                        && inner[0].0 == "*"
-                        && inner[1].0 == dst_name
-                        && inner[2].0 == "="
-                        && inner[3].0 == pname
-                    {
-                        continue;
-                    }
-                } else {
-                    // Direct raw-pointer load `{ unsafe { *p } }` (1 param: `*const/*mut T` -> `T`).
-                    if sig.inputs.len() == 1
-                        && k == 0
-                        && is_param_pty(tys, sig.output, p_u32)
-                        && inner.len() == 2
-                        && inner[0].0 == "*"
-                        && inner[1].0 == pname
-                    {
-                        continue;
-                    }
-                    // Direct raw-pointer store `{ unsafe { *dst = src; } }`.
-                    if sig.inputs.len() == 2
-                        && k == 0
-                        && is_unit_pty(tys, sig.output)
-                        && is_param_pty(tys, sig.inputs[1], p_u32)
-                        && let WitnessParamPat::Ident(src_name) = param_pats[1]
-                        && inner.len() == 4
-                        && inner[0].0 == "*"
-                        && inner[1].0 == pname
-                        && inner[2].0 == "="
-                        && inner[3].0 == src_name
-                    {
-                        continue;
-                    }
+            } else {
+                // Direct raw-pointer load `{ unsafe { *p } }` (1 param: `*const/*mut T` -> `T`).
+                if sig.inputs.len() == 1
+                    && k == 0
+                    && is_param_pty(tys, sig.output, p_u32)
+                    && tokens_are(inner, &["*", pname])
+                {
+                    continue;
                 }
-                ok = false;
-                break;
+                // Direct raw-pointer store `{ unsafe { *dst = src; } }`.
+                if sig.inputs.len() == 2
+                    && k == 0
+                    && is_unit_pty(tys, sig.output)
+                    && is_param_pty(tys, sig.inputs[1], p_u32)
+                    && let WitnessParamPat::Ident(src_name) = param_pats[1]
+                    && tokens_are(inner, &["*", pname, "=", src_name])
+                {
+                    continue;
+                }
             }
-            if !ok || (!saw_any && is_raw_ptr) {
-                ok = false;
-                break;
-            }
+            ok = false;
+            break;
         }
-        if !ok
-            && let Some(slot) = usage.get_mut(p)
-        {
-            *slot |= ParamUse::UNANALYZED_CALLEE;
+        if !ok || (!saw_any && is_raw_ptr) {
+            usage[p] |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
@@ -4524,28 +3993,8 @@ fn parse_impl_header_params<'t>(
 ) -> Option<(Option<(usize, usize)>, Option<usize>)> using alloc: Alloc<'_> {
     impl_toks.clear();
     parent_params.clear();
-    for i in 0..lexed.len() {
-        let kind = lexed.kind(i);
-        if !kind.is_trivia() {
-            if impl_toks.len() >= MAX_WITNESS_FREE_TOKENS {
-                return None;
-            }
-            let text = lexed.text(i);
-            // Reject `where const { ... }` or any block inside the impl header.
-            if text == "{" {
-                return None;
-            }
-            impl_toks.push((text, kind));
-        }
-    }
+    let mut pos = witness_tokens(lexed, impl_toks, true)?;
     let slice = impl_toks.as_slice();
-    let mut pos = 0usize;
-    while slice.get(pos).map(|(t, _)| *t) == Some("#")
-        && slice.get(pos + 1).map(|(t, _)| *t) == Some("[")
-    {
-        let end = skip_balanced_delim(slice, pos + 1, "[", "]")?;
-        pos = end + 1;
-    }
     while let Some(&(tok, _)) = slice.get(pos) {
         if tok == "impl" {
             break;
@@ -4594,47 +4043,6 @@ fn parse_impl_header_params<'t>(
         i += 1;
     }
     Some((gen_span, where_start))
-}
-
-/// Checks trivial bounds for `params` across their `<...>` span, an optional enclosing `impl`
-/// `where` clause, and the method's own `header_after_params`.
-fn has_only_trivial_bounds_with_where(
-    params: &[OwnGenericParam<'_>],
-    gen_span: Option<(usize, usize)>,
-    decl_toks: &[(&str, parser::SyntaxKind)],
-    impl_where_toks: Option<&[(&str, parser::SyntaxKind)]>,
-    header_after_params: &[(&str, parser::SyntaxKind)],
-) -> bool {
-    let fn_where = header_after_params
-        .iter()
-        .position(|(t, _)| *t == "where")
-        .and_then(|rel| header_after_params.get(rel + 1..));
-    for param in params.iter() {
-        let Some(t_name) = param.name else {
-            return false;
-        };
-        if let Some((gen_start, gen_end)) = gen_span {
-            let Some(suffix) = decl_toks.get(param.decl_idx + 1..param.suffix_end) else {
-                return false;
-            };
-            let mentioned_elsewhere = (gen_start + 1..gen_end)
-                .any(|k| k != param.decl_idx && decl_toks.get(k).map(|(t, _)| *t) == Some(t_name));
-            if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                return false;
-            }
-        }
-        if let Some(wt) = impl_where_toks
-            && !where_clause_trivial_for_param(wt, t_name)
-        {
-            return false;
-        }
-        if let Some(wt) = fn_where
-            && !where_clause_trivial_for_param(wt, t_name)
-        {
-            return false;
-        }
-    }
-    true
 }
 
 /// Matches `self as *(const|mut) ([T] | _) as *(const|mut) (T | _)` for `[T]::as_ptr(_mut)`.
@@ -4716,166 +4124,68 @@ fn analyze_witness_free_impl_and_adts<'a>(
 
     let inner = strip_unsafe_and_semi(body);
 
-    // 1. Whole-body reflection / unsafe-construct disqualifiers.
-    let mut has_macro = false;
-    for (idx, &(t, _)) in body.iter().enumerate() {
-        if matches!(
-            t,
-            "TypeId"
-                | "type_id"
-                | "type_name"
-                | "type_name_of_val"
-                | "variant_count"
-                | "asm"
-                | "global_asm"
-                | "inline"
-                | "dyn"
-                | "impl"
-                | "trait"
-                | "struct"
-                | "enum"
-                | "union"
-                | "fn"
-                | "type"
-                | "static"
-                | "mod"
-                | "use"
-                | "macro_rules"
-                | "async"
-                | "await"
-                | "do"
-                | "defer"
-                | "yield"
-                | "offset_of"
-                | "format_args"
-                | "move"
-                | "|"
-        ) {
-            return Ok(None);
-        }
-        if t == "const" && body.get(idx + 1).is_some_and(|(n, _)| *n == "{") {
-            return Ok(None);
-        }
-        if t == "!" && body.get(idx + 1).is_some_and(|(n, _)| matches!(*n, "(" | "[" | "{")) {
-            has_macro = true;
-        }
-    }
+    let Some(has_macro) = witness_body_macros(body, false, true) else {
+        return Ok(None);
+    };
 
     // 2. Collect generic parameter names `0..param_count` and validate header bounds.
-    let fn_where_toks = header_after_params
-        .iter()
-        .position(|(t, _)| *t == "where")
-        .and_then(|rel| header_after_params.get(rel + 1..));
-
+    let fn_where = witness_where(header_after_params);
     let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
     let mut param_names = Covariant::new(with alloc = scratch { CapVec::with_capacity(param_count) }, scratch);
+    let mut by_name = Covariant::new(blaze_hash::cap::Map::new(), scratch);
     for p in 0..param_count {
-        usage.push(ParamUse::NONE);
-        if p < parent_count {
-            if let Some(pp) = parent_params.get(p) {
-                with alloc = scratch { param_names.push(pp.name) }
-                let Some(t_name) = pp.name else {
-                    usage[p] |= ParamUse::CONST_PARAM;
-                    continue;
-                };
-                if let Some((gs, ge)) = impl_gen_span {
-                    let suffix = impl_toks.get(pp.decl_idx + 1..pp.suffix_end).unwrap_or(&[]);
-                    let mentioned_elsewhere = (gs + 1..ge)
-                        .any(|k| k != pp.decl_idx && impl_toks.get(k).map(|(t, _)| *t) == Some(t_name));
-                    if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                        usage[p] |= ParamUse::TRAIT_DISPATCH;
-                        continue;
-                    }
-                }
-                if let Some(wt) = impl_where_toks
-                    && !where_clause_trivial_for_param(wt, t_name)
-                {
-                    usage[p] |= ParamUse::TRAIT_DISPATCH;
-                    continue;
-                }
-                if let Some(wt) = fn_where_toks
-                    && !where_clause_trivial_for_param(wt, t_name)
-                {
-                    usage[p] |= ParamUse::TRAIT_DISPATCH;
-                    continue;
-                }
-                if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
-                    usage[p] |= ParamUse::UNANALYZED_CALLEE;
-                }
-            } else {
-                with alloc = scratch { param_names.push(None) }
-                usage[p] |= ParamUse::UNANALYZED_CALLEE;
-            }
+        let (param, span, toks, impl_where) = if p < parent_count {
+            (parent_params.get(p), impl_gen_span, impl_toks, impl_where_toks)
         } else {
-            let own_idx = p - parent_count;
-            if let Some(op) = own_params.get(own_idx) {
-                with alloc = scratch { param_names.push(op.name) }
-                let Some(t_name) = op.name else {
-                    usage[p] |= ParamUse::CONST_PARAM;
-                    continue;
-                };
-                if let Some((gs, ge)) = gen_span {
-                    let suffix = fn_toks.get(op.decl_idx + 1..op.suffix_end).unwrap_or(&[]);
-                    let mentioned_elsewhere = (gs + 1..ge)
-                        .any(|k| k != op.decl_idx && fn_toks.get(k).map(|(t, _)| *t) == Some(t_name));
-                    if mentioned_elsewhere || !is_trivial_inline_bounds(suffix) {
-                        usage[p] |= ParamUse::TRAIT_DISPATCH;
-                        continue;
-                    }
-                }
-                if let Some(wt) = fn_where_toks
-                    && !where_clause_trivial_for_param(wt, t_name)
-                {
-                    usage[p] |= ParamUse::TRAIT_DISPATCH;
-                    continue;
-                }
-                if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
-                    usage[p] |= ParamUse::UNANALYZED_CALLEE;
-                }
-            } else {
-                with alloc = scratch { param_names.push(None) }
-                usage[p] |= ParamUse::UNANALYZED_CALLEE;
-            }
+            (own_params.get(p - parent_count), gen_span, fn_toks, None)
+        };
+        with alloc = scratch { param_names.push(param.and_then(|param| param.name)) }
+        let Some(param) = param else {
+            usage.push(ParamUse::UNANALYZED_CALLEE);
+            continue;
+        };
+        let Some(name) = param.name else {
+            usage.push(ParamUse::CONST_PARAM);
+            continue;
+        };
+        let mut flag = if !trivial_generic(param, span, toks, impl_where, fn_where) {
+            ParamUse::TRAIT_DISPATCH
+        } else if find_param_index(name, param_pats).is_some() {
+            ParamUse::UNANALYZED_CALLEE
+        } else {
+            ParamUse::NONE
+        };
+        // Each duplicate marks both itself and the preceding occurrence.
+        if let Some(prev) = (with alloc = scratch { by_name.insert(name, p) }) {
+            usage[prev] |= ParamUse::UNANALYZED_CALLEE;
+            flag |= ParamUse::UNANALYZED_CALLEE;
         }
-    }
-    // Reject any duplicate generic parameter name shadowing.
-    for i in 0..param_count {
-        if let Some(ni) = param_names[i] {
-            for j in (i + 1)..param_count {
-                if param_names[j] == Some(ni) {
-                    usage[i] |= ParamUse::UNANALYZED_CALLEE;
-                    usage[j] |= ParamUse::UNANALYZED_CALLEE;
-                }
-            }
-        }
+        usage.push(flag);
     }
 
     // 3. ADT-aware signature walk over `sig.inputs` (`check_drop = true`) and `sig.output` (`false`).
-    let mut adt_deps: AVec<'a, ItemKey> = Vec::new_in(alloc);
+    let mut walk = WitnessWalk::new(Some(facts), None, scratch, alloc);
     let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for (k, &in_ty) in sig.inputs.iter().enumerate() {
-        let adt_info = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))? {
-            PNode::Adt(adt_k, _) => {
-                let has_drop = facts.adt_summary(adt_k).map_or(true, |(_, d)| d);
-                Some((adt_k, false, has_drop))
-            }
-            PNode::Ref(mutbl, inner_ty) => match sig.types.node(inner_ty).map_err(|_| PolyError::Ty(inner_ty))? {
-                PNode::Adt(adt_k, _) => {
-                    let has_drop = facts.adt_summary(adt_k).map_or(true, |(_, d)| d);
-                    Some((adt_k, mutbl == Mutbl::Mut, has_drop))
-                }
-                _ => None,
-            },
-            _ => None,
+        let node = sig.types.node(in_ty).map_err(|_| PolyError::Ty(in_ty))?;
+        let (target, mutable) = if let PNode::Ref(mutbl, inner) = node {
+            (sig.types.node(inner).map_err(|_| PolyError::Ty(inner))?, mutbl == Mutbl::Mut)
+        } else {
+            (node, false)
+        };
+        let adt_info = if let PNode::Adt(key, _) = target {
+            Some((key, mutable, facts.adt_summary(key).map_or(true, |(_, d)| d)))
+        } else {
+            None
         };
         with alloc = scratch { input_adts.push(adt_info) }
         if matches!(param_pats.get(k), Some(WitnessParamPat::Complex)) {
             mark_all_params_in_ty(in_ty, sig.types, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
         } else {
-            with alloc = scratch { witness_free_walk_sig_ty_with_facts(in_ty, sig.types, true, facts, &mut usage, &mut adt_deps) }?;
+            with alloc = scratch { walk.visit(in_ty, sig.types, true, &mut usage) }?;
         }
     }
-    with alloc = scratch { witness_free_walk_sig_ty_with_facts(sig.output, sig.types, false, facts, &mut usage, &mut adt_deps) }?;
+    with alloc = scratch { walk.visit(sig.output, sig.types, false, &mut usage) }?;
 
     if !usage.iter().any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(None);
@@ -4918,279 +4228,224 @@ fn analyze_witness_free_impl_and_adts<'a>(
         *slot |= ParamUse::SIZE_ALIGN;
     }
 
-    // 5. Verify every occurrence of any candidate generic type parameter name `t_name` in `inner`.
-    for p in 0..param_count {
+    // Duplicate names and unnamed parameters are already concrete. Look up each token once.
+    for (j, &(tok, _)) in inner.iter().enumerate() {
+        let Some(&p) = by_name.get().0.get(&tok) else { continue };
         let level = usage[p].level();
         if level == CanonLevel::Concrete {
             continue;
         }
-        let Some(t_name) = param_names[p] else {
-            usage[p] |= ParamUse::CONST_PARAM;
-            continue;
+        let ok = match form {
+            BodyFormMatch::TransmutePtr(tp) if tp == p => {
+                j >= 2 && inner[j - 2].0 == "*" && matches!(inner[j - 1].0, "mut" | "const")
+                    && inner.get(j + 1).map(|(t, _)| *t) == Some(">")
+            }
+            BodyFormMatch::VecLenAssume { param_idx } if param_idx == p => {
+                inner.get(j + 1..j + 4).is_some_and(|suffix| tokens_are(suffix, &[":", ":", "MAX_SLICE_LEN"]))
+            }
+            BodyFormMatch::Standard | BodyFormMatch::TransmutePtr(_) | BodyFormMatch::VecLenAssume { .. } => {
+                level == CanonLevel::OpaquePtr && is_param_cast(inner, j)
+            }
         };
-        let mut ok = true;
-        for (j, &(tok, _)) in inner.iter().enumerate() {
-            if tok != t_name {
-                continue;
-            }
-            match form {
-                BodyFormMatch::TransmutePtr(tp) if tp == p => {
-                    // Only allowed inside `transmute::<Self, *mut/*const T>(self)`.
-                    let ok_pos = j >= 2
-                        && inner[j - 2].0 == "*"
-                        && matches!(inner[j - 1].0, "mut" | "const")
-                        && inner.get(j + 1).map(|(t, _)| *t) == Some(">");
-                    if !ok_pos {
-                        ok = false;
-                        break;
-                    }
-                }
-                BodyFormMatch::VecLenAssume { param_idx } if param_idx == p => {
-                    // Only allowed as `T::MAX_SLICE_LEN`.
-                    let ok_pos = inner.get(j + 1).map(|(t, _)| *t) == Some(":")
-                        && inner.get(j + 2).map(|(t, _)| *t) == Some(":")
-                        && inner.get(j + 3).map(|(t, _)| *t) == Some("MAX_SLICE_LEN");
-                    if !ok_pos {
-                        ok = false;
-                        break;
-                    }
-                }
-                _ => {
-                    if level != CanonLevel::OpaquePtr {
-                        ok = false;
-                        break;
-                    }
-                    // `OpaquePtr`: ONLY allowed in `as *const T` / `as *mut T` (never `T:` or `T<`).
-                    let preceded_by_as_ptr = j >= 3
-                        && inner[j - 3].0 == "as"
-                        && inner[j - 2].0 == "*"
-                        && matches!(inner[j - 1].0, "const" | "mut");
-                    let next_bad = matches!(inner.get(j + 1).map(|(t, _)| *t), Some(":" | "<"));
-                    if !preceded_by_as_ptr || next_bad {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
         if !ok {
             usage[p] |= ParamUse::UNANALYZED_CALLEE;
         }
     }
 
     if usage.iter().any(|u| u.level() != CanonLevel::Concrete) {
-        Ok(Some((usage, adt_deps)))
+        Ok(Some((usage, walk.adt_deps)))
     } else {
         Ok(None)
     }
 }
 
-/// ADT-aware signature type walker for witness-free `impl<T>` analysis.
-///
-/// Key soundness invariant: `&Adt<T>` where `AdtParamUse::ByValue` (such as `&Option<T>`,
-/// `&Result<T, E>`, `&ManuallyDrop<T>`) yields `LayoutOnly` (`BY_VALUE | SIZE_ALIGN`), NEVER
-/// `OpaquePtr`, because the method may inspect the enum discriminant/niche or project fields
-/// whose offsets depend on `T`'s `LayoutShape`.
-fn witness_free_walk_sig_ty_with_facts<'a>(
-    root: PTy,
-    tys: PTys<'_>,
-    root_check_drop: bool,
-    facts: &dyn AnalysisFacts,
-    usage: &mut [ParamUse],
-    adt_deps: &mut AVec<'a, ItemKey>,
-) -> Result<(), PolyError> using alloc: Alloc<'_> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SigCtx {
-        Phantom,
-        BehindThinPtr,
-        ByValue,
-        Concrete,
+fn thin_param(tys: PTys<'_>, node: PNode, count: usize) -> Result<Option<(usize, bool)>, PolyError> {
+    if let PNode::Ref(_, inner) | PNode::Ptr(_, inner) = node
+        && let PNode::Param(p) = tys.node(inner).map_err(|_| PolyError::Ty(inner))?
+        && (p as usize) < count
+    {
+        return Ok(Some((p as usize, matches!(node, PNode::Ptr(..)))));
+    }
+    Ok(None)
+}
+
+/// Reuse one work stack across a signature. Without facts only direct pointer and input
+/// PhantomData parameters qualify. With facts, an ADT behind a reference can still observe
+/// its layout (for example the discriminant of Option<T>), even when no drop runs.
+struct WitnessWalk<'f, 's, 'a> {
+    facts: Option<&'f dyn AnalysisFacts>,
+    phantom_data: Option<ItemKey>,
+    stack: Covariant<'s, CapVec<(PTy, WalkCtx, bool)>>,
+    seen: Covariant<'s, blaze_hash::cap::Set<u128>>,
+    adt_deps: AVec<'a, ItemKey>,
+}
+
+impl<'f, 's, 'a> WitnessWalk<'f, 's, 'a> {
+    fn new(facts: Option<&'f dyn AnalysisFacts>, phantom_data: Option<ItemKey>, scratch: Alloc<'s>, alloc: Alloc<'a>) -> Self {
+        Self {
+            facts,
+            phantom_data,
+            stack: Covariant::new(CapVec::new(), scratch),
+            seen: Covariant::new(blaze_hash::cap::Set::new(), scratch),
+            adt_deps: Vec::new_in(alloc),
+        }
     }
 
-    let mut stack = Covariant::new(CapVec::with_capacity(16), alloc);
-    stack.push((root, SigCtx::ByValue, root_check_drop));
-    let mut visited = 0usize;
-    let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
+    fn visit(&mut self, root: PTy, tys: PTys<'_>, input: bool, usage: &mut [ParamUse]) -> Result<(), PolyError> using alloc: Alloc<'_> {
+        let stack = &mut self.stack;
+        let strict = self.facts.is_none();
+        stack.push((root, WalkCtx::ByValue, input));
+        let mut visited = 0usize;
+        let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
 
-    while let Some((ty, ctx, check_drop)) = stack.pop() {
-        visited += 1;
-        if visited > MAX_TYPE_WALK_NODES {
-            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-        }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
-        match node {
-            PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Str
-            | PNode::Never
-            | PNode::Foreign(_)
-            | PNode::ExAuto(_)
-            | PNode::Infer
-            | PNode::Error => {}
-            PNode::Param(i) => {
-                let idx = blaze_own::blaze_int::idx(i);
-                let Some(slot) = usage.get_mut(idx) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
-                };
-                let flag = match ctx {
-                    SigCtx::Phantom => ParamUse::PHANTOM,
-                    SigCtx::BehindThinPtr => ParamUse::OPAQUE_PTR,
-                    SigCtx::ByValue => {
-                        let base = ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN;
-                        if check_drop { base | ParamUse::DROP_GLUE } else { base }
-                    }
-                    SigCtx::Concrete => ParamUse::UNANALYZED_CALLEE,
-                };
-                *slot |= flag;
+        while let Some((ty, ctx, check_drop)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_TYPE_WALK_NODES {
+                return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
             }
-            PNode::ConstParam(i) => {
-                let idx = blaze_own::blaze_int::idx(i);
-                let Some(slot) = usage.get_mut(idx) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
-                };
-                *slot |= ParamUse::CONST_PARAM;
-            }
-            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                if ctx == SigCtx::Phantom {
-                    stack.push((inner, SigCtx::Phantom, false));
-                } else if ctx == SigCtx::Concrete {
-                    stack.push((inner, SigCtx::Concrete, false));
-                } else {
-                    match tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
-                        PNode::Param(_) => stack.push((inner, SigCtx::BehindThinPtr, false)),
-                        PNode::Adt(_, _) => {
-                            // Behind `&`/`*`, `check_drop` is `false`, while `ByValue` ADTs
-                            // (`&Option<T>`, `&ManuallyDrop<T>`) stay `SigCtx::ByValue` (`LayoutOnly`).
-                            stack.push((inner, SigCtx::ByValue, false));
-                        }
-                        PNode::Slice(_) => stack.push((inner, SigCtx::Concrete, false)),
-                        _ => stack.push((inner, SigCtx::ByValue, false)),
-                    }
+            let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
+            let opaque = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+            let embedded = if strict { opaque } else { ctx };
+            match node {
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Foreign(_)
+                | PNode::ExAuto(_)
+                | PNode::Infer
+                | PNode::Error => {}
+                PNode::Param(i) | PNode::ConstParam(i) => {
+                    let Some(slot) = usage.get_mut(blaze_own::blaze_int::idx(i)) else {
+                        return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                    };
+                    let layout = if strict {
+                        ParamUse::UNANALYZED_CALLEE
+                    } else if check_drop {
+                        ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN | ParamUse::DROP_GLUE
+                    } else {
+                        ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN
+                    };
+                    *slot |= if matches!(node, PNode::ConstParam(_)) {
+                        ParamUse::CONST_PARAM
+                    } else {
+                        ctx.to_param_use(layout, ParamUse::UNANALYZED_CALLEE)
+                    };
                 }
-            }
-            PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                if args.is_empty() {
-                    continue;
-                }
-                if ctx == SigCtx::Phantom {
-                    for &arg in args {
-                        stack.push((arg, SigCtx::Phantom, false));
-                    }
-                } else if ctx == SigCtx::Concrete {
-                    for &arg in args {
-                        stack.push((arg, SigCtx::Concrete, false));
-                    }
-                } else if facts.phantom_data() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, SigCtx::Phantom, false));
-                    }
-                } else if facts.non_null() == Some(k) {
-                    for &arg in args {
-                        let child_ctx = match tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
-                            PNode::Param(_) => SigCtx::BehindThinPtr,
-                            PNode::Slice(_) => SigCtx::Concrete,
-                            _ => SigCtx::ByValue,
-                        };
-                        stack.push((arg, child_ctx, false));
-                    }
-                } else if facts.manually_drop() == Some(k) {
-                    for &arg in args {
-                        stack.push((arg, SigCtx::ByValue, false));
-                    }
-                } else if let Some((param_uses, has_drop_impl)) = facts.adt_summary(k) {
-                    if !adt_deps.contains(&k) {
-                        adt_deps.push(k);
-                    }
-                    if check_drop && has_drop_impl {
-                        // By-value input of a Drop-implementing ADT (e.g. `Vec<T>`, `Box<T>`)
-                        // could run custom `Drop::drop` observing `T`: keep Concrete.
-                        for &arg in args {
-                            stack.push((arg, SigCtx::Concrete, false));
-                        }
-                    } else if param_uses.len() == args.len() {
-                        for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
-                            let (child_ctx, child_drop) = match pu {
-                                AdtParamUse::Unused => (SigCtx::Phantom, false),
-                                AdtParamUse::OpaquePtr => (SigCtx::BehindThinPtr, false),
-                                AdtParamUse::ByValue => (SigCtx::ByValue, check_drop),
-                                AdtParamUse::Concrete => (SigCtx::Concrete, false),
-                            };
-                            stack.push((arg, child_ctx, child_drop));
+                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
+                    let next = if matches!(ctx, WalkCtx::Phantom | WalkCtx::Concrete) {
+                        ctx
+                    } else if strict {
+                        // Defer a bad child to its own visit, after charging the walk budget.
+                        if ctx == WalkCtx::ByValue && matches!(tys.node(inner), Ok(PNode::Param(_))) {
+                            WalkCtx::BehindThinPtr
+                        } else {
+                            WalkCtx::Concrete
                         }
                     } else {
-                        for &arg in args {
-                            stack.push((arg, SigCtx::Concrete, false));
+                        witness_pointee(tys, inner)?
+                    };
+                    stack.push((inner, next, false));
+                }
+                PNode::Adt(k, l) => {
+                    let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
+                    if args.is_empty() {
+                        continue;
+                    }
+                    let next = if let Some(facts) = self.facts {
+                        if matches!(ctx, WalkCtx::Phantom | WalkCtx::Concrete) {
+                            ctx
+                        } else if facts.phantom_data() == Some(k) {
+                            WalkCtx::Phantom
+                        } else if facts.non_null() == Some(k) {
+                            for &arg in args {
+                                stack.push((arg, witness_pointee(tys, arg)?, false));
+                            }
+                            continue;
+                        } else if facts.manually_drop() == Some(k) {
+                            WalkCtx::ByValue
+                        } else if let Some((uses, has_drop)) = facts.adt_summary(k) {
+                            if self.seen.insert(k.0) {
+                                self.adt_deps.push(k);
+                            }
+                            if !(check_drop && has_drop) && uses.len() == args.len() {
+                                for (&arg, &pu) in args.iter().zip(uses.iter()) {
+                                    stack.push((arg, combine_adt_ctx(ctx, pu), check_drop && pu == AdtParamUse::ByValue));
+                                }
+                                continue;
+                            }
+                            WalkCtx::Concrete
+                        } else {
+                            WalkCtx::Concrete
                         }
-                    }
-                } else {
+                    } else if input && ctx == WalkCtx::ByValue && self.phantom_data == Some(k)
+                        && args.len() == 1 && matches!(tys.node(args[0]), Ok(PNode::Param(_)))
+                    {
+                        WalkCtx::Phantom
+                    } else {
+                        WalkCtx::Concrete
+                    };
                     for &arg in args {
-                        stack.push((arg, SigCtx::Concrete, false));
+                        stack.push((arg, next, false));
                     }
                 }
-            }
-            PNode::Tuple(l) | PNode::Record(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                for &child in items {
-                    stack.push((child, ctx, check_drop));
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) | PNode::FnDef(_, l)
+                | PNode::Alias { args: l, .. } | PNode::Opaque(_, l) | PNode::Dynamic(l)
+                | PNode::ExTrait(_, l) | PNode::Closure { args: l, .. } | PNode::Coroutine { args: l, .. } => {
+                    let (next, drop) = if matches!(node, PNode::Tuple(_) | PNode::Record(..)) {
+                        (embedded, check_drop)
+                    } else if matches!(node, PNode::Union(_)) {
+                        (embedded, false)
+                    } else if strict && matches!(node, PNode::FnPtr(..) | PNode::FnDef(..)) {
+                        (opaque, false)
+                    } else {
+                        (WalkCtx::Concrete, false)
+                    };
+                    for &child in tys.list(l).map_err(|_| PolyError::TyList(l))? {
+                        stack.push((child, next, drop));
+                    }
                 }
-            }
-            PNode::Union(l) => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                for &child in items {
-                    stack.push((child, ctx, false));
+                PNode::Array(elem, len) => {
+                    stack.push((elem, embedded, check_drop));
+                    stack.push((len, opaque, false));
                 }
-            }
-            PNode::Array(elem, len) => {
-                stack.push((elem, ctx, check_drop));
-                let len_ctx = if ctx == SigCtx::Phantom { SigCtx::Phantom } else { SigCtx::Concrete };
-                stack.push((len, len_ctx, false));
-            }
-            PNode::Slice(elem) => {
-                let next_ctx = if ctx == SigCtx::Phantom { SigCtx::Phantom } else { SigCtx::Concrete };
-                stack.push((elem, next_ctx, false));
-            }
-            PNode::Pat(base, ranges) => {
-                stack.push((base, ctx, check_drop));
-                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
-                for &r in items {
-                    stack.push((r, SigCtx::Concrete, false));
+                PNode::Slice(elem) | PNode::ConstValue { ty: elem, .. } => stack.push((elem, opaque, false)),
+                PNode::Pat(base, ranges) => {
+                    stack.push((base, embedded, check_drop));
+                    let next = if strict { opaque } else { WalkCtx::Concrete };
+                    for &r in tys.list(ranges).map_err(|_| PolyError::TyList(ranges))? {
+                        stack.push((r, next, false));
+                    }
                 }
-            }
-            PNode::ConstValue { ty: cty, .. } => {
-                let next_ctx = if ctx == SigCtx::Phantom { SigCtx::Phantom } else { SigCtx::Concrete };
-                stack.push((cty, next_ctx, false));
-            }
-            PNode::FnPtr(l, _)
-            | PNode::FnDef(_, l)
-            | PNode::Alias { args: l, .. }
-            | PNode::Opaque(_, l)
-            | PNode::Dynamic(l)
-            | PNode::ExTrait(_, l)
-            | PNode::Closure { args: l, .. }
-            | PNode::Coroutine { args: l, .. } => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                for &child in items {
-                    stack.push((child, SigCtx::Concrete, false));
+                PNode::ExProj { args, term, .. } => {
+                    let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
+                    for &child in items {
+                        stack.push((child, WalkCtx::Concrete, false));
+                    }
+                    stack.push((term, WalkCtx::Concrete, false));
                 }
-            }
-            PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
-                for &child in items {
-                    stack.push((child, SigCtx::Concrete, false));
+                PNode::Future(_, a, b) => {
+                    stack.push((a, WalkCtx::Concrete, false));
+                    stack.push((b, WalkCtx::Concrete, false));
                 }
-                stack.push((term, SigCtx::Concrete, false));
-            }
-            PNode::Future(_, a, b) => {
-                stack.push((a, SigCtx::Concrete, false));
-                stack.push((b, SigCtx::Concrete, false));
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+fn witness_pointee(tys: PTys<'_>, ty: PTy) -> Result<WalkCtx, PolyError> {
+    let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
+    Ok(if matches!(node, PNode::Param(_)) {
+        WalkCtx::BehindThinPtr
+    } else if matches!(node, PNode::Slice(_)) {
+        WalkCtx::Concrete
+    } else {
+        WalkCtx::ByValue
+    })
 }
 
 fn find_param_index(name: &str, param_pats: &[WitnessParamPat<'_>]) -> Option<usize> {
@@ -5845,10 +5100,14 @@ fn is_pure_direct_move_or_empty(
     false
 }
 
-fn is_direct_tuple_return_var(
+struct LayoutName {
+    input: Option<usize>,
+    first_use: Option<usize>,
+}
+
+fn is_direct_tuple_return(
     inner: &[(&str, parser::SyntaxKind)],
-    idx: usize,
-    param_pats: &[WitnessParamPat<'_>],
+    names: &blaze_hash::cap::Map<&str, LayoutName>,
     sig: &blaze_typeck::FnSig<'_>,
 ) -> bool {
     let Ok(PNode::Tuple(out_list)) = sig.types.node(sig.output) else {
@@ -5863,9 +5122,6 @@ fn is_direct_tuple_return_var(
     let Some(inside) = inner.get(1..inner.len() - 1) else {
         return false;
     };
-    if idx == 0 || idx + 1 >= inner.len() {
-        return false;
-    }
     // Every element of `(a, b, ...)` must be a plain input parameter ident matching `out_elems[pos]`.
     let mut pos = 0usize;
     let mut elem_i = 0usize;
@@ -5873,7 +5129,7 @@ fn is_direct_tuple_return_var(
         let Some(&out_ty) = out_elems.get(elem_i) else {
             return false;
         };
-        let Some(p_idx) = param_pats.iter().position(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == ident)) else {
+        let Some(p_idx) = names.get(&ident).and_then(|entry| entry.input) else {
             return false;
         };
         if sig.inputs.get(p_idx) != Some(&out_ty) {
@@ -5891,16 +5147,7 @@ fn is_direct_tuple_return_var(
     elem_i == out_elems.len()
 }
 
-/// Adapts the capability vector to the portable type table's child visitor.
-struct TypeChildren<'a, 'v>(&'v mut CapVec<PTy>, Alloc<'a>);
-
-impl Extend<PTy> for TypeChildren<'_, '_> {
-    fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
-        with alloc = self.1 {
-            self.0.extend_from_iter(iter);
-        }
-    }
-}
+use super::heads::ExtendScratch as TypeChildren;
 
 fn mark_all_params_in_ty(
     root: PTy,
@@ -5921,167 +5168,19 @@ fn mark_all_params_in_ty(
                 return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
             }
             let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
-            match node {
-                PNode::Param(i) => {
-                    let idx = blaze_own::blaze_int::idx(i);
-                    let Some(slot) = usage.get_mut(idx) else {
-                        return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
-                    };
-                    *slot |= flag;
-                }
-                PNode::ConstParam(i) => {
-                    let idx = blaze_own::blaze_int::idx(i);
-                    let Some(slot) = usage.get_mut(idx) else {
-                        return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
-                    };
-                    *slot |= ParamUse::CONST_PARAM;
-                }
-                _ => {
-                    children.clear();
-                    if tys.children_of(node, &mut TypeChildren(&mut children, alloc)).is_ok() {
-                        for &c in children.iter() {
-                            stack.push(c);
-                        }
-                    }
-                }
+            if let PNode::Param(i) | PNode::ConstParam(i) = node {
+                let Some(slot) = usage.get_mut(blaze_own::blaze_int::idx(i)) else {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                };
+                *slot |= if matches!(node, PNode::ConstParam(_)) { ParamUse::CONST_PARAM } else { flag };
+            } else {
+                children.clear();
+                tys.children_of(node, &mut TypeChildren(&mut children, alloc)).map_err(|_| PolyError::Ty(ty))?;
+                stack.extend_from_iter(children.iter().copied());
             }
         }
         Ok(())
     }
-    }
-
-fn witness_free_walk_sig_ty(
-    root: PTy,
-    tys: PTys<'_>,
-    phantom_data: Option<ItemKey>,
-    allow_phantom: bool,
-    usage: &mut [ParamUse],
-) -> Result<(), PolyError> using alloc: Alloc<'_> {
-    let mut stack = Covariant::new(CapVec::with_capacity(16), alloc);
-    stack.push((root, WalkCtx::ByValue));
-    let mut visited: usize = 0;
-    while let Some((ty, ctx)) = stack.pop() {
-        visited += 1;
-        if visited > MAX_TYPE_WALK_NODES {
-            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-        }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
-        match node {
-            PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Str
-            | PNode::Never
-            | PNode::Foreign(_)
-            | PNode::ExAuto(_)
-            | PNode::Infer
-            | PNode::Error => {}
-            PNode::Param(i) => {
-                let idx = i as usize;
-                if idx >= usage.len() {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: usage.len() as u32 });
-                }
-                let flag = match ctx {
-                    WalkCtx::Phantom => ParamUse::PHANTOM,
-                    WalkCtx::BehindThinPtr => ParamUse::OPAQUE_PTR,
-                    WalkCtx::ByValue | WalkCtx::Concrete => ParamUse::UNANALYZED_CALLEE,
-                };
-                usage[idx] |= flag;
-            }
-            PNode::ConstParam(i) => {
-                let idx = i as usize;
-                if idx >= usage.len() {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: usage.len() as u32 });
-                }
-                usage[idx] |= ParamUse::CONST_PARAM;
-            }
-            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                let next_ctx = if ctx == WalkCtx::Phantom {
-                    WalkCtx::Phantom
-                } else if ctx == WalkCtx::ByValue
-                    && matches!(tys.node(inner), Ok(PNode::Param(_)))
-                {
-                    WalkCtx::BehindThinPtr
-                } else {
-                    WalkCtx::Concrete
-                };
-                stack.push((inner, next_ctx));
-            }
-            PNode::Adt(k, l) => {
-                let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                let is_direct_phantom = allow_phantom
-                    && ctx == WalkCtx::ByValue
-                    && phantom_data == Some(k)
-                    && args.len() == 1
-                    && matches!(tys.node(args[0]), Ok(PNode::Param(_)));
-                let next_ctx = if is_direct_phantom {
-                    WalkCtx::Phantom
-                } else {
-                    WalkCtx::Concrete
-                };
-                for &arg in args {
-                    stack.push((arg, next_ctx));
-                }
-            }
-            PNode::Tuple(l)
-            | PNode::Record(_, l)
-            | PNode::Union(l)
-            | PNode::FnPtr(l, _)
-            | PNode::FnDef(_, l) => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                for &child in items {
-                    stack.push((child, next_ctx));
-                }
-            }
-            PNode::Alias { args: l, .. }
-            | PNode::Opaque(_, l)
-            | PNode::Dynamic(l)
-            | PNode::ExTrait(_, l)
-            | PNode::Closure { args: l, .. }
-            | PNode::Coroutine { args: l, .. } => {
-                let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                for &child in items {
-                    stack.push((child, WalkCtx::Concrete));
-                }
-            }
-            PNode::Array(elem, len) => {
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((elem, next_ctx));
-                stack.push((len, next_ctx));
-            }
-            PNode::Slice(elem) => {
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((elem, next_ctx));
-            }
-            PNode::Pat(base, ranges) => {
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((base, next_ctx));
-                let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
-                for &r in items {
-                    stack.push((r, next_ctx));
-                }
-            }
-            PNode::ConstValue { ty: cty, .. } => {
-                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((cty, next_ctx));
-            }
-            PNode::ExProj { args, term, .. } => {
-                let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
-                for &child in items {
-                    stack.push((child, WalkCtx::Concrete));
-                }
-                stack.push((term, WalkCtx::Concrete));
-            }
-            PNode::Future(_, a, b) => {
-                stack.push((a, WalkCtx::Concrete));
-                stack.push((b, WalkCtx::Concrete));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn skip_balanced_delim(
@@ -6570,14 +5669,16 @@ fn is_safe_ptr_cast_chain(
 /// [`MAX_TYPE_WALK_NODES`] or a node or list the table does not hold is an error: never a
 /// truncated or sentinel encoding, which would give two signatures one digest (rule 21).
 fn encode_sig_types_structural(
-    roots: &[PTy],
+    inputs: &[PTy],
+    output: PTy,
     tys: PTys<'_>,
     out: &mut CapVec<u8>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
-    let roots_len = u32::try_from(roots.len()).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
+    let roots_len = u32::try_from(inputs.len() + 1).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
     out.extend_from_slice(&roots_len.to_le_bytes());
-    let mut stack = Covariant::new(CapVec::with_capacity(roots.len()), alloc);
-    for &r in roots.iter().rev() {
+    let mut stack = Covariant::new(CapVec::with_capacity(inputs.len() + 1), alloc);
+    stack.push(output);
+    for &r in inputs.iter().rev() {
         stack.push(r);
     }
     let mut visited: usize = 0;
@@ -6587,135 +5688,30 @@ fn encode_sig_types_structural(
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
         let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
+        encode_pnode_head(node, out, false)?;
+        // Preorder: reverse child order on the stack and prefix each variable list with its length.
         match node {
-            PNode::Bool => out.push(0),
-            PNode::Char => out.push(1),
-            PNode::Int(i) => out.extend_from_slice(&[2, i.code_u8()]),
-            PNode::Uint(u) => out.extend_from_slice(&[3, u.code_u8()]),
-            PNode::Float(x) => out.extend_from_slice(&[4, x as u8]),
-            PNode::Str => out.push(5),
-            PNode::Never => out.push(6),
-            PNode::Tuple(l) => {
-                out.push(7);
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::Ref(m, inner) => {
-                out.extend_from_slice(&[8, m as u8]);
-                stack.push(inner);
-            }
-            PNode::OutRef(inner) => {
-                out.push(27);
-                stack.push(inner);
-            }
-            PNode::Ptr(m, inner) => {
-                out.extend_from_slice(&[9, m as u8]);
-                stack.push(inner);
-            }
-            PNode::Array(elem, len) => {
-                out.push(10);
-                stack.push(len);
-                stack.push(elem);
-            }
-            PNode::Slice(elem) => {
-                out.push(11);
-                stack.push(elem);
-            }
-            PNode::Adt(k, l) => {
-                out.push(12);
-                out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::FnDef(k, l) => {
-                out.push(13);
-                out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::ConstValue { ty: cty, bits } => {
-                out.push(14);
-                out.extend_from_slice(&bits.to_le_bytes());
-                stack.push(cty);
-            }
-            PNode::Pat(base, l) => {
-                out.push(15);
-                push_sig_list(l, tys, &mut stack, out)?;
-                stack.push(base);
-            }
-            PNode::Dynamic(l) => {
-                out.push(16);
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::ExTrait(k, l) => {
-                out.push(17);
-                out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::ExProj { trait_, name, args, term } => {
-                out.push(18);
-                out.extend_from_slice(&trait_.0.to_le_bytes());
-                out.extend_from_slice(&name.0.to_le_bytes());
-                stack.push(term);
-                push_sig_list(args, tys, &mut stack, out)?;
-            }
-            PNode::ExAuto(k) => {
-                out.push(19);
-                out.extend_from_slice(&k.0.to_le_bytes());
-            }
-            PNode::Closure { owner, ordinal, args } => {
-                out.push(20);
-                out.extend_from_slice(&owner.0.to_le_bytes());
-                out.extend_from_slice(&ordinal.to_le_bytes());
-                push_sig_list(args, tys, &mut stack, out)?;
-            }
-            PNode::FnPtr(l, header) => {
-                out.extend_from_slice(&[21, header.bits()]);
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::Future(expr, a, b) => {
-                out.push(22);
-                out.extend_from_slice(&expr.0.to_le_bytes());
+            PNode::Tuple(l) | PNode::Dynamic(l) | PNode::Union(l) | PNode::Record(_, l)
+            | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::ExTrait(_, l)
+            | PNode::Opaque(_, l) | PNode::Alias { args: l, .. } | PNode::Closure { args: l, .. }
+            | PNode::Coroutine { args: l, .. } => push_sig_list(l, tys, &mut stack, out)?,
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t)
+            | PNode::ConstValue { ty: t, .. } => stack.push(t),
+            PNode::Array(a, b) | PNode::Future(_, a, b) => {
                 stack.push(b);
                 stack.push(a);
             }
-            PNode::Coroutine { owner, ordinal, args } => {
-                out.push(23);
-                out.extend_from_slice(&owner.0.to_le_bytes());
-                out.extend_from_slice(&ordinal.to_le_bytes());
+            PNode::Pat(base, l) => {
+                push_sig_list(l, tys, &mut stack, out)?;
+                stack.push(base);
+            }
+            PNode::ExProj { args, term, .. } => {
+                stack.push(term);
                 push_sig_list(args, tys, &mut stack, out)?;
             }
-            PNode::Foreign(k) => {
-                out.push(24);
-                out.extend_from_slice(&k.0.to_le_bytes());
-            }
-            PNode::Record(s, l) => {
-                out.push(25);
-                out.extend_from_slice(&s.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::Union(l) => {
-                out.push(26);
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::Param(i) => {
-                out.push(27);
-                out.extend_from_slice(&i.to_le_bytes());
-            }
-            PNode::ConstParam(i) => {
-                out.push(28);
-                out.extend_from_slice(&i.to_le_bytes());
-            }
-            PNode::Alias { trait_, name, args } => {
-                out.push(29);
-                out.extend_from_slice(&trait_.0.to_le_bytes());
-                out.extend_from_slice(&name.0.to_le_bytes());
-                push_sig_list(args, tys, &mut stack, out)?;
-            }
-            PNode::Opaque(k, l) => {
-                out.push(30);
-                out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out)?;
-            }
-            PNode::Infer => out.push(31),
-            PNode::Error => out.push(32),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+            | PNode::Never | PNode::ExAuto(_) | PNode::Foreign(_) | PNode::Param(_) | PNode::ConstParam(_)
+            | PNode::Infer | PNode::Error => {}
         }
     }
     Ok(())
@@ -6820,11 +5816,9 @@ pub fn analyze_checked_body<'a>(
                 record_edges: false,
             };
             for &inp in sig.inputs {
-                sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                sig_cx.walk_drop_ty(inp)?;
+                sig_cx.walk_value(inp)?;
             }
-            sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            sig_cx.walk_drop_ty(sig.output)?;
+            sig_cx.walk_value(sig.output)?;
         }
 
         let mut cx = CheckedWalkCx {
@@ -6837,18 +5831,77 @@ pub fn analyze_checked_body<'a>(
             record_edges: true,
         };
 
-        // 2. Walk every local binding, pattern, and expression type (layout + implicit drop glue).
-        for &ty in checked.local_ty.iter() {
-            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            cx.walk_drop_ty(ty)?;
+        cx.walk_body(view, checked, None)?;
+
+        // 7. Walk resolved callees (`checked.callees`): classify intrinsics, flag trait methods,
+        //    record direct generic calls for interprocedural propagation.
+        {
+            let items = checked.callees.column::<1>();
+            let arg_lists = checked.callees.column::<2>();
+            for row in 0..checked.callees.len() {
+                cx.visit_callee_item(items[row], arg_lists[row])?;
+            }
         }
-        for &ty in checked.pat_ty.iter() {
-            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            cx.walk_drop_ty(ty)?;
+        cx.pack_edges()?;
+    }
+
+    Ok(FnAnalysis { item, param_count, local_use, call_edges, edge_args })
+}
+
+// Edges initially point into checked.types. Only pack the arguments of distinct
+// edges into the returned analysis, after both FnDef and checked.callees walks.
+fn append_edge(edges: &mut AVec<'_, CallEdge>, callee: ItemKey, list: List, is_drop_edge: bool) {
+    edges.push(CallEdge { callee, args_start: list.start, args_len: list.len, is_drop_edge });
+}
+
+struct CheckedWalkCx<'r, 'f, 's, 'e> {
+    tys: PTys<'r>,
+    facts: &'f dyn AnalysisFacts,
+    local_use: &'s mut [ParamUse],
+    call_edges: &'s mut AVec<'e, CallEdge>,
+    edge_args: &'s mut AVec<'e, PTy>,
+    stack: &'s mut CapVec<(PTy, WalkCtx, bool)>,
+    record_edges: bool,
+}
+
+impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
+    fn pack_edges(&mut self) -> Result<(), PolyError> using alloc: Alloc<'_> {
+        let mut seen = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+        let mut unique = 0;
+        for i in 0..self.call_edges.len() {
+            let mut edge = self.call_edges[i];
+            let list = List { start: edge.args_start, len: edge.args_len };
+            let args = self.tys.list(list).map_err(|_| PolyError::TyList(list))?;
+            if self.call_edges.len() == 1 || seen.insert((edge.callee, edge.is_drop_edge, args)) {
+                edge.args_start = self.edge_args.len() as u32;
+                self.edge_args.extend_from_slice(args);
+                self.call_edges[unique] = edge;
+                unique += 1;
+            }
         }
-        for &ty in checked.expr_ty.iter() {
-            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            cx.walk_drop_ty(ty)?;
+        self.call_edges.truncate(unique);
+        Ok(())
+    }
+
+    // Witness analysis handles direct callees separately and checks indirect calls across
+    // their whole ABI boundary. Ordinary analysis records their edges in the type walk.
+    fn walk_body(
+        &mut self,
+        view: &blaze_typeck::BodyView<'_>,
+        checked: &blaze_typeck::Checked<'_>,
+        witness_callees: Option<&[bool]>,
+    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
+        let checked_tys = self.tys;
+        for &ty in checked.local_ty.iter().chain(checked.pat_ty.iter()) {
+            self.walk_value(ty)?;
+        }
+        for (idx, &ty) in checked.expr_ty.iter().enumerate() {
+            if witness_callees.is_some_and(|callees| callees[idx])
+                && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..)))
+            {
+                continue;
+            }
+            self.walk_value(ty)?;
         }
 
         // 3. Walk every HIR expression for value ops, casts, indexing, offset_of, const blocks, asm, etc.
@@ -6862,14 +5915,14 @@ pub fn analyze_checked_body<'a>(
                 | blaze_typeck::Expr::Await(_)
                 | blaze_typeck::Expr::Do(_)
                 | blaze_typeck::Expr::Defer(_) => {
-                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                    self.mark_all_params(ParamUse::UNANALYZED_CALLEE);
                 }
                 blaze_typeck::Expr::FormatArgs { .. } => {
-                    cx.mark_all_params(ParamUse::TRAIT_DISPATCH);
+                    self.mark_all_params(ParamUse::TRAIT_DISPATCH);
                 }
                 blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
                     if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
-                        let is_ptr_cmp = matches!(
+                        if matches!(
                             op,
                             blaze_typeck::BinOp::Eq
                                 | blaze_typeck::BinOp::Ne
@@ -6877,13 +5930,10 @@ pub fn analyze_checked_body<'a>(
                                 | blaze_typeck::BinOp::Le
                                 | blaze_typeck::BinOp::Gt
                                 | blaze_typeck::BinOp::Ge
-                        ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
-                        if is_ptr_cmp {
-                            if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
-                                cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
-                            }
+                        ) && let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
+                            self.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
                         } else {
-                            cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            self.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                         }
                     }
                 }
@@ -6891,11 +5941,11 @@ pub fn analyze_checked_body<'a>(
                     if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
                         match op {
                             blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
-                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                                self.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                             }
                             blaze_typeck::UnOp::Deref => {
                                 if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
-                                    cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                                    self.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
                                 }
                             }
                         }
@@ -6911,41 +5961,51 @@ pub fn analyze_checked_body<'a>(
                     };
                     if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
                         if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
-                            cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            self.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            self.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                         } else {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                            cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            self.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            self.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                         }
                     }
                 }
                 blaze_typeck::Expr::Index { base, .. } => {
                     if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
-                        match checked_tys.node(base_ty) {
-                            Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
-                                cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-                            }
-                            _ => {
-                                cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                            }
+                        if let Ok(PNode::Slice(elem) | PNode::Array(elem, _)) = checked_tys.node(base_ty) {
+                            self.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
+                        } else {
+                            self.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
                         }
                     }
                 }
                 blaze_typeck::Expr::OffsetOf { .. } => {
-                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                    self.mark_all_params(ParamUse::UNANALYZED_CALLEE);
                 }
                 blaze_typeck::Expr::Repeat { len, .. } => {
                     if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
-                        cx.mark_param(p, ParamUse::CONST_PARAM)?;
+                        self.mark_param(p, ParamUse::CONST_PARAM)?;
                     } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
-                        cx.mark_all_params(ParamUse::CONST_PARAM);
+                        self.mark_all_params(ParamUse::CONST_PARAM);
                     }
                 }
-                blaze_typeck::Expr::Call { callee, .. } => {
+                blaze_typeck::Expr::Call { callee, args } => {
                     if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
                         && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
                     {
-                        cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        self.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        if witness_callees.is_none() {
+                            continue;
+                        }
+                        if let Some(ret_ty) = expr_ty {
+                            self.walk_ty(ret_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                        if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
+                            for &arg in arg_exprs {
+                                if let Some(&arg_ty) = checked.expr_ty.get(arg.ix()) {
+                                    self.walk_ty(arg_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                                }
+                            }
+                        }
                     }
                 }
                 blaze_typeck::Expr::Missing
@@ -6977,109 +6037,78 @@ pub fn analyze_checked_body<'a>(
             }
         }
 
-        // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, etc.).
-        {
-            let adj_exprs = checked.adjusts.column::<0>();
-            let adj_kinds = checked.adjusts.column::<1>();
-            let adj_tys = checked.adjusts.column::<2>();
-            for row in 0..checked.adjusts.len() {
-                let e = adj_exprs[row];
-                let kind = adj_kinds[row];
-                let dst = adj_tys[row];
-                match kind {
-                    blaze_typeck::AdjustKind::Unsize => {
-                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                        }
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+        // Consume each built-in deref run once. A following borrow means the chain
+        // only reborrows a pointer, without observing the pointee by value.
+        use blaze_typeck::AdjustKind;
+        let exprs = checked.adjusts.column::<0>();
+        let kinds = checked.adjusts.column::<1>();
+        let tys = checked.adjusts.column::<2>();
+        let mut row = 0;
+        while row < checked.adjusts.len() {
+            let e = exprs[row];
+            let flag = match kinds[row] {
+                AdjustKind::Unsize => ParamUse::UNSIZED_META,
+                AdjustKind::Deref { overloaded: Some(_) } => ParamUse::TRAIT_DISPATCH,
+                AdjustKind::ReifyFnPointer | AdjustKind::ClosureFnPointer => ParamUse::UNANALYZED_CALLEE,
+                AdjustKind::Deref { overloaded: None } => {
+                    let start = row;
+                    row += 1;
+                    while row < checked.adjusts.len() && exprs[row] == e
+                        && matches!(kinds[row], AdjustKind::Deref { overloaded: None })
+                    {
+                        row += 1;
                     }
-                    blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
-                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                        }
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                    }
-                    blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
-                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    blaze_typeck::AdjustKind::Deref { overloaded: None } => {
-                        // Builtin `&T -> *const T`, `&mut T -> &T`, and `&Box<T> -> &T` coercions
-                        // lower as one or more `Deref(None)` adjustments immediately followed by
-                        // `Borrow` on the same expression: pure pointer dereference/reborrow that
-                        // never loads `T` by value.
-                        let mut scan = row + 1;
-                        while scan < checked.adjusts.len()
-                            && adj_exprs[scan] == e
-                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
-                        {
-                            scan += 1;
-                        }
-                        let followed_by_borrow = scan < checked.adjusts.len()
-                            && adj_exprs[scan] == e
-                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
-                        if followed_by_borrow {
-                            cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
+                    let borrowed = row < checked.adjusts.len() && exprs[row] == e
+                        && matches!(kinds[row], AdjustKind::Borrow { .. });
+                    for &dst in &tys[start..row] {
+                        if borrowed {
+                            self.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
                         } else {
-                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            self.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                         }
                     }
-                    blaze_typeck::AdjustKind::NeverToAny
-                    | blaze_typeck::AdjustKind::Borrow { .. }
-                    | blaze_typeck::AdjustKind::UnsafeFnPointer
-                    | blaze_typeck::AdjustKind::MutToConstPointer
-                    | blaze_typeck::AdjustKind::UnionInject { .. }
-                    | blaze_typeck::AdjustKind::UnionWiden
-                    | blaze_typeck::AdjustKind::RecordProject
-                    | blaze_typeck::AdjustKind::UniformityWiden => {
-                        cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
+                    continue;
                 }
+                AdjustKind::NeverToAny
+                | AdjustKind::Borrow { .. }
+                | AdjustKind::UnsafeFnPointer
+                | AdjustKind::MutToConstPointer
+                | AdjustKind::UnionInject { .. }
+                | AdjustKind::UnionWiden
+                | AdjustKind::RecordProject
+                | AdjustKind::UniformityWiden => {
+                    self.walk_ty(tys[row], WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    row += 1;
+                    continue;
+                }
+            };
+            if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                self.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
             }
+            self.walk_ty(tys[row], WalkCtx::Concrete, ParamUse::BY_VALUE, flag)?;
+            row += 1;
         }
 
-        // 5. Walk associated type projections and non-Sized trait obligations (`checked.selected`).
+        // Witness analysis validates plain trait bounds during its callee walk.
         for proj in checked.selected.iter() {
-            if proj.name.is_some() || !proj.global_env {
-                cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+            if proj.name.is_some() || (witness_callees.is_none() && !proj.global_env) {
+                self.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
             }
         }
-
-        // 6. Walk generic const arguments (`checked.const_args`, `checked.pat_const_args`).
         for &list in checked.const_args.column::<1>() {
-            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+            self.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
         }
         for &list in checked.pat_const_args.column::<1>() {
-            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+            self.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
         }
-
-        // 7. Walk resolved callees (`checked.callees`): classify intrinsics, flag trait methods,
-        //    record direct generic calls for interprocedural propagation.
-        {
-            let items = checked.callees.column::<1>();
-            let arg_lists = checked.callees.column::<2>();
-            for row in 0..checked.callees.len() {
-                cx.visit_callee_item(items[row], arg_lists[row])?;
-            }
-        }
+        Ok(())
     }
 
-    Ok(FnAnalysis { item, param_count, local_use, call_edges, edge_args })
-}
+    fn walk_value(&mut self, ty: PTy) -> Result<(), PolyError> using alloc: Alloc<'_> {
+        self.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+        self.walk_drop_ty(ty)
+    }
 
-struct CheckedWalkCx<'r, 'f, 's, 'e> {
-    tys: PTys<'r>,
-    facts: &'f dyn AnalysisFacts,
-    local_use: &'s mut [ParamUse],
-    call_edges: &'s mut AVec<'e, CallEdge>,
-    edge_args: &'s mut AVec<'e, PTy>,
-    stack: &'s mut CapVec<(PTy, WalkCtx)>,
-    record_edges: bool,
-}
-
-impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
     fn mark_param(&mut self, index: u32, flag: ParamUse) -> Result<(), PolyError> {
         let Some(slot) = self.local_use.get_mut(index as usize) else {
             return Err(PolyError::ParamOutOfRange { index, param_count: self.local_use.len() as u32 });
@@ -7107,20 +6136,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
             }
             return Ok(());
         }
-        // Avoid pushing identical duplicate edges from both `expr_ty(FnDef)` and `checked.callees`.
-        for existing in self.call_edges.iter() {
-            if existing.callee == callee
-                && existing.is_drop_edge == is_drop_edge
-                && existing.args_len as usize == list.len()
-                && &self.edge_args[existing.args_start as usize..(existing.args_start + existing.args_len) as usize] == list
-            {
-                return Ok(());
-            }
-        }
-        let start = self.edge_args.len() as u32;
-        self.edge_args.extend_from_slice(list);
-        let len = self.edge_args.len() as u32 - start;
-        self.call_edges.push(CallEdge { callee, args_start: start, args_len: len, is_drop_edge });
+        append_edge(self.call_edges, callee, args, is_drop_edge);
         Ok(())
     }
 
@@ -7134,10 +6150,12 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     self.walk_list(args, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
                 }
                 IntrinsicClass::LayoutOnly => {
-                    let layout_flag = match which {
-                        Which::NeedsDrop => ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN,
-                        Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal => ParamUse::SIZE_ALIGN,
-                        _ => ParamUse::SIZE_ALIGN | ParamUse::BY_VALUE,
+                    let layout_flag = if matches!(which, Which::NeedsDrop) {
+                        ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN
+                    } else if matches!(which, Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal) {
+                        ParamUse::SIZE_ALIGN
+                    } else {
+                        ParamUse::SIZE_ALIGN | ParamUse::BY_VALUE
                     };
                     self.walk_list(args, WalkCtx::ByValue, layout_flag, ParamUse::UNANALYZED_CALLEE)?;
                 }
@@ -7180,192 +6198,22 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         layout_flag: ParamUse,
         concrete_flag: ParamUse,
     ) -> Result<(), PolyError> using alloc: Alloc<'_> {
-        self.stack.clear();
-        self.stack.push((root, root_ctx));
-        let mut visited: usize = 0;
-        while let Some((ty, ctx)) = self.stack.pop() {
-            visited += 1;
-            if visited > MAX_TYPE_WALK_NODES {
-                return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-            }
-            let node = self.tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
-            match node {
-                PNode::Bool
-                | PNode::Char
-                | PNode::Int(_)
-                | PNode::Uint(_)
-                | PNode::Float(_)
-                | PNode::Str
-                | PNode::Never
-                | PNode::Foreign(_) => {}
-                PNode::Param(i) => {
-                    let flag = ctx.to_param_use(layout_flag, concrete_flag);
-                    self.mark_param(i, flag)?;
-                }
-                PNode::ConstParam(i) => {
-                    if ctx != WalkCtx::Phantom {
-                        self.mark_param(i, ParamUse::CONST_PARAM)?;
-                    }
-                }
-                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
-                    let next_ctx = match ctx {
-                        WalkCtx::Phantom => WalkCtx::Phantom,
-                        WalkCtx::Concrete => WalkCtx::Concrete,
-                        WalkCtx::BehindThinPtr | WalkCtx::ByValue => WalkCtx::BehindThinPtr,
-                    };
-                    let inner_node = self.tys.node(inner).map_err(|_| PolyError::Ty(inner))?;
-                    if let PNode::Slice(elem) = inner_node {
-                        self.stack.push((elem, next_ctx));
-                    } else {
-                        self.stack.push((inner, next_ctx));
-                    }
-                }
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                    for &child in items {
-                        self.stack.push((child, ctx));
-                    }
-                }
-                PNode::Array(elem, len) => {
-                    self.stack.push((elem, ctx));
-                    let len_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                    self.stack.push((len, len_ctx));
-                }
-                PNode::Slice(elem) => self.stack.push((elem, ctx)),
-                PNode::Pat(base, ranges) => {
-                    self.stack.push((base, ctx));
-                    let items = self.tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
-                    for &r in items {
-                        self.stack.push((r, WalkCtx::Concrete));
-                    }
-                }
-                PNode::ConstValue { ty: cty, .. } => {
-                    let c_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                    self.stack.push((cty, c_ctx));
-                }
-                PNode::FnPtr(l, header) => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                    let next_ctx = if ctx == WalkCtx::Phantom {
-                        WalkCtx::Phantom
-                    } else if ctx == WalkCtx::Concrete || header.abi != Abi::Rust || header.c_variadic {
-                        WalkCtx::Concrete
-                    } else {
-                        WalkCtx::ByValue
-                    };
-                    for &child in items {
-                        self.stack.push((child, next_ctx));
-                    }
-                }
-                PNode::Adt(k, l) => {
-                    let args = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                    if ctx == WalkCtx::Phantom {
-                        for &arg in args {
-                            self.stack.push((arg, WalkCtx::Phantom));
-                        }
-                    } else if ctx == WalkCtx::Concrete {
-                        for &arg in args {
-                            self.stack.push((arg, WalkCtx::Concrete));
-                        }
-                    } else if self.facts.phantom_data() == Some(k) {
-                        for &arg in args {
-                            self.stack.push((arg, WalkCtx::Phantom));
-                        }
-                    } else if self.facts.non_null() == Some(k) {
-                        for &arg in args {
-                            self.stack.push((arg, WalkCtx::BehindThinPtr));
-                        }
-                    } else if let Some((param_uses, _has_drop)) = self.facts.adt_summary(k) {
-                        if param_uses.len() == args.len() {
-                            for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
-                                self.stack.push((arg, combine_adt_ctx(ctx, pu)));
-                            }
-                        } else {
-                            for &arg in args {
-                                self.stack.push((arg, WalkCtx::Concrete));
-                            }
-                        }
-                    } else {
-                        for &arg in args {
-                            self.stack.push((arg, WalkCtx::Concrete));
-                        }
-                    }
-                }
-                PNode::FnDef(k, l) => {
-                    if ctx == WalkCtx::Phantom {
-                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                        for &child in items {
-                            self.stack.push((child, WalkCtx::Phantom));
-                        }
-                    } else if ctx == WalkCtx::Concrete {
-                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                        for &child in items {
-                            self.stack.push((child, WalkCtx::Concrete));
-                        }
-                    } else {
-                        // Save outer stack while classifying callee (visit_callee_item reuses `self.stack`
-                        // only via `walk_list`, so classify intrinsics/trait methods directly on `self.stack`
-                        // to preserve outer traversal!).
-                        let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                        if let Some(which) = self.facts.intrinsic_which(k) {
-                            let child_ctx = match IntrinsicClass::of(which) {
-                                IntrinsicClass::NoTypeDependence => WalkCtx::Phantom,
-                                IntrinsicClass::OpaquePtr => WalkCtx::BehindThinPtr,
-                                IntrinsicClass::LayoutOnly => WalkCtx::ByValue,
-                                IntrinsicClass::Reflection
-                                | IntrinsicClass::ValueOp
-                                | IntrinsicClass::UnsizedMeta => WalkCtx::Concrete,
-                            };
-                            for &child in items {
-                                self.stack.push((child, child_ctx));
-                            }
-                        } else if self.facts.is_trait_method(k) {
-                            for &child in items {
-                                self.stack.push((child, WalkCtx::Concrete));
-                            }
-                        } else if !items.is_empty() {
-                            if self.record_edges {
-                                self.record_edge(k, l, false)?;
-                            } else {
-                                for &child in items {
-                                    self.stack.push((child, WalkCtx::Concrete));
-                                }
-                            }
-                        }
-                    }
-                }
-                PNode::Alias { args: l, .. }
-                | PNode::Opaque(_, l)
-                | PNode::Dynamic(l)
-                | PNode::ExTrait(_, l)
-                | PNode::Closure { args: l, .. }
-                | PNode::Coroutine { args: l, .. } => {
-                    let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                    for &child in items {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                }
-                PNode::ExProj { args, term, .. } => {
-                    let items = self.tys.list(args).map_err(|_| PolyError::TyList(args))?;
-                    for &child in items {
-                        self.stack.push((child, WalkCtx::Concrete));
-                    }
-                    self.stack.push((term, WalkCtx::Concrete));
-                }
-                PNode::Future(_, a, b) => {
-                    self.stack.push((a, WalkCtx::Concrete));
-                    self.stack.push((b, WalkCtx::Concrete));
-                }
-                PNode::ExAuto(_) | PNode::Infer | PNode::Error => {}
-            }
-        }
-        Ok(())
+        let source = if self.record_edges {
+            UsageSource::Body(&mut *self.call_edges)
+        } else {
+            UsageSource::Signature
+        };
+        let target = UsageTarget::Params {
+            out: &mut *self.local_use, layout: layout_flag, concrete: concrete_flag, source,
+        };
+        walk_usage(root, root_ctx, self.tys, self.facts, target, self.stack)
     }
 
     fn walk_drop_ty(&mut self, root: PTy) -> Result<(), PolyError> using alloc: Alloc<'_> {
         self.stack.clear();
-        self.stack.push((root, WalkCtx::ByValue));
+        self.stack.push((root, WalkCtx::ByValue, false));
         let mut visited: usize = 0;
-        while let Some((ty, ctx)) = self.stack.pop() {
+        while let Some((ty, ctx, _)) = self.stack.pop() {
             visited += 1;
             if visited > MAX_TYPE_WALK_NODES {
                 return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
@@ -7386,20 +6234,20 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 // the `Drop` impl's trait resolution and MUST stay concrete!
                 PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                     if ctx == WalkCtx::Concrete {
-                        self.stack.push((inner, WalkCtx::Concrete));
+                        self.stack.push((inner, WalkCtx::Concrete, false));
                     }
                 }
                 PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Union(l) => {
                     if ctx == WalkCtx::Concrete {
                         let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                         for &child in items {
-                            self.stack.push((child, WalkCtx::Concrete));
+                            self.stack.push((child, WalkCtx::Concrete, false));
                         }
                     }
                 }
                 PNode::ConstValue { ty: cty, .. } => {
                     if ctx == WalkCtx::Concrete {
-                        self.stack.push((cty, WalkCtx::Concrete));
+                        self.stack.push((cty, WalkCtx::Concrete, false));
                     }
                 }
                 PNode::Param(i) => {
@@ -7416,31 +6264,30 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 PNode::Tuple(l) | PNode::Record(_, l) => {
                     let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     for &child in items {
-                        self.stack.push((child, ctx));
+                        self.stack.push((child, ctx, false));
                     }
                 }
                 PNode::Array(elem, len) => {
                     if ctx == WalkCtx::Concrete {
-                        self.stack.push((elem, WalkCtx::Concrete));
-                        self.stack.push((len, WalkCtx::Concrete));
+                        self.stack.push((elem, WalkCtx::Concrete, false));
+                        self.stack.push((len, WalkCtx::Concrete, false));
                     } else {
-                        match self.tys.node(len).map_err(|_| PolyError::Ty(len))? {
-                            PNode::ConstValue { bits: 0, .. } => {}
-                            PNode::ConstParam(n) => {
-                                self.mark_param(n, ParamUse::CONST_PARAM)?;
-                                self.stack.push((elem, ctx));
-                            }
-                            _ => self.stack.push((elem, ctx)),
+                        let length = self.tys.node(len).map_err(|_| PolyError::Ty(len))?;
+                        if let PNode::ConstParam(n) = length {
+                            self.mark_param(n, ParamUse::CONST_PARAM)?;
+                        }
+                        if !matches!(length, PNode::ConstValue { bits: 0, .. }) {
+                            self.stack.push((elem, ctx, false));
                         }
                     }
                 }
-                PNode::Slice(elem) => self.stack.push((elem, ctx)),
+                PNode::Slice(elem) => self.stack.push((elem, ctx, false)),
                 PNode::Pat(elem, ranges) => {
-                    self.stack.push((elem, ctx));
+                    self.stack.push((elem, ctx, false));
                     if ctx == WalkCtx::Concrete {
                         let items = self.tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                         for &r in items {
-                            self.stack.push((r, WalkCtx::Concrete));
+                            self.stack.push((r, WalkCtx::Concrete, false));
                         }
                     }
                 }
@@ -7448,7 +6295,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                     let args = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     if ctx == WalkCtx::Concrete {
                         for &arg in args {
-                            self.stack.push((arg, WalkCtx::Concrete));
+                            self.stack.push((arg, WalkCtx::Concrete, false));
                         }
                         continue;
                     }
@@ -7466,7 +6313,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                                 self.record_edge(drop_fn, l, true)?;
                             } else {
                                 for &arg in args {
-                                    self.stack.push((arg, WalkCtx::Concrete));
+                                    self.stack.push((arg, WalkCtx::Concrete, false));
                                 }
                             }
                         }
@@ -7474,18 +6321,18 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                             for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
                                 match pu {
                                     AdtParamUse::Unused | AdtParamUse::OpaquePtr => {}
-                                    AdtParamUse::ByValue => self.stack.push((arg, ctx)),
-                                    AdtParamUse::Concrete => self.stack.push((arg, WalkCtx::Concrete)),
+                                    AdtParamUse::ByValue => self.stack.push((arg, ctx, false)),
+                                    AdtParamUse::Concrete => self.stack.push((arg, WalkCtx::Concrete, false)),
                                 }
                             }
                         } else {
                             for &arg in args {
-                                self.stack.push((arg, WalkCtx::Concrete));
+                                self.stack.push((arg, WalkCtx::Concrete, false));
                             }
                         }
                     } else {
                         for &arg in args {
-                            self.stack.push((arg, WalkCtx::Concrete));
+                            self.stack.push((arg, WalkCtx::Concrete, false));
                         }
                     }
                 }
@@ -7497,19 +6344,19 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 | PNode::Coroutine { args: l, .. } => {
                     let items = self.tys.list(l).map_err(|_| PolyError::TyList(l))?;
                     for &child in items {
-                        self.stack.push((child, WalkCtx::Concrete));
+                        self.stack.push((child, WalkCtx::Concrete, false));
                     }
                 }
                 PNode::ExProj { args, term, .. } => {
                     let items = self.tys.list(args).map_err(|_| PolyError::TyList(args))?;
                     for &child in items {
-                        self.stack.push((child, WalkCtx::Concrete));
+                        self.stack.push((child, WalkCtx::Concrete, false));
                     }
-                    self.stack.push((term, WalkCtx::Concrete));
+                    self.stack.push((term, WalkCtx::Concrete, false));
                 }
                 PNode::Future(_, a, b) => {
-                    self.stack.push((a, WalkCtx::Concrete));
-                    self.stack.push((b, WalkCtx::Concrete));
+                    self.stack.push((a, WalkCtx::Concrete, false));
+                    self.stack.push((b, WalkCtx::Concrete, false));
                 }
                 PNode::Infer | PNode::Error => {}
             }
@@ -7639,10 +6486,10 @@ fn witness_enum_is_single_payload(
 ) -> bool {
     payloads.iter().filter(|&&payload| match payload {
         WitnessEnumPayload::Empty => true,
-        WitnessEnumPayload::Parameter(i) => args.get(i as usize).is_some_and(|&arg| match tys.node(arg) {
-            Ok(PNode::Tuple(List::EMPTY)) => true,
-            Ok(PNode::Adt(k, List::EMPTY)) => facts.witness_trivial_zst(k),
-            _ => false,
+        WitnessEnumPayload::Parameter(i) => args.get(i as usize).is_some_and(|&arg| {
+            let node = tys.node(arg);
+            matches!(node, Ok(PNode::Tuple(List::EMPTY)))
+                || matches!(node, Ok(PNode::Adt(k, List::EMPTY)) if facts.witness_trivial_zst(k))
         }),
         WitnessEnumPayload::Concrete => false,
     }).count() == 1
@@ -7657,23 +6504,19 @@ fn witness_layout_arguments(
     strip_ptr: bool,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     for &arg in cx.tys.list(args).map_err(|_| PolyError::TyList(args))? {
-        let target = if strip_ptr {
-            match cx.tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
-                PNode::Ptr(_, p) | PNode::Ref(_, p) => p,
-                _ => arg,
-            }
+        let mut target = arg;
+        let mut node = cx.tys.node(arg).map_err(|_| PolyError::Ty(arg))?;
+        if strip_ptr && let PNode::Ptr(_, p) | PNode::Ref(_, p) = node {
+            target = p;
+            node = cx.tys.node(p).map_err(|_| PolyError::Ty(p))?;
+        }
+        let supported = if let PNode::Adt(k, l) = node {
+            let inner = cx.tys.list(l).map_err(|_| PolyError::TyList(l))?;
+            cx.facts.witness_enum(k).is_some_and(|payloads| {
+                allow_multi || witness_enum_is_single_payload(cx.tys, inner, payloads, cx.facts)
+            })
         } else {
-            arg
-        };
-        let supported = match cx.tys.node(target).map_err(|_| PolyError::Ty(target))? {
-            PNode::Param(_) => true,
-            PNode::Adt(k, l) => {
-                let inner = cx.tys.list(l).map_err(|_| PolyError::TyList(l))?;
-                cx.facts.witness_enum(k).is_some_and(|payloads| {
-                    allow_multi || witness_enum_is_single_payload(cx.tys, inner, payloads, cx.facts)
-                })
-            }
-            _ => false,
+            matches!(node, PNode::Param(_))
         };
         let ctx = if supported { WalkCtx::ByValue } else { WalkCtx::Concrete };
         cx.walk_ty(target, ctx, ParamUse::SIZE_ALIGN | ParamUse::WITNESS_REF, ParamUse::UNANALYZED_CALLEE)?;
@@ -7749,22 +6592,19 @@ fn mark_compound_embedded_params(
                                 payloads_ok = false;
                                 break;
                             };
-                            match tys.node(arg).map_err(|_| PolyError::Ty(arg))? {
-                                PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..) => {
-                                    payloads_ok = false;
-                                    break;
-                                }
-                                PNode::Adt(ak, _) if facts.witness_uninhabited_adt(ak) => {
-                                    payloads_ok = false;
-                                    break;
-                                }
-                                _ => {}
+                            let ty = tys.node(arg).map_err(|_| PolyError::Ty(arg))?;
+                            if matches!(ty, PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..))
+                                || matches!(ty, PNode::Adt(ak, _) if facts.witness_uninhabited_adt(ak))
+                            {
+                                payloads_ok = false;
+                                break;
                             }
                         }
                     }
                     if payloads_ok {
                         for (i, &arg) in args.iter().enumerate() {
-                            if payloads.contains(&WitnessEnumPayload::Parameter(i as u32)) {
+                            let payload = WitnessEnumPayload::Parameter(i as u32);
+                            if payloads[0] == payload || payloads[1] == payload {
                                 if let Ok(PNode::Param(p)) = tys.node(arg)
                                     && let Some(slot) = local_use.get_mut(p as usize)
                                 {
@@ -7917,11 +6757,9 @@ pub fn analyze_witness_plan<'a>(
                 record_edges: false,
             };
             for &inp in sig.inputs {
-                sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                sig_cx.walk_drop_ty(inp)?;
+                sig_cx.walk_value(inp)?;
             }
-            sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            sig_cx.walk_drop_ty(sig.output)?;
+            sig_cx.walk_value(sig.output)?;
         }
 
         // Collect direct `Expr::Call { callee, .. }` `(call_expr, callee_expr)` pairs so `FnDef`
@@ -7929,27 +6767,24 @@ pub fn analyze_witness_plan<'a>(
         // rather than treated as escaped fn-item values, while keeping each call's own `ExprId`
         // so its argument and return types are also checked for witness ABI crossings.
         let mut direct_calls: AVec<'_, (blaze_typeck::ExprId, blaze_typeck::ExprId)> = Vec::new_in(alloc);
-        let mut direct_call_callees: AVec<'_, u32> = Vec::new_in(alloc);
+        let mut direct_call_callees = Covariant::new(CapVec::new(), alloc);
+        direct_call_callees.resize(checked.expr_ty.len(), false);
         for (idx, &expr) in view.exprs.iter().enumerate() {
             if let blaze_typeck::Expr::Call { callee, .. } = expr {
                 let idx_u32 = u32::try_from(idx).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
                 direct_calls.push((blaze_typeck::ExprId(idx_u32), callee));
-                direct_call_callees.push(callee.0);
+                if let Some(slot) = direct_call_callees.get_mut(callee.ix()) {
+                    *slot = true;
+                }
             }
         }
-        direct_call_callees.sort_unstable();
-        direct_call_callees.dedup();
 
         // 2. Walk locals, patterns, and non-callee expression types.
-        for &ty in checked.local_ty.iter() {
-            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
-        }
-        for &ty in checked.pat_ty.iter() {
+        for &ty in checked.local_ty.iter().chain(checked.pat_ty.iter()) {
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-            let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
-            if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+            if direct_call_callees[idx] && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
                 continue;
             }
             mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
@@ -7967,194 +6802,7 @@ pub fn analyze_witness_plan<'a>(
             record_edges: false,
         };
 
-        for &ty in checked.local_ty.iter() {
-            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            cx.walk_drop_ty(ty)?;
-        }
-        for &ty in checked.pat_ty.iter() {
-            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            cx.walk_drop_ty(ty)?;
-        }
-        for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-            let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
-            if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
-                continue;
-            }
-            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            cx.walk_drop_ty(ty)?;
-        }
-
-        // 3. Walk HIR expressions for value ops, casts, indexing, repeats, non-FnDef calls.
-        for (idx, &expr) in view.exprs.iter().enumerate() {
-            let expr_ty = checked.expr_ty.get(idx).copied();
-            match expr {
-                blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
-                    if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
-                        let is_ptr_cmp = matches!(
-                            op,
-                            blaze_typeck::BinOp::Eq
-                                | blaze_typeck::BinOp::Ne
-                                | blaze_typeck::BinOp::Lt
-                                | blaze_typeck::BinOp::Le
-                                | blaze_typeck::BinOp::Gt
-                                | blaze_typeck::BinOp::Ge
-                        ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
-                        if is_ptr_cmp {
-                            if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
-                                cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
-                            }
-                        } else {
-                            cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        }
-                    }
-                }
-                blaze_typeck::Expr::Unary { op, operand } => {
-                    if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
-                        match op {
-                            blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
-                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                            }
-                            blaze_typeck::UnOp::Deref => {
-                                if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
-                                    cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                blaze_typeck::Expr::Cast { operand, .. } => {
-                    let src_ty = checked.expr_ty.get(operand.ix()).copied();
-                    let is_ptr_or_addr = |t: PTy| {
-                        matches!(
-                            checked_tys.node(t),
-                            Ok(PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Uint(UintTy::Usize) | PNode::Int(IntTy::Isize))
-                        )
-                    };
-                    if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
-                        if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
-                            cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        } else {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                            cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        }
-                    }
-                }
-                blaze_typeck::Expr::Index { base, .. } => {
-                    if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
-                        match checked_tys.node(base_ty) {
-                            Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
-                                cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-                            }
-                            _ => {
-                                cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                            }
-                        }
-                    }
-                }
-                blaze_typeck::Expr::Repeat { len, .. } => {
-                    if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
-                        cx.mark_param(p, ParamUse::CONST_PARAM)?;
-                    } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
-                        cx.mark_all_params(ParamUse::CONST_PARAM);
-                    }
-                }
-                blaze_typeck::Expr::Call { callee, args } => {
-                    if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
-                        && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
-                    {
-                        cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        if let Some(ret_ty) = expr_ty {
-                            cx.walk_ty(ret_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
-                            for &arg in arg_exprs {
-                                if let Some(&arg_ty) = checked.expr_ty.get(arg.ix()) {
-                                    cx.walk_ty(arg_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, `Deref -> Borrow`).
-        {
-            let adj_exprs = checked.adjusts.column::<0>();
-            let adj_kinds = checked.adjusts.column::<1>();
-            let adj_tys = checked.adjusts.column::<2>();
-            for row in 0..checked.adjusts.len() {
-                let e = adj_exprs[row];
-                let kind = adj_kinds[row];
-                let dst = adj_tys[row];
-                match kind {
-                    blaze_typeck::AdjustKind::Unsize => {
-                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                        }
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
-                    }
-                    blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
-                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                        }
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                    }
-                    blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
-                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    blaze_typeck::AdjustKind::Deref { overloaded: None } => {
-                        let mut scan = row + 1;
-                        while scan < checked.adjusts.len()
-                            && adj_exprs[scan] == e
-                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
-                        {
-                            scan += 1;
-                        }
-                        let followed_by_borrow = scan < checked.adjusts.len()
-                            && adj_exprs[scan] == e
-                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
-                        if followed_by_borrow {
-                            cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-                        } else {
-                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                    }
-                    blaze_typeck::AdjustKind::NeverToAny
-                    | blaze_typeck::AdjustKind::Borrow { .. }
-                    | blaze_typeck::AdjustKind::UnsafeFnPointer
-                    | blaze_typeck::AdjustKind::MutToConstPointer
-                    | blaze_typeck::AdjustKind::UnionInject { .. }
-                    | blaze_typeck::AdjustKind::UnionWiden
-                    | blaze_typeck::AdjustKind::RecordProject
-                    | blaze_typeck::AdjustKind::UniformityWiden => {
-                        cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                }
-            }
-        }
-
-        // 5. Associated-type projections (`proj.name.is_some()`) force Concrete because the projected
-        //    type can vary per concrete instantiation; plain trait-bound checks (`proj.name.is_none()`)
-        //    are validated by the callee walk below.
-        for proj in checked.selected.iter() {
-            if proj.name.is_some() {
-                cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-            }
-        }
-
-        // 6. Generic const arguments force Concrete.
-        for &list in checked.const_args.column::<1>() {
-            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-        }
-        for &list in checked.pat_const_args.column::<1>() {
-            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-        }
+        cx.walk_body(view, checked, Some(direct_call_callees.as_slice()))?;
 
         // Helper: marks every concrete value argument and return type of call expression
         // `call_expr` as `Concrete` (skipping the receiver when `skip_receiver` is `true` for a
@@ -8169,14 +6817,15 @@ pub fn analyze_witness_plan<'a>(
             with alloc = alloc {
                 let adj_exprs = checked.adjusts.column::<0>();
                 let adj_tys = checked.adjusts.column::<2>();
-                let mut mark_expr_concrete = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>, e: blaze_typeck::ExprId| -> Result<(), PolyError> {
+                let mark_expr_concrete = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>, e: blaze_typeck::ExprId| -> Result<(), PolyError> {
                     if let Some(&ty) = checked.expr_ty.get(e.ix()) {
                         cx.walk_ty(ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
-                    for (&ae, &adj_ty) in adj_exprs.iter().zip(adj_tys.iter()) {
-                        if ae == e {
-                            cx.walk_ty(adj_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        }
+                    // Typeck writeback sorts adjustments by expression.
+                    let first = adj_exprs.partition_point(|id| *id < e);
+                    let end = adj_exprs.partition_point(|id| *id <= e);
+                    for &adj_ty in &adj_tys[first..end] {
+                        cx.walk_ty(adj_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
                     Ok(())
                 };
@@ -8187,58 +6836,36 @@ pub fn analyze_witness_plan<'a>(
                 let Some(&expr) = view.exprs.get(call_expr.ix()) else {
                     return Ok(());
                 };
-                match expr {
-                    blaze_typeck::Expr::Call { callee, args } => {
-                        let arg_exprs = view.expr_lists.get(args.range()).unwrap_or(&[]);
-                        if overloaded_call {
-                            if !skip_receiver {
-                                mark_expr_concrete(cx, callee)?;
-                            }
-                            for &arg in arg_exprs {
-                                mark_expr_concrete(cx, arg)?;
-                            }
-                        } else {
-                            let start = usize::from(skip_receiver);
-                            for &arg in arg_exprs.iter().skip(start) {
-                                mark_expr_concrete(cx, arg)?;
-                            }
+                use blaze_typeck::Expr;
+                if let Expr::Call { callee, args } | Expr::MethodCall { receiver: callee, args, .. } = expr {
+                    let separate_receiver = overloaded_call || matches!(expr, Expr::MethodCall { .. });
+                    if separate_receiver && !skip_receiver {
+                        mark_expr_concrete(cx, callee)?;
+                    }
+                    if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
+                        let start = usize::from(!separate_receiver && skip_receiver);
+                        for &arg in arg_exprs.iter().skip(start) {
+                            mark_expr_concrete(cx, arg)?;
                         }
                     }
-                    blaze_typeck::Expr::MethodCall { receiver, args, .. } => {
-                        if !skip_receiver {
-                            mark_expr_concrete(cx, receiver)?;
-                        }
-                        if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
-                            for &arg in arg_exprs {
-                                mark_expr_concrete(cx, arg)?;
-                            }
-                        }
+                } else if let Expr::Binary { lhs, rhs, .. } | Expr::AssignOp { lhs, rhs, .. }
+                    | Expr::Index { base: lhs, index: rhs } = expr
+                {
+                    if !skip_receiver {
+                        mark_expr_concrete(cx, lhs)?;
                     }
-                    blaze_typeck::Expr::Binary { lhs, rhs, .. }
-                    | blaze_typeck::Expr::AssignOp { lhs, rhs, .. } => {
-                        if !skip_receiver {
-                            mark_expr_concrete(cx, lhs)?;
-                        }
-                        mark_expr_concrete(cx, rhs)?;
-                    }
-                    blaze_typeck::Expr::Unary { operand, .. } => {
-                        if !skip_receiver {
-                            mark_expr_concrete(cx, operand)?;
-                        }
-                    }
-                    blaze_typeck::Expr::Index { base, index } => {
-                        if !skip_receiver {
-                            mark_expr_concrete(cx, base)?;
-                        }
-                        mark_expr_concrete(cx, index)?;
-                    }
-                    _ => {}
+                    mark_expr_concrete(cx, rhs)?;
+                } else if !skip_receiver && let Expr::Unary { operand, .. } = expr {
+                    mark_expr_concrete(cx, operand)?;
                 }
                 Ok(())
             }
         };
 
-        // 7. Classify every callee (`checked.callees` + direct `Expr::Call` `FnDef`s).
+        // Index by the checked table's immutable argument slices. Keep output
+        // rows in encounter order, including traits consulted for discarded bounds.
+        let mut seen_traits = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+        let mut bound_index = Covariant::new(blaze_hash::cap::Map::<(u32, ItemKey, &[PTy]), usize>::new(), alloc);
         let mut visit_witness_callee = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
                                         call_expr: blaze_typeck::ExprId,
                                         overloaded_call: bool,
@@ -8254,20 +6881,23 @@ pub fn analyze_witness_plan<'a>(
                     return witness_layout_arguments(cx, arg_list, allow_multi, false);
                 }
                 if let Some(which) = facts.intrinsic_which(callee_item) {
-                    return match which {
-                        Which::Offset | Which::ArithOffset => witness_layout_arguments(cx, arg_list, false, true),
+                    if matches!(which, Which::Offset | Which::ArithOffset) {
+                        return witness_layout_arguments(cx, arg_list, false, true);
+                    }
+                    if matches!(which,
                         Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal
                         | Which::Copy | Which::CopyNonoverlapping | Which::WriteBytes
                         | Which::ReadViaCopy | Which::WriteViaMove
                         | Which::PtrOffsetFrom | Which::PtrOffsetFromUnsigned
                         | Which::VolatileCopyMemory | Which::VolatileCopyNonoverlappingMemory
-                        | Which::VolatileSetMemory => witness_layout_arguments(cx, arg_list, false, false),
-                        Which::Forget => witness_layout_arguments(cx, arg_list, true, false),
-                        _ if IntrinsicClass::of(which) == IntrinsicClass::LayoutOnly => {
-                            cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)
-                        }
-                        _ => cx.visit_callee_item(callee_item, arg_list),
-                    };
+                        | Which::VolatileSetMemory | Which::Forget
+                    ) {
+                        return witness_layout_arguments(cx, arg_list, matches!(which, Which::Forget), false);
+                    }
+                    if IntrinsicClass::of(which) == IntrinsicClass::LayoutOnly {
+                        return cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP);
+                    }
+                    return cx.visit_callee_item(callee_item, arg_list);
                 }
                 if facts.witness_constructor(callee_item) {
                     return Ok(());
@@ -8298,18 +6928,15 @@ pub fn analyze_witness_plan<'a>(
                             && slot < 64
                         {
                             let slot_bit = 1u64 << slot;
-                            if !consulted_traits.contains(&trait_key) {
+                            if seen_traits.insert(trait_key) {
                                 consulted_traits.push(trait_key);
                             }
                             let tail = &items[1..];
-                            if let Some(existing) = raw_bounds.iter_mut().find(|b| {
-                                b.param_index == p
-                                    && b.trait_ == trait_key
-                                    && b.args_len as usize == tail.len()
-                                    && &bound_arg_tys[b.args_start as usize..(b.args_start + b.args_len) as usize] == tail
-                            }) {
-                                existing.slot_mask |= slot_bit;
+                            let key = (p, trait_key, tail);
+                            if let Some(&index) = bound_index.get().0.get(&key) {
+                                raw_bounds[index].slot_mask |= slot_bit;
                             } else {
+                                let _ = bound_index.insert(key, raw_bounds.len());
                                 let start = bound_arg_tys.len() as u32;
                                 bound_arg_tys.extend_from_slice(tail);
                                 raw_bounds.push(WitnessBoundSpec {
@@ -8370,17 +6997,17 @@ pub fn analyze_witness_plan<'a>(
         return Ok(None);
     }
 
-    let mut bounds: AVec<'a, WitnessBoundSpec> = Vec::with_capacity_in(raw_bounds.len(), alloc);
-    for &b in raw_bounds.iter() {
-        if matches!(
-            levels.get(b.param_index as usize).copied(),
-            Some(CanonLevel::WitnessRef | CanonLevel::WitnessByVal)
-        ) {
-            bounds.push(b);
-        }
-    }
+    let mut bounds = raw_bounds;
+    let mut has_bound: AVec<'_, bool> = Vec::with_capacity_in(levels.len(), alloc);
+    has_bound.resize(levels.len(), false);
+    bounds.retain(|b| {
+        let p = b.param_index as usize;
+        let keep = matches!(levels[p], CanonLevel::WitnessRef | CanonLevel::WitnessByVal);
+        has_bound[p] = keep;
+        keep
+    });
     for (param_index, &level) in levels.iter().enumerate() {
-        if level == CanonLevel::WitnessByVal && !bounds.iter().any(|b| b.param_index as usize == param_index) {
+        if level == CanonLevel::WitnessByVal && !has_bound[param_index] {
             bounds.push(WitnessBoundSpec {
                 param_index: param_index as u32,
                 trait_: blaze_build::vtable::WITNESS_LAYOUT_PRINCIPAL,
@@ -8523,7 +7150,7 @@ fn sym_slot(s: Symbol, mask: usize) -> usize {
 #[derive(Clone, Copy)]
 struct ForestFrame {
     ty: PTy,
-    node: PNode,
+    head_at: usize,
     kids_at: u32,
     kids_len: u32,
     done_at: u32,
@@ -8540,54 +7167,48 @@ fn encode_ground_forest(
     let base = out.len();
 
     let mut spans = Covariant::new(CapVec::new(), alloc);
-    let mut by_bytes = Covariant::new(CapVec::new(), alloc);
-    let mut memo = Covariant::new(CapVec::new(), alloc);
-    let mut by_ty = Covariant::new(CapVec::new(), alloc);
+    let mut by_bytes = Covariant::new(blaze_hash::cap::Map::new(), alloc);
+    let mut memo = Covariant::new(blaze_hash::cap::Map::<PTy, u32>::new(), alloc);
+    // Pending heads stack in the same buffer. Closing a child restores its parent's bytes.
     let mut node_buf = Covariant::new(CapVec::new(), alloc);
     let mut frames = Covariant::new(CapVec::new(), alloc);
     let mut kids = Covariant::new(CapVec::new(), alloc);
-    let mut done = Covariant::new(CapVec::new(), alloc);
-    let mut refs = Covariant::new(CapVec::with_capacity(top.len()), alloc);
+    // Each completed subtree leaves one ID. Completed roots stay below the active frames.
+    let mut done = Covariant::new(CapVec::with_capacity(top.len()), alloc);
 
     for &root in top {
-        if let Some(existing) = lookup_memo(&memo, &by_ty, root) {
-            refs.push(existing);
+        if let Some(&existing) = memo.get().0.get(&root) {
+            done.push(existing);
             continue;
         }
         open_forest_node(root, ground, &mut node_buf, &mut frames, &mut kids, &done)?;
-        let mut last = 0u32;
         while let Some(&f) = frames.last() {
             let have = done.len() - f.done_at as usize;
             if have < f.kids_len as usize {
                 let child = kids[f.kids_at as usize + have];
-                match lookup_memo(&memo, &by_ty, child) {
-                    Some(id) => done.push(id),
+                match memo.get().0.get(&child) {
+                    Some(&id) => done.push(id),
                     None => open_forest_node(child, ground, &mut node_buf, &mut frames, &mut kids, &done)?,
                 }
                 continue;
             }
-            node_buf.clear();
-            encode_pnode_head(f.node, &mut node_buf)?;
             node_buf.extend_from_slice(&f.kids_len.to_le_bytes());
             for i in f.done_at as usize..done.len() {
                 node_buf.extend_from_slice(&done[i].to_le_bytes());
             }
-            let id = write_forest_node(&mut spans, &mut by_bytes, node_buf.as_slice(), out, base)?;
-            insert_memo(&mut memo, &mut by_ty, f.ty, id);
+            let id = write_forest_node(&mut spans, &mut by_bytes, &node_buf[f.head_at..], out, base)?;
+            memo.insert(f.ty, id);
+            node_buf.truncate(f.head_at);
             kids.truncate(f.kids_at as usize);
             done.truncate(f.done_at as usize);
+            done.push(id);
             frames.pop();
-            if !frames.is_empty() {
-                done.push(id);
-            }
-            last = id;
         }
-        refs.push(last);
     }
 
     let count = spans.len() as u32;
     out[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
-    for &r in refs.iter() {
+    for &r in done.iter() {
         out.append(&r.to_le_bytes(), alloc);
     }
     Ok(())
@@ -8602,14 +7223,14 @@ fn open_forest_node(
     done: &CapVec<u32>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     let node = ground.node(ty).map_err(|_| PolyError::NotGround { what: "a type past the ground table" })?;
-    node_buf.clear();
-    encode_pnode_head(node, node_buf)?;
+    let head_at = node_buf.len();
+    encode_pnode_head(node, node_buf, true)?;
     let kids_at = kids.len();
     ground.children_of(node, &mut TypeChildren(kids, alloc)).map_err(|_| PolyError::NotGround { what: "a type's list past the ground table" })?;
     let kids_len = kids.len() - kids_at;
     frames.push(ForestFrame {
         ty,
-        node,
+        head_at,
         kids_at: kids_at as u32,
         kids_len: kids_len as u32,
         done_at: done.len() as u32,
@@ -8617,7 +7238,8 @@ fn open_forest_node(
     Ok(())
 }
 
-fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>) -> Result<(), PolyError> using alloc: Alloc<'_> {
+/// Signatures and concrete forests share scalar tag bytes. Only signatures admit unresolved nodes.
+fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>, ground: bool) -> Result<(), PolyError> using alloc: Alloc<'_> {
     match node {
         PNode::Bool => out.push(0),
         PNode::Char => out.push(1),
@@ -8628,7 +7250,8 @@ fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>) -> Result<(), PolyError>
         PNode::Never => out.push(6),
         PNode::Tuple(_) => out.push(7),
         PNode::Ref(m, _) => out.extend_from_slice(&[8, m as u8]),
-        PNode::OutRef(_) => out.push(27),
+        // Ground forests reserve 27 for OutRef. Signature streams use 27 for Param.
+        PNode::OutRef(_) => out.push(if ground { 27 } else { 33 }),
         PNode::Ptr(m, _) => out.extend_from_slice(&[9, m as u8]),
         PNode::Array(..) => out.push(10),
         PNode::Slice(_) => out.push(11),
@@ -8679,128 +7302,69 @@ fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>) -> Result<(), PolyError>
             out.extend_from_slice(&s.0.to_le_bytes());
         }
         PNode::Union(_) => out.push(26),
-        PNode::Future(..) => return Err(PolyError::NotGround { what: "async block future" }),
-        PNode::Param(_) => return Err(PolyError::NotGround { what: "generic type parameter" }),
-        PNode::ConstParam(_) => return Err(PolyError::NotGround { what: "const generic parameter" }),
-        PNode::Alias { .. } => return Err(PolyError::NotGround { what: "unnormalized projection" }),
-        PNode::Opaque(..) => return Err(PolyError::NotGround { what: "opaque type" }),
-        PNode::Infer => return Err(PolyError::NotGround { what: "inference hole" }),
-        PNode::Error => return Err(PolyError::NotGround { what: "error type" }),
+        PNode::Future(..) if ground => return Err(PolyError::NotGround { what: "async block future" }),
+        PNode::Param(_) if ground => return Err(PolyError::NotGround { what: "generic type parameter" }),
+        PNode::ConstParam(_) if ground => return Err(PolyError::NotGround { what: "const generic parameter" }),
+        PNode::Alias { .. } if ground => return Err(PolyError::NotGround { what: "unnormalized projection" }),
+        PNode::Opaque(..) if ground => return Err(PolyError::NotGround { what: "opaque type" }),
+        PNode::Infer if ground => return Err(PolyError::NotGround { what: "inference hole" }),
+        PNode::Error if ground => return Err(PolyError::NotGround { what: "error type" }),
+        PNode::Future(expr, ..) => {
+            out.push(22);
+            out.extend_from_slice(&expr.0.to_le_bytes());
+        }
+        PNode::Param(i) => {
+            out.push(27);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        PNode::ConstParam(i) => {
+            out.push(28);
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        PNode::Alias { trait_, name, .. } => {
+            out.push(29);
+            out.extend_from_slice(&trait_.0.to_le_bytes());
+            out.extend_from_slice(&name.0.to_le_bytes());
+        }
+        PNode::Opaque(k, _) => {
+            out.push(30);
+            out.extend_from_slice(&k.0.to_le_bytes());
+        }
+        PNode::Infer => out.push(31),
+        PNode::Error => out.push(32),
     }
     Ok(())
 }
 
-#[inline]
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-#[inline]
-fn pty_hash(t: PTy) -> u64 {
-    u64::from(t.0).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
-
-#[inline]
-fn hash_slot(h: u64, len: usize) -> usize {
-    ((h ^ (h >> 31)) as usize) & (len - 1)
-}
-
-fn ensure_slots(slots: &mut CapVec<u32>, rows: usize, hash_of: impl Fn(usize) -> u64) using alloc: Alloc<'_> {
-    if (rows + 1) * 2 <= slots.len() {
-        return;
-    }
-    let mut len = slots.len().max(16);
-    while (rows + 1) * 2 > len {
-        len *= 2;
-    }
-    slots.clear();
-    slots.resize(len, 0);
-    let mask = len - 1;
-    for row in 0..rows {
-        let mut at = hash_slot(hash_of(row), len);
-        while slots[at] != 0 {
-            at = (at + 1) & mask;
-        }
-        slots[at] = row as u32 + 1;
-    }
-}
-
-fn lookup_memo(memo: &[(PTy, u32)], by_ty: &[u32], ty: PTy) -> Option<u32> {
-    if by_ty.is_empty() {
-        return None;
-    }
-    let mask = by_ty.len() - 1;
-    let mut at = hash_slot(pty_hash(ty), by_ty.len());
-    loop {
-        match by_ty[at] {
-            0 => return None,
-            n if memo[n as usize - 1].0 == ty => return Some(memo[n as usize - 1].1),
-            _ => at = (at + 1) & mask,
-        }
-    }
-}
-
-fn insert_memo(memo: &mut CapVec<(PTy, u32)>, by_ty: &mut CapVec<u32>, ty: PTy, id: u32) using alloc: Alloc<'_> {
-    ensure_slots(by_ty, memo.len(), |row| pty_hash(memo[row].0));
-    let mask = by_ty.len() - 1;
-    let mut at = hash_slot(pty_hash(ty), by_ty.len());
-    loop {
-        match by_ty[at] {
-            0 => {
-                by_ty[at] = memo.len() as u32 + 1;
-                memo.push((ty, id));
-                return;
-            }
-            n if memo[n as usize - 1].0 == ty => return,
-            _ => at = (at + 1) & mask,
-        }
-    }
-}
-
 fn write_forest_node(
-    spans: &mut CapVec<(u32, u32)>,
-    by_bytes: &mut CapVec<u32>,
+    spans: &mut CapVec<(u32, u32, u32)>,
+    by_bytes: &mut blaze_hash::cap::Map<u64, u32>,
     node_bytes: &[u8],
     #[blaze::consumes] out: &mut impl CanonicalBytes,
     base: usize,
 ) -> Result<u32, PolyError> using alloc: Alloc<'_> {
-    let found = {
-        let written = &out[base..];
-        let rows = spans.as_slice();
-        let at = move |row: usize| {
-            let (s, l) = rows[row];
-            &written[s as usize..(s + l) as usize]
-        };
-        ensure_slots(by_bytes, rows.len(), |row| fnv1a(at(row)));
-        let mask = by_bytes.len() - 1;
-        let mut slot = hash_slot(fnv1a(node_bytes), by_bytes.len());
-        loop {
-            match by_bytes[slot] {
-                0 => break Err(slot),
-                n if at(n as usize - 1) == node_bytes => break Ok(n - 1),
-                _ => slot = (slot + 1) & mask,
-            }
+    // Hashes only index collision chains. Compare the complete encoded bytes for identity.
+    // Links are one-based so zero terminates a chain, while IDs on the wire start at zero.
+    let head = by_bytes.entry(blaze_hash::fnv1a_64(node_bytes)).or_insert(0);
+    let mut link = *head;
+    while link != 0 {
+        let (start, len, next) = spans[link as usize - 1];
+        let at = base + start as usize;
+        if &out[at..at + len as usize] == node_bytes {
+            return Ok(link - 1);
         }
-    };
-    match found {
-        Ok(id) => Ok(id),
-        Err(slot) => {
-            let row = spans.len();
-            let start = out.len() - base;
-            if row as u32 >= NAME_MOST_NODES || start + node_bytes.len() > NAME_MOST_BYTES {
-                return Err(PolyError::ForestTooLarge { nodes: row as u32 + 1, bytes: start + node_bytes.len() });
-            }
-            out.append(node_bytes, alloc);
-            spans.push((start as u32, node_bytes.len() as u32));
-            by_bytes[slot] = row as u32 + 1;
-            Ok(row as u32)
-        }
+        link = next;
     }
+    let row = spans.len() as u32;
+    let start = out.len() - base;
+    let bytes = start + node_bytes.len();
+    if row >= NAME_MOST_NODES || bytes > NAME_MOST_BYTES {
+        return Err(PolyError::ForestTooLarge { nodes: row + 1, bytes });
+    }
+    out.append(node_bytes, alloc);
+    spans.push((start as u32, node_bytes.len() as u32, *head));
+    *head = row + 1;
+    Ok(row)
 }
 
 // ---------------------------------------------------------------------------
@@ -9935,10 +8499,11 @@ mod tests {
 
         // Second PortableTys with extra noise nodes so Param(0) gets a different PTy index.
         let mut t2 = PortableTys::new_in(alloc);
-        let _ = t2.intern(PNode::Bool).unwrap();
+        let b = t2.intern(PNode::Bool).unwrap();
         let _ = t2.intern(PNode::Char).unwrap();
         let p0_b = t2.intern(PNode::Param(0)).unwrap();
         let u64_b = t2.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let out = t2.intern(PNode::OutRef(b)).unwrap();
         assert_ne!(p0_a, p0_b);
         let sig_b = blaze_typeck::FnSig {
             types: t2.view(),
@@ -9974,6 +8539,15 @@ mod tests {
         assert_ne!(d1, d_abi_edit, "ABI edit must change digest");
         assert_ne!(d1, d_impl_hdr, "enclosing impl header must change digest");
         assert_ne!(d_impl_hdr, d_impl_hdr_bound, "impl header bound edit must invalidate digest (Rule 21)");
+
+        // Under domain 4, both Param(0) and the sequence (&out bool, bool, bool, bool)
+        // emitted [27, 0, 0, 0, 0]. Swapping them preserved the root count and all bytes.
+        let left = blaze_typeck::FnSig { inputs: &[out, b, b, b, p0_b], ..sig_b };
+        let right = blaze_typeck::FnSig { inputs: &[p0_b, out, b, b, b], ..sig_b };
+        assert_ne!(
+            poly_body_text_digest("f", None, &left, blaze_build::Abi::Rust, alloc).unwrap(),
+            poly_body_text_digest("f", None, &right, blaze_build::Abi::Rust, alloc).unwrap(),
+        );
 
         // A signature type its table does not hold is refused, never digested with a sentinel
         // (the cause: remove the unheld handle and the digest comes back, as `d1` above).

@@ -12,11 +12,6 @@
 //!   `r` whose field is `*r` by shared reference (`truncate_capture_for_optimization`) is the
 //!   field's reference itself ([`Lower::place_capture_use`]); a use of a place only partly held
 //!   (`x` when `x.a` and `x.b` are the fields) is refused by name.
-//!
-//! NOT DECLARED YET (written 2026-11-21 by a write-only lane): `mod capture_places;` in lib.rs,
-//! the two `Lower` fields this file reads (`env_now`, `field_places`), the `Form::CapturePlace`
-//! variant and the call sites are the SWITCH's, one save with typeck's `ActiveEnv = Places`
-//! (the lane's report names each edit).
 
 use blaze_air::borrow::{Local, Place, Proj};
 use blaze_typeck::env_fields::{Cover, cover, use_path};
@@ -40,26 +35,37 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
     }
 
-    /// The upvar of field `k` of the closure being lowered, a PROJECTED place `f` (a whole
-    /// binding's is closure.rs `run_closure`'s): argument `Local(1 + k)` holds the place's
-    /// value (`through` none) or a reference to it, and the place the body reaches is that
-    /// local or `*local`, of the place's type. Filed in `field_places[k]`.
-    pub(crate) fn place_upvar(&mut self, closure: ExprId, k: u32, f: EnvField, through: Option<Mutbl>) -> Result<(), Refusal> {
-        let ck = self.ck;
-        let Some(pt) = f.place_ty(ck) else { return self.refuse(Form::Malformed, closure) };
+    /// Whole bindings use the pattern table when owned, or a dereferenced upvar when borrowed.
+    pub(super) fn bind_upvar(&mut self, closure: ExprId, k: u32, f: EnvField, through: Option<Mutbl>) -> Result<(), Refusal> {
+        if !f.is_whole() {
+            return self.place_upvar(closure, k, f, through);
+        }
+        let p = f.base;
+        let Some(&pt) = self.ck.local_ty.get(p.ix()) else { return self.refuse_pat(Form::Malformed, p) };
         let l = Local(1 + k);
-        let place = match through {
-            None => {
-                self.new_local_with(TyD::of(pt), true, Some(l), closure)?;
-                self.place_of(l)
-            }
-            Some(m) => {
-                let rt = TyD { wrap: Some(m), ty: pt };
-                self.new_local_with(rt, true, Some(l), closure)?;
-                let at = self.place_of(l);
-                self.project(at, rt, Proj::Deref, TyD::of(pt), false, closure)?
-            }
-        };
+        let place = self.upvar_local(closure, l, TyD { wrap: through, ty: pt })?;
+        if through.is_some() {
+            self.upvar_places.entry(p).or_insert((place, TyD::of(pt)));
+        } else if !self.set_pat_local(p, l.0) {
+            return self.refuse_pat(Form::Malformed, p);
+        }
+        Ok(())
+    }
+
+    fn upvar_local(&mut self, closure: ExprId, l: Local, ty: TyD) -> Result<Place, Refusal> {
+        self.new_local_with(ty, true, Some(l), closure)?;
+        let at = self.place_of(l);
+        if ty.wrap.is_some() {
+            self.project(at, ty, Proj::Deref, TyD::of(ty.ty), false, closure)
+        } else {
+            Ok(at)
+        }
+    }
+
+    /// Projected captures live in the field table, indexed by environment position.
+    pub(crate) fn place_upvar(&mut self, closure: ExprId, k: u32, f: EnvField, through: Option<Mutbl>) -> Result<(), Refusal> {
+        let Some(pt) = f.place_ty(self.ck) else { return self.refuse(Form::Malformed, closure) };
+        let place = self.upvar_local(closure, Local(1 + k), TyD { wrap: through, ty: pt })?;
         while self.field_places.len() < k as usize {
             // Whole-binding fields before this one reach their place through `upvar_places`;
             // their slot here is never read (`place_capture_use` matches projected fields only).
@@ -77,7 +83,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// the field's own place on its way down; a root held whole; no captured root), a refusal by
     /// name when only parts of the place are held.
     pub(crate) fn place_capture_use(&mut self, e: ExprId) -> Result<Option<u32>, Refusal> {
-        if !self.env_now.iter().any(|f| !f.is_whole()) {
+        if self.field_places.is_empty() {
             return Ok(None);
         }
         let path = match use_path(self.body, self.ck, e, 0) {
@@ -104,7 +110,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                             break;
                         }
                     }
-                    _ => break,
+                    AdjustKind::NeverToAny | AdjustKind::Borrow { .. } | AdjustKind::ReifyFnPointer
+                    | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer | AdjustKind::MutToConstPointer
+                    | AdjustKind::Unsize | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
+                    | AdjustKind::RecordProject | AdjustKind::UniformityWiden => break,
                 }
                 before = target;
             }
@@ -139,7 +148,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                         self.push_place(at, TyD { wrap: Some(m), ty: ty.ty });
                         return Ok(Some(skip));
                     }
-                    _ => return self.refuse(Form::CapturePlace, e),
+                    Some((_, _, None)) | None => return self.refuse(Form::CapturePlace, e),
                 },
                 Cover::Above => continue,
                 Cover::NotCaptured => return self.refuse(Form::CapturePlace, e),
@@ -203,10 +212,14 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     if ty.wrap.is_some() {
                         self.project(at, ty, Proj::Deref, child, false, e)?
                     } else {
-                        match self.node(ty.ty, e)? {
-                            PNode::Ref(..) | PNode::Ptr(..) => self.project(at, ty, Proj::Deref, child, false, e)?,
-                            PNode::Adt(k, _) if self.adt_facts(k, e)?.is_box => self.project(at, ty, Proj::DerefBox, child, false, e)?,
-                            _ => return self.refuse(Form::Malformed, e),
+                        let node = self.node(ty.ty, e)?;
+                        if let PNode::Ref(..) | PNode::Ptr(..) = node {
+                            self.project(at, ty, Proj::Deref, child, false, e)?
+                        } else if let PNode::Adt(k, _) = node
+                            && self.adt_facts(k, e)?.is_box {
+                            self.project(at, ty, Proj::DerefBox, child, false, e)?
+                        } else {
+                            return self.refuse(Form::Malformed, e)
                         }
                     }
                 }
@@ -225,7 +238,14 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                             is_union = facts.union;
                             facts.drop_impl
                         }
-                        _ => return self.refuse(Form::Malformed, e),
+                        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                        | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+                        | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+                        | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                        | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+                        | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                        | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+                        | PNode::Foreign(..) => return self.refuse(Form::Malformed, e),
                     };
                     let proj = if is_union {
                         Proj::Subslice { from: field, to: field, from_end: false }

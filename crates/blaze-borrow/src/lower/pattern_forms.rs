@@ -92,52 +92,42 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// temporaries in a destructuring assignment `(a, b) = expr`) are never aliased.
     pub(crate) fn first_binds(&self, root: PatId, out: &mut Vec<(PatId, PatId), A>) -> Result<(), Refusal> {
         let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        let mut subs: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
+        let mut firsts: blaze_own::BTreeMap<Name, PatId, A> = blaze_own::BTreeMap::new_in(self.alloc);
+        // Pending siblings below this depth are outside the outermost or-pattern.
+        let mut outside = None;
         let mut steps = 0usize;
+        let mut or_steps = 0usize;
+        todo.push(root);
         while let Some(q) = todo.pop() {
-            steps += 1;
-            if steps > self.body.pats.len() + 1 {
-                return self.refuse_pat(Form::Bound, root);
-            }
-            let pat = match self.body.pats.get(q.ix()) {
-                Some(x) => *x,
-                None => return self.refuse_pat(Form::Malformed, q),
-            };
-            if matches!(pat, Pat::Or { .. }) {
-                let mut firsts: Vec<(Name, PatId), A> = Vec::new_in(self.alloc);
-                let mut or_todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-                or_todo.push(q);
-                let mut or_steps = 0usize;
-                while let Some(oq) = or_todo.pop() {
-                    or_steps += 1;
-                    if or_steps > self.body.pats.len() + 1 {
-                        return self.refuse_pat(Form::Bound, root);
-                    }
-                    let opat = match self.body.pats.get(oq.ix()) {
-                        Some(x) => *x,
-                        None => return self.refuse_pat(Form::Malformed, oq),
-                    };
-                    if let Pat::Bind { name, .. } = opat {
-                        match firsts.iter().find(|&&(n, _)| n == name) {
-                            Some(&(_, first)) => out.push((oq, first)),
-                            None => firsts.push((name, oq)),
-                        }
-                    }
-                    subs.clear();
-                    self.sub_pats(opat, &mut subs)?;
-                    // Last first, so they pop in source order.
-                    for &s in subs.iter().rev() {
-                        or_todo.push(s);
-                    }
+            if outside.is_none() {
+                steps += 1;
+                if steps > self.body.pats.len() + 1 {
+                    return self.refuse_pat(Form::Bound, root);
                 }
-                continue;
+            } else {
+                or_steps += 1;
+                if or_steps > self.body.pats.len() + 1 {
+                    return self.refuse_pat(Form::Bound, root);
+                }
             }
-            subs.clear();
-            self.sub_pats(pat, &mut subs)?;
-            // Last first, so they pop in source order.
-            for &s in subs.iter().rev() {
-                todo.push(s);
+            let pat = self.pattern(q)?;
+            if outside.is_none() && matches!(pat, Pat::Or { .. }) {
+                outside = Some(todo.len());
+                or_steps = 1;
+            }
+            if outside.is_some() && let Pat::Bind { name, .. } = pat {
+                if let Some(&first) = firsts.get(&name) {
+                    out.push((q, first));
+                } else {
+                    firsts.insert(name, q);
+                }
+            }
+            let start = todo.len();
+            self.sub_pats(pat, &mut todo)?;
+            todo.as_mut_slice()[start..].reverse();
+            if outside == Some(todo.len()) {
+                firsts.clear();
+                outside = None;
             }
         }
         Ok(())
@@ -193,7 +183,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             return self.refuse_pat(Form::BindingMode, p);
         }
         let first = alias.iter().find(|&&(at, _)| at == p).map_or(p, |&(_, f)| f);
-        if let Some(&(_, star, prev_lt)) = self.upvar_places.iter().find(|u| u.0 == first) {
+        if let Some((star, prev_lt)) = self.upvar_places.get(&first).copied() {
             if prev_lt.ty != lt.ty && !self.same_up_to_alias(prev_lt.ty, lt.ty, root)? {
                 return self.refuse_pat(Form::OrPatternBinding, p);
             }
@@ -213,7 +203,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         self.borrow(place, ty, BorrowKind::Shared, r, root)?;
         let rp = self.place_of(r);
         let star = self.project(rp, rt, Proj::Deref, lt, false, root)?;
-        self.upvar_places.push((first, star, lt));
+        self.upvar_places.entry(first).or_insert((star, lt));
         Ok(())
     }
 
@@ -241,7 +231,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         if !any {
             return Ok(());
         }
-        let mut blocks: Vec<Block, A> = Vec::new_in(self.alloc);
+        let mut blocks: Vec<Block, A> = Vec::with_capacity_in(list.len(), self.alloc);
         for _ in list {
             blocks.push(self.b.block());
         }
@@ -277,20 +267,20 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         stack: &mut Vec<BindItem, A>,
     ) -> Result<(), Refusal> {
         let root = self.body.root;
-        let (elem, unsized_) = match (ty.wrap, self.node(ty.ty, root)?) {
-            (None, PNode::Array(t, _)) => (t, false),
-            (None, PNode::Slice(t)) => (t, true),
-            _ => return self.refuse_pat(Form::Malformed, p),
+        let node = self.node(ty.ty, root)?;
+        let (None, PNode::Array(elem, _) | PNode::Slice(elem)) = (ty.wrap, node) else {
+            return self.refuse_pat(Form::Malformed, p);
         };
+        let unsized_ = matches!(node, PNode::Slice(_));
         let body = self.body;
         let es = body.pat_lists.get(elems.range()).unwrap_or(&[]);
         let Ok(n) = u32::try_from(es.len()) else {
             return self.refuse_pat(Form::Bound, p);
         };
-        let fixed = n - u32::from(rest.is_some());
         if rest.is_some_and(|r| r >= n) {
             return self.refuse_pat(Form::Malformed, p);
         }
+        let fixed = n - u32::from(rest.is_some());
         for (j, &sp) in es.iter().enumerate() {
             if !self.binds(sp)? {
                 continue;
@@ -299,15 +289,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             let (proj, t) = match rest {
                 Some(r) if j == r => {
                     // `rest @ ..`: its type is the checker's (`[T; N - k]` or `[T]`).
-                    let own = match self.ck.pat_ty.get(sp.ix()) {
-                        Some(&t) => t,
-                        None => return self.refuse_pat(Form::Malformed, sp),
-                    };
+                    let own = self.pattern_type(sp)?;
                     (Proj::Subslice { from: r, to: n - 1 - r, from_end: true }, TyD::of(own))
                 }
                 // After the `..`: the last element is 1 from the end.
                 Some(r) if j > r => (Proj::ConstantIndex { offset: n - j, min_length: fixed, from_end: true }, TyD::of(elem)),
-                _ => (Proj::ConstantIndex { offset: j, min_length: fixed, from_end: false }, TyD::of(elem)),
+                Some(_) | None => (Proj::ConstantIndex { offset: j, min_length: fixed, from_end: false }, TyD::of(elem)),
             };
             let proj = if self.plant == Plant::SliceElementsOverlap { Proj::Index } else { proj };
             // An element of an unsized `[T]` is its own fact (blaze-flow `PlaceRow::of_slice`),

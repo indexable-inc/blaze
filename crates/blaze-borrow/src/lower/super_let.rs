@@ -28,7 +28,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// the drop scope its `super let` bindings join is the one opened after the `let`'s block
     /// (`scope_marks[d]` with `d` the count open now, while that block is the innermost).
     pub(crate) fn note_extending_block(&mut self, e: ExprId) {
-        self.super_ext.push((e.0, self.scope_marks.len() as u32));
+        if !self.body.super_lets.is_empty() {
+            self.super_ext.insert(e, self.scope_marks.len());
+        }
     }
 
     /// Whether statement `s` was written `super let` (`BodyView::super_lets`, sorted).
@@ -39,14 +41,25 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// The block expression (a block or an inline const block) whose statement list holds
     /// statement `s`.
     fn block_of_stmt(&self, s: StmtId) -> Result<ExprId, Refusal> {
-        for (i, e) in self.body.exprs.iter().enumerate() {
-            if let Expr::Block { stmts, .. } | Expr::ConstBlock { stmts, .. } = e
-                && self.body.stmt_lists.get(stmts.range()).is_some_and(|ss| ss.iter().any(|x| x.0 == s.0))
-            {
-                return Ok(ExprId(i as u32));
+        let blocks = self.super_blocks.get_or_init(|| {
+            let mut blocks = blaze_own::BTreeMap::new_in(self.alloc);
+            for (i, e) in self.body.exprs.iter().enumerate() {
+                if let Expr::Block { stmts, .. } | Expr::ConstBlock { stmts, .. } = e
+                    && let Some(ids) = self.body.stmt_lists.get(stmts.range())
+                {
+                    for &id in ids {
+                        if self.is_super_let(id) {
+                            blocks.entry(id.0).or_insert(ExprId(i as u32));
+                        }
+                    }
+                }
             }
+            blocks
+        });
+        match blocks.get(&s.0) {
+            Some(&block) => Ok(block),
+            None => self.refuse(Form::Malformed, self.body.root),
         }
-        self.refuse(Form::Malformed, self.body.root)
     }
 
     /// A `let`-`else` statement `s` (its `else` block `x`): refused when written `super let`.
@@ -81,8 +94,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             self.vars.truncate(from);
             return Ok(());
         }
-        let ext =self.super_ext.iter().rev().find(|&&(b, _)| b == block.0).map(|&(_, d)| d as usize);
-        match ext {
+        match self.super_ext.get(&block).copied() {
             Some(d) => {
                 let Some(&m) = self.scope_marks.get(d) else { return self.refuse(Form::Malformed, block) };
                 let m = m as usize;
@@ -104,12 +116,13 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     return self.refuse(Form::SuperLet, block);
                 }
                 let m = self.temp_marks[k - 1] as usize;
-                if m > self.temps.len() {
+                if m > self.temps.locals.len() {
                     return self.refuse(Form::Malformed, block);
                 }
                 self.temps.extend_from_slice(&self.vars.as_slice()[from..]);
                 self.vars.truncate(from);
-                self.temps.as_mut_slice()[m..].rotate_right(n);
+                self.temps.locals.as_mut_slice()[m..].rotate_right(n);
+                self.temps.reindex(m);
                 self.temp_marks[k - 1] += n as u32;
                 // A variable scope opened inside temporary scope `k - 2` (the block's, so after
                 // its temporaries so far) has these `n` around it too (`Lower::scope_temps`).

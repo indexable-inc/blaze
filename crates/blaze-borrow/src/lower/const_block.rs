@@ -45,7 +45,7 @@
 //! The linearity check (linear.rs) asks for a const block's flow with its tables kept by
 //! [`lower_const_block_linear`], as for a closure's (closure.rs `lower_closure_linear`).
 
-use blaze_air::borrow::{BorrowAirBuilder, Local};
+use blaze_air::borrow::Local;
 use blaze_typeck::{BodyView, Checked, Expr, ExprId, ItemKey, List};
 use core::alloc::Allocator;
 
@@ -65,8 +65,7 @@ pub fn lower_const_block<A: Allocator + Copy, F: LowerFacts>(
     let range = range_of(body, block);
     let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, facts.from_trait(), false, alloc)?;
     let stats = l.stats;
-    let b = core::mem::replace(&mut l.b, BorrowAirBuilder::new_in(1, 0, alloc));
-    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    let flow = l.take_flow(range)?;
     l.verify_copy_unknown(&flow)?;
     let params = core::mem::replace(&mut l.param_origs, blaze_own::Vec::new_in(alloc));
     Ok(Lowered { flow, stats, params, coarse: l.coarse.get() })
@@ -84,8 +83,7 @@ pub(crate) fn lower_const_block_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>, blaze_air::borrow::BorrowAir<A>), Refusal> {
     let range = range_of(body, block);
     let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, None, true, alloc)?;
-    let b = core::mem::replace(&mut l.b, BorrowAirBuilder::new_in(1, 0, alloc));
-    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    let flow = l.take_flow(range)?;
     Ok((l, flow))
 }
 
@@ -101,9 +99,8 @@ fn const_block_walk<'b, 'c, A: Allocator + Copy, F: Facts, R: crate::lower::one_
     alloc: A,
 ) -> Result<blaze_own::Box<Lower<'b, 'c, F, A, R>, A>, Refusal> {
     let range = range_of(body, block);
-    let (stmts, tail) = match body.exprs.get(block.ix()) {
-        Some(Expr::ConstBlock { stmts, tail, .. }) => (*stmts, *tail),
-        _ => return Err(Refusal { form: Form::Malformed, range }),
+    let Some(&Expr::ConstBlock { stmts, tail, .. }) = body.exprs.get(block.ix()) else {
+        return Err(Refusal { form: Form::Malformed, range });
     };
     let mut l: blaze_own::Box<Lower<'b, 'c, F, A, R>, A> = Lower::new_nested(body, ck, facts, block, alloc);
     l.from_trait = from_trait;
@@ -120,11 +117,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// temporary rules on, the block lowered as a block, its value assigned to the return place
     /// (`RootEnd`). The module doc says why each.
     fn run_const_block(&mut self, block: ExprId, stmts: List, tail: Option<ExprId>) -> Result<(), Refusal> {
-        let entry = self.b.block();
-        self.ret_block = self.b.block();
-        self.b.start(entry);
-        self.scope_marks.push(0);
-        self.scope_temps.push((self.temps.len() as u32, self.temp_marks.len() as u32));
+        self.start_body();
         let rt = TyD::of(self.expr_ty(block)?);
         self.new_local_with(rt, true, Some(Local(0)), block)?;
         let (start, n) = self.local_origs[0];
@@ -144,16 +137,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         self.tasks.push(Task::RootEnd(block));
         self.eval_block(block, stmts, tail)?;
-        let body = self.body;
-        let fuel = 32 * (body.exprs.len() + body.pats.len() + body.stmts.len()) as u64 + 256;
-        let mut steps = 0u64;
-        while let Some(t) = self.tasks.pop() {
-            steps += 1;
-            if steps > fuel {
-                return self.refuse(Form::Bound, block);
-            }
-            self.step(t)?;
-        }
+        self.drain_tasks(block)?;
         // A placeholder of the enclosing item met in the flow (a lifetime parameter, a type
         // parameter's `ρ_P`) may flow into a `'static` result position where Rust would ask
         // only what the owner chooses: the stricter reading, named (module doc).
