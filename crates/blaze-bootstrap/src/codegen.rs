@@ -462,9 +462,7 @@ impl Bodies for InlineBodies<'_, '_, '_, '_> {
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
         let callee = &runtime.program.functions[runtime.canonical(to.0 as usize)];
         let view = callee.func.view();
-        // Avoid copying columns or computing summaries for bodies that
-        // cannot fit even an empty plan. Tiny always-inline leaves still fit.
-        if !can_inline(view.head.attrs) || view.len() > self.policy.max_growth as usize {
+        if !can_inline(view.head.attrs) || !self.policy.admits_body(view) {
             return None;
         }
         match self.bind(callee) {
@@ -686,8 +684,15 @@ fn inline_mid<'s, 'a>(
     scratch: Bump<'s>,
 ) -> Result<(GuidedInlined<Alloc<'s>>, Buffer<'s, TrapSource>), InlineError> {
     let alloc = scratch.alloc();
+    // No profile is available during bootstrap. Give hinted wrappers room
+    // for 128 instructions and scale discretionary work with the original root.
+    let policy = InlinePolicy {
+        cost_threshold: 64,
+        max_growth: 1024 + (compiled.func.view().len() / 2).min(3072) as u32,
+        ..InlinePolicy::default()
+    };
     let bodies = InlineBodies {
-        runtime, scratch, policy: InlinePolicy::default(),
+        runtime, scratch, policy,
         traps: RefCell::new(InlineTraps {
             columns: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             origins: Buffer::new_in(alloc),
