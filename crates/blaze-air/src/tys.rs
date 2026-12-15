@@ -1037,30 +1037,9 @@ macro_rules! define_body {
                 AirBody { body: self, verified: false }
             }
 
-            /// Add an embedded item's record. Directory rows are in increasing ItemId order.
-            pub fn push_local_item(&mut self, item: ItemId, bytes: &[u8])
-                -> Result<(), AirBodyRecordError> using alloc: Alloc<'_> {
-                if item.index() >= self.refs.len()
-                    || self.local_items.last().is_some_and(|last| last.item >= item.0)
-                    || bytes.is_empty()
-                {
-                    return Err(AirBodyRecordError::Header);
-                }
-                let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
-                if header.schema != AirBodyRecord::SCHEMA {
-                    return Err(AirBodyRecordError::Header);
-                }
-                let align = blaze_format::ALIGN;
-                let start = self.data.len().checked_next_multiple_of(align)
-                    .and_then(|start| u32::try_from(start).ok())
-                    .ok_or_else(|| AirBodyRecordError::Header)?;
-                let end = u32::try_from(bytes.len()).ok().and_then(|len| start.checked_add(len))
-                    .ok_or_else(|| AirBodyRecordError::Header)?;
-                let padding = start as usize - self.data.len();
-                self.data.extend_from_slice(&[0; blaze_format::ALIGN][..padding]);
-                self.data.extend_from_slice(bytes);
-                self.local_items.push(LocalItemEntry { item: item.0, body_start: start, body_end: end });
-                Ok(())
+            /// Borrow the builder's columns in logical statement order, before verification.
+            pub fn as_lowering<'a>(&'a self, stmt_order: Option<&'a [u32]>) -> LoweringView<'a> {
+                LoweringView { stmt_order, ..LoweringView::from_air_body_view(self.view()) }
             }
         }
 
@@ -1136,19 +1115,18 @@ macro_rules! define_body {
             }
         }
 
-        impl AirBody {
+        impl AirBodyBuilder {
             fn view(&self) -> AirBodyView<'_> {
-                let body = &self.body;
                 AirBodyView {
-                    tys: body.tys.view(),
-                    lir: body.lir.view(),
-                    metadata: body.metadata,
-                    flags: body.flags,
-                    origins: body.origins,
-                    refs: &body.refs,
-                    local_items: &body.local_items,
-                    data: &body.data,
-                    $($column: &body.$column,)*
+                    tys: self.tys.view(),
+                    lir: self.lir.view(),
+                    metadata: self.metadata,
+                    flags: self.flags,
+                    origins: self.origins,
+                    refs: &self.refs,
+                    local_items: &self.local_items,
+                    data: &self.data,
+                    $($column: &self.$column,)*
                 }
             }
         }
@@ -1184,37 +1162,6 @@ macro_rules! define_body {
                 let rows = self.0.$column;
                 (0..rows.len()).map(move |index| rows.verified(index))
             })*
-
-            /// Materialize a body for a pass that will mutate its columns.
-            pub fn to_owned(self) -> AirBody using alloc: Alloc<'_> {
-                let body = AirBodyBuilder {
-                    tys: self.0.tys.materialize(),
-                    lir: LirMetaRecord::copy(self.0.lir),
-                    metadata: self.0.metadata,
-                    flags: self.0.flags,
-                    origins: self.0.origins,
-                    refs: Vec::from_slice(self.0.refs),
-                    local_items: Vec::from_slice(self.0.local_items),
-                    data: Vec::from_slice(self.0.data),
-                    $($column: {
-                        let rows = self.$column();
-                        let mut out = Vec::with_capacity(rows.len());
-                        out.extend_from_iter(rows);
-                        out
-                    },)*
-                };
-                AirBody { body, verified: true }
-            }
-
-            /// Look up an embedded item and open its own checked AIR body.
-            pub fn local_body(self, item: ItemId) -> Result<Option<OpenAirBody<'a>>, AirBodyRecordError> {
-                let Ok(index) = self.0.local_items.binary_search_by_key(&item.0, |row| row.item) else {
-                    return Ok(None);
-                };
-                let row = self.0.local_items[index];
-                open_stage_a_record(&self.0.data[row.body_start as usize..row.body_end as usize])
-                    .map(Some)
-            }
         }
     };
 }
@@ -1244,13 +1191,9 @@ impl AirBody {
 
     pub fn verify(&self) -> Result<VerifiedAirBody<'_>, BodyError> {
         if !self.verified {
-            LoweringView::from_air_body_view(self.view()).columns().verify(None)?;
+            self.body.as_lowering(None).columns().verify(None)?;
         }
         Ok(VerifiedAirBody(self))
-    }
-
-    pub fn into_builder(self) -> AirBodyBuilder {
-        self.body
     }
 }
 
@@ -1259,11 +1202,11 @@ pub struct VerifiedAirBody<'a>(&'a AirBody);
 
 impl<'a> VerifiedAirBody<'a> {
     pub fn view(self) -> AirBodyView<'a> {
-        self.0.view()
+        self.0.body.view()
     }
 
     pub fn as_lowering(&self) -> VerifiedLowering<'a> {
-        VerifiedLowering(LoweringView::from_air_body_view(self.view()))
+        VerifiedLowering(self.0.body.as_lowering(None))
     }
 
     pub fn tys(self) -> &'a PortableTys {
@@ -1271,22 +1214,24 @@ impl<'a> VerifiedAirBody<'a> {
     }
 }
 
-pub(crate) fn air_stmt_succs(body: AirBodyView<'_>, stmt: StmtKind, mut f: impl FnMut(u32)) {
+/// The flag marks continuations where the terminator defines its result, killing
+/// the previous value for liveness. Cleanup and cancellation keep the old value.
+pub(crate) fn air_stmt_succs(switch_cases: &[SwitchCase], stmt: StmtKind, mut f: impl FnMut(u32, bool)) {
     match stmt {
-        StmtKind::Goto(next) => f(next.0),
+        StmtKind::Goto(next) => f(next.0, false),
         StmtKind::SwitchInt { cases, otherwise, .. } => {
-            for case in body.cases.get(cases.range()).unwrap_or(&[]) {
-                f(case.target.0);
+            for case in switch_cases.get(cases.range()).unwrap_or(&[]) {
+                f(case.target.0, false);
             }
-            f(otherwise.0);
+            f(otherwise.0, false);
         }
         StmtKind::DropPlace { next, unwind, .. }
         | StmtKind::DropWith { next, unwind, .. }
         | StmtKind::Assert { next, unwind, .. }
         | StmtKind::RefineCheck { next, unwind, .. } => {
-            f(next.0);
+            f(next.0, false);
             match unwind {
-                Unwind::Cleanup(b) => f(b.0),
+                Unwind::Cleanup(b) => f(b.0, false),
                 Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
             }
         }
@@ -1294,16 +1239,16 @@ pub(crate) fn air_stmt_succs(body: AirBodyView<'_>, stmt: StmtKind, mut f: impl 
         | StmtKind::Intrinsic { next, unwind, .. }
         | StmtKind::InlineAsm { next, unwind, .. } => {
             if let Some(next) = next {
-                f(next.0);
+                f(next.0, true);
             }
             match unwind {
-                Unwind::Cleanup(b) => f(b.0),
+                Unwind::Cleanup(b) => f(b.0, false),
                 Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
             }
         }
         StmtKind::Suspend { resume, drop, .. } => {
-            f(resume.0);
-            f(drop.0);
+            f(resume.0, true);
+            f(drop.0, false);
         }
         StmtKind::Nop
         | StmtKind::Assign { .. }

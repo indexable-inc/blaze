@@ -190,7 +190,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
-) -> Result<crate::LoweredAir<A>, BuildError> {
+) -> Result<crate::air_lower::DirectAirLowering<A>, BuildError> {
     let malformed = |what| BuildError::Malformed { what };
     if !subst.args.is_empty() {
         return Err(malformed("an outlined helper with generic arguments"));
@@ -286,13 +286,15 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         ..*body
     };
     let entry = crate::mono_outline_instance(target, subst.ground)?;
-    let mut air = crate::air_lower::lower_function_to_air(
+    let mut air = crate::air_lower::lower_checked_direct(
         &outline,
         checked,
         &outline_sig,
         subst,
         adts,
         alloc,
+        crate::air_lower::LowerEntry::Owned { source_entry: false },
+        crate::ContractAssumeMode::VerifiedOnly,
         false,
     )?;
     air.entry = Some(entry);

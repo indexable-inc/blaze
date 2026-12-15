@@ -75,7 +75,7 @@ pub(crate) struct LowerFacts<A: Allocator> {
     pub(crate) has_suspend: bool,
     pub(crate) first_suspend_span: Option<Span>,
     pub(crate) first_do_span: Option<Span>,
-    root_places: Vec<Option<PlaceId>, A>,
+    pub(crate) root_places: Vec<Option<PlaceId>, A>,
 }
 
 impl<A: Allocator> LowerFacts<A> {
@@ -93,8 +93,8 @@ impl<A: Allocator> LowerFacts<A> {
 /// Builder columns remain in emission order. Only the owned API needs to
 /// move statements into logical block order.
 pub(crate) struct DirectAirLowering<A: Allocator> {
-    builder: AirBodyBuilder,
-    stmt_order: Option<Vec<u32, A>>,
+    pub(crate) builder: AirBodyBuilder,
+    pub(crate) stmt_order: Option<Vec<u32, A>>,
     pub(crate) facts: LowerFacts<A>,
     pub(crate) air_types: crate::instance::PtyMap<AirTy, A>,
     pub(crate) drop_answers: crate::instance::PtyMap<bool, A>,
@@ -125,32 +125,10 @@ impl<A: Allocator> DropWith<Alloc<'_>> for DirectAirLowering<A> {
 
 impl<A: Allocator> DirectAirLowering<A> {
     pub(crate) fn view(&self) -> blaze_air::LoweringView<'_> {
-        let b = &self.builder;
-        blaze_air::LoweringView {
-            tys: b.tys.view(),
-            lir: b.lir.view(),
-            metadata: b.metadata,
-            flags: b.flags,
-            origins: b.origins,
-            refs: &b.refs,
-            local_items: &b.local_items,
-            data: &b.data,
-            stmt_order: self.stmt_order.as_deref(),
-            locals: &b.locals,
-            places: &b.places,
-            consts: &b.consts,
-            callees: &b.callees,
-            blocks: &b.blocks,
-            statements: &b.statements,
-            operands: &b.operands,
-            asm_outputs: &b.asm_outputs,
-            cases: &b.cases,
-            loans: &b.loans,
-            subsets: &b.subsets,
-        }
+        self.builder.as_lowering(self.stmt_order.as_deref())
     }
 
-    fn into_owned(mut self, alloc: Alloc<'_>) -> Result<LoweredAir<A>, BuildError> {
+    pub(crate) fn into_owned(mut self, alloc: Alloc<'_>) -> Result<LoweredAir<A>, BuildError> {
         #[cfg(test)]
         crate::lowering_counts::materialize();
         if let Some(mut order) = self.stmt_order {
@@ -220,14 +198,13 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
-    lower_function_to_air_with_contracts(
+    lower_checked_to_air_with_contracts(
         body,
         checked,
         sig,
         subst,
         adts,
         alloc,
-        true,
         ContractAssumeMode::VerifiedOnly,
         false,
     )
@@ -244,55 +221,9 @@ pub fn lower_checked_to_air_with_contracts<A: Allocator + Copy>(
     contract_assume_mode: ContractAssumeMode,
     verified_contracts: bool,
 ) -> Result<LoweredAir<A>, BuildError> {
-    lower_function_to_air_with_contracts(
-        body,
-        checked,
-        sig,
-        subst,
-        adts,
-        alloc,
-        true,
-        contract_assume_mode,
-        verified_contracts,
-    )
-}
-
-pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
-    sig: &FnSig<'_>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-    source_entry: bool,
-) -> Result<LoweredAir<A>, BuildError> {
-    lower_function_to_air_with_contracts(
-        body,
-        checked,
-        sig,
-        subst,
-        adts,
-        alloc,
-        source_entry,
-        ContractAssumeMode::VerifiedOnly,
-        false,
-    )
-}
-
-fn lower_function_to_air_with_contracts<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
-    sig: &FnSig<'_>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-    source_entry: bool,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
-) -> Result<LoweredAir<A>, BuildError> {
     let erased = Erased::new(&alloc);
     lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Owned { source_entry },
+        body, checked, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
         contract_assume_mode, verified_contracts,
     )?.into_owned(erased.handle())
 }
@@ -368,6 +299,19 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
+    let erased = Erased::new(&alloc);
+    lower_closure_direct(body, checked, closure, which, subst, adts, alloc)?.into_owned(erased.handle())
+}
+
+pub(crate) fn lower_closure_direct<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    closure: ExprId,
+    which: FnTrait,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<DirectAirLowering<A>, BuildError> {
     if !checked.diags.is_empty() {
         return Err(BuildError::Diagnostics {
             count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
@@ -379,13 +323,15 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
     with alloc = arena
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        #[cfg(test)]
+        crate::lowering_counts::visit();
         cx.closure(closure, which)?;
-        cx.finish(false)
+        cx.finish_direct(false)
     }
 }
 
 pub(crate) struct ReadyCoroutine<A: Allocator> {
-    pub air: LoweredAir<A>,
+    pub air: DirectAirLowering<A>,
     pub state_pointer: AirTy,
     pub env_ty: PTy,
     pub unresumed: Block,
@@ -505,6 +451,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             items,
             plant,
         });
+        #[cfg(test)]
+        crate::lowering_counts::visit();
         cx.lower_into(root, ret)?;
         if cx.current.is_some() {
             cx.return_now(cx.span(root))?;
@@ -528,7 +476,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let local_exprs = core::mem::replace(&mut cx.local_exprs, Vec::new_in(backing));
         let upvar_identities = core::mem::replace(&mut cx.upvar_identities, Vec::new_in(backing));
         Ok(ReadyCoroutine {
-            air: cx.finish(false)?,
+            air: cx.finish_direct(false)?,
             state_pointer,
             env_ty: env_ground,
             unresumed,
@@ -986,10 +934,6 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             self.return_now(self.span(self.body.root))?;
         }
         Ok(())
-    }
-
-    fn finish(self, source_entry: bool) -> Result<LoweredAir<A>, BuildError> using alloc: Alloc<'a> {
-        self.finish_direct(source_entry)?.into_owned(alloc)
     }
 
     fn finish_direct(mut self, source_entry: bool) -> Result<DirectAirLowering<A>, BuildError> using alloc: Alloc<'a>

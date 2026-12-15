@@ -15,7 +15,7 @@ use blaze_air::sink_bridge::{
 };
 use blaze_air::tys::{
     ASM_CONST_PIECE, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Local, Operand, PlaceId, PortableTy,
-    PortableTys, StmtKind, Unwind, VerifiedAirBody,
+    PortableTys, StmtKind, Unwind,
 };
 use blaze_air::{LoweringHints, VerifiedLowering, verify_lowering_in};
 use blaze_code::record::{Space, Symbol, Target as RecordTarget};
@@ -26,7 +26,7 @@ use blaze_own::Alloc;
 use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
 use crate::air_drop::{self, DropAnalysis};
-use crate::air_lower::{CalleeTarget, ContractAssumeMode, LowerEntry, LoweredAir, lower_checked_direct};
+use crate::air_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
 use crate::guarded::guard;
 use crate::instance::PtyMap;
 use crate::intrinsics::target::{self, Target};
@@ -113,54 +113,101 @@ pub fn build_checked_stage_b_with_contracts<A: Allocator + Copy>(
     contract_assume_mode: ContractAssumeMode,
     verified_contracts: bool,
 ) -> Result<AirStageB<A>, BuildError> {
-    with_checked_stage_b(
-        body, checked, sig, subst, adts, alloc, contract_assume_mode, verified_contracts,
-        |cx, scratch| materialize_air_stage_b(cx, None, alloc, scratch),
-    )
+    let air = lower_checked_direct(
+        body, checked, sig, subst, adts, alloc, LowerEntry::Build, contract_assume_mode, verified_contracts,
+    )?;
+    build_direct_stage_b(air, Some(body), subst, adts, alloc)
 }
 
-/// Keep all builder columns alive until the verified consumer finishes, including on errors.
-fn with_checked_stage_b<A: Allocator + Copy, R>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
-    sig: &FnSig<'_>,
+pub(crate) fn build_direct<A: Allocator + Copy>(
+    #[blaze::consumes] air: DirectAirLowering<A>,
+    reject_do: Option<&BodyView<'_>>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
-    emit: impl FnOnce(LowerCx<'_, '_, '_, A>, Alloc<'_>) -> Result<R, BuildError>,
-) -> Result<R, BuildError> {
+) -> Result<Built<A>, BuildError> {
+    Ok(crate::finish_build(build_direct_stage_b(air, reject_do, subst, adts, alloc)?, alloc))
+}
+
+/// Keep the source columns alive through emission, including on errors.
+fn build_direct_stage_b<A: Allocator + Copy>(
+    #[blaze::consumes] air: DirectAirLowering<A>,
+    reject_do: Option<&BodyView<'_>>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<AirStageB<A>, BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let scratch = erased.handle();
-    let mut lowering = guard(lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Build, contract_assume_mode, verified_contracts,
-    )?, scratch);
-    let air = &mut lowering.0;
-    // Move the caches before borrowing the builder. The guard still owns every source column.
-    let direct = DirectHints {
-        ground_to_air: core::mem::replace(&mut air.air_types, PtyMap::new_in(alloc)),
-        drop_answers: core::mem::replace(&mut air.drop_answers, PtyMap::new_in(alloc)),
-        array_literal_tys: core::mem::replace(&mut air.array_tys, blaze_own::Vec::new_in(alloc)),
-        hints: air.facts.hints(),
-    };
-    let verified = verify_lowering_in(air.view(), scratch).map_err(BuildError::AirBody)?;
-    if let Some(span) = air.facts.first_do_span {
-        return Err(crate::do_suspend_error(body, span));
+    let mut lowering = guard(air, scratch);
+    let stage = DirectStage::verify(&mut lowering.0, reject_do, scratch, alloc)?;
+    stage.build(subst, adts, None, None, None, scratch, alloc)
+}
+
+/// Coroutine layout and Stage B share this proof for the duration of the source guard.
+pub(crate) struct DirectStage<'b, A: Allocator> {
+    pub(crate) air: &'b DirectAirLowering<A>,
+    pub(crate) body: VerifiedLowering<'b>,
+    direct: DirectHints<'b, A>,
+}
+
+impl<'b, A: Allocator + Copy> DirectStage<'b, A> {
+    pub(crate) fn verify(
+        air: &'b mut DirectAirLowering<A>,
+        reject_do: Option<&BodyView<'_>>,
+        scratch: Alloc<'_>,
+        alloc: A,
+    ) -> Result<Self, BuildError> {
+        // Move all caches before borrowing any columns for hints or verification.
+        let direct = DirectHints {
+            ground_to_air: core::mem::replace(&mut air.air_types, PtyMap::new_in(alloc)),
+            drop_answers: core::mem::replace(&mut air.drop_answers, PtyMap::new_in(alloc)),
+            array_literal_tys: core::mem::replace(&mut air.array_tys, blaze_own::Vec::new_in(alloc)),
+            hints: air.facts.hints(),
+        };
+        let body = verify_lowering_in(air.view(), scratch).map_err(BuildError::AirBody)?;
+        if let (Some(source), Some(span)) = (reject_do, air.facts.first_do_span) {
+            return Err(crate::do_suspend_error(source, span));
+        }
+        Ok(Self { air, body, direct })
     }
-    #[cfg(test)]
-    crate::lowering_counts::direct_run();
-    let input = StageInput {
-        body: verified,
-        owner: air.owner,
-        entry: air.entry,
-        using_caps: air.using_caps,
-        ground_types: &air.ground_types,
-        refs: &air.refs,
-        callees: &air.callees,
-    };
-    let cx = LowerCx::new(&input, Some(direct), subst, adts, None, None, alloc)?;
-    emit(cx, scratch)
+
+    fn context<'g, 't>(
+        self,
+        subst: &'g mut Subst<'_, 't>,
+        adts: &'g dyn Adts,
+        coroutine: Option<AirCoroutine>,
+        slots: Option<CoroutineSlotMap<'b>>,
+        alloc: A,
+    ) -> Result<LowerCx<'b, 'g, 't, A>, BuildError> {
+        let Self { air, body, direct } = self;
+        #[cfg(test)]
+        crate::lowering_counts::direct_run();
+        let input = StageInput {
+            body,
+            owner: air.owner,
+            entry: air.entry,
+            using_caps: air.using_caps,
+            ground_types: &air.ground_types,
+            refs: &air.refs,
+            callees: &air.callees,
+        };
+        LowerCx::new(&input, Some(direct), subst, adts, coroutine, slots, alloc)
+    }
+
+    pub(crate) fn build(
+        self,
+        subst: &mut Subst<'_, '_>,
+        adts: &dyn Adts,
+        coroutine: Option<AirCoroutine>,
+        slots: Option<CoroutineSlotMap<'b>>,
+        slot_locals_out: Option<&mut Vec<(u32, Local), A>>,
+        scratch: Alloc<'_>,
+        alloc: A,
+    ) -> Result<AirStageB<A>, BuildError> {
+        let cx = self.context(subst, adts, coroutine, slots, alloc)?;
+        materialize_air_stage_b(cx, slot_locals_out, alloc, scratch)
+    }
 }
 
 /// Resolve layout, moves and references for checked AIR, then write one verified
@@ -174,24 +221,20 @@ pub fn build_air_stage_b<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
     let _ = core::any::type_name::<A>();
-    let (cx, _) = LowerCx::owned(air, subst, adts, coroutine, None, alloc)?;
+    let cx = LowerCx::owned(air, subst, adts, coroutine, alloc)?;
     materialize_air_stage_b(cx, None, alloc, scratch)
 }
 
-#[expect(clippy::too_many_arguments, reason = "explicit coroutine slot map and allocator avoid ambient state")]
-pub(crate) fn build_air_stage_b_coroutine<A: Allocator + Copy>(
-    air: &LoweredAir<A>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    coroutine: AirCoroutine,
-    slots: Option<CoroutineSlotMap<'_>>,
-    slot_locals_out: &mut Vec<(u32, Local), A>,
-    scratch: Alloc<'_>,
-    alloc: A,
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn build_owned_coroutine<A: Allocator + Copy>(
+    air: &LoweredAir<A>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
+    coroutine: AirCoroutine, slots: Option<CoroutineSlotMap<'_>>,
+    locals: &mut Vec<(u32, Local), A>, alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
-    let _ = core::any::type_name::<A>();
-    let (cx, _) = LowerCx::owned(air, subst, adts, Some(coroutine), slots, alloc)?;
-    materialize_air_stage_b(cx, Some(slot_locals_out), alloc, scratch)
+    let scratch = subst.scratch;
+    let mut cx = LowerCx::owned(air, subst, adts, Some(coroutine), alloc)?;
+    cx.coroutine_slots = slots;
+    materialize_air_stage_b(cx, Some(locals), alloc, scratch)
 }
 
 fn materialize_air_stage_b<A: Allocator + Copy>(
@@ -419,10 +462,12 @@ pub fn prepare_checked_stage_b_cold<'a>(
     adts: &dyn Adts,
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
-    with_checked_stage_b(
-        body, checked, sig, subst, adts, alloc, ContractAssumeMode::VerifiedOnly, false,
-        |cx, _| prepare_cold(cx, selection, alloc),
-    )
+    let air = lower_checked_direct(
+        body, checked, sig, subst, adts, alloc, LowerEntry::Build, ContractAssumeMode::VerifiedOnly, false,
+    )?;
+    let mut lowering = guard(air, alloc);
+    let stage = DirectStage::verify(&mut lowering.0, Some(body), alloc, alloc)?;
+    prepare_cold(stage.context(subst, adts, None, None, alloc)?, selection, alloc)
 }
 
 /// Select against symbolic directory indices while live lowering resolves
@@ -435,7 +480,7 @@ pub fn prepare_air_stage_b_cold<'a>(
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
     let air = guard(air, alloc);
-    let (cx, _) = LowerCx::owned(&air.0, subst, adts, None, None, alloc)?;
+    let cx = LowerCx::owned(&air.0, subst, adts, None, alloc)?;
     prepare_cold(cx, selection, alloc)
 }
 
@@ -468,7 +513,7 @@ fn prepare_cold<'a>(
 }
 
 pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
-    air: &LoweredAir<A>,
+    air: &mut DirectAirLowering<A>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     coroutine: AirCoroutine,
@@ -476,9 +521,10 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
 ) -> Result<(blaze_lir::Func<A>, blaze_lir::coroutine_machine::MachineShape), BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let scratch = erased.handle();
-    let (mut cx, body) = LowerCx::owned(air, subst, adts, Some(coroutine), None, alloc)?;
+    let stage = DirectStage::verify(air, None, scratch, alloc)?;
+    let mut cx = stage.context(subst, adts, Some(coroutine), None, alloc)?;
     let opts = cx.stage_opts();
-    let result = lower_do_machine_to_lir_with_allocator(&body, &mut cx, opts, alloc, scratch);
+    let result = lower_do_machine_to_lir_with_allocator(cx.body, cx.hints, &mut cx, opts, alloc, scratch);
     if let Some(error) = cx.failure {
         return Err(error);
     }
@@ -489,6 +535,18 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
         });
     }
     Ok((func.into_func(), shape))
+}
+
+#[cfg(test)]
+pub(crate) fn owned_pre_split<'a>(
+    air: &LoweredAir<Alloc<'a>>, subst: &mut Subst<'_, '_>, adts: &dyn Adts,
+    coroutine: AirCoroutine, alloc: Alloc<'a>,
+) -> (VerifiedFunc<Alloc<'a>>, blaze_lir::coroutine_machine::MachineShape) {
+    let mut cx = LowerCx::owned(air, subst, adts, Some(coroutine), alloc).unwrap();
+    let opts = cx.stage_opts();
+    let result = lower_do_machine_to_lir_with_allocator(cx.body, cx.hints, &mut cx, opts, alloc, alloc);
+    assert!(cx.failure.is_none(), "{:?}", cx.failure);
+    result.unwrap()
 }
 
 pub(crate) fn build_from_stage_b<A: Allocator + Copy>(
@@ -605,15 +663,13 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
 }
 
 impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
-    // Pre-split machines still take the owning proof. Derive both proofs from one verification.
     fn owned(
         air: &'b LoweredAir<A>,
         subst: &'g mut Subst<'_, 't>,
         adts: &'g dyn Adts,
         coroutine: Option<AirCoroutine>,
-        coroutine_slots: Option<CoroutineSlotMap<'b>>,
         alloc: A,
-    ) -> Result<(Self, VerifiedAirBody<'b>), BuildError> {
+    ) -> Result<Self, BuildError> {
         let body = air.body.verify().map_err(BuildError::AirBody)?;
         let input = StageInput {
             body: body.as_lowering(),
@@ -624,8 +680,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             refs: &air.refs,
             callees: &air.callees,
         };
-        let cx = Self::new(&input, None, subst, adts, coroutine, coroutine_slots, alloc)?;
-        Ok((cx, body))
+        Self::new(&input, None, subst, adts, coroutine, None, alloc)
     }
 
     fn new(

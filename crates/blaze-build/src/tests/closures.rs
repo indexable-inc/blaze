@@ -341,9 +341,32 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
                 let at = progs.iter().position(|p| p.item == c.owner).expect("the closure's owner among the bodies");
                 let oargs = ground.view().list(c.owner_args).expect("the owner's arguments").to_vec();
                 let sig = w.fx.sig_of(c.owner).expect("the owner's signature");
-                let mut subst = Subst { args: &oargs, ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-                crate::build_closure(&views[at], &checked[at], c.ordinal, which, &sig, &mut subst, &adts, Global)
-                    .unwrap_or_else(|e| panic!("the closure's {which:?} method failed: {e}"))
+                let scratch = blaze_own::testing::heap().alloc();
+                let mut reference = ground.fork_in(scratch).expect("closure ground");
+                let mut subst = Subst { args: &oargs, ground: &mut ground, scratch };
+                crate::lowering_counts::reset();
+                let built = crate::build_closure(&views[at], &checked[at], c.ordinal, which, &sig, &mut subst, &adts, Global)
+                    .unwrap_or_else(|e| panic!("the closure's {which:?} method failed: {e}"));
+                let kind = adts.closure(c.owner, c.ordinal).expect("closure facts").kind;
+                if which == kind {
+                    super::direct_lir::assert_direct();
+                    let (_, expr) = crate::closure::closures_in(&views[at]).nth(c.ordinal as usize).expect("closure");
+                    let mut subst = Subst { args: &oargs, ground: &mut reference, scratch };
+                    let erased = blaze_own::Erased::new(Global);
+                    let air = crate::lower_closure_to_air(&views[at], &checked[at], expr, which, &mut subst, &adts, Global)
+                        .expect("owned closure");
+                    let air = crate::guarded::guard(air, erased.handle());
+                    super::direct_lir::assert_owned(&built, &air.0, &mut subst, &adts);
+                    assert_eq!(ground, reference);
+                } else {
+                    assert!(built.refs.iter().any(|r| r.item == w.methods[kind as usize] && r.args == args));
+                    let counts = crate::lowering_counts::snapshot();
+                    assert_eq!(counts.checked_body_lowering_visits, 0);
+                    assert_eq!(counts.owned_air_materializations, 0);
+                    assert_eq!(counts.copied_statement_rows, 0);
+                    assert_eq!(counts.direct_stage_b_runs, 0);
+                }
+                built
             } else {
                 // A fn item or fn pointer as an `Fn*` value: its shim (lib.rs `build_fn_shim`).
                 let (sig, fargs) = match ground.view().node(all[0]).expect("the callee's type") {

@@ -29,7 +29,7 @@ use crate::lower_stage_b::{
     lower_lowering_to_b_with_allocator, lower_lowering_to_sink_in,
 };
 use crate::native::{LirAdapter, NativeEmitError};
-use crate::tys::{Callee, LoweringHints, StmtKind, VerifiedAirBody, VerifiedLowering};
+use crate::tys::{Callee, LoweringHints, StmtKind, VerifiedLowering};
 use crate::{AirToSink, StageB, VerifiedAir};
 
 #[derive(Debug)]
@@ -837,20 +837,6 @@ fn has_cycle(places: &[u32], edges: &[(Block, Block)], alloc: Alloc<'_>) -> bool
     visited != places.len()
 }
 
-/// Drive verification, eligibility and direct selection from one producer invocation.
-pub fn select_stage_a_cold_direct_isel<'a>(
-    body: &VerifiedAirBody<'_>,
-    cx: &mut impl StageBLowerCx,
-    opts: StageBOpts,
-    names: &'a dyn Names,
-    selection: DirectIselOpts<'a>,
-    alloc: Alloc<'a>,
-) -> Result<ColdSelection<'a>, SinkBridgeError> {
-    select_lowering_cold_direct_isel(
-        body.as_lowering(), LoweringHints::default(), cx, opts, names, selection, alloc,
-    )
-}
-
 /// Select from verified logical statement order, including the materialized path.
 pub fn select_lowering_cold_direct_isel<'a>(
     body: VerifiedLowering<'_>,
@@ -1225,7 +1211,7 @@ mod tests {
         }
     }
 
-    fn rich_body(alloc: Alloc<'_>) -> AirBody {
+    fn rich_body(alloc: Alloc<'_>) -> AirBodyBuilder {
         with alloc = alloc {
             let mut types = PortableTys::new();
             let word = types.push(PortableTy::I64);
@@ -1283,7 +1269,7 @@ mod tests {
                 stmts: Range { start: 0, end: 4 },
                 kind: AirBlockKind::Normal,
             });
-            builder.finish()
+            builder
         }
     }
 
@@ -1386,7 +1372,7 @@ mod tests {
     }
 
     fn rich_fixture(alloc: Alloc<'_>) -> VerifiedStageB<Alloc<'_>> {
-        let body = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));
+        let body = LinearGuard::new(rich_body(alloc).finish(), |body: AirBody| body.drop_with(alloc));
         let checked = body.verify().expect("verify rich XOR fixture");
         with alloc = alloc {
             lower_stage_a_to_b(&checked, &mut ScalarFacts::default(), LOWER)
@@ -1398,7 +1384,7 @@ mod tests {
     fn rejected_loop_materializes_from_one_producer_visit() {
         let alloc = heap().alloc();
         let air = with alloc = alloc {
-            let mut builder = rich_body(alloc).into_builder();
+            let mut builder = rich_body(alloc);
             let again = StmtKind::Goto(crate::tys::Block(1));
             builder.statements[3].kind = again;
             builder.statements.push(Statement { kind: again, span: Span::default() });
@@ -1412,28 +1398,29 @@ mod tests {
         let body = air.verify().expect("verify loop");
         let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
         let mut facts = ScalarFacts::default();
-        let ColdSelection::Materialized(lir) = select_stage_a_cold_direct_isel(
-            &body, &mut facts, LOWER, &FixtureNames, opts, alloc,
+        let ColdSelection::Materialized(lir) = select_lowering_cold_direct_isel(
+            body.as_lowering(), LoweringHints::default(), &mut facts, LOWER, &FixtureNames, opts, alloc,
         ).expect("lower loop") else { panic!("cyclic body reached direct emission"); };
         assert_eq!(facts.visits.get(), 1);
         assert_eq!(lir.stats().verified_func_materializations, 1);
         assert!(lir.stats().func_sink_op_block_allocs > 0);
         assert!(blaze_lir::summary::FnSummary::compute(lir.verified().view(), &alloc).has_loops);
-        let control = crate::lower_stage_b::lower_stage_a_to_b_in(
-            &body, &mut ScalarFacts::default(), LOWER, alloc,
-        ).expect("lower loop directly to LIR");
+        let control = with alloc = alloc {
+            lower_stage_a_to_b(&body, &mut ScalarFacts::default(), LOWER)
+                .expect("lower loop directly to LIR")
+        };
         assert_eq!(lir.verified().view(), control.view());
     }
 
     #[test]
     fn stage_a_direct_record_matches_materialized_control() {
         let alloc = heap().alloc();
-        let air = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));
+        let air = LinearGuard::new(rich_body(alloc).finish(), |body: AirBody| body.drop_with(alloc));
         let body = air.verify().expect("verify rich XOR fixture");
         let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
         let mut facts = ScalarFacts::default();
-        let ColdSelection::Direct(plan, streamed) = select_stage_a_cold_direct_isel(
-            &body, &mut facts, LOWER, &FixtureNames, opts, alloc,
+        let ColdSelection::Direct(plan, streamed) = select_lowering_cold_direct_isel(
+            body.as_lowering(), LoweringHints::default(), &mut facts, LOWER, &FixtureNames, opts, alloc,
         ).expect("stream rich XOR fixture") else { panic!("expected eligible XOR"); };
         assert_eq!(facts.visits.get(), 1);
         let materialized = with alloc = alloc {

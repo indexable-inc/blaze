@@ -729,9 +729,24 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
             bodies.push((w.poll_fn, at, co.poll));
             bodies.push((w.dip, at, co.drop));
         }
+        let mut reference_ground = ground.fork_in(Alloc::global()).expect("coroutine ground");
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
         let plan = laid.filter(|_| i + 1 == progs.len()).map(state_names::Laid::plan);
+        crate::lowering_counts::reset();
         let co = crate::build_coroutine(&views[i], &checked[i], ordinal, &mut subst, &adts, plan, Global)?;
+        super::direct_lir::assert_direct();
+        let mut subst = Subst { args: &[], ground: &mut reference_ground, scratch: Alloc::global() };
+        let reference = crate::coroutine::build_ready(
+            &views[i], &checked[i], p.root, ordinal, &mut subst, &adts, plan, Global,
+            crate::coroutine::Stage::Owned,
+        ).expect("owned coroutine");
+        assert_eq!(crate::lowering_counts::snapshot().owned_air_materializations, 1);
+        assert_eq!(ground, reference_ground);
+        assert_eq!((co.state, co.niche), (reference.state, reference.niche));
+        assert_eq!(co.slot_locals, reference.slot_locals);
+        super::direct_lir::assert_built(&co.poll, &reference.poll);
+        super::direct_lir::assert_built(&co.resume, &reference.resume);
+        super::direct_lir::assert_built(&co.drop, &reference.drop);
         states.borrow_mut().push((p.item, ordinal, co.state));
         let ty = crate::coroutine_identity(&mut ground, p.item, ordinal, none).unwrap_or_else(|e| panic!("the coroutine's type: {e}"));
         let at = ground.intern_list(&[ty]).expect("a list");

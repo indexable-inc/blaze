@@ -16,16 +16,18 @@
 use std::vec::Vec;
 
 use blaze_typeck::{
-    BinOp, Expr, ExprId, FieldInit, InferCtx, IntTy, ItemKey, List, Mutbl, Name, Needs, Outcome,
-    PNode, PTy, PortableTys, Stmt, StructBase, UintTy,
-};
-
-use super::{
-    BodyBuf, Built, DROP_IN_PLACE, G_DROP, Global, I32, MAIN, Subst, TestAdts, TestWorld, UNIT,
-    build_instance, emits, g_lit, g_world,
+    BinOp, Expr, ExprId, InferCtx, IntTy, ItemKey, List, Mutbl, Needs, Outcome, PNode, PortableTys,
+    Stmt, UintTy,
 };
 #[cfg(target_arch = "aarch64")]
-use super::{DROPPED, host_g_drop, run_native_with};
+use blaze_typeck::{FieldInit, Name, PTy, StructBase};
+
+use super::{
+    BodyBuf, Built, Global, I32, MAIN, TestAdts, TestWorld, UNIT, build_instance,
+    direct_lir::compare_outline, emits, g_lit, g_world,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{DROP_IN_PLACE, DROPPED, G_DROP, Subst, host_g_drop, run_native_with};
 
 const PROCESS_FN: ItemKey = ItemKey(701);
 const EXTRACT_FN: ItemKey = ItemKey(702);
@@ -108,9 +110,7 @@ fn tracked_generic_outline_forwards_the_inherited_location() {
         crate::UsingCapQuery::Known(crate::UsingCapList::CALLER_LOCATION));
     assert_forwarded(&thunk, crate::MONO_OUTLINE_ITEM);
 
-    let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
-    let helper = crate::build_mono_outline(&view, &checked, &sig, target, &mut subst, &adts, Global)
-        .expect("the decoded outline builds with a caller-location entry");
+    let helper = compare_outline(&view, &checked, &sig, instance, &mut ground, &adts);
     assert_forwarded(&helper, EXTRACT_FN);
 }
 
@@ -284,6 +284,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     let g_a = ground.intern(wrap_a).unwrap();
     let g_b = ground.intern(wrap_b).unwrap();
     let g_c = ground.intern(wrap_c).unwrap();
+    #[cfg(target_arch = "aarch64")]
     let g_g = ground.intern(_g).unwrap();
 
     let thunk_a = build_instance(&w, &b, PROCESS_FN, proc_root, &[g_a], &mut ground).unwrap();
@@ -326,39 +327,10 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     assert_eq!(target.region_index, 0);
     assert_eq!(target.region_key, plan.regions[0].key);
 
-    // Build the ONE shared monomorphic body with ZERO generic args (`subst.args = &[]`)!
-    let shared_mono = {
-        let mut empty_subst = Subst { args: &[], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-        let scratch = empty_subst.scratch;
-        let lowered = crate::mono_outline::lower_region(
-            &b.view(PROCESS_FN, proc_root),
-            &checked,
-            &proc_sig,
-            target,
-            &mut empty_subst,
-            &TestAdts { world: &w, body: &b },
-            Global,
-        )
-        .expect("the shared outline lowers with empty subst");
-        let lowered = blaze_own::LinearGuard::new(lowered, |air| blaze_own::DropWith::drop_with(air, scratch));
-        assert_eq!(lowered.owner, PROCESS_FN, "the outline retains its source owner");
-        assert_eq!(
-            lowered.entry,
-            Some(shared_inst),
-            "the outline uses its MONO_OUTLINE_ITEM entry rather than the owner's entry ABI",
-        );
-        drop(lowered);
-        crate::build_mono_outline(
-            &b.view(PROCESS_FN, proc_root),
-            &checked,
-            &proc_sig,
-            target,
-            &mut empty_subst,
-            &TestAdts { world: &w, body: &b },
-            Global,
-        )
-        .expect("build_mono_outline succeeds with empty subst")
-    };
+    let shared_mono = compare_outline(
+        &b.view(PROCESS_FN, proc_root), &checked, &proc_sig, shared_inst, &mut ground,
+        &TestAdts { world: &w, body: &b },
+    );
     emits(&shared_mono, &[]);
 
     // Native ARM64 E2E execution proving return values AND exact drop order `[100, 1001, 100, 2002, 100, 3003]`!
@@ -488,7 +460,7 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     let len_l1 = b.local(len_pat);
     let cond = b.bin(BinOp::Ge, idx_l1, len_l1);
 
-    // Cold diverging concrete block: `let d = idx - len; panic_oob(idx, d + 1)` (>= 4 exprs, `!` type)
+    // Force a branch and a join inside the outlined argument to panic_oob.
     let d_pat = b.bind("d");
     let idx_l2 = b.local(idx_pat);
     let len_l2 = b.local(len_pat);
@@ -496,7 +468,14 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     let s_d = Stmt::Let { pat: d_pat, ty: None, init: Some(diff), else_: None };
     let d_l = b.local(d_pat);
     let one = b.int(1, None);
-    let d1 = b.bin(BinOp::Add, d_l, one);
+    let offset = b.bin(BinOp::Add, d_l, one);
+    let d = b.local(d_pat);
+    let zero = b.int(0, None);
+    let at_end = b.bin(BinOp::Eq, d, zero);
+    let first = b.int(1, None);
+    let then = b.block(&[], Some(first));
+    let other = b.block(&[], Some(offset));
+    let d1 = b.e(Expr::If { cond: at_end, then, else_: Some(other) });
     let idx_l3 = b.local(idx_pat);
     let panic_call = b.call("panic_oob", &[idx_l3, d1]);
     let cold_blk = b.block(&[s_d], Some(panic_call));
@@ -531,18 +510,12 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     assert_eq!(r2, r3);
 
     // Build the ONE shared cold helper with empty substs.
-    let target = crate::mono_outline_of(r1[0], ground.view()).unwrap();
-    let mut empty_subst = Subst { args: &[], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-    let cold_helper = crate::build_mono_outline(
-        &b.view(COLD_CHECK_FN, root),
-        &checked,
-        &sig,
-        target,
-        &mut empty_subst,
+    let cold_helper = compare_outline(
+        &b.view(COLD_CHECK_FN, root), &checked, &sig, r1[0], &mut ground,
         &TestAdts { world: &w, body: &b },
-        Global,
-    )
-    .unwrap();
+    );
+    let lir = cold_helper.func.view();
+    assert!((0..lir.len()).any(|i| matches!(lir.op(i), blaze_lir::Op::Br | blaze_lir::Op::Switch)));
     emits(&cold_helper, &[]);
 
     // Hot path executes without touching cold path and returns `x = 77`.
