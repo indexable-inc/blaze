@@ -34,6 +34,10 @@
 //! [`LiveAtDrop::Refused`]: in a debug build (every test) a block still live at its drop panics
 //! naming the count, and [`PhaseRow::live_at_end`] counts them in every build.
 //!
+//! A bare capability vector carries no allocator lifetime. Keep the guard with the
+//! returned bytes, as in `blaze_drive::record::Encoded`. The reset diagnostic counts
+//! requested layout bytes. The record test below checks that count before and after drop.
+//!
 //! A stop or a panic drops the phase's memory too: it is a local of the loop's iteration, so an
 //! early return (`?`, the board's stop, engine_status.rs) or an unwind (rule 20) drops it, and its
 //! [`Drop`] counts the drop on the request ([`RequestMem::counts`]).
@@ -213,7 +217,7 @@ pub(crate) struct PhaseMem<'r> {
 
 impl PhaseMem<'_> {
     fn root(&self) -> &Root {
-        self.root.as_ref().unwrap_or(&self.request.root)
+        self.root.as_ref().expect("the phase owns its query root until PhaseMem::drop")
     }
 
     /// The phase's handle that may cross threads: for what must live to the phase's END (results
@@ -275,6 +279,37 @@ impl Drop for PhaseMem<'_> {
             }
         }
     }
+}
+
+#[test]
+fn drive_record_buffers_return_to_the_query_root_before_phase_end() {
+    use blaze_drive::{Locate, Name, Part, record};
+    use blaze_ids::ContentId;
+
+    let request = RequestMem::new().expect("reserve request");
+    let phase = request.phase(Stage::Units).expect("reserve Units phase");
+    let alloc = phase.alloc();
+    let name = Name::units();
+    let member = Name::manifest(b"Cargo.toml");
+    let source = ContentId([1; 32]);
+    let out = ContentId([2; 32]);
+    let parts = [Part { name: member, locate: Locate::Source(source), place: 0 }];
+    let listed = record::Listed { parts: &parts, paths: &[], findings: &[] };
+    let reads = [(member, source)];
+    // Both a single listed member (130 + 70) and a single read (130 + 65)
+    // round up to the reported 208 bytes. Each temporary ends at its call.
+    let check = |bytes: &[u8]| {
+        assert_eq!(bytes.len(), 208);
+        let used = phase.root().used();
+        assert_eq!((used.live_blocks, used.live_bytes), (1, 208));
+    };
+    check(&record::write_listed_head(name, source, out, &[], &listed, 0, alloc));
+    check(&record::write_plain_head(name, source, out, &reads, 0, alloc));
+    check(&record::write_listed(name, source, out, &[], &listed, &[], alloc));
+    check(&record::write_plain(name, source, out, &reads, &[], alloc));
+    let used = phase.root().used();
+    assert_eq!((used.live_blocks, used.live_bytes), (0, 0));
+    assert_eq!(phase.end().live_at_end, 0);
 }
 
 /// Bytes as a signed count, saturated.

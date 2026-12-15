@@ -10,7 +10,7 @@ mod watch;
 pub(crate) use watch::Shipped;
 
 use std::fs::{self, DirBuilder, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -181,6 +181,15 @@ fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
 }
 
 fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
+    use blaze_sys::posix::io::{PollEvents, PollFd, poll};
+    use blaze_sys::posix::net::{MsgFlags, recv};
+    use blaze_sys::{Errno, Fd, Timespec};
+
+    // Darwin rejects SO_RCVTIMEO after peer close even when a complete
+    // reply is queued. Drain readable bytes, including on hangup, and
+    // wait only for missing bytes under the original frame deadline.
+    let socket = Fd::new(stream.as_raw_fd());
+    let mut ready = [PollFd::new(socket, PollEvents::IN)];
     let start = Instant::now();
     let mut decoder = Decoder::default();
     let mut buffer = [0; 8192];
@@ -189,9 +198,17 @@ fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
         if budget.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(budget))?;
         let limit = decoder.remaining().min(buffer.len());
-        let n = stream.read(&mut buffer[..limit])?;
+        let n = match recv(socket, &mut buffer[..limit], MsgFlags::DONT_WAIT) {
+            Ok(n) => n,
+            Err(Errno::Intr) => continue,
+            Err(Errno::Again) => match poll(&mut ready, Some(Timespec::from_duration(budget))) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) | Err(Errno::Intr) => continue,
+                Err(error) => return Err(io::Error::other(error)),
+            },
+            Err(error) => return Err(io::Error::other(error)),
+        };
         if n == 0 {
             return Err(invalid(ProtocolError::UnexpectedEof));
         }
@@ -328,23 +345,33 @@ pub(super) fn dispatch(
             };
             let child = Io::native_in_heap(os, world, heap)
                 .map_err(|_| io::Error::other(server::Refused))?;
-            let cx = child.cx(bstd::entry::MAIN_BUDGET, bstd::entry::MAIN_SCRATCH)
-                .map_err(|_| io::Error::other(server::Refused))?;
             let (out, err) = output.sinks(&request, heap);
             let args = child.need_args().map_err(|_| io::Error::other(server::Refused))?;
             // The sandbox resolves relative checkout names with realpath.
             // Only the serialized command may own the process cwd. On unwind
             // serve discards the entire daemon before accepting another client.
             std::env::set_current_dir(&request.cwd).map_err(|_| io::Error::other(server::Refused))?;
-            let result = watch::in_request(request, || run(&cx, child, args, heap, (&out, &err)));
+            let code = watch::in_request(request, || {
+                run_request(child, &out, &err, |cx, child| run(cx, child, args, heap, (&out, &err)))
+            });
             std::env::set_current_dir("/").expect("blazed cannot release request cwd");
-            out.flush(&cx).map_err(io::Error::other)?;
-            if let Err(error) = &result {
-                err.write_all(&cx, format!("error: {error}\n").as_bytes()).map_err(io::Error::other)?;
-            }
-            err.flush(&cx).map_err(io::Error::other)?;
-            Ok(i32::from(result.unwrap_or(Status::FAILED).0))
+            Ok(i32::from(code))
         }))
     })?;
     Ok(Some(Status::OK))
+}
+
+// Each command owns a threaded root and drains it before releasing its
+// cwd and descriptors. Io::cx alone always runs scopes inline.
+fn run_request(child: Io, out: &Out, err: &Out, command: impl FnOnce(&Cx, Io) -> Result<Status, Error>) -> u8 {
+    let bstd::entry::Exit(Status(code)) = bstd::entry::run_io(Ok(child), |cx, child| -> io::Result<Status> {
+        let result = command(cx, child);
+        out.flush(cx).map_err(io::Error::other)?;
+        if let Err(error) = &result {
+            err.write_all(cx, format!("error: {error}\n").as_bytes()).map_err(io::Error::other)?;
+        }
+        err.flush(cx).map_err(io::Error::other)?;
+        Ok(result.unwrap_or(Status::FAILED))
+    });
+    code
 }

@@ -14,6 +14,27 @@ fn hello() -> ClientMsg {
 }
 
 #[test]
+fn request_can_reserve_a_worker_beside_the_coordinator() {
+    let child = bstd::test::native("/tmp".as_ref()).expect("native request world");
+    let out = child.need_out().expect("request stdout");
+    let err = child.need_err().expect("request stderr");
+    let code = super::run_request(child, &out, &err, |cx, _world| {
+        let scope = cx.scope();
+        match scope.must_overlap("request worker", bstd::mem::TASK_FRAME, |worker| {
+            Ok::<_, &'static str>(worker.worker_id().is_ok())
+        }) {
+            Ok(task) => assert!(task.join(cx).expect("request worker")),
+            // A single-core host still has a threaded layout. An inline
+            // request would fail this assertion on every host.
+            Err(refused) => assert_eq!(refused.layout, bstd::task::Layout::Threads { workers: 1 }),
+        }
+        scope.join(cx).expect("request scope");
+        Ok(bstd::entry::Status(37))
+    });
+    assert_eq!(code, 37);
+}
+
+#[test]
 fn every_message_survives_split_and_coalesced_reads() {
     let frames = [
         Frame::Client(hello()),
@@ -423,6 +444,23 @@ mod loopback {
                 result => return result,
             }
         }
+    }
+
+    #[test]
+    fn queued_output_and_exit_survive_peer_close() -> io::Result<()> {
+        let (mut server, mut client) = UnixStream::pair()?;
+        let chunk = Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: b"failed".to_vec() });
+        let exit = Frame::Server(ServerMsg::Exit { code: 37 });
+        send(&mut server, &chunk)?;
+        send(&mut server, &exit)?;
+        // Force the daemon to close before the client starts reading either frame.
+        drop(server);
+
+        assert_eq!(receive(&mut client, WAIT)?, chunk);
+        assert_eq!(receive(&mut client, WAIT)?, exit);
+        let error = receive(&mut client, WAIT).expect_err("frame after peer close");
+        assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<ProtocolError>()), Some(&ProtocolError::UnexpectedEof));
+        Ok(())
     }
 
     #[test]
