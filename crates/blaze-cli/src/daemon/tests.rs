@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::protocol::{
-    ClientMsg, DaemonStatus, Frame, FrameDecoder, OutputStream, PROTOCOL_VERSION, ProtocolError,
+    ClientMsg, DaemonStatus, Frame, Decoder, OutputStream, PROTOCOL_VERSION, ProtocolError,
     RejectReason, ServerMsg, encode_frame, handshake,
 };
 use super::watch::{DirtySnapshot, DirtyWatchSet, MAX_TRACKED_DIRTY_PATHS, RescanReason, WatchEvent};
@@ -29,7 +29,7 @@ fn every_message_survives_split_and_coalesced_reads() {
         Frame::Client(ClientMsg::StdinEof),
         Frame::Client(ClientMsg::Status),
         Frame::Client(ClientMsg::Shutdown),
-        Frame::Server(ServerMsg::HelloAck { protocol_version: PROTOCOL_VERSION, build_id: "build".into(), pid: 91 }),
+        Frame::Server(ServerMsg::HelloAck { protocol_version: PROTOCOL_VERSION, build_id: "build".into(), store_id: "store".into(), pid: 91 }),
         Frame::Server(ServerMsg::HelloReject {
             reason: RejectReason::ProtocolVersion,
             daemon_build_id: "older".into(),
@@ -58,7 +58,7 @@ fn every_message_survives_split_and_coalesced_reads() {
         bytes.extend(encode_frame(frame).expect("valid message"));
     }
     for width in [1, 7, bytes.len()] {
-        let mut decoder = FrameDecoder::default();
+        let mut decoder = Decoder::default();
         let mut expected = frames.iter();
         for mut remaining in bytes.chunks(width) {
             while !remaining.is_empty() {
@@ -78,7 +78,7 @@ fn every_message_survives_split_and_coalesced_reads() {
 #[test]
 fn decoder_checks_lengths_before_allocating_and_rejects_corruption() {
     fn rejected(bytes: &[u8], expected: ProtocolError) {
-        let mut decoder = FrameDecoder::default();
+        let mut decoder = Decoder::default();
         let result = decoder.feed(bytes).and_then(|(used, _frame)| {
             assert_eq!(used, bytes.len());
             decoder.finish()
@@ -87,7 +87,7 @@ fn decoder_checks_lengths_before_allocating_and_rejects_corruption() {
     }
     rejected(b"XXXX\x01\0\0\0\x05", ProtocolError::BadMagic);
     rejected(b"BLZD\0\0\0\0", ProtocolError::UnexpectedEof);
-    rejected(b"BLZD\xff\xff\xff\xff", ProtocolError::FrameTooLarge);
+    rejected(b"BLZD\xff\xff\xff\xff", ProtocolError::OversizedFrame);
     rejected(b"BLZD\x05\0\0\0\x02\xff\xff\xff\xff", ProtocolError::StringTooLong);
     rejected(b"BLZD\x01\0\0\0\xff", ProtocolError::InvalidTag(255));
     rejected(b"BLZD\x02\0\0\0\x05\0", ProtocolError::TrailingBytes);
@@ -116,6 +116,21 @@ fn decoder_checks_lengths_before_allocating_and_rejects_corruption() {
 }
 
 #[test]
+fn rights_marker_must_carry_all_three_descriptors() -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use super::protocol::{receive_stdio, send_stdio};
+
+    let (mut client, server) = UnixStream::pair()?;
+    send_stdio(&client)?;
+    drop(receive_stdio(&server)?);
+    client.write_all(b"S")?;
+    let missing = receive_stdio(&server).expect_err("a marker alone cannot start a command");
+    assert_eq!(missing.kind(), std::io::ErrorKind::InvalidData);
+    Ok(())
+}
+
+#[test]
 fn handshake_requires_all_three_identities() {
     assert_eq!(handshake(&ClientMsg::Shutdown, "build", "store", 23), Err(ProtocolError::UnexpectedMessage));
     let old = ClientMsg::Hello {
@@ -134,19 +149,64 @@ fn handshake_requires_all_three_identities() {
         });
         let rejection = Frame::Server(answer);
         let encoded = encode_frame(&rejection).expect("rejection");
-        let (used, decoded) = FrameDecoder::default().feed(&encoded).expect("decode");
+        let (used, decoded) = Decoder::default().feed(&encoded).expect("decode");
         assert_eq!(used, encoded.len());
         assert_eq!(decoded, Some(rejection));
     }
 }
 
 #[test]
-fn interactive_and_recursive_commands_stay_local() {
-    for command in ["daemon", "run", "repl", "test"] {
+fn default_transport_respects_opt_out_and_guest_arguments() {
+    use super::client::enabled;
+
+    assert!(enabled(false, None, None));
+    assert!(!enabled(true, None, Some("1")));
+    assert!(!enabled(false, Some("1"), None));
+    assert!(!enabled(false, Some("1"), Some("1")));
+    assert!(!enabled(false, None, Some("off")));
+    assert!(enabled(false, Some("0"), None));
+    for command in ["check", "build", "run", "test"] {
+        assert!(super::eligible(&[command.into()]));
+        for flag in ["--no-daemon", "--help", "-h", "--version", "-V"] {
+            assert!(!super::eligible(&[command.into(), flag.into()]));
+            assert!(!super::eligible(&[flag.into(), command.into()]));
+        }
+    }
+    for command in ["run", "test"] {
+        assert!(super::eligible(&[command.into(), "--".into(), "--no-daemon".into(), "--help".into()]));
+    }
+}
+
+#[test]
+fn strip_only_transport_flags_before_the_guest_separator() {
+    use bstd::args::{ArgList, Args};
+    let alloc = blaze_own::testing::heap().shared();
+    for command in ["run", "test"] {
+        for words in [
+            &["blaze", "--no-daemon", command, "--", "--no-daemon"][..],
+            &["blaze", command, "--no-daemon", "--", "--no-daemon"][..],
+            &["blaze", "--no-daemon", command, "--no-daemon", "--", "--no-daemon"][..],
+        ] {
+            let args = Args::from_list(ArgList::from_slices_in(words, alloc));
+            let (args, local) = crate::transport_args(args, alloc);
+            assert!(local);
+            let (args, local) = crate::transport_args(args, alloc);
+            assert!(!local);
+            assert!(args.each().eq(["blaze", command, "--", "--no-daemon"]));
+        }
+    }
+}
+
+#[test]
+fn control_and_internal_commands_stay_local() {
+    for action in ["serve", "start", "stop", "status"] {
+        assert!(!super::eligible(&["daemon".into(), action.into()]));
+    }
+    for command in ["daemon", "repl", "help", "--help", "version", "--version", "__complete", "journal-helper", "jit-exec"] {
         assert!(!super::eligible(&[command.into()]));
     }
     for option in ["-", "@-", "--live", "--hot", "--watch=true", "--interactive", "--api", "--fix",
-        "--grants=@-", "--stats", "--jit", "  {}"] {
+        "--grants=@-", "--stats", "--jit", "--internal-worker", "--__worker", "  {}"] {
         assert!(!super::eligible(&["check".into(), option.into()]));
     }
 }
@@ -163,10 +223,12 @@ fn request_environment_is_private_and_rejects_changed_inputs() -> std::io::Resul
     let mut wire = environment([
         ("TOKEN".into(), "private".into()),
         ("PWD".into(), "/request".into()),
+        ("BLAZE_NO_DAEMON".into(), "0".into()),
     ])?.wire;
     assert!(!wire.iter().any(|(key, value)| key == "TOKEN" || value == "private"));
     let env = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
     assert!(env.each().any(|pair| pair == ("PWD", "/request")));
+    assert!(env.each().any(|pair| pair == ("BLAZE_NO_DAEMON", "0")));
     assert!(env.each().any(|pair| pair == (RESIDENT, DAEMONIZED_MARKER_VALUE)));
     assert!(!env.each().any(|(_, value)| value == "/resident"));
     let changed = environment([("TOKEN".into(), "different".into())])?;
@@ -176,6 +238,52 @@ fn request_environment_is_private_and_rejects_changed_inputs() -> std::io::Resul
     wire[0] = ("PWD".into(), "/duplicate".into());
     assert!(request_env(resident()?, &wire).is_err());
     Ok(())
+}
+
+#[test]
+fn dropped_events_force_a_sweep_even_after_the_queue_is_drained() {
+    let root = Path::new("/workspace");
+    let mut set = DirtyWatchSet::default();
+    assert!(matches!(set.take_dirty(root), DirtySnapshot::FullRescan { reason: RescanReason::UnregisteredRoot, .. }));
+    set.register_root(root.into()).expect("root");
+    set.apply_event(WatchEvent::PathModified(root.join("known")));
+    set.apply_event(WatchEvent::QueueOverflow { root: Some(root.into()) });
+    set.apply_event(WatchEvent::PathModified(root.join("later")));
+    for _ in 0..2 {
+        assert!(matches!(set.take_dirty(root), DirtySnapshot::FullRescan { reason: RescanReason::QueueOverflow, .. }));
+    }
+}
+
+#[test]
+fn dirty_batch_needs_the_persisted_answers_exact_starting_cursor() {
+    use crate::journal_sweep::{Stored, Where};
+    use bstd::fs::Cursor;
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("cursor frame");
+    let cursor = |event| Cursor::FsEvents { event, volume: [8; 16] };
+    let mut bytes = blaze_own::Vec::new_in(&frame);
+    Stored::encode_units(core::iter::once((Where::Checkout as u8, "", cursor(10))), None, &mut bytes);
+    let stored = Stored::of(bytes.as_slice()).expect("stored place");
+    let mut batch = super::watch::Batch {
+        root: "/workspace".into(),
+        dirty: DirtySnapshot::Dirty { epoch: 2, paths: BTreeSet::from([PathBuf::from("src/lib.rs")]) },
+        cursors: (cursor(10), cursor(12)),
+    };
+    assert!(batch.covers(stored));
+    assert!(!batch.covers(Stored::NONE));
+    let mut duplicate = blaze_own::Vec::new_in(&frame);
+    Stored::encode_units([9, 10].into_iter().map(|event| (Where::Checkout as u8, "", cursor(event))), None, &mut duplicate);
+    assert!(!batch.covers(Stored::of(duplicate.as_slice()).expect("two checkout places")));
+    batch.cursors = (Cursor::None, cursor(12));
+    assert!(!batch.covers(stored));
+    batch.cursors = (cursor(10), Cursor::FsEvents { event: 12, volume: [9; 16] });
+    assert!(!batch.covers(stored));
+    batch.cursors = (cursor(11), cursor(12));
+    assert!(!batch.covers(stored));
+    batch.cursors = (cursor(10), cursor(9));
+    assert!(!batch.covers(stored));
+    batch.cursors = (cursor(10), cursor(12));
+    batch.dirty = DirtySnapshot::FullRescan { epoch: 3, reason: RescanReason::QueueOverflow };
+    assert!(!batch.covers(stored));
 }
 
 #[test]
@@ -270,13 +378,14 @@ fn stale_scans_never_acknowledge_later_overflows() {
 mod loopback {
     use std::fs;
     use std::io;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use super::{ClientMsg, DirtySnapshot, DirtyWatchSet, Frame, OutputStream, Path, ProtocolError, RescanReason, ServerMsg};
+    use super::{ClientMsg, DirtySnapshot, DirtyWatchSet, Frame, OutputStream, PROTOCOL_VERSION, Path, ProtocolError, RescanReason, ServerMsg};
     use super::super::watch::OsWatcher;
+    use super::super::protocol::send_stdio;
     use super::super::{Endpoint, client, receive, secure_socket, send, server, verify_socket};
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -323,7 +432,9 @@ mod loopback {
             // Simulate a crash between bind and chmod.
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o755))?;
             thread::scope(|scope| {
-                let daemon = scope.spawn(|| server::serve(endpoint, WAIT, |_, output| {
+                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |request, output, _descriptors| {
+                    let batch = request.coverage.lock().expect("watch").take(&request.cwd);
+                    assert!(matches!(batch.dirty, DirtySnapshot::FullRescan { .. }));
                     output.write(OutputStream::Stdout, b"out")?;
                     output.write(OutputStream::Stderr, b"err")?;
                     Ok(37)
@@ -341,7 +452,7 @@ mod loopback {
                 assert_eq!((info.watched_roots, info.dirty_paths, info.full_rescan_roots), (0, 0, 0));
                 drop(status);
 
-                let busy = server::serve(endpoint, WAIT, |_, _| panic!("second server accepted work"))
+                let busy = server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("second server accepted work"))
                     .expect_err("second server replaced a live listener");
                 assert_eq!(busy.kind(), io::ErrorKind::AddrInUse);
 
@@ -353,12 +464,24 @@ mod loopback {
                 assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<ProtocolError>()), Some(&ProtocolError::HandshakeMismatch));
 
                 let workspace = endpoint.store.join("workspace");
+                // A vanished cwd refuses the command before execution. The
+                // client must still receive the refusal after sending rights.
+                let mut refused = client::connect(endpoint)?;
+                send(&mut refused, &Frame::Client(ClientMsg::RunRequest {
+                    cwd: workspace.to_str().expect("ASCII test root").into(),
+                    argv: vec!["check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
+                }))?;
+                send_stdio(&refused)?;
+                assert_eq!(receive(&mut refused, WAIT)?, Frame::Server(ServerMsg::Error { message: super::super::REFUSED.into() }));
+                drop(refused);
+
                 fs::create_dir(&workspace)?;
                 let mut run = client::connect(endpoint)?;
                 send(&mut run, &Frame::Client(ClientMsg::RunRequest {
                     cwd: workspace.to_str().expect("ASCII test root").into(),
                     argv: vec!["check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
                 }))?;
+                send_stdio(&run)?;
                 for (stream, bytes) in [(OutputStream::Stdout, b"out"), (OutputStream::Stderr, b"err")] {
                     assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::StreamChunk { stream, data: bytes.to_vec() }));
                 }
@@ -383,11 +506,88 @@ mod loopback {
     }
 
     #[test]
+    fn client_checks_every_identity_even_on_an_acknowledgement() -> io::Result<()> {
+        with_socket("ack", |endpoint| {
+            let listener = UnixListener::bind(&endpoint.socket)?;
+            secure_socket(&endpoint.socket)?;
+            listener.set_nonblocking(true)?;
+            for (protocol_version, build_id, store_id) in [
+                (PROTOCOL_VERSION.wrapping_add(1), "build", "store"),
+                (PROTOCOL_VERSION, "old", "store"),
+                (PROTOCOL_VERSION, "build", "other"),
+            ] {
+                thread::scope(|scope| -> io::Result<()> {
+                    let client = scope.spawn(|| client::connect(endpoint));
+                    let start = Instant::now();
+                    let mut peer = loop {
+                        match listener.accept() {
+                            Ok((peer, _)) => break peer,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock && start.elapsed() < WAIT =>
+                                thread::sleep(Duration::from_millis(1)),
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    assert_eq!(receive(&mut peer, WAIT)?, Frame::Client(super::hello()));
+                    send(&mut peer, &Frame::Server(ServerMsg::HelloAck {
+                        protocol_version, build_id: build_id.into(), store_id: store_id.into(), pid: std::process::id(),
+                    }))?;
+                    let error = client.join().expect("client thread").expect_err("accepted incompatible daemon");
+                    assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<ProtocolError>()), Some(&ProtocolError::HandshakeMismatch));
+                    Ok(())
+                })?;
+            }
+            drop(listener);
+            fs::remove_file(&endpoint.socket)
+        })
+    }
+
+    #[test]
+    fn automatic_start_retires_a_rejected_build_before_submitting_work() -> io::Result<()> {
+        with_socket("upgrade", |endpoint| {
+            let mut old = endpoint.clone();
+            old.build_id = "superseded".into();
+            let workspace = endpoint.store.join("workspace");
+            fs::create_dir(&workspace)?;
+            thread::scope(|scope| {
+                let stale = scope.spawn(|| server::serve(blaze_core::testing::os(), &old, WAIT, |_, _, _| panic!("old image executed a command")));
+                let mut probe = ready(&old)?;
+                send(&mut probe, &Frame::Client(ClientMsg::Status))?;
+                assert!(matches!(receive(&mut probe, WAIT)?, Frame::Server(ServerMsg::StatusReply(_))));
+                drop(probe);
+
+                // Replace only process creation. Both daemons bind the same name,
+                // verify real peers, and answer the production protocol.
+                let (launch, start) = std::sync::mpsc::sync_channel(1);
+                let replacement = scope.spawn(move || {
+                    start.recv_timeout(WAIT).map_err(io::Error::other)?;
+                    server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| Ok(43))
+                });
+                let mut run = client::daemon_start_with(endpoint, WAIT, move |target, _idle, _began| {
+                    assert!(!target.socket.try_exists()?);
+                    launch.send(()).map_err(io::Error::other)?;
+                    ready(target)
+                })?;
+                stale.join().expect("old image")?;
+                send(&mut run, &Frame::Client(ClientMsg::RunRequest {
+                    cwd: workspace.to_str().expect("ASCII test root").into(),
+                    argv: vec!["check".into()], env_subset: Vec::new(), tty_cols: None, color: false,
+                }))?;
+                send_stdio(&run)?;
+                assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 43 }));
+                let mut stop = client::connect(endpoint)?;
+                send(&mut stop, &Frame::Client(ClientMsg::Shutdown))?;
+                assert_eq!(receive(&mut stop, WAIT)?, Frame::Server(ServerMsg::ShutdownAck));
+                replacement.join().expect("replacement image")
+            })
+        })
+    }
+
+    #[test]
     fn live_listener_without_a_lock_is_never_reclaimed() -> io::Result<()> {
         with_socket("live", |endpoint| {
             let listener = UnixListener::bind(&endpoint.socket)?;
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o600))?;
-            let error = server::serve(endpoint, WAIT, |_, _| panic!("unexpected dispatch"))
+            let error = server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("unexpected dispatch"))
                 .expect_err("live listener replaced");
             assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
             verify_socket(&endpoint.socket)?;
@@ -401,11 +601,11 @@ mod loopback {
         with_socket("replace", |endpoint| {
             fs::write(&endpoint.socket, b"keep")?;
             assert!(secure_socket(&endpoint.socket).is_err());
-            assert!(server::serve(endpoint, WAIT, |_, _| panic!("unexpected dispatch")).is_err());
+            assert!(server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("unexpected dispatch")).is_err());
             assert_eq!(fs::read(&endpoint.socket)?, b"keep");
             fs::remove_file(&endpoint.socket)?;
             thread::scope(|scope| {
-                let daemon = scope.spawn(|| server::serve(endpoint, WAIT, |_, _| panic!("unexpected dispatch")));
+                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("unexpected dispatch")));
                 let mut stop = ready(endpoint)?;
                 // The first listener remains live on the connected stream.
                 fs::remove_file(&endpoint.socket)?;
@@ -428,17 +628,17 @@ mod loopback {
         with_socket("watch", |endpoint| {
             let workspace = endpoint.store.join("workspace");
             let root = workspace.as_path();
-            fs::create_dir(root)?;
-            let link = root.join("alias");
-            symlink(root, &link)?;
             let mut set = DirtyWatchSet::default();
-            let mut watcher = OsWatcher::new();
+            let mut watcher = OsWatcher::new(blaze_core::testing::os());
             watcher.register(&mut set, root)?;
             let DirtySnapshot::FullRescan { epoch, reason: RescanReason::WatcherError(_) } = set.take_dirty(root)
-            else { panic!("partial walk claimed coverage") };
-            fs::remove_file(link)?;
+            else { panic!("missing root claimed coverage") };
+            fs::create_dir(root)?;
             watcher.register(&mut set, root)?;
             assert_eq!(set.take_dirty(root), DirtySnapshot::Clean { epoch });
+            let (before, now) = watcher.checkpoint(root);
+            assert_eq!(before, bstd::fs::Cursor::None);
+            assert_ne!(now, bstd::fs::Cursor::None);
             // Keep the old inode alive so the filesystem cannot reuse it.
             fs::rename(root, endpoint.store.join("old"))?;
             fs::create_dir(root)?;
@@ -446,6 +646,7 @@ mod loopback {
             assert!(matches!(set.take_dirty(root), DirtySnapshot::FullRescan {
                 reason: RescanReason::CoverageLost, ..
             }));
+            assert_eq!(watcher.checkpoint(root), (bstd::fs::Cursor::None, bstd::fs::Cursor::None));
             Ok(())
         })
     }
@@ -455,7 +656,7 @@ mod loopback {
         with_socket("idle", |endpoint| {
             let idle = Duration::from_millis(75);
             let start = Instant::now();
-            server::serve(endpoint, idle, |_, _| panic!("unexpected dispatch"))?;
+            server::serve(blaze_core::testing::os(), endpoint, idle, |_, _, _| panic!("unexpected dispatch"))?;
             assert!(start.elapsed() >= idle);
             Ok(())
         })
