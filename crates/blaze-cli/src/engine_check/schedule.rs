@@ -389,6 +389,25 @@ struct ReadyBody {
     facts: blaze_drive::Key,
 }
 
+/// The worker may publish raw columns as soon as borrow checking succeeds.
+/// Only the exact facts produced by that same worker can complete this handoff.
+pub(crate) struct PendingBody<'a> {
+    stream: &'a BodyReadyStream,
+    item: blaze_typeck::ItemKey,
+    check: Name,
+}
+
+impl PendingBody<'_> {
+    pub(crate) fn confirm(self, facts: blaze_drive::Key) {
+        // Avoid contending for the witness lock after a sibling failed. A
+        // racing cancellation still wins at finish, after the workers join.
+        if self.stream.cancelled.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        self.stream.witnesses.lock().push(ReadyBody { item: self.item, check: self.check, facts });
+    }
+}
+
 pub(crate) type ReadyBodies = blaze_own::Box<BodyReadyStream, blaze_own::SharedAlloc<'static>>;
 
 /// Private to one check attempt. Workers populate the same sharded cache that
@@ -413,19 +432,19 @@ impl BodyReadyStream {
         self.cancelled.store(true, core::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn stage(&self, item: blaze_typeck::ItemKey, check: Name, facts: blaze_drive::Key, bytes: &[u8]) {
+    pub(crate) fn stage(&self, item: blaze_typeck::ItemKey, check: Name, bytes: &[u8]) -> Option<PendingBody<'_>> {
         if self.cancelled.load(core::sync::atomic::Ordering::Acquire) {
-            return;
+            return None;
         }
         if !self.front.put_typed_bytes(item, bytes) {
-            // Local items are never shared. For any other key, a second
-            // producer would make the candidate depend on who won insertion.
+            // Local items are never shared. For any other key, a duplicate
+            // or a full shard would make the candidate depend on insertion order.
             if !blaze_ladder::front2::program::lazy::shared::is_body_local(item) {
                 self.cancel();
             }
-            return;
+            return None;
         }
-        self.witnesses.lock().push(ReadyBody { item, check, facts });
+        Some(PendingBody { stream: self, item, check })
     }
 
     pub(super) fn finish(
@@ -514,10 +533,14 @@ mod stream_tests {
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
         let key = Key(ContentId([1; 32]));
         let check = Name::new(Kind::BodyCheck, key.0);
-        stream.stage(ItemKey(1), check, key, &columns());
+        let pending = stream.stage(ItemKey(1), check, &columns()).expect("first producer");
+        let bytes = stream.front.get_typed_bytes(ItemKey(1)).expect("visible before facts and join");
+        assert_eq!(bytes.as_slice(), columns().as_slice());
         assert_eq!(stream.front.typed_len(), 1);
         stream.cancel();
-        stream.stage(ItemKey(2), check, key, &columns());
+        pending.confirm(key);
+        assert!(stream.witnesses.lock().is_empty());
+        assert!(stream.stage(ItemKey(2), check, &columns()).is_none());
         assert_eq!(stream.front.typed_len(), 1);
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"));
         assert!(matches!(result, Ok(None)));
@@ -526,10 +549,16 @@ mod stream_tests {
     #[test]
     fn duplicate_producers_discard_the_front_in_both_orders() {
         let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
-        for order in [[1u8, 2], [2, 1]] {
+        for confirm_first in [false, true] {
             let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
-            for id in order {
-                stream.stage(ItemKey(1), check, Key(ContentId([id; 32])), &columns());
+            let pending = stream.stage(ItemKey(1), check, &columns()).expect("first producer");
+            let facts = Key(ContentId([1; 32]));
+            if confirm_first {
+                pending.confirm(facts);
+                assert!(stream.stage(ItemKey(1), check, &columns()).is_none());
+            } else {
+                assert!(stream.stage(ItemKey(1), check, &columns()).is_none());
+                pending.confirm(facts);
             }
             let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"));
             assert!(matches!(result, Ok(None)));
@@ -539,7 +568,8 @@ mod stream_tests {
     #[test]
     fn insertion_without_a_witness_cannot_escape() {
         let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
-        assert!(stream.front.put_typed_bytes(ItemKey(1), &columns()));
+        let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
+        assert!(stream.stage(ItemKey(1), check, &columns()).is_some());
         let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"));
         assert!(matches!(result, Ok(None)));
     }
@@ -552,7 +582,8 @@ mod stream_tests {
                 let stream = BodyReadyStream::new(heap.shared());
                 for id in order {
                     let key = Key(ContentId([id; 32]));
-                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), key, &columns());
+                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), &columns())
+                        .expect("unique producer").confirm(key);
                 }
                 let mut next = 0u8;
                 let front = blaze_own::Box::into_inner(stream).finish(|item, name, facts| {

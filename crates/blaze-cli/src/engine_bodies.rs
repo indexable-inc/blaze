@@ -652,6 +652,16 @@ fn asked_keys<'n, A: core::alloc::Allocator>(records: &'n blaze_ladder::front2::
     into.extend(keys.iter().map(|key| blaze_ladder::front2::keys::asked_key(records, *key)));
 }
 
+/// A facts record has one typed slot. `decode_body_source` bypasses that
+/// slot for INNER keys, so only these can share a root's verdict safely.
+fn typed_owner(asked: &[blaze_typeck::ItemKey], locals: &[ItemKey]) -> Option<blaze_typeck::ItemKey> {
+    use blaze_ladder::front2::program::lazy::typed::is_local;
+    let (&item, aliases) = asked.split_first()?;
+    (!is_local(item) && aliases.iter().copied().all(is_local)
+        && locals.iter().all(|key| is_local(blaze_ladder::front2::keys::checker_of(*key))))
+        .then_some(item)
+}
+
 /// Where a body task's findings are printed: in the entry's item, found by its chain in its
 /// file's outline as it is when printed (engine_lines.rs, a placed finding; rule 71).
 #[derive(Clone, Copy)]
@@ -711,10 +721,9 @@ struct BodyResult<'a, 'b, 's> {
     /// `BodyReads::locals`): in its scratch until the run appends them to [`RunOut::locals`].
     locals: Vec<ItemKey, &'s Frame>,
     /// Each clean body's typed record (blaze-typeck checked_record.rs; front2 tables/task.rs
-    /// `BodyReads::typed`) as (its check's name, the bytes), copied out of the checker's work
-    /// into the body's scratch: appended to [`RunOut::typed`] only when the body's result
-    /// stands, so a panicked or refused body puts none.
-    typed: Vec<(Name, &'s [u8]), &'s Frame>,
+    /// `BodyReads::typed`), copied out of the checker's work
+    /// into the body's scratch. A single unambiguous owner may persist its record.
+    typed: Vec<&'s [u8], &'s Frame>,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` for
     /// `InterfaceCell::ModNames` and `InterfaceCell::ModExports` cells, sorted and unioned.
     mod_blooms: Vec<(CellId, blaze_engine::ModBloom), &'s Frame>,
@@ -774,7 +783,7 @@ fn ns_between(from: bstd::clock::Instant, to: bstd::clock::Instant) -> u64 {
 
 /// One clean body's typed record in the phase's arena, hashed and CRC-32C'd on its Bodies worker
 /// (`engine_body_record::typed_key(bytes)`) and batch-put by [`BodiesStage::join_runs`], its key
-/// named by `check`'s run facts.
+/// named by the view's run facts only for an unambiguous single-item entry.
 struct TypedPut<'a> {
     check: Name,
     key: Key,
@@ -789,6 +798,15 @@ struct SemanticDepsPut<'a> {
     key: Key,
     crc: u32,
     bytes: SVec<'a, u8>,
+}
+
+/// Keep the first record failure in each run. The coordinator visits runs in
+/// their original order, independent of worker arrival and dispatch order.
+#[derive(Clone, Copy)]
+enum RecordFailure {
+    Columns(blaze_typeck::checked_record::CheckedRecordError),
+    Encoding(crate::store::record_codec::RecordCodecError),
+    Facts(crate::engine_body_facts::BodyFactsError),
 }
 
 /// What a run hands on beside its `Done`s, filled as each body's task ends: each finding as
@@ -817,8 +835,7 @@ pub(crate) struct RunOut<'a> {
     scratch_most: u64,
     /// What the run's scratch and stretch frames held committed ([`FramesHeld`]).
     frames: FramesHeld,
-    /// The run's clean bodies' typed records ([`BodyResult::typed`]): a slice's are its own, and
-    /// [`join_slices`] carries every slice's into its entry's run.
+    /// Typed records with a corresponding facts slot ([`BodyResult::typed`]).
     typed: SVec<'a, TypedPut<'a>>,
     /// Pillar #4 `ModBloom` filters recorded from `Recorder::mod_blooms()` per body read of
     /// `InterfaceCell::ModNames`/`ModExports`.
@@ -845,8 +862,7 @@ pub(crate) struct RunOut<'a> {
     facts_bytes: SVec<'a, u8>,
     /// `(row_index, from, to)` slices in `facts_bytes`, in ascending `row_index` order.
     facts_index: SVec<'a, (usize, u32, u32)>,
-    /// First `engine_body_facts::write` error observed on a worker, surfaced at merge.
-    facts_error: Option<(Name, crate::engine_body_facts::BodyFactsError)>,
+    record_failure: Option<(Name, RecordFailure)>,
 }
 
 impl<'a> RunOut<'a> {
@@ -873,8 +889,17 @@ impl<'a> RunOut<'a> {
             data_files: SVec::new_in(alloc),
             facts_bytes: SVec::new_in(alloc),
             facts_index: SVec::new_in(alloc),
-            facts_error: None,
+            record_failure: None,
         }
+    }
+
+    fn check_records(&self, g: blaze_own::Alloc<'static>) -> Result<(), EngineCheckError> {
+        let Some((body, failure)) = self.record_failure else { return Ok(()) };
+        Err(match failure {
+            RecordFailure::Columns(why) => EngineCheckError::BodyColumns { body, why },
+            RecordFailure::Encoding(why) => EngineCheckError::BodyEncoding { body, what: leak(g, format_args!("{why}")) },
+            RecordFailure::Facts(why) => EngineCheckError::BodyFacts { body, why: crate::engine_body_facts::MakeError::Bytes(why) },
+        })
     }
 }
 
@@ -7960,6 +7985,7 @@ impl<'f> BodiesStage<'f> {
         request_heads: Option<&crate::engine_seeds::RequestTable<'_>>,
         listings: &crate::engine_heads::Listings,
         paged_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource>,
+        roots: Option<&[Name]>,
         at_phase: SharedAlloc<'p>,
     ) -> Result<MadeFacts<'p>, CliError> {
         let cx = cx.span("engine: one bodies phase");
@@ -8017,7 +8043,7 @@ impl<'f> BodiesStage<'f> {
             runs.push(core::slice::from_ref(part));
         }
         let workers = usize::try_from(handles.workers.get()).unwrap_or(1).max(1);
-        let tiny_batch_max = if ones.len() <= workers.saturating_mul(4) { 1 } else { TINY_BATCH_MAX };
+        let tiny_batch_max = if roots.is_some() || ones.len() <= workers.saturating_mul(4) { 1 } else { TINY_BATCH_MAX };
         let mut from = 0usize;
         while from < ones.len() {
             let len = batch_len(
@@ -8095,7 +8121,10 @@ impl<'f> BodiesStage<'f> {
                     reachable: handles.is_reachable(first.task.planned.name),
                 });
             }
-            let queues = RunQueues::new(&mut keyed, heap.alloc(), at_phase)?;
+            let mut queues = RunQueues::new(&mut keyed, heap.alloc(), at_phase)?;
+            if let Some(roots) = roots {
+                queues.start_demand(&runs, roots, heap.shared());
+            }
             drop(keyed);
             let worker_count = workers.min(runs.len());
             let mut worker_outs: SVec<'p, CachePadded<WorkerOut<'a, 'p, 'f>>> = SVec::with_capacity_in(worker_count, at_phase);
@@ -8135,9 +8164,13 @@ impl<'f> BodiesStage<'f> {
             // and return without merging to stay well within `STOP_BOUND` (rule 18).
             if handles.board.stopping().is_some() {
                 let mut unpulled = 0u64;
-                let taken = queues.cursor.load(Ordering::Acquire).min(queues.priority.len());
-                for &(_, at) in &queues.priority[taken..] {
-                    unpulled = unpulled.saturating_add(runs[at].len() as u64);
+                if let Some(demand) = &queues.demand {
+                    unpulled = (runs.len() - demand.lock().next) as u64;
+                } else {
+                    let taken = queues.cursor.load(Ordering::Acquire).min(queues.priority.len());
+                    for &(_, at) in &queues.priority[taken..] {
+                        unpulled = unpulled.saturating_add(runs[at].len() as u64);
+                    }
                 }
                 if unpulled > 0 {
                     handles.board.refused(Stage::Bodies, unpulled);
@@ -8273,6 +8306,7 @@ impl<'f> BodiesStage<'f> {
         let findings = self.findings.get_or_insert_with(|| Vec::new_in(frame));
         let mut total = findings.len();
         for (_, ran, run) in &buffers {
+            run.check_records(heap.alloc())?;
             // The exclusive end of every row's range must fit in u32. Name the first
             // unrepresentable finding's body before reserving or merging any of the runs.
             if let Some(&(row, ..)) = run.found.get(u32::MAX as usize - total) {
@@ -8349,9 +8383,6 @@ impl<'f> BodiesStage<'f> {
             if !run_out.mod_blooms.is_empty() {
                 let blooms = self.reader_blooms.get_or_insert_with(|| Vec::new_in(heap.alloc()));
                 blooms.extend_from_slice(&run_out.mod_blooms);
-            }
-            if let Some((body, why)) = run_out.facts_error {
-                return Err(EngineCheckError::BodyFacts { body, why: crate::engine_body_facts::MakeError::Bytes(why) }.into());
             }
             let preencoded = run_out.facts_index.len() == ran.len();
             typed_keys.clear();
@@ -10281,6 +10312,76 @@ fn batch_len(bodies: impl Iterator<Item = (u32, bool, u64)>, limit: usize) -> us
 struct RunQueues<'p> {
     priority: SVec<'p, (u32, usize)>,
     cursor: CachePadded<AtomicUsize>,
+    // The mutex is invariant. Keep only owned indices behind it so a
+    // stretch can shorten the borrow of the phase's priority slice.
+    demand: Option<blaze_core::lock::Lock<BodyDemand<'static>>>,
+}
+
+/// A phase owns only its entered rows. Other phases and standing callers can
+/// already have established demand, and implicit calls (notably drop glue)
+/// need not have a callee column. Keep those obligations in priority order
+/// behind the checked frontier. Each index and each alias chain is consumed once.
+struct BodyDemand<'p> {
+    by_item: blaze_hash::HashMap<blaze_typeck::ItemKey, usize, SharedAlloc<'p>>,
+    aliases: SVec<'p, (usize, Option<usize>)>,
+    admitted: SVec<'p, bool>,
+    ready: SVec<'p, (u32, usize)>,
+    next: usize,
+    residual: usize,
+}
+
+impl<'p> BodyDemand<'p> {
+    fn new(count: usize, alloc: SharedAlloc<'p>) -> Self {
+        Self {
+            by_item: blaze_hash::HashMap::with_capacity_in(count, alloc),
+            aliases: SVec::with_capacity_in(count, alloc),
+            admitted: SVec::from_elem_in(false, count, alloc),
+            ready: SVec::with_capacity_in(count, alloc),
+            next: 0,
+            residual: 0,
+        }
+    }
+
+    fn index(&mut self, key: blaze_typeck::ItemKey, rank: usize) {
+        let prior = self.by_item.insert(key, self.aliases.len());
+        self.aliases.push((rank, prior));
+    }
+
+    fn admit(&mut self, run: (u32, usize)) {
+        if !core::mem::replace(&mut self.admitted[run.1], true) {
+            self.ready.push(run);
+        }
+    }
+
+    fn discover(&mut self, key: blaze_typeck::ItemKey, priority: &[(u32, usize)]) {
+        let mut link = self.by_item.remove(&key);
+        while let Some(slot) = link {
+            let (rank, prior) = self.aliases[slot];
+            self.admit(priority[rank]);
+            link = prior;
+        }
+    }
+
+    fn claim(&mut self, group: Option<u32>, priority: &[(u32, usize)]) -> Option<(u32, usize)> {
+        // Every entered task owes a Done. While producers are busy, idle
+        // workers can take any outstanding obligation. Once exhausted,
+        // discovery can only name already claimed work.
+        if self.next == self.ready.len() {
+            while let Some(&run) = priority.get(self.residual) {
+                self.residual += 1;
+                if !self.admitted[run.1] {
+                    self.admit(run);
+                    break;
+                }
+            }
+        }
+        let run = *self.ready.get(self.next)?;
+        if group.is_some_and(|wanted| wanted != run.0) {
+            return None;
+        }
+        self.next += 1;
+        Some(run)
+    }
 }
 
 impl<'p> RunQueues<'p> {
@@ -10297,11 +10398,29 @@ impl<'p> RunQueues<'p> {
             let run = &runs[at];
             priority.push((run.group, run.at));
         }
-        Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)) })
+        Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)), demand: None })
+    }
+
+    fn start_demand(&mut self, runs: &[&[One<'_>]], roots: &[Name], alloc: SharedAlloc<'static>) {
+        let mut demand = BodyDemand::new(runs.len(), alloc);
+        for (rank, &run) in self.priority.iter().enumerate() {
+            for one in runs[run.1] {
+                if roots.binary_search(&one.task.planned.name).is_ok() {
+                    demand.admit(run);
+                }
+                for &key in one.asked {
+                    demand.index(key, rank);
+                }
+            }
+        }
+        self.demand = Some(blaze_core::lock::Lock::new("engine.bodies.demand", demand));
     }
 
     /// A warm stretch can keep its scratch only if the next global run belongs to it.
     fn next_in_group(&self, group: u32) -> Option<usize> {
+        if let Some(demand) = &self.demand {
+            return demand.lock().claim(Some(group), &self.priority).map(|run| run.1);
+        }
         loop {
             let slot = self.cursor.load(Ordering::Relaxed);
             let &(member, at) = self.priority.get(slot)?;
@@ -10315,6 +10434,9 @@ impl<'p> RunQueues<'p> {
     }
 
     fn claim_priority(&self) -> Option<(u32, usize)> {
+        if let Some(demand) = &self.demand {
+            return demand.lock().claim(None, &self.priority);
+        }
         self.priority.get(self.cursor.fetch_add(1, Ordering::Relaxed)).copied()
     }
 }
@@ -10362,6 +10484,13 @@ enum StretchDriver<'d, 'a, 'b, 'f> {
 }
 
 impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
+    fn queues(&self) -> Option<&'d RunQueues<'d>> {
+        match self {
+            StretchDriver::Fixed { .. } => None,
+            StretchDriver::Stealing { queues, .. } => Some(*queues),
+        }
+    }
+
     fn group_id(&self) -> Option<u32> {
         match self {
             StretchDriver::Fixed { run, .. } => run.first().map(|one| one.group),
@@ -10836,7 +10965,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut total_reads = 0usize;
         let mut total_made = 0usize;
         let mut total_locals = 0usize;
-        let mut total_typed = 0usize;
         let mut total_mod_blooms = 0usize;
         let mut total_data_files = 0usize;
         let mut total_found = 0usize;
@@ -10844,7 +10972,7 @@ fn join_slices<'a, 'b, 'f>(
         let mut stopped_at = None;
         let mut owed = false;
         for (at, (out, ran, run_out)) in slices.iter().enumerate() {
-            total_typed = total_typed.saturating_add(run_out.typed.len());
+            run_out.check_records(g)?;
             if stopped_at.is_none() {
                 if ran.len() != 1 || out.done.len() != 1 {
                     return Err(EngineCheckError::Sliced { body: name, what: "a slice's run did not file exactly one row" });
@@ -10866,7 +10994,6 @@ fn join_slices<'a, 'b, 'f>(
         buffer.made.reserve_exact(total_made);
         let mut joined = RunOut::new(at_phase);
         joined.locals.reserve_exact(total_locals);
-        joined.typed.reserve_exact(total_typed);
         joined.mod_blooms.reserve_exact(total_mod_blooms);
         joined.data_files.reserve_exact(total_data_files);
         // Concatenate, sort, and deduplicate slice reads in `join_frame` so `RequestMem` receives
@@ -10885,9 +11012,6 @@ fn join_slices<'a, 'b, 'f>(
             joined.frames.fold(run_out.frames);
             raw_reads.extend_from_slice(&out.done[0].reads);
             joined.locals.extend(run_out.locals.iter().map(|local| (0, local.1)));
-            // Each slice's bodies' typed records are their own (keyed by each body's check
-            // name and content): the join keeps every one, a stopped slice's earlier bodies' too.
-            joined.typed.append(&mut run_out.typed);
             joined.mod_blooms.extend(run_out.mod_blooms.drain(..).map(|(cell, _, bloom)| (cell, name, bloom)));
             joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
             joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
@@ -10902,11 +11026,9 @@ fn join_slices<'a, 'b, 'f>(
                 break;
             }
         }
-        // The slices past a stopped one ran too: their clean bodies' typed records are kept
-        // (each under its own body's check name), and their stretches' setup counted.
+        // Count work done by slices past a stopped one too.
         if let Some(at) = stopped {
             for (_, _, run_out) in slices.iter_mut().skip(at + 1) {
-                joined.typed.append(&mut run_out.typed);
                 joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
                 joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
                 joined.setup.add(run_out.setup);
@@ -11651,6 +11773,7 @@ where
     let Ok(mut item_scratch) = Frame::with_reserve(BODY_SCRATCH, bstd::mem::Tag::Diagnostics) else {
         return driver.refuse_current::<R>("the per-function scratch frame could not be reserved (engine_bodies.rs `BODY_SCRATCH`)", scope, local_mem, clock, alloc);
     };
+    let frontier = driver.queues().and_then(|queues| queues.demand.as_ref().map(|state| (state, queues.priority.as_slice())));
     while let Some((one, out, ran, run_out)) = driver.next_body(taken, frame.used(), shared, clock, alloc, at_phase) {
         taken += 1;
         let mut entry_use = ScratchUse::default();
@@ -11753,7 +11876,7 @@ where
             // The fns declared in its bodies that the check reached: its covers too.
             let mut locals: Vec<ItemKey, &Frame> = Vec::new_in(sc);
             // Its clean bodies' typed records, copied out of the checker's work.
-            let mut typed: Vec<(Name, &[u8]), &Frame> = Vec::new_in(sc);
+            let mut typed: Vec<&[u8], &Frame> = Vec::new_in(sc);
             let mut untyped_clean = 0u32;
             let mut d189_held_bodies = 0u32;
             let mut frozen_collapsed = 0u64;
@@ -11857,7 +11980,7 @@ where
                         // run facts: what `blaze run` builds from instead of checking it again.
                         mem.allocating = "the body's typed record";
                         match body.typed.as_ref() {
-                            Some(bytes) => typed.push((asked.planned.name, sc.alloc_slice_copy(bytes.as_slice()))),
+                            Some(bytes) => typed.push(sc.alloc_slice_copy(bytes.as_slice())),
                             None if !body.failed => untyped_clean = untyped_clean.saturating_add(1),
                             None => {}
                         }
@@ -12484,11 +12607,50 @@ where
         opened.sources.0.data.borrow_mut().truncate(data_at);
         opened.sources.0.left.borrow_mut().truncate(left_at);
         let index = ran.len();
-        if STAGE && let Some(stream) = shared.stage.ready
-            && (result.done.failed || result.note.is_some()
-                || result.found.iter().any(|finding| crate::every_rule(finding.rule)))
+        // A slice never owns the whole entry's typed slot.
+        let owner = if one.part.is_none() && one.items.len() == 1
+            && let [bytes] = result.typed.as_slice()
+            && let Some(item) = typed_owner(one.asked, &result.locals)
         {
+            Some((item, *bytes))
+        } else {
+            None
+        };
+        let failed = result.done.failed || result.note.is_some()
+            || ((STAGE || frontier.is_some()) && result.found.iter().any(|finding| crate::every_rule(finding.rule)));
+        if STAGE && failed && let Some(stream) = shared.stage.ready {
             stream.cancel();
+        }
+        // Hand the checked columns to the front before discovering more work,
+        // compressing records or encoding facts. A missing witness prevents release.
+        let pending_body = if STAGE && let Some(stream) = shared.stage.ready
+            && result.checked && !failed && result.done.findings == 0
+            && let Some((item, bytes)) = owner
+        {
+            stream.stage(item, name, bytes)
+        } else {
+            None
+        };
+        if let Some((state, priority)) = frontier && result.checked && !failed {
+            for &bytes in &result.typed {
+                match blaze_typeck::checked_record::decode(bytes, g) {
+                    Ok(checked) => {
+                        let mut edges = Vec::new_in(g);
+                        crate::engine_body_plan::checked_references(&checked, |key| edges.push(key));
+                        let mut demand = state.lock();
+                        for &key in &edges {
+                            demand.discover(key, priority);
+                        }
+                    }
+                    Err(why) => {
+                        if let Some(stream) = shared.stage.ready {
+                            stream.cancel();
+                        }
+                        run_out.record_failure.get_or_insert((name, RecordFailure::Columns(why)));
+                        break;
+                    }
+                }
+            }
         }
         let entry_rule = note_rule(result.note.as_ref().map(|(said, _)| said), true);
         if let Some((said, head_failed)) = result.note {
@@ -12510,28 +12672,32 @@ where
         run_out.d189_held_bodies = run_out.d189_held_bodies.saturating_add(u64::from(result.d189_held_bodies));
         if result.checked {
             run_out.untyped_clean = run_out.untyped_clean.saturating_add(result.untyped_clean);
-            run_out.typed.reserve(result.typed.len());
             let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
-            for &(check, bytes) in result.typed.iter() {
-                let (key, kept) = match crate::engine_body_record::prepare_typed_in(bytes, at_phase) {
-                    Ok((key, crate::store::record_codec::Encoded::Compressed(kept))) => (key, kept),
-                    Ok((key, crate::store::record_codec::Encoded::Raw(raw))) => {
-                        let mut kept = SVec::with_capacity_in(raw.len(), at_phase);
-                        kept.extend_from_slice(raw);
-                        (key, kept)
+            if let Some((_, bytes)) = owner {
+                match crate::engine_body_record::prepare_typed_in(bytes, at_phase) {
+                    Ok((key, encoded)) => {
+                        let kept = match encoded {
+                            crate::store::record_codec::Encoded::Compressed(kept) => kept,
+                            crate::store::record_codec::Encoded::Raw(raw) => {
+                                let mut kept = SVec::with_capacity_in(raw.len(), at_phase);
+                                kept.extend_from_slice(raw);
+                                kept
+                            }
+                        };
+                        entry_typed = Some(key);
+                        let crc = blaze_cas::plain::record_crc(&key.0, drive_tag, kept.as_slice());
+                        run_out.typed.push(TypedPut { check: name, key, crc, bytes: kept });
                     }
-                    Err(_) => {
-                        let key = crate::engine_body_record::typed_key(bytes);
-                        let mut kept = SVec::with_capacity_in(bytes.len(), at_phase);
-                        kept.extend_from_slice(bytes);
-                        (key, kept)
+                    Err(why) => {
+                        run_out.record_failure.get_or_insert((name, RecordFailure::Encoding(why)));
+                        if let Some(stream) = shared.stage.ready {
+                            stream.cancel();
+                        }
                     }
-                };
-                if check == name {
-                    entry_typed = Some(key);
                 }
-                let crc = blaze_cas::plain::record_crc(&key.0, drive_tag, kept.as_slice());
-                run_out.typed.push(TypedPut { check, key, crc, bytes: kept });
+            } else if !failed && result.done.findings == 0 {
+                let unrecorded = result.typed.len().min(u32::MAX as usize) as u32;
+                run_out.untyped_clean = run_out.untyped_clean.saturating_add(unrecorded);
             }
             if !result.mod_blooms.is_empty() {
                 run_out.mod_blooms.reserve(result.mod_blooms.len());
@@ -12555,7 +12721,7 @@ where
             }
         }
         let mut encoded_facts = false;
-        if one.part.is_none() && run_out.facts_error.is_none() {
+        if one.part.is_none() && run_out.record_failure.is_none() {
             let class = crate::engine_body_facts::class_of(entry_rule.into_iter().chain(result.found.iter().map(|finding| finding.rule)));
             let mut covers: SVec<'_, [u8; 16]> = SVec::with_capacity_in(one.asked.len().saturating_add(result.locals.len()), at_phase);
             covers.extend(one.asked.iter().map(|key| key.0.to_be_bytes()));
@@ -12568,20 +12734,14 @@ where
             match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, None, entry_semantic_deps, &mut run_out.facts_bytes) {
                 Ok(()) => {
                     let end = run_out.facts_bytes.len();
-                    // Only an unsliced root with its own typed record has a
-                    // one-to-one correspondence with a program item. Keep
-                    // the raw columns before this worker resets its frame.
-                    if STAGE && let Some(stream) = shared.stage.ready
+                    if let Some(pending) = pending_body
                         && class == crate::engine_body_facts::Class::Clean
-                        && !result.done.failed && result.done.findings == 0 && entry_typed.is_some()
-                        && let [item] = one.asked
-                        && let [(check, bytes)] = result.typed.as_slice()
-                        && *check == name
+                        && entry_typed.is_some()
                     {
                         let facts = crate::engine_store::record_key(
                             one.task.key, result.done.out, &[], &run_out.facts_bytes[from..end],
                         );
-                        stream.stage(*item, name, facts, bytes);
+                        pending.confirm(facts);
                     }
                     if let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) {
                         run_out.facts_index.push((index, from, end));
@@ -12589,7 +12749,10 @@ where
                     }
                 }
                 Err(why) => {
-                    run_out.facts_error = Some((name, why));
+                    run_out.record_failure = Some((name, RecordFailure::Facts(why)));
+                    if let Some(stream) = shared.stage.ready {
+                        stream.cancel();
+                    }
                 }
             }
         }
@@ -13437,6 +13600,45 @@ where
 #[cfg(test)]
 mod worker_frame_caps_tests {
     use super::*;
+
+    #[test]
+    fn only_inner_covers_can_share_a_roots_typed_slot() {
+        let root = blaze_typeck::ItemKey(1);
+        let other = ItemKey(ContentId([2; 32]));
+        let mut bytes = [3; 32];
+        bytes[8] |= ItemKey::INNER;
+        let inner = ItemKey(ContentId(bytes));
+        let checker = blaze_ladder::front2::keys::checker_of;
+        assert_eq!(typed_owner(&[root, checker(inner)], &[inner]), Some(root));
+        assert_eq!(typed_owner(&[root, checker(other)], &[]), None);
+        assert_eq!(typed_owner(&[root], &[other]), None);
+        assert_eq!(typed_owner(&[checker(inner)], &[]), None);
+    }
+
+    #[test]
+    fn demand_promotes_each_alias_once_while_another_worker_takes_pending_work() {
+        use blaze_typeck::ItemKey as CheckerKey;
+        let priority = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)];
+        let mut demand = BodyDemand::new(priority.len(), blaze_own::testing::heap().shared());
+        demand.index(CheckerKey(1), 3);
+        demand.index(CheckerKey(2), 4);
+        demand.index(CheckerKey(2), 2);
+        demand.index(CheckerKey(3), 0);
+        demand.admit(priority[3]);
+        assert_eq!(demand.claim(None, &priority), Some(priority[3]));
+        assert_eq!(demand.claim(None, &priority), Some(priority[0]));
+        demand.discover(CheckerKey(1), &priority);
+        demand.discover(CheckerKey(2), &priority);
+        demand.discover(CheckerKey(2), &priority);
+        assert_eq!(demand.claim(Some(3), &priority), None);
+        assert_eq!(demand.claim(None, &priority), Some(priority[2]));
+        assert_eq!(demand.claim(Some(4), &priority), Some(priority[4]));
+        assert_eq!(demand.claim(None, &priority), Some(priority[1]));
+        assert_eq!(demand.claim(None, &priority), None);
+        demand.discover(CheckerKey(3), &priority);
+        assert_eq!(demand.claim(None, &priority), None);
+        assert_eq!(demand.next, priority.len());
+    }
 
     #[test]
     fn worker_frame_caps_scale_inversely_for_128_cores_and_preserve_mac_caps() {
