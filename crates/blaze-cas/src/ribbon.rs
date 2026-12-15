@@ -1,13 +1,15 @@
-//! Homogeneous 64-wide band equations over GF(2), stored in blocks of bit planes.
+//! Homogeneous 128-wide band equations over GF(2), stored in 64-slot blocks.
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_ids::ContentId;
 use blaze_int::{Int, Narrowed};
 use blaze_own::{AllocFailure, Vec};
 use core::alloc::Allocator;
 
 const HEADER: usize = 5;
+// Reject both bare widths and the first pairwise mixer (0x80).
+const BAND_TAG: u8 = 0xc0;
+const BAND_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Width {
@@ -27,9 +29,10 @@ pub struct RibbonFilterRef<'a> {
 }
 
 fn band(key: &[u8; 32], starts: usize) -> (usize, u128) {
-    let hash = ContentId::of("blaze homogeneous ribbon 2", key).0;
-    let position = u64::from_le_bytes(hash[..8].try_into().expect("8 bytes"));
-    let row = u128::from_le_bytes(hash[8..24].try_into().expect("16 bytes")) | 1;
+    // The fingerprint is the vector of plane parities. Its target must
+    // remain zero so even dependent equations are consistent without retries.
+    let [position, low, high] = crate::index_words(key, BAND_SEED);
+    let row = (u128::from(high) << 64) | u128::from(low) | 1;
     (((u128::from(position) * starts as u128) >> 64) as usize, row)
 }
 
@@ -37,6 +40,50 @@ fn band(key: &[u8; 32], starts: usize) -> (usize, u128) {
 // span of the member equations, which would make it pass every plane.
 fn blocks(starts: usize) -> usize {
     if starts == 0 { 0 } else { starts.div_ceil(64) + 2 - usize::from(starts % 64 == 1) }
+}
+
+fn band_starts(n: usize) -> Option<usize> {
+    n.checked_add(n.div_ceil(50))
+}
+
+#[test]
+fn band_has_stable_words_and_uses_every_input_bit() {
+    let zero = [0; 32];
+    let words = crate::index_words(&zero, BAND_SEED);
+    assert_eq!(words, [0xe220_a839_7b1d_cdaf, 0x6e78_9e6a_a1b9_65f4, 0x06c4_5d18_8009_454f]);
+    assert_eq!(band(&zero, 256), (226, 0x06c4_5d18_8009_454f_6e78_9e6a_a1b9_65f5));
+    let mut flips = [[0u16; 64]; 3];
+    let mut observe = |changed: [u64; 3]| {
+        for ((a, b), counts) in changed.into_iter().zip(words).zip(&mut flips) {
+            let delta = a ^ b;
+            assert_ne!(delta, 0);
+            for (bit, count) in counts.iter_mut().enumerate() {
+                *count += ((delta >> bit) & 1) as u16;
+            }
+        }
+    };
+    for bit in 0..256usize {
+        let mut key = zero;
+        key[bit / 8] = 1 << (bit % 8);
+        observe(crate::index_words(&key, BAND_SEED));
+        let (slot, row) = band(&key, 129);
+        assert!(slot < 129);
+        assert_eq!(row & 1, 1);
+    }
+    for bit in 0..64usize {
+        observe(crate::index_words(&zero, BAND_SEED ^ (1u64 << bit)));
+        for left in 0..4usize {
+            for right in left + 1..4 {
+                let mut pair = zero;
+                pair[left * 8 + bit / 8] = 1 << (bit % 8);
+                pair[right * 8 + bit / 8] = 1 << (bit % 8);
+                let changed = crate::index_words(&pair, BAND_SEED);
+                assert!(changed.iter().zip(words).all(|(&a, b)| a != b));
+            }
+        }
+    }
+    // A gross bias check across 256 key and 64 seed perturbations.
+    assert!(flips.iter().flatten().all(|count| (96..=224).contains(count)));
 }
 
 impl<A: Allocator + Clone> RibbonFilter<A> {
@@ -60,8 +107,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         alloc: A,
         begin: impl FnOnce(usize) -> Option<Vec<u8, A>>,
     ) -> Option<Vec<u8, A>> {
-        let n = keys.len();
-        let starts = match n.checked_add(n.div_ceil(50))?.narrow::<u32>() {
+        let starts = match band_starts(keys.len())?.narrow::<u32>() {
             Ok(starts) => starts,
             Err(Narrowed { .. }) => return None,
         };
@@ -70,7 +116,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         let mut frame = begin(len)?;
         let prefix = frame.len();
         frame.extend_from_slice(&starts.to_le_bytes());
-        frame.push(width as u8);
+        frame.push(BAND_TAG | width as u8);
         frame.resize(prefix + len, 0);
         let bytes = &mut frame[prefix..];
         let mut pivots = match Vec::try_with_capacity_in(slots, alloc) {
@@ -140,11 +186,20 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> u3
 impl<'a> RibbonFilterRef<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
         let starts = u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize;
-        let width = usize::from(*bytes.get(4)?);
+        let width = usize::from(bytes.get(4)?.checked_sub(BAND_TAG)?);
         if !matches!(width, 8 | 10) || bytes.len() != HEADER + blocks(starts) * width * 8 {
             return None;
         }
         Some(Self { starts, width, planes: &bytes[HEADER..] })
+    }
+
+    pub(crate) fn matches_sidecar(&self, count: usize) -> bool {
+        // Root filters omit the entry count but always include the root key.
+        if count == 0 {
+            self.width == Width::Ten as usize && self.starts >= 2
+        } else {
+            self.width == Width::Eight as usize && band_starts(count) == Some(self.starts)
+        }
     }
 
     pub fn may_contain(&self, key: &[u8; 32]) -> bool {

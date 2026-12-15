@@ -2994,20 +2994,25 @@ impl<'t> Front for OptFront<'t> {
     fn each_vtable(&self, symbol: [u8; 32], entry: &[u8], each: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
         self.inner.each_vtable(symbol, entry, each)
     }
-    fn opt_record_for(
+    fn opt_record_for<'b>(
         &mut self,
         symbol: Symbol,
         _base_key: CodeKey,
         _baseline: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>,
-        out: &mut Covariant<'_, CapVec<u8>>,
-    ) -> Result<bool, ParentError> {
+        out: &'b mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<Option<VerifiedRecordBytes<'b>>, ParentError>
+    where
+        Self: 'b,
+    {
         self.probed.borrow_mut().push(symbol);
         if let Some(bytes) = self.opt_map.get(&symbol.0) {
             self.hits.set(self.hits.get() + 1);
             with alloc = out.get().1 { out.extend_from_slice(bytes.as_slice()); }
-            Ok(true)
+            let view = blaze_tier::record::read(out.as_slice())
+                .map_err(|why| ParentError::Decode { symbol: symbol.0, why })?;
+            Ok(Some(view.verified_bytes()))
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 }
@@ -3171,11 +3176,9 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
     let mut reader = front(producer);
     // Keep the actual scan's inline proofs. Supply C separately to exercise
     // the builder's independent rejection of an opt-only declaration.
-    assert!(reader.opt_record_for(c.symbol, c.key, &|_| None, &mut c_bytes).expect("read C"));
-    overrides.insert(c.symbol.0, boot_image::OptOverride {
-        baseline: c,
-        inlined: &[], record_id: blaze_blake3::hash(&c_bytes), code_bytes: &c_bytes, values: &[],
-    });
+    let proof = reader.opt_record_for(c.symbol, c.key, &|_| None, &mut c_bytes)
+        .expect("read C").expect("cached C");
+    overrides.insert(c.symbol.0, boot_image::OptOverride::new(c, &[], proof, &[]));
     let geometry = Geometry::for_page_size(16_384).expect("geometry");
     // A can declare a cold call to B, but that cannot prove B's inlined body.
     let mut prefix = with alloc = alloc { crate::guarded::Scratch::new() };

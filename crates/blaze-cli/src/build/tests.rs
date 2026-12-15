@@ -2063,11 +2063,11 @@ fn cli_export_runner_parallel_matches_sequential_macho_and_elf() {
             progress: None,
         };
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
-            let mut out_1 = Vec::new_in(alloc);
-            let mut out_4 = Vec::new_in(alloc);
-            let (exp_1, _) = blaze_export::export_records_par(&prog, platform, &mut out_1, alloc, &runner_1)
+            let mut out_1 = with alloc = alloc { crate::guarded::Scratch::new() };
+            let mut out_4 = with alloc = alloc { crate::guarded::Scratch::new() };
+            let (exp_1, _) = with alloc = alloc { blaze_export::export_records_par(&prog, platform, &mut out_1, &runner_1) }
                 .expect("1-worker export_records_par");
-            let (exp_4, _) = blaze_export::export_records_par(&prog, platform, &mut out_4, alloc, &runner_4)
+            let (exp_4, _) = with alloc = alloc { blaze_export::export_records_par(&prog, platform, &mut out_4, &runner_4) }
                 .expect("4-worker export_records_par");
             assert_eq!(exp_1, exp_4);
             assert_eq!(out_1.as_slice(), out_4.as_slice(), "CliExportRunner must be byte-identical across worker counts");
@@ -3309,11 +3309,12 @@ fn write_export_outputs_overlapped_and_delta_stage1_early_bailout_skips_binary_r
         symbol_names: &[],
         producer: Some("blaze test"),
     };
-    let mut exe_out = Vec::new_in(alloc);
-    let (_exported, slot_table) =
-        blaze_export::export_records_with_slots(&prog_a, Platform::MacosArm64, &mut exe_out, alloc)
-            .expect("export with slots");
-    let slot_bytes = slot_table.expect("slot table").encode(alloc).expect("encode BLZSLT01");
+    let mut exe_out = with alloc = alloc { crate::guarded::Scratch::new() };
+    let (_exported, slot_table) = with alloc = alloc {
+        blaze_export::export_records_with_slots(&prog_a, Platform::MacosArm64, &mut exe_out)
+    }.expect("export with slots");
+    let slot_bytes = with alloc = alloc { slot_table.expect("slot table").encode() }.expect("encode BLZSLT01");
+    let slot_bytes = blaze_ladder::Covariant::new(slot_bytes, alloc);
 
     // `prog_b` changes `Panic::Abort` -> `Panic::Unwind` so `records_delta_inputs_digest` differs.
     let prog_b = RecordsProgramIn { panic: Panic::Unwind, ..prog_a };

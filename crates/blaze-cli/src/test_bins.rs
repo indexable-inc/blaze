@@ -115,7 +115,7 @@ use crate::launcher_stub::{
 /// Cached copy of `blaze-launcher` + the unique file offset of its `EMBEDDED_STUB_SLOT`.
 /// Reused and patched in-place across test rows so creating self-describing stubs allocates once.
 struct LauncherTemplate<'a> {
-    bytes: blaze_own::Vec<u8, Alloc<'a>>,
+    bytes: Scratch<'a, u8>,
     slot_offset: usize,
 }
 
@@ -333,9 +333,6 @@ enum Ignore {
     /// the guard's drop has no caller to give it to, and the path was made by this file and
     /// opened through the same conversion, so it cannot fail here unless it already failed there.
     CleanupPath,
-    /// A cached `BZEX01` image or its paired `BZBF01` walk frontier failed structural validation
-    /// or seeding on startup and is treated as a cache miss so a fresh slab is built.
-    InvalidCachedBootImage,
     /// A `BootImageError` whose full formatted display message was captured into
     /// `BinServeWhy::BootImage` for propagation to the caller.
     BootImageReported,
@@ -345,7 +342,6 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
-            Ignore::InvalidCachedBootImage => "invalid-cached-boot-image: cached BZEX01 slab or BZBF01 frontier failed validation/seeding on startup and is treated as a cache miss so a fresh image is built",
             Ignore::BootImageReported => "boot-image-reported: BootImageError was formatted into BinServeWhy::BootImage and propagated to the caller",
         }
     }
@@ -1191,18 +1187,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
                     why: BinServeWhy::Protocol("unknown BZEX01 boot image generation"),
                 });
             };
-            let held = self
-                .lent
-                .get(&rec_key)
-                .map_err(|why| BinServeError {
-                    owner,
-                    package: owned_text(bin.package, self.tables),
-                    bin: owned_text(bin.bin_name, self.tables),
-                    why: BinServeWhy::BootImage(owned_boot_err(
-                        crate::boot_image::BootImageError::Cas(why),
-                        self.tables,
-                    )),
-                })?
+            let image_error = |why| BinServeError {
+                owner,
+                package: owned_text(bin.package, self.tables),
+                bin: owned_text(bin.bin_name, self.tables),
+                why: BinServeWhy::BootImage(owned_boot_err(why, self.tables)),
+            };
+            let held = self.lent.get(&rec_key)
+                .map_err(|why| image_error(crate::boot_image::BootImageError::Cas(why)))?
                 .ok_or_else(|| BinServeError {
                     owner,
                     package: owned_text(bin.package, self.tables),
@@ -1212,12 +1204,12 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
                         self.tables,
                     )),
                 })?;
-            let view = crate::boot_image::ImageView::read(held.bytes).map_err(|why| BinServeError {
-                owner,
-                package: owned_text(bin.package, self.tables),
-                bin: owned_text(bin.bin_name, self.tables),
-                why: BinServeWhy::BootImage(owned_boot_err(why, self.tables)),
-            })?;
+            if held.tag != blaze_keyed::kind::ReservedTag::Image.tag() {
+                return Err(image_error(crate::boot_image::BootImageError::BadSection {
+                    what: "binary boot record tag",
+                }));
+            }
+            let view = crate::boot_image::ImageView::verify_record(held.bytes, rec_key).map_err(image_error)?;
             session.needs.load_boot_image_head(&view).map_err(make_err)?;
             let warm_cursor = if bin.boot_from_cas { 0 } else { warm_count };
             session.child_sent.mark_boot_image(&view, warm_cursor);
@@ -1567,10 +1559,21 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                     head,
                     geom,
                     extent_dir.as_str(),
-                    &mut sc,
                     alloc,
                 ) {
-                    Ok(Some((img, root))) => {
+                    Ok(Some((img, root, frontier))) => {
+                        let seeded = sc.seed_boot_frontier(frontier, alloc).map_err(|why| BinStubError::Parent {
+                            package: owned_text(bin.package, tables),
+                            bin: owned_text(bin.bin_name, tables),
+                            why,
+                        })?;
+                        if !seeded {
+                            return Err(BinStubError::BootImage {
+                                package: owned_text(bin.package, tables),
+                                bin: owned_text(bin.bin_name, tables),
+                                why: crate::boot_image::BootImageError::BadSection { what: "invalid BZBF01 binary frontier" },
+                            });
+                        }
                         with alloc = alloc {
                             boot_images.push(img);
                         }
@@ -1681,7 +1684,11 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             {
                 let mut codes = bin.codes.borrow_mut();
                 if codes.has_activity() {
-                    let _ = codes.ensure_persisted();
+                    codes.ensure_persisted().map_err(|why| {
+                        DriveError::One(crate::test_drive::OneError::Parent(ParentError::Store {
+                            symbol: bin.entry_sym, why,
+                        }))
+                    })?;
                     let reached = codes.reached();
                     let toolchain_made = codes.toolchain_made();
                     bin.suite_cache
@@ -1716,9 +1723,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 })?;
             }
         }
-        if !toolchain_keys.is_empty()
-            && let Some(tc) = toolchain_id
-        {
+        if !toolchain_keys.is_empty() {
+            let tc = toolchain_id.expect("only a verified binary contributes toolchain code keys");
             toolchain_keys.sort_unstable();
             dedup_sorted(&mut toolchain_keys);
             crate::store::roots::keep_toolchain(lent, tc, toolchain_keys.as_slice(), &[]).map_err(|e| {
@@ -1904,8 +1910,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             make_err(crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })
         })?;
         let path = format_covariant(self.alloc, format_args!("{}/{}", self.store_dir.as_str(), file_name));
-        let mut path_hex = with alloc = self.alloc { Covariant::new(String::with_capacity(path.len().saturating_mul(2)), self.alloc) };
-        let _ = write!(path_hex, "{}", blaze_hex::Hex(path.as_bytes()));
+        let path_hex = format_covariant(self.alloc, format_args!("{}", blaze_hex::Hex(path.as_bytes())));
 
         let mut imgs = bin.boot_images.borrow_mut();
         let generation = u32::try_from(imgs.len().saturating_add(1)).unwrap_or(u32::MAX);
@@ -2216,7 +2221,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 if self.proto.conn(idx).is_some_and(|c| !c.dead)
                     && !self.proto.pending_out(idx).is_empty()
                 {
-                    let _ = flush_peer(&mut self.proto, idx);
+                    progress |= flush_peer(&mut self.proto, idx);
                 }
             }
         }
@@ -2542,49 +2547,33 @@ fn should_build_warm_boot_image(warm_len: usize, prev_warm: usize) -> bool {
 }
 
 #[expect(clippy::too_many_arguments, reason = "loads and validates one cached BZEX01 + BZBF01 pair from CAS")]
-fn load_cached_bin_boot_image<'a>(
+fn load_cached_bin_boot_image<'a, 'm>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
-    lent: &CommandLent,
+    lent: &'m CommandLent,
     boot_key: crate::boot_image::ImageKey,
     head: blaze_ladder::run::special::StartHead,
     geom: crate::boot_image::Geometry,
     store: &str,
-    sc: &mut SuiteCache<'_>,
     alloc: Alloc<'a>,
-) -> Result<Option<(BinBootImage<'a>, BinBootRoot)>, crate::boot_image::BootImageError> {
+) -> Result<Option<(BinBootImage<'a>, BinBootRoot, &'m [u8])>, crate::boot_image::BootImageError> {
     let Some((keys, img_bytes)) = crate::boot_image::load_cas(lent, boot_key)? else {
         return Ok(None);
     };
     let rec = keys.record;
-    let Some((fptr, frec, frontier_bytes)) = crate::boot_image::load_bin_frontier(lent, rec)? else {
-        return Ok(None);
-    };
-    let view = match crate::boot_image::ImageView::read(img_bytes) {
-        Ok(view) => view,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::InvalidCachedBootImage);
-            return Ok(None);
-        }
-    };
+    let view = crate::boot_image::ImageView::verify_record(img_bytes, rec)?;
     if view.header.entry_symbol != head.line.symbol.0 || view.header.geometry != geom {
         return Ok(None);
     }
-    match sc.seed_boot_frontier(frontier_bytes, alloc) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::InvalidCachedBootImage);
-            return Ok(None);
-        }
-    }
+    let Some((fptr, frec, frontier_bytes)) = crate::boot_image::load_bin_frontier(lent, rec)? else {
+        return Ok(None);
+    };
     crate::boot_image::materialize_record(cx, records_dir, rec, img_bytes)?;
     let name_buf = crate::boot_image::record_file_name(rec);
     let file_name = core::str::from_utf8(&name_buf)
         .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })?;
     let path = format_covariant(alloc, format_args!("{}/{}", store.trim_end_matches('/'), file_name));
-    let mut path_hex = with alloc = alloc { Covariant::new(String::with_capacity(path.len().saturating_mul(2)), alloc) };
-    let _ = write!(path_hex, "{}", blaze_hex::Hex(path.as_bytes()));
+    let path_hex = format_covariant(alloc, format_args!("{}", blaze_hex::Hex(path.as_bytes())));
     Ok(Some((
         BinBootImage {
             generation: 1,
@@ -2597,6 +2586,7 @@ fn load_cached_bin_boot_image<'a>(
             root_id: boot_key.root_id(),
             keys: keys.with_companion(fptr, frec),
         },
+        frontier_bytes,
     )))
 }
 
@@ -2897,7 +2887,7 @@ fn place_self_describing_stub<'a>(
         BinStubError::StubSlot { path: owned_text(stub_abs, tables), why }
     })?;
     #[cfg(target_os = "macos")]
-    resign_macho_after_patch(&mut template.bytes, template.slot_offset, STUB_SLOT_SIZE).map_err(|why| {
+    with alloc = alloc { resign_macho_after_patch(&mut template.bytes, template.slot_offset, STUB_SLOT_SIZE) }.map_err(|why| {
         BinStubError::MachoSignature { path: owned_text(stub_abs, tables), why }
     })?;
     pkg_dir
@@ -2908,7 +2898,7 @@ fn place_self_describing_stub<'a>(
 }
 
 #[cfg(unix)]
-fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> Result<blaze_own::Vec<u8, Alloc<'a>>, BinStubError> {
+fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> Result<Scratch<'a, u8>, BinStubError> {
     read_file_bytes(path, alloc).map_err(|why| match why {
         ReadFileError::InvalidPath => BinStubError::PathInvalid { path: owned_text(path, tables) },
         ReadFileError::Os(errno) => BinStubError::Stub { path: owned_text(path, tables), errno },
@@ -3959,8 +3949,8 @@ mod dst_tests {
         let slot_off: usize = 8 * 1024;
         let linkedit_off: usize = text_len;
         let sig_off: usize = linkedit_off;
-        let mut macho = blaze_own::Vec::new_in(alloc);
-        macho.resize(sig_off, 0u8);
+        let mut macho = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { macho.resize(sig_off, 0u8); }
 
         // Mach-O 64-bit header: magic, ncmds = 3, sizeofcmds = 72 + 72 + 16 = 160.
         macho[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
@@ -3997,7 +3987,7 @@ mod dst_tests {
         macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
             .copy_from_slice(&(init_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
-        blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true);
+        with alloc = alloc { blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true); }
 
         let verify_all_pages = |buf: &[u8]| {
             let sig_sz = usize::try_from(read_le32(buf, sig_cmd + 12).expect("sig_sz")).expect("usize");
@@ -4019,21 +4009,21 @@ mod dst_tests {
 
         // 1. Fast path: patch slot and re-hash overlapping pages in place.
         patch_stub_slot(macho.as_mut_slice(), slot_off, b"mode=run\nowner=3:7\n").expect("patch fast");
-        resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE).expect("fast resign");
+        with alloc = alloc { resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE) }.expect("fast resign");
         verify_all_pages(macho.as_slice());
 
         // 2. General path: simulate a larger 2-blob (e.g. CMS-signed) signature (+256 bytes so
         // LC_CODE_SIGNATURE.datasize and __LINKEDIT sizes must change BEFORE page 0 is hashed!),
         // patch again, and verify every page hash (including page 0) matches the final image.
         let cms_sig_len = init_sig_len + 256;
-        macho.resize(sig_off + cms_sig_len, 0xCC);
+        with alloc = alloc { macho.resize(sig_off + cms_sig_len, 0xCC); }
         macho[sig_off + 8..sig_off + 12].copy_from_slice(&2u32.to_be_bytes());
         macho[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(cms_sig_len as u32).to_le_bytes());
         macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(cms_sig_len as u64).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
             .copy_from_slice(&(cms_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
         patch_stub_slot(macho.as_mut_slice(), slot_off, b"mode=run\nowner=9:11\n").expect("patch general");
-        resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE).expect("general resign");
+        with alloc = alloc { resign_macho_after_patch(&mut macho, slot_off, STUB_SLOT_SIZE) }.expect("general resign");
         verify_all_pages(macho.as_slice());
     }
 
@@ -4350,8 +4340,8 @@ mod dst_tests {
         let text_len: usize = 32 * 1024;
         let slot_off: usize = 8 * 1024;
         let sig_off: usize = text_len;
-        let mut macho = blaze_own::Vec::new_in(alloc);
-        macho.resize(sig_off, 0u8);
+        let mut macho = with alloc = alloc { Scratch::new() };
+        with alloc = alloc { macho.resize(sig_off, 0u8); }
         macho[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
         macho[16..20].copy_from_slice(&3u32.to_le_bytes());
         macho[20..24].copy_from_slice(&160u32.to_le_bytes());
@@ -4378,7 +4368,7 @@ mod dst_tests {
         macho[linkedit_cmd + 48..linkedit_cmd + 56].copy_from_slice(&(init_sig_len as u64).to_le_bytes());
         macho[linkedit_cmd + 32..linkedit_cmd + 40]
             .copy_from_slice(&(init_sig_len as u64).next_multiple_of(16 * 1024).to_le_bytes());
-        blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true);
+        with alloc = alloc { blaze_export::sign::sign(&mut macho, "blaze-launcher", text_len as u64, true); }
 
         let mut nonce_bytes = [0u8; 8];
         bstd::test::expect_ok(blaze_sys::posix::io::getentropy(&mut nonce_bytes));
@@ -4526,7 +4516,7 @@ mod dst_tests {
         owner: Option<(u32, u32)>,
         tables: Alloc<'static>,
     ) -> Result<(), BinServeError> {
-        let view = match crate::boot_image::ImageView::read(img_bytes) {
+        let view = match crate::boot_image::ImageView::verify(img_bytes) {
             Ok(v) => v,
             Err(why) => {
                 return Err(BinServeError {
@@ -4684,6 +4674,7 @@ mod dst_tests {
                 symbol: entry_sym,
                 record_id: blaze_blake3::hash(&entry_bytes),
                 code_bytes: &entry_bytes,
+                proof: None,
                 values: &[],
                 datums: &datums,
                 names_tls_desc: false,
@@ -4693,6 +4684,7 @@ mod dst_tests {
                 symbol: warm_callee,
                 record_id: blaze_blake3::hash(&warm_bytes),
                 code_bytes: &warm_bytes,
+                proof: None,
                 values: &[],
                 datums: &[],
                 names_tls_desc: false,

@@ -890,7 +890,7 @@ fn stage_linux_clang_cfg<'a>(
                 sha256,
                 |_| Some(sha256),
             )
-            .map_err(|err| failed(err.format_message(alloc).as_str()))?;
+            .map_err(|err| with alloc = alloc { failed(err.format_message().as_str()) })?;
             toolchain::format_pinned_cross_clang_cfg(&verified, shown_maps, shelf, alloc)
         }
         Sysroot::MacosSdk => {
@@ -1854,7 +1854,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
         let mut confined_refs = Scratch::with_capacity(confined_files.len());
         confined_refs.extend_from_iter(confined_files.iter().map(|file| file.0.as_str()));
         confined_refs.sort_unstable();
-        crate::guarded::dedup_sorted(&mut confined_refs);
+        confined_refs.dedup();
         let mut cert_reads = Scratch::new();
         cert_reads.extend_from_slice(input.laid_folders);
         for dir in granted_dirs.iter() {
@@ -1934,11 +1934,11 @@ pub(crate) mod tests {
         toolchain::Mode,
     };
     use blaze_manifest::lock::LockId;
-    use blaze_own::Vec;
-    use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+    use blaze_unit_graph::{CfgAtom, Resolver, Scratch, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
+    use crate::guarded::graph_column;
 
     pub(crate) fn unit_text(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())
@@ -1956,9 +1956,11 @@ pub(crate) mod tests {
             edition: PackageEdition::of_manifest("2021").expect("an edition"),
             crate_name: unit_text(name),
             root: unit_text("build.rs"),
-            features: Vec::new_in(alloc),
-            cfg: Vec::new_in(alloc),
-            deps: Vec::from_iter_in(deps.iter().map(|&u| UnitDep { name: unit_text("dep"), unit: UnitId(u) }), alloc),
+            features: graph_column(alloc),
+            cfg: graph_column(alloc),
+            deps: with alloc = alloc {
+                Scratch::from_iter(deps.iter().map(|&u| UnitDep { name: unit_text("dep"), unit: UnitId(u) }))
+            },
             build_script: build_script.map(UnitId),
             links: None,
         }
@@ -1967,7 +1969,8 @@ pub(crate) mod tests {
     /// The external unit graph owns its vectors. Fixtures supply fixed arrays.
     pub(crate) fn unit_graph<const N: usize>(resolver: Resolver, units: [Unit<'static>; N]) -> UnitGraph<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        UnitGraph { units: Vec::from_array_in(units, alloc), resolver, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) }
+        let units = with alloc = alloc { Scratch::from_iter(units) };
+        UnitGraph { units, resolver, meta: graph_column(alloc), left_out: graph_column(alloc) }
     }
 
     /// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving the

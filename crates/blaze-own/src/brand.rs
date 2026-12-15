@@ -23,7 +23,7 @@ use crate::{
 /// An allocator `A` paired with a unique invariant [`Brand<'id>`].
 ///
 /// Used with [`UnmanagedVecIdx<'id, T, I>`](crate::UnmanagedVecIdx) and
-/// [`UnmanagedString<'id, I>`](crate::UnmanagedString) so every growth, shrink, and
+/// [`UnmanagedStringIdx<'id, I>`](crate::UnmanagedStringIdx) so every growth, shrink, and
 /// [`DropWith`] teardown is statically tied to the allocator instance that owns the backing block.
 /// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
 /// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
@@ -75,7 +75,7 @@ impl<'a, 'id, 'b> Provide<'a, Alloc<'b>> for BrandedAlloc<'id, Alloc<'b>> {
 /// arena reclaims all of them in O(1) when reset or dropped. There is no public constructor:
 /// [`Arena::of`] and [`Arena::of_frame`] are the only ways to one, so a
 /// branded container's brand is always the lifetime its memory is borrowed for. (A generative
-/// `with_brand` brand paired with a bump handle let a `FrameVec<'id>` outlive the arena
+/// `with_brand` brand paired with a bump handle let an arena container outlive the arena
 /// borrow, since `'id` was free of it; that constructor is gone.) Marked `#[blaze::capability]`
 /// so `#![blaze::sans_io]` ADTs cannot store it as a field and must accept `&BrandedBump<'id, A>`
 /// as a method argument instead.
@@ -246,19 +246,19 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
 }
 
 /// A bump arena borrowed for `'a`, as a value: one word, `Copy`. What a function takes to build
-/// arena-lived collections (`fn lower<'a>(arena: Arena<'a>, ..) -> FrameVec<'a, Item<'a>>`),
+/// arena-lived collections (`fn lower<'a>(arena: Arena<'a>, ..) -> FrameVecIdx<'a, Item<'a>, u32>`),
 /// and what their growing methods take first after `self` (`v.push(&arena, x)`,
 /// `s.push_str(&arena, "..")`).
 ///
 /// # Why the brand is the borrow's lifetime
 ///
-/// A [`FrameVec<'a, T>`](crate::FrameVec) (and every arena container built on it) may be grown
+/// A [`FrameVecIdx<'a, T, I>`](crate::FrameVecIdx) (and every arena container built on it) may be grown
 /// through any `Arena<'a>`, not only the one that made its buffer. That is sound because:
 ///
 /// 1. **An arena container never frees, shrinks, or calls `grow` through the arena.** Its
 ///    `Drop` runs element destructors only, and no block is ever handed back to an allocator,
 ///    so never to one that did not make it. Growth first asks the arena it was handed to
-///    extend the block where it lies ([`BrandedBump::try_extend_top`], `FrameVec::try_grow_cold`
+///    extend the block where it lies ([`BrandedBump::try_extend_top`], `FrameVecIdx::try_grow_cold`
 ///    and `FrameDeque::try_grow_to`), and otherwise allocates a fresh block and copies. The
 ///    request is safe to make of any arena, even one that did not make the block: each arena
 ///    decides on addresses alone and says yes only for the block that ends at its own cursor,
@@ -287,18 +287,18 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
 ///    `#[may_dangle]` in `'a`: the container cannot outlive (or be dropped after) the borrow.
 ///
 /// So a container of `'a` points only at blocks that live at least `'a`, and lives at most
-/// `'a`; [`FrameVec::into_slice`](crate::FrameVec::into_slice) may hand its buffer out as
+/// `'a`; [`FrameVecIdx::into_slice`](crate::FrameVecIdx::into_slice) may hand its buffer out as
 /// `&'a mut [T]`. A longer arena is passed where a shorter one is wanted by
 /// `Arena::of(arena.bump())` (a [`Bump`] is covariant). A generative [`with_brand`] brand stays
-/// what [`crate::UnmanagedVec`] and [`crate::ArenaBase`] use, where the identity of one
+/// what [`crate::UnmanagedVecIdx`] and [`crate::ArenaBase`] use, where the identity of one
 /// allocator matters.
 ///
 /// A container cannot outlive the arena it grew in:
 ///
 /// ```compile_fail
-/// use blaze_own::{Arena, Erased, FrameVec, Inline};
+/// use blaze_own::{Arena, Erased, FrameVecIdx, Inline};
 ///
-/// let mut v = FrameVec::<u64>::new();
+/// let mut v = FrameVecIdx::<u64, u32>::new();
 /// {
 ///     let inline = Inline::<256>::new();
 ///     let erased = Erased::new(&inline);
@@ -310,13 +310,13 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
 /// nor be frozen into a slice that does:
 ///
 /// ```compile_fail
-/// use blaze_own::{Arena, Erased, FrameVec, Inline};
+/// use blaze_own::{Arena, Erased, FrameVecIdx, Inline};
 ///
 /// let frozen: &[u64] = {
 ///     let inline = Inline::<256>::new();
 ///     let erased = Erased::new(&inline);
 ///     let arena = Arena::of_frame(&erased);
-///     let mut v = FrameVec::<u64>::new();
+///     let mut v = FrameVecIdx::<u64, u32>::new();
 ///     v.push(&arena, 1);
 ///     v.into_slice()
 /// }; // error: `erased` does not live long enough
@@ -326,13 +326,13 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
 /// while the same code with the arena outside the block compiles:
 ///
 /// ```
-/// use blaze_own::{Arena, Erased, FrameVec, Inline};
+/// use blaze_own::{Arena, Erased, FrameVecIdx, Inline};
 ///
 /// let inline = Inline::<256>::new();
 /// let erased = Erased::new(&inline);
 /// let arena = Arena::of_frame(&erased);
 /// let frozen: &[u64] = {
-///     let mut v = FrameVec::<u64>::new();
+///     let mut v = FrameVecIdx::<u64, u32>::new();
 ///     v.push(&arena, 1);
 ///     v.into_slice()
 /// };

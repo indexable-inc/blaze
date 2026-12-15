@@ -5,7 +5,7 @@
 # Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
 aarch64 words	crates/blaze-code	blaze_code::a64
 affine dependence and bounds proofs	crates/blaze-lir	blaze_lir::polyhedral
-arena collections (no stored allocator)	crates/blaze-own	blaze_own::FrameVec
+arena collections (no stored allocator)	crates/blaze-own	blaze_own::cap::Vec
 arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::FrameMap
 base64	crates/blaze-base64	blaze_base64::Engine
 blake3	crates/blaze-blake3	blaze_blake3::hash
@@ -34,7 +34,7 @@ memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo
 phf	crates/blaze-phf	blaze_phf::Phf
 query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix
-ragged rows (CSR)	crates/blaze-own	blaze_own::FrameLists / blaze_own::UnmanagedLists
+ragged rows (CSR)	crates/blaze-own	blaze_own::cap::Lists
 semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256

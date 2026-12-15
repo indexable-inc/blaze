@@ -878,16 +878,11 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
 
 fn lex_to_produced<'a>(code: &str, edition: Edition, alloc: Alloc<'a>) -> Option<Produced<'a>> {
     let tokens = lex(code, edition, alloc).ok()?;
-    // Populate the owning fields required by blaze_expand::Produced directly.
-    let mut origins = blaze_own::Vec::with_capacity_in(tokens.len(), alloc);
-    origins.resize(tokens.len(), TokenOrigin::Made(Transparency::Transparent));
-    Some(Produced {
-        tokens,
-        origins,
-        reads: Reads::new_in(alloc),
-        diagnostics: blaze_own::Vec::new_in(alloc),
-        text: blaze_own::Vec::new_in(alloc),
-    })
+    let mut out = with alloc = alloc { crate::record::new_produced(tokens, Reads::new_in(alloc)) };
+    for _ in 0..out.tokens.len() {
+        out.origins.push(TokenOrigin::Made(Transparency::Transparent));
+    }
+    Some(out)
 }
 
 // =================================================================================================

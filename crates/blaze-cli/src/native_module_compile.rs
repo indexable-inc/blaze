@@ -2434,7 +2434,7 @@ impl CompilePar {
 }
 
 impl Par for CompilePar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut OwnVec<T, Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -3236,7 +3236,7 @@ struct EnsuredScript {
     producer: std::string::String,
 }
 
-fn probe_script(record: &Path, identity: &str) -> Result<Option<std::string::String>, SelfCompileError> {
+pub(crate) fn probe_script(record: &Path, identity: &str) -> Result<Option<std::string::String>, SelfCompileError> {
     let failure = |e| SelfCompileError::StoreError(std::format!("reading build-script record {}: {e}", record.display()));
     if !record.try_exists().map_err(failure)? {
         return Ok(None);
@@ -3248,7 +3248,7 @@ fn probe_script(record: &Path, identity: &str) -> Result<Option<std::string::Str
     let digest = fs::read_to_string(record.join("bin-sha256")).map_err(failure)?;
     let hex = digest.trim();
     let binary = record.join("script.bin");
-    if !fs::metadata(&binary).map_err(failure)?.is_file()
+    if !fs::symlink_metadata(&binary).map_err(failure)?.is_file()
         || sha256_hex(&fs::read(binary).map_err(failure)?) != hex
     {
         return Err(SelfCompileError::StoreError(std::format!("invalid bin-sha256 in {}", record.display())));
@@ -3725,7 +3725,6 @@ fn scan_host_feature_rows<'a, 'tc>(
             needs,
             listed.declared.as_slice(),
             listed.mentioned.as_slice(),
-            alloc,
         ));
     }
     Ok(rows)
@@ -3780,7 +3779,7 @@ fn order_dep_build_scripts(
     Ok(dep_scripts)
 }
 
-/// Runs a dependency crate's native build script on the host target so crates like `proc-macro2`
+/// Runs a dependency crate's build script on the host target so crates like `proc-macro2`
 /// under `serde_derive` receive their exact `rustc-cfg` atoms, `OUT_DIR` files, and upstream
 /// `DEP_<LINKS>_*` metadata during compilation.
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on host target")]
@@ -3796,9 +3795,6 @@ fn run_dep_build_script(
 ) -> Result<(std::vec::Vec<u8>, Tree, ScriptRoot), SelfCompileError> {
     let NativeCompile { cx, store, graph, lock, checkout, members, producers, heap, .. } = *native;
     let host = crate::graph::TRIPLE;
-    let ensured = ensure_build_script_unit(
-        native, dep_probes, crate::engine_status::SlotHandle::NONE, bs_id, None, None, depth + 1,
-    )?;
     let frame = Frame::with_reserve(128 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve dep build-script frame")))?;
     let erased = Erased::new(&frame);
@@ -3821,10 +3817,12 @@ fn run_dep_build_script(
             .files(unit.package)
             .map_err(|e| SelfCompileError::StoreError(std::format!("locating fetched package for dep build script {}: {e}", unit.name.as_str())))?;
         let git = match &lock.packages[unit.package.index()].source {
-            LockSource::Git { commit, .. } => {
-                blaze_build_script::git::Oid::parse_hex(commit.as_bytes())
-            }
-            _ => None,
+            LockSource::Git { commit, .. } => Some(
+                blaze_build_script::git::Oid::parse_hex(commit.as_bytes()).ok_or_else(|| {
+                    SelfCompileError::Failed(std::format!("invalid locked git commit for {}", unit.name.as_str()))
+                })?,
+            ),
+            LockSource::Registry { .. } | LockSource::Path => None,
         };
         let mut decoded: OwnVec<(&str, FileBytes<'_, &Frame>), &Frame> =
             OwnVec::with_capacity_in(view.len(), &frame);
@@ -3869,44 +3867,6 @@ fn run_dep_build_script(
     let mut table: std::vec::Vec<blaze_build_script::probe::Row> = rows.as_slice().to_vec();
     table.extend_from_slice(tc_feature_rows);
     table.sort_unstable_by_key(|r| r.key);
-    let can_skip_clang_shelf = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
-        store, graph, bs_id, host, ensured.files_digest.as_deref(), Some(ensured.producer.as_str()), alloc,
-    );
-    let failure = |what: &str, e: crate::scripts::ProbeSetupError| {
-        SelfCompileError::HostToolUnavailable(std::format!("dep build-script {what} for {}: {e}", unit.name.as_str()))
-    };
-    let c_probes = shared.c_probes(cx).map_err(|e| failure("C probes", e))?;
-    let rustc_probes = shared.rustc_probes(cx, Some(producers)).map_err(|e| failure("rustc probes", e))?;
-    let spawn_setting = dep_script_spawn_setting(Some(shared.spawn_setting(cx).map_err(|e| failure("spawn pins", e))?));
-    let workers = cx.workers().max(1);
-    let (shared_native_run, wave_linux_native_run) = match shared.native_run_for_script(cx, workers, can_skip_clang_shelf) {
-        Ok(run) => (Some(run), None),
-        Err(e) if is_deferred_linux_sysroot_error(host, &e) => {
-            let run = dep_probes.wave.linux_native_run_for_script(
-                cx, store, host, workers, linux_fs_root, dep_probes.host_env, heap, can_skip_clang_shelf,
-            )?;
-            (None, Some(run))
-        }
-        Err(e) => return Err(failure("native setting", e)),
-    };
-    let setting = Setting {
-        store,
-        target: host,
-        host,
-        table: Arc::new(table),
-        probes: rustc_probes,
-        c_probes: c_probes.map(|cp| cp.with_cx(cx)),
-        c_mode: CMode::Deferred,
-        mode: Mode::Check,
-        native: shared_native_run
-            .as_deref()
-            .map(crate::scripts::SharedNativeRun::setting)
-            .or_else(|| wave_linux_native_run.as_deref().map(DepLinuxNativeRun::setting)),
-        spawn_setting: Arc::new(spawn_setting),
-        files_digest: ensured.files_digest.as_deref(),
-        deps_digest: ensured.deps_digest.as_deref(),
-        producer: Some(ensured.producer.as_str()),
-    };
     let side_cfg = with alloc = alloc {
         let mut cfg = crate::guarded::Scratch::with_capacity(tc_cfg.len());
         for (k, v) in tc_cfg {
@@ -3926,33 +3886,142 @@ fn run_dep_build_script(
         cfg.truncate(kept);
         cfg
     };
-    let kept_tree = blaze_own::Share::share(&tree);
-    let kept_root = blaze_own::Share::share(&root);
-    // Run through the unified `script_unit::outputs_given` -> `native_unit::native_outputs` path
-    // (exact same runner as normal `[dependencies]` build scripts in `scripts.rs`, Issue #2988)
-    // so `[build-dependencies]` and proc-macro `[dependencies]` with C/asm `build.rs` (e.g.
-    // `ring`, `cc`, `blake3`) receive the pinned clang `CC`/`CXX`/`AR` shelf, SDK sysroot,
-    // Step-A deterministic env (`LANG=C`/`LC_ALL=C`/`TZ=UTC0`/`ZERO_AR_DATE=1`), fact shim,
-    // jobserver, and `<store>/build-script/files` archive storage.
-    let ran = script_unit::outputs_given(
-        &rt,
-        &setting,
-        graph,
-        bs_id,
-        Some(side_cfg.as_slice()),
-        tree,
-        root,
-        given,
-        alloc,
-    )
-    .map_err(|e| {
-        let msg = std::format!("run dep build script {}: {e}", unit.name.as_str());
-        if e.is_host_environment_failure() {
-            SelfCompileError::HostToolUnavailable(msg)
-        } else {
-            SelfCompileError::Failed(msg)
+    let failure = |what: &str, e: crate::scripts::ProbeSetupError| {
+        SelfCompileError::HostToolUnavailable(std::format!("dep build-script {what} for {}: {e}", unit.name.as_str()))
+    };
+    let table = Arc::new(table);
+    // A cold dependency module can be answered by the same source tiers as a top-level
+    // script. A warm binary still goes through ensure's identity and integrity checks.
+    let script_files = || member_script_files_digest(
+        lock, checkout, members, unit.package, unit.root.as_str(), unit.name.as_str(),
+    );
+    let features: &[&str] = frame.alloc_slice_fill_with(unit.features.len(), |i| unit.features[i].as_str());
+    let mut source = None;
+    if dep_probes.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+        && depth < 8
+        && given.is_empty()
+        && unit.kind == UnitKind::BuildScript
+        && unit.root.as_str() == "build.rs"
+        && unit.deps.is_empty()
+        && unit.links.is_none()
+    {
+        let files = script_files()?;
+        let producer = crate::producers::proc_macro_compiler_id(producers.get::<blaze_ids::producer::Scripts>());
+        let module = script_unit::module_of_native_files(
+            store, unit.name.as_str(), unit.version.as_str(), features, host,
+            files.as_deref(), Some(producer.as_str()),
+        ).map_err(|e| SelfCompileError::StoreError(std::format!("lookup dep build script {}: {e}", unit.name.as_str())))?;
+        if module.is_none() {
+            source = Some((files, producer));
         }
-    })?;
+    }
+    let (ran, wave_linux_native_run) = loop {
+        let probe = source.take();
+        let ensured;
+        let (files_digest, deps_digest, producer, can_skip_clang_shelf) = if let Some((files, producer)) = &probe {
+            (files.as_deref(), None, producer.as_str(), true)
+        } else {
+            ensured = ensure_build_script_unit(
+                native, dep_probes, crate::engine_status::SlotHandle::NONE, bs_id, None, None, depth + 1,
+            )?;
+            let wanted = crate::script_modules::Wanted {
+                script_unit: bs_id,
+                ran_as: crate::scripts::RanAs::Native,
+                package: unit.name.as_str(),
+                version: unit.version.as_str(),
+                features,
+                files: ensured.files_digest.as_deref(),
+                deps: ensured.deps_digest.as_deref(),
+                expected_probes: None,
+            };
+            let selected = crate::script_modules::lookup_digest(store, &wanted, &ensured.producer)
+                .map_err(SelfCompileError::StoreError)?;
+            if selected.as_deref() != Some(ensured.bin_sha256.as_str()) {
+                return Err(SelfCompileError::StoreError(std::format!(
+                    "selected dependency build script differs from admitted module for {}", unit.name.as_str(),
+                )));
+            }
+            let skip = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
+                store, graph, bs_id, host, ensured.files_digest.as_deref(), Some(ensured.producer.as_str()), alloc,
+            );
+            (ensured.files_digest.as_deref(), ensured.deps_digest.as_deref(), ensured.producer.as_str(), skip)
+        };
+        let c_probes = shared.c_probes(cx).map_err(|e| failure("C probes", e))?;
+        let rustc_probes = shared.rustc_probes(cx, Some(producers)).map_err(|e| failure("rustc probes", e))?;
+        let spawn_setting = dep_script_spawn_setting(Some(shared.spawn_setting(cx).map_err(|e| failure("spawn pins", e))?));
+        let workers = cx.workers().max(1);
+        let (shared_native_run, wave_linux_native_run) = match shared.native_run_for_script(cx, workers, can_skip_clang_shelf) {
+            Ok(run) => (Some(run), None),
+            Err(e) if is_deferred_linux_sysroot_error(host, &e) => {
+                let run = dep_probes.wave.linux_native_run_for_script(
+                    cx, store, host, workers, blaze_own::Share::share(&linux_fs_root), dep_probes.host_env, heap, can_skip_clang_shelf,
+                )?;
+                (None, Some(run))
+            }
+            Err(e) => return Err(failure("native setting", e)),
+        };
+        let source_root = if probe.is_some() {
+            Some(crate::scripts::source_lookup_root(store).map_err(|error| {
+                SelfCompileError::StoreError(std::format!("isolate dep build script {}: {error}", unit.name.as_str()))
+            })?)
+        } else {
+            None
+        };
+        let setting = Setting {
+            store: source_root.as_deref().unwrap_or(store),
+            target: host,
+            host,
+            table: Arc::clone(&table),
+            probes: rustc_probes,
+            c_probes: c_probes.map(|cp| cp.with_cx(cx)),
+            c_mode: CMode::Deferred,
+            mode: Mode::Check,
+            native: shared_native_run
+                .as_deref()
+                .map(crate::scripts::SharedNativeRun::setting)
+                .or_else(|| wave_linux_native_run.as_deref().map(DepLinuxNativeRun::setting)),
+            spawn_setting: Arc::new(spawn_setting),
+            files_digest,
+            deps_digest,
+            producer: Some(producer),
+        };
+        // Run through the unified `script_unit::outputs_given` -> `native_unit::native_outputs` path
+        // (exact same runner as normal `[dependencies]` build scripts in `scripts.rs`, Issue #2988)
+        // so `[build-dependencies]` and proc-macro `[dependencies]` with C/asm `build.rs` (e.g.
+        // `ring`, `cc`, `blake3`) receive the pinned clang `CC`/`CXX`/`AR` shelf, SDK sysroot,
+        // Step-A deterministic env (`LANG=C`/`LC_ALL=C`/`TZ=UTC0`/`ZERO_AR_DATE=1`), fact shim,
+        // jobserver, and `<store>/build-script/files` archive storage.
+        let result = script_unit::outputs_given(
+            &rt,
+            &setting,
+            graph,
+            bs_id,
+            Some(side_cfg.as_slice()),
+            blaze_own::Share::share(&tree),
+            blaze_own::Share::share(&root),
+            given,
+            alloc,
+        );
+        if probe.is_some() && result.as_ref().is_err_and(crate::script_modules::needs_native) {
+            continue;
+        }
+        let ran = result.map_err(|e| {
+            let msg = std::format!("run dep build script {}: {e}", unit.name.as_str());
+            if e.is_host_environment_failure() {
+                SelfCompileError::HostToolUnavailable(msg)
+            } else {
+                SelfCompileError::Failed(msg)
+            }
+        })?;
+        // This caller folds outputs into a native module without publishing checkout
+        // read cells. Preserve ensure's edit-during-compilation check for path scripts.
+        if files_digest.is_some() && script_files()?.as_deref() != files_digest {
+            return Err(SelfCompileError::StoreError(std::format!(
+                "build-script inputs changed during evaluation of {}", unit.name.as_str()
+            )));
+        }
+        break (ran, wave_linux_native_run);
+    };
     if let Some(error) = ran.outputs.errors.first() {
         return Err(SelfCompileError::Failed(std::format!(
             "dep build script {} printed cargo::error={}",
@@ -3966,9 +4035,9 @@ fn run_dep_build_script(
     if let Some(ref lr) = wave_linux_native_run {
         lr.verify_unchanged(host, heap.alloc())?;
     }
-    let mut encoded = OwnVec::new_in(alloc);
-    ran.outputs.encode(&mut encoded);
-    Ok((encoded.as_slice().to_vec(), kept_tree, kept_root))
+    let mut encoded = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+    ran.outputs.encode_into(&mut encoded);
+    Ok((encoded.as_slice().to_vec(), tree, root))
 }
 
 fn compile_unit_to_native(
@@ -6342,13 +6411,10 @@ fn materialize_native_record<'r, E: core::fmt::Display>(
     scratch: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<NativeAssembledRecord<'r>, SelfCompileError> {
-    let mut encoded_tmp = OwnVec::new_in(scratch);
-    let out = materialize_record_bytes(
-        bytes,
-        |item, site| source(ItemKey(item), site),
-        &mut encoded_tmp,
-        scratch,
-    )
+    let mut encoded_tmp = with alloc = scratch { crate::guarded::Scratch::new() };
+    let out = with alloc = scratch {
+        materialize_record_bytes(bytes, |item, site| source(ItemKey(item), site), &mut encoded_tmp)
+    }
     .map_err(|err| match err {
         MaterializeRecordError::Decode(why) => {
             compile_err_display!(shared, "decode code record: ", &why)
@@ -7340,31 +7406,33 @@ fn emit_native_from_records<'a, 'p>(
         shared: shared_alloc,
         join_failed: core::sync::atomic::AtomicBool::new(false),
     };
-    let mut out_bytes = OwnVec::new_in(heap_alloc);
+    let mut out_bytes = with alloc = heap_alloc { crate::guarded::Scratch::new() };
     let exported = match dylib_exports {
         Some(exports) => {
             let _link_span = cx.span("native compile: blaze_export::export_records_dylib_par");
             let install_name = std::format!("@rpath/{NATIVE_MODULE_FILE}");
-            blaze_export::export_records_dylib_par(
-                &program_in,
-                platform,
-                &exports,
-                &install_name,
-                &mut out_bytes,
-                heap_alloc,
-                &export_runner,
-            )
+            with alloc = heap_alloc {
+                blaze_export::export_records_dylib_par(
+                    &program_in,
+                    platform,
+                    &exports,
+                    &install_name,
+                    &mut out_bytes,
+                    &export_runner,
+                )
+            }
             .map_err(|e| SelfCompileError::export(module_name, "proc-macro native dylib", e))
         }
         None => {
             let _link_span = cx.span("native compile: blaze_export::export_records_par");
-            blaze_export::export_records_par(
-                &program_in,
-                platform,
-                &mut out_bytes,
-                heap_alloc,
-                &export_runner,
-            )
+            with alloc = heap_alloc {
+                blaze_export::export_records_par(
+                    &program_in,
+                    platform,
+                    &mut out_bytes,
+                    &export_runner,
+                )
+            }
             .map_err(|e| SelfCompileError::export(module_name, "build-script native executable", e))
         }
     };
@@ -7431,6 +7499,20 @@ fn publish_staged_module(
     let base = ensure_module_dir(store.join(subdir).join("modules"))?;
     let stage_root = ensure_module_dir(store.join(subdir).join(".stage"))?;
     let final_dir = base.join(key);
+    #[cfg(unix)]
+    let sync_dir = |dir: &Path| {
+        fs::File::open(dir).and_then(|file| file.sync_all())
+            .map_err(|source| PublishModuleError { op: PublishModuleOp::Publish(dir.to_path_buf()), source })
+    };
+    let commit = || -> Result<(), PublishModuleError> {
+        #[cfg(unix)]
+        {
+            sync_dir(&base)?;
+            sync_dir(&store.join(subdir))?;
+            sync_dir(store)?;
+        }
+        Ok(())
+    };
     // A concurrently committed module wins only if it is the same artifact.
     // Reporting our own digest for another publisher's bytes would give the
     // task a result that the runner cannot reproduce.
@@ -7447,7 +7529,7 @@ fn publish_staged_module(
                 });
             }
         }
-        Ok(())
+        commit()
     };
     if final_dir.join(marker_file).try_exists().map_err(|source| PublishModuleError {
         op: PublishModuleOp::Publish(final_dir.clone()), source,
@@ -7465,28 +7547,46 @@ fn publish_staged_module(
             Err(source) => return Err(PublishModuleError { op: PublishModuleOp::CreateDir(stage), source }),
         }
     };
-    #[cfg(unix)]
-    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o755))
-        .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod("stage_dir"), source })?;
-    for &(name, bytes, mode) in files {
-        let dest = stage.join(name);
-        std::fs::write(&dest, bytes)
-            .map_err(|source| PublishModuleError { op: PublishModuleOp::WriteFile(name), source })?;
+    let prepare = || -> Result<(), PublishModuleError> {
+        use std::io::Write as _;
         #[cfg(unix)]
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))
-            .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod(name), source })?;
-        #[cfg(not(unix))]
-        let _ = mode;
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))
+            .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod("stage_dir"), source })?;
+        for &(name, bytes, _mode) in files {
+            let write = |source| PublishModuleError { op: PublishModuleOp::WriteFile(name), source };
+            let mut file = fs::File::create_new(stage.join(name)).map_err(write)?;
+            file.write_all(bytes).map_err(write)?;
+            #[cfg(unix)]
+            file.set_permissions(fs::Permissions::from_mode(_mode))
+                .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod(name), source })?;
+            file.sync_all().map_err(write)?;
+        }
+        #[cfg(unix)]
+        sync_dir(&stage)?;
+        Ok(())
+    };
+    let cleanup = |error: PublishModuleError| {
+        fs::remove_dir_all(&stage).map_err(|cleanup| PublishModuleError {
+            op: PublishModuleOp::Publish(stage.clone()),
+            source: std::io::Error::new(cleanup.kind(), std::format!("{error}; staging cleanup failed: {cleanup}")),
+        })?;
+        Ok::<_, PublishModuleError>(error)
+    };
+    if let Err(error) = prepare() {
+        return Err(cleanup(error)?);
     }
-    if let Err(source) = std::fs::rename(&stage, &final_dir) {
-        let published = final_dir.join(marker_file).is_file();
-        let _ = std::fs::remove_dir_all(&stage);
-        if published {
+    if let Err(source) = fs::rename(&stage, &final_dir) {
+        let error = cleanup(PublishModuleError { op: PublishModuleOp::Publish(final_dir.clone()), source })?;
+        if final_dir.join(marker_file).try_exists().map_err(|source| PublishModuleError {
+            op: PublishModuleOp::Publish(final_dir.clone()), source,
+        })? {
             return verify_winner();
         }
-        return Err(PublishModuleError { op: PublishModuleOp::Publish(final_dir), source });
+        return Err(error);
     }
-    Ok(())
+    #[cfg(unix)]
+    sync_dir(&stage_root)?;
+    commit()
 }
 
 fn publish_build_script_module(
@@ -7982,16 +8082,17 @@ mod tests {
             symbol_names: &[],
             producer: Some("blaze-test"),
         };
-        let mut out = blaze_own::Vec::new_in(alloc);
-        let (exported, _) = blaze_export::export_records_dylib_par(
-            &prog,
-            blaze_export::Platform::LinuxX86_64,
-            &[("blaze_proc_macro_expand", sym)],
-            "@rpath/module.so",
-            &mut out,
-            alloc,
-            &blaze_export::SequentialExportRunner,
-        )
+        let mut out = with alloc = alloc { Scratch::new() };
+        let (exported, _) = with alloc = alloc {
+            blaze_export::export_records_dylib_par(
+                &prog,
+                blaze_export::Platform::LinuxX86_64,
+                &[("blaze_proc_macro_expand", sym)],
+                "@rpath/module.so",
+                &mut out,
+                &blaze_export::SequentialExportRunner,
+            )
+        }
         .expect("x86-64 ELF64 proc-macro dylib export must succeed");
         assert!(exported.functions >= 1);
         assert!(out.as_slice().starts_with(b"\x7fELF"), "output must be ELF64");
@@ -8177,8 +8278,8 @@ mod tests {
 
         // Upstream `meta/build.rs` emits `cargo:version=1`.
         let meta_out = Outputs::read(b"cargo:version=1\n", "/out", OutputLimits::DEFAULT, alloc).expect("meta outputs");
-        let mut meta_bytes = OwnVec::new_in(alloc);
-        meta_out.encode(&mut meta_bytes);
+        let mut meta_bytes = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+        meta_out.encode_into(&mut meta_bytes);
         let meta_ref = OutputsRef::open(meta_bytes.as_slice()).expect("open meta record");
 
         // Missing upstream `links` run must be refused (Rule 3: never silently run with DEP_* unset).

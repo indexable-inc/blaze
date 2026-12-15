@@ -2,11 +2,8 @@
 //! [`Allocator`] (docs/plan/design/std.md, "Memory is explicit", "One handle, not a type
 //! parameter").
 //!
-//! A function that allocates takes `alloc: Alloc<'_>`, not `<A: Allocator>(alloc: A)`: it is
-//! type-checked and compiled once, it can be a plain function pointer or a stored task, and its
-//! signature says what it does. Collections stay generic underneath (`Vec<T, A>`), so a hot loop
-//! that wants a bump allocation inlined still names `&Frame`; the aliases here ([`AVec`] and the
-//! rest) name the collections over the handle.
+//! A function with `using alloc: Alloc<'_>` can grow [`crate::cap`] collections
+//! without storing the handle. Its signature stays independent of the allocator type.
 //!
 //! # Layout
 //!
@@ -48,7 +45,7 @@ use core::{
 };
 
 use crate::{
-    Arc, BTreeMap, BTreeSet, Box, Rc, String, ThinArc, ThinArcSlice, ThinStr, Vec, VecDeque,
+    Arc, BTreeMap, BTreeSet, Box, Rc, ThinArc, ThinArcSlice, ThinStr, VecDeque,
     brand::Arena,
 };
 #[cfg(test)]
@@ -86,7 +83,7 @@ pub struct Table {
 pub type Extension = Result<Option<NonNull<[u8]>>, AllocError>;
 
 /// Growing the newest block of a bump arena where it lies, the one in-place resize an arena
-/// container asks for: what makes a lone growing `FrameVec` take about its final size of the
+/// container asks for: what makes a lone growing arena vector take about its final size of the
 /// arena, not twice it (each doubling would otherwise leave the old block behind).
 ///
 /// A container may be grown through any arena of its lifetime (`Arena`'s points 1 and 2), so
@@ -1104,17 +1101,9 @@ impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
     }
 }
 
-/// A [`Vec`] over a [`Bump`] arena handle.
-pub type BVec<'a, T> = Vec<T, Bump<'a>>;
-/// A [`String`] over a [`Bump`] arena handle.
-pub type BString<'a> = String<Bump<'a>>;
 /// A [`Box`] over a [`Bump`] arena handle.
 pub type BBox<'a, T> = Box<T, Bump<'a>>;
 
-/// A [`Vec`] over the handle.
-pub type AVec<'a, T> = Vec<T, Alloc<'a>>;
-/// A [`String`] over the handle.
-pub type AString<'a> = String<Alloc<'a>>;
 /// A [`VecDeque`] over the handle.
 pub type ADeque<'a, T> = VecDeque<T, Alloc<'a>>;
 /// A [`Box`] over the handle (`ABox<'a, str>`, `ABox<'a, [T]>` too).

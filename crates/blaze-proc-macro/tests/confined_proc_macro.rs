@@ -17,7 +17,7 @@ use std::{
 
 use blaze_comptime::{Call as ComptimeCall, Want as ComptimeWant, WireLimits, wire::write_call};
 use blaze_expand::{CallPath, Edition, ProcCall, ProcKind, ReadKind, lex};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{DropWith, LinearGuard, cap};
 use blaze_proc_macro::{
     host::{CallError, Limits, ProcMacroExecTier, Runtime, RuntimeError, SandboxError},
     module::{Exported, ModuleRecord, NATIVE_MODULE_FILE, SAFETY_MARKER_FILE, sha256_hex},
@@ -578,14 +578,16 @@ fn make_module_record(base: &Path, key: &str, dylib_src: &Path, safety_marker: O
 
 fn make_package(escape_path: &Path) -> Arc<Package> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut framed = OwnVec::new_in(alloc);
-    write_call(
-        &ComptimeCall::Look { path: b"/package/hello.txt", want: ComptimeWant::Read },
-        &mut framed,
-        WireLimits::SHIPPED,
-    )
-    .expect("encode comptime Look(Read)");
-    let req_hex = blaze_hex::Hex(framed.as_slice()).to_string();
+    let req_hex = with alloc = alloc {
+        let mut framed = LinearGuard::new(cap::Vec::new(), |bytes| bytes.drop_with(alloc));
+        write_call(
+            &ComptimeCall::Look { path: b"/package/hello.txt", want: ComptimeWant::Read },
+            &mut framed,
+            WireLimits::SHIPPED,
+        )
+        .expect("encode comptime Look(Read)");
+        blaze_hex::Hex(framed.as_slice()).to_string()
+    };
 
     let files = Files::Listed(Arc::from(vec![("hello.txt".to_owned(), ListedBytes::Static(b"from-sandbox"))]));
     let env = PackageEnv::set_only(vec![

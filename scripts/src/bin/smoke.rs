@@ -994,6 +994,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::{DropWith, LinearGuard};
 
     const TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const BINARY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1168,8 +1169,9 @@ mod tests {
             pack_len: 4,
             pack: pack_digest,
         };
-        let heap = blaze_own::testing::heap();
-        let manifest = blaze_toolchain::record::write(&[entry], &[], heap.alloc()).expect("write manifest");
+        let alloc = blaze_own::testing::heap().alloc();
+        let manifest = blaze_toolchain::record::write(&[entry], &[], alloc).expect("write manifest");
+        let manifest = LinearGuard::new(manifest, move |bytes| bytes.drop_with(alloc));
         let id = ToolchainView::id_of_bytes(&manifest);
         let id_hex = id.hex().as_str().to_owned();
 

@@ -4390,14 +4390,11 @@ mod tests {
                 panic!("portable pgo");
             };
             let pgo = blaze_own::LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
-            let Ok(bytes_raw) = encode_blzpgo(&pgo, &ba) else {
+            let alloc = heap.alloc();
+            let Ok(bytes) = (with alloc = alloc { encode_blzpgo(&pgo) }) else {
                 panic!("encode BLZPGO");
             };
-            let bytes = blaze_own::LinearGuard::new(bytes_raw, |v| v.free(&ba));
-            let alloc = heap.alloc();
-            with alloc = alloc {
-                blaze_ladder::Covariant::new(blaze_own::cap::Vec::from_slice(bytes.as_slice()), alloc)
-            }
+            blaze_ladder::Covariant::new(bytes, alloc)
         });
         let ext_bpg1_slice = ext_blzpgo.as_slice();
 

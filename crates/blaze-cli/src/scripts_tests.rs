@@ -1,6 +1,7 @@
 //! A macro-side build-script run is answered from its own side's rows and made with its own
 //! side's cfg (decision D115, ruling (2)).
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::pinned::TEMPO;
 use blaze_build_script::probe::Table;
 use blaze_build_script::probe_ask::{Ask, By, Verdict, answer, classify};
@@ -14,7 +15,7 @@ use super::{MACRO_TARGET, links_closure, side_atoms};
 
 /// A side's pinned rows and ships facts as the shared setup makes them (blaze-world
 /// `script_setting::pinned_table`, which `probe_table` sorts with the feature listings), sorted.
-fn pinned_table<'a, 's>(side: Side, shipped: impl Iterator<Item = &'s str> + Clone, alloc: Alloc<'a>) -> Vec<blaze_build_script::probe::Row, Alloc<'a>> {
+fn pinned_table<'a, 's>(side: Side, shipped: impl Iterator<Item = &'s str> + Clone, alloc: Alloc<'a>) -> GuardedVec<'a, blaze_build_script::probe::Row> {
     let triple = match side {
         Side::Target => crate::graph::TRIPLE,
         Side::Macro => MACRO_TARGET,

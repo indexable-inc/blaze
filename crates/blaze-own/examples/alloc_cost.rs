@@ -3,8 +3,6 @@
 //! names `&Frame`), through an `Alloc` handle over the same bump allocator, and through the
 //! global allocator, directly and through a handle.
 //!
-//! `cargo run --release -p blaze-own --example alloc_cost`
-//!
 //! Then the fast paths of `blaze_own::spec`, each against the generic way (values behind a
 //! wrapper that is not `TrivialClone`, an iterator behind one that is not `TrustedLen`).
 //!
@@ -26,8 +24,7 @@ use std::{
 };
 
 use blaze_own::{
-    Alloc, AllocFailure, Box, BrandedAlloc, CloneIn, CollectIn, Erased, UnmanagedSoa, Vec,
-    VecDeque, with_brand,
+    Alloc, AllocFailure, Box, CloneIn, CollectIn, Erased, Vec, VecDeque, cap,
 };
 
 /// A bump allocator over one buffer, like a task's frame: the newest block is freed, grown and
@@ -158,6 +155,18 @@ fn per_box<A: Allocator + Copy, const BYTES: usize>(alloc: A) -> f64 {
     start.elapsed().as_nanos() as f64 / BOXES as f64
 }
 
+/// Same allocation loop as the direct baseline, with the allocator supplied by the caller.
+#[inline(never)]
+fn per_cap_box<const BYTES: usize>() -> f64 using alloc: Alloc<'_> {
+    let start = Instant::now();
+    for _ in 0..BOXES {
+        let b = cap::Box::new(black_box([7u8; BYTES]));
+        black_box(&*b);
+        b.free();
+    }
+    start.elapsed().as_nanos() as f64 / BOXES as f64
+}
+
 /// A value as it is, but not `TrivialClone`, so the collections take it the generic way.
 #[derive(Clone, PartialEq)]
 struct Plain<T>(T);
@@ -278,30 +287,60 @@ fn fast_paths() {
         best(|| per_value(|| drop(black_box(black_box(&byte_vec).scan_for(&3))))),
         best(|| per_value(|| drop(black_box(black_box(&plain_byte_vec).scan_for(&Plain(3)))))),
     );
-    with_brand(|brand| {
-        let global = BrandedAlloc::new(Global, brand);
-        let mut fast_rows: UnmanagedSoa<'_, (u8, u32)> = UnmanagedSoa::new();
-        let mut plain_rows: UnmanagedSoa<'_, (Plain<u8>, u32)> = UnmanagedSoa::new();
-        for k in 0..VALUES {
-            fast_rows.push(&global, (k as u8, k as u32));
-            plain_rows.push(&global, (Plain(k as u8), k as u32));
-        }
+    let erased = Erased::new(Global);
+    with alloc = erased.handle() {
         row(
-            "UnmanagedSoa<(u8, u32)> clone_in",
+            "cap::Vec from_slice, u32",
             best(|| per_value(|| {
-                let copy = black_box(&fast_rows).clone_in(&global);
-                black_box(&copy);
-                copy.free(&global);
+                let copy = cap::Vec::from_slice(black_box(&words));
+                black_box(copy.as_slice());
+                copy.free();
             })),
             best(|| per_value(|| {
-                let copy = black_box(&plain_rows).clone_in(&global);
-                black_box(&copy);
-                copy.free(&global);
+                let copy = cap::Vec::from_slice(black_box(&plain_words));
+                black_box(copy.as_slice());
+                copy.free();
             })),
         );
-        fast_rows.free(&global);
-        plain_rows.free(&global);
-    });
+        let text = core::str::from_utf8(&bytes).expect("the byte workload is ASCII");
+        row(
+            "cap::String copy vs push, ASCII",
+            best(|| per_value(|| {
+                let copy = cap::String::from_str(black_box(text));
+                black_box(copy.as_str());
+                copy.free();
+            })),
+            best(|| per_value(|| {
+                let mut copy = cap::String::with_capacity(VALUES);
+                for ch in black_box(text).chars() {
+                    copy.push(ch);
+                }
+                black_box(copy.as_str());
+                copy.free();
+            })),
+        );
+        let mut fast_rows: cap::Soa<(u8, u32)> = cap::Soa::new();
+        let mut plain_rows: cap::Soa<(Plain<u8>, u32)> = cap::Soa::new();
+        for k in 0..VALUES {
+            fast_rows.push((k as u8, k as u32));
+            plain_rows.push((Plain(k as u8), k as u32));
+        }
+        row(
+            "cap::Soa<(u8, u32)> clone_in",
+            best(|| per_value(|| {
+                let copy = black_box(&fast_rows).clone_in();
+                black_box(&copy);
+                copy.free();
+            })),
+            best(|| per_value(|| {
+                let copy = black_box(&plain_rows).clone_in();
+                black_box(&copy);
+                copy.free();
+            })),
+        );
+        fast_rows.free();
+        plain_rows.free();
+    }
     let ring = std::cell::RefCell::new((VecDeque::with_capacity_in(VALUES, Global), VecDeque::with_capacity_in(VALUES, Global)));
     ring.borrow_mut().0.extend(words.iter().copied());
     row(
@@ -356,27 +395,27 @@ fn main() {
 
     println!();
     println!("ns per small allocation (a Box of the size made and dropped)");
-    println!("{:>10} {:>12} {:>12} {:>12} {:>12}", "bytes", "bump", "bump Alloc", "global", "global Alloc");
+    println!("{:>10} {:>12} {:>12} {:>12} {:>12}", "bytes", "bump", "bump cap", "global", "global cap");
     let row = |bytes: usize, measures: [f64; 4]| {
         println!("{bytes:>10} {:>12.2} {:>12.2} {:>12.2} {:>12.2}", measures[0], measures[1], measures[2], measures[3]);
     };
     row(16, [
         best(|| per_box::<_, 16>(&bump)),
-        best(|| per_box::<_, 16>(bump_handle)),
+        best(|| with alloc = bump_handle { per_cap_box::<16>() }),
         best(|| per_box::<_, 16>(Global)),
-        best(|| per_box::<_, 16>(global_handle)),
+        best(|| with alloc = global_handle { per_cap_box::<16>() }),
     ]);
     row(128, [
         best(|| per_box::<_, 128>(&bump)),
-        best(|| per_box::<_, 128>(bump_handle)),
+        best(|| with alloc = bump_handle { per_cap_box::<128>() }),
         best(|| per_box::<_, 128>(Global)),
-        best(|| per_box::<_, 128>(global_handle)),
+        best(|| with alloc = global_handle { per_cap_box::<128>() }),
     ]);
     row(1024, [
         best(|| per_box::<_, 1024>(&bump)),
-        best(|| per_box::<_, 1024>(bump_handle)),
+        best(|| with alloc = bump_handle { per_cap_box::<1024>() }),
         best(|| per_box::<_, 1024>(Global)),
-        best(|| per_box::<_, 1024>(global_handle)),
+        best(|| with alloc = global_handle { per_cap_box::<1024>() }),
     ]);
     bump.reset();
 
@@ -415,7 +454,7 @@ fn arc_contention() {
                         // Aligned to its own cache line (128 bytes on Apple's cores): unpadded,
                         // the threads' small blocks shared lines and this column measured false
                         // sharing (31.6 ns at 6 threads).
-                        let mine = blaze_own::Arc::new_in(Line(7), Global);
+                        let mine = blaze_own::Arc::new_in(Line { _value: 7 }, Global);
                         for _ in 0..PAIRS {
                             drop(black_box(blaze_own::Arc::clone(black_box(&mine))));
                         }
@@ -446,7 +485,9 @@ fn arc_contention() {
 
 /// A value alone on its cache line.
 #[repr(align(128))]
-struct Line(#[allow(dead_code, reason = "held to be counted, never read")] u64);
+struct Line {
+    _value: u64,
+}
 
 fn per_n(start: Instant, n: usize) -> f64 {
     start.elapsed().as_nanos() as f64 / n as f64

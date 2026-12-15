@@ -13,7 +13,7 @@ use super::{
     vec_case_in, words,
 };
 use crate::{
-    AVec, Alloc, Arc, Box, Erased, Inline, Packed, Rc, SharedAlloc, Vec,
+    Alloc, Arc, Box, Erased, Inline, Packed, Rc, SharedAlloc, Vec, cap,
     plant::{self, Plant},
     testing::every_failure,
 };
@@ -68,7 +68,7 @@ fn a_handle_is_one_word_and_copies_are_the_same_allocator() -> Result<(), Broke>
         return Err(Broke::Oracle(String::from("`same` does not say which allocator a handle is")));
     }
     // A block made through one copy is grown and freed through another.
-    let mut v: AVec<'_, u64> = Vec::new_in(a);
+    let mut v: Vec<u64, Alloc<'_>> = Vec::new_in(a);
     v.extend(0..10);
     let mut moved = Vec::new_in(copy);
     moved.append(&mut v);
@@ -141,7 +141,7 @@ fn a_handle_of_an_inline_buffer_grows_in_place_and_refuses_when_full() -> Result
     let erased = Erased::new(&inline);
     let alloc = erased.handle();
     {
-        let mut v: AVec<'_, u64> = Vec::with_capacity_in(4, alloc);
+        let mut v: Vec<u64, Alloc<'_>> = Vec::with_capacity_in(4, alloc);
         let first = v.as_ptr();
         v.extend(0..100);
         // The newest block grows in place: `grow` reached the buffer's own, not a copy.
@@ -199,12 +199,18 @@ fn a_vector_over_a_shared_handle_crosses_threads() -> Result<(), Broke> {
 
 #[test]
 fn the_global_handle_allocates() -> Result<(), Broke> {
-    let mut v: AVec<'static, u32> = Vec::new_in(Alloc::global());
-    v.extend(0..10_000);
-    let mut text = crate::String::new_in(Alloc::global());
-    text.push_str("global");
-    if v.iter().map(|&n| u64::from(n)).sum::<u64>() != 49_995_000 || text.as_str() != "global" {
-        return Err(Broke::Oracle(String::from("the global handle's collections read wrong")));
+    with alloc = Alloc::global() {
+        let mut v = cap::Vec::<u32>::new();
+        v.extend_from_iter(0..10_000);
+        let mut text = cap::String::new();
+        text.push_str("global");
+        let sum = cap::Box::new(v.iter().map(|&n| u64::from(n)).sum::<u64>());
+        let correct = sum.into_inner() == 49_995_000 && text.as_str() == "global";
+        text.free();
+        v.free();
+        if !correct {
+            return Err(Broke::Oracle(String::from("the global handle's collections read wrong")));
+        }
     }
     Ok(())
 }
@@ -216,11 +222,14 @@ fn heap_is_the_global_allocator() {
     let tests = crate::testing::heap();
     assert!(tests.alloc().same(crate::Heap::process().alloc()), "a test's heap is not the process's");
     assert!(tests.alloc().same(Alloc::global()), "a test's heap is not the global allocator");
-    let mut v: AVec<'_, u32> = Vec::new_in(tests.alloc());
-    v.extend_from_slice(&[1, 2, 3]);
-    let moved: Vec<u32, Alloc<'_>> = Vec::from_slice_in(&v, tests.shared().local());
-    drop(v);
-    assert_eq!(moved.as_slice(), &[1, 2, 3]);
+    let mut v = cap::Vec::<u32>::new();
+    with alloc = tests.alloc() {
+        v.extend_from_slice(&[1, 2, 3]);
+    }
+    with alloc = tests.shared().local() {
+        assert_eq!(v.as_slice(), &[1, 2, 3]);
+        v.free();
+    }
     std::println!("heap: one allocator");
 }
 

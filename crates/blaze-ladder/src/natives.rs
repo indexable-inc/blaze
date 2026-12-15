@@ -255,8 +255,7 @@ fn native_layout_parts<'a>(
 pub(crate) fn native_library<'a>(
     inputs: &NativeInputs<'_, 'a>,
     seed: FixedState,
-    // Both blaze_export writers require the stored allocator on their output buffer.
-    out: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    out: &mut Vec<u8>,
     bump: Bump<'a>,
 ) -> Result<NativeSummary, NativeError<'a>> {
     let alloc = bump.alloc();
@@ -264,8 +263,8 @@ pub(crate) fn native_library<'a>(
     let mut hex = [0u8; 64];
     let identifier = blaze_hex::encode_array_str(&key.0, &mut hex);
     match inputs.platform {
-        Platform::MacosArm64 => native_dylib::write(&image, identifier, out, alloc).map_err(NativeError::Write)?,
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => native_so::write(&image, identifier, out, alloc).map_err(NativeError::WriteSo)?,
+        Platform::MacosArm64 => with alloc = alloc { native_dylib::write(&image, identifier, out) }.map_err(NativeError::Write)?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => with alloc = alloc { native_so::write(&image, identifier, out) }.map_err(NativeError::WriteSo)?,
     }
     Ok(NativeSummary {
         inputs: narrow("inputs", inputs_len)?,
@@ -642,6 +641,7 @@ fn key_of(inputs: &NativeInputs<'_, '_>, line: &LinkLine<'_>, linked: &[Linked<'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_build_script::guarded::{GuardedString, GuardedVec};
     use blaze_build_script::instr::OutputLimits;
     use blaze_build_script::outputs::{CRequest, CState, FileLimits, Outputs};
     use blaze_ids::producer::Producers;
@@ -654,14 +654,13 @@ mod tests {
     const ARCHIVE: &[u8] = b"!<arch>\n";
 
     /// A build script's outputs record: `printed` as its standard output, `files` left in OUT_DIR.
-    // blaze_build_script::outputs::Outputs::encode writes into a stored-allocator vector.
-    fn record<'a>(printed: &str, files: &[(&str, &[u8])], alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
+    fn record<'a>(printed: &str, files: &[(&str, &[u8])], alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
         let mut outputs = Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         for &(name, bytes) in files {
             outputs.add_file(name, bytes, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         }
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        outputs.encode(&mut bytes);
+        let mut bytes = GuardedVec::new_in(alloc);
+        outputs.encode_into(&mut bytes);
         bytes
     }
 
@@ -814,12 +813,11 @@ mod tests {
         let printed = "cargo:rustc-link-search=native=/out\ncargo:rustc-link-lib=static=ring_core_0_17_14_\n";
         let first = "cc\0-c\0/package/crypto/mem.c\0-o\0/out/mem.o";
         let mut deferred = Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
-        deferred.c_requests.push(CRequest { argv: blaze_own::String::from_str_in(first, alloc), state: 0 });
-        deferred.c_requests.push(CRequest { argv: blaze_own::String::from_str_in("ar\0cqD\0/out/libring_core_0_17_14_.a\0/out/mem.o", alloc), state: 0 });
-        // CState::entries and Outputs::encode both use blaze_build_script's stored owners.
-        deferred.c_states.push(CState { entries: blaze_own::Vec::new_in(alloc) });
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        deferred.encode(&mut bytes);
+        deferred.c_requests.push(CRequest { argv: GuardedString::from_str_in(first, alloc), state: 0 });
+        deferred.c_requests.push(CRequest { argv: GuardedString::from_str_in("ar\0cqD\0/out/libring_core_0_17_14_.a\0/out/mem.o", alloc), state: 0 });
+        deferred.c_states.push(CState { entries: GuardedVec::new_in(alloc) });
+        let mut bytes = GuardedVec::new_in(alloc);
+        deferred.encode_into(&mut bytes);
         let outputs = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
         let crates = [CrateNative { package: "ring@0.17.14", outputs: Some((ContentId([3; 32]), outputs)), links: &links }];
         let got = native_key(&NativeInputs { platform: Platform::MacosArm64, producer: &producer, crates: &crates, installs: &installs }, alloc);

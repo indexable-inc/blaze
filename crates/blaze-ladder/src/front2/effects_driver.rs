@@ -448,17 +448,17 @@ pub(crate) trait EffectProvider {
     fn format_inst(&self, inst: EffectInst, out: &mut dyn Write) {
         match inst {
             EffectInst::Item { key: k, .. } => {
-                let _ = write!(out, "item#{:x}", k.0);
+                write!(out, "item#{:x}", k.0).expect("write effect item");
             }
             EffectInst::Closure { owner, ordinal, .. } => {
-                let _ = write!(out, "item#{:x}::{{closure#{ordinal}}}", owner.0);
+                write!(out, "item#{:x}::{{closure#{ordinal}}}", owner.0).expect("write effect closure");
             }
         }
     }
 
     /// Formats a human-readable name for item `key` (such as a `static`) into `out`.
     fn format_item(&self, key: ItemKey, out: &mut dyn Write) {
-        let _ = write!(out, "item#{:x}", key.0);
+        write!(out, "item#{:x}", key.0).expect("write effect item");
     }
 
     /// The refusal that prevented this body's effect scan, if the driver attempted it.
@@ -502,7 +502,7 @@ impl EffectAir<'_> {
 }
 
 /// What [`EffectBodies::ask_body`] returns for one body instance.
-pub(crate) enum BodyOrSummary<'s, 'a> {
+pub(crate) enum BodyOrSummary<'s> {
     /// The root body currently being checked; scanned with the `BodyView`, `Checked`, and
     /// `FnEffectSummary` already handed to [`check_body_effects_with_solver`].
     RootBody(EffectAirView<'s>),
@@ -512,16 +512,15 @@ pub(crate) enum BodyOrSummary<'s, 'a> {
         summary: FnEffectSummary<'s>,
     },
     /// A previously settled summary loaded from a cached `EffectSummary` record.
-    Summary(Summary<'a, EffectInst>),
+    Summary(Summary<EffectInst>),
 }
 
 /// Supplies verified bodies or cached summaries for instances reached during effect solving.
-pub(crate) trait EffectBodies<'a> {
+pub(crate) trait EffectBodies {
     fn ask_body(
         &mut self,
         inst: EffectInst,
-        alloc: Alloc<'a>,
-    ) -> Result<Answer<BodyOrSummary<'_, 'a>, EffectNeed>, EffectDriverError>;
+    ) -> Result<Answer<BodyOrSummary<'_>, EffectNeed>, EffectDriverError>;
 }
 
 /// Portable type table namespace for [`CheckedEffectFacts`]: handles from the scanned body's own
@@ -639,12 +638,12 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                             active_env = &[];
                             continue;
                         }
-                        if space == TySpace::Body
-                            && let Some(&inst_ty) = self.type_args.get(i)
-                        {
-                            space = TySpace::Store;
-                            ty = inst_ty;
-                            continue;
+                        if space == TySpace::Body {
+                            if let Some(&inst_ty) = self.type_args.get(i) {
+                                space = TySpace::Store;
+                                ty = inst_ty;
+                                continue;
+                            }
                         }
                     }
                     return Ok((space, ty, node));
@@ -1337,8 +1336,8 @@ pub(crate) struct EffectFinding<'a> {
     pub(crate) span: Span,
     /// First offending effect word (`EffectSet::STATE`, `EffectSet::ALLOC`, ...).
     pub(crate) word: EffectSet,
-    /// Keep the solver's witness buffer directly when a chain exists.
-    pub(crate) chain: Option<blaze_own::AVec<'a, Step<EffectInst>>>,
+    /// Witness steps kept in the same allocation region as the diagnostic.
+    pub(crate) chain: Option<Covariant<'a, CapVec<Step<EffectInst>>>>,
     /// Human-readable diagnostic message naming the violation, site span, and full witness chain.
     pub(crate) message: Covariant<'a, String>,
 }
@@ -1368,17 +1367,16 @@ pub(crate) enum EffectCheckOutcome<'a> {
 /// without lowering, scanning, or solving any body.
 /// Keeps settled summaries across needs so deep call graphs are scanned once.
 pub(crate) fn check_body_effects_with_solver<'a, 'b, 'c, P, B>(
-    solver: &mut Solver<'a, EffectInst>,
+    solver: &mut Solver<EffectInst>,
     body_view: BodyView<'b>,
     checked: &'b Checked<'c>,
     owner_summary: FnEffectSummary<'b>,
     provider: &'b P,
     bodies: &mut B,
-    alloc: Alloc<'a>,
-) -> EffectCheckOutcome<'a>
+) -> EffectCheckOutcome<'a> using alloc: Alloc<'a>
 where
     P: EffectProvider,
-    B: EffectBodies<'a>,
+    B: EffectBodies,
 {
     if let ItemRow::Malformed(err) = owner_summary.declared {
         return EffectCheckOutcome::Malformed(err);
@@ -1410,7 +1408,6 @@ where
         owner_summary,
         provider,
         bodies,
-        alloc,
         need_root_bound_args: any_bounded_callee,
     };
 
@@ -1455,9 +1452,7 @@ where
         ItemRow::Malformed(err) => return EffectCheckOutcome::Malformed(err),
     }
 
-    let root_bound_args = with alloc = alloc {
-        guard(CapVec::from_slice(solver.bound_args(root)), alloc)
-    };
+    let root_bound_args = guard(CapVec::from_slice(solver.bound_args(root)), alloc);
     for ba in root_bound_args.0.iter() {
         if let Target::Body(inst) | Target::Allocator(inst) = ba.value {
             match solver.solve(inst, &mut src) {
@@ -1468,8 +1463,8 @@ where
         }
     }
 
-    let arg_violations = match check_bound_args(root_bound_args.0.as_slice(), |i| solver.summary(i), alloc) {
-        Ok(vs) => vs,
+    let arg_violations = match check_bound_args(root_bound_args.0.as_slice(), |i| solver.summary(i)) {
+        Ok(vs) => Covariant::new(vs, alloc),
         Err(unsolved) => return EffectCheckOutcome::Error(EffectCheckError::UnsolvedBoundArg(unsolved)),
     };
 
@@ -1477,17 +1472,15 @@ where
         return EffectCheckOutcome::Clean;
     }
 
-    with alloc = alloc {
-        let count = arg_violations.len() + usize::from(declared_violation.is_some());
-        let mut findings = Covariant::new(CapVec::with_capacity(count), alloc);
-        if let Some((declared, violation)) = declared_violation {
-            findings.push(format_declared_finding(root, declared, violation, solver, provider));
-        }
-        for v in arg_violations.iter() {
-            findings.push(format_arg_finding(root, *v, solver, provider));
-        }
-        EffectCheckOutcome::Violations(findings)
+    let count = arg_violations.len() + usize::from(declared_violation.is_some());
+    let mut findings = Covariant::new(CapVec::with_capacity(count), alloc);
+    if let Some((declared, violation)) = declared_violation {
+        findings.push(format_declared_finding(root, declared, violation, solver, provider));
     }
+    for v in arg_violations.iter() {
+        findings.push(format_arg_finding(root, *v, solver, provider));
+    }
+    EffectCheckOutcome::Violations(findings)
 }
 
 /// Peels `PNode::Ref` and `PNode::Pat` wrappers (bounded by [`MAX_TYPE_UNWRAP_DEPTH`]) to check
@@ -1518,22 +1511,21 @@ fn has_bounded_callee<P: EffectProvider>(
     Ok(Answer::Have(false))
 }
 
-struct DriverSource<'a, 'b, 'm, P: EffectProvider, B: EffectBodies<'a>> {
+struct DriverSource<'b, 'm, P: EffectProvider, B: EffectBodies> {
     root: EffectInst,
     owner_summary: FnEffectSummary<'b>,
     provider: &'b P,
     bodies: &'m mut B,
-    alloc: Alloc<'a>,
     need_root_bound_args: bool,
 }
 
-impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a, '_, '_, P, B> {
+impl<P: EffectProvider, B: EffectBodies> Source for DriverSource<'_, '_, P, B> {
     type Inst = EffectInst;
     type Need = EffectNeed;
     type Error = EffectCheckError;
 
-    fn ask(&mut self, inst: EffectInst) -> Result<Answer<Known<'a, EffectInst>, EffectNeed>, EffectCheckError> {
-        let got = match self.bodies.ask_body(inst, self.alloc) {
+    fn ask(&mut self, inst: EffectInst) -> Result<Answer<Known<EffectInst>, EffectNeed>, EffectCheckError> using alloc: Alloc<'_> {
+        let got = match self.bodies.ask_body(inst) {
             Ok(Answer::Have(b)) => b,
             Ok(Answer::Need(need)) => return Ok(Answer::Need(need)),
             Err(e) => return Err(EffectCheckError::Driver(e)),
@@ -1541,14 +1533,15 @@ impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a,
         let (declared, scanned) = match got {
             BodyOrSummary::RootBody(body) => {
                 let facts = CheckedEffectFacts::from_parts(body, self.root, self.owner_summary, self.provider);
-                (self.owner_summary.declared, scan(body.body, &facts, self.alloc))
+                (self.owner_summary.declared, scan(body.body, &facts))
             }
             BodyOrSummary::Body { body, summary } => {
                 let facts = CheckedEffectFacts::from_parts(body, inst, summary, self.provider);
-                (summary.declared, scan(body.body, &facts, self.alloc))
+                (summary.declared, scan(body.body, &facts))
             }
             BodyOrSummary::Summary(summary) => {
                 if inst == self.root && self.need_root_bound_args {
+                    blaze_own::DropWith::drop_with(summary, alloc);
                     return Ok(Answer::Need(EffectNeed::Body(self.root)));
                 }
                 return Ok(Answer::Have(Known::Summary(summary)));
@@ -1571,11 +1564,11 @@ fn format_declared_finding<'a, P: EffectProvider>(
     root: EffectInst,
     declared: Declared,
     violation: Violation<EffectInst>,
-    solver: &Solver<'a, EffectInst>,
+    solver: &Solver<EffectInst>,
     provider: &P,
 ) -> EffectFinding<'a> using alloc: Alloc<'a> {
     let steps = violation.witness.zip(violation.word.first())
-        .map(|(first, word_ix)| chain(root, first, word_ix, |i| solver.summary(i), alloc));
+        .map(|(first, word_ix)| Covariant::new(chain(root, first, word_ix, |i| solver.summary(i)), alloc));
     let span = violation.witness.map_or(Span::default(), |w| w.at);
     let mut msg = Covariant::new(String::new(), alloc);
     msg.push('`');
@@ -1595,25 +1588,22 @@ fn format_declared_finding<'a, P: EffectProvider>(
             msg.push_str("` never occurs (stale mark)");
         }
         other => {
-            let _ = write!(msg, "{other}");
+            write!(msg, "{other}").expect("write effect violation");
         }
     }
-    if let Some(steps) = steps.as_deref() {
-        msg.push_str("; chain: ");
-        format_chain(steps, provider, &mut msg);
-    }
+    format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
     EffectFinding { span, word: violation.word, chain: steps, message: msg }
 }
 
 fn format_arg_finding<'a, P: EffectProvider>(
     owner: EffectInst,
     violation: ArgViolation<EffectInst>,
-    solver: &Solver<'a, EffectInst>,
+    solver: &Solver<EffectInst>,
     provider: &P,
 ) -> EffectFinding<'a> using alloc: Alloc<'a> {
     let steps = match (violation.arg.value, violation.witness.zip(violation.extra.first())) {
         (Target::Body(callee_inst) | Target::Allocator(callee_inst), Some((first, word_ix))) => {
-            Some(chain(callee_inst, first, word_ix, |i| solver.summary(i), alloc))
+            Some(Covariant::new(chain(callee_inst, first, word_ix, |i| solver.summary(i)), alloc))
         }
         (Target::Body(_) | Target::Allocator(_), None) | (Target::Row { .. } | Target::Unseen(_), _) => None,
     };
@@ -1621,11 +1611,11 @@ fn format_arg_finding<'a, P: EffectProvider>(
     let mut msg = Covariant::new(String::new(), alloc);
     msg.push('`');
     provider.format_inst(owner, &mut msg);
-    let _ = write!(
+    write!(
         msg,
         "` @{}..{}: argument #{} violates parameter bound `",
         violation.arg.at.lo, violation.arg.at.hi, violation.arg.arg
-    );
+    ).expect("write effect parameter bound");
     format_effect_words(violation.arg.bound, &mut msg);
     msg.push_str("` with disallowed `");
     format_effect_words(violation.extra, &mut msg);
@@ -1644,13 +1634,10 @@ fn format_arg_finding<'a, P: EffectProvider>(
             msg.push(')');
         }
         Target::Unseen(why) => {
-            let _ = write!(msg, " ({why})");
+            write!(msg, " ({why})").expect("write unseen effect argument");
         }
     }
-    if let Some(steps) = steps.as_deref() {
-        msg.push_str("; chain: ");
-        format_chain(steps, provider, &mut msg);
-    }
+    format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
     EffectFinding { span: violation.arg.at, word, chain: steps, message: msg }
 }
 
@@ -1690,18 +1677,24 @@ fn format_effect_words(set: EffectSet, out: &mut Covariant<'_, String>) using al
     }
 }
 
-fn format_chain<P: EffectProvider>(steps: &[Step<EffectInst>], provider: &P, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
+fn format_chain<'a, P: EffectProvider>(
+    steps: Option<&[Step<EffectInst>]>,
+    provider: &P,
+    out: &mut Covariant<'a, String>,
+) using alloc: Alloc<'a> {
+    let Some(steps) = steps else { return };
+    out.push_str("; chain: ");
     for (idx, step) in steps.iter().enumerate() {
         if idx > 0 {
             out.push_str(" -> ");
         }
         provider.format_inst(step.body, out);
-        let _ = write!(out, " @{}..{} (", step.witness.at.lo, step.witness.at.hi);
+        write!(out, " @{}..{} (", step.witness.at.lo, step.witness.at.hi).expect("write witness span");
         format_cause(step.witness.cause, provider, out);
-        if matches!(step.witness.cause, Cause::Unseen(Unseen::NoBody))
-            && let Some(refusal) = provider.body_refusal(step.body)
-        {
-            let _ = write!(out, ": {refusal}");
+        if matches!(step.witness.cause, Cause::Unseen(Unseen::NoBody)) {
+            if let Some(refusal) = provider.body_refusal(step.body) {
+                write!(out, ": {refusal}").expect("write effect refusal");
+            }
         }
         out.push(')');
     }
@@ -1715,12 +1708,12 @@ fn format_cause<P: EffectProvider>(cause: Cause<EffectInst>, provider: &P, out: 
             provider.format_inst(callee, out);
             out.push('`');
             if let Some(param) = via {
-                let _ = write!(out, " (via param #{param})");
+                write!(out, " (via param #{param})").expect("write witness parameter");
             }
         }
         Cause::Row(from) => format_row_from(from, out),
         Cause::Unseen(why) => {
-            let _ = write!(out, "{why}");
+            write!(out, "{why}").expect("write unseen witness");
         }
         Cause::Recursion { callee } => {
             out.push_str("recursive call to `");

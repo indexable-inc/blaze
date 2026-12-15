@@ -19,11 +19,8 @@
 //!
 //! The `signatures` column (2026-11-14) counts the function signatures that fix a caller's
 //! allocator: a std collection or box with its allocator left to the default or given as
-//! `Global`, or `String`. The rule it holds is `blaze::unwritten_allocator`'s: pass `&Arena<'a>`
-//! (`bstd::arena::{FrameVec, FrameString}`) for bump lifetimes or `&BrandedAlloc<'id, A>` +
-//! `DropWith` (`bstd::brand::{UnmanagedVec, UnmanagedString}`) for heap lifetimes — never store
-//! `<A: Allocator>` / `Vec<T, A>` / `String<A>` / `AVec` / `AString` in ADTs. It is the count
-//! the gate can hold before blaze checks blaze's own crates.
+//! `Global`, or `String`. For `blaze::unwritten_allocator`, use `blaze_own::cap::{Vec, String, Box}`
+//! and declare `using alloc: Alloc<'_>` on functions that allocate. The caller supplies the grant.
 
 /// What the usage error prints.
 const DOC: &str = r#"allocs: what is left of the global heap in each crate only goes down (AGENTS.md bump-allocate).
@@ -69,10 +66,8 @@ of `.rs` files under crates/ (a directory named `target` is not read):
             a signature however many such types it names, at the line of its `fn`. Not
             counted: a method of an `impl <Trait> for <Type>` block (its signature is the
             trait's, found at the trait's declaration, which counts), a function pointer type
-            (`fn(u8)`, no name) and `fn main`. The form to write instead: take `&Arena<'a>` with
-            `bstd::arena::{FrameVec, FrameString}` for bump lifetimes, or `&BrandedAlloc<'id, A>`
-            with `bstd::brand::{UnmanagedVec, UnmanagedString}` + `DropWith` for heap lifetimes
-            (never store `<A: Allocator>` / `Vec<T, A>` / `String<A>` / `AVec` / `AString` in ADTs)
+            (`fn(u8)`, no name) and `fn main`. Use `blaze_own::cap::{Vec, String, Box}` and
+            declare `using alloc: Alloc<'_>` on growing functions. Keep the allocator out of ADTs.
 A line can count in more than one column. The previous layouts, `<crate><TAB><count>` and
 `<crate><TAB><comments><TAB><expects><TAB><global>`, are refused with a message to run `write`;
 a base whose list has one of them holds no row (the columns begin with the change).
@@ -127,9 +122,7 @@ const TAG: &str = "alloc";
 const GLOBAL: &str = "Global";
 /// What every message about a crate over its row ends with.
 const RULE: &str = "AGENTS.md bump-allocate: don't allocate where a borrow, a fixed buffer or the caller's buffer does; \
-                    where an allocation is needed, allocate by lifetime with zero-stored-allocator branded collections \
-                    (`bstd::arena::{FrameVec, FrameString}` + `&Arena<'a>`, or `bstd::brand::{UnmanagedVec, UnmanagedString}` + \
-                    `&BrandedAlloc<'id, A>` + `DropWith`); never implied, never store `<A: Allocator>` in ADTs, and no comment stands in for it";
+                    use `using alloc: Alloc<'_>` where allocation is needed and keep the allocator out of stored data";
 /// The list's first lines.
 const HEADER: &str = "# What is left of the global heap outside test code, by crate (its directory under crates/):\n\
                       # `// alloc: <why>` lines, which keep nothing now and go to 0; `allow`/`expect`s of\n\
@@ -223,10 +216,10 @@ impl Kind {
     /// The kind as a finding (`blaze_script::finding`).
     const fn finding(self) -> finding::Kind {
         let instead = match self {
-            Kind::Comment => "delete the comment and allocate with `bstd::arena` (`FrameVec`/`FrameString` + `&Arena<'a>`) or `bstd::brand` (`UnmanagedVec`/`UnmanagedString` + `&BrandedAlloc<'id, A>` + `DropWith`)",
-            Kind::Expect => "pass `&Arena<'a>` or `&BrandedAlloc<'id, A>` where the item allocates, then drop the `allow`/`expect`",
-            Kind::Global => "use `&Arena<'a>` (`bstd::arena`) for task/bump lifetimes or `&BrandedAlloc<'id, A>` (`bstd::brand`) over the `Heap` grant for heap lifetimes",
-            Kind::Signature => "take `&Arena<'a>` (`bstd::arena::{FrameVec, FrameString}`) for bump lifetimes or `&BrandedAlloc<'id, A>` (`bstd::brand::{UnmanagedVec, UnmanagedString}` + `DropWith`) for heap lifetimes — never store `<A: Allocator>` / `Vec<T, A>` / `String<A>` in ADTs",
+            Kind::Comment => "no comment keeps an allocation. Borrow or write into a buffer, or declare `using alloc: Alloc<'_>`",
+            Kind::Expect => "declare `using alloc: Alloc<'_>` where the item allocates, then remove the lint exception",
+            Kind::Global => "take the caller's `Alloc<'_>` capability and bind it at the root with `with alloc = ...`",
+            Kind::Signature => "use `blaze_own::cap::{Vec, String, Box}` and declare `using alloc: Alloc<'_>` on growing functions",
         };
         finding::Kind { name: self.name(), label: self.what(), rule: "11 bump-allocate", instead, mechanical: false }
     }
@@ -413,8 +406,7 @@ fn signature_lines(text: &str, out: &mut Vec<usize>) {
                         let named = name.bytes().next().is_some_and(|b| !b.is_ascii_digit());
                         if named
                             && name != "main"
-                            && let Some(close) = signature_end(text, end)
-                            && fixes_allocator_with(&text[end..close], &own)
+                            && signature_end(text, end).is_some_and(|close| fixes_allocator_with(&text[end..close], &own))
                         {
                             line += text[counted..at].matches('\n').count();
                             counted = at;
@@ -550,20 +542,18 @@ fn has_using_alloc(signature: &str) -> bool {
 /// if so, returns whether the qualifying prefix is `std` or `alloc`.
 fn path_qualifier(signature: &str, at: usize) -> Option<bool> {
     let before = signature[..at].trim_end();
-    let before = before.strip_suffix("::")?.trim_end();
-    // Walk back to the start of the qualifying path (`std::vec`, `blaze_own::cap`, etc.).
-    let bytes = before.as_bytes();
-    let mut start = bytes.len();
-    while start > 0 {
-        let b = bytes[start - 1];
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b':' {
-            start -= 1;
-        } else {
+    let mut before = before.strip_suffix("::")?.trim_end();
+    // Walk back a segment at a time. Whitespace around a separator does not change the root.
+    let mut first = "";
+    loop {
+        let prefix = before.trim_end_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+        if prefix.len() == before.len() {
             break;
         }
+        first = &before[prefix.len()..];
+        let Some(parent) = prefix.trim_end().strip_suffix("::") else { break };
+        before = parent.trim_end();
     }
-    let path = before[start..].trim_start_matches(':');
-    let first = path.split("::").next().unwrap_or("");
     Some(matches!(first, "std" | "alloc"))
 }
 
@@ -635,14 +625,13 @@ fn fixes_allocator_with(signature: &str, own: &BTreeSet<String>) -> bool {
                 if word == TEXT && !after.starts_with('<') && !is_own_cap {
                     return true;
                 }
-                if let Some(&(_, arity)) = ALLOCATING.iter().find(|(name, _)| *name == word)
-                    && after.starts_with('<')
-                    && let Some((count, last)) = type_args(after)
-                {
-                    let explicit_global = count == arity && (last == GLOBAL || last.ends_with("::Global"));
-                    let implicit_default = count + 1 == arity && !is_own_cap;
-                    if explicit_global || implicit_default {
-                        return true;
+                if let Some(&(_, arity)) = ALLOCATING.iter().find(|(name, _)| *name == word) {
+                    if let Some((count, last)) = type_args(after) {
+                        let explicit_global = count == arity && (last == GLOBAL || last.ends_with("::Global"));
+                        let implicit_default = count + 1 == arity && !is_own_cap;
+                        if explicit_global || implicit_default {
+                            return true;
+                        }
                     }
                 }
                 end
@@ -658,6 +647,9 @@ fn fixes_allocator_with(signature: &str, own: &BTreeSet<String>) -> bool {
 /// trimmed: commas count only at its own level (`(`, `[` and `<` nest; the `>` of `->` closes
 /// none), and a trailing comma adds none. `None` when it does not close.
 fn type_args(text: &str) -> Option<(usize, &str)> {
+    if !text.starts_with('<') {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut depth: usize = 0;
     let mut count = 1;
@@ -823,15 +815,7 @@ fn problems(
                     }
                     None => "give `base`, the commit the change is against, to have the new ones named".to_owned(),
                 };
-                let instead = match kind {
-                    Kind::Comment => "no comment keeps an allocation: borrow or write into a buffer, or name the allocator where it is used",
-                    Kind::Signature => {
-                        "take `&Arena<'a>` with `bstd::arena::{FrameVec, FrameString}` for bump lifetimes, or \
-                         `&BrandedAlloc<'id, A>` with `bstd::brand::{UnmanagedVec, UnmanagedString}` + `DropWith` \
-                         for heap lifetimes (never introduce stored-allocator `<A: Allocator>` / `Vec<T, A>` / `String<A>` ADTs)"
-                    }
-                    _ => "borrow or write into a buffer, or give each value its allocator, from a parameter or the task's frame",
-                };
+                let instead = kind.finding().instead;
                 out.push(format!("`{krate}` has {now} {what} outside tests, over {shown} in {LIST} ({new}): {instead} ({RULE})"));
             } else if now < held {
                 let lower = match now_row {
@@ -1308,6 +1292,11 @@ fn signatures_selftest(p: &Patterns) {
                     pub fn bad_global() -> Vec<u8, Global> { loop {} }\n";
     let cap_lines = signatures_of(cap_file);
     expect(cap_lines == [4, 5], &format!("unified using-alloc cap types skipped while std/Global caught: {cap_lines:?}"));
+    expect(
+        fixes_allocator("f() -> ::std :: vec :: Vec<u8> using alloc: Alloc<'_>")
+            && !fixes_allocator("f() -> ::blaze_own :: cap :: Vec<u8>"),
+        "spaced paths preserve the container's root",
+    );
     let lines = signatures_of(&planted);
     expect(lines == [2, 8, 9, 14, 17, 24, 28], &format!("an inherent impl's `from` is counted: {lines:?}"));
     // Planted: the test module's attribute removed, `helper` is a site.
@@ -1339,7 +1328,7 @@ fn signatures_selftest(p: &Patterns) {
             && said[0].contains("`s` has 5 function signatures that fix the caller's allocator")
             && said[0].contains("over its row's `signatures` 4")
             && said[0].contains("new: crates/s/src/lib.rs:9)")
-            && said[0].contains("bstd::brand::{UnmanagedVec, UnmanagedString}"),
+            && said[0].contains("blaze_own::cap::{Vec, String, Box}"),
         &format!("one signature added is caught and named: {said:?}"),
     );
     // A crate with no row is held to 0; a row above the base's is refused.

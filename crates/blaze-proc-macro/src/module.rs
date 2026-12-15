@@ -34,7 +34,7 @@ use blaze_own::cap::Vec as CapVec;
 
 use crate::guarded::{Scratch, format_into, format_scratch, guard};
 #[cfg(feature = "runtime")]
-use crate::guarded::{Guarded, dedup_sorted};
+use crate::guarded::Guarded;
 
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy)]
@@ -556,7 +556,7 @@ pub(crate) fn sorted_unit_features<'u, 'a>(
     let mut features = Scratch::with_capacity(unit.features.len());
     features.extend_from_iter(unit.features.iter().map(|feature| feature.as_str()));
     features.sort_unstable();
-    crate::guarded::dedup_sorted(&mut features);
+    features.dedup();
     features
 }
 
@@ -588,7 +588,7 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         let mut want_feats = Scratch::with_capacity(features.len());
         want_feats.extend_from_iter(features.iter().map(|f| f.as_ref()));
         want_feats.sort_unstable();
-        dedup_sorted(&mut want_feats);
+        want_feats.dedup();
         let mut exact_idx: Option<usize> = None;
         let mut exact_count: usize = 0;
         let mut superset_idx: Option<usize> = None;
@@ -1039,6 +1039,8 @@ mod lock_tests;
 
 #[cfg(test)]
 mod header_tests {
+    #[cfg(feature = "runtime")]
+    use crate::guarded::graph_column;
     use std::{env, fs, process};
     #[cfg(unix)]
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
@@ -1171,10 +1173,10 @@ mod header_tests {
         let _ = fs::remove_dir_all(&store);
     }
 
+    #[cfg(feature = "runtime")]
     #[test]
     fn deps_with_unit_features_invalidates_when_dep_feature_changes() {
         use blaze_manifest::lock::LockId;
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1184,13 +1186,13 @@ mod header_tests {
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
         let mk_unit_graph = |dep_feats_in: &[&str]| {
-            let mut pm_deps = OwnVec::new_in(alloc);
+            let mut pm_deps = graph_column(alloc);
             pm_deps.push(UnitDep { name: Text::from_str_in("dep_helper", alloc), unit: UnitId(1) });
-            let mut dep_feats = OwnVec::new_in(alloc);
+            let mut dep_feats = graph_column(alloc);
             for f in dep_feats_in {
                 dep_feats.push(Text::from_str_in(f, alloc));
             }
-            let mut units = OwnVec::new_in(alloc);
+            let mut units = graph_column(alloc);
             units.push(Unit {
                 package: LockId(0),
                 name: Text::from_str_in("demo_pm", alloc),
@@ -1201,8 +1203,8 @@ mod header_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("demo_pm", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: graph_column(alloc),
+                cfg: graph_column(alloc),
                 deps: pm_deps,
                 build_script: None,
                 links: None,
@@ -1218,12 +1220,12 @@ mod header_tests {
                 crate_name: Text::from_str_in("dep_helper", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: dep_feats,
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
-            UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
+            UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) }
         };
 
         let ug_on = mk_unit_graph(&["extra_feat"]);
@@ -1233,10 +1235,10 @@ mod header_tests {
         assert_ne!(d_on.as_str(), d_off.as_str(), "proc-macro deps digest must change when a dep feature toggles");
     }
 
+    #[cfg(feature = "runtime")]
     #[test]
     fn deps_with_unit_features_distinguishes_same_name_version_different_source_feature_swap() {
         use blaze_manifest::lock::LockId;
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1250,17 +1252,17 @@ mod header_tests {
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
         let mk_unit_graph = |feats_reg: &[&str], feats_git: &[&str]| {
-            let mut pm_deps = OwnVec::new_in(alloc);
+            let mut pm_deps = graph_column(alloc);
             pm_deps.push(UnitDep { name: Text::from_str_in("dup_reg", alloc), unit: UnitId(1) });
             pm_deps.push(UnitDep { name: Text::from_str_in("dup_git", alloc), unit: UnitId(2) });
             let mk_feats = |fs: &[&str]| {
-                let mut v = OwnVec::new_in(alloc);
+                let mut v = graph_column(alloc);
                 for f in fs {
                     v.push(Text::from_str_in(f, alloc));
                 }
                 v
             };
-            let mut units = OwnVec::new_in(alloc);
+            let mut units = graph_column(alloc);
             units.push(Unit {
                 package: LockId(0),
                 name: Text::from_str_in("demo_pm", alloc),
@@ -1271,8 +1273,8 @@ mod header_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("demo_pm", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
-                features: OwnVec::new_in(alloc),
-                cfg: OwnVec::new_in(alloc),
+                features: graph_column(alloc),
+                cfg: graph_column(alloc),
                 deps: pm_deps,
                 build_script: None,
                 links: None,
@@ -1288,8 +1290,8 @@ mod header_tests {
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_reg),
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
@@ -1304,12 +1306,12 @@ mod header_tests {
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
                 features: mk_feats(feats_git),
-                cfg: OwnVec::new_in(alloc),
-                deps: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
+                deps: graph_column(alloc),
                 build_script: None,
                 links: None,
             });
-            UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) }
+            UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) }
         };
 
         let ug_ab = mk_unit_graph(&["feat_a"], &["feat_b"]);
@@ -1323,10 +1325,10 @@ mod header_tests {
         );
     }
 
+    #[cfg(feature = "runtime")]
     #[test]
     fn deps_with_unit_features_rejects_mismatched_root_traverses_dep_build_scripts_and_refuses_unpinned_paths() {
         use blaze_manifest::lock::LockId;
-        use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -1341,11 +1343,11 @@ mod header_tests {
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
-            let mut d = OwnVec::new_in(alloc);
+            let mut d = graph_column(alloc);
             for &(dn, du) in deps {
                 d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
             }
-            let mut f = OwnVec::new_in(alloc);
+            let mut f = graph_column(alloc);
             for &feat in feats {
                 f.push(Text::from_str_in(feat, alloc));
             }
@@ -1361,7 +1363,7 @@ mod header_tests {
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: f,
-                cfg: OwnVec::new_in(alloc),
+                cfg: graph_column(alloc),
                 deps: d,
                 build_script: bs.map(UnitId),
                 links: None,
@@ -1373,12 +1375,12 @@ mod header_tests {
         //   1: dep_lib (Lib, build_script=Some(2))
         //   2: dep_lib (BuildScript) -> [3 (bs_helper)]
         //   3: bs_helper (Lib, path)
-        let mut units = OwnVec::new_in(alloc);
+        let mut units = graph_column(alloc);
         units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a"], &[("dep_lib", 1)], None));
         units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
         units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("bs_helper", 3)], None));
         units.push(mk_unit(2, "bs_helper", UnitKind::Lib, &[], &[], None));
-        let ug = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let ug = UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         // 1. Mismatched feature set (asking for ["feat_b"] when unit_graph only has ["feat_a"])
         //    must return `Err(ClosureError::ProcMacroRootMissing)` instead of folding another variant.
@@ -1411,12 +1413,12 @@ mod header_tests {
 
         // 4. Unified superset feature on ProcMacro root succeeds and invalidates the key (rule 21),
         //    while missing requested features and ambiguous supersets still return `ProcMacroRootMissing`.
-        let mut ug_sup_units = OwnVec::new_in(alloc);
+        let mut ug_sup_units = graph_column(alloc);
         ug_sup_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "extra_unified"], &[("dep_lib", 1)], None));
         ug_sup_units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
         ug_sup_units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("bs_helper", 3)], None));
         ug_sup_units.push(mk_unit(2, "bs_helper", UnitKind::Lib, &[], &[], None));
-        let ug_sup = UnitGraph { units: ug_sup_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let ug_sup = UnitGraph { units: ug_sup_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         let d_sup = deps_with_unit_features("base", &lock, &ug_sup, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc)
             .expect("unique feature superset must succeed");
@@ -1433,10 +1435,10 @@ mod header_tests {
             ClosureError::ProcMacroRootMissing { name: "demo_pm".to_owned(), version: "0.1.0".to_owned() }
         );
 
-        let mut ug_ambig_units = OwnVec::new_in(alloc);
+        let mut ug_ambig_units = graph_column(alloc);
         ug_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "extra_x"], &[], None));
         ug_ambig_units.push(mk_unit(0, "demo_pm", UnitKind::ProcMacro, &["feat_a", "extra_y"], &[], None));
-        let ug_ambig = UnitGraph { units: ug_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let ug_ambig = UnitGraph { units: ug_ambig_units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
         let err_ambig = deps_with_unit_features("base", &lock, &ug_ambig, LockId(0), &["feat_a"], |_| None::<&str>, alloc)
             .expect_err("ambiguous superset units must fail closed");
         assert_eq!(

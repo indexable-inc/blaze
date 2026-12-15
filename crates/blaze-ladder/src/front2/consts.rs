@@ -541,7 +541,7 @@ impl LitTable {
     /// Every literal of `body`, read where it was written (`ZirBodyView::text_at`), never at its site.
     /// `alloc`: kept with the checked body in [`Consts`] past the body's check, so the store's
     /// own allocator (`store.tys.alloc()`), never the per-body scratch.
-    fn of(view: &ZirBodyView<'_>, body: &TypeckBody<'_>, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
+    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
         let mut t = LitTable { text: String::new(), exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
         let put = |text: &mut String, s: &str| {
             let start = text.len() as u32;
@@ -582,7 +582,7 @@ struct ConstBody<'n> {
     inputs: Option<super::heads::ConstInputs>,
     text: &'n str,
     hash: ContentId,
-    typeck: TypeckBody<'static>,
+    typeck: blaze_typeck::zir::Guarded<'static, TypeckBody>,
     tys: tc::OwnTys<'static>,
     checked: Checked<'static>,
     lits: LitTable,
@@ -2105,7 +2105,7 @@ fn owner_text<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> 
 /// Resolves a `const { .. }` block or promoted borrow within `owner`'s unmodified body into a
 /// lightweight [`BodyRootEntry`] naming the root expression and any single expression whose outer
 /// adjustments belong to the enclosing context (`Typed::skip_adjusts`).
-fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody<'_>, checked: &Checked<'_>) -> Result<BodyRootEntry, ConstFail> {
+fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked: &Checked<'_>) -> Result<BodyRootEntry, ConstFail> {
     match at {
         BodyRoot::Block(block) => match usize::try_from(block.0).ok().and_then(|i| typeck.exprs.get(i)) {
             Some(tc::Expr::ConstBlock { .. }) => {

@@ -1,4 +1,4 @@
-//! [`FrameSortedMap`] and [`FrameSortedSet`]: ordered by key over one sorted [`FrameVec`] in an
+//! [`FrameSortedMap`] and [`FrameSortedSet`]: ordered by key over one sorted vector in an
 //! arena, holding no allocator (`UNMANAGED-RULES` section 2: "small or read-mostly sorted maps").
 //! Uses `sorted.rs`'s `search`, `range_of`, and `first_unsorted` (one home), with the same costs
 //! (a lookup `O(log n)` compares on one array, an insert or remove `O(n)` moves; build from sorted
@@ -12,7 +12,7 @@ use core::{borrow::Borrow, cmp::Ordering, fmt, mem, ops::RangeBounds};
 
 use crate::{
     brand::Arena,
-    frame_vec::FrameVec,
+    indexed_vec::FrameVecIdx,
     sorted::{Iter, IterMut, NotSorted, first_unsorted, range_of, search},
     vec::Refused,
 };
@@ -21,14 +21,14 @@ use crate::{
 ///
 /// Invariant: the keys are strictly increasing.
 pub struct FrameSortedMap<'a, K, V> {
-    entries: FrameVec<'a, (K, V)>,
+    entries: FrameVecIdx<'a, (K, V), u32>,
 }
 
 impl<'a, K, V> FrameSortedMap<'a, K, V> {
     /// An empty map: no allocation, no arena.
     #[inline]
     pub const fn new() -> FrameSortedMap<'a, K, V> {
-        FrameSortedMap { entries: FrameVec::new() }
+        FrameSortedMap { entries: FrameVecIdx::new() }
     }
 
     #[inline]
@@ -69,7 +69,7 @@ impl<'a, K, V> FrameSortedMap<'a, K, V> {
 
     /// The entries as the sorted vector.
     #[inline]
-    pub fn into_vec(self) -> FrameVec<'a, (K, V)> {
+    pub fn into_vec(self) -> FrameVecIdx<'a, (K, V), u32> {
         self.entries
     }
 
@@ -103,12 +103,12 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
     /// An empty map with room for `capacity` entries, panicking with a refusal naming the arena.
     #[track_caller]
     pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameSortedMap<'a, K, V> {
-        FrameSortedMap { entries: FrameVec::with_capacity_in(arena, capacity) }
+        FrameSortedMap { entries: FrameVecIdx::with_capacity_in(arena, capacity) }
     }
 
     /// Takes over `entries` already strictly increasing by key, checked in `O(n)`; else gives
     /// where they are not, and the entries are dropped.
-    pub fn from_sorted(entries: FrameVec<'a, (K, V)>) -> Result<FrameSortedMap<'a, K, V>, NotSorted> {
+    pub fn from_sorted(entries: FrameVecIdx<'a, (K, V), u32>) -> Result<FrameSortedMap<'a, K, V>, NotSorted> {
         match first_unsorted(entries.as_slice()) {
             Some(unsorted) => Err(unsorted),
             None => Ok(FrameSortedMap { entries }),
@@ -405,14 +405,14 @@ impl<'m, 'a, K: Ord, V> VacantFrameSortedEntry<'m, 'a, K, V> {
 ///
 /// Invariant: the values are strictly increasing.
 pub struct FrameSortedSet<'a, T> {
-    values: FrameVec<'a, T>,
+    values: FrameVecIdx<'a, T, u32>,
 }
 
 impl<'a, T> FrameSortedSet<'a, T> {
     /// An empty set: no allocation, no arena.
     #[inline]
     pub const fn new() -> FrameSortedSet<'a, T> {
-        FrameSortedSet { values: FrameVec::new() }
+        FrameSortedSet { values: FrameVecIdx::new() }
     }
 
     #[inline]
@@ -438,7 +438,7 @@ impl<'a, T> FrameSortedSet<'a, T> {
     }
 
     #[inline]
-    pub fn into_vec(self) -> FrameVec<'a, T> {
+    pub fn into_vec(self) -> FrameVecIdx<'a, T, u32> {
         self.values
     }
 
@@ -462,7 +462,7 @@ impl<'a, T> FrameSortedSet<'a, T> {
 
 impl<'a, T: Ord> FrameSortedSet<'a, T> {
     /// Takes over `values` already strictly increasing, checked in `O(n)`.
-    pub fn from_sorted(values: FrameVec<'a, T>) -> Result<FrameSortedSet<'a, T>, NotSorted> {
+    pub fn from_sorted(values: FrameVecIdx<'a, T, u32>) -> Result<FrameSortedSet<'a, T>, NotSorted> {
         match values.as_slice().windows(2).position(|pair| pair[0] >= pair[1]) {
             Some(at) => Err(NotSorted { at: at + 1 }),
             None => Ok(FrameSortedSet { values }),

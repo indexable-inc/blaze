@@ -1,5 +1,6 @@
 // Omitted associated-call owner arguments must survive wrappers and later uses.
 use core::ops::{Deref, DerefMut, Index, IndexMut};
+use cap::Vec as CapVec;
 
 struct Slots<T, I> {
     value: Option<T>,
@@ -7,8 +8,6 @@ struct Slots<T, I> {
 }
 
 type Buffer<T> = Slots<T, usize>;
-type AVec<T> = Slots<T, usize>;
-type BVec<T> = Slots<T, usize>;
 
 mod cap {
     use super::Slots;
@@ -84,11 +83,11 @@ fn guard<V>(value: V) -> Guarded<V> {
     Guarded(value)
 }
 
-struct UnmanagedVec<T> {
+struct Slot<T> {
     value: Option<T>,
 }
 
-impl<T: Copy> UnmanagedVec<T> {
+impl<T: Copy> Slot<T> {
     fn new() -> Self {
         Self { value: None }
     }
@@ -164,17 +163,17 @@ fn alias_constructors() {
     qualified.push(29u32);
     assert_eq!(qualified.first(), 29u32);
 
-    let mut a = AVec::with_capacity(1usize);
+    let mut a = Buffer::with_capacity(1usize);
     a.push(31u16);
     assert_eq!(a.first(), 31u16);
 
-    let mut b = BVec::new();
-    b.push(37u8);
-    assert_eq!(b.first(), 37u8);
+    let mut imported = CapVec::new();
+    imported.push(37u8);
+    assert_eq!(imported.first(), 37u8);
 }
 
-fn unmanaged_constructor() {
-    let mut values = UnmanagedVec::new();
+fn direct_constructor() {
+    let mut values = Slot::new();
     values.push(41u32);
     assert_eq!(values.first(), 41u32);
 }
@@ -294,7 +293,7 @@ fn iterator_extend_outputs() {
 
 fn iterator_from_iter_outputs() {
     let params = [Param { ty: 73u16 }, Param { ty: 79u16 }];
-    let types = AVec::from_iter_in(params.iter().map(|param| param.ty), 0u8);
+    let types = Buffer::from_iter_in(params.iter().map(|param| param.ty), 0u8);
     assert_eq!(types.first(), 79u16);
 }
 
@@ -303,8 +302,8 @@ fn iterator_match_outputs() {
     // Both arms must agree on the alias owner inferred from the mapped Item.
     for populated in [true, false] {
         let (values, count) = match populated {
-            true => (AVec::from_iter_in(params.iter().map(|p| (p.ty, p.ty + 1)), 0u8), 2usize),
-            false => (AVec::new(), 0usize),
+            true => (Buffer::from_iter_in(params.iter().map(|p| (p.ty, p.ty + 1)), 0u8), 2usize),
+            false => (Buffer::new(), 0usize),
         };
         if populated {
             assert_eq!(values.first(), (79u16, 80u16));
@@ -395,7 +394,7 @@ fn main() {
     assert_eq!(returned_wrapper().0.first(), 19);
     assert_eq!(contextual_borrow(), 23);
     alias_constructors();
-    unmanaged_constructor();
+    direct_constructor();
     defaulted_map();
     typed_borrow_alias();
     expected_type_array();

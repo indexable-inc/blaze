@@ -13,7 +13,7 @@
 //!   [`read_host_file_chunked`] backed by a 2 MiB-aligned [`FixedSlabPool`] across Linux, macOS,
 //!   and Windows (zero `mmap` aliasing UB, zero sequential 64 KiB read loops, zero `unsafe`).
 
-use core::alloc::Allocator;
+use blaze_own::Alloc;
 
 use bstd::Cx;
 use bstd::fs::{Dir, FsError, ReadWrite};
@@ -492,10 +492,10 @@ fn bulk_fs_error(err: BulkError, rel: &str) -> FsError {
 /// 2 MiB-aligned [`FixedSlabPool`] via [`read_host_file_chunked`] across Linux, macOS, and
 /// Windows (zero `mmap` aliasing UB, zero sequential 64 KiB read loops, zero ambient
 /// `std::fs::read`), recording telemetry into [`workspace_bulk_stats`].
-pub(crate) fn read_host_file_bytes<A: Allocator>(
+pub(crate) fn read_host_file_bytes<'a>(
     path: &str,
-    alloc: A,
-) -> Result<blaze_own::Vec<u8, A>, ReadFileError> {
+    alloc: Alloc<'a>,
+) -> Result<crate::guarded::Scratch<'a, u8>, ReadFileError> {
     let bytes = path.as_bytes();
     if bytes.is_empty() || bytes.contains(&0) {
         return Err(ReadFileError::InvalidPath);
@@ -511,9 +511,9 @@ pub(crate) fn read_host_file_bytes<A: Allocator>(
     })?;
     let mut stats = BulkStats::default();
     // The Mach-O signer extends this same buffer when it replaces a signature.
-    let mut out = blaze_own::Vec::new_in(alloc);
+    let mut out = with alloc = alloc { crate::guarded::Scratch::new() };
     read_host_file_chunked(bytes, &mut pool, &mut stats, &mut |chunk| {
-        out.extend_from_slice(chunk);
+        with alloc = alloc { out.extend_from_slice(chunk); }
     })
     .map_err(|err| match err {
         BulkError::InvalidPath { .. } => ReadFileError::InvalidPath,

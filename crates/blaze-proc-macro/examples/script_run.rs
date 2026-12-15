@@ -55,7 +55,7 @@ fn run_script_example(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::f
     // The folder is a package's copy: it runs as a dependency, at `/package` (D96).
     let given = Given { package, seen: blaze_expand::seen::SeenRoot::Package, features: &[], target_cfg: &[], target: TARGET, host: TARGET, deps: &[] };
     let env = blaze_build_script::env(&given, alloc);
-    let table = Arc::new(pinned_rows(TARGET, KNOWN, alloc).to_vec());
+    let table = with alloc = alloc { Arc::new(pinned_rows(TARGET, KNOWN).to_vec()) };
     let script = Arc::new(Script {
         package: format!("{name} {version}"),
         tree: dir_tree(&blaze_proc_macro::script_sandbox::RealRoot::resolve(&std::path::absolute(Path::new(folder)).expect("the folder's absolute path")).expect("the folder resolves")),

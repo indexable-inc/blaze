@@ -1552,7 +1552,7 @@ fn git_fact<'a>(tree: &Tree, folder: &str, words: &[&str], alloc: Alloc<'a>) -> 
 /// run's spawn reads it by ([`GitView`]), with what it listed and read of the ignore files.
 pub fn git_question<'a>(tree: &Tree, folder: &str, question: git::Question, alloc: Alloc<'a>) -> Result<(git::Answer<'a>, GitCounts), git::Refused> {
     let mut view = GitView::for_fact(tree, alloc);
-    let answer = git::answer(question, folder, tree.vcs(), &mut view, alloc);
+    let answer = with alloc = alloc { git::answer(question, folder, tree.vcs(), &mut view) };
     match view.fault {
         Some(why) => Err(why),
         None => answer.map(|answer| (answer, view.counts)),
@@ -1632,9 +1632,11 @@ pub(crate) fn git_subject(folder: &str, mut command: String) -> String {
 /// A git answer's digest as a run's read records it: the digest of
 /// [`git::Answer::digest_bytes`], whatever made the answer.
 pub fn answer_digest(answer: &git::Answer<'_>) -> ContentId {
-    let mut bytes = blaze_own::Vec::new_in(*answer.stdout.allocator());
-    answer.digest_bytes(&mut bytes);
-    file_answer(&bytes)
+    let mut digest = blaze_ids::Hasher::new("blaze build-script read");
+    digest.update(&answer.code.to_le_bytes());
+    digest.part(answer.stdout.as_bytes());
+    digest.part(answer.stderr.as_bytes());
+    digest.finish()
 }
 
 /// The served tree as `git` reads it: every file asked for is a tracked read (`file:<path>`),
@@ -1760,7 +1762,7 @@ impl GitFiles for GitView<'_> {
     /// command's opens). A link on the way, or as the file, is refused, never followed: git
     /// reads its own files and an ignore or attributes file through no link either, and a link
     /// out of the tree was refused before as well.
-    fn read(&mut self, rel: &str, into: &mut blaze_own::AVec<'_, u8>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut blaze_own::cap::Vec<u8>) -> bool using alloc: Alloc<'_> {
         self.count_read(rel);
         let tree: &Tree = self.tree;
         if let Tree::Dir(root) = tree {
@@ -1820,7 +1822,7 @@ impl GitFiles for GitView<'_> {
         true
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::cap::Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Ok(len) = usize::try_from(len) else { return false };
         let tree: &Tree = self.tree;
         match tree {
@@ -1972,7 +1974,7 @@ impl GitFiles for GitView<'_> {
         }
     }
 
-    fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut blaze_own::AVec<'a, blaze_own::AString<'a>>) {
+    fn list<'a>(&mut self, rel: &str, into: &mut blaze_own::cap::Vec<blaze_build_script::guarded::GuardedString<'a>>) using alloc: Alloc<'a> {
         self.counts.lists = self.counts.lists.saturating_add(1);
         let tree: &Tree = self.tree;
         if let Tree::Dir(root) = tree {
@@ -2010,7 +2012,7 @@ impl GitFiles for GitView<'_> {
                     self.fault.get_or_insert(git::Refused::QuotedPath);
                     return;
                 };
-                into.push(blaze_own::String::from_str_in(&name, alloc));
+                into.push(blaze_build_script::guarded::GuardedString::from_str(&name));
             }
             into[start..].sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             return;
@@ -2018,7 +2020,7 @@ impl GitFiles for GitView<'_> {
         let Ok(Some(Node::Folder(entries))) = self.tree.node(rel) else { return };
         for (name, _) in entries {
             if let Ok(name) = core::str::from_utf8(&name) {
-                into.push(blaze_own::String::from_str_in(name, alloc));
+                into.push(blaze_build_script::guarded::GuardedString::from_str(name));
             }
         }
     }
@@ -2033,7 +2035,7 @@ impl GitFiles for GitView<'_> {
     }
 
     /// A link contributes its own bytes even when its target is outside the tree.
-    fn read_link(&mut self, rel: &str, into: &mut blaze_own::AVec<'_, u8>) -> Result<(), git::LinkUnread> {
+    fn read_link(&mut self, rel: &str, into: &mut blaze_own::cap::Vec<u8>) -> Result<(), git::LinkUnread> using alloc: Alloc<'_> {
         let tree: &Tree = self.tree;
         let Tree::Dir(root) = tree else { return Err(git::LinkUnread::NotALink) };
         let path = self.inside(root, rel).ok_or(git::LinkUnread::NotALink)?;

@@ -56,6 +56,7 @@
 //! (then the body is entered). A leaf stays while a row reads its cell ([`keep_rows`]).
 
 use blaze_build_script::git::{self, GitFiles};
+use blaze_build_script::guarded::GuardedString;
 use blaze_drive::key::Kind;
 use blaze_drive::{Key, Name};
 use blaze_engine::{Done, Made, Phase, Planned, SVec, Stage, Task, Tools};
@@ -863,7 +864,7 @@ fn status_answer_key(digest: ContentId) -> Key {
 }
 
 /// A status `text` as the git answer a script observes: exit code 0, the text, no stderr.
-fn status_answer<'a>(text: blaze_own::String<Alloc<'a>>) -> git::Answer<'a> {
+fn status_answer<'a>(text: GuardedString<'a>) -> git::Answer<'a> {
     git::Answer { code: 0, stdout: text, stderr: "" }
 }
 
@@ -1051,7 +1052,7 @@ fn read_coverage<'t, D: Driver, S: Sharing>(cx: &Cx, store: &mut CommandStore<'_
         let Some(held) = store.get(cx, record)? else { return Ok(Err(NoCoverage::Missing { key: record })) };
         let Some(text) = status_text(held.bytes, digest) else { return Ok(Err(NoCoverage::AnswerDiffers { key: record })) };
         let answer = git::StatusAnswer {
-            text: blaze_own::String::from_str_in(text, scratch),
+            text: with alloc = scratch { GuardedString::from_str(text) },
             untracked: flags & UNTRACKED != 0,
             all: flags & ALL != 0,
             text_auto: flags & TEXT_AUTO != 0,
@@ -1193,15 +1194,17 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         coverage.extend_from_slice(&now.at.to_le_bytes());
         coverage.extend_from_slice(&u32::try_from(placed.len()).unwrap_or(u32::MAX).to_le_bytes());
         let mut keys: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(placed.len(), frame);
-        let mut bytes = blaze_own::Vec::new_in(self.scratch);
+        let mut bytes = with alloc = self.scratch { Scratch::new() };
         for (key, digest, answer) in placed.iter() {
             coverage.extend_from_slice(&key.0);
             coverage.extend_from_slice(&digest.0);
             coverage.extend_from_slice(&answer.tree.0);
             let flags = (if answer.untracked { UNTRACKED } else { 0 }) | (if answer.all { ALL } else { 0 }) | (if answer.text_auto { TEXT_AUTO } else { 0 });
             coverage.push(flags);
-            bytes.clear();
-            status_answer(blaze_own::String::from_str_in(answer.text.as_str(), self.scratch)).digest_bytes(&mut bytes);
+            with alloc = self.scratch {
+                bytes.clear();
+                status_answer(GuardedString::from_str(answer.text.as_str())).digest_bytes(&mut bytes);
+            }
             let record = status_answer_key(*digest);
             store.put(cx, record, &bytes)?;
             keys.push(record);
@@ -1260,7 +1263,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
                             }
                         }
                         let mut answer = after.answer;
-                        let observed = status_answer(core::mem::replace(&mut answer.text, blaze_own::String::new_in(alloc)));
+                        let observed = status_answer(answer.text);
                         let digest = script_sandbox::answer_digest(&observed);
                         answer.text = observed.stdout;
                         (digest, StatusCell::Placed(answer))
@@ -1470,7 +1473,7 @@ fn git_now(cx: &Cx, root: &Dir<ReadWrite>, asked: &str, frame: &Frame) -> Result
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     let mut files = DirGit { cx, root, frame, fault: None };
-    let answered = git::answer(question, folder, git::Vcs::Served, &mut files, alloc);
+    let answered = with alloc = alloc { git::answer(question, folder, git::Vcs::Served, &mut files) };
     // A fault of the file system is the command's error, never an absent file (rule 3).
     if let Some(fault) = files.fault {
         return Err(fault);
@@ -1531,7 +1534,7 @@ impl DirGit<'_> {
 
 // The caller owns these buffers. Their concrete types come from blaze_build_script::git.
 impl GitFiles for DirGit<'_> {
-    fn read(&mut self, rel: &str, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Some((path, meta)) = self.meta(rel) else { return false };
         if meta.dir {
             return false;
@@ -1550,7 +1553,7 @@ impl GitFiles for DirGit<'_> {
         }
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Ok(count) = usize::try_from(len) else { return false };
         let Some((path, meta)) = self.meta(rel) else { return false };
         if meta.dir || at.checked_add(len).is_none_or(|end| end > meta.len) {
@@ -1585,14 +1588,14 @@ impl GitFiles for DirGit<'_> {
         Some(git::FileStat { kind, size: meta.len, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false })
     }
 
-    fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut blaze_own::Vec<blaze_own::String<Alloc<'a>>, Alloc<'a>>) {
+    fn list<'a>(&mut self, rel: &str, into: &mut Vec<GuardedString<'a>>) using alloc: Alloc<'a> {
         let Some(path) = Self::plain(rel) else { return };
         match self.root.entries(self.cx, &path) {
             // Sorted by name (bstd), as `GitView` sorts its names by bytes.
             Ok(Some(listed)) => {
                 for i in 0..listed.len() {
                     if !matches!(listed.kind(i), EntryKind::Gone) {
-                        into.push(blaze_own::String::from_str_in(listed.name(i), alloc));
+                        into.push(GuardedString::from_str(listed.name(i)));
                     }
                 }
             }

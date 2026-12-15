@@ -98,7 +98,7 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             continue;
         };
         let Ok(source) = lowered.text_at(at) else { continue };
-        let Ok(mut marks) = lowered.marks_in(at, alloc) else { continue };
+        let Ok(marks) = (with alloc = alloc { lowered.marks_in(at) }) else { continue };
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
 
@@ -118,8 +118,8 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             let Some(scope) = expr_scope else { continue };
             let Ok(leading) = u32::try_from(source.len().saturating_sub(source.trim_start().len())) else { continue };
             let Ok(text_len) = u32::try_from(text.len()) else { continue };
-            let marks = trim_marks(&mut marks, leading, text_len);
-            super::anon::Ask::in_body(types_at, ty_node, edition, text, body.owner, scope.0, self_).map(|a| a.attach_marks(marks, alloc))
+            let marks = trim_marks(&marks, leading, text_len);
+            super::anon::Ask::in_body(types_at, ty_node, edition, text, body.owner, scope.0, self_).map(|a| a.attach_marks(marks, leading, alloc))
         } else if let Some((self_ty, self_node)) = self_ {
             super::anon::Ask::of_self(types_at, ty_node, edition, inner, self_ty, self_node)
         } else {

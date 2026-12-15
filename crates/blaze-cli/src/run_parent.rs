@@ -81,7 +81,8 @@ use bstd::procs::Exit;
 
 use crate::code_pool::{LIR_SCRATCH_FRAME_RESERVE, LirKeyCtx};
 use crate::guarded::Scratch as CapScratch;
-use crate::run_bytes::{Baseline, Kept, Sent, SentWhy, VtableCache};
+use crate::run_bytes::{Baseline, DecodedEntry, Kept, Sent, SentWhy, VtableCache};
+use blaze_tier::record::{VerifiedRecordBytes, read_preverified};
 use crate::run_ids::{NotRunnable, ReadableRunIds, Runnable};
 use crate::start_list::{self, Row, TodayGroup, TodayRows};
 
@@ -171,9 +172,6 @@ enum Ignore {
     /// A speculative pre-warm of `start_list` symbols failed; the child will request any needed
     /// symbol on demand and surface the real error if called.
     SpeculativePrewarm,
-    /// A speculative overlay pre-collection of cached symbols failed; the symbol stays stubbed
-    /// and is resolved on demand if called.
-    SpeculativeOverlay,
 }
 
 impl bstd::error::Why for Ignore {
@@ -181,7 +179,6 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::NamingForReport => "naming-for-report: the names records failed while only naming an item in a report, which shows its key instead; the maker's own open stops the run with the same failure",
             Ignore::SpeculativePrewarm => "speculative-prewarm: speculative start-list pre-warm failed; the child still resolves any called symbol on demand and surfaces its real refusal there",
-            Ignore::SpeculativeOverlay => "speculative-overlay: speculative overlay pre-collection skipped a symbol that did not resolve cleanly from CAS; it stays stubbed and resolves on demand if called",
         }
     }
 }
@@ -208,7 +205,7 @@ pub enum ParentError {
     /// The body ids were not made (run_ids.rs `RunIdsError`, its words: it borrows the crate
     /// list, so its text is kept).
     BodyIds { shown: Box<str> },
-    /// The run's verified cache could not be read (test_cache.rs `VerifiedCache::load_split`).
+    /// The run's verified cache could not be loaded or saved.
     VerifiedCache(crate::test_cache::CacheError),
     /// The names records the maker and the roots read were not opened (the command's words).
     Names { shown: Box<str> },
@@ -462,7 +459,7 @@ impl fmt::Display for ParentError {
             ParentError::Special { symbol, why } => write!(f, "{rule}: the run's special record {}: {why:?}", Hex(symbol)),
             ParentError::Roots(why) => write!(f, "{rule}: {why}"),
             ParentError::BodyIds { shown } => write!(f, "{rule}: the body ids: {shown}"),
-            ParentError::VerifiedCache(why) => write!(f, "{rule}: verified cache could not be read: {why}"),
+            ParentError::VerifiedCache(why) => write!(f, "{rule}: verified cache failure: {why}"),
             ParentError::Names { shown } => write!(f, "{rule}: the names records: {shown}"),
             ParentError::NotChecked { function, symbol, why } => {
                 write!(f, "{rule}: the program called fn {:#x} (symbol {}), which may not run: ", function.0, Hex(symbol))?;
@@ -812,6 +809,12 @@ impl Start for Roots<'_> {
 /// program has no personality, say whether the record needs one.
 pub(crate) trait Publication {
     fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut Covariant<'_, CapVec<u8>>) -> Result<bool, ParentError>;
+
+    fn for_verified_publication(
+        &mut self, symbol: [u8; 32], record: VerifiedRecordBytes<'_>, no_personality: bool, values: &mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<bool, ParentError> {
+        self.for_publication(symbol, record.bytes(), no_personality, values)
+    }
 }
 
 /// The front end, made only when a need requires it ([`Lazy`]): the roots on the first call
@@ -923,16 +926,19 @@ pub(crate) trait Front: Publication {
         None
     }
     /// Checks CAS for an opt-compiled `CodeRecord` for `(symbol, base_key)` on first `Need`
-    /// BEFORE falling back to the `-O0` JIT baseline entry. When present, appends the opt
-    /// `CodeRecord` bytes to `out` and returns `true`.
-    fn opt_record_for(
+    /// before publishing the baseline. Lend the verified store record directly.
+    /// Fronts without a pin can verify a copy in the caller's scratch instead.
+    fn opt_record_for<'b>(
         &mut self,
         _symbol: Symbol,
         _base_key: CodeKey,
         _baseline: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>,
-        _out: &mut Covariant<'_, CapVec<u8>>,
-    ) -> Result<bool, ParentError> {
-        Ok(false)
+        _out: &'b mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<Option<VerifiedRecordBytes<'b>>, ParentError>
+    where
+        Self: 'b,
+    {
+        Ok(None)
     }
     /// A cache hit named a target that cannot be bound at publication.
     fn opt_rejected_target(&self) {}
@@ -998,9 +1004,15 @@ const _: fn() = || {
 /// ([`ParentError::NoPersonality`]): `personality` is the run's head's; `function`, the record's
 /// fn (`None`: a special record). The same decoded record supplies the position values.
 fn prepare_publication<F: Front>(
-    front: &mut F, personality: Option<CodeSymbol>, function: Option<ItemKey>, symbol: [u8; 32], record: &[u8], values: &mut Covariant<'_, CapVec<u8>>,
+    front: &mut F, personality: Option<CodeSymbol>, function: Option<ItemKey>, symbol: [u8; 32],
+    record: &[u8], proof: Option<VerifiedRecordBytes<'_>>, values: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), ParentError> {
-    if !front.for_publication(symbol, record, personality.is_none(), values)? {
+    let needs_personality = match proof {
+        Some(checked) if core::ptr::eq(checked.bytes(), record) => front.for_verified_publication(symbol, checked, personality.is_none(), values)?,
+        Some(_) => return Err(ParentError::Decode { symbol, why: blaze_tier::record::FormError::Digest }),
+        None => front.for_publication(symbol, record, personality.is_none(), values)?,
+    };
+    if !needs_personality {
         return Ok(());
     }
     let path = function.and_then(|item| front.path_of(item));
@@ -1272,17 +1284,24 @@ impl Make for VerifiedRunMaker<'_> {
         name: &[u8],
         entry: &[u8],
     ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
+        self.verify_pinned(key, under, tabled, name, entry, None)
+    }
+
+    fn verify_pinned(
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8],
+        proof: Option<VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
         let began = self.clock.map(|c| blaze_core::wait::Clock::now(&c));
         let res = if self.verified.as_ref().is_some_and(|v| v.contains(key, under)) {
             self.pending_enclosers = crate::test_drive::suite_cache::LocalEnclosers::default();
             Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds))
         } else {
             self.flush_pending_local();
-            let verdict = self.inner.verify(tabled, name, entry)?;
-            if matches!(verdict, Some(blaze_ladder::code_records::reads::Verdict::Holds))
-                && let Some(verified) = self.verified.as_mut()
-            {
-                verified.record_verified(key, under, tabled, name, entry, &self.ids);
+            let verdict = self.inner.verify_pinned(key, under, tabled, name, entry, proof)?;
+            if matches!(verdict, Some(blaze_ladder::code_records::reads::Verdict::Holds)) {
+                if let Some(verified) = self.verified.as_mut() {
+                    verified.record_verified(key, under, tabled, name, entry, &self.ids, proof);
+                }
             }
             Ok(verdict)
         };
@@ -1441,7 +1460,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         entry: &[u8],
     ) {
         if let Some(verified) = maker.verified.as_mut() {
-            verified.record_verified(key, under, tabled, name, entry, ids);
+            verified.record_verified(key, under, tabled, name, entry, ids, None);
         }
     }
 
@@ -1512,6 +1531,13 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
 }
 
 impl Publication for CommandFront<'_, '_, '_> {
+    fn for_verified_publication(
+        &mut self, symbol: [u8; 32], record: VerifiedRecordBytes<'_>, no_personality: bool, values: &mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<bool, ParentError> {
+        let alloc = values.get().1;
+        with alloc = alloc { verified_publication(symbol, record, no_personality, values, || self.names()) }
+    }
+
     fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut Covariant<'_, CapVec<u8>>) -> Result<bool, ParentError> {
         let alloc = values.get().1;
         with alloc = alloc { record_publication(symbol, record, no_personality, values, || self.names()) }
@@ -1523,6 +1549,21 @@ pub(crate) fn record_publication<'h>(
     names: impl FnOnce() -> Result<NamesRecords<'h>, ParentError>,
 ) -> Result<bool, ParentError> using alloc: Alloc<'_> {
     let view = blaze_tier::record::read(record).map_err(|why| ParentError::Decode { symbol, why })?;
+    publish_view(symbol, view, no_personality, values, names)
+}
+
+pub(crate) fn verified_publication<'h>(
+    symbol: [u8; 32], record: VerifiedRecordBytes<'_>, no_personality: bool, values: &mut CapVec<u8>,
+    names: impl FnOnce() -> Result<NamesRecords<'h>, ParentError>,
+) -> Result<bool, ParentError> using alloc: Alloc<'_> {
+    let view = read_preverified(record).map_err(|why| ParentError::Decode { symbol, why })?;
+    publish_view(symbol, view, no_personality, values, names)
+}
+
+fn publish_view<'h>(
+    symbol: [u8; 32], view: blaze_tier::record::RecordView<'_>, no_personality: bool, values: &mut CapVec<u8>,
+    names: impl FnOnce() -> Result<NamesRecords<'h>, ParentError>,
+) -> Result<bool, ParentError> using alloc: Alloc<'_> {
     if no_personality && view.unwind().map_err(|why| ParentError::Unwind { symbol, why })?.lands() {
         return Ok(true);
     }
@@ -1997,7 +2038,7 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     walked: usize,
     /// Under `Pooled`: the ready pass's work list (a row's statics, then theirs), reused.
     readying: Covariant<'a, CapVec<usize>>,
-    /// Scratch buffer holding CAS-loaded opt `CodeRecord` bytes served on first `Need`.
+    /// Scratch for fronts without an immutable pin for optimized code.
     opt_buf: Covariant<'a, CapVec<u8>>,
     /// Canonical `-O0` `RecordId` for `start_list` when the last `publication` served an opt
     /// `CodeRecord` directly from CAS.
@@ -3649,7 +3690,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if symbols.is_empty() {
             return Ok(out);
         }
-        let Lazy { front, folder, store, builder, alloc: lazy_alloc, started, ahead, tally, .. } = self;
+        let Lazy { front, folder, store, builder, alloc: lazy_alloc, started, ahead, tally, held_errors, .. } = self;
         let started = ensure(started, front, *lazy_alloc)?;
         let personality = started.start.head().personality;
         let builder = *builder;
@@ -3676,9 +3717,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         {
             let mut at = 0usize;
             while at < started.walk.len() {
-                if started.walk.how(at) == How::Waiting
-                    && let Some(cleared) = Cleared::placed(&started.walk, placed_sorted.as_slice(), at)
-                {
+                let placed = (started.walk.how(at) == How::Waiting)
+                    .then(|| Cleared::placed(&started.walk, placed_sorted.as_slice(), at)).flatten();
+                if let Some(cleared) = placed {
                     let (WalkRow(row), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
                         at += 1;
                         continue;
@@ -3695,7 +3736,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         Ok(body_ids::PlacedStep::Evicted { .. }) => {
                             tally.placed_evicted = tally.placed_evicted.saturating_add(1);
                         }
-                        Err(why) => bstd::error::ignored(why, Ignore::SpeculativeOverlay),
+                        Err(why) => return Err(ParentError::Walk { symbol: started.walk.symbol(row).0, why }),
                     }
                 }
                 at += 1;
@@ -3705,12 +3746,12 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         // 2. Bounded multi-pass scan over `symbols`: unchanged workspace callers stepped in pass k
         // reveal unchanged workspace callees in pass k + 1. Edited functions miss CAS and stay stubbed.
         const OVERLAY_PASSES_MOST: usize = 8;
-        let mut collected: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
+        let mut attempted: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
             Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(symbols.len()) });
         for _ in 0..OVERLAY_PASSES_MOST {
             let mut progressed = false;
             for &sym in symbols {
-                if placed_set.contains(&sym.0) || collected.contains(&sym.0) {
+                if placed_set.contains(&sym.0) || attempted.contains(&sym.0) {
                     continue;
                 }
                 let Some(row) = started.walk.row_of(&CodeSymbol(sym.0)) else {
@@ -3719,12 +3760,13 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 if started.walk.how(row) != How::Waiting || started.walk.kind(row) != RowKind::Instance {
                     continue;
                 }
+                attempted.insert(sym.0);
                 let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
                 let cleared = match Cleared::gated(&started.walk, &heavy_ref.ids, row) {
                     Ok(cleared) => cleared,
                     Err(why) => {
                         // Never fail speculatively before the child calls `sym`.
-                        bstd::error::ignored(why, Ignore::SpeculativeOverlay);
+                        with alloc = held_errors.get().1 { held_errors.push((sym.0, why)) };
                         continue;
                     }
                 };
@@ -3759,55 +3801,45 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         }
                     },
                     Ok(body_ids::Begun::Make(pending)) => {
-                        let _ = started.walk.abandon::<RunError>(pending);
+                        started.walk.abandon::<RunError>(pending).map_err(|why| ParentError::Walk { symbol: sym.0, why })?;
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(why @ (WalkError::Store(_) | WalkError::Entry { .. })) => {
+                        return Err(ParentError::Walk { symbol: sym.0, why });
+                    }
+                    Err(why) => {
+                        with alloc = held_errors.get().1 { held_errors.push((sym.0, ParentError::Walk { symbol: sym.0, why })) };
+                        continue;
+                    }
                 };
                 progressed = true;
 
-                // Copy entry bytes into `alloc` so `prepare_publication` and static resolution can
-                // borrow `front` / `store` freely.
-                let Ok(Some(entry_ref)) = store.get(under) else {
-                    continue;
-                };
-                let entry_owned = with alloc = alloc { Covariant::new(CapVec::from_slice(entry_ref), alloc) };
-                let Ok(record) = front.record_of(entry_owned.as_slice()) else {
-                    continue;
-                };
+                // Finish reading the pin before installing any vtable pointers.
+                let entry = store.get(under).map_err(|why| ParentError::Store { symbol: sym.0, why })?
+                    .ok_or(ParentError::NotStored { symbol: sym.0 })?;
+                let unread = |why| ParentError::Entry { symbol: sym.0, why };
+                let decoded = DecodedEntry::read(front, &**store, under, entry).map_err(unread)?;
+                let record = decoded.record(front).map_err(unread)?;
+                let rec_id = RecordId(blaze_blake3::hash(record));
                 let mut values: Covariant<'g, CapVec<u8>> = Covariant::new(CapVec::new(), alloc);
-                if let Err(why) = prepare_publication(front, personality, Some(tabled), sym.0, record, &mut values) {
-                    bstd::error::ignored(why, Ignore::SpeculativeOverlay);
+                if let Err(why) = prepare_publication(front, personality, Some(tabled), sym.0, record, decoded.proof(), &mut values) {
+                    with alloc = held_errors.get().1 { held_errors.push((sym.0, why)) };
                     continue;
                 }
                 let mut named: Covariant<'g, CapVec<Symbol>> = Covariant::new(CapVec::new(), alloc);
-                if front.statics_named(entry_owned.as_slice(), &mut named).is_err() {
-                    continue;
-                }
+                decoded.statics_named(front, &mut named).map_err(unread)?;
                 let mut data: Covariant<'g, CapVec<Datum>> = Covariant::new(CapVec::new(), alloc);
-                let mut vtable_ok = true;
                 let mut new_statics = Covariant::new(blaze_hash::cap::Set::with_hasher(BuildKeyHasher::default()), alloc);
-                if let Err(why) = front.each_vtable(sym.0, entry_owned.as_slice(), &mut |vtable, vbytes| {
+                decoded.each_vtable(front, sym.0, &mut |vtable, vbytes| {
                     if !avail_statics.contains(&vtable.0) {
                         let vrec = RecordId(blaze_blake3::hash(vbytes));
-                        match folder.kept(vrec, Kept::Vtable { under }, &mut **store) {
-                            Ok(()) => {
-                                with alloc = data.get().1 { data.push(Datum { symbol: vtable, record: vrec }) };
-                                with alloc = new_statics.get().1 { new_statics.insert(vtable.0); }
-                            }
-                            Err(why) => {
-                                bstd::error::ignored(why, Ignore::SpeculativeOverlay);
-                                vtable_ok = false;
-                            }
-                        }
+                        with alloc = data.get().1 { data.push(Datum { symbol: vtable, record: vrec }) };
+                        with alloc = new_statics.get().1 { new_statics.insert(vtable.0); }
                     }
                     Ok(())
-                }) {
-                    bstd::error::ignored(why, Ignore::SpeculativeOverlay);
-                    vtable_ok = false;
-                }
-                if !vtable_ok {
-                    continue;
+                })?;
+                for datum in data.iter() {
+                    folder.kept(datum.record, Kept::Vtable { under }, &mut **store)?;
                 }
                 // Resolve any newly reached static/thread-local dependencies from CAS (never making).
                 let mut static_work: Covariant<'g, CapVec<usize>> = Covariant::new(CapVec::new(), alloc);
@@ -3836,7 +3868,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     let scleared = match Cleared::gated(&started.walk, &heavy_ref.ids, sat) {
                         Ok(scleared) => scleared,
                         Err(why) => {
-                            bstd::error::ignored(why, Ignore::SpeculativeOverlay);
+                            with alloc = held_errors.get().1 { held_errors.push((sym.0, why)) };
                             statics_ok = false;
                             break;
                         }
@@ -3870,51 +3902,39 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                             }
                         },
                         Ok(body_ids::Begun::Make(pending)) => {
-                            let _ = started.walk.abandon::<RunError>(pending);
+                            started.walk.abandon::<RunError>(pending).map_err(|why| ParentError::Walk { symbol: ssym, why })?;
                             statics_ok = false;
                             break;
                         }
-                        Err(_) => {
+                        Err(why @ (WalkError::Store(_) | WalkError::Entry { .. })) => {
+                            return Err(ParentError::Walk { symbol: ssym, why });
+                        }
+                        Err(why) => {
+                            with alloc = held_errors.get().1 { held_errors.push((sym.0, ParentError::Walk { symbol: ssym, why })) };
                             statics_ok = false;
                             break;
                         }
                     };
-                    let Ok(Some(sentry_ref)) = store.get(sunder) else {
-                        statics_ok = false;
-                        break;
-                    };
-                    let sentry_owned = with alloc = alloc { Covariant::new(CapVec::from_slice(sentry_ref), alloc) };
-                    let Ok(sdatum) = front.record_of(sentry_owned.as_slice()) else {
-                        statics_ok = false;
-                        break;
-                    };
+                    let sentry = store.get(sunder).map_err(|why| ParentError::Store { symbol: ssym, why })?
+                        .ok_or(ParentError::NotStored { symbol: ssym })?;
+                    let unread = |why| ParentError::Entry { symbol: ssym, why };
+                    let sdatum = front.record_of(sentry).map_err(unread)?;
                     let srec = RecordId(blaze_blake3::hash(sdatum));
-                    if let Err(why) = folder.kept(srec, Kept::Static { under: sunder }, &mut **store) {
-                        bstd::error::ignored(why, Ignore::SpeculativeOverlay);
-                        statics_ok = false;
-                        break;
-                    }
                     with alloc = data.get().1 { data.push(Datum { symbol: Symbol(ssym), record: srec }) };
                     with alloc = new_statics.get().1 { new_statics.insert(ssym); }
-                    let _ = front.statics_named(sentry_owned.as_slice(), &mut named);
-                    if let Err(why) = front.each_vtable(ssym, sentry_owned.as_slice(), &mut |vtable, vbytes| {
+                    front.statics_named(sentry, &mut named).map_err(unread)?;
+                    let first_vtable = data.len();
+                    front.each_vtable(ssym, sentry, &mut |vtable, vbytes| {
                         if !avail_statics.contains(&vtable.0) && !new_statics.contains(&vtable.0) {
                             let vrec = RecordId(blaze_blake3::hash(vbytes));
-                            match folder.kept(vrec, Kept::Vtable { under: sunder }, &mut **store) {
-                                Ok(()) => {
-                                    with alloc = data.get().1 { data.push(Datum { symbol: vtable, record: vrec }) };
-                                    with alloc = new_statics.get().1 { new_statics.insert(vtable.0); }
-                                }
-                                Err(why) => {
-                                    bstd::error::ignored(why, Ignore::SpeculativeOverlay);
-                                    statics_ok = false;
-                                }
-                            }
+                            with alloc = data.get().1 { data.push(Datum { symbol: vtable, record: vrec }) };
+                            with alloc = new_statics.get().1 { new_statics.insert(vtable.0); }
                         }
                         Ok(())
-                    }) {
-                        bstd::error::ignored(why, Ignore::SpeculativeOverlay);
-                        statics_ok = false;
+                    })?;
+                    folder.kept(srec, Kept::Static { under: sunder }, &mut **store)?;
+                    for datum in data.iter().skip(first_vtable) {
+                        folder.kept(datum.record, Kept::Vtable { under: sunder }, &mut **store)?;
                     }
                     for &d in started.walk.declared(srow) {
                         let Ok(idx) = usize::try_from(d) else { continue };
@@ -3937,8 +3957,6 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 for st in new_statics.iter() {
                     avail_statics.insert(*st);
                 }
-                let rec_id = RecordId(blaze_blake3::hash(record));
-                collected.insert(sym.0);
                 with alloc = out.get().1 {
                     out.push((
                         OwnedGroup {
@@ -4049,14 +4067,14 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     }
 
     /// Resolves late-bound `core::panic::Location` source-position values for an opt `CodeRecord`
-    /// via `self.front.for_publication(...)` (no-op when `view.positions() == 0`).
+    /// from the exact record previously admitted for this target.
     pub(crate) fn resolve_opt_positions(
         &mut self,
         symbol: [u8; 32],
-        record: &[u8],
+        record: VerifiedRecordBytes<'_>,
         values: &mut Covariant<'_, CapVec<u8>>,
     ) -> Result<(), ParentError> {
-        self.front.for_publication(symbol, record, false, values)?;
+        self.front.for_verified_publication(symbol, record, false, values)?;
         Ok(())
     }
 
@@ -4713,13 +4731,13 @@ pub(crate) fn opt_functions_known(
 
 /// A cached optimized record may use data already available to the child and functions the
 /// parent can resolve. Return the exact data targets checked by the wire writer.
-pub(crate) fn opt_publication<'b>(
-    bytes: &'b [u8],
+pub(crate) fn opt_publication_verified<'b>(
+    proof: VerifiedRecordBytes<'b>,
     function_known: impl FnMut(CodeSymbol) -> bool,
     mut placed: impl FnMut(Symbol) -> bool,
     mut named: impl FnMut(Symbol),
 ) -> Result<Option<blaze_tier::record::RecordView<'b>>, blaze_tier::record::FormError> {
-    let view = blaze_tier::record::read(bytes)?;
+    let view = read_preverified(proof)?;
     if !opt_functions_known(&view, function_known) {
         return Ok(None);
     }
@@ -4815,15 +4833,17 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         {
             cx.span(FIRST_CALL_SPAN).event(HOW_SPECIAL);
             let entry = store.get(made.key).map_err(|why| ParentError::Store { symbol: symbol.0, why })?.ok_or_else(|| ParentError::NotStored { symbol: symbol.0 })?;
-            let record = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
-            prepare_publication(&mut *front, started.start.head().personality, None, symbol.0, record, values)?;
+            let unread = |why| ParentError::Entry { symbol: symbol.0, why };
+            let decoded = DecodedEntry::read(front, &**store, made.key, entry).map_err(unread)?;
+            let record = decoded.record(front).map_err(unread)?;
+            prepare_publication(&mut *front, started.start.head().personality, None, symbol.0, record, decoded.proof(), values)?;
             let id = folder.file(record)?;
             started.list.clear();
-            front.form().declared(entry, &mut started.list).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
+            decoded.declared(front, &mut started.list).map_err(unread)?;
             if !started.list.statics().is_empty() || !started.list.thread_locals().is_empty() {
                 return Err(ParentError::SpecialStatic { symbol: symbol.0 });
             }
-            front.statics_named(entry, named).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
+            decoded.statics_named(front, named).map_err(unread)?;
             named.sort_unstable();
             crate::guarded::dedup_sorted(named);
             for i in 0..started.list.len() {
@@ -4903,12 +4923,14 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             }
         };
         let opt_candidate = front.opt_record_for(*symbol, key, &baseline_key, opt_buf)?;
-        front.statics_named(entry, named).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
+        let unread = |why| ParentError::Entry { symbol: symbol.0, why };
+        let decoded = DecodedEntry::read(front, &**store, key, entry).map_err(unread)?;
+        decoded.statics_named(front, named).map_err(unread)?;
         callees(&started.walk, row, declares, told, statics);
-        front.each_vtable(symbol.0, entry, &mut |vtable, datum| {
+        decoded.each_vtable(front, symbol.0, &mut |vtable, datum| {
             if told.insert(vtable.0) {
                 with alloc = data.get().1 { data.push(Datum { symbol: vtable, record: folder.file(datum)? }) };
-                if opt_candidate {
+                if opt_candidate.is_some() {
                     let view = blaze_code::datum::DatumView::read(datum)
                         .map_err(|why| ParentError::Entry { symbol: symbol.0, why: EntryError::VtableDatum(why) })?;
                     blaze_ladder::code_records::statics::each_datum_static_named(&view, |target| with alloc = last_start_named.get().1 { last_start_named.push(Symbol(target.0)) });
@@ -4957,41 +4979,52 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             count(tally, &served);
         }
         let entry = entry_of(&served, &**store, &started.scratch, symbol.0)?;
-        let baseline = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
+        let decoded = DecodedEntry::read(front, &**store, key, entry).map_err(unread)?;
+        let baseline = decoded.record(front).map_err(unread)?;
         // The entire baseline data batch is now filed. An optimized record can use any of it
         // or previously sent data. Keep exact names for the wire, and baseline names for replay.
         let personality = started.start.head().personality;
-        let opt_hit = if opt_candidate
-            && let Some(view) = opt_publication(
-                opt_buf.as_slice(),
+        let candidate = if let Some(proof) = opt_candidate {
+            opt_publication_verified(
+                proof,
                 |target| started.walk.row_of(&target).is_some() || placed.binary_search_by_key(&target.0, |p| p.0).is_ok(),
                 |target| told.contains(&target.0),
                 |target| with alloc = last_start_named.get().1 { last_start_named.push(target) },
             ).map_err(|why| ParentError::Decode { symbol: symbol.0, why })?
-        {
-            personality.is_some() || !view.unwind().map_err(|why| ParentError::Unwind { symbol: symbol.0, why })?.lands()
         } else {
-            false
+            None
         };
-        if opt_candidate && !opt_hit {
+        let opt_proof = match candidate {
+            Some(view) => {
+                let usable = personality.is_some() || !view.unwind().map_err(|why| ParentError::Unwind { symbol: symbol.0, why })?.lands();
+                usable.then(|| view.verified_bytes())
+            }
+            None => None,
+        };
+        let opt_hit = opt_proof.is_some();
+        if opt_candidate.is_some() && !opt_hit {
             front.opt_rejected_target();
         }
-        let record_to_send = if opt_hit {
+        let record_to_send = if let Some(proof) = opt_proof {
             with alloc = last_start_named.get().1 { last_start_named.extend_from_slice(&named[datum_names..]) };
             core::mem::swap(named, last_start_named);
             last_start_named.sort_unstable();
             crate::guarded::dedup_sorted(last_start_named);
-            opt_buf.as_slice()
+            proof.bytes()
         } else {
             baseline
         };
-        prepare_publication(&mut *front, personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
+        let proof = opt_proof.or_else(|| decoded.proof());
+        prepare_publication(&mut *front, personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, proof, values)?;
         let id = if opt_hit {
             let o0_id = folder.canonical_record(baseline)?;
             *last_start_record = Some(o0_id);
             let opt_id = folder.file(record_to_send)?;
             if opt_id != o0_id {
-                front.for_publication(symbol.0, baseline, false, last_start_values)?;
+                match decoded.proof() {
+                    Some(proof) => front.for_verified_publication(symbol.0, proof, false, last_start_values)?,
+                    None => front.for_publication(symbol.0, baseline, false, last_start_values)?,
+                };
             }
             opt_id
         } else {
@@ -5300,17 +5333,20 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
         folder.begin();
         opt_buf.clear();
         let mut opt_override = None;
-        if front.opt_record_for(code.symbol, code.key, &baseline, opt_buf)? {
+        if let Some(proof) = front.opt_record_for(code.symbol, code.key, &baseline, opt_buf)? {
             let mut named = Covariant::new(CapVec::new(), alloc);
-            if let Some(opt_view) = opt_publication(
-                opt_buf.as_slice(),
+            let candidate = opt_publication_verified(
+                proof,
                 |target| admitted.contains_key(&target.0) || needs.published_record(&target.0).is_some(),
                 |target| needs.has_static(target) || data_at.get(&target.0).is_some_and(|&at| at <= index),
                 |target| with alloc = named.get().1 { named.push(target) },
-            ).map_err(|why| ParentError::Decode { symbol: code.symbol.0, why })?
-                && (head.personality.is_some()
-                    || !opt_view.unwind().map_err(|why| ParentError::Unwind { symbol: code.symbol.0, why })?.lands())
-            {
+            ).map_err(|why| ParentError::Decode { symbol: code.symbol.0, why })?;
+            let usable = match candidate {
+                Some(view) if head.personality.is_none()
+                    && view.unwind().map_err(|why| ParentError::Unwind { symbol: code.symbol.0, why })?.lands() => None,
+                other => other,
+            };
+            if let Some(opt_view) = usable {
                 // A canonical datum can require the descriptor even if the replacement
                 // code does not name it. Keep that setup on the wire.
                 if view.named().any(|target| target.0 == descriptor) {
@@ -5318,10 +5354,10 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
                 }
                 let mut values = Covariant::new(CapVec::new(), alloc);
                 if opt_view.position_slots() != 0 {
-                    front.for_publication(code.symbol.0, opt_buf.as_slice(), false, &mut values)?;
+                    front.for_verified_publication(code.symbol.0, opt_view.verified_bytes(), false, &mut values)?;
                 }
                 if opt_view.position_slots().checked_mul(4) == Some(values.len()) {
-                    let record = folder.file(opt_buf.as_slice())?;
+                    let record = folder.file(proof.bytes())?;
                     opt_override = Some(OptOverride { record, values, named });
                 }
             }
@@ -5329,9 +5365,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
                 front.opt_rejected_target();
             }
         }
-        if opt_override.is_none()
-            && let Baseline::Inline { key, bytes } = prepared
-        {
+        if let (None, Baseline::Inline { key, bytes }) = (&opt_override, prepared) {
             folder.note_preloaded(code.record, Some(*key));
             let record = folder.file_keyed(Some(*key), bytes)?;
             if record != code.record {
@@ -6586,19 +6620,20 @@ fn opt_publication_requires_walk_rows_for_every_function_target() {
 
     let mut walk = Walk::new_in(alloc);
     walk.root::<RunError>((ItemKey(1), &names[0]), MOST_WALKED).expect("root the first target");
+    let proof = blaze_tier::record::read(&bytes).expect("sealed record").verified_bytes();
     assert!(walk.row_of(&targets[0]).is_some());
     assert!(walk.row_of(&targets[1]).is_none());
     assert!(
-        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).expect("sealed record").is_none(),
+        opt_publication_verified(proof, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).expect("sealed record").is_none(),
         "an optimized record cannot publish a function target absent from the walk"
     );
 
     walk.root::<RunError>((ItemKey(2), &names[1]), MOST_WALKED).expect("root the missing target");
     assert!(
-        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).expect("sealed record").is_some(),
+        opt_publication_verified(proof, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).expect("sealed record").is_some(),
         "the same sealed record can publish once both function targets have walk rows"
     );
-    assert!(opt_publication(&[], |_| true, |_| true, |_| {}).is_err(), "malformed code is not a target miss");
+    assert!(blaze_tier::record::read(&[]).is_err(), "malformed code cannot obtain a proof");
 }
 
 #[cfg(test)]

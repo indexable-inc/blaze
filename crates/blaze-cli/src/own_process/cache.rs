@@ -1,6 +1,8 @@
 //! Optimized code and lowered IR cache.
 
 use super::*;
+use blaze_cas::plain::{ExtentError, ExtentFamily, ExtentSpec};
+use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
 
 fn target_bytes(isa: Isa) -> [u8; 3] {
     let os = match isa.os {
@@ -370,9 +372,9 @@ pub(crate) fn save_opt_cas_with_inlined<D: Driver>(
 
 /// A rejected dependency is a clean invalidation. Malformed records must not
 /// authorize a warm checkpoint, and storage errors travel separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(super) enum OptLookup<'m> {
-    Hit((CasKey, CasKey, &'m [u8])),
+    Hit((CasKey, CasKey, VerifiedRecordBytes<'m>)),
     Miss,
     RejectedDependency,
     Malformed,
@@ -399,9 +401,11 @@ pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
     let fallback = (portable != host_features && portable & !host_features == 0).then_some(portable);
     for features in [Some(host_features), fallback].into_iter().flatten() {
         let deps_ptr = opt_deps_ptr_key(symbol, base_code_key, isa, features, producer);
-        if let Some(deps_rec) = opt_target(lent, deps_ptr)?
-            && let Some(held) = lent.get(&deps_rec)?
-        {
+        let manifest = match opt_target(lent, deps_ptr)? {
+            Some(rec) => lent.get(&rec)?.map(|held| (rec, held)),
+            None => None,
+        };
+        if let Some((deps_rec, held)) = manifest {
             if held.tag != ReservedTag::Code.tag() || ContentId::of(OPT_DEPS_REC_DOMAIN, held.bytes) != deps_rec.0 {
                 return Ok(OptLookup::Malformed);
             }
@@ -448,6 +452,51 @@ pub(super) fn opt_target_matches(isa: Isa, is_x86_64: bool) -> bool {
     }
 }
 
+fn code_schema() -> ContentId {
+    ContentId::of("blaze optimized code extent schema 1", &blaze_tier::record::MAGIC)
+}
+
+/// Only a committed local mapping can substitute its admission proof for
+/// the inner digest. Public and fleet records use the raw wire reader.
+fn local_code_extent<D: Driver>(
+    lent: &Lent<D, StoreAlloc>, ptr: CasKey, target: CasKey,
+) -> Result<Option<blaze_cas::plain::extent::CodeExtent<'_>>, LentError> {
+    let blaze_cas::plain::CommittedLend::Found(record) = lent.get_committed(&target)? else {
+        return Ok(None);
+    };
+    if record.namespace != Namespace::LOCAL {
+        return Ok(None);
+    }
+    let Some(extent) = lent.get_extent(target).map_err(extent_failure)? else { return Ok(None) };
+    let verified = extent.verified_bytes();
+    let spec = verified.spec();
+    if spec.family != ExtentFamily::CodeRecord || spec.logical != ptr.0 || spec.schema != code_schema()
+        || spec.key().map_err(extent_failure)? != target
+    {
+        return Ok(None);
+    }
+    verified.code_record().map(Some).map_err(extent_failure)
+}
+
+fn extent_failure(error: ExtentError) -> LentError {
+    let doing = "accessing an optimized code extent";
+    let what = match error {
+        ExtentError::Lent(why) => return why,
+        ExtentError::Store(why) => return LentError::Store { doing, why },
+        ExtentError::Snapshot(why) => {
+            std::eprintln!("blaze: unexpected snapshot failure while {doing}: {why}");
+            "unexpected snapshot failure on a lent code extent"
+        }
+        ExtentError::Misaligned => "misaligned optimized code extent",
+        ExtentError::InvalidSpec => "invalid optimized code extent specification",
+        ExtentError::DigestMismatch => "optimized code extent digest mismatch",
+        ExtentError::LengthOverflow => "oversized optimized code extent",
+        ExtentError::CorruptEnvelope => "corrupt optimized code extent envelope",
+        ExtentError::Conflict => "optimized code extent conflicts with an existing record",
+    };
+    LentError::Store { doing, why: blaze_keyed::store::StoreError::Unfinished { what } }
+}
+
 /// Public code is stored directly at the semantic key. A local pointer also
 /// authenticates the payload digest. A collected target is an ordinary miss.
 pub(super) fn load_opt_cas<'m, D: Driver>(
@@ -460,7 +509,24 @@ pub(super) fn load_opt_cas<'m, D: Driver>(
         Ok(Some(_)) => return Ok(OptLookup::Malformed),
         Ok(None) => return Ok(OptLookup::Miss),
         Err(LentError::PointerTag { .. }) => {
-            let Some(rec) = opt_target(lent, ptr)? else { return Ok(OptLookup::Miss) };
+            let rec = match opt_target(lent, ptr) {
+                Ok(Some(rec)) => rec,
+                Ok(None) => return Ok(OptLookup::Miss),
+                // An extent has its own BLPS tag. Never interpret the envelope as
+                // raw code or infer authentication from that tag alone.
+                Err(LentError::TargetTag { target, .. }) => {
+                    let Some(code) = local_code_extent(lent, ptr, target)? else {
+                        return Ok(OptLookup::Malformed);
+                    };
+                    let Ok(proof) = blaze_cas::admit_code_extent!(code) else { return Ok(OptLookup::Malformed) };
+                    let Ok(view) = read_preverified(proof) else { return Ok(OptLookup::Malformed) };
+                    if !opt_target_matches(isa, view.is_x86_64()) {
+                        return Ok(OptLookup::Malformed);
+                    }
+                    return Ok(OptLookup::Hit((ptr, target, proof)));
+                }
+                Err(why) => return Err(why),
+            };
             let Some(held) = lent.get(&rec)? else { return Ok(OptLookup::Miss) };
             if ContentId::of(OPT_CODE_REC_DOMAIN, held.bytes) != rec.0 {
                 return Ok(OptLookup::Malformed);
@@ -473,7 +539,7 @@ pub(super) fn load_opt_cas<'m, D: Driver>(
     if held.tag != ReservedTag::Code.tag() || !opt_target_matches(isa, view.is_x86_64()) {
         return Ok(OptLookup::Malformed);
     }
-    Ok(OptLookup::Hit((ptr, rec, held.bytes)))
+    Ok(OptLookup::Hit((ptr, rec, view.verified_bytes())))
 }
 
 /// Persists verified opt `CodeRecord` bytes directly at `ptr` in `Namespace::PUBLIC` under
@@ -518,9 +584,49 @@ fn save_local_opt_record<D: Driver>(
         OptPointer::Dependencies => OPT_DEPS_REC_DOMAIN,
         OptPointer::Code | OptPointer::InlinedCode => OPT_CODE_REC_DOMAIN,
     };
-    let rec = CasKey(ContentId::of(domain, bytes));
     let tag = ReservedTag::Code.tag();
-    if let Some(previous) = opt_target(lent, ptr)? {
+    let previous = match opt_target(lent, ptr) {
+        Ok(previous) => previous,
+        Err(mismatch @ LentError::TargetTag { target, .. }) if !matches!(kind, OptPointer::Dependencies) => {
+            let held = local_code_extent(lent, ptr, target)?.ok_or(mismatch)?.bytes();
+            if held != bytes {
+                return Err(LentError::TwoValues {
+                    namespace: Namespace::LOCAL, held_namespace: Namespace::LOCAL,
+                    two: blaze_keyed::store::TwoValues {
+                        key: ptr.0, tag, held_tag: tag, held: blaze_keyed::store::Holder::Committed,
+                        len: Some(bytes.len() as u64), held_len: held.len() as u64,
+                        differs_at: Some(held.iter().zip(bytes).take_while(|(a, b)| a == b).count() as u64),
+                    },
+                });
+            }
+            return Ok((target, false));
+        }
+        Err(why) => return Err(why),
+    };
+    // Keep small records packed. A dedicated mapping costs at least one
+    // alignment unit. Never convert an existing binding behind a reader.
+    if previous.is_none() && !matches!(kind, OptPointer::Dependencies)
+        && bytes.len() as u64 >= STORE_EXTENT_ALIGNMENT
+    {
+        read_record(bytes).map_err(|_| LentError::Store {
+            doing: "validating optimized code before extent admission",
+            why: blaze_keyed::store::StoreError::Checksum { tag, key: ptr.0 },
+        })?;
+        let family = ExtentFamily::CodeRecord;
+        let spec = ExtentSpec {
+            family, logical: ptr.0, schema: code_schema(),
+            extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, bytes),
+        };
+        if lent.staged_segments_len() != 0 {
+            lent.flush_payloads_par(&blaze_cas::plain::Serial)?;
+        }
+        let target = lent.admit_extent(Namespace::LOCAL, spec, bytes).map_err(extent_failure)?.key();
+        let extent_tag = lent.tag_of(&target)?.ok_or(LentError::PointsAtNothing { name: ptr, target })?;
+        lent.point(extent_tag, &ptr, &target)?;
+        return Ok((target, true));
+    }
+    let rec = CasKey(ContentId::of(domain, bytes));
+    if let Some(previous) = previous {
         // Only BZSI is a mutable selector. A repeated code save must agree
         // byte-for-byte with the first, including when the pointer is local.
         if previous == rec || !matches!(kind, OptPointer::Dependencies) {
@@ -605,7 +711,7 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
                 continue;
             }
         };
-        let view = read_record(code_bytes).map_err(|why| ParentError::Decode { symbol, why })?;
+        let view = read_preverified(code_bytes).map_err(|why| ParentError::Decode { symbol, why })?;
         let cold = if run_parent::opt_functions_known(&view, |target| rows.contains_key(&target.0)) {
             None
         } else {
@@ -633,9 +739,10 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
             // Manifest and target order are canonical. Each newly retained
             // group enters this queue once, even across recursive cycles.
             for target in required.iter() {
-                if !rows.contains_key(target)
-                    && let Some(dep) = needs.image_dependency(target)?
-                {
+                if rows.contains_key(target) {
+                    continue;
+                }
+                if let Some(dep) = needs.image_dependency(target)? {
                     rows.insert(*target, dep);
                     with alloc = alloc { pending.push(*target); }
                 }
@@ -650,14 +757,13 @@ pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver
             rows.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0))
         }) && resolve_opt_values_in(lazy, symbol, code_bytes, scratch)? {
             let values: &'f [u8] = if scratch.is_empty() { &[] } else { frame.alloc_slice_copy(scratch.as_slice()) };
-            let record_id = blaze_blake3::hash(code_bytes);
             with alloc = roots.get().1 { roots.push((ptr, rec)); }
             let inlined: &'f [([u8; 32], [u8; 32])] = if selected.is_empty() {
                 &[]
             } else {
                 frame.alloc_slice_copy(selected.as_slice())
             };
-            overrides.insert(symbol, OptOverride { baseline: row, inlined, record_id, code_bytes, values });
+            overrides.insert(symbol, OptOverride::new(row, inlined, code_bytes, values));
         } else {
             lazy.image_sources().0.opt_rejected_target();
         }

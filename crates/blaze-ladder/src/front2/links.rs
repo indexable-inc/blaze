@@ -891,7 +891,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             let mut work = Covariant::new(Vec::new(), alloc);
             with alloc = alloc { work.try_push((item_text, true)) }.map_err(|_| LinksError::Alloc)?;
             while let Some((body, top)) = work.pop() {
-                let nested = blaze_zir::nested::scan(body, alloc);
+                let nested = with alloc = alloc { blaze_zir::nested::scan(body) };
                 if nested.end != NestedEnd::Whole {
                     return Err(self.attr_err(at, "a body whose brackets do not balance: the extern blocks in its blocks are not read"));
                 }
@@ -1728,7 +1728,7 @@ mod tests {
         let member = outline.item(ItemIndex(2));
         let body = cut(gcloud, member.range).unwrap_or_else(|| panic!("entry 2 is outside its text"));
         assert!(body.contains("extern") && !has_extern_word(body), "the bytes `extern` are there, the word is not");
-        assert!(blaze_zir::nested::scan(body, bump.alloc()).writes(), "the body writes a block (its `stringify!` call)");
+        assert!(with alloc = bump.alloc() { blaze_zir::nested::scan(body) }.writes(), "the body writes a block (its `stringify!` call)");
 
         // CONTROL: the same member declaring an extern block needs its key, and names itself.
         let declares: &'static str = std::boxed::Box::leak(gcloud.replace("let name", "extern \"C\" { fn real(); }\nlet name").into_boxed_str());

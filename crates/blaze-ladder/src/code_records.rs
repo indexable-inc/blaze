@@ -827,18 +827,20 @@ fn collect_direct_call_clobbers<'a>(
     let mut inst_call_clobbers = Covariant::new(CapVec::new(), alloc);
     if !callee_clobbers.is_empty() {
         for inst in 0..view.len() {
-            if view.op(inst) == Op::Call
-                && let Some(&extra_at) = view.data.get(inst)
-                && let Ok(extra_idx) = usize::try_from(extra_at)
-                && let Some(&ref_word) = view.extra.get(extra_idx)
-                && let Some(rec) = view.refs.get(blaze_lir::func::RefId(ref_word).index())
-                && blaze_lir::func::RefKind::from_word(rec.kind) == Some(blaze_lir::func::RefKind::Func)
-                && let Ok(pos) = callee_clobbers.binary_search_by_key(&rec.place, |&(p, _)| p)
-                && let Ok(inst_u32) = u32::try_from(inst)
-            {
-                with alloc = alloc {
-                    inst_call_clobbers.push((inst_u32, callee_clobbers[pos].1));
-                }
+            if view.op(inst) != Op::Call {
+                continue;
+            }
+            let Some(&extra_at) = view.data.get(inst) else { continue };
+            let Ok(extra_idx) = usize::try_from(extra_at) else { continue };
+            let Some(&ref_word) = view.extra.get(extra_idx) else { continue };
+            let Some(rec) = view.refs.get(blaze_lir::func::RefId(ref_word).index()) else { continue };
+            if blaze_lir::func::RefKind::from_word(rec.kind) != Some(blaze_lir::func::RefKind::Func) {
+                continue;
+            }
+            let Ok(pos) = callee_clobbers.binary_search_by_key(&rec.place, |&(p, _)| p) else { continue };
+            let Ok(inst_u32) = u32::try_from(inst) else { continue };
+            with alloc = alloc {
+                inst_call_clobbers.push((inst_u32, callee_clobbers[pos].1));
             }
         }
     }
@@ -1479,6 +1481,14 @@ impl<'b> EntryView<'b> {
     /// Reads `bytes` as an entry: the form, the record (`CodeView::read`), the instructions'
     /// length against its code, and every declared instance.
     pub fn read(bytes: &'b [u8]) -> Result<EntryView<'b>, EntryError> {
+        Self::read_pinned(bytes, None)
+    }
+
+    /// Only the exact nested record can reuse a proof. The enclosing entry's
+    /// framing, declarations, vtables and read list are checked independently.
+    pub fn read_pinned(
+        bytes: &'b [u8], proof: Option<blaze_tier::record::VerifiedRecordBytes<'b>>,
+    ) -> Result<EntryView<'b>, EntryError> {
         let mut c = Cursor { bytes, at: 0 };
         if c.take(8, "magic")? != ENTRY_MAGIC {
             return Err(EntryError::Magic);
@@ -1489,7 +1499,12 @@ impl<'b> EntryView<'b> {
         }
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
-        let record = read_record(c.take(len, "record")?).map_err(EntryError::Record)?;
+        let nested = c.take(len, "record")?;
+        let record = match proof {
+            Some(verified) if core::ptr::eq(verified.bytes(), nested) => blaze_tier::record::read_preverified(verified),
+            Some(_) => Err(FormError::Digest),
+            None => read_record(nested),
+        }.map_err(EntryError::Record)?;
         if usize::try_from(insts).unwrap_or(usize::MAX) > record.code().len() {
             return Err(EntryError::Instructions(AddressWord::Instructions {
                 insts,
@@ -1617,6 +1632,11 @@ impl core::error::Error for StoreError {}
 pub trait CodeStore {
     /// The entry under `key`, if any.
     fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, StoreError>;
+    /// Decode the exact bytes returned by `get`. Stores without immutable pins
+    /// always take the full untrusted reader.
+    fn read_entry<'a>(&'a self, _under: CodeKey, bytes: &'a [u8]) -> Result<EntryView<'a>, EntryError> {
+        EntryView::read(bytes)
+    }
     /// Writes `bytes` under `key` once, as a record of `class`; equal bytes again are no write;
     /// different bytes are [`StoreError::TwoValues`].
     fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError>;
@@ -1648,12 +1668,17 @@ pub fn content_key(entry: &[u8]) -> CodeKey {
 /// The entry `key` names: through its pointer when it is one, else the plain entry under it.
 /// A pointer naming no entry is the store's failure, named.
 pub fn entry_of(store: &dyn CodeStore, key: CodeKey) -> Result<Option<&[u8]>, StoreError> {
+    Ok(entry_under(store, key)?.map(|(_, bytes)| bytes))
+}
+
+/// Preserve the resolved key for proof lookup even when the selector moves.
+pub fn entry_under(store: &dyn CodeStore, key: CodeKey) -> Result<Option<(CodeKey, &[u8])>, StoreError> {
     match store.pointed(key)? {
         Some(content) => match store.get(content)? {
-            Some(bytes) => Ok(Some(bytes)),
+            Some(bytes) => Ok(Some((content, bytes))),
             None => Err(StoreError::Failed { key, what: "a code key's pointer names a content key with no entry" }),
         },
-        None => store.get(key),
+        None => Ok(store.get(key)?.map(|bytes| (key, bytes))),
     }
 }
 
@@ -1944,6 +1969,11 @@ mod entry_tests {
 
         let getter = make_getter_entry(x64_isa, alloc).expect("x86-64 TLS getter entry must emit");
         let getter_view = EntryView::read(getter.as_slice()).expect("x86-64 TLS getter entry must decode");
+        let proof = getter_view.record.verified_bytes();
+        let reopened = EntryView::read_pinned(getter.as_slice(), Some(proof)).expect("same record reopens");
+        assert!(core::ptr::eq(reopened.record.bytes(), proof.bytes()));
+        assert!(EntryView::read_pinned(&getter.as_slice()[..getter.len() - 1], Some(proof)).is_err(),
+            "a nested proof cannot certify a truncated entry trailer");
         assert!(getter_view.record.bytes().starts_with(b"bzcode10"), "x86-64 entry must embed bzcode10");
         assert!(getter_view.record.is_x86_64(), "x86-64 bzcode10 record must set FLAG_X86_64");
         assert!(!getter_view.record.code().is_empty());
@@ -1951,6 +1981,10 @@ mod entry_tests {
 
         let ender = make_ender_entry(x64_isa, alloc).expect("x86-64 TLS ender entry must emit");
         let ender_view = EntryView::read(ender.as_slice()).expect("x86-64 TLS ender entry must decode");
+        assert!(matches!(
+            EntryView::read_pinned(ender.as_slice(), Some(proof)),
+            Err(super::EntryError::Record(super::FormError::Digest))
+        ), "a verified getter cannot be rebound to an ender");
         assert!(ender_view.record.is_x86_64(), "x86-64 ender bzcode10 record must set FLAG_X86_64");
         assert!(!ender_view.record.code().is_empty());
         assert!(ender_view.no_address_word().is_ok());

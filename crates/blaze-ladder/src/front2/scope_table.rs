@@ -328,11 +328,12 @@ pub(super) fn written<'n, S: super::source::NamesSource<'n>>(
         && segments.len() == 1
         && ns == crate::resolve::Ns::Type
         && target.kind == crate::resolve::Kind::Module
-        && let Some(&first) = segments.first()
-        && let Some(def) = blaze_scope::builtin_type(first)
-        && let Some(blaze_scope::Builtin::Named(name)) = blaze_scope::builtin_of(def.key)
     {
-        return Ok(Some(crate::resolve::Target { key: def.key, kind: crate::resolve::Kind::Builtin(name), consumed: 1 }));
+        if let Some(def) = segments.first().and_then(|first| blaze_scope::builtin_type(first)) {
+            if let Some(blaze_scope::Builtin::Named(name)) = blaze_scope::builtin_of(def.key) {
+                return Ok(Some(crate::resolve::Target { key: def.key, kind: crate::resolve::Kind::Builtin(name), consumed: 1 }));
+            }
+        }
     }
     Ok(Some(target))
 }
@@ -536,10 +537,9 @@ pub(super) struct HandBlocks<'a> {
 
 /// Owned counterpart of [`HandBlocks`] returned by `Locals::body_block_modules`.
 pub enum OwnedHandBlocks<'a> {
-    /// Keep the names library's buffer directly. Copying it into a second vector
-    /// would retain both allocations for the lifetime of each body's bump frame.
+    /// Module keys in the names library's block order.
     Library {
-        modules: blaze_own::AVec<'a, Option<LibKey>>,
+        modules: Covariant<'a, Vec<Option<LibKey>>>,
         head_module: Option<LibKey>,
     },
     /// Synthetic constants map their blocks and direct calls to the enclosing item.
@@ -552,7 +552,17 @@ pub enum OwnedHandBlocks<'a> {
 impl<'a> OwnedHandBlocks<'a> {
     /// Import the names library's block keys once, before any scope lookups.
     pub(super) fn library(krate: CrateItemKey, body: LibKey, nested: &Nested<'_>, alloc: Alloc<'a>) -> Self {
-        let modules = blaze_scope::blocks::block_modules(krate, body, nested, alloc);
+        // Only nested items and statement calls can introduce a block module.
+        // Keep the block ordinals but avoid the library's scratch tables when both are absent.
+        let modules = with alloc = alloc {
+            let keys = if nested.items.is_empty() && nested.calls.is_empty() {
+                Vec::from_elem(None, nested.blocks.len())
+            } else {
+                let keys = blaze_scope::blocks::block_modules(krate, body, nested, alloc);
+                Vec::from_slice(&keys)
+            };
+            Covariant::new(keys, alloc)
+        };
         let head_module = (!nested.head_calls.is_empty()).then(|| blaze_scope::blocks::head_call_module(krate, body));
         Self::Library { modules, head_module }
     }
@@ -613,7 +623,8 @@ pub(super) fn expanded<'a, E: ExpansionTexts + ?Sized>(
             None => None,
         },
     };
-    let modules: Covariant<'a, Vec<Option<LibKey>>> = if let Some(k) = call && blocks.ordinals.iter().any(Option::is_some) {
+    let written = call.filter(|_| blocks.ordinals.iter().any(Option::is_some));
+    let modules: Covariant<'a, Vec<Option<LibKey>>> = if let Some(k) = written {
         let block_count = blocks.nested.blocks.len();
         let mut modules = Covariant::new(with alloc = alloc { Vec::with_capacity(block_count) }, alloc);
         with alloc = alloc { modules.resize(block_count, None) };

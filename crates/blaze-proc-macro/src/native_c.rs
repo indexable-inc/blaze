@@ -34,14 +34,14 @@ use core::time::Duration;
 use std::io::Read as _;
 
 use blaze_build_script::c_tasks::{Area, CCompiler, Compile, CompilerKind, Compiled, ERROR_LINES, FactError, FileRef, GuestRoots, Lang, Refused, StoreFailed, Today};
-use blaze_build_script::guarded::GuardedString;
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_build_script::outputs::{FileLimits, Outputs};
 use blaze_build_script::toolchain::{self, Sysroot};
 use blaze_core::lock::Lock;
 use blaze_core::wait::Deadline;
 use blaze_ids::ContentId;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::{Guarded, Scratch, guard};
 use blaze_roots::{Digest, Mount, RelPath, Root, RootId, RootKind, Roots, Seen};
@@ -270,7 +270,7 @@ impl Area for FileArea<'_> {
         Ok(file)
     }
 
-    fn read(&self, file: FileRef, into: &mut AVec<'_, u8>) -> Result<(), StoreFailed> {
+    fn read(&self, file: FileRef, into: &mut CapVec<u8>) -> Result<(), StoreFailed> using alloc: Alloc<'_> {
         let mut at = [0u8; PATH_MOST];
         let at = self.path(&file.sha256, "", &mut at)?;
         let mut opened = std::fs::File::open(at).map_err(|_| StoreFailed)?;
@@ -358,7 +358,7 @@ impl RootFiles for CFiles<'_> {
         })
     }
 
-    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut AVec<'_, u8>) -> Result<(), Fault> {
+    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut CapVec<u8>) -> Result<(), Fault> using alloc: Alloc<'_> {
         let refused = |code: u16| Fault::Files(FilesError { op: FilesOp::ReadOutput, root: self.out.root, code });
         let mut buf = [0u8; PATH_MOST];
         let host = join(&mut buf, &[self.out.folder, "/", path.as_str()]).ok_or(refused(TOO_LONG))?;
@@ -787,7 +787,7 @@ impl ShelfClang<'_> {
     /// status and first lines), else the guest paths `report` named (none for
     /// `ReportSpec::WholeRoots`). The spec starts no program (`helpers` empty): each run is ONE
     /// driver job, run in clang's own process ([`jobs_of`]).
-    fn run_clang<'a>(&self, args: &[&str], roots: Roots<'_>, mounts: &[Mount<'_>], files: &CFiles<'_>, report: ReportSpec<'_>) -> Result<Result<AVec<'a, AString<'a>>, Compiled<'a>>, Refused<'a>> using alloc: Alloc<'a> {
+    fn run_clang<'a>(&self, args: &[&str], roots: Roots<'_>, mounts: &[Mount<'_>], files: &CFiles<'_>, report: ReportSpec<'_>) -> Result<Result<GuardedVec<'a, GuardedString<'a>>, Compiled<'a>>, Refused<'a>> using alloc: Alloc<'a> {
         let env = blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV;
         let spec = HermeticSpec::new(HermeticOpts {
             program: Program::Stored { name: "clang", digest: Digest(self.shelf.digest), path: self.clang },
@@ -833,10 +833,10 @@ impl ShelfClang<'_> {
         }
         // The reads as guest paths; the SDK's and the shelf's are covered by the toolchain's
         // identity in the pre key.
-        let mut reads = Vec::new_in(alloc);
+        let mut reads = GuardedVec::new_in(alloc);
         for entry in ran.reads.checked().entries() {
             let Some(laid) = self.sources.get(entry.root.index()) else { continue };
-            let mut read = String::from_str_in(laid.guest, alloc);
+            let mut read = GuardedString::from_str_in(laid.guest, alloc);
             read.push('/');
             read.push_str(entry.path.as_str());
             reads.push(read);

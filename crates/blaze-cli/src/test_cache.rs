@@ -451,7 +451,10 @@ use blaze_ladder::body_ids::is_synthetic_item_key;
 /// callees/statics/thread-locals, or `PositionRow` source items), proving its `Verdict::Holds`,
 /// emitted code/data, and resolved source positions remain 100% invariant across workspace edits
 /// whenever `closed_crates_digest` stands (rules 21, 30, 74).
-pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>) -> bool {
+pub(crate) fn is_closed_verified_entry(
+    tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>,
+    proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+) -> bool {
     if !is_synthetic_item_key(tabled) && !is_closed_item(tabled, ids) {
         return false;
     }
@@ -511,7 +514,7 @@ pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8
     {
         return false;
     }
-    let Ok(view) = EntryView::read(entry) else {
+    let Ok(view) = EntryView::read_pinned(entry, proof) else {
         return false;
     };
     for idx in 0..view.record.position_slots() {
@@ -621,9 +624,10 @@ impl VerifiedCache {
         name: &[u8],
         entry: &[u8],
         ids: &RunIds<'_>,
+        proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
     ) {
         let pair = (key.0.0, under.0.0);
-        let inserted = if is_closed_verified_entry(tabled, name, entry, ids) {
+        let inserted = if is_closed_verified_entry(tabled, name, entry, ids, proof) {
             self.closed.insert(pair)
         } else {
             self.workspace.insert(pair)
@@ -646,7 +650,7 @@ impl VerifiedCache {
         alloc: Alloc<'_>,
     ) {
         if let Some(ik) = instance_key(symbol, tabled, name, ids, builder, &builder.producer, alloc) {
-            self.record_verified(ik, under, tabled, name, entry, ids);
+            self.record_verified(ik, under, tabled, name, entry, ids, None);
         }
     }
 

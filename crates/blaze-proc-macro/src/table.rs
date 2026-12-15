@@ -345,7 +345,6 @@ fn dense_produced<'a>(atoms: &Atoms<'_>, list: &[u8], answer: &[u8], edition: Ed
         _ => Corrupt("tokens that do not fit a stream"),
     })?;
     let mut out = with alloc = alloc { super::new_produced(tokens, reads) };
-    out.origins.reserve(count as usize);
     for _ in 0..runs {
         let (len, tag, first, stride) = run_of(&mut c)?;
         if len as usize > count as usize - out.origins.len() {

@@ -175,16 +175,15 @@ macro_rules! format_in {
     };
 }
 
-/// `format!` into the arena given first: `frame_format!(arena, "{name}-{n}")` is a
-/// [`FrameString<'a>`](crate::FrameString) for an `arena: Arena<'a>` (or `&Arena<'a>`), the
-/// unmanaged form of `format_in!` (`.into_str()` when it is finished). The whole text in one
-/// call: `blaze_text::text_in_arena` when the parts are `Put` writes instead of `Display`.
+/// `frame_format!(arena, "{name}-{n}")` writes into a new
+/// [`FrameStringIdx<'a, u32>`](crate::FrameStringIdx). Call `.into_str()` to
+/// borrow the finished text for the lifetime of the arena.
 #[macro_export]
 macro_rules! frame_format {
     ($arena:expr, $($arg:tt)*) => {{
         // A coercion site: `&Arena` as it is, `&&Arena` by auto-deref.
         let arena: &$crate::Arena<'_> = &$arena;
-        $crate::frame_string::frame_format(arena, ::core::format_args!($($arg)*))
+        $crate::indexed_string::frame_format(arena, ::core::format_args!($($arg)*))
     }};
 }
 
@@ -450,133 +449,19 @@ macro_rules! utf8_buffer_methods {
 // Both branded strings delegate growth and allocation diagnostics to their
 // byte vectors. Appending a complete UTF-8 slice reserves before writing.
 macro_rules! branded_string_methods {
-    ($vec:ident, $arg:ident: $brand:ty) => {
-        /// Creates an empty string without allocating.
-        #[inline]
-        pub const fn new() -> Self {
-            Self { bytes: $vec::new() }
-        }
-
-        /// Creates an empty string with room for at least `capacity` bytes.
-        #[inline]
-        pub fn try_with_capacity_in<A: Allocator>(
-            $arg: &$brand,
-            capacity: usize,
-        ) -> Result<Self, AllocFailure> {
-            Ok(Self { bytes: $vec::try_with_capacity_in($arg, capacity)? })
-        }
-
-        /// [`Self::try_with_capacity_in`], panicking with [`AllocFailure`] on refusal.
-        #[inline]
-        #[track_caller]
-        pub fn with_capacity_in<A: Allocator>($arg: &$brand, capacity: usize) -> Self {
-            Self { bytes: $vec::with_capacity_in($arg, capacity) }
-        }
-
-        /// Copies `text`, returning [`AllocFailure`] on overflow or refusal.
-        #[inline]
-        pub fn try_from_str_in<A: Allocator>(
-            $arg: &$brand,
-            text: &str,
-        ) -> Result<Self, AllocFailure> {
-            Ok(Self { bytes: $vec::try_from_slice_in($arg, text.as_bytes())? })
-        }
-
-        /// [`Self::try_from_str_in`], panicking with [`AllocFailure`] on refusal.
-        #[inline]
-        #[track_caller]
-        pub fn from_str_in<A: Allocator>($arg: &$brand, text: &str) -> Self {
-            Self { bytes: $vec::from_slice_in($arg, text.as_bytes()) }
-        }
-
-        /// Length in the native index width `I`.
-        #[inline]
-        pub fn len_idx(&self) -> I {
-            self.bytes.len_idx()
-        }
-
-        /// Allocated capacity in the native index width `I`.
-        #[inline]
-        pub fn cap_idx(&self) -> I {
-            self.bytes.cap_idx()
-        }
-
-        /// Reserves room for at least `additional` more bytes (amortized doubling).
-        #[inline]
-        pub fn try_reserve<A: Allocator>(
-            &mut self,
-            $arg: &$brand,
-            additional: usize,
-        ) -> Result<(), AllocFailure> {
-            self.bytes.try_reserve($arg, additional)
-        }
-
-        /// [`Self::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    ($arg:ident: $brand:ty) => {
+        /// Reserves room for `additional` more bytes, panicking on overflow or refusal.
         #[inline]
         #[track_caller]
         pub fn reserve<A: Allocator>(&mut self, $arg: &$brand, additional: usize) {
             self.bytes.reserve($arg, additional);
         }
 
-        /// Reserves room for at least `additional` more bytes without exponential over-allocation.
-        #[inline]
-        pub fn try_reserve_exact<A: Allocator>(
-            &mut self,
-            $arg: &$brand,
-            additional: usize,
-        ) -> Result<(), AllocFailure> {
-            self.bytes.try_reserve_exact($arg, additional)
-        }
-
-        /// [`Self::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
-        #[inline]
-        #[track_caller]
-        pub fn reserve_exact<A: Allocator>(&mut self, $arg: &$brand, additional: usize) {
-            self.bytes.reserve_exact($arg, additional);
-        }
-
-        /// Appends `text` to `self`, leaving `self` unchanged if allocation fails.
-        #[inline]
-        pub fn try_push_str<A: Allocator>(
-            &mut self,
-            $arg: &$brand,
-            text: &str,
-        ) -> Result<(), AllocFailure> {
-            self.bytes.try_extend_from_slice($arg, text.as_bytes())
-        }
-
-        /// Appends `text` to `self`; panics with [`AllocFailure`] on overflow or OOM.
+        /// Appends `text` to `self`, panicking on overflow or refusal.
         #[inline]
         #[track_caller]
         pub fn push_str<A: Allocator>(&mut self, $arg: &$brand, text: &str) {
             self.bytes.extend_from_slice($arg, text.as_bytes());
-        }
-
-        /// Appends a single Unicode scalar `ch` to `self`, leaving `self` unchanged on OOM.
-        #[inline]
-        pub fn try_push<A: Allocator>(
-            &mut self,
-            $arg: &$brand,
-            ch: char,
-        ) -> Result<(), AllocFailure> {
-            let mut buf = [0u8; 4];
-            self.try_push_str($arg, ch.encode_utf8(&mut buf))
-        }
-
-        /// Appends a single Unicode scalar `ch` to `self`; panics with [`AllocFailure`] on OOM.
-        #[inline]
-        #[track_caller]
-        pub fn push<A: Allocator>(&mut self, $arg: &$brand, ch: char) {
-            let mut buf = [0u8; 4];
-            self.push_str($arg, ch.encode_utf8(&mut buf));
-        }
-
-        /// Removes and returns the last character, or `None` if empty.
-        #[inline]
-        pub fn pop(&mut self) -> Option<char> {
-            let ch = self.as_str().chars().next_back()?;
-            self.bytes.truncate(self.len() - ch.len_utf8());
-            Some(ch)
         }
     };
 }

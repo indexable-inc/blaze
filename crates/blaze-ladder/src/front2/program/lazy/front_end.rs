@@ -478,7 +478,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             abi: self.rows.cols.abis()[i],
             symbol: self.rows.str(self.rows.cols.symbols()[i]),
             export: self.rows.cols.exports()[i].map(|s| self.rows.str(s)),
-            body: self.live_of(i).map(|l| (&l.made.typeck, &l.lits.texts)),
+            body: self.live_of(i).map(|l| (&*l.made.typeck, &l.lits.texts)),
             const_fn: false,
             condition: false,
         }

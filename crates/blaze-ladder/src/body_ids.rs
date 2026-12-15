@@ -1042,7 +1042,7 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
         let tag = *name.get(at).ok_or(NameError::Truncated { at })?;
         // (the payload's bytes, whether it starts with an item's key)
         let (payload, keyed) = match tag {
-            0 | 1 | 5 | 6 | 7 | 10 | 11 | 15 | 16 | 26 => (0, false),
+            0 | 1 | 5 | 6 | 7 | 10 | 11 | 15 | 16 | 26 | 27 => (0, false),
             2 | 3 | 4 | 8 | 9 | 21 => (1, false),
             12 | 13 | 17 | 19 | 24 => (16, true),
             14 => (16, false),
@@ -1161,6 +1161,13 @@ impl<'a> DeclaredList<'a> {
 
 /// How an entry's bytes say what it declares: one path for a found entry and a made one.
 pub trait Form {
+    /// Only the canonical code form has a nested bzcode record. Custom forms
+    /// keep their own declaration and read-list decoders.
+    fn code_entry<'e>(
+        &self, _store: &'e dyn CodeStore, _under: CodeKey, _entry: &'e [u8],
+    ) -> Result<Option<EntryView<'e>>, EntryError> {
+        Ok(None)
+    }
     /// Appends each instance `entry` declares to `out`, in the entry's order.
     fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError>;
     /// The rows of `entry`'s read list (code_reads.rs): a found entry with any is taken only
@@ -1178,6 +1185,15 @@ pub trait Form {
 pub struct EntryForm;
 
 impl Form for EntryForm {
+    fn code_entry<'e>(
+        &self, store: &'e dyn CodeStore, under: CodeKey, entry: &'e [u8],
+    ) -> Result<Option<EntryView<'e>>, EntryError> {
+        if entry.starts_with(&crate::code_records::ENTRY_MAGIC) {
+            return store.read_entry(under, entry).map(Some);
+        }
+        Ok(None)
+    }
+
     fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
         if entry.starts_with(&STATIC_ENTRY_MAGIC[..]) {
             let view = StaticEntryView::read(entry)?;
@@ -1204,17 +1220,7 @@ impl Form for EntryForm {
             view.each_thread_local(|item| out.push_thread_local(item));
             return Ok(());
         }
-        let view = EntryView::read(entry)?;
-        view.each_declared(
-            |d| {
-                out.push(d.tabled, d.name);
-                Ok(())
-            },
-            |e| e,
-        )?;
-        view.each_static(|item| out.push_static(item));
-        view.each_thread_local(|item| out.push_thread_local(item));
-        Ok(())
+        EntryView::read(entry)?.append_declared(out)
     }
 
     /// A code entry's (or `BLZLRS01` LIR-only stub's) read-list rows; a static's entry carries
@@ -1227,6 +1233,21 @@ impl Form for EntryForm {
             return Ok(LirStubView::read(entry)?.reads_count());
         }
         Ok(EntryView::read(entry)?.reads_count())
+    }
+}
+
+impl EntryView<'_> {
+    pub fn append_declared(&self, out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+        self.each_declared(
+            |d| {
+                out.push(d.tabled, d.name);
+                Ok(())
+            },
+            |e| e,
+        )?;
+        self.each_static(|item| out.push_static(item));
+        self.each_thread_local(|item| out.push_thread_local(item));
+        Ok(())
     }
 }
 
@@ -1273,6 +1294,13 @@ pub trait Make {
     /// within a single checked snapshot without re-evaluating read lists. Defaults to [`Make::verify`].
     fn verify_keyed(&mut self, _key: CodeKey, _under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8]) -> Result<Option<Verdict>, Self::Error> {
         self.verify(tabled, name, entry)
+    }
+    /// A nested record proof can skip its digest, never the read-list check.
+    fn verify_pinned(
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8],
+        _proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<Verdict>, Self::Error> {
+        self.verify_keyed(key, under, tabled, name, entry)
     }
 }
 
@@ -2139,7 +2167,7 @@ impl<'a> Walk<'a> {
 
     /// Steps a `How::Waiting` row whose content key `key` was already verified for today's run
     /// (e.g. a placed `TodayGroup` or boot-image overlay row, Rule 74 `verify-once`): reads ONLY
-    /// the entry's declared edges from `Walk::found(store, key)` and expands them into `self` with
+    /// the entry's declared edges from `entry_under(store, key)` and expands them into `self` with
     /// **zero** key recomputation and **zero** `Make::verify` calls.
     ///
     /// If `key` is absent from `store` (a CAS cache miss, e.g. evicted under disk-cap GC), increments
@@ -2165,13 +2193,16 @@ impl<'a> Walk<'a> {
             Some(How::Waiting) | None => {}
         }
         let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
-        let Some((under, bytes)) = Walk::found(store, key).map_err(WalkError::Store)? else {
+        let Some((under, bytes)) = crate::code_records::entry_under(store, key).map_err(WalkError::Store)? else {
             self.placed_evictions = self.placed_evictions.saturating_add(1);
             return Ok(PlacedStep::Evicted { key });
         };
         scratch.declared.clear();
-        form.declared(bytes, &mut scratch.declared)
-            .map_err(|why| WalkError::Entry { tabled, found: true, why })?;
+        let malformed = |why| WalkError::Entry { tabled, found: true, why };
+        match form.code_entry(store, under, bytes).map_err(malformed)? {
+            Some(view) => view.append_declared(&mut scratch.declared),
+            None => form.declared(bytes, &mut scratch.declared),
+        }.map_err(malformed)?;
         let stepped = Stepped::Found(under);
         self.reach_declared(row, stepped, most, &scratch.declared)?;
         Ok(PlacedStep::Stepped(stepped))
@@ -2352,18 +2383,6 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// The entry `key` names and the key its bytes are under: its pointer's content key, or
-    /// `key` itself when it holds a plain entry (code_records.rs `entry_of`, which this is with
-    /// the content key kept). A pointer to no entry is the store's failure, named.
-    fn found(store: &dyn CodeStore, key: CodeKey) -> Result<Option<(CodeKey, &[u8])>, StoreError> {
-        let under = store.pointed(key)?.unwrap_or(key);
-        match store.get(under)? {
-            Some(bytes) => Ok(Some((under, bytes))),
-            None if under != key => Err(StoreError::Failed { key, what: "a code key's pointer names a content key with no entry" }),
-            None => Ok(None),
-        }
-    }
-
     /// `pending`'s row, when this walk began it for that fn and it is being made.
     fn begun<E>(&self, pending: &Pending) -> Result<usize, WalkError<E>> {
         let row = pending.row();
@@ -2454,13 +2473,23 @@ impl<'a> Walk<'a> {
         // Found: through the key's pointer to its content key (a key of an older walk may hold
         // its entry itself), and taken only when its read list holds today (the module doc,
         // "The read list"). A list that moved: made again, as a missing entry is.
-        if let Ok(key) = keyed
-            && let Some((under, bytes)) = Walk::found(&*store, key).map_err(WalkError::Store)?
-        {
-            let rows = form.reads(bytes).map_err(|why| WalkError::Entry { tabled, found: true, why })?;
+        let found = match keyed {
+            Ok(key) => crate::code_records::entry_under(&*store, key).map_err(WalkError::Store)?
+                .map(|(under, bytes)| (key, under, bytes)),
+            Err(_) => None,
+        };
+        if let Some((key, under, bytes)) = found {
+            let malformed = |why| WalkError::Entry { tabled, found: true, why };
+            let decoded = form.code_entry(store, under, bytes).map_err(malformed)?;
+            let rows = match decoded {
+                Some(view) => view.reads_count(),
+                None => form.reads(bytes).map_err(malformed)?,
+            };
             let holds = match rows {
                 0 => true,
-                rows => match verify.verify_keyed(key, under, tabled, name.as_slice(), bytes).map_err(|why| WalkError::Verify { tabled, why })? {
+                rows => match verify.verify_pinned(
+                    key, under, tabled, name.as_slice(), bytes, decoded.map(|view| view.record.verified_bytes()),
+                ).map_err(|why| WalkError::Verify { tabled, why })? {
                     None => return Err(WalkError::Unverified { tabled, rows }),
                     Some(Verdict::Holds) => {
                         self.verified += 1;
@@ -2476,7 +2505,10 @@ impl<'a> Walk<'a> {
                 },
             };
             if holds {
-                form.declared(bytes, declared).map_err(|why| WalkError::Entry { tabled, found: true, why })?;
+                match decoded {
+                    Some(view) => view.append_declared(declared),
+                    None => form.declared(bytes, declared),
+                }.map_err(malformed)?;
                 let stepped = Stepped::Found(under);
                 self.reach_declared(row, stepped, most, declared)?;
                 return Ok(Began::Stepped(stepped));

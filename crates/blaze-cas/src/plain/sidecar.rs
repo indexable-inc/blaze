@@ -29,7 +29,9 @@ use super::verified::IndexProbe;
 
 pub(crate) const SIDECAR_ALLOC: Kept = Kept(MemTag::Store);
 pub(crate) const MAGIC: [u8; 4] = *b"BLPR";
-pub(crate) const VERSION: u32 = 1;
+// v1 used BLAKE3 for both Ribbon and PtrHash. Stop the scan before
+// admitting any such frame. The unindexed tail schedules a rewrite.
+pub(crate) const VERSION: u32 = 2;
 pub(crate) const RECORD_HEADER: usize = 64;
 pub(crate) const FLAG_HAS_ROWS: u32 = 1;
 pub(crate) const FLAG_SEALED_ACCEL: u32 = 2;
@@ -299,6 +301,9 @@ impl SidecarRef {
             return false;
         }
         let Some(parts) = self.parts(record) else { return false };
+        if !parts.ribbon.matches_sidecar(parts.count) {
+            return false;
+        }
         if !parts.hash.is_empty() {
             return PtrHashRef::from_bytes(parts.hash)
                 .is_some_and(|view| view.len() == parts.count)
@@ -429,8 +434,7 @@ impl SealedAccel<'_> {
     }
 
     /// Probes the segment index using PtrHash / RE-PGM / sorted lookup when the caller has
-    /// already verified `self.may_contain(&key.0.0) == true`, avoiding a duplicate BLAKE3
-    /// Ribbon hash and GF(2) parity evaluation on every hit.
+    /// already verified `self.may_contain(&key.0.0) == true`, avoiding a second Ribbon probe.
     pub(crate) fn probe_segment_checked(self, run: &[u8], key: &Key) -> IndexProbe {
         if self.count != run.len() / ENTRY {
             return IndexProbe::Sorted(format::find(run, &key.0));
@@ -445,7 +449,10 @@ impl SealedAccel<'_> {
             else {
                 return IndexProbe::Sorted(format::find(run, &key.0));
             };
-            return IndexProbe::Perfect((format::key_at(run, row) == key.0).then_some(row));
+            if format::key_at(run, row) == key.0 {
+                return IndexProbe::Perfect(Some(row));
+            }
+            return IndexProbe::Sorted(format::find(run, &key.0));
         }
         match RePgmView::from_verified_bytes(self.learned) {
             Ok(learned) => {
@@ -459,9 +466,9 @@ impl SealedAccel<'_> {
                 else {
                     return IndexProbe::Sorted(format::find(run, &key.0));
                 };
-                return IndexProbe::Learned(
-                    format::find(rows, &key.0).map(|row| row + window.start),
-                );
+                if let Some(row) = format::find(rows, &key.0) {
+                    return IndexProbe::Learned(Some(row + window.start));
+                }
             }
             Err(
                 crate::re_pgm::Error::InvalidHeader
@@ -916,6 +923,54 @@ mod tests {
     use blaze_keyed::kind::Namespace;
 
     #[test]
+    fn incompatible_accelerators_cannot_hide_sorted_members() {
+        let mut run = Vec::new_in(SIDECAR_ALLOC);
+        for i in 0..256u64 {
+            run.extend_from_slice(&i.to_be_bytes());
+            run.resize(run.len() + ENTRY - 8, 0);
+        }
+        let digest = ContentId::of("sidecar fallback test", &run);
+        let key = Key(format::key_at(&run, 64));
+        let mut record = SidecarBuilder::build_sealed_from_run(&run, &digest);
+        let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
+        assert!(layout.valid(&record));
+        let hash = RECORD_HEADER + layout.ribbon_len;
+        let rows = hash + layout.ptrhash_len;
+        let end = layout.raw_len().unwrap();
+        assert_eq!(end - rows, 256 * 4);
+        // A stale but in-bounds permutation still passes structural checks.
+        record[rows..end].rotate_left(4);
+        let crc = record_crc(&record, end);
+        record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+        let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
+        assert!(layout.valid(&record));
+        assert!(matches!(probe_segment(layout.parts(&record), &run, &key), IndexProbe::Sorted(Some(64))));
+
+        // A model for a disjoint run of the same size predicts an empty window.
+        let model = RePgm::build_by(256, |i| 256 + i as u64, 8, SIDECAR_ALLOC).unwrap();
+        let mut accel = layout.parts(&record).unwrap();
+        accel.hash = &[];
+        accel.rows = &[];
+        accel.learned = model.as_bytes();
+        assert!(matches!(accel.probe_segment(&run, &key), IndexProbe::Sorted(Some(64))));
+
+        for tag in [0, 0x80] {
+            record[hash + 7] = tag;
+            let crc = record_crc(&record, end);
+            record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+            let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
+            assert!(!layout.valid(&record));
+        }
+
+        let mut empty = SidecarBuilder::build_ribbon_from_run(&[], &digest);
+        empty[40..44].copy_from_slice(&256u32.to_le_bytes());
+        let crc = record_crc(&empty, RECORD_HEADER + 5);
+        empty[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+        let (_, layout) = SidecarRef::parse(&empty, 0, 0).unwrap();
+        assert!(!layout.valid(&empty));
+    }
+
+    #[test]
     fn mapped_records_keep_the_latest_live_frame_and_detect_a_torn_tail() {
         let mut run = Vec::new_in(SIDECAR_ALLOC);
         for i in 0..128u64 {
@@ -955,6 +1010,35 @@ mod tests {
             probe_segment(index.accel(&seg, false), &run, &key),
             IndexProbe::Learned(Some(64))
         ));
+
+        // A CRC-valid v1 frame must never reach either admission path, even
+        // if its payload would decode as v2. Check the raw width guard too.
+        for (version, width) in [(1u32, 8), (1, 0xc8), (2, 8), (2, 0x88)] {
+            let mut old = SidecarBuilder::build_ribbon_from_run(&run, &digest);
+            old[4..8].copy_from_slice(&version.to_le_bytes());
+            old[RECORD_HEADER + 4] = width;
+            let end = RECORD_HEADER + read_u32(&old, 44).unwrap() as usize;
+            // Zero planes solve every homogeneous system, including v1.
+            old[RECORD_HEADER + 5..end].fill(0);
+            let crc = record_crc(&old, end);
+            old[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+            let mut reopened = SidecarIndex::new();
+            reopened.set_mapping(Mapping::copy(&old));
+            reopened.index_manifest(&[seg], &[]);
+            assert_eq!(reopened.has_torn_tail(), version == 1);
+            assert!(reopened.may_contain(&seg, &key.0.0, false));
+            assert!(reopened.accel(&seg, false).is_none());
+            let mut owned = SidecarIndex::new();
+            owned.insert_owned(old, |_| true);
+            assert!(!owned.has(&seg));
+            for row in 0..128 {
+                let member = Key(format::key_at(&run, row));
+                assert!(matches!(
+                    probe_segment(reopened.accel(&seg, false), &run, &member),
+                    IndexProbe::Sorted(Some(found)) if found == row
+                ));
+            }
+        }
 
         let mut bytes = SidecarBuilder::build_ribbon_from_run(&run, &digest);
         let later = bytes.len();

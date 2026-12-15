@@ -59,6 +59,27 @@ fn lthash_incremental_matches_recompute() {
 }
 
 #[test]
+fn ribbon_round_trip_is_deterministic_at_block_boundaries() {
+    let alloc = crate::plain::test_root();
+    let keys: Vec<_> = (0..65_536).map(key).collect();
+    for width in [Width::Eight, Width::Ten] {
+        for n in [0, 1, 7, 61, 62, 63, 125, 126, 1024, keys.len()] {
+            let members = &keys[..n];
+            let filter = RibbonFilter::build(members, width, &alloc).unwrap();
+            let again = RibbonFilter::build(members, width, &alloc).unwrap();
+            assert_eq!(filter.as_bytes(), again.as_bytes());
+            let view = RibbonFilterRef::from_bytes(filter.as_bytes()).unwrap();
+            assert!(members.iter().all(|key| view.may_contain(key)));
+            let mut legacy = filter.as_bytes().to_vec();
+            for tag in [0, 0x80] {
+                legacy[4] = tag | width as u8;
+                assert!(RibbonFilterRef::from_bytes(&legacy).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn ribbon_size_and_false_positive_rate() {
     let alloc = crate::plain::test_root();
     let keys: Vec<_> = (0..10_000).map(key).collect();
@@ -110,6 +131,7 @@ fn ptrhash_remap_decodes_across_u16_boundary() {
         let remap = 8 + buckets;
         let mut bytes = vec![0; remap + count as usize / 50 * width];
         bytes[..4].copy_from_slice(&count.to_le_bytes());
+        bytes[7] = 0xc0;
         bytes[remap..remap + width].copy_from_slice(&(count - 1).to_le_bytes()[..width]);
         assert!(PtrHashRef::from_bytes(&bytes).is_some());
         assert!(PtrHashRef::from_bytes(&bytes[..bytes.len() - 1]).is_none());
@@ -130,6 +152,9 @@ fn ptrhash_round_trip_is_bijective() {
         let mapped = mmap("ptrhash", hash.as_bytes());
         assert!(PtrHashRef::from_bytes(&mapped.bytes()[..mapped.bytes().len() - 1]).is_none());
         let view = PtrHashRef::from_bytes(mapped.bytes()).expect("borrow mapped PtrHash bytes");
+        let mut legacy = hash.as_bytes().to_vec();
+        legacy[7] = 0;
+        assert!(PtrHashRef::from_bytes(&legacy).is_none());
         if n == 1000 {
             let mut corrupt = mapped.bytes().to_vec();
             let end = corrupt.len();

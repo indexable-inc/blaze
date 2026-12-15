@@ -18,14 +18,14 @@ use std::{path::Path, sync::Arc};
 use blaze_build_script::{
     Env,
     fact_shim::{PROGRAMS, program_name},
+    guarded::{GuardedString, GuardedVec},
     key::RunLimits,
     probe::Table,
     probe_check::{Cause, CheckerId, Checked, ProbeAnswer, ProbeChecker, Question},
     toolchain::{CInputs, Shelf},
 };
 use blaze_ids::ContentId;
-use blaze_build_script::guarded::GuardedString;
-use blaze_own::{Alloc, Heap, String, Vec};
+use blaze_own::{Alloc, Heap};
 use blaze_proc_macro::{
     native_facts::{self, IMAGE_SUBJECT, ProbeRpcServer, ShimRun},
     native_script::{NativeScript, run_script},
@@ -113,7 +113,7 @@ fn run_once(name: &str, pins: Option<&FactPins>) -> Run {
     let shim = native_facts::place_shim(&work, &exe).unwrap_or_else(|e| panic!("{e}"));
     let facts: ShimRun = native_facts::prepare(&shim, &work, "k", pins, alloc).unwrap_or_else(|e| panic!("{e}"));
 
-    let mut vars = Vec::new_in(alloc);
+    let mut vars = GuardedVec::new_in(alloc);
     let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
     vars.push(pair("OUT_DIR", "/target/debug/build/n7-0/out"));
@@ -300,27 +300,27 @@ impl ProbeChecker for TestProbeChecker {
                     if c.bootstrap == Some("-1") {
                         ProbeAnswer::Checked(Checked {
                             errors: 1,
-                            first: Some(String::from_str_in(
+                            first: Some(GuardedString::from_str_in(
                                 "error[E0554]: `#![feature]` may not be used on the stable release channel",
                                 alloc,
                             )),
-                            env_read: Vec::new_in(alloc),
+                            env_read: GuardedVec::new_in(alloc),
                         })
                     } else {
                         ProbeAnswer::Checked(Checked {
                             errors: 0,
                             first: None,
-                            env_read: Vec::new_in(alloc),
+                            env_read: GuardedVec::new_in(alloc),
                         })
                     }
                 } else {
                     ProbeAnswer::Unknown(Cause::Incomplete {
-                        item: String::from_str_in("unknown_incomplete_probe", alloc),
-                        why: String::from_str_in("planted unknown probe", alloc),
+                        item: GuardedString::from_str_in("unknown_incomplete_probe", alloc),
+                        why: GuardedString::from_str_in("planted unknown probe", alloc),
                     })
                 }
             }
-            Question::Print(_) => ProbeAnswer::Printed(String::from_str_in("target_arch=\"aarch64\"\nunix\n", alloc)),
+            Question::Print(_) => ProbeAnswer::Printed(GuardedString::from_str_in("target_arch=\"aarch64\"\nunix\n", alloc)),
         }
     }
 }
@@ -351,7 +351,7 @@ fn run_probe_case(
         ProbeRpcServer::start(&facts, PROBE_HOST, p, Duration::from_secs(30)).unwrap_or_else(|e| panic!("{e}"))
     });
 
-    let mut vars = Vec::new_in(alloc);
+    let mut vars = GuardedVec::new_in(alloc);
     let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
     vars.push(pair("OUT_DIR", "/target/debug/build/anyhow-0/out"));

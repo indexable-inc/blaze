@@ -238,8 +238,7 @@ pub fn program_image<'a>(
     platform: Platform,
     producer: &'a ProducerId<Native>,
     seed: FixedState,
-    // blaze_export's native_dylib and native_so writers append directly into this owner.
-    out: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    out: &mut Vec<u8>,
     bump: Bump<'a>,
 ) -> Result<NativeSummary, NativeError<'a>> {
     let natives = as_natives(crates, bump.alloc())?;

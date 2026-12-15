@@ -2729,9 +2729,7 @@ mod linux_sysroot_tests {
             fs_root: &fs_root,
             deadline: core::time::Duration::from_secs(60),
         };
-        let mut args = blaze_own::Vec::new_in(alloc);
-        args.push("-O2");
-        args.push("-g");
+        let args = blaze_build_script::guarded::GuardedVec::from_slice_in(&["-O2", "-g"], alloc);
         let unit = Compile {
             request: 0,
             state: 0,
@@ -2740,7 +2738,7 @@ mod linux_sysroot_tests {
             source: "/package/src/test.c",
             output: "/out/test.o",
             args,
-            searched: blaze_own::Vec::new_in(alloc),
+            searched: blaze_build_script::guarded::GuardedVec::new_in(alloc),
         };
         let compiled = compiler.compile(&unit, alloc).expect("compile must not be refused by Landlock");
         let Compiled::Made { object, reads } = compiled else {
@@ -2750,10 +2748,13 @@ mod linux_sysroot_tests {
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].as_str(), "/package/src/test.c");
 
-        let mut obj_bytes = blaze_own::Vec::new_in(alloc);
-        FileArea { folder: area_real.to_str().expect("utf8") }
-            .read(object, &mut obj_bytes)
-            .expect("read stored object");
+        let obj_bytes = with alloc = alloc {
+            let mut bytes = crate::guarded::Scratch::new();
+            FileArea { folder: area_real.to_str().expect("utf8") }
+                .read(object, &mut bytes)
+                .expect("read stored object");
+            bytes
+        };
         assert!(
             !obj_bytes.windows(owned.sdk.len()).any(|w| w == owned.sdk.as_bytes()),
             "host sysroot path `{}` leaked into compiled object",

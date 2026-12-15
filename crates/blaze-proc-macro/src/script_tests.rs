@@ -89,7 +89,7 @@ fn checkout(name: &str, files: &[(&str, &str)]) -> (PathBuf, Tree) {
 fn ask(tree: &Tree, folder: &str, args: &[&str]) -> (Result<(i32, String), git::Refused>, Vec<Read>) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut reads = Vec::new();
-    let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, alloc), alloc);
+    let answered = with alloc = alloc { git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, alloc)) };
     (answered.map(|answer| (answer.code, answer.stdout.as_str().to_owned())), reads)
 }
 
@@ -109,16 +109,32 @@ fn git_view_never_passes_through_a_linked_folder() {
     assert_eq!(view.stat("inner/last").map(|stat| stat.kind), Some(git::FileKind::Symlink));
     assert!(view.stat("link/secret").is_none());
     assert!(view.stat("inner/../link/secret").is_none());
-    let mut names = blaze_own::Vec::new_in(alloc);
-    view.list("link", alloc, &mut names);
-    assert!(names.is_empty());
-    view.list("inner", alloc, &mut names);
-    assert!(names.iter().map(|name| name.as_str()).eq(["f", "last"]));
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    assert!(!view.read_range("link/secret", 0, 7, &mut bytes));
-    assert!(!view.read_range("inner/last", 0, 7, &mut bytes));
-    assert!(view.read_range("inner/f", 0, 6, &mut bytes));
-    assert_eq!(&bytes[..], b"inside");
+    with alloc = alloc {
+        let mut names = crate::guarded::Scratch::new();
+        view.list("link", &mut names);
+        assert!(names.is_empty());
+        view.list("inner", &mut names);
+        assert!(names.iter().map(|name| name.as_str()).eq(["f", "last"]));
+        let mut bytes = crate::guarded::Scratch::new();
+        assert!(!view.read_range("link/secret", 0, 7, &mut bytes));
+        assert!(!view.read_range("inner/last", 0, 7, &mut bytes));
+        assert!(view.read_range("inner/f", 0, 6, &mut bytes));
+        assert_eq!(&bytes[..], b"inside");
+    }
+}
+
+#[test]
+fn streaming_git_answer_matches_the_record_encoding() {
+    with alloc = blaze_own::testing::heap().alloc() {
+        let answer = git::Answer {
+            code: -1,
+            stdout: blaze_build_script::guarded::GuardedString::from_str("file\0name"),
+            stderr: "failure\n",
+        };
+        let mut bytes = crate::guarded::Scratch::new();
+        answer.digest_bytes(&mut bytes);
+        assert_eq!(crate::script_sandbox::answer_digest(&answer), crate::script_sandbox::file_answer(&bytes));
+    }
 }
 
 fn read_of<'r>(reads: &'r [Read], path: &str) -> Option<&'r Read> {
@@ -193,7 +209,7 @@ fn no_repository_is_gits_own_answer() {
     let alloc = blaze_own::testing::heap().alloc();
     let full = |tree: &Tree, folder: &str, args: &[&str]| {
         let mut reads = Vec::new();
-        let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, alloc), alloc);
+        let answered = with alloc = alloc { git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, alloc)) };
         let answer = answered.unwrap_or_else(|why| panic!("git {args:?} in {folder:?}: {why}"));
         (answer.code, answer.stdout.as_str().to_owned(), answer.stderr, reads)
     };

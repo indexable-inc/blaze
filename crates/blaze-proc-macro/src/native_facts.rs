@@ -702,10 +702,10 @@ mod rustc_probe_tests {
     use super::{IMAGE_SUBJECT, LOG_FILE, PROBES_FILE, prepare_with_probes, reads};
     use blaze_build_script::{
         fact_shim::{self, Reply},
+        guarded::{GuardedString, GuardedVec},
         probe::{Row, Table},
     };
     use blaze_ids::ContentId;
-    use blaze_own::{String, Vec};
 
     #[test]
     fn prepare_with_probes_writes_table_and_reads_accepts_rustc_probe_entries() {
@@ -732,7 +732,7 @@ mod rustc_probe_tests {
         .expect("prepare_with_probes");
 
         let encoded = std::fs::read(format!("{}/{PROBES_FILE}", run.folder)).expect("read probes");
-        let (host, decoded) = fact_shim::decode_probes(&encoded, alloc).expect("decode probes");
+        let (host, decoded) = with alloc = alloc { fact_shim::decode_probes(&encoded).expect("decode probes") };
         assert_eq!(host, "aarch64-unknown-linux-gnu");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].key, ContentId([0xab; 32]));
@@ -740,13 +740,13 @@ mod rustc_probe_tests {
 
         // Append an answered `rustc-probe\n...` log entry and verify `reads` records the shim
         // image witness without failing `NotAFact`.
-        let mut entry = Vec::new_in(alloc);
+        let mut entry = GuardedVec::new_in(alloc);
         let reply = Reply {
             code: 0,
-            stdout: String::new_in(alloc),
-            stderr: String::new_in(alloc),
+            stdout: GuardedString::new_in(alloc),
+            stderr: GuardedString::new_in(alloc),
             answered: true,
-            subject: String::from_str_in("rustc-probe\nababababababababababababababababababababababababababababababab", alloc),
+            subject: GuardedString::from_str_in("rustc-probe\nababababababababababababababababababababababababababababababab", alloc),
         };
         fact_shim::log_entry(&reply, &mut entry);
         std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).expect("write log");
@@ -771,7 +771,7 @@ mod rustc_probe_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
         // `cargo metadata` is refused honestly with exit 127 and recorded in `asked.refused`.
-        let mut meta_log = Vec::new_in(alloc);
+        let mut meta_log = GuardedVec::new_in(alloc);
         let refused_meta = fact_shim::ask(
             "/run/bin/cargo",
             &["metadata", "--all-features", "--format-version", "1"],
@@ -823,21 +823,21 @@ mod rustc_probe_tests {
                         assert_eq!(c.target, HOST);
                         assert!(c.line.cfgs.iter().any(|cfg| *cfg == "anyhow_build_probe"));
                         if c.source == NIGHTLY {
-                            ProbeAnswer::Checked(Checked { errors: 0, first: None, env_read: Vec::new_in(alloc) })
+                            ProbeAnswer::Checked(Checked { errors: 0, first: None, env_read: GuardedVec::new_in(alloc) })
                         } else if c.source == REJECTED {
                             ProbeAnswer::Checked(Checked {
                                 errors: 1,
-                                first: Some(String::from_str_in("error[E0308]: mismatched types", alloc)),
-                                env_read: Vec::new_in(alloc),
+                                first: Some(GuardedString::from_str_in("error[E0308]: mismatched types", alloc)),
+                                env_read: GuardedVec::new_in(alloc),
                             })
                         } else {
                             ProbeAnswer::Unknown(Cause::Incomplete {
-                                item: String::from_str_in("probe_unknown", alloc),
-                                why: String::from_str_in("planted unknown", alloc),
+                                item: GuardedString::from_str_in("probe_unknown", alloc),
+                                why: GuardedString::from_str_in("planted unknown", alloc),
                             })
                         }
                     }
-                    Question::Print(_) => ProbeAnswer::Printed(String::from_str_in("unix\n", alloc)),
+                    Question::Print(_) => ProbeAnswer::Printed(GuardedString::from_str_in("unix\n", alloc)),
                 }
             }
         }
@@ -910,7 +910,7 @@ mod rustc_probe_tests {
         assert_eq!((r4.code, r4.answered, r4.stdout.as_str()), (0, true, "unix\n"));
 
         // 5. Log answered entries and verify `reads_with_rpc` admits cleanly.
-        let mut log_bytes = Vec::new_in(alloc);
+        let mut log_bytes = GuardedVec::new_in(alloc);
         for reply in [&r1, &r2, &r3, &r4] {
             fact_shim::log_entry(reply, &mut log_bytes);
         }

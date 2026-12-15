@@ -10,7 +10,7 @@ use blaze_code::datum::{Datum, DatumView, Place};
 use blaze_hash::{FixedState, KeyHash, Map, MapOpts, SipKey};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::Alloc;
-use blaze_own::cap::{Box as CapBox, Vec as CapVec};
+use blaze_own::cap::{Box as CapBox, String as CapString, Vec as CapVec};
 use blaze_swiss::{Ctrl, DEAD, find, find_or_vacant, live_tag};
 
 #[derive(Clone, Copy)]
@@ -23,10 +23,17 @@ impl KeyHash<u64> for SipU64 {
     }
 }
 
-/// Exercise `blaze_own::cap::Vec<u64>` (dynamic growth across multiple reallocs)
-/// and `blaze_own::cap::Box<u64>` backed by a caller-provided `Alloc`.
-/// Frees both owners through their DropGuard cleanup.
+/// Exercise string and vector growth and box ownership under the same caller-provided
+/// allocator. The C harness checks that all three owners release their backing slabs.
 pub fn exercise_own_cap_vec_box() -> u64 using alloc: Alloc<'_> {
+    let mut text = CapString::new();
+    text.push_str("blaze");
+    text.push_str("-own");
+    let valid = text.as_str() == "blaze-own";
+    text.free();
+    if !valid {
+        return 2;
+    }
     let mut v: CapVec<u64> = CapVec::new();
     let mut i: u64 = 0;
     while i < 64 {

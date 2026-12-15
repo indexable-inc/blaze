@@ -26,7 +26,7 @@ fn libusb_probe(pins: &FactPins, alloc: blaze_own::Alloc<'_>) -> Read {
     assert_eq!(reply.code, 1, "the sandbox serves an empty pkg-config database");
     assert!(reply.stdout.as_str().is_empty());
     assert!(reply.stderr.as_str().contains("Package 'libusb-1.0', required by 'virtual:world', not found"));
-    let subject = facts::subject(&fact, alloc);
+    let subject = with alloc = alloc { facts::subject(&fact) };
     assert_eq!(subject.as_str(), SUBJECT, "the full argument vector names the observation");
 
     // Encode the reply the guest saw, independently of the replay reader.
@@ -101,7 +101,7 @@ fn cc_version_read(pins: &FactPins, alloc: blaze_own::Alloc<'_>) -> Read {
     let fact = facts::question("cc", &["--version"]).expect("`cc --version` is a derived fact");
     let reply = facts::answer(&fact, &pins.as_pins(), alloc).expect("the pins answer it");
     assert_eq!(reply.stdout.as_str(), pins.clang_version_text.as_str());
-    let subject = facts::subject(&fact, alloc);
+    let subject = with alloc = alloc { facts::subject(&fact) };
     assert_eq!(subject.as_str(), CC_VERSION);
     // The reply the guest saw, encoded independently of the replay reader (as `libusb_probe`).
     let mut bytes = reply.code.to_le_bytes().to_vec();

@@ -102,7 +102,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
         Jobserver::new(JobserverOpts { work: &work, workers, id: 1 }).unwrap_or_else(|e| panic!("{e}"))
     });
 
-    let mut vars = blaze_own::Vec::new_in(alloc);
+    let mut vars = GuardedVec::new_in(alloc);
     let pair = |n: &str, v: &str| (GuardedString::from_str_in(n, alloc), GuardedString::from_str_in(v, alloc));
     vars.push(pair(CHILD, "1"));
     vars.push(pair("CARGO_MANIFEST_DIR", "/package"));
@@ -279,7 +279,7 @@ fn cert_scenario<'a>(
     };
     let mut shown_pkg = GuardedString::from_str("/workspace/");
     shown_pkg.push_str(pkg_rel);
-    let mut vars = blaze_own::Vec::new_in(alloc);
+    let mut vars = GuardedVec::new_in(alloc);
     for &(k, v) in &[
         (CERT_MODE, mode),
         ("CARGO_MANIFEST_DIR", shown_pkg.as_str()),

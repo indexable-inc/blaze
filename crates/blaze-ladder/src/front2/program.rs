@@ -2204,7 +2204,7 @@ impl FrontEnd for Front2Program<'_> {
             abi: f.abi,
             symbol: &f.symbol,
             export: f.export.as_deref(),
-            body: f.body.as_ref().map(|b| (&b.typeck, &f.lits.texts)),
+            body: f.body.as_ref().map(|b| (&*b.typeck, &f.lits.texts)),
             const_fn: false,
             condition: false,
         }

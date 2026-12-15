@@ -533,7 +533,8 @@ impl Bodies {
             }
         } else {
             let mut tys = PortableTys::new_in(alloc);
-            match to_typeck(view, ItemKey(0), &mut tys, &mut Unresolved, alloc) {
+            let converted = with alloc = alloc { to_typeck(view, ItemKey(0), &mut tys, &mut Unresolved) };
+            match converted {
                 Ok(_) => {
                     self.clean[from] += 1;
                     return;

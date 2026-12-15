@@ -73,20 +73,52 @@ pub(crate) const SUITE_MOST_KEPT: usize = 1 << 30;
 /// Default per-ask timeout for [`MultiSuiteConfig`] (Rule 18).
 pub(crate) const SUITE_CODE_WAIT: Duration = Duration::from_secs(180);
 
-/// Consume every task even on failure. Record each failed join in the trace so
-/// a primary compilation or relay error can retain precedence during cleanup.
+/// stderr can be closed during shutdown. Preserve the primary failure even
+/// then, and leave a trace for both the failed task and the refused report.
+fn report_join(cx: &Cx, what: &'static str, err: &TaskError) {
+    use std::io::Write;
+    cx.event(what);
+    cx.event(err.task);
+    if writeln!(std::io::stderr().lock(), "blaze: {what}: {err}").is_err() {
+        cx.event("code_pool: could not write join failure to stderr");
+    }
+}
+
+/// Consume every task even on failure. Return the first error and report
+/// additional failures that cannot be returned through this single result.
 fn join_workers(tasks: &mut Scratch<'_, Task<'_, ()>>, ending: &Cx) -> Result<(), TaskError> {
     let mut joined = Ok(());
     while let Some(task) = tasks.pop() {
-        if let Err(err) = task.join(ending) {
-            ending.event("code_pool: worker join failed");
-            ending.event(err.task);
+        // Child panics are TaskErrors. Isolate failures in the join itself
+        // too, so one failed wait cannot skip later tasks or unwind Drop.
+        let name = task.name();
+        let outcome = match bstd::task::isolate(ending, |cx| task.join(cx)) {
+            Ok(result) => result,
+            Err(panic) => Err(TaskError { scope: ending.name(), task: name, why: panic.into_why() }),
+        };
+        if let Err(err) = outcome {
             if joined.is_ok() {
+                ending.event("code_pool: worker join failed");
+                ending.event(err.task);
                 joined = Err(err);
+            } else {
+                report_join(ending, "code_pool: additional worker join failed", &err);
             }
         }
     }
     joined
+}
+
+/// An early return can bypass explicit shutdown. Once the channels are
+/// closed, consume each remaining linear task, even during unwinding.
+fn join_on_drop(tasks: &mut Scratch<'_, Task<'_, ()>>, cx: &Cx, clock: PoolClock<'_>) {
+    if tasks.is_empty() {
+        return;
+    }
+    let ending = cx.until(clock.deadline_after(WALK_END_WAIT));
+    if let Err(err) = join_workers(tasks, &ending) {
+        report_join(cx, "code_pool: worker join failed during drop", &err);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +331,7 @@ impl BatchWalkDriver {
                             host: &H|
              -> Result<(), H::Error> {
                 let row = job.row;
-                let by = cx.until(pool_clock.deadline_after(config.hand_wait));
+                let by = scope.cx().until(pool_clock.deadline_after(config.hand_wait));
                 let sending = by.span("blaze code_pool: dispatch walk job");
                 let closed = match inboxes.get(worker) {
                     Some(ch) => ch.send(&sending, job).is_err(),
@@ -376,12 +408,14 @@ impl BatchWalkDriver {
                         || scheduler.in_flight() >= max_in_flight
                         || scheduler.queued() >= max_queued)
                 {
-                    if cx.check().is_err() {
+                    // A failed child cancels only its scope. It cannot send
+                    // a completion to release its in-flight slot.
+                    if scope.cx().check().is_err() {
                         return Err(host.infra_error(format_args!(
                             "code_pool walk cancelled while waiting for workers"
                         )));
                     }
-                    let slice_cx = cx.until(pool_clock.deadline_after(config.recv_slice));
+                    let slice_cx = scope.cx().until(pool_clock.deadline_after(config.recv_slice));
                     match done_ch.recv(&slice_cx) {
                         Ok(done) => {
                             scheduler.on_complete(done.worker);
@@ -416,14 +450,25 @@ impl BatchWalkDriver {
         let ending = cx.until(pool_clock.deadline_after(config.end_wait));
         let workers = join_workers(&mut tasks, &ending);
         drop(tasks);
-        let scoped = scope.join(&ending);
-        if scoped.is_err() {
-            ending.event("code_pool: walk scope join failed");
+        let shutdown = match (workers, scope.join(&ending)) {
+            (joined, Ok(())) => joined,
+            (Ok(()), Err(scope)) => Err(scope),
+            (Err(worker), Err(scope)) => {
+                // A failed child can also be the scope's first failure.
+                if scope != worker {
+                    report_join(&ending, "code_pool: walk scope join failed", &scope);
+                }
+                Err(worker)
+            }
+        };
+        match (run_res, shutdown) {
+            (result, Ok(())) => result,
+            (Ok(()), Err(err)) => Err(host.infra_error(format_args!("code_pool walk shutdown failed: {err}"))),
+            (Err(primary), Err(err)) => {
+                report_join(&ending, "code_pool: walk shutdown also failed", &err);
+                Err(primary)
+            }
         }
-        run_res?;
-        workers.and(scoped).map_err(|err| {
-            host.infra_error(format_args!("code_pool walk shutdown failed: {err}"))
-        })
     }
 }
 
@@ -674,6 +719,7 @@ pub(crate) struct TieredJitPool<'s, 'n, 't, G, B> {
 impl<G, B> Drop for TieredJitPool<'_, '_, '_, G, B> {
     fn drop(&mut self) {
         self.channels.close();
+        join_on_drop(&mut self.tasks, self.cx, self.clock);
     }
 }
 
@@ -1074,6 +1120,7 @@ pub(crate) struct CachedLirTierPool<'s, 't> {
 impl Drop for CachedLirTierPool<'_, '_> {
     fn drop(&mut self) {
         self.channels.close();
+        join_on_drop(&mut self.tasks, self.cx, self.clock);
     }
 }
 
@@ -1352,6 +1399,7 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
 impl Drop for MultiSuitePool<'_, '_> {
     fn drop(&mut self) {
         self.channels.close();
+        join_on_drop(&mut self.tasks, self.cx, self.clock);
     }
 }
 
@@ -1474,10 +1522,10 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
             .borrow_mut()
             .answer(child, |reply| with(producer, reply))
             .map_err(MultiSuiteError::Relay)?;
-        if answered.is_some()
-            && let Some(slot) = self.child_key.borrow_mut().get_mut(child.0)
-        {
-            *slot = None;
+        if answered.is_some() {
+            if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
+                *slot = None;
+            }
         }
         Ok(answered)
     }
@@ -1522,10 +1570,10 @@ impl Drop for SuiteAsker<'_, '_, '_> {
         if let Some(slot) = self.pool.child_key.borrow_mut().get_mut(self.child.0) {
             *slot = None;
         }
-        if let Err(fault) = self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child)
-            && self.pool.fault.get().is_none()
-        {
-            self.pool.fault.set(Some(fault));
+        if let Err(fault) = self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child) {
+            if self.pool.fault.get().is_none() {
+                self.pool.fault.set(Some(fault));
+            }
         }
     }
 }
@@ -1618,8 +1666,8 @@ impl MultiSuiteDriver {
             Err(err) => {
                 channels.close();
                 let ending = cx.until(clock.deadline_after(INTERACTIVE_HAND_WAIT));
-                if join_workers(&mut tasks, &ending).is_err() {
-                    ending.event("code_pool: multi-suite cleanup failed after relay initialization error");
+                if let Err(join) = join_workers(&mut tasks, &ending) {
+                    report_join(&ending, "code_pool: multi-suite cleanup failed after relay initialization error", &join);
                 }
                 return Err(MultiSuiteError::Relay(err));
             }

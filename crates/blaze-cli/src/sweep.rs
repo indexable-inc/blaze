@@ -3137,7 +3137,7 @@ mod tests {
     fn sweep_c_probe_reply_validates_selectively_through_home_dir() {
         use blaze_build_script::c_tasks_probe::{ProbeAnswer, ProbeKey, canonical_reply_digest, encode_answer};
         use blaze_build_script::facts::cc_probe_subject;
-        use blaze_own::String as OwnString;
+        use blaze_build_script::guarded::GuardedString;
 
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -3151,12 +3151,12 @@ mod tests {
 
         let key_a = ProbeKey(ContentId([0x11; 32]));
         let key_b = ProbeKey(ContentId([0x22; 32]));
-        let ans_a = ProbeAnswer { code: 0, stdout: OwnString::new_in(alloc), stderr: OwnString::new_in(alloc) };
-        let ans_b = ProbeAnswer { code: 0, stdout: OwnString::from_str_in("ok", alloc), stderr: OwnString::new_in(alloc) };
-        let mut enc_a = blaze_own::Vec::new_in(alloc);
-        encode_answer(&ans_a, &mut enc_a);
-        let mut enc_b = blaze_own::Vec::new_in(alloc);
-        encode_answer(&ans_b, &mut enc_b);
+        let ans_a = ProbeAnswer { code: 0, stdout: GuardedString::new_in(alloc), stderr: GuardedString::new_in(alloc) };
+        let ans_b = ProbeAnswer { code: 0, stdout: GuardedString::from_str_in("ok", alloc), stderr: GuardedString::new_in(alloc) };
+        let mut enc_a = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc { encode_answer(&ans_a, &mut enc_a); }
+        let mut enc_b = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc { encode_answer(&ans_b, &mut enc_b); }
         blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_a, enc_a.as_slice()).expect("put A");
         blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_b, enc_b.as_slice()).expect("put B");
 
@@ -3164,11 +3164,11 @@ mod tests {
         let active_pin = blaze_proc_macro::probe_clang::active_clang_pin(crate::graph::TRIPLE).unwrap_or([0x55u8; 32]);
         let active_sdk = blaze_build_script::facts::sdk_id_digest("");
         let stale_sdk = blaze_build_script::facts::sdk_id_digest("macos-sdk-14.5");
-        let subj_a = cc_probe_subject(&active_answerer, &active_pin, &active_sdk, &key_a, alloc);
-        let subj_b = cc_probe_subject(&active_answerer, &active_pin, &active_sdk, &key_b, alloc);
+        let subj_a = with alloc = alloc { cc_probe_subject(&active_answerer, &active_pin, &active_sdk, &key_a) };
+        let subj_b = with alloc = alloc { cc_probe_subject(&active_answerer, &active_pin, &active_sdk, &key_b) };
         let stale_pin = [0x99u8; 32];
-        let subj_stale = cc_probe_subject(&active_answerer, &stale_pin, &active_sdk, &key_b, alloc);
-        let subj_stale_sdk = cc_probe_subject(&active_answerer, &active_pin, &stale_sdk, &key_b, alloc);
+        let subj_stale = with alloc = alloc { cc_probe_subject(&active_answerer, &stale_pin, &active_sdk, &key_b) };
+        let subj_stale_sdk = with alloc = alloc { cc_probe_subject(&active_answerer, &active_pin, &stale_sdk, &key_b) };
         let key_a_hex = subj_a.as_str().rsplit('\n').next().unwrap();
         let key_b_hex = subj_b.as_str().rsplit('\n').next().unwrap();
         let dig_a = canonical_reply_digest(&ans_a);
@@ -3223,9 +3223,9 @@ mod tests {
         }
 
         // Replace ONLY probe A's sealed file with a different answer; probe B stays valid.
-        let ans_a2 = ProbeAnswer { code: 1, stdout: OwnString::new_in(alloc), stderr: OwnString::from_str_in("bad flag", alloc) };
-        let mut enc_a2 = blaze_own::Vec::new_in(alloc);
-        encode_answer(&ans_a2, &mut enc_a2);
+        let ans_a2 = ProbeAnswer { code: 1, stdout: GuardedString::new_in(alloc), stderr: GuardedString::from_str_in("bad flag", alloc) };
+        let mut enc_a2 = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc { encode_answer(&ans_a2, &mut enc_a2); }
         let mut sealed = std::vec::Vec::with_capacity(enc_a2.len() + 32);
         sealed.extend_from_slice(enc_a2.as_slice());
         sealed.extend_from_slice(&ContentId::of("blaze expansion record seal 1", enc_a2.as_slice()).0);

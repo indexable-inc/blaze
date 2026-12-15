@@ -391,7 +391,7 @@ fn set_up<'e, 'w>(
                 sha256,
                 |_| Some(sha256),
             )
-            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str(err.format_message(alloc).as_str(), scratch) })?;
+            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str((with alloc = alloc { err.format_message() }).as_str(), scratch) })?;
             let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
                 home,
                 &verified,
@@ -454,7 +454,7 @@ fn set_up<'e, 'w>(
                 sha256,
                 |_| Some(sha256),
             )
-            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str(err.format_message(alloc).as_str(), scratch) })?;
+            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str((with alloc = alloc { err.format_message() }).as_str(), scratch) })?;
             let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
                 home,
                 &verified,
@@ -599,11 +599,9 @@ impl<'x, 'm, 'a> OnCStore<'x, 'm, 'a> {
 
 impl CStore for OnCStore<'_, '_, '_> {
     // The build-script trait supplies its own growable output buffer.
-    fn get(&mut self, key: ContentId, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<bool, StoreFailed> {
+    fn get(&mut self, key: ContentId, into: &mut blaze_own::cap::Vec<u8>) -> Result<bool, StoreFailed> using alloc: Alloc<'_> {
         into.clear();
-        if let Some(entries) = &self.pending
-            && let Some(bytes) = entries.0.get(&key)
-        {
+        if let Some(bytes) = self.pending.as_ref().and_then(|entries| entries.0.get(&key)) {
             into.extend_from_slice(bytes.as_slice());
             return Ok(true);
         }
@@ -973,16 +971,15 @@ pub(crate) fn built_for<'s, 'm: 's>(
     })?;
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;
     // The built record: the magic, then a `Script` payload (how it ran, the outputs).
-    // Both build-script encoders require the same allocator-bearing buffer.
-    let mut encoded = blaze_own::Vec::new_in(alloc);
-    built.encode(&mut encoded);
-    let body = with alloc = alloc {
+    let (encoded, body) = with alloc = alloc {
+        let mut encoded = Scratch::new();
+        built.encode(&mut encoded);
         let mut body = Scratch::with_capacity(1 + encoded.len());
         body.push(ran as u8);
         body.extend_from_slice(&encoded);
-        body
+        c_tasks_built::encode_built(&body, &mut encoded);
+        (encoded, body)
     };
-    c_tasks_built::encode_built(&body, &mut encoded);
     store.put(&cx, Key(key), &encoded).map_err(|e| {
         let words = kept(scratch, format_args!("the store: {e}"));
         bstd::error::ignored(e, Ignore::BuiltInWords);
@@ -1756,8 +1753,8 @@ mod dep_out_tests {
         for (name, bytes) in files {
             outputs.add_file(name, bytes, FileLimits::DEFAULT, alloc).expect("a small file");
         }
-        let mut record = blaze_own::Vec::new_in(alloc);
-        outputs.encode(&mut record);
+        let mut record = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+        outputs.encode_into(&mut record);
         let mut bytes = std::vec![crate::scripts::RanAs::Native as u8];
         bytes.extend_from_slice(&record);
         std::boxed::Box::leak(bytes.into_boxed_slice())
@@ -2188,8 +2185,8 @@ mod checkout_tests {
             let mut on = OnCStore::new(&mut spy, &cx, Some(cache()), true, alloc);
             on.put(k1, b"obj-v1").expect("buffered put k1");
             on.put(k2, b"archive-v1").expect("buffered put k2");
-            let mut got = blaze_own::Vec::new_in(alloc);
-            assert!(on.get(k1, &mut got).expect("buffered get k1"), "buffered put must be readable during run");
+            let mut got = with alloc = alloc { Scratch::new() };
+            assert!(with alloc = alloc { on.get(k1, &mut got) }.expect("buffered get k1"), "buffered put must be readable during run");
             assert_eq!(got.as_slice(), b"obj-v1");
             // Simulate `pin.verify_unchanged` refusing commit.
             on.discard();
@@ -2214,10 +2211,10 @@ mod checkout_tests {
 
         let mut peer = SpyStore { puts: std::vec::Vec::new() };
         let mut on = OnCStore::new(&mut peer, &cx, Some(cache()), false, alloc);
-        let mut got = blaze_own::Vec::new_in(alloc);
-        assert!(on.get(k1, &mut got).expect("peer cache read"));
+        let mut got = with alloc = alloc { Scratch::new() };
+        assert!(with alloc = alloc { on.get(k1, &mut got) }.expect("peer cache read"));
         assert_eq!(got.as_slice(), b"obj-v2");
-        assert!(on.get(k2, &mut got).expect("peer cache read"));
+        assert!(with alloc = alloc { on.get(k2, &mut got) }.expect("peer cache read"));
         assert_eq!(got.as_slice(), b"archive-v1");
     }
 }

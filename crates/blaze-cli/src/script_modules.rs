@@ -1,6 +1,6 @@
-//! A build script's compiled native host binary (`script.bin`), resolved and self-compiled on
-//! miss by a `MacroModule` task (decision D115 (c); ONE mechanism with proc-macro modules in
-//! `macros.rs`, rule 30).
+//! The engine may answer a dependency-free module with its source identity. The Script
+//! worker then tries BS-FAST through outputs_given with the actual side's environment.
+//! A refusal resumes through this same native module lookup and compilation path.
 //!
 //! - **Hit**: returns a record whose `out` is the module's `bin-sha256` and whose payload is empty.
 //! - **Miss**: self-compiles the `build.rs` crate and its build-dep closure directly to a signed
@@ -35,7 +35,8 @@ const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 5";
 // "8": combines v7's lock-closure files digest with direct native host binaries (`script.bin`,
 // `blaze build-script module native 1`), invalidating pre-native and pre-v7 cached `MacroModule`
 // task records (Rule 21).
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 8";
+// "9": source-first admission and complete Cargo directives for audited patches.
+const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 9";
 const OUT_DOMAIN: &str = "blaze-cli build-script module out 2";
 
 /// The rule a lookup's failure names.
@@ -153,9 +154,18 @@ pub(crate) struct ScriptModule<'w> {
     pub deps: Option<&'w str>,
 }
 
+/// Only the missing module after a source refusal, or a concurrently published
+/// module requiring the omitted shelf, can resume through native admission.
+pub(crate) fn needs_native(error: &blaze_proc_macro::script_unit::UnitScriptError) -> bool {
+    use blaze_proc_macro::{native_unit::NativeUnitError, script_unit::UnitScriptError};
+    matches!(error, UnitScriptError::Native(NativeUnitError::NoModule { .. }))
+        || matches!(error, UnitScriptError::Native(NativeUnitError::Shelf { shelf }) if shelf.is_empty())
+}
+
 /// What one lookup is for: the run's placement and the script unit's exact graph id, package,
 /// version, features, optional path-package `files` digest, and optional build-dependency `deps`
 /// digest.
+#[derive(Clone, Copy)]
 pub(crate) struct Wanted<'w> {
     pub script_unit: blaze_unit_graph::UnitId,
     pub ran_as: RanAs,
@@ -168,6 +178,22 @@ pub(crate) struct Wanted<'w> {
     /// host-unit closure executes dependency build scripts), verified again before publishing
     /// on a cache miss (Rule 21).
     pub expected_probes: Option<crate::native_module_compile::Hex64>,
+}
+
+impl ScriptModule<'_> {
+    pub(crate) fn wanted<'j>(
+        &self, deps: Option<&str>, expected_probes: Option<crate::native_module_compile::Hex64>,
+        jobs: &'j bstd::mem::Frame,
+    ) -> Wanted<'j> {
+        let keep = |text| held_str(text, jobs);
+        let features = jobs.alloc_slice_fill_with(self.features.len(), |i| keep(self.features[i]));
+        Wanted {
+            script_unit: self.script_unit, ran_as: self.ran_as,
+            package: keep(self.package), version: keep(self.version),
+            features, files: self.files.map(keep),
+            deps: deps.map(keep), expected_probes,
+        }
+    }
 }
 
 impl Wanted<'_> {
@@ -200,6 +226,12 @@ pub(crate) fn lookup_digest(
         std::fs::read_to_string(&path).map_err(|error| std::format!("reading {}: {error}", path.display()))
     };
     let identity = read("identity")?;
+    // The upstream index also admits untagged bootstrap modules on a files
+    // miss. Those cannot prove which checkout supplied this script.
+    let mut files = identity.lines().filter_map(|line| line.strip_prefix("files "));
+    if files.next() != wanted.files || files.next().is_some() {
+        return Err(std::format!("{}: wrong or duplicate build-script files identity", record.display()));
+    }
     let mut deps = identity.lines().filter_map(|line| line.strip_prefix("build-deps "));
     let actual = deps.next();
     if deps.next().is_some() {
@@ -211,7 +243,8 @@ pub(crate) fn lookup_digest(
             record.display(), wanted.deps, actual,
         ));
     }
-    Ok(Some(read("bin-sha256")?))
+    crate::native_module_compile::probe_script(&record, &identity)
+        .map_err(|error| std::format!("{error}"))
 }
 
 /// A confirmed miss skips the worker's preliminary files lookup.
@@ -471,7 +504,9 @@ mod tests {
             "blaze-script-modules-producer-test-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&home);
+        if home.try_exists().expect("inspect test home") {
+            std::fs::remove_dir_all(&home).expect("clear previous test home");
+        }
         let modules = home.join(blaze_paths::home::ROOT).join("build-script/modules");
         let host = crate::graph::TRIPLE;
 
@@ -502,7 +537,10 @@ mod tests {
             ),
         )
         .expect("dir_a identity");
-        std::fs::write(dir_a.join("bin-sha256"), "aaaa1111\n").expect("dir_a sha");
+        let binary = b"producer a";
+        let sha = blaze_proc_macro::module::sha256_hex(binary);
+        std::fs::write(dir_a.join("script.bin"), binary).expect("dir_a binary");
+        std::fs::write(dir_a.join("bin-sha256"), &sha).expect("dir_a sha");
 
         let io = Io::simulated(SimWorld::new(3075, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
@@ -544,7 +582,7 @@ mod tests {
         )
         .expect("run prod_a");
         match res_a {
-            Did::Done(made) => assert_eq!(made.out, ContentId::of(OUT_DOMAIN, b"aaaa1111")),
+            Did::Done(made) => assert_eq!(made.out, ContentId::of(OUT_DOMAIN, sha.as_bytes())),
             _ => panic!("expected Did::Done for prod_a"),
         }
 
@@ -607,13 +645,17 @@ mod tests {
         let identity = std::fs::read_to_string(dir_a.join("identity")).expect("identity");
         let tagged = std::format!("{identity}build-deps {}\n", digest.as_str());
         std::fs::write(dir_a.join("identity"), &tagged).expect("tag dependencies");
-        assert_eq!(lookup(&wanted).expect("exact identity").as_deref(), Some("aaaa1111\n"));
+        assert_eq!(lookup(&wanted).expect("exact identity").as_deref(), Some(sha.as_str()));
+        assert!(lookup(&Wanted { files: Some("other"), ..wanted }).is_err(), "untagged checkout");
+        std::fs::write(dir_a.join("script.bin"), b"corrupt").expect("corrupt binary");
+        assert!(lookup(&wanted).is_err(), "mismatched binary");
+        std::fs::write(dir_a.join("script.bin"), binary).expect("restore binary");
         assert!(lookup(&make_wanted()).is_err(), "removed dependencies");
         assert!(lookup(&Wanted { deps: Some("different"), ..make_wanted() }).is_err(), "stale dependencies");
         std::fs::write(dir_a.join("identity"), std::format!("{tagged}build-deps other\n")).expect("duplicate tag");
         assert!(lookup(&wanted).is_err(), "conflicting dependency identities");
 
-        let _ = std::fs::remove_dir_all(&home);
+        std::fs::remove_dir_all(&home).expect("clear test home");
     }
 
     /// Causal regression for Wave 24A `$BLAZE_HOME` isolation (Rule 23, Rule 30):
@@ -717,7 +759,10 @@ mod tests {
         let bhome_dir = blaze_home.join("build-script/modules/bhome-record");
         std::fs::create_dir_all(&bhome_dir).expect("bhome dir");
         std::fs::write(bhome_dir.join("identity"), identity.as_str()).expect("bhome identity");
-        std::fs::write(bhome_dir.join("bin-sha256"), "real_from_blaze_home\n").expect("bhome sha");
+        let binary = b"real_from_blaze_home";
+        let sha = blaze_proc_macro::module::sha256_hex(binary);
+        std::fs::write(bhome_dir.join("script.bin"), binary).expect("bhome binary");
+        std::fs::write(bhome_dir.join("bin-sha256"), &sha).expect("bhome sha");
 
         let hit = run(
             &cx,
@@ -734,7 +779,7 @@ mod tests {
         match hit {
             Did::Done(made) => assert_eq!(
                 made.out,
-                ContentId::of(OUT_DOMAIN, b"real_from_blaze_home"),
+                ContentId::of(OUT_DOMAIN, sha.as_bytes()),
                 "must resolve build-script module from BLAZE_HOME, never HOME/.blaze"
             ),
             _ => panic!("expected Did::Done from BLAZE_HOME"),

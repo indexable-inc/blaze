@@ -44,10 +44,11 @@ use std::{
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_lint::{
+    LintOutput,
     dup::{CloneKind, DuplicateFinding, HealthLimits, find_duplicates, fingerprint_file},
     scan::vocab,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap};
 use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
@@ -182,9 +183,9 @@ fn collect_sources(root: &Path, tests: &Tests) -> Vec<SourceFile> {
     walk_rs_files(&top, &mut vec!["crates".to_owned()], &mut all_paths);
     all_paths.sort();
 
-    if let Some(ref members) = workspace_members
-        && (!members.root.globs.is_empty() || members.apps.as_ref().is_some_and(|a| !a.globs.is_empty()))
-    {
+    if let Some(members) = workspace_members.as_ref().filter(|members| {
+        !members.root.globs.is_empty() || members.apps.as_ref().is_some_and(|a| !a.globs.is_empty())
+    }) {
         all_paths.retain(|parts| {
             if parts.first().map(String::as_str) != Some("crates") || parts.len() < 2 {
                 return true;
@@ -291,7 +292,7 @@ fn vocab_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, BTreeMap<
 }
 
 /// Structural function duplicate hits via `blaze_lint::dup::{fingerprint_file, find_duplicates}`.
-fn duplicates<'a>(files: &[SourceFile], alloc: Alloc<'a>) -> AVec<'a, DuplicateFinding> {
+fn duplicates<'a>(files: &[SourceFile], alloc: Alloc<'a>) -> LintOutput<'a, cap::Vec<DuplicateFinding>> {
     let mut fps = Vec::new();
     for (idx, sf) in files.iter().enumerate() {
         let file_fps = fingerprint_file(idx as u32, &sf.text, HealthLimits::DEFAULT.min_dup_tokens, alloc);
@@ -622,9 +623,8 @@ fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) {
 fn reachable(graph: &BTreeMap<PathBuf, Items>, mut todo: Vec<PathBuf>) -> BTreeSet<PathBuf> {
     let mut seen = BTreeSet::new();
     while let Some(path) = todo.pop() {
-        if let Some(items) = graph.get(&path)
-            && seen.insert(path)
-        {
+        let Some(items) = graph.get(&path) else { continue };
+        if seen.insert(path) {
             for (child, test) in &items.edges {
                 if !test {
                     todo.push(child.clone());
@@ -670,9 +670,9 @@ fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> String {
         let path = PathBuf::from(&file.rel_path);
         if let Ok(src) = path.strip_prefix(dir.join("src")) {
             candidates.insert(path.clone());
-            if autobins && let Ok(bin) = src.strip_prefix("bin")
-                && (bin.components().count() == 1 || (bin.components().count() == 2 && bin.ends_with("main.rs")))
-            {
+            if autobins && src.strip_prefix("bin").is_ok_and(|bin| {
+                bin.components().count() == 1 || (bin.components().count() == 2 && bin.ends_with("main.rs"))
+            }) {
                 roots.insert(path.clone());
             }
         }

@@ -602,7 +602,7 @@ using alloc: Alloc<'_> {
         let tag = r.u8()?;
         let (mut wide, mut name_part, mut ordinal) = (0u128, 0u64, 0u32);
         match tag {
-            0 | 1 | 5 | 6 | 7 | 10 | 11 | 15 | 16 | 26 => {}
+            0 | 1 | 5 | 6 | 7 | 10 | 11 | 15 | 16 | 26 | 27 => {}
             2 | 3 | 4 | 8 | 9 | 21 => wide = u128::from(r.u8()?),
             12 | 13 | 14 | 17 | 19 | 24 => wide = r.u128()?,
             18 => {

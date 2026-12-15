@@ -52,7 +52,7 @@ use blaze_screen::{Answered, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 
-use crate::boot_image::{DatumInput, GroupInput, ImageView, NONE_U32, build_image};
+use crate::boot_image::{DatumInput, GroupInput, ImageView, build_image};
 use crate::code_pool::{CodePool, SerialMaker, SuiteRequest};
 use crate::run_bytes::Sent;
 use crate::run_fault::{Named, Places, SiteShown};
@@ -236,6 +236,13 @@ impl Make for LazyVerifyingMaker<'_, '_> {
         name: &[u8],
         entry: &[u8],
     ) -> Result<Option<Verdict>, Self::Error> {
+        self.verify_pinned(key, under, tabled, name, entry, None)
+    }
+
+    fn verify_pinned(
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8],
+        proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<Verdict>, Self::Error> {
         let pair = (key.0.0, under.0.0);
         if self.verified_closed.contains(&pair) || self.verified_workspace.contains(&pair) {
             return Ok(Some(Verdict::Holds));
@@ -243,9 +250,9 @@ impl Make for LazyVerifyingMaker<'_, '_> {
         let enclosers = self.enclosers;
         let maker = self.ensure_maker()?;
         maker.prepare_local(enclosers.locals(), enclosers.enclosers());
-        let verdict = maker.verify(tabled, name, entry)?;
+        let verdict = maker.verify_pinned(key, under, tabled, name, entry, proof)?;
         if matches!(verdict, Some(Verdict::Holds)) {
-            let inserted = if is_closed_verified_entry(tabled, name, entry, &self.ids) {
+            let inserted = if is_closed_verified_entry(tabled, name, entry, &self.ids, proof) {
                 self.verified_closed.insert(pair)
             } else {
                 self.verified_workspace.insert(pair)
@@ -512,7 +519,7 @@ impl<'h> SuiteCache<'h> {
     }
 
     fn record_verified_entry(&mut self, pair: ([u8; 32], [u8; 32]), tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>) {
-        let inserted = if is_closed_verified_entry(tabled, name, entry, ids) {
+        let inserted = if is_closed_verified_entry(tabled, name, entry, ids, None) {
             self.verified_closed.insert(pair)
         } else {
             self.verified_workspace.insert(pair)
@@ -1248,7 +1255,7 @@ impl<'h> SuiteCache<'h> {
                 let tabled = self.walk.tabled(row);
                 let name_slice = self.walk.name(row);
                 if let Some(ik) = instance_key(CodeSymbol(flight.symbol), tabled, name_slice, ids, self.builder, &self.builder.producer, self.tables) {
-                    let is_closed = is_closed_verified_entry(tabled, name_slice, entry, ids);
+                    let is_closed = is_closed_verified_entry(tabled, name_slice, entry, ids, None);
                     let inserted = if is_closed {
                         self.verified_closed.insert((ik.0.0, under.0.0))
                     } else {
@@ -1302,8 +1309,11 @@ impl<'h> SuiteCache<'h> {
             }
             _ => false,
         };
-        if drop_it && let Some(flight) = self.in_flight.remove(&row) {
-            let _ = self.walk.abandon::<LadderRunError>(flight.pending);
+        if drop_it {
+            let flight = self.in_flight.remove(&row).expect("last waiter owns this in-flight row");
+            if let Err(why) = self.walk.abandon::<LadderRunError>(flight.pending) {
+                std::eprintln!("blaze: abandoning suite row {row} at epoch {epoch} failed: {why}");
+            }
         }
     }
 
@@ -1634,11 +1644,8 @@ impl<'h> SuiteCache<'h> {
         }
         syms.sort_unstable();
         dedup_sorted(&mut syms);
-        if let Some(pos) = syms.iter().position(|&s| s == entry_sym)
-            && pos != 0
-        {
-            syms.swap(0, pos);
-            syms[1..].sort_unstable();
+        if let Ok(pos) = syms.binary_search(&entry_sym) {
+            syms[..=pos].rotate_right(1);
         }
 
         let mut flat_datums = with alloc = scratch { CapScratch::new() };
@@ -1738,7 +1745,7 @@ impl<'h> SuiteCache<'h> {
                 continue;
             }
             with alloc = scratch {
-                group_meta.push((sym, datum_from, flat_datums.len(), names_tls_desc));
+                group_meta.push((sym, entry, datum_from, flat_datums.len(), names_tls_desc, code_view.verified_bytes()));
             }
         }
 
@@ -1747,33 +1754,24 @@ impl<'h> SuiteCache<'h> {
         }
 
         let mut inputs = with alloc = scratch { CapScratch::with_capacity(group_meta.len()) };
-        for &(sym, from, to, names_tls_desc) in group_meta.iter() {
-            let Some(entry) = self.pubs.get(&sym) else {
-                continue;
-            };
-            let datums = flat_datums.get(from..to).unwrap_or(&[]);
+        for &(sym, entry, from, to, names_tls_desc, proof) in group_meta.iter() {
             with alloc = scratch {
                 inputs.push(GroupInput {
                     symbol: sym,
                     record_id: entry.record.0,
-                    code_bytes: entry.bytes.as_slice(),
+                    code_bytes: proof.bytes(),
+                    proof: Some(proof),
                     values: entry.values.as_slice(),
-                    datums,
+                    datums: &flat_datums[from..to],
                     names_tls_desc,
                     slot_flags: 0,
                 });
             }
         }
-        if inputs.is_empty() {
-            return Ok(0);
-        }
-
         let start = out_image.len();
         build_image(head, inputs.as_slice(), geom, false, scratch, out_image)?;
-        let built_slice = out_image.get(start..).unwrap_or(&[]);
-        let view = ImageView::read(built_slice)?;
+        let view = ImageView::read(&out_image[start..])?;
         with alloc = scratch { encode_boot_frontier(&self.walk, &view, out_frontier); }
-        let _ = NONE_U32;
         Ok(inputs.len())
     }
 

@@ -78,8 +78,8 @@ of sites outside test code unless it says tests:
                       around it (blaze-lint's `lock-without-reason`, kept equal by hand); falls to
                       0, then is held there
   stored_alloc_adts   Rule 11 / 73: each non-test `struct`/`enum` in sans-IO code that takes
-                      `<... Allocator ...>` (or `where ... Allocator`) or stores `AVec`/`AString`/
-                      `ABox`/`Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<` fields (excluding
+                      `<... Allocator ...>` (or `where ... Allocator`) or stores allocator aliases,
+                      `Vec<..., A|Alloc>`/`Box<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<` fields (excluding
                       allocator/container definition crates `blaze-own`, `blaze-hash`, `blaze-mem`);
                       only falls, and every clean or new crate is permanently held at 0
 A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `crate_of`).
@@ -152,7 +152,7 @@ pub(super) enum Col {
     /// D179: the same with no `#[blaze::lock_exception(..)]` over it: falls to 0, then held.
     LocksNoReason,
     /// Rule 11 / 73: non-test `struct`/`enum` in sans-IO code storing an allocator (`<A: Allocator>`,
-    /// `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`, `Alloc<`).
+    /// allocator aliases, `Vec<T, A|Alloc>`, `Box<T, A|Alloc>`, `String<A|Alloc>`, `Alloc<`).
     StoredAllocAdts,
 }
 
@@ -236,15 +236,11 @@ impl Col {
 
     const fn instead(self) -> &'static str {
         match self {
-            Col::Std | Col::Alloc => {
-                "take it from `core` or `bstd` (`bstd::arena::Frame*`, `bstd::brand::Unmanaged*`, and the capabilities in `bstd`)"
-            }
+            Col::Std => "take the item from `core` or `bstd`",
             Col::Global | Col::GlobalTests | Col::AllocGlobal | Col::AllocGlobalTests => {
-                "take `&Arena<'a>` (`bstd::arena`) or `&BrandedAlloc<'id, A>` (`bstd::brand`) from the caller (C1); a test takes `blaze_own::testing`'s arena/heap from its root"
+                "take `using alloc: Alloc<'_>` from the caller (C1). Tests supply an arena or heap from `blaze_own::testing` at the root"
             }
-            Col::Implicit => {
-                "use zero-stored-allocator branded collections (`bstd::arena::{FrameVec, FrameString}` + `&Arena<'a>`, or `bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith`) or `blaze_text::frame_text_in`"
-            }
+            Col::Alloc | Col::Implicit | Col::StoredAllocAdts => INSTEAD_ALLOC,
             Col::Statics => {
                 "keep the state in the machine and pass it in (C3); only the foreign heap, the profile ring and the signal handler are process statics, each a row of crates/blaze-lint/src/allowed.rs"
             }
@@ -262,9 +258,6 @@ impl Col {
             }
             Col::LocksNoReason => {
                 "use one of D179's shapes, or say why none fits: `#[blaze::lock_exception(tried = \"published\"|\"gathered\"|\"claimed\", why = \"..\")]` on the statement, field, `static` or item"
-            }
-            Col::StoredAllocAdts => {
-                "use zero-stored-allocator branded collections (`bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, FrameString, FrameMap}` + `&Arena<'a>` for bump lifetimes) instead of `<A: Allocator>` / `AVec` / `AString` / `ABox` / `Vec<T, A>` / `String<A>` / `Alloc<` fields"
             }
         }
     }
@@ -294,7 +287,7 @@ pub(super) enum What {
     /// pushed too).
     LockNoReason,
     /// A `struct`/`enum` declaration taking `<... Allocator ...>` or storing an allocator-carrying
-    /// field (`AVec`/`AString`/`ABox`/`Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`): counted
+    /// field (allocator alias, `Vec<..., A|Alloc>`/`Box<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`), counted
     /// only in non-test sans-IO code outside [`STORED_ALLOC_ADT_EXEMPT`].
     StoredAllocAdt,
 }
@@ -429,6 +422,9 @@ struct AttrAt {
 }
 
 fn attribute(toks: &[Tok<'_>], at: usize) -> Option<AttrAt> {
+    if kind_at(toks, at) != Some(TokenKind::Pound) {
+        return None;
+    }
     let inner = kind_at(toks, at + 1) == Some(TokenKind::Bang);
     let open = at + 1 + usize::from(inner);
     if kind_at(toks, open) != Some(TokenKind::OpenBracket) {
@@ -577,12 +573,8 @@ pub(super) struct Marks {
 
 impl Marks {
     fn add(&mut self, kind: Attr, a: &[Tok<'_>]) {
-        if self.tool.is_none()
-            && word_at(a, 0) == Some("blaze")
-            && sep_at(a, 1)
-            && let Some(name) = word_at(a, 3)
-        {
-            self.tool = Some(format!("blaze::{name}"));
+        if self.tool.is_none() && word_at(a, 0) == Some("blaze") && sep_at(a, 1) {
+            self.tool = word_at(a, 3).map(|name| format!("blaze::{name}"));
         }
         match kind {
             Attr::NoStd => self.no_std = true,
@@ -779,11 +771,10 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
                 let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len());
                 for n in at + 1..end {
                     let leaf = matches!(kind_at(toks, n + 1), Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi));
-                    if !from_std
-                        && leaf
-                        && let Some(name) = word_at(toks, n).and_then(|w| names.iter().find(|m| **m == w))
-                    {
-                        out.insert(*name);
+                    if !from_std && leaf {
+                        if let Some(name) = word_at(toks, n).and_then(|w| names.iter().find(|m| **m == w)) {
+                            out.insert(*name);
+                        }
                     }
                 }
                 at = end + 1;
@@ -826,14 +817,13 @@ fn lock_spans(toks: &[Tok<'_>]) -> LockSpans {
     let mut out = LockSpans { reasons: Vec::new(), uses: Vec::new() };
     // Bounded: one turn per token.
     for (at, tok) in toks.iter().enumerate() {
-        if tok.kind == TokenKind::Pound
-            && let Some(attr) = attribute(toks, at)
-            && !attr.inner
-            && attr.to >= attr.from + 4
-            && word_at(toks, attr.from) == Some("blaze")
-            && sep_at(toks, attr.from + 1)
-            && word_at(toks, attr.from + 3) == Some("lock_exception")
-        {
+        if let Some(attr) = attribute(toks, at).filter(|attr| {
+            !attr.inner
+                && attr.to >= attr.from + 4
+                && word_at(toks, attr.from) == Some("blaze")
+                && sep_at(toks, attr.from + 1)
+                && word_at(toks, attr.from + 3) == Some("lock_exception")
+        }) {
             out.reasons.push((at, reason_end(toks, attr.after)));
         }
         if tok.word() == Some("use") && tok.kind == TokenKind::Ident {
@@ -915,26 +905,12 @@ fn lock_ctor_at(toks: &[Tok<'_>], at: usize, uses: &[(usize, usize)]) -> bool {
 /// define `Alloc`, `Vec<T, A>`, `String<A>`, `Frame`, and hash tables themselves.
 const STORED_ALLOC_ADT_EXEMPT: [&str; 3] = ["blaze-own", "blaze-hash", "blaze-mem"];
 
-/// Stored-allocator container type aliases (`blaze-own`) forbidden as fields in `#![blaze::sans_io]` ADTs.
-const STORED_ALLOC_ALIASES: [&str; 17] = [
-    "AVec",
-    "AString",
-    "ABox",
-    "ADeque",
-    "ASoa",
-    "ASortedMap",
-    "ASortedSet",
-    "ABTreeMap",
-    "ABTreeSet",
-    "ALists",
-    "ATexts",
-    "APaths",
-    "AArc",
-    "ARc",
-    "BVec",
-    "BString",
-    "BBox",
+/// Container families with allocator-handle aliases (A prefix) or bump aliases (B prefix).
+const ALLOC_FAMILIES: [&str; 17] = [
+    "Vec", "String", "Box", "Deque", "Soa", "SortedMap", "SortedSet", "BTreeMap", "BTreeSet", "Lists",
+    "Texts", "Paths", "Arc", "Rc", "ThinArc", "ThinArcSlice", "ThinStr",
 ];
+const BUMP_FAMILIES: [&str; 3] = ["Vec", "String", "Box"];
 
 /// The token that closes the `<` opened at `open`, tracking nested `()`, `[]`, `{}` separately so
 /// `>` inside const-generic `{ ... }` blocks and `->` arrows never close an angle list.
@@ -1007,8 +983,7 @@ fn looks_like_alloc_arg(arg: &[Tok<'_>]) -> bool {
     })
 }
 
-/// Whether the tokens of a single field type store an allocator (`AVec`, `AString`, `ABox`,
-/// `Vec<..., A|Alloc>`, `String<A|Alloc>`, `Alloc<`, `SharedAlloc<`, `BrandedAlloc<`, `BrandedBump<`).
+/// Detect allocator aliases, allocator type arguments and stored allocator handles.
 fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
     let mut i = 0;
     // Bounded: every iteration strictly advances `i`.
@@ -1050,7 +1025,9 @@ fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
                 continue;
             }
         }
-        if STORED_ALLOC_ALIASES.contains(&word) {
+        if word.strip_prefix('A').is_some_and(|family| ALLOC_FAMILIES.contains(&family))
+            || word.strip_prefix('B').is_some_and(|family| BUMP_FAMILIES.contains(&family))
+        {
             return true;
         }
         if matches!(word, "Alloc" | "SharedAlloc" | "BrandedAlloc" | "BrandedBump")
@@ -1058,22 +1035,13 @@ fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
         {
             return true;
         }
-        if word == "Vec"
-            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
-            && let Some(close) = matching_angle(ty, i + 1)
-        {
-            let args = split_angle_args(&ty[i + 2..close]);
-            if args.len() == 2 && looks_like_alloc_arg(args[1]) {
-                return true;
-            }
-        }
-        if word == "String"
-            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
-            && let Some(close) = matching_angle(ty, i + 1)
-        {
-            let args = split_angle_args(&ty[i + 2..close]);
-            if args.len() == 1 && looks_like_alloc_arg(args[0]) {
-                return true;
+        if matches!(word, "Vec" | "String" | "Box") && kind_at(ty, i + 1) == Some(TokenKind::Lt) {
+            if let Some(close) = matching_angle(ty, i + 1) {
+                let args = split_angle_args(&ty[i + 2..close]);
+                let index = usize::from(word != "String");
+                if args.len() == index + 1 && looks_like_alloc_arg(args[index]) {
+                    return true;
+                }
             }
         }
         i += 1;
@@ -1086,9 +1054,7 @@ fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
     let mut i = 0;
     // Bounded: every iteration strictly advances `i`.
     while i < body.len() {
-        if body[i].kind == TokenKind::Pound
-            && let Some(attr) = attribute(body, i)
-        {
+        if let Some(attr) = attribute(body, i) {
             i = attr.after;
             continue;
         }
@@ -1153,9 +1119,7 @@ fn tuple_fields_store_alloc(body: &[Tok<'_>]) -> bool {
         let mut i = 0;
         // Skip outer attributes and visibility (`pub` / `pub(...)`).
         while i < slice.len() {
-            if slice[i].kind == TokenKind::Pound
-                && let Some(attr) = attribute(slice, i)
-            {
+            if let Some(attr) = attribute(slice, i) {
                 i = attr.after;
                 continue;
             }
@@ -1195,9 +1159,7 @@ fn enum_body_stores_alloc(body: &[Tok<'_>]) -> bool {
     let mut i = 0;
     // Bounded: every iteration strictly advances `i`.
     while i < body.len() {
-        if body[i].kind == TokenKind::Pound
-            && let Some(attr) = attribute(body, i)
-        {
+        if let Some(attr) = attribute(body, i) {
             i = attr.after;
             continue;
         }
@@ -1241,8 +1203,7 @@ fn enum_body_stores_alloc(body: &[Tok<'_>]) -> bool {
 }
 
 /// Whether the `struct` or `enum` declaration at `at` takes `<... Allocator ...>` (or
-/// `where ... Allocator`) or stores an allocator-carrying field (`AVec`/`AString`/`ABox`/
-/// `Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`).
+/// `where ... Allocator`) or stores an allocator-carrying field.
 fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
     if word_at(toks, at + 1).is_none() {
         return false;
@@ -1312,7 +1273,7 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
 /// Each site of the marked tokens `toks`, in a crate whose allowed statics are `allowed`.
 fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
     let own = own_heads(toks, &["fs"]);
-    let own_types = own_heads(toks, &["Vec", "Box", "String"]);
+    let own_types = own_heads(toks, &["Vec", "Box", "String", "Rc", "Arc"]);
     let allows = |name: Option<&str>| name.is_some_and(|it| allowed.contains(it));
     let locks = lock_spans(toks);
     let mut out = Vec::new();
@@ -1402,7 +1363,10 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
             let is_own_cap = if qualified {
                 // Walk back through `::` segments to the path head.
                 let mut head_idx = at - 3;
-                while head_idx >= 3 && sep_at(toks, head_idx - 2) {
+                while head_idx >= 3
+                    && sep_at(toks, head_idx - 2)
+                    && word_at(toks, head_idx - 3).is_some()
+                {
                     head_idx -= 3;
                 }
                 word_at(toks, head_idx).is_some_and(|h| !matches!(h, "std" | "alloc" | "core"))
@@ -1480,11 +1444,9 @@ fn macro_facts(toks: &[Tok<'_>]) -> (Vec<String>, Vec<(usize, String)>) {
     let (mut exported, mut paths) = (Vec::new(), Vec::new());
     // Bounded: one turn per token.
     for (at, tok) in toks.iter().enumerate() {
-        if tok.kind == TokenKind::Pound
-            && let Some(attr) = attribute(toks, at)
-            && !attr.inner
-            && word_at(toks, attr.from) == Some("macro_export")
-        {
+        if let Some(attr) = attribute(toks, at).filter(|attr| {
+            !attr.inner && word_at(toks, attr.from) == Some("macro_export")
+        }) {
             let mut next = attr.after;
             // Bounded: each turn moves past one attribute.
             while kind_at(toks, next) == Some(TokenKind::Pound) {
@@ -1493,19 +1455,19 @@ fn macro_facts(toks: &[Tok<'_>]) -> (Vec<String>, Vec<(usize, String)>) {
                     None => break,
                 }
             }
-            if word_at(toks, next) == Some("macro_rules")
-                && kind_at(toks, next + 1) == Some(TokenKind::Bang)
-                && let Some(name) = word_at(toks, next + 2)
-            {
-                exported.push(name.to_owned());
+            if word_at(toks, next) == Some("macro_rules") && kind_at(toks, next + 1) == Some(TokenKind::Bang) {
+                if let Some(name) = word_at(toks, next + 2) {
+                    exported.push(name.to_owned());
+                }
             }
         }
         if tok.word() == Some("crate")
             && sep_at(toks, at + 1)
             && kind_at(toks, at + 4) == Some(TokenKind::Bang)
-            && let Some(name) = word_at(toks, at + 3)
         {
-            paths.push((tok.line, name.to_owned()));
+            if let Some(name) = word_at(toks, at + 3) {
+                paths.push((tok.line, name.to_owned()));
+            }
         }
     }
     (exported, paths)
@@ -2239,10 +2201,8 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         return;
     }
     let listed = read_text(&root.join(SANS_LIST));
-    if command == "sansio-write"
-        && let Some(text) = &listed
-        && previous_sans_layout(text)
-    {
+    let previous = listed.as_ref().filter(|text| command == "sansio-write" && previous_sans_layout(text));
+    if let Some(text) = previous {
         let old_rows = parse_numbers::<PREV_WIDTH>(text, SANS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let upgraded = upgrade_prev_sans(&counts, &old_rows);
         let rendered = render_sans_rows(&upgraded, &super::row_notes(text, SANS_HEADER));
@@ -2511,6 +2471,9 @@ pub(super) fn selftest() {
     for (text, implicit) in [
         ("use blaze_own::cap::{Vec, String, Box};\nfn f() { let _ = (Vec::new(), String::new(), Box::new(1)); }\n", 0),
         ("fn f() { let _ = blaze_own::cap::Vec::new(); }\n", 0),
+        ("fn f() { let _ = ::blaze_own::cap::Vec::new(); }\n", 0),
+        ("use blaze_own::cap::{Rc, Arc};\nfn f() { let _ = (Rc::new(1), Arc::new(2)); }\n", 0),
+        ("fn f() { let _ = (::std::rc::Rc::new(1), ::alloc::sync::Arc::new(2)); }\n", 2),
         ("use blaze_own::cap::Vec;\nfn f() { let _ = std::vec::Vec::new(); }\n", 1),
         ("use blaze_own::cap::Vec as CapVec;\nfn f() { let _ = Vec::new(); }\n", 1),
     ] {
@@ -2765,23 +2728,17 @@ pub(super) fn selftest() {
         "a bad row is refused",
     );
     expect(package_name("[package]\nname = \"blaze-x\" # it\n[lib]\nname = \"y\"\n").as_deref() == Some("blaze-x"), "a package's name");
-    // Rule 11 / 73 `stored_alloc_adts`: clean branded structs/enums score 0; stored-allocator
-    // ADTs (`<A: Allocator>`, `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`,
-    // `Alloc<`) are caught with an actionable error pointing to `bstd::brand` and `bstd::arena`.
-    let clean_branded = "\
+    // Rule 11 / 73: capability containers are clean, including nested and qualified types.
+    let clean_cap = "\
         #![blaze::sans_io]\n\
-        pub struct Foo<'id> {\n\
-            pub items: UnmanagedVec<'id, u32>,\n\
-            pub name: UnmanagedString<'id>,\n\
+        pub struct Foo {\n\
+            pub items: Vec<u32>,\n\
+            pub name: String,\n\
+            pub nested: blaze_own::cap::Box<Vec<String>>,\n\
         }\n\
-        pub struct Bar<'a> {\n\
-            pub items: FrameVec<'a, u32>,\n\
-            pub name: FrameString<'a>,\n\
-            pub map: FrameMap<'a, u32, u32>,\n\
-        }\n\
-        pub enum Clean<'id> {\n\
+        pub enum Clean {\n\
             String(u32),\n\
-            Vec(UnmanagedVec<'id, u8>),\n\
+            Vec(Vec<u8>),\n\
             Alloc(usize),\n\
         }\n\
         pub struct Math { pub v: Vec<f32, 3>, pub cb: fn(&Alloc<'static>) -> usize }\n\
@@ -2789,24 +2746,28 @@ pub(super) fn selftest() {
         mod tests {\n\
             struct TestOnly<A: Allocator> { name: String<A> }\n\
         }\n";
-    let clean_found = scan_tokens(clean_branded, false, false);
+    let clean_found = scan_tokens(clean_cap, false, false);
     let clean_adts: Vec<usize> = clean_found
         .sites
         .iter()
         .filter(|it| it.3 && !it.2 && it.1 == What::StoredAllocAdt)
         .map(|it| it.0)
         .collect();
-    expect(clean_adts.is_empty(), &format!("clean branded structs/enums must score 0: {clean_adts:?}"));
+    expect(clean_adts.is_empty(), &format!("capability containers must score 0: {clean_adts:?}"));
 
     let bad_adts_src = "\
         #![blaze::sans_io]\n\
         pub struct Bad<A: Allocator> { pub name: String<A> }\n\
         pub struct BadWhere<A> where A: core::alloc::Allocator { pub items: Vec<u32, A> }\n\
-        pub struct BadAlias<'a> { pub items: AVec<'a, u32>, pub name: AString<'a>, pub b: ABox<'a, u8> }\n\
+        pub struct BadAlias<'a> { pub b: ABox<'a, u8> }\n\
         pub struct BadHandle<'a> { pub alloc: Alloc<'a> }\n\
         pub struct BadVec<'a> { pub v: Vec<u8, Alloc<'a>>, pub s: String<Alloc<'a>> }\n\
-        pub enum BadEnum<'a> { A(AString<'a>), B { v: Vec<u8, Alloc<'a>> } }\n\
-        pub struct BadTuple<'a>(pub AVec<'a, u8>);\n";
+        pub enum BadEnum<'a> { A(String<Alloc<'a>>), B { v: Vec<u8, Alloc<'a>> } }\n\
+        pub struct BadTuple<'a>(pub BBox<'a, u8>);\n\
+        pub struct BadBox { pub b: Box<u8, Global> }\n\
+        pub struct BadThinArc<'a>(AThinArc<'a, (), u8>);\n\
+        pub struct BadThinSlice<'a> { pub bytes: Option<blaze_own::AThinArcSlice<'a, u8>> }\n\
+        pub enum BadThinStr<'a> { Name(AThinStr<'a>) }\n";
     let bad_found = scan_tokens(bad_adts_src, false, false);
     let bad_lines: Vec<usize> = bad_found
         .sites
@@ -2815,7 +2776,7 @@ pub(super) fn selftest() {
         .map(|it| it.0)
         .collect();
     expect(
-        bad_lines == vec![2, 3, 4, 5, 6, 7, 8],
+        bad_lines == vec![2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
         &format!("every stored-allocator ADT in sans-IO code must be caught once: {bad_lines:?}"),
     );
     let bad_crate = CrateFacts {
@@ -2837,9 +2798,9 @@ pub(super) fn selftest() {
     expect(
         over.len() == 1
             && over[0].contains("`stored_alloc_adts`")
-            && over[0].contains("bstd::brand")
-            && over[0].contains("bstd::arena")
+            && over[0].contains("blaze_own::cap::{Vec, String, Box}")
+            && over[0].contains("using alloc: Alloc<'_>")
             && over[0].contains("crates/bad/src/lib.rs:2"),
-        &format!("stored_alloc_adts refusal must point to bstd::brand and bstd::arena: {over:?}"),
+        &format!("stored_alloc_adts refusal must point to the capability API: {over:?}"),
     );
 }

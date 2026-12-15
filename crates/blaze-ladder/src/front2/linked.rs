@@ -89,7 +89,7 @@ impl<'a> Linked<'a> {
                 // what `extern crate` may name (`externs.deps`); one it cannot is the names
                 // library's refusal, already made. `extern crate self` links nothing new.
                 for (_, (_, decls)) in c.decls.iter() {
-                    for e in decls.extern_crates.iter() {
+                    for e in decls.as_ref().extern_crates.iter() {
                         if let ExternTarget::Dep(name) = &e.target {
                             if let Some(dep) = externs.deps.iter().find(|d| d.name == *name) {
                                 link(dep.krate.index());

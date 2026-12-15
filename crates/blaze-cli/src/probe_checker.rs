@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_build_script::probe_check::{
     Cause, CheckerId, Checked, CompileProbe, CrateName, Edition as ProbeEdition, PrintKind, PrintProbe,
     ProbeAnswer, ProbeChecker, Question, checker_id,
@@ -262,7 +263,7 @@ impl BlazeProbeChecker {
 
     fn check_print<'a>(&self, p: &PrintProbe<'_>, alloc: Alloc<'a>) -> ProbeAnswer<'a> {
         if let PrintKind::Other("target-features") = p.what {
-            return match blaze_build_script::probe::target_features(p.target, alloc) {
+            return match (with alloc = alloc { blaze_build_script::probe::target_features(p.target) }) {
                 Some(text) => ProbeAnswer::Printed(text),
                 None => ProbeAnswer::Unknown(Cause::Target),
             };
@@ -270,10 +271,10 @@ impl BlazeProbeChecker {
         let shelf_path = self.store.join(blaze_toolchain::shelf::HOME_SHELF);
         let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
         let Ok(manifest_file) = blaze_toolchain::shelf::open_manifest(&mut shelf, self.tc_id) else {
-            return ProbeAnswer::Unknown(Cause::Sysroot { krate: OwnString::from_str_in("manifest", alloc) });
+            return ProbeAnswer::Unknown(Cause::Sysroot { krate: GuardedString::from_str_in("manifest", alloc) });
         };
         let Ok(tc_view) = ToolchainView::open(manifest_file.as_ref(), self.tc_id) else {
-            return ProbeAnswer::Unknown(Cause::Sysroot { krate: OwnString::from_str_in("manifest", alloc) });
+            return ProbeAnswer::Unknown(Cause::Sysroot { krate: GuardedString::from_str_in("manifest", alloc) });
         };
         match p.what {
             PrintKind::Cfg => {
@@ -283,7 +284,7 @@ impl BlazeProbeChecker {
                 let mut rows: std::vec::Vec<(&str, Option<&str>)> = iter.collect();
                 rows.sort_unstable();
                 rows.dedup();
-                let mut out = OwnString::new_in(alloc);
+                let mut out = GuardedString::new_in(alloc);
                 for (name, val) in rows {
                     match val {
                         Some(v) => {
@@ -304,8 +305,8 @@ impl BlazeProbeChecker {
         let rejected = |msg: &str| checked(1, Some(msg), &[], alloc);
         let incomplete = |item: &str, why: &str| {
             ProbeAnswer::Unknown(Cause::Incomplete {
-                item: OwnString::from_str_in(item, alloc),
-                why: OwnString::from_str_in(why, alloc),
+                item: GuardedString::from_str_in(item, alloc),
+                why: GuardedString::from_str_in(why, alloc),
             })
         };
 
@@ -357,7 +358,7 @@ impl BlazeProbeChecker {
                 if err.contains("no target") || err.contains("has no cfg") || err.contains("unknown target") {
                     return ProbeAnswer::Unknown(Cause::Target);
                 }
-                return ProbeAnswer::Unknown(Cause::Sysroot { krate: OwnString::from_str_in(c.target, alloc) });
+                return ProbeAnswer::Unknown(Cause::Sysroot { krate: GuardedString::from_str_in(c.target, alloc) });
             }
         };
 
@@ -376,7 +377,7 @@ impl BlazeProbeChecker {
                 Ok(view) => tc_packs.push(view),
                 Err(_) => {
                     return ProbeAnswer::Unknown(Cause::Sysroot {
-                        krate: OwnString::from_str_in(u.name, alloc),
+                        krate: GuardedString::from_str_in(u.name, alloc),
                     });
                 }
             }
@@ -555,7 +556,7 @@ impl BlazeProbeChecker {
             Err((at, err)) => {
                 if let Some(path) = file_read_denied.borrow().as_deref() {
                     return ProbeAnswer::Unknown(Cause::FileRead {
-                        path: OwnString::from_str_in(path, alloc),
+                        path: GuardedString::from_str_in(path, alloc),
                     });
                 }
                 let name = crates.get(at).map_or("probe", |cr| cr.name);
@@ -565,7 +566,7 @@ impl BlazeProbeChecker {
 
         if let Some(path) = file_read_denied.borrow().as_deref() {
             return ProbeAnswer::Unknown(Cause::FileRead {
-                path: OwnString::from_str_in(path, alloc),
+                path: GuardedString::from_str_in(path, alloc),
             });
         }
 
@@ -623,7 +624,7 @@ impl BlazeProbeChecker {
                             return match reason {
                                 RefusedMacroOutcome::ProgramError(msg) => rejected(&msg),
                                 RefusedMacroOutcome::FileRead(path) => ProbeAnswer::Unknown(Cause::FileRead {
-                                    path: OwnString::from_str_in(&path, alloc),
+                                    path: GuardedString::from_str_in(&path, alloc),
                                 }),
                                 RefusedMacroOutcome::Incomplete(why_str) => incomplete(name, &why_str),
                             };
@@ -712,14 +713,14 @@ impl BlazeProbeChecker {
         for (tc_idx, u) in tc_crates.iter().enumerate() {
             let Some(cached) = resolved_sysroot.crate_at(tc_idx) else {
                 return ProbeAnswer::Unknown(Cause::Sysroot {
-                    krate: OwnString::from_str_in(u.name, alloc),
+                    krate: GuardedString::from_str_in(u.name, alloc),
                 });
             };
             let n_bytes = cached.names.bytes();
             let i_bytes = cached.items.bytes();
             let Some(exp_v2) = cached.expansions_v2() else {
                 return ProbeAnswer::Unknown(Cause::Sysroot {
-                    krate: OwnString::from_str_in(u.name, alloc),
+                    krate: GuardedString::from_str_in(u.name, alloc),
                 });
             };
             kept_names.push(n_bytes);
@@ -830,7 +831,7 @@ impl BlazeProbeChecker {
 
         if let Some(path) = file_read_denied.borrow().as_deref() {
             return ProbeAnswer::Unknown(Cause::FileRead {
-                path: OwnString::from_str_in(path, alloc),
+                path: GuardedString::from_str_in(path, alloc),
             });
         }
         if !records.errors().is_empty() {
@@ -953,11 +954,11 @@ fn checked<'a>(
     };
     let mut answer = Checked {
         errors,
-        first: first.map(|msg| OwnString::from_str_in(msg, alloc)),
-        env_read: OwnVec::with_capacity_in(sorted.len(), alloc),
+        first: first.map(|msg| GuardedString::from_str_in(msg, alloc)),
+        env_read: GuardedVec::with_capacity_in(sorted.len(), alloc),
     };
     for &name in sorted.iter() {
-        answer.env_read.push(OwnString::from_str_in(name, alloc));
+        answer.env_read.push(GuardedString::from_str_in(name, alloc));
     }
     ProbeAnswer::Checked(answer)
 }
@@ -1169,7 +1170,7 @@ fn probe_crate_key(c: &CompileProbe<'_, '_>, cfg: &[(&str, Option<&str>)]) -> Cr
     CrateItemKey(h.finish())
 }
 
-fn format_scope_path(path: &blaze_surface::Path<'_, &str>) -> std::string::String {
+fn format_scope_path(path: &blaze_surface::Path<&str>) -> std::string::String {
     let mut out = std::string::String::new();
     for (idx, seg) in path.segments.iter().enumerate() {
         if idx > 0 {
@@ -1234,8 +1235,8 @@ fn check_one_want<'w, 'a>(
                 return Some(match outcome {
                     HeadErrorOutcome::ProgramError(msg) => checked(1, Some(&msg), &[], out_alloc),
                     HeadErrorOutcome::Incomplete(why) => ProbeAnswer::Unknown(Cause::Incomplete {
-                        item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
-                        why: OwnString::from_str_in(&why, out_alloc),
+                        item: GuardedString::from_str_in(&std::format!("{want:?}"), out_alloc),
+                        why: GuardedString::from_str_in(&why, out_alloc),
                     }),
                 });
             }
@@ -1243,8 +1244,8 @@ fn check_one_want<'w, 'a>(
                 return Some(match classify_type_why(why) {
                     HeadErrorOutcome::ProgramError(msg) => checked(1, Some(&msg), &[], out_alloc),
                     HeadErrorOutcome::Incomplete(why) => ProbeAnswer::Unknown(Cause::Incomplete {
-                        item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
-                        why: OwnString::from_str_in(&why, out_alloc),
+                        item: GuardedString::from_str_in(&std::format!("{want:?}"), out_alloc),
+                        why: GuardedString::from_str_in(&why, out_alloc),
                     }),
                 });
             }
@@ -1253,13 +1254,13 @@ fn check_one_want<'w, 'a>(
         Err(HeadDigestError::Ensure { error, .. }) => match classify_head_error(&error) {
             HeadErrorOutcome::ProgramError(msg) => Some(checked(1, Some(&msg), &[], out_alloc)),
             HeadErrorOutcome::Incomplete(why) => Some(ProbeAnswer::Unknown(Cause::Incomplete {
-                item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
-                why: OwnString::from_str_in(&why, out_alloc),
+                item: GuardedString::from_str_in(&std::format!("{want:?}"), out_alloc),
+                why: GuardedString::from_str_in(&why, out_alloc),
             })),
         },
         Err(err) => Some(ProbeAnswer::Unknown(Cause::Incomplete {
-            item: OwnString::from_str_in(&std::format!("{want:?}"), out_alloc),
-            why: OwnString::from_str_in(&std::format!("{err:?}"), out_alloc),
+            item: GuardedString::from_str_in(&std::format!("{want:?}"), out_alloc),
+            why: GuardedString::from_str_in(&std::format!("{err:?}"), out_alloc),
         })),
     }
 }

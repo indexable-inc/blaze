@@ -469,7 +469,7 @@ pub struct Body<'n> {
     pub module: LibKey,
     /// The body's lowering: its view spells the body's names ([`Spelling::of`]).
     pub lowered: ZirBody<'static, 'n>,
-    pub typeck: TypeckBody<'static>,
+    pub typeck: blaze_typeck::zir::Guarded<'static, TypeckBody>,
     /// The body's own types (closures, futures, holes, written types the records' table
     /// lacked), numbered after the records' table (`Store::tys`) as it stood when the body was
     /// lowered: read with it, `tys.view(&store.tys)`. A record is answered from `Store::tys`
@@ -581,6 +581,7 @@ impl BodyNeeds {
 /// A body's written types: built by [`Builder`] where its fn's names hold; the builder's
 /// reason kept, since `to_typeck`'s refusal has no room for it.
 struct BodyTypes<'b, S> {
+    param_subst: Option<&'b [PTy]>,
     builder: Builder<'b, Maps, S>,
     /// The check's allocator. A constant request survives this lowering round.
     mark_alloc: Alloc<'static>,
@@ -646,7 +647,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     fn ty(&mut self, view: &ZirBodyView<'_>, t: lf::TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         if let Some((at, out)) = self.async_ret {
             if at == t {
-                return Ok(out);
+                return self.instantiate(out, tys);
             }
         }
         let range = view.type_range(t)?;
@@ -661,7 +662,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             env.module = block.module;
         }
         match self.builder.ty(tys, &env, view, t) {
-            Ok(ty) => Ok(ty),
+            Ok(ty) => self.instantiate(ty, tys),
             Err(Why::Need(k)) if self.batch_needs => {
                 self.head_needs.insert(k);
                 tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from)
@@ -857,7 +858,10 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                     _ => scope_within(view, at)?,
                 };
                 let local = match scope {
-                    Some(scope) => self.body_anon(view.text_at(at)?, &mut view.marks_in(at, self.mark_alloc)?, Some(scope), usize_node, range, tys),
+                    Some(scope) => {
+                        let marks = with alloc = self.mark_alloc { view.marks_in(at) }?;
+                        self.body_anon(view.text_at(at)?, &marks, Some(scope), usize_node, range, tys)
+                    }
                     None => None,
                 };
                 match local {
@@ -867,7 +871,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             }
             Err(why) => Err(why),
         };
-        self.term(made, text, "an array repeat length", range)
+        self.term(tys, made, text, "an array repeat length", range)
     }
 
     /// A generic argument of a body path written as one plain name (`foo::<N>()`,
@@ -918,9 +922,9 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                     Ok(ty) => super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty, bits }),
                     Err(why) => Err(why),
                 };
-                return self.term(made, name, "a const argument", range);
+                return self.term(tys, made, name, "a const argument", range);
             }
-            Err(why) => return self.term(Err(why), name, "a const argument", range),
+            Err(why) => return self.term(tys, Err(why), name, "a const argument", range),
             Ok(Some(LocalArg::Type) | None) => {}
         }
         if !is_const {
@@ -932,11 +936,11 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                 }
                 // Not told (records not held, a refused call, an ambiguity): refused by that
                 // failure, never a type's "cannot find".
-                Err(error) => return self.term(Err(Why::Resolve(error, range)), name, "a const argument", range),
+                Err(error) => return self.term(tys, Err(Why::Resolve(error, range)), name, "a const argument", range),
             }
         }
         let made = self.builder.const_term(tys, &self.env, name, range, &|tys| super::types::intern(tys, blaze_typeck::PNode::Infer));
-        self.term(made, name, "a const argument", range)
+        self.term(tys, made, name, "a const argument", range)
     }
 
     /// A path through a type alias whose aliased type fixes arguments (`type Call<P, C> =
@@ -1472,11 +1476,20 @@ fn const_gap(why: &Why, written: &str) -> Option<ConstGapWhy> {
 }
 
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
+    /// Instantiate each written type or constant before it enters the immutable typeck body.
+    /// Alias expansion then sees the instantiated arguments and needs no second substitution.
+    fn instantiate(&self, ty: PTy, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        match self.param_subst {
+            Some(args) => tys.subst(ty, args).map_err(Refused::Check),
+            None => Ok(ty),
+        }
+    }
+
     /// A made const term: the term, its gap ([`const_gap`]), or the refusal `what` at `range`
     /// with the builder's reason kept.
-    fn term(&mut self, made: Result<PTy, Why>, written: &str, what: &'static str, range: Range) -> Result<ConstTerm, Refused> {
+    fn term(&mut self, tys: &mut PortableTys<'_>, made: Result<PTy, Why>, written: &str, what: &'static str, range: Range) -> Result<ConstTerm, Refused> {
         match made {
-            Ok(t) => Ok(ConstTerm::Is(t)),
+            Ok(t) => self.instantiate(t, tys).map(ConstTerm::Is),
             Err(why) => match const_gap(&why, written) {
                 Some(gap) => Ok(ConstTerm::Gap(gap)),
                 None => {
@@ -1535,7 +1548,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     fn const_text_in(&mut self, view: &ZirBodyView<'_>, at: blaze_zir::body::BodyRange, tys: &mut PortableTys<'_>, want: Option<PTy>, scope: Option<lf::ScopeId>, what: &'static str) -> Result<PTy, Refused> {
         let range = view.site(at)?;
         let source = view.text_at(at)?;
-        let mut marks = view.marks_in(at, self.mark_alloc)?;
+        let marks = with alloc = self.mark_alloc { view.marks_in(at) }?;
         let mut text = source.trim();
         if let Some(inner) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
             text = inner.trim();
@@ -1575,7 +1588,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 // type is its own (anon.rs `written_ty`: std's `Ipv4Addr` `Display`,
                 // `DisplayBuffer::<{ LONGEST_IPV4_ADDR.len() }>::new()`), else refused by its
                 // text.
-                let local = self.body_anon(source, &mut marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
+                let local = self.body_anon(source, &marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
                 match local {
                     Some(made) => made,
                     None => self.builder.const_term(tys, &self.env, text, range, &eval_want_ty),
@@ -1583,7 +1596,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             }
         };
         match made {
-            Ok(t) => Ok(t),
+            Ok(t) => self.instantiate(t, tys),
             Err(why) => {
                 self.failed = Some(why);
                 Err(Refused::Form { what, range })
@@ -1658,7 +1671,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 
     /// File a constant with its enclosing scope when it refers to a block item or carries
     /// expansion marks. The marks start relative to `source`, including its whitespace.
-    fn body_anon(&self, source: &str, marks: &mut [(u32, blaze_zir::body::mark_site::TextMark)], scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
+    fn body_anon(&self, source: &str, marks: &[(u32, blaze_zir::body::mark_site::TextMark)], scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
         let edition = super::const_words::module_edition(self.builder.resolver.names, self.env.module);
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
@@ -1704,7 +1717,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
         };
-        let ask = ask.attach_marks(marks, self.mark_alloc);
+        let ask = ask.attach_marks(marks, leading, self.mark_alloc);
         let need = ask.need;
         let bits = match super::anon::body_value(self.builder.heads, ask, range) {
             Ok(bits) => bits,
@@ -1886,18 +1899,15 @@ pub fn lower_again<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, ke
     }
 }
 
-/// The rows from `marks_in` are ordered by offset. Keep and rebase the trimmed range in place.
+/// The rows from `marks_in` are ordered by offset. Keep the trimmed range for rebasing when copied.
 pub(super) fn trim_marks(
-    marks: &mut [(u32, blaze_zir::body::mark_site::TextMark)],
+    marks: &[(u32, blaze_zir::body::mark_site::TextMark)],
     leading: u32,
     len: u32,
 ) -> &[(u32, blaze_zir::body::mark_site::TextMark)] {
     let first = marks.partition_point(|&(start, _)| start < leading);
-    let tail = &mut marks[first..];
+    let tail = &marks[first..];
     let keep = tail.partition_point(|&(start, _)| start - leading < len);
-    for (start, _) in &mut tail[..keep] {
-        *start -= leading;
-    }
     &tail[..keep]
 }
 
@@ -2123,7 +2133,7 @@ impl<'n> Site<'n> {
 /// in a Rust edition it needs `#![feature(default_field_values)]` at the crate root
 /// (`NamesSource::has_feature`, as front2/heads.rs `field_default_allowed`), refused without
 /// it, naming the feature, at the expression.
-fn defaults_gate<'n, S: NamesSource<'n>>(names: S, krate: usize, typeck: &TypeckBody<'_>) -> Result<(), Why> {
+fn defaults_gate<'n, S: NamesSource<'n>>(names: S, krate: usize, typeck: &TypeckBody) -> Result<(), Why> {
     let Some(i) = typeck.exprs.iter().position(|e| matches!(e, blaze_typeck::Expr::Struct { base: blaze_typeck::StructBase::Defaults, .. })) else {
         return Ok(());
     };
@@ -2247,7 +2257,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // (`Locals::library_twin`), AND head-level anonymous constants mapped onto their enclosing item
     // all resolve block-local items and macro imports.
     let (blocks, scope_body) = names.crate_key(krate).map_or((None, None), |crate_key| {
-        let nested = blaze_zir::nested::scan(text, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
         let (hand, body) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
         (hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc)), body)
     });
@@ -2480,6 +2490,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             param_bounds: &given_param_bounds,
         };
         let mut types = BodyTypes {
+            param_subst,
             mark_alloc: alloc,
             // Every word's mark is in the lowered record (`ZirBodyView::mark_of_path`): an expansion's
             // lowered into the body, and the item's own when a macro wrote it
@@ -2527,13 +2538,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             (None, true) => TypesInto::Store,
             (None, false) => TypesInto::Overlay,
         };
-        let mut convert = |tys: &mut PortableTys<'_>| {
-            let mut body = to_typeck(&view, owner, tys, &mut types, alloc)?;
-            if let Some(args) = param_subst {
-                super::inline_for::subst_typeck_body(&mut body, tys, args).map_err(Refused::Check)?;
-            }
-            Ok::<_, Refused>(body)
-        };
+        let mut convert = |tys: &mut PortableTys<'_>| with alloc = alloc { to_typeck(&view, owner, tys, &mut types) };
         let (converted, kept) = match target {
             TypesInto::Again(t) => (convert(t), None),
             TypesInto::Store => {
@@ -3069,7 +3074,7 @@ mod closure_param_regions_tests {
         }
     }
 
-    fn region_rows<'a>(body: &TypeckBody<'_>) -> Covariant<'a, CapVec<RegionRow>> using alloc: blaze_own::Alloc<'a> {
+    fn region_rows<'a>(body: &TypeckBody) -> Covariant<'a, CapVec<RegionRow>> using alloc: blaze_own::Alloc<'a> {
         let mut out = Covariant::new(CapVec::with_capacity(body.closure_param_regions.len()), alloc);
         for r in body.closure_param_regions.iter() {
             out.push((r.param, r.path, r.own, r.kind));

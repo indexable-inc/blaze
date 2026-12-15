@@ -1627,7 +1627,7 @@ fn export_program_core<'f>(
     let slot_pair = linked
         .next_slot_table_bytes
         .as_deref()
-        .map(|bytes| (linked.slot_path.0.as_str(), bytes));
+        .map(|bytes| (linked.slot_path.0.as_str(), bytes.as_slice()));
     let io_ns = if need_final_checkpoint
         && cx.workers() > 1
         && let Some(slot_pair) = slot_pair
