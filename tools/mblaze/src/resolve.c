@@ -6371,6 +6371,16 @@ static int32_t lookup_method_opt_inner(
     r->block_imports = call_imports;
     r->block_import_owner = call_owner;
 
+    /* Indexing probes for container accessors without an explicit method
+       call. Only inherent accessors describe the container's storage. A
+       trait can offer an unrelated byte view, even one implemented by
+       indexing the receiver. Check this before reusing a cached method. */
+    if (call == NULL && qual == NULL && r->cur_trait_hint.len == 0u &&
+        !require_self && inherent_match_count == 0u &&
+        (mb_str_eq_cstr(method_name, "as_slice") || mb_str_eq_cstr(method_name, "as_mut_slice"))) {
+        return -1;
+    }
+
     /* Different contexts on one owner (Alloc/Bump/Arena) have the same
      * receiver and return type. Qualify before consulting the method cache,
      * including generic impls omitted from trait_match_count. */

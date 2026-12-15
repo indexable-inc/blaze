@@ -197,11 +197,15 @@ pub(crate) fn emit_record_sourced<'a>(
             let target = match row.to {
                 WordTo::OwnCode => OWN_CODE,
                 WordTo::OwnRelro => OWN_RELRO,
-                WordTo::Import(to) => target_of(&mut record, names, to, row.addend)?,
+                WordTo::Import(to) => target_of(&mut record, names, isa.os, to, row.addend)?,
             };
             record.words.push(Word { at: row.at, target, addend: row.addend });
         }
-        if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
+        // A Windows variadic frame has 64 bytes between the FP/LR pair and entry SP.
+        // Frame::PLAIN would incorrectly describe entry SP as FP + 16.
+        let windows_variadic = isa.os == crate::Os::Windows
+            && func.sigs[func.head.sig as usize].bits & blaze_lir::func::SigRec::VARIADIC != 0;
+        if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 && !windows_variadic {
             pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
         }
         for source in traps {
@@ -212,29 +216,6 @@ pub(crate) fn emit_record_sourced<'a>(
         }
         Ok((record, form.insts, called))
     }
-    record.relocs.sort_unstable_by_key(|r| (r.at, r.in_relro));
-    for row in form.words.iter() {
-        let target = match row.to {
-            WordTo::OwnCode => OWN_CODE,
-            WordTo::OwnRelro => OWN_RELRO,
-            WordTo::Import(to) => target_of(&mut record, names, isa.os, to, row.addend)?,
-        };
-        record.words.push(Word { at: row.at, target, addend: row.addend });
-    }
-    // A Windows variadic frame has 64 bytes between the FP/LR pair and entry SP.
-    // Frame::PLAIN would incorrectly describe entry SP as FP + 16.
-    let windows_variadic = isa.os == crate::Os::Windows
-        && func.sigs[func.head.sig as usize].bits & blaze_lir::func::SigRec::VARIADIC != 0;
-    if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 && !windows_variadic {
-        pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
-    }
-    for source in traps {
-        let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
-            return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: form.unreachables.len() as u32 });
-        };
-        record.traps.push(TrapRow { at, kind: source.kind, site: source.site, held, subject: source.subject });
-    }
-    Ok((record, form.insts, called))
 }
 
 /// The index of `to` among `record`'s targets (added again each time: `seal` merges equal

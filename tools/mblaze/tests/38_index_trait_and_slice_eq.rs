@@ -71,6 +71,15 @@ struct ReadOnlyArr {
     data: [u32; 4],
 }
 
+// A trait exposing an unrelated byte view must not redirect Index<usize>.
+trait ByteView {
+    fn as_slice(&self) -> &[u8];
+}
+
+impl ByteView for ReadOnlyArr {
+    fn as_slice(&self) -> &[u8] { b"view" }
+}
+
 impl Index<usize> for ReadOnlyArr {
     type Output = u32;
 
@@ -156,6 +165,8 @@ fn main() {
 
     // Read-only Index on a mutable local
     let mut ro = ReadOnlyArr { data: [5, 10, 15, 20] };
+    assert_eq!(ro.as_slice()[0], b'v');
+    assert_eq!(ro[0usize], 5u32);
     assert!(ro[2] == 15);
     ro.data[2] = 99;
     assert!(ro[2] == 99);

@@ -3,7 +3,7 @@
 use blaze_export::Platform;
 use blaze_export::check;
 use blaze_export::pe::{PeArch, verify_pe32plus};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_tier::record::{Emitted, FormError, Sealed, seal, seal_x86_64};
 use blaze_tier::{Arch, Machine, Os};
 use blaze_unit_graph::{CfgAtom, TargetDesc};

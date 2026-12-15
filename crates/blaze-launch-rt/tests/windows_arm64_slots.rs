@@ -14,7 +14,7 @@ use blaze_launch_rt::run_mode::{
 };
 use blaze_launch_rt::unwind_reg::Registry;
 use blaze_own::{Box, Vec};
-use blaze_tier::record::{Emitted, encode, seal};
+use blaze_tier::record::{Emitted, encoded, seal};
 
 struct InlineOnly;
 
@@ -193,10 +193,11 @@ fn arm64_promotes_the_live_entry_thunk() {
 
     for (id, value) in [(2u64, 42u32), (4, 43)] {
         let mut body = Emitted::new_in(alloc);
-        body.code.extend_from_slice(&(0x5280_0000u32 | (value << 5)).to_le_bytes()); // movz w0, #value
-        body.code.extend_from_slice(&RET.to_le_bytes());
-        let mut bytes = Vec::new_in(alloc);
-        encode(&seal(body).expect("seal leaf"), &mut bytes);
+        with alloc = alloc {
+            body.code.extend_from_slice(&(0x5280_0000u32 | (value << 5)).to_le_bytes()); // movz w0, #value
+            body.code.extend_from_slice(&RET.to_le_bytes());
+        }
+        let bytes = encoded(&seal(body).expect("seal leaf"), alloc);
         let record = RecordId(blaze_blake3::hash(&bytes));
         let total = u64::try_from(bytes.len()).expect("record length");
         Down::Bytes { record, at: 0, total, part: &bytes }.encode(id, &mut wire).expect("inline");
@@ -232,8 +233,10 @@ fn windows_arm64_lazy_c_main() {
     let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
     // int main(int argc, char **argv) { return argc + 40; }
     // The resolver must preserve w0 across its call back into the runtime.
-    body.code.extend_from_slice(&0x1100_a000u32.to_le_bytes()); // add w0, w0, #40
-    body.code.extend_from_slice(&RET.to_le_bytes());
+    with alloc = body.allocator() {
+        body.code.extend_from_slice(&0x1100_a000u32.to_le_bytes()); // add w0, w0, #40
+        body.code.extend_from_slice(&RET.to_le_bytes());
+    }
     let status = run_lazy_c_main("windows_arm64_lazy_c_main", body, &[], None);
     assert_eq!(status, 42, "ARM64 C main must receive both arguments");
 }
@@ -253,36 +256,38 @@ fn windows_arm64_lazy_tls() {
     let desc = body.target(Target { space: Space::Static, symbol: descriptor });
     let first = body.target(Target { space: Space::Tls, symbol: a });
     let second = body.target(Target { space: Space::Tls, symbol: b });
-    body.declared.push(DeclaredRow { symbol: descriptor, kind: DeclaredKind::TlsDescriptor, item: 0, at: 0, len: 0 });
-    for (symbol, item) in [(a, 1), (b, 2)] {
-        body.declared.push(DeclaredRow { symbol, kind: DeclaredKind::ThreadLocal, item, at: 0, len: 0 });
-    }
+    with alloc = body.allocator() {
+        body.declared.push(DeclaredRow { symbol: descriptor, kind: DeclaredKind::TlsDescriptor, item: 0, at: 0, len: 0 });
+        for (symbol, item) in [(a, 1), (b, 2)] {
+            body.declared.push(DeclaredRow { symbol, kind: DeclaredKind::ThreadLocal, item, at: 0, len: 0 });
+        }
 
-    // A += 2, B += 3, return A. Reacquire A via the getter so reinitializing
-    // it returns 40 and aliasing both indexes returns 45 instead of 42.
-    body.unwind_frame = Some(Frame::PLAIN);
-    body.code.extend_from_slice(&STP_FP_LR.to_le_bytes());
-    body.code.extend_from_slice(&MOV_FP_SP.to_le_bytes());
-    assert_eq!(DESC_ROOT, 8);
-    for (index, add) in [(first, 2u32), (second, 3), (first, 0)] {
-        for (reg, target) in [(0u32, desc), (1, index)] {
-            let at = u32::try_from(body.code.len()).expect("GOT load offset");
-            body.code.extend_from_slice(&(ADRP.1 | reg).to_le_bytes());
-            body.code.extend_from_slice(&(LDR64.1 | (reg << 5) | reg).to_le_bytes());
-            body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-            body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        // A += 2, B += 3, return A. Reacquire A via the getter so reinitializing
+        // it returns 40 and aliasing both indexes returns 45 instead of 42.
+        body.unwind_frame = Some(Frame::PLAIN);
+        body.code.extend_from_slice(&STP_FP_LR.to_le_bytes());
+        body.code.extend_from_slice(&MOV_FP_SP.to_le_bytes());
+        assert_eq!(DESC_ROOT, 8);
+        for (index, add) in [(first, 2u32), (second, 3), (first, 0)] {
+            for (reg, target) in [(0u32, desc), (1, index)] {
+                let at = u32::try_from(body.code.len()).expect("GOT load offset");
+                body.code.extend_from_slice(&(ADRP.1 | reg).to_le_bytes());
+                body.code.extend_from_slice(&(LDR64.1 | (reg << 5) | reg).to_le_bytes());
+                body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+                body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+            }
+            body.code.extend_from_slice(&0xf940_0410u32.to_le_bytes()); // ldr x16, [x0, #8]
+            body.code.extend_from_slice(&BLR_X16.to_le_bytes()); // get(descriptor, index)
+            if add != 0 {
+                body.code.extend_from_slice(&0xb940_0001u32.to_le_bytes()); // ldr w1, [x0]
+                body.code.extend_from_slice(&(0x1100_0021u32 | (add << 10)).to_le_bytes()); // add w1, w1, #add
+                body.code.extend_from_slice(&0xb900_0001u32.to_le_bytes()); // str w1, [x0]
+            }
         }
-        body.code.extend_from_slice(&0xf940_0410u32.to_le_bytes()); // ldr x16, [x0, #8]
-        body.code.extend_from_slice(&BLR_X16.to_le_bytes()); // get(descriptor, index)
-        if add != 0 {
-            body.code.extend_from_slice(&0xb940_0001u32.to_le_bytes()); // ldr w1, [x0]
-            body.code.extend_from_slice(&(0x1100_0021u32 | (add << 10)).to_le_bytes()); // add w1, w1, #add
-            body.code.extend_from_slice(&0xb900_0001u32.to_le_bytes()); // str w1, [x0]
-        }
+        body.code.extend_from_slice(&0xb940_0000u32.to_le_bytes()); // ldr w0, [x0]
+        body.code.extend_from_slice(&LDP_FP_LR.to_le_bytes());
+        body.code.extend_from_slice(&RET.to_le_bytes());
     }
-    body.code.extend_from_slice(&0xb940_0000u32.to_le_bytes()); // ldr w0, [x0]
-    body.code.extend_from_slice(&LDP_FP_LR.to_le_bytes());
-    body.code.extend_from_slice(&RET.to_le_bytes());
     let status = run_lazy_c_main("windows_arm64_lazy_tls", body, &[(a, 40), (b, 7)], None);
     assert_eq!(status, 42, "TLS must preserve the mutated copy across getter calls");
 }
@@ -345,11 +350,13 @@ fn windows_arm64_lazy_child_destructor() {
         a64::LDP_FP_LR,
         a64::RET,
     ] {
-        body.code.extend_from_slice(&instruction.to_le_bytes());
+        with alloc = body.allocator() { body.code.extend_from_slice(&instruction.to_le_bytes()); }
     }
     for (at, target) in [(32, thunk), (48, create), (60, close)] {
-        body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        with alloc = body.allocator() {
+            body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
     }
     declare(&mut body, &BasicDeclares).expect("declare destructor thunk");
     let status = run_lazy_c_main("windows_arm64_lazy_child_destructor", body, &[], Some(Extra::Child(cold)));
@@ -393,16 +400,20 @@ fn raising_test(guest: Symbol, catches: bool) -> Emitted<'static> {
         a64::LDP_FP_LR,
         a64::RET,
     ] {
-        body.code.extend_from_slice(&instruction.to_le_bytes());
+        with alloc = body.allocator() { body.code.extend_from_slice(&instruction.to_le_bytes()); }
     }
     for (at, target) in [(12, cookie), (56, raise)] {
-        body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        with alloc = body.allocator() {
+            body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
     }
     if catches {
         let row = Row { start: 64, len: 4, landing: 72, action: Action::Catch };
-        body.unwind.push(row);
-        body.pads.push(row.pad());
+        with alloc = body.allocator() {
+            body.unwind.push(row);
+            body.pads.push(row.pad());
+        }
     }
     declare(&mut body, &BasicDeclares).expect("declare guest personality");
     body
@@ -431,7 +442,7 @@ fn windows_arm64_test_entry_distinguishes_return_from_uncaught_panic() {
         let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
         // Even a high word left over by the guest cannot set the wrapper tag.
         for word in [a64::movz(Reg::new(0), 101, 0), a64::movk(Reg::new(0), 1, 2), RET] {
-            body.code.extend_from_slice(&word.to_le_bytes());
+            with alloc = body.allocator() { body.code.extend_from_slice(&word.to_le_bytes()); }
         }
         assert_eq!(run(body, unit), Returned(status));
     }
@@ -468,7 +479,7 @@ fn windows_arm64_lazy_seh_cleanup_resume() {
         a64::brk(0),
         a64::mov(Reg::new(3), Reg::new(1)), // inner frame, x3 = payload
     ] {
-        body.code.extend_from_slice(&instruction.to_le_bytes());
+        with alloc = body.allocator() { body.code.extend_from_slice(&instruction.to_le_bytes()); }
     }
     for resume in [false, true] {
         if resume {
@@ -480,7 +491,7 @@ fn windows_arm64_lazy_seh_cleanup_resume() {
                 0xb900_1006, // str w6, [x0, #16]
                 a64::mov(Reg::new(3), Reg::new(0)),
             ] {
-                body.code.extend_from_slice(&instruction.to_le_bytes());
+                with alloc = body.allocator() { body.code.extend_from_slice(&instruction.to_le_bytes()); }
             }
         }
         for instruction in [
@@ -493,7 +504,7 @@ fn windows_arm64_lazy_seh_cleanup_resume() {
             a64::BLR_X16,
             a64::brk(0),
         ] {
-            body.code.extend_from_slice(&instruction.to_le_bytes());
+            with alloc = body.allocator() { body.code.extend_from_slice(&instruction.to_le_bytes()); }
         }
     }
     for instruction in [
@@ -502,19 +513,23 @@ fn windows_arm64_lazy_seh_cleanup_resume() {
         a64::LDP_FP_LR,
         a64::RET,
     ] {
-        body.code.extend_from_slice(&instruction.to_le_bytes());
+        with alloc = body.allocator() { body.code.extend_from_slice(&instruction.to_le_bytes()); }
     }
     for (at, target) in [(16, cookie), (72, raise), (120, raise)] {
-        body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        with alloc = body.allocator() {
+            body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
     }
     for row in [
         Row { start: 44, len: 4, landing: 136, action: Action::Catch },
         Row { start: 80, len: 4, landing: 88, action: Action::Cleanup },
         Row { start: 128, len: 4, landing: 0, action: Action::Continue },
     ] {
-        body.unwind.push(row);
-        body.pads.push(row.pad());
+        with alloc = body.allocator() {
+            body.unwind.push(row);
+            body.pads.push(row.pad());
+        }
     }
     declare(&mut body, &BasicDeclares).expect("declare guest personality");
     let status = run_lazy_c_main(name, body, &[], Some(Extra::Personality(guest)));
@@ -557,8 +572,7 @@ fn run_lazy(
     // The local entry slot is 0. Use a distinct wire slot to check translation.
     let slot = Slot(7);
     let pairs = [Declared { symbol, slot }];
-    let mut bytes = Vec::new_in(alloc);
-    encode(&seal(body).expect("seal ARM64 entry"), &mut bytes);
+    let bytes = encoded(&seal(body).expect("seal ARM64 entry"), alloc);
     let record = RecordId(blaze_blake3::hash(&bytes));
     let total = u64::try_from(bytes.len()).expect("record length");
     let mut reply = Vec::new_in(alloc);
@@ -586,10 +600,11 @@ fn run_lazy(
         Down::Declare { pairs: List::of(&routine) }.encode(id, &mut reply).expect("declare child leaf");
         id += 1;
         let mut leaf = Emitted::new_in(alloc);
-        leaf.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
-        leaf.code.extend_from_slice(&RET.to_le_bytes());
-        let mut bytes = Vec::new_in(alloc);
-        encode(&seal(leaf).expect("seal leaf"), &mut bytes);
+        with alloc = alloc {
+            leaf.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
+            leaf.code.extend_from_slice(&RET.to_le_bytes());
+        }
+        let bytes = encoded(&seal(leaf).expect("seal leaf"), alloc);
         let record = RecordId(blaze_blake3::hash(&bytes));
         let total = u64::try_from(bytes.len()).expect("leaf length");
         Down::Bytes { record, at: 0, total, part: &bytes }.encode(id + 1, &mut child_reply).expect("inline leaf");
@@ -599,7 +614,7 @@ fn run_lazy(
         let mut data = Vec::new_in(alloc);
         for &(variable, initial) in templates {
             let mut datum = Datum::new_in(Place::ReadOnly, 2, alloc);
-            datum.bytes.extend_from_slice(&initial.to_le_bytes());
+            with alloc = alloc { datum.bytes.extend_from_slice(&initial.to_le_bytes()); }
             let mut bytes = Vec::new_in(alloc);
             datum.seal().expect("seal template").encode(&mut bytes);
             let record = RecordId(blaze_blake3::hash(&bytes));
