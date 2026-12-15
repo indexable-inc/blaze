@@ -57,7 +57,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 
-use crate::def::{BuiltinAttr, BuiltinDerive, BuiltinFn, LocalInner, MacroContent, MacroDefinition, MacroKind};
+use crate::def::{BuiltinAttr, BuiltinFn, LocalInner, MacroContent, MacroDefinition, MacroKind};
 use crate::error::ExpandError;
 use crate::expand::{Prepared, prepare};
 use crate::rules::{self, Def, Frag, Loc, NONE, Op, Program, Sep};
@@ -434,33 +434,48 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
 const ALLOCATOR_SYMBOLS: [&str; 4] = ["__rust_alloc", "__rust_dealloc", "__rust_realloc", "__rust_alloc_zeroed"];
 
 /// The builtin attributes that write nothing (rustc's `BUILTIN_ATTRIBUTES` that are no macro).
-const INERT: &[&str] = &[
-    "doc", "cfg", "allow", "warn", "deny", "forbid", "expect", "deprecated", "must_use", "inline", "cold",
-    "track_caller", "repr", "non_exhaustive", "automatically_derived", "no_mangle", "export_name", "link_name",
-    "link_section", "link", "link_ordinal", "used", "path", "stable", "unstable", "allow_internal_unstable",
-    "allow_internal_unsafe", "target_feature", "naked", "optimize", "coverage", "instruction_set", "fundamental",
-    "lang", "marker", "may_dangle", "ffi_const", "ffi_pure", "thread_local", "linkage", "debugger_visualizer",
-    "collapse_debuginfo", "no_implicit_prelude", "macro_escape", "proc_macro", "proc_macro_attribute",
-    "proc_macro_derive", "no_link", "panic_handler", "const_trait", "prelude_import", "ignore", "should_panic",
-    "type_const", "align", "export_stable", "define_opaque", "unstable_feature_bound", "patchable_function_entry",
-    "pointee", "no_builtins", "recursion_limit", "type_length_limit", "feature", "no_std", "no_core",
-    "compiler_builtins", "needs_allocator", "panic_runtime", "needs_panic_runtime", "profiler_runtime",
-    "windows_subsystem", "crate_type", "crate_name", "default_lib_allocator", "omit_gdb_pretty_printer_section",
-    "test_runner", "reexport_test_harness_main", "deny_until",
-];
+fn is_inert_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "doc" | "cfg" | "allow" | "warn" | "deny" | "forbid" | "expect" | "deprecated" | "must_use" | "inline"
+        | "cold" | "track_caller" | "repr" | "non_exhaustive" | "automatically_derived" | "no_mangle" | "export_name"
+        | "link_name" | "link_section" | "link" | "link_ordinal" | "used" | "path" | "stable" | "unstable"
+        | "allow_internal_unstable" | "allow_internal_unsafe" | "target_feature" | "naked" | "optimize" | "coverage"
+        | "instruction_set" | "fundamental" | "lang" | "marker" | "may_dangle" | "ffi_const" | "ffi_pure"
+        | "thread_local" | "linkage" | "debugger_visualizer" | "collapse_debuginfo" | "no_implicit_prelude"
+        | "macro_escape" | "proc_macro" | "proc_macro_attribute" | "proc_macro_derive" | "no_link" | "panic_handler"
+        | "const_trait" | "prelude_import" | "ignore" | "should_panic" | "type_const" | "align" | "export_stable"
+        | "define_opaque" | "unstable_feature_bound" | "patchable_function_entry" | "pointee" | "no_builtins"
+        | "recursion_limit" | "type_length_limit" | "feature" | "no_std" | "no_core" | "compiler_builtins"
+        | "needs_allocator" | "panic_runtime" | "needs_panic_runtime" | "profiler_runtime" | "windows_subsystem"
+        | "crate_type" | "crate_name" | "default_lib_allocator" | "omit_gdb_pretty_printer_section" | "test_runner"
+        | "reexport_test_harness_main" | "deny_until"
+    )
+}
 
 /// Tool namespaces whose attributes are inert (`#[rustfmt::skip]`, `#[diagnostic::..]`,
 /// `#[blaze::linear]`, `#[blaze::reflect]`, `#[blaze::pure]`, ...).
-const TOOLS: &[&str] = &[
-    "rustfmt",
-    "clippy",
-    "diagnostic",
-    "rustc",
-    "rustdoc",
-    "miri",
-    "rust_analyzer",
-    "blaze",
-];
+fn is_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "rustfmt" | "clippy" | "diagnostic" | "rustc" | "rustdoc" | "miri" | "rust_analyzer" | "blaze"
+    )
+}
+
+fn is_builtin_derive(name: &str) -> bool {
+    matches!(
+        name,
+        "Copy" | "Clone" | "Default" | "Debug" | "Hash" | "Ord" | "PartialOrd" | "Eq" | "PartialEq" | "ConstParamTy"
+    )
+}
+
+fn finish_derive_part(part_has_dynamic: bool, last_word: Option<&str>, out: &mut MacroWrites<'_, '_>) {
+    if part_has_dynamic {
+        out.set_any(AnyWhy::AttrFromInput);
+    } else if let Some(last) = last_word && !is_builtin_derive(last) {
+        out.set_any(AnyWhy::Derive);
+    }
+}
 
 /// One token or token tree of a transcriber, a repetition's body read once in place.
 #[derive(Clone, Copy, Debug)]
@@ -889,7 +904,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 _ => continue,
             };
             if matches!(cur.get(1), Some(Atom::Punct { ch: ':', len: 2 })) {
-                if !TOOLS.contains(&first) {
+                if !is_tool(first) {
                     out.set_any(AnyWhy::AttrMacro);
                 }
                 continue;
@@ -902,16 +917,22 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 "macro_export" => flags.exported = true,
                 "macro_use" => flags.macro_use = true,
                 "derive" | "derive_const" => {
-                    // astlog-ignore: expand-hand-extent (a derive's paths in a transcriber's atoms; a derive path holds no `,`)
-                    for part in group.as_ref().map_or(&[][..], |g| g.0.as_slice()).split(|a| matches!(a, Atom::Punct { ch: ',', .. })) {
-                        if part.iter().any(|a| matches!(a, Atom::Var { .. } | Atom::Made)) {
-                            out.set_any(AnyWhy::AttrFromInput);
-                        } else if let Some(last) = part.iter().rev().find_map(|a| self.word(Some(a)))
-                            && !BuiltinDerive::ALL.iter().any(|d| d.name() == last)
-                        {
-                            out.set_any(AnyWhy::Derive);
+                    let Some(g) = &group else { continue };
+                    let mut part_has_dynamic = false;
+                    let mut last_word = None;
+                    for atom in g.0.iter() {
+                        // astlog-ignore: expand-hand-extent (a derive's paths in a transcriber's atoms; a derive path holds no `,`)
+                        if matches!(atom, Atom::Punct { ch: ',', .. }) {
+                            finish_derive_part(part_has_dynamic, last_word, out);
+                            part_has_dynamic = false;
+                            last_word = None;
+                        } else if matches!(atom, Atom::Var { .. } | Atom::Made) {
+                            part_has_dynamic = true;
+                        } else if let Some(word) = self.word(Some(atom)) {
+                            last_word = Some(word);
                         }
                     }
+                    finish_derive_part(part_has_dynamic, last_word, out);
                 }
                 "cfg_attr" => {
                     if let Some(g) = group {
@@ -920,8 +941,8 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                         let ranges = &mut range_storage.0;
                         let mut part_start = 0usize;
                         let mut skipped_first = false;
-                        // astlog-ignore: expand-hand-extent (LEFT: cfg_attr's metas in a transcriber's atoms, `$x` among them, by commas; over-approximates names demand, D158)
                         for (i, a) in g.0.iter().enumerate() {
+                            // astlog-ignore: expand-hand-extent (LEFT: cfg_attr metas can contain `$x` in a transcriber, D158)
                             if matches!(a, Atom::Punct { ch: ',', .. }) {
                                 if skipped_first && part_start < i {
                                     ranges.push((part_start, i));
@@ -952,7 +973,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                         out.push_name(Written { name, ns: WrittenNs::VALUE, by: By::Builtin, exported: false });
                     }
                 }
-                name if INERT.contains(&name) || name.starts_with("rustc_") => {}
+                name if is_inert_attr(name) || name.starts_with("rustc_") => {}
                 _ => out.set_any(AnyWhy::AttrMacro),
             }
         }
