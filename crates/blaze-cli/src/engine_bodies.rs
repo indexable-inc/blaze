@@ -5148,6 +5148,7 @@ struct Found<'f, 'r> {
 
 /// The stage: the crates' records read once a command, and every body's result.
 pub(crate) struct BodiesStage<'f> {
+    pub(crate) early_jit: Option<blaze_own::Box<crate::engine_check::EarlyJit, SharedAlloc<'static>>>,
     pub(crate) ready: Option<crate::engine_check::ReadyBodies>,
     /// The records read so far, shared with the Heads stage (engine_heads.rs).
     pub(crate) kept: Kept,
@@ -6797,6 +6798,8 @@ const _: () = assert!(core::mem::size_of::<Result<(Buffer<'static>, SVec<'static
 /// coordinator's alone: the phase path's workers and the `Ready` driver's `BodyCheck` kind
 /// (engine_ready_check.rs) hold this view across threads (rule 30: one view, both drivers).
 pub(crate) struct StageReads<'v> {
+    discoveries: Option<&'v CheckedEdges>,
+    early_jit: Option<&'v crate::engine_check::EarlyJit>,
     ready: Option<&'v crate::engine_check::BodyReadyStream>,
     shelf: &'v ImplShelf,
     /// Where a crate the shelf lacks is read from on a body's first probe (the `Ready` driver's
@@ -7094,7 +7097,11 @@ impl<'f> BodiesStage<'f> {
     /// What a body run reads of this stage ([`StageReads`]): borrowed by the runs, on any
     /// worker, while the stage is read only.
     pub(crate) fn reads_view(&self) -> StageReads<'_> {
-        StageReads { ready: self.ready.as_deref(), shelf: &self.shelf, source: None, heads_failed: &self.heads_failed, scope_reads: self.scope_reads, unsafe_policy: self.unsafe_policy }
+        StageReads {
+            discoveries: None, early_jit: self.early_jit.as_deref(), ready: self.ready.as_deref(),
+            shelf: &self.shelf, source: None, heads_failed: &self.heads_failed,
+            scope_reads: self.scope_reads, unsafe_policy: self.unsafe_policy,
+        }
     }
 
     /// [`Self::reads_view`] whose runs read a crate the shelf lacks from `source` on their
@@ -7105,6 +7112,7 @@ impl<'f> BodiesStage<'f> {
 
     pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs) -> BodiesStage<'f> {
         BodiesStage {
+            early_jit: None,
             ready: None,
             kept: Kept::default(),
             shelf: ImplShelf::new(ImplShelfOpts {}),
@@ -7986,6 +7994,8 @@ impl<'f> BodiesStage<'f> {
         listings: &crate::engine_heads::Listings,
         paged_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource>,
         roots: Option<&[Name]>,
+        checked_edges: Option<&CheckedEdges>,
+        admitting: bool,
         at_phase: SharedAlloc<'p>,
     ) -> Result<MadeFacts<'p>, CliError> {
         let cx = cx.span("engine: one bodies phase");
@@ -8082,10 +8092,13 @@ impl<'f> BodiesStage<'f> {
         if !run_inline {
             prepared.pre_open_lang(&cx, &by_need, handles.workers)?;
         }
-        let stage_reads = match paged_shelf {
+        let mut stage_reads = match paged_shelf {
             Some(source) => self.reads_paged(source),
             None => self.reads_view(),
         };
+        if admitting {
+            stage_reads.discoveries = checked_edges;
+        }
         let runner = prepared.runner_of(found, stage_reads, &by_need);
         let shared = runner.over(&view);
         if run_inline {
@@ -8123,7 +8136,7 @@ impl<'f> BodiesStage<'f> {
             }
             let mut queues = RunQueues::new(&mut keyed, heap.alloc(), at_phase)?;
             if let Some(roots) = roots {
-                queues.start_demand(&runs, roots, heap.shared());
+                queues.start_demand(&runs, roots, checked_edges, heap.shared());
             }
             drop(keyed);
             let worker_count = workers.min(runs.len());
@@ -10330,6 +10343,10 @@ struct BodyDemand<'p> {
     residual: usize,
 }
 
+/// The inline entry batch has no stealing queue. Preserve its typed calls
+/// across Engine admission, indexed by checker identity rather than file rank.
+pub(crate) type CheckedEdges = SharedSet<blaze_typeck::ItemKey, SharedAlloc<'static>>;
+
 impl<'p> BodyDemand<'p> {
     fn new(count: usize, alloc: SharedAlloc<'p>) -> Self {
         Self {
@@ -10401,11 +10418,14 @@ impl<'p> RunQueues<'p> {
         Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)), demand: None })
     }
 
-    fn start_demand(&mut self, runs: &[&[One<'_>]], roots: &[Name], alloc: SharedAlloc<'static>) {
+    fn start_demand(&mut self, runs: &[&[One<'_>]], roots: &[Name], checked: Option<&CheckedEdges>, alloc: SharedAlloc<'static>) {
         let mut demand = BodyDemand::new(runs.len(), alloc);
+        let calls = checked.map(|set| set.pin());
         for (rank, &run) in self.priority.iter().enumerate() {
             for one in runs[run.1] {
-                if roots.binary_search(&one.task.planned.name).is_ok() {
+                if roots.binary_search(&one.task.planned.name).is_ok()
+                    || calls.as_ref().is_some_and(|set| one.asked.iter().any(|key| set.contains(key)))
+                {
                     demand.admit(run);
                 }
                 for &key in one.asked {
@@ -11455,7 +11475,7 @@ where
     };
     // Its scope crates past the member opened by need, at their first question, through the
     // request's memo (`shared.by_need`, piece C (a)); the oracle arm's all opened at the setup.
-    let opened = open_stretch_records(
+    let open_records = || open_stretch_records(
         cx,
         shared.root,
         group.scope(shared.by_need, shared.heap),
@@ -11475,6 +11495,8 @@ where
         frame,
         g,
     );
+    let opened = open_records();
+    let mut jit_records: Option<crate::run_names::Opened<'_>> = None;
     let set_records = clock.now();
     // Build or borrow the group's immutable `SharedAnyFilter` inverted `NoImplsOf` index ONCE per
     // member group across all workers & stretches, eliminating 32× private `AnyFilterCache` rebuilds.
@@ -12617,7 +12639,8 @@ where
             None
         };
         let failed = result.done.failed || result.note.is_some()
-            || ((STAGE || frontier.is_some()) && result.found.iter().any(|finding| crate::every_rule(finding.rule)));
+            || ((STAGE || frontier.is_some() || shared.stage.discoveries.is_some())
+                && result.found.iter().any(|finding| crate::every_rule(finding.rule)));
         if STAGE && failed && let Some(stream) = shared.stage.ready {
             stream.cancel();
         }
@@ -12631,15 +12654,23 @@ where
         } else {
             None
         };
-        if let Some((state, priority)) = frontier && result.checked && !failed {
+        if (frontier.is_some() || shared.stage.discoveries.is_some()) && result.checked && !failed {
             for &bytes in &result.typed {
                 match blaze_typeck::checked_record::decode(bytes, g) {
                     Ok(checked) => {
                         let mut edges = Vec::new_in(g);
                         crate::engine_body_plan::checked_references(&checked, |key| edges.push(key));
-                        let mut demand = state.lock();
-                        for &key in &edges {
-                            demand.discover(key, priority);
+                        if let Some(next) = shared.stage.discoveries {
+                            let calls = next.pin();
+                            for &key in &edges {
+                                calls.insert(key);
+                            }
+                        }
+                        if let Some((state, priority)) = frontier {
+                            let mut demand = state.lock();
+                            for &key in &edges {
+                                demand.discover(key, priority);
+                            }
                         }
                     }
                     Err(why) => {
@@ -12742,6 +12773,43 @@ where
                             one.task.key, result.done.out, &[], &run_out.facts_bytes[from..end],
                         );
                         pending.confirm(facts);
+                        // Keep speculative maker reads separate from checker logs.
+                        // The selected program must be crate zero in this name view.
+                        if let Some(jit) = shared.stage.early_jit
+                            && let Some(unit) = group.crates.world_at(0)
+                            && !group.list.test(unit)
+                            && crate::engine_body_plan::root_file(&group.list, unit) == jit.file
+                            && let [lib] = one.items
+                            && let Some((item, bytes)) = owner
+                            && shared.board.stopping().is_none()
+                        {
+                            let open = || {
+                                if shared.board.stopping().is_some() || cx.bound().check().is_err() {
+                                    return None;
+                                }
+                                // Do not carry a sticky loader refusal into a sibling order.
+                                if jit_records.as_ref().is_some_and(|code| code.load.refused().is_some()
+                                    || code.load.unserved_len() != 0)
+                                {
+                                    jit_records = None;
+                                }
+                                let code = jit_records.get_or_insert_with(&open_records);
+                                let names = blaze_ladder::run::make_one::NamesRecords {
+                                    records: code.records, frame, lang_crates: group.lang,
+                                    body_sources: Some(code.sources), impl_shelf: shared.source,
+                                };
+                                Some((names, code.load))
+                            };
+                            if !jit.front.put_typed_bytes(item, bytes) {
+                                if let Some(stream) = shared.stage.ready {
+                                    stream.cancel();
+                                }
+                            } else if jit.file == one.task.planned.file && one.label == "main" {
+                                jit.emit_entry(item, *lib, open, shared.heap);
+                            } else {
+                                jit.emit_call(item, open, shared.heap);
+                            }
+                        }
                     }
                     if let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) {
                         run_out.facts_index.push((index, from, end));

@@ -132,6 +132,11 @@ pub enum EngineCheckError {
     OutlineDigest { name: Name, expected: blaze_ids::ContentId, actual: Option<blaze_ids::ContentId> },
     /// A body's findings cannot be placed for printing (engine_bodies.rs `lines`): never dropped.
     Unplaced { body: Name, what: &'static str },
+    Admission { body: Name, why: blaze_engine::engine::BodyAdmission },
+    /// The frontend printed the findings, but a JIT walk may not open or
+    /// publish a standing answer for this attempt.
+    JitFrontend { status: Status, errors: u32, failures: u32 },
+    FrontendStopped(bstd::Stopped),
     /// A body's run facts record could not be made at the Bodies put (engine_body_facts.rs).
     BodyFacts { body: Name, why: crate::engine_body_facts::MakeError },
     BodyColumns { body: Name, why: blaze_typeck::checked_record::CheckedRecordError },
@@ -356,6 +361,11 @@ impl fmt::Display for EngineCheckError {
                 write!(f, "{name:?}: the outline at {key:?} is no whole drive record of it ({why:?}) (engine_store.rs `outline_from`)")
             }
             EngineCheckError::Unplaced { body, what } => write!(f, "{body:?}: its findings cannot be placed for printing: {what} (engine_bodies.rs `lines`)"),
+            EngineCheckError::Admission { body, why } => write!(f, "{body:?}: cannot admit reachable body into the open Bodies phase ({why:?})"),
+            EngineCheckError::JitFrontend { status, errors, failures } => {
+                write!(f, "JIT frontend stopped with {errors} errors and {failures} failures (status {})", status.0)
+            }
+            EngineCheckError::FrontendStopped(why) => write!(f, "{why}"),
             EngineCheckError::BodyFacts { body, why } => write!(f, "{body:?}: its run facts record cannot be made: {why}"),
             EngineCheckError::BodyColumns { body, why } => write!(f, "{body:?}: cannot read checked body references: {why}"),
             EngineCheckError::BodyEncoding { body, what } => write!(f, "{body:?}: cannot encode checked body: {what}"),
@@ -1716,6 +1726,7 @@ pub(crate) const fn check_blocks_start(errors: u32, failures: u32, status: Statu
 /// gate is the call: nothing here refuses a body; the parent refuses a body that is not
 /// `Clean` when it is called (run_parent.rs `ParentError::NotChecked`).
 pub(crate) struct Standing<'r, 'm> {
+    pub(crate) early_jit: Option<EmittedEntry>,
     ready_bodies: Option<ReadyBodies>,
     pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     /// The answer's root: the certificate of the start list and of the run tables.
@@ -1846,6 +1857,9 @@ impl<'r, 'm> Standing<'r, 'm> {
         {
             return Ok(front);
         }
+        // An invalidated, incomplete or cancelled set of witnesses cannot
+        // authorize even a single speculative code record.
+        self.early_jit = None;
         Ok(blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(self.heap.shared()))
     }
 
@@ -3737,6 +3751,7 @@ pub(crate) fn open_pinned_standing<R>(
         frame,
     )?;
     let standing = Standing {
+        early_jit: None,
         ready_bodies: None,
         reflect_patches,
         root: cert,
@@ -4863,6 +4878,13 @@ fn check_and_open<R>(
             let opts_fresh = attempt_opts.fresh;
             let opts_driver = attempt_opts.driver;
             let mut deferred_base = None;
+            let jit = picked.filter(|_| (flags.subcommand == "build" || flags.compile_all || flags.bundle.is_some() || flags.jit)
+                && !flags.aot_experimental && matches!(mode, OpenMode::Start { scope: StartScope::Bin(_), .. }))
+                .map(|target| JitTarget {
+                    target,
+                    stream: cx.workers() > 1 && check_scope.is_whole()
+                        && !matches!(flags.bundle, Some(crate::build::BundleScope::Hot)),
+                });
             let mut checked = check_live_from(
                 cx,
                 fs,
@@ -4888,6 +4910,7 @@ fn check_and_open<R>(
                 // Commit shared toolchain roots with this check while we still own them.
                 (starting && !keep_store).then_some(&mut deferred_base),
                 program,
+                jit,
             )?;
             crate::check_cancelled()?;
             if start_recoveries > 0 {
@@ -4898,6 +4921,12 @@ fn check_and_open<R>(
                 }
             }
             let errors = shown.counts.errors;
+            cx.bound().check().map_err(EngineCheckError::FrontendStopped)?;
+            if jit.is_some() && let Some(status) = jit_rejection(errors, checked.failures, checked.status) {
+                // Diagnostics are already printed. In particular never reopen a
+                // previous successful pointer in place of this rejected attempt.
+                return Err(EngineCheckError::JitFrontend { status, errors, failures: checked.failures }.into());
+            }
             // Reuse the already-open store from `check_live` (committed by `finish_store_for_check`
             // whenever puts occurred, 0-commit no-op on certified runs) so `Standing` never
             // double-opens `~/.blaze` or re-reads store manifests.
@@ -5026,6 +5055,7 @@ fn check_and_open<R>(
                     let records: &dyn crate::engine_run_answer::Records = stored_ref;
                     let impl_shelf_dyn: &dyn blaze_ladder::front2::buckets::ShelfSource = impl_shelf_ref;
                     Some(Standing {
+                        early_jit: checked.early_jit.take(),
                         ready_bodies: checked.ready_bodies.take(),
                         reflect_patches: flags.reflect_patches(),
                         root: pointer.root.0,
@@ -5332,8 +5362,55 @@ const fn outline_frame_reserve(base: usize) -> usize {
     if base > OUTLINE_FRAME { base } else { OUTLINE_FRAME }
 }
 
+#[derive(Clone, Copy)]
+struct JitTarget<'a> {
+    target: crate::run_package::Program<'a>,
+    stream: bool,
+}
+
+fn jit_rejection(errors: u32, failures: u32, status: Status) -> Option<Status> {
+    check_blocks_start(errors, failures, status, true).or_else(|| (status != Status::OK).then_some(status))
+}
+
+/// Only the selected executable's entry has a known, ground instance
+/// before the walk discovers calls. All state belongs to one check attempt.
+pub(crate) struct EarlyJit {
+    pub(crate) file: Name,
+    pub(crate) builder: blaze_ladder::code_records::Builder,
+    pub(crate) front: blaze_ladder::front2::program::lazy::SharedLazyFrontHandle,
+    pub(crate) emitted: std::sync::OnceLock<EmittedEntry>,
+}
+
+pub(crate) type EmittedEntry = blaze_own::Box<EarlyEntry, SharedAlloc<'static>>;
+pub(crate) type DeclaredCalls = SVec<'static, (blaze_typeck::ItemKey, SVec<'static, u8>)>;
+
+pub(crate) type EarlyCode = Result<SVec<'static, u8>, blaze_own::String<SharedAlloc<'static>>>;
+
+/// Each order has one maker. Expand completed orders in declaration order,
+/// so a race cannot decide which callees fit in the bounded lookahead.
+pub(crate) struct EarlyCall {
+    pub(crate) name: SVec<'static, u8>,
+    pub(crate) claimed: bool,
+    pub(crate) code: Option<EarlyCode>,
+    pub(crate) children: Option<DeclaredCalls>,
+}
+
+pub(crate) struct EarlyCalls {
+    pub(crate) orders: blaze_hash::IndexMap<blaze_typeck::ItemKey, EarlyCall, SharedAlloc<'static>>,
+    pub(crate) next: usize,
+}
+
+pub(crate) struct EarlyEntry {
+    pub(crate) item: blaze_typeck::ItemKey,
+    pub(crate) builder: blaze_ladder::code_records::Builder,
+    pub(crate) symbol: Option<[u8; 32]>,
+    pub(crate) bytes: Option<EarlyCode>,
+    pub(crate) calls: blaze_core::lock::Lock<EarlyCalls>,
+}
+
 /// What one [`check`] did: its exit status, and the engine's counts.
 pub(crate) struct Checked {
+    early_jit: Option<EmittedEntry>,
     ready_bodies: Option<ReadyBodies>,
     pub(crate) status: Status,
     /// Task-level and printed failure count (`shown.counts.failures + tally.failures`), including
@@ -5804,6 +5881,7 @@ fn check_live<'f, 's: 'f>(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -5831,6 +5909,7 @@ fn check_live_from<'f, 's: 'f>(
     initial_unreadable: Option<crate::engine_answer::Unreadable>,
     mut deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
     program: bool,
+    jit: Option<JitTarget<'_>>,
 ) -> Result<Checked, CliError> {
     #[cfg(test)]
     stack_probe::at("check");
@@ -5901,6 +5980,7 @@ fn check_live_from<'f, 's: 'f>(
                             teardown,
                             deferred,
                             program,
+                            jit,
                         )
                     }).map_err(EngineCheckError::Watcher)?
                 } else {
@@ -5932,6 +6012,7 @@ fn check_live_from<'f, 's: 'f>(
                         teardown,
                         deferred,
                         program,
+                        jit,
                     )
                 }
             })
@@ -6252,6 +6333,7 @@ fn checking<'f, 's: 'f>(
     teardown: crate::store::StoreTeardown,
     deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
     program: bool,
+    jit: Option<JitTarget<'_>>,
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
@@ -7051,9 +7133,20 @@ fn checking<'f, 's: 'f>(
         heap.shared(),
     );
     let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
-    // Only AOT and exhaustive JIT walks consume the attempt's checked columns.
-    bodies.ready = (program && matches!(check_scope, CheckScope::Whole))
+    // Both the exhaustive walk and the bounded JIT warmup can consume checked columns.
+    bodies.ready = (program && (check_scope.is_whole() || jit.is_some()))
         .then(|| BodyReadyStream::new(heap.shared()));
+    if let Some(JitTarget { target, stream: true }) = jit && workers.get() > 1 {
+        bodies.early_jit = Some(blaze_own::Box::new_in(EarlyJit {
+            file: Name::file(target.root.as_bytes()),
+            builder: crate::program::run_builder(cx, root, target.edition,
+                producers.get::<blaze_ids::producer::CodeBuilder>(), heap, frame)?,
+            front: std::sync::Arc::new_in(
+                blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(heap.shared()), heap.shared(),
+            ),
+            emitted: std::sync::OnceLock::new(),
+        }, heap.shared()));
+    }
     bodies.set_unsafe_policy(unsafe_policy);
     bodies.set_pack_outlines(blaze_own::Share::share(&pack_outlines));
     bodies.set_expansion_cache(blaze_own::Share::share(&expansion_cache));
@@ -8180,6 +8273,7 @@ fn checking<'f, 's: 'f>(
     let mut projected_records: Option<SMap<'_, Name, blaze_drive::Key>> = None;
     let mut projected_causes: Option<SMap<'_, Name, (blaze_engine::Gen, blaze_engine::Cause)>> = None;
     let mut did_project = false;
+    let mut admissions = blaze_hash::HashSet::new_in(heap.alloc());
     let driving = match chosen {
         crate::engine_ready_edit::Chosen::Phases(why) => {
             phases.mark_cx(cx, "plan (tasks pruned and edit built)", frame);
@@ -8197,7 +8291,48 @@ fn checking<'f, 's: 'f>(
                 did_project = true;
             }
             let _index_span = cx.span("engine: load stored index");
-            let engine = own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?;
+            let engine = own_frame(|| -> Result<_, EngineError> {
+                // The edit owns membership. Withholding a standing row would retire it
+                // and wake its readers. Only split out new rows, and only when a dirty
+                // entry guarantees an open batch even if every other task stands.
+                let mut initial = Vec::new_in(heap.alloc());
+                let mut spans = Vec::new_in(heap.alloc());
+                let mut edit = Vec::new_in(heap.alloc());
+                if let Some(plan) = body_plan.filter(|plan| !plan.roots.is_empty()) {
+                    let mut opener = false;
+                    for (index, &(_, group)) in files.iter().enumerate() {
+                        let before = admissions.len();
+                        for task in group {
+                            if task.name.kind == Kind::BodyCheck {
+                                let owed = last_root.is_some_and(|root| root.owed_tasks.contains_key(&task.name));
+                                let old = start.row_facts(task.name).map_err(EngineError::from)?;
+                                if plan.roots.binary_search(&task.name).is_ok() {
+                                    opener |= old.is_none_or(|row| row.key != tools.key(task.name, &task.source));
+                                } else if old.is_none() && !owed {
+                                    admissions.insert(task.name);
+                                }
+                            }
+                        }
+                        if admissions.len() != before {
+                            let from = initial.len();
+                            initial.extend(group.iter().filter(|task| !admissions.contains(&task.name)).copied());
+                            spans.push((index, from..initial.len()));
+                        }
+                    }
+                    if opener && !admissions.is_empty() {
+                        edit.extend_from_slice(&files);
+                        for (index, range) in spans {
+                            edit[index].1 = &initial[range];
+                        }
+                    } else {
+                        admissions.clear();
+                    }
+                }
+                // Keep the complete plans for producer edges, file digests and publication.
+                let files = if edit.is_empty() { files.as_slice() } else { edit.as_slice() };
+                Engine::new_in(tools, start, &Edit { files }, Everything, blaze_engine::Plant::None, alloc)
+                    .map(|engine| blaze_own::Box::new_in(engine, heap.alloc()))
+            })?;
             drop(_index_span);
             drop(_index_op);
             phases.mark_cx(cx, "engine setup (index loaded)", frame);
@@ -8262,7 +8397,12 @@ fn checking<'f, 's: 'f>(
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
     let mut name_results = NameResults::new(alloc);
+    let checked_edges = body_plan.filter(|plan| !plan.roots.is_empty()).map(|_| {
+        crate::engine_bodies::CheckedEdges::new_in("engine.bodies entry calls", heap.shared())
+    });
     let rq = frame.alloc(Drive {
+        checked_edges: checked_edges.as_ref(),
+        admissions: &mut admissions,
         cx,
         root,
         err,
@@ -8712,30 +8852,45 @@ fn checking<'f, 's: 'f>(
         } else {
             crate::engine_answer::ToolchainBaseSave::Immediate
         };
-        let save = crate::engine_answer::save_for_check(
-            cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer,
-            printed, (lines_key, &lines_bytes), save_stored, &rows, &journal, alloc, frame, kept_beside,
-            (save_last_root, workers), save_base, ready, policy,
-        );
+        let rejected = jit.is_some() && jit_rejection(
+            shown.counts.errors, shown.counts.failures.saturating_add(tally.failures), status,
+        ).is_some();
+        crate::check_cancelled()?;
+        cx.bound().check().map_err(EngineCheckError::FrontendStopped)?;
+        let save = if rejected {
+            bodies.early_jit = None;
+            bodies.ready = None;
+            None
+        } else {
+            Some(crate::engine_answer::save_for_check(
+                cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer,
+                printed, (lines_key, &lines_bytes), save_stored, &rows, &journal, alloc, frame, kept_beside,
+                (save_last_root, workers), save_base, ready, policy,
+            ))
+        };
         // A carried payload can disappear after diagnostics have been emitted. The page
         // preflight or reach-index build has refused publication; preserve the check's result.
         let (saved, save_skipped) = match save {
-            Ok((saved, deferred)) => {
+            None => (crate::engine_answer::Saved::default(), true),
+            Some(Ok((saved, deferred))) => {
                 if let Some(base) = deferred {
                     *deferred_base.expect("only a start can defer toolchain base publication") = Some(base);
                 }
                 (saved, false)
             }
-            Err(error) if missing_carried_save_payload(&error, stored.is_some(), |name| kept_answer.records.contains_key(&name)) =>
+            Some(Err(error)) if jit.is_none() && missing_carried_save_payload(&error, stored.is_some(), |name| kept_answer.records.contains_key(&name)) =>
             {
                 let warning = bstd::mem::format_in!(frame, "stored answer save skipped: {error}\n");
                 bstd::error::ignored(error, Ignore::SaveSkipped);
                 err.write_all(cx, warning.as_bytes())?;
                 (crate::engine_answer::Saved::default(), true)
             }
-            Err(error) => return Err(error),
+            Some(Err(error)) => return Err(error),
         };
-        if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, answer_root.as_str(), &rows, frame)?; sweep_counts.status = Some(sweep.counts()); }
+        if !rejected && let Some(sweep) = script_sweep.as_mut() {
+            sweep.keep(cx, &mut store, answer_root.as_str(), &rows, frame)?;
+            sweep_counts.status = Some(sweep.counts());
+        }
         let stored_keys = (!save_skipped).then(|| crate::engine_answer::StoredKeys::of(&saved, stored.as_ref()));
         let (task_pages_read, header_pages_read) = stored.as_ref().map_or((0, 0), |one| one.read_counts());
         let pages_read = stored.as_ref().map(|one| one.pages_read_line()).unwrap_or_default();
@@ -8776,6 +8931,8 @@ fn checking<'f, 's: 'f>(
         // Collect the command's counters before releasing the store borrows.
         {
             let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
+            crate::check_cancelled()?;
+            cx.bound().check().map_err(EngineCheckError::FrontendStopped)?;
             crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
         }
         // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
@@ -8946,11 +9103,12 @@ fn checking<'f, 's: 'f>(
         } else {
             final_dep_skipped.saturating_add(final_target_skipped)
         };
+        let clean = status == Status::OK && shown.counts.errors == 0
+            && shown.counts.failures == 0 && tally.failures == 0;
         Ok(blaze_own::Box::new_in(Checked {
-            ready_bodies: bodies.ready.take().filter(|_| {
-                status == Status::OK && shown.counts.errors == 0
-                    && shown.counts.failures == 0 && tally.failures == 0
-            }),
+            early_jit: bodies.early_jit.take().filter(|_| clean)
+                .and_then(|jit| blaze_own::Box::into_inner(jit).emitted.into_inner()),
+            ready_bodies: bodies.ready.take().filter(|_| clean),
             status,
             failures: shown.counts.failures.saturating_add(tally.failures),
             tasks: u32::try_from(planned.len()).unwrap_or(u32::MAX),
@@ -9711,6 +9869,7 @@ fn certificate_checked(
     // PHASE-MEM-DEBT(CHECKED): `Checked` outlives the request (main.rs prints it, the tests read
     // it) and has no lifetime, so its lists are on the process heap; boxed there ([`BoxedChecked`]).
     Ok(blaze_own::Box::new_in(Checked {
+        early_jit: None,
         ready_bodies: None,
         status,
         failures,
@@ -9778,6 +9937,9 @@ struct Upstream<'f> {
 /// every stage held a slot for the whole command. Only references and plain values: the frame
 /// never runs a destructor, and this has none to run.
 struct Drive<'d, 'f, 'r, 's, 'w> {
+    /// X2's transitive obligations withheld from the initial Engine edit.
+    admissions: &'d mut blaze_hash::HashSet<Name, blaze_own::Alloc<'static>>,
+    checked_edges: Option<&'d crate::engine_bodies::CheckedEdges>,
     cx: &'d Cx,
     root: &'d Dir<ReadWrite>,
     err: &'d Out,
@@ -11333,7 +11495,9 @@ fn scheduled_consumer(
     let mut snap_cache = None;
     let mut refresh = true;
     let mut try_heads = engine.has_pending_stage(Stage::Heads);
-    let mut try_bodies = engine.has_pending_stage(Stage::Bodies);
+    // plan_file cannot replace a file after its first additive admission.
+    let may_admit = rq.found_served || rq.admissions.is_empty();
+    let mut try_bodies = may_admit && engine.has_pending_stage(Stage::Bodies);
     let mut prefer_bodies = false;
     while try_heads || try_bodies {
         let kind = if try_heads && !prefer_bodies { Stage::Heads } else { Stage::Bodies };
@@ -11353,7 +11517,7 @@ fn scheduled_consumer(
             }
             if refresh {
                 refresh = false;
-                if let Err(error) = schedule.update(unsettled) {
+                if let Err(error) = schedule.update(&|name| unsettled(name) || rq.admissions.contains(&name)) {
                     keep_first(&mut fault, error);
                 } else if kind == Stage::Heads && try_bodies {
                     // Engine may still have a semantic hold on the highest-ranked task.
@@ -11435,7 +11599,7 @@ fn scheduled_consumer(
                     // Seal before lending the last upstream snapshot to a body.
                     return Ok(None);
                 }
-                try_bodies = engine.has_pending_stage(Stage::Bodies);
+                try_bodies = may_admit && engine.has_pending_stage(Stage::Bodies);
             }
         } else {
             try_bodies = false;
@@ -11577,6 +11741,9 @@ where
                 Some(phase) => phase,
                 None => {
                     // No pending or entered work. Settle the last standing and retired rows too.
+                    if let Some(&body) = rq.admissions.iter().min() {
+                        return Err(EngineCheckError::Admission { body, why: blaze_engine::engine::BodyAdmission::Closed }.into());
+                    }
                     if let Some((_, schedule)) = consumers.as_mut() {
                         schedule.update(&|_| false)?;
                     }
@@ -11661,6 +11828,29 @@ where
         crate::engine_status::write_status(board, crate::engine_status::Heading::Asked { by }, board.now(clock), &mut text)
             .map_err(|_| CliError::Text { what: "cannot format check status" })?;
         crate::engine_status::put(cx, rq.root, rq.err, text.as_bytes())?;
+    }
+    // All immutable worker views have ended, but the producing batch is still
+    // open. Admit its complete X2 closure (including implicit edges that have
+    // no typed callee column) once, in stable file/name order. The ordinary
+    // selection loop proves each new task's readiness on the next turn.
+    if phase.stage == Stage::Bodies && !rq.admissions.is_empty() {
+        use blaze_engine::engine::BodyAdmission;
+        for &task in rq.planned {
+            if !rq.admissions.remove(&task.name) {
+                continue;
+            }
+            match engine.admit_body(task)? {
+                BodyAdmission::Admitted => {
+                    #[cfg(test)]
+                    r4_tests::ADMITTED_BODIES.set(r4_tests::ADMITTED_BODIES.get() + 1);
+                    continue;
+                }
+                BodyAdmission::Existing => continue,
+                why @ (BodyAdmission::Closed | BodyAdmission::NotBody | BodyAdmission::OutOfScope) => {
+                    return Err(EngineCheckError::Admission { body: task.name, why }.into());
+                }
+            }
+        }
     }
     let merging = clock.now();
     let merge_op = board.enter_coordinator(CoordinatorOp::Merge, board.now(clock));
@@ -12032,6 +12222,20 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
         &mut plan_now, serve.scope, serve.unsafe_policy, reach, serve.eager_bodies, &scratch, rq.heap,
     )?;
     serve.lazy_demand.set(Some(served_lazy_demand));
+    // A pending candidate may stand or disappear. Only a surviving dirty
+    // root guarantees that consider() will actually enter a Bodies batch.
+    let admitting = body_plan.as_ref().is_some_and(|plan| plan_now.iter().any(|task| {
+        task.name.kind == Kind::BodyCheck && plan.roots.binary_search(&task.name).is_ok()
+            && engine.view().row(task.name).is_none_or(|old| old.key != rq.tools.key(task.name, &task.source))
+    }));
+    if !admitting && !rq.admissions.is_empty() {
+        for task in rq.planned {
+            if rq.admissions.contains(&task.name) && merged.binary_search_by_key(&task.file, |one| one.name).is_ok() {
+                affected.insert(task.file);
+                live.insert(task.file);
+            }
+        }
+    }
     if rq.scoped.is_some() && !skipped_now.is_empty() {
         plan_now.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped_now.binary_search(&one.file).is_ok()));
     }
@@ -12094,19 +12298,48 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     // 4. Each affected file in name order: dropped, filed, or planned again.
     let tasks = Tasks { outlined: &served.outlined };
     let mut filed: Vec<Task, &Frame> = Vec::new_in(&scratch);
+    let mut initial = Vec::new_in(heap.alloc());
     for &(file, place) in served.places.iter() {
         let before = file_group(rq.planned, file);
+        // A replacement owns its entire new membership. Never re-admit an
+        // old view or source from before D161 reconciliation.
+        let now = file_group(&served.planned, file);
+        let upgraded_file = upgraded.contains(&file);
+        let replacing = now != before || upgraded_file
+            || (!admitting && before.iter().any(|task| rq.admissions.contains(&task.name)));
+        if !rq.admissions.is_empty() && (!live.contains(&file) || replacing) {
+            for task in before {
+                rq.admissions.remove(&task.name);
+            }
+        }
         if !live.contains(&file) {
             if !before.is_empty() {
                 engine.drop_file(file)?;
             }
             continue;
         }
-        let now = file_group(&served.planned, file);
-        let upgraded_file = upgraded.contains(&file);
         if (now != before || upgraded_file) && let Some(schedule) = schedule.as_deref_mut() {
             schedule.admit_file(file, now, &served.outlined, serve.reachable(), place.map(|p| p.unit), &scratch)?;
         }
+        // A newly found file needs its outline and heads immediately. Its
+        // new transitive bodies join the same admission batch as swept files.
+        let now = if admitting && replacing
+            && let Some(plan) = served.body_plan.as_ref().filter(|plan| !plan.roots.is_empty())
+        {
+            initial.clear();
+            for &task in now {
+                if task.name.kind == Kind::BodyCheck && plan.roots.binary_search(&task.name).is_err()
+                    && engine.view().row(task.name).is_none()
+                {
+                    rq.admissions.insert(task.name);
+                } else {
+                    initial.push(task);
+                }
+            }
+            initial.as_slice()
+        } else {
+            now
+        };
         if rq.outlined.binary_search_by_key(&file, |one| one.name).is_err() || upgraded_file {
             if upgraded_file {
                 engine.drop_file(file)?;
@@ -12118,7 +12351,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             if engine.merged().len() > merged_before {
                 filed.push(task);
             }
-        } else if now != before {
+        } else if replacing {
             engine.plan_file(file, None, now)?;
         }
     }
@@ -12654,13 +12887,17 @@ fn bodies_phase<'r, 'm, 'p>(
     // wave drains the last pending bodies (all checkout `Names` are already settled), publish the
     // full workspace `BLZMEMB` / `ReadGrains` / `uncovered_note` so nothing is omitted if no
     // subsequent `Bodies` wave runs.
-    let pipelined_partial = engine.has_pending_stage(Stage::Bodies);
+    let pipelined_partial = !rq.admissions.is_empty() || engine.has_pending_stage(Stage::Bodies);
     let listing_snapshot = crate::store::Store::snapshot(&*store)?;
     let listings = rq.heads.listings(heap, listing_snapshot.as_ref(), handles.tool);
     let paged_source = stored_shelf.as_ref().map(|shelf| shelf as &dyn blaze_ladder::front2::buckets::ShelfSource);
     rq.bodies.set_pipelined_partial(pipelined_partial);
     let roots = rq.serve.current_plan().map(|plan| plan.roots.as_slice());
-    let facts = rq.bodies.run_phase(cx, &mut *store, &mut *read, &handles, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, frame, request_heads.as_ref(), listings, paged_source, roots, at_phase);
+    let facts = rq.bodies.run_phase(
+        cx, &mut *store, &mut *read, &handles, entered, engine.view(), &mut rq.buffers[0],
+        &mut *rq.times, alloc, frame, request_heads.as_ref(), listings, paged_source,
+        roots, rq.checked_edges, !rq.admissions.is_empty(), at_phase,
+    );
     rq.bodies.set_pipelined_partial(false);
     let facts = facts?;
     if let Some(stored) = lazy_stored {
@@ -18373,6 +18610,12 @@ mod r4_tests {
                     cx, &fs, &host, &mut rng, None, None, &root, opts, crate::names::UnsafePolicy::Allow,
                     &mut shown, &mut phases, &out, &err, None, None, None, None,
                     crate::store::StoreTeardown::Drop, super::StoredRecovery::Normal, None, None, true,
+                    matches!(scope, CheckScope::Whole).then_some(super::JitTarget {
+                        stream: true,
+                        target: crate::run_package::Program {
+                            package: "app", bin: "app", manifest: "Cargo.toml", root: "src/main.rs", edition: "2024",
+                        },
+                    }),
                 )
             } else {
                 check(cx, &fs, &host, &mut rng, None, None, &root, opts, &mut shown, &mut phases, &out, &err)
@@ -18981,7 +19224,10 @@ fn unused() -> u32 { true }
             assert_eq!((errors, cold.failures, cold.bodies_checked, cold.bodies_skipped_unreachable), (0, 0, 1, 3));
             io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
             write_file(&io, "src/main.rs", "mod helper;\nfn main() { helper::live(); }\n");
-            let (errors, edited) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
+            ADMITTED_BODIES.set(0);
+            let phases = Some(crate::engine_ready_edit::Driver::Phases);
+            let (errors, edited) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, phases, workers, true);
+            assert_eq!(ADMITTED_BODIES.get(), 2, "a changed main opens the previously cold module");
             assert!(errors > 0, "overlapping mutable loans in helper::conflict must fail");
             assert_eq!(edited.bodies_skipped_unreachable, 1);
             assert!(!edited.certified);
@@ -19248,7 +19494,7 @@ test = false
 
     #[test]
     fn exhaustive_program_stages_the_checked_main_with_its_facts() {
-        let (io, toolchain) = seed_demand_bin("fn main() {}\n");
+        let (io, toolchain) = seed_demand_bin("#![no_std]\nfn main() {}\n");
         let workers = core::num::NonZeroU32::new(4).expect("four workers");
         let (errors, checked) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, workers, true);
         assert_eq!((errors, checked.failures, checked.bodies_checked), (0, 0, 1));
@@ -19261,8 +19507,51 @@ test = false
             Ok(true)
         }).expect("validate witnesses").expect("every staged body has a witness");
         assert_eq!(front.typed_len(), 1);
+        let emitted = blaze_own::Box::into_inner(checked.early_jit.expect("worker must make main before returning its batch"));
+        assert_eq!(Some(emitted.item), main);
+        let record = emitted.bytes.expect("entry order").expect("lower and emit the checked main");
+        blaze_ladder::code_records::EntryView::read(&record).expect("complete pre-join entry");
         let bytes = front.get_typed_bytes(main.expect("main witness")).expect("checked main");
         blaze_typeck::checked_record::decode(bytes.as_slice(), blaze_own::testing::heap().alloc()).expect("walk input");
+    }
+
+    #[test]
+    fn entry_and_checked_callee_are_emitted_once_before_the_walk() {
+        let check = |workers| {
+            let (io, toolchain) = seed_demand_bin("#![no_std]\nmod helper;\nfn main() { helper::live(); }\n");
+            write_file(&io, "src/helper.rs", "#[inline(never)] pub fn live() -> u32 { leaf() }\n#[inline(never)] fn leaf() -> u32 { 7 }\n");
+            let (errors, checked) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, workers, true);
+            assert_eq!((errors, checked.failures, checked.bodies_checked), (0, 0, 3));
+            let mut entry = checked.early_jit.expect("worker emission before Standing");
+            let main = entry.item;
+            let symbol = entry.symbol.expect("entry symbol");
+            let root = entry.take(main, symbol, &[]).expect("entry order").expect("emitted main");
+            assert!(entry.take(main, symbol, &[]).is_none());
+            let mut live = None;
+            let mut leaf = None;
+            blaze_ladder::code_records::EntryView::read(&root).expect("main record").each_declared(|decl| {
+                let symbol = blaze_ladder::symbols::fn_symbol_of_name(decl.name).0;
+                assert!(entry.take(decl.tabled, symbol, &[]).is_none());
+                if let Some(code) = entry.take(decl.tabled, symbol, decl.name) {
+                    let bytes = code.expect("emitted callee");
+                    blaze_ladder::code_records::EntryView::read(&bytes).expect("callee record").each_declared(|child| {
+                        let symbol = blaze_ladder::symbols::fn_symbol_of_name(child.name).0;
+                        if let Some(code) = entry.take(child.tabled, symbol, child.name) {
+                            let bytes = code.expect("emitted transitive callee");
+                            blaze_ladder::code_records::EntryView::read(&bytes).expect("leaf record");
+                            assert!(entry.take(child.tabled, symbol, child.name).is_none());
+                            leaf = Some(blaze_ladder::code_records::content_key(&bytes));
+                        }
+                        Ok(())
+                    }, |why| why)?;
+                    assert!(entry.take(decl.tabled, symbol, decl.name).is_none());
+                    live = Some(blaze_ladder::code_records::content_key(&bytes));
+                }
+                Ok(())
+            }, |why| why).expect("read declarations");
+            (blaze_ladder::code_records::content_key(&root), live.expect("helper::live"), leaf.expect("helper::leaf"))
+        };
+        assert_eq!(check(core::num::NonZeroU32::new(2).expect("two")), check(core::num::NonZeroU32::new(4).expect("four")));
     }
 
     #[test]
@@ -19284,6 +19573,50 @@ test = false
         assert_eq!(all.bodies_skipped_unreachable, 0);
         assert!(errors > 0, "whole check must diagnose the bool returned from broken");
         assert!(all.ready_bodies.is_none(), "a failed exhaustive build must discard its staged front");
+    }
+
+    std::thread_local! {
+        // Count actual Engine admissions on the coordinator. Final row counts alone
+        // would also pass if all four live functions were planned up front.
+        pub(super) static ADMITTED_BODIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn program_admits_a_recursive_diamond_once_and_keeps_its_certificate_partial() {
+        let check = |workers| {
+            let (io, toolchain) = seed_demand_bin("\
+mod branches;
+mod common;
+mod cold;
+fn main() { branches::left(); branches::right(); }
+");
+            write_file(&io, "src/branches.rs", "\
+pub fn left() { crate::common::shared(false); }
+pub fn right() { crate::common::shared(true); }
+fn unused() -> u32 { true }
+");
+            write_file(&io, "src/common.rs", "pub fn shared(stop: bool) { if !stop { shared(true); } }\n");
+            write_file(&io, "src/cold.rs", "pub fn broken() -> u32 { false }\n");
+
+            ADMITTED_BODIES.set(0);
+            let phases = Some(crate::engine_ready_edit::Driver::Phases);
+            let (errors, partial) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, phases, workers, true);
+            assert_eq!((errors, partial.failures, partial.certified), (0, 0, false));
+            assert_eq!(ADMITTED_BODIES.get(), 3, "left, right and their shared recursive callee");
+            assert_eq!((partial.bodies_checked, partial.bodies_skipped_unreachable), (4, 2));
+
+            let (errors, warm) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
+            assert_eq!((errors, warm.failures, warm.certified), (0, 0, true));
+            let (errors, all) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, workers, true);
+            assert!(!all.certified);
+            assert_eq!(all.bodies_skipped_unreachable, 0);
+            assert!(errors > 0, "the exhaustive check must expose the cold type errors");
+            assert!(all.early_jit.is_none() && all.ready_bodies.is_none(), "discard failed attempt");
+            assert!(all.stored.is_none(), "never publish a failed JIT frontend answer");
+            assert_eq!(ADMITTED_BODIES.get(), 3, "neither certificate reuse nor exhaustive checking admits callees");
+            (partial.records.digest(), partial.stored.expect("partial publication").root)
+        };
+        assert_eq!(check(core::num::NonZeroU32::MIN), check(core::num::NonZeroU32::new(4).expect("four workers")));
     }
 
     #[test]

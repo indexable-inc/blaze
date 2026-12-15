@@ -10,7 +10,9 @@ use blaze_emit::EmitProfile;
 use blaze_export::{Entry, InitStatic};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ladder::body_ids::{self, BodyIds as _, LIR_STUB_MAGIC, RowKind, Scratch, Stepped, Walk};
-use blaze_ladder::code_records::{Declared, EntryView, ForeignStatic, InstanceNames, entry_of};
+use blaze_ladder::code_records::{
+    CodeClass, CodeKey, Declared, EntryError, EntryView, ForeignStatic, InstanceNames, StoreError, entry_of,
+};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
@@ -49,6 +51,16 @@ pub(super) const EXPORT_PAR_MIN_MISSES: usize = 4;
 /// panic never discards minutes of freshly compiled records (Rule 18).
 pub(super) const EXPORT_PUT_FLUSH_BATCH: usize = 4096;
 
+/// The process signal and the command's own scope/deadline are independent.
+/// Check both before taking ownership of a pending row or publishing a root.
+pub(super) fn check_walk_live(cx: &Cx, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
+    crate::check_cancelled()?;
+    cx.bound().check().map_err(|why| box_err(ExportCliError::Walk {
+        symbol: [0; 32],
+        shown: owned_fmt(format_args!("{why}"), cx.frame(), heap.alloc()),
+    }, heap))
+}
+
 /// Immediately reports every [`RowOutcome::UnbuiltStub`] in `outcomes[start..]` on `err`,
 /// naming its walk row, formatted Rust symbol name, and exact stub reason from its relro payload.
 #[inline(never)]
@@ -78,11 +90,17 @@ where
     watch.see(blaze_screen::Step::Says);
     let crate_names = build_crate_name_map(list, heap.alloc());
     let out_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
-        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+        .map_err(|why| box_err(ExportCliError::Walk {
+            symbol: [0; 32],
+            shown: owned_fmt(format_args!("cannot reserve walk scratch frame: {why}"), cx.frame(), heap.alloc()),
+        }, heap))?;
     let out_erased = Erased::new(&out_frame);
     let out_bump = out_erased.bump();
     let mut sym_frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other)
-        .map_err(|_| box_err(ExportCliError::Frame, heap))?;
+        .map_err(|why| box_err(ExportCliError::Walk {
+            symbol: [0; 32],
+            shown: owned_fmt(format_args!("cannot reserve walk scratch frame: {why}"), cx.frame(), heap.alloc()),
+        }, heap))?;
     let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
     let mut item_paths: Map<ItemKey, Option<&str>, FixedState, Alloc<'_>> =
         Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(16) });
@@ -157,7 +175,7 @@ pub(super) fn entry_of_roots(roots: &Roots<'_>) -> Entry {
 // Admit in walk order up to a fixed lookahead, then retire one row at a time.
 // At the discovery frontier retire until another row becomes available. Neither
 // decision depends on the number of workers or which inbox completed first.
-const WALK_LOOKAHEAD: usize = crate::code_pool::MAX_WORKERS * crate::code_pool::PER_WORKER_IN_FLIGHT;
+pub(super) const WALK_LOOKAHEAD: usize = crate::code_pool::MAX_WORKERS * crate::code_pool::PER_WORKER_IN_FLIGHT;
 
 enum WalkSlot<P, T> {
     Inline,
@@ -227,10 +245,186 @@ impl<P, T> WalkWindow<P, T> {
 
 type WalkCompletion = CompileOutcome<crate::engine_body_record::WorkerTypedBatch>;
 
+// Walk::begin expands a hit immediately. Behind an outstanding row, retain
+// the lookup for ordered retirement instead. The actual store still resolves
+// the pointer and LIR pairing, and a dangling pointer remains a hard error.
+struct OrderedLookup<'a> {
+    store: &'a mut dyn blaze_ladder::code_records::CodeStore,
+    target: core::cell::Cell<Option<CodeKey>>,
+    inline_edges: core::cell::Cell<bool>,
+}
+
+impl blaze_ladder::code_records::CodeStore for OrderedLookup<'_> {
+    fn pointed(&self, key: CodeKey) -> Result<Option<CodeKey>, StoreError> {
+        // Only the first probe of begin_from_cached_edges may expand in place.
+        if self.inline_edges.replace(false) {
+            return self.store.pointed(key);
+        }
+        self.target.set(self.store.pointed(key)?);
+        // Walk will ask get(key). Resolve the captured target there.
+        Ok(None)
+    }
+
+    fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, StoreError> {
+        let under = self.target.get().unwrap_or(key);
+        if self.store.get(under)?.is_some() {
+            self.target.set(Some(under));
+        } else if under != key {
+            return Err(StoreError::Failed { key, what: "walk pointer has no content entry" });
+        } else {
+            self.target.set(None);
+        }
+        // Leave the row Pending. Its target is verified before any make.
+        Ok(None)
+    }
+
+    fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+        self.store.put(class, key, bytes)
+    }
+
+    fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
+        self.store.point(class, key, content)
+    }
+}
+
+// Reproduce the serial edge-cache order even when an earlier miss delayed a hit.
+struct RetiredForm<'a>(Option<body_ids::CallEdges<'a>>);
+
+impl body_ids::Form for RetiredForm<'_> {
+    fn declared(&self, bytes: &[u8], out: &mut body_ids::DeclaredList<'_>) -> Result<(), EntryError> {
+        let Some(edges) = self.0 else {
+            return body_ids::Form::declared(&body_ids::EntryForm, bytes, out);
+        };
+        for index in 0..edges.callees_len() {
+            let (item, name) = edges.callee(index).ok_or(EntryError::Truncated { what: "cached callee" })?;
+            out.push(item, name);
+        }
+        for &item in edges.statics() {
+            out.push_static(item);
+        }
+        for &item in edges.thread_locals() {
+            out.push_thread_local(item);
+        }
+        Ok(())
+    }
+}
+
+fn emitted_row(row: usize, symbol: [u8; 32], result: CompileSuccess) -> WalkCompletion {
+    let content = match &result {
+        CompileSuccess::Made(bytes) => blaze_ladder::code_records::content_key(bytes),
+        CompileSuccess::VerifiedHit { under, .. } => *under,
+    };
+    WalkCompletion {
+        row,
+        symbol,
+        content_key: Some(content),
+        result: Ok(result),
+        adopted_handoff: false,
+        pending: None,
+        lir_bytes: None,
+        poly_artifact: None,
+        built_lir_key: None,
+        dep_body_ir: None,
+        make_ns: 0,
+        verify_ns: 0,
+        sizes: None,
+    }
+}
+
+impl<P> WalkWindow<P, WalkCompletion> {
+    fn finish_row(
+        &mut self,
+        done: WalkCompletion,
+        cx: &Cx,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<(), CliError> {
+        // A suite failure stops dispatch even behind a slow head. The pool
+        // joins before cancel() abandons both this row and buffered successes.
+        let symbol = done.symbol;
+        let failed = |msg: fmt::Arguments<'_>| {
+            box_err(ExportCliError::Walk {
+                symbol,
+                shown: owned_fmt(msg, cx.frame(), heap.alloc()),
+            }, heap)
+        };
+        match &done.result {
+            Err(CompileError::Fatal(why)) => return Err(failed(format_args!("{}", why.as_str()))),
+            Err(CompileError::Panicked(why)) => return Err(failed(format_args!("panicked: {}", why.as_str()))),
+            Ok(_) | Err(CompileError::Refused(_)) => {}
+        }
+        check_walk_live(cx, heap)?;
+        self.complete(done.row, done).map_err(|row| {
+            failed(format_args!("duplicate or unknown worker completion for row {row}"))
+        })
+    }
+}
+
 #[cfg(test)]
 mod window_tests {
-    use super::{WALK_LOOKAHEAD, WalkSlot, WalkWindow};
+    use super::{CompileError, CompileSuccess, WALK_LOOKAHEAD, WalkCompletion, WalkSlot, WalkWindow};
     use blaze_ladder::code_records::{EntryView, content_key, make_getter_entry};
+
+    fn completed(row: usize, bytes: &[u8]) -> WalkCompletion {
+        let mut entry = blaze_own::Vec::new_in(blaze_own::testing::heap().shared());
+        entry.extend_from_slice(bytes);
+        super::emitted_row(row, content_key(bytes).0.0, CompileSuccess::Made(entry))
+    }
+
+    #[test]
+    fn later_cache_hits_wait_for_the_earlier_worker() {
+        use blaze_ladder::code_records::{CodeClass, CodeStore, MemoryStore};
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = content_key(b"instance");
+        for under in [key, content_key(b"record")] {
+            let mut store = MemoryStore::new_in(alloc);
+            store.put(CodeClass::Program, under, b"record").expect("record");
+            if key != under {
+                store.point(CodeClass::Program, key, under).expect("pointer");
+            }
+            let lookup = super::OrderedLookup {
+                store: &mut store, target: core::cell::Cell::new(None), inline_edges: core::cell::Cell::new(false),
+            };
+            assert_eq!(lookup.pointed(key).expect("probe"), None);
+            assert_eq!(lookup.get(key).expect("delay"), None);
+            let mut window = WalkWindow::new(0, alloc);
+            window.admit(0, WalkSlot::Worker(0, None));
+            window.admit(1, WalkSlot::Worker(1, lookup.target.get()));
+            assert!(window.take_ready(2).is_none());
+            window.complete(0, key).expect("first row");
+            assert_eq!(window.take_ready(2), Some((0, key)));
+            assert_eq!(window.take_ready(2), Some((1, under)));
+        }
+    }
+
+    #[test]
+    fn frontend_failure_or_scope_cancellation_abandons_buffered_emit() {
+        let heap = blaze_own::testing::heap();
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::X86_64, os: blaze_emit::Os::Linux, lse: false };
+        let emitted = make_getter_entry(isa, heap.alloc()).expect("emit");
+        for cancelled in [false, true] {
+            let stop = bstd::cx::CancelSource::new();
+            let cx = crate::store::plain_place::test_cx().with_cancel_token(&stop.token());
+            let mut window = WalkWindow::new(0, heap.alloc());
+            for row in 0..3 {
+                window.admit(row, WalkSlot::Worker(row, None));
+            }
+            window.finish_row(completed(2, &emitted), &cx, heap).expect("buffer later row");
+            assert!(window.take_ready(3).is_none());
+            let mut next = completed(1, &emitted);
+            if cancelled {
+                stop.cancel();
+            } else {
+                next.result = Err(CompileError::Fatal(blaze_own::String::from_str_in("missing dependency", heap.shared())));
+            }
+            let err = window.finish_row(next, &cx, heap).expect_err("stop behind slow row");
+            let message = bstd::mem::format_in!(cx.frame(), "{err}");
+            assert!(message.as_str().contains(if cancelled { "cancelled" } else { "missing dependency" }));
+            let mut abandoned = [0; 3];
+            window.cancel(|row| abandoned[row] += 1);
+            assert_eq!(abandoned, [1; 3]);
+            assert!(window.take_ready(3).is_none());
+        }
+    }
 
     #[test]
     fn dispatch_bounds_groups_and_orders_bodies_then_weight_then_row() {
@@ -298,7 +492,9 @@ mod window_tests {
 
     #[test]
     fn worker_arrival_cannot_reorder_code_records_or_repeat_a_row() {
-        let alloc = blaze_own::testing::heap().alloc();
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let cx = crate::store::plain_place::test_cx();
         let isa = blaze_emit::Isa { arch: blaze_emit::Arch::X86_64, os: blaze_emit::Os::Linux, lse: false };
         let getter = make_getter_entry(isa, alloc).expect("getter");
         let ender = blaze_ladder::tls_index::make_ender_entry(isa, alloc).expect("ender");
@@ -313,17 +509,18 @@ mod window_tests {
             let mut accepted = 0;
             for index in order {
                 let row = 7 + 2 * index;
-                window.complete(row, entries[index]).expect("first completion");
-                assert_eq!(window.complete(row, entries[index]), Err(row));
-                while let Some((key, bytes)) = window.take_ready(10) {
+                window.finish_row(completed(row, entries[index]), &cx, heap).expect("first completion");
+                assert!(window.finish_row(completed(row, entries[index]), &cx, heap).is_err());
+                while let Some((key, done)) = window.take_ready(10) {
+                    let Ok(CompileSuccess::Made(bytes)) = done.result else { panic!("expected emitted code") };
                     assert_eq!(key, keys[accepted]);
-                    assert_eq!(bytes, entries[accepted]);
-                    EntryView::read(bytes).expect("complete code record");
+                    assert_eq!(bytes.as_slice(), entries[accepted]);
+                    EntryView::read(&bytes).expect("complete code record");
                     accepted += 1;
                 }
             }
             assert_eq!(accepted, 2);
-            assert_eq!(window.complete(7, entries[0]), Err(7));
+            assert!(window.finish_row(completed(7, entries[0]), &cx, heap).is_err());
             assert!(window.slots.is_empty());
         }
     }
@@ -390,6 +587,8 @@ mod window_tests {
 }
 
 struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
+    early: Option<crate::engine_check::EmittedEntry>,
+    cx: &'h Cx,
     start_row: usize,
     root_count: usize,
     used_parallel: bool,
@@ -437,7 +636,6 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     top_stats: Option<&'h mut CompileTopStats>,
     lto_lir_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
     put_flusher: ExportPutFlusher,
-    store_failed: bool,
     row_scratch: &'h mut Frame,
     frame: &'f Frame,
     heap: &'static blaze_own::Heap,
@@ -458,6 +656,11 @@ fn propagate_row_depths(
 
 type RowProfiles = Vec<Option<EmitProfile>, SharedAlloc<'static>>;
 type HotFilter<'h> = (&'h super::bundle_hot::HotBundleWalkPolicy<'h>, &'h mut RowProfiles);
+
+pub(super) enum JitWalk<'h> {
+    Hot(HotFilter<'h>),
+    Entry(crate::engine_check::EmittedEntry),
+}
 
 enum HotRowAdmission {
     AdmitData,
@@ -521,23 +724,13 @@ fn admit_hot_row(
 
 impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
     fn record_staged_puts(&mut self, added: usize) -> Result<(), CliError> {
-        match self.put_flusher.record_and_maybe_flush(added, self.codes) {
-            Ok(_committed) => Ok(()),
-            Err(why) => {
-                self.store_failed = true;
-                Err(box_err(ExportCliError::KeepCode(why), self.heap))
-            }
-        }
+        self.put_flusher.record_and_maybe_flush(added, self.codes)
+            .map(|_| ()).map_err(|why| box_err(ExportCliError::KeepCode(why), self.heap))
     }
 
     fn flush_staged_puts(&mut self) -> Result<(), CliError> {
-        match self.put_flusher.flush(self.codes) {
-            Ok(_committed) => Ok(()),
-            Err(why) => {
-                self.store_failed = true;
-                Err(box_err(ExportCliError::KeepCode(why), self.heap))
-            }
-        }
+        self.put_flusher.flush(self.codes)
+            .map(|_| ()).map_err(|why| box_err(ExportCliError::KeepCode(why), self.heap))
     }
 }
 
@@ -560,6 +753,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
     }
 
     fn run_serial_row(&mut self, row: usize) -> Result<(), CliError> {
+        check_walk_live(self.cx, self.heap)?;
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
         let kind = self.walk.kind(row);
@@ -828,7 +1022,6 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             }
             Err(why) => {
                 if why.scope() == blaze_ladder::scope::Scope::Suite {
-                    self.store_failed = matches!(why, body_ids::WalkError::Store(_));
                     return Err(box_err(
                         ExportCliError::Walk {
                             symbol: symbol.0,
@@ -863,14 +1056,36 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
     }
 
     fn begin_row(&mut self, row: usize) -> Result<BatchWalkBegin<crate::run_ids::Runnable>, CliError> {
+        check_walk_live(self.cx, self.heap)?;
         self.used_parallel = true;
         // The pool gives us one dispatch opportunity per row. Inline rows
         // still consume one opportunity, after all jobs in this group.
         let rows = self.dispatch.admit(row, self.window.limit(self.walk.len()));
         for at in rows {
             match self.prepare_row(at)? {
-                BatchWalkBegin::Done => self.window.admit(at, WalkSlot::Inline),
+                BatchWalkBegin::Done => {
+                    // A delayed cache hit already owns a completed Pending slot.
+                    if self.window.first + self.window.slots.len() == at {
+                        self.window.admit(at, WalkSlot::Inline);
+                    }
+                }
                 BatchWalkBegin::Dispatch(job) => {
+                    // prepare_row proved runnable, selected the final CodeKey and
+                    // installed Pending. An early make has no authority to bypass
+                    // any of these gates, or to discover a callee out of order.
+                    if job.order.kind == RowKind::Instance
+                        && matches!(&job.verify, crate::code_pool::WorkerVerify::CacheMiss)
+                        && let Some(early) = self.early.as_mut()
+                        && let Some(code) = early.take(job.order.tabled, job.symbol, &job.name)
+                    {
+                        let bytes = code.map_err(|why| self.infra_error(format_args!("{}", why.as_str())))?;
+                        let verdict = body_ids::Make::verify(self.maker, job.order.tabled, &job.name, &bytes)
+                            .map_err(|why| self.infra_error(format_args!("{why}")))?;
+                        if verdict == Some(blaze_ladder::code_records::reads::Verdict::Holds) {
+                            self.finish_row(emitted_row(at, job.symbol, CompileSuccess::Made(bytes)))?;
+                            continue;
+                        }
+                    }
                     let needs_body = job.order.kind == RowKind::Instance
                         && matches!(&job.verify, crate::code_pool::WorkerVerify::CacheMiss)
                         && matches!(self.ids.grain(job.order.tabled),
@@ -891,25 +1106,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         if done.row >= self.walk.len() || self.walk.symbol(done.row).0 != done.symbol {
             return Err(self.infra_error(format_args!("worker returned the wrong symbol for row {}", done.row)));
         }
-        // Suite failures stop dispatch immediately, even behind a slow head.
-        // Leave this row's Pending in the window for the pool-wide cancellation.
-        let failed = |msg: fmt::Arguments<'_>| {
-            box_err(
-                ExportCliError::Walk {
-                    symbol: done.symbol,
-                    shown: owned_fmt(msg, self.frame, self.heap.alloc()),
-                },
-                self.heap,
-            )
-        };
-        match &done.result {
-            Err(CompileError::Fatal(why)) => return Err(failed(format_args!("{}", why.as_str()))),
-            Err(CompileError::Panicked(why)) => return Err(failed(format_args!("panicked: {}", why.as_str()))),
-            Ok(_) | Err(CompileError::Refused(_)) => {}
-        }
-        self.window.complete(done.row, done).map_err(|row| {
-            self.infra_error(format_args!("duplicate or unknown worker completion for row {row}"))
-        })?;
+        self.window.finish_row(done, self.cx, self.heap)?;
         self.drain_ready()
     }
 
@@ -936,10 +1133,15 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
 
 impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
     fn drain_ready(&mut self) -> Result<(), CliError> {
-        while let Some((pending, done)) = self.window.take_ready(self.walk.len()) {
+        loop {
+            // On cancellation even a completed row stays in the window. The pool
+            // closes and joins its workers before the coordinator abandons it.
+            check_walk_live(self.cx, self.heap)?;
+            let Some((pending, done)) = self.window.take_ready(self.walk.len()) else {
+                return Ok(());
+            };
             self.accept_row(pending, done)?;
         }
-        Ok(())
     }
 
     fn prepare_row(&mut self, row: usize) -> Result<BatchWalkBegin<crate::run_ids::Runnable>, CliError> {
@@ -1022,24 +1224,19 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         let lir_key_ctx = lir_key_ctx_for(self.walk, row, self.ids, self.lto_lir_capture);
         let hits_before = self.walk.edge_cache_hits();
         let mut store = LirOnlyCodeStore::new(self.codes, lir_only_instance, lir_key_ctx);
-        let begun = self
-            .walk
-            .begin_from_cached_edges(
-                row,
-                self.ids,
-                &mut store,
-                self.builder,
-                &self.builder.producer,
-                &mut verify_maker,
-                &body_ids::EntryForm,
-                &self.edge_recorder.prev,
-                MOST_WALKED,
-                self.scratch,
-            )
-            .map(|b| match b {
-                blaze_ladder::body_ids::Begun::Stepped(one) => Ok(one.stepped),
-                blaze_ladder::body_ids::Begun::Make(pend) => Err(pend),
-            });
+        let mut lookup = OrderedLookup {
+            store: &mut store,
+            target: core::cell::Cell::new(None),
+            inline_edges: core::cell::Cell::new(self.window.slots.is_empty()),
+        };
+        let begun = self.walk.begin_from_cached_edges(
+            row, self.ids, &mut lookup, self.builder, &self.builder.producer,
+            &mut verify_maker, &body_ids::EntryForm, &self.edge_recorder.prev, MOST_WALKED, self.scratch,
+        ).map(|b| match b {
+            body_ids::Begun::Stepped(one) => Ok(one.stepped),
+            body_ids::Begun::Make(pend) => Err(pend),
+        });
+        let delayed = lookup.target.get();
         let resolved_lir_key = store.resolved_lir_key();
         drop(store);
         if self.hot_filter.is_some() {
@@ -1131,6 +1328,38 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                 Ok(BatchWalkBegin::Done)
             }
             Ok(Err(pend)) => {
+                let order = pend.order();
+                let instance = pend.key();
+                self.window.admit(row, WalkSlot::Worker(pend, None));
+                if let Some(under) = delayed {
+                    let key = instance.expect("only keyed rows perform store lookups");
+                    let hit = if key != under && self.edge_recorder.prev.get(symbol, under.0.0).is_some() {
+                        true
+                    } else {
+                        let bytes = blaze_ladder::code_records::CodeStore::get(self.codes, under)
+                            .map_err(|why| box_err(ExportCliError::KeepCode(why), self.heap))?
+                            .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap))?;
+                        let reads = body_ids::Form::reads(&body_ids::EntryForm, bytes)
+                            .map_err(|why| box_err(ExportCliError::Decode {
+                                symbol: symbol.0, what: "deferred entry", shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                            }, self.heap))?;
+                        if reads == 0 || verify_maker.verified.contains(key, under)
+                            || blaze_ladder::run::make_one::entry_or_stub_reads_all_in_shared(bytes, self.shared_front)
+                        {
+                            true
+                        } else {
+                            verify_maker.deferred = Some(crate::code_pool::VerifyCandidate {
+                                key, under, entry_bytes: Vec::from_slice_in(bytes, self.heap.shared()),
+                            });
+                            false
+                        }
+                    };
+                    if hit {
+                        let done = emitted_row(row, symbol.0, CompileSuccess::VerifiedHit { key, under });
+                        self.window.finish_row(done, self.cx, self.heap)?;
+                        return Ok(BatchWalkBegin::Done);
+                    }
+                }
                 let verify = match verify_maker.deferred.take() {
                     Some(cand) => crate::code_pool::WorkerVerify::Deferred(cand),
                     None => crate::code_pool::WorkerVerify::CacheMiss,
@@ -1156,7 +1385,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                 let job = CompileRequest {
                     row,
                     symbol: symbol.0,
-                    order: pend.order(),
+                    order,
                     proof,
                     name,
                     enclosers,
@@ -1165,12 +1394,11 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                     code_flight: self
                         .codes
                         .flight_root()
-                        .zip(pend.key().and_then(|key| {
+                        .zip(instance.and_then(|key| {
                             cold_flight_key(key, lir_only_instance, lir_key_ctx)
                         }))
                         .map(|(root, key)| (root.to_path_buf(), key, lir_only_instance)),
                 };
-                self.window.admit(row, WalkSlot::Worker(pend, None));
                 Ok(BatchWalkBegin::Dispatch(job))
             }
             Err(why) if row >= self.root_count && kind == RowKind::Instance && why.scope() == blaze_ladder::scope::Scope::One => {
@@ -1190,7 +1418,6 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
             }
             Err(why) => {
                 if why.scope() == blaze_ladder::scope::Scope::Suite {
-                    self.store_failed = matches!(why, body_ids::WalkError::Store(_));
                     return Err(box_err(
                         ExportCliError::Walk {
                             symbol: symbol.0,
@@ -1253,7 +1480,6 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                         return Err(box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap));
                     }
                     Err(why) => {
-                        self.store_failed = true;
                         self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
                         return Err(box_err(
                             ExportCliError::Store {
@@ -1265,50 +1491,45 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                     }
                 };
                 let is_stub = entry_bytes.starts_with(LIR_STUB_MAGIC);
-                let is_closed = record_verified_any(
-                    self.verified,
-                    key,
-                    under,
-                    self.walk.tabled(row),
-                    self.walk.name(row),
-                    entry_bytes,
-                    self.ids,
-                );
-                let mut noop_store = VerifiedHitNoopStore;
-                let finished = self
-                    .walk
-                    .finish::<RunError>(
-                        pend,
-                        entry_bytes,
-                        self.ids,
-                        &mut noop_store,
-                        &body_ids::EntryForm,
-                        MOST_WALKED,
-                        self.scratch,
-                    )
-                    .map_err(|why| {
-                        box_err(
-                            ExportCliError::Walk {
-                                symbol: symbol.0,
-                                shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
-                            },
-                            self.heap,
-                        )
-                    })?;
-                let found_key = match finished.stepped.key() {
-                    Some(content) if content == under => under,
-                    other => {
-                        return Err(box_err(
-                            ExportCliError::Walk {
-                                symbol: symbol.0,
-                                shown: owned_fmt(
-                                    format_args!("verified hit content key mismatch: expected {:?}, got {other:?}", under),
-                                    self.frame,
-                                    self.heap.alloc(),
-                                ),
-                            },
-                            self.heap,
-                        ));
+                let edges = if key == under { None } else { self.edge_recorder.prev.get(symbol, under.0.0) };
+                let was_edge_hit = edges.is_some();
+                if key != under && !was_edge_hit && !self.verified.contains(key, under)
+                    && blaze_ladder::code_records::content_key(entry_bytes) != under
+                {
+                    self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
+                    return Err(self.infra_error(format_args!("verified row {row} has the wrong content for {under:?}")));
+                }
+                // An already certified hit must not acquire a new verification
+                // record just because an earlier row was running concurrently.
+                let is_closed = if was_edge_hit || self.verified.contains(key, under) {
+                    None
+                } else {
+                    match body_ids::Form::reads(&body_ids::EntryForm, entry_bytes) {
+                        Ok(0) => None,
+                        Ok(_) => Some(record_verified_any(
+                            self.verified, key, under, self.walk.tabled(row), self.walk.name(row), entry_bytes, self.ids,
+                        )),
+                        Err(why) => {
+                            self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
+                            return Err(box_err(ExportCliError::Decode {
+                                symbol: symbol.0, what: "verified entry", shown: owned_fmt(format_args!("{why}"), self.frame, self.heap.alloc()),
+                            }, self.heap));
+                        }
+                    }
+                };
+                // A plain (unpointed) entry lives under the instance key.
+                // Preserve that identity instead of rehashing it as a fresh make.
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
+                let placed = self.walk.step_placed::<RunError>(
+                    row, under, self.codes, &RetiredForm(edges), MOST_WALKED, self.scratch,
+                ).map_err(|why| self.infra_error(format_args!("retiring verified row {row}: {why}")))?;
+                let found_key = match placed {
+                    body_ids::PlacedStep::Stepped(Stepped::Found(found)) if found == under => found,
+                    body_ids::PlacedStep::Evicted { .. } => {
+                        return Err(box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, self.heap));
+                    }
+                    body_ids::PlacedStep::Stepped(other) => {
+                        return Err(self.infra_error(format_args!("verified row {row}: expected {under:?}, got {other:?}")));
                     }
                 };
                 if self.hot_filter.is_some() {
@@ -1319,8 +1540,8 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                     self.walk,
                     row,
                     found_key,
-                    false,
-                    Some(is_closed),
+                    was_edge_hit,
+                    is_closed,
                     self.ids,
                     self.row_scratch,
                     self.frame,
@@ -1377,9 +1598,6 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                 let stepped = match finish_res {
                     Ok(one) => one.stepped,
                     Err(why) => {
-                        if matches!(why, blaze_ladder::body_ids::WalkError::Store(_)) {
-                            self.store_failed = true;
-                        }
                         return Err(box_err(
                             ExportCliError::Walk {
                                 symbol: symbol.0,
@@ -1588,7 +1806,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     pgo_hot_hits: &mut usize,
     fast_dev_bodies: &mut usize,
     balanced_bodies: &mut usize,
-    hot_filter: Option<HotFilter<'_>>,
+    jit: Option<JitWalk<'_>>,
     row_depths: &mut Vec<u32, SharedAlloc<'static>>,
     failure_policy: FailurePolicy,
     failures: &WalkFailureCollector,
@@ -1620,8 +1838,15 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         heap,
     );
 
+    let (hot_filter, early) = match jit {
+        Some(JitWalk::Entry(entry)) => (None, Some(entry)),
+        Some(JitWalk::Hot(filter)) => (Some(filter), None),
+        None => (None, None),
+    };
     let hot_crate_names = hot_filter.as_ref().map(|_| build_crate_name_map(list, heap.alloc()));
     let mut host = ExportWalkHost {
+        early,
+        cx,
         start_row,
         root_count,
         used_parallel: false,
@@ -1669,7 +1894,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         top_stats,
         lto_lir_capture,
         put_flusher: ExportPutFlusher::new(EXPORT_PUT_FLUSH_BATCH),
-        store_failed: false,
         row_scratch,
         frame,
         heap,
@@ -1702,6 +1926,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     let parallel_verify_ns = attribute_parallel_verify_ns(walk_par_wall_ns, host.worker_verify_ns, host.worker_make_ns);
     *host.verify_ns = host.verify_ns.saturating_add(parallel_verify_ns);
     let walk_res = walk_res.and_then(|()| {
+        check_walk_live(cx, heap)?;
         if host.window.slots.is_empty() && *next_row == host.walk.len() {
             Ok(())
         } else {
@@ -1713,7 +1938,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     });
     match walk_res {
         Ok(()) => {
-            crate::check_cancelled()?;
             host.flush_staged_puts()?;
         }
         Err(walk_err) => {
@@ -1721,11 +1945,6 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             host.window.cancel(|pending| {
                 walk.abandon::<RunError>(pending).expect("only outstanding rows of this walk enter the window");
             });
-            if !host.store_failed {
-                if let Err(flush_err) = host.flush_staged_puts() {
-                    bstd::error::ignored(flush_err, Ignore::AfterFailure);
-                }
-            }
             return Err(walk_err);
         }
     }
@@ -1850,6 +2069,21 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
     inputs: &WalkInputs<'_, '_, '_, '_, '_>,
     state: &mut WalkState<'_, '_, '_, D>,
 ) -> Result<u64, CliError> {
+    let walk_ns = stage_export_walk(inputs, state, None)?;
+    if state.counts.stubs == 0 {
+        publish_export_walk(inputs, state)?;
+    }
+    Ok(walk_ns)
+}
+
+/// Finish all workers and retire rows in walk order. JIT still has to validate
+/// the trees and finish proc macros before these records can acquire roots.
+#[inline(never)]
+pub(super) fn stage_export_walk<D: blaze_core::Driver>(
+    inputs: &WalkInputs<'_, '_, '_, '_, '_>,
+    state: &mut WalkState<'_, '_, '_, D>,
+    mut early: Option<crate::engine_check::EmittedEntry>,
+) -> Result<u64, CliError> {
     let ids: &crate::run_ids::RunIds<'_> = &**inputs.ids;
     let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(inputs.heap.alloc());
     let mut row_profiles = RowProfiles::new_in(inputs.heap.shared());
@@ -1874,8 +2108,9 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
     {
         let _walk_span = inputs.cx.span("export: walk reachable functions");
         while state.next_row < state.walk.len() {
+            check_walk_live(inputs.cx, inputs.heap)?;
             if inputs.export_workers >= 1
-                && (state.counts.compiled.saturating_add(uncached_verifies) >= EXPORT_PAR_MIN_MISSES
+                && (early.is_some() || state.counts.compiled.saturating_add(uncached_verifies) >= EXPORT_PAR_MIN_MISSES
                     || (staged && state.walk.len() - state.next_row >= 2))
             {
                 walk_remaining_parallel(
@@ -1920,7 +2155,8 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     &mut state.counts.pgo_hot_hits,
                     &mut state.counts.fast_dev_bodies,
                     &mut state.counts.balanced_bodies,
-                    inputs.hot_filter.as_ref().map(|policy| (policy, &mut row_profiles)),
+                    inputs.hot_filter.as_ref().map(|policy| JitWalk::Hot((policy, &mut row_profiles)))
+                        .or_else(|| early.take().map(JitWalk::Entry)),
                     &mut row_depths,
                     inputs.failure_policy,
                     &failures,
@@ -2277,9 +2513,16 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
         walk_ns = walk_ns.saturating_add(inputs.phases.since(began));
     }
 
+    Ok(walk_ns)
+}
+
+pub(super) fn publish_export_walk<D: blaze_core::Driver>(
+    inputs: &WalkInputs<'_, '_, '_, '_, '_>,
+    state: &mut WalkState<'_, '_, '_, D>,
+) -> Result<(), CliError> {
     // Flush deduplicated dep/toolchain `Typed` and `BZAIR01` records buffered during the parallel
     // walk in one post-walk batch before committing roots.
-    crate::check_cancelled()?;
+    check_walk_live(inputs.cx, inputs.heap)?;
     flush_worker_typed_batches(
         state.lent,
         &mut state.pending_typed_batches,
@@ -2321,7 +2564,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
         inputs.frame,
         inputs.heap,
     )?;
-    crate::check_cancelled()?;
+    check_walk_live(inputs.cx, inputs.heap)?;
     checkpoint_export_roots(
         state.lent,
         inputs.today,
@@ -2332,8 +2575,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
         state.dep_typed_toolchain.as_slice(),
         &[],
         inputs.heap,
-    )?;
-    Ok(walk_ns)
+    )
 }
 
 /// Only name targets already covered by the validated entry. Its outer instance list can
@@ -2367,7 +2609,10 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
     // The walk's small metadata frame cannot hold a large LIR body and optimizer scratch.
     // Capture resets this frame, so keep the encoded output on the heap.
     let mut lir_frame = Frame::with_reserve(crate::code_pool::LIR_SCRATCH_FRAME_RESERVE, bstd::mem::Tag::Other)
-        .map_err(|_| box_err(ExportCliError::Frame, inputs.heap))?;
+        .map_err(|why| box_err(ExportCliError::Walk {
+            symbol: [0; 32],
+            shown: owned_fmt(format_args!("cannot reserve walk scratch frame: {why}"), inputs.cx.frame(), inputs.heap.alloc()),
+        }, inputs.heap))?;
     let mut lir = Vec::new_in(inputs.heap.alloc());
     let mut promoted = 0usize;
     let mut stubs = 0usize;
@@ -2434,7 +2679,7 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
 
         let mut funcs = Vec::with_capacity_in(built.funcs.len(), alloc);
         for i in 0..built.funcs.len() {
-            let place = u32::try_from(i).map_err(|_| error(format_args!("callee index overflow at {i}")))?;
+            let place = u32::try_from(i).map_err(|why| error(format_args!("callee index overflow at {i}: {why}")))?;
             funcs.push(built.callee_at(place).ok_or_else(|| error(format_args!("invalid callee {i}")))?);
         }
         let mut c_statics = Vec::with_capacity_in(built.c_statics.len(), alloc);
@@ -2486,7 +2731,7 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
         let sealed = seal(record).map_err(|why| error(format_args!("seal record: {why}")))?;
         let mut code = Vec::new_in(alloc);
         encode(&sealed, &mut code);
-        let len = u32::try_from(code.len()).map_err(|_| error(format_args!("record exceeds u32 length")))?;
+        let len = u32::try_from(code.len()).map_err(|why| error(format_args!("record exceeds u32 length: {why}")))?;
 
         // bzcent01 form 11: magic + form, insts, record length, record, then the complete
         // declarations, statics, thread-locals, vtables and reads blocks (including counts).
