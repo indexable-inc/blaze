@@ -117,6 +117,8 @@ In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine
 
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Platform support
 
+Some releases include only ARM64 builds. Check that your target appears in the selected release’s `SHA256SUMS` ([latest release checksums](https://github.com/indexable-inc/blaze/releases/latest/download/SHA256SUMS)).
+
 | Platform | Status | Target |
 | :--- | :--- | :--- |
 | macOS (Apple Silicon) | Tier 1 · Supported | `aarch64-apple-darwin` |

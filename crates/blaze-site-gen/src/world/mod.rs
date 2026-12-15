@@ -297,6 +297,7 @@ using alloc: Alloc<'a> {
         Block::Lede("Choose your platform and run the command in a terminal. Blaze includes its own Rust compiler."),
     )?;
 
+    add_block(w, page, Block::Paragraph("Some releases include only ARM64 builds. Check that your target appears in the selected release’s `SHA256SUMS` ([latest release checksums](https://github.com/indexable-inc/blaze/releases/latest/download/SHA256SUMS))."))?;
     let picker = add_block(w, page, Block::Picker { label: "Platform" })?;
     let unix = add_block(w, picker, Block::Pick { label: "macOS / Linux", picked: true })?;
     add_block(w, unix, Block::Command("curl -fsSL https://ix.dev/blaze | sh"))?;
