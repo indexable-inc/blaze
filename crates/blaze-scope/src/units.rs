@@ -689,9 +689,9 @@ fn toolchain_crates<'a>(
                 deps.push((name, to));
             }
         }
-        let mut features = AVec::new_in(alloc);
+        let mut features = GuardedVec::new_in(alloc);
         features.extend(toolchain_features(triple, &krate, row));
-        let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
+        let mut cfg = GuardedVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
         cfg.extend(cfg_base.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         if krate.role == Role::Library && krate.lib == "test" && !row.for_host {

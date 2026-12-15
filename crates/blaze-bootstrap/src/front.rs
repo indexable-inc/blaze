@@ -765,7 +765,7 @@ struct BodyScopes<'n> {
     alloc: Alloc<'n>,
     // Keep block_modules' concrete owner in place. Stage 0 cannot resolve
     // the generic Deref bound on a borrowed slice of module keys.
-    hand: Option<BlockText<'n, blaze_own::Vec<Option<ScopeItemKey>, Alloc<'n>>>>,
+    hand: Option<BlockText<'n, blaze_scope::GuardedVec<'n, Option<ScopeItemKey>>>>,
     expanded: core::cell::RefCell<Buffer<'n, BlockText<'n>>>,
 }
 
@@ -1260,7 +1260,7 @@ impl<'n> BlockUses<'n> {
         for leaf in leaves.iter() {
             let mark = leaf.segments.first()
                 .and_then(|first| blaze_scope::expansion_origins::offset_in(text, first))
-                .and_then(|offset| marks.iter().find(|&&(start, _)| start == offset))
+                .and_then(|offset| marks.as_slice().iter().find(|&&(start, _)| start == offset))
                 .map(|&(_, mark)| mark);
             let (kind, taken) = blaze_scope::task::to_path_head(leaf.abs, &leaf.segments, mark, self.krate.key);
             let site = if kind == PathKind::Plain { site } else { self.module };
@@ -3453,7 +3453,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         PathKind::DollarCrate(_) | PathKind::Plain | PathKind::Abs => return Err(invalid()),
                     }
                 } else {
-                    let written = Written { kind: path.kind, segments: &path.segments };
+                    let written = Written { kind: path.kind, segments: path.segments.as_slice() };
                     let found = self.names.path(info.module, Namespace::Types, written, self.alloc)
                         .map_err(|why| BootstrapError::Front(fmt_msg(
                             format_args!("member visibility {text} in {:?}: {why:?}", info.name), self.alloc,

@@ -5131,7 +5131,6 @@ mod tests {
         use crate::input::{Entry, Panic, RecordFunction, RecordsProgramIn, Tier};
         use blaze_code::record::Symbol;
         use blaze_code::unwind::{Action, Frame, Row};
-        use blaze_own::AVec;
         use blaze_tier::record::{Emitted, encoded, read, seal};
 
         let counting = Counting::new(TestHeap);
@@ -5186,16 +5185,20 @@ mod tests {
                 panic: Panic::Unwind, personality: Some(personality), tls: None, profile: None, natives: None,
                 exports: &[], inits: &[], bootstrap_init: None, symbol_names: &[], producer: None,
             };
-            let mut exe = AVec::new_in(alloc);
+            let mut exe = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             for bad in [
                 RecordsProgramIn { personality: Some(symbol), ..program },
                 RecordsProgramIn { panic: Panic::Abort, ..program },
                 RecordsProgramIn { functions: &functions[..1], ..program },
             ] {
-                assert!(crate::export_records(&bad, Platform::WindowsArm64, &mut exe, alloc).is_err());
+                with alloc = alloc {
+                    assert!(crate::export_records(&bad, Platform::WindowsArm64, &mut exe).is_err());
+                }
                 assert!(exe.is_empty());
             }
-            ok(crate::export_records(&program, Platform::WindowsArm64, &mut exe, alloc), "export protected function");
+            with alloc = alloc {
+                ok(crate::export_records(&program, Platform::WindowsArm64, &mut exe), "export protected function");
+            }
             ok(verify_pe32plus(&exe), "verify protected function");
             // X=1, E=1, one unwind word, one row. The landing instruction
             // follows the protected instruction even after image placement.
@@ -5502,8 +5505,10 @@ mod tests {
         let bytes = encoded(&ok(seal(main), "seal argv main"), alloc);
         let functions = [crate::RecordFunction { record: ok(read(&bytes), "read argv main"), ..prog.functions[0] }];
         let input = crate::RecordsProgramIn { functions: &functions, ..*prog };
-        let mut image = blaze_own::AVec::new_in(alloc);
-        ok(crate::export_records(&input, Platform::WindowsArm64, &mut image, alloc), "export argv check");
+        let mut image = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+        with alloc = alloc {
+            ok(crate::export_records(&input, Platform::WindowsArm64, &mut image), "export argv check");
+        }
 
         let mut name = blaze_own::FixedString::<96>::new();
         write!(&mut name, "blaze argv {}.exe", std::process::id()).expect("test executable name");

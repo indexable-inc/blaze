@@ -597,18 +597,18 @@ fn format_scope_error(
     match error {
         ScopeError::Import { path, segment, why, .. } => {
             out.push_str(": unresolved import `");
-            write_path(out, path.kind, &path.segments);
+            write_path(out, path.kind, path.segments.as_slice());
             writeln!(out, "` at segment {segment} ({why:?})")
         }
         ScopeError::Macro { path, segment, why, .. } => {
             out.push_str(": unresolved macro `");
-            write_path(out, path.kind, &path.segments);
+            write_path(out, path.kind, path.segments.as_slice());
             writeln!(out, "!` at segment {segment} ({why:?})")
         }
         ScopeError::ExternCrate { name } => writeln!(out, ": extern crate `{name}` not found"),
         ScopeError::RestrictedNotAncestor { path } => {
             out.push_str(": visibility path `");
-            write_path(out, path.kind, &path.segments);
+            write_path(out, path.kind, path.segments.as_slice());
             writeln!(out, "` is not an ancestor module")
         }
         ScopeError::Duplicate { ns, name, .. } => writeln!(out, ": duplicate {ns:?} definition `{name}`"),
