@@ -179,7 +179,7 @@ impl CleanLine<'_> {
 }
 
 /// Strip ANSI CSI/OSC escape sequences so colored `--help` output parses cleanly.
-fn strip_ansi_in(s: &str) -> CleanLine<'_> using alloc: Alloc<'_> {
+fn strip_ansi_in<'s>(s: &'s str) -> CleanLine<'s> using alloc: Alloc<'_> {
     if !s.contains('\x1b') {
         return CleanLine::Borrowed(s);
     }

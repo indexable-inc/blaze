@@ -37,6 +37,7 @@ struct AdvFacts {
     cell_adt: Option<ItemKey>,
     s_adt: Option<ItemKey>,
     pair_adt: Option<ItemKey>,
+    solve_result: Option<ItemKey>,
     deref_mut_adt: Option<ItemKey>,
 }
 
@@ -108,7 +109,7 @@ impl Facts for AdvFacts {
             needs_drop: false,
             lifetimes: 0,
             union: false,
-            is_enum: false,
+            is_enum: self.solve_result == Some(k),
             is_box: false,
         })
     }
@@ -142,7 +143,13 @@ impl Facts for AdvFacts {
             Some(&[])
         }
     }
-    fn field(&self, k: ItemKey, _v: u32, name: Name) -> Option<u32> {
+    fn field(&self, k: ItemKey, v: u32, name: Name) -> Option<u32> {
+        if self.solve_result == Some(k) {
+            if v == 0 && name == Name::of("order") {
+                return Some(0);
+            }
+            return (v < 2 && name == Name::of("steps")).then_some(u32::from(v == 0));
+        }
         if self.pair_adt == Some(k) || self.s_adt == Some(k) {
             if name == Name::of("a") {
                 return Some(0);
@@ -154,7 +161,10 @@ impl Facts for AdvFacts {
         let _ = self.deref_mut_adt;
         None
     }
-    fn field_count(&self, k: ItemKey, _v: u32) -> Option<u32> {
+    fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+        if self.solve_result == Some(k) {
+            return [2, 1].get(v as usize).copied();
+        }
         if self.pair_adt == Some(k) || self.s_adt == Some(k) {
             Some(2)
         } else {
@@ -744,6 +754,249 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
 }
 
 #[test]
+fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
+    use blaze_typeck::drop_with::{BindingForm, BorrowState};
+    use blaze_typeck::{PTys, UsingParam};
+    use crate::lower::linear::DropWithCandidate;
+
+    // Supply the head facts normally read by front2. The flow computes every candidate.
+    struct Heads {
+        cap: ItemKey,
+        alloc: ItemKey,
+        provider: ItemKey,
+        guard: ItemKey,
+        option: ItemKey,
+        wrapper: ItemKey,
+        sink: ItemKey,
+        borrow_sink: ItemKey,
+    }
+    impl LinearFacts for Heads {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            let option = k == self.option;
+            let marked = k == self.cap || k == self.guard;
+            if !marked && !option && k != self.wrapper && k != self.alloc && k != self.provider {
+                return None;
+            }
+            Some(LinearAdt {
+                mark: if marked { Mark::Linear } else { Mark::None },
+                holds: if option || k == self.wrapper { Holds { fixed: 0, args: 1, args_m: u64::from(option) } } else { Holds::default() },
+                is_enum: option,
+                variants: if option { 2 } else { 1 },
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, k: ItemKey, variant: u32, field: u32) -> Option<Holds> {
+            (field < self.field_count(k, variant)?).then_some(self.adt(k)?.holds)
+        }
+        fn field_count(&self, k: ItemKey, variant: u32) -> Option<u32> {
+            Some(u32::from((k == self.option && variant == 1) || (k == self.wrapper && variant == 0)))
+        }
+        fn callee(&self, k: ItemKey) -> LinCallee {
+            if k == self.sink || k == self.borrow_sink {
+                LinCallee::Generic { unmarked_input_params: 1 }
+            } else {
+                LinCallee::Plain
+            }
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+        fn may_have_drop_with(&self, tys: PTys<'_>, ty: PTy) -> bool {
+            if let Ok(PNode::Tuple(list)) = tys.node(ty) {
+                let Ok([id, text]) = tys.list(list) else { return false };
+                return matches!(tys.node(*id), Ok(PNode::Uint(UintTy::U32)))
+                    && matches!(tys.node(*text), Ok(PNode::Adt(k, _)) if k == self.cap);
+            }
+            let Ok(PNode::Adt(k, args)) = tys.node(ty) else { return false };
+            if k == self.option {
+                let Ok([inner]) = tys.list(args) else { return false };
+                return matches!(tys.node(*inner), Ok(PNode::Adt(key, _)) if key == self.cap);
+            }
+            k == self.cap
+        }
+        fn resolve_drop_with(
+            &self, tys: PTys<'_>, ty: PTy, candidates: &[DropWithCandidate],
+        ) -> Option<Result<(), LinearKind>> {
+            if !self.may_have_drop_with(tys, ty) {
+                return None;
+            }
+            let mut bindings = candidates.iter().filter(|c| {
+                c.form == BindingForm::Owned && matches!(tys.node(c.base_ty), Ok(PNode::Adt(k, _)) if k == self.alloc)
+            });
+            let Some(binding) = bindings.next() else { return Some(Err(LinearKind::DropWithMissing)) };
+            Some(if bindings.next().is_some() {
+                Err(LinearKind::DropWithAmbiguous)
+            } else if !binding.initialized {
+                Err(LinearKind::DropWithUninitialized)
+            } else if binding.borrow == BorrowState::MutablyBorrowed {
+                Err(LinearKind::DropWithBlockedByBorrow)
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    let mut fx = Fx::new();
+    let copy = fx.tr("Copy", 1, [].into(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let unit = fx.unit();
+    let t = fx.param(0);
+    let alloc = fx.strukt("Alloc", 0, &[]);
+    let alloc_ty = fx.adt(alloc, &[]);
+    let alloc_ref = fx.r(Mutbl::Mut, alloc_ty);
+    fx.imp("impl Copy for Alloc", 0, alloc_ty, Some((copy, &[])), &[], [].into());
+    let provider = fx.strukt("Provider", 0, &[]);
+    let provider_ty = fx.adt(provider, &[]);
+    let provide = fx.tr("Provide", 2, [].into(), &[]);
+    fx.lang(LangItem::Provide, provide);
+    let context = fx.param(1);
+    let receiver = fx.r(Mutbl::Not, t);
+    fx.trait_fn(provide, "provide", true, &[receiver], context);
+    let imp = fx.imp("impl Provide<Alloc> for Provider", 0, provider_ty, Some((provide, &[alloc_ty])), &[], [].into());
+    let receiver = fx.r(Mutbl::Not, provider_ty);
+    fx.impl_fn(imp, "provide", true, &[receiver], alloc_ty);
+    let use_alloc = fx.func("use_alloc", 0, &[alloc_ty], unit, [].into());
+    fx.set_using_params(use_alloc, &[UsingParam { name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not }]);
+    let cap = fx.strukt("CapVec", 0, &[]);
+    let vec_ty = fx.adt(cap, &[]);
+    let guard = fx.strukt("LinearGuard", 0, &[]);
+    let guard_ty = fx.adt(guard, &[]);
+    let mixed = fx.tuple(&[vec_ty, guard_ty]);
+    let id = fx.ty(PNode::Uint(UintTy::U32));
+    let row = fx.tuple(&[id, vec_ty]);
+    let (option, _) = fx.enum_("Option", 1, &[("None", &[]), ("Some", &[t])]);
+    let wrapped = fx.adt(option, &[vec_ty]);
+    let wrapper = fx.tuple_strukt("Wrapper", 1, &[t]);
+    let wrapper_ty = fx.adt(wrapper, &[t]);
+    let wrap = fx.func("wrap", 1, &[t], wrapper_ty, [].into());
+    let sink = fx.func("sink", 1, &[t], unit, [].into());
+    let mut_t = fx.r(Mutbl::Mut, t);
+    let borrow_sink = fx.func("borrow_sink", 1, &[mut_t], unit, [].into());
+    let heads = Heads { cap, alloc, provider, guard, option, wrapper, sink, borrow_sink };
+    let mut decls = Decls::new();
+    for k in [alloc, provider, cap, guard, option, wrapper] {
+        decls.adt(k, 0);
+    }
+    decls.field(wrapper, 0, 0, t, &[]);
+    decls.field(option, 1, 0, t, &[]);
+    decls.func(wrap, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: wrapper_ty, slots: &[] });
+    decls.func(sink, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: unit, slots: &[] });
+    decls.func(borrow_sink, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_t], output: unit, slots: &[P0] });
+    decls.func(use_alloc, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Action { Exit, Return, Sink, BorrowSink, Capture, Convert, Ambiguous, Overwrite, WrappedCapture, WithAlias, RefContext }
+    use Action::{Ambiguous, BorrowSink, Capture, Convert, Exit, Overwrite, RefContext, Return, Sink, WithAlias, WrappedCapture};
+    let cases = [
+        ("early_return", vec_ty, true, Return, None),
+        ("capture", vec_ty, true, Capture, None),
+        ("wrapped_capture", vec_ty, true, WrappedCapture, None),
+        ("copied_context", vec_ty, true, WithAlias, None),
+        ("provide", vec_ty, true, Convert, None),
+        ("ambiguous", vec_ty, true, Ambiguous, Some(LinearKind::DropWithAmbiguous)),
+        ("overwrite", vec_ty, true, Overwrite, None),
+        ("drop_vec", vec_ty, true, Exit, None),
+        ("missing_alloc", vec_ty, false, Exit, Some(LinearKind::DropWithMissing)),
+        ("ref_is_not_owned", vec_ty, true, RefContext, Some(LinearKind::DropWithMissing)),
+        ("drop_guard", guard_ty, true, Exit, Some(LinearKind::Dropped)),
+        ("drop_mixed", mixed, true, Exit, Some(LinearKind::Dropped)),
+        ("drop_option", wrapped, true, Exit, None),
+        ("pass_vec", vec_ty, true, Sink, None),
+        ("push_row", row, true, Sink, None),
+        ("borrow_row", row, true, BorrowSink, None),
+        ("row_without_alloc", row, false, Sink, Some(LinearKind::GenericSink)),
+        ("pass_option", wrapped, true, Sink, None),
+        ("pass_without_alloc", wrapped, false, Sink, Some(LinearKind::GenericSink)),
+        ("pass_guard", guard_ty, true, Sink, Some(LinearKind::GenericSink)),
+        ("pass_mixed", mixed, true, Sink, Some(LinearKind::GenericSink)),
+    ];
+    let owners = cases.map(|(name, ty, using_alloc, action, _)| {
+        let cap_ty = if action == Convert { provider_ty } else if action == RefContext { alloc_ref } else { alloc_ty };
+        let params = [ty, if action == Overwrite { ty } else { cap_ty }, cap_ty];
+        let n = if matches!(action, Ambiguous | Overwrite) { 3 } else if using_alloc { 2 } else { 1 };
+        let inputs = &params[..n];
+        let owner = fx.func(name, 0, inputs, unit, [].into());
+        if using_alloc && !matches!(action, WithAlias | RefContext) {
+            fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: (n - 1) as u32, mutbl: Mutbl::Not }]);
+        }
+        if action == RefContext {
+            decls.func(owner, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs, output: unit, slots: &[P0] });
+        } else {
+            decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs, output: unit, slots: &[] });
+        }
+        owner
+    });
+    fx.finish();
+    for (owner, (name, _, using_alloc, action, expected)) in owners.into_iter().zip(cases) {
+        let generic = if action == WrappedCapture { wrapper } else { option };
+        let facts = AdvFacts { copy_adts: [alloc].into(), cell_adt: Some(generic), ..AdvFacts::default() };
+        let mut b = Bb::new();
+        let x = if matches!(action, Overwrite | BorrowSink) { b.param_mut("x") } else { b.param("x") };
+        let other = matches!(action, Ambiguous | Overwrite).then(|| b.param("other"));
+        let context = using_alloc.then(|| b.param(if action == WithAlias { "handle" } else { "alloc" }));
+        let root = match action {
+            Exit | Ambiguous | RefContext => b.block(&[], None),
+            Return => b.ret(None),
+            Sink => {
+                let arg = b.local(x);
+                let f = b.path(&["sink"]);
+                b.call(f, &[arg])
+            }
+            BorrowSink => {
+                let arg = b.local(x);
+                let arg = b.borrow(Mutbl::Mut, arg);
+                let f = b.path(&["borrow_sink"]);
+                b.call(f, &[arg])
+            }
+            WithAlias => {
+                let alias = b.bind("alloc");
+                let init = b.local(context.expect("handle argument"));
+                let binding = b.let_(alias, None, init);
+                b.mark_with(binding);
+                let arg = b.local(x);
+                let f = b.path(&["sink"]);
+                let call = b.call(f, &[arg]);
+                b.block(&[binding], Some(call))
+            }
+            Convert => {
+                let f = b.path(&["use_alloc"]);
+                b.call(f, &[])
+            }
+            Capture | WrappedCapture => {
+                let arg = b.local(x);
+                let borrow = b.borrow(Mutbl::Not, arg);
+                let stmt = b.semi(borrow);
+                let body = b.block(&[stmt], None);
+                let closure = b.move_closure(&[], body);
+                if action == WrappedCapture {
+                    let f = b.path(&["wrap"]);
+                    let arg = b.call(f, &[closure]);
+                    let f = b.path(&["sink"]);
+                    b.call(f, &[arg])
+                } else {
+                    let stmt = b.semi(closure);
+                    b.block(&[stmt], None)
+                }
+            }
+            Overwrite => {
+                let lhs = b.local(x);
+                let rhs = b.local(other.expect("second CapVec"));
+                b.assign_expr(lhs, rhs)
+            }
+        };
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let heap = blaze_own::testing::heap().alloc();
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("check_linear") else {
+            panic!("{name} skipped linear checking");
+        };
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "{name}: expected {expected:?}, got {fs:?}");
+    }
+}
+
+#[test]
 fn linear_union_and_linear_type_param_drops_are_caught() {
     let mut fx = Fx::new();
     let unit = fx.unit();
@@ -841,5 +1094,104 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
             ks.contains(&LinearKind::Dropped),
             "dropping structural union `LinTok | u32` MUST report LinearKind::Dropped, got {ks:?}"
         );
+    }
+}
+
+#[test]
+fn linear_enum_temporary_requires_full_by_value_destructuring() {
+    use blaze_typeck::CtorKind;
+    use crate::lower::linear::HOLDS_LINEAR;
+
+    struct SolveFacts {
+        result: ItemKey,
+        order: ItemKey,
+    }
+    impl LinearFacts for SolveFacts {
+        fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
+            let is_enum = k == self.result;
+            (is_enum || k == self.order).then_some(LinearAdt {
+                mark: Mark::Linear,
+                holds: Holds { fixed: if is_enum { HOLDS_LINEAR } else { 0 }, ..Holds::default() },
+                is_enum,
+                variants: if is_enum { 2 } else { 1 },
+                boxed: false,
+                holder: false,
+            })
+        }
+        fn field(&self, k: ItemKey, v: u32, f: u32) -> Option<Holds> {
+            if f >= self.field_count(k, v)? {
+                return None;
+            }
+            Some(Holds { fixed: if v == 0 && f == 0 { HOLDS_LINEAR } else { 0 }, ..Holds::default() })
+        }
+        fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+            if k == self.result {
+                return [2, 1].get(v as usize).copied();
+            }
+            (k == self.order && v == 0).then_some(0)
+        }
+        fn callee(&self, _: ItemKey) -> LinCallee {
+            LinCallee::Plain
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let steps_ty = fx.ty(PNode::Uint(UintTy::U64));
+    let order = fx.strukt("Order", 0, &[]);
+    let order_ty = fx.adt(order, &[]);
+    let (result, _) = fx.enum_full("SolveResult", 0, &[
+        ("Found", CtorKind::Braces, &[("order", order_ty), ("steps", steps_ty)]),
+        ("Unsat", CtorKind::Braces, &[("steps", steps_ty)]),
+    ]);
+    let result_ty = fx.adt(result, &[]);
+    let solve = fx.func("solve", 0, &[], result_ty, [].into());
+    let consume = fx.func("consume", 0, &[order_ty], unit, [].into());
+    let owner = fx.func("probe", 0, &[], unit, [].into());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.adt(order, 0);
+    decls.adt(result, 0);
+    decls.field(result, 0, 0, order_ty, &[]);
+    decls.field(result, 0, 1, steps_ty, &[]);
+    decls.field(result, 1, 0, steps_ty, &[]);
+    decls.func(solve, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: result_ty, slots: &[] });
+    decls.func(consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[order_ty], output: unit, slots: &[] });
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+    let facts = AdvFacts { solve_result: Some(result), ..AdvFacts::default() };
+    let lin = SolveFacts { result, order };
+
+    // Unsat has only a Copy field, so no move statement witnesses its destructuring.
+    for (bind_steps, take_order) in [(true, true), (false, true), (true, false)] {
+        let mut b = Bb::new();
+        let f = b.path(&["solve"]);
+        let temporary = b.call(f, &[]);
+        let payload = if take_order { b.bind("order") } else { b.wild() };
+        let steps = b.bind("found_steps");
+        let found = b.struct_pat(&["SolveResult", "Found"], &[("order", payload), ("steps", steps)], false);
+        let found_body = if take_order {
+            let consume_fn = b.path(&["consume"]);
+            let arg = b.local(payload);
+            b.call(consume_fn, &[arg])
+        } else {
+            b.block(&[], None)
+        };
+        let steps = if bind_steps { b.bind_mut("steps") } else { b.wild() };
+        let unsat = b.struct_pat(&["SolveResult", "Unsat"], &[("steps", steps)], false);
+        let unsat_body = b.block(&[], None);
+        let root = b.match_(temporary, &[(found, found_body), (unsat, unsat_body)]);
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let heap = blaze_own::testing::heap().alloc();
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+            panic!("marked SolveResult was skipped");
+        };
+        let expected = (!bind_steps || !take_order).then_some(LinearKind::Dropped);
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "bind_steps={bind_steps}, take_order={take_order}: {fs:?}");
     }
 }
