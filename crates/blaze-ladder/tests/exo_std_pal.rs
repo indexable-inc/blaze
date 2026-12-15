@@ -175,6 +175,12 @@ fn zeroed_env() -> ExoEnv {
         user_state_ptr: 0,
         user_state_cap: 0,
         reserved2: 0,
+        rng_seed: [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        ],
     }
 }
 
@@ -185,7 +191,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     if core::mem::size_of::<ExoSqe>() != 64 { return 2; }
     if core::mem::size_of::<ExoCqe>() != 32 { return 3; }
     if core::mem::size_of::<ExoHostTable>() != 24 { return 4; }
-    if core::mem::size_of::<ExoEnv>() != 224 { return 5; }
+    if core::mem::size_of::<ExoEnv>() != 256 { return 5; }
     if EXO_MEM_ALLOC != 0 || EXO_MEM_RESIZE != 1 || EXO_MEM_FREE != 2 || EXO_MEM_CLONE_COW != 6 {
         return 6;
     }

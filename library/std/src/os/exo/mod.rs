@@ -30,7 +30,7 @@ const _: () = {
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<ExoHostTable>() == 24);
-        assert!(core::mem::size_of::<ExoEnv>() == 224);
+        assert!(core::mem::size_of::<ExoEnv>() == 256);
     }
 };
 
@@ -44,7 +44,7 @@ mod host_bridge {
     use crate::net::{IpAddr, Ipv4Addr, SocketAddr};
     use crate::path::Path;
     use crate::sync::{Arc, Mutex, PoisonError};
-    use crate::sys::exo_abi::{ExoEnv, seed_from_env, splitmix64_fill};
+    use crate::sys::exo_abi::{ChaCha20Rng, ExoEnv};
     use crate::sys::provider::caps::{
         FsOp, HookOutcome, HostHooks, HostHooksGuard, NetOp, install_thread_hooks,
     };
@@ -89,7 +89,7 @@ mod host_bridge {
     struct ExoHostHooks {
         env: SyncEnvPtr,
         allow_loopback_net: bool,
-        rng_state: Mutex<u64>,
+        rng: Mutex<ChaCha20Rng>,
         env_vars: Mutex<BTreeMap<OsString, OsString>>,
         stdout: Arc<Mutex<Vec<u8>>>,
         stderr: Arc<Mutex<Vec<u8>>>,
@@ -200,8 +200,8 @@ mod host_bridge {
         }
 
         fn random_fill(&self, buf: &mut [u8]) -> HookOutcome<()> {
-            let mut state = self.rng_state.lock().unwrap_or_else(PoisonError::into_inner);
-            splitmix64_fill(&mut state, buf);
+            let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+            rng.fill_bytes(buf);
             HookOutcome::Handled(())
         }
 
@@ -261,8 +261,9 @@ mod host_bridge {
     ///
     /// While the returned [`ExoThreadGuard`] is alive on the current thread:
     /// - `SystemTime::now()` and `Instant::now()` read `env.now_ms` deterministically.
-    /// - `std` randomness (including `HashMap` seeds) uses a SplitMix64 stream seeded from
-    ///   `(env.self_cap, env.fencing_epoch, env.now_ms)`.
+    /// - `std` randomness (including `HashMap` seeds) uses an RFC 8439 ChaCha20 CSPRNG
+    ///   keyed from `env.rng_seed` (256-bit host CSPRNG or replay seed) and nonce
+    ///   `(env.self_cap, env.fencing_epoch)`.
     /// - `std::env` reads and writes an isolated per-tenant in-memory map.
     /// - Host filesystem and process spawning are denied with `PermissionDenied`.
     /// - Host networking is denied unless `allow_loopback_net` is `true` and the target is loopback.
@@ -280,16 +281,16 @@ mod host_bridge {
             return Err(ExoAttachError::NullEnv);
         }
         // SAFETY: Caller provides a valid non-null `ExoEnv` pointer that outlives the guard.
-        let (self_cap, fencing_epoch, now_ms) =
-            unsafe { ((*env).self_cap, (*env).fencing_epoch, (*env).now_ms) };
-        let initial_seed = seed_from_env(self_cap, fencing_epoch, now_ms);
+        let (rng_seed, self_cap, fencing_epoch, now_ms) =
+            unsafe { ((*env).rng_seed, (*env).self_cap, (*env).fencing_epoch, (*env).now_ms) };
+        let rng = ChaCha20Rng::from_env_fields(rng_seed, self_cap, fencing_epoch, now_ms);
 
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let hooks = Arc::new(ExoHostHooks {
             env: SyncEnvPtr(env),
             allow_loopback_net,
-            rng_state: Mutex::new(initial_seed),
+            rng: Mutex::new(rng),
             env_vars: Mutex::new(BTreeMap::new()),
             stdout: Arc::clone(&stdout),
             stderr: Arc::clone(&stderr),
