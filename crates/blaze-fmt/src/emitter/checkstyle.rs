@@ -2,41 +2,11 @@
 
 use self::xml::XmlEscaped;
 use super::*;
-use crate::rustfmt_diff::{DiffLine, Mismatch, make_diff};
+use crate::rustfmt_diff::{DiffLine, Mismatch};
 
 mod xml;
 
-#[derive(Debug, Default)]
-pub(crate) struct CheckstyleEmitter;
-
-impl CheckstyleEmitter {
-    pub(crate) fn emit_header(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        writeln!(output, r#"<?xml version="1.0" encoding="utf-8"?>"#)?;
-        write!(output, r#"<checkstyle version="4.3">"#)?;
-        Ok(())
-    }
-
-    pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        writeln!(output, "</checkstyle>")
-    }
-
-    pub(crate) fn emit_formatted_file(
-        &mut self,
-        output: &mut impl Write,
-        FormattedFile {
-            filename,
-            original_text,
-            formatted_text,
-        }: FormattedFile<'_>,
-    ) -> Result<EmitterResult, io::Error> {
-        const CONTEXT_SIZE: usize = 0;
-        let diff = make_diff(original_text, formatted_text, CONTEXT_SIZE);
-        output_checkstyle_file(output, filename, diff)?;
-        Ok(EmitterResult::default())
-    }
-}
-
-pub(crate) fn output_checkstyle_file<T>(
+pub(super) fn output_checkstyle_file<T>(
     mut writer: T,
     filename: &FileName,
     diff: Vec<Mismatch>,

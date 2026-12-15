@@ -14,7 +14,7 @@
 const ARBITRARY3: u64 = 0x082e_fa98_ec4e_6c89;
 const ARBITRARY6: u64 = 0xc0ac_29b7_c97c_50dd;
 const ARBITRARY7: u64 = 0x3f84_d5b5_b547_0917;
-const ARBITRARY8: u64 = 0x9216_d5d9_8979_fb1b;
+pub(crate) const ARBITRARY8: u64 = 0x9216_d5d9_8979_fb1b;
 const ARBITRARY9: u64 = 0xd131_0ba6_98df_b5ac;
 const ARBITRARY10: u64 = 0x2ffd_72db_d01a_dfb7;
 const ARBITRARY11: u64 = 0xb8e1_afed_6a26_7e96;
@@ -42,8 +42,7 @@ impl Fold {
     #[inline(always)]
     fn write_num(&mut self, x: u128, bits: u8) {
         if u32::from(self.sponge_len) + u32::from(bits) > 128 {
-            let (lo, hi) = (self.sponge as u64, (self.sponge >> 64) as u64);
-            self.accumulator = folded_multiply(lo ^ self.accumulator, hi ^ SEEDS[0]);
+            self.accumulator = self.fold_word(self.sponge);
             self.sponge = x;
             self.sponge_len = bits;
         } else {
@@ -53,59 +52,65 @@ impl Fold {
     }
 
     #[inline(always)]
-    pub(crate) fn write(&mut self, bytes: &[u8]) {
+    fn fold_word(&self, word: u128) -> u64 {
+        let (lo, hi) = (word as u64, (word >> 64) as u64);
+        folded_multiply(lo ^ self.accumulator, hi ^ SEEDS[0])
+    }
+}
+
+impl core::hash::Hasher for crate::FixedHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
         // A length-dependent rotation of the accumulator, which defeats length extension
         // through the overlapping reads below.
         let len = bytes.len();
-        self.accumulator = self.accumulator.rotate_right(len as u32);
-        self.accumulator = if len <= 16 {
-            hash_bytes_short(bytes, self.accumulator)
+        self.0.accumulator = self.0.accumulator.rotate_right(len as u32);
+        self.0.accumulator = if len <= 16 {
+            hash_bytes_short(bytes, self.0.accumulator)
         } else {
-            hash_bytes_long(bytes, self.accumulator)
+            hash_bytes_long(bytes, self.0.accumulator)
         };
     }
 
     #[inline(always)]
-    pub(crate) fn write_u8(&mut self, it: u8) {
-        self.write_num(u128::from(it), 8);
+    fn write_u8(&mut self, it: u8) {
+        self.0.write_num(u128::from(it), 8);
     }
 
     #[inline(always)]
-    pub(crate) fn write_u16(&mut self, it: u16) {
-        self.write_num(u128::from(it), 16);
+    fn write_u16(&mut self, it: u16) {
+        self.0.write_num(u128::from(it), 16);
     }
 
     #[inline(always)]
-    pub(crate) fn write_u32(&mut self, it: u32) {
-        self.write_num(u128::from(it), 32);
+    fn write_u32(&mut self, it: u32) {
+        self.0.write_num(u128::from(it), 32);
     }
 
     #[inline(always)]
-    pub(crate) fn write_u64(&mut self, it: u64) {
-        self.write_num(u128::from(it), 64);
+    fn write_u64(&mut self, it: u64) {
+        self.0.write_num(u128::from(it), 64);
     }
 
     #[inline(always)]
-    pub(crate) fn write_u128(&mut self, it: u128) {
-        let (lo, hi) = (it as u64, (it >> 64) as u64);
-        self.accumulator = folded_multiply(lo ^ self.accumulator, hi ^ SEEDS[0]);
+    fn write_u128(&mut self, it: u128) {
+        self.0.accumulator = self.0.fold_word(it);
     }
 
     #[inline(always)]
-    pub(crate) fn write_usize(&mut self, it: usize) {
+    fn write_usize(&mut self, it: usize) {
         #[cfg(target_pointer_width = "32")]
-        self.write_num(u128::from(it as u32), 32);
+        self.0.write_num(u128::from(it as u32), 32);
         #[cfg(target_pointer_width = "64")]
-        self.write_num(u128::from(it as u64), 64);
+        self.0.write_num(u128::from(it as u64), 64);
     }
 
     #[inline(always)]
-    pub(crate) fn finish(&self) -> u64 {
-        if self.sponge_len > 0 {
-            let (lo, hi) = (self.sponge as u64, (self.sponge >> 64) as u64);
-            folded_multiply(lo ^ self.accumulator, hi ^ SEEDS[0])
+    fn finish(&self) -> u64 {
+        if self.0.sponge_len > 0 {
+            self.0.fold_word(self.0.sponge)
         } else {
-            self.accumulator
+            self.0.accumulator
         }
     }
 }
@@ -113,7 +118,7 @@ impl Fold {
 /// The full 64 by 64 to 128-bit product, its halves XORed: the middle bits of a product move
 /// most with its inputs, and they are the top of the low half and the bottom of the high.
 #[inline(always)]
-const fn folded_multiply(x: u64, y: u64) -> u64 {
+pub(crate) const fn folded_multiply(x: u64, y: u64) -> u64 {
     let full = (x as u128).wrapping_mul(y as u128);
     (full as u64) ^ ((full >> 64) as u64)
 }

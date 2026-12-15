@@ -253,7 +253,9 @@ mod mac_imageio {
         draw: impl FnOnce(&CGContext),
     ) -> Option<Vec<u8>> {
         let space = CGColorSpace::new_device_rgb()?;
-        with_bitmap(w, h, 4, &space, RGBA8_PREMUL_LAST, draw)
+        let mut rgba = with_bitmap(w, h, 4, &space, RGBA8_PREMUL_LAST, draw)?;
+        unpremultiply_rgba(&mut rgba);
+        Some(rgba)
     }
 
     pub(super) fn with_gray_bitmap(
@@ -439,12 +441,10 @@ fn decode_frame_rgba(
 ) -> Option<Vec<u8>> {
     use mac_imageio::*;
     let img = src.frame_image(frame_idx)?;
-    let mut rgba = with_rgba_bitmap(dst_w, dst_h, |ctx| {
+    with_rgba_bitmap(dst_w, dst_h, |ctx| {
         CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
         CGContext::draw_image(Some(ctx), cg_rect(0.0, 0.0, dst_w as f64, dst_h as f64), Some(&img));
-    })?;
-    unpremultiply_rgba(&mut rgba);
-    Some(rgba)
+    })
 }
 
 /// Apply an antialiased SDF circular alpha mask to a straight-RGBA8 square bitmap so GitHub
@@ -508,7 +508,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
         }
     }
 
-    let mut rgba = with_rgba_bitmap(dst_w, dst_h, |ctx| {
+    with_rgba_bitmap(dst_w, dst_h, |ctx| {
         // Subtle dark chart backdrop for transparent benchmark SVGs.
         CGContext::set_should_antialias(Some(ctx), true);
         CGContext::set_rgb_fill_color(
@@ -747,10 +747,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                 _ => {}
             }
         }
-    })?;
-
-    unpremultiply_rgba(&mut rgba);
-    Some(rgba)
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -976,6 +973,17 @@ struct AtlasEntry {
     anim: Option<AnimatedSource>,
 }
 
+#[cfg(target_os = "macos")]
+impl AnimatedSource {
+    fn frame_at(&self, now_ms: u64) -> Option<usize> {
+        if self.total_ms == 0 || self.frame_ends_ms.is_empty() {
+            return None;
+        }
+        let t = now_ms % self.total_ms;
+        Some(self.frame_ends_ms.partition_point(|&end| end <= t).min(self.frame_ends_ms.len() - 1))
+    }
+}
+
 /// Shelf-packed GPU RGBA8 image atlas supporting static & live animated (`webp`, `avif`, `gif`,
 /// `png`, `jpg`, `svg`) Markdown/HTML images.
 ///
@@ -1050,15 +1058,8 @@ impl ImageAtlas {
                     }
                 }
                 AnimBackend::Cached { .. } | AnimBackend::Streamed { .. } => {
-                    if anim.total_ms > 0 && !anim.frame_ends_ms.is_empty() {
-                        let t = now_ms % anim.total_ms;
-                        let frame_idx = anim
-                            .frame_ends_ms
-                            .partition_point(|&end| end <= t)
-                            .min(anim.frame_ends_ms.len() - 1);
-                        if frame_idx != anim.last_frame {
-                            return true;
-                        }
+                    if anim.frame_at(now_ms).is_some_and(|idx| idx != anim.last_frame) {
+                        return true;
                     }
                 }
             }
@@ -1135,6 +1136,7 @@ impl ImageAtlas {
 
         if let Some(anim) = entry.anim.as_mut() {
             is_animated = true;
+            let target_frame = anim.frame_at(now_ms);
             match &mut anim.backend {
                 AnimBackend::AvifDav1d(streamer) => {
                     if let Some((got_idx, bytes)) = streamer.poll_visible() {
@@ -1143,12 +1145,7 @@ impl ImageAtlas {
                     }
                 }
                 AnimBackend::Cached { src, frames } => {
-                    if anim.total_ms > 0 && !anim.frame_ends_ms.is_empty() {
-                        let t = now_ms % anim.total_ms;
-                        let frame_idx = anim
-                            .frame_ends_ms
-                            .partition_point(|&end| end <= t)
-                            .min(anim.frame_ends_ms.len() - 1);
+                    if let Some(frame_idx) = target_frame {
                         if frame_idx != anim.last_frame {
                             let rgba = if let Some(cached) = frames[frame_idx].as_ref() {
                                 Some(cached.clone())
@@ -1167,12 +1164,7 @@ impl ImageAtlas {
                     }
                 }
                 AnimBackend::Streamed { req_tx, frame_rx, in_flight } => {
-                    if anim.total_ms > 0 && !anim.frame_ends_ms.is_empty() {
-                        let t = now_ms % anim.total_ms;
-                        let frame_idx = anim
-                            .frame_ends_ms
-                            .partition_point(|&end| end <= t)
-                            .min(anim.frame_ends_ms.len() - 1);
+                    if let Some(frame_idx) = target_frame {
                         let mut newest: Option<(usize, Vec<u8>)> = None;
                         while let Ok(done) = frame_rx.try_recv() {
                             if *in_flight == Some(done.0) {
@@ -1451,7 +1443,17 @@ pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> O
         measured = build_line(pt);
     }
 
-    let mut buf = with_rgba_bitmap(w_px, h_px, |ctx| {
+    render_centered_line(w_px, h_px, measured)
+}
+
+#[cfg(target_os = "macos")]
+fn render_centered_line(
+    w_px: usize,
+    h_px: usize,
+    measured: Option<mac_imageio::MeasuredLine>,
+) -> Option<Vec<u8>> {
+    use mac_imageio::*;
+    with_rgba_bitmap(w_px, h_px, |ctx| {
         CGContext::set_should_antialias(Some(ctx), true);
         if let Some(ref m) = measured {
             let draw_x = ((w_px as f64 - m.width) * 0.5).max(0.5);
@@ -1460,11 +1462,7 @@ pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> O
             CGContext::set_text_position(Some(ctx), draw_x, draw_y);
             draw_ct_line(&m.line, ctx);
         }
-    })?;
-
-    // Un-premultiply RGBA for `ui_sprite_fs` straight-alpha blending.
-    unpremultiply_rgba(&mut buf);
-    Some(buf)
+    })
 }
 
 /// Rasterize a single Unicode `codepoint` from an in-memory TTF/OTF font buffer (`font_bytes`),
@@ -1487,15 +1485,7 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
     let ch = char::from_u32(codepoint)?;
     let mut ch_buf = [0u8; 4];
     let text = ch.encode_utf8(&mut ch_buf);
-    let (fg_r, fg_g, fg_b, fg_a) = match tint {
-        Some([r, g, b, a]) => (
-            f64::from(r) / 255.0,
-            f64::from(g) / 255.0,
-            f64::from(b) / 255.0,
-            f64::from(a) / 255.0,
-        ),
-        None => (1.0, 1.0, 1.0, 1.0),
-    };
+    let [fg_r, fg_g, fg_b, fg_a] = tint.unwrap_or([255; 4]).map(|c| f64::from(c) / 255.0);
     let fg = CGColor::new_generic_rgb(fg_r, fg_g, fg_b, fg_a);
     let spec = if let Some(bytes) = font_bytes.filter(|b| !b.is_empty()) {
         FontSpec::Bytes(bytes)
@@ -1526,16 +1516,7 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
         measured = build_line(pt)?;
     }
 
-    let mut buf = with_rgba_bitmap(w_px, h_px, |ctx| {
-        CGContext::set_should_antialias(Some(ctx), true);
-        let draw_x = ((w_px as f64 - measured.width) * 0.5).max(0.5);
-        let total_h = (measured.ascent + measured.descent).max(1.0);
-        let draw_y = ((h_px as f64 - total_h) * 0.5 + measured.descent).max(0.5);
-        CGContext::set_text_position(Some(ctx), draw_x, draw_y);
-        draw_ct_line(&measured.line, ctx);
-    })?;
-    unpremultiply_rgba(&mut buf);
-    Some(buf)
+    render_centered_line(w_px, h_px, Some(measured))
 }
 
 /// Decode in-memory PNG bytes via ImageIO and rasterize centered with preserved aspect ratio
@@ -1562,12 +1543,10 @@ pub(crate) fn rasterize_png_bytes_rgba(
     let draw_h = src_h as f64 * scale;
     let draw_x = (w_px as f64 - draw_w) * 0.5;
     let draw_y = (h_px as f64 - draw_h) * 0.5;
-    let mut buf = with_rgba_bitmap(w_px, h_px, |ctx| {
+    with_rgba_bitmap(w_px, h_px, |ctx| {
         CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
         CGContext::draw_image(Some(ctx), cg_rect(draw_x, draw_y, draw_w, draw_h), Some(&img));
-    })?;
-    unpremultiply_rgba(&mut buf);
-    Some(buf)
+    })
 }
 
 /// Shape an ASCII operator sequence (`->`, `-->`, `=>`, `!=`, `|>`, etc.) with CoreText OpenType

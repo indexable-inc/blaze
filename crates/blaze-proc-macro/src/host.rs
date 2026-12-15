@@ -882,7 +882,7 @@ impl CallContext {
     }
 }
 
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -898,14 +898,18 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// # Safety
 /// When `!value.is_empty()` and `value.len() <= capacity`, `into` must be valid for writes of
 /// `value.len()` bytes.
-unsafe fn write_sized_reply(ctx: &mut CallContext, into: *mut u8, capacity: usize, value: &[u8]) -> isize {
+pub(crate) unsafe fn write_sized_reply(ctx: Option<&mut CallContext>, into: *mut u8, capacity: usize, value: &[u8]) -> isize {
     let Ok(n) = isize::try_from(value.len()) else {
-        ctx.stop.get_or_insert_with(|| Stop(format!("value of {} bytes exceeds host isize", value.len())));
+        if let Some(ctx) = ctx {
+            ctx.stop.get_or_insert_with(|| Stop(format!("value of {} bytes exceeds host isize", value.len())));
+        }
         return -2;
     };
     if !value.is_empty() && value.len() <= capacity {
         if into.is_null() {
-            ctx.stop.get_or_insert_with(|| Stop("null destination buffer passed to host callback".to_owned()));
+            if let Some(ctx) = ctx {
+                ctx.stop.get_or_insert_with(|| Stop("null destination buffer passed to host callback".to_owned()));
+            }
             return -2;
         }
         // SAFETY: Caller guarantees `into` is valid for writes of `value.len()` bytes (checked
@@ -1079,7 +1083,7 @@ unsafe extern "C" fn host_env_var(ctx_ptr: *mut u8, name: *const u8, len: usize,
         match ctx.sandbox.var(&owned) {
             Ok(Some(value)) => {
                 // SAFETY: Guest guarantees `into` is valid for writes up to `capacity` bytes.
-                unsafe { write_sized_reply(ctx, into, capacity, value.as_bytes()) }
+                unsafe { write_sized_reply(Some(ctx), into, capacity, value.as_bytes()) }
             }
             Ok(None) => -1,
             // Kept in `sandbox.env_refused`: `resolve_outcome` reports it as `CallError::EnvUnknown`.
@@ -1111,7 +1115,7 @@ unsafe extern "C" fn host_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity:
         }
         let dir = ctx.sandbox.package().cwd();
         // SAFETY: Guest guarantees `into` is valid for writes up to `capacity` bytes.
-        unsafe { write_sized_reply(ctx, into, capacity, dir.as_bytes()) }
+        unsafe { write_sized_reply(Some(ctx), into, capacity, dir.as_bytes()) }
     }));
     match res {
         Ok(n) => n,

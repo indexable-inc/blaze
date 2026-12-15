@@ -12,7 +12,6 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::{Oid, PackLimits, store as git_store};
-use blaze_memchr::memchr;
 use blaze_own::cap::String;
 use blaze_own::{AString, AVec, Alloc, String as OutputString, Vec as OutputVec};
 
@@ -100,14 +99,7 @@ impl<'a> InfectBuilder<'a> {
     /// Ingests `.git/packed-refs` bytes (should be fed BEFORE loose refs so loose refs override
     /// stale entries in `packed-refs`, matching Git's exact ref precedence!).
     pub fn feed_packed_refs(&mut self, packed_refs: &[u8]) -> Result<(), GitError> {
-        let mut pos = 0usize;
-        while pos < packed_refs.len() {
-            let nl = memchr(b'\n', &packed_refs[pos..]).map_or(packed_refs.len(), |i| pos + i);
-            let mut line = &packed_refs[pos..nl];
-            if let Some(stripped) = line.strip_suffix(b"\r") {
-                line = stripped;
-            }
-            pos = nl + 1;
+        for line in crate::metadata_lines(packed_refs) {
             if line.is_empty() || line[0] == b'#' || line[0] == b'^' {
                 continue;
             }

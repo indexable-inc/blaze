@@ -4,28 +4,24 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::ast;
 use crate::ast::token::TokenKind;
-use crate::parse::stream::{AllowConstBlockItems, ForceCollect, InnerAttrPolicy, exp};
+use crate::parse::stream::{InnerAttrPolicy, Parser, exp};
 use crate::span::symbol::kw;
 
-use crate::parse::macros::build_stream_parser;
 use crate::parse::session::ParseSess;
 
 pub(crate) fn parse_cfg_if<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
 ) -> Result<Vec<ast::Item>, &'static str> {
-    match catch_unwind(AssertUnwindSafe(|| parse_cfg_if_inner(psess, mac))) {
-        Ok(Ok(items)) => Ok(items),
-        Ok(err @ Err(_)) => err,
-        Err(..) => Err("failed to parse cfg_if!"),
-    }
+    catch_unwind(AssertUnwindSafe(|| parse_cfg_if_inner(psess, mac)))
+        .map_err(|_| "failed to parse cfg_if!")?
 }
 
 fn parse_cfg_if_inner<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
 ) -> Result<Vec<ast::Item>, &'static str> {
-    let mut parser = build_stream_parser(psess, &mac.args.tokens);
+    let mut parser = Parser::new(psess, &mac.args.tokens);
 
     let mut items = vec![];
     let mut process_if_cfg = true;
@@ -56,31 +52,7 @@ fn parse_cfg_if_inner<'a>(
                 })?;
         }
 
-        if !parser.eat(exp!(OpenBrace)) {
-            return Err("Expected an opening brace");
-        }
-
-        while parser.token != TokenKind::CloseBrace && parser.token.kind != TokenKind::Eof {
-            let item = match parser.parse_item(ForceCollect::No, AllowConstBlockItems::Yes) {
-                Ok(Some(item_ptr)) => *item_ptr,
-                Ok(None) => continue,
-                Err(err) => {
-                    err.cancel();
-                    parser.dcx().reset_err_count();
-                    return Err(
-                        "Expected item inside cfg_if block, but failed to parse it as an item",
-                    );
-                }
-            };
-            if let ast::ItemKind::Mod(..) = item.kind {
-                items.push(item);
-            }
-        }
-
-        if !parser.eat(exp!(CloseBrace)) {
-            return Err("Expected a closing brace");
-        }
-
+        super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::If)?;
         if parser.eat(exp!(Eof)) {
             break;
         }

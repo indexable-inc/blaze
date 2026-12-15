@@ -51,24 +51,12 @@ pub fn supports_osc_progress_with_tmux<S: AsRef<str>>(
     is_tty: bool,
     tmux_passthrough: bool,
 ) -> bool {
-    if !is_tty {
+    if !is_tty || !crate::caps::interactive_env(&var) {
         return false;
     }
     let is_eq = |name: &str, value: &str| var(name).is_some_and(|it| it.as_ref() == value);
     let is_nonempty = |name: &str| var(name).is_some_and(|it| !it.as_ref().is_empty());
-    let is_truthy = |name: &str| {
-        var(name).is_some_and(|it| {
-            let s = it.as_ref();
-            !s.is_empty() && s != "0" && s != "false"
-        })
-    };
-
-    if is_eq("TERM", "dumb")
-        || is_truthy("CI")
-        || is_truthy("TF_BUILD")
-        || is_nonempty("NO_COLOR")
-        || is_eq("BLAZE_UI", "plain")
-    {
+    if is_nonempty("NO_COLOR") || is_eq("BLAZE_UI", "plain") {
         return false;
     }
 

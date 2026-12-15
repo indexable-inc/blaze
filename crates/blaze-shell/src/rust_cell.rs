@@ -11,7 +11,7 @@
 //!   JSON strings — zero external crates required.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,35 +36,7 @@ pub fn find_blaze_binary(path_env: Option<&str>) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let path_str = path_env
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    for dir in std::env::split_paths(&path_str) {
-        let candidate = dir.join("blaze");
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    crate::host::which_lookup("blaze", path_env)
 }
 
 /// True when a cell's source consists of top-level item definitions (`fn`, `struct`, `enum`,
@@ -244,18 +216,18 @@ pub fn eval_rust_cell<'a>(
     path_env: Option<&str>,
     alloc: Alloc<'a>,
 ) -> RustEvalResult<'a> {
+    let failure = |message: &str| RustEvalResult {
+        ok: false,
+        output_json: None,
+        stdout: AString::new_in(alloc),
+        stderr: AString::from_str_in(message, alloc),
+        compile_ms: 0,
+        run_ms: 0,
+    };
     let Some(blaze_bin) = find_blaze_binary(path_env) else {
-        return RustEvalResult {
-            ok: false,
-            output_json: None,
-            stdout: AString::new_in(alloc),
-            stderr: AString::from_str_in(
-                "blaze binary not found on PATH (set BLAZE_BIN or install `blaze`); blaze-shell never falls back to rustc or cargo",
-                alloc,
-            ),
-            compile_ms: 0,
-            run_ms: 0,
-        };
+        return failure(
+            "blaze binary not found on PATH (set BLAZE_BIN or install `blaze`); blaze-shell never falls back to rustc or cargo",
+        );
     };
 
     let source = synthesize_cell_source(prior_cells, code, input_json);
@@ -263,26 +235,12 @@ pub fn eval_rust_cell<'a>(
     let cell_dir = std::env::temp_dir().join("blaze-shell-cells");
     if let Err(e) = fs::create_dir_all(&cell_dir) {
         let msg = format!("failed to create rust cell cache dir {}: {e}", cell_dir.display());
-        return RustEvalResult {
-            ok: false,
-            output_json: None,
-            stdout: AString::new_in(alloc),
-            stderr: AString::from_str_in(&msg, alloc),
-            compile_ms: 0,
-            run_ms: 0,
-        };
+        return failure(&msg);
     }
     let script_path = cell_dir.join(format!("cell-{hash:016x}.rs"));
     if let Err(e) = fs::write(&script_path, &source) {
         let msg = format!("failed to write rust cell {}: {e}", script_path.display());
-        return RustEvalResult {
-            ok: false,
-            output_json: None,
-            stdout: AString::new_in(alloc),
-            stderr: AString::from_str_in(&msg, alloc),
-            compile_ms: 0,
-            run_ms: 0,
-        };
+        return failure(&msg);
     }
 
     let t0 = Instant::now();
@@ -297,31 +255,19 @@ pub fn eval_rust_cell<'a>(
         Ok(c) => c,
         Err(e) => {
             let msg = format!("failed to spawn `{} run {}`: {e}", blaze_bin.display(), script_path.display());
-            return RustEvalResult {
-                ok: false,
-                output_json: None,
-                stdout: AString::new_in(alloc),
-                stderr: AString::from_str_in(&msg, alloc),
-                compile_ms: 0,
-                run_ms: 0,
-            };
+            return failure(&msg);
         }
     };
 
-    let out_reader = child.stdout.take().map(|mut pipe| {
+    fn read_pipe(mut pipe: impl std::io::Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            let _ = pipe.read_to_end(&mut buf);
             buf
         })
-    });
-    let err_reader = child.stderr.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            buf
-        })
-    });
+    }
+    let out_reader = child.stdout.take().map(read_pipe);
+    let err_reader = child.stderr.take().map(read_pipe);
 
     let deadline = t0 + RUST_CELL_TIMEOUT;
     let status = loop {

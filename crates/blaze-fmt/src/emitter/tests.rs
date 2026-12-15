@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::config::Verbosity;
 
 fn config(mode: EmitMode) -> Config {
     let mut config = Config::default();
@@ -30,7 +29,7 @@ fn emit(emitter: &mut Emitter<'_>, original: &str, formatted: &str) -> (EmitterR
 #[test]
 fn files_unchanged_writes_nothing() {
     let mut emitter = Emitter::new(&config(EmitMode::Files), blaze_own::testing::heap().alloc());
-    assert!(matches!(emitter, Emitter::Files(_)));
+    assert!(matches!(emitter, Emitter::Files { .. }));
     let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
     assert!(!result.has_diff);
     assert_eq!(out, "");
@@ -41,7 +40,7 @@ fn files_with_backup_unchanged_writes_nothing() {
     let mut config = config(EmitMode::Files);
     config.set().make_backup(true);
     let mut emitter = Emitter::new(&config, blaze_own::testing::heap().alloc());
-    assert!(matches!(emitter, Emitter::FilesWithBackup(_)));
+    assert!(matches!(emitter, Emitter::FilesWithBackup));
     let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
     assert!(!result.has_diff);
     assert_eq!(out, "");
@@ -88,7 +87,7 @@ fn json_of_no_mismatch_is_an_empty_list() {
 #[test]
 fn modified_lines_reports_the_change() {
     let mut emitter = Emitter::new(&config(EmitMode::ModifiedLines), blaze_own::testing::heap().alloc());
-    assert!(matches!(emitter, Emitter::ModifiedLines(_)));
+    assert!(matches!(emitter, Emitter::ModifiedLines));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(result.has_diff);
     assert!(out.contains("fn f() {}"));
@@ -97,7 +96,7 @@ fn modified_lines_reports_the_change() {
 #[test]
 fn checkstyle_wraps_in_header_and_footer() {
     let mut emitter = Emitter::new(&config(EmitMode::Checkstyle), blaze_own::testing::heap().alloc());
-    assert!(matches!(emitter, Emitter::Checkstyle(_)));
+    assert!(matches!(emitter, Emitter::Checkstyle));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(!result.has_diff);
     assert!(out.starts_with(r#"<?xml version="1.0" encoding="utf-8"?>"#));

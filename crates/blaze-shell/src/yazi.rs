@@ -540,13 +540,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                     for row in t.rows.iter().take(max_lines.saturating_sub(1)) {
                         let mut spans = Vec::new();
                         for (ci, cell) in row.iter().enumerate() {
-                            let col = if ci == 0 {
-                                theme::INK_1
-                            } else if ci == 1 {
-                                theme::rgb(0x7c, 0xc9, 0x8b)
-                            } else {
-                                theme::INK_3
-                            };
+                            let col = table_column_color(ci);
                             spans.push(PreviewSpan {
                                 text: format!("{:<16}", truncate_chars(cell.as_str(), 15)),
                                 color: col,
@@ -607,6 +601,17 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                         MdStyle::Link => (theme::rgb(0x7c, 0xc4, 0xea), false, false),
                         MdStyle::Plain => (theme::INK_2, false, false),
                     };
+                    let styled_line = |spans: &[MdSpan<'_>], prefix: Option<(String, [f32; 4])>| {
+                        let mut out = Vec::with_capacity(spans.len() + usize::from(prefix.is_some()));
+                        if let Some((text, color)) = prefix {
+                            out.push(PreviewSpan { text, color, bold: true, italic: false });
+                        }
+                        for sp in spans {
+                            let (color, bold, italic) = style_to_preview(sp.style);
+                            out.push(PreviewSpan { text: sp.text.as_str().to_owned(), color, bold, italic });
+                        }
+                        PreviewLine { line_no: None, spans: out }
+                    };
                     for b in blocks.iter().take(max_lines) {
                         let pl = match b {
                             MdBlock::Heading { spans, .. } => PreviewLine {
@@ -621,50 +626,19 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                                     })
                                     .collect(),
                             },
-                            MdBlock::Paragraph { spans, .. } | MdBlock::Quote { spans } => PreviewLine {
-                                line_no: None,
-                                spans: spans
-                                    .iter()
-                                    .map(|sp| {
-                                        let (color, bold, italic) = style_to_preview(sp.style);
-                                        PreviewSpan { text: sp.text.as_str().to_owned(), color, bold, italic }
-                                    })
-                                    .collect(),
-                            },
-                            MdBlock::Alert { kind, spans } => {
-                                let mut out = vec![PreviewSpan {
-                                    text: format!("[{}] ", kind.label()),
-                                    color: alert_accent(*kind),
-                                    bold: true,
-                                    italic: false,
-                                }];
-                                for sp in spans.iter() {
-                                    let (color, bold, italic) = style_to_preview(sp.style);
-                                    out.push(PreviewSpan { text: sp.text.as_str().to_owned(), color, bold, italic });
-                                }
-                                PreviewLine { line_no: None, spans: out }
+                            MdBlock::Paragraph { spans, .. } | MdBlock::Quote { spans } => {
+                                styled_line(spans.as_slice(), None)
                             }
+                            MdBlock::Alert { kind, spans } => styled_line(
+                                spans.as_slice(), Some((format!("[{}] ", kind.label()), alert_accent(*kind))),
+                            ),
                             MdBlock::Image { alt, src, .. } => {
-                                let lbl = if !alt.is_empty() {
-                                    format!("[image: {}]", alt.as_str())
-                                } else {
-                                    format!("[image: {}]", src.as_str())
-                                };
-                                plain(lbl, theme::INK_3, false)
+                                let label = if alt.is_empty() { src.as_str() } else { alt.as_str() };
+                                plain(format!("[image: {label}]"), theme::INK_3, false)
                             }
-                            MdBlock::Bullet { marker, spans, .. } => {
-                                let mut out = vec![PreviewSpan {
-                                    text: format!("{} ", marker.as_str()),
-                                    color: theme::INK_3,
-                                    bold: true,
-                                    italic: false,
-                                }];
-                                for sp in spans.iter() {
-                                    let (color, bold, italic) = style_to_preview(sp.style);
-                                    out.push(PreviewSpan { text: sp.text.as_str().to_owned(), color, bold, italic });
-                                }
-                                PreviewLine { line_no: None, spans: out }
-                            }
+                            MdBlock::Bullet { marker, spans, .. } => styled_line(
+                                spans.as_slice(), Some((format!("{} ", marker.as_str()), theme::INK_3)),
+                            ),
                             MdBlock::Table(tbl) => {
                                 let summary = format!(
                                     "[table: {} cols × {} rows]",
@@ -1275,6 +1249,14 @@ fn render_rich_preview_scrolled(
     }
 }
 
+fn table_column_color(column: usize) -> [f32; 4] {
+    match column {
+        0 => theme::INK_1,
+        1 => theme::rgb(0x7c, 0xc9, 0x8b),
+        _ => theme::INK_3,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_preview_table(
     scene: &mut Scene,
@@ -1334,13 +1316,7 @@ fn render_preview_table(
         let mut rx = x0 + idx_w;
         for (c, cell) in row.iter().enumerate().take(ncols) {
             let max_c = ((col_px[c] - 6.0) / m.cw).floor().max(3.0) as usize;
-            let col = if c == 0 {
-                theme::INK_1
-            } else if c == 1 {
-                theme::rgb(0x7c, 0xc9, 0x8b)
-            } else {
-                theme::INK_3
-            };
+            let col = table_column_color(c);
             scene.text(rx, y + 1.0, truncate_chars(cell.as_str(), max_c), col, false, false, clip);
             rx += col_px[c];
         }

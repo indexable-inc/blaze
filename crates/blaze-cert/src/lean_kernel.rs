@@ -35,6 +35,7 @@ use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{ABTreeMap, ABTreeSet, AString, AVec, Alloc};
 
+use crate::bv_lrat::count32;
 use crate::guarded::{Guarded, guard};
 
 /// Default allowed classical axioms for [`KernelEnv::verify_theorem`].
@@ -510,7 +511,7 @@ impl<'a> KernelEnv<'a> {
         if let Some(&id) = self.name_intern.get(name) {
             return id;
         }
-        let id = NameId(len32(self.name_ranges.0.len()).unwrap_or_else(|e| e.stop()));
+        let id = NameId(count32(self.name_ranges.0.len()));
         let start = self.name_text.0.len();
         with alloc = self.alloc {
             self.name_text.0.push_str(name);
@@ -552,7 +553,7 @@ impl<'a> KernelEnv<'a> {
         if let Some(&id) = self.level_intern.get(&lvl) {
             return id;
         }
-        let id = LevelId(len32(self.levels.0.len()).unwrap_or_else(|e| e.stop()));
+        let id = LevelId(count32(self.levels.0.len()));
         with alloc = self.alloc {
             self.levels.0.push(lvl);
         }
@@ -907,7 +908,7 @@ impl<'a> KernelEnv<'a> {
                 if let Some(&r) = self.level_list_intern_1.get(&l0) {
                     return r;
                 }
-                let start = len32(self.level_lists.0.len()).unwrap_or_else(|e| e.stop());
+                let start = count32(self.level_lists.0.len());
                 with alloc = self.alloc {
                     self.level_lists.0.push(l0);
                 }
@@ -919,7 +920,7 @@ impl<'a> KernelEnv<'a> {
                 if let Some(&r) = self.level_list_intern_2.get(&(l0, l1)) {
                     return r;
                 }
-                let start = len32(self.level_lists.0.len()).unwrap_or_else(|e| e.stop());
+                let start = count32(self.level_lists.0.len());
                 with alloc = self.alloc {
                     self.level_lists.0.push(l0);
                     self.level_lists.0.push(l1);
@@ -930,15 +931,15 @@ impl<'a> KernelEnv<'a> {
             }
             _ => {
                 if let Some(pos) = self.level_lists.0.as_slice().windows(lvls.len()).position(|w| w == lvls) {
-                    let start = len32(pos).unwrap_or_else(|e| e.stop());
-                    let len = len32(lvls.len()).unwrap_or_else(|e| e.stop());
+                    let start = count32(pos);
+                    let len = count32(lvls.len());
                     return LevelRange { start, len };
                 }
-                let start = len32(self.level_lists.0.len()).unwrap_or_else(|e| e.stop());
+                let start = count32(self.level_lists.0.len());
                 with alloc = self.alloc {
                     self.level_lists.0.extend_from_slice(lvls);
                 }
-                let len = len32(lvls.len()).unwrap_or_else(|e| e.stop());
+                let len = count32(lvls.len());
                 LevelRange { start, len }
             }
         }
@@ -948,11 +949,11 @@ impl<'a> KernelEnv<'a> {
         if names.is_empty() {
             return NameRange { start: 0, len: 0 };
         }
-        let start = len32(self.name_lists.0.len()).unwrap_or_else(|e| e.stop());
+        let start = count32(self.name_lists.0.len());
         with alloc = self.alloc {
             self.name_lists.0.extend_from_slice(names);
         }
-        let len = len32(names.len()).unwrap_or_else(|e| e.stop());
+        let len = count32(names.len());
         NameRange { start, len }
     }
 
@@ -960,11 +961,11 @@ impl<'a> KernelEnv<'a> {
         if rules.is_empty() {
             return RuleRange { start: 0, len: 0 };
         }
-        let start = len32(self.rec_rules.0.len()).unwrap_or_else(|e| e.stop());
+        let start = count32(self.rec_rules.0.len());
         with alloc = self.alloc {
             self.rec_rules.0.extend_from_slice(rules);
         }
-        let len = len32(rules.len()).unwrap_or_else(|e| e.stop());
+        let len = count32(rules.len());
         RuleRange { start, len }
     }
 
@@ -972,7 +973,7 @@ impl<'a> KernelEnv<'a> {
         if let Some(&id) = self.expr_intern.get(&e) {
             return id;
         }
-        let id = ExprId(len32(self.exprs.0.len()).unwrap_or_else(|e| e.stop()));
+        let id = ExprId(count32(self.exprs.0.len()));
         with alloc = self.alloc {
             self.exprs.0.push(e);
         }
@@ -1394,7 +1395,7 @@ impl<'a> KernelEnv<'a> {
     // -------------------------------------------------------------------------
 
     /// Unpack an application spine `(((head a_0) a_1) ... a_{n-1})` into `(head, [a_0, ..., a_{n-1}])`.
-    fn unpack_app_spine(&self, mut e: ExprId) -> (ExprId, Guarded<'a, Vec<ExprId>>) {
+    pub(crate) fn unpack_app_spine(&self, mut e: ExprId) -> (ExprId, Guarded<'a, Vec<ExprId>>) {
         with alloc = self.alloc {
             let mut rev_args = guard(Vec::new(), alloc);
             while let Expr::App(f, a) = self.expr(e) {
@@ -1403,6 +1404,47 @@ impl<'a> KernelEnv<'a> {
             }
             rev_args.0.reverse();
             (e, rev_args)
+        }
+    }
+
+    /// Match a constant application directly, reducing only if its shape did not match.
+    pub(crate) fn match_const_app<T>(
+        &mut self,
+        expr: ExprId,
+        target: NameId,
+        project: impl Fn(&[LevelId], &[ExprId]) -> Option<T>,
+    ) -> Option<T> {
+        let try_one = |env: &Self, e| {
+            let (head, args) = env.unpack_app_spine(e);
+            let Expr::Const { name, levels } = env.expr(head) else { return None };
+            if name != target {
+                return None;
+            }
+            project(env.const_levels(levels), args.0.as_slice())
+        };
+        if let Some(result) = try_one(self, expr) {
+            return Some(result);
+        }
+        let reduced = self.whnf(expr).ok()?;
+        if reduced != expr { try_one(self, reduced) } else { None }
+    }
+
+    /// Search for a specific free variable, or any free variable when target is None.
+    /// Conservatively assume a match beyond the search depth.
+    pub(crate) fn contains_fvar(&self, e: ExprId, target: Option<u32>, depth: u32) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        let contains = |child| self.contains_fvar(child, target, depth + 1);
+        match self.expr(e) {
+            Expr::FVar { id, .. } => target.is_none() || target == Some(id),
+            Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => false,
+            Expr::App(f, a) => contains(f) || contains(a),
+            Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
+                contains(binder_ty) || contains(body)
+            }
+            Expr::LetE { ty, val, body } => contains(ty) || contains(val) || contains(body),
+            Expr::Proj { expr, .. } => contains(expr),
         }
     }
 
@@ -2492,66 +2534,67 @@ impl<'a> KernelEnv<'a> {
                 return Err(KernelError::TypeMismatch { expected: ty, got: val_ty });
             }
 
-            // Iteratively collect all transitively referenced declarations.
-            let mut visited: ABTreeSet<'a, NameId> = ABTreeSet::new_in(self.alloc);
-            let mut worklist = guard(Vec::new(), alloc);
-            let mut used_axioms: AVec<'a, NameId> = AVec::new_in(self.alloc);
-            let mut expr_stack = guard(Vec::new(), alloc);
-
-            visited.insert(name);
-            self.collect_expr_consts(ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-            self.collect_expr_consts(value, &mut expr_stack.0, &mut worklist.0, &mut visited);
-
-            while let Some(dep) = worklist.0.pop() {
-                let Some(&dep_decl) = self.decls.get(&dep) else {
-                    return Err(KernelError::UnknownConst(dep));
-                };
-                match dep_decl {
-                    StoredDecl::Axiom { ty: ax_ty, .. } => {
-                        let ax_name = self.name_str(dep);
-                        if !allowed_axioms.contains(&ax_name) {
-                            return Err(KernelError::DisallowedAxiom { theorem: name, axiom: dep });
-                        }
-                        used_axioms.push(dep);
-                        self.collect_expr_consts(ax_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                    }
-                    StoredDecl::Def { ty: d_ty, value: d_val, .. } => {
-                        self.collect_expr_consts(d_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                        self.collect_expr_consts(d_val, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                    }
-                    StoredDecl::Inductive { ty: i_ty, ctors, .. } => {
-                        self.collect_expr_consts(i_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                        for i in 0..ctors.len {
-                            let c = self.name_lists.0[idx(ctors.start) + idx(i)];
-                            if visited.insert(c) {
-                                worklist.0.push(c);
-                            }
-                        }
-                    }
-                    StoredDecl::Ctor { ind_name, ty: c_ty, .. } => {
-                        if visited.insert(ind_name) {
-                            worklist.0.push(ind_name);
-                        }
-                        self.collect_expr_consts(c_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                    }
-                    StoredDecl::Recursor { ind_name, ty: r_ty, rules, .. } => {
-                        if visited.insert(ind_name) {
-                            worklist.0.push(ind_name);
-                        }
-                        self.collect_expr_consts(r_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                        for i in 0..rules.len {
-                            let rhs = self.rec_rules.0[idx(rules.start) + idx(i)].rhs;
-                            self.collect_expr_consts(rhs, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                        }
-                    }
-                    StoredDecl::Quot { ty: q_ty, .. } => {
-                        self.collect_expr_consts(q_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
-                    }
+            let mut used_axioms = AVec::new_in(self.alloc);
+            self.dependencies(name, false, |dep| {
+                if !allowed_axioms.contains(&self.name_str(dep)) {
+                    return Err(KernelError::DisallowedAxiom { theorem: name, axiom: dep });
                 }
-            }
-
+                used_axioms.push(dep);
+                Ok(())
+            })?;
             Ok(VerifiedTheorem { name, used_axioms })
         }
+    }
+
+    /// Visit the declaration closure in a stable order. Export also needs implicit
+    /// literal types and the constructor names printed in recursor rules.
+    fn dependencies(
+        &self,
+        root: NameId,
+        export: bool,
+        mut visit_axiom: impl FnMut(NameId) -> Result<(), KernelError>,
+    ) -> Result<ABTreeSet<'a, NameId>, KernelError> using alloc: Alloc<'_> {
+        let mut needed = ABTreeSet::new_in(self.alloc);
+        let mut worklist = guard(Vec::new(), alloc);
+        let mut stack = guard(Vec::new(), alloc);
+        needed.insert(root);
+        worklist.0.push(root);
+        while let Some(dep) = worklist.0.pop() {
+            let Some(&decl) = self.decls.get(&dep) else {
+                return Err(KernelError::UnknownConst(dep));
+            };
+            if let StoredDecl::Axiom { .. } = decl {
+                visit_axiom(dep)?;
+            }
+            if let StoredDecl::Ctor { ind_name, .. } | StoredDecl::Recursor { ind_name, .. } = decl
+                && needed.insert(ind_name)
+            {
+                worklist.0.push(ind_name);
+            }
+            self.collect_expr_consts(decl.ty(), &mut stack.0, &mut worklist.0, &mut needed, export);
+            match decl {
+                StoredDecl::Def { value, .. } => {
+                    self.collect_expr_consts(value, &mut stack.0, &mut worklist.0, &mut needed, export);
+                }
+                StoredDecl::Inductive { ctors, .. } => {
+                    for &ctor in self.name_slice(ctors) {
+                        if needed.insert(ctor) {
+                            worklist.0.push(ctor);
+                        }
+                    }
+                }
+                StoredDecl::Recursor { rules, .. } => {
+                    for rule in self.rule_slice(rules) {
+                        if export && needed.insert(rule.ctor_name) {
+                            worklist.0.push(rule.ctor_name);
+                        }
+                        self.collect_expr_consts(rule.rhs, &mut stack.0, &mut worklist.0, &mut needed, export);
+                    }
+                }
+                StoredDecl::Axiom { .. } | StoredDecl::Ctor { .. } | StoredDecl::Quot { .. } => {}
+            }
+        }
+        Ok(needed)
     }
 
     /// Iterative traversal of `root` to enqueue all referenced declaration [`NameId`]s.
@@ -2561,6 +2604,7 @@ impl<'a> KernelEnv<'a> {
         stack: &mut Vec<ExprId>,
         worklist: &mut Vec<NameId>,
         visited: &mut ABTreeSet<'a, NameId>,
+        export: bool,
     ) using alloc: Alloc<'_> {
         let mut seen_exprs: ABTreeSet<'a, ExprId> = ABTreeSet::new_in(self.alloc);
         stack.clear();
@@ -2570,7 +2614,19 @@ impl<'a> KernelEnv<'a> {
                 continue;
             }
             match self.expr(cur) {
-                Expr::BVar(_) | Expr::Sort(_) | Expr::Lit(_) => {}
+                Expr::BVar(_) | Expr::Sort(_) => {}
+                Expr::Lit(lit) => {
+                    let ty = match lit {
+                        Literal::Nat(_) => "Nat",
+                        Literal::Str(_) => "String",
+                    };
+                    if export && let Some(name) = self.lookup_name(ty)
+                        && self.decls.contains_key(&name)
+                        && visited.insert(name)
+                    {
+                        worklist.push(name);
+                    }
+                }
                 Expr::FVar { ty, .. } => stack.push(ty),
                 Expr::Const { name, .. } => {
                     if visited.insert(name) {
@@ -3017,63 +3073,7 @@ impl<'a> KernelEnv<'a> {
     /// calling `verify_theorem` will independently re-check the theorem and all its dependencies.
     pub fn export_theorem_cert(&self, theorem_name: NameId) -> Result<AString<'a>, KernelError> {
         with alloc = self.alloc {
-            if !self.decls.contains_key(&theorem_name) {
-                return Err(KernelError::UnknownConst(theorem_name));
-            }
-
-            let mut needed: ABTreeSet<'a, NameId> = ABTreeSet::new_in(self.alloc);
-            let mut worklist = guard(Vec::new(), alloc);
-            let mut expr_stack = guard(Vec::new(), alloc);
-
-            needed.insert(theorem_name);
-            worklist.0.push(theorem_name);
-
-            while let Some(dep) = worklist.0.pop() {
-                let Some(&dep_decl) = self.decls.get(&dep) else {
-                    return Err(KernelError::UnknownConst(dep));
-                };
-                match dep_decl {
-                    StoredDecl::Axiom { ty, .. } | StoredDecl::Quot { ty, .. } => {
-                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
-                    }
-                    StoredDecl::Def { ty, value, .. } => {
-                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
-                        self.collect_expr_consts_for_export(value, &mut expr_stack.0, &mut worklist.0, &mut needed);
-                    }
-                    StoredDecl::Inductive { ty, ctors, .. } => {
-                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
-                        for &c in self.name_slice(ctors) {
-                            if needed.insert(c) {
-                                worklist.0.push(c);
-                            }
-                        }
-                    }
-                    StoredDecl::Ctor { ind_name, ty, .. } => {
-                        if needed.insert(ind_name) {
-                            worklist.0.push(ind_name);
-                        }
-                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
-                    }
-                    StoredDecl::Recursor { ind_name, ty, rules, .. } => {
-                        if needed.insert(ind_name) {
-                            worklist.0.push(ind_name);
-                        }
-                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
-                        for &rule in self.rule_slice(rules) {
-                            if needed.insert(rule.ctor_name) {
-                                worklist.0.push(rule.ctor_name);
-                            }
-                            self.collect_expr_consts_for_export(
-                                rule.rhs,
-                                &mut expr_stack.0,
-                                &mut worklist.0,
-                                &mut needed,
-                            );
-                        }
-                    }
-                }
-            }
-
+            let needed = self.dependencies(theorem_name, true, |_| Ok(()))?;
             let mut writer = ExportWriter::new(self);
             for &name in self.decl_order.0.as_slice() {
                 if needed.contains(&name) {
@@ -3081,69 +3081,6 @@ impl<'a> KernelEnv<'a> {
                 }
             }
             Ok(writer.finish())
-        }
-    }
-
-    /// Iterative traversal of `root` to enqueue all referenced declarations, including `Nat` and
-    /// `String` when primitive literals appear so exported certificates are self-contained.
-    fn collect_expr_consts_for_export(
-        &self,
-        root: ExprId,
-        stack: &mut Vec<ExprId>,
-        worklist: &mut Vec<NameId>,
-        visited: &mut ABTreeSet<'a, NameId>,
-    ) using alloc: Alloc<'_> {
-        let mut seen_exprs: ABTreeSet<'a, ExprId> = ABTreeSet::new_in(self.alloc);
-        stack.clear();
-        stack.push(root);
-        while let Some(cur) = stack.pop() {
-            if !seen_exprs.insert(cur) {
-                continue;
-            }
-            match self.expr(cur) {
-                Expr::BVar(_) | Expr::Sort(_) => {}
-                Expr::Lit(Literal::Nat(_)) => {
-                    if let Some(nat_n) = self.lookup_name("Nat")
-                        && self.decls.contains_key(&nat_n)
-                        && visited.insert(nat_n)
-                    {
-                        worklist.push(nat_n);
-                    }
-                }
-                Expr::Lit(Literal::Str(_)) => {
-                    if let Some(str_n) = self.lookup_name("String")
-                        && self.decls.contains_key(&str_n)
-                        && visited.insert(str_n)
-                    {
-                        worklist.push(str_n);
-                    }
-                }
-                Expr::FVar { ty, .. } => stack.push(ty),
-                Expr::Const { name, .. } => {
-                    if visited.insert(name) {
-                        worklist.push(name);
-                    }
-                }
-                Expr::App(f, a) => {
-                    stack.push(f);
-                    stack.push(a);
-                }
-                Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
-                    stack.push(binder_ty);
-                    stack.push(body);
-                }
-                Expr::LetE { ty, val, body } => {
-                    stack.push(ty);
-                    stack.push(val);
-                    stack.push(body);
-                }
-                Expr::Proj { struct_name, expr: inner, .. } => {
-                    if visited.insert(struct_name) {
-                        worklist.push(struct_name);
-                    }
-                    stack.push(inner);
-                }
-            }
         }
     }
 

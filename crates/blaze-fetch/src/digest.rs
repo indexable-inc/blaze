@@ -163,9 +163,7 @@ impl Digest {
 
     /// The digest of `bytes` in `algo`, in one pass.
     pub fn of(algo: Algo, bytes: &[u8]) -> Digest {
-        let mut hashing = Hashing::new(algo);
-        hashing.update(bytes);
-        hashing.finish().digest
+        Hashed::of(algo, bytes).digest
     }
 
     pub fn algo(&self) -> Algo {

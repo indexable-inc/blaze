@@ -31,7 +31,7 @@ use blaze_expand::{
     seen::{MemberDirError, RepoDirError, SeenRoot},
 };
 use blaze_ids::ContentId;
-use crate::vfs::{Answer, Dirent, Errno, Fdstat, Filestat, Filetype, Open, ROOT_FD, Stop, System};
+use crate::vfs::{self, filestat, Answer, Dirent, Errno, Fdstat, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 use crate::package_env::{EnvAnswer, EnvRefused, PackageEnv};
 
@@ -242,12 +242,12 @@ impl Files {
                 format!("{}/{}", seen.mount(), rel.to_string_lossy())
             }
         };
-        let real = match disk_canonicalize(&root.join(rel)) {
+        let real = match fs::canonicalize(&root.join(rel)) {
             Ok(real) => real,
             Err(err) if err.raw_os_error() == Some(i32::from(blaze_sys::Errno::Loop.raw())) => return Ok(Real::Loop),
             Err(_) => return Ok(Real::Missing),
         };
-        let Ok(top) = disk_canonicalize(root) else {
+        let Ok(top) = fs::canonicalize(root) else {
             return Err(format!("opened {}, but the folder {} is served from cannot be resolved", shown(), seen.mount()));
         };
         if !real.starts_with(&top) {
@@ -467,10 +467,6 @@ fn digest(bytes: &[u8]) -> ContentId {
     ContentId::of(READ_DOMAIN, bytes)
 }
 
-fn disk_canonicalize(path: &Path) -> Result<PathBuf, Error> {
-    fs::canonicalize(path)
-}
-
 fn disk_metadata(path: &Path, follow: bool) -> Result<fs::Metadata, Error> {
     if follow { fs::metadata(path) } else { fs::symlink_metadata(path) }
 }
@@ -595,7 +591,7 @@ fn normalize_link_target(top: &Path, target: &Path) -> Option<(bool, PathBuf)> {
     let mut comps = target.components();
     let mut tail = [Component::CurDir; 0].to_vec();
     let canon = loop {
-        if let Ok(canon) = disk_canonicalize(comps.as_path()) {
+        if let Ok(canon) = fs::canonicalize(comps.as_path()) {
             break canon;
         }
         let comp = comps.next_back()?;
@@ -821,20 +817,7 @@ impl Sandbox {
                 Some(Found::Folder) => {
                     let (canon, entries) = self.package.files.listing(&rel).map_err(|w| self.refuse(w))?;
                     self.record(Self::subject("dir", &rel), Some(listing_digest(&canon, &entries)));
-                    let mut words = Vec::new();
-                    for (name, _) in &entries {
-                        if let Ok(text) = core::str::from_utf8(name)
-                            && !text.is_empty()
-                            && text != "."
-                            && text != ".."
-                            && !text.contains('/')
-                            && !text.contains('\0')
-                        {
-                            words.extend_from_slice(text.as_bytes());
-                            words.push(0);
-                        }
-                    }
-                    Ok(ComptimeFound::Listing(words))
+                    Ok(ComptimeFound::Listing(vfs::pack_dir_words(&entries)))
                 }
                 Some(Found::File(size)) => {
                     self.record(Self::subject("stat", &rel), Some(stat_digest(Filetype::RegularFile, size)));
@@ -879,7 +862,7 @@ impl Sandbox {
         let top = match &self.package.files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
                 let root = if root.as_os_str().is_empty() { Path::new(".") } else { root.as_path() };
-                disk_canonicalize(root).ok()
+                fs::canonicalize(root).ok()
             }
             Files::Listed(_) | Files::Repo { .. } => None,
         };
@@ -1028,15 +1011,6 @@ impl Sandbox {
     fn found(&mut self, rel: &Path, follow: bool) -> Result<Option<Found>, Stop> {
         self.package.files.find(rel, follow).map_err(|why| self.refuse(why))
     }
-
-    fn opened(&mut self, fd: u32) -> Option<&mut Opened> {
-        fd.checked_sub(ROOT_FD + 1).and_then(|at| self.files.get_mut(at as usize)).and_then(Option::as_mut)
-    }
-
-}
-
-fn filestat(filetype: Filetype, size: u64) -> Filestat {
-    Filestat { dev: 0, ino: 0, filetype, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
 }
 
 impl System for Sandbox {
@@ -1050,18 +1024,7 @@ impl System for Sandbox {
         Ok((&[], 0))
     }
 
-    fn clock_res(&mut self, _id: u32) -> Answer<u64> {
-        Ok(Ok(1))
-    }
-
-    fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
-        Ok(Ok(0))
-    }
-
-    fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
-        into.fill(0);
-        Ok(())
-    }
+    vfs::sandbox_methods!(files);
 
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize> {
         match fd {
@@ -1071,34 +1034,18 @@ impl System for Sandbox {
     }
 
     fn read(&mut self, fd: u32, into: &mut [u8]) -> Answer<usize> {
-        let Some(file) = self.opened(fd) else { return Ok(Err(Errno::BADF)) };
+        let Some(file) = vfs::opened(&mut self.files, fd) else { return Ok(Err(Errno::BADF)) };
         if file.dir.is_some() {
             return Ok(Err(Errno::ISDIR));
         }
-        let at = (file.pos as usize).min(file.bytes.len());
-        let n = into.len().min(file.bytes.len() - at);
-        into[..n].copy_from_slice(&file.bytes[at..at + n]);
-        file.pos += n as u64;
-        Ok(Ok(n))
-    }
-
-    fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
-        Ok(match fd {
-            0..=2 => Ok(Filetype::CharacterDevice),
-            ROOT_FD => Ok(Filetype::Directory),
-            _ => match self.opened(fd) {
-                Some(file) if file.dir.is_some() => Ok(Filetype::Directory),
-                Some(_) => Ok(Filetype::RegularFile),
-                None => Err(Errno::BADF),
-            },
-        })
+        vfs::read_bytes(&file.bytes, &mut file.pos, into)
     }
 
     fn fd_fdstat(&mut self, fd: u32) -> Answer<Fdstat> {
         Ok(match fd {
             0..=2 => Ok(Fdstat { filetype: Filetype::CharacterDevice, rights_base: u64::MAX, rights_inheriting: u64::MAX }),
             ROOT_FD => Ok(Fdstat { filetype: Filetype::Directory, rights_base: u64::MAX, rights_inheriting: u64::MAX }),
-            _ => match self.opened(fd) {
+            _ => match vfs::opened(&mut self.files, fd) {
                 Some(file) => Ok(Fdstat {
                     filetype: if file.dir.is_some() { Filetype::Directory } else { Filetype::RegularFile },
                     rights_base: file.rights_base,
@@ -1109,36 +1056,16 @@ impl System for Sandbox {
         })
     }
 
-    fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
-        Ok(Ok(()))
-    }
-
-    fn close(&mut self, fd: u32) -> Answer<()> {
-        let slot = fd.checked_sub(ROOT_FD + 1).and_then(|at| self.files.get_mut(at as usize));
-        Ok(match slot.and_then(Option::take) {
-            Some(_) => Ok(()),
-            None => Err(Errno::BADF),
-        })
-    }
-
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Answer<u64> {
-        let Some(file) = self.opened(fd) else { return Ok(Err(Errno::BADF)) };
-        let base = match whence {
-            0 => 0,
-            1 => file.pos as i64,
-            2 => file.bytes.len() as i64,
-            _ => return Ok(Err(Errno::INVAL)),
-        };
-        let Some(pos) = base.checked_add(offset).filter(|it| *it >= 0) else { return Ok(Err(Errno::INVAL)) };
-        file.pos = pos as u64;
-        Ok(Ok(file.pos))
+        let Some(file) = vfs::opened(&mut self.files, fd) else { return Ok(Err(Errno::BADF)) };
+        vfs::seek(&mut file.pos, file.bytes.len() as u64, offset, whence)
     }
 
     fn fd_stat(&mut self, fd: u32) -> Answer<Filestat> {
         Ok(match fd {
             0..=2 => Ok(filestat(Filetype::CharacterDevice, 0)),
             ROOT_FD => Ok(filestat(Filetype::Directory, 0)),
-            _ => match self.opened(fd) {
+            _ => match vfs::opened(&mut self.files, fd) {
                 Some(file) if file.dir.is_some() => Ok(filestat(Filetype::Directory, 0)),
                 Some(file) => Ok(filestat(Filetype::RegularFile, file.bytes.len() as u64)),
                 None => Err(Errno::BADF),
@@ -1229,13 +1156,8 @@ impl System for Sandbox {
         })
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
-        // A link is followed by the host, inside the workspace, never shown.
-        Ok(Err(Errno::INVAL))
-    }
-
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>> {
-        let Some(file) = self.opened(fd) else { return Ok(Err(Errno::BADF)) };
+        let Some(file) = vfs::opened(&mut self.files, fd) else { return Ok(Err(Errno::BADF)) };
         let Some((_, entries)) = &file.dir else { return Ok(Err(Errno::NOTDIR)) };
         Ok(Ok(entries.get(cookie as usize).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
     }

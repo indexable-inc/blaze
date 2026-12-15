@@ -89,33 +89,67 @@ pub enum Field {
     File,
 }
 
-const FIELDS: [Field; 25] = [
-    Field::Json,
-    Field::Name,
-    Field::Vers,
-    Field::Deps,
-    Field::Cksum,
-    Field::Features,
-    Field::Features2,
-    Field::Yanked,
-    Field::Links,
-    Field::RustVersion,
-    Field::Pubtime,
-    Field::V,
-    Field::Dep,
-    Field::DepName,
-    Field::DepReq,
-    Field::DepFeatures,
-    Field::DepOptional,
-    Field::DepDefaultFeatures,
-    Field::DepTarget,
-    Field::DepKind,
-    Field::DepRegistry,
-    Field::DepPackage,
-    Field::DepPublic,
-    Field::DepArtifact,
-    Field::File,
-];
+// Order is the on-disk code (one-based). Keep each JSON key and its diagnostic spelling together.
+macro_rules! index_fields {
+    ($($top:ident => $key:literal,)* ; $($dep:ident => $dep_key:literal,)*) => {
+        const FIELDS: [Field; 25] = [
+            Field::Json, $(Field::$top,)* Field::Dep, $(Field::$dep,)* Field::File,
+        ];
+
+        impl Field {
+            /// As the format names it.
+            pub fn name(self) -> &'static str {
+                match self {
+                    Field::Json => "the line",
+                    $(Field::$top => $key,)*
+                    Field::Dep => "deps[]",
+                    $(Field::$dep => concat!("deps[].", $dep_key),)*
+                    Field::File => "the file",
+                }
+            }
+
+            fn top(word: &str) -> Option<Field> {
+                match word {
+                    $($key => Some(Field::$top),)*
+                    _ => None,
+                }
+            }
+
+            fn dep(word: &str) -> Option<Field> {
+                match word {
+                    $($dep_key => Some(Field::$dep),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+index_fields! {
+    Name => "name",
+    Vers => "vers",
+    Deps => "deps",
+    Cksum => "cksum",
+    Features => "features",
+    Features2 => "features2",
+    Yanked => "yanked",
+    Links => "links",
+    RustVersion => "rust_version",
+    Pubtime => "pubtime",
+    V => "v",
+    ;
+    DepName => "name",
+    DepReq => "req",
+    DepFeatures => "features",
+    DepOptional => "optional",
+    DepDefaultFeatures => "default_features",
+    DepTarget => "target",
+    DepKind => "kind",
+    DepRegistry => "registry",
+    DepPackage => "package",
+    DepPublic => "public",
+    DepArtifact => "artifact",
+}
 
 impl Field {
     /// Its code in a record: from 1 (0 is "no field").
@@ -126,71 +160,6 @@ impl Field {
 
     pub(crate) fn from_code(code: u8) -> Option<Field> {
         FIELDS.get(usize::from(code).checked_sub(1)?).copied()
-    }
-
-    /// As the format names it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Field::Json => "the line",
-            Field::Name => "name",
-            Field::Vers => "vers",
-            Field::Deps => "deps",
-            Field::Cksum => "cksum",
-            Field::Features => "features",
-            Field::Features2 => "features2",
-            Field::Yanked => "yanked",
-            Field::Links => "links",
-            Field::RustVersion => "rust_version",
-            Field::Pubtime => "pubtime",
-            Field::V => "v",
-            Field::Dep => "deps[]",
-            Field::DepName => "deps[].name",
-            Field::DepReq => "deps[].req",
-            Field::DepFeatures => "deps[].features",
-            Field::DepOptional => "deps[].optional",
-            Field::DepDefaultFeatures => "deps[].default_features",
-            Field::DepTarget => "deps[].target",
-            Field::DepKind => "deps[].kind",
-            Field::DepRegistry => "deps[].registry",
-            Field::DepPackage => "deps[].package",
-            Field::DepPublic => "deps[].public",
-            Field::DepArtifact => "deps[].artifact",
-            Field::File => "the file",
-        }
-    }
-
-    fn top(word: &str) -> Option<Field> {
-        Some(match word {
-            "name" => Field::Name,
-            "vers" => Field::Vers,
-            "deps" => Field::Deps,
-            "cksum" => Field::Cksum,
-            "features" => Field::Features,
-            "features2" => Field::Features2,
-            "yanked" => Field::Yanked,
-            "links" => Field::Links,
-            "rust_version" => Field::RustVersion,
-            "pubtime" => Field::Pubtime,
-            "v" => Field::V,
-            _ => return None,
-        })
-    }
-
-    fn dep(word: &str) -> Option<Field> {
-        Some(match word {
-            "name" => Field::DepName,
-            "req" => Field::DepReq,
-            "features" => Field::DepFeatures,
-            "optional" => Field::DepOptional,
-            "default_features" => Field::DepDefaultFeatures,
-            "target" => Field::DepTarget,
-            "kind" => Field::DepKind,
-            "registry" => Field::DepRegistry,
-            "package" => Field::DepPackage,
-            "public" => Field::DepPublic,
-            "artifact" => Field::DepArtifact,
-            _ => return None,
-        })
     }
 
     fn bit(self) -> u32 {
@@ -517,25 +486,9 @@ impl<'a> Line<'_, '_, 'a> {
                     }
                 }
                 (Field::DepFeatures, Event::StartList) => {
-                    let first = self.table.values.len();
-                    loop {
-                        match self.next(reader)? {
-                            Event::EndList => break,
-                            // Left out, as cargo leaves out the empty features older
-                            // registries wrote.
-                            Event::Text(text) if text.raw().is_empty() => {}
-                            Event::Text(text) => {
-                                let span = self.table.text(&text);
-                                self.table.values.push(span);
-                            }
-                            other => {
-                                invalid.get_or_insert(Field::DepFeatures);
-                                whole = false;
-                                self.skip(reader, other)?;
-                            }
-                        }
-                    }
-                    dep.features = Run { first: first as u32, count: (self.table.values.len() - first) as u32 };
+                    let (values, valid) = self.feature_values(reader, field, invalid)?;
+                    dep.features = values;
+                    whole &= valid;
                 }
                 (Field::DepOptional, Event::Bool(on)) => set(&mut dep.flags, FLAG_OPTIONAL, on),
                 (Field::DepDefaultFeatures, Event::Bool(on)) => set(&mut dep.flags, FLAG_DEFAULT_FEATURES, on),
@@ -576,6 +529,34 @@ impl<'a> Line<'_, '_, 'a> {
         Ok(())
     }
 
+    fn feature_values<'j>(
+        &mut self,
+        reader: &mut Reader<'j, Alloc<'a>>,
+        field: Field,
+        invalid: &mut Option<Field>,
+    ) -> Result<(Run, bool), IndexRefused> {
+        let first = self.table.values.len();
+        let mut valid = true;
+        loop {
+            match self.next(reader)? {
+                Event::EndList => break,
+                // Only dependency lists omit empty features written by older registries.
+                Event::Text(text) if field == Field::DepFeatures && text.raw().is_empty() => {}
+                Event::Text(text) => {
+                    let span = self.table.text(&text);
+                    self.table.values.push(span);
+                }
+                other => {
+                    invalid.get_or_insert(field);
+                    valid = false;
+                    self.skip(reader, other)?;
+                }
+            }
+        }
+        let count = self.table.values.len() - first;
+        Ok((Run { first: first as u32, count: count as u32 }, valid))
+    }
+
     /// `features` or `features2`, after its `{`.
     fn features<'j>(&mut self, reader: &mut Reader<'j, Alloc<'a>>, field: Field, invalid: &mut Option<Field>) -> Result<(), IndexRefused> {
         loop {
@@ -583,21 +564,7 @@ impl<'a> Line<'_, '_, 'a> {
             let name = self.table.text(&key);
             match self.next(reader)? {
                 Event::StartList => {
-                    let first = self.table.values.len();
-                    loop {
-                        match self.next(reader)? {
-                            Event::EndList => break,
-                            Event::Text(text) => {
-                                let span = self.table.text(&text);
-                                self.table.values.push(span);
-                            }
-                            other => {
-                                invalid.get_or_insert(field);
-                                self.skip(reader, other)?;
-                            }
-                        }
-                    }
-                    let values = Run { first: first as u32, count: (self.table.values.len() - first) as u32 };
+                    let (values, _) = self.feature_values(reader, field, invalid)?;
                     self.table.features.push(FRow { name, values });
                 }
                 other => {

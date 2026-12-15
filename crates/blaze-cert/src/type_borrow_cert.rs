@@ -355,22 +355,10 @@ impl<'a> TypeBorrowCert<'a> {
         alias_edges: &[AliasEdge],
         alloc: Alloc<'a>,
     ) -> Self {
-        let mut r_vec = AVec::with_capacity_in(regions.len(), alloc);
-        for &r in regions {
-            r_vec.push(r);
-        }
-        let mut l_vec = AVec::with_capacity_in(locals.len(), alloc);
-        for &l in locals {
-            l_vec.push(l);
-        }
-        let mut s_vec = AVec::with_capacity_in(steps.len(), alloc);
-        for &s in steps {
-            s_vec.push(s);
-        }
-        let mut e_vec = AVec::with_capacity_in(alias_edges.len(), alloc);
-        for &e in alias_edges {
-            e_vec.push(e);
-        }
+        let r_vec = AVec::from_slice_in(regions, alloc);
+        let l_vec = AVec::from_slice_in(locals, alloc);
+        let s_vec = AVec::from_slice_in(steps, alloc);
+        let e_vec = AVec::from_slice_in(alias_edges, alloc);
         let mut cert = Self {
             magic: TYPE_BORROW_CERT_MAGIC,
             version: TYPE_BORROW_CERT_VERSION,

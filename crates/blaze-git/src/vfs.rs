@@ -19,6 +19,7 @@ use blaze_own::cap::{String as CapString, Vec as CapVec};
 use crate::{
     ErrorKind, FileStatus, GitError, GitFile, StatusCounts, StatusEntry, UntrackedMode,
     guarded::{Guarded, Scratch, guard},
+    merge::copy_bytes,
     objects::TreeIter,
     storage::{ObjectStore, TreeBuildEntry, encode_tree_into},
 };
@@ -157,6 +158,12 @@ struct FileState<'a> {
 struct SymlinkState<'a> {
     base_oid: Option<Oid>,
     overlay_target: Option<Scratch<'a, u8>>,
+}
+
+enum NewChild<'b> {
+    File { mode: u32, exclusive: bool },
+    Dir,
+    Symlink(&'b [u8]),
 }
 
 enum NodeBody<'a> {
@@ -783,57 +790,7 @@ impl<'a> LazyVfs<'a> {
         now_sec: u32,
         store: &impl ObjectStore<'a>,
     ) -> Result<(u64, VfsAttr), VfsError> {
-        if self.opts.read_only {
-            return Err(VfsError::ReadOnly);
-        }
-        validate_component(name)?;
-        self.ensure_dir_loaded(dir_ino, store)?;
-        let dir_idx = self.slot(dir_ino)?;
-
-        let existing = match &self.nodes[dir_idx].body {
-            NodeBody::Dir(d) => d
-                .children
-                .binary_search_by(|(n, _)| n.0.as_bytes().cmp(name.as_bytes()))
-                .ok()
-                .map(|pos| d.children[pos].1),
-            _ => return Err(VfsError::NotDir),
-        };
-
-        if let Some(ex_ino) = existing {
-            if exclusive {
-                return Err(VfsError::Exist);
-            }
-            // UNCHECKED create on existing file truncates it to 0 in place (POSIX/NFSv3 semantics).
-            let attr = self.setattr(ex_ino, Some(mode), Some(0), None, now_sec, store)?;
-            return Ok((ex_ino, attr));
-        }
-
-        let norm = if mode & 0o111 != 0 { 0o100755 } else { 0o100644 };
-        let child_ino = self.alloc_node(
-            dir_ino,
-            now_sec,
-            NodeBody::File(FileState {
-                base_oid: None,
-                size_hint: Some(0),
-                overlay_bytes: Some(with alloc = self.alloc { Scratch::new() }),
-                mode: norm,
-                dirty: true,
-            }),
-        )?;
-
-        if let NodeBody::Dir(ref mut d) = self.nodes[dir_idx].body {
-            let pos = d
-                .children
-                .binary_search_by(|(n, _)| n.0.as_bytes().cmp(name.as_bytes()))
-                .unwrap_err();
-            with alloc = self.alloc { d.children.insert_shift(pos, (guard(CapString::from_str(name), self.alloc), child_ino)); }
-            d.dir_dirty = true;
-        }
-        self.nodes[dir_idx].mtime_sec = now_sec;
-        self.nodes[dir_idx].ctime_sec = now_sec;
-        self.mark_ancestors_dirty(dir_ino);
-        let attr = self.getattr(child_ino, store)?;
-        Ok((child_ino, attr))
+        self.create_child(dir_ino, name, NewChild::File { mode, exclusive }, now_sec, store)
     }
 
     /// Create a new subdirectory inside `dir_ino`.
@@ -844,46 +801,7 @@ impl<'a> LazyVfs<'a> {
         now_sec: u32,
         store: &impl ObjectStore<'a>,
     ) -> Result<(u64, VfsAttr), VfsError> {
-        if self.opts.read_only {
-            return Err(VfsError::ReadOnly);
-        }
-        validate_component(name)?;
-        self.ensure_dir_loaded(dir_ino, store)?;
-        let dir_idx = self.slot(dir_ino)?;
-
-        let insert_pos = match &self.nodes[dir_idx].body {
-            NodeBody::Dir(d) => match d
-                .children
-                .binary_search_by(|(n, _)| n.0.as_bytes().cmp(name.as_bytes()))
-            {
-                Ok(_) => return Err(VfsError::Exist),
-                Err(pos) => pos,
-            },
-            _ => return Err(VfsError::NotDir),
-        };
-
-        let child_ino = self.alloc_node(
-            dir_ino,
-            now_sec,
-            NodeBody::Dir(DirState {
-                base_tree: None,
-                loaded: true,
-                base_children: with alloc = self.alloc { Scratch::new() },
-                children: with alloc = self.alloc { Scratch::new() },
-                subtree_dirty: true,
-                dir_dirty: true,
-            }),
-        )?;
-
-        if let NodeBody::Dir(ref mut d) = self.nodes[dir_idx].body {
-            with alloc = self.alloc { d.children.insert_shift(insert_pos, (guard(CapString::from_str(name), self.alloc), child_ino)); }
-            d.dir_dirty = true;
-        }
-        self.nodes[dir_idx].mtime_sec = now_sec;
-        self.nodes[dir_idx].ctime_sec = now_sec;
-        self.mark_ancestors_dirty(dir_ino);
-        let attr = self.getattr(child_ino, store)?;
-        Ok((child_ino, attr))
+        self.create_child(dir_ino, name, NewChild::Dir, now_sec, store)
     }
 
     /// Create a symbolic link inside `dir_ino`.
@@ -895,40 +813,62 @@ impl<'a> LazyVfs<'a> {
         now_sec: u32,
         store: &impl ObjectStore<'a>,
     ) -> Result<(u64, VfsAttr), VfsError> {
+        self.create_child(dir_ino, name, NewChild::Symlink(target), now_sec, store)
+    }
+
+    fn create_child(
+        &mut self,
+        dir_ino: u64,
+        name: &str,
+        child: NewChild<'_>,
+        now_sec: u32,
+        store: &impl ObjectStore<'a>,
+    ) -> Result<(u64, VfsAttr), VfsError> {
         if self.opts.read_only {
             return Err(VfsError::ReadOnly);
         }
         validate_component(name)?;
         self.ensure_dir_loaded(dir_ino, store)?;
         let dir_idx = self.slot(dir_ino)?;
-
-        let insert_pos = match &self.nodes[dir_idx].body {
-            NodeBody::Dir(d) => match d
-                .children
-                .binary_search_by(|(n, _)| n.0.as_bytes().cmp(name.as_bytes()))
-            {
-                Ok(_) => return Err(VfsError::Exist),
-                Err(pos) => pos,
-            },
-            _ => return Err(VfsError::NotDir),
+        let NodeBody::Dir(dir) = &self.nodes[dir_idx].body else {
+            return Err(VfsError::NotDir);
         };
-
-        let tgt = with alloc = self.alloc {
-            let mut tgt = Scratch::with_capacity(target.len());
-            tgt.extend_from_slice(target);
-            tgt
+        let pos = match dir.children.binary_search_by(|(n, _)| n.0.as_bytes().cmp(name.as_bytes())) {
+            Ok(pos) => {
+                // Only UNCHECKED create can truncate an existing file in place.
+                let NewChild::File { mode, exclusive: false } = child else {
+                    return Err(VfsError::Exist);
+                };
+                let ino = dir.children[pos].1;
+                let attr = self.setattr(ino, Some(mode), Some(0), None, now_sec, store)?;
+                return Ok((ino, attr));
+            }
+            Err(pos) => pos,
         };
-        let child_ino = self.alloc_node(
-            dir_ino,
-            now_sec,
-            NodeBody::Symlink(SymlinkState {
+        let body = match child {
+            NewChild::File { mode, .. } => NodeBody::File(FileState {
                 base_oid: None,
-                overlay_target: Some(tgt),
+                size_hint: Some(0),
+                overlay_bytes: Some(with alloc = self.alloc { Scratch::new() }),
+                mode: if mode & 0o111 != 0 { 0o100755 } else { 0o100644 },
+                dirty: true,
             }),
-        )?;
-
+            NewChild::Dir => NodeBody::Dir(DirState {
+                base_tree: None,
+                loaded: true,
+                base_children: with alloc = self.alloc { Scratch::new() },
+                children: with alloc = self.alloc { Scratch::new() },
+                subtree_dirty: true,
+                dir_dirty: true,
+            }),
+            NewChild::Symlink(target) => NodeBody::Symlink(SymlinkState {
+                base_oid: None,
+                overlay_target: Some(with alloc = self.alloc { copy_bytes(target) }),
+            }),
+        };
+        let child_ino = self.alloc_node(dir_ino, now_sec, body)?;
         if let NodeBody::Dir(ref mut d) = self.nodes[dir_idx].body {
-            with alloc = self.alloc { d.children.insert_shift(insert_pos, (guard(CapString::from_str(name), self.alloc), child_ino)); }
+            with alloc = self.alloc { d.children.insert_shift(pos, (guard(CapString::from_str(name), self.alloc), child_ino)); }
             d.dir_dirty = true;
         }
         self.nodes[dir_idx].mtime_sec = now_sec;
@@ -946,37 +886,7 @@ impl<'a> LazyVfs<'a> {
         now_sec: u32,
         store: &impl ObjectStore<'a>,
     ) -> Result<(), VfsError> {
-        if self.opts.read_only {
-            return Err(VfsError::ReadOnly);
-        }
-        validate_component(name)?;
-        self.ensure_dir_loaded(dir_ino, store)?;
-        let dir_idx = self.slot(dir_ino)?;
-
-        let (pos, child_ino) = match &self.nodes[dir_idx].body {
-            NodeBody::Dir(d) => match d
-                .children
-                .binary_search_by(|(n, _)| n.0.as_bytes().cmp(name.as_bytes()))
-            {
-                Ok(pos) => (pos, d.children[pos].1),
-                Err(_) => return Err(VfsError::NoEnt),
-            },
-            _ => return Err(VfsError::NotDir),
-        };
-
-        let child_idx = self.slot(child_ino)?;
-        if matches!(self.nodes[child_idx].body, NodeBody::Dir(_)) {
-            return Err(VfsError::IsDir);
-        }
-
-        if let NodeBody::Dir(ref mut d) = self.nodes[dir_idx].body {
-            d.children.remove_shift(pos);
-            d.dir_dirty = true;
-        }
-        self.nodes[dir_idx].mtime_sec = now_sec;
-        self.nodes[dir_idx].ctime_sec = now_sec;
-        self.mark_ancestors_dirty(dir_ino);
-        Ok(())
+        self.remove_child(dir_ino, name, false, now_sec, store)
     }
 
     /// Remove an empty directory from `dir_ino`.
@@ -984,6 +894,17 @@ impl<'a> LazyVfs<'a> {
         &mut self,
         dir_ino: u64,
         name: &str,
+        now_sec: u32,
+        store: &impl ObjectStore<'a>,
+    ) -> Result<(), VfsError> {
+        self.remove_child(dir_ino, name, true, now_sec, store)
+    }
+
+    fn remove_child(
+        &mut self,
+        dir_ino: u64,
+        name: &str,
+        directory: bool,
         now_sec: u32,
         store: &impl ObjectStore<'a>,
     ) -> Result<(), VfsError> {
@@ -1005,15 +926,16 @@ impl<'a> LazyVfs<'a> {
             _ => return Err(VfsError::NotDir),
         };
 
-        self.ensure_dir_loaded(child_ino, store)?;
+        if directory {
+            self.ensure_dir_loaded(child_ino, store)?;
+        }
         let child_idx = self.slot(child_ino)?;
         match &self.nodes[child_idx].body {
-            NodeBody::Dir(d) => {
-                if !d.children.is_empty() {
-                    return Err(VfsError::NotEmpty);
-                }
-            }
-            _ => return Err(VfsError::NotDir),
+            NodeBody::Dir(_) if !directory => return Err(VfsError::IsDir),
+            NodeBody::Dir(d) if !d.children.is_empty() => return Err(VfsError::NotEmpty),
+            NodeBody::Dir(_) => {}
+            _ if directory => return Err(VfsError::NotDir),
+            _ => {}
         }
 
         if let NodeBody::Dir(ref mut d) = self.nodes[dir_idx].body {
@@ -1185,13 +1107,14 @@ impl<'a> LazyVfs<'a> {
                     let b = &d.base_children[bi];
                     let path = with alloc = alloc { join_path(prefix, b.name.0.as_str()) };
                     if b.mode == 0o040000 {
-                        self.collect_deleted_base_tree(
+                        self.collect_base_tree(
                             b.oid,
+                            (FileStatus::Unmodified, FileStatus::Deleted),
                             path.0.as_str(),
                             depth + 1,
                             store,
                             alloc,
-                            counts,
+                            &mut counts.deleted,
                             emit,
                         )?;
                     } else {
@@ -1327,14 +1250,15 @@ impl<'a> LazyVfs<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_deleted_base_tree(
+    fn collect_base_tree(
         &self,
         tree_oid: Oid,
+        status: (FileStatus, FileStatus),
         prefix: &str,
         depth: u16,
         store: &impl ObjectStore<'a>,
         alloc: Alloc<'a>,
-        counts: &mut StatusCounts,
+        count: &mut u32,
         emit: &mut impl FnMut(StatusEntry<'a>),
     ) -> Result<(), VfsError> {
         if depth > self.opts.limits.most_dir_depth {
@@ -1351,21 +1275,22 @@ impl<'a> LazyVfs<'a> {
             };
             let path = with alloc = alloc { join_path(prefix, name) };
             if te.is_dir() {
-                self.collect_deleted_base_tree(
+                self.collect_base_tree(
                     te.oid,
+                    status,
                     path.0.as_str(),
                     depth + 1,
                     store,
                     alloc,
-                    counts,
+                    count,
                     emit,
                 )?;
             } else {
-                counts.deleted = counts.deleted.saturating_add(1);
+                *count = (*count).saturating_add(1);
                 emit(StatusEntry {
                     path: String::from_str_in(path.0.as_str(), alloc),
-                    index: FileStatus::Unmodified,
-                    worktree: FileStatus::Deleted,
+                    index: status.0,
+                    worktree: status.1,
                     unmerged: false,
                 });
             }
@@ -1424,13 +1349,14 @@ impl<'a> LazyVfs<'a> {
         };
         if !d.loaded {
             if let Some(tree_oid) = d.base_tree {
-                self.collect_base_tree_as_untracked(
+                self.collect_base_tree(
                     tree_oid,
+                    (FileStatus::Untracked, FileStatus::Untracked),
                     prefix,
                     depth,
                     store,
                     alloc,
-                    counts,
+                    &mut counts.untracked,
                     emit,
                 )?;
             }
@@ -1460,53 +1386,6 @@ impl<'a> LazyVfs<'a> {
                         unmerged: false,
                     });
                 }
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_base_tree_as_untracked(
-        &self,
-        tree_oid: Oid,
-        prefix: &str,
-        depth: u16,
-        store: &impl ObjectStore<'a>,
-        alloc: Alloc<'a>,
-        counts: &mut StatusCounts,
-        emit: &mut impl FnMut(StatusEntry<'a>),
-    ) -> Result<(), VfsError> {
-        if depth > self.opts.limits.most_dir_depth {
-            return Ok(());
-        }
-        let mut raw = with alloc = alloc { Scratch::new() };
-        let Some(ObjectKind::Tree) = (with alloc = alloc { store.read_object_into(&tree_oid, &mut raw) })? else {
-            return Ok(());
-        };
-        let mut iter = TreeIter::new(tree_oid, &raw);
-        while let Some(te) = iter.next_entry()? {
-            let Ok(name) = core::str::from_utf8(te.name) else {
-                continue;
-            };
-            let path = with alloc = alloc { join_path(prefix, name) };
-            if te.is_dir() {
-                self.collect_base_tree_as_untracked(
-                    te.oid,
-                    path.0.as_str(),
-                    depth + 1,
-                    store,
-                    alloc,
-                    counts,
-                    emit,
-                )?;
-            } else {
-                counts.untracked = counts.untracked.saturating_add(1);
-                emit(StatusEntry {
-                    path: String::from_str_in(path.0.as_str(), alloc),
-                    index: FileStatus::Untracked,
-                    worktree: FileStatus::Untracked,
-                    unmerged: false,
-                });
             }
         }
         Ok(())

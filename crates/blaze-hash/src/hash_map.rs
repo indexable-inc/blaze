@@ -31,6 +31,7 @@ use crate::{
 /// A map on the hasher `S`, in the allocator `A`; it hashes through [`KeyHash`], a
 /// `BuildHasher`'s `hash_one`, or for `FixedState` and a [`PlainKey`](crate::PlainKey) the
 /// key's bytes.
+#[derive(Clone)]
 pub struct Map<K, V, S, A: Allocator> {
     pub(crate) table: RawTable<(K, V), A>,
     pub(crate) hasher: S,
@@ -106,8 +107,7 @@ impl<K: Eq, V, S: KeyHash<K> + Default, A: Allocator> Map<K, V, S, A> {
     #[inline]
     pub fn from_iter_in<I: IntoIterator<Item = (K, V)>>(iter: I, alloc: A) -> Self {
         let iter = iter.into_iter();
-        let capacity = Some(iter.size_hint().0);
-        let mut map = Map::new(MapOpts { hasher: S::default(), alloc, capacity });
+        let mut map = Self::with_capacity_in(iter.size_hint().0, alloc);
         map.extend(iter);
         map
     }
@@ -233,7 +233,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     /// The smallest table that holds the entries.
     #[inline]
     pub fn shrink_to_fit(&mut self) {
-        self.table.shrink_to(0, by_key(&self.hasher));
+        self.shrink_to(0);
     }
 
     /// The smallest table that holds the entries and `min` in all.
@@ -462,8 +462,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator> Map<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        match self.try_slot_or_insert_with(key, make) {
-            Ok(index) => &mut self.table.get_mut(index).1,
+        match self.try_get_or_insert_with(key, make) {
+            Ok(value) => value,
             Err(failure) => raw::fail(failure),
         }
     }
@@ -515,18 +515,12 @@ pub struct VacantEntry<'a, K, V, S, A: Allocator> {
 impl<'a, K, V, S: KeyHash<K>, A: Allocator> Entry<'a, K, V, S, A> {
     #[inline]
     pub fn or_insert(self, default: V) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(default),
-        }
+        self.or_insert_with_key(|_| default)
     }
 
     #[inline]
     pub fn or_insert_with(self, make: impl FnOnce() -> V) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(make()),
-        }
+        self.or_insert_with_key(|_| make())
     }
 
     #[inline]
@@ -686,264 +680,105 @@ impl<K: fmt::Debug, V: fmt::Debug, S, A: Allocator> fmt::Debug for OccupiedEntry
 /// A map's entries by reference.
 pub struct Iter<'a, K, V>(raw::Iter<'a, (K, V)>);
 
-impl<K, V> Clone for Iter<'_, K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Iter(self.0.clone())
-    }
-}
-
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    #[inline]
-    fn next(&mut self) -> Option<(&'a K, &'a V)> {
-        self.0.next().map(|(key, value)| (key, value))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
 /// A map's entries, their values to change.
 pub struct IterMut<'a, K, V>(raw::IterMut<'a, (K, V)>);
-
-impl<'a, K, V> Iterator for IterMut<'a, K, V> {
-    type Item = (&'a K, &'a mut V);
-
-    #[inline]
-    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
-        self.0.next().map(|(key, value)| (&*key, value))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
 
 /// A map's keys.
 pub struct Keys<'a, K, V>(raw::Iter<'a, (K, V)>);
 
-impl<K, V> Clone for Keys<'_, K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Keys(self.0.clone())
-    }
-}
-
-impl<'a, K, V> Iterator for Keys<'a, K, V> {
-    type Item = &'a K;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a K> {
-        self.0.next().map(|(key, _)| key)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
 /// A map's values.
 pub struct Values<'a, K, V>(raw::Iter<'a, (K, V)>);
-
-impl<K, V> Clone for Values<'_, K, V> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Values(self.0.clone())
-    }
-}
-
-impl<'a, K, V> Iterator for Values<'a, K, V> {
-    type Item = &'a V;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a V> {
-        self.0.next().map(|(_, value)| value)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
 
 /// A map's values to change.
 pub struct ValuesMut<'a, K, V>(raw::IterMut<'a, (K, V)>);
 
-impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
-    type Item = &'a mut V;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a mut V> {
-        self.0.next().map(|(_, value)| value)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
 /// A map's entries by value.
 pub struct IntoIter<K, V, A: Allocator>(raw::IntoIter<(K, V), A>);
-
-impl<K, V, A: Allocator> Iterator for IntoIter<K, V, A> {
-    type Item = (K, V);
-
-    #[inline]
-    fn next(&mut self) -> Option<(K, V)> {
-        self.0.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
 
 /// A map's keys by value.
 pub struct IntoKeys<K, V, A: Allocator>(raw::IntoIter<(K, V), A>);
 
-impl<K, V, A: Allocator> Iterator for IntoKeys<K, V, A> {
-    type Item = K;
-
-    #[inline]
-    fn next(&mut self) -> Option<K> {
-        self.0.next().map(|(key, _)| key)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
 /// A map's values by value.
 pub struct IntoValues<K, V, A: Allocator>(raw::IntoIter<(K, V), A>);
-
-impl<K, V, A: Allocator> Iterator for IntoValues<K, V, A> {
-    type Item = V;
-
-    #[inline]
-    fn next(&mut self) -> Option<V> {
-        self.0.next().map(|(_, value)| value)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
 
 /// A map's entries taken out by [`Map::drain`].
 pub struct Drain<'a, K, V, A: Allocator>(raw::Drain<'a, (K, V), A>);
 
-impl<K, V, A: Allocator> Iterator for Drain<'_, K, V, A> {
-    type Item = (K, V);
+// A projection consumes one raw item, preserving the exact length and fused end.
+macro_rules! map_iter {
+    ([$($params:tt)*] $iter:ty, $item:ty $(, $project:expr)?) => {
+        impl<$($params)*> Iterator for $iter {
+            type Item = $item;
 
-    #[inline]
-    fn next(&mut self) -> Option<(K, V)> {
-        self.0.next()
-    }
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                self.0.next()$(.map($project))?
+            }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.0.size_hint()
+            }
+        }
+
+        impl<$($params)*> ExactSizeIterator for $iter {}
+        impl<$($params)*> FusedIterator for $iter {}
+    };
 }
 
-macro_rules! exact {
-    ($($ty:ty),* $(,)?) => {$(
-        impl<K, V> ExactSizeIterator for $ty {}
-        impl<K, V> FusedIterator for $ty {}
-    )*};
+map_iter!(['a, K, V] Iter<'a, K, V>, (&'a K, &'a V), |(key, value)| (key, value));
+map_iter!(['a, K, V] IterMut<'a, K, V>, (&'a K, &'a mut V), |(key, value)| (&*key, value));
+map_iter!(['a, K, V] Keys<'a, K, V>, &'a K, |(key, _)| key);
+map_iter!(['a, K, V] Values<'a, K, V>, &'a V, |(_, value)| value);
+map_iter!(['a, K, V] ValuesMut<'a, K, V>, &'a mut V, |(_, value)| value);
+map_iter!([K, V, A: Allocator] IntoIter<K, V, A>, (K, V));
+map_iter!([K, V, A: Allocator] IntoKeys<K, V, A>, K, |(key, _)| key);
+map_iter!([K, V, A: Allocator] IntoValues<K, V, A>, V, |(_, value)| value);
+map_iter!([K, V, A: Allocator] Drain<'_, K, V, A>, (K, V));
+
+macro_rules! shared_iter {
+    ($name:ident, $($bounds:tt)*) => {
+        impl<K, V> Clone for $name<'_, K, V> {
+            #[inline]
+            fn clone(&self) -> Self {
+                Self(self.0.clone())
+            }
+        }
+
+        impl<$($bounds)*> fmt::Debug for $name<'_, K, V> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.clone()).finish()
+            }
+        }
+    };
 }
 
-exact!(Iter<'_, K, V>, IterMut<'_, K, V>, Keys<'_, K, V>, Values<'_, K, V>, ValuesMut<'_, K, V>);
+shared_iter!(Iter, K: fmt::Debug, V: fmt::Debug);
+shared_iter!(Keys, K: fmt::Debug, V);
+shared_iter!(Values, K, V: fmt::Debug);
 
-macro_rules! exact_in {
-    ($($ty:ty),* $(,)?) => {$(
-        impl<K, V, A: Allocator> ExactSizeIterator for $ty {}
-        impl<K, V, A: Allocator> FusedIterator for $ty {}
-    )*};
+// Display the remaining entries through the same borrowed projections.
+macro_rules! debug_rest {
+    ([$($bounds:tt)*] $iter:ty, $view:ident) => {
+        impl<$($bounds)*> fmt::Debug for $iter {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&$view(self.0.rest()), f)
+            }
+        }
+    };
 }
 
-exact_in!(IntoIter<K, V, A>, IntoKeys<K, V, A>, IntoValues<K, V, A>, Drain<'_, K, V, A>);
-
-impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Iter<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-// The other iterators list what they have not yet yielded, as hashbrown's do: the entries as
-// `(key, value)` pairs, or the keys, or the values.
-
-/// The entries of `rest` as `(key, value)` pairs.
-fn entries<K: fmt::Debug, V: fmt::Debug>(
-    f: &mut fmt::Formatter<'_>,
-    rest: raw::Iter<'_, (K, V)>,
-) -> fmt::Result {
-    f.debug_list().entries(rest.map(|(key, value)| (key, value))).finish()
-}
-
-impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for IterMut<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        entries(f, self.0.rest())
-    }
-}
-
-impl<K: fmt::Debug, V> fmt::Debug for Keys<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-impl<K, V: fmt::Debug> fmt::Debug for Values<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.clone()).finish()
-    }
-}
-
-impl<K, V: fmt::Debug> fmt::Debug for ValuesMut<'_, K, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.rest().map(|(_, value)| value)).finish()
-    }
-}
-
-impl<K: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<K, V, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        entries(f, self.0.rest())
-    }
-}
-
-impl<K: fmt::Debug, V, A: Allocator> fmt::Debug for IntoKeys<K, V, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.rest().map(|(key, _)| key)).finish()
-    }
-}
-
-impl<K, V: fmt::Debug, A: Allocator> fmt::Debug for IntoValues<K, V, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.rest().map(|(_, value)| value)).finish()
-    }
-}
+debug_rest!([K: fmt::Debug, V: fmt::Debug] IterMut<'_, K, V>, Iter);
+debug_rest!([K, V: fmt::Debug] ValuesMut<'_, K, V>, Values);
+debug_rest!([K: fmt::Debug, V: fmt::Debug, A: Allocator] IntoIter<K, V, A>, Iter);
+debug_rest!([K: fmt::Debug, V, A: Allocator] IntoKeys<K, V, A>, Keys);
+debug_rest!([K, V: fmt::Debug, A: Allocator] IntoValues<K, V, A>, Values);
+debug_rest!([K: fmt::Debug, V: fmt::Debug, A: Allocator] Drain<'_, K, V, A>, Iter);
 
 impl<K, V, A: Allocator> Drain<'_, K, V, A> {
     /// The keys not yet taken: what a set's drain lists.
     pub(crate) fn rest_keys(&self) -> impl Iterator<Item = &K> {
-        self.0.rest().map(|(key, _)| key)
-    }
-}
-
-impl<K: fmt::Debug, V: fmt::Debug, A: Allocator> fmt::Debug for Drain<'_, K, V, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        entries(f, self.0.rest())
+        Keys(self.0.rest())
     }
 }
 
@@ -955,13 +790,6 @@ impl<K, V, S: Default, A: Allocator + Default> Default for Map<K, V, S, A> {
     #[inline]
     fn default() -> Self {
         Map::new_in(A::default())
-    }
-}
-
-impl<K: Clone, V: Clone, S: Clone, A: Allocator + Clone> Clone for Map<K, V, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Map { table: self.table.clone(), hasher: self.hasher.clone() }
     }
 }
 

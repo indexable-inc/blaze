@@ -841,23 +841,14 @@ pub fn resolve_credential(
         for provider in providers.iter() {
             match provider {
                 ProviderSpec::Token => {}
-                ProviderSpec::TokenFromStdout { program, args } => {
-                    checked.str(", `cargo:token-from-stdout ").str(program.as_str()).str("`");
-                    let token = run_token_from_stdout(input, program.as_str(), args.as_slice(), process, alloc)?;
-                    return Ok(ResolveOutcome::Found(ResolvedCredential {
-                        registry,
-                        token,
-                        source: CredentialSource::token_from_stdout(program.as_str()),
-                    }));
-                }
-                ProviderSpec::ExternalProcess { program, args } => {
-                    checked.str(", credential-process `").str(program.as_str()).str("`");
-                    let token = run_credential_process(input, program.as_str(), args.as_slice(), process, alloc)?;
-                    return Ok(ResolveOutcome::Found(ResolvedCredential {
-                        registry,
-                        token,
-                        source: CredentialSource::credential_process(program.as_str()),
-                    }));
+                ProviderSpec::Command { protocol, program, args } => {
+                    let program = program.as_str();
+                    let source = match protocol {
+                        Protocol::Stdout => CredentialSource::token_from_stdout(program),
+                        Protocol::Cargo => CredentialSource::credential_process(program),
+                    };
+                    let token = run_provider(input, *protocol, program, args.as_slice(), process, alloc)?;
+                    return Ok(ResolveOutcome::Found(ResolvedCredential { registry, token, source }));
                 }
                 ProviderSpec::UnportedKeychain { provider } => {
                     return Err(AuthError::UnportedProvider {
@@ -882,13 +873,16 @@ pub fn resolve_credential(
     })
 }
 
+#[derive(Clone, Copy)]
+enum Protocol {
+    Stdout,
+    Cargo,
+}
+
 enum ProviderSpec<'id> {
     Token,
-    TokenFromStdout {
-        program: UnmanagedString<'id>,
-        args: UnmanagedVec<'id, UnmanagedString<'id>>,
-    },
-    ExternalProcess {
+    Command {
+        protocol: Protocol,
         program: UnmanagedString<'id>,
         args: UnmanagedVec<'id, UnmanagedString<'id>>,
     },
@@ -904,7 +898,7 @@ impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for Provide
     fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
         match self {
             ProviderSpec::Token | ProviderSpec::UnportedKeychain { .. } => {}
-            ProviderSpec::TokenFromStdout { program, args } | ProviderSpec::ExternalProcess { program, args } => {
+            ProviderSpec::Command { program, args, .. } => {
                 program.drop_with(alloc);
                 args.free_elements_with(alloc);
             }
@@ -1151,110 +1145,55 @@ fn classify_provider_parts<'id>(
     parts: &[&str],
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<ProviderSpec<'id>, AuthError> {
-    let Some(&head) = parts.first() else {
+    let Some((&head, tail)) = parts.split_first() else {
         return Err(AuthError::InvalidConfig { file, field, why: "credential-provider must not be empty" });
     };
-    match head {
-        PROVIDER_TOKEN => Ok(ProviderSpec::Token),
-        PROVIDER_MACOS_KEYCHAIN => Ok(ProviderSpec::UnportedKeychain { provider: PROVIDER_MACOS_KEYCHAIN }),
-        PROVIDER_LIBSECRET => Ok(ProviderSpec::UnportedKeychain { provider: PROVIDER_LIBSECRET }),
-        PROVIDER_WINCRED => Ok(ProviderSpec::UnportedKeychain { provider: PROVIDER_WINCRED }),
+    let (protocol, command, arguments) = match head {
+        PROVIDER_TOKEN => return Ok(ProviderSpec::Token),
+        PROVIDER_MACOS_KEYCHAIN => return Ok(ProviderSpec::UnportedKeychain { provider: PROVIDER_MACOS_KEYCHAIN }),
+        PROVIDER_LIBSECRET => return Ok(ProviderSpec::UnportedKeychain { provider: PROVIDER_LIBSECRET }),
+        PROVIDER_WINCRED => return Ok(ProviderSpec::UnportedKeychain { provider: PROVIDER_WINCRED }),
         PROVIDER_TOKEN_FROM_STDOUT => {
-            let Some(&prog) = parts.get(1) else {
+            let Some((&program, args)) = tail.split_first() else {
                 return Err(AuthError::InvalidConfig {
                     file,
                     field,
                     why: "`cargo:token-from-stdout` requires a command to execute",
                 });
             };
-            let program = UnmanagedString::from_str_in(alloc, prog);
-            let mut args = UnmanagedVec::with_capacity_in(alloc, parts.len().saturating_sub(2));
-            for &arg in parts.iter().skip(2) {
-                args.push(alloc, UnmanagedString::from_str_in(alloc, arg));
-            }
-            Ok(ProviderSpec::TokenFromStdout { program, args })
+            (Protocol::Stdout, program, args)
         }
-        other if other.starts_with("cargo:") => Ok(ProviderSpec::UnportedBuiltin {
+        other if other.starts_with("cargo:") => return Ok(ProviderSpec::UnportedBuiltin {
             provider: UnmanagedString::from_str_in(alloc, other),
         }),
-        _ => {
-            let program = UnmanagedString::from_str_in(alloc, head);
-            let mut args = UnmanagedVec::with_capacity_in(alloc, parts.len().saturating_sub(1));
-            for &arg in parts.iter().skip(1) {
-                args.push(alloc, UnmanagedString::from_str_in(alloc, arg));
-            }
-            Ok(ProviderSpec::ExternalProcess { program, args })
-        }
+        _ => (Protocol::Cargo, head, tail),
+    };
+    let program = UnmanagedString::from_str_in(alloc, command);
+    let mut args = UnmanagedVec::with_capacity_in(alloc, arguments.len());
+    for &arg in arguments {
+        args.push(alloc, UnmanagedString::from_str_in(alloc, arg));
     }
+    Ok(ProviderSpec::Command { protocol, program, args })
 }
 
-fn run_token_from_stdout(
+fn run_provider(
     input: &ResolveInput<'_>,
+    protocol: Protocol,
     program: &str,
     args: &[UnmanagedString<'_>],
     process: &mut impl CredentialProcess,
     alloc: Alloc<'_>,
 ) -> Result<AuthToken, AuthError> {
-    let mut arg_refs = Vec::with_capacity_in(args.len(), alloc);
+    let plugin = matches!(protocol, Protocol::Cargo);
+    let mut arg_refs = Vec::with_capacity_in(args.len() + usize::from(plugin), alloc);
     for a in args {
         arg_refs.push(a.as_str());
     }
-    let extra_env = build_provider_env(input);
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let output = process
-            .run(
-                program,
-                arg_refs.as_slice(),
-                b"",
-                &extra_env,
-                input.process_timeout_ms,
-                input.max_process_output_bytes,
-                &ba,
-            )
-            .map_err(|failure| AuthError::ProcessFailed {
-                registry: fixed_truncate(input.registry_name),
-                program: fixed_truncate(program),
-                failure,
-            })?;
-        let output = LinearGuard::new(output, |o| o.drop_with(&ba));
-        if output.exit_code != 0 {
-            return Err(AuthError::ProcessExitedNonZero {
-                registry: fixed_truncate(input.registry_name),
-                program: fixed_truncate(program),
-                exit_code: output.exit_code,
-                stderr: fixed_truncate(output.stderr.as_str().trim()),
-            });
-        }
-        let text = core::str::from_utf8(output.stdout.as_slice()).map_err(|_| AuthError::ProcessNonUtf8 {
-            registry: fixed_truncate(input.registry_name),
-            program: fixed_truncate(program),
-        })?;
-        let trimmed = text.trim_end_matches(['\r', '\n']);
-        AuthToken::new(trimmed).map_err(|why| AuthError::InvalidToken {
-            registry: fixed_truncate(input.registry_name),
-            source: CredentialSource::token_from_stdout(program),
-            why,
-        })
-    })
-}
-
-fn run_credential_process(
-    input: &ResolveInput<'_>,
-    program: &str,
-    args: &[UnmanagedString<'_>],
-    process: &mut impl CredentialProcess,
-    alloc: Alloc<'_>,
-) -> Result<AuthToken, AuthError> {
-    let mut arg_refs = Vec::with_capacity_in(args.len() + 1, alloc);
-    for a in args {
-        arg_refs.push(a.as_str());
-    }
-    arg_refs.push("--cargo-plugin");
-
     let mut stdin = String::new_in(alloc);
-    encode_credential_request_in(input.index_url, Some(input.registry_name), &mut stdin);
-
+    if plugin {
+        arg_refs.push("--cargo-plugin");
+        encode_credential_request_in(input.index_url, Some(input.registry_name), &mut stdin);
+    }
     let extra_env = build_provider_env(input);
     with_brand(|brand| {
         let ba = BrandedAlloc::new(alloc, brand);
@@ -1282,7 +1221,19 @@ fn run_credential_process(
                 stderr: fixed_truncate(output.stderr.as_str().trim()),
             });
         }
-        parse_credential_response_in(input.registry_name, program, output.stdout.as_slice(), alloc)
+        if plugin {
+            return parse_credential_response_in(input.registry_name, program, output.stdout.as_slice(), alloc);
+        }
+        let text = core::str::from_utf8(output.stdout.as_slice()).map_err(|_| AuthError::ProcessNonUtf8 {
+            registry: fixed_truncate(input.registry_name),
+            program: fixed_truncate(program),
+        })?;
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        AuthToken::new(trimmed).map_err(|why| AuthError::InvalidToken {
+            registry: fixed_truncate(input.registry_name),
+            source: CredentialSource::token_from_stdout(program),
+            why,
+        })
     })
 }
 
@@ -1536,10 +1487,7 @@ fn clone_path_in<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> UnmanagedVec<'id, UnmanagedString<'id>> {
     let mut out = UnmanagedVec::with_capacity_in(alloc, prefix.len() + extra.len());
-    for p in prefix {
-        out.push(alloc, UnmanagedString::from_str_in(alloc, p.as_str()));
-    }
-    for p in extra {
+    for p in prefix.iter().chain(extra) {
         out.push(alloc, UnmanagedString::from_str_in(alloc, p.as_str()));
     }
     out
@@ -1634,8 +1582,7 @@ impl<'t> TomlCursor<'t> {
     ) -> Result<UnmanagedString<'id>, AuthError> {
         self.skip_hws();
         match self.peek() {
-            Some(b'"') => self.parse_basic_string(alloc),
-            Some(b'\'') => self.parse_literal_string(alloc),
+            Some(b'"' | b'\'') => self.parse_string(alloc),
             Some(_) => {
                 let start = self.at;
                 while let Some(b) = self.peek() {
@@ -1678,61 +1625,66 @@ impl<'t> TomlCursor<'t> {
         Ok(LinearGuard::dismiss(parts))
     }
 
-    fn parse_basic_string<'id>(
+    fn assignment_path<'id>(
+        &mut self,
+        prefix: &[UnmanagedString<'id>],
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<UnmanagedVec<'id, UnmanagedString<'id>>, AuthError> {
+        let parts = LinearGuard::new(self.parse_dotted_key(alloc)?, |k| k.free_elements_with(alloc));
+        self.skip_hws();
+        if self.peek() != Some(b'=') {
+            return Err(self.err(self.at));
+        }
+        self.at += 1;
+        Ok(clone_path_in(prefix, parts.as_slice(), alloc))
+    }
+
+    fn parse_string<'id>(
         &mut self,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<UnmanagedString<'id>, AuthError> {
         let start = self.at;
-        if self.starts_with(b"\"\"\"") {
-            self.at += 3;
+        let Some(quote @ (b'"' | b'\'')) = self.peek() else { return Err(self.err(start)) };
+        let quotes = [quote; 3];
+        let multiline = self.starts_with(&quotes);
+        let delimiter = &quotes[..if multiline { 3 } else { 1 }];
+        self.at += delimiter.len();
+        if multiline {
             if self.peek() == Some(b'\r') {
                 self.at += 1;
             }
             if self.peek() == Some(b'\n') {
                 self.at += 1;
             }
-            let mut out = LinearGuard::new(UnmanagedString::new(), |s| s.drop_with(alloc));
-            while self.at < self.bytes.len() {
-                if self.starts_with(b"\"\"\"") {
-                    self.at += 3;
-                    return Ok(LinearGuard::dismiss(out));
-                }
-                if self.peek() == Some(b'\\') {
-                    self.at += 1;
-                    if matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                            self.at += 1;
-                        }
-                        continue;
-                    }
-                    self.parse_escape(&mut out, alloc)?;
-                } else {
-                    let ch = self.next_char()?;
-                    out.push(alloc, ch);
-                }
-            }
-            return Err(self.err(start));
         }
-        if self.peek() != Some(b'"') {
-            return Err(self.err(start));
-        }
-        self.at += 1;
+        let body_start = self.at;
         let mut out = LinearGuard::new(UnmanagedString::new(), |s| s.drop_with(alloc));
-        while self.at < self.bytes.len() {
-            match self.peek() {
-                Some(b'"') => {
-                    self.at += 1;
-                    return Ok(LinearGuard::dismiss(out));
+        while let Some(b) = self.peek() {
+            if self.starts_with(delimiter) {
+                let end = self.at;
+                self.at += delimiter.len();
+                if quote == b'\'' {
+                    let body = self.text.get(body_start..end).ok_or_else(|| self.err(start))?;
+                    return Ok(UnmanagedString::from_str_in(alloc, body));
                 }
-                Some(b'\n' | b'\r') | None => return Err(self.err(self.at)),
-                Some(b'\\') => {
-                    self.at += 1;
-                    self.parse_escape(&mut out, alloc)?;
+                return Ok(LinearGuard::dismiss(out));
+            }
+            if !multiline && matches!(b, b'\n' | b'\r') {
+                return Err(self.err(self.at));
+            }
+            if quote == b'\'' {
+                self.at += 1;
+            } else if b == b'\\' {
+                self.at += 1;
+                if multiline && matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                        self.at += 1;
+                    }
+                    continue;
                 }
-                Some(_) => {
-                    let ch = self.next_char()?;
-                    out.push(alloc, ch);
-                }
+                self.parse_escape(&mut out, alloc)?;
+            } else {
+                out.push(alloc, self.next_char()?);
             }
         }
         Err(self.err(start))
@@ -1778,55 +1730,6 @@ impl<'t> TomlCursor<'t> {
         Ok(ch)
     }
 
-    fn parse_literal_string<'id>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<UnmanagedString<'id>, AuthError> {
-        let start = self.at;
-        if self.starts_with(b"'''") {
-            self.at += 3;
-            if self.peek() == Some(b'\r') {
-                self.at += 1;
-            }
-            if self.peek() == Some(b'\n') {
-                self.at += 1;
-            }
-            let body_start = self.at;
-            while self.at < self.bytes.len() {
-                if self.starts_with(b"'''") {
-                    let Some(slice) = self.text.get(body_start..self.at) else {
-                        return Err(self.err(start));
-                    };
-                    let s = UnmanagedString::from_str_in(alloc, slice);
-                    self.at += 3;
-                    return Ok(s);
-                }
-                self.at += 1;
-            }
-            return Err(self.err(start));
-        }
-        if self.peek() != Some(b'\'') {
-            return Err(self.err(start));
-        }
-        self.at += 1;
-        let body_start = self.at;
-        while self.at < self.bytes.len() {
-            match self.peek() {
-                Some(b'\'') => {
-                    let Some(slice) = self.text.get(body_start..self.at) else {
-                        return Err(self.err(start));
-                    };
-                    let s = UnmanagedString::from_str_in(alloc, slice);
-                    self.at += 1;
-                    return Ok(s);
-                }
-                Some(b'\n' | b'\r') | None => return Err(self.err(self.at)),
-                Some(_) => self.at += 1,
-            }
-        }
-        Err(self.err(start))
-    }
-
     fn next_char(&mut self) -> Result<char, AuthError> {
         let rest = self.text.get(self.at..).ok_or_else(|| self.err(self.at))?;
         let ch = rest.chars().next().ok_or_else(|| self.err(self.at))?;
@@ -1854,12 +1757,8 @@ impl<'t> TomlCursor<'t> {
                     }
                     self.skip_hws();
                     match self.peek() {
-                        Some(b'"') => {
-                            let s = self.parse_basic_string(alloc)?;
-                            state = ParseValState::AfterValue(Some(TomlVal::Str(s)));
-                        }
-                        Some(b'\'') => {
-                            let s = self.parse_literal_string(alloc)?;
+                        Some(b'"' | b'\'') => {
+                            let s = self.parse_string(alloc)?;
                             state = ParseValState::AfterValue(Some(TomlVal::Str(s)));
                         }
                         Some(b'[') => {
@@ -1894,15 +1793,7 @@ impl<'t> TomlCursor<'t> {
                                     Some(TomlFrame::Array { .. }) => (UnmanagedVec::new(), false),
                                 };
                                 let table_prefix = LinearGuard::new(table_prefix, |p| p.free_elements_with(alloc));
-                                let key_parts = LinearGuard::new(self.parse_dotted_key(alloc)?, |k| {
-                                    k.free_elements_with(alloc);
-                                });
-                                self.skip_hws();
-                                if self.peek() != Some(b'=') {
-                                    return Err(self.err(self.at));
-                                }
-                                self.at += 1;
-                                let full_path = clone_path_in(table_prefix.as_slice(), key_parts.as_slice(), alloc);
+                                let full_path = self.assignment_path(table_prefix.as_slice(), alloc)?;
                                 frames.push(
                                     alloc,
                                     TomlFrame::InlineTable {
@@ -2027,15 +1918,7 @@ impl<'t> TomlCursor<'t> {
                                         self.at += 1;
                                         state = ParseValState::AfterValue(None);
                                     } else {
-                                        let key_parts = LinearGuard::new(self.parse_dotted_key(alloc)?, |k| {
-                                            k.free_elements_with(alloc);
-                                        });
-                                        self.skip_hws();
-                                        if self.peek() != Some(b'=') {
-                                            return Err(self.err(self.at));
-                                        }
-                                        self.at += 1;
-                                        let full_path = clone_path_in(prefix.as_slice(), key_parts.as_slice(), alloc);
+                                        let full_path = self.assignment_path(prefix.as_slice(), alloc)?;
                                         frames.push(
                                             alloc,
                                             TomlFrame::InlineTable {
@@ -2100,13 +1983,7 @@ fn parse_cargo_toml<'id>(
             section = LinearGuard::new(LinearGuard::dismiss(header), free_path);
             continue;
         }
-        let key_parts = LinearGuard::new(cur.parse_dotted_key(alloc)?, |k| k.free_elements_with(alloc));
-        cur.skip_hws();
-        if cur.peek() != Some(b'=') {
-            return Err(cur.err(cur.at));
-        }
-        cur.at += 1;
-        let full_path = clone_path_in(section.as_slice(), key_parts.as_slice(), alloc);
+        let full_path = cur.assignment_path(section.as_slice(), alloc)?;
         cur.parse_value_entry(full_path, &mut entries, alloc)?;
         cur.skip_line_tail()?;
     }

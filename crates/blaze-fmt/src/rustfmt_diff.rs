@@ -188,7 +188,7 @@ enum LineDiff<'a> {
 
 /// Line-by-line minimal diff over Myers O((N+M)D) divide-and-conquer, matching `diff::lines` as
 /// `make_diff` expects it: compares lines independent of `\r\n` vs `\n` (so newline-style-only
-/// changes produce no mismatch and `DiffEmitter` reports them as "Incorrect newline style"), and
+/// changes produce no mismatch and `Emitter::Diff` reports them as "Incorrect newline style"), and
 /// appends a trailing empty-line edit when only one non-empty side ends with `'\n'`.
 fn diff_lines<'a>(left: &'a str, right: &'a str) -> Vec<LineDiff<'a>> {
     let left_lines: Vec<&'a str> = left.lines().collect();
@@ -544,7 +544,7 @@ mod tests {
                 ],
             }]
         );
-        // Newline-style-only changes produce no line mismatch so `DiffEmitter` reports them.
+        // Newline-style-only changes produce no line mismatch so `Emitter::Diff` reports them.
         assert!(make_diff("fn f() {}\r\n", "fn f() {}\n", 3).is_empty());
         assert!(make_diff("", "", 3).is_empty());
     }

@@ -88,18 +88,6 @@ pub(crate) enum InnerAttrPolicy {
     Permitted,
 }
 
-/// The error count rustfmt checks after a fragment parse; this parser reports failure through
-/// `Err`, so there is never one to see.
-pub(crate) struct Dcx;
-
-impl Dcx {
-    pub(crate) fn has_errors(&self) -> Option<()> {
-        None
-    }
-
-    pub(crate) fn reset_err_count(&self) {}
-}
-
 #[derive(Clone)]
 pub(crate) struct Parser<'a> {
     pub(crate) psess: &'a ParseSess,
@@ -139,10 +127,6 @@ impl<'a> Parser<'a> {
                 self.tokens.last().map_or(fallback, |t| t.span),
             ),
         }
-    }
-
-    pub(crate) fn dcx(&self) -> Dcx {
-        Dcx
     }
 
     pub(crate) fn bump(&mut self) {

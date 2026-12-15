@@ -12,7 +12,9 @@
 
 use blaze_own::{AString, AVec, Alloc, format_in};
 
-use crate::report::format_counterexample;
+use crate::report::{
+    and_all, expect_step_violation, failed_report, format_counterexample, prove_invariant,
+};
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
@@ -50,43 +52,6 @@ pub struct BackendRuntimeReport<'a> {
     pub verified: Option<VerifiedArtifact<'a>>,
     pub pcc_wire: Option<AString<'a>>,
     pub counterexample: Option<AString<'a>>,
-}
-
-// =================================================================================================
-// Shared Bitvector & Report Helpers
-// =================================================================================================
-
-#[inline]
-fn and_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return b.pred_const(true);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = b.pred_and(acc, next);
-        i += 1;
-    }
-    acc
-}
-
-fn failed_report<'a>(
-    name: &str,
-    kind: BackendRuntimeKind,
-    summary: AString<'a>,
-    counterexample: Option<AString<'a>>,
-    alloc: Alloc<'a>,
-) -> BackendRuntimeReport<'a> {
-    BackendRuntimeReport {
-        name: AString::from_str_in(name, alloc),
-        kind,
-        passed: false,
-        summary,
-        verified: None,
-        pcc_wire: None,
-        counterexample,
-    }
 }
 
 fn msb_is_set_64(b: &mut BvBuilder<'_>, x: BvId, c63: BvId, c1: BvId) -> PredId {
@@ -595,58 +560,18 @@ impl TransitionSystem for RegAllocMachine {
 /// register clobbers (`clobbered == 0 && ((v1_live == 1 && v2_live == 1) => reg1 != reg2)`).
 pub fn prove_regalloc_interference_safety<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
     let sys = RegAllocMachine { enforce_interference: true };
-    let name = sys.name();
-
-    match prove_coinductive_invariant(&sys, BvOpts::default_fast(), alloc) {
-        CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
-            let wire = serialize_envelope(&envelope, alloc);
-            let summary = format_in!(
-                alloc,
-                "proved coinductive regalloc non-interference & zero-clobber safety (init={} LRAT steps, step={} LRAT steps)",
-                init_cert.num_proof_steps,
-                step_cert.num_proof_steps
-            );
-            BackendRuntimeReport {
-                name: AString::from_str_in(name, alloc),
-                kind: BackendRuntimeKind::RegAllocInterferenceSafety,
-                passed: true,
-                summary,
-                verified: Some(verified),
-                pcc_wire: Some(wire),
-                counterexample: None,
-            }
-        }
-        CoindVerdict::InitViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                BackendRuntimeKind::RegAllocInterferenceSafety,
-                format_in!(alloc, "regalloc init violated invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                BackendRuntimeKind::RegAllocInterferenceSafety,
-                format_in!(alloc, "regalloc step violated invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::BudgetExceeded { phase, conflicts } => failed_report(
-            name,
-            BackendRuntimeKind::RegAllocInterferenceSafety,
-            format_in!(alloc, "regalloc proof exceeded budget in {phase} ({conflicts} conflicts)"),
-            None,
+    prove_invariant(
+        &sys,
+        BackendRuntimeKind::RegAllocInterferenceSafety,
+        alloc,
+        |init, step, _| format_in!(
             alloc,
+            "proved coinductive regalloc non-interference & zero-clobber safety (init={} LRAT steps, step={} LRAT steps)",
+            init, step
         ),
-        CoindVerdict::Refused { reason } => {
-            failed_report(name, BackendRuntimeKind::RegAllocInterferenceSafety, reason, None, alloc)
-        }
-    }
+        |phase, ce| format_in!(alloc, "regalloc {phase} violated invariant: {}", ce),
+        |phase, conflicts| format_in!(alloc, "regalloc proof exceeded budget in {phase} ({conflicts} conflicts)"),
+    )
 }
 
 /// Planted Control 1: disabling the interference guard (`enforce_interference = false`) MUST
@@ -655,37 +580,13 @@ pub fn verify_planted_regalloc_missing_interference<'a>(
     alloc: Alloc<'a>,
 ) -> BackendRuntimeReport<'a> {
     let sys = RegAllocMachine { enforce_interference: false };
-    let name = sys.name();
-
-    match prove_coinductive_invariant(&sys, BvOpts::default_fast(), alloc) {
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            let summary = format_in!(
-                alloc,
-                "planted control caught missing regalloc interference guard via StepViolated ({})",
-                ce_str.as_str()
-            );
-            BackendRuntimeReport {
-                name: AString::from_str_in(name, alloc),
-                kind: BackendRuntimeKind::PlantedBugControl,
-                passed: true,
-                summary,
-                verified: None,
-                pcc_wire: None,
-                counterexample: Some(ce_str),
-            }
-        }
-        other => failed_report(
-            name,
-            BackendRuntimeKind::PlantedBugControl,
-            format_in!(
-                alloc,
-                "planted regalloc control expected CoindVerdict::StepViolated, got {other:?}"
-            ),
-            None,
-            alloc,
-        ),
-    }
+    expect_step_violation(
+        &sys,
+        BackendRuntimeKind::PlantedBugControl,
+        alloc,
+        "planted control caught missing regalloc interference guard via StepViolated",
+        "planted regalloc control expected CoindVerdict::StepViolated",
+    )
 }
 
 // =================================================================================================
@@ -875,99 +776,31 @@ impl TransitionSystem for StoreAtomicityMachine {
 /// Blaze's fsync-before-flip store maintains `committed_valid == 1 && torn_exposed == 0`.
 pub fn prove_store_crash_recovery_atomicity<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
     let sys = StoreAtomicityMachine { require_sync_before_flip: true };
-    let name = sys.name();
-
-    match prove_coinductive_invariant(&sys, BvOpts::default_fast(), alloc) {
-        CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
-            let wire = serialize_envelope(&envelope, alloc);
-            let summary = format_in!(
-                alloc,
-                "proved coinductive store crash-recovery atomicity (committed_valid==1 && torn_exposed==0; init={} LRAT steps, step={} LRAT steps)",
-                init_cert.num_proof_steps,
-                step_cert.num_proof_steps
-            );
-            BackendRuntimeReport {
-                name: AString::from_str_in(name, alloc),
-                kind: BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-                passed: true,
-                summary,
-                verified: Some(verified),
-                pcc_wire: Some(wire),
-                counterexample: None,
-            }
-        }
-        CoindVerdict::InitViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-                format_in!(alloc, "store init violated atomicity invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-                format_in!(alloc, "store step violated atomicity invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::BudgetExceeded { phase, conflicts } => failed_report(
-            name,
-            BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-            format_in!(alloc, "store atomicity proof exceeded budget in {phase} ({conflicts} conflicts)"),
-            None,
+    prove_invariant(
+        &sys,
+        BackendRuntimeKind::StoreCrashRecoveryAtomicity,
+        alloc,
+        |init, step, _| format_in!(
             alloc,
+            "proved coinductive store crash-recovery atomicity (committed_valid==1 && torn_exposed==0; init={} LRAT steps, step={} LRAT steps)",
+            init, step
         ),
-        CoindVerdict::Refused { reason } => failed_report(
-            name,
-            BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-            reason,
-            None,
-            alloc,
-        ),
-    }
+        |phase, ce| format_in!(alloc, "store {phase} violated atomicity invariant: {}", ce),
+        |phase, conflicts| format_in!(alloc, "store atomicity proof exceeded budget in {phase} ({conflicts} conflicts)"),
+    )
 }
 
 /// Planted Control 2: omitting the fsync barrier before generation flip
 /// (`require_sync_before_flip = false`) MUST be refuted with `CoindVerdict::StepViolated`.
 pub fn verify_planted_store_unsynced_gen_flip<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
     let sys = StoreAtomicityMachine { require_sync_before_flip: false };
-    let name = sys.name();
-
-    match prove_coinductive_invariant(&sys, BvOpts::default_fast(), alloc) {
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            let summary = format_in!(
-                alloc,
-                "planted control caught unsynced generation flip via StepViolated ({})",
-                ce_str.as_str()
-            );
-            BackendRuntimeReport {
-                name: AString::from_str_in(name, alloc),
-                kind: BackendRuntimeKind::PlantedBugControl,
-                passed: true,
-                summary,
-                verified: None,
-                pcc_wire: None,
-                counterexample: Some(ce_str),
-            }
-        }
-        other => failed_report(
-            name,
-            BackendRuntimeKind::PlantedBugControl,
-            format_in!(
-                alloc,
-                "planted store control expected CoindVerdict::StepViolated, got {other:?}"
-            ),
-            None,
-            alloc,
-        ),
-    }
+    expect_step_violation(
+        &sys,
+        BackendRuntimeKind::PlantedBugControl,
+        alloc,
+        "planted control caught unsynced generation flip via StepViolated",
+        "planted store control expected CoindVerdict::StepViolated",
+    )
 }
 
 // =================================================================================================

@@ -58,6 +58,35 @@ mod tests {
     use crate::rust_cell::{CELL_JSON_SENTINEL, synthesize_cell_source};
     use crate::view::{CellMetrics, HitAction};
 
+    fn layout_input<'a>(
+        store: &'a BlockStore,
+        editor: &'a Editor,
+        prompt: &'a PromptInfo,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> LayoutInput<'a> {
+        LayoutInput {
+            store,
+            editor,
+            prompt,
+            viewport_w,
+            viewport_h,
+            metrics: CellMetrics::default(),
+            scroll_y: 0.0,
+            cursor_visible: true,
+            pty_focused: false,
+            now_ns: 1_732_500_000_000_000_000,
+            zoom_pct: 100,
+            inline_titlebar: true,
+            drag: None,
+            cursor_trail: None,
+            text_selection: None,
+            active_popover: None,
+            mouse_pos: None,
+            output_nav: None,
+        }
+    }
+
     fn make_temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -135,26 +164,7 @@ mod tests {
         );
 
         let editor = Editor::new();
-        let scene_folded = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 1000.0,
-            viewport_h: 1600.0,
-            metrics: CellMetrics::default(),
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
-        });
+        let scene_folded = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 1600.0));
 
         // Fold toggle hit region must be present, and every block must have a ForkBlock hit target.
         assert!(
@@ -192,26 +202,7 @@ mod tests {
         // Expanding the table fold must increase total layout height.
         let h_folded = scene_folded.total_content_height;
         assert!(store.toggle_fold(tbl_id));
-        let scene_unfolded = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 1000.0,
-            viewport_h: 800.0,
-            metrics: CellMetrics::default(),
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
-        });
+        let scene_unfolded = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 800.0));
         assert!(
             scene_unfolded.total_content_height > h_folded,
             "unfolding 30-row table must increase content height"
@@ -220,26 +211,7 @@ mod tests {
         // Expanding nested cell (0, 2) must increase height further and show inline drawer.
         let h_before_expand = scene_unfolded.total_content_height;
         assert!(store.toggle_expand_cell(tbl_id, 0, 2));
-        let scene_expanded = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 1000.0,
-            viewport_h: 800.0,
-            metrics: CellMetrics::default(),
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
-        });
+        let scene_expanded = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 800.0));
         assert!(scene_expanded.total_content_height > h_before_expand);
         assert!(scene_expanded.text_runs.iter().any(|t| t.text == "meta"));
     }
@@ -481,26 +453,7 @@ mod tests {
         );
 
         let editor = Editor::new();
-        let grid_scene = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 1000.0,
-            viewport_h: 800.0,
-            metrics: CellMetrics::default(),
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
-        });
+        let grid_scene = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 800.0));
         assert!(
             grid_scene
                 .hit_regions
@@ -530,26 +483,7 @@ mod tests {
 
         // Toggle to table view: height grows and column headers appear.
         assert!(store.toggle_table_view(bid));
-        let table_scene = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 1000.0,
-            viewport_h: 800.0,
-            metrics: CellMetrics::default(),
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
-        });
+        let table_scene = build_scene(&layout_input(&store, &editor, &prompt, 1000.0, 800.0));
         assert!(table_scene.total_content_height > grid_scene.total_content_height);
         assert!(
             table_scene.text_runs.iter().any(|t| t.text == "modified"),
@@ -753,24 +687,8 @@ mod tests {
         let editor = Editor::new();
         let m = CellMetrics::default();
         let scene = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 960.0,
-            viewport_h: 640.0,
             metrics: m,
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
+            ..layout_input(&store, &editor, &prompt, 960.0, 640.0)
         });
 
         assert!(
@@ -846,26 +764,7 @@ mod tests {
             0,
             BlockBody::Value(Value::Table(t)),
         );
-        let s1 = build_scene(&LayoutInput {
-            store: &store,
-            editor: &ed,
-            prompt: &prompt,
-            viewport_w: 960.0,
-            viewport_h: 800.0,
-            metrics: CellMetrics::default(),
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
-            now_ns: 1_732_500_000_000_000_000,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
-        });
+        let s1 = build_scene(&layout_input(&store, &ed, &prompt, 960.0, 800.0));
         assert!(!s1.scroll_regions.is_empty(), "expected scrollable table region");
         assert!(
             s1.hit_regions
@@ -1052,26 +951,7 @@ mod tests {
                 );
                 assert!(!sh.rects.is_empty());
 
-                let sb = build_scene(&LayoutInput {
-                    store: &store,
-                    editor: &editor,
-                    prompt: &prompt,
-                    viewport_w: vw,
-                    viewport_h: vh,
-                    metrics: CellMetrics::default(),
-                    scroll_y: 0.0,
-                    cursor_visible: true,
-                    pty_focused: false,
-                    now_ns: 1_732_500_000_000_000_000,
-                    zoom_pct: 100,
-                    inline_titlebar: true,
-                    drag: None,
-                    cursor_trail: None,
-                    text_selection: None,
-                    active_popover: None,
-                    mouse_pos: None,
-                    output_nav: None,
-                });
+                let sb = build_scene(&layout_input(&store, &editor, &prompt, vw, vh));
                 assert!(!sb.rects.is_empty());
             }
         }
@@ -1225,24 +1105,9 @@ mod tests {
         for pl in &l.panes {
             let content: HitRect = pl.rect.into();
             let sub = build_pane_scene(&LayoutInput {
-                store: &store,
-                editor: &editor,
-                prompt: &prompt,
-                viewport_w: content.x1 - content.x0,
-                viewport_h: (content.y1 - content.y0) + TOP_BAR_H,
-                metrics: CellMetrics::default(),
-                scroll_y: 0.0,
                 cursor_visible: pl.focused,
-                pty_focused: false,
-                now_ns: 1_732_500_000_000_000_000,
-                zoom_pct: 100,
                 inline_titlebar: false,
-                drag: None,
-                cursor_trail: None,
-                text_selection: None,
-                active_popover: None,
-                mouse_pos: None,
-                output_nav: None,
+                ..layout_input(&store, &editor, &prompt, content.x1 - content.x0, (content.y1 - content.y0) + TOP_BAR_H)
             });
             master.composite_pane(sub, crate::view::FontSetId::WINDOW, content, TOP_BAR_H, pl.focused, 1200.0, 800.0, content, 0.0);
         }
@@ -1431,24 +1296,9 @@ mod tests {
 
         // Warm up once (parses Markdown/HTML & shapes tokens).
         let _ = build_scene(&LayoutInput {
-            store: &store,
-            editor: &editor,
-            prompt: &prompt,
-            viewport_w: 1140.0,
-            viewport_h: 820.0,
             metrics: m,
-            scroll_y: 0.0,
-            cursor_visible: true,
-            pty_focused: false,
             now_ns: 0,
-            zoom_pct: 100,
-            inline_titlebar: true,
-            drag: None,
-            cursor_trail: None,
-            text_selection: None,
-            active_popover: None,
-            mouse_pos: None,
-            output_nav: None,
+            ..layout_input(&store, &editor, &prompt, 1140.0, 820.0)
         });
 
         // Sweep across 80 distinct widths simulating a live drag resize (520px..1320px).
@@ -1457,24 +1307,9 @@ mod tests {
         for i in 0..80 {
             let vw = 520.0 + (i as f32) * 10.0;
             let sc = build_scene(&LayoutInput {
-                store: &store,
-                editor: &editor,
-                prompt: &prompt,
-                viewport_w: vw,
-                viewport_h: 820.0,
                 metrics: m,
-                scroll_y: 0.0,
-                cursor_visible: true,
-                pty_focused: false,
                 now_ns: 0,
-                zoom_pct: 100,
-                inline_titlebar: true,
-                drag: None,
-                cursor_trail: None,
-                text_selection: None,
-                active_popover: None,
-                mouse_pos: None,
-                output_nav: None,
+                ..layout_input(&store, &editor, &prompt, vw, 820.0)
             });
             last_h = sc.total_content_height;
             assert!(!sc.text_runs.is_empty());

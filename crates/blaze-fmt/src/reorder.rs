@@ -29,13 +29,16 @@ use crate::visitor::FmtVisitor;
 /// Choose the ordering between the given two items.
 fn compare_items(a: &ast::Item, b: &ast::Item, context: &RewriteContext<'_>) -> Ordering {
     let style_edition = context.config.style_edition();
+    let compare = |a: &str, b: &str| {
+        if style_edition <= StyleEdition::Edition2024 {
+            a.cmp(b)
+        } else {
+            version_sort(a, b)
+        }
+    };
     match (&a.kind, &b.kind) {
         (&ast::ItemKind::Mod(_, a_ident, _), &ast::ItemKind::Mod(_, b_ident, _)) => {
-            if style_edition <= StyleEdition::Edition2024 {
-                a_ident.as_str().cmp(b_ident.as_str())
-            } else {
-                version_sort(a_ident.as_str(), b_ident.as_str())
-            }
+            compare(a_ident.as_str(), b_ident.as_str())
         }
         (
             &ast::ItemKind::ExternCrate(ref a_name, a_ident),
@@ -45,26 +48,14 @@ fn compare_items(a: &ast::Item, b: &ast::Item, context: &RewriteContext<'_>) -> 
             //               ^^^ Comparing this.
             let a_orig_name = a_name.unwrap_or(a_ident.name);
             let b_orig_name = b_name.unwrap_or(b_ident.name);
-            let result = if style_edition <= StyleEdition::Edition2024 {
-                a_orig_name.as_str().cmp(b_orig_name.as_str())
-            } else {
-                version_sort(a_orig_name.as_str(), b_orig_name.as_str())
-            };
-            if result != Ordering::Equal {
-                return result;
-            }
-
-            // `extern crate foo as bar;`
-            //                      ^^^ Comparing this.
-            match (a_name, b_name) {
-                (Some(..), None) => Ordering::Greater,
-                (None, Some(..)) => Ordering::Less,
-                (None, None) => Ordering::Equal,
-                (Some(..), Some(..)) if style_edition <= StyleEdition::Edition2024 => {
-                    a_ident.as_str().cmp(b_ident.as_str())
+            compare(a_orig_name.as_str(), b_orig_name.as_str()).then_with(|| {
+                match (a_name, b_name) {
+                    (Some(..), None) => Ordering::Greater,
+                    (None, Some(..)) => Ordering::Less,
+                    (None, None) => Ordering::Equal,
+                    (Some(..), Some(..)) => compare(a_ident.as_str(), b_ident.as_str()),
                 }
-                (Some(..), Some(..)) => version_sort(a_ident.as_str(), b_ident.as_str()),
-            }
+            })
         }
         _ => unreachable!(),
     }
@@ -109,11 +100,10 @@ fn rewrite_reorderable_or_regroupable_items(
                 .iter()
                 .filter_map(|item| UseTree::from_ast_with_normalization(context, item))
                 .collect();
-            let cloned = normalized_items.clone();
             // Add comments before merging.
             let list_items = itemize_list(
                 context.snippet_provider,
-                cloned.iter(),
+                normalized_items.iter(),
                 "",
                 ";",
                 |item| item.span().lo(),
@@ -122,9 +112,10 @@ fn rewrite_reorderable_or_regroupable_items(
                 span.lo(),
                 span.hi(),
                 false,
-            );
+            )
+            .collect::<Vec<_>>();
             for (item, list_item) in normalized_items.iter_mut().zip(list_items) {
-                item.list_item = Some(list_item.clone());
+                item.list_item = Some(list_item);
             }
             normalized_items = normalize_use_trees_with_granularity(
                 normalized_items,
@@ -254,9 +245,8 @@ impl ReorderableItemKind {
 
     fn is_reorderable(self, config: &Config) -> bool {
         match self {
-            ReorderableItemKind::ExternCrate => config.reorder_imports(),
+            ReorderableItemKind::ExternCrate | ReorderableItemKind::Use => config.reorder_imports(),
             ReorderableItemKind::Mod => config.reorder_modules(),
-            ReorderableItemKind::Use => config.reorder_imports(),
             ReorderableItemKind::Other => false,
         }
     }

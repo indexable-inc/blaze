@@ -170,12 +170,8 @@ impl<'a> Parser<'a> {
             }
         }));
         match result {
-            Ok(Some(m)) if !psess.has_errors() => Ok(m),
-            Ok(Some(m)) if psess.can_reset_errors() => {
-                psess.reset_errors();
-                Ok(m)
-            }
-            Ok(_) => Err(ParserError::ParseError),
+            Ok(Some(m)) => Self::finish_parse(psess, m),
+            Ok(None) => Err(ParserError::ParseError),
             Err(..) if path.exists() => Err(ParserError::ParseError),
             Err(_) => Err(ParserError::ParsePanicError),
         }
@@ -185,33 +181,21 @@ impl<'a> Parser<'a> {
         input: Input,
         psess: &'a ParseSess,
     ) -> Result<ast::Crate, ParserError> {
-        let krate = Parser::parse_crate_inner(input, psess)?;
-        if !psess.has_errors() {
-            return Ok(krate);
-        }
-
-        if psess.can_reset_errors() {
-            psess.reset_errors();
-            return Ok(krate);
-        }
-
-        Err(ParserError::ParseError)
-    }
-
-    fn parse_crate_inner(input: Input, psess: &'a ParseSess) -> Result<ast::Crate, ParserError> {
-        ParserBuilder::default()
-            .input(input)
-            .psess(psess)
-            .build()?
-            .parse_crate_mod()
-    }
-
-    fn parse_crate_mod(&mut self) -> Result<ast::Crate, ParserError> {
-        let (psess, file) = (self.psess, &self.file);
-        match catch_unwind(AssertUnwindSafe(|| parse_mod(psess, file))) {
-            Ok(Some(k)) => Ok(k),
+        let parser = ParserBuilder::default().input(input).psess(psess).build()?;
+        match catch_unwind(AssertUnwindSafe(|| parse_mod(parser.psess, &parser.file))) {
+            Ok(Some(krate)) => Self::finish_parse(psess, krate),
             Ok(None) => Err(ParserError::ParseError),
             Err(_) => Err(ParserError::ParsePanicError),
         }
+    }
+
+    fn finish_parse<T>(psess: &ParseSess, value: T) -> Result<T, ParserError> {
+        if psess.has_errors() {
+            if !psess.can_reset_errors() {
+                return Err(ParserError::ParseError);
+            }
+            psess.reset_errors();
+        }
+        Ok(value)
     }
 }

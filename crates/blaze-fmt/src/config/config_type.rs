@@ -273,77 +273,97 @@ impl ConfigType for MacroSelectors {
     }
 }
 
-impl ConfigType for WidthHeuristics {
-    fn doc_hint() -> String {
-        String::new()
-    }
+// The same fields, in diagnostic and serialization order, drive the TOML codec
+// and updates to the individual widths in Config.
+macro_rules! width_options {
+    ($($key:ident),+ $(,)?) => {
+        impl ConfigType for WidthHeuristics {
+            fn doc_hint() -> String {
+                String::new()
+            }
 
-    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
-        if !item.is_table() {
-            return Err(OptionRefusal::expected(item, "a table"));
-        }
-        let mut fields: [Option<usize>; 8] = [None; 8];
-        for field in item.children() {
-            let Some(at) = WIDTH_HEURISTICS.iter().position(|name| *name == field.key()) else {
-                return Err(OptionRefusal::new(
-                    field,
-                    Refusal::UnknownField(field.key().to_owned()),
-                ));
-            };
-            let width = usize::from_toml(field)
-                .map_err(|refusal| refusal.under(format_args!(".{}", WIDTH_HEURISTICS[at])))?;
-            fields[at] = Some(width);
-        }
-        let field = |at: usize| {
-            fields[at].ok_or_else(|| {
-                OptionRefusal::new(item, Refusal::MissingField(WIDTH_HEURISTICS[at]))
-            })
-        };
-        Ok(WidthHeuristics {
-            fn_call_width: field(0)?,
-            attr_fn_like_width: field(1)?,
-            struct_lit_width: field(2)?,
-            struct_variant_width: field(3)?,
-            array_width: field(4)?,
-            chain_width: field(5)?,
-            single_line_if_else_max_width: field(6)?,
-            single_line_let_else_max_width: field(7)?,
-        })
-    }
+            fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
+                if !item.is_table() {
+                    return Err(OptionRefusal::expected(item, "a table"));
+                }
+                $(let mut $key = None;)+
+                for field in item.children() {
+                    let slot = match field.key() {
+                        $(stringify!($key) => &mut $key,)+
+                        name => return Err(OptionRefusal::new(
+                            field,
+                            Refusal::UnknownField(name.to_owned()),
+                        )),
+                    };
+                    *slot = Some(usize::from_toml(field)
+                        .map_err(|refusal| refusal.under(format_args!(".{}", field.key())))?);
+                }
+                Ok(Self {
+                    $($key: $key.ok_or_else(|| {
+                        OptionRefusal::new(item, Refusal::MissingField(stringify!($key)))
+                    })?,)+
+                })
+            }
 
-    fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
-        let widths = [
-            self.fn_call_width,
-            self.attr_fn_like_width,
-            self.struct_lit_width,
-            self.struct_variant_width,
-            self.array_width,
-            self.chain_width,
-            self.single_line_if_else_max_width,
-            self.single_line_let_else_max_width,
-        ];
-        let mut map = Map::new_in(alloc);
-        for (name, width) in WIDTH_HEURISTICS.iter().zip(widths) {
-            map.insert(
-                blaze_own::String::from_str_in(name, alloc),
-                width.to_toml(alloc)?,
-            );
+            fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
+                let mut map = Map::new_in(alloc);
+                $(
+                    map.insert(
+                        blaze_own::String::from_str_in(stringify!($key), alloc),
+                        self.$key.to_toml(alloc)?,
+                    );
+                )+
+                Ok(Value::Map(map))
+            }
         }
-        Ok(Value::Map(map))
-    }
+
+        impl super::Config {
+            pub(super) fn refresh_option(&mut self, key: &str) {
+                match key {
+                    "max_width" | "use_small_heuristics" $(| stringify!($key))+ => self.set_heuristics(),
+                    "merge_imports" => self.set_merge_imports(),
+                    "fn_args_layout" => self.set_fn_args_layout(),
+                    "hide_parse_errors" => self.set_hide_parse_errors(),
+                    "version" => self.set_version(),
+                    _ => (),
+                }
+            }
+
+            pub(super) fn adjust_max_width(&mut self, delta: isize) {
+                $(self.$key.2 = self.$key.2.saturating_add_signed(delta);)+
+                self.max_width.2 = self.max_width.2.saturating_add_signed(delta);
+                self.set_heuristics();
+            }
+
+            pub(super) fn set_width_heuristics(&mut self, heuristics: WidthHeuristics) {
+                let max_width = self.max_width.2;
+                $(
+                    if !self.was_set().$key() {
+                        self.$key.2 = heuristics.$key;
+                    } else if self.$key.2 > max_width {
+                        eprintln!(
+                            "`{0}` cannot have a value that exceeds `max_width`. \
+                            `{0}` will be set to the same value as `max_width`",
+                            stringify!($key),
+                        );
+                        self.$key.2 = max_width;
+                    }
+                )+
+            }
+        }
+    };
 }
 
-/// The keys of `width_heuristics`, in the order of `WidthHeuristics`'s fields.
-const WIDTH_HEURISTICS: [&str; 8] = [
-    "fn_call_width",
-    "attr_fn_like_width",
-    "struct_lit_width",
-    "struct_variant_width",
-    "array_width",
-    "chain_width",
-    "single_line_if_else_max_width",
-    "single_line_let_else_max_width",
-];
+width_options!(
+    fn_call_width,
+    attr_fn_like_width,
+    struct_lit_width,
+    struct_variant_width,
+    array_width,
+    chain_width,
+    single_line_if_else_max_width,
+    single_line_let_else_max_width,
+);
 
 impl ConfigType for IgnoreList {
     fn doc_hint() -> String {
@@ -484,23 +504,7 @@ macro_rules! create_config {
             #[allow(unreachable_pub)]
             pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
                 (self.0).$i.2 = value;
-                match stringify!($i) {
-                    "max_width"
-                    | "use_small_heuristics"
-                    | "fn_call_width"
-                    | "single_line_if_else_max_width"
-                    | "single_line_let_else_max_width"
-                    | "attr_fn_like_width"
-                    | "struct_lit_width"
-                    | "struct_variant_width"
-                    | "array_width"
-                    | "chain_width" => self.0.set_heuristics(),
-                    "merge_imports" => self.0.set_merge_imports(),
-                    "fn_args_layout" => self.0.set_fn_args_layout(),
-                    "hide_parse_errors" => self.0.set_hide_parse_errors(),
-                    "version" => self.0.set_version(),
-                    &_ => (),
-                }
+                self.0.refresh_option(stringify!($i));
             }
             )+
         }
@@ -514,23 +518,7 @@ macro_rules! create_config {
             pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
                 (self.0).$i.2 = value;
                 (self.0).$i.4 = true;
-                match stringify!($i) {
-                    "max_width"
-                    | "use_small_heuristics"
-                    | "fn_call_width"
-                    | "single_line_if_else_max_width"
-                    | "single_line_let_else_max_width"
-                    | "attr_fn_like_width"
-                    | "struct_lit_width"
-                    | "struct_variant_width"
-                    | "array_width"
-                    | "chain_width" => self.0.set_heuristics(),
-                    "merge_imports" => self.0.set_merge_imports(),
-                    "fn_args_layout" => self.0.set_fn_args_layout(),
-                    "hide_parse_errors" => self.0.set_hide_parse_errors(),
-                    "version" => self.0.set_version(),
-                    &_ => (),
-                }
+                self.0.refresh_option(stringify!($i));
             }
             )+
         }
@@ -716,23 +704,7 @@ macro_rules! create_config {
                     _ => panic!("Unknown config key in override: {}", key)
                 }
 
-                match key {
-                    "max_width"
-                    | "use_small_heuristics"
-                    | "fn_call_width"
-                    | "single_line_if_else_max_width"
-                    | "single_line_let_else_max_width"
-                    | "attr_fn_like_width"
-                    | "struct_lit_width"
-                    | "struct_variant_width"
-                    | "array_width"
-                    | "chain_width" => self.set_heuristics(),
-                    "merge_imports" => self.set_merge_imports(),
-                    "fn_args_layout" => self.set_fn_args_layout(),
-                    "hide_parse_errors" => self.set_hide_parse_errors(),
-                    "version" => self.set_version(),
-                    &_ => (),
-                }
+                self.refresh_option(key);
             }
 
             #[allow(unreachable_pub)]
@@ -818,122 +790,6 @@ macro_rules! create_config {
             #[allow(unreachable_pub)]
             pub fn increase_max_width(&mut self, delta: usize) {
                 self.adjust_max_width(delta.min(isize::MAX as usize) as isize);
-            }
-
-            /// Adjusts the maximum width of the configuration.
-            ///
-            /// This method is intended to be used when creating a forked
-            /// configuration for a particular formatting context in which the
-            /// total available width needs to be reduced. This adjusts the
-            /// size of max_width, and all other properties affected by small
-            /// heuristics, without treating those adjustments as overrides.
-            ///
-            /// As an example use case, this method is used when formatting
-            /// arms within a declarative macro.
-            fn adjust_max_width(&mut self, delta: isize) {
-                // NB: we need to either saturate or report an error (or some kind of testable
-                // warning). I picked to saturate here.
-                let adjust = |value: usize| value.saturating_add_signed(delta);
-
-                self.array_width.2 = adjust(self.array_width.2);
-                self.attr_fn_like_width.2 = adjust(self.attr_fn_like_width.2);
-                self.chain_width.2 = adjust(self.chain_width.2);
-                self.fn_call_width.2 = adjust(self.fn_call_width.2);
-                self.single_line_if_else_max_width.2 = adjust(self.single_line_if_else_max_width.2);
-                self.single_line_let_else_max_width.2 =
-                    adjust(self.single_line_let_else_max_width.2);
-                self.struct_lit_width.2 = adjust(self.struct_lit_width.2);
-                self.struct_variant_width.2 = adjust(self.struct_variant_width.2);
-
-                self.max_width.2 = adjust(self.max_width.2);
-                self.set_heuristics();
-            }
-
-            fn set_width_heuristics(&mut self, heuristics: WidthHeuristics) {
-                let max_width = self.max_width.2;
-                let get_width_value = |
-                    was_set: bool,
-                    override_value: usize,
-                    heuristic_value: usize,
-                    config_key: &str,
-                | -> usize {
-                    if !was_set {
-                        return heuristic_value;
-                    }
-                    if override_value > max_width {
-                        eprintln!(
-                            "`{0}` cannot have a value that exceeds `max_width`. \
-                            `{0}` will be set to the same value as `max_width`",
-                            config_key,
-                        );
-                        return max_width;
-                    }
-                    override_value
-                };
-
-                let fn_call_width = get_width_value(
-                    self.was_set().fn_call_width(),
-                    self.fn_call_width.2,
-                    heuristics.fn_call_width,
-                    "fn_call_width",
-                );
-                self.fn_call_width.2 = fn_call_width;
-
-                let attr_fn_like_width = get_width_value(
-                    self.was_set().attr_fn_like_width(),
-                    self.attr_fn_like_width.2,
-                    heuristics.attr_fn_like_width,
-                    "attr_fn_like_width",
-                );
-                self.attr_fn_like_width.2 = attr_fn_like_width;
-
-                let struct_lit_width = get_width_value(
-                    self.was_set().struct_lit_width(),
-                    self.struct_lit_width.2,
-                    heuristics.struct_lit_width,
-                    "struct_lit_width",
-                );
-                self.struct_lit_width.2 = struct_lit_width;
-
-                let struct_variant_width = get_width_value(
-                    self.was_set().struct_variant_width(),
-                    self.struct_variant_width.2,
-                    heuristics.struct_variant_width,
-                    "struct_variant_width",
-                );
-                self.struct_variant_width.2 = struct_variant_width;
-
-                let array_width = get_width_value(
-                    self.was_set().array_width(),
-                    self.array_width.2,
-                    heuristics.array_width,
-                    "array_width",
-                );
-                self.array_width.2 = array_width;
-
-                let chain_width = get_width_value(
-                    self.was_set().chain_width(),
-                    self.chain_width.2,
-                    heuristics.chain_width,
-                    "chain_width",
-                );
-                self.chain_width.2 = chain_width;
-
-                let single_line_if_else_max_width = get_width_value(
-                    self.was_set().single_line_if_else_max_width(),
-                    self.single_line_if_else_max_width.2,
-                    heuristics.single_line_if_else_max_width,
-                    "single_line_if_else_max_width",
-                );
-                self.single_line_if_else_max_width.2 = single_line_if_else_max_width;
-
-                let single_line_let_else_max_width = get_width_value(
-                    self.was_set().single_line_let_else_max_width(),
-                    self.single_line_let_else_max_width.2,
-                    heuristics.single_line_let_else_max_width,
-                    "single_line_let_else_max_width",
-                );
-                self.single_line_let_else_max_width.2 = single_line_let_else_max_width;
             }
 
             fn set_heuristics(&mut self) {

@@ -348,51 +348,48 @@ impl TermServer {
         ServerMeta { pid: self.pid, socket_path: &self.socket_path_str }
     }
 
-    /// Execute one JSON-RPC request against the live registry, persisting atomically on mutation.
-    pub fn handle_json(&self, raw: &[u8]) -> String {
-        let (resp_str, mutated, snap_bytes) = {
-            let Ok(mut guard) = self.registry.lock() else {
-                return "{\"ok\":false,\"code\":\"internal\",\"error\":\"registry lock poisoned\"}"
-                    .to_owned();
-            };
+    // Capture the revision and snapshot under one lock, then perform disk I/O after release.
+    fn update_registry<T>(
+        &self,
+        apply: impl FnOnce(&mut TermRegistry<'static>) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let (value, bytes) = {
+            let mut guard =
+                self.registry.lock().map_err(|_| "registry lock poisoned".to_owned())?;
             let reg = &mut guard.0;
-            let (resp, mutated) = reg.apply_json(raw, self.server_meta(), Alloc::global());
-            let snap = if mutated {
+            let (value, mutated) = apply(reg)?;
+            let bytes = mutated.then(|| {
                 self.revision.store(reg.revision(), Ordering::Release);
-                Some(reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec())
-            } else {
-                None
-            };
-            (resp.as_str().to_owned(), mutated, snap)
+                reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec()
+            });
+            (value, bytes)
         };
-        if mutated && let Some(bytes) = snap_bytes {
+        if let Some(bytes) = bytes {
             self.persist_atomic(&bytes);
         }
-        resp_str
+        Ok(value)
+    }
+
+    /// Execute one JSON-RPC request against the live registry, persisting atomically on mutation.
+    pub fn handle_json(&self, raw: &[u8]) -> String {
+        self.update_registry(|reg| {
+            let (resp, mutated) = reg.apply_json(raw, self.server_meta(), Alloc::global());
+            Ok((resp.as_str().to_owned(), mutated))
+        })
+        .unwrap_or_else(|_| {
+            r#"{"ok":false,"code":"internal","error":"registry lock poisoned"}"#.to_owned()
+        })
     }
 
     /// Handle an in-band `OSC 7770;<payload>` sequence emitted by a running PTY program.
     /// Returns `(mutated, optional_osc_reply_bytes)`.
     pub fn handle_osc_7770(&self, payload: &[u8]) -> (bool, Option<String>) {
-        let (mutated, reply, snap_bytes) = {
-            let Ok(mut guard) = self.registry.lock() else {
-                return (false, None);
-            };
-            let reg = &mut guard.0;
+        self.update_registry(|reg| {
             let outcome = reg.apply_osc_7770(payload, self.server_meta(), Alloc::global());
-            let snap = if outcome.mutated {
-                self.revision.store(reg.revision(), Ordering::Release);
-                Some(reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec())
-            } else {
-                None
-            };
             let reply = outcome.reply_osc.map(|s| s.as_str().to_owned());
-            (outcome.mutated, reply, snap)
-        };
-        if mutated && let Some(bytes) = snap_bytes {
-            self.persist_atomic(&bytes);
-        }
-        (mutated, reply)
+            Ok(((outcome.mutated, reply), outcome.mutated))
+        })
+        .unwrap_or((false, None))
     }
 
     fn persist_atomic(&self, bytes: &[u8]) {
@@ -539,75 +536,33 @@ impl TermServer {
         width_cells: u8,
         source: SymbolSource<'static>,
     ) -> Result<SymbolSnapshot, String> {
-        let (snap, snap_bytes) = {
-            let mut guard =
-                self.registry.lock().map_err(|_| "registry lock poisoned".to_owned())?;
-            let reg = &mut guard.0;
+        self.update_registry(|reg| {
             let rec = reg
                 .register_symbol(name, requested_cp, width_cells, source)
                 .map_err(|e| e.to_string())?;
-            let snap = SymbolSnapshot::from_record(rec);
-            self.revision.store(reg.revision(), Ordering::Release);
-            let bytes = reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec();
-            (snap, bytes)
-        };
-        self.persist_atomic(&snap_bytes);
-        Ok(snap)
+            Ok((SymbolSnapshot::from_record(rec), true))
+        })
     }
 
     pub fn unregister_symbol(&self, name: &str) -> Result<bool, String> {
-        let (removed, snap_bytes) = {
-            let mut guard =
-                self.registry.lock().map_err(|_| "registry lock poisoned".to_owned())?;
-            let reg = &mut guard.0;
+        self.update_registry(|reg| {
             let removed = reg.unregister_symbol(name);
-            let bytes = if removed {
-                self.revision.store(reg.revision(), Ordering::Release);
-                Some(reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec())
-            } else {
-                None
-            };
-            (removed, bytes)
-        };
-        if let Some(bytes) = snap_bytes {
-            self.persist_atomic(&bytes);
-        }
-        Ok(removed)
+            Ok((removed, removed))
+        })
     }
 
     pub fn bind_entity(&self, meta: EntityMeta<'static>) -> Result<EntitySnapshot, String> {
-        let (snap, snap_bytes) = {
-            let mut guard =
-                self.registry.lock().map_err(|_| "registry lock poisoned".to_owned())?;
-            let reg = &mut guard.0;
+        self.update_registry(|reg| {
             let bound = reg.bind_entity(meta).map_err(|e| e.to_string())?;
-            let snap = EntitySnapshot::from_meta(bound);
-            self.revision.store(reg.revision(), Ordering::Release);
-            let bytes = reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec();
-            (snap, bytes)
-        };
-        self.persist_atomic(&snap_bytes);
-        Ok(snap)
+            Ok((EntitySnapshot::from_meta(bound), true))
+        })
     }
 
     pub fn unbind_entity(&self, kind: EntityKind, id: &str) -> Result<bool, String> {
-        let (removed, snap_bytes) = {
-            let mut guard =
-                self.registry.lock().map_err(|_| "registry lock poisoned".to_owned())?;
-            let reg = &mut guard.0;
+        self.update_registry(|reg| {
             let removed = reg.unbind_entity(kind, id);
-            let bytes = if removed {
-                self.revision.store(reg.revision(), Ordering::Release);
-                Some(reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec())
-            } else {
-                None
-            };
-            (removed, bytes)
-        };
-        if let Some(bytes) = snap_bytes {
-            self.persist_atomic(&bytes);
-        }
-        Ok(removed)
+            Ok((removed, removed))
+        })
     }
 
     /// Stop the Unix socket accept loop and remove the socket file.
@@ -880,8 +835,8 @@ pub fn exec_term_command(
              term emit <symbol_name>",
         )),
         "symbol" | "sym" => exec_symbol_subcommand(server, cwd, args.get(1..).unwrap_or(&[])),
-        "bind" | "tag" => exec_bind_subcommand(server, cwd, args.get(1..).unwrap_or(&[])),
-        "unbind" | "untag" => exec_unbind_subcommand(server, cwd, args.get(1..).unwrap_or(&[])),
+        "bind" | "tag" => exec_bind_subcommand(server, cwd, &args[1..], true),
+        "unbind" | "untag" => exec_bind_subcommand(server, cwd, &args[1..], false),
         "list" | "entities" => {
             let filter = match args.get(1).map(String::as_str) {
                 Some(k) => Some(
@@ -1113,8 +1068,12 @@ fn exec_bind_subcommand(
     server: &TermServer,
     cwd: &str,
     args: &[String],
+    bind: bool,
 ) -> Result<Value<'static>, String> {
     if args.is_empty() {
+        if !bind {
+            return Err("usage: term unbind <path> | term unbind --kind <kind> --id <id>".to_owned());
+        }
         return Err(
             "usage: term bind <path> [--symbol <name>] [--name <label>] [--badge <tag>] [--color #rrggbb]"
                 .to_owned(),
@@ -1144,33 +1103,36 @@ fn exec_bind_subcommand(
                 i += 1;
                 explicit_id = Some(args.get(i).ok_or("--id requires a value")?.clone());
             }
-            "--symbol" | "--sym" | "-s" => {
+            "--symbol" | "--sym" | "-s" if bind => {
                 i += 1;
                 symbol = Some(args.get(i).ok_or("--symbol requires a symbol name or emoji")?.clone());
             }
-            "--name" | "--label" | "-n" => {
+            "--name" | "--label" | "-n" if bind => {
                 i += 1;
                 display_name = Some(args.get(i).ok_or("--name requires a display label")?.clone());
             }
-            "--badge" | "-b" => {
+            "--badge" | "-b" if bind => {
                 i += 1;
                 badge = Some(args.get(i).ok_or("--badge requires text")?.clone());
             }
-            "--color" | "-c" => {
+            "--color" | "-c" if bind => {
                 i += 1;
                 let raw = args.get(i).ok_or("--color requires #rrggbb")?;
                 color = Some(
                     parse_hex_color(raw).ok_or_else(|| format!("invalid hex color `{raw}`"))?,
                 );
             }
-            "--hint" => {
+            "--hint" if bind => {
                 i += 1;
                 hint_path = Some(args.get(i).ok_or("--hint requires a path")?.clone());
             }
             arg if !arg.starts_with("--") && path_arg.is_none() => {
                 path_arg = Some(arg.to_owned());
             }
-            other => return Err(format!("unknown argument `{other}` for `term bind`")),
+            other => {
+                let command = if bind { "bind" } else { "unbind" };
+                return Err(format!("unknown argument `{other}` for `term {command}`"));
+            }
         }
         i += 1;
     }
@@ -1182,13 +1144,23 @@ fn exec_bind_subcommand(
         let p = resolve_cli_path(cwd, &raw_p);
         let (dev, ino) = stat_file_dev_ino(&p)
             .ok_or_else(|| format!("cannot stat `{}` to read (dev, ino)", p.display()))?;
-        if hint_path.is_none() {
+        if bind && hint_path.is_none() {
             hint_path = Some(p.to_string_lossy().into_owned());
         }
         EntityId::file(dev, ino, alloc)
     } else {
         return Err("provide a filesystem <path> or both --kind and --id".to_owned());
     };
+
+    if !bind {
+        let id = entity_id.id.as_str();
+        let removed = server.unbind_entity(entity_id.kind, id)?;
+        return Ok(make_record(&[
+            ("kind", str_val(entity_id.kind.as_str())),
+            ("id", str_val(id)),
+            ("removed", Value::Bool(removed)),
+        ]));
+    }
 
     let mut meta = EntityMeta::new(entity_id, alloc);
     meta.symbol = symbol.map(|s| blaze_own::String::from_str_in(&s, alloc));
@@ -1211,58 +1183,6 @@ fn exec_bind_subcommand(
         ("color", str_val(&col_s)),
         ("hint_path", str_val(bound.hint_path.as_deref().unwrap_or(""))),
         ("revision", Value::Int(bound.revision as i64)),
-    ]))
-}
-
-fn exec_unbind_subcommand(
-    server: &TermServer,
-    cwd: &str,
-    args: &[String],
-) -> Result<Value<'static>, String> {
-    if args.is_empty() {
-        return Err("usage: term unbind <path> | term unbind --kind <kind> --id <id>".to_owned());
-    }
-    let mut kind: Option<EntityKind> = None;
-    let mut explicit_id: Option<String> = None;
-    let mut path_arg: Option<String> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--kind" => {
-                i += 1;
-                let raw = args.get(i).ok_or("--kind requires a kind")?;
-                kind = Some(
-                    EntityKind::from_str(raw)
-                        .ok_or_else(|| format!("unknown entity kind `{raw}`"))?,
-                );
-            }
-            "--id" => {
-                i += 1;
-                explicit_id = Some(args.get(i).ok_or("--id requires a value")?.clone());
-            }
-            arg if !arg.starts_with("--") && path_arg.is_none() => {
-                path_arg = Some(arg.to_owned());
-            }
-            other => return Err(format!("unknown argument `{other}` for `term unbind`")),
-        }
-        i += 1;
-    }
-
-    let (k, id) = if let (Some(k), Some(id)) = (kind, explicit_id) {
-        (k, id)
-    } else if let Some(raw_p) = path_arg {
-        let p = resolve_cli_path(cwd, &raw_p);
-        let (dev, ino) = stat_file_dev_ino(&p)
-            .ok_or_else(|| format!("cannot stat `{}` to read (dev, ino)", p.display()))?;
-        (EntityKind::File, format!("{dev}:{ino}"))
-    } else {
-        return Err("provide a filesystem <path> or both --kind and --id".to_owned());
-    };
-    let removed = server.unbind_entity(k, &id)?;
-    Ok(make_record(&[
-        ("kind", str_val(k.as_str())),
-        ("id", str_val(&id)),
-        ("removed", Value::Bool(removed)),
     ]))
 }
 

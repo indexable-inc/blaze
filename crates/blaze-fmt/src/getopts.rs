@@ -63,11 +63,24 @@ pub(crate) struct Matches {
     pub(crate) free: Vec<String>,
 }
 
-impl Options {
-    pub(crate) fn new() -> Options {
-        Options::default()
-    }
+macro_rules! argument_options {
+    ($($name:ident($mode:ident, $occur:ident)),+ $(,)?) => {
+        $(
+            pub(crate) fn $name(
+                &mut self,
+                short: &'static str,
+                long: &'static str,
+                desc: &str,
+                hint: &str,
+            ) -> &mut Options {
+                self.push(short, long, desc, hint, HasArg::$mode, Occur::$occur);
+                self
+            }
+        )+
+    };
+}
 
+impl Options {
     fn push(
         &mut self,
         short: &'static str,
@@ -97,38 +110,11 @@ impl Options {
         self
     }
 
-    pub(crate) fn optopt(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-    ) -> &mut Options {
-        self.push(short, long, desc, hint, HasArg::Yes, Occur::Optional);
-        self
-    }
-
-    pub(crate) fn optmulti(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-    ) -> &mut Options {
-        self.push(short, long, desc, hint, HasArg::Yes, Occur::Multi);
-        self
-    }
-
-    pub(crate) fn optflagopt(
-        &mut self,
-        short: &'static str,
-        long: &'static str,
-        desc: &str,
-        hint: &str,
-    ) -> &mut Options {
-        self.push(short, long, desc, hint, HasArg::Maybe, Occur::Optional);
-        self
-    }
+    argument_options!(
+        optopt(Yes, Optional),
+        optmulti(Yes, Multi),
+        optflagopt(Maybe, Optional),
+    );
 
     fn find(&self, name: &str) -> Option<usize> {
         self.opts
@@ -180,29 +166,22 @@ impl Options {
                     return Err(Fail::UnrecognizedOption(name));
                 };
                 let opt = &self.opts[id];
-                match opt.hasarg {
-                    HasArg::No => {
-                        if attached.is_some() {
-                            return Err(Fail::UnexpectedArgument(name));
-                        }
-                        vals[id].push(Val::Given);
+                let value = match (opt.hasarg, attached) {
+                    (HasArg::No, Some(_)) => return Err(Fail::UnexpectedArgument(name)),
+                    (HasArg::No, None) => Val::Given,
+                    (HasArg::Yes | HasArg::Maybe, Some(value)) => Val::Arg(value),
+                    // GNU getopt doesn't take a separate value for an optional long option.
+                    (HasArg::Maybe, None) if was_long || args.peek().is_none_or(|n| is_opt(n)) => {
+                        Val::Given
                     }
-                    HasArg::Yes => match attached {
-                        Some(v) => vals[id].push(Val::Arg(v)),
-                        None => match args.next() {
-                            Some(v) => vals[id].push(Val::Arg(v)),
-                            None => return Err(Fail::ArgumentMissing(name)),
-                        },
-                    },
-                    // `--name value` is not taken, as GNU getopt does not.
-                    HasArg::Maybe => match attached {
-                        Some(v) => vals[id].push(Val::Arg(v)),
-                        None if was_long || args.peek().is_none_or(|n| is_opt(n)) => {
-                            vals[id].push(Val::Given);
-                        }
-                        None => vals[id].push(Val::Arg(args.next().unwrap_or_default())),
-                    },
-                }
+                    (HasArg::Yes | HasArg::Maybe, None) => {
+                        let Some(value) = args.next() else {
+                            return Err(Fail::ArgumentMissing(name));
+                        };
+                        Val::Arg(value)
+                    }
+                };
+                vals[id].push(value);
                 if opt.occur == Occur::Optional && vals[id].len() > 1 {
                     return Err(Fail::OptionDuplicated(name));
                 }
@@ -291,20 +270,18 @@ impl Matches {
         !self.vals(name).is_empty()
     }
 
-    pub(crate) fn opt_str(&self, name: &str) -> Option<String> {
-        self.vals(name).iter().find_map(|v| match v {
-            Val::Arg(s) => Some(s.clone()),
+    fn arguments<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a String> {
+        self.vals(name).iter().filter_map(|v| match v {
+            Val::Arg(s) => Some(s),
             Val::Given => None,
         })
     }
 
+    pub(crate) fn opt_str(&self, name: &str) -> Option<String> {
+        self.arguments(name).next().cloned()
+    }
+
     pub(crate) fn opt_strs(&self, name: &str) -> Vec<String> {
-        self.vals(name)
-            .iter()
-            .filter_map(|v| match v {
-                Val::Arg(s) => Some(s.clone()),
-                Val::Given => None,
-            })
-            .collect()
+        self.arguments(name).cloned().collect()
     }
 }

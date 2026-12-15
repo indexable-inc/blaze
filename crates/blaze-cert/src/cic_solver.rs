@@ -29,8 +29,8 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc, format_in};
 
 use crate::cic_ir::{
-    CicBinOp, CicExpr, CicFn, Counterexample, bool_expr_to_prop, check_vacuity, cic_app2,
-    cic_bool, cic_congr_arg, cic_ctor_ne_false, cic_eq, cic_eq_refl, cic_eq_subst, cic_eq_symm,
+    CicBinOp, CicExpr, CicFn, Counterexample, bool_expr_to_prop, check_vacuity,
+    cic_congr_arg, cic_ctor_ne_false, cic_eq, cic_eq_refl, cic_eq_subst, cic_eq_symm,
     cic_eq_trans, cic_false_elim, cic_nat, cic_outcome_ok, cic_outcome_refines, cic_refines_refl,
     cic_refines_ub, cic_word_lit, falsify_fn, falsify_refinement, lower_expr_to_cic,
     lower_fn_to_outcome_cic, lower_fn_to_prop_cic, lower_params, lower_ty_to_cic,
@@ -721,38 +721,6 @@ impl NormBudget {
     }
 }
 
-fn unpack_app<'a>(env: &KernelEnv<'a>, mut e: ExprId) -> (ExprId, Guarded<'a, Vec<ExprId>>) {
-    with alloc = env.alloc() {
-        let mut args = guard(Vec::new(), alloc);
-        while let Expr::App(f, a) = env.expr(e) {
-            args.0.push(a);
-            e = f;
-        }
-        args.0.reverse();
-        (e, args)
-    }
-}
-
-fn expr_has_fvar(env: &KernelEnv<'_>, e: ExprId, depth: u32) -> bool {
-    if depth > 64 {
-        return true;
-    }
-    match env.expr(e) {
-        Expr::FVar { .. } => true,
-        Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => false,
-        Expr::App(f, a) => expr_has_fvar(env, f, depth + 1) || expr_has_fvar(env, a, depth + 1),
-        Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
-            expr_has_fvar(env, binder_ty, depth + 1) || expr_has_fvar(env, body, depth + 1)
-        }
-        Expr::LetE { ty, val, body } => {
-            expr_has_fvar(env, ty, depth + 1)
-                || expr_has_fvar(env, val, depth + 1)
-                || expr_has_fvar(env, body, depth + 1)
-        }
-        Expr::Proj { expr: inner, .. } => expr_has_fvar(env, inner, depth + 1),
-    }
-}
-
 /// Deterministic structural ordering on CIC expressions for commutative canonicalization.
 fn cmp_expr(env: &KernelEnv<'_>, a: ExprId, b: ExprId, depth: u32) -> Ordering {
     if a == b || depth > 32 {
@@ -776,21 +744,10 @@ fn decompose_eq_expr<'a>(
     prelude: &Prelude,
     prop: ExprId,
 ) -> Option<(ExprId, ExprId, ExprId)> {
-    let try_one = |env: &KernelEnv<'a>, e: ExprId| -> Option<(ExprId, ExprId, ExprId)> {
-        let (head, args) = unpack_app(env, e);
-        let args = args.0.as_slice();
-        if args.len() == 3
-            && matches!(env.expr(head), Expr::Const { name, .. } if name == prelude.eq)
-        {
-            return Some((args[0], args[1], args[2]));
-        }
-        None
-    };
-    if let Some(r) = try_one(env, prop) {
-        return Some(r);
-    }
-    let w = env.whnf(prop).ok()?;
-    if w != prop { try_one(env, w) } else { None }
+    env.match_const_app(prop, prelude.eq, |_, args| match args {
+        [ty, lhs, rhs] => Some((*ty, *lhs, *rhs)),
+        _ => None,
+    })
 }
 
 fn decompose_and_expr<'a>(
@@ -798,21 +755,10 @@ fn decompose_and_expr<'a>(
     prelude: &Prelude,
     prop: ExprId,
 ) -> Option<(ExprId, ExprId)> {
-    let try_one = |env: &KernelEnv<'a>, e: ExprId| -> Option<(ExprId, ExprId)> {
-        let (head, args) = unpack_app(env, e);
-        let args = args.0.as_slice();
-        if args.len() == 2
-            && matches!(env.expr(head), Expr::Const { name, .. } if name == prelude.prop_and)
-        {
-            return Some((args[0], args[1]));
-        }
-        None
-    };
-    if let Some(r) = try_one(env, prop) {
-        return Some(r);
-    }
-    let w = env.whnf(prop).ok()?;
-    if w != prop { try_one(env, w) } else { None }
+    env.match_const_app(prop, prelude.prop_and, |_, args| match args {
+        [lhs, rhs] => Some((*lhs, *rhs)),
+        _ => None,
+    })
 }
 
 /// Apply a kernel-checked equality lemma `thm_name` to `thm_args`, automatically checking
@@ -856,7 +802,7 @@ fn normalize_with_proof<'a>(
     let orig_ty = env.infer_type(expr).ok()?;
 
     // 1. Constant folding for closed subexpressions (definitional via `Eq.refl`).
-    if !expr_has_fvar(env, expr, 0) {
+    if !env.contains_fvar(expr, None, 0) {
         if let Ok(w) = env.whnf(expr)
             && w != expr
             && env.is_def_eq(expr, w).unwrap_or(false)
@@ -868,7 +814,7 @@ fn normalize_with_proof<'a>(
     }
 
     // 2. Bottom-up normalization of application arguments with congruence proofs.
-    let (head, mut args) = unpack_app(env, expr);
+    let (head, mut args) = env.unpack_app_spine(expr);
     let cur_args = &mut args.0;
     let mut cur = expr;
     let mut cur_pf = cic_eq_refl(env, prelude, orig_ty, expr).ok()?;
@@ -917,7 +863,7 @@ fn normalize_with_proof<'a>(
             break;
         }
         // Closed constant folding after subterms normalized.
-        if !expr_has_fvar(env, cur, 0)
+        if !env.contains_fvar(cur, None, 0)
             && let Ok(w) = env.whnf(cur)
             && w != cur
             && env.is_def_eq(cur, w).unwrap_or(false)
@@ -950,14 +896,14 @@ fn try_single_root_rewrite<'a>(
     prelude: &Prelude,
     cur: ExprId,
 ) -> Option<(ExprId, ExprId)> {
-    let (head, args) = unpack_app(env, cur);
+    let (head, args) = env.unpack_app_spine(cur);
     let args = args.0.as_slice();
     let Expr::Const { name, .. } = env.expr(head) else {
         return None;
     };
 
-    let b_true = cic_bool(env, prelude, true);
-    let b_false = cic_bool(env, prelude, false);
+    let b_true = prelude.mk_bool(env, true);
+    let b_false = prelude.mk_bool(env, false);
     let nat_0 = cic_nat(env, prelude, 0);
     let nat_1 = cic_nat(env, prelude, 1);
     let w_0 = cic_word_lit(env, prelude, 0);
@@ -966,7 +912,7 @@ fn try_single_root_rewrite<'a>(
     // Unary rewrites
     if args.len() == 1 {
         let a = args[0];
-        let (ah, aargs) = unpack_app(env, a);
+        let (ah, aargs) = env.unpack_app_spine(a);
         let aargs = aargs.0.as_slice();
         if name == prelude.bool_not
             && aargs.len() == 1
@@ -1052,7 +998,7 @@ fn try_single_root_rewrite<'a>(
             if env.is_def_eq(a, nat_0).unwrap_or(false) {
                 return apply_eq_lemma(env, prelude, cur, prelude.thm_nat_zero_add, &[b]);
             }
-            let (ah, aargs) = unpack_app(env, a);
+            let (ah, aargs) = env.unpack_app_spine(a);
             let aargs = aargs.0.as_slice();
             if aargs.len() == 2
                 && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.nat_add)
@@ -1094,7 +1040,7 @@ fn try_single_root_rewrite<'a>(
             if env.is_def_eq(a, w_0).unwrap_or(false) {
                 return apply_eq_lemma(env, prelude, cur, prelude.thm_word_zero_add, &[b]);
             }
-            let (ah, aargs) = unpack_app(env, a);
+            let (ah, aargs) = env.unpack_app_spine(a);
             let aargs = aargs.0.as_slice();
             if aargs.len() == 2
                 && matches!(env.expr(ah), Expr::Const { name: n, .. } if n == prelude.word_add)
@@ -1396,12 +1342,12 @@ fn prove_open_goal<'a>(
     // 3. Split conjunctive boolean goal `Eq Bool (bool_and A B) Bool.true` into `A = true` & `B = true`!
     if let Some((eq_ty, lhs, rhs)) = decompose_eq_expr(env, prelude, goal_w) {
         let bool_ty = env.mk_const(prelude.ty_bool, &[]);
-        let b_true = cic_bool(env, prelude, true);
+        let b_true = prelude.mk_bool(env, true);
         if env.is_def_eq(eq_ty, bool_ty).unwrap_or(false)
             && env.is_def_eq(rhs, b_true).unwrap_or(false)
         {
             let lw = env.whnf(lhs).unwrap_or(lhs);
-            let (lh, largs) = unpack_app(env, lw);
+            let (lh, largs) = env.unpack_app_spine(lw);
             let largs = largs.0.as_slice();
             if largs.len() == 2
                 && matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.bool_and)
@@ -1418,11 +1364,11 @@ fn prove_open_goal<'a>(
                     // `congr_arg (fun x => bool_and x b) pa : bool_and a b = bool_and true b (≡ b)`
                     // chained with `pb : b = true`!
                     let (x_id, x_fv) = env.mk_fresh_fvar(bool_ty);
-                    let and_x_b = cic_app2(env, prelude.bool_and, x_fv, b);
+                    let and_x_b = prelude.mk_app2(env, prelude.bool_and, x_fv, b);
                     let f_abs = env.abstract_fvar(and_x_b, x_id).ok()?;
                     let f_lam = env.mk_lam(bool_ty, f_abs);
                     let step1 = cic_congr_arg(env, prelude, bool_ty, f_lam, a, b_true, pa).ok()?;
-                    let mid = cic_app2(env, prelude.bool_and, b_true, b);
+                    let mid = prelude.mk_app2(env, prelude.bool_and, b_true, b);
                     if let Ok(full) =
                         cic_eq_trans(env, prelude, bool_ty, lhs, mid, b_true, step1, pb)
                     {
@@ -1551,7 +1497,7 @@ fn try_close_euclidean_div<'a>(
     budget: &mut NormBudget,
 ) -> Option<ExprId> {
     let bool_ty = env.mk_const(prelude.ty_bool, &[]);
-    let b_true = cic_bool(env, prelude, true);
+    let b_true = prelude.mk_bool(env, true);
     let w_zero = cic_word_lit(env, prelude, 0);
     if !env.is_def_eq(eq_ty, bool_ty).unwrap_or(false)
         || !env.is_def_eq(rhs, b_true).unwrap_or(false)
@@ -1559,7 +1505,7 @@ fn try_close_euclidean_div<'a>(
         return None;
     }
 
-    let (lh, largs) = unpack_app(env, lhs);
+    let (lh, largs) = env.unpack_app_spine(lhs);
     let largs = largs.0.as_slice();
     if largs.len() != 2
         || !matches!(env.expr(lh), Expr::Const { name, .. } if name == prelude.word_eq)
@@ -1569,14 +1515,14 @@ fn try_close_euclidean_div<'a>(
 
     // Match either `(Word.mul (Word.div a b) b, a)` or `(a, Word.mul (Word.div a b) b)`.
     let mut match_mul_div = |mul_side: ExprId, a_side: ExprId| -> Option<(ExprId, ExprId)> {
-        let (mh, margs) = unpack_app(env, mul_side);
+        let (mh, margs) = env.unpack_app_spine(mul_side);
         let margs = margs.0.as_slice();
         if margs.len() != 2
             || !matches!(env.expr(mh), Expr::Const { name, .. } if name == prelude.word_mul)
         {
             return None;
         }
-        let (dh, dargs) = unpack_app(env, margs[0]);
+        let (dh, dargs) = env.unpack_app_spine(margs[0]);
         let dargs = dargs.0.as_slice();
         if dargs.len() == 2
             && matches!(env.expr(dh), Expr::Const { name, .. } if name == prelude.word_div)
@@ -1606,7 +1552,7 @@ fn try_close_euclidean_div<'a>(
         {
             continue;
         }
-        let (hh, hargs) = unpack_app(env, h_lhs);
+        let (hh, hargs) = env.unpack_app_spine(h_lhs);
         let hargs = hargs.0.as_slice();
         if hargs.len() != 2
             || !matches!(env.expr(hh), Expr::Const { name, .. } if name == prelude.word_eq)
@@ -1618,7 +1564,7 @@ fn try_close_euclidean_div<'a>(
             if !env.is_def_eq(zero_side, w_zero).unwrap_or(false) {
                 return false;
             }
-            let (rh, rargs) = unpack_app(env, rem_side);
+            let (rh, rargs) = env.unpack_app_spine(rem_side);
             let rargs = rargs.0.as_slice();
             rargs.len() == 2
                 && matches!(env.expr(rh), Expr::Const { name, .. } if name == prelude.word_rem)
@@ -1638,8 +1584,8 @@ fn try_close_euclidean_div<'a>(
         let thm_c = env.mk_const(prelude.thm_word_rem_zero_mul_div, &[]);
         let base_pf = env.mk_apps(thm_c, &[a, b, h_rem_pf]);
         let full_pf = if swapped {
-            let div_ab = cic_app2(env, prelude.word_div, a, b);
-            let mul_qb = cic_app2(env, prelude.word_mul, div_ab, b);
+            let div_ab = prelude.mk_app2(env, prelude.word_div, a, b);
+            let mul_qb = prelude.mk_app2(env, prelude.word_mul, div_ab, b);
             let sym_c = env.mk_const(prelude.thm_word_eq_symm, &[]);
             env.mk_apps(sym_c, &[mul_qb, a, base_pf])
         } else {
@@ -1668,8 +1614,8 @@ fn try_bool_case_split<'a>(
     bool_splits: u32,
 ) -> Option<ExprId> using alloc: Alloc<'_> {
     let bool_ty = env.mk_const(prelude.ty_bool, &[]);
-    let b_false = cic_bool(env, prelude, false);
-    let b_true = cic_bool(env, prelude, true);
+    let b_false = prelude.mk_bool(env, false);
+    let b_true = prelude.mk_bool(env, true);
 
     // Find a `Bool`-typed local FVar occurring in `goal` or a hypothesis.
     let mut candidate: Option<(usize, u32, ExprId)> = None;
@@ -2070,7 +2016,7 @@ fn scan_bound_expr<'a>(
     if depth > 24 {
         return;
     }
-    let (head, args) = unpack_app(env, e);
+    let (head, args) = env.unpack_app_spine(e);
     let args = args.0.as_slice();
     if args.len() == 2
         && let Expr::Const { name, .. } = env.expr(head)
@@ -2163,30 +2109,6 @@ fn scan_bound_expr<'a>(
     }
 }
 
-fn expr_mentions_fvar(env: &KernelEnv<'_>, e: ExprId, target: u32, depth: u32) -> bool {
-    if depth > 64 {
-        return true;
-    }
-    match env.expr(e) {
-        Expr::FVar { id, .. } => id == target,
-        Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => false,
-        Expr::App(f, a) => {
-            expr_mentions_fvar(env, f, target, depth + 1)
-                || expr_mentions_fvar(env, a, target, depth + 1)
-        }
-        Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
-            expr_mentions_fvar(env, binder_ty, target, depth + 1)
-                || expr_mentions_fvar(env, body, target, depth + 1)
-        }
-        Expr::LetE { ty, val, body } => {
-            expr_mentions_fvar(env, ty, target, depth + 1)
-                || expr_mentions_fvar(env, val, target, depth + 1)
-                || expr_mentions_fvar(env, body, target, depth + 1)
-        }
-        Expr::Proj { expr: inner, .. } => expr_mentions_fvar(env, inner, target, depth + 1),
-    }
-}
-
 fn collect_tail_hyps<'a>(
     env: &KernelEnv<'_>,
     hyps: &[LocalHyp],
@@ -2195,7 +2117,7 @@ fn collect_tail_hyps<'a>(
 ) -> Guarded<'a, Vec<(usize, ExprId)>> using alloc: Alloc<'a> {
     let mut out = guard(Vec::new(), alloc);
     for (i, h) in hyps.iter().enumerate().skip(start) {
-        if expr_mentions_fvar(env, h.ty, fv_id, 0) {
+        if env.contains_fvar(h.ty, Some(fv_id), 0) {
             out.0.push((i, h.expr));
         }
     }

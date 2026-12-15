@@ -1,5 +1,5 @@
 //! Live `bstd::data`-backed ECS component reflection (`#![forbid(unsafe_code)]`, `#![no_std]`,
-//! zero `<A: Allocator>`, zero `macro_rules!`).
+//! zero `<A: Allocator>`).
 
 use core::fmt::{self, Write as _};
 
@@ -181,273 +181,84 @@ pub trait ReflectComponent: 'static {
     }
 }
 
-/// Build a `{"kind": "primitive", "type": ty_name}` schema value.
-pub(crate) fn primitive_schema<'a>(ty_name: &str) -> Result<Value<Alloc<'a>>, AllocFailure>
+pub(super) fn schema_map<'a>(entries: &[(&str, &str)]) -> Result<Map<Alloc<'a>>, AllocFailure>
 using alloc: Alloc<'a> {
     let mut map = Map::new_in(alloc);
-    let _ = map.insert(
-        OwnString::try_from_str_in("kind", alloc)?,
-        Value::Text(OwnString::try_from_str_in("primitive", alloc)?),
-    );
-    let _ = map.insert(
-        OwnString::try_from_str_in("type", alloc)?,
-        Value::Text(OwnString::try_from_str_in(ty_name, alloc)?),
-    );
-    Ok(Value::Map(map))
+    for &(key, value) in entries {
+        let _ = map.insert(
+            OwnString::try_from_str_in(key, alloc)?,
+            Value::Text(OwnString::try_from_str_in(value, alloc)?),
+        );
+    }
+    Ok(map)
 }
 
-/// Convert a `blaze_data::Int` to `f32` without `as` casts.
-fn int_to_f32_no_cast(n: blaze_data::Int) -> Option<f32> {
-    let mut buf = FixedString::<64>::new();
-    write!(buf, "{n}").ok()?;
-    let parsed = buf.as_str().parse::<f32>().ok()?;
-    if parsed.is_finite() { Some(parsed) } else { None }
+/// Build a primitive schema with the canonical Rust type name.
+pub(crate) fn primitive_schema<'a>(ty_name: &str) -> Result<Value<Alloc<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
+    Ok(Value::Map(schema_map(&[("kind", "primitive"), ("type", ty_name)])?))
 }
 
-/// Convert a `blaze_data::Int` to `f64` without `as` casts.
-fn int_to_f64_no_cast(n: blaze_data::Int) -> Option<f64> {
-    let mut buf = FixedString::<64>::new();
-    write!(buf, "{n}").ok()?;
-    let parsed = buf.as_str().parse::<f64>().ok()?;
-    if parsed.is_finite() { Some(parsed) } else { None }
-}
-
-impl ReflectComponent for bool {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("bool")
-    }
-}
-
-impl ReflectComponent for i8 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("i8")
-    }
-}
-
-impl ReflectComponent for i16 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("i16")
-    }
-}
-
-impl ReflectComponent for i32 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("i32")
-    }
-}
-
-impl ReflectComponent for i64 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("i64")
-    }
-}
-
-impl ReflectComponent for u8 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("u8")
-    }
-}
-
-impl ReflectComponent for u16 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("u16")
-    }
-}
-
-impl ReflectComponent for u32 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("u32")
-    }
-}
-
-impl ReflectComponent for u64 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("u64")
-    }
-}
-
-impl ReflectComponent for usize {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-    #[inline]
-    fn reflect_from_cursor<'a>(cursor: &Cursor<'_, '_, Alloc<'a>>) -> Result<Self, ShapeError<Alloc<'a>>> {
-        <Self as FromValue<Alloc<'a>>>::from_value(cursor)
-    }
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("usize")
-    }
-}
-
-impl ReflectComponent for isize {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-
-    #[inline]
-    fn reflect_from_cursor<'a>(
-        cursor: &Cursor<'_, '_, Alloc<'a>>,
-    ) -> Result<Self, ShapeError<Alloc<'a>>> {
-        let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
-        n.as_i64()
-            .and_then(|v| isize::try_from(v).ok())
-            .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "isize" }))
-    }
-
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("isize")
-    }
-}
-
-impl ReflectComponent for f32 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-
-    #[inline]
-    fn reflect_from_cursor<'a>(
-        cursor: &Cursor<'_, '_, Alloc<'a>>,
-    ) -> Result<Self, ShapeError<Alloc<'a>>> {
-        match cursor.value() {
-            Value::Float(f) => f64_to_f32_no_cast(*f)
-                .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "f32" })),
-            Value::Int(n) => int_to_f32_no_cast(*n)
-                .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "f32" })),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Text(_)
-            | Value::Bytes(_)
-            | Value::List(_)
-            | Value::Map(_) => Err(cursor.expected(Kind::Float)),
-        }
-    }
-
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("f32")
-    }
-}
-
-impl ReflectComponent for f64 {
-    #[inline]
-    fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
-        Ok(ToValue::to_value(self, alloc))
-    }
-
-    #[inline]
-    fn reflect_from_cursor<'a>(
-        cursor: &Cursor<'_, '_, Alloc<'a>>,
-    ) -> Result<Self, ShapeError<Alloc<'a>>> {
-        match cursor.value() {
-            Value::Float(f) => {
-                if f.is_finite() {
-                    Ok(*f)
-                } else {
-                    Err(cursor.error(Shape::OutOfRange { ty: "f64" }))
-                }
+macro_rules! reflect_primitive {
+    ($ty:ident, $cursor:ident => $decode:expr) => {
+        impl ReflectComponent for $ty {
+            #[inline]
+            fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError>
+            using alloc: Alloc<'a> {
+                Ok(ToValue::to_value(self, alloc))
             }
-            Value::Int(n) => int_to_f64_no_cast(*n)
-                .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "f64" })),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Text(_)
-            | Value::Bytes(_)
-            | Value::List(_)
-            | Value::Map(_) => Err(cursor.expected(Kind::Float)),
-        }
-    }
 
-    #[inline]
-    fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        primitive_schema("f64")
-    }
+            #[inline]
+            fn reflect_from_cursor<'a>(
+                $cursor: &Cursor<'_, '_, Alloc<'a>>,
+            ) -> Result<Self, ShapeError<Alloc<'a>>> {
+                $decode
+            }
+
+            #[inline]
+            fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
+                primitive_schema(stringify!($ty))
+            }
+        }
+    };
+    ($($ty:ident),+) => {
+        $(reflect_primitive!($ty, cursor => FromValue::from_value(cursor));)+
+    };
 }
+
+reflect_primitive!(bool, i8, i16, i32, i64, u8, u16, u32, u64, usize);
+reflect_primitive!(isize, cursor => {
+    let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
+    n.as_i64()
+        .and_then(|v| isize::try_from(v).ok())
+        .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: "isize" }))
+});
+
+// Parse integers directly at the destination precision to avoid double rounding.
+macro_rules! reflect_float {
+    ($ty:ident, $convert:expr) => {
+        reflect_primitive!($ty, cursor => {
+            let value = match cursor.value() {
+                Value::Float(f) => ($convert)(*f),
+                Value::Int(n) => {
+                    let mut buf = FixedString::<64>::new();
+                    write!(buf, "{n}").ok().and_then(|_| buf.as_str().parse::<$ty>().ok())
+                }
+                Value::Null
+                | Value::Bool(_)
+                | Value::Text(_)
+                | Value::Bytes(_)
+                | Value::List(_)
+                | Value::Map(_) => return Err(cursor.expected(Kind::Float)),
+            };
+            value.filter(|v| v.is_finite())
+                .ok_or_else(|| cursor.error(Shape::OutOfRange { ty: stringify!($ty) }))
+        });
+    };
+}
+
+reflect_float!(f32, f64_to_f32_no_cast);
+reflect_float!(f64, Some);
 
 impl<T: ReflectComponent> ReflectComponent for Option<T> {
     fn reflect_to_value<'a>(&self) -> Result<Value<Alloc<'a>>, ReflectError> using alloc: Alloc<'a> {
@@ -468,11 +279,7 @@ impl<T: ReflectComponent> ReflectComponent for Option<T> {
     }
 
     fn schema<'a>() -> Result<Value<Alloc<'a>>, AllocFailure> using alloc: Alloc<'a> {
-        let mut map = Map::new_in(alloc);
-        let _ = map.insert(
-            OwnString::try_from_str_in("kind", alloc)?,
-            Value::Text(OwnString::try_from_str_in("option", alloc)?),
-        );
+        let mut map = schema_map(&[("kind", "option")])?;
         let _ = map.insert(OwnString::try_from_str_in("inner", alloc)?, T::schema()?);
         Ok(Value::Map(map))
     }
@@ -485,26 +292,10 @@ pub fn struct_schema<'a>(
     fields: &[(&str, &str)],
 ) -> Result<Value<Alloc<'a>>, AllocFailure>
 using alloc: Alloc<'a> {
-    let mut root = Map::new_in(alloc);
-    let _ = root.insert(
-        OwnString::try_from_str_in("kind", alloc)?,
-        Value::Text(OwnString::try_from_str_in("struct", alloc)?),
-    );
-    let _ = root.insert(
-        OwnString::try_from_str_in("name", alloc)?,
-        Value::Text(OwnString::try_from_str_in(name, alloc)?),
-    );
+    let mut root = schema_map(&[("kind", "struct"), ("name", name)])?;
     let mut list = blaze_own::Vec::try_with_capacity_in(fields.len(), alloc)?;
     for &(fname, ftype) in fields {
-        let mut fobj = Map::new_in(alloc);
-        let _ = fobj.insert(
-            OwnString::try_from_str_in("name", alloc)?,
-            Value::Text(OwnString::try_from_str_in(fname, alloc)?),
-        );
-        let _ = fobj.insert(
-            OwnString::try_from_str_in("type", alloc)?,
-            Value::Text(OwnString::try_from_str_in(ftype, alloc)?),
-        );
+        let fobj = schema_map(&[("name", fname), ("type", ftype)])?;
         list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
     }
     let _ = root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));
@@ -528,18 +319,5 @@ pub fn newtype_schema<'a>(
     inner_type: &str,
 ) -> Result<Value<Alloc<'a>>, AllocFailure>
 using alloc: Alloc<'a> {
-    let mut root = Map::new_in(alloc);
-    let _ = root.insert(
-        OwnString::try_from_str_in("kind", alloc)?,
-        Value::Text(OwnString::try_from_str_in("newtype", alloc)?),
-    );
-    let _ = root.insert(
-        OwnString::try_from_str_in("name", alloc)?,
-        Value::Text(OwnString::try_from_str_in(name, alloc)?),
-    );
-    let _ = root.insert(
-        OwnString::try_from_str_in("type", alloc)?,
-        Value::Text(OwnString::try_from_str_in(inner_type, alloc)?),
-    );
-    Ok(Value::Map(root))
+    Ok(Value::Map(schema_map(&[("kind", "newtype"), ("name", name), ("type", inner_type)])?))
 }

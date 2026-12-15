@@ -20,11 +20,11 @@
 
 #![blaze::sans_io]
 
-use blaze_deflate::{GzipDecoder, Limits as Inflate};
+use blaze_deflate::Limits as Inflate;
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::native::{Archive, TreePin};
 use blaze_own::{Alloc, AllocFailure, String, Vec};
-use blaze_tar::{Event, Links, Reader};
+use blaze_tar::Reader;
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 use crate::pack::{self, Builder, PackRefused, PackView, Sink};
@@ -216,35 +216,6 @@ pub fn verify<'b>(bytes: &'b [u8], archive: &Archive<'_>, limits: &Limits) -> Re
     Ok(Verified { bytes, sha256, format })
 }
 
-/// The tar of a native input, read into a builder piece by piece.
-struct TarInto<'a, 't, S: Sink> {
-    reader: Reader<Alloc<'a>>,
-    builder: Builder<'a, S>,
-    top: Option<&'t str>,
-    keeping: bool,
-    ended: bool,
-}
-
-impl<S: Sink> TarInto<'_, '_, S> {
-    fn take(&mut self, mut bytes: &[u8]) -> Result<(), NativeError> {
-        while !self.ended && !bytes.is_empty() {
-            let step = self.reader.step(bytes).map_err(|e| NativeError::Unpack(UnpackError::Tar(e)))?;
-            bytes = &bytes[step.consumed..];
-            match step.event {
-                None => break,
-                Some(Event::End) => self.ended = true,
-                Some(Event::Data { bytes: data, .. }) => {
-                    if self.keeping {
-                        self.builder.append(data).map_err(|e| NativeError::Unpack(UnpackError::Pack(e)))?;
-                    }
-                }
-                Some(Event::Entry(entry)) => self.keeping = unpack::place(&mut self.builder, &entry, self.top).map_err(NativeError::Unpack)?,
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The record of a verified native archive, written into `out`, its tree compared to the
 /// pin's.
 pub fn record_in<'a, S: Sink>(
@@ -256,39 +227,18 @@ pub fn record_in<'a, S: Sink>(
 ) -> Result<(S, Made), NativeError> {
     let bytes = verified.bytes;
     let most_unpacked = limits.most_unpacked.min((bytes.len() as u64).saturating_mul(limits.most_ratio));
-    let tar_limits = blaze_tar::Limits {
-        most_path: u32::from(limits.pack.most_path),
-        most_meta: 64 << 10,
-        most_entry: limits.pack.most_bytes,
-        most_total: most_unpacked,
-        most_entries: limits.pack.most_files.saturating_mul(2).saturating_add(64),
-        links: Links::Inside,
-    };
+    let tar_limits = unpack::tar_limits(limits.pack, limits.pack.most_bytes, most_unpacked);
     let builder = Builder::with_sink(pack::Kind::Tree, verified.sha256, limits.pack, archive.size, out, alloc)
         .map_err(|e| NativeError::Unpack(UnpackError::Pack(e)))?;
-    let mut into = TarInto { reader: Reader::new_in(tar_limits, alloc), builder, top: archive.top.as_ref().map(|top| top.as_str()), keeping: false, ended: false };
+    let mut into = unpack::TarInto::new(Reader::new_in(tar_limits, alloc), builder, archive.top.as_ref().map(|top| top.as_str()));
     match verified.format {
-        Format::Tar => into.take(bytes)?,
+        Format::Tar => into.take(bytes).map_err(NativeError::Unpack)?,
         Format::TarGz => {
             let inflate = Inflate { most_out: most_unpacked, most_ratio: limits.most_ratio, most_header: 4096 };
-            let mut gzip = GzipDecoder::new_in(inflate, alloc);
-            let mut piece: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-            let mut fed_at = 0usize;
-            loop {
-                piece.clear();
-                let input = &bytes[fed_at..(fed_at + PIECE).min(bytes.len())];
-                let fed = gzip.feed(input, &mut piece).map_err(|e| NativeError::Unpack(UnpackError::Gzip(e)))?;
-                fed_at += fed.consumed;
-                into.take(&piece)?;
-                if fed.done || input.is_empty() {
-                    break;
-                }
-            }
-            gzip.finish().map_err(|e| NativeError::Unpack(UnpackError::Gzip(e)))?;
-            let extra = bytes.len() as u64 - gzip.stream_len();
-            if extra != 0 {
-                return Err(NativeError::After { extra });
-            }
+            unpack::gzip_member(bytes, inflate, alloc, |piece| into.take(piece), |why| why).map_err(|why| match why {
+                UnpackError::AfterGzip { extra } => NativeError::After { extra },
+                other => NativeError::Unpack(other),
+            })?;
         }
         Format::TarBz2 => {
             // A piece at a time: the decoder holds one block (at most 3.6 MB at level 9), the
@@ -322,7 +272,7 @@ pub fn record_in<'a, S: Sink>(
                         }
                         blaze_bzip2::Status::Done => {}
                     }
-                    return Err(err);
+                    return Err(NativeError::Unpack(err));
                 }
                 match step.status {
                     blaze_bzip2::Status::OutputFull => {}
@@ -340,12 +290,10 @@ pub fn record_in<'a, S: Sink>(
                 most_frames: 1_024,
             };
             let tar = blaze_zstd::decompress_in(bytes, zstd, alloc).map_err(NativeError::Zstd)?;
-            into.take(&tar)?;
+            into.take(&tar).map_err(NativeError::Unpack)?;
         }
     }
-    into.reader.finish().map_err(|e| NativeError::Unpack(UnpackError::Tar(e)))?;
-    let (files, unpacked) = into.builder.counts();
-    let record = into.builder.finish().map_err(|e| NativeError::Unpack(UnpackError::Pack(e)))?;
+    let (record, made) = into.finish().map_err(NativeError::Unpack)?;
     let view = PackView::open(record.bytes()).map_err(|e: PackRefused| NativeError::Unpack(UnpackError::Pack(e)))?;
     let got = view.tree().0;
     match archive.tree {
@@ -353,7 +301,7 @@ pub fn record_in<'a, S: Sink>(
         TreePin::Blake3(pinned) if pinned != got => return Err(NativeError::Tree { pinned, got }),
         TreePin::Blake3(_) => {}
     }
-    Ok((record, Made { files, bytes: unpacked, cache: None }))
+    Ok((record, made))
 }
 
 #[cfg(test)]

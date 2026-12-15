@@ -23,38 +23,25 @@ pub enum HeadFile<'a> {
 
 /// Parse `.git/HEAD` bytes.
 pub fn parse_head(bytes: &[u8]) -> Result<HeadFile<'_>, GitError> {
-    let text = core::str::from_utf8(bytes)
-        .map_err(|_| GitError { file: GitFile::Head, at: 0, kind: ErrorKind::Malformed })?;
-    let trimmed = text.trim();
-    if let Some(target) = trimmed.strip_prefix("ref:") {
-        let ref_name = target.trim();
-        if ref_name.is_empty() || !ref_name_safe(ref_name) {
-            return Err(GitError { file: GitFile::Head, at: 4, kind: ErrorKind::Malformed });
-        }
-        return Ok(HeadFile::Symbolic(ref_name));
-    }
-    if let Some(oid) = Oid::parse_hex(trimmed.as_bytes()) {
-        return Ok(HeadFile::Detached(oid));
-    }
-    Err(GitError { file: GitFile::Head, at: 0, kind: ErrorKind::Malformed })
+    parse_ref(bytes, GitFile::Head)
 }
 
 /// Parse a loose ref file (either 40-hex OID or symbolic `ref: ...`).
 pub fn parse_loose_ref(bytes: &[u8]) -> Result<HeadFile<'_>, GitError> {
-    let text = core::str::from_utf8(bytes)
-        .map_err(|_| GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed })?;
-    let trimmed = text.trim();
+    parse_ref(bytes, GitFile::Ref)
+}
+
+fn parse_ref(bytes: &[u8], file: GitFile) -> Result<HeadFile<'_>, GitError> {
+    let malformed = |at| GitError { file, at, kind: ErrorKind::Malformed };
+    let trimmed = core::str::from_utf8(bytes).map_err(|_| malformed(0))?.trim();
     if let Some(target) = trimmed.strip_prefix("ref:") {
         let ref_name = target.trim();
-        if ref_name.is_empty() || !ref_name_safe(ref_name) {
-            return Err(GitError { file: GitFile::Ref, at: 4, kind: ErrorKind::Malformed });
+        if !ref_name_safe(ref_name) {
+            return Err(malformed(4));
         }
         return Ok(HeadFile::Symbolic(ref_name));
     }
-    if let Some(oid) = Oid::parse_hex(trimmed.as_bytes()) {
-        return Ok(HeadFile::Detached(oid));
-    }
-    Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed })
+    Oid::parse_hex(trimmed.as_bytes()).map(HeadFile::Detached).ok_or_else(|| malformed(0))
 }
 
 /// Validate a ref path stays inside the git directory (`refs/...` with no `..` or `\`).
@@ -82,14 +69,7 @@ pub fn parse_gitdir_file(bytes: &[u8]) -> Result<&str, GitError> {
 /// Look up `ref_name` in `.git/packed-refs` bytes using SIMD newline scanning.
 pub fn lookup_packed_ref(packed_refs: &[u8], ref_name: &str) -> Option<Oid> {
     let target = ref_name.as_bytes();
-    let mut pos = 0;
-    while pos < packed_refs.len() {
-        let nl = memchr(b'\n', &packed_refs[pos..]).map_or(packed_refs.len(), |i| pos + i);
-        let mut line = &packed_refs[pos..nl];
-        if let Some(stripped) = line.strip_suffix(b"\r") {
-            line = stripped;
-        }
-        pos = nl + 1;
+    for line in crate::metadata_lines(packed_refs) {
         if line.len() > 41 && line[0] != b'#' && line[0] != b'^' && line[40] == b' ' && &line[41..] == target {
             return Oid::parse_hex(&line[..40]);
         }
@@ -103,14 +83,7 @@ pub fn lookup_packed_ref(packed_refs: &[u8], ref_name: &str) -> Option<Oid> {
 pub fn find_packed_tag_for_oid<'p>(packed_refs: &'p [u8], target_oid: Oid) -> Option<&'p str> {
     let target_hex = target_oid.hex();
     let mut last_tag: Option<&'p [u8]> = None;
-    let mut pos = 0;
-    while pos < packed_refs.len() {
-        let nl = memchr(b'\n', &packed_refs[pos..]).map_or(packed_refs.len(), |i| pos + i);
-        let mut line = &packed_refs[pos..nl];
-        if let Some(stripped) = line.strip_suffix(b"\r") {
-            line = stripped;
-        }
-        pos = nl + 1;
+    for line in crate::metadata_lines(packed_refs) {
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
@@ -248,15 +221,7 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
     }
     let mut section = Section::Other;
 
-    let mut pos = 0;
-    while pos < bytes.len() {
-        let nl = memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
-        let mut line = &bytes[pos..nl];
-        if let Some(stripped) = line.strip_suffix(b"\r") {
-            line = stripped;
-        }
-        pos = nl + 1;
-
+    for line in crate::metadata_lines(bytes) {
         let line = trim_ws(line);
         if line.is_empty() || line[0] == b'#' || line[0] == b';' {
             continue;

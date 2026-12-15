@@ -43,7 +43,7 @@ use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
 use blaze_expand::seen::RepoDirError;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
-use crate::vfs::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
+use crate::vfs::{self, filestat, Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 pub use crate::sandbox::{Read, ScriptRoot};
 
@@ -845,10 +845,6 @@ pub struct ScriptSandbox {
     pub(crate) spawns: u32,
 }
 
-fn digest(bytes: &[u8]) -> ContentId {
-    ContentId::of("blaze build-script read", bytes)
-}
-
 fn listing_digest(entries: &[(Vec<u8>, Filetype)]) -> ContentId {
     listing_answer(entries.iter().map(|(name, kind)| (name.as_slice(), *kind == Filetype::Directory)))
 }
@@ -856,14 +852,14 @@ fn listing_digest(entries: &[(Vec<u8>, Filetype)]) -> ContentId {
 fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
     let mut bytes = vec![filetype as u8];
     bytes.extend_from_slice(&size.to_le_bytes());
-    digest(&bytes)
+    file_answer(&bytes)
 }
 
 /// The answer a run records for a `file:` read of a file holding `bytes`: what the checkout's
 /// sweep computes for the same path (blaze-cli engine_script_reads.rs), so one cell holds one
 /// digest whoever made it (rule 21).
 pub fn file_answer(bytes: &[u8]) -> ContentId {
-    digest(bytes)
+    ContentId::of("blaze build-script read", bytes)
 }
 
 /// The answer a run records for a `stat:` read: a folder's is its kind alone (the [`Filestat`]
@@ -886,10 +882,6 @@ pub fn listing_answer<'e>(entries: impl IntoIterator<Item = (&'e [u8], bool)>) -
         names.update(name).update(&[0, kind as u8]);
     }
     names.finish()
-}
-
-fn filestat(filetype: Filetype, size: u64) -> Filestat {
-    Filestat { dev: 0, ino: 0, filetype, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
 }
 
 /// Why a read's subject has no answer now.
@@ -1144,10 +1136,6 @@ impl ScriptSandbox {
         ROOT_FD + 1 + slot as u32
     }
 
-    fn opened(&mut self, fd: u32) -> Option<&mut Opened> {
-        fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get_mut(at as usize)).and_then(Option::as_mut)
-    }
-
     /// `OUT_DIR`'s entries under `dir`, sorted.
     fn out_listing(&self, dir: &str) -> Vec<(Vec<u8>, Filetype)> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
@@ -1246,7 +1234,7 @@ impl ScriptSandbox {
 
     /// `fd_filestat_set_size` of a file of `OUT_DIR`.
     pub fn set_size(&mut self, fd: u32, size: u64) -> Answer<()> {
-        let path = match self.opened(fd) {
+        let path = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Out { path, write: true, .. }) => path.clone(),
             Some(_) => return Ok(Err(Errno::BADF)),
             None => return Ok(Err(Errno::BADF)),
@@ -1646,7 +1634,7 @@ pub(crate) fn git_subject(folder: &str, mut command: String) -> String {
 pub fn answer_digest(answer: &git::Answer<'_>) -> ContentId {
     let mut bytes = blaze_own::Vec::new_in(*answer.stdout.allocator());
     answer.digest_bytes(&mut bytes);
-    digest(&bytes)
+    file_answer(&bytes)
 }
 
 /// The served tree as `git` reads it: every file asked for is a tracked read (`file:<path>`),
@@ -1750,7 +1738,7 @@ impl GitView<'_> {
         if let Some(reads) = &mut self.reads {
             let subject = ["file:", rel].concat();
             if !reads.iter().any(|it| it.subject == subject) {
-                reads.push(Read { subject, digest: bytes.map(digest) });
+                reads.push(Read { subject, digest: bytes.map(file_answer) });
             }
         }
         bytes.is_some()
@@ -2067,18 +2055,7 @@ impl System for ScriptSandbox {
         Ok((&self.environ, self.script.env.len()))
     }
 
-    fn clock_res(&mut self, _id: u32) -> Answer<u64> {
-        Ok(Ok(1))
-    }
-
-    fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
-        Ok(Ok(0))
-    }
-
-    fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
-        into.fill(0);
-        Ok(())
-    }
+    vfs::sandbox_methods!(opened);
 
     fn write(&mut self, fd: u32, bytes: &[u8]) -> Answer<usize> {
         match fd {
@@ -2095,7 +2072,7 @@ impl System for ScriptSandbox {
             }
             _ => {}
         }
-        let (path, pos, append) = match self.opened(fd) {
+        let (path, pos, append) = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Out { path, pos, append, write: true }) => (path.clone(), *pos, *append),
             _ => return Ok(Err(Errno::BADF)),
         };
@@ -2110,7 +2087,7 @@ impl System for ScriptSandbox {
             file[start as usize..end as usize].copy_from_slice(bytes);
         }
         self.out_bytes += end.saturating_sub(len);
-        if let Some(Opened::Out { pos, .. }) = self.opened(fd) {
+        if let Some(Opened::Out { pos, .. }) = vfs::opened(&mut self.opened, fd) {
             *pos = end;
         }
         Ok(Ok(bytes.len()))
@@ -2120,7 +2097,7 @@ impl System for ScriptSandbox {
         if fd == 0 {
             return Ok(Ok(0));
         }
-        let (bytes, pos): (&[u8], &mut u64) = match fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get_mut(at as usize)).and_then(Option::as_mut) {
+        let (bytes, pos): (&[u8], &mut u64) = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Ro { entries: Some(_), .. }) => return Ok(Err(Errno::ISDIR)),
             Some(Opened::Ro { bytes, pos, .. }) => (bytes, pos),
             Some(Opened::Out { path, pos, .. }) => match self.out.get(path.as_str()) {
@@ -2129,34 +2106,7 @@ impl System for ScriptSandbox {
             },
             None => return Ok(Err(Errno::BADF)),
         };
-        let at = (*pos as usize).min(bytes.len());
-        let n = into.len().min(bytes.len() - at);
-        into[..n].copy_from_slice(&bytes[at..at + n]);
-        *pos += n as u64;
-        Ok(Ok(n))
-    }
-
-    fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
-        Ok(Ok(match fd {
-            0..=2 => Filetype::CharacterDevice,
-            ROOT_FD => Filetype::Directory,
-            _ => match self.fd_stat(fd)? {
-                Ok(stat) => stat.filetype,
-                Err(errno) => return Ok(Err(errno)),
-            },
-        }))
-    }
-
-    fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
-        Ok(Ok(()))
-    }
-
-    fn close(&mut self, fd: u32) -> Answer<()> {
-        let slot = fd.checked_sub(ROOT_FD + 1).and_then(|at| self.opened.get_mut(at as usize));
-        Ok(match slot.and_then(Option::take) {
-            Some(_) => Ok(()),
-            None => Err(Errno::BADF),
-        })
+        vfs::read_bytes(bytes, pos, into)
     }
 
     fn seek(&mut self, fd: u32, offset: i64, whence: u32) -> Answer<u64> {
@@ -2164,19 +2114,11 @@ impl System for ScriptSandbox {
             Ok(stat) => stat.size,
             Err(errno) => return Ok(Err(errno)),
         };
-        let pos = match self.opened(fd) {
+        let pos = match vfs::opened(&mut self.opened, fd) {
             Some(Opened::Ro { pos, .. } | Opened::Out { pos, .. }) => pos,
             None => return Ok(Err(Errno::BADF)),
         };
-        let base = match whence {
-            0 => 0,
-            1 => *pos as i64,
-            2 => size as i64,
-            _ => return Ok(Err(Errno::INVAL)),
-        };
-        let Some(new) = base.checked_add(offset).filter(|it| *it >= 0) else { return Ok(Err(Errno::INVAL)) };
-        *pos = new as u64;
-        Ok(Ok(new as u64))
+        vfs::seek(pos, size, offset, whence)
     }
 
     fn fd_stat(&mut self, fd: u32) -> Answer<Filestat> {
@@ -2299,12 +2241,8 @@ impl System for ScriptSandbox {
         }
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
-        Ok(Err(Errno::INVAL))
-    }
-
     fn dir_entry(&mut self, fd: u32, cookie: u64) -> Answer<Option<Dirent<'_>>> {
-        let Some(file) = self.opened(fd) else { return Ok(Err(Errno::BADF)) };
+        let Some(file) = vfs::opened(&mut self.opened, fd) else { return Ok(Err(Errno::BADF)) };
         let Opened::Ro { entries: Some(entries), .. } = file else { return Ok(Err(Errno::NOTDIR)) };
         Ok(Ok(entries.get(cookie as usize).map(|(name, filetype)| Dirent { ino: 0, filetype: *filetype, name })))
     }

@@ -33,6 +33,7 @@ use blaze_own::cap::{String as CapString, Vec as CapVec};
 use crate::{
     guarded::{Guarded, guard},
     protocol::Method,
+    record,
     wire::{Malformed, Reader, Writer},
 };
 
@@ -255,75 +256,25 @@ fn origin_byte(origin: TokenOrigin) -> u8 {
     }
 }
 
-fn delim_tag(delim: Delim) -> u8 {
-    match delim {
-        Delim::Paren => 0,
-        Delim::Brace => 1,
-        Delim::Bracket => 2,
-        Delim::Invisible => 3,
-    }
-}
-
-fn delim_of(tag: u8) -> Result<Delim, Malformed> {
-    Ok(match tag {
-        0 => Delim::Paren,
-        1 => Delim::Brace,
-        2 => Delim::Bracket,
-        3 => Delim::Invisible,
-        other => return Err(Malformed::Tag("the Delimiter tag", other)),
-    })
-}
-
 fn lit_write(w: &mut Writer<'_>, kind: LitKind) {
-    match kind {
-        LitKind::Byte => w.u8(0),
-        LitKind::Char => w.u8(1),
-        LitKind::Integer => w.u8(2),
-        LitKind::Float => w.u8(3),
-        LitKind::Str => w.u8(4),
-        LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => {
-            w.u8(5);
-            w.u8(n);
-        }
-        LitKind::ByteStr => w.u8(6),
-        LitKind::ByteStrRaw(n) => {
-            w.u8(7);
-            w.u8(n);
-        }
-        LitKind::CStr => w.u8(8),
-        LitKind::CStrRaw(n) => {
-            w.u8(9);
-            w.u8(n);
-        }
-        LitKind::Err => w.u8(10),
+    // DocStrRaw is record-only. The bridge sees the equivalent raw string.
+    let kind = match kind {
+        LitKind::DocStrRaw(n) => LitKind::StrRaw(n),
+        other => other,
+    };
+    let [tag, hashes] = record::lit_bytes(kind);
+    w.u8(tag);
+    if matches!(tag, 5 | 7 | 9) {
+        w.u8(hashes);
     }
 }
 
 fn lit_read(r: &mut Reader<'_>) -> Result<LitKind, Malformed> {
-    Ok(match r.u8()? {
-        0 => LitKind::Byte,
-        1 => LitKind::Char,
-        2 => LitKind::Integer,
-        3 => LitKind::Float,
-        4 => LitKind::Str,
-        5 => LitKind::StrRaw(r.u8()?),
-        6 => LitKind::ByteStr,
-        7 => LitKind::ByteStrRaw(r.u8()?),
-        8 => LitKind::CStr,
-        9 => LitKind::CStrRaw(r.u8()?),
-        10 => LitKind::Err,
-        other => return Err(Malformed::Tag("the LitKind tag", other)),
-    })
-}
-
-fn level_of(tag: u8) -> Result<ProcLevel, Malformed> {
-    Ok(match tag {
-        0 => ProcLevel::Error,
-        1 => ProcLevel::Warning,
-        2 => ProcLevel::Note,
-        3 => ProcLevel::Help,
-        other => return Err(Malformed::Tag("the Level tag", other)),
-    })
+    let tag = r.u8()?;
+    let hashes = if matches!(tag, 5 | 7 | 9) { r.u8()? } else { 0 };
+    record::lit_of(tag, hashes)
+        .filter(|kind| !matches!(kind, LitKind::DocStrRaw(_)))
+        .ok_or(Malformed::Tag("the LitKind tag", tag))
 }
 
 /// The punctuation rustc's lexer makes one `Punct` of.
@@ -834,7 +785,8 @@ impl Server {
         let bad = |what| ServerError::Malformed { method: Some(method), what };
         match r.u8().map_err(bad)? {
             0 => {
-                let delim = delim_of(r.u8().map_err(bad)?).map_err(bad)?;
+                let tag = r.u8().map_err(bad)?;
+                let delim = record::delim_of(tag).ok_or_else(|| bad(Malformed::Tag("the Delimiter tag", tag)))?;
                 let inner = self.read_base(r, method)?;
                 let open = r.handle().map_err(bad)?;
                 let close = r.handle().map_err(bad)?;
@@ -901,7 +853,7 @@ impl Server {
                     let inner = &toks[i + 1..end];
                     let mut w = Writer { out };
                     w.u8(0);
-                    w.u8(delim_tag(delim));
+                    w.u8(record::delim_byte(delim));
                     if inner.is_empty() {
                         w.some(false);
                     } else {
@@ -1057,7 +1009,8 @@ impl Server {
                 continue;
             }
             *top -= 1;
-            let level = level_of(r.u8().map_err(bad)?).map_err(bad)?;
+            let tag = r.u8().map_err(bad)?;
+            let level = record::level_of(tag).ok_or_else(|| bad(Malformed::Tag("the Level tag", tag)))?;
             let message = r.str().map_err(bad)?;
             let spans = r.count().map_err(bad)?;
             let mut first = None;

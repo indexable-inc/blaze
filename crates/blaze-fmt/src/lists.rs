@@ -36,6 +36,17 @@ pub(crate) struct ListFormatting<'a> {
     config: &'a Config,
 }
 
+macro_rules! list_options {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        $(
+            pub(crate) fn $field(mut self, $field: $ty) -> Self {
+                self.$field = $field;
+                self
+            }
+        )*
+    };
+}
+
 impl<'a> ListFormatting<'a> {
     pub(crate) fn new(shape: Shape, config: &'a Config) -> Self {
         ListFormatting {
@@ -52,44 +63,15 @@ impl<'a> ListFormatting<'a> {
         }
     }
 
-    pub(crate) fn tactic(mut self, tactic: DefinitiveListTactic) -> Self {
-        self.tactic = tactic;
-        self
-    }
-
-    pub(crate) fn separator(mut self, separator: &'a str) -> Self {
-        self.separator = separator;
-        self
-    }
-
-    pub(crate) fn trailing_separator(mut self, trailing_separator: SeparatorTactic) -> Self {
-        self.trailing_separator = trailing_separator;
-        self
-    }
-
-    pub(crate) fn separator_place(mut self, separator_place: SeparatorPlace) -> Self {
-        self.separator_place = separator_place;
-        self
-    }
-
-    pub(crate) fn ends_with_newline(mut self, ends_with_newline: bool) -> Self {
-        self.ends_with_newline = ends_with_newline;
-        self
-    }
-
-    pub(crate) fn preserve_newline(mut self, preserve_newline: bool) -> Self {
-        self.preserve_newline = preserve_newline;
-        self
-    }
-
-    pub(crate) fn nested(mut self, nested: bool) -> Self {
-        self.nested = nested;
-        self
-    }
-
-    pub(crate) fn align_comments(mut self, align_comments: bool) -> Self {
-        self.align_comments = align_comments;
-        self
+    list_options! {
+        tactic: DefinitiveListTactic,
+        separator: &'a str,
+        trailing_separator: SeparatorTactic,
+        separator_place: SeparatorPlace,
+        ends_with_newline: bool,
+        preserve_newline: bool,
+        nested: bool,
+        align_comments: bool,
     }
 
     pub(crate) fn needs_trailing_separator(&self) -> bool {
@@ -138,7 +120,7 @@ impl ListItem {
         ListItem {
             pre_comment: None,
             pre_comment_style: ListItemCommentStyle::None,
-            item: item,
+            item,
             post_comment: None,
             new_lines: false,
         }
@@ -149,34 +131,19 @@ impl ListItem {
     }
 
     pub(crate) fn is_different_group(&self) -> bool {
-        self.inner_as_ref().contains('\n')
-            || self.pre_comment.is_some()
-            || self
-                .post_comment
-                .as_ref()
-                .map_or(false, |s| s.contains('\n'))
+        self.pre_comment.is_some() || self.is_multiline()
+    }
+
+    fn comments(&self) -> impl Iterator<Item = &String> {
+        self.pre_comment.iter().chain(self.post_comment.iter())
     }
 
     pub(crate) fn is_multiline(&self) -> bool {
-        self.inner_as_ref().contains('\n')
-            || self
-                .pre_comment
-                .as_ref()
-                .map_or(false, |s| s.contains('\n'))
-            || self
-                .post_comment
-                .as_ref()
-                .map_or(false, |s| s.contains('\n'))
+        self.inner_as_ref().contains('\n') || self.comments().any(|s| s.contains('\n'))
     }
 
     pub(crate) fn has_single_line_comment(&self) -> bool {
-        self.pre_comment
-            .as_ref()
-            .map_or(false, |comment| comment.trim_start().starts_with("//"))
-            || self
-                .post_comment
-                .as_ref()
-                .map_or(false, |comment| comment.trim_start().starts_with("//"))
+        self.comments().any(|s| s.trim_start().starts_with("//"))
     }
 
     pub(crate) fn has_comment(&self) -> bool {
@@ -184,26 +151,12 @@ impl ListItem {
     }
 
     pub(crate) fn from_str<S: Into<String>>(s: S) -> ListItem {
-        ListItem {
-            pre_comment: None,
-            pre_comment_style: ListItemCommentStyle::None,
-            item: Ok(s.into()),
-            post_comment: None,
-            new_lines: false,
-        }
+        Self::from_item(Ok(s.into()))
     }
 
     // Returns `true` if the item causes something to be written.
     fn is_substantial(&self) -> bool {
-        fn empty(s: &Option<String>) -> bool {
-            !matches!(*s, Some(ref s) if !s.is_empty())
-        }
-
-        fn empty_result(s: &RewriteResult) -> bool {
-            !matches!(*s, Ok(ref s) if !s.is_empty())
-        }
-
-        !(empty(&self.pre_comment) && empty_result(&self.item) && empty(&self.post_comment))
+        !self.inner_as_ref().is_empty() || self.comments().any(|s| !s.is_empty())
     }
 }
 

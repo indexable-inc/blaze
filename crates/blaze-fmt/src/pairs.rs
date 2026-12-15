@@ -29,11 +29,7 @@ impl<'a> PairParts<'a> {
         }
     }
     pub(crate) fn infix(infix: &'a str) -> PairParts<'a> {
-        PairParts {
-            prefix: "",
-            infix,
-            suffix: "",
-        }
+        Self::new("", infix, "")
     }
 }
 
@@ -45,24 +41,19 @@ pub(crate) fn rewrite_all_pairs(
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> RewriteResult {
-    expr.flatten(context, shape)
+    let list = PairList::flatten(expr, context, shape).unknown_error()?;
+    if list.contains_let() && !list.can_rewrite_let_chain_single_line() {
+        return rewrite_pairs_multiline(&list, shape, context);
+    }
+    rewrite_pairs_one_line(&list, shape, context)
         .unknown_error()
-        .and_then(|list| {
-            if list.let_chain_count() > 0 && !list.can_rewrite_let_chain_single_line() {
-                rewrite_pairs_multiline(&list, shape, context)
-            } else {
-                // First we try formatting on one line.
-                rewrite_pairs_one_line(&list, shape, context)
-                    .unknown_error()
-                    .or_else(|_| rewrite_pairs_multiline(&list, shape, context))
-            }
-        })
+        .or_else(|_| rewrite_pairs_multiline(&list, shape, context))
 }
 
 // This may return a multi-line result since we allow the last expression to go
 // multiline in a 'single line' formatting.
-fn rewrite_pairs_one_line<T: Rewrite>(
-    list: &PairList<'_, '_, T>,
+fn rewrite_pairs_one_line(
+    list: &PairList<'_>,
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> Option<String> {
@@ -113,19 +104,25 @@ fn rewrite_pairs_one_line<T: Rewrite>(
     )
 }
 
-fn rewrite_pairs_multiline<T: Rewrite>(
-    list: &PairList<'_, '_, T>,
+fn nested_pair_shape(
+    context: &RewriteContext<'_>,
+    shape: Shape,
+    span: Span,
+) -> Result<Shape, crate::rewrite::ExceedsMaxWidthError> {
+    match context.config.indent_style() {
+        IndentStyle::Visual => shape.visual_indent(0),
+        IndentStyle::Block => shape.block_indent(context.config.tab_spaces()),
+    }
+    .with_max_width(context.config)
+    .sub_width(shape.rhs_overhead(context.config), span)
+}
+
+fn rewrite_pairs_multiline(
+    list: &PairList<'_>,
     shape: Shape,
     context: &RewriteContext<'_>,
 ) -> RewriteResult {
-    let rhs_offset = shape.rhs_overhead(context.config);
-    let nested_shape = (match context.config.indent_style() {
-        IndentStyle::Visual => shape.visual_indent(0),
-        IndentStyle::Block => shape.block_indent(context.config.tab_spaces()),
-    })
-    .with_max_width(context.config)
-    .sub_width(rhs_offset, list.span)?;
-
+    let nested_shape = nested_pair_shape(context, shape, list.span)?;
     let indent_str = nested_shape.indent.to_string_with_newline(context.config);
     let mut result = String::new();
 
@@ -263,16 +260,9 @@ where
     ))
 }
 
-// A pair which forms a tree and can be flattened (e.g., binops).
-trait FlattenPair: Rewrite + Sized {
-    fn flatten(&self, _: &RewriteContext<'_>, _: Shape) -> Option<PairList<'_, '_, Self>> {
-        None
-    }
-}
-
-struct PairList<'a, 'b, T: Rewrite> {
-    list: Vec<(&'b T, RewriteResult)>,
-    separators: Vec<&'a str>,
+struct PairList<'a> {
+    list: Vec<(&'a ast::Expr, RewriteResult)>,
+    separators: Vec<&'static str>,
     span: Span,
 }
 
@@ -291,49 +281,28 @@ fn is_ident_or_bool_lit(expr: &ast::Expr) -> bool {
     }
 }
 
-impl<'a, 'b> PairList<'a, 'b, ast::Expr> {
-    fn let_chain_count(&self) -> usize {
-        self.list
-            .iter()
-            .filter(|(expr, _)| matches!(expr.kind, ast::ExprKind::Let(..)))
-            .count()
+impl<'a> PairList<'a> {
+    fn contains_let(&self) -> bool {
+        self.list.iter().any(|(expr, _)| matches!(expr.kind, ast::ExprKind::Let(..)))
     }
 
     fn can_rewrite_let_chain_single_line(&self) -> bool {
-        if self.list.len() != 2 {
-            return false;
-        }
-
-        let fist_item_is_ident_or_bool_lit = is_ident_or_bool_lit(self.list[0].0);
-        let second_item_is_let_chain = matches!(self.list[1].0.kind, ast::ExprKind::Let(..));
-
-        fist_item_is_ident_or_bool_lit && second_item_is_let_chain
+        self.list.len() == 2
+            && is_ident_or_bool_lit(self.list[0].0)
+            && matches!(self.list[1].0.kind, ast::ExprKind::Let(..))
     }
-}
 
-impl FlattenPair for ast::Expr {
-    fn flatten(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-    ) -> Option<PairList<'_, '_, ast::Expr>> {
-        let top_op = match self.kind {
-            ast::ExprKind::Binary(op, _, _) => op.node,
-            _ => return None,
+    fn flatten(expr: &'a ast::Expr, context: &RewriteContext<'_>, shape: Shape) -> Option<Self> {
+        let ast::ExprKind::Binary(op, _, _) = expr.kind else {
+            return None;
         };
-
+        let top_op = op.node;
         let default_rewrite = |node: &ast::Expr, sep: usize, is_first: bool| {
             if is_first {
                 return node.rewrite_result(context, shape);
             }
             let nested_overhead = sep + 1;
-            let rhs_offset = shape.rhs_overhead(context.config);
-            let nested_shape = (match context.config.indent_style() {
-                IndentStyle::Visual => shape.visual_indent(0),
-                IndentStyle::Block => shape.block_indent(context.config.tab_spaces()),
-            })
-            .with_max_width(context.config)
-            .sub_width(rhs_offset, node.span)?;
+            let nested_shape = nested_pair_shape(context, shape, node.span)?;
             let default_shape = match context.config.binop_separator() {
                 SeparatorPlace::Back => nested_shape.sub_width(nested_overhead, node.span)?,
                 SeparatorPlace::Front => nested_shape.offset_left(nested_overhead, node.span)?,
@@ -346,29 +315,21 @@ impl FlattenPair for ast::Expr {
         let mut stack = vec![];
         let mut list = vec![];
         let mut separators = vec![];
-        let mut node = self;
-        let span = self.span();
+        let mut node = expr;
+        let span = expr.span();
         loop {
             match node.kind {
-                ast::ExprKind::Binary(op, ref lhs, _) if op.node == top_op => {
-                    stack.push(node);
+                ast::ExprKind::Binary(op, ref lhs, ref rhs) if op.node == top_op => {
+                    stack.push((op.node.as_str(), rhs.as_ref()));
                     node = lhs;
                 }
                 _ => {
                     let op_len = separators.last().map_or(0, |s: &&str| s.len());
                     let rw = default_rewrite(node, op_len, list.is_empty());
                     list.push((node, rw));
-                    if let Some(pop) = stack.pop() {
-                        match pop.kind {
-                            ast::ExprKind::Binary(op, _, ref rhs) => {
-                                separators.push(op.node.as_str());
-                                node = rhs;
-                            }
-                            _ => unreachable!(),
-                        }
-                    } else {
-                        break;
-                    }
+                    let Some((separator, rhs)) = stack.pop() else { break };
+                    separators.push(separator);
+                    node = rhs;
                 }
             }
         }
@@ -381,6 +342,3 @@ impl FlattenPair for ast::Expr {
         })
     }
 }
-
-impl FlattenPair for ast::Ty {}
-impl FlattenPair for ast::Pat {}

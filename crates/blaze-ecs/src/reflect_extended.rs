@@ -7,7 +7,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, AllocFailure, String as OwnString, Vec as OwnVec};
 
 use super::guarded::{dismiss, guard};
-use super::reflect::{FieldDesc, ReflectComponent, ReflectError};
+use super::reflect::{FieldDesc, ReflectComponent, ReflectError, schema_map};
 
 /// Zero-sized compile-time field iterable marker for `inline for f in fields_of::<T>()`.
 pub struct FieldsOf<T: ?Sized>(PhantomData<fn(T) -> T>);
@@ -88,54 +88,27 @@ where
 /// `inline for f in fields_of::<T>()`.
 pub fn reflect_struct_schema<'a, T: 'static>(name: &str) -> Result<Value<Alloc<'a>>, AllocFailure>
 using alloc: Alloc<'a> {
-    let mut root = Map::new_in(alloc);
-    root.insert(
-        OwnString::try_from_str_in("kind", alloc)?,
-        Value::Text(OwnString::try_from_str_in("struct", alloc)?),
-    );
-    root.insert(
-        OwnString::try_from_str_in("name", alloc)?,
-        Value::Text(OwnString::try_from_str_in(name, alloc)?),
-    );
-    root.insert(
-        OwnString::try_from_str_in("size", alloc)?,
-        Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(core::mem::size_of::<T>()))),
-    );
-    root.insert(
-        OwnString::try_from_str_in("align", alloc)?,
-        Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(core::mem::align_of::<T>()))),
-    );
+    let mut root = schema_map(&[("kind", "struct"), ("name", name)])?;
+    for (key, value) in [("size", core::mem::size_of::<T>()), ("align", core::mem::align_of::<T>())] {
+        root.insert(
+            OwnString::try_from_str_in(key, alloc)?,
+            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(value))),
+        );
+    }
     let mut list = OwnVec::new_in(alloc);
     inline for f in fields_of::<T>() {
-        let mut fobj = Map::new_in(alloc);
-        fobj.insert(
-            OwnString::try_from_str_in("name", alloc)?,
-            Value::Text(OwnString::try_from_str_in(f.name, alloc)?),
-        );
-        fobj.insert(
-            OwnString::try_from_str_in("type", alloc)?,
-            Value::Text(OwnString::try_from_str_in(f.ty_name, alloc)?),
-        );
-        fobj.insert(
-            OwnString::try_from_str_in("tag", alloc)?,
-            Value::Text(OwnString::try_from_str_in(f.type_tag, alloc)?),
-        );
-        fobj.insert(
-            OwnString::try_from_str_in("index", alloc)?,
-            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.index))),
-        );
-        fobj.insert(
-            OwnString::try_from_str_in("offset", alloc)?,
-            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.offset))),
-        );
-        fobj.insert(
-            OwnString::try_from_str_in("size", alloc)?,
-            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.size))),
-        );
-        fobj.insert(
-            OwnString::try_from_str_in("align", alloc)?,
-            Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(f.align))),
-        );
+        let mut fobj = schema_map(&[("name", f.name), ("type", f.ty_name), ("tag", f.type_tag)])?;
+        for (key, value) in [
+            ("index", f.index),
+            ("offset", f.offset),
+            ("size", f.size),
+            ("align", f.align),
+        ] {
+            fobj.insert(
+                OwnString::try_from_str_in(key, alloc)?,
+                Value::Int(Int::from(blaze_int::Cast::<usize, u64>::widen(value))),
+            );
+        }
         list.try_push(Value::Map(fobj)).map_err(|r| r.why)?;
     }
     root.insert(OwnString::try_from_str_in("fields", alloc)?, Value::List(list));

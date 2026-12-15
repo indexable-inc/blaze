@@ -90,63 +90,51 @@ struct CachedCandidate {
     provider: RemoteProvider,
 }
 
-struct CachedQuery {
+struct CachedQuery<T> {
     fetched_at: Instant,
     ttl: Duration,
-    candidates: Vec<CachedCandidate>,
+    value: T,
 }
 
-/// A query whose answer did not parse: why, kept as long as an error is (`QUERY_ERROR_TTL`).
-struct FailedQuery {
-    failed_at: Instant,
-    why: String,
+impl<T> CachedQuery<T> {
+    fn fresh(&self, now: Instant) -> Option<&T> {
+        is_cache_entry_fresh(self.fetched_at, now, self.ttl).then_some(&self.value)
+    }
+
+    fn insert_into(self, cache: &mut HashMap<String, Self>, key: String) {
+        if cache.len() >= MAX_QUERY_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.retain(|_, entry| entry.fresh(self.fetched_at).is_some());
+            if cache.len() >= MAX_QUERY_CACHE_ENTRIES
+                && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, self);
+    }
 }
 
+#[derive(Default)]
 struct QueryCache {
-    entries: HashMap<String, CachedQuery>,
-    /// Queries whose answer did not parse, apart from `entries` so a failure is never read as
-    /// an empty candidate list; bounded by `MAX_QUERY_CACHE_ENTRIES` as `entries` is.
-    failed: HashMap<String, FailedQuery>,
+    entries: HashMap<String, CachedQuery<Vec<CachedCandidate>>>,
+    /// Parse errors have their own capacity and never count as empty results.
+    failed: HashMap<String, CachedQuery<String>>,
 }
 
 impl QueryCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            failed: HashMap::new(),
-        }
-    }
-
     fn get_failed(&self, key: &str, now: Instant) -> Option<&str> {
-        let entry = self.failed.get(key)?;
-        is_cache_entry_fresh(entry.failed_at, now, QUERY_ERROR_TTL).then_some(entry.why.as_str())
+        Some(self.failed.get(key)?.fresh(now)?.as_str())
     }
 
     fn insert_failed(&mut self, key: String, why: String, now: Instant) {
-        if self.failed.len() >= MAX_QUERY_CACHE_ENTRIES && !self.failed.contains_key(&key) {
-            self.failed
-                .retain(|_, v| is_cache_entry_fresh(v.failed_at, now, QUERY_ERROR_TTL));
-            if self.failed.len() >= MAX_QUERY_CACHE_ENTRIES
-                && let Some(oldest_key) = self
-                    .failed
-                    .iter()
-                    .min_by_key(|(_, v)| v.failed_at)
-                    .map(|(k, _)| k.clone())
-            {
-                self.failed.remove(&oldest_key);
-            }
-        }
         self.entries.remove(&key);
-        self.failed.insert(key, FailedQuery { failed_at: now, why });
+        CachedQuery { fetched_at: now, ttl: QUERY_ERROR_TTL, value: why }
+            .insert_into(&mut self.failed, key);
     }
 
     fn get_fresh(&self, key: &str, now: Instant) -> Option<&[CachedCandidate]> {
-        let entry = self.entries.get(key)?;
-        if is_cache_entry_fresh(entry.fetched_at, now, entry.ttl) {
-            Some(&entry.candidates)
-        } else {
-            None
-        }
+        Some(self.entries.get(key)?.fresh(now)?.as_slice())
     }
 
     fn insert(
@@ -156,28 +144,8 @@ impl QueryCache {
         now: Instant,
         ttl: Duration,
     ) {
-        if self.entries.len() >= MAX_QUERY_CACHE_ENTRIES && !self.entries.contains_key(&key) {
-            self.entries
-                .retain(|_, v| is_cache_entry_fresh(v.fetched_at, now, v.ttl));
-            if self.entries.len() >= MAX_QUERY_CACHE_ENTRIES
-                && let Some(oldest_key) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, v)| v.fetched_at)
-                    .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest_key);
-            }
-        }
         self.failed.remove(&key);
-        self.entries.insert(
-            key,
-            CachedQuery {
-                fetched_at: now,
-                ttl,
-                candidates,
-            },
-        );
+        CachedQuery { fetched_at: now, ttl, value: candidates }.insert_into(&mut self.entries, key);
     }
 }
 
@@ -266,7 +234,7 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
     drop(endpoint);
 
     let now = Instant::now();
-    let cache = QUERY_CACHE.get_or_init(|| Mutex::new(QueryCache::new()));
+    let cache = QUERY_CACHE.get_or_init(|| Mutex::new(QueryCache::default()));
     let cached_failure: Option<String> = cache
         .lock()
         .ok()
@@ -793,7 +761,7 @@ mod tests {
 
     #[test]
     fn query_cache_respects_ttl_and_eviction() {
-        let mut cache = QueryCache::new();
+        let mut cache = QueryCache::default();
         let t0 = Instant::now();
 
         cache.insert(

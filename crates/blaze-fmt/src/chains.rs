@@ -70,7 +70,7 @@ use crate::expr::rewrite_call;
 use crate::lists::extract_pre_comment;
 use crate::macros::convert_try_mac;
 use crate::rewrite::{
-    ExceedsMaxWidthError, Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult,
+    Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult,
 };
 use crate::shape::Shape;
 use crate::source_map::SpanUtils;
@@ -78,68 +78,6 @@ use crate::utils::{
     self, filtered_str_fits, first_line_width, last_line_extendable, last_line_width, mk_sp,
     rewrite_ident, trimmed_last_line_width, wrap_str,
 };
-
-/// Provides the original input contents from the span
-/// of a chain element with trailing spaces trimmed.
-fn format_overflow_style(span: Span, context: &RewriteContext<'_>) -> Option<String> {
-    // TODO(ding-young): Currently returning None when the given span is out of the range
-    // covered by the snippet provider. If this is a common cause for internal
-    // rewrite failure, add a new enum variant and return RewriteError instead of None
-    context.snippet_provider.span_to_snippet(span).map(|s| {
-        s.lines()
-            .map(|l| l.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
-}
-
-fn format_chain_item(
-    item: &ChainItem<'_>,
-    context: &RewriteContext<'_>,
-    rewrite_shape: Shape,
-    allow_overflow: bool,
-) -> RewriteResult {
-    if allow_overflow {
-        // TODO(ding-young): Consider calling format_overflow_style()
-        // only when item.rewrite_result() returns RewriteError::ExceedsMaxWidth.
-        // It may be inappropriate to call format_overflow_style on other RewriteError
-        // since the current approach retries formatting if allow_overflow is true
-        item.rewrite_result(context, rewrite_shape)
-            .or_else(|_| format_overflow_style(item.span, context).unknown_error())
-    } else {
-        item.rewrite_result(context, rewrite_shape)
-    }
-}
-
-fn get_block_child_shape(
-    prev_ends_with_block: bool,
-    context: &RewriteContext<'_>,
-    shape: Shape,
-) -> Shape {
-    if prev_ends_with_block {
-        shape.block_indent(0)
-    } else {
-        shape.block_indent(context.config.tab_spaces())
-    }
-    .with_max_width(context.config)
-}
-
-fn get_visual_style_child_shape(
-    context: &RewriteContext<'_>,
-    shape: Shape,
-    offset: usize,
-    parent_overflowing: bool,
-    span: Span,
-) -> Result<Shape, ExceedsMaxWidthError> {
-    if !parent_overflowing {
-        shape
-            .with_max_width(context.config)
-            .offset_left(offset, span)
-            .map(|s| s.visual_indent(0))
-    } else {
-        Ok(shape.visual_indent(offset))
-    }
-}
 
 pub(crate) fn rewrite_chain(
     expr: &ast::Expr,
@@ -226,13 +164,24 @@ impl<'a> ChainItemKind<'a> {
         field.name.as_str().chars().all(|c| c.is_ascii_digit())
     }
 
+    fn field(nested: &ast::Expr, field: symbol::Ident) -> Self {
+        if Self::is_tup_field_ident(&field) {
+            Self::TupleField {
+                field,
+                is_nested: Self::is_tup_field_access_expr(nested),
+            }
+        } else {
+            Self::StructField(field)
+        }
+    }
+
     fn from_ast(
         context: &RewriteContext<'_>,
         expr: Cow<'a, ast::Expr>,
         is_postfix_receiver: bool,
     ) -> (ChainItemKind<'a>, Span, Option<SubExpr<'a>>) {
         let expr_span = expr.span;
-        let (kind, span, next) = match expr {
+        let (kind, nested, end): (Self, Cow<'a, ast::Expr>, _) = match expr {
             Cow::Borrowed(expr) => match &expr.kind {
                 ast::ExprKind::MethodCall(call) => {
                     let types = match call.seg.args.as_deref() {
@@ -248,57 +197,25 @@ impl<'a> ChainItemKind<'a> {
                             .collect(),
                         _ => Default::default(),
                     };
-                    let span = mk_sp(call.receiver.span.hi(), expr_span.hi());
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
                         types,
                         Cow::Borrowed(&call.args[..]),
                     );
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Borrowed(&call.receiver), context),
-                        is_postfix_receiver: true,
-                    };
-                    (kind, span, Some(next))
+                    (kind, Cow::Borrowed(&call.receiver), expr_span.hi())
                 }
                 ast::ExprKind::Field(nested, field) => {
-                    let kind = if Self::is_tup_field_ident(field) {
-                        ChainItemKind::TupleField {
-                            field: *field,
-                            is_nested: Self::is_tup_field_access_expr(nested),
-                        }
-                    } else {
-                        ChainItemKind::StructField(*field)
-                    };
-                    let span = mk_sp(nested.span.hi(), field.span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Borrowed(nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (kind, span, Some(next))
+                    let kind = Self::field(nested, *field);
+                    (kind, Cow::Borrowed(nested), field.span.hi())
                 }
                 ast::ExprKind::Await(nested, _) => {
-                    let span = mk_sp(nested.span.hi(), expr_span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Borrowed(nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (ChainItemKind::Await, span, Some(next))
+                    (Self::Await, Cow::Borrowed(nested), expr_span.hi())
                 }
                 ast::ExprKind::Use(nested, _) => {
-                    let span = mk_sp(nested.span.hi(), expr_span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Borrowed(nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (ChainItemKind::Use, span, Some(next))
+                    (Self::Use, Cow::Borrowed(nested), expr_span.hi())
                 }
                 ast::ExprKind::Yield(ast::YieldKind::Postfix(nested)) => {
-                    let span = mk_sp(nested.span.hi(), expr_span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Borrowed(nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (ChainItemKind::Yield, span, Some(next))
+                    (Self::Yield, Cow::Borrowed(nested), expr_span.hi())
                 }
                 _ => {
                     let parens = is_postfix_receiver && should_add_parens(expr, context);
@@ -328,57 +245,25 @@ impl<'a> ChainItemKind<'a> {
                             .collect(),
                         _ => Default::default(),
                     };
-                    let span = mk_sp(call.receiver.span.hi(), expr_span.hi());
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
                         types,
                         Cow::Owned(call.args.into_iter().collect()),
                     );
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Owned(*call.receiver), context),
-                        is_postfix_receiver: true,
-                    };
-                    (kind, span, Some(next))
+                    (kind, Cow::Owned(*call.receiver), expr_span.hi())
                 }
                 ast::ExprKind::Field(nested, field) => {
-                    let kind = if Self::is_tup_field_ident(&field) {
-                        ChainItemKind::TupleField {
-                            field,
-                            is_nested: Self::is_tup_field_access_expr(&nested),
-                        }
-                    } else {
-                        ChainItemKind::StructField(field)
-                    };
-                    let span = mk_sp(nested.span.hi(), field.span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Owned(*nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (kind, span, Some(next))
+                    let kind = Self::field(&nested, field);
+                    (kind, Cow::Owned(*nested), field.span.hi())
                 }
                 ast::ExprKind::Await(nested, _) => {
-                    let span = mk_sp(nested.span.hi(), expr_span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Owned(*nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (ChainItemKind::Await, span, Some(next))
+                    (Self::Await, Cow::Owned(*nested), expr_span.hi())
                 }
                 ast::ExprKind::Use(nested, _) => {
-                    let span = mk_sp(nested.span.hi(), expr_span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Owned(*nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (ChainItemKind::Use, span, Some(next))
+                    (Self::Use, Cow::Owned(*nested), expr_span.hi())
                 }
                 ast::ExprKind::Yield(ast::YieldKind::Postfix(nested)) => {
-                    let span = mk_sp(nested.span.hi(), expr_span.hi());
-                    let next = SubExpr {
-                        expr: Chain::convert_try(Cow::Owned(*nested), context),
-                        is_postfix_receiver: true,
-                    };
-                    (ChainItemKind::Yield, span, Some(next))
+                    (Self::Yield, Cow::Owned(*nested), expr_span.hi())
                 }
                 _ => {
                     let parens = is_postfix_receiver && should_add_parens(&expr, context);
@@ -394,17 +279,18 @@ impl<'a> ChainItemKind<'a> {
             },
         };
 
+        let span = mk_sp(nested.span.hi(), end);
+        let next = SubExpr {
+            expr: Chain::convert_try(nested, context),
+            is_postfix_receiver: true,
+        };
         // Remove comments from the span.
         let lo = context.snippet_provider.span_before(span, ".");
-        (kind, mk_sp(lo, span.hi()), next)
+        (kind, mk_sp(lo, span.hi()), Some(next))
     }
 }
 
 impl Rewrite for ChainItem<'_> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         let shape = shape.sub_width(self.tries, self.span)?;
         let rewrite = match self.kind {
@@ -643,30 +529,14 @@ impl<'a> Chain<'a> {
 }
 
 impl Rewrite for Chain<'_> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         debug!("rewrite chain {:?} {:?}", self, shape);
 
-        match context.config.indent_style() {
-            IndentStyle::Block => self.rewrite_with(ChainFormatterBlock::new(self), context, shape),
-            IndentStyle::Visual => {
-                self.rewrite_with(ChainFormatterVisual::new(self), context, shape)
-            }
-        }
-    }
-}
-
-impl Chain<'_> {
-    fn rewrite_with(
-        &self,
-        mut formatter: impl ChainFormatter,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-    ) -> RewriteResult {
-        formatter.format_root(&self.parent, context, shape)?;
+        let mut formatter = ChainFormatter::new(self);
+        let root = match context.config.indent_style() {
+            IndentStyle::Block => formatter.format_block_root(&self.parent, context, shape)?,
+            IndentStyle::Visual => formatter.format_visual_root(&self.parent, context, shape)?,
+        };
         if let Some(result) = formatter.pure_root() {
             return wrap_str(
                 result,
@@ -683,10 +553,19 @@ impl Chain<'_> {
         let full_span = self.parent.span.with_hi(children_span.hi());
 
         // Decide how to layout the rest of the chain.
-        let child_shape = formatter.child_shape(context, shape, children_span)?;
+        let child_shape = match root {
+            RootLayout::Block { ends_with_block } => shape
+                .block_indent(if ends_with_block { 0 } else { context.config.tab_spaces() })
+                .with_max_width(context.config),
+            RootLayout::Visual { offset } => shape
+                .with_max_width(context.config)
+                .offset_left(offset, children_span)?
+                .visual_indent(0),
+        };
 
         formatter.format_children(context, child_shape)?;
-        formatter.format_last_child(context, shape, child_shape)?;
+        let may_extend = matches!(root, RootLayout::Block { .. });
+        formatter.format_last_child(may_extend, context, shape, child_shape)?;
 
         let result = formatter.join_rewrites(context, child_shape)?;
         wrap_str(
@@ -699,50 +578,14 @@ impl Chain<'_> {
     }
 }
 
-// There are a few types for formatting chains. This is because there is a lot
-// in common between formatting with block vs visual indent, but they are
-// different enough that branching on the indent all over the place gets ugly.
-// Anything that can format a chain is a ChainFormatter.
-trait ChainFormatter {
-    // Parent is the first item in the chain, e.g., `foo` in `foo.bar.baz()`.
-    // Root is the parent plus any other chain items placed on the first line to
-    // avoid an orphan. E.g.,
-    // ```text
-    // foo.bar
-    //     .baz()
-    // ```
-    // If `bar` were not part of the root, then foo would be orphaned and 'float'.
-    fn format_root(
-        &mut self,
-        parent: &ChainItem<'_>,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-    ) -> Result<(), RewriteError>;
-    fn child_shape(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError>;
-    fn format_children(
-        &mut self,
-        context: &RewriteContext<'_>,
-        child_shape: Shape,
-    ) -> Result<(), RewriteError>;
-    fn format_last_child(
-        &mut self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        child_shape: Shape,
-    ) -> Result<(), RewriteError>;
-    fn join_rewrites(&self, context: &RewriteContext<'_>, child_shape: Shape) -> RewriteResult;
-    // Returns `Some` if the chain is only a root, None otherwise.
-    fn pure_root(&mut self) -> Option<String>;
+// The root includes the parent and any children kept on the first line to
+// avoid an orphan. Its layout determines how the remaining children indent.
+enum RootLayout {
+    Block { ends_with_block: bool },
+    Visual { offset: usize },
 }
 
-// Data and behaviour that is shared by both chain formatters. The concrete
-// formatters can delegate much behaviour to `ChainFormatterShared`.
-struct ChainFormatterShared<'a> {
+struct ChainFormatter<'a> {
     // The current working set of child items.
     children: &'a [ChainItem<'a>],
     // The current rewrites of items (includes trailing `?`s, but not any way to
@@ -753,19 +596,15 @@ struct ChainFormatterShared<'a> {
     // The number of children in the chain. This is not equal to `self.children.len()`
     // because `self.children` will change size as we process the chain.
     child_count: usize,
-    // Whether elements are allowed to overflow past the max_width limit
-    allow_overflow: bool,
 }
 
-impl<'a> ChainFormatterShared<'a> {
-    fn new(chain: &'a Chain<'a>) -> ChainFormatterShared<'a> {
-        ChainFormatterShared {
+impl<'a> ChainFormatter<'a> {
+    fn new(chain: &'a Chain<'a>) -> Self {
+        Self {
             children: &chain.children,
             rewrites: Vec::with_capacity(chain.children.len() + 1),
             fits_single_line: false,
             child_count: chain.children.len(),
-            // TODO(calebcartwright)
-            allow_overflow: false,
         }
     }
 
@@ -784,7 +623,7 @@ impl<'a> ChainFormatterShared<'a> {
         child_shape: Shape,
     ) -> Result<(), RewriteError> {
         for item in &self.children[..self.children.len() - 1] {
-            let rewrite = format_chain_item(item, context, child_shape, self.allow_overflow)?;
+            let rewrite = item.rewrite_result(context, child_shape)?;
             self.rewrites.push(rewrite);
         }
         Ok(())
@@ -947,9 +786,6 @@ impl<'a> ChainFormatterShared<'a> {
         for (rewrite, chain_item) in iter {
             match chain_item.kind {
                 ChainItemKind::Comment(_, CommentPosition::SameLine) => result.push(' '),
-                ChainItemKind::Comment(_, CommentPosition::DifferentLine) => {
-                    result.push_str(&connector)
-                }
                 _ => result.push_str(&connector),
             }
             result.push_str(rewrite);
@@ -957,37 +793,20 @@ impl<'a> ChainFormatterShared<'a> {
 
         Ok(result)
     }
-}
 
-// Formats a chain using block indent.
-struct ChainFormatterBlock<'a> {
-    shared: ChainFormatterShared<'a>,
-    root_ends_with_block: bool,
-}
-
-impl<'a> ChainFormatterBlock<'a> {
-    fn new(chain: &'a Chain<'a>) -> ChainFormatterBlock<'a> {
-        ChainFormatterBlock {
-            shared: ChainFormatterShared::new(chain),
-            root_ends_with_block: false,
-        }
-    }
-}
-
-impl<'a> ChainFormatter for ChainFormatterBlock<'a> {
-    fn format_root(
+    fn format_block_root(
         &mut self,
         parent: &ChainItem<'_>,
         context: &RewriteContext<'_>,
         shape: Shape,
-    ) -> Result<(), RewriteError> {
+    ) -> Result<RootLayout, RewriteError> {
         let mut root_rewrite: String = parent.rewrite_result(context, shape)?;
 
         let mut root_ends_with_block = parent.kind.is_block_like(context, &root_rewrite);
         let tab_width = context.config.tab_spaces().saturating_sub(shape.offset);
 
         while root_rewrite.len() <= tab_width && !root_rewrite.contains('\n') {
-            let item = &self.shared.children[0];
+            let item = &self.children[0];
             if let ChainItemKind::Comment(..) = item.kind {
                 break;
             }
@@ -999,80 +818,25 @@ impl<'a> ChainFormatter for ChainFormatterBlock<'a> {
 
             root_ends_with_block = last_line_extendable(&root_rewrite);
 
-            self.shared.children = &self.shared.children[1..];
-            if self.shared.children.is_empty() {
+            self.children = &self.children[1..];
+            if self.children.is_empty() {
                 break;
             }
         }
-        self.shared.rewrites.push(root_rewrite);
-        self.root_ends_with_block = root_ends_with_block;
-        Ok(())
+        self.rewrites.push(root_rewrite);
+        Ok(RootLayout::Block { ends_with_block: root_ends_with_block })
     }
 
-    fn child_shape(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        _span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError> {
-        let block_end = self.root_ends_with_block;
-        Ok(get_block_child_shape(block_end, context, shape))
-    }
-
-    fn format_children(
-        &mut self,
-        context: &RewriteContext<'_>,
-        child_shape: Shape,
-    ) -> Result<(), RewriteError> {
-        self.shared.format_children(context, child_shape)
-    }
-
-    fn format_last_child(
-        &mut self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        child_shape: Shape,
-    ) -> Result<(), RewriteError> {
-        self.shared
-            .format_last_child(true, context, shape, child_shape)
-    }
-
-    fn join_rewrites(&self, context: &RewriteContext<'_>, child_shape: Shape) -> RewriteResult {
-        self.shared.join_rewrites(context, child_shape)
-    }
-
-    fn pure_root(&mut self) -> Option<String> {
-        self.shared.pure_root()
-    }
-}
-
-// Format a chain using visual indent.
-struct ChainFormatterVisual<'a> {
-    shared: ChainFormatterShared<'a>,
-    // The extra offset from the chain's shape to the position of the `.`
-    offset: usize,
-}
-
-impl<'a> ChainFormatterVisual<'a> {
-    fn new(chain: &'a Chain<'a>) -> ChainFormatterVisual<'a> {
-        ChainFormatterVisual {
-            shared: ChainFormatterShared::new(chain),
-            offset: 0,
-        }
-    }
-}
-
-impl<'a> ChainFormatter for ChainFormatterVisual<'a> {
-    fn format_root(
+    fn format_visual_root(
         &mut self,
         parent: &ChainItem<'_>,
         context: &RewriteContext<'_>,
         shape: Shape,
-    ) -> Result<(), RewriteError> {
+    ) -> Result<RootLayout, RewriteError> {
         let parent_shape = shape.visual_indent(0);
         let mut root_rewrite = parent.rewrite_result(context, parent_shape)?;
         let multiline = root_rewrite.contains('\n');
-        self.offset = if multiline {
+        let mut offset = if multiline {
             last_line_width(&root_rewrite, context.config.tab_spaces())
                 .saturating_sub(shape.used_width())
         } else {
@@ -1080,14 +844,14 @@ impl<'a> ChainFormatter for ChainFormatterVisual<'a> {
         };
 
         if !multiline || parent.kind.is_block_like(context, &root_rewrite) {
-            let item = &self.shared.children[0];
+            let item = &self.children[0];
             if let ChainItemKind::Comment(..) = item.kind {
-                self.shared.rewrites.push(root_rewrite);
-                return Ok(());
+                self.rewrites.push(root_rewrite);
+                return Ok(RootLayout::Visual { offset });
             }
             let child_shape = parent_shape
-                .visual_indent(self.offset)
-                .sub_width(self.offset, item.span)?;
+                .visual_indent(offset)
+                .sub_width(offset, item.span)?;
             let rewrite = item.rewrite_result(context, child_shape)?;
             if filtered_str_fits(
                 &rewrite,
@@ -1101,56 +865,14 @@ impl<'a> ChainFormatter for ChainFormatterVisual<'a> {
                 // indent.
                 let rewrite = item.rewrite_result(context, parent_shape)?;
                 root_rewrite.push_str(&rewrite);
-                self.offset = 0;
+                offset = 0;
             }
 
-            self.shared.children = &self.shared.children[1..];
+            self.children = &self.children[1..];
         }
 
-        self.shared.rewrites.push(root_rewrite);
-        Ok(())
-    }
-
-    fn child_shape(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        span: Span,
-    ) -> Result<Shape, ExceedsMaxWidthError> {
-        get_visual_style_child_shape(
-            context,
-            shape,
-            self.offset,
-            // TODO(calebcartwright): self.shared.permissibly_overflowing_parent,
-            false,
-            span,
-        )
-    }
-
-    fn format_children(
-        &mut self,
-        context: &RewriteContext<'_>,
-        child_shape: Shape,
-    ) -> Result<(), RewriteError> {
-        self.shared.format_children(context, child_shape)
-    }
-
-    fn format_last_child(
-        &mut self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        child_shape: Shape,
-    ) -> Result<(), RewriteError> {
-        self.shared
-            .format_last_child(false, context, shape, child_shape)
-    }
-
-    fn join_rewrites(&self, context: &RewriteContext<'_>, child_shape: Shape) -> RewriteResult {
-        self.shared.join_rewrites(context, child_shape)
-    }
-
-    fn pure_root(&mut self) -> Option<String> {
-        self.shared.pure_root()
+        self.rewrites.push(root_rewrite);
+        Ok(RootLayout::Visual { offset })
     }
 }
 

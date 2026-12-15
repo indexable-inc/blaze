@@ -60,6 +60,8 @@ use blaze_own::{
 };
 use blaze_roots::{Checked, Digest, Mount, Mounts, MountsError, Root, RootId, RootKind, Roots, RootsError, Seen};
 
+#[cfg(unix)]
+use crate::confined_worker::{drain_raw_pipe, push_tail};
 use crate::{
     guarded::{Guarded, Scratch, format_scratch, guard},
     script::ScriptRun,
@@ -70,6 +72,7 @@ use crate::{
         git_question, git_subject, git_words, scope_answer, stat_answer, status_scope,
     },
     spawn_route::{FactPins, Route, absent_digest, absent_subject, program_found, reply_digest, route_with_stdin},
+    vfs::pack_dir_words,
 };
 
 /// FD number inherited by the `VerifiedSafe` child for `blaze-comptime-sys`'s `Pipe` transport
@@ -135,10 +138,6 @@ const FINISH_WAIT: Duration = Duration::from_secs(2);
 
 /// Maximum bytes drained from the child's raw stderr/stdout pipes for crash diagnostics.
 const STDERR_CAP: usize = 64 << 10;
-
-/// Maximum non-blocking read iterations per poll tick on raw stderr/stdout pipes (Rule 18).
-#[cfg(unix)]
-const MOST_PIPE_READS: usize = 32;
 
 /// Planted bugs for DST controls (`comptime_script_tests.rs`, Rule 43).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -474,22 +473,7 @@ pub struct TracedDriver<'s, P: Planted<ComptimePlant> = NoPlant> {
 
 impl<'s> TracedDriver<'s, NoPlant> {
     pub fn new(script: &'s TracedScript<'s>) -> Self {
-        Self {
-            package: script.package,
-            tree: script.tree,
-            root: script.root,
-            deps: script.deps,
-            env: script.env,
-            target: script.target,
-            host: script.host,
-            c_mode: script.c_mode,
-            pins: script.pins,
-            table: script.table,
-            probes: script.probes,
-            spawn_reads: Vec::new(),
-            spawns: 0,
-            plant: NoPlant,
-        }
+        Self::from_script(script, NoPlant)
     }
 }
 
@@ -508,6 +492,14 @@ struct SpawnReply {
 }
 
 impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
+    fn from_script(script: &TracedScript<'s>, plant: P) -> Self {
+        Self::new_planted(
+            script.package, script.tree, script.root, script.deps, script.env, script.target,
+            script.host, script.c_mode, script.pins, script.table, plant,
+        )
+        .with_probes(script.probes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new_planted(
         package: &'s str,
@@ -557,43 +549,39 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         let Ok(rel) = core::str::from_utf8(path) else {
             return Ok(LookupValue::Absent);
         };
-        if root == TREE_ROOT {
-            return match self.tree.node(rel) {
-                Ok(None) => Ok(LookupValue::Absent),
-                Ok(Some(Node::File(bytes))) => Ok(LookupValue::File(bytes.into_owned())),
-                Ok(Some(Node::Folder(entries))) => Ok(LookupValue::Dir(pack_dir_words(&entries))),
+        let tree_error = |why| ComptimeScriptError::Tree {
+            package: self.package.to_owned(),
+            path: rel.to_owned(),
+            why,
+        };
+        let found = if root == TREE_ROOT {
+            match self.tree.node(rel) {
+                Ok(found) => found,
                 Err(TreeFault::Outside(_)) => {
                     if self.plant.has(ComptimePlant::LeakUngranted) {
                         return Ok(LookupValue::File(b"leaked-outside".to_vec()));
                     }
-                    Err(ComptimeScriptError::PathEscape { package: self.package.to_owned(), path: rel.to_owned() })
+                    return Err(ComptimeScriptError::PathEscape { package: self.package.to_owned(), path: rel.to_owned() });
                 }
-                Err(why) => Err(ComptimeScriptError::Tree {
-                    package: self.package.to_owned(),
-                    path: rel.to_owned(),
-                    why: why.to_string(),
-                }),
-            };
-        }
-        if root.0 >= FIRST_DEP_ROOT {
+                Err(why) => return Err(tree_error(why.to_string())),
+            }
+        } else if root.0 >= FIRST_DEP_ROOT {
             let dep_idx = usize::from(root.0 - FIRST_DEP_ROOT);
-            return match self.deps.lookup_mount(dep_idx, rel, self.tree) {
-                Ok(None) => Ok(LookupValue::Absent),
-                Ok(Some(Node::File(bytes))) => Ok(LookupValue::File(bytes.into_owned())),
-                Ok(Some(Node::Folder(entries))) => Ok(LookupValue::Dir(pack_dir_words(&entries))),
-                Err(why) => {
-                    if self.plant.has(ComptimePlant::LeakUngranted) {
-                        return Ok(LookupValue::File(b"leaked-outside".to_vec()));
-                    }
-                    Err(ComptimeScriptError::Tree {
-                        package: self.package.to_owned(),
-                        path: rel.to_owned(),
-                        why,
-                    })
+            match self.deps.lookup_mount(dep_idx, rel, self.tree) {
+                Ok(found) => found,
+                Err(_) if self.plant.has(ComptimePlant::LeakUngranted) => {
+                    return Ok(LookupValue::File(b"leaked-outside".to_vec()));
                 }
-            };
-        }
-        Ok(LookupValue::Absent)
+                Err(why) => return Err(tree_error(why)),
+            }
+        } else {
+            None
+        };
+        Ok(match found {
+            None => LookupValue::Absent,
+            Some(Node::File(bytes)) => LookupValue::File(bytes.into_owned()),
+            Some(Node::Folder(entries)) => LookupValue::Dir(pack_dir_words(&entries)),
+        })
     }
 
     /// Routes an [`Effect::Spawn`] through `crate::spawn_route` and records exact reads.
@@ -977,24 +965,6 @@ pub fn convert_done_reads<P: Planted<ComptimePlant>>(
     Ok(reads)
 }
 
-/// Packs directory entries as NUL-terminated UTF-8 names for [`Found::Dir`].
-fn pack_dir_words(entries: &[(Vec<u8>, crate::vfs::Filetype)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (name, _) in entries {
-        if let Ok(text) = core::str::from_utf8(name)
-            && !text.is_empty()
-            && text != "."
-            && text != ".."
-            && !text.contains('/')
-            && !text.contains('\0')
-        {
-            out.extend_from_slice(text.as_bytes());
-            out.push(0);
-        }
-    }
-    out
-}
-
 /// Maps a non-finished [`Ended`] into a [`ComptimeScriptError`].
 pub fn map_ended(package: &str, ended: Ended<'_>, stderr: String) -> ComptimeScriptError {
     match ended {
@@ -1099,7 +1069,7 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
                 drain_raw_pipe(fd, &mut |_| {});
             }
             if let Some(ref fd) = raw_stderr {
-                drain_raw_pipe(fd, &mut |chunk| push_tail(&mut raw_err_tail, chunk));
+                drain_raw_pipe(fd, &mut |chunk| push_tail(&mut raw_err_tail, chunk, STDERR_CAP));
             }
 
             // Meter retired instructions & CPU time on macOS.
@@ -1240,7 +1210,7 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     }
 
     if let Some(ref fd) = raw_stderr {
-        drain_raw_pipe(fd, &mut |chunk| push_tail(&mut raw_err_tail, chunk));
+        drain_raw_pipe(fd, &mut |chunk| push_tail(&mut raw_err_tail, chunk, STDERR_CAP));
     }
 
     loop_result?;
@@ -1446,20 +1416,7 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
     let slices = TracedGrantSlices::new(&backing, alloc)?;
     let grants = slices.grants(script.package, script.key, script.limits, script.deadline, script.fuel)?;
     let mut host = Host::new(HostOpts { grants, wire: WireLimits::SHIPPED, alloc });
-    let mut driver = TracedDriver::new_planted(
-        script.package,
-        script.tree,
-        script.root,
-        script.deps,
-        script.env,
-        script.target,
-        script.host,
-        script.c_mode,
-        script.pins,
-        script.table,
-        plant,
-    )
-    .with_probes(script.probes);
+    let mut driver = TracedDriver::from_script(script, plant);
 
     let started_at = Instant::now();
     let (call_result, host_error) = {
@@ -1694,33 +1651,6 @@ fn write_all_nonblocking(
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
-    let mut buf = [0u8; 4096];
-    let raw = blaze_sys::Fd::new(fd.as_raw_fd());
-    for _ in 0..MOST_PIPE_READS {
-        match blaze_sys::posix::io::read(raw, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(chunk) = buf.get(..n) {
-                    take(chunk);
-                }
-            }
-            Err(blaze_sys::Errno::Intr) => {}
-            Err(_) => break,
-        }
-    }
-}
-
-#[cfg(unix)]
-fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
-    tail.extend_from_slice(chunk);
-    if tail.len() > STDERR_CAP {
-        let drop_len = tail.len() - STDERR_CAP;
-        tail.drain(..drop_len);
-    }
 }
 
 /// Spawns `program` with **zero ambient filesystem roots** (defense in depth) and `child_fd`

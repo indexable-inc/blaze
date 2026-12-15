@@ -28,6 +28,27 @@ mod test_tui;
 pub mod theme;
 pub mod top_view;
 
+fn copy_prefix(dst: &mut [u8], src: &str, limit: usize) -> usize {
+    let mut end = src.len().min(dst.len()).min(limit);
+    while !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst[..end].copy_from_slice(&src.as_bytes()[..end]);
+    end
+}
+
+fn utf8_tail(src: &str, limit: usize) -> &str {
+    let mut start = src.len().saturating_sub(limit);
+    while !src.is_char_boundary(start) {
+        start += 1;
+    }
+    &src[start..]
+}
+
+fn stored_str(bytes: &[u8], len: usize) -> &str {
+    bytes.get(..len).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("")
+}
+
 const fn u16_to_usize(value: u16) -> usize {
     let [lo, hi] = value.to_le_bytes();
     let mut bytes = [0; core::mem::size_of::<usize>()];

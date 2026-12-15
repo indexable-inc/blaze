@@ -243,14 +243,7 @@ pub fn crate_record_in<'a, S: Sink>(
     let planted_size = planted(Plant::SizeFromWire);
     let inflate = Inflate { most_out: limits.most_inflated, most_ratio: limits.most_ratio, most_header: 4096 };
     let most_entry = if planted_size { u64::MAX } else { limits.pack.most_bytes };
-    let tar_limits = blaze_tar::Limits {
-        most_path: u32::from(limits.pack.most_path),
-        most_meta: 64 << 10,
-        most_entry,
-        most_total: most_entry,
-        most_entries: limits.pack.most_files.saturating_mul(2).saturating_add(64),
-        links: Links::Inside,
-    };
+    let tar_limits = tar_limits(limits.pack, most_entry, most_entry);
     // The tar's size as the gzip trailer states it (ISIZE, mod 2^32), untrusted: only a hint
     // for the record's room, held before anything is reserved to the inflate's own bounds (the
     // limit, and the ratio times the archive's length), so a lie costs no more than a true
@@ -265,10 +258,10 @@ pub fn crate_record_in<'a, S: Sink>(
     } else {
         crate_room(archive, limits).stated
     };
-    let mut builder =
+    let builder =
         Builder::with_sink_planted(pack::Kind::Crate, sha256, limits.pack, room, out, alloc, planted_size)
             .map_err(UnpackError::Pack)?;
-    let mut reader = Reader::new_in(tar_limits, alloc);
+    let reader = Reader::new_in(tar_limits, alloc);
     // The folder every entry is under: `name-version/`.
     let mut top: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     top.try_reserve(name.len() + version.len() + 2).map_err(UnpackError::Alloc)?;
@@ -276,49 +269,93 @@ pub fn crate_record_in<'a, S: Sink>(
     top.push(b'-');
     top.extend_from_slice(version.as_bytes());
     let folder = core::str::from_utf8(&top).expect("two `str`s and a `-`");
+    let mut into = TarInto::new(reader, builder, Some(folder));
+    gzip_member(archive, inflate, alloc, |piece| into.take(piece), |why| why)?;
+    into.finish()
+}
+
+pub(crate) fn tar_limits(pack: pack::Limits, most_entry: u64, most_total: u64) -> blaze_tar::Limits {
+    blaze_tar::Limits {
+        most_path: u32::from(pack.most_path),
+        most_meta: 64 << 10,
+        most_entry,
+        most_total,
+        most_entries: pack.most_files.saturating_mul(2).saturating_add(64),
+        links: Links::Inside,
+    }
+}
+
+/// Consume exactly one gzip member. Even after the tar ends, verify the member's trailer.
+pub(crate) fn gzip_member<E>(
+    archive: &[u8],
+    inflate: Inflate,
+    alloc: Alloc<'_>,
+    mut take: impl FnMut(&[u8]) -> Result<(), E>,
+    error: impl Fn(UnpackError) -> E,
+) -> Result<(), E> {
     let mut gzip = GzipDecoder::new_in(inflate, alloc);
-    let mut piece: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+    let mut piece = Vec::new_in(alloc);
     let mut fed_at = 0usize;
-    // Whether the current entry's bytes are kept (a file) or passed over; whether the tar ended.
-    let mut keeping = false;
-    let mut ended = false;
     loop {
         piece.clear();
         let input = &archive[fed_at..(fed_at + PIECE).min(archive.len())];
-        let fed = gzip.feed(input, &mut piece).map_err(UnpackError::Gzip)?;
+        let fed = gzip.feed(input, &mut piece).map_err(|e| error(UnpackError::Gzip(e)))?;
         fed_at += fed.consumed;
-        let mut at = 0;
-        while !ended && at < piece.len() {
-            let step = reader.step(&piece[at..]).map_err(UnpackError::Tar)?;
-            at += step.consumed;
-            match step.event {
-                // All of the piece taken: the next one is needed.
-                None => break,
-                Some(Event::End) => ended = true,
-                Some(Event::Data { bytes, .. }) => {
-                    if keeping {
-                        builder.append(bytes).map_err(UnpackError::Pack)?;
-                    }
-                }
-                Some(Event::Entry(entry)) => keeping = place(&mut builder, &entry, Some(folder))?,
-            }
-        }
-        // The member ended, or the archive did (then `finish` says it was cut short).
+        take(&piece)?;
         if fed.done || input.is_empty() {
             break;
         }
     }
-    gzip.finish().map_err(UnpackError::Gzip)?;
-    // One member, all of the archive: bytes after it are refused.
+    gzip.finish().map_err(|e| error(UnpackError::Gzip(e)))?;
     let extra = archive.len() as u64 - gzip.stream_len();
     if extra != 0 {
-        return Err(UnpackError::AfterGzip { extra });
+        return Err(error(UnpackError::AfterGzip { extra }));
     }
-    drop(piece);
-    reader.finish().map_err(UnpackError::Tar)?;
+    Ok(())
+}
+
+/// The tar of a crate or native input, read into a builder piece by piece.
+pub(crate) struct TarInto<'a, 't, S: Sink> {
+    reader: Reader<Alloc<'a>>,
+    builder: Builder<'a, S>,
+    top: Option<&'t str>,
+    keeping: bool,
+    ended: bool,
+}
+
+impl<'a, 't, S: Sink> TarInto<'a, 't, S> {
+    pub(crate) fn new(reader: Reader<Alloc<'a>>, builder: Builder<'a, S>, top: Option<&'t str>) -> Self {
+        Self { reader, builder, top, keeping: false, ended: false }
+    }
+
+    pub(crate) fn finish(self) -> Result<(S, Made), UnpackError> {
+        self.reader.finish().map_err(UnpackError::Tar)?;
+        finish_record(self.builder, None)
+    }
+
+    pub(crate) fn take(&mut self, mut bytes: &[u8]) -> Result<(), UnpackError> {
+        while !self.ended && !bytes.is_empty() {
+            let step = self.reader.step(bytes).map_err(UnpackError::Tar)?;
+            bytes = &bytes[step.consumed..];
+            match step.event {
+                None => break,
+                Some(Event::End) => self.ended = true,
+                Some(Event::Data { bytes: data, .. }) => {
+                    if self.keeping {
+                        self.builder.append(data).map_err(UnpackError::Pack)?;
+                    }
+                }
+                Some(Event::Entry(entry)) => self.keeping = place(&mut self.builder, &entry, self.top)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn finish_record<S: Sink>(builder: Builder<'_, S>, cache: Option<CacheStats>) -> Result<(S, Made), UnpackError> {
     let (files, bytes) = builder.counts();
     let record = builder.finish().map_err(UnpackError::Pack)?;
-    Ok((record, Made { files, bytes, cache: None }))
+    Ok((record, Made { files, bytes, cache }))
 }
 
 /// One streaming event emitted by [`stream_tar_gz_strip_first`] after stripping the leading
@@ -373,29 +410,15 @@ where
     F: FnMut(TarGzEvent<'_>) -> Result<(), E>,
 {
     let inflate = Inflate { most_out: limits.most_inflated, most_ratio: limits.most_ratio, most_header: 4096 };
-    let tar_limits = blaze_tar::Limits {
-        most_path: u32::from(limits.pack.most_path),
-        most_meta: 64 << 10,
-        most_entry: limits.pack.most_bytes,
-        most_total: limits.pack.most_bytes,
-        most_entries: limits.pack.most_files.saturating_mul(2).saturating_add(64),
-        links: Links::Inside,
-    };
+    let tar_limits = tar_limits(limits.pack, limits.pack.most_bytes, limits.pack.most_bytes);
     let mut reader = Reader::new_in(tar_limits, alloc);
-    let mut gzip = GzipDecoder::new_in(inflate, alloc);
-    let mut piece: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     let mut top_folder: Option<Vec<u8, Alloc<'a>>> = None;
-    let mut fed_at = 0usize;
     let mut in_file = false;
     let mut ended = false;
     let mut files = 0u32;
     let mut total_bytes = 0u64;
 
-    loop {
-        piece.clear();
-        let input = &archive[fed_at..(fed_at + PIECE).min(archive.len())];
-        let fed = gzip.feed(input, &mut piece).map_err(|e| TarGzError::Unpack(UnpackError::Gzip(e)))?;
-        fed_at += fed.consumed;
+    gzip_member(archive, inflate, alloc, |piece| {
         let mut at = 0usize;
         while !ended && at < piece.len() {
             let step = reader.step(&piece[at..]).map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
@@ -430,28 +453,26 @@ where
                     if first.is_empty() || first == "." || first == ".." {
                         return Err(outside());
                     }
-                    let folder = match &mut top_folder {
-                        Some(saved) => {
-                            let saved_str = core::str::from_utf8(saved.as_slice()).map_err(|_| outside())?;
-                            if first != saved_str {
-                                return Err(outside());
-                            }
-                            saved_str
+                    if let Some(saved) = &top_folder {
+                        if saved.as_slice() != first.as_bytes() {
+                            return Err(outside());
                         }
-                        slot @ None => {
-                            let mut saved = Vec::new_in(alloc);
-                            saved
-                                .try_reserve(first.len())
-                                .map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
-                            saved.extend_from_slice(first.as_bytes());
-                            let saved_ref = slot.insert(saved);
-                            core::str::from_utf8(saved_ref.as_slice()).map_err(|_| outside())?
-                        }
-                    };
+                    } else {
+                        let mut saved = Vec::new_in(alloc);
+                        saved.try_extend_from_slice(first.as_bytes()).map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
+                        top_folder = Some(saved);
+                    }
                     let rel = rest.trim_end_matches('/');
                     if !rel.is_empty() && !check_stripped_rel(rel, limits.pack.most_path) {
                         return Err(outside());
                     }
+                    let mut count_file = || {
+                        files = files.checked_add(1).filter(|&n| n <= limits.pack.most_files)
+                            .ok_or(TarGzError::Unpack(UnpackError::Pack(PackRefused::FilesOver {
+                                most: limits.pack.most_files,
+                            })))?;
+                        Ok::<(), TarGzError<E>>(())
+                    };
                     match entry.kind {
                         TarKind::Dir => {
                             if !rel.is_empty() {
@@ -462,12 +483,7 @@ where
                             if rel.is_empty() {
                                 return Err(outside());
                             }
-                            files = files
-                                .checked_add(1)
-                                .filter(|&n| n <= limits.pack.most_files)
-                                .ok_or(TarGzError::Unpack(UnpackError::Pack(PackRefused::FilesOver {
-                                    most: limits.pack.most_files,
-                                })))?;
+                            count_file()?;
                             total_bytes = total_bytes
                                 .checked_add(entry.size)
                                 .filter(|&n| n <= limits.pack.most_bytes)
@@ -481,17 +497,12 @@ where
                         TarKind::Symlink { target, resolved } => {
                             let stays = !target.starts_with('/')
                                 && !target.as_bytes().contains(&0)
-                                && (resolved == folder
-                                    || resolved.strip_prefix(folder).is_some_and(|r| r.starts_with('/')));
+                                && (resolved == first
+                                    || resolved.strip_prefix(first).is_some_and(|r| r.starts_with('/')));
                             if !stays || rel.is_empty() {
                                 return Err(outside());
                             }
-                            files = files
-                                .checked_add(1)
-                                .filter(|&n| n <= limits.pack.most_files)
-                                .ok_or(TarGzError::Unpack(UnpackError::Pack(PackRefused::FilesOver {
-                                    most: limits.pack.most_files,
-                                })))?;
+                            count_file()?;
                             on_event(TarGzEvent::Symlink { path: rel, target }).map_err(TarGzError::Callback)?;
                         }
                         TarKind::HardLink { .. } => {
@@ -503,16 +514,8 @@ where
                 }
             }
         }
-        if fed.done || input.is_empty() {
-            break;
-        }
-    }
-    gzip.finish().map_err(|e| TarGzError::Unpack(UnpackError::Gzip(e)))?;
-    let extra = archive.len() as u64 - gzip.stream_len();
-    if extra != 0 {
-        return Err(TarGzError::Unpack(UnpackError::AfterGzip { extra }));
-    }
-    drop(piece);
+        Ok(())
+    }, TarGzError::Unpack)?;
     reader.finish().map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
     if in_file {
         on_event(TarGzEvent::FileEnd).map_err(TarGzError::Callback)?;
@@ -571,20 +574,11 @@ enum ListedPayload {
 
 /// One file (or gitlink submodule) of a git commit, listed before the record is sized.
 #[derive(Clone, Copy)]
-struct Listed {
+struct Listed<T> {
     path_at: u32,
     path_len: u16,
     mode: Mode,
-    payload: ListedPayload,
-}
-
-/// One file of a git commit walked from an on-demand object database.
-#[derive(Clone, Copy)]
-struct ListedOid {
-    path_at: u32,
-    path_len: u16,
-    mode: Mode,
-    oid: Oid,
+    payload: T,
 }
 
 /// The record of `commit` read on demand from a bare git repository's object database (loose
@@ -610,7 +604,7 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     alloc: Alloc<'a>,
 ) -> Result<(S, Made), UnpackError> {
     let mut db = ObjectDb::new(packs, limits.git_pack, alloc).map_err(|(_, why)| UnpackError::GitStore(why))?;
-    let mut listed: Vec<ListedOid, Alloc<'a>> = Vec::new_in(alloc);
+    let mut listed: Vec<Listed<Oid>, Alloc<'a>> = Vec::new_in(alloc);
     let mut names: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     let mut no_commit = false;
     let mut store_err: Option<StoreWhy> = None;
@@ -652,7 +646,7 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
                     blaze_git_fetch::TreeWhy::PathOver { most: u16::MAX },
                 ));
             };
-            let row = ListedOid { path_at, path_len, mode, oid };
+            let row = Listed { path_at, path_len, mode, payload: oid };
             if let Err(why) = names.try_extend_from_slice(path.as_bytes()) {
                 alloc_err = Some(why);
                 return Err(blaze_git_fetch::TreeError::new_for_store(
@@ -701,21 +695,21 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
             return Err(UnpackError::Pack(PackRefused::Form { why: "path not utf8" }));
         };
         if row.mode == Mode::Submodule {
-            builder.file(path, Mode::Submodule, &row.oid.0).map_err(UnpackError::Pack)?;
+            builder.file(path, Mode::Submodule, &row.payload.0).map_err(UnpackError::Pack)?;
             continue;
         }
-        match db.read_object(&row.oid, source, &mut blob) {
+        match db.read_object(&row.payload, source, &mut blob) {
             Ok(Some(GitKind::Blob)) => {}
             Ok(Some(_)) => {
                 return Err(UnpackError::GitTree(blaze_git_fetch::TreeError::new_for_store(
                     path_bytes,
-                    blaze_git_fetch::TreeWhy::NotKind { oid: row.oid, want: GitKind::Blob },
+                    blaze_git_fetch::TreeWhy::NotKind { oid: row.payload, want: GitKind::Blob },
                 )));
             }
             Ok(None) => {
                 return Err(UnpackError::GitTree(blaze_git_fetch::TreeError::new_for_store(
                     path_bytes,
-                    blaze_git_fetch::TreeWhy::Missing { oid: row.oid },
+                    blaze_git_fetch::TreeWhy::Missing { oid: row.payload },
                 )));
             }
             Err((_, why)) => return Err(UnpackError::GitStore(why)),
@@ -725,9 +719,7 @@ pub fn git_db_record_in<'a, D: ObjectSource<Alloc<'a>>, S: Sink>(
     drop(blob);
     drop(listed);
     drop(names);
-    let (files, data) = builder.counts();
-    let record = builder.finish().map_err(UnpackError::Pack)?;
-    Ok((record, Made { files, bytes: data, cache: None }))
+    finish_record(builder, None)
 }
 
 /// The record of `commit` from `pack`, raw git packfile bytes (either stripped from an HTTPS
@@ -761,7 +753,7 @@ pub fn git_pack_record_in<'a, S: Sink>(
         _ => return Err(UnpackError::NoCommit),
     };
     // Every file listed first, so the record is sized exactly before a byte is written.
-    let mut listed: Vec<Listed, Alloc<'a>> = Vec::new_in(alloc);
+    let mut listed: Vec<Listed<ListedPayload>, Alloc<'a>> = Vec::new_in(alloc);
     let mut names: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
     let mut total = 0u64;
     let mut failed: Option<AllocFailure> = None;
@@ -815,9 +807,7 @@ pub fn git_pack_record_in<'a, S: Sink>(
     drop(index);
     drop(listed);
     drop(names);
-    let (files, data) = builder.counts();
-    let record = builder.finish().map_err(UnpackError::Pack)?;
-    Ok((record, Made { files, bytes: data, cache: Some(cache) }))
+    finish_record(builder, Some(cache))
 }
 
 /// The record of `commit` from `answer`, the body of git's `fetch` answer for it.

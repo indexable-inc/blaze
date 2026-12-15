@@ -21,7 +21,16 @@ use crate::{
     commit_graph::CommitGraph,
     guarded::{Guarded, Scratch, guard},
     index::{IndexEntry, IndexView},
+    storage::git_tree_name_cmp,
 };
+
+pub(crate) fn parse_commit(oid: Oid, body: &[u8]) -> Result<blaze_git_fetch::store::Commit<'_>, GitError> {
+    blaze_git_fetch::store::Commit::parse(body).map_err(|(at, why)| GitError {
+        file: GitFile::CommitObject(oid),
+        at,
+        kind: ErrorKind::CommitParse(why),
+    })
+}
 
 /// One entry in a raw Git tree object (`<octal-mode> <name>\0<20-byte-oid>`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,19 +124,6 @@ const fn normalize_mode(mode: u32) -> u32 {
     }
 }
 
-/// Compare two names in Git's tree ordering: directories sort as if suffixed by `'/'`.
-fn git_name_cmp(a: &[u8], a_is_dir: bool, b: &[u8], b_is_dir: bool) -> Ordering {
-    let n = a.len().min(b.len());
-    match a[..n].cmp(&b[..n]) {
-        Ordering::Equal => {
-            let ca = a.get(n).copied().or_else(|| a_is_dir.then_some(b'/'));
-            let cb = b.get(n).copied().or_else(|| b_is_dir.then_some(b'/'));
-            ca.cmp(&cb)
-        }
-        ord => ord,
-    }
-}
-
 /// Staged diff counts computed between `HEAD` tree and `.git/index`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct StagedCounts {
@@ -152,6 +148,19 @@ pub struct DiffDir<'a> {
     pub index_start: usize,
     pub index_end: usize,
     pub depth: u16,
+}
+
+impl<'a> DiffDir<'a> {
+    fn child_path(&self, name: &[u8]) -> Guarded<'a, String> using alloc: Alloc<'a> {
+        let mut path = guard(String::from_str(self.prefix.0.as_str()), alloc);
+        if !path.0.is_empty() {
+            path.0.push('/');
+        }
+        if let Ok(s) = core::str::from_utf8(name) {
+            path.0.push_str(s);
+        }
+        path
+    }
 }
 
 /// Incremental sans-IO staged-diff engine with `TREE` cache-tree subtree pruning.
@@ -189,39 +198,28 @@ impl<'a> StagedDiff<'a> {
         limits: Limits,
         plant: impl Planted<GitStatusPlant>,
     ) -> StagedDiff<'a> using alloc: Alloc<'a> {
-        let mut queue = guard(Vec::new(), alloc);
-        let mut counts = StagedCounts::default();
-        let mut staged_entries = guard(Vec::new(), alloc);
-
+        let mut diff = StagedDiff {
+            queue: guard(Vec::new(), alloc),
+            counts: StagedCounts::default(),
+            staged_entries: guard(Vec::new(), alloc),
+            detail,
+            limits,
+        };
         if plant.has(GitStatusPlant::SkipStagedDiff) {
-            return StagedDiff { queue, counts, staged_entries, detail, limits };
+            return diff;
         }
 
         let Some(root_tree) = head_tree else {
-            // Unborn HEAD: every non-intent-to-add stage-0 entry is staged_added.
-            for entry in index.entries.iter() {
-                if !entry.intent_to_add {
-                    counts.added = counts.added.saturating_add(1);
-                    if detail == Detail::Full
-                        && let Some(s) = index.path_str(entry)
-                    {
-                        staged_entries.0.push((guard(String::from_str(s), alloc), FileStatus::Added));
-                    }
-                    if detail == Detail::Presence {
-                        break;
-                    }
-                }
-            }
-            return StagedDiff { queue, counts, staged_entries, detail, limits };
+            // Unborn HEAD: all stage-0 paths are index-only.
+            diff.record_index_only(index, index.entries);
+            return diff;
         };
-
-        // O(1) cache-tree root check!
         if index.cache_tree_root_oid() == Some(root_tree) {
-            return StagedDiff { queue, counts, staged_entries, detail, limits };
+            return diff;
         }
 
         let root_node = index.cache_tree.and_then(|nodes| (!nodes.is_empty()).then_some(0u32));
-        queue.0.push(DiffDir {
+        diff.queue.0.push(DiffDir {
             prefix: guard(String::new(), alloc),
             tree_oid: root_tree,
             cache_node: root_node,
@@ -229,7 +227,7 @@ impl<'a> StagedDiff<'a> {
             index_end: index.entries.len(),
             depth: 0,
         });
-        StagedDiff { queue, counts, staged_entries, detail, limits }
+        diff
     }
 
     pub fn is_done(&self) -> bool {
@@ -343,7 +341,7 @@ impl<'a> StagedDiff<'a> {
                     idx_pos = g_end;
                 }
                 (Some(te), Some((idx_name, idx_is_dir, g_start, g_end))) => {
-                    match git_name_cmp(te.name, te.is_dir(), idx_name, idx_is_dir) {
+                    match git_tree_name_cmp(te.name, te.is_dir(), idx_name, idx_is_dir) {
                         Ordering::Less => {
                             self.record_head_only(index, te, dir)?;
                             next_tree = tree_iter.next_entry()?;
@@ -443,13 +441,7 @@ impl<'a> StagedDiff<'a> {
             // Skip paths that are unmerged conflicts in the index (stages 1..=3): Git reports
             // them as unmerged (`UU`/`UD`/etc.), not as staged deletions.
             if !index.conflicts.is_empty() || self.detail == Detail::Full {
-                let mut full = guard(String::from_str(dir.prefix.0.as_str()), alloc);
-                if !full.0.is_empty() {
-                    full.0.push('/');
-                }
-                if let Ok(s) = core::str::from_utf8(te.name) {
-                    full.0.push_str(s);
-                }
+                let full = dir.child_path(te.name);
                 if !index.conflicts.is_empty() && index.has_conflict(full.0.as_bytes()) {
                     return Ok(());
                 }
@@ -468,7 +460,9 @@ impl<'a> StagedDiff<'a> {
         for entry in entries {
             if !entry.intent_to_add {
                 self.counts.added = self.counts.added.saturating_add(1);
-                self.record_staged_bytes(index.path_bytes(entry), FileStatus::Added);
+                if self.detail == Detail::Full {
+                    self.record_staged_bytes(index.path_bytes(entry), FileStatus::Added);
+                }
                 if self.detail == Detail::Presence {
                     return;
                 }
@@ -494,15 +488,8 @@ impl<'a> StagedDiff<'a> {
                 kind: ErrorKind::DepthExceeded { most: self.limits.most_dir_depth },
             });
         }
-        let mut sub_prefix = guard(String::from_str(parent.prefix.0.as_str()), alloc);
-        if !sub_prefix.0.is_empty() {
-            sub_prefix.0.push('/');
-        }
-        if let Ok(s) = core::str::from_utf8(name) {
-            sub_prefix.0.push_str(s);
-        }
         self.queue.0.push(DiffDir {
-            prefix: sub_prefix,
+            prefix: parent.child_path(name),
             tree_oid,
             cache_node,
             index_start,

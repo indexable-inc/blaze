@@ -32,8 +32,10 @@
 #![forbid(unsafe_code)]
 
 use blaze_own::{FixedString, Full};
-use blaze_text::{DebugForm, Put, Show, Writes};
+use blaze_text::{Put, Show, Writes};
 
+use crate::auth::fixed_truncate;
+use crate::pkg_index::starts_with_ascii_ci;
 use crate::digest::{self, Algo, Blake3, Hashed, ct_eq_32};
 
 /// Exact GitHub Actions OIDC issuer required for keyless SLSA build provenance attestations.
@@ -87,11 +89,7 @@ impl Show for ArtifactKind {
     }
 }
 
-impl DebugForm for ArtifactKind {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(ArtifactKind);
 
 /// File entry kind recorded in a minimal bundle manifest.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -442,11 +440,7 @@ impl Show for MinimalBundleError {
     }
 }
 
-impl DebugForm for MinimalBundleError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(MinimalBundleError);
 
 /// Rule-74 proof returned ONLY by [`MinimalBundleGuard::verify_entries`], certifying that every
 /// entry in the bundle belongs strictly to the minimal build output whitelist.
@@ -762,11 +756,7 @@ impl Show for AttestationError {
     }
 }
 
-impl DebugForm for AttestationError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(AttestationError);
 
 /// Rule-74 proof type certifying that a prebuilt artifact passed OIDC SLSA provenance checks,
 /// repository/commit/target binding, [`MinimalBundleGuard`], and exact cryptographic payload
@@ -1127,11 +1117,7 @@ impl Show for PrebuiltSource {
     }
 }
 
-impl DebugForm for PrebuiltSource {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(PrebuiltSource);
 
 /// Target coordinates requested by `blaze run` when probing for a prebuilt artifact.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1308,11 +1294,7 @@ impl Show for UnattestedReason {
     }
 }
 
-impl DebugForm for UnattestedReason {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(UnattestedReason);
 
 /// Why the resolver skipped a prebuilt. The CLI reports a missing attestation only
 /// when the caller explicitly requires one.
@@ -1357,11 +1339,7 @@ impl Show for UnattestedWarning {
     }
 }
 
-impl DebugForm for UnattestedWarning {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(UnattestedWarning);
 
 /// Answer delivered by the thin driver to [`PrebuiltRunResolver::on_fetch_outcome`].
 #[derive(Clone, Copy)]
@@ -1449,11 +1427,7 @@ impl Show for PrebuiltResolveError {
     }
 }
 
-impl DebugForm for PrebuiltResolveError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(PrebuiltResolveError);
 
 /// Current decision / next effect of [`PrebuiltRunResolver`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1674,20 +1648,6 @@ fn copy_fixed<const N: usize>(
     Ok(out)
 }
 
-fn fixed_truncate<const N: usize>(text: &str) -> FixedString<N> {
-    let mut out = FixedString::<N>::new();
-    let mut end = text.len().min(N);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    if let Some(slice) = text.get(..end) {
-        match out.try_push_str(slice) {
-            Ok(()) | Err(Full { value: _, cap: _ }) => {}
-        }
-    }
-    out
-}
-
 fn push_trunc<const N: usize>(out: &mut FixedString<N>, text: &str) {
     match out.try_push_str(text) {
         Ok(()) | Err(Full { value: _, cap: _ }) => {}
@@ -1828,10 +1788,6 @@ fn is_secret_or_hidden_path(path: &str) -> bool {
         }
     }
     false
-}
-
-fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
-    text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn ends_with_ascii_ci(text: &str, suffix: &str) -> bool {

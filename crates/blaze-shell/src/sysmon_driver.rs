@@ -921,53 +921,25 @@ mod macos {
         }
     }
 
-    struct CfGuard(*const c_void);
-    impl Drop for CfGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned CoreFoundation object following the Create/Copy rule.
-                unsafe {
-                    CFRelease(self.0);
+    // Keep each owned handle a distinct type, paired with its Create/Copy release function.
+    macro_rules! pointer_guard {
+        ($guard:ident, $ptr:ty, $release:ident) => {
+            struct $guard($ptr);
+            impl Drop for $guard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: the guard owns one reference of the matching CF/CG type.
+                        unsafe { $release(self.0) }
+                    }
                 }
             }
-        }
+        };
     }
 
-    struct CgColorSpaceGuard(*mut c_void);
-    impl Drop for CgColorSpaceGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned `CGColorSpaceRef`.
-                unsafe {
-                    CGColorSpaceRelease(self.0);
-                }
-            }
-        }
-    }
-
-    struct CgContextGuard(*mut c_void);
-    impl Drop for CgContextGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned `CGContextRef`.
-                unsafe {
-                    CGContextRelease(self.0);
-                }
-            }
-        }
-    }
-
-    struct CgImageGuard(*mut c_void);
-    impl Drop for CgImageGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned `CGImageRef` from `CGBitmapContextCreateImage`.
-                unsafe {
-                    CGImageRelease(self.0);
-                }
-            }
-        }
-    }
+    pointer_guard!(CfGuard, *const c_void, CFRelease);
+    pointer_guard!(CgColorSpaceGuard, *mut c_void, CGColorSpaceRelease);
+    pointer_guard!(CgContextGuard, *mut c_void, CGContextRelease);
+    pointer_guard!(CgImageGuard, *mut c_void, CGImageRelease);
 
     // -------------------------------------------------------------------------
     // CoreFoundation typed helpers
@@ -1042,47 +1014,27 @@ mod macos {
         Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
     }
 
-    /// Extract a signed 64-bit integer from a type-checked `CFNumberRef`.
-    unsafe fn cf_to_i64(cf: *const c_void) -> Option<i64> {
-        if cf.is_null() {
-            return None;
-        }
-        // SAFETY: verify `cf` is a `CFNumberRef` before reading its numeric value.
-        if unsafe { CFGetTypeID(cf) != CFNumberGetTypeID() } {
-            return None;
-        }
-        let mut val: i64 = 0;
-        // SAFETY: `val` is a valid aligned `i64` matching `kCFNumberSInt64Type`.
-        let ok = unsafe {
-            CFNumberGetValue(
-                cf,
-                K_CF_NUMBER_SINT64_TYPE,
-                (&raw mut val).cast::<c_void>(),
-            )
+    macro_rules! cf_number_reader {
+        ($name:ident, $number:ty, $kind:ident) => {
+            /// Accepts a null pointer or a valid borrowed CoreFoundation object.
+            unsafe fn $name(cf: *const c_void) -> Option<$number> {
+                if cf.is_null() {
+                    return None;
+                }
+                // SAFETY: verify the borrowed object is a CFNumber before reading it.
+                if unsafe { CFGetTypeID(cf) != CFNumberGetTypeID() } {
+                    return None;
+                }
+                let mut val = <$number>::default();
+                // SAFETY: each invocation pairs the aligned output type with its CFNumber kind.
+                let ok = unsafe { CFNumberGetValue(cf, $kind, (&raw mut val).cast::<c_void>()) };
+                (ok != 0).then_some(val)
+            }
         };
-        if ok != 0 { Some(val) } else { None }
     }
 
-    /// Extract a `f64` from a type-checked `CFNumberRef`.
-    unsafe fn cf_to_f64(cf: *const c_void) -> Option<f64> {
-        if cf.is_null() {
-            return None;
-        }
-        // SAFETY: verify `cf` is a `CFNumberRef` before reading its numeric value.
-        if unsafe { CFGetTypeID(cf) != CFNumberGetTypeID() } {
-            return None;
-        }
-        let mut val: f64 = 0.0;
-        // SAFETY: `val` is a valid aligned `f64` matching `kCFNumberFloat64Type`.
-        let ok = unsafe {
-            CFNumberGetValue(
-                cf,
-                K_CF_NUMBER_FLOAT64_TYPE,
-                (&raw mut val).cast::<c_void>(),
-            )
-        };
-        if ok != 0 { Some(val) } else { None }
-    }
+    cf_number_reader!(cf_to_i64, i64, K_CF_NUMBER_SINT64_TYPE);
+    cf_number_reader!(cf_to_f64, f64, K_CF_NUMBER_FLOAT64_TYPE);
 
     // -------------------------------------------------------------------------
     // Mach timebase (cached once per process)

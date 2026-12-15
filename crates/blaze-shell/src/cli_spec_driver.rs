@@ -64,6 +64,20 @@ const MAN_SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
 /// OS pipe buffer and deadlock while still capturing far past the leading `NAME` section.
 const MAN_SUMMARY_MAX_BYTES: usize = 64 * 1024;
 
+fn probe_names<'a>(cmd: &'a str, subcmd: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
+    let base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
+    if base.is_empty() || base.contains('/') || base.starts_with('.') || base.len() > 64 {
+        return None;
+    }
+    let sub = subcmd.filter(|s| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.len() <= 32
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    Some((base, sub))
+}
+
 /// Non-blocking lookup of flags and subcommands for `(cmd, subcmd)`.
 ///
 /// Immediately merges curated manual specs, disk cache, and system fish completions. If the
@@ -79,24 +93,7 @@ pub fn lookup_nonblocking(
         static LOCAL_CACHE: RefCell<HashMap<CacheKey, LocalDecoded>> = RefCell::new(HashMap::new());
     }
 
-    let base_cmd = Path::new(cmd)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(cmd);
-    if base_cmd.is_empty()
-        || base_cmd.contains('/')
-        || base_cmd.starts_with('.')
-        || base_cmd.len() > 64
-    {
-        return None;
-    }
-    let clean_sub = subcmd.filter(|s| {
-        !s.is_empty()
-            && !s.starts_with('-')
-            && s.len() <= 32
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    });
+    let (base_cmd, clean_sub) = probe_names(cmd, subcmd)?;
 
     let key = CacheKey {
         cmd: base_cmd.to_owned(),
@@ -276,28 +273,14 @@ pub fn lookup_nonblocking(
 ///   `MANPAGER=cat`, `PAGER=cat`, `MANWIDTH=100`, `Stdio::null()` stdin, and a 2-second timeout,
 ///   parses stdout via [`parse_man_summary_in`], caches the result, and bumps [`spec_revision`].
 pub fn lookup_man_summary_nonblocking(cmd: &str, subcmd: Option<&str>) -> Option<String> {
-    let base_cmd = Path::new(cmd)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(cmd);
-    if base_cmd.is_empty()
-        || base_cmd.contains('/')
-        || base_cmd.starts_with('.')
-        || base_cmd.starts_with('-')
-        || base_cmd.len() > 64
+    let (base_cmd, clean_sub) = probe_names(cmd, subcmd)?;
+    if base_cmd.starts_with('-')
         || !base_cmd
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '+')
     {
         return None;
     }
-    let clean_sub = subcmd.filter(|s| {
-        !s.is_empty()
-            && !s.starts_with('-')
-            && s.len() <= 32
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    });
 
     let key: ManSummaryKey = (base_cmd.to_owned(), clean_sub.map(str::to_owned));
 
@@ -418,6 +401,19 @@ fn probe_man_summary(
     }
 }
 
+fn probe_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env("PAGER", "cat")
+        .env("MANPAGER", "cat")
+        .env("TERM", "dumb");
+    command
+}
+
 /// Spawns `/usr/bin/man <topic>` non-interactively with a bounded timeout and capped stdout read,
 /// returning `None` on timeout, missing page, or empty output.
 fn run_man_stdout(topic: &str, timeout: Duration) -> Option<String> {
@@ -425,17 +421,10 @@ fn run_man_stdout(topic: &str, timeout: Duration) -> Option<String> {
         return None;
     }
 
-    let mut child = Command::new("/usr/bin/man")
+    let mut child = probe_command(Path::new("/usr/bin/man"))
         .arg(topic)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .env("MANPAGER", "cat")
-        .env("PAGER", "cat")
         .env("MANWIDTH", "100")
-        .env("NO_COLOR", "1")
-        .env("CLICOLOR", "0")
-        .env("TERM", "dumb")
         .spawn()
         .ok()?;
 
@@ -556,16 +545,9 @@ fn probe_binary_spec<'a>(
 }
 
 fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut child = probe_command(program)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("NO_COLOR", "1")
-        .env("CLICOLOR", "0")
-        .env("PAGER", "cat")
-        .env("MANPAGER", "cat")
-        .env("TERM", "dumb")
         .env("COLUMNS", "120")
         .env("CLAUDE_CODE_SIMPLE", "1")
         .spawn()

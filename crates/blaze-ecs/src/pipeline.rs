@@ -97,12 +97,9 @@ impl SystemDesc {
     pub fn validate(&self) -> Result<(), EcsError> {
         let writes = self.writes.as_slice();
         for (i, &w) in writes.iter().enumerate() {
-            if let Some(rest) = writes.get(i + 1..) {
-                if rest.contains(&w) {
-                    return Err(EcsError::SystemAccessConflict { system: self.name, id: w });
-                }
-            }
-            if self.reads.as_slice().contains(&w) {
+            if writes.get(i + 1..).is_some_and(|rest| rest.contains(&w))
+                || self.reads.as_slice().contains(&w)
+            {
                 return Err(EcsError::SystemAccessConflict { system: self.name, id: w });
             }
         }
@@ -115,58 +112,14 @@ impl SystemDesc {
         let self_r = self.reads.as_slice();
         let other_w = other.writes.as_slice();
         let other_r = other.reads.as_slice();
-        for &w in self_w {
-            if other_w.contains(&w) || other_r.contains(&w) {
-                return false;
-            }
-        }
-        for &w in other_w {
-            if self_r.contains(&w) {
-                return false;
-            }
-        }
-        true
+        !self_w.iter().any(|w| other_w.contains(w) || other_r.contains(w))
+            && !other_w.iter().any(|w| self_r.contains(w))
     }
 
-    /// Free all backing buffers via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        let Self { reads, writes, .. } = self;
-        reads.free();
-        writes.free();
-    }
+    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
 }
 
-impl<'a> DropWith<Alloc<'a>> for SystemDesc {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { reads, writes, .. } = self;
-        reads.drop_with(cx);
-        writes.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for SystemDesc {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { reads, writes, .. } = self;
-        reads.drop_with(cx);
-        writes.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for SystemDesc {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { reads, writes, .. } = self;
-        reads.drop_with(cx);
-        writes.drop_with(cx);
-    }
-}
+drop_fields!(['a] SystemDesc { reads, writes });
 
 /// One conflict-free batch of system indices (slice range into [`Batches::systems`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,15 +180,7 @@ impl Batches {
         self.systems.as_slice().get(batch.start..batch.end).unwrap_or(&[])
     }
 
-    /// Free all backing buffers via the active `using alloc: Alloc<'_>` capability.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        let Self { phases, batches, systems } = self;
-        phases.free();
-        batches.free();
-        systems.free();
-    }
+    free_with_alloc!('_, "Free all backing buffers via the active `using alloc: Alloc<'_>` capability.");
 
     /// Consume without deallocating (for O(1) bulk-reclaimed bump arenas).
     #[inline]
@@ -248,38 +193,7 @@ impl Batches {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for Batches {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { phases, batches, systems } = self;
-        phases.drop_with(cx);
-        batches.drop_with(cx);
-        systems.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for Batches {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { phases, batches, systems } = self;
-        phases.drop_with(cx);
-        batches.drop_with(cx);
-        systems.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for Batches {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { phases, batches, systems } = self;
-        phases.drop_with(cx);
-        batches.drop_with(cx);
-        systems.drop_with(cx);
-    }
-}
+drop_fields!(['a] Batches { phases, batches, systems });
 
 /// Phased Flecs 4.2 system pipeline with deterministic conflict-free batch partitioning.
 /// Zero stored allocator bytes.
@@ -423,37 +337,7 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Free all registered system descriptors via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.drop_with(alloc);
-    }
+    free_with_alloc!('_, "Free all registered system descriptors via `using alloc: Alloc<'_>`.");
 }
 
-impl<'a> DropWith<Alloc<'a>> for Pipeline {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { systems } = self;
-        systems.drop_with_alloc_elems(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for Pipeline {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { systems } = self;
-        systems.drop_in_bump_each(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for Pipeline {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { systems } = self;
-        systems.drop_in_bump_each(cx);
-    }
-}
+drop_fields!(['a] Pipeline { systems: elements });

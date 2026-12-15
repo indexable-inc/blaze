@@ -41,15 +41,15 @@
 
 use blaze_own::{AString, AVec, Alloc, format_in};
 
-use crate::report::format_counterexample;
+use crate::report::{
+    and_all, failed_report, format_counterexample, lookup_bv, or_all, prove_invariant, seal_and_audit_bv_proof,
+};
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, PredId, prove_bv,
 };
 use crate::coind_cegis::{CoindVerdict, TransitionSystem, prove_coinductive_invariant};
-use crate::pcc::{
-    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
-};
+use crate::pcc::VerifiedArtifact;
 
 // =================================================================================================
 // Public Report Types
@@ -81,40 +81,6 @@ pub struct FlowSoundnessReport<'a> {
 // Shared Bitvector, Formatting & PCC Sealing Helpers
 // =================================================================================================
 
-const fn flow_proof_opts() -> BvOpts {
-    BvOpts { max_conflicts: 200_000, max_vars: 250_000, verify_fresh: true }
-}
-
-#[inline]
-fn and_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return b.pred_const(true);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = b.pred_and(acc, next);
-        i += 1;
-    }
-    acc
-}
-
-#[inline]
-fn or_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return b.pred_const(false);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = b.pred_or(acc, next);
-        i += 1;
-    }
-    acc
-}
-
 #[inline]
 fn pred_ite(b: &mut BvBuilder<'_>, cond: PredId, then_p: PredId, else_p: PredId) -> PredId {
     let not_cond = b.pred_not(cond);
@@ -136,15 +102,6 @@ fn bv_saturating_sub(b: &mut BvBuilder<'_>, x: BvId, y: BvId, zero: BvId) -> BvI
     b.bv_ite(x_ge_y, diff, zero)
 }
 
-fn lookup_bv(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {
-    for entry in ce.bv_values.as_slice() {
-        if entry.0.as_str() == name {
-            return Some(entry.2);
-        }
-    }
-    None
-}
-
 fn lookup_bool(ce: &BvCounterexample<'_>, name: &str) -> Option<bool> {
     for entry in ce.bool_values.as_slice() {
         if entry.0.as_str() == name {
@@ -152,114 +109,6 @@ fn lookup_bool(ce: &BvCounterexample<'_>, name: &str) -> Option<bool> {
         }
     }
     None
-}
-
-fn failed_report<'a>(
-    name: &str,
-    kind: FlowSoundnessKind,
-    summary: AString<'a>,
-    counterexample: Option<AString<'a>>,
-    alloc: Alloc<'a>,
-) -> FlowSoundnessReport<'a> {
-    FlowSoundnessReport {
-        name: AString::from_str_in(name, alloc),
-        kind,
-        passed: false,
-        summary,
-        verified: None,
-        pcc_wire: None,
-        counterexample,
-    }
-}
-
-fn seal_and_audit_bv_proof<'a>(
-    name: &str,
-    kind: FlowSoundnessKind,
-    spec_bytes: &[u8],
-    impl_bytes: &[u8],
-    bv: &BvBuilder<'a>,
-    opts: BvOpts,
-    detail: &str,
-    alloc: Alloc<'a>,
-) -> FlowSoundnessReport<'a> {
-    let cert = match prove_bv(bv, opts, alloc) {
-        BvVerdict::Proved(c) => c,
-        BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            return failed_report(
-                name,
-                kind,
-                format_in!(alloc, "{detail} refuted: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            );
-        }
-        BvVerdict::BudgetExceeded { conflicts } => {
-            return failed_report(
-                name,
-                kind,
-                format_in!(alloc, "{detail} exceeded SAT conflict budget ({conflicts} conflicts)"),
-                None,
-                alloc,
-            );
-        }
-        BvVerdict::Refused { reason } => {
-            return failed_report(name, kind, reason, None, alloc);
-        }
-    };
-
-    if !cert.fresh_verified {
-        return failed_report(
-            name,
-            kind,
-            format_in!(alloc, "{detail}: LRAT certificate was not fresh-verified by TCB"),
-            None,
-            alloc,
-        );
-    }
-
-    let manifest = EffectManifest::pure_total();
-    let pcc_env = seal_bitvec_lrat(
-        name,
-        manifest,
-        spec_bytes,
-        impl_bytes,
-        cert.cnf_text.as_str(),
-        cert.lrat_text.as_str(),
-        alloc,
-    );
-    let verified = match verify_pcc_envelope(&pcc_env, &manifest, alloc) {
-        Ok(v) => v,
-        Err(err) => {
-            return failed_report(
-                name,
-                kind,
-                format_in!(alloc, "{detail}: BLAZE-PCC-V1 audit failed: {}", err.as_str()),
-                None,
-                alloc,
-            );
-        }
-    };
-    let wire = serialize_envelope(&pcc_env, alloc);
-    let summary = format_in!(
-        alloc,
-        "proved {detail} ({} vars, {} clauses, {} LRAT steps, {} conflicts, {} audited steps)",
-        cert.num_vars,
-        cert.num_orig_clauses,
-        cert.num_proof_steps,
-        cert.conflicts,
-        verified.checked_steps()
-    );
-
-    FlowSoundnessReport {
-        name: AString::from_str_in(name, alloc),
-        kind,
-        passed: true,
-        summary,
-        verified: Some(verified),
-        pcc_wire: Some(wire),
-        counterexample: None,
-    }
 }
 
 // =================================================================================================
@@ -573,7 +422,6 @@ pub fn prove_constant_disjoint_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessR
         b"blaze_flow::loans::constant_disjoint:u16:forall len>=1,cell<len,p1,p2. wf/\\disjoint=>!(in(p1,cell)/\\in(p2,cell))",
         b"crates/blaze-flow/src/loans.rs::constant_disjoint(all_5_arms)",
         &bv,
-        flow_proof_opts(),
         "all 5 arms of blaze-flow loans::constant_disjoint are sound over concrete u16 memory cells",
         alloc,
     )
@@ -649,7 +497,6 @@ pub fn prove_move_overlap_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport
         b"blaze_flow::moves::maybe_uninit:u16:forall len,cell,p_moved,p_acc. (in(p_moved,cell)/\\in(p_acc,cell))=>overlap(p_moved,p_acc)",
         b"crates/blaze-flow/src/moves.rs::maybe_uninit+loans::overlap",
         &b,
-        flow_proof_opts(),
         "moves::maybe_uninit overlap check never misses a concrete cell collision across Whole/ConstantIndex/Subslice/Index",
         alloc,
     )
@@ -812,7 +659,6 @@ pub fn prove_nested_index_eval_order_soundness<'a>(alloc: Alloc<'a>) -> FlowSoun
         b"blaze_flow::nested_index_4step:&mut arr[idx1][{act;idx2}]:!maybe_uninit=>cell_init==1/\\(!maybe_uninit/\\!loan_conflict)=>cell_mut==0",
         b"crates/blaze-flow/src/moves.rs::maybe_uninit+loans.rs::overlap(step4_post_inner_block)",
         &b,
-        flow_proof_opts(),
         "4-step nested-index evaluation trace &mut arr[idx1][{act; idx2}] guarantees initialized, unaliased target cell",
         alloc,
     )
@@ -1139,62 +985,18 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
 /// exclusivity upon activation, while permitting reads and shared borrows during reservation.
 pub fn prove_two_phase_borrow_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport<'a> {
     let sys = TwoPhaseBorrowMachine { allow_write_while_reserved: false };
-    let name = sys.name();
-
-    match prove_coinductive_invariant(&sys, BvOpts::default_fast(), alloc) {
-        CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
-            let wire = serialize_envelope(&envelope, alloc);
-            let summary = format_in!(
-                alloc,
-                "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
-                init_cert.num_proof_steps,
-                step_cert.num_proof_steps,
-                verified.checked_steps()
-            );
-            FlowSoundnessReport {
-                name: AString::from_str_in(name, alloc),
-                kind: FlowSoundnessKind::TwoPhaseBorrowSoundness,
-                passed: true,
-                summary,
-                verified: Some(verified),
-                pcc_wire: Some(wire),
-                counterexample: None,
-            }
-        }
-        CoindVerdict::InitViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                FlowSoundnessKind::TwoPhaseBorrowSoundness,
-                format_in!(alloc, "two-phase borrow init violated invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                FlowSoundnessKind::TwoPhaseBorrowSoundness,
-                format_in!(alloc, "two-phase borrow step violated invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::BudgetExceeded { phase, conflicts } => failed_report(
-            name,
-            FlowSoundnessKind::TwoPhaseBorrowSoundness,
-            format_in!(
-                alloc,
-                "two-phase borrow proof exceeded budget in `{phase}` ({conflicts} conflicts)"
-            ),
-            None,
+    prove_invariant(
+        &sys,
+        FlowSoundnessKind::TwoPhaseBorrowSoundness,
+        alloc,
+        |init, step, audited| format_in!(
             alloc,
+            "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
+            init, step, audited
         ),
-        CoindVerdict::Refused { reason } => {
-            failed_report(name, FlowSoundnessKind::TwoPhaseBorrowSoundness, reason, None, alloc)
-        }
-    }
+        |phase, ce| format_in!(alloc, "two-phase borrow {phase} violated invariant: {}", ce),
+        |phase, conflicts| format_in!(alloc, "two-phase borrow proof exceeded budget in `{phase}` ({conflicts} conflicts)"),
+    )
 }
 
 // =================================================================================================

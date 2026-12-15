@@ -27,26 +27,22 @@ pub(crate) trait LineRangeUtils {
     fn lookup_line_range(&self, span: Span) -> LineRange;
 }
 
+fn last_end_offset(provider: &SnippetProvider, original: Span, needle: &str) -> u32 {
+    let snippet = provider.span_to_snippet(original).unwrap();
+    let mut offset = 0;
+    while let Some(next) = snippet[offset..].find_uncommented(needle) {
+        offset += next + needle.len();
+    }
+    offset as u32
+}
+
 impl SpanUtils for SnippetProvider {
     fn span_after(&self, original: Span, needle: &str) -> BytePos {
-        self.opt_span_after(original, needle).unwrap_or_else(|| {
-            panic!(
-                "bad span: `{}`: `{}`",
-                needle,
-                self.span_to_snippet(original).unwrap()
-            )
-        })
+        self.span_before(original, needle) + BytePos(needle.len() as u32)
     }
 
     fn span_after_last(&self, original: Span, needle: &str) -> BytePos {
-        let snippet = self.span_to_snippet(original).unwrap();
-        let mut offset = 0;
-
-        while let Some(additional_offset) = snippet[offset..].find_uncommented(needle) {
-            offset += additional_offset + needle.len();
-        }
-
-        original.lo() + BytePos(offset as u32)
+        original.lo() + BytePos(last_end_offset(self, original, needle))
     }
 
     fn span_before(&self, original: Span, needle: &str) -> BytePos {
@@ -60,14 +56,7 @@ impl SpanUtils for SnippetProvider {
     }
 
     fn span_before_last(&self, original: Span, needle: &str) -> BytePos {
-        let snippet = self.span_to_snippet(original).unwrap();
-        let mut offset = 0;
-
-        while let Some(additional_offset) = snippet[offset..].find_uncommented(needle) {
-            offset += additional_offset + needle.len();
-        }
-
-        original.lo() + BytePos(offset as u32 - 1)
+        original.lo() + BytePos(last_end_offset(self, original, needle) - 1)
     }
 
     fn opt_span_after(&self, original: Span, needle: &str) -> Option<BytePos> {

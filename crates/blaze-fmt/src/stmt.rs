@@ -91,10 +91,6 @@ impl<'a> Stmt<'a> {
 }
 
 impl<'a> Rewrite for Stmt<'a> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(
         &self,
         context: &RewriteContext<'_>,

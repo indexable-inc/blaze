@@ -23,6 +23,7 @@ use core::fmt::Write as _;
 use blaze_report::{palette::Token, terminal::Terminal};
 
 use crate::dashboard::MAX_WORKERS;
+use crate::encode::{columns as str_cols, styled};
 use crate::run_line::LineBuf;
 
 /// Maximum logical cores represented in [`CoreUtilization`] (Rule 18 bound; 128-core servers).
@@ -90,16 +91,8 @@ impl CoreUtilization {
 
     /// Replaces the OS per-core CPU percentages (clamping each value to `0..=100`).
     pub fn set_os_pct(&mut self, samples: &[u8]) {
-        let n = samples.len().min(MAX_CORES);
-        let mut i = 0usize;
-        while i < n {
-            if let (Some(&src), Some(dst)) = (samples.get(i), self.pct.get_mut(i)) {
-                *dst = src.min(100);
-            }
-            i += 1;
-        }
-        self.count = u8::try_from(n).expect("core count fits in u8");
-        if n > 0 {
+        self.count = copy_percentages(&mut self.pct, samples);
+        if self.count > 0 {
             self.source = CoreSampleSource::OsCpu;
         } else if self.worker_slot_count > 0 {
             self.source = CoreSampleSource::WorkerSlots;
@@ -110,17 +103,9 @@ impl CoreUtilization {
 
     /// Replaces Blaze's per-worker-slot busy percentages (clamping each value to `0..=100`).
     pub fn set_worker_busy_pct(&mut self, samples: &[u8]) {
-        let n = samples.len().min(MAX_WORKERS);
-        let mut i = 0usize;
-        while i < n {
-            if let (Some(&src), Some(dst)) = (samples.get(i), self.worker_busy_pct.get_mut(i)) {
-                *dst = src.min(100);
-            }
-            i += 1;
-        }
-        self.worker_slot_count = u8::try_from(n).expect("worker count fits in u8");
+        self.worker_slot_count = copy_percentages(&mut self.worker_busy_pct, samples);
         if self.count == 0 {
-            self.source = if n > 0 { CoreSampleSource::WorkerSlots } else { CoreSampleSource::None };
+            self.source = if self.worker_slot_count > 0 { CoreSampleSource::WorkerSlots } else { CoreSampleSource::None };
         }
     }
 
@@ -192,15 +177,29 @@ impl Default for CoreUtilization {
     }
 }
 
-fn mean_pct(slice: &[u8]) -> u8 {
+fn copy_percentages(dst: &mut [u8], samples: &[u8]) -> u8 {
+    for (slot, &sample) in dst.iter_mut().zip(samples) {
+        *slot = sample.min(100);
+    }
+    u8::try_from(dst.len().min(samples.len())).expect("sample count fits in u8")
+}
+
+pub(super) fn mean_pct(slice: &[u8]) -> u8 {
     if slice.is_empty() {
         return 0;
+    }
+    // Keep the previous low-32-bit divisor whenever it is nonzero.
+    let bytes = slice.len().to_le_bytes();
+    let n = u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)));
+    if n == 0 {
+        let count = u128::try_from(slice.len()).expect("sample count fits in u128");
+        let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
+        return u8::try_from((sum + count / 2) / count).expect("percentage fits in u8");
     }
     let mut sum = 0u32;
     for &v in slice {
         sum = sum.saturating_add(u32::from(v.min(100)));
     }
-    let n = u32::try_from(slice.len()).expect("core or worker count fits in u32");
     let avg = sum.saturating_add(n / 2) / n;
     u8::try_from(avg).unwrap_or(100).min(100)
 }
@@ -225,37 +224,25 @@ impl WorkerDutyTracker {
 
     /// Records one tick of per-slot busy booleans (`busy.len()` clamped to [`MAX_WORKERS`]).
     pub fn record_busy(&mut self, busy: &[bool]) {
-        let count = busy.len().min(MAX_WORKERS);
+        self.record_slots(busy.len(), |i| busy.get(i).copied().unwrap_or(false));
+    }
+
+    fn record_slots(&mut self, count: usize, busy: impl Fn(usize) -> bool) {
         if count == 0 {
             return;
         }
-        let count_u8 = u8::try_from(count).expect("worker count fits in u8");
-        if count_u8 > self.slot_count {
-            self.slot_count = count_u8;
-        }
+        let count = u8::try_from(count.min(MAX_WORKERS)).expect("worker count fits in u8");
+        self.slot_count = self.slot_count.max(count);
         self.samples = self.samples.saturating_add(1).min(WORKER_DUTY_WINDOW);
-        let limit = usize::from(self.slot_count).min(MAX_WORKERS);
-        for i in 0..limit {
-            let is_busy = busy.get(i).copied().unwrap_or(false);
-            if let Some(mask) = self.history.get_mut(i) {
-                *mask = (*mask << 1) | u8::from(is_busy);
-            }
+        for (i, mask) in self.history.iter_mut().take(usize::from(self.slot_count)).enumerate() {
+            *mask = (*mask << 1) | u8::from(busy(i));
         }
     }
 
     /// Convenience tick when only `(active, total)` worker counts are known: marks slots
     /// `0..active` busy and `active..total` idle.
     pub fn record_active_count(&mut self, active: usize, total: usize) {
-        let count = total.max(active).min(MAX_WORKERS);
-        if count == 0 {
-            return;
-        }
-        let mut flags = [false; MAX_WORKERS];
-        let busy_n = active.min(count);
-        for slot in flags.iter_mut().take(busy_n) {
-            *slot = true;
-        }
-        self.record_busy(&flags[..count]);
+        self.record_slots(total.max(active), |i| i < active);
     }
 
     /// Writes each tracked worker slot's sliding-window busy percentage (`0..=100`) into `out`
@@ -267,13 +254,10 @@ impl WorkerDutyTracker {
             return 0;
         }
         let valid_mask: u8 = if self.samples >= 8 { u8::MAX } else { (1u8 << self.samples) - 1 };
-        for i in 0..count {
-            let bits = self.history.get(i).copied().unwrap_or(0) & valid_mask;
-            let ones = bits.count_ones();
+        for (dst, &history) in out.iter_mut().zip(&self.history).take(count) {
+            let ones = (history & valid_mask).count_ones();
             let pct = ones.saturating_mul(100).saturating_add(denom / 2) / denom;
-            if let Some(dst) = out.get_mut(i) {
-                *dst = u8::try_from(pct).unwrap_or(100).min(100);
-            }
+            *dst = u8::try_from(pct).unwrap_or(100).min(100);
         }
         self.slot_count
     }
@@ -338,7 +322,7 @@ pub const fn core_load_glyph(pct: u8, unicode: bool) -> char {
 /// Uses the bucket average so aggregate brightness stays honest, while nudging a bucket with an
 /// active core (`max >= 5%`) to at least `5%` so a single hot core in a 4-core server bucket never
 /// disappears into dim idle `▁`.
-fn bucket_pct(slice: &[u8]) -> u8 {
+pub(super) fn bucket_pct(slice: &[u8]) -> u8 {
     if slice.is_empty() {
         return 0;
     }
@@ -352,14 +336,15 @@ fn bucket_pct(slice: &[u8]) -> u8 {
     }
 }
 
-/// Picks the smallest clean power-of-two bucket size (`1, 2, 4, 8, 16`) such that
-/// `ceil(core_count / k) <= max_cells`, falling back to `ceil(core_count / max_cells)` on
-/// extremely narrow terminals.
-fn choose_cores_per_cell(core_count: usize, max_cells: usize) -> usize {
+/// Prefer power-of-two buckets up to the display's limit, then fit the exact width.
+pub(super) fn choose_cores_per_cell<const LIMIT: usize>(core_count: usize, max_cells: usize) -> usize {
     if max_cells == 0 || core_count == 0 {
         return 1;
     }
     for k in [1usize, 2, 4, 8, 16] {
+        if k > LIMIT {
+            break;
+        }
         if core_count.div_ceil(k) <= max_cells {
             return k;
         }
@@ -434,7 +419,7 @@ pub fn write_core_meter(
         return write_ultra_compact(prefix, agg_buf.as_str(), budget, terminal, out);
     }
 
-    let cores_per_cell = choose_cores_per_cell(n, max_cells);
+    let cores_per_cell = choose_cores_per_cell::<16>(n, max_cells);
     let cells = n.div_ceil(cores_per_cell).min(max_cells);
 
     let mut used = 0usize;
@@ -496,27 +481,24 @@ pub fn write_core_meter(
     }
 
     if wide {
+        let sep_w = str_cols(sep);
+        let mut chip = |label: &str, pct: u8| -> fmt::Result {
+            let mut text = LineBuf::<24>::new();
+            write!(text, "{label} {pct}%")?;
+            let width = sep_w + str_cols(text.as_str());
+            if used + width <= budget {
+                write_styled(out, terminal, Token::Dim, sep)?;
+                write_styled(out, terminal, core_load_heat_token(pct), text.as_str())?;
+                used += width;
+            }
+            Ok(())
+        };
         if source == CoreSampleSource::OsCpu
             && let Some(wpct) = util.worker_aggregate_pct()
         {
-            let mut w_chip = LineBuf::<24>::new();
-            write!(w_chip, "workers {wpct}%")?;
-            let sep_w = str_cols(sep);
-            let ww = str_cols(w_chip.as_str());
-            if used + sep_w + ww <= budget {
-                write_styled(out, terminal, Token::Dim, sep)?;
-                write_styled(out, terminal, core_load_heat_token(wpct), w_chip.as_str())?;
-                used += sep_w + ww;
-            }
+            chip("workers", wpct)?;
         }
-        let mut peak_chip = LineBuf::<20>::new();
-        write!(peak_chip, "peak {peak}%")?;
-        let sep_w = str_cols(sep);
-        let pw = str_cols(peak_chip.as_str());
-        if used + sep_w + pw <= budget {
-            write_styled(out, terminal, Token::Dim, sep)?;
-            write_styled(out, terminal, core_load_heat_token(peak), peak_chip.as_str())?;
-        }
+        chip("peak", peak)?;
     }
 
     Ok(())
@@ -548,19 +530,7 @@ fn write_styled(
     if text.is_empty() {
         return Ok(());
     }
-    let code = terminal.sgr(token);
-    if !code.is_empty() {
-        write!(out, "\x1b[{code}m")?;
-    }
-    out.write_str(text)?;
-    if !code.is_empty() {
-        out.write_str("\x1b[0m")?;
-    }
-    Ok(())
-}
-
-fn str_cols(text: &str) -> usize {
-    text.chars().filter(|c| !c.is_control()).map(|c| blaze_unicode::char_width(c).unwrap_or(0)).sum()
+    styled(out, terminal, token, |out| out.write_str(text))
 }
 
 #[cfg(test)]

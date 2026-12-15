@@ -34,6 +34,8 @@ use blaze_report::{
 };
 
 use crate::caps::{Caps, live};
+use crate::core_meter::{bucket_pct, choose_cores_per_cell, mean_pct};
+use crate::encode::{columns, fitting, write_timer};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
 use crate::theme::{Rgb, Theme};
 
@@ -92,16 +94,7 @@ pub fn split_pane_allowed<S: AsRef<str>>(
 /// `0..=100` utilization percentage.
 pub const fn hud_block_glyph(pct: u8, unicode: bool) -> char {
     if unicode {
-        match pct {
-            0..5 => '▁',
-            5..20 => '▂',
-            20..35 => '▃',
-            35..50 => '▄',
-            50..62 => '▅',
-            62..74 => '▆',
-            74..85 => '▇',
-            _ => '█',
-        }
+        crate::core_meter::core_load_glyph(pct, true)
     } else {
         match pct {
             0..5 => '.',
@@ -166,6 +159,22 @@ pub struct RunTelemetry {
     pub thread_count: u16,
 }
 
+/// Keep individual readings when they fit and let each display choose its bucket policy.
+pub(super) fn fold_core_samples(
+    output: &mut [u8; MAX_HUD_CORES],
+    samples: &[u8],
+    bucket: impl Fn(&[u8]) -> u8,
+) -> u8 {
+    let step = samples.len().div_ceil(MAX_HUD_CORES).max(1);
+    for (dst, chunk) in output.iter_mut().zip(samples.chunks(step)) {
+        *dst = match chunk {
+            [pct] => (*pct).min(100),
+            _ => bucket(chunk),
+        };
+    }
+    u8::try_from(samples.len().div_ceil(step)).expect("HUD core count fits in u8")
+}
+
 impl RunTelemetry {
     /// Zeroed telemetry snapshot.
     pub const EMPTY: RunTelemetry = RunTelemetry {
@@ -183,31 +192,7 @@ impl RunTelemetry {
     /// For servers with `> MAX_HUD_CORES` (e.g. 128 cores), consecutive cores are folded in clean
     /// uniform buckets so every core contributes without exceeding [`MAX_HUD_CORES`].
     pub fn set_core_busy_pct(&mut self, samples: &[u8]) {
-        if samples.is_empty() {
-            self.core_count = 0;
-            return;
-        }
-        if samples.len() <= MAX_HUD_CORES {
-            for (i, &pct) in samples.iter().enumerate() {
-                if let Some(dst) = self.core_busy_pct.get_mut(i) {
-                    *dst = pct.min(100);
-                }
-            }
-            self.core_count = u8::try_from(samples.len()).expect("HUD core count fits in u8");
-            return;
-        }
-        let step = samples.len().div_ceil(MAX_HUD_CORES);
-        let mut count = 0usize;
-        let mut idx = 0usize;
-        while idx < samples.len() && count < MAX_HUD_CORES {
-            let end = idx.saturating_add(step).min(samples.len());
-            if let Some(dst) = self.core_busy_pct.get_mut(count) {
-                *dst = bucket_avg_pct(samples.get(idx..end).unwrap_or(&[]));
-            }
-            count += 1;
-            idx = end;
-        }
-        self.core_count = u8::try_from(count).expect("HUD core count fits in u8");
+        self.core_count = fold_core_samples(&mut self.core_busy_pct, samples, bucket_pct);
     }
 
     /// Valid slice of per-core busy percentages.
@@ -218,7 +203,7 @@ impl RunTelemetry {
 
     /// Rounded mean busy percentage (`0..=100`) across all reported logical cores.
     pub fn cores_mean_pct(&self) -> u8 {
-        mean_pct_slice(self.cores())
+        mean_pct(self.cores())
     }
 
     /// Process aggregate CPU% normalized cleanly to machine percentage (`0..=100%`).
@@ -518,11 +503,7 @@ impl WorkerSlot {
     /// Builds a slot keeping the UTF-8 tail of `symbol` so the function name is preserved.
     pub fn new(worker_id: u16, tier: JitTier, symbol: &str, started_ms: u64) -> WorkerSlot {
         let mut bytes = [0u8; WORKER_SYM_BYTES];
-        let mut from = symbol.len().saturating_sub(WORKER_SYM_BYTES);
-        while from < symbol.len() && !symbol.is_char_boundary(from) {
-            from += 1;
-        }
-        let kept = &symbol.as_bytes()[from..];
+        let kept = crate::utf8_tail(symbol, WORKER_SYM_BYTES).as_bytes();
         bytes[..kept.len()].copy_from_slice(kept);
         WorkerSlot {
             worker_id,
@@ -530,7 +511,7 @@ impl WorkerSlot {
             started_ms,
             bytes,
             len: u8::try_from(kept.len()).unwrap_or(0),
-            cut: from > 0,
+            cut: kept.len() < symbol.len(),
         }
     }
 
@@ -1211,12 +1192,7 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
 
     // Remaining rows: active JIT/opt workers + right-aligned sparklines, or live execution line.
     let visible = ctx.workers.visible_slots();
-    let mut visible_count = 0usize;
-    for slot in &visible {
-        if slot.is_some() {
-            visible_count += 1;
-        }
-    }
+    let visible_count = visible.iter().flatten().count();
     let worker_rows = ctx.geom.worker_rows();
     for row_idx in 0..worker_rows {
         let offset = u16::try_from(row_idx).expect("dock row index fits in u16");
@@ -1229,12 +1205,12 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
                 if let Some(telem) = ctx.telemetry {
                     encode_running_telemetry_row(ctx, telem, budget, out)?;
                 } else {
-                    encode_idle_row(ctx, budget, out)?;
+                    encode_idle_row(ctx, budget, "idle", out)?;
                 }
             } else if row_idx == 1 && ctx.telemetry.is_some() {
                 let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
                 if total_syms > 0 {
-                    encode_jit_idle_secondary_row(ctx, budget, out)?;
+                    encode_idle_row(ctx, budget, "jit idle", out)?;
                 }
             }
         } else if row_idx == visible_count
@@ -1259,7 +1235,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
 
     // Pre-format compact timer (` · 11.6s `).
     let mut timer_buf = LineBuf::<16>::new();
-    let _ = write_compact_timer(&mut timer_buf, ctx.elapsed_ms);
+    let _ = write_timer(&mut timer_buf, ctx.elapsed_ms);
     let timer_str = timer_buf.as_str();
     let timer_w = sep_w + columns(timer_str) + 1; // sep + timer + trailing space
 
@@ -1349,7 +1325,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             let preferred_group = if cores.len() <= MAX_CORE_BAR_CELLS { 1 } else { 2 };
             let min_cells = cores.len().min(8);
             if max_cells >= min_cells {
-                let group = choose_core_group(cores.len(), max_cells).max(preferred_group);
+                let group = choose_cores_per_cell::<8>(cores.len(), max_cells).max(preferred_group);
                 let cells = cores.len().div_ceil(group).min(max_cells);
                 let w = sep_w + 2 + cells;
                 if cells > 0 && w <= avail(used) {
@@ -1545,16 +1521,14 @@ fn encode_worker_row(
             out.write_char(' ')?;
         }
         match chip {
-            RightChip::CpuAndIoSpark => {
+            RightChip::CpuAndIoSpark | RightChip::CpuSparkOnly => {
                 ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
                 write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.cpu_spark, SPARKLINE_LEN)?;
-                write_sep(out, ctx.theme, ctx.terminal, sep)?;
-                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "io ")?;
-                write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.io_spark, 8)?;
-            }
-            RightChip::CpuSparkOnly => {
-                ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "cpu ")?;
-                write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.cpu_spark, SPARKLINE_LEN)?;
+                if matches!(chip, RightChip::CpuAndIoSpark) {
+                    write_sep(out, ctx.theme, ctx.terminal, sep)?;
+                    ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "io ")?;
+                    write_sparkline(out, ctx.theme, ctx.terminal, ctx.unicode, ctx.io_spark, 8)?;
+                }
             }
             RightChip::IoReadWriteMem => {
                 if let Some(telem) = ctx.telemetry {
@@ -1668,28 +1642,8 @@ fn encode_running_telemetry_row(
     let rw_short_w = 4 + r_short.as_str().len() + 3 + w_short.as_str().len() + 1;
 
     if used + rw_full_w <= budget {
-        let r_pct = io_bps_to_pct(telem.io_read_bps);
-        let w_pct = io_bps_to_pct(telem.io_write_bps);
         write_sep(out, ctx.theme, ctx.terminal, sep)?;
-        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "R ")?;
-        ctx.theme.write_styled(
-            out,
-            ctx.terminal,
-            if telem.io_read_bps > 0 { ctx.theme.thermal_color(r_pct) } else { ctx.theme.muted },
-            if telem.io_read_bps > 0 { Theme::thermal_token(r_pct) } else { Token::Dim },
-            false,
-            r_full.as_str(),
-        )?;
-        write_sep(out, ctx.theme, ctx.terminal, sep)?;
-        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "W ")?;
-        ctx.theme.write_styled(
-            out,
-            ctx.terminal,
-            if telem.io_write_bps > 0 { ctx.theme.thermal_color(w_pct) } else { ctx.theme.muted },
-            if telem.io_write_bps > 0 { Theme::thermal_token(w_pct) } else { Token::Dim },
-            false,
-            w_full.as_str(),
-        )?;
+        write_rw_styled(out, ctx, telem, sep, r_full.as_str(), w_full.as_str())?;
         used += rw_full_w;
     } else if used + rw_short_w <= budget {
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.border, Token::Dim, false, " (")?;
@@ -1716,31 +1670,10 @@ fn encode_running_telemetry_row(
     Ok(())
 }
 
-fn encode_idle_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt::Write) -> fmt::Result {
-    if budget == 0 {
-        return Ok(());
-    }
-    let sep = if ctx.unicode { " · " } else { " - " };
-    let mut line = LineBuf::<96>::new();
-    let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
-    if ctx.workers.opt_syms() > 0 {
-        let _ = write!(line, "  idle{sep}{total_syms} syms ready ({} opt)", ctx.workers.opt_syms());
-    } else if total_syms > 0 {
-        let _ = write!(line, "  idle{sep}{total_syms} syms ready");
-    } else {
-        let _ = line.write_str("  idle");
-    }
-    let styled = ctx.theme.write_fg(out, ctx.terminal, ctx.theme.muted, Token::Dim, false)?;
-    let _ = fitting(out, line.as_str(), budget)?;
-    if styled {
-        out.write_str("\x1b[0m")?;
-    }
-    Ok(())
-}
-
-fn encode_jit_idle_secondary_row(
+fn encode_idle_row(
     ctx: &DockRenderCtx<'_>,
     budget: usize,
+    label: &str,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
     if budget == 0 {
@@ -1749,10 +1682,12 @@ fn encode_jit_idle_secondary_row(
     let sep = if ctx.unicode { " · " } else { " - " };
     let mut line = LineBuf::<96>::new();
     let total_syms = ctx.workers.compiled_syms().saturating_add(ctx.workers.opt_syms());
-    if ctx.workers.opt_syms() > 0 {
-        let _ = write!(line, "  jit idle{sep}{total_syms} syms ready ({} opt)", ctx.workers.opt_syms());
-    } else {
-        let _ = write!(line, "  jit idle{sep}{total_syms} syms ready");
+    write!(line, "  {label}")?;
+    if total_syms > 0 {
+        write!(line, "{sep}{total_syms} syms ready")?;
+        if ctx.workers.opt_syms() > 0 {
+            write!(line, " ({} opt)", ctx.workers.opt_syms())?;
+        }
     }
     let styled = ctx.theme.write_fg(out, ctx.terminal, ctx.theme.muted, Token::Dim, false)?;
     let _ = fitting(out, line.as_str(), budget)?;
@@ -1786,36 +1721,31 @@ fn write_rw_mem_styled(
     let _ = write_rate_bps(&mut r_buf, telem.io_read_bps);
     let mut w_buf = LineBuf::<16>::new();
     let _ = write_rate_bps(&mut w_buf, telem.io_write_bps);
-    let r_pct = io_bps_to_pct(telem.io_read_bps);
-    let w_pct = io_bps_to_pct(telem.io_write_bps);
+    write_rw_styled(out, ctx, telem, sep, r_buf.as_str(), w_buf.as_str())?;
+    write_memory(out, ctx, telem, sep)
+}
 
-    ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "R ")?;
-    ctx.theme.write_styled(
-        out,
-        ctx.terminal,
-        if telem.io_read_bps > 0 { ctx.theme.thermal_color(r_pct) } else { ctx.theme.muted },
-        if telem.io_read_bps > 0 { Theme::thermal_token(r_pct) } else { Token::Dim },
-        false,
-        r_buf.as_str(),
-    )?;
+fn write_rw_styled(
+    out: &mut dyn fmt::Write,
+    ctx: &DockRenderCtx<'_>,
+    telem: &RunTelemetry,
+    sep: &str,
+    read: &str,
+    write: &str,
+) -> fmt::Result {
+    let rate = |out: &mut dyn fmt::Write, label: &str, bps: u64, text: &str| {
+        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, label)?;
+        let (color, token) = if bps == 0 {
+            (ctx.theme.muted, Token::Dim)
+        } else {
+            let pct = io_bps_to_pct(bps);
+            (ctx.theme.thermal_color(pct), Theme::thermal_token(pct))
+        };
+        ctx.theme.write_styled(out, ctx.terminal, color, token, false, text)
+    };
+    rate(out, "R ", telem.io_read_bps, read)?;
     write_sep(out, ctx.theme, ctx.terminal, sep)?;
-    ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "W ")?;
-    ctx.theme.write_styled(
-        out,
-        ctx.terminal,
-        if telem.io_write_bps > 0 { ctx.theme.thermal_color(w_pct) } else { ctx.theme.muted },
-        if telem.io_write_bps > 0 { Theme::thermal_token(w_pct) } else { Token::Dim },
-        false,
-        w_buf.as_str(),
-    )?;
-    if telem.phys_footprint_bytes > 0 {
-        let mut mem_buf = LineBuf::<16>::new();
-        let _ = write_bytes_human(&mut mem_buf, telem.phys_footprint_bytes);
-        write_sep(out, ctx.theme, ctx.terminal, sep)?;
-        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.muted, Token::Dim, false, "mem ")?;
-        ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, mem_buf.as_str())?;
-    }
-    Ok(())
+    rate(out, "W ", telem.io_write_bps, write)
 }
 
 fn format_thr_mem_chip(buf: &mut LineBuf<32>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
@@ -1840,15 +1770,22 @@ fn write_thr_mem_styled(
     telem: &RunTelemetry,
     sep: &str,
 ) -> fmt::Result {
-    let mut any = false;
     if telem.thread_count > 0 {
         let mut thr_buf = LineBuf::<16>::new();
         let _ = write!(thr_buf, "{} thr", telem.thread_count);
         ctx.theme.write_styled(out, ctx.terminal, ctx.theme.text, Token::Number, false, thr_buf.as_str())?;
-        any = true;
     }
+    write_memory(out, ctx, telem, if telem.thread_count > 0 { sep } else { "" })
+}
+
+fn write_memory(
+    out: &mut dyn fmt::Write,
+    ctx: &DockRenderCtx<'_>,
+    telem: &RunTelemetry,
+    sep: &str,
+) -> fmt::Result {
     if telem.phys_footprint_bytes > 0 {
-        if any {
+        if !sep.is_empty() {
             write_sep(out, ctx.theme, ctx.terminal, sep)?;
         }
         let mut mem_buf = LineBuf::<16>::new();
@@ -1906,7 +1843,7 @@ fn write_per_core_strip(
     for cell_idx in 0..cells {
         let start = cell_idx.saturating_mul(group);
         let end = start.saturating_add(group).min(cores.len());
-        let pct = bucket_avg_pct(cores.get(start..end).unwrap_or(&[]));
+        let pct = bucket_pct(cores.get(start..end).unwrap_or(&[]));
         let ch = hud_block_glyph(pct, unicode);
         painter.emit(out, pct, ch)?;
     }
@@ -2027,138 +1964,44 @@ fn fill_trailing_rule(
     Ok(())
 }
 
-fn write_compact_timer(out: &mut dyn fmt::Write, ms: u64) -> fmt::Result {
-    match ms {
-        0..60_000 => write!(out, "{}.{}s", ms / 1000, (ms % 1000) / 100),
-        _ => write!(out, "{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000),
+/// Binary memory sizes and decimal transfer rates share the same rounding thresholds.
+fn write_scaled(
+    out: &mut dyn fmt::Write,
+    value: u64,
+    kilo: u64,
+    [unit, k, m, g]: [&str; 4],
+    compact: bool,
+) -> fmt::Result {
+    let mega = kilo * kilo;
+    let giga = mega * kilo;
+    if value < kilo {
+        return write!(out, "{value}{unit}");
     }
+    if value < mega {
+        return write!(out, "{}{k}", (value + kilo / 2) / kilo);
+    }
+    if value < giga && (compact || value >= 10 * mega) {
+        return write!(out, "{}{m}", (value + mega / 2) / mega);
+    }
+    let (scale, suffix) = if value < giga { (mega, m) } else { (giga, g) };
+    let tenths = (value * 10 + scale / 2) / scale;
+    write!(out, "{}.{}{suffix}", tenths / 10, tenths % 10)
 }
 
-/// Formats byte sizes cleanly (`68 MB`, `4.2 MB`, `1.4 GB`, `512 KB`, `0 B`) using integer math.
 fn write_bytes_human(out: &mut dyn fmt::Write, bytes: u64) -> fmt::Result {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
-    if bytes < KIB {
-        write!(out, "{bytes} B")
-    } else if bytes < MIB {
-        let kb = (bytes + KIB / 2) / KIB;
-        write!(out, "{kb} KB")
-    } else if bytes < 10 * MIB {
-        let tenths = (bytes * 10 + MIB / 2) / MIB;
-        write!(out, "{}.{} MB", tenths / 10, tenths % 10)
-    } else if bytes < GIB {
-        let mb = (bytes + MIB / 2) / MIB;
-        write!(out, "{mb} MB")
-    } else {
-        let tenths = (bytes * 10 + GIB / 2) / GIB;
-        write!(out, "{}.{} GB", tenths / 10, tenths % 10)
-    }
+    write_scaled(out, bytes, 1024, [" B", " KB", " MB", " GB"], false)
 }
 
-/// Formats throughput (`479 MB/s`, `1.2 GB/s`, `0 B/s`) using integer math.
 fn write_rate_bps(out: &mut dyn fmt::Write, bps: u64) -> fmt::Result {
-    const KB: u64 = 1_000;
-    const MB: u64 = 1_000_000;
-    const GB: u64 = 1_000_000_000;
-    if bps < KB {
-        write!(out, "{bps} B/s")
-    } else if bps < MB {
-        let k = (bps + KB / 2) / KB;
-        write!(out, "{k} KB/s")
-    } else if bps < 10 * MB {
-        let tenths = (bps * 10 + MB / 2) / MB;
-        write!(out, "{}.{} MB/s", tenths / 10, tenths % 10)
-    } else if bps < GB {
-        let m = (bps + MB / 2) / MB;
-        write!(out, "{m} MB/s")
-    } else {
-        let tenths = (bps * 10 + GB / 2) / GB;
-        write!(out, "{}.{} GB/s", tenths / 10, tenths % 10)
-    }
+    write_scaled(out, bps, 1000, [" B/s", " KB/s", " MB/s", " GB/s"], false)
 }
 
-/// Ultra-compact throughput (`0`, `479M`, `1.2G`) for narrow running rows `(R 479M W 0)`.
 fn write_rate_compact(out: &mut dyn fmt::Write, bps: u64) -> fmt::Result {
-    const KB: u64 = 1_000;
-    const MB: u64 = 1_000_000;
-    const GB: u64 = 1_000_000_000;
     if bps == 0 {
         out.write_char('0')
-    } else if bps < KB {
-        write!(out, "{bps}B")
-    } else if bps < MB {
-        let k = (bps + KB / 2) / KB;
-        write!(out, "{k}K")
-    } else if bps < GB {
-        let m = (bps + MB / 2) / MB;
-        write!(out, "{m}M")
     } else {
-        let tenths = (bps * 10 + GB / 2) / GB;
-        write!(out, "{}.{}G", tenths / 10, tenths % 10)
+        write_scaled(out, bps, 1000, ["B", "K", "M", "G"], true)
     }
-}
-
-fn mean_pct_slice(slice: &[u8]) -> u8 {
-    if slice.is_empty() {
-        return 0;
-    }
-    // Keep the previous low-32-bit divisor whenever it is nonzero.
-    let bytes = slice.len().to_le_bytes();
-    let n = u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)));
-    if n == 0 {
-        let count = u128::try_from(slice.len()).expect("sample count fits in u128");
-        let sum: u128 = slice.iter().map(|&v| u128::from(v.min(100))).sum();
-        return u8::try_from((sum + count / 2) / count).expect("percentage fits in u8");
-    }
-    let mut sum = 0u32;
-    for &v in slice {
-        sum = sum.saturating_add(u32::from(v.min(100)));
-    }
-    let avg = sum.saturating_add(n / 2) / n;
-    u8::try_from(avg).unwrap_or(100).min(100)
-}
-
-fn bucket_avg_pct(slice: &[u8]) -> u8 {
-    if slice.is_empty() {
-        return 0;
-    }
-    let avg = mean_pct_slice(slice);
-    if avg < 5 && slice.iter().any(|&p| p >= 5) { 5 } else { avg }
-}
-
-fn choose_core_group(core_count: usize, max_cells: usize) -> usize {
-    if max_cells == 0 || core_count == 0 {
-        return 1;
-    }
-    for k in [1usize, 2, 4, 8] {
-        if core_count.div_ceil(k) <= max_cells {
-            return k;
-        }
-    }
-    core_count.div_ceil(max_cells).max(1)
-}
-
-fn columns(text: &str) -> usize {
-    text.chars()
-        .map(|c| if c.is_control() { 0 } else { blaze_unicode::char_width(c).unwrap_or(0) })
-        .sum()
-}
-
-fn fitting(out: &mut dyn fmt::Write, text: &str, max_cols: usize) -> Result<usize, fmt::Error> {
-    let mut used = 0usize;
-    for ch in text.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let w = blaze_unicode::char_width(ch).unwrap_or(0);
-        if used + w > max_cols {
-            break;
-        }
-        out.write_char(ch)?;
-        used += w;
-    }
-    Ok(used)
 }
 
 fn fit_symbol_tail(

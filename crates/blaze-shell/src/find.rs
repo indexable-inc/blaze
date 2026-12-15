@@ -3,6 +3,7 @@
 //! Operates directly over extracted [`crate::view::VisualLine`] rows so match highlights
 //! align pixel-accurately with rendered text across command blocks, tables, previews, and PTYs.
 
+use crate::editor::{clamp_char_boundary, next_char_boundary, prev_char_boundary};
 use crate::view::{CellMetrics, VisualLine};
 
 const COMFORT_MARGIN: f32 = 24.0;
@@ -51,50 +52,35 @@ impl FindBar {
         self.current = 0;
     }
 
+    fn delete_to(&mut self, boundary: impl FnOnce(&str, usize) -> usize) {
+        self.cursor = clamp_char_boundary(&self.query, self.cursor);
+        let other = boundary(&self.query, self.cursor);
+        if other != self.cursor {
+            let start = self.cursor.min(other);
+            self.query.drain(start..self.cursor.max(other));
+            self.cursor = start;
+            self.current = 0;
+        }
+    }
+
     /// Delete the character immediately before the cursor.
     pub fn backspace(&mut self) {
-        self.cursor = clamp_char_boundary(&self.query, self.cursor);
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = prev_char_boundary(&self.query, self.cursor);
-        self.query.drain(prev..self.cursor);
-        self.cursor = prev;
-        self.current = 0;
+        self.delete_to(prev_char_boundary);
     }
 
     /// Delete the character immediately at/after the cursor.
     pub fn delete_forward(&mut self) {
-        self.cursor = clamp_char_boundary(&self.query, self.cursor);
-        if self.cursor >= self.query.len() {
-            return;
-        }
-        let next = next_char_boundary(&self.query, self.cursor);
-        self.query.drain(self.cursor..next);
-        self.current = 0;
+        self.delete_to(next_char_boundary);
     }
 
     /// `Option+Backspace`: delete the word (and any immediately trailing whitespace) before the cursor.
     pub fn delete_word_back(&mut self) {
-        self.cursor = clamp_char_boundary(&self.query, self.cursor);
-        if self.cursor == 0 {
-            return;
-        }
-        let start = word_left_boundary(&self.query, self.cursor);
-        self.query.drain(start..self.cursor);
-        self.cursor = start;
-        self.current = 0;
+        self.delete_to(word_left_boundary);
     }
 
     /// `Cmd+Backspace`: delete everything from the start of the query up to the cursor.
     pub fn kill_to_start(&mut self) {
-        self.cursor = clamp_char_boundary(&self.query, self.cursor);
-        if self.cursor == 0 {
-            return;
-        }
-        self.query.drain(..self.cursor);
-        self.cursor = 0;
-        self.current = 0;
+        self.delete_to(|_, _| 0);
     }
 
     /// Move the cursor left by one Unicode scalar value.
@@ -295,34 +281,6 @@ pub fn scroll_delta_for_match(m: &FindMatch, view_top: f32, view_bottom: f32) ->
     }
     let target_y = view_top + (view_bottom - view_top) * TARGET_VIEWPORT_FRACTION;
     m.y - target_y
-}
-
-fn clamp_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len()).saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let len = s.len();
-    if idx >= len {
-        return len;
-    }
-    let mut i = idx + 1;
-    while i < len && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 fn is_word_char(ch: char) -> bool {

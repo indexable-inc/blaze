@@ -100,38 +100,20 @@ impl<const N: usize> SlotStr<N> {
     /// Copies the longest valid UTF-8 prefix of `src` fitting in `N` bytes.
     pub fn from_prefix(src: &str) -> Self {
         let mut out = Self::EMPTY;
-        let max = N.min(usize::from(u16::MAX));
-        let mut take = src.len().min(max);
-        while take > 0 && !src.is_char_boundary(take) {
-            take -= 1;
-        }
-        if let (Some(dst), Some(input)) = (out.bytes.get_mut(..take), src.as_bytes().get(..take)) {
-            dst.copy_from_slice(input);
-            out.len = u16::try_from(take).unwrap_or(0);
-        }
+        let len = crate::copy_prefix(&mut out.bytes, src, usize::from(u16::MAX));
+        out.len = u16::try_from(len).unwrap_or(0);
         out
     }
 
     /// Copies the longest valid UTF-8 suffix (tail) of `src` fitting in `N` bytes — ideal for
     /// long workspace paths so the repository leaf name stays visible.
     pub fn from_tail(src: &str) -> Self {
-        let max = N.min(usize::from(u16::MAX));
-        if src.len() <= max {
-            return Self::from_prefix(src);
-        }
-        let mut from = src.len().saturating_sub(max);
-        while from < src.len() && !src.is_char_boundary(from) {
-            from += 1;
-        }
-        Self::from_prefix(src.get(from..).unwrap_or(""))
+        Self::from_prefix(crate::utf8_tail(src, N.min(usize::from(u16::MAX))))
     }
 
     /// Borrows the stored UTF-8 string.
     pub fn as_str(&self) -> &str {
-        self.bytes
-            .get(..usize::from(self.len))
-            .and_then(|s| core::str::from_utf8(s).ok())
-            .unwrap_or("")
+        crate::stored_str(&self.bytes, usize::from(self.len))
     }
 
     /// Stored byte length (`<= N`).
@@ -342,54 +324,34 @@ impl LiveSlot {
         if magic != LIVE_SLOT_MAGIC {
             return None;
         }
-        let version = take_u16(&mut cur)?;
+        let version = u16::from_le_bytes(take_bytes(&mut cur)?);
         if version != LIVE_SLOT_VERSION {
             return None;
         }
-        let kind_flags = take_slice(&mut cur, 2)?;
-        let kind = LiveKind::from_u8(*kind_flags.first()?);
-        let flags = *kind_flags.get(1)?;
-        let pid = take_u32(&mut cur)?;
+        let [kind, flags] = take_bytes::<2>(&mut cur)?;
+        let pid = u32::from_le_bytes(take_bytes(&mut cur)?);
         if pid == 0 {
             return None;
         }
-        let ppid = take_u32(&mut cur)?;
-        let start_time_ns = take_u64(&mut cur)?;
-        let started_ms = take_u64(&mut cur)?;
-        let updated_ms = take_u64(&mut cur)?;
-        let cpu_pct_x10 = take_u32(&mut cur)?;
-        let tasks_done = take_u32(&mut cur)?;
-        let tasks_total = take_u32(&mut cur)?;
-        let threads = take_u32(&mut cur)?;
-        let footprint_bytes = take_u64(&mut cur)?;
-        let rss_bytes = take_u64(&mut cur)?;
-        let read_bytes = take_u64(&mut cur)?;
-        let write_bytes = take_u64(&mut cur)?;
-
-        let phase = SlotStr::<SLOT_PHASE_BYTES>::read_wire(take_slice(&mut cur, PHASE_WIRE_BYTES)?)?;
-        let target = SlotStr::<SLOT_TARGET_BYTES>::read_wire(take_slice(&mut cur, TARGET_WIRE_BYTES)?)?;
-        let workspace =
-            SlotStr::<SLOT_WORKSPACE_BYTES>::read_wire(take_slice(&mut cur, WORKSPACE_WIRE_BYTES)?)?;
-
         Some(LiveSlot {
-            pid,
-            ppid,
-            start_time_ns,
-            started_ms,
-            updated_ms,
-            kind,
+            kind: LiveKind::from_u8(kind),
             flags,
-            cpu_pct_x10,
-            threads,
-            footprint_bytes,
-            rss_bytes,
-            read_bytes,
-            write_bytes,
-            tasks_done,
-            tasks_total,
-            phase,
-            target,
-            workspace,
+            pid,
+            ppid: u32::from_le_bytes(take_bytes(&mut cur)?),
+            start_time_ns: u64::from_le_bytes(take_bytes(&mut cur)?),
+            started_ms: u64::from_le_bytes(take_bytes(&mut cur)?),
+            updated_ms: u64::from_le_bytes(take_bytes(&mut cur)?),
+            cpu_pct_x10: u32::from_le_bytes(take_bytes(&mut cur)?),
+            tasks_done: u32::from_le_bytes(take_bytes(&mut cur)?),
+            tasks_total: u32::from_le_bytes(take_bytes(&mut cur)?),
+            threads: u32::from_le_bytes(take_bytes(&mut cur)?),
+            footprint_bytes: u64::from_le_bytes(take_bytes(&mut cur)?),
+            rss_bytes: u64::from_le_bytes(take_bytes(&mut cur)?),
+            read_bytes: u64::from_le_bytes(take_bytes(&mut cur)?),
+            write_bytes: u64::from_le_bytes(take_bytes(&mut cur)?),
+            phase: SlotStr::read_wire(take_slice(&mut cur, PHASE_WIRE_BYTES)?)?,
+            target: SlotStr::read_wire(take_slice(&mut cur, TARGET_WIRE_BYTES)?)?,
+            workspace: SlotStr::read_wire(take_slice(&mut cur, WORKSPACE_WIRE_BYTES)?)?,
         })
     }
 }
@@ -400,19 +362,8 @@ fn take_slice<'a>(cursor: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
-fn take_u16(cursor: &mut &[u8]) -> Option<u16> {
-    let arr: [u8; 2] = take_slice(cursor, 2)?.try_into().ok()?;
-    Some(u16::from_le_bytes(arr))
-}
-
-fn take_u32(cursor: &mut &[u8]) -> Option<u32> {
-    let arr: [u8; 4] = take_slice(cursor, 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
-}
-
-fn take_u64(cursor: &mut &[u8]) -> Option<u64> {
-    let arr: [u8; 8] = take_slice(cursor, 8)?.try_into().ok()?;
-    Some(u64::from_le_bytes(arr))
+fn take_bytes<const N: usize>(cursor: &mut &[u8]) -> Option<[u8; N]> {
+    take_slice(cursor, N)?.try_into().ok()
 }
 
 impl Default for LiveSlot {

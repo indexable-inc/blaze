@@ -39,7 +39,12 @@ impl Lower<'_> {
         )
     }
 
-    fn mk_expr(&self, span: Span, kind: ast::ExprKind, attrs: ast::AttrVec) -> Box<ast::Expr> {
+    pub(super) fn mk_expr(
+        &self,
+        span: Span,
+        kind: ast::ExprKind,
+        attrs: ast::AttrVec,
+    ) -> Box<ast::Expr> {
         Box::new(ast::Expr {
             id: DUMMY_NODE_ID,
             kind,
@@ -270,11 +275,7 @@ impl Lower<'_> {
             }
             ra::Expr::RecordExpr(r) => self.struct_expr(r, span),
             ra::Expr::RefExpr(r) => {
-                let mutbl = if r.mut_token().is_some() {
-                    ast::Mutability::Mut
-                } else {
-                    ast::Mutability::Not
-                };
+                let mutbl = super::mutability(r.mut_token());
                 let kind = if r.raw_token().is_some() {
                     ast::BorrowKind::Raw
                 } else {
@@ -488,19 +489,23 @@ impl Lower<'_> {
         })
     }
 
+    fn opt_pat(&self, pat: Option<ra::Pat<'_>>, span: Span) -> Box<ast::Pat> {
+        match pat {
+            Some(p) => self.pat(p),
+            None => Box::new(ast::Pat {
+                id: DUMMY_NODE_ID,
+                kind: ast::PatKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed()),
+                span,
+            }),
+        }
+    }
+
     /// rustc's `parse_arm`: from the pattern (after attributes, with a leading `|`) to the end
     /// of the body, leaving out the comma.
     fn arm(&self, arm: ra::MatchArm<'_>) -> ast::Arm {
         let attrs = self.outer_attrs(arm.syntax());
         let lo = self.nsp(arm.syntax());
-        let pat = match arm.pat() {
-            Some(p) => self.pat(p),
-            None => Box::new(ast::Pat {
-                id: DUMMY_NODE_ID,
-                kind: ast::PatKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed()),
-                span: lo,
-            }),
-        };
+        let pat = self.opt_pat(arm.pat(), lo);
         let guard = arm.guard().map(|g| self.guard(g, lo));
         let body = arm.expr().map(|e| self.expr(e));
         let hi = match (&body, &guard) {
@@ -522,10 +527,7 @@ impl Lower<'_> {
     // ---- struct literals ----
 
     fn struct_expr(&self, r: ra::RecordExpr<'_>, span: Span) -> ast::ExprKind {
-        let (qself, path) = match r.path() {
-            Some(p) => self.path(p),
-            None => (None, self.err_path(span)),
-        };
+        let (qself, path) = self.opt_path(r.path(), span);
         let mut fields = ThinVec::new();
         let mut rest = ast::StructRest::None;
         if let Some(list) = r.record_expr_field_list() {
@@ -657,14 +659,7 @@ impl Lower<'_> {
     fn closure_param(&self, p: ra::Param<'_>) -> ast::Param {
         let span = self.nsp_with_attrs(p.syntax());
         let attrs = self.outer_attrs(p.syntax());
-        let pat = match p.pat() {
-            Some(pat) => self.pat(pat),
-            None => Box::new(ast::Pat {
-                id: DUMMY_NODE_ID,
-                kind: ast::PatKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed()),
-                span,
-            }),
-        };
+        let pat = self.opt_pat(p.pat(), span);
         let ty = match p.ty() {
             Some(ty) => self.ty(ty),
             None => Box::new(ast::Ty {
@@ -955,7 +950,7 @@ impl Lower<'_> {
     }
 }
 
-fn range_op(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
+pub(super) fn range_op(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
     node.children_with_tokens()
         .filter_map(NodeOrToken::into_token)
         .find(|t| matches!(t.kind(), T![..] | T![..=] | T![...]))

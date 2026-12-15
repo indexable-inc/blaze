@@ -4,7 +4,7 @@
 //! integer narrowing casts. Sponge states zeroize on `Drop` so secret-keyed PRF/KDF invocations
 //! leave no residual key material on the stack.
 
-use crate::zeroize_u64s;
+use crate::ct::zeroize_u64;
 
 /// Output length in bytes of SHA3-256 (256 bits).
 pub const SHA3_256_LEN: usize = 32;
@@ -161,7 +161,7 @@ struct Sponge<const RATE: usize> {
 
 impl<const RATE: usize> Drop for Sponge<RATE> {
     fn drop(&mut self) {
-        zeroize_u64s(&mut self.state);
+        zeroize_u64(&mut self.state);
     }
 }
 
@@ -223,7 +223,7 @@ pub struct XofReader {
 
 impl Drop for XofReader {
     fn drop(&mut self) {
-        zeroize_u64s(&mut self.state);
+        zeroize_u64(&mut self.state);
     }
 }
 
@@ -265,164 +265,94 @@ impl XofReader {
     }
 }
 
-/// Streaming FIPS 202 SHA3-256 hasher (rate = 136 bytes, output = 32 bytes).
-#[derive(Clone)]
-pub struct Sha3_256 {
-    sponge: Sponge<RATE_SHA3_256>,
+macro_rules! sponge_type {
+    ($name:ident, $rate:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone)]
+        pub struct $name {
+            sponge: Sponge<$rate>,
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $name {
+            /// Create a fresh state.
+            #[must_use]
+            pub const fn new() -> Self {
+                Self { sponge: Sponge::new() }
+            }
+
+            /// Absorb `data` into the state.
+            pub fn update(&mut self, data: &[u8]) {
+                self.sponge.absorb(data);
+            }
+        }
+    };
 }
 
-impl Default for Sha3_256 {
-    fn default() -> Self {
-        Self::new()
-    }
+macro_rules! sha3_digest {
+    ($name:ident, $rate:ident, $len:ident, $digest:ident, $doc:literal) => {
+        sponge_type!($name, $rate, $doc);
+
+        impl $name {
+            /// Finalize and return the fixed-length SHA3 digest.
+            #[must_use]
+            pub fn finalize(self) -> [u8; $len] {
+                let mut out = [0u8; $len];
+                self.sponge.finalize_into_reader(DS_SHA3).read(&mut out);
+                out
+            }
+        }
+
+        /// One-shot FIPS 202 SHA3 digest of `data`.
+        #[must_use]
+        pub fn $digest(data: &[u8]) -> [u8; $len] {
+            let mut h = $name::new();
+            h.update(data);
+            h.finalize()
+        }
+    };
 }
 
-impl Sha3_256 {
-    /// Create a fresh SHA3-256 hasher.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { sponge: Sponge::new() }
-    }
+macro_rules! shake_xof {
+    ($name:ident, $rate:ident, $shake:ident, $doc:literal) => {
+        sponge_type!($name, $rate, $doc);
 
-    /// Absorb `data` into the hasher state.
-    pub fn update(&mut self, data: &[u8]) {
-        self.sponge.absorb(data);
-    }
+        impl $name {
+            /// Finalize absorption and return a streaming [`XofReader`].
+            #[must_use]
+            pub fn finalize_xof(self) -> XofReader {
+                self.sponge.finalize_into_reader(DS_SHAKE)
+            }
+        }
 
-    /// Finalize and return the 32-byte SHA3-256 digest.
-    #[must_use]
-    pub fn finalize(self) -> [u8; SHA3_256_LEN] {
-        let mut reader = self.sponge.finalize_into_reader(DS_SHA3);
-        let mut out = [0u8; SHA3_256_LEN];
-        reader.read(&mut out);
-        out
-    }
+        /// One-shot FIPS 202 SHAKE squeezing `out.len()` bytes into `out`.
+        pub fn $shake(data: &[u8], out: &mut [u8]) {
+            let mut x = $name::new();
+            x.update(data);
+            x.finalize_xof().read(out);
+        }
+    };
 }
 
-/// Streaming FIPS 202 SHA3-512 hasher (rate = 72 bytes, output = 64 bytes).
-#[derive(Clone)]
-pub struct Sha3_512 {
-    sponge: Sponge<RATE_SHA3_512>,
-}
+sha3_digest!(Sha3_256, RATE_SHA3_256, SHA3_256_LEN, sha3_256, "Streaming SHA3-256 (rate 136 bytes).");
+sha3_digest!(Sha3_512, RATE_SHA3_512, SHA3_512_LEN, sha3_512, "Streaming SHA3-512 (rate 72 bytes).");
+shake_xof!(Shake128, RATE_SHAKE128, shake128, "Streaming SHAKE128 (rate 168 bytes).");
+shake_xof!(Shake256, RATE_SHAKE256, shake256, "Streaming SHAKE256 (rate 136 bytes).");
 
-impl Default for Sha3_512 {
-    fn default() -> Self {
-        Self::new()
+/// Squeeze SHAKE256 over the concatenated parts, without inserting separators.
+pub(crate) fn shake256_parts<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
+    let mut xof = Shake256::new();
+    for &part in parts {
+        xof.update(part);
     }
-}
-
-impl Sha3_512 {
-    /// Create a fresh SHA3-512 hasher.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { sponge: Sponge::new() }
-    }
-
-    /// Absorb `data` into the hasher state.
-    pub fn update(&mut self, data: &[u8]) {
-        self.sponge.absorb(data);
-    }
-
-    /// Finalize and return the 64-byte SHA3-512 digest.
-    #[must_use]
-    pub fn finalize(self) -> [u8; SHA3_512_LEN] {
-        let mut reader = self.sponge.finalize_into_reader(DS_SHA3);
-        let mut out = [0u8; SHA3_512_LEN];
-        reader.read(&mut out);
-        out
-    }
-}
-
-/// Streaming FIPS 202 SHAKE128 extensible-output function (rate = 168 bytes).
-#[derive(Clone)]
-pub struct Shake128 {
-    sponge: Sponge<RATE_SHAKE128>,
-}
-
-impl Default for Shake128 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Shake128 {
-    /// Create a fresh SHAKE128 XOF state.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { sponge: Sponge::new() }
-    }
-
-    /// Absorb `data` into the XOF state.
-    pub fn update(&mut self, data: &[u8]) {
-        self.sponge.absorb(data);
-    }
-
-    /// Finalize absorption and return a streaming [`XofReader`].
-    #[must_use]
-    pub fn finalize_xof(self) -> XofReader {
-        self.sponge.finalize_into_reader(DS_SHAKE)
-    }
-}
-
-/// Streaming FIPS 202 SHAKE256 extensible-output function (rate = 136 bytes).
-#[derive(Clone)]
-pub struct Shake256 {
-    sponge: Sponge<RATE_SHAKE256>,
-}
-
-impl Default for Shake256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Shake256 {
-    /// Create a fresh SHAKE256 XOF state.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { sponge: Sponge::new() }
-    }
-
-    /// Absorb `data` into the XOF state.
-    pub fn update(&mut self, data: &[u8]) {
-        self.sponge.absorb(data);
-    }
-
-    /// Finalize absorption and return a streaming [`XofReader`].
-    #[must_use]
-    pub fn finalize_xof(self) -> XofReader {
-        self.sponge.finalize_into_reader(DS_SHAKE)
-    }
-}
-
-/// One-shot FIPS 202 SHA3-256 digest of `data`.
-#[must_use]
-pub fn sha3_256(data: &[u8]) -> [u8; SHA3_256_LEN] {
-    let mut h = Sha3_256::new();
-    h.update(data);
-    h.finalize()
-}
-
-/// One-shot FIPS 202 SHA3-512 digest of `data`.
-#[must_use]
-pub fn sha3_512(data: &[u8]) -> [u8; SHA3_512_LEN] {
-    let mut h = Sha3_512::new();
-    h.update(data);
-    h.finalize()
-}
-
-/// One-shot FIPS 202 SHAKE128 squeezing `out.len()` bytes into `out`.
-pub fn shake128(data: &[u8], out: &mut [u8]) {
-    let mut x = Shake128::new();
-    x.update(data);
-    x.finalize_xof().read(out);
-}
-
-/// One-shot FIPS 202 SHAKE256 squeezing `out.len()` bytes into `out`.
-pub fn shake256(data: &[u8], out: &mut [u8]) {
-    let mut x = Shake256::new();
-    x.update(data);
-    x.finalize_xof().read(out);
+    let mut out = [0u8; N];
+    xof.finalize_xof().read(&mut out);
+    out
 }
 
 #[cfg(test)]

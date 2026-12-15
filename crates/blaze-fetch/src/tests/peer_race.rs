@@ -18,9 +18,9 @@ use core::time::Duration;
 use blaze_ids::ContentId;
 use blaze_manifest::lock::LockId;
 use blaze_own::{Alloc, BTreeMap, String as OwnString, Vec as OwnVec};
-use blaze_tar::{Make, Writer};
 use blaze_text::Writes as _;
 
+use super::make_crate;
 use crate::fetch::{Ask, Effect, Limits, LocalArchive, Machine, NetFailure, Outcome, Reply};
 use crate::pack::PackView;
 use crate::peer::{self, DEFAULT_UDP_PORT, HAVE_MAX_BYTES, HasPacket, MULTICAST_GROUP};
@@ -33,31 +33,6 @@ fn copy_bytes(src: &[u8]) -> Bytes {
     let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
     out.extend_from_slice(src);
     out
-}
-
-/// Builds a valid `.crate` gzip+tar archive containing `Cargo.toml` and `src/lib.rs`.
-fn make_crate(name: &str, version: &str, lib_rs: &[u8]) -> Bytes {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut tar = OwnVec::new_in(alloc);
-    let mut w = Writer::new();
-    let mut dir = OwnString::new_in(alloc);
-    dir.str(name).str("-").str(version);
-    w.entry(dir.as_str(), Make::Dir, &[], &mut tar).expect("dir");
-
-    let mut manifest_path = OwnString::new_in(alloc);
-    manifest_path.str(dir.as_str()).str("/Cargo.toml");
-    let mut manifest = OwnString::new_in(alloc);
-    manifest.str("[package]\nname = \"").str(name).str("\"\nversion = \"").str(version).str("\"\n");
-    w.entry(manifest_path.as_str(), Make::File { exec: false }, manifest.as_str().as_bytes(), &mut tar)
-        .expect("manifest");
-
-    let mut lib_path = OwnString::new_in(alloc);
-    lib_path.str(dir.as_str()).str("/src/lib.rs");
-    w.entry(lib_path.as_str(), Make::File { exec: false }, lib_rs, &mut tar).expect("lib");
-    w.finish(&mut tar).expect("tar end");
-    let mut gz = OwnVec::new_in(alloc);
-    blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, alloc, &mut gz).expect("gzip");
-    gz
 }
 
 fn make_unit<'l>(id: u32, name: &'l str, version: &str, sha256: [u8; 32]) -> Unit<'l, 'static> {

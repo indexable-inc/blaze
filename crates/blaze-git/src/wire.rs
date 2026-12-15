@@ -19,7 +19,6 @@
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits,
     pkt::{self, Lines, Pkt},
-    store::Commit,
 };
 use blaze_hash::BuildKeyHasher;
 use blaze_hash::cap::Map;
@@ -32,8 +31,8 @@ use blaze_own::{
 use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Scratch, guard},
-    objects::TreeIter,
-    pack_write::{PackWriteOpts, UnpackStats, unpack_pack_into_store_planted, write_pack_from_store_planted},
+    objects::{TreeIter, parse_commit},
+    pack_write::{PackWriteOpts, format_usize_dec, UnpackStats, unpack_pack_into_store_planted, write_pack_from_store_planted},
     plant::GitEnginePlant,
     refs::ref_name_safe,
     storage::{
@@ -107,22 +106,14 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
         }
         excluded.0.insert(oid, ());
         if excluded.0.len() as u32 > limits.most_objects {
-            return Err(GitError {
-                file: GitFile::Wire,
-                at: 0,
-                kind: ErrorKind::BudgetExceeded,
-            });
+            return Err(wire_budget(0));
         }
         let Some(kind) = store.read_object_into(&oid, &mut obj_buf)? else {
             continue;
         };
         match kind {
             ObjectKind::Commit => {
-                let c = Commit::parse(&obj_buf).map_err(|(at, why)| GitError {
-                    file: GitFile::CommitObject(oid),
-                    at,
-                    kind: ErrorKind::CommitParse(why),
-                })?;
+                let c = parse_commit(oid, &obj_buf)?;
                 excluded_trees.push(c.tree);
                 for p in c.parents() {
                     if !excluded.0.contains_key(&p) {
@@ -186,11 +177,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
         }
         visited.0.insert(oid, ());
         if visited.0.len() as u32 > limits.most_objects {
-            return Err(GitError {
-                file: GitFile::Wire,
-                at: 0,
-                kind: ErrorKind::BudgetExceeded,
-            });
+            return Err(wire_budget(0));
         }
         let Some(kind) = store.read_object_into(&oid, &mut obj_buf)? else {
             return Err(GitError {
@@ -202,11 +189,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
         match kind {
             ObjectKind::Commit => {
                 commits_out.push(oid);
-                let c = Commit::parse(&obj_buf).map_err(|(at, why)| GitError {
-                    file: GitFile::CommitObject(oid),
-                    at,
-                    kind: ErrorKind::CommitParse(why),
-                })?;
+                let c = parse_commit(oid, &obj_buf)?;
                 tree_queue.push(c.tree);
                 let allow_parents = deepen.is_none_or(|d| depth < d);
                 if allow_parents {
@@ -242,11 +225,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
         trees_out.push(tree_oid);
         visited.0.insert(tree_oid, ());
         if visited.0.len() as u32 > limits.most_objects {
-            return Err(GitError {
-                file: GitFile::Wire,
-                at: 0,
-                kind: ErrorKind::BudgetExceeded,
-            });
+            return Err(wire_budget(0));
         }
         let Some(kind) = store.read_object_into(&tree_oid, &mut obj_buf)? else {
             return Err(GitError {
@@ -296,14 +275,14 @@ fn write_sideband<'a>(band: u8, payload: &[u8], out: &mut AVec<'a, u8>) -> Resul
     let mut pos = 0usize;
     while pos < payload.len() {
         let take = (payload.len() - pos).min(CHUNK);
-        pkt::line(&[&[band], &payload[pos..pos + take]], out).map_err(|_| GitError {
-            file: GitFile::Wire,
-            at: out.len() as u64,
-            kind: ErrorKind::WireProtocol,
-        })?;
+        pkt::line(&[&[band], &payload[pos..pos + take]], out).map_err(|_| pkt_err(out.len()))?;
         pos += take;
     }
     Ok(())
+}
+
+fn wire_budget(at: usize) -> GitError {
+    GitError { file: GitFile::Wire, at: at as u64, kind: ErrorKind::BudgetExceeded }
 }
 
 fn pkt_err(at: usize) -> GitError {
@@ -427,21 +406,13 @@ impl UploadPackServer {
                                 let t = pkt::text(arg);
                                 if let Some(hex) = t.strip_prefix(b"want ") {
                                     if wants.len() >= limits.most_wants {
-                                        return Err(GitError {
-                                            file: GitFile::Wire,
-                                            at: lines.offset() as u64,
-                                            kind: ErrorKind::BudgetExceeded,
-                                        });
+                                        return Err(wire_budget(lines.offset()));
                                     }
                                     let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
                                     wants.push(oid);
                                 } else if let Some(hex) = t.strip_prefix(b"have ") {
                                     if haves.len() >= limits.most_haves {
-                                        return Err(GitError {
-                                            file: GitFile::Wire,
-                                            at: lines.offset() as u64,
-                                            kind: ErrorKind::BudgetExceeded,
-                                        });
+                                        return Err(wire_budget(lines.offset()));
                                     }
                                     let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
                                     haves.push(oid);
@@ -641,11 +612,7 @@ fn collect_shallow_boundary<'a, S: ObjectStore<'a> + ?Sized>(
         let Some(ObjectKind::Commit) = store.read_object_into(&oid, &mut buf)? else {
             continue;
         };
-        let c = Commit::parse(&buf).map_err(|(at, why)| GitError {
-            file: GitFile::CommitObject(oid),
-            at,
-            kind: ErrorKind::CommitParse(why),
-        })?;
+        let c = parse_commit(oid, &buf)?;
         if depth >= deepen {
             if c.parents().next().is_some() {
                 out.push(oid);
@@ -762,11 +729,7 @@ impl ReceivePackServer {
                     Pkt::Flush => break,
                     Pkt::Data(line) => {
                         if updates.len() >= limits.most_commands {
-                            return Err(GitError {
-                                file: GitFile::Wire,
-                                at: lines.offset() as u64,
-                                kind: ErrorKind::BudgetExceeded,
-                            });
+                            return Err(wire_budget(lines.offset()));
                         }
                         let (cmd_part, caps_part) = match line.iter().position(|&b| b == 0) {
                             Some(nul) => (&line[..nul], Some(pkt::text(&line[nul + 1..]))),
@@ -817,11 +780,7 @@ impl ReceivePackServer {
 
             if !pack_slice.is_empty() {
                 if pack_slice.len() as u64 > limits.most_pack_bytes {
-                    return Err(GitError {
-                        file: GitFile::Wire,
-                        at: lines.offset() as u64,
-                        kind: ErrorKind::BudgetExceeded,
-                    });
+                    return Err(wire_budget(lines.offset()));
                 }
                 match unpack_pack_into_store_planted(pack_slice, store, limits.pack, alloc, plant) {
                     Ok(stats) => handled.unpack = stats,
@@ -1392,11 +1351,7 @@ pub fn parse_http_request<'a>(
                 return Ok(HttpParse::Incomplete);
             }
             if body.len().saturating_add(chunk_len) > max_body {
-                return Err(GitError {
-                    file: GitFile::Wire,
-                    at: pos as u64,
-                    kind: ErrorKind::BudgetExceeded,
-                });
+                return Err(wire_budget(pos));
             }
             if pos + chunk_len + 2 > rest.len() {
                 return Ok(HttpParse::Incomplete);
@@ -1407,11 +1362,7 @@ pub fn parse_http_request<'a>(
         body_start + pos
     } else if let Some(len) = content_len {
         if len > max_body {
-            return Err(GitError {
-                file: GitFile::Wire,
-                at: body_start as u64,
-                kind: ErrorKind::BudgetExceeded,
-            });
+            return Err(wire_budget(body_start));
         }
         if rest.len() < len {
             return Ok(HttpParse::Incomplete);
@@ -1521,20 +1472,7 @@ fn write_http_response<'a>(
     out.extend_from_slice(body);
 }
 
-fn format_usize_dec(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    &buf[at..]
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }

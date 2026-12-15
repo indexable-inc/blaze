@@ -12,6 +12,12 @@ struct Winsize {
     ws_ypixel: u16,
 }
 
+impl Winsize {
+    fn new(cols: u16, rows: u16, px: (u16, u16)) -> Self {
+        Self { ws_row: rows, ws_col: cols, ws_xpixel: px.0, ws_ypixel: px.1 }
+    }
+}
+
 #[repr(C)]
 struct Passwd {
     pw_name: *mut c_char,
@@ -137,12 +143,7 @@ impl Pty {
         let mut ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(core::ptr::null());
         let dir = CString::new(dir).map_err(|_| PtyError::NulInDir)?;
-        let ws = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: px.0,
-            ws_ypixel: px.1,
-        };
+        let ws = Winsize::new(cols, rows, px);
         let mut fd: c_int = -1;
         // SAFETY: `fd` and `ws` outlive `forkpty`; in the child branch only async-signal-safe
         // calls (`chdir`, `execvp`, `_exit`) touch buffers prepared before the fork.
@@ -207,12 +208,7 @@ impl Pty {
     }
 
     pub fn resize(&self, cols: u16, rows: u16, px: (u16, u16)) {
-        let ws = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: px.0,
-            ws_ypixel: px.1,
-        };
+        let ws = Winsize::new(cols, rows, px);
         // SAFETY: `TIOCSWINSZ` reads one `Winsize` struct from `&ws`.
         unsafe { ioctl(self.fd, TIOCSWINSZ, &ws as *const Winsize) };
     }

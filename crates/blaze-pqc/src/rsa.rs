@@ -10,6 +10,8 @@ use blaze_ed25519::sha512::{self, Sha384, Sha512};
 use blaze_sha256::Sha256;
 
 use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
+use crate::der::{read_der_tlv, read_der_uint_bytes};
+use crate::limb::{compute_n0_inv, u128_hi, u128_lo};
 
 /// Maximum supported RSA modulus size in bits (8192 bits = 1024 bytes = 128 u64 limbs).
 pub const MAX_RSA_BITS: usize = 8192;
@@ -18,26 +20,6 @@ pub const MIN_RSA_BITS: usize = 2048;
 /// Maximum supported RSA modulus size in bytes.
 pub const MAX_RSA_BYTES: usize = MAX_RSA_BITS / 8;
 const MAX_LIMBS: usize = MAX_RSA_BITS / 64;
-
-#[inline]
-const fn u128_lo(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn u128_hi(x: u128) -> u64 {
-    let [.., b8, b9, b10, b11, b12, b13, b14, b15] = x.to_le_bytes();
-    u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15])
-}
-
-fn compute_n0_inv(m0: u64) -> u64 {
-    let mut inv = 1u64;
-    for _ in 0..6u8 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
-    }
-    inv.wrapping_neg()
-}
 
 // ---------------------------------------------------------------------------
 // Stack-allocated BigUint (up to 8192 bits) + CIOS Montgomery Exponentiation
@@ -482,58 +464,8 @@ impl RsaHash {
 // Strict ASN.1 DER Parsing for RSAPublicKey, PKCS#1 RSAPrivateKey, PKCS#8
 // ---------------------------------------------------------------------------
 
-fn read_der_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
-    let (&tag, rest) = input.split_first()?;
-    if tag != expected_tag {
-        return None;
-    }
-    let (&len_byte, rest) = rest.split_first()?;
-    let (len, rest) = if (len_byte & 0x80) == 0 {
-        (usize::from(len_byte), rest)
-    } else {
-        let count = usize::from(len_byte & 0x7f);
-        if count == 0 || count > 3 {
-            return None;
-        }
-        let (len_bytes, rest) = rest.split_at_checked(count)?;
-        if len_bytes[0] == 0 {
-            return None;
-        }
-        let mut val = 0usize;
-        for &b in len_bytes {
-            val = (val << 8) | usize::from(b);
-        }
-        if val < 128 {
-            return None;
-        }
-        (val, rest)
-    };
-    rest.split_at_checked(len)
-}
-
-/// Parse a canonical non-negative ASN.1 DER `INTEGER` as big-endian unsigned bytes (with any
-/// single leading 0x00 sign-padding byte stripped).
-fn read_der_uint_bytes(input: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (bytes, rest) = read_der_tlv(input, 0x02)?;
-    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
-        return None;
-    }
-    let trimmed = if bytes[0] == 0x00 {
-        if bytes.len() == 1 {
-            bytes // canonical zero
-        } else if (bytes[1] & 0x80) == 0 {
-            return None; // non-minimal leading zero
-        } else {
-            &bytes[1..]
-        }
-    } else {
-        bytes
-    };
-    Some((trimmed, rest))
-}
-
 fn read_der_biguint(input: &[u8]) -> Option<(BigUint, &[u8])> {
-    let (bytes, rest) = read_der_uint_bytes(input)?;
+    let (bytes, rest) = read_der_uint_bytes::<3>(input)?;
     let num = BigUint::from_be_bytes(bytes)?;
     Some((num, rest))
 }
@@ -564,7 +496,7 @@ struct RsaPublicKey {
 
 impl RsaPublicKey {
     fn from_pkcs1_der(der: &[u8]) -> Result<Self, InvalidRsaKey> {
-        let (seq, trailing) = read_der_tlv(der, 0x30).ok_or(InvalidRsaKey)?;
+        let (seq, trailing) = read_der_tlv::<3>(der, 0x30).ok_or(InvalidRsaKey)?;
         if !trailing.is_empty() {
             return Err(InvalidRsaKey);
         }
@@ -751,25 +683,21 @@ impl Drop for RsaSigningKey {
     }
 }
 
-impl fmt::Debug for RsaSigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RsaSigningKey([REDACTED])")
-    }
-}
+redacted_debug!(RsaSigningKey);
 
 impl RsaSigningKey {
     /// Parse a PKCS#1 DER `RSAPrivateKey`.
     pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, InvalidRsaKey> {
-        let (seq, trailing) = read_der_tlv(der, 0x30).ok_or(InvalidRsaKey)?;
+        let (seq, trailing) = read_der_tlv::<3>(der, 0x30).ok_or(InvalidRsaKey)?;
         if !trailing.is_empty() {
             return Err(InvalidRsaKey);
         }
-        let (ver, rest) = read_der_tlv(seq, 0x02).ok_or(InvalidRsaKey)?;
+        let (ver, rest) = read_der_tlv::<3>(seq, 0x02).ok_or(InvalidRsaKey)?;
         if ver != [0x00] {
             return Err(InvalidRsaKey);
         }
-        let (n_bytes, rest) = read_der_uint_bytes(rest).ok_or(InvalidRsaKey)?;
-        let (e_bytes, rest) = read_der_uint_bytes(rest).ok_or(InvalidRsaKey)?;
+        let (n_bytes, rest) = read_der_uint_bytes::<3>(rest).ok_or(InvalidRsaKey)?;
+        let (e_bytes, rest) = read_der_uint_bytes::<3>(rest).ok_or(InvalidRsaKey)?;
         let (_d, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
         let (p, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
         let (q, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
@@ -828,16 +756,16 @@ impl RsaSigningKey {
 
     /// Parse a PKCS#8 DER `PrivateKeyInfo` wrapping a PKCS#1 `RSAPrivateKey`.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidRsaKey> {
-        let (seq, trailing) = read_der_tlv(der, 0x30).ok_or(InvalidRsaKey)?;
+        let (seq, trailing) = read_der_tlv::<3>(der, 0x30).ok_or(InvalidRsaKey)?;
         if !trailing.is_empty() {
             return Err(InvalidRsaKey);
         }
-        let (ver, rest) = read_der_tlv(seq, 0x02).ok_or(InvalidRsaKey)?;
+        let (ver, rest) = read_der_tlv::<3>(seq, 0x02).ok_or(InvalidRsaKey)?;
         if ver != [0x00] {
             return Err(InvalidRsaKey);
         }
         let rest = rest.strip_prefix(PKCS8_ALG_ID_RSA).ok_or(InvalidRsaKey)?;
-        let (pkcs1_bytes, _rest) = read_der_tlv(rest, 0x04).ok_or(InvalidRsaKey)?;
+        let (pkcs1_bytes, _rest) = read_der_tlv::<3>(rest, 0x04).ok_or(InvalidRsaKey)?;
         Self::from_pkcs1_der(pkcs1_bytes)
     }
 

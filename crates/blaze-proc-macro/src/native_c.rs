@@ -255,9 +255,7 @@ impl FileArea<'_> {
 
 impl Area for FileArea<'_> {
     fn put(&mut self, bytes: &[u8]) -> Result<FileRef, StoreFailed> {
-        let mut sha = blaze_sha256::Sha256::new();
-        sha.update(bytes);
-        let file = FileRef { sha256: sha.finish(), len: bytes.len() as u64 };
+        let file = FileRef { sha256: blaze_sha256::digest(bytes), len: bytes.len() as u64 };
         let mut at = [0u8; PATH_MOST];
         let at = self.path(&file.sha256, "", &mut at)?;
         if std::fs::metadata(at).is_ok_and(|meta| meta.is_file() && meta.len() == file.len) {
@@ -516,7 +514,7 @@ fn lang_flags(lang: Lang) -> &'static [&'static str] {
     }
 }
 
-fn refused<'a>(alloc: Alloc<'a>, parts: &[&str]) -> Refused<'a> {
+pub(super) fn refused<'a>(alloc: Alloc<'a>, parts: &[&str]) -> Refused<'a> {
     let mut words = String::new_in(alloc);
     for part in parts {
         words.push_str(part);
@@ -873,7 +871,7 @@ fn preprocessed_stem(source: &str) -> Option<&str> {
     (!stem.is_empty()).then_some(stem)
 }
 
-fn replace_all<'a>(text: &str, from: &str, to: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+pub(super) fn replace_all<'a>(text: &str, from: &str, to: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
     let mut out = guard(CapString::new(), alloc);
     let mut rest = text;
     while let Some(at) = rest.find(from) {

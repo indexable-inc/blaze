@@ -28,8 +28,9 @@
 
 use core::fmt;
 
+use crate::ct::{zeroize_u16, zeroize_u64};
 use crate::ml_kem::SharedSecret;
-use crate::sha3::Shake256;
+use crate::sha3::{Shake256, shake256_parts};
 use crate::zeroize_bytes;
 
 /// Code length `n` in bits (`mceliece348864`).
@@ -136,12 +137,12 @@ impl KeygenScratch {
 
     fn zeroize(&mut self) {
         for row in &mut self.mat {
-            zeroize_u64s(row);
+            zeroize_u64(row);
         }
         for row in &mut self.poly_mat {
-            zeroize_u16s(row);
+            zeroize_u16(row);
         }
-        zeroize_u64s(&mut self.perm);
+        zeroize_u64(&mut self.perm);
     }
 }
 
@@ -151,11 +152,7 @@ impl Default for KeygenScratch {
     }
 }
 
-impl fmt::Debug for KeygenScratch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeygenScratch([REDACTED])")
-    }
-}
+redacted_debug!(KeygenScratch);
 
 impl Drop for KeygenScratch {
     fn drop(&mut self) {
@@ -182,25 +179,7 @@ impl McEliece348864SecretKey {
         Self { bytes: [0u8; MCELIECE_348864_SK_LEN] }
     }
 
-    /// Decode a 7,136-byte `mceliece348864` secret key.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, McElieceError> {
-        if bytes.len() != MCELIECE_348864_SK_LEN {
-            return Err(McElieceError::InvalidLength {
-                expected: MCELIECE_348864_SK_LEN,
-                got: bytes.len(),
-            });
-        }
-        let mut arr = [0u8; MCELIECE_348864_SK_LEN];
-        arr.copy_from_slice(bytes);
-        Ok(Self { bytes: arr })
-    }
-
-    /// Borrow the 7,136-byte serialized secret key.
-    #[inline]
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; MCELIECE_348864_SK_LEN] {
-        &self.bytes
-    }
+    wire_codec!(MCELIECE_348864_SK_LEN, McElieceError);
 }
 
 impl Default for McEliece348864SecretKey {
@@ -209,17 +188,7 @@ impl Default for McEliece348864SecretKey {
     }
 }
 
-impl fmt::Debug for McEliece348864SecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("McEliece348864SecretKey([REDACTED])")
-    }
-}
-
-impl Drop for McEliece348864SecretKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.bytes);
-    }
-}
+redacted_debug!(McEliece348864SecretKey, wipe bytes);
 
 /// Classic McEliece `mceliece348864` ciphertext (`96` bytes — the 768-bit syndrome `C = H * e`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -248,24 +217,8 @@ impl McEliece348864Ciphertext {
 }
 
 // ---------------------------------------------------------------------------
-// Constant-time masks & zeroization helpers
+// Constant-time masks
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn zeroize_u16s(words: &mut [u16]) {
-    for slot in words.iter_mut() {
-        *slot = 0;
-    }
-    core::hint::black_box(words);
-}
-
-#[inline]
-fn zeroize_u64s(words: &mut [u64]) {
-    for slot in words.iter_mut() {
-        *slot = 0;
-    }
-    core::hint::black_box(words);
-}
 
 /// Constant-time mask: `0xFFFF` if `x != 0`, else `0x0000`.
 #[inline]
@@ -478,8 +431,8 @@ fn gen_irreducible_goppa(
 
         let piv_val = piv.get(j).copied().unwrap_or(0);
         if piv_val == 0 {
-            zeroize_u16s(&mut cur);
-            zeroize_u16s(&mut piv);
+            zeroize_u16(&mut cur);
+            zeroize_u16(&mut piv);
             return false;
         }
 
@@ -504,10 +457,10 @@ fn gen_irreducible_goppa(
                 }
             }
         }
-        zeroize_u16s(&mut piv);
+        zeroize_u16(&mut piv);
     }
 
-    zeroize_u16s(&mut cur);
+    zeroize_u16(&mut cur);
     for (dst, row) in g_out.iter_mut().zip(mat.iter()) {
         *dst = row.get(MCELIECE_348864_T).copied().unwrap_or(0);
     }
@@ -518,22 +471,20 @@ fn gen_irreducible_goppa(
 #[inline]
 #[must_use]
 fn eval_goppa(g: &[u16; MCELIECE_348864_T], x: u16) -> u16 {
-    let mut acc = 1u16;
-    for &coeff in g.iter().rev() {
+    eval_poly(g, x, 1)
+}
+
+/// Horner evaluation with an implicit leading coefficient (zero for an explicit polynomial).
+#[inline]
+fn eval_poly(coeffs: &[u16], x: u16, mut acc: u16) -> u16 {
+    for &coeff in coeffs.iter().rev() {
         acc = gf_mul(acc, x) ^ coeff;
     }
     acc
 }
 
-/// Evaluate error-locator polynomial `sigma(x) = sum_{i=0}^{64} sigma_i x^i` at `x`.
-#[inline]
-#[must_use]
-fn eval_sigma(sigma: &[u16; MCELIECE_348864_T + 1], x: u16) -> u16 {
-    let mut acc = 0u16;
-    for &coeff in sigma.iter().rev() {
-        acc = gf_mul(acc, x) ^ coeff;
-    }
-    acc
+fn gf_elements(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair) & GF_MASK)
 }
 
 // ---------------------------------------------------------------------------
@@ -597,7 +548,7 @@ fn gauss_elim_systematic(mat: &mut [[u64; ROW_WORDS]; MT]) -> bool {
 
         let piv_word = pivot_row.get(word).copied().unwrap_or(0);
         if ((piv_word >> bit) & 1) == 0 {
-            zeroize_u64s(&mut pivot_row);
+            zeroize_u64(&mut pivot_row);
             return false;
         }
 
@@ -618,7 +569,7 @@ fn gauss_elim_systematic(mat: &mut [[u64; ROW_WORDS]; MT]) -> bool {
                 }
             }
         }
-        zeroize_u64s(&mut pivot_row);
+        zeroize_u64(&mut pivot_row);
     }
     true
 }
@@ -691,9 +642,9 @@ fn berlekamp_massey(s: &[u16; 2 * MCELIECE_348864_T]) -> [u16; MCELIECE_348864_T
         *dst = c.get(MCELIECE_348864_T - k).copied().unwrap_or(0);
     }
 
-    zeroize_u16s(&mut c);
-    zeroize_u16s(&mut b_poly);
-    zeroize_u16s(&mut t_poly);
+    zeroize_u16(&mut c);
+    zeroize_u16(&mut b_poly);
+    zeroize_u16(&mut t_poly);
     sigma
 }
 
@@ -728,9 +679,8 @@ pub fn keygen_into(
 
         // 2. Irreducible degree-64 Goppa polynomial `g(x)` over GF(2^12).
         reader.read(&mut beta_bytes);
-        for (dst, chunk) in beta.iter_mut().zip(beta_bytes.chunks_exact(2)) {
-            let pair: [u8; 2] = chunk.try_into().unwrap_or([0u8; 2]);
-            *dst = u16::from_le_bytes(pair) & GF_MASK;
+        for (dst, element) in beta.iter_mut().zip(gf_elements(&beta_bytes)) {
+            *dst = element;
         }
         if !gen_irreducible_goppa(&beta, &mut g, &mut scratch.poly_mat) {
             continue;
@@ -832,16 +782,16 @@ pub fn keygen_into(
 
         zeroize_bytes(&mut s);
         zeroize_bytes(&mut beta_bytes);
-        zeroize_u16s(&mut beta);
-        zeroize_u16s(&mut g);
+        zeroize_u16(&mut beta);
+        zeroize_u16(&mut g);
         scratch.zeroize();
         return Ok(());
     }
 
     zeroize_bytes(&mut s);
     zeroize_bytes(&mut beta_bytes);
-    zeroize_u16s(&mut beta);
-    zeroize_u16s(&mut g);
+    zeroize_u16(&mut beta);
+    zeroize_u16(&mut g);
     scratch.zeroize();
     Err(McElieceError::KeygenExhausted)
 }
@@ -951,15 +901,10 @@ pub fn encapsulate(
     }
 
     // K = SHAKE256(0x01 || e_bytes (436 B) || C (96 B)) (32 bytes).
-    let mut kdf = Shake256::new();
-    kdf.update(&[0x01u8]);
-    kdf.update(&e_bytes);
-    kdf.update(&ct);
-    let mut ss = [0u8; 32];
-    kdf.finalize_xof().read(&mut ss);
+    let ss = shake256_parts(&[&[0x01u8], &e_bytes, &ct]);
 
-    zeroize_u16s(&mut pos);
-    zeroize_u64s(&mut e_words);
+    zeroize_u16(&mut pos);
+    zeroize_u64(&mut e_words);
     zeroize_bytes(&mut e_bytes);
 
     (McEliece348864Ciphertext(ct), SharedSecret::from_bytes(ss))
@@ -975,17 +920,14 @@ fn decapsulate_inner(
     let alpha_bytes = sk.bytes.get(SK_ALPHA_OFFSET..).unwrap_or(&[]);
 
     let mut g = [0u16; MCELIECE_348864_T];
-    for (dst, chunk) in g.iter_mut().zip(g_bytes.chunks_exact(2)) {
-        let pair: [u8; 2] = chunk.try_into().unwrap_or([0u8; 2]);
-        *dst = u16::from_le_bytes(pair) & GF_MASK;
+    for (dst, element) in g.iter_mut().zip(gf_elements(g_bytes)) {
+        *dst = element;
     }
 
     // 1. Compute double-length Goppa syndrome S_i = sum_{j=0}^{767} v_j * alpha_j^i / g(alpha_j)^2
     //    for i = 0..128, where v = (C || 0^2720).
     let mut synd = [0u16; 2 * MCELIECE_348864_T];
-    for (j, chunk) in alpha_bytes.chunks_exact(2).take(MT).enumerate() {
-        let pair: [u8; 2] = chunk.try_into().unwrap_or([0u8; 2]);
-        let alpha_j = u16::from_le_bytes(pair) & GF_MASK;
+    for (j, alpha_j) in gf_elements(alpha_bytes).take(MT).enumerate() {
         let v_byte = ct.0.get(j >> 3).copied().unwrap_or(0);
         let v_bit = (v_byte >> (j & 7)) & 1;
         let v_mask = ct_nz_mask_u16(u16::from(v_bit));
@@ -1008,15 +950,9 @@ fn decapsulate_inner(
     let mut weight = 0usize;
     let mut delta = [0u16; MCELIECE_348864_T];
 
-    for (j, chunk) in alpha_bytes
-        .chunks_exact(2)
-        .take(MCELIECE_348864_N)
-        .enumerate()
-    {
-        let pair: [u8; 2] = chunk.try_into().unwrap_or([0u8; 2]);
-        let alpha_j = u16::from_le_bytes(pair) & GF_MASK;
+    for (j, alpha_j) in gf_elements(alpha_bytes).take(MCELIECE_348864_N).enumerate() {
 
-        let sigma_val = eval_sigma(&sigma, alpha_j);
+        let sigma_val = eval_poly(&sigma, alpha_j, 0);
         let is_root_u16 = ct_zero_mask_u16(sigma_val) & 1;
         let is_root_u8 = is_root_u16.to_le_bytes()[0];
         if let Some(dst) = e_bytes.get_mut(j >> 3) {
@@ -1024,12 +960,9 @@ fn decapsulate_inner(
         }
         weight += usize::from(is_root_u16);
 
-        let v_bit = if j < MT {
-            let v_byte = ct.0.get(j >> 3).copied().unwrap_or(0);
-            (v_byte >> (j & 7)) & 1
-        } else {
-            0
-        };
+        // The ciphertext has exactly MT bits, so missing bytes are the zero extension.
+        let v_byte = ct.0.get(j >> 3).copied().unwrap_or(0);
+        let v_bit = (v_byte >> (j & 7)) & 1;
         let diff_bit = is_root_u16 ^ u16::from(v_bit);
         let diff_mask = ct_nz_mask_u16(diff_bit);
 
@@ -1069,17 +1002,12 @@ fn decapsulate_inner(
         *dst = (eb & valid_mask_u8) | (sb & !valid_mask_u8);
     }
 
-    let mut kdf = Shake256::new();
-    kdf.update(&[prefix]);
-    kdf.update(&payload);
-    kdf.update(&ct.0);
-    let mut ss = [0u8; 32];
-    kdf.finalize_xof().read(&mut ss);
+    let ss = shake256_parts(&[&[prefix], &payload, &ct.0]);
 
-    zeroize_u16s(&mut g);
-    zeroize_u16s(&mut synd);
-    zeroize_u16s(&mut sigma);
-    zeroize_u16s(&mut delta);
+    zeroize_u16(&mut g);
+    zeroize_u16(&mut synd);
+    zeroize_u16(&mut sigma);
+    zeroize_u16(&mut delta);
     zeroize_bytes(&mut e_bytes);
     zeroize_bytes(&mut payload);
 

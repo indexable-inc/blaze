@@ -209,3 +209,91 @@ pub trait System {
     fn poll_oneoff(&mut self) -> Stop;
     fn exit(&mut self, code: u32) -> Stop;
 }
+
+pub(crate) fn filestat(filetype: Filetype, size: u64) -> Filestat {
+    Filestat { dev: 0, ino: 0, filetype, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
+}
+
+pub(crate) fn slot_mut<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut Option<T>> {
+    slots.get_mut(fd.checked_sub(ROOT_FD + 1)? as usize)
+}
+
+pub(crate) fn opened<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut T> {
+    slot_mut(slots, fd)?.as_mut()
+}
+
+pub(crate) fn read_bytes(bytes: &[u8], pos: &mut u64, into: &mut [u8]) -> Answer<usize> {
+    let at = (*pos as usize).min(bytes.len());
+    let n = into.len().min(bytes.len() - at);
+    into[..n].copy_from_slice(&bytes[at..at + n]);
+    *pos += n as u64;
+    Ok(Ok(n))
+}
+
+pub(crate) fn seek(pos: &mut u64, size: u64, offset: i64, whence: u32) -> Answer<u64> {
+    let base = match whence {
+        0 => 0,
+        1 => *pos as i64,
+        2 => size as i64,
+        _ => return Ok(Err(Errno::INVAL)),
+    };
+    let Some(new) = base.checked_add(offset).filter(|it| *it >= 0) else { return Ok(Err(Errno::INVAL)) };
+    *pos = new as u64;
+    Ok(Ok(*pos))
+}
+
+/// Both sandboxes expose deterministic clocks and entropy and hide link targets.
+/// Keep these policies local to their implementations of System.
+macro_rules! sandbox_methods {
+    ($slots:ident) => {
+        fn clock_res(&mut self, _id: u32) -> Answer<u64> {
+            Ok(Ok(1))
+        }
+
+        fn clock_time(&mut self, _id: u32, _fuel_left: Option<u64>) -> Answer<u64> {
+            Ok(Ok(0))
+        }
+
+        fn random(&mut self, into: &mut [u8]) -> Result<(), Stop> {
+            into.fill(0);
+            Ok(())
+        }
+
+        fn fd_filetype(&mut self, fd: u32) -> Answer<Filetype> {
+            Ok(self.fd_stat(fd)?.map(|stat| stat.filetype))
+        }
+
+        fn set_fd_flags(&mut self, _fd: u32, _flags: u32) -> Answer<()> {
+            Ok(Ok(()))
+        }
+
+        fn close(&mut self, fd: u32) -> Answer<()> {
+            let slot = $crate::vfs::slot_mut(&mut self.$slots, fd);
+            Ok(slot.and_then(Option::take).map(|_| ()).ok_or(Errno::BADF))
+        }
+
+        fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
+            Ok(Err(Errno::INVAL))
+        }
+    };
+}
+pub(crate) use sandbox_methods;
+
+/// NUL-terminated UTF-8 names accepted by the comptime directory protocol.
+#[cfg(feature = "runtime")]
+pub(crate) fn pack_dir_words(entries: &[(Vec<u8>, Filetype)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, _) in entries {
+        if let Ok(text) = core::str::from_utf8(name)
+            && !text.is_empty()
+            && text != "."
+            && text != ".."
+            && !text.contains('/')
+            && !text.contains('\0')
+        {
+            out.extend_from_slice(text.as_bytes());
+            out.push(0);
+        }
+    }
+    out
+}

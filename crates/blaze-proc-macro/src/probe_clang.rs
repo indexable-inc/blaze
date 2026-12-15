@@ -897,20 +897,7 @@ pub fn open_command_c_probes<'a>(
     sdk: Option<(&str, &str)>,
     alloc: Alloc<'a>,
 ) -> CProbeSetting {
-    // The old form, kept for blaze-cli scripts.rs until it hands its shared allocator
-    // (`open_command_c_probes_in`; tools/switches.txt).
-    open_command_c_probes_with_shelf(
-        cx,
-        fs,
-        home,
-        host,
-        sdk,
-        crate::clang_shelf::ShelfMode::Offline,
-        crate::clang_shelf::TlsCertPlaces::default(),
-        blaze_own::Heap::process(),
-        SharedAlloc::global(),
-        alloc,
-    )
+    open_command_c_probes_in(cx, fs, home, host, sdk, SharedAlloc::global(), alloc)
 }
 
 /// [`open_command_c_probes`] with the command's shared allocator `shared` named: the setting,

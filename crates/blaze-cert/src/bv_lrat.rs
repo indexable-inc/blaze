@@ -235,66 +235,11 @@ impl<'a> BvBuilder<'a> {
         match self.terms.0[idx(id.0)] {
             BvTerm::Var { idx: v, width } => bv_env[idx(v)] & width_mask(width),
             BvTerm::Const { val, width } => val & width_mask(width),
-            BvTerm::BinOp { op, lhs, rhs, width } => {
-                let mask = width_mask(width);
-                let a = self.eval_term(lhs, bv_env, bool_env) & mask;
-                let b = self.eval_term(rhs, bv_env, bool_env) & mask;
-                match op {
-                    BvBinOp::Add => a.wrapping_add(b) & mask,
-                    BvBinOp::Sub => a.wrapping_sub(b) & mask,
-                    BvBinOp::Mul => a.wrapping_mul(b) & mask,
-                    BvBinOp::UDiv => {
-                        if b == 0 {
-                            0
-                        } else {
-                            (a / b) & mask
-                        }
-                    }
-                    BvBinOp::URem => {
-                        if b == 0 {
-                            a
-                        } else {
-                            (a % b) & mask
-                        }
-                    }
-                    BvBinOp::BitAnd => (a & b) & mask,
-                    BvBinOp::BitOr => (a | b) & mask,
-                    BvBinOp::BitXor => (a ^ b) & mask,
-                    BvBinOp::Shl => {
-                        if b >= u64::from(width) {
-                            0
-                        } else {
-                            let shift: u32 = b.truncate_to();
-                            a.wrapping_shl(shift) & mask
-                        }
-                    }
-                    BvBinOp::LShr => {
-                        if b >= u64::from(width) {
-                            0
-                        } else {
-                            let shift: u32 = b.truncate_to();
-                            a.wrapping_shr(shift) & mask
-                        }
-                    }
-                    BvBinOp::AShr => {
-                        let sign_set = width > 0 && ((a >> (width - 1)) & 1) != 0;
-                        if b >= u64::from(width) {
-                            if sign_set { mask } else { 0 }
-                        } else {
-                            let shift: u32 = b.truncate_to();
-                            let signed = sign_extend_u64(a, width);
-                            (signed >> shift).cast_unsigned() & mask
-                        }
-                    }
-                }
-            }
+            BvTerm::BinOp { op, lhs, rhs, width } => eval_bin_bv::<true>(
+                op, self.eval_term(lhs, bv_env, bool_env), self.eval_term(rhs, bv_env, bool_env), width,
+            ),
             BvTerm::UnOp { op, inner, width } => {
-                let mask = width_mask(width);
-                let a = self.eval_term(inner, bv_env, bool_env) & mask;
-                match op {
-                    BvUnOp::Not => (!a) & mask,
-                    BvUnOp::Neg => a.wrapping_neg() & mask,
-                }
+                eval_un_bv(op, self.eval_term(inner, bv_env, bool_env), width)
             }
             BvTerm::Ite { cond, then_v, else_v, width } => {
                 let mask = width_mask(width);
@@ -341,22 +286,10 @@ impl<'a> BvBuilder<'a> {
                 self.eval_pred(a, bv_env, bool_env) == self.eval_pred(b, bv_env, bool_env)
             }
             BvPred::Cmp { op, lhs, rhs } => {
-                let w = self.term_width(lhs);
-                let mask = width_mask(w);
-                let a = self.eval_term(lhs, bv_env, bool_env) & mask;
-                let b = self.eval_term(rhs, bv_env, bool_env) & mask;
-                match op {
-                    BvCmp::Eq => a == b,
-                    BvCmp::Ne => a != b,
-                    BvCmp::Ult => a < b,
-                    BvCmp::Ule => a <= b,
-                    BvCmp::Ugt => a > b,
-                    BvCmp::Uge => a >= b,
-                    BvCmp::Slt => sign_extend_u64(a, w) < sign_extend_u64(b, w),
-                    BvCmp::Sle => sign_extend_u64(a, w) <= sign_extend_u64(b, w),
-                    BvCmp::Sgt => sign_extend_u64(a, w) > sign_extend_u64(b, w),
-                    BvCmp::Sge => sign_extend_u64(a, w) >= sign_extend_u64(b, w),
-                }
+                let width = self.term_width(lhs);
+                let a = self.eval_term(lhs, bv_env, bool_env);
+                let b = self.eval_term(rhs, bv_env, bool_env);
+                eval_cmp_bv(op, a, b, width)
             }
         }
     }
@@ -432,7 +365,7 @@ pub enum BvVerdict<'a> {
 }
 
 #[inline]
-const fn width_mask(width: u8) -> u64 {
+pub(super) const fn width_mask(width: u8) -> u64 {
     if width >= 64 {
         u64::MAX
     } else if width == 0 {
@@ -443,7 +376,7 @@ const fn width_mask(width: u8) -> u64 {
 }
 
 #[inline]
-const fn sign_extend_u64(val: u64, from_width: u8) -> i64 {
+pub(super) const fn sign_extend_u64(val: u64, from_width: u8) -> i64 {
     if from_width == 0 {
         return 0;
     }
@@ -460,8 +393,72 @@ const fn sign_extend_u64(val: u64, from_width: u8) -> i64 {
     }
 }
 
+pub(super) fn eval_un_bv(op: BvUnOp, val: u64, width: u8) -> u64 {
+    let mask = width_mask(width);
+    let v = val & mask;
+    match op {
+        BvUnOp::Not => (!v) & mask,
+        BvUnOp::Neg => v.wrapping_neg() & mask,
+    }
+}
+
+// Both evaluators mask operands first. Keep the builder's wrapping logical shifts
+// distinct from raw synthesis shifts even for widths outside the IR's 1..=64 range.
+pub(super) fn eval_bin_bv<const BUILDER: bool>(op: BvBinOp, lhs: u64, rhs: u64, width: u8) -> u64 {
+    let mask = width_mask(width);
+    let a = lhs & mask;
+    let b = rhs & mask;
+    let shift = b.truncate_to::<u32>();
+    let oversized = b >= u64::from(width);
+    let result = match op {
+        BvBinOp::Add => a.wrapping_add(b),
+        BvBinOp::Sub => a.wrapping_sub(b),
+        BvBinOp::Mul => a.wrapping_mul(b),
+        BvBinOp::UDiv => if b == 0 { 0 } else { a / b },
+        BvBinOp::URem => if b == 0 { a } else { a % b },
+        BvBinOp::BitAnd => a & b,
+        BvBinOp::BitOr => a | b,
+        BvBinOp::BitXor => a ^ b,
+        BvBinOp::Shl | BvBinOp::LShr if oversized => 0,
+        BvBinOp::Shl => if BUILDER { a.wrapping_shl(shift) } else { a << shift },
+        BvBinOp::LShr => if BUILDER { a.wrapping_shr(shift) } else { a >> shift },
+        BvBinOp::AShr => {
+            let signed = sign_extend_u64(a, width);
+            let negative = if BUILDER {
+                width > 0 && ((a >> (width - 1)) & 1) != 0
+            } else {
+                signed < 0
+            };
+            if oversized {
+                if negative { mask } else { 0 }
+            } else {
+                (signed >> shift).cast_unsigned()
+            }
+        }
+    };
+    result & mask
+}
+
+pub(super) fn eval_cmp_bv(cmp: BvCmp, lhs: u64, rhs: u64, width: u8) -> bool {
+    let mask = width_mask(width);
+    let a = lhs & mask;
+    let b = rhs & mask;
+    match cmp {
+        BvCmp::Eq => a == b,
+        BvCmp::Ne => a != b,
+        BvCmp::Ult => a < b,
+        BvCmp::Ule => a <= b,
+        BvCmp::Ugt => a > b,
+        BvCmp::Uge => a >= b,
+        BvCmp::Slt => sign_extend_u64(a, width) < sign_extend_u64(b, width),
+        BvCmp::Sle => sign_extend_u64(a, width) <= sign_extend_u64(b, width),
+        BvCmp::Sgt => sign_extend_u64(a, width) > sign_extend_u64(b, width),
+        BvCmp::Sge => sign_extend_u64(a, width) >= sign_extend_u64(b, width),
+    }
+}
+
 #[inline]
-fn count32(len: usize) -> u32 {
+pub(super) fn count32(len: usize) -> u32 {
     match len32(len) {
         Ok(n) => n,
         Err(e) => e.stop(),
@@ -500,13 +497,7 @@ pub fn verify_lrat_text<'a>(
                 if num_vars.is_some() {
                     return Err(format_in!(alloc, "duplicate DIMACS header"));
                 }
-                let mut it = line.split_ascii_whitespace();
-                let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
-                if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
-                    return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
-                }
-                let nv = parse_u32_tok(v_tok, alloc)?;
-                let nc = parse_u32_tok(c_tok, alloc)?;
+                let (nv, nc) = parse_dimacs_header(line, alloc)?;
                 if nv > i32::MAX.cast_unsigned() {
                     return Err(format_in!(alloc, "CNF num_vars {nv} exceeds i32::MAX"));
                 }
@@ -734,6 +725,17 @@ fn tcb_undo(vals: &mut [i8], trail: &mut Vec<u32>) {
     trail.clear();
 }
 
+fn parse_dimacs_header<'a>(line: &str, alloc: Alloc<'a>) -> Result<(u32, u32), AString<'a>> {
+    let mut it = line.split_ascii_whitespace();
+    let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
+    if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
+        return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
+    }
+    let nv = parse_u32_tok(v_tok, alloc)?;
+    let nc = parse_u32_tok(c_tok, alloc)?;
+    Ok((nv, nc))
+}
+
 fn parse_u32_tok<'a>(tok: Option<&str>, alloc: Alloc<'a>) -> Result<u32, AString<'a>> {
     match tok {
         Some(s) => s.parse::<u32>().map_err(|_| format_in!(alloc, "invalid u32 `{s}`")),
@@ -773,13 +775,7 @@ fn parse_dimacs_clause_count<'a>(cnf_text: &str, alloc: Alloc<'a>) -> Result<u32
             continue;
         }
         if line.starts_with('p') {
-            let mut it = line.split_ascii_whitespace();
-            let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
-            if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
-                return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
-            }
-            let _nv = parse_u32_tok(v_tok, alloc)?;
-            return parse_u32_tok(c_tok, alloc);
+            return parse_dimacs_header(line, alloc).map(|(_, clauses)| clauses);
         }
         return Err(format_in!(alloc, "CNF literals appeared before `p cnf` header"));
     }

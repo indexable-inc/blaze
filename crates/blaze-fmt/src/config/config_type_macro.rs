@@ -22,6 +22,22 @@ macro_rules! config_type {
             $($variant $(($($field),*))?),*
         }
 
+        impl $name {
+            pub(crate) fn parse_variant(s: &str) -> Option<Self> {
+                $(
+                    $crate::config::config_type_macro::config_type_if_unit!(
+                        [$($($field)*)?]
+                        if $crate::config::config_type_macro::config_type_value!(
+                            $variant; $([$($vattr)*])*
+                        ).eq_ignore_ascii_case(s) {
+                            return Some(Self::$variant);
+                        }
+                    );
+                )*
+                None
+            }
+        }
+
         impl ::core::fmt::Display for $name {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 $(
@@ -73,19 +89,16 @@ macro_rules! config_type {
                         what: Refusal::Expected { expected: "a string", found: item.kind() },
                     });
                 };
-                let mut allowed: Vec<&'static str> = Vec::new(); // alloc: the values, for the refusal
+                if let Some(variant) = Self::parse_variant(s) {
+                    return Ok(variant);
+                }
+                let mut allowed = Vec::new(); // alloc: the values, for the refusal
                 $(
                     $crate::config::config_type_macro::config_type_if_unit!(
                         [$($($field)*)?]
-                        {
-                            let value = $crate::config::config_type_macro::config_type_value!(
-                                $variant; $([$($vattr)*])*
-                            );
-                            if value.eq_ignore_ascii_case(s) {
-                                return Ok($name::$variant);
-                            }
-                            allowed.push(value);
-                        }
+                        allowed.push($crate::config::config_type_macro::config_type_value!(
+                            $variant; $([$($vattr)*])*
+                        ));
                     );
                 )*
                 Err(OptionRefusal {
@@ -110,18 +123,9 @@ macro_rules! config_type {
             type Err = &'static str;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                $(
-                    $crate::config::config_type_macro::config_type_if_unit!(
-                        [$($($field)*)?]
-                        if $crate::config::config_type_macro::config_type_value!(
-                            $variant; $([$($vattr)*])*
-                        )
-                        .eq_ignore_ascii_case(s)
-                        {
-                            return Ok($name::$variant);
-                        }
-                    );
-                )*
+                if let Some(variant) = Self::parse_variant(s) {
+                    return Ok(variant);
+                }
                 let mut variants: Vec<&str> = Vec::new();
                 $(
                     $crate::config::config_type_macro::config_type_if_unit!(

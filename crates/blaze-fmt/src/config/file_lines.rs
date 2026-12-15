@@ -98,7 +98,6 @@ impl Range {
         self.lo > self.hi
     }
 
-    #[allow(dead_code)]
     fn contains(self, other: Range) -> bool {
         if other.is_empty() {
             true
@@ -223,12 +222,6 @@ impl FileLines {
         }
     }
 
-    /// Returns `true` if `range` is fully contained in `self`.
-    #[allow(dead_code)]
-    pub(crate) fn contains(&self, range: &LineRange) -> bool {
-        self.file_range_matches(&range.file_name(), |r| r.contains(Range::from(range)))
-    }
-
     /// Returns `true` if any lines in `range` are in `self`.
     pub(crate) fn intersects(&self, range: &LineRange) -> bool {
         self.file_range_matches(&range.file_name(), |r| r.intersects(Range::from(range)))
@@ -236,7 +229,7 @@ impl FileLines {
 
     /// Returns `true` if `line` from `file_name` is in `self`.
     pub(crate) fn contains_line(&self, file_name: &FileName, line: usize) -> bool {
-        self.file_range_matches(file_name, |r| r.lo <= line && r.hi >= line)
+        self.contains_range(file_name, line, line)
     }
 
     /// Returns `true` if all the lines between `lo` and `hi` from `file_name` are in `self`.

@@ -136,118 +136,13 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         &self.hasher
     }
 
-    /// Group `group`'s control word.
-    #[inline]
-    fn word(&self, group: usize) -> Word {
-        debug_assert!(group < self.groups as usize);
-        // SAFETY: `group < groups`: a word of the block, written when it was made.
-        Ctrl::<SLOTS>(unsafe { *self.ctrl.as_ptr().add(group) })
-    }
-
-    #[inline]
-    fn set_word(&mut self, group: usize, word: Word) {
-        debug_assert!(group < self.groups as usize);
-        // SAFETY: as `word`, with `&mut self`.
-        unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
-    }
-
-    /// The first slot of a table of `groups` groups at `ctrl`: past the control words, rounded
-    /// up to the slot's alignment, which is the offset `raw`'s `layout` gives (`Layout::extend`
-    /// pads the words' `groups * 8` bytes to the next layout's alignment).
-    #[inline]
-    fn slots_of(ctrl: NonNull<u64>, groups: usize) -> NonNull<(K, V)> {
-        let offset = (groups * mem::size_of::<u64>()).next_multiple_of(mem::align_of::<(K, V)>());
-        // SAFETY: `offset` is inside the block (or 0 past a dangling pointer for no groups),
-        // where the layout put the slots.
-        unsafe { ctrl.cast::<u8>().add(offset).cast() }
-    }
-
-    #[inline]
-    fn slots(&self) -> NonNull<(K, V)> {
-        Self::slots_of(self.ctrl, self.groups as usize)
-    }
-
-    /// The bare parts, for `raw`'s core.
-    #[inline]
-    fn parts(&self) -> raw::Parts<(K, V)> {
-        raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups as usize }
-    }
-
-    /// Slot `index`'s address.
-    #[inline]
-    fn slot_ptr(&self, index: usize) -> *mut (K, V) {
-        debug_assert!(index < self.groups as usize * SLOTS);
-        // SAFETY: `index` is below the block's `groups * SLOTS` slots.
-        unsafe { self.slots().as_ptr().add(index) }
-    }
-
-    /// The entry in live slot `index`.
-    #[inline]
-    fn slot_entry(&self, index: usize) -> &(K, V) {
-        // SAFETY: the caller's index is a live slot (a probe's or a walk's since the last
-        // change), whose entry is initialized.
-        unsafe { &*self.slot_ptr(index) }
-    }
-
-    /// The live slot of `hash` whose key is `key`.
-    #[inline]
-    fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<usize> {
-        if self.groups == 0 {
-            return None;
-        }
-        find(hash, live_tag(hash), self.groups as usize, |group| self.word(group), |at| {
-            let index = at.index();
-            key.equivalent(&self.slot_entry(index).0).then_some(index)
-        })
-    }
-
-    /// Puts the entry in the empty slot of `hash` that a probe found, with room for it.
-    #[inline]
-    fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
-        debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
-        let index = at.index();
-        // SAFETY: slot `index` is in the block (a probe of this table with no change since)
-        // and EMPTY, holding no entry to overwrite.
-        unsafe { raw::fill(self.parts(), at, hash, entry) };
-        self.items += 1;
-        self.growth_left -= 1;
-        index
-    }
-
-    /// A walk of the live slots now.
-    #[inline]
-    fn live(&self) -> Live {
-        Live::over(self.ctrl, self.groups as usize, self.len())
-    }
-
-    /// Takes the entry out of live slot `index`, leaving its tag as `raw`'s removal does.
-    fn take(&mut self, index: usize) -> (K, V) {
-        let (group, slot) = (index / SLOTS, index % SLOTS);
-        let word = self.word(group);
-        debug_assert!(word.tag_at(slot) != DEAD && word.tag_at(slot) != EMPTY);
+    compact_map_methods!({
         #[cfg(test)]
         let planted = plant::on(plant::FrameMapPlant::RemoveLeavesEmpty);
         #[cfg(not(test))]
         let planted = false;
-        let (mut left, room) = raw::removal(word);
-        if room {
-            self.growth_left += 1;
-        } else if planted {
-            // The planted bug leaves the room count alone, so the table keeps an empty slot
-            // per group and a probe still ends: the bug shows as a lookup that stops short.
-            left = EMPTY;
-        }
-        self.set_word(group, word.with(slot, left));
-        self.items -= 1;
-        // SAFETY: the slot was live and its tag no longer is, so the entry is read once.
-        unsafe { self.slot_ptr(index).read() }
-    }
-
-    /// The entries, in slot order (unspecified: see the module's documentation).
-    #[inline]
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter { live: self.live(), ctrl: self.ctrl, groups: self.groups as usize, slots: self.slots(), marker: PhantomData }
-    }
+        planted
+    });
 
     /// The keys, in slot order.
     #[inline]
@@ -259,18 +154,6 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     #[inline]
     pub fn values(&self) -> impl ExactSizeIterator<Item = &V> + FusedIterator + '_ {
         self.iter().map(|(_, value)| value)
-    }
-
-    /// Keeps the entries `keep` accepts, dropping the rest.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, self.groups as usize) {
-            // SAFETY: `index` is live; the entry is lent alone for the call.
-            let (key, value) = unsafe { &mut *self.slot_ptr(index) };
-            if !keep(key, value) {
-                drop(self.take(index));
-            }
-        }
     }
 
     /// A clone of the map in `arena` (any arena: the copy's lifetime is that arena's). The table
@@ -336,31 +219,6 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
             Err(failure) => arena.fail(failure),
         }
     }
-
-    /// Drops every entry and marks every slot empty, keeping the table.
-    pub fn clear(&mut self) {
-        /// Clears every tag when the drops end, a panicking one too: the entries not yet
-        /// dropped leak, and none is dropped twice.
-        struct Untag<'m, 'a, K, V, S>(&'m mut FrameMap<'a, K, V, S>);
-        impl<K, V, S> Drop for Untag<'_, '_, K, V, S> {
-            fn drop(&mut self) {
-                let groups = self.0.groups as usize;
-                for group in 0..groups {
-                    self.0.set_word(group, Ctrl::<SLOTS>(0));
-                }
-                // `limit` fits a `u32` (the type's invariant).
-                self.0.growth_left = limit(groups) as u32;
-            }
-        }
-        let mut live = self.live();
-        self.items = 0;
-        let (ctrl, groups) = (self.ctrl, self.groups as usize);
-        let _untag = Untag(self);
-        while let Some(index) = live.next_in(ctrl, groups) {
-            // SAFETY: `index` was live before this clear, and is dropped once.
-            unsafe { Self::slots_of(ctrl, groups).as_ptr().add(index).drop_in_place() };
-        }
-    }
 }
 
 impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
@@ -385,12 +243,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         }
     }
 
-    /// `key`'s hash under the map's hasher.
-    #[inline]
-    fn hash_of(&self, key: &K) -> u64 {
-        // Named, as `S` may be `KeyHash` of a borrowed form too.
-        <S as KeyHash<K>>::hash_key(&self.hasher, key)
-    }
+    compact_lookup!();
 
     /// Room for `additional` more entries without making the table again; a refusal leaves
     /// the map as it was.
@@ -422,7 +275,8 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
             return Err(overflow);
         };
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
-        debug_assert_eq!(slots, Self::slots_of(ctrl, groups), "the slots' offset is `raw::layout`'s");
+        // SAFETY: this block was just allocated for these groups of pairs.
+        debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
         // SAFETY: `self.parts()` is the map's table with `self.len()` live; the fresh block was
         // just made by `allocate` for `groups` groups (words empty, `limit(groups) >= capacity
         // > len`), apart from the map's; the map takes it below only once every entry moved.
@@ -441,10 +295,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// key back.
     fn slot_for(&mut self, arena: &Arena<'a>, hash: u64, key: &K) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
         if self.growth_left > 0 {
-            return Ok(find_or_vacant(hash, live_tag(hash), self.groups as usize, |group| self.word(group), |at| {
-                let index = at.index();
-                key.equivalent(&self.slot_entry(index).0).then_some(index)
-            }));
+            return Ok(self.probe(hash, key));
         }
         if let Some(index) = self.find(hash, key) {
             return Ok(Ok(index));
@@ -458,11 +309,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     pub fn try_insert(&mut self, arena: &Arena<'a>, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>> {
         let hash = self.hash_of(&key);
         match self.slot_for(arena, hash, &key) {
-            Ok(Ok(index)) => {
-                // SAFETY: `index` is live, lent alone.
-                let held = unsafe { &mut (*self.slot_ptr(index)).1 };
-                Ok(Some(mem::replace(held, value)))
-            }
+            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.slot_entry_mut(index).1, value))),
             Ok(Err(at)) => {
                 self.put(at, hash, (key, value));
                 Ok(None)
@@ -520,8 +367,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
             Ok(Err(at)) => self.put(at, hash, (key, make())),
             Err(why) => return Err(Refused { value: key, why }),
         };
-        // SAFETY: `index` is live, lent with `&mut self`.
-        Ok(unsafe { &mut (*self.slot_ptr(index)).1 })
+        Ok(&mut self.slot_entry_mut(index).1)
     }
 
     /// [`FrameMap::try_get_or_insert_with`], panicking with the refusal, naming the arena.
@@ -563,36 +409,6 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         }
     }
 
-    /// The live slot of `key`.
-    #[inline]
-    fn find_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<usize>
-    where
-        S: KeyHash<Q>,
-    {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        self.find(hash, key)
-    }
-
-    /// `key`'s value.
-    #[inline]
-    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
-    where
-        S: KeyHash<Q>,
-    {
-        self.find_key(key).map(|index| &self.slot_entry(index).1)
-    }
-
-    /// `key`'s value, to change.
-    #[inline]
-    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        S: KeyHash<Q>,
-    {
-        let index = self.find_key(key)?;
-        // SAFETY: `index` is live, lent with `&mut self`.
-        Some(unsafe { &mut (*self.slot_ptr(index)).1 })
-    }
-
     /// The key held equal to `key`, and its value.
     #[inline]
     pub fn get_key_value<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<(&K, &V)>
@@ -603,14 +419,6 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
             let (key, value) = self.slot_entry(index);
             (key, value)
         })
-    }
-
-    #[inline]
-    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.find_key(key).is_some()
     }
 
     /// Takes `key`'s entry out, giving its value.
@@ -746,15 +554,13 @@ impl<'m, 'a, K, V, S> OccupiedFrameEntry<'m, 'a, K, V, S> {
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut V {
-        // SAFETY: `index` is live (the probe's, the map unchanged since), lent with `&mut self`.
-        unsafe { &mut (*self.map.slot_ptr(self.index)).1 }
+        &mut self.map.slot_entry_mut(self.index).1
     }
 
     /// The value, lent for as long as the map was.
     #[inline]
     pub fn into_mut(self) -> &'m mut V {
-        // SAFETY: as `get_mut`, for the map's borrow `'m`, which this entry gives up.
-        unsafe { &mut (*self.map.slot_ptr(self.index)).1 }
+        &mut self.map.slot_entry_mut(self.index).1
     }
 
     /// `value` in place of the held value, which it gives back.
@@ -826,14 +632,9 @@ impl<K, V, S: Default> Default for FrameMap<'_, K, V, S> {
 // the entries the drop reads.
 unsafe impl<'a, #[may_dangle] K, #[may_dangle] V, S> Drop for FrameMap<'a, K, V, S> {
     fn drop(&mut self) {
-        if mem::needs_drop::<(K, V)>() && self.items != 0 {
-            let mut live = self.live();
-            self.items = 0;
-            while let Some(index) = live.next_in(self.ctrl, self.groups as usize) {
-                // SAFETY: `index` was live, and is dropped once.
-                unsafe { self.slot_ptr(index).drop_in_place() };
-            }
-        }
+        let items = crate::cap::u32_usize(mem::replace(&mut self.items, 0));
+        // SAFETY: the map owns the live entries and the arena outlives this drop.
+        unsafe { crate::cap::drop_live_entries::<K, V>(self.ctrl, self.groups_usize(), items) };
     }
 }
 
@@ -873,26 +674,7 @@ unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
 // SAFETY: as above.
 unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
-impl<'r, K, V> Iterator for Iter<'r, K, V> {
-    type Item = (&'r K, &'r V);
-
-    #[inline]
-    fn next(&mut self) -> Option<(&'r K, &'r V)> {
-        let index = self.live.next_in(self.ctrl, self.groups)?;
-        // SAFETY: `index` is live in the table this walk was made of, lent for `'r`.
-        let (key, value) = unsafe { &*self.slots.as_ptr().add(index) };
-        Some((key, value))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.live.left();
-        (left, Some(left))
-    }
-}
-
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
+compact_iter!();
 
 /// A hash set of `K` in the arena borrowed for `'a`, hashed by `S`: a [`FrameMap`] of `K` to
 /// `()`, 24 bytes with a zero-sized hasher.

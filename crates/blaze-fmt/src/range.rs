@@ -32,49 +32,23 @@ pub(crate) fn rewrite_range(
     rhs: Option<&ast::Expr>,
     delim: &str,
 ) -> RewriteResult {
-    let default_sp_delim = |lhs: Option<&ast::Expr>, rhs: Option<&ast::Expr>| {
-        let space_if = |b: bool| if b { " " } else { "" };
-
-        format!(
-            "{}{}{}",
-            lhs.map_or("", |lhs| space_if(needs_space_before_range(context, lhs))),
-            delim,
-            rhs.map_or("", |rhs| space_if(needs_space_after_range(rhs))),
-        )
-    };
+    let spaced = (lhs.is_some() || rhs.is_some()) && context.config.spaces_around_ranges();
+    let before = lhs.is_some_and(|expr| spaced || needs_space_before_range(context, expr));
+    let after = rhs.is_some_and(|expr| spaced || needs_space_after_range(expr));
+    let space = |needed| if needed { " " } else { "" };
+    let sp_delim = format!("{}{delim}{}", space(before), space(after));
 
     match (lhs, rhs) {
-        (Some(lhs), Some(rhs)) => {
-            let sp_delim = if context.config.spaces_around_ranges() {
-                format!(" {delim} ")
-            } else {
-                default_sp_delim(Some(lhs), Some(rhs))
-            };
-            rewrite_pair(
-                lhs,
-                rhs,
-                PairParts::infix(&sp_delim),
-                context,
-                shape,
-                context.config.binop_separator(),
-            )
-        }
-        (None, Some(rhs)) => {
-            let sp_delim = if context.config.spaces_around_ranges() {
-                format!("{delim} ")
-            } else {
-                default_sp_delim(None, Some(rhs))
-            };
-            rewrite_unary_prefix(context, &sp_delim, rhs, shape)
-        }
-        (Some(lhs), None) => {
-            let sp_delim = if context.config.spaces_around_ranges() {
-                format!(" {delim}")
-            } else {
-                default_sp_delim(Some(lhs), None)
-            };
-            rewrite_unary_suffix(context, &sp_delim, lhs, shape)
-        }
-        (None, None) => Ok(delim.to_owned()),
+        (Some(lhs), Some(rhs)) => rewrite_pair(
+            lhs,
+            rhs,
+            PairParts::infix(&sp_delim),
+            context,
+            shape,
+            context.config.binop_separator(),
+        ),
+        (None, Some(rhs)) => rewrite_unary_prefix(context, &sp_delim, rhs, shape),
+        (Some(lhs), None) => rewrite_unary_suffix(context, &sp_delim, lhs, shape),
+        (None, None) => Ok(sp_delim),
     }
 }

@@ -47,19 +47,20 @@ impl QuerySpec {
     }
 
     /// Require entities matching `id` (component, tag, exact pair, wildcard pair, or `Any` pair).
-    pub fn with(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError>
+    pub fn with(#[blaze::consumes] self, id: Id) -> Result<Self, EcsError>
     using alloc: Alloc<'_> {
-        if let Err(r) = self.terms.try_push(QueryTerm::With(id)) {
-            self.free();
-            return Err(EcsError::Alloc(r.why));
-        }
-        Ok(self)
+        self.push_term(QueryTerm::With(id))
     }
 
     /// Exclude entities matching `id`.
-    pub fn without(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError>
+    pub fn without(#[blaze::consumes] self, id: Id) -> Result<Self, EcsError>
     using alloc: Alloc<'_> {
-        if let Err(r) = self.terms.try_push(QueryTerm::Without(id)) {
+        self.push_term(QueryTerm::Without(id))
+    }
+
+    fn push_term(#[blaze::consumes] mut self, term: QueryTerm) -> Result<Self, EcsError>
+    using alloc: Alloc<'_> {
+        if let Err(r) = self.terms.try_push(term) {
             self.free();
             return Err(EcsError::Alloc(r.why));
         }
@@ -213,21 +214,13 @@ impl QuerySpec {
         if !self.include_prefabs && table.has_id(Id::Tag(prefab_tag)) {
             return false;
         }
-        for &term in self.terms.as_slice() {
-            match term {
-                QueryTerm::With(pattern) => {
-                    if !table.matches_id_pattern_with_any(pattern, wildcard, any) {
-                        return false;
-                    }
-                }
-                QueryTerm::Without(pattern) => {
-                    if table.matches_id_pattern_with_any(pattern, wildcard, any) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.terms().iter().all(|&term| {
+            let (pattern, required) = match term {
+                QueryTerm::With(pattern) => (pattern, true),
+                QueryTerm::Without(pattern) => (pattern, false),
+            };
+            table.matches_id_pattern_with_any(pattern, wildcard, any) == required
+        })
     }
 
     /// Consume and extract the inner terms vector (for constructing a `Monitor`).
@@ -238,41 +231,10 @@ impl QuerySpec {
         (terms, include_prefabs)
     }
 
-    /// Free the backing term buffer via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        let Self { terms, .. } = self;
-        terms.free();
-    }
+    free_with_alloc!('_, "Free the backing term buffer via `using alloc: Alloc<'_>`.");
 }
 
-impl<'a> DropWith<Alloc<'a>> for QuerySpec {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { terms, .. } = self;
-        terms.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for QuerySpec {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { terms, .. } = self;
-        terms.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for QuerySpec {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { terms, .. } = self;
-        terms.drop_with(cx);
-    }
-}
+drop_fields!(['a] QuerySpec { terms });
 
 /// Incrementally cached archetype query (zero stored allocator bytes).
 #[blaze::linear]
@@ -331,45 +293,10 @@ impl CachedQuery {
         Ok(scanned)
     }
 
-    /// Free backing buffers via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        let Self { spec, matched_tables, .. } = self;
-        spec.free();
-        matched_tables.free();
-    }
+    free_with_alloc!('_, "Free backing buffers via `using alloc: Alloc<'_>`.");
 }
 
-impl<'a> DropWith<Alloc<'a>> for CachedQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { spec, matched_tables, .. } = self;
-        spec.drop_with(cx);
-        matched_tables.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for CachedQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { spec, matched_tables, .. } = self;
-        spec.drop_with(cx);
-        matched_tables.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for CachedQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { spec, matched_tables, .. } = self;
-        spec.drop_with(cx);
-        matched_tables.drop_with(cx);
-    }
-}
+drop_fields!(['a] CachedQuery { spec, matched_tables });
 
 /// One deterministic group partition emitted by Flecs 4.2 `group_by` queries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -396,42 +323,7 @@ impl GroupedEntities {
         self.entities.as_slice().get(group.start..group.end).unwrap_or(&[])
     }
 
-    /// Free all backing buffers via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        let Self { groups, entities } = self;
-        groups.free();
-        entities.free();
-    }
+    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
 }
 
-impl<'a> DropWith<Alloc<'a>> for GroupedEntities {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { groups, entities } = self;
-        groups.drop_with(cx);
-        entities.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for GroupedEntities {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { groups, entities } = self;
-        groups.drop_with(cx);
-        entities.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for GroupedEntities {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { groups, entities } = self;
-        groups.drop_with(cx);
-        entities.drop_with(cx);
-    }
-}
+drop_fields!(['a] GroupedEntities { groups, entities });

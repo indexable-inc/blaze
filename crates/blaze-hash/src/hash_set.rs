@@ -14,10 +14,11 @@ use blaze_own::AllocFailure;
 
 use crate::{
     Equivalent, KeyHash,
-    hash_map::{self, Entry, Map, MapOpts},
+    hash_map::{self, Map, MapOpts},
 };
 
 /// A set on the hasher `S`, in the allocator `A`, hashed through [`KeyHash`] as [`Map`] is.
+#[derive(Clone)]
 pub struct Set<T, S, A: Allocator>(Map<T, (), S, A>);
 
 /// What a [`Set`] is made from ([`Set::new`], rule 83 options-struct), as [`MapOpts`] for a
@@ -152,8 +153,7 @@ impl<T: Eq, S: KeyHash<T> + Default, A: Allocator> Set<T, S, A> {
     #[inline]
     pub fn from_iter_in<I: IntoIterator<Item = T>>(iter: I, alloc: A) -> Self {
         let iter = iter.into_iter();
-        let capacity = Some(iter.size_hint().0);
-        let mut set = Set::new(SetOpts { hasher: S::default(), alloc, capacity });
+        let mut set = Self::with_capacity_in(iter.size_hint().0, alloc);
         set.extend(iter);
         set
     }
@@ -183,19 +183,13 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     /// Adds `value`: whether it was not held (a held equal element is kept).
     #[inline]
     pub fn insert(&mut self, value: T) -> bool {
-        match self.0.entry(value) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(());
-                true
-            }
-        }
+        self.0.insert(value, ()).is_none()
     }
 
     /// Adds `value`, putting it in place of an equal element held, which it returns.
     #[inline]
     pub fn replace(&mut self, value: T) -> Option<T> {
-        let old = self.0.remove_entry(&value).map(|(it, ())| it);
+        let old = self.take(&value);
         self.0.insert(value, ());
         old
     }
@@ -236,8 +230,8 @@ impl<T: Eq, S: KeyHash<T>, A: Allocator> Set<T, S, A> {
     where
         S: KeyHash<Q>,
     {
-        match self.0.try_slot_or_insert_with(value, |value| (make(value), ())) {
-            Ok(index) => &self.0.table.get(index).0,
+        match self.try_get_or_insert_with(value, make) {
+            Ok(held) => held,
             Err(failure) => crate::raw::fail(failure),
         }
     }
@@ -457,59 +451,42 @@ pub struct Difference<'a, T, S, A: Allocator> {
     other: &'a Set<T, S, A>,
 }
 
-impl<T, S, A: Allocator> Clone for Difference<'_, T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Difference { walk: self.walk.clone(), other: self.other }
-    }
-}
-
-impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Difference<'a, T, S, A> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        let other = self.other;
-        self.walk.find(|it| !other.contains(*it))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.walk.size_hint().1)
-    }
-}
-
-impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Difference<'_, T, S, A> {}
-
 /// The elements of both sets: [`Set::intersection`].
 pub struct Intersection<'a, T, S, A: Allocator> {
     walk: Iter<'a, T>,
     other: &'a Set<T, S, A>,
 }
 
-impl<T, S, A: Allocator> Clone for Intersection<'_, T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Intersection { walk: self.walk.clone(), other: self.other }
-    }
+macro_rules! filter_set {
+    ($name:ident, $present:literal) => {
+        impl<T, S, A: Allocator> Clone for $name<'_, T, S, A> {
+            #[inline]
+            fn clone(&self) -> Self {
+                Self { walk: self.walk.clone(), other: self.other }
+            }
+        }
+
+        impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for $name<'a, T, S, A> {
+            type Item = &'a T;
+
+            #[inline]
+            fn next(&mut self) -> Option<&'a T> {
+                let other = self.other;
+                self.walk.find(|it| other.contains(*it) == $present)
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (0, self.walk.size_hint().1)
+            }
+        }
+
+        impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for $name<'_, T, S, A> {}
+    };
 }
 
-impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Intersection<'a, T, S, A> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a T> {
-        let other = self.other;
-        self.walk.find(|it| other.contains(*it))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.walk.size_hint().1)
-    }
-}
-
-impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Intersection<'_, T, S, A> {}
+filter_set!(Difference, false);
+filter_set!(Intersection, true);
 
 /// The elements of either set, each once: [`Set::union`].
 pub struct Union<'a, T, S, A: Allocator> {
@@ -581,13 +558,6 @@ impl<T, S: Default, A: Allocator + Default> Default for Set<T, S, A> {
     #[inline]
     fn default() -> Self {
         Set::new_in(A::default())
-    }
-}
-
-impl<T: Clone, S: Clone, A: Allocator + Clone> Clone for Set<T, S, A> {
-    #[inline]
-    fn clone(&self) -> Self {
-        Set(self.0.clone())
     }
 }
 

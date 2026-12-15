@@ -1377,55 +1377,32 @@ pub(crate) fn parse_where_clause(stream: &TokenStream<'_>, i: &mut usize, end: u
     Some(preds)
 }
 
-fn parse_named_fields(stream: &TokenStream<'_>, open_brace: usize) -> Option<Vec<ParsedField>> {
-    let close = stream.close_of(open_brace)?;
+fn parse_fields(stream: &TokenStream<'_>, open: usize, close: usize, shape: FieldsShape) -> Option<Vec<ParsedField>> {
     let mut fields = Vec::new();
-    let mut p = open_brace + 1;
+    let mut p = open + 1;
     while p < close {
         let attrs = parse_attrs(stream, &mut p, close)?;
         if p >= close {
             return None;
         }
-        let _vis = parse_visibility(stream, &mut p, close);
-        if p >= close || !is_any_ident(stream, p) {
-            return None;
-        }
-        let name = render_tokens(stream, p, p + 1);
-        p += 1;
-        if p >= close || !is_punct(stream, p, ':') {
-            return None;
-        }
-        p += 1;
+        parse_visibility(stream, &mut p, close);
+        let name = if shape == FieldsShape::Named {
+            if p + 1 >= close || !is_any_ident(stream, p) || !is_punct(stream, p + 1, ':') {
+                return None;
+            }
+            p += 2;
+            Some(render_tokens(stream, p - 2, p - 1))
+        } else {
+            None
+        };
         let comma = find_top_level(stream, p, close, &[',']);
-        // Strip field default `= expr` if present (RFC 3681).
-        let eq = find_top_level(stream, p, comma, &['=']);
-        let ty_end = eq.min(comma);
+        // Only named fields may have a default `= expr` (RFC 3681).
+        let ty_end = if name.is_some() { find_top_level(stream, p, comma, &['=']).min(comma) } else { comma };
         let ty = render_tokens(stream, p, ty_end);
         if ty.is_empty() {
             return None;
         }
-        fields.push(ParsedField { attrs, name: Some(name), ty, ty_range: (p, ty_end) });
-        p = if comma < close { comma + 1 } else { close };
-    }
-    Some(fields)
-}
-
-fn parse_tuple_fields(stream: &TokenStream<'_>, open_paren: usize) -> Option<Vec<ParsedField>> {
-    let close = stream.close_of(open_paren)?;
-    let mut fields = Vec::new();
-    let mut p = open_paren + 1;
-    while p < close {
-        let attrs = parse_attrs(stream, &mut p, close)?;
-        if p >= close {
-            return None;
-        }
-        let _vis = parse_visibility(stream, &mut p, close);
-        let comma = find_top_level(stream, p, close, &[',']);
-        let ty = render_tokens(stream, p, comma);
-        if ty.is_empty() {
-            return None;
-        }
-        fields.push(ParsedField { attrs, name: None, ty, ty_range: (p, comma) });
+        fields.push(ParsedField { attrs, name, ty, ty_range: (p, ty_end) });
         p = if comma < close { comma + 1 } else { close };
     }
     Some(fields)
@@ -1460,80 +1437,33 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
 
     let generics = parse_generics(stream, &mut i, end)?;
 
-    match kind {
+    // A tuple struct declares its fields before the where clause.
+    let tuple = if kind == AdtKind::Struct && i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Paren)) {
+        let close = stream.close_of(i)?;
+        let fields = parse_fields(stream, i, close, FieldsShape::Tuple)?;
+        i = close + 1;
+        Some(fields)
+    } else {
+        None
+    };
+    let where_predicates = parse_where_clause(stream, &mut i, end)?;
+    let variants = match kind {
         AdtKind::Struct => {
-            // Tuple struct: `struct Foo<T>(...) where ...;`
-            if i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Paren)) {
-                let open_p = i;
-                let close_p = stream.close_of(open_p)?;
-                let fields = parse_tuple_fields(stream, open_p)?;
-                i = close_p + 1;
-                let where_predicates = parse_where_clause(stream, &mut i, end)?;
-                if i + 1 != end || !is_punct(stream, i, ';') {
-                    return None;
+            let (shape, fields) = if i + 1 == end && is_punct(stream, i, ';') {
+                match tuple {
+                    Some(fields) => (FieldsShape::Tuple, fields),
+                    None => (FieldsShape::Unit, Vec::new()),
                 }
-                let variant = ParsedVariant {
-                    attrs: Vec::new(),
-                    name: name.clone(),
-                    shape: FieldsShape::Tuple,
-                    fields,
-                    discriminant: None,
-                };
-                return Some(ParsedAdt {
-                    attrs,
-                    vis,
-                    kind,
-                    name,
-                    generics,
-                    where_predicates,
-                    variants: vec![variant],
-                });
-            }
-            let where_predicates = parse_where_clause(stream, &mut i, end)?;
-            if i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Brace)) {
-                if stream.close_of(i)? + 1 != end {
-                    return None;
-                }
-                let fields = parse_named_fields(stream, i)?;
-                let variant = ParsedVariant {
-                    attrs: Vec::new(),
-                    name: name.clone(),
-                    shape: FieldsShape::Named,
-                    fields,
-                    discriminant: None,
-                };
-                Some(ParsedAdt {
-                    attrs,
-                    vis,
-                    kind,
-                    name,
-                    generics,
-                    where_predicates,
-                    variants: vec![variant],
-                })
-            } else if i + 1 == end && is_punct(stream, i, ';') {
-                let variant = ParsedVariant {
-                    attrs: Vec::new(),
-                    name: name.clone(),
-                    shape: FieldsShape::Unit,
-                    fields: Vec::new(),
-                    discriminant: None,
-                };
-                Some(ParsedAdt {
-                    attrs,
-                    vis,
-                    kind,
-                    name,
-                    generics,
-                    where_predicates,
-                    variants: vec![variant],
-                })
+            } else if tuple.is_none() && i < end && matches!(tokens[i].kind, TokenKind::Open(Delim::Brace))
+                && stream.close_of(i)? + 1 == end
+            {
+                (FieldsShape::Named, parse_fields(stream, i, end - 1, FieldsShape::Named)?)
             } else {
-                None
-            }
+                return None;
+            };
+            vec![ParsedVariant { attrs: Vec::new(), name: name.clone(), shape, fields, discriminant: None }]
         }
         AdtKind::Enum => {
-            let where_predicates = parse_where_clause(stream, &mut i, end)?;
             if i >= end || !matches!(tokens[i].kind, TokenKind::Open(Delim::Brace)) {
                 return None;
             }
@@ -1554,20 +1484,18 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 }
                 let v_name = render_tokens(stream, p, p + 1);
                 p += 1;
-                let (shape, fields) = if p < close
-                    && matches!(tokens[p].kind, TokenKind::Open(Delim::Brace))
-                {
-                    let c = stream.close_of(p)?;
-                    let fs = parse_named_fields(stream, p)?;
-                    p = c + 1;
-                    (FieldsShape::Named, fs)
-                } else if p < close && matches!(tokens[p].kind, TokenKind::Open(Delim::Paren)) {
-                    let c = stream.close_of(p)?;
-                    let fs = parse_tuple_fields(stream, p)?;
-                    p = c + 1;
-                    (FieldsShape::Tuple, fs)
+                let shape = match tokens.get(p).map(|token| token.kind) {
+                    Some(TokenKind::Open(Delim::Brace)) if p < close => FieldsShape::Named,
+                    Some(TokenKind::Open(Delim::Paren)) if p < close => FieldsShape::Tuple,
+                    _ => FieldsShape::Unit,
+                };
+                let fields = if shape == FieldsShape::Unit {
+                    Vec::new()
                 } else {
-                    (FieldsShape::Unit, Vec::new())
+                    let c = stream.close_of(p)?;
+                    let fields = parse_fields(stream, p, c, shape)?;
+                    p = c + 1;
+                    fields
                 };
                 let (discriminant, comma) = if is_punct(stream, p, '=') && p + 1 < close {
                     let alloc = stream.allocator();
@@ -1583,17 +1511,10 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 p = if comma < close { comma + 1 } else { close };
                 variants.push(ParsedVariant { attrs: v_attrs, name: v_name, shape, fields, discriminant });
             }
-            Some(ParsedAdt {
-                attrs,
-                vis,
-                kind,
-                name,
-                generics,
-                where_predicates,
-                variants,
-            })
+            variants
         }
-    }
+    };
+    Some(ParsedAdt { attrs, vis, kind, name, generics, where_predicates, variants })
 }
 
 // =================================================================================================
@@ -2824,6 +2745,108 @@ fn serde_next_element(sp: &str, ty_g: &str, variant: usize, field: usize, attrs:
     }
 }
 
+enum SerdeIdentifier {
+    Field { deny_unknown: bool },
+    Variant,
+}
+
+// Serde numbers only active members. Each wire name and its aliases refer to the
+// same original index, including when a skipped field leaves a gap.
+fn emit_serde_identifier(
+    out: &mut String,
+    sp: &str,
+    kind: SerdeIdentifier,
+    active: &[(usize, Cow<'_, str>)],
+    attrs: &[SerdeFieldAttrs],
+) {
+    let (noun, prefix, list, ignore) = match kind {
+        SerdeIdentifier::Field { deny_unknown } => ("field", "Field", "__FIELDS", !deny_unknown),
+        SerdeIdentifier::Variant => ("variant", "Variant", "__VARIANTS", false),
+    };
+    let names: Vec<String> = active.iter().flat_map(|(idx, wire)| {
+        core::iter::once(wire.as_ref()).chain(attrs[*idx].aliases.iter().map(String::as_str)).map(quote_str)
+    }).collect();
+    let emit_names = |out: &mut String| {
+        let _ = writeln!(out, "        const {list}: &'static [&'static str] = &[{}];", names.join(", "));
+    };
+    if matches!(kind, SerdeIdentifier::Variant) {
+        emit_names(out);
+    }
+    let _ = writeln!(out, "        enum __Field {{");
+    for (idx, _) in active {
+        let _ = writeln!(out, "            {prefix}{idx},");
+    }
+    if ignore {
+        let _ = writeln!(out, "            Ignore,");
+    }
+    let _ = writeln!(out, "        }}");
+    if matches!(kind, SerdeIdentifier::Field { .. }) {
+        emit_names(out);
+    }
+    // __Field Deserialize
+    let _ = writeln!(
+        out,
+        "        impl<'de> {sp}::Deserialize<'de> for __Field {{ fn deserialize<__D>(__d: __D) -> ::core::result::Result<Self, __D::Error> where __D: {sp}::Deserializer<'de> {{"
+    );
+    let _ = writeln!(out, "            struct __FieldVisitor;");
+    let _ = writeln!(
+        out,
+        "            impl<'de> {sp}::de::Visitor<'de> for __FieldVisitor {{ type Value = __Field; fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, \"{noun} identifier\") }}"
+    );
+    let _ = writeln!(
+        out,
+        "                fn visit_u64<__E>(self, __v: u64) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
+    );
+    for (seq_idx, &(idx, _)) in active.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::{prefix}{idx}),"
+        );
+    }
+    if !ignore {
+        let _ = writeln!(
+            out,
+            "                    _ => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Unsigned(__v), &{})),",
+            quote_str(&format!("{noun} index 0 <= i < {}", active.len()))
+        );
+    } else {
+        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
+    }
+    let _ = writeln!(out, "                }} }}");
+    for (method, ty, bytes) in [("visit_str", "&str", false), ("visit_bytes", "&[u8]", true)] {
+        let _ = writeln!(
+            out,
+            "                fn {method}<__E>(self, __v: {ty}) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
+        );
+        let quote: fn(&str) -> String = if bytes { quote_bytes } else { quote_str };
+        for (idx, wire) in active {
+            let names = core::iter::once(wire.as_ref()).chain(attrs[*idx].aliases.iter().map(String::as_str));
+            let _ = writeln!(
+                out,
+                "                    {} => ::core::result::Result::Ok(__Field::{prefix}{idx}),",
+                names.map(quote).collect::<Vec<_>>().join(" | ")
+            );
+        }
+        if ignore {
+            let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
+        } else if bytes {
+            let _ = writeln!(
+                out,
+                "                    _ => match ::core::str::from_utf8(__v) {{ ::core::result::Result::Ok(__s) => ::core::result::Result::Err({sp}::de::Error::unknown_{noun}(__s, {list})), ::core::result::Result::Err(_) => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Bytes(__v), &self)) }},"
+            );
+        } else {
+            let _ = writeln!(out, "                    _ => ::core::result::Result::Err({sp}::de::Error::unknown_{noun}(__v, {list})),");
+        }
+        let _ = writeln!(out, "                }} }}");
+    }
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(
+        out,
+        "            {sp}::Deserializer::deserialize_identifier(__d, __FieldVisitor)"
+    );
+    let _ = writeln!(out, "        }} }}");
+}
+
 fn gen_serde_struct_visitor(
     out: &mut String,
     adt: &ParsedAdt,
@@ -2840,7 +2863,7 @@ fn gen_serde_struct_visitor(
     let name = &adt.name;
     let vi = variant_index.unwrap_or(0);
     let ctor = if variant_index.is_some() { format!("{name}::{}", v.name) } else { name.clone() };
-    let active: Vec<(usize, &str, Cow<'_, str>)> = (0..v.fields.len())
+    let active: Vec<(usize, Cow<'_, str>)> = (0..v.fields.len())
         .filter(|&i| !fs[i].skip_deserializing)
         .map(|i| {
             let raw = v.fields[i].name.as_deref().unwrap_or("");
@@ -2848,107 +2871,12 @@ fn gen_serde_struct_visitor(
                 Some(r) => Cow::Borrowed(r),
                 None => Cow::Owned(serde_field_name(cattrs.rename_all, raw)),
             };
-            (i, raw, wire)
+            (i, wire)
         })
         .collect();
 
-    // Field enum
-    let _ = writeln!(out, "        enum __Field {{");
-    for (idx, _, _) in &active {
-        let _ = writeln!(out, "            Field{idx},");
-    }
-    if !cattrs.deny_unknown_fields {
-        let _ = writeln!(out, "            Ignore,");
-    }
-    let _ = writeln!(out, "        }}");
-
-    let field_names_list: Vec<String> = active.iter().flat_map(|(i, _, w)| {
-        core::iter::once(w.as_ref()).chain(fs[*i].aliases.iter().map(String::as_str)).map(quote_str)
-    }).collect();
-    let _ = writeln!(
-        out,
-        "        const __FIELDS: &'static [&'static str] = &[{}];",
-        field_names_list.join(", ")
-    );
-
-    // __Field Deserialize
-    let _ = writeln!(
-        out,
-        "        impl<'de> {sp}::Deserialize<'de> for __Field {{ fn deserialize<__D>(__d: __D) -> ::core::result::Result<Self, __D::Error> where __D: {sp}::Deserializer<'de> {{"
-    );
-    let _ = writeln!(out, "            struct __FieldVisitor;");
-    let _ = writeln!(
-        out,
-        "            impl<'de> {sp}::de::Visitor<'de> for __FieldVisitor {{ type Value = __Field; fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, \"field identifier\") }}"
-    );
-    let _ = writeln!(
-        out,
-        "                fn visit_u64<__E>(self, __v: u64) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
-    );
-    for (seq_idx, &(idx, _, _)) in active.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::Field{idx}),"
-        );
-    }
-    if cattrs.deny_unknown_fields {
-        let _ = writeln!(
-            out,
-            "                    _ => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Unsigned(__v), &{})),",
-            quote_str(&format!("field index 0 <= i < {}", active.len()))
-        );
-    } else {
-        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
-    }
-    let _ = writeln!(out, "                }} }}");
-    let _ = writeln!(
-        out,
-        "                fn visit_str<__E>(self, __v: &str) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
-    );
-    for (idx, _, wire) in &active {
-        let names = core::iter::once(wire.as_ref()).chain(fs[*idx].aliases.iter().map(String::as_str));
-        let _ = writeln!(
-            out,
-            "                    {} => ::core::result::Result::Ok(__Field::Field{idx}),",
-            names.map(quote_str).collect::<Vec<_>>().join(" | ")
-        );
-    }
-    if cattrs.deny_unknown_fields {
-        let _ = writeln!(
-            out,
-            "                    _ => ::core::result::Result::Err({sp}::de::Error::unknown_field(__v, __FIELDS)),"
-        );
-    } else {
-        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
-    }
-    let _ = writeln!(out, "                }} }}");
-    let _ = writeln!(
-        out,
-        "                fn visit_bytes<__E>(self, __v: &[u8]) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
-    );
-    for (idx, _, wire) in &active {
-        let names = core::iter::once(wire.as_ref()).chain(fs[*idx].aliases.iter().map(String::as_str));
-        let _ = writeln!(
-            out,
-            "                    {} => ::core::result::Result::Ok(__Field::Field{idx}),",
-            names.map(quote_bytes).collect::<Vec<_>>().join(" | ")
-        );
-    }
-    if cattrs.deny_unknown_fields {
-        let _ = writeln!(
-            out,
-            "                    _ => match ::core::str::from_utf8(__v) {{ ::core::result::Result::Ok(__s) => ::core::result::Result::Err({sp}::de::Error::unknown_field(__s, __FIELDS)), ::core::result::Result::Err(_) => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Bytes(__v), &self)) }},"
-        );
-    } else {
-        let _ = writeln!(out, "                    _ => ::core::result::Result::Ok(__Field::Ignore),");
-    }
-    let _ = writeln!(out, "                }} }}");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(
-        out,
-        "            {sp}::Deserializer::deserialize_identifier(__d, __FieldVisitor)"
-    );
-    let _ = writeln!(out, "        }} }}");
+    let identifier = SerdeIdentifier::Field { deny_unknown: cattrs.deny_unknown_fields };
+    emit_serde_identifier(out, sp, identifier, &active, fs);
 
     // Struct Visitor
     let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
@@ -3020,7 +2948,7 @@ fn gen_serde_struct_visitor(
         out,
         "            fn visit_map<__A>(self, mut __map: __A) -> ::core::result::Result<Self::Value, __A::Error> where __A: {sp}::de::MapAccess<'de> {{"
     );
-    for (idx, _, _) in &active {
+    for (idx, _) in &active {
         let _ = writeln!(
             out,
             "                let mut __f{idx}: ::core::option::Option<{}> = ::core::option::Option::None;",
@@ -3032,7 +2960,7 @@ fn gen_serde_struct_visitor(
         "                while let ::core::option::Option::Some(__key) = {sp}::de::MapAccess::next_key::<__Field>(&mut __map)? {{"
     );
     let _ = writeln!(out, "                    match __key {{");
-    for (idx, _, wire) in &active {
+    for (idx, wire) in &active {
         let value = if fs[*idx].deserialize_with.is_some() {
             format!("{sp}::de::MapAccess::next_value::<__BlazeDeserialize{vi}Field{idx}{ty_g}>(&mut __map)?.0")
         } else {
@@ -3173,36 +3101,20 @@ fn emit_serde_missing_field_helper(out: &mut impl core::fmt::Write, sp: &str) {
         out,
         "    fn deserialize_option<__W>(self, __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::de::Visitor::visit_none(__v) }}"
     );
-    for m in FORWARD_UNARY {
+    let extra_args = [
+        ("deserialize_unit_struct", "_: &'static str, "),
+        ("deserialize_newtype_struct", "_: &'static str, "),
+        ("deserialize_tuple", "_: usize, "),
+        ("deserialize_tuple_struct", "_: &'static str, _: usize, "),
+        ("deserialize_struct", "_: &'static str, _: &'static [&'static str], "),
+        ("deserialize_enum", "_: &'static str, _: &'static [&'static str], "),
+    ];
+    for (method, args) in FORWARD_UNARY.iter().map(|&m| (m, "")).chain(extra_args) {
         let _ = writeln!(
             out,
-            "    fn {m}<__W>(self, __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
+            "    fn {method}<__W>(self, {args}__v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
         );
     }
-    let _ = writeln!(
-        out,
-        "    fn deserialize_unit_struct<__W>(self, _: &'static str, __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
-    );
-    let _ = writeln!(
-        out,
-        "    fn deserialize_newtype_struct<__W>(self, _: &'static str, __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
-    );
-    let _ = writeln!(
-        out,
-        "    fn deserialize_tuple<__W>(self, _: usize, __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
-    );
-    let _ = writeln!(
-        out,
-        "    fn deserialize_tuple_struct<__W>(self, _: &'static str, _: usize, __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
-    );
-    let _ = writeln!(
-        out,
-        "    fn deserialize_struct<__W>(self, _: &'static str, _: &'static [&'static str], __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
-    );
-    let _ = writeln!(
-        out,
-        "    fn deserialize_enum<__W>(self, _: &'static str, _: &'static [&'static str], __v: __W) -> ::core::result::Result<__W::Value, __E> where __W: {sp}::de::Visitor<'de> {{ {sp}::Deserializer::deserialize_any(self, __v) }}"
-    );
     let _ = writeln!(out, "}}");
     let _ = writeln!(
         out,
@@ -3236,84 +3148,7 @@ fn gen_serde_enum_deserialize(
         })
         .collect();
 
-    let var_names: Vec<String> = active_vars.iter().flat_map(|(i, w)| {
-        core::iter::once(w.as_ref()).chain(vattrs[*i].aliases.iter().map(String::as_str)).map(quote_str)
-    }).collect();
-    let _ = writeln!(
-        out,
-        "        const __VARIANTS: &'static [&'static str] = &[{}];",
-        var_names.join(", ")
-    );
-    let _ = writeln!(out, "        enum __Field {{");
-    for (vi, _) in &active_vars {
-        let _ = writeln!(out, "            Variant{vi},");
-    }
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(
-        out,
-        "        impl<'de> {sp}::Deserialize<'de> for __Field {{ fn deserialize<__D>(__d: __D) -> ::core::result::Result<Self, __D::Error> where __D: {sp}::Deserializer<'de> {{"
-    );
-    let _ = writeln!(out, "            struct __FieldVisitor;");
-    let _ = writeln!(
-        out,
-        "            impl<'de> {sp}::de::Visitor<'de> for __FieldVisitor {{ type Value = __Field; fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Formatter::write_str(f, \"variant identifier\") }}"
-    );
-    let _ = writeln!(
-        out,
-        "                fn visit_u64<__E>(self, __v: u64) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
-    );
-    for (seq_idx, &(vi, _)) in active_vars.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "                    {seq_idx}u64 => ::core::result::Result::Ok(__Field::Variant{vi}),"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "                    _ => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Unsigned(__v), &{})),",
-        quote_str(&format!("variant index 0 <= i < {}", active_vars.len()))
-    );
-    let _ = writeln!(out, "                }} }}");
-    let _ = writeln!(
-        out,
-        "                fn visit_str<__E>(self, __v: &str) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
-    );
-    for (vi, wire) in &active_vars {
-        let names = core::iter::once(wire.as_ref()).chain(vattrs[*vi].aliases.iter().map(String::as_str));
-        let _ = writeln!(
-            out,
-            "                    {} => ::core::result::Result::Ok(__Field::Variant{vi}),",
-            names.map(quote_str).collect::<Vec<_>>().join(" | ")
-        );
-    }
-    let _ = writeln!(
-        out,
-        "                    _ => ::core::result::Result::Err({sp}::de::Error::unknown_variant(__v, __VARIANTS)),"
-    );
-    let _ = writeln!(out, "                }} }}");
-    let _ = writeln!(
-        out,
-        "                fn visit_bytes<__E>(self, __v: &[u8]) -> ::core::result::Result<Self::Value, __E> where __E: {sp}::de::Error {{ match __v {{"
-    );
-    for (vi, wire) in &active_vars {
-        let names = core::iter::once(wire.as_ref()).chain(vattrs[*vi].aliases.iter().map(String::as_str));
-        let _ = writeln!(
-            out,
-            "                    {} => ::core::result::Result::Ok(__Field::Variant{vi}),",
-            names.map(quote_bytes).collect::<Vec<_>>().join(" | ")
-        );
-    }
-    let _ = writeln!(
-        out,
-        "                    _ => match ::core::str::from_utf8(__v) {{ ::core::result::Result::Ok(__s) => ::core::result::Result::Err({sp}::de::Error::unknown_variant(__s, __VARIANTS)), ::core::result::Result::Err(_) => ::core::result::Result::Err({sp}::de::Error::invalid_value({sp}::de::Unexpected::Bytes(__v), &self)) }},"
-    );
-    let _ = writeln!(out, "                }} }}");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(
-        out,
-        "            {sp}::Deserializer::deserialize_identifier(__d, __FieldVisitor)"
-    );
-    let _ = writeln!(out, "        }} }}");
+    emit_serde_identifier(out, sp, SerdeIdentifier::Variant, &active_vars, vattrs);
 
     let _ = writeln!(out, "        {}", serde_visitor_declaration(adt));
     let _ = writeln!(
@@ -4332,36 +4167,31 @@ fn emit_paste(stream: &TokenStream<'_>, pasted: &[String]) -> Option<String> {
     Some(out)
 }
 
+fn separate_paste_word(out: &mut String, prev_joint: bool) {
+    if !out.is_empty()
+        && !prev_joint
+        && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', '#', ' '])
+    {
+        out.push(' ');
+    }
+}
+
 fn expand_paste_range(stream: &TokenStream<'_>, start: usize, end: usize, out: &mut String, groups: &mut core::slice::Iter<'_, String>) -> Option<()> {
     let tokens = stream.tokens();
     let mut i = start;
     let mut prev_joint = false;
     while i < end {
         match tokens[i].kind {
-            TokenKind::Open(Delim::Bracket) => {
+            TokenKind::Open(d) => {
                 let close = stream.close_of(i)?;
-                // A paste group `[< ... >]`: its word, pasted by the plan.
-                if is_paste_group(stream, i, close) {
+                if d == Delim::Bracket && is_paste_group(stream, i, close) {
                     let pasted = groups.next()?;
-                    if !out.is_empty()
-                        && !prev_joint
-                        && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', '#', ' '])
-                    {
-                        out.push(' ');
-                    }
+                    separate_paste_word(out, prev_joint);
                     out.push_str(pasted);
                     prev_joint = false;
                     i = close + 1;
                     continue;
                 }
-                out.push('[');
-                expand_paste_range(stream, i + 1, close, out, groups)?;
-                out.push(']');
-                prev_joint = false;
-                i = close + 1;
-            }
-            TokenKind::Open(d) => {
-                let close = stream.close_of(i)?;
                 let (o, c) = match d {
                     Delim::Paren => ('(', ')'),
                     Delim::Brace => ('{', '}'),
@@ -4394,23 +4224,13 @@ fn expand_paste_range(stream: &TokenStream<'_>, start: usize, end: usize, out: &
                 i += 1;
             }
             TokenKind::Ident { .. } => {
-                if !out.is_empty()
-                    && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', '#', ' '])
-                {
-                    out.push(' ');
-                }
+                separate_paste_word(out, prev_joint);
                 out.push_str(stream.text_at(i));
                 prev_joint = false;
                 i += 1;
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
-                if !out.is_empty()
-                    && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', '#', ' '])
-                {
-                    out.push(' ');
-                }
+                separate_paste_word(out, prev_joint);
                 write_literal(out, kind, stream.text_at(i), suffix_len);
                 prev_joint = false;
                 i += 1;

@@ -41,7 +41,7 @@ use core::cmp::Ordering;
 
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
-use blaze_text::{DebugForm, Put, Show, Writes};
+use blaze_text::{Put, Show, Writes};
 
 use crate::delta_sync::{DeltaSyncError, DeltaSyncLimits, RecordTrust, verify_record_for_cas};
 use crate::digest::ct_eq_32;
@@ -49,7 +49,7 @@ use crate::remote_cas::{BloomBlock, BloomHaveIndex, RecordNamespace, bloom_block
 use crate::stream_exec::{
     ChunkDesc, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_URL_BYTES, MerkleProof,
     SecurityFailure, StartOutcome, StreamAction, StreamExecError, StreamExecMachine,
-    VerifiedChunk, VerifiedStreamHeader,
+    VerifiedChunk, VerifiedStreamHeader, store_url,
 };
 
 /// Upper bound on registered peers per streaming run (Rule 18).
@@ -101,11 +101,7 @@ impl Show for PeerId {
     }
 }
 
-impl DebugForm for PeerId {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(PeerId);
 
 /// Source from which a `BZST01` chunk may be fetched.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,11 +138,7 @@ impl Show for ChunkSource {
     }
 }
 
-impl DebugForm for ChunkSource {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(ChunkSource);
 
 /// 4-state health and trust model for a P2P swarm peer.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,11 +177,7 @@ impl Show for PeerState {
     }
 }
 
-impl DebugForm for PeerState {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(PeerState);
 
 /// Cryptographic reason an untrusted peer was permanently banned (`PeerState::BannedTamper`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,11 +197,7 @@ impl Show for BanReason {
     }
 }
 
-impl DebugForm for BanReason {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(BanReason);
 
 /// Deterministic Jacobson/Karels RTT + goodput + dynamic BDP window + 4-state health tracker.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,6 +227,16 @@ pub struct PeerStats {
 }
 
 impl PeerStats {
+    fn begin_transfer(&mut self, byte_len: u64) {
+        self.in_flight_chunks = self.in_flight_chunks.saturating_add(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(byte_len);
+    }
+
+    fn end_transfer(&mut self, byte_len: u64) {
+        self.in_flight_chunks = self.in_flight_chunks.saturating_sub(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(byte_len);
+    }
+
     /// Constructs a fresh `Active` [`PeerStats`] from initial goodput (`ewma_bps`), RTT
     /// (`ewma_rtt_us`), and explicit ceiling (`max_in_flight`).
     pub const fn new(ewma_bps: u64, ewma_rtt_us: u64, max_in_flight: u32) -> PeerStats {
@@ -573,13 +567,7 @@ impl<'id> SwarmStartOutcome<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SwarmStartOutcome<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(SwarmStartOutcome);
 
 /// SOTA Hybrid Latency/Throughput/Dead-Peer Cryptographic Chunk Scheduler over [`StreamExecMachine`].
 #[blaze::linear]
@@ -776,7 +764,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         if self.peers.len() >= MAX_SWARM_PEERS {
             return Err(StreamExecError::AllocFailure);
         }
-        let ep = store_peer_endpoint(endpoint)?;
+        let ep = store_url(endpoint, &["http://", "https://", "lan://"])?;
         for existing in self.peers.as_mut_slice() {
             if existing.id == id {
                 existing.is_lan = is_lan;
@@ -858,8 +846,8 @@ impl<'id> SwarmPeerScheduler<'id> {
         if self.machine.chunk_state(chunk_id) != Some(ChunkState::VerifiedAndMapped) {
             let flight = self.in_flight.as_slice()[ci];
             if flight.primary.is_none() && flight.hedge.is_none() {
-                if let Some(next_src) = self.pick_fastest_source(&desc, now_us, Some(source))
-                    .or_else(|| self.pick_fastest_source(&desc, now_us, None))
+                if let Some(next_src) = self.pick_fastest_source(&desc, now_us, Some(source), true)
+                    .or_else(|| self.pick_fastest_source(&desc, now_us, None, true))
                 {
                     self.increment_in_flight(next_src, byte_len);
                     self.in_flight.as_mut_slice()[ci].primary = Some(next_src);
@@ -922,7 +910,7 @@ impl<'id> SwarmPeerScheduler<'id> {
 
             if flight.primary.is_none() && flight.hedge.is_none() {
                 if self.plant == SwarmPlant::IgnorePeerSpeed {
-                    if let Some(src) = self.pick_fastest_source(&desc, now_us, None) {
+                    if let Some(src) = self.pick_fastest_source(&desc, now_us, None, true) {
                         self.increment_in_flight(src, byte_len);
                         self.in_flight.as_mut_slice()[ci].primary = Some(src);
                         self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
@@ -941,7 +929,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                         emitted += 1;
                     }
                 } else {
-                    let best_peer = self.pick_fastest_peer_only(&desc, now_us, None);
+                    let best_peer = self.pick_fastest_source(&desc, now_us, None, false);
                     let origin_ok = self.origin_has_capacity();
                     if let Some(peer_src) = best_peer {
                         // Primary leg -> lowest-EFT peer.
@@ -982,7 +970,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                                 .map_err(|_| StreamExecError::AllocFailure)?;
                             emitted += 1;
                         }
-                    } else if let Some(src) = self.pick_fastest_source(&desc, now_us, None) {
+                    } else if let Some(src) = self.pick_fastest_source(&desc, now_us, None, true) {
                         self.increment_in_flight(src, byte_len);
                         self.in_flight.as_mut_slice()[ci].primary = Some(src);
                         self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
@@ -1010,7 +998,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                     .map_or(STARTUP_SILENT_DEATH_CUTOFF_US, |s| s.startup_stall_timeout_us());
                 if now_us.saturating_sub(flight.primary_dispatched_us) >= cutoff {
                     if let Some(hedge_src) =
-                        self.pick_fastest_source(&desc, now_us, Some(primary_src))
+                        self.pick_fastest_source(&desc, now_us, Some(primary_src), true)
                     {
                         self.increment_in_flight(hedge_src, byte_len);
                         self.in_flight.as_mut_slice()[ci].hedge = Some(hedge_src);
@@ -1050,7 +1038,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                 idx += 1;
                 continue;
             }
-            let Some(best_src) = self.pick_fastest_source(&desc, now_us, None) else {
+            let Some(best_src) = self.pick_fastest_source(&desc, now_us, None, true) else {
                 idx += 1;
                 continue;
             };
@@ -1153,8 +1141,8 @@ impl<'id> SwarmPeerScheduler<'id> {
                         // If no hedge leg is already mid-flight, immediately steal onto fastest clean source!
                         if self.in_flight.as_slice()[ci].hedge.is_none() {
                             if let Some(stealer) = self
-                                .pick_fastest_source(&desc, now_us, Some(primary_src))
-                                .or_else(|| self.pick_fastest_source(&desc, now_us, None))
+                                .pick_fastest_source(&desc, now_us, Some(primary_src), true)
+                                .or_else(|| self.pick_fastest_source(&desc, now_us, None, true))
                             {
                                 self.increment_in_flight(stealer, byte_len);
                                 self.in_flight.as_mut_slice()[ci].primary = Some(stealer);
@@ -1190,7 +1178,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                 let slow_rem = self.source_stats(slow_src).map_or(u64::MAX, |s| {
                     s.remaining_duration_us(byte_len, flight_now.primary_dispatched_us, now_us)
                 });
-                if let Some(fast_src) = self.pick_fastest_source(&desc, now_us, Some(slow_src)) {
+                if let Some(fast_src) = self.pick_fastest_source(&desc, now_us, Some(slow_src), true) {
                     let fast_dur = self
                         .source_stats(fast_src)
                         .map_or(u64::MAX, |s| s.relative_eft_us(byte_len));
@@ -1262,7 +1250,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                     let best_peer = if self.plant == SwarmPlant::IgnorePeerSpeed {
                         None
                     } else {
-                        self.pick_fastest_peer_only(&desc, now_us, None)
+                        self.pick_fastest_source(&desc, now_us, None, false)
                     };
                     if let Some(peer_src) = best_peer {
                         self.increment_in_flight(peer_src, blen);
@@ -1298,7 +1286,7 @@ impl<'id> SwarmPeerScheduler<'id> {
                                 )
                                 .map_err(|_| StreamExecError::AllocFailure)?;
                         }
-                    } else if let Some(best) = self.pick_fastest_source(&desc, now_us, None) {
+                    } else if let Some(best) = self.pick_fastest_source(&desc, now_us, None, true) {
                         self.increment_in_flight(best, blen);
                         self.in_flight.as_mut_slice()[ci].primary = Some(best);
                         self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
@@ -1390,9 +1378,9 @@ impl<'id> SwarmPeerScheduler<'id> {
                             {
                                 let flight = self.in_flight.as_slice()[ci];
                                 let next_src = if flight.primary.is_none() && flight.hedge.is_none() {
-                                    self.pick_fastest_source(&desc, now_us, None)
+                                    self.pick_fastest_source(&desc, now_us, None, true)
                                 } else if flight.primary.is_none() {
-                                    self.pick_fastest_peer_only(&desc, now_us, flight.hedge)
+                                    self.pick_fastest_source(&desc, now_us, flight.hedge, false)
                                 } else {
                                     None
                                 };
@@ -1499,67 +1487,22 @@ impl<'id> SwarmPeerScheduler<'id> {
             && self.origin_stats.in_flight_chunks < self.origin_stats.effective_max_in_flight()
     }
 
-    /// Selects the lowest-EFT eligible peer (`LanPeer` / `WanPeer`) holding `desc` with spare BDP
-    /// capacity (excluding `OriginCdn` and `exclude`).
-    fn pick_fastest_peer_only(
-        &self,
-        desc: &ChunkDesc,
-        now_us: u64,
-        exclude: Option<ChunkSource>,
-    ) -> Option<ChunkSource> {
-        let chunk_bytes = u64::from(desc.byte_len);
-        let mut best: Option<(ChunkSource, u64, u64, u64)> = None;
-
-        for peer in self.peers.as_slice() {
-            let src = peer.source();
-            if exclude == Some(src) {
-                continue;
-            }
-            if matches!(
-                peer.stats.state,
-                PeerState::BannedTamper | PeerState::DeadTransient { .. }
-            ) {
-                continue;
-            }
-            if peer.stats.in_flight_chunks >= peer.stats.effective_max_in_flight() {
-                continue;
-            }
-            if !self.peer_has_chunk(peer, desc) {
-                continue;
-            }
-            let eft = peer.stats.eft_us(now_us, chunk_bytes);
-            if Self::is_better_candidate(
-                best,
-                src,
-                eft,
-                peer.stats.ewma_bps,
-                peer.stats.ewma_rtt_us,
-            ) {
-                best = Some((src, eft, peer.stats.ewma_bps, peer.stats.ewma_rtt_us));
-            }
-        }
-        best.map(|(src, _, _, _)| src)
-    }
-
-    /// Selects the active/suspect non-banned source (including `OriginCdn`, excluding `exclude`)
+    /// Selects the active/suspect non-banned source (optionally including `OriginCdn`, excluding `exclude`)
     /// that holds `desc`, has spare dynamic BDP capacity, and minimizes `EFT(s, c)`.
     fn pick_fastest_source(
         &self,
         desc: &ChunkDesc,
         now_us: u64,
         exclude: Option<ChunkSource>,
+        include_origin: bool,
     ) -> Option<ChunkSource> {
         let chunk_bytes = u64::from(desc.byte_len);
 
-        if self.plant == SwarmPlant::IgnorePeerSpeed {
-            if exclude != Some(ChunkSource::OriginCdn) && self.origin_has_capacity() {
+        let mut best: Option<(ChunkSource, u64, u64, u64)> = None;
+        if include_origin && exclude != Some(ChunkSource::OriginCdn) && self.origin_has_capacity() {
+            if self.plant == SwarmPlant::IgnorePeerSpeed {
                 return Some(ChunkSource::OriginCdn);
             }
-        }
-
-        let mut best: Option<(ChunkSource, u64, u64, u64)> = None;
-
-        if exclude != Some(ChunkSource::OriginCdn) && self.origin_has_capacity() {
             let eft = self.origin_stats.eft_us(now_us, chunk_bytes);
             best = Some((
                 ChunkSource::OriginCdn,
@@ -1680,59 +1623,28 @@ impl<'id> SwarmPeerScheduler<'id> {
         None
     }
 
-    fn increment_in_flight(&mut self, source: ChunkSource, byte_len: u64) {
+    fn source_stats_mut(&mut self, source: ChunkSource) -> Option<&mut PeerStats> {
         match source {
-            ChunkSource::OriginCdn => {
-                self.origin_stats.in_flight_chunks =
-                    self.origin_stats.in_flight_chunks.saturating_add(1);
-                self.origin_stats.in_flight_bytes =
-                    self.origin_stats.in_flight_bytes.saturating_add(byte_len);
-            }
-            ChunkSource::LanPeer(id) | ChunkSource::WanPeer(id) => {
-                for p in self.peers.as_mut_slice() {
-                    if p.id == id {
-                        p.stats.in_flight_chunks = p.stats.in_flight_chunks.saturating_add(1);
-                        p.stats.in_flight_bytes = p.stats.in_flight_bytes.saturating_add(byte_len);
-                        break;
-                    }
-                }
-            }
+            ChunkSource::OriginCdn => Some(&mut self.origin_stats),
+            ChunkSource::LanPeer(_) | ChunkSource::WanPeer(_) => self.peer_mut(source).map(|p| &mut p.stats),
+        }
+    }
+
+    fn increment_in_flight(&mut self, source: ChunkSource, byte_len: u64) {
+        if let Some(stats) = self.source_stats_mut(source) {
+            stats.begin_transfer(byte_len);
         }
     }
 
     fn decrement_in_flight(&mut self, source: ChunkSource, byte_len: u64) {
-        match source {
-            ChunkSource::OriginCdn => {
-                self.origin_stats.in_flight_chunks =
-                    self.origin_stats.in_flight_chunks.saturating_sub(1);
-                self.origin_stats.in_flight_bytes =
-                    self.origin_stats.in_flight_bytes.saturating_sub(byte_len);
-            }
-            ChunkSource::LanPeer(id) | ChunkSource::WanPeer(id) => {
-                for p in self.peers.as_mut_slice() {
-                    if p.id == id {
-                        p.stats.in_flight_chunks = p.stats.in_flight_chunks.saturating_sub(1);
-                        p.stats.in_flight_bytes = p.stats.in_flight_bytes.saturating_sub(byte_len);
-                        break;
-                    }
-                }
-            }
+        if let Some(stats) = self.source_stats_mut(source) {
+            stats.end_transfer(byte_len);
         }
     }
 
     fn record_verified_stats(&mut self, source: ChunkSource, chunk_bytes: u64, elapsed_us: u64) {
-        match source {
-            ChunkSource::OriginCdn => {
-                self.origin_stats.record_verified_delivery(chunk_bytes, elapsed_us);
-            }
-            ChunkSource::LanPeer(id) | ChunkSource::WanPeer(id) => {
-                for p in self.peers.as_mut_slice() {
-                    if p.id == id {
-                        p.stats.record_verified_delivery(chunk_bytes, elapsed_us);
-                        break;
-                    }
-                }
-            }
+        if let Some(stats) = self.source_stats_mut(source) {
+            stats.record_verified_delivery(chunk_bytes, elapsed_us);
         }
     }
 
@@ -1824,13 +1736,7 @@ impl<'id> SwarmPeerScheduler<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SwarmPeerScheduler<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(SwarmPeerScheduler);
 
 pub(crate) fn security_failure_for(
     chunk_id: u32,
@@ -1845,25 +1751,6 @@ pub(crate) fn security_failure_for(
         BanReason::ChunkDigestMismatch => SecurityFailure::ChunkDigestMismatch { chunk_id },
         BanReason::InvalidMerkleProof => SecurityFailure::InvalidMerkleProof { chunk_id },
     }
-}
-
-fn store_peer_endpoint(raw: &str) -> Result<FixedString<MAX_URL_BYTES>, StreamExecError> {
-    if raw.is_empty() || raw.len() > MAX_URL_BYTES {
-        return Err(StreamExecError::InvalidUrl);
-    }
-    if !(raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("lan://")) {
-        return Err(StreamExecError::InvalidUrl);
-    }
-    for &b in raw.as_bytes() {
-        if b <= 0x20 || b >= 0x7f {
-            return Err(StreamExecError::InvalidUrl);
-        }
-    }
-    let mut out = FixedString::<MAX_URL_BYTES>::new();
-    if out.try_push_str(raw).is_err() {
-        return Err(StreamExecError::InvalidUrl);
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1892,11 +1779,7 @@ impl Show for RaceTransport {
     }
 }
 
-impl DebugForm for RaceTransport {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(RaceTransport);
 
 /// Canonical identifier for a raced fetch source (LAN `IXTP01` peer or Cloudflare R2 edge).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1908,11 +1791,7 @@ impl Show for SourceId {
     }
 }
 
-impl DebugForm for SourceId {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(SourceId);
 
 /// Monotonic request identifier assigned to each speculative transport leg.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1924,11 +1803,7 @@ impl Show for ReqId {
     }
 }
 
-impl DebugForm for ReqId {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(ReqId);
 
 /// Content-addressed payload class raced by [`SpeculativeRaceCoordinator`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2056,11 +1931,7 @@ impl Show for RaceError {
     }
 }
 
-impl DebugForm for RaceError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(RaceError);
 
 /// Planted-bug seam for the 64-seed speculative race DST oracle (Rules 43 & 53).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2704,32 +2575,25 @@ impl SpeculativeRaceCoordinator {
             .any(|leg| leg.target_idx == target_idx)
     }
 
+    fn source_stats_mut(&mut self, id: SourceId) -> Option<&mut PeerStats> {
+        self.sources.as_mut_slice().iter_mut().find(|src| src.source_id == id).map(|src| &mut src.stats)
+    }
+
     fn increment_source_in_flight(&mut self, source_id: SourceId, byte_len: u64) {
-        for src in self.sources.as_mut_slice() {
-            if src.source_id == source_id {
-                src.stats.in_flight_chunks = src.stats.in_flight_chunks.saturating_add(1);
-                src.stats.in_flight_bytes = src.stats.in_flight_bytes.saturating_add(byte_len);
-                break;
-            }
+        if let Some(stats) = self.source_stats_mut(source_id) {
+            stats.begin_transfer(byte_len);
         }
     }
 
     fn decrement_source_in_flight(&mut self, source_id: SourceId, byte_len: u64) {
-        for src in self.sources.as_mut_slice() {
-            if src.source_id == source_id {
-                src.stats.in_flight_chunks = src.stats.in_flight_chunks.saturating_sub(1);
-                src.stats.in_flight_bytes = src.stats.in_flight_bytes.saturating_sub(byte_len);
-                break;
-            }
+        if let Some(stats) = self.source_stats_mut(source_id) {
+            stats.end_transfer(byte_len);
         }
     }
 
     fn record_source_verified(&mut self, source_id: SourceId, byte_len: u64, elapsed_us: u64) {
-        for src in self.sources.as_mut_slice() {
-            if src.source_id == source_id {
-                src.stats.record_verified_delivery(byte_len, elapsed_us);
-                break;
-            }
+        if let Some(stats) = self.source_stats_mut(source_id) {
+            stats.record_verified_delivery(byte_len, elapsed_us);
         }
     }
 

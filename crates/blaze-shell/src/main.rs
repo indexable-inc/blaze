@@ -54,10 +54,7 @@ fn headless_repl() {
     use std::io::{self, BufRead, Write};
 
     use blaze_own::Heap;
-    use blaze_sh::{
-        Bytes, ColDisplay, DateTime, EngineState, ErrorKind, Nanos, PathKind, Record, ShellError,
-        Span, Table, Value,
-    };
+    use blaze_sh::{EngineState, Value};
     use blaze_shell::host::{RunOpts, run_command_line};
 
     let alloc = Heap::process().alloc();
@@ -2874,6 +2871,72 @@ mod macos_app {
         }
     }
 
+    // Keep the rasterized buffers alive through drawing or offscreen PNG capture.
+    fn with_frame<R>(
+        scene: &Scene,
+        size: NSSize,
+        scale: f64,
+        anim_epoch: Option<Instant>,
+        renderer: &Renderer,
+        atlases: (&mut FontBook, &mut IconAtlas, &mut ImageAtlas),
+        draw: impl FnOnce(&FrameDraw<'_>) -> R,
+    ) -> (R, bool) {
+        let (fonts, icon_atlas, image_atlas) = atlases;
+
+        let vh = size.height as f32;
+        let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
+        let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
+        fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
+        let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
+        icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
+        icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
+        let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
+        for (slot, rgba) in icon_atlas.pending.drain(..) {
+            renderer.upload_icon(slot, &rgba);
+        }
+        let anim_ms = anim_epoch.map_or(0, |epoch| epoch.elapsed().as_millis() as u64);
+        let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
+        let (overlay_images, any_ov_anim) =
+            image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
+        image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
+
+        let vp = ViewportUniform {
+            size: [size.width as f32, size.height as f32],
+            dpr: scale as f32,
+            time: 0.0,
+        };
+        let frame = FrameDraw {
+            vp,
+            clear: scene.clear_color,
+            clips: &scene.clips,
+            rects: &scene.rects,
+            glyphs: &glyphs,
+            icons: &icons,
+            images: &images,
+            over_rects: &scene.over_rects,
+            overlay_rects: &scene.overlay_rects,
+            overlay_icons: &overlay_icons,
+            overlay_images: &overlay_images,
+            overlay_glyphs: &overlay_glyphs,
+        };
+        (draw(&frame), any_anim || any_ov_anim)
+    }
+
+    fn clear_draw_data(scene: &mut Scene) {
+        // Keep `text_runs`, hit regions, drag sources & composer geometry in `composite_scene`
+        // for instant mouse hover, output text selection, and `Cmd+C` extraction!
+        scene.rects.clear();
+        scene.icon_quads.clear();
+        scene.emoji_quads.clear();
+        scene.custom_symbols.clear();
+        scene.image_quads.clear();
+        scene.over_rects.clear();
+        scene.overlay_rects.clear();
+        scene.overlay_icons.clear();
+        scene.overlay_images.clear();
+        scene.overlay_text.clear();
+    }
+
     /// Synchronized Metal live-resize & external-resize handler (exact `den-native` protocol):
     /// updates `CAMetalLayer`'s drawable size with implicit animations disabled, reflows the full
     /// scene in place using pre-shaped text runs and path-keyed GPU images, and presents inside
@@ -2962,59 +3025,16 @@ mod macos_app {
                 } else {
                     *pty_sizes_dirty = true;
                 }
-
-                let vh = size.height as f32;
-                let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
-                let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
-                fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
-                let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
-                icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
-                icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
-                let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
-                for (slot, rgba) in icon_atlas.pending.drain(..) {
-                    renderer.upload_icon(slot, &rgba);
-                }
-                let anim_ms = anim_epoch.elapsed().as_millis() as u64;
-                let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
-                let (overlay_images, any_ov_anim) =
-                    image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
-                *has_animated_images = any_anim || any_ov_anim;
-                image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
-
-                let vp = ViewportUniform {
-                    size: [size.width as f32, size.height as f32],
-                    dpr: *scale as f32,
-                    time: 0.0,
-                };
-                let frame = FrameDraw {
-                    vp,
-                    clear: scene.clear_color,
-                    clips: &scene.clips,
-                    rects: &scene.rects,
-                    glyphs: &glyphs,
-                    icons: &icons,
-                    images: &images,
-                    over_rects: &scene.over_rects,
-                    overlay_rects: &scene.overlay_rects,
-                    overlay_icons: &overlay_icons,
-                    overlay_images: &overlay_images,
-                    overlay_glyphs: &overlay_glyphs,
-                };
-                renderer.draw(layer, &frame);
+                *has_animated_images = with_frame(
+                    &scene, *size, *scale, Some(anim_epoch), renderer,
+                    (fonts, icon_atlas, image_atlas),
+                    |frame| renderer.draw(layer, frame),
+                ).1;
                 if !live {
                     CATransaction::flush();
                     layer.setPresentsWithTransaction(false);
                 }
-                scene.rects.clear();
-                scene.icon_quads.clear();
-                scene.emoji_quads.clear();
-                scene.custom_symbols.clear();
-                scene.image_quads.clear();
-                scene.over_rects.clear();
-                scene.overlay_rects.clear();
-                scene.overlay_icons.clear();
-                scene.overlay_images.clear();
-                scene.overlay_text.clear();
+                clear_draw_data(&mut scene);
                 *composite_scene = scene;
                 *dirty = false;
             }
@@ -3263,42 +3283,14 @@ mod macos_app {
                     Chrome::hidden(size.width as f32)
                 },
             );
-            let vh = size.height as f32;
-            let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
-            let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
-            fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
-            let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
-            icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
-            icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
-            let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
-            for (slot, rgba) in icon_atlas.pending.drain(..) {
-                renderer.upload_icon(slot, &rgba);
-            }
-            let (images, _) = image_atlas.rasterize_quads(&scene.image_quads, 0, vh);
-            let (overlay_images, _) = image_atlas.rasterize_quads(&scene.overlay_images, 0, vh);
-            image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
-            let vp = ViewportUniform {
-                size: [size.width as f32, size.height as f32],
-                dpr: scale as f32,
-                time: 0.0,
-            };
-            let frame = FrameDraw {
-                vp,
-                clear: scene.clear_color,
-                clips: &scene.clips,
-                rects: &scene.rects,
-                glyphs: &glyphs,
-                icons: &icons,
-                images: &images,
-                over_rects: &scene.over_rects,
-                overlay_rects: &scene.overlay_rects,
-                overlay_icons: &overlay_icons,
-                overlay_images: &overlay_images,
-                overlay_glyphs: &overlay_glyphs,
-            };
             let w_px = (size.width * scale).round().max(1.0) as usize;
             let h_px = (size.height * scale).round().max(1.0) as usize;
-            let png = match renderer.render_png(w_px, h_px, &frame) {
+            let (capture, _) = with_frame(
+                &scene, size, scale, None, &renderer,
+                (&mut fonts, &mut icon_atlas, &mut image_atlas),
+                |frame| renderer.render_png(w_px, h_px, frame),
+            );
+            let png = match capture {
                 Ok(png) => png,
                 Err(e) => {
                     eprintln!("blaze-shell screenshot failed: {e}");
@@ -3366,6 +3358,16 @@ mod macos_app {
         let mut chrome: Chrome;
         let mut traffic_lights_shown: Option<bool> = None;
 
+        macro_rules! workspace_changed {
+            () => {{
+                active_popover = None;
+                output_selection = None;
+                output_nav = None;
+                pty_sizes_dirty = true;
+                dirty = true;
+            }};
+        }
+
         loop {
             let mut quit = false;
             // Sidebar geometry for this iteration's events and frame; the traffic lights live
@@ -3388,31 +3390,19 @@ mod macos_app {
                     was_hidden,
                 ));
                 let mut events: Vec<Retained<NSEvent>> = Vec::with_capacity(8);
-                {
-                    let mut on_resize = |rev: ResizeEvent| {
-                        handle_resize_event(
-                            rev,
-                            &window,
-                            &layer,
-                            &renderer,
-                            &wm,
-                            &mut panes,
-                            &mut fonts,
-                            &mut icon_atlas,
-                            &mut image_atlas,
-                            &mut size,
-                            &mut scale,
-                            anim_epoch,
-                            &mut has_animated_images,
-                            &mut tile_layout,
-                            &mut composite_scene,
-                            &mut pty_sizes_dirty,
-                            &mut dirty,
-                            &mut last_pty_sync,
-                            chrome,
-                        );
+                // Recreate the closure at each dispatch so it only borrows state during the hook.
+                macro_rules! resize_handler {
+                    () => {
+                        |rev: ResizeEvent| handle_resize_event(
+                            rev, &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
+                            &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
+                            &mut has_animated_images, &mut tile_layout, &mut composite_scene,
+                            &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
+                        )
                     };
-                    with_resize_hook(&mut on_resize, || {
+                }
+                {
+                    with_resize_hook(&mut resize_handler!(), || {
                         if let Some(first) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
                             NSEventMask::Any,
                             Some(&until),
@@ -3698,11 +3688,7 @@ mod macos_app {
                             if ctrl && !flags.contains(NSEventModifierFlags::Command) && key == Key::Tab {
                                 let delta = if shift { -1 } else { 1 };
                                 if wm.cycle_tab(delta).is_some() {
-                                    active_popover = None;
-                                    output_selection = None;
-                                    output_nav = None;
-                                    pty_sizes_dirty = true;
-                                    dirty = true;
+                                    workspace_changed!();
                                 }
                                 continue;
                             }
@@ -3720,11 +3706,7 @@ mod macos_app {
                                     } else {
                                         let new_pid = wm.split_focused(auto_split_axis(&tile_layout));
                                         panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                        active_popover = None;
-                                        output_selection = None;
-                                        output_nav = None;
-                                        pty_sizes_dirty = true;
-                                        dirty = true;
+                                        workspace_changed!();
                                     }
                                     continue;
                                 }
@@ -3744,11 +3726,7 @@ mod macos_app {
                                         .unwrap_or_else(|| "/".to_owned());
                                     let (_, new_pid) = wm.new_tab();
                                     panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                    active_popover = None;
-                                    output_selection = None;
-                                    output_nav = None;
-                                    pty_sizes_dirty = true;
-                                    dirty = true;
+                                    workspace_changed!();
                                     continue;
                                 }
                                 // 3. `Cmd+1..9`: switch directly to workspace tab # (9 = last tab).
@@ -3766,11 +3744,7 @@ mod macos_app {
                                 };
                                 if let Some(slot) = tab_slot && !ctrl && !alt && !shift {
                                     if wm.select_tab_slot(slot).is_some() {
-                                        active_popover = None;
-                                        output_selection = None;
-                                        output_nav = None;
-                                        pty_sizes_dirty = true;
-                                        dirty = true;
+                                        workspace_changed!();
                                     }
                                     continue;
                                 }
@@ -3787,11 +3761,7 @@ mod macos_app {
                                         .unwrap_or_else(|| "/".to_owned());
                                     let new_pid = wm.split_focused(axis);
                                     panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                    active_popover = None;
-                                    output_selection = None;
-                                    output_nav = None;
-                                    pty_sizes_dirty = true;
-                                    dirty = true;
+                                    workspace_changed!();
                                     continue;
                                 }
                                 // 5. `Cmd+W`: close focused pane -> collapse split -> close tab -> quit if last.
@@ -3803,11 +3773,7 @@ mod macos_app {
                                             {
                                                 ap.pty.hangup();
                                             }
-                                            active_popover = None;
-                                            output_selection = None;
-                                            output_nav = None;
-                                            pty_sizes_dirty = true;
-                                            dirty = true;
+                                            workspace_changed!();
                                         }
                                         CloseOutcome::TabClosed { closed_panes, .. } => {
                                             for pid in closed_panes {
@@ -3817,11 +3783,7 @@ mod macos_app {
                                                     ap.pty.hangup();
                                                 }
                                             }
-                                            active_popover = None;
-                                            output_selection = None;
-                                            output_nav = None;
-                                            pty_sizes_dirty = true;
-                                            dirty = true;
+                                            workspace_changed!();
                                         }
                                         CloseOutcome::LastPaneInLastTab => {
                                             quit = true;
@@ -3901,11 +3863,7 @@ mod macos_app {
                                         wm.cycle_pane(delta).is_some()
                                     };
                                     if changed {
-                                        active_popover = None;
-                                        output_selection = None;
-                                        output_nav = None;
-                                        pty_sizes_dirty = true;
-                                        dirty = true;
+                                        workspace_changed!();
                                     }
                                     continue;
                                 }
@@ -5452,11 +5410,7 @@ mod macos_app {
                                             }
                                             HitAction::SwitchTab(tid) => {
                                                 if wm.select_tab_by_id(tid).is_some() {
-                                                    active_popover = None;
-                                                    output_selection = None;
-                                                    output_nav = None;
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
+                                                    workspace_changed!();
                                                 }
                                                 continue;
                                             }
@@ -5471,11 +5425,7 @@ mod macos_app {
                                                     shell.auto_scroll_bottom = true;
                                                     shell.refresh_prompt(0, 0);
                                                 }
-                                                active_popover = None;
-                                                output_selection = None;
-                                                output_nav = None;
-                                                pty_sizes_dirty = true;
-                                                dirty = true;
+                                                workspace_changed!();
                                                 continue;
                                             }
                                             HitAction::NewTab => {
@@ -5485,11 +5435,7 @@ mod macos_app {
                                                     .unwrap_or_else(|| "/".to_owned());
                                                 let (_, new_pid) = wm.new_tab();
                                                 panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                                active_popover = None;
-                                                output_selection = None;
-                                                output_nav = None;
-                                                pty_sizes_dirty = true;
-                                                dirty = true;
+                                                workspace_changed!();
                                                 continue;
                                             }
                                             HitAction::CloseTab(tid) => {
@@ -6667,57 +6613,11 @@ mod macos_app {
                         }
                         _ => {}
                     }
-                    let mut on_resize = |rev: ResizeEvent| {
-                        handle_resize_event(
-                            rev,
-                            &window,
-                            &layer,
-                            &renderer,
-                            &wm,
-                            &mut panes,
-                            &mut fonts,
-                            &mut icon_atlas,
-                            &mut image_atlas,
-                            &mut size,
-                            &mut scale,
-                            anim_epoch,
-                            &mut has_animated_images,
-                            &mut tile_layout,
-                            &mut composite_scene,
-                            &mut pty_sizes_dirty,
-                            &mut dirty,
-                            &mut last_pty_sync,
-                            chrome,
-                        );
-                    };
-                    with_resize_hook(&mut on_resize, || {
+                    with_resize_hook(&mut resize_handler!(), || {
                         app.sendEvent(&ev);
                     });
                 }
-                let mut on_resize = |rev: ResizeEvent| {
-                    handle_resize_event(
-                        rev,
-                        &window,
-                        &layer,
-                        &renderer,
-                        &wm,
-                        &mut panes,
-                        &mut fonts,
-                        &mut icon_atlas,
-                        &mut image_atlas,
-                        &mut size,
-                        &mut scale,
-                        anim_epoch,
-                        &mut has_animated_images,
-                        &mut tile_layout,
-                        &mut composite_scene,
-                        &mut pty_sizes_dirty,
-                        &mut dirty,
-                        &mut last_pty_sync,
-                        chrome,
-                    );
-                };
-                with_resize_hook(&mut on_resize, || {
+                with_resize_hook(&mut resize_handler!(), || {
                     app.updateWindows();
                 });
             });
@@ -7038,11 +6938,7 @@ mod macos_app {
                     } else if cfg.alt_screen == blaze_shell::config::AltScreenPlacement::Pane {
                         match move_alt_screen_to_new_pane(origin, &mut wm, &tile_layout, &mut panes) {
                             Ok(_) => {
-                                active_popover = None;
-                                output_selection = None;
-                                output_nav = None;
-                                pty_sizes_dirty = true;
-                                dirty = true;
+                                workspace_changed!();
                                 continue;
                             }
                             // Not refused: a background tab cannot be split now, so the move
@@ -7060,11 +6956,7 @@ mod macos_app {
                 }
             }
             if close_finished_dedicated_panes(&mut wm, &mut panes) {
-                active_popover = None;
-                output_selection = None;
-                output_nav = None;
-                pty_sizes_dirty = true;
-                dirty = true;
+                workspace_changed!();
             }
             if any_running_jobs && last_running_tick.elapsed().as_millis() >= 80 {
                 last_running_tick = Instant::now();
@@ -7244,60 +7136,16 @@ mod macos_app {
                     }
                 }
                 last_cursor_rect = scene.cursor_rect;
-
-                let vh = size.height as f32;
-                let glyphs = fonts.rasterize_runs(&scene.text_runs, vh);
-                let overlay_glyphs = fonts.rasterize_runs(&scene.overlay_text, vh);
-                fonts.drain_pending_into(|slot, texels| renderer.upload(slot, texels));
-                let mut icons = icon_atlas.rasterize_quads(&scene.icon_quads);
-                icon_atlas.rasterize_emoji_quads_into(&scene.emoji_quads, &mut icons);
-                icon_atlas.rasterize_custom_symbol_quads_into(&scene.custom_symbols, &mut icons);
-                let overlay_icons = icon_atlas.rasterize_quads(&scene.overlay_icons);
-                for (slot, rgba) in icon_atlas.pending.drain(..) {
-                    renderer.upload_icon(slot, &rgba);
-                }
-                let anim_ms = anim_epoch.elapsed().as_millis() as u64;
-                let (images, any_anim) = image_atlas.rasterize_quads(&scene.image_quads, anim_ms, vh);
-                let (overlay_images, any_ov_anim) =
-                    image_atlas.rasterize_quads(&scene.overlay_images, anim_ms, vh);
-                has_animated_images = any_anim || any_ov_anim;
-                image_atlas.drain_pending_into(|slot, rgba| renderer.upload_image(slot, rgba));
-                let vp = ViewportUniform {
-                    size: [size.width as f32, size.height as f32],
-                    dpr: scale as f32,
-                    time: 0.0,
-                };
-                let frame = FrameDraw {
-                    vp,
-                    clear: scene.clear_color,
-                    clips: &scene.clips,
-                    rects: &scene.rects,
-                    glyphs: &glyphs,
-                    icons: &icons,
-                    images: &images,
-                    over_rects: &scene.over_rects,
-                    overlay_rects: &scene.overlay_rects,
-                    overlay_icons: &overlay_icons,
-                    overlay_images: &overlay_images,
-                    overlay_glyphs: &overlay_glyphs,
-                };
-                renderer.draw(&layer, &frame);
+                has_animated_images = with_frame(
+                    &scene, size, scale, Some(anim_epoch), &renderer,
+                    (&mut fonts, &mut icon_atlas, &mut image_atlas),
+                    |frame| renderer.draw(&layer, frame),
+                ).1;
                 if !first_frame_drawn {
                     first_frame_drawn = true;
                     startup.mark("first frame");
                 }
-                // Keep `text_runs`, hit regions, drag sources & composer geometry in `composite_scene`
-                // for instant mouse hover, output text selection, and `Cmd+C` extraction!
-                scene.rects.clear();
-                scene.icon_quads.clear();
-                scene.emoji_quads.clear();
-                scene.custom_symbols.clear();
-                scene.image_quads.clear();
-                scene.over_rects.clear();
-                scene.overlay_rects.clear();
-                scene.overlay_icons.clear();
-                scene.overlay_images.clear();
-                scene.overlay_text.clear();
+                clear_draw_data(&mut scene);
                 composite_scene = scene;
                 if let Some((mx, my)) = last_mouse
                     && cur_cursor.is_some()

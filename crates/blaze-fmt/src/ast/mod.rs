@@ -167,45 +167,32 @@ impl Path {
 ///
 /// Panics if `path` is empty or a segment after the first is `kw::PathRoot`.
 pub fn join_path_syms(path: impl IntoIterator<Item = impl Borrow<Symbol>>) -> String {
-    // This is a guess at the needed capacity that works well in practice. It is slightly faster
-    // than (a) starting with an empty string, or (b) computing the exact capacity required.
-    // `8` works well because it's about the right size and jemalloc's size classes are all
-    // multiples of 8.
-    let mut iter = path.into_iter();
-    let len_hint = iter.size_hint().1.unwrap_or(1);
-    let mut s = String::with_capacity(len_hint * 8);
-
-    let first_sym = *iter.next().unwrap().borrow();
-    if first_sym != kw::PathRoot {
-        s.push_str(first_sym.as_str());
-    }
-    for sym in iter {
-        let sym = *sym.borrow();
-        debug_assert_ne!(sym, kw::PathRoot);
-        s.push_str("::");
-        s.push_str(sym.as_str());
-    }
-    s
+    join_path(path, |symbol: &Symbol| *symbol)
 }
 
-/// Like `join_path_syms`, but for `Ident`s. This function is necessary because
-/// `Ident::to_string` does more than just print the symbol in the `name` field.
+/// Like `join_path_syms`, but prints raw identifier prefixes as needed.
 pub fn join_path_idents(path: impl IntoIterator<Item = impl Borrow<Ident>>) -> String {
-    let mut iter = path.into_iter();
-    let len_hint = iter.size_hint().1.unwrap_or(1);
-    let mut s = String::with_capacity(len_hint * 8);
+    join_path(path, |ident: &Ident| ident.name)
+}
 
-    let first_ident = *iter.next().unwrap().borrow();
-    if first_ident.name != kw::PathRoot {
-        s.push_str(&first_ident.to_string());
+fn join_path<T: Copy + fmt::Display>(
+    path: impl IntoIterator<Item = impl Borrow<T>>,
+    name: impl core::ops::Fn(&T) -> Symbol,
+) -> String {
+    use core::fmt::Write as _;
+
+    let mut iter = path.into_iter();
+    let mut out = String::with_capacity(iter.size_hint().1.unwrap_or(1) * 8);
+    let first: T = *iter.next().unwrap().borrow();
+    if name(&first) != kw::PathRoot {
+        write!(out, "{first}").unwrap();
     }
-    for ident in iter {
-        let ident = *ident.borrow();
-        debug_assert_ne!(ident.name, kw::PathRoot);
-        s.push_str("::");
-        s.push_str(&ident.to_string());
+    for segment in iter {
+        let segment: T = *segment.borrow();
+        debug_assert_ne!(name(&segment), kw::PathRoot);
+        write!(out, "::{segment}").unwrap();
     }
-    s
+    out
 }
 
 /// A segment of a path: an identifier, an optional lifetime, and a set of types.
@@ -769,12 +756,6 @@ impl Pat {
             true
         });
         contains_never_pattern
-    }
-}
-
-impl From<Box<Pat>> for Pat {
-    fn from(value: Box<Pat>) -> Self {
-        *value
     }
 }
 
@@ -1573,12 +1554,6 @@ impl Expr {
     }
 }
 
-impl From<Box<Expr>> for Expr {
-    fn from(value: Box<Expr>) -> Self {
-        *value
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ForLoop {
     pub pat: Box<Pat>,
@@ -2355,28 +2330,26 @@ pub enum AssocItemConstraintKind {
     Bound { bounds: GenericBounds },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Ty {
     pub id: NodeId,
     pub kind: TyKind,
     pub span: Span,
 }
 
-impl Clone for Ty {
-    fn clone(&self) -> Self {
-        Self {
-            id: self.id,
-            kind: self.kind.clone(),
-            span: self.span,
-        }
-    }
+macro_rules! unbox_nodes {
+    ($($node:ty),+) => {
+        $(
+            impl From<Box<$node>> for $node {
+                fn from(value: Box<$node>) -> Self {
+                    *value
+                }
+            }
+        )+
+    };
 }
 
-impl From<Box<Ty>> for Ty {
-    fn from(value: Box<Ty>) -> Self {
-        *value
-    }
-}
+unbox_nodes!(Pat, Expr, Ty);
 
 impl Ty {
     pub fn peel_refs(&self) -> &Self {
@@ -2792,8 +2765,6 @@ pub enum SelfKind {
     /// `self: TYPE`, `mut self: TYPE`
     Explicit(Box<Ty>, Mutability),
 }
-
-impl SelfKind {}
 
 pub type ExplicitSelf = Spanned<SelfKind>;
 
@@ -3629,8 +3600,6 @@ impl Item {
             .fold(self.span, |acc, attr| acc.to(attr.span))
     }
 }
-
-impl Item<AssocItemKind> {}
 
 /// `extern` qualifier on a function item or function type.
 #[derive(Clone, Copy, Debug)]

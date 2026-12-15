@@ -60,6 +60,19 @@ pub mod worktree;
 
 mod guarded;
 
+/// Split byte-oriented metadata on LF and strip one trailing CR per line.
+fn metadata_lines(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let end = blaze_memchr::memchr(b'\n', bytes).unwrap_or(bytes.len());
+        let line = &bytes[..end];
+        bytes = &bytes[(end + 1).min(bytes.len())..];
+        Some(line.strip_suffix(b"\r").unwrap_or(line))
+    })
+}
+
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]

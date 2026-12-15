@@ -13,6 +13,7 @@ use blaze_sh::{
 use blaze_vim::{CursorShape, Mode as VimMode};
 use blaze_vt::color::Colors;
 use blaze_vt::page::Wide;
+use blaze_vt::screen::CursorShape as VtCursor;
 use blaze_vt::style::{Color as VtColor, Rgb as VtRgb, Underline as VtUnderline};
 use blaze_vt::terminal::{Mode as VtMode, Terminal};
 
@@ -42,6 +43,24 @@ const OUTER_PAD_X: f32 = 16.0;
 const BLOCK_PAD_Y: f32 = 6.0;
 const TABLE_ROW_PAD_Y: f32 = 2.5;
 const SIZE_BAR_W: f32 = 42.0;
+
+impl Scene {
+    fn fill_rect(&mut self, [x0, y0, x1, y1]: [f32; 4], radius: f32, color: [f32; 4], clip_id: u32) {
+        self.round_rect(x0, y0, x1, y1, radius, color, 0.0, [0.0; 4], clip_id);
+    }
+
+    fn overlay_fill_rect(&mut self, [x0, y0, x1, y1]: [f32; 4], radius: f32, color: [f32; 4], clip_id: u32) {
+        self.overlay_round_rect(x0, y0, x1, y1, radius, color, 0.0, [0.0; 4], clip_id);
+    }
+
+    fn row_scrollbar(&mut self, x: f32, top: f32, bottom: f32, fraction: f32, position: f32, clip_id: u32) {
+        let height = (bottom - top).max(24.0);
+        self.fill_rect([x, top, x + 3.5, top + height], 1.75, theme::BG_TRACK, clip_id);
+        let thumb = (height * fraction.clamp(0.12, 1.0)).max(18.0);
+        let y = top + (height - thumb) * position;
+        self.over_round_rect(x, y, x + 3.5, y + thumb, 1.75, theme::INK_4, clip_id);
+    }
+}
 
 /// All inputs required to lay out one frame of `blaze-shell` (deterministic: `now_ns` injected).
 pub struct LayoutInput<'a> {
@@ -425,7 +444,7 @@ pub(crate) fn layout_top_bar(
     zoom_pct: u16,
     inline_titlebar: bool,
 ) {
-    scene.round_rect(0.0, 0.0, vw, TOP_BAR_H, 0.0, theme::BG_TOPBAR, 0.0, [0.0; 4], 0);
+    scene.fill_rect([0.0, 0.0, vw, TOP_BAR_H], 0.0, theme::BG_TOPBAR, 0);
     scene.line(0.0, TOP_BAR_H - 0.5, vw, TOP_BAR_H - 0.5, 1.0, theme::LINE, 0);
 
     let mid_y = (TOP_BAR_H - m.ch) * 0.5;
@@ -1015,7 +1034,7 @@ pub fn layout_workspace_sidebar(
         let rect = HitRect::new(bx, hdr_mid - btn * 0.5, bx + btn, hdr_mid + btn * 0.5);
         let hov = is_hovered(rect);
         if hov {
-            scene.round_rect(rect.x0, rect.y0, rect.x1, rect.y1, 6.0, SIDEBAR_HOVER, 0.0, [0.0; 4], clip_id);
+            scene.fill_rect([rect.x0, rect.y0, rect.x1, rect.y1], 6.0, SIDEBAR_HOVER, clip_id);
         }
         draw_icon(
             scene,
@@ -1052,16 +1071,9 @@ pub fn layout_workspace_sidebar(
         let row_rect = HitRect::new(row_x0, cur_y, row_x1, cur_y + tab_row_h);
         let hovered = is_hovered(row_rect);
         if tab.active || hovered {
-            scene.round_rect(
-                row_rect.x0,
-                row_rect.y0,
-                row_rect.x1,
-                row_rect.y1,
-                7.0,
-                if tab.active { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER },
-                0.0,
-                [0.0; 4],
-                clip_id,
+            scene.fill_rect(
+                [row_rect.x0, row_rect.y0, row_rect.x1, row_rect.y1],
+                7.0, if tab.active { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER }, clip_id,
             );
         }
 
@@ -1076,7 +1088,7 @@ pub fn layout_workspace_sidebar(
             let cy0 = cur_y + (tab_row_h - cs) * 0.5;
             let cr = HitRect::new(cx0, cy0, cx0 + cs, cy0 + cs);
             if is_hovered(cr) {
-                scene.round_rect(cr.x0, cr.y0, cr.x1, cr.y1, 4.0, SIDEBAR_ACTIVE, 0.0, [0.0; 4], clip_id);
+                scene.fill_rect([cr.x0, cr.y0, cr.x1, cr.y1], 4.0, SIDEBAR_ACTIVE, clip_id);
             }
             draw_icon(
                 scene,
@@ -1138,16 +1150,9 @@ pub fn layout_workspace_sidebar(
                 let b_hov = is_hovered(b_rect);
                 let is_active_node = tab.active && node.active;
                 if is_active_node || b_hov {
-                    scene.round_rect(
-                        b_rect.x0,
-                        b_rect.y0,
-                        b_rect.x1,
-                        b_rect.y1,
-                        5.0,
-                        if is_active_node { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER },
-                        0.0,
-                        [0.0; 4],
-                        clip_id,
+                    scene.fill_rect(
+                        [b_rect.x0, b_rect.y0, b_rect.x1, b_rect.y1],
+                        5.0, if is_active_node { SIDEBAR_ACTIVE } else { SIDEBAR_HOVER }, clip_id,
                     );
                 }
 
@@ -1187,7 +1192,7 @@ pub fn layout_workspace_sidebar(
                     let fl = "+fork";
                     let fw = m.measure(fl, TextFace::UiSmall) + 8.0;
                     let fr = HitRect::new(br_rx - fw, cur_y + 3.0, br_rx, cur_y + branch_row_h - 3.0);
-                    scene.round_rect(fr.x0, fr.y0, fr.x1, fr.y1, 3.5, SIDEBAR_ACTIVE, 0.0, [0.0; 4], clip_id);
+                    scene.fill_rect([fr.x0, fr.y0, fr.x1, fr.y1], 3.5, SIDEBAR_ACTIVE, clip_id);
                     scene.ui_small(fr.x0 + 4.0, b_ty, fl, theme::INK_1, true, false, clip_id);
                     fork_hit = Some(fr);
                     br_rx = fr.x0 - 4.0;
@@ -1244,7 +1249,7 @@ pub fn layout_workspace_sidebar(
     let pill = |scene: &mut Scene, fx: &mut f32, label: String, action: HitAction, title: &str, sub: &str| {
         let w = m.measure(&label, TextFace::UiSmall) + 12.0;
         let rect = HitRect::new(*fx, f_mid - 10.0, *fx + w, f_mid + 10.0);
-        scene.round_rect(rect.x0, rect.y0, rect.x1, rect.y1, 5.0, SIDEBAR_HOVER, 0.0, [0.0; 4], clip_id);
+        scene.fill_rect([rect.x0, rect.y0, rect.x1, rect.y1], 5.0, SIDEBAR_HOVER, clip_id);
         scene.ui_small(rect.x0 + 6.0, f_mid - small_ch * 0.5, &label, theme::INK_2, false, false, clip_id);
         scene.push_hit_clipped(rect, clip_id, action);
         scene.push_hover_clipped(
@@ -1279,7 +1284,7 @@ pub fn layout_workspace_sidebar(
         let rect = HitRect::new(sx, f_mid - btn * 0.5, sx + btn, f_mid + btn * 0.5);
         let hov = is_hovered(rect);
         if hov {
-            scene.round_rect(rect.x0, rect.y0, rect.x1, rect.y1, 6.0, SIDEBAR_HOVER, 0.0, [0.0; 4], clip_id);
+            scene.fill_rect([rect.x0, rect.y0, rect.x1, rect.y1], 6.0, SIDEBAR_HOVER, clip_id);
         }
         draw_icon(
             scene,
@@ -1548,17 +1553,7 @@ fn layout_starship_line(
                 let bar_w = 20.0f32;
                 let bar_h = 3.5f32;
                 let bar_y0 = ty + (m.ch - bar_h) * 0.5;
-                scene.round_rect(
-                    cx,
-                    bar_y0,
-                    cx + bar_w,
-                    bar_y0 + bar_h,
-                    1.75,
-                    theme::BG_TRACK,
-                    0.0,
-                    [0.0; 4],
-                    clip_id,
-                );
+                scene.fill_rect([cx, bar_y0, cx + bar_w, bar_y0 + bar_h], 1.75, theme::BG_TRACK, clip_id);
                 let total_d = (rel.ahead + rel.behind) as f32;
                 let fill_scale = ((total_d + 1.0).ln() / 20.0f32.ln()).clamp(0.28, 1.0);
                 let fill_w = (bar_w * fill_scale).max(4.0);
@@ -1566,12 +1561,12 @@ fn layout_starship_line(
                     let gap = 1.0;
                     let avail = (fill_w - gap).max(3.0);
                     let aw = ((rel.ahead as f32 / total_d) * avail).clamp(2.0, avail - 2.0);
-                    scene.round_rect(cx, bar_y0, cx + aw, bar_y0 + bar_h, 1.5, a_col, 0.0, [0.0; 4], clip_id);
-                    scene.round_rect(cx + aw + gap, bar_y0, cx + fill_w, bar_y0 + bar_h, 1.5, b_col, 0.0, [0.0; 4], clip_id);
+                    scene.fill_rect([cx, bar_y0, cx + aw, bar_y0 + bar_h], 1.5, a_col, clip_id);
+                    scene.fill_rect([cx + aw + gap, bar_y0, cx + fill_w, bar_y0 + bar_h], 1.5, b_col, clip_id);
                 } else if rel.ahead > 0 {
-                    scene.round_rect(cx, bar_y0, cx + fill_w, bar_y0 + bar_h, 1.5, a_col, 0.0, [0.0; 4], clip_id);
+                    scene.fill_rect([cx, bar_y0, cx + fill_w, bar_y0 + bar_h], 1.5, a_col, clip_id);
                 } else {
-                    scene.round_rect(cx, bar_y0, cx + fill_w, bar_y0 + bar_h, 1.5, b_col, 0.0, [0.0; 4], clip_id);
+                    scene.fill_rect([cx, bar_y0, cx + fill_w, bar_y0 + bar_h], 1.5, b_col, clip_id);
                 }
                 cx += bar_w;
             }
@@ -1820,8 +1815,8 @@ fn layout_starship_line(
             } else {
                 theme::OK
             };
-            scene.round_rect(cx, bar_y0, cx + bar_w, bar_y0 + bar_h, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
-            scene.round_rect(cx, bar_y0, cx + (bar_w * frac).max(3.0), bar_y0 + bar_h, 2.0, bar_col, 0.0, [0.0; 4], clip_id);
+            scene.fill_rect([cx, bar_y0, cx + bar_w, bar_y0 + bar_h], 2.0, theme::BG_TRACK, clip_id);
+            scene.fill_rect([cx, bar_y0, cx + (bar_w * frac).max(3.0), bar_y0 + bar_h], 2.0, bar_col, clip_id);
             cx += bar_w + 5.0;
         }
         scene.text(cx, ty, &cnt_lbl, pill_fg, fp.is_hot, false, clip_id);
@@ -2243,24 +2238,8 @@ fn layout_highlighted_source(
         let mut run_buf = String::new();
 
         for (rel_idx, ch) in raw_line.char_indices() {
-            if col >= max_cols {
-                if !run_buf.is_empty() {
-                    scene.text(
-                        x0 + run_start_col as f32 * m.cw,
-                        cur_y,
-                        core::mem::take(&mut run_buf),
-                        run_color,
-                        false,
-                        false,
-                        clip_id,
-                    );
-                }
-                cur_y += line_step;
-                col = 0;
-                run_start_col = 0;
-            }
             let c = byte_colors.get(line_start + rel_idx).copied().unwrap_or(theme::INK_1);
-            if !run_buf.is_empty() && c != run_color {
+            if !run_buf.is_empty() && (col >= max_cols || c != run_color) {
                 scene.text(
                     x0 + run_start_col as f32 * m.cw,
                     cur_y,
@@ -2270,9 +2249,12 @@ fn layout_highlighted_source(
                     false,
                     clip_id,
                 );
-                run_start_col = col;
-                run_color = c;
-            } else if run_buf.is_empty() {
+            }
+            if col >= max_cols {
+                cur_y += line_step;
+                col = 0;
+            }
+            if run_buf.is_empty() {
                 run_start_col = col;
                 run_color = c;
             }
@@ -2365,6 +2347,17 @@ fn layout_value(
     depth: usize,
     now_ns: i64,
 ) -> f32 {
+    let preview = |scene: &mut Scene, fname: &str, bytes: &[u8], max_h: f32| {
+        let cwd = std::path::Path::new(&block.prompt_snapshot.cwd);
+        let target = cwd.join(fname);
+        let base = target.parent().unwrap_or(cwd);
+        with_cached_open_preview(block.id.0, fname, bytes, |doc| {
+            crate::yazi::render_rich_preview(
+                scene, doc, Some(base), Some(&target), x0, y0, width, y0 + max_h, m, clip_id,
+            )
+            .max(m.ch)
+        })
+    };
     match val {
         Value::Nothing => 0.0,
         Value::Table(t) => {
@@ -2382,51 +2375,14 @@ fn layout_value(
         Value::Error(err) => {
             layout_error_panel(scene, &block.source, err, x0, y0, width, m, clip_id)
         }
-        Value::String(s) if depth == 0 && open_target_filename(&block.source).is_some() => {
-            let fname = open_target_filename(&block.source).unwrap_or("file");
-            let target_path = std::path::Path::new(&block.prompt_snapshot.cwd).join(fname);
-            let base_dir = target_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(&block.prompt_snapshot.cwd));
-            let max_h = if block.folded { 520.0 } else { 16000.0 };
-            with_cached_open_preview(block.id.0, fname, s.as_ref().as_bytes(), |doc| {
-                crate::yazi::render_rich_preview(
-                    scene,
-                    doc,
-                    Some(base_dir),
-                    Some(&target_path),
-                    x0,
-                    y0,
-                    width,
-                    y0 + max_h,
-                    m,
-                    clip_id,
-                )
-                .max(m.ch)
-            })
-        }
-        Value::Binary(b) if depth == 0 && open_target_filename(&block.source).is_some() => {
-            let fname = open_target_filename(&block.source).unwrap_or("file");
-            let target_path = std::path::Path::new(&block.prompt_snapshot.cwd).join(fname);
-            let base_dir = target_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new(&block.prompt_snapshot.cwd));
-            with_cached_open_preview(block.id.0, fname, b.as_ref(), |doc| {
-                crate::yazi::render_rich_preview(
-                    scene,
-                    doc,
-                    Some(base_dir),
-                    Some(&target_path),
-                    x0,
-                    y0,
-                    width,
-                    y0 + 540.0,
-                    m,
-                    clip_id,
-                )
-                .max(m.ch)
-            })
-        }
+        Value::String(s) if depth == 0 => match open_target_filename(&block.source) {
+            Some(fname) => preview(scene, fname, s.as_ref().as_bytes(), if block.folded { 520.0 } else { 16000.0 }),
+            None => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
+        },
+        Value::Binary(b) if depth == 0 => match open_target_filename(&block.source) {
+            Some(fname) => preview(scene, fname, b.as_ref(), 540.0),
+            None => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
+        },
         Value::Output(out) => {
             layout_command_output(scene, block.id.0, &block.source, out, x0, y0, width, m, clip_id)
         }
@@ -3736,6 +3692,29 @@ fn layout_table(
                 .and_then(|ti| table.cell(r, ti))
                 .and_then(Value::as_str);
 
+            let dust = all_row_dust.get(r).copied().flatten();
+            let directory_mtime = |is_dir: bool| {
+                if is_dir { dust.map_or(0, |prog| prog.max_mtime_ns) } else { 0 }
+            };
+            let recent_name_color = |base: [f32; 4], is_dir: bool| {
+                let Some(Value::Date(dt)) = table.col_index("modified").and_then(|mc| table.cell(r, mc)) else {
+                    return base;
+                };
+                let modified = dt.utc_ns.max(directory_mtime(is_dir));
+                let age_secs = now_ns.saturating_sub(modified).max(0) as u64 / 1_000_000_000;
+                if age_secs >= 7_200 {
+                    return base;
+                }
+                let heat = theme::recency_heat_color(age_secs);
+                let blend = if age_secs < 600 { 0.42 } else { 0.28 };
+                [
+                    base[0] + (heat[0] - base[0]) * blend,
+                    base[1] + (heat[1] - base[1]) * blend,
+                    base[2] + (heat[2] - base[2]) * blend,
+                    base[3],
+                ]
+            };
+
             let mut expanded_for_row: Vec<(usize, &Value<'_>)> = Vec::new();
             let mut rx = x0 + idx_w;
             for c in 0..ncols {
@@ -3820,27 +3799,7 @@ fn layout_table(
                                 let txt = truncate_chars(&display_name, max_ch);
                                 let txt_w = txt.chars().count() as f32 * m.cw;
                                 let mut name_col = if is_dir { theme::INK_1 } else { theme::INK_2 };
-                                if let Some(mc) = table.col_index("modified")
-                                    && let Some(Value::Date(dt)) = table.cell(r, mc)
-                                {
-                                    let dust_ns = if is_dir {
-                                        all_row_dust.get(r).copied().flatten().map(|p| p.max_mtime_ns).unwrap_or(0)
-                                    } else {
-                                        0
-                                    };
-                                    let eff_ns = dt.utc_ns.max(dust_ns);
-                                    let age_secs = (now_ns.saturating_sub(eff_ns)).max(0) as u64 / 1_000_000_000;
-                                    if age_secs < 7_200 {
-                                        let heat = theme::recency_heat_color(age_secs);
-                                        let blend = if age_secs < 600 { 0.42 } else { 0.28 };
-                                        name_col = [
-                                            name_col[0] + (heat[0] - name_col[0]) * blend,
-                                            name_col[1] + (heat[1] - name_col[1]) * blend,
-                                            name_col[2] + (heat[2] - name_col[2]) * blend,
-                                            name_col[3],
-                                        ];
-                                    }
-                                }
+                                name_col = recent_name_color(name_col, is_dir);
                                 let tree_full_path = full_path_for_entry(
                                     block.state_after.cwd.as_ref(),
                                     &block.source,
@@ -3943,34 +3902,8 @@ fn layout_table(
                                 // when not already colored by git status (`M`, `A`, `?`, ignored).
                                 let is_neutral_git =
                                     matches!(row_git, None | Some(GitFileStatus::Tracked));
-                                if is_neutral_git
-                                    && let Some(mc) = table.col_index("modified")
-                                    && let Some(Value::Date(dt)) = table.cell(r, mc)
-                                {
-                                    let dust_ns = if is_dir {
-                                        all_row_dust
-                                            .get(r)
-                                            .copied()
-                                            .flatten()
-                                            .map(|p| p.max_mtime_ns)
-                                            .unwrap_or(0)
-                                    } else {
-                                        0
-                                    };
-                                    let eff_ns = dt.utc_ns.max(dust_ns);
-                                    let age_secs =
-                                        (now_ns.saturating_sub(eff_ns)).max(0) as u64 / 1_000_000_000;
-                                    if age_secs < 7_200 {
-                                        let heat = theme::recency_heat_color(age_secs);
-                                        // Gentle 32% blend so names stay crisp while recent items glow!
-                                        let blend = if age_secs < 600 { 0.42 } else { 0.28 };
-                                        name_col = [
-                                            name_col[0] + (heat[0] - name_col[0]) * blend,
-                                            name_col[1] + (heat[1] - name_col[1]) * blend,
-                                            name_col[2] + (heat[2] - name_col[2]) * blend,
-                                            name_col[3],
-                                        ];
-                                    }
+                                if is_neutral_git {
+                                    name_col = recent_name_color(name_col, is_dir);
                                 }
                                 let entry_full_path = full_path_for_entry(
                                     &block.prompt_snapshot.cwd,
@@ -4013,7 +3946,7 @@ fn layout_table(
                                 if (is_dir || icon_name == "rust_dark" || entry_entity.is_some())
                                     && row_git != Some(GitFileStatus::Ignored)
                                 {
-                                    scene.round_rect(bx0, by0, bx0 + chip_w, by1, 4.0, theme::BG_CHIP, 0.0, [0.0; 4], clip_id);
+                                    scene.fill_rect([bx0, by0, bx0 + chip_w, by1], 4.0, theme::BG_CHIP, clip_id);
                                 }
                                 if let Some(sym) = entry_entity.as_ref().and_then(|e| e.symbol.as_deref()) {
                                     draw_symbol_or_emoji(
@@ -4280,93 +4213,67 @@ fn layout_table(
                                         blaze_dust::SizeTier::GiB => theme::rgb(0xe8, 0x6a, 0x45),
                                     }
                                 };
-                                if row_is_dir {
-                                    if let Some(prog) = all_row_dust.get(r).copied().flatten() {
-                                        if !prog.done && prog.bytes == 0 {
-                                            let tx = rx + text_area_w - m.cw;
-                                            scene.text(tx, ty, "…", theme::INK_4, false, false, clip_id);
-                                        } else {
-                                            let base = crate::dust_driver::format_bytes_compact(prog.bytes);
-                                            let raw = if !prog.done {
-                                                format!("~{base}")
-                                            } else if prog.capped {
-                                                format!("{base}+")
-                                            } else {
-                                                base
-                                            };
-                                            let max_ch = (text_area_w / m.cw).floor().max(2.0) as usize;
-                                            let txt = truncate_chars(&raw, max_ch);
-                                            let tx = rx + text_area_w - txt.chars().count() as f32 * m.cw;
-                                            let txt_col = if prog.done { theme::INK_2 } else { theme::INK_3 };
-                                            scene.text(tx, ty, txt, txt_col, false, false, clip_id);
+                                let draw_size = |scene: &mut Scene,
+                                                 raw: &str,
+                                                 bytes: Option<u64>,
+                                                 progress: Option<blaze_dust::DustProgress>| {
+                                    let scanning = progress.is_some_and(|prog| !prog.done);
+                                    let max_ch = (text_area_w / m.cw).floor().max(2.0) as usize;
+                                    let txt = truncate_chars(raw, max_ch);
+                                    let tx = rx + text_area_w - txt.chars().count() as f32 * m.cw;
+                                    let color = if scanning { theme::INK_3 } else { theme::INK_2 };
+                                    scene.text(tx, ty, txt, color, false, false, clip_id);
 
-                                            if bar_on && prog.bytes > 0 {
-                                                let frac = blaze_dust::bar_fraction(prog.bytes, max_bytes_u64);
-                                                if frac >= 0.02 {
-                                                    let bx0 = rx + text_area_w + 10.0;
-                                                    let by0 = ty + m.ch * 0.5 - 2.0;
-                                                    let by1 = by0 + 4.0;
-                                                    scene.round_rect(bx0, by0, bx0 + SIZE_BAR_W, by1, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
-                                                    let fill_w = (SIZE_BAR_W * frac).max(3.0);
-                                                    let fill_col = tier_bar_color(prog.bytes, !prog.done);
-                                                    scene.round_rect(bx0, by0, bx0 + fill_w, by1, 2.0, fill_col, 0.0, [0.0; 4], clip_id);
-                                                }
-                                            }
-                                            push_exact_size_hover(
-                                                scene,
-                                                HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h),
-                                                prog.bytes,
-                                                Some(prog),
-                                                clip_id,
+                                    let Some(bytes) = bytes else { return };
+                                    if bar_on && bytes > 0 {
+                                        let frac = blaze_dust::bar_fraction(bytes, max_bytes_u64);
+                                        if frac >= 0.02 {
+                                            let bx = rx + text_area_w + 10.0;
+                                            let by = ty + m.ch * 0.5 - 2.0;
+                                            let fill_w = (SIZE_BAR_W * frac).max(3.0);
+                                            scene.fill_rect(
+                                                [bx, by, bx + SIZE_BAR_W, by + 4.0],
+                                                2.0, theme::BG_TRACK, clip_id,
+                                            );
+                                            scene.fill_rect(
+                                                [bx, by, bx + fill_w, by + 4.0],
+                                                2.0, tier_bar_color(bytes, scanning), clip_id,
                                             );
                                         }
+                                    }
+                                    push_exact_size_hover(
+                                        scene, HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h),
+                                        bytes, progress, clip_id,
+                                    );
+                                };
+                                if row_is_dir {
+                                    if let Some(prog) = dust.filter(|p| p.done || p.bytes > 0) {
+                                        let base = crate::dust_driver::format_bytes_compact(prog.bytes);
+                                        let raw = if !prog.done {
+                                            format!("~{base}")
+                                        } else if prog.capped {
+                                            format!("{base}+")
+                                        } else {
+                                            base
+                                        };
+                                        draw_size(scene, &raw, Some(prog.bytes), Some(prog));
                                     } else {
-                                        let tx = rx + text_area_w - m.cw;
-                                        scene.text(tx, ty, "—", theme::INK_4, false, false, clip_id);
+                                        let placeholder = if dust.is_some() { "…" } else { "—" };
+                                        scene.text(rx + text_area_w - m.cw, ty, placeholder, theme::INK_4, false, false, clip_id);
                                     }
                                 } else {
                                     let raw = format_value_cell_at(cell, Some(now_ns));
-                                    let max_ch = (text_area_w / m.cw).floor().max(2.0) as usize;
-                                    let txt = truncate_chars(&raw, max_ch);
-                                    let tx = rx + text_area_w - txt.chars().count() as f32 * m.cw;
-                                    scene.text(tx, ty, txt, theme::INK_2, false, false, clip_id);
-
-                                    if let Value::Size(Bytes(b)) = cell && *b >= 0 {
-                                        let bytes_u64 = *b as u64;
-                                        if bar_on && bytes_u64 > 0 {
-                                            let frac = blaze_dust::bar_fraction(bytes_u64, max_bytes_u64);
-                                            if frac >= 0.02 {
-                                                let bx0 = rx + text_area_w + 10.0;
-                                                let by0 = ty + m.ch * 0.5 - 2.0;
-                                                let by1 = by0 + 4.0;
-                                                scene.round_rect(bx0, by0, bx0 + SIZE_BAR_W, by1, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
-                                                let fill_w = (SIZE_BAR_W * frac).max(3.0);
-                                                let fill_col = tier_bar_color(bytes_u64, false);
-                                                scene.round_rect(bx0, by0, bx0 + fill_w, by1, 2.0, fill_col, 0.0, [0.0; 4], clip_id);
-                                            }
-                                        }
-                                        push_exact_size_hover(
-                                            scene,
-                                            HitRect::new(rx, cur_y, rx + content_w, cur_y + row_h),
-                                            bytes_u64,
-                                            None,
-                                            clip_id,
-                                        );
-                                    }
+                                    let bytes = if let Value::Size(Bytes(b)) = cell && *b >= 0 {
+                                        Some(*b as u64)
+                                    } else {
+                                        None
+                                    };
+                                    draw_size(scene, &raw, bytes, None);
                                 }
                             }
                             ColDisplay::HumanTime => {
                                 let row_is_dir = row_file_kind.is_some_and(blaze_sniff::is_dir_label);
-                                let dust_mtime = if row_is_dir {
-                                    all_row_dust
-                                        .get(r)
-                                        .copied()
-                                        .flatten()
-                                        .map(|p| p.max_mtime_ns)
-                                        .unwrap_or(0)
-                                } else {
-                                    0
-                                };
+                                let dust_mtime = directory_mtime(row_is_dir);
                                 let (raw, txt_col, hover_dt) = if let Value::Date(dt) = cell {
                                     let eff_ns = dt.utc_ns.max(dust_mtime);
                                     let eff_dt = blaze_sh::DateTime {
@@ -4569,31 +4476,10 @@ fn layout_table(
 
     // Crisp macOS-style minimal scrollbar track + thumb when scrolling a large table on the row grid.
     if is_scrollable && max_first_row > 0 {
-        let track_h = (cur_y - rows_top_y).max(24.0);
-        let sb_x0 = x1 + 5.0;
-        let sb_w = 3.5;
-        scene.round_rect(
-            sb_x0,
-            rows_top_y,
-            sb_x0 + sb_w,
-            rows_top_y + track_h,
-            1.75,
-            theme::BG_TRACK,
-            0.0,
-            [0.0; 4],
-            clip_id,
-        );
-        let frac = (visible_rows as f32 / disp_rows as f32).clamp(0.12, 1.0);
-        let thumb_h = (track_h * frac).max(18.0);
-        let pos_frac = first_row as f32 / max_first_row as f32;
-        let thumb_y0 = rows_top_y + (track_h - thumb_h) * pos_frac;
-        scene.over_round_rect(
-            sb_x0,
-            thumb_y0,
-            sb_x0 + sb_w,
-            thumb_y0 + thumb_h,
-            1.75,
-            theme::INK_4,
+        scene.row_scrollbar(
+            x1 + 5.0, rows_top_y, cur_y,
+            visible_rows as f32 / disp_rows as f32,
+            first_row as f32 / max_first_row as f32,
             clip_id,
         );
         scene.push_scroll_region(
@@ -4868,17 +4754,7 @@ fn draw_dataframe_tree_guides(
     for lvl in 0..pass_through_end {
         if lvl < 64 && ((continuing_mask >> lvl) & 1) != 0 {
             let sx = (rx + 6.0 + lvl as f32 * TREE_STEP).round();
-            scene.round_rect(
-                sx - 0.5,
-                cur_y,
-                sx + 0.5,
-                row_y1,
-                0.0,
-                guide_col,
-                0.0,
-                [0.0; 4],
-                clip_id,
-            );
+            scene.fill_rect([sx - 0.5, cur_y, sx + 0.5, row_y1], 0.0, guide_col, clip_id);
         }
     }
 
@@ -4891,52 +4767,12 @@ fn draw_dataframe_tree_guides(
         let branch_x1 = (sx + TREE_STEP - 5.0).round();
         if is_last {
             if cy - 0.5 > cur_y {
-                scene.round_rect(
-                    sx - 0.5,
-                    cur_y,
-                    sx + 0.5,
-                    cy - 0.5,
-                    0.0,
-                    elbow_col,
-                    0.0,
-                    [0.0; 4],
-                    clip_id,
-                );
+                scene.fill_rect([sx - 0.5, cur_y, sx + 0.5, cy - 0.5], 0.0, elbow_col, clip_id);
             }
-            scene.round_rect(
-                sx - 0.5,
-                cy - 0.5,
-                branch_x1,
-                cy + 0.5,
-                0.0,
-                elbow_col,
-                0.0,
-                [0.0; 4],
-                clip_id,
-            );
+            scene.fill_rect([sx - 0.5, cy - 0.5, branch_x1, cy + 0.5], 0.0, elbow_col, clip_id);
         } else {
-            scene.round_rect(
-                sx - 0.5,
-                cur_y,
-                sx + 0.5,
-                row_y1,
-                0.0,
-                guide_col,
-                0.0,
-                [0.0; 4],
-                clip_id,
-            );
-            scene.round_rect(
-                sx + 0.5,
-                cy - 0.5,
-                branch_x1,
-                cy + 0.5,
-                0.0,
-                elbow_col,
-                0.0,
-                [0.0; 4],
-                clip_id,
-            );
+            scene.fill_rect([sx - 0.5, cur_y, sx + 0.5, row_y1], 0.0, guide_col, clip_id);
+            scene.fill_rect([sx + 0.5, cy - 0.5, branch_x1, cy + 0.5], 0.0, elbow_col, clip_id);
         }
     }
 
@@ -4945,17 +4781,7 @@ fn draw_dataframe_tree_guides(
         let drop_x = (rx + 6.0 + segments_count as f32 * TREE_STEP).round();
         let drop_y0 = cy + (icon_s * 0.5).ceil() + 1.0;
         if drop_y0 < row_y1 {
-            scene.round_rect(
-                drop_x - 0.5,
-                drop_y0,
-                drop_x + 0.5,
-                row_y1,
-                0.0,
-                guide_col,
-                0.0,
-                [0.0; 4],
-                clip_id,
-            );
+            scene.fill_rect([drop_x - 0.5, drop_y0, drop_x + 0.5, row_y1], 0.0, guide_col, clip_id);
         }
     }
 
@@ -5371,17 +5197,7 @@ fn layout_command_output(
                         let rx = line_x + col as f32 * m.cw;
                         let rw = taken as f32 * m.cw;
                         if let Some(bg_col) = bg {
-                            scene.round_rect(
-                                rx,
-                                cur_y,
-                                rx + rw,
-                                cur_y + m.ch,
-                                2.0,
-                                bg_col,
-                                0.0,
-                                [0.0; 4],
-                                clip_id,
-                            );
+                            scene.fill_rect([rx, cur_y, rx + rw, cur_y + m.ch], 2.0, bg_col, clip_id);
                         }
                         scene.text(rx, cur_y, chunk, fg, sp.style.bold, sp.style.italic, clip_id);
                         col += taken;
@@ -5882,18 +5698,11 @@ fn layout_record(
                 let bar_w = 88.0f32.min((val_w - (bar_x0 - val_x) - 42.0).max(0.0));
                 if bar_w >= 24.0 {
                     let by0 = ty + m.ch * 0.5 - 2.5;
-                    scene.round_rect(bar_x0, by0, bar_x0 + bar_w, by0 + 5.0, 2.5, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
+                    scene.fill_rect([bar_x0, by0, bar_x0 + bar_w, by0 + 5.0], 2.5, theme::BG_TRACK, clip_id);
                     let fill_col = if frac > 0.85 { theme::FIRE } else { theme::INK_3 };
-                    scene.round_rect(
-                        bar_x0,
-                        by0,
-                        bar_x0 + (bar_w * frac).max(3.0),
-                        by0 + 5.0,
-                        2.5,
-                        fill_col,
-                        0.0,
-                        [0.0; 4],
-                        clip_id,
+                    scene.fill_rect(
+                        [bar_x0, by0, bar_x0 + (bar_w * frac).max(3.0), by0 + 5.0],
+                        2.5, fill_col, clip_id,
                     );
                     let pct = format!("{:.0}%", frac * 100.0);
                     scene.text(bar_x0 + bar_w + 8.0, ty, pct, theme::INK_4, false, false, clip_id);
@@ -5978,31 +5787,10 @@ fn layout_list(
 
     // Crisp macOS-style minimal scrollbar track + thumb when scrolling a folded list in place.
     if is_scrollable && max_first_item > 0 {
-        let track_h = (cur_y - y0).max(24.0);
-        let sb_x0 = x0 + content_w + 5.0;
-        let sb_w = 3.5;
-        scene.round_rect(
-            sb_x0,
-            y0,
-            sb_x0 + sb_w,
-            y0 + track_h,
-            1.75,
-            theme::BG_TRACK,
-            0.0,
-            [0.0; 4],
-            clip_id,
-        );
-        let frac = (visible_items as f32 / total_items as f32).clamp(0.12, 1.0);
-        let thumb_h = (track_h * frac).max(18.0);
-        let pos_frac = first_item as f32 / max_first_item as f32;
-        let thumb_y0 = y0 + (track_h - thumb_h) * pos_frac;
-        scene.over_round_rect(
-            sb_x0,
-            thumb_y0,
-            sb_x0 + sb_w,
-            thumb_y0 + thumb_h,
-            1.75,
-            theme::INK_4,
+        scene.row_scrollbar(
+            x0 + content_w + 5.0, y0, cur_y,
+            visible_items as f32 / total_items as f32,
+            first_item as f32 / max_first_item as f32,
             clip_id,
         );
         scene.push_scroll_region(
@@ -6086,17 +5874,7 @@ fn layout_scalar(
         let max_ch = (avail_w / m.cw).floor().max(8.0) as usize;
         let shown = truncate_chars(raw, max_ch);
         let chip_w = (icon_pad + shown.chars().count() as f32 * m.cw + 12.0).min(bx0 - 10.0 - x0);
-        scene.round_rect(
-            x0 - 4.0,
-            y0 - 2.0,
-            x0 - 4.0 + chip_w,
-            y0 + m.ch + 2.0,
-            5.0,
-            theme::BG_CHIP,
-            0.0,
-            [0.0; 4],
-            clip_id,
-        );
+        scene.fill_rect([x0 - 4.0, y0 - 2.0, x0 - 4.0 + chip_w, y0 + m.ch + 2.0], 5.0, theme::BG_CHIP, clip_id);
         scene.svg_icon(x0 + 2.0, y0 + (m.ch - icon_s) * 0.5, icon_s, icon_name, clip_id);
         let tx = x0 + 2.0 + icon_pad;
         if let Some(slash) = shown.rfind('/')
@@ -6159,9 +5937,9 @@ fn layout_error_panel(
 ) -> f32 {
     let x1 = x0 + width;
     let bg_idx = scene.rects.len();
-    scene.round_rect(x0, y0, x1, y0 + 24.0, 6.0, theme::DANGER_FAINT, 0.0, [0.0; 4], clip_id);
+    scene.fill_rect([x0, y0, x1, y0 + 24.0], 6.0, theme::DANGER_FAINT, clip_id);
     let rail_idx = scene.rects.len();
-    scene.round_rect(x0, y0, x0 + 2.0, y0 + 24.0, 1.0, theme::DANGER, 0.0, [0.0; 4], clip_id);
+    scene.fill_rect([x0, y0, x0 + 2.0, y0 + 24.0], 1.0, theme::DANGER, clip_id);
 
     let px = x0 + 14.0;
     let mut cur_y = y0 + 8.0;
@@ -6275,7 +6053,7 @@ fn layout_rust_cell_body(
     now_ns: i64,
 ) -> f32 {
     let rail_idx = scene.rects.len();
-    scene.round_rect(x0, y0, x0 + 2.0, y0 + 20.0, 1.0, theme::FIRE, 0.0, [0.0; 4], clip_id);
+    scene.fill_rect([x0, y0, x0 + 2.0, y0 + 20.0], 1.0, theme::FIRE, clip_id);
 
     let px = x0 + 14.0;
     let inner_w = (width - 14.0).max(80.0);
@@ -6494,6 +6272,7 @@ fn draw_terminal_rows(
     let top = screen.pages.active_top();
     let (cx, cy) = (screen.cursor.x, screen.cursor.y);
     let cursor_visible = cursor_on && term.mode(VtMode::CursorVisible);
+    let shape = if cursor_focused { screen.cursor.shape } else { VtCursor::BlockHollow };
 
     for y in 0..row_count.min(screen.rows()) {
         let cells = screen.pages.cells(top + y);
@@ -6515,138 +6294,27 @@ fn draw_terminal_rows(
             let x0 = origin_x + x as f32 * m.cw;
             let x1 = x0 + m.cw * span;
             let at_cursor = cursor_visible && x == cx && y == cy;
+            // A solid cursor replaces the cell background. Every other shape draws on top.
+            if (has_bg || f.inverse) && !(at_cursor && shape == VtCursor::Block) {
+                scene.fill_rect([x0 - 0.5, y0 - 0.5, x1 + 0.5, y0 + m.ch + 0.5], 0.0, vt_rgbf(bg), clip_id);
+            }
             if at_cursor {
-                if !cursor_focused {
-                    if has_bg || f.inverse {
-                        scene.round_rect(
-                            x0 - 0.5,
-                            y0 - 0.5,
-                            x1 + 0.5,
-                            y0 + m.ch + 0.5,
-                            0.0,
-                            vt_rgbf(bg),
-                            0.0,
-                            [0.0; 4],
-                            clip_id,
-                        );
+                let mut color = vt_rgbf(cursor_c);
+                let y1 = y0 + m.ch;
+                match shape {
+                    VtCursor::Bar => scene.over_round_rect(x0, y0, x0 + 2.0, y1, 0.0, color, clip_id),
+                    VtCursor::Underline => scene.over_round_rect(x0, y1 - 2.0, x1, y1, 0.0, color, clip_id),
+                    VtCursor::BlockHollow => {
+                        if !cursor_focused {
+                            color[3] = 0.34;
+                        }
+                        scene.round_rect(x0, y0, x1, y1, 1.0, [0.0; 4], 1.0, color, clip_id);
                     }
-                    let cursor_f = vt_rgbf(cursor_c);
-                    scene.round_rect(
-                        x0,
-                        y0,
-                        x1,
-                        y0 + m.ch,
-                        1.0,
-                        [0.0; 4],
-                        1.0,
-                        [cursor_f[0], cursor_f[1], cursor_f[2], 0.34],
-                        clip_id,
-                    );
-                } else {
-                    match screen.cursor.shape {
-                        blaze_vt::screen::CursorShape::Bar => {
-                            if has_bg || f.inverse {
-                                scene.round_rect(
-                                    x0 - 0.5,
-                                    y0 - 0.5,
-                                    x1 + 0.5,
-                                    y0 + m.ch + 0.5,
-                                    0.0,
-                                    vt_rgbf(bg),
-                                    0.0,
-                                    [0.0; 4],
-                                    clip_id,
-                                );
-                            }
-                            // Ghostty's bar: full cell height, glyph keeps its own colour.
-                            scene.over_round_rect(
-                                x0,
-                                y0,
-                                x0 + 2.0,
-                                y0 + m.ch,
-                                0.0,
-                                vt_rgbf(cursor_c),
-                                clip_id,
-                            );
-                        }
-                        blaze_vt::screen::CursorShape::Underline => {
-                            if has_bg || f.inverse {
-                                scene.round_rect(
-                                    x0 - 0.5,
-                                    y0 - 0.5,
-                                    x1 + 0.5,
-                                    y0 + m.ch + 0.5,
-                                    0.0,
-                                    vt_rgbf(bg),
-                                    0.0,
-                                    [0.0; 4],
-                                    clip_id,
-                                );
-                            }
-                            scene.over_round_rect(
-                                x0,
-                                y0 + m.ch - 2.0,
-                                x1,
-                                y0 + m.ch,
-                                0.0,
-                                vt_rgbf(cursor_c),
-                                clip_id,
-                            );
-                        }
-                        blaze_vt::screen::CursorShape::BlockHollow => {
-                            if has_bg || f.inverse {
-                                scene.round_rect(
-                                    x0 - 0.5,
-                                    y0 - 0.5,
-                                    x1 + 0.5,
-                                    y0 + m.ch + 0.5,
-                                    0.0,
-                                    vt_rgbf(bg),
-                                    0.0,
-                                    [0.0; 4],
-                                    clip_id,
-                                );
-                            }
-                            scene.round_rect(
-                                x0,
-                                y0,
-                                x1,
-                                y0 + m.ch,
-                                1.0,
-                                [0.0; 4],
-                                1.0,
-                                vt_rgbf(cursor_c),
-                                clip_id,
-                            );
-                        }
-                        blaze_vt::screen::CursorShape::Block => {
-                            scene.round_rect(
-                                x0,
-                                y0,
-                                x1,
-                                y0 + m.ch,
-                                1.0,
-                                vt_rgbf(cursor_c),
-                                0.0,
-                                [0.0; 4],
-                                clip_id,
-                            );
-                            fg = bg0;
-                        }
+                    VtCursor::Block => {
+                        scene.fill_rect([x0, y0, x1, y1], 1.0, color, clip_id);
+                        fg = bg0;
                     }
                 }
-            } else if has_bg || f.inverse {
-                scene.round_rect(
-                    x0 - 0.5,
-                    y0 - 0.5,
-                    x1 + 0.5,
-                    y0 + m.ch + 0.5,
-                    0.0,
-                    vt_rgbf(bg),
-                    0.0,
-                    [0.0; 4],
-                    clip_id,
-                );
             }
             let mut color = vt_rgbf(fg);
             if f.faint {
@@ -7041,7 +6709,7 @@ fn layout_inline_prompt(
                 let sx0 = text_x + col_s as f32 * m.cw;
                 let sx1 = text_x + col_e as f32 * m.cw;
                 let sy0 = input_y + li as f32 * line_step;
-                scene.round_rect(sx0, sy0, sx1, sy0 + m.ch, 2.0, theme::BG_SELECTION, 0.0, [0.0; 4], clip_id);
+                scene.fill_rect([sx0, sy0, sx1, sy0 + m.ch], 2.0, theme::BG_SELECTION, clip_id);
             }
             line_start_b = line_end_b + 1;
         }
@@ -7113,18 +6781,7 @@ fn layout_inline_prompt(
         }
 
         match shape {
-            CursorShape::Beam => {
-                scene.over_round_rect(
-                    cur_rect[0],
-                    cur_rect[1],
-                    cur_rect[2],
-                    cur_rect[3],
-                    1.0,
-                    cur_col,
-                    clip_id,
-                );
-            }
-            CursorShape::Underline => {
+            CursorShape::Beam | CursorShape::Underline => {
                 scene.over_round_rect(
                     cur_rect[0],
                     cur_rect[1],
@@ -7137,17 +6794,7 @@ fn layout_inline_prompt(
             }
             CursorShape::Block => {
                 // Solid Vim block behind text + re-render character under block in inverted dark ink.
-                scene.round_rect(
-                    cur_rect[0],
-                    cur_rect[1],
-                    cur_rect[2],
-                    cur_rect[3],
-                    1.5,
-                    cur_col,
-                    0.0,
-                    [0.0; 4],
-                    clip_id,
-                );
+                scene.fill_rect(cur_rect, 1.5, cur_col, clip_id);
                 if let Some(ch) = editor.text.get(editor.cursor..).and_then(|s| s.chars().next())
                     && ch != '\n'
                 {
@@ -7224,17 +6871,7 @@ fn layout_ghostty_cursor_trail(
         let ry1 = anim_cy + anim_h * 0.5;
         let glow_col = [color[0], color[1], color[2], alpha * 0.65];
         scene.shadow(rx0, ry0, rx1, ry1, 1.5, 2.5, glow_col, clip_id);
-        scene.round_rect(
-            rx0,
-            ry0,
-            rx1,
-            ry1,
-            1.5,
-            [color[0], color[1], color[2], alpha],
-            0.0,
-            [0.0; 4],
-            clip_id,
-        );
+        scene.fill_rect([rx0, ry0, rx1, ry1], 1.5, [color[0], color[1], color[2], alpha], clip_id);
     } else {
         // Smooth diagonal sweep tail (e.g. `gg`/`G`/multi-line jumps).
         let tail_start_x = mix(cur_c[0], prev_c[0], TRAIL_LENGTH);
@@ -7247,16 +6884,9 @@ fn layout_ghostty_cursor_trail(
             let cx = mix(tail_x, cur_c[0], frac);
             let cy = mix(tail_y, cur_c[1], frac);
             let step_a = alpha * (0.25 + 0.75 * frac) * 0.65;
-            scene.round_rect(
-                cx - cur_w * 0.5,
-                cy - cur_h * 0.5,
-                cx + cur_w * 0.5,
-                cy + cur_h * 0.5,
-                1.5,
-                [color[0], color[1], color[2], step_a],
-                0.0,
-                [0.0; 4],
-                clip_id,
+            scene.fill_rect(
+                [cx - cur_w * 0.5, cy - cur_h * 0.5, cx + cur_w * 0.5, cy + cur_h * 0.5],
+                1.5, [color[0], color[1], color[2], step_a], clip_id,
             );
         }
     }
@@ -7662,28 +7292,14 @@ fn layout_completion_popup(
         let item = &editor.completions[idx];
         let is_sel = idx == editor.completion_selected;
         if is_sel {
-            scene.overlay_round_rect(
-                px0 + 5.0,
-                ry,
-                px1 - 5.0 - sb_pad,
-                ry + row_h,
-                5.0,
-                theme::COMPLETION_SEL_BG,
-                0.0,
-                [0.0; 4],
-                0,
+            scene.overlay_fill_rect(
+                [px0 + 5.0, ry, px1 - 5.0 - sb_pad, ry + row_h],
+                5.0, theme::COMPLETION_SEL_BG, 0,
             );
             // Crisp IntelliJ blue left accent rail inside the selected row.
-            scene.overlay_round_rect(
-                px0 + 5.0,
-                ry + 4.0,
-                px0 + 7.0,
-                ry + row_h - 4.0,
-                1.0,
-                theme::MATCH_HIGHLIGHT,
-                0.0,
-                [0.0; 4],
-                0,
+            scene.overlay_fill_rect(
+                [px0 + 5.0, ry + 4.0, px0 + 7.0, ry + row_h - 4.0],
+                1.0, theme::MATCH_HIGHLIGHT, 0,
             );
         }
 
@@ -7887,17 +7503,7 @@ fn layout_completion_popup(
                     let frac = blaze_dust::bar_fraction(b, max_bytes);
                     let by0 = ry + row_h * 0.5 - 2.0;
                     let by1 = by0 + 4.0;
-                    scene.overlay_round_rect(
-                        bar_x0,
-                        by0,
-                        bar_x0 + COMP_SIZE_BAR_W,
-                        by1,
-                        2.0,
-                        theme::BG_TRACK,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
+                    scene.overlay_fill_rect([bar_x0, by0, bar_x0 + COMP_SIZE_BAR_W, by1], 2.0, theme::BG_TRACK, 0);
                     let fill_w = (COMP_SIZE_BAR_W * frac).max(3.0);
                     let fill_col = if !vis.bytes_done {
                         theme::rgba(0xe5, 0xb5, 0x67, 0.50)
@@ -7909,17 +7515,7 @@ fn layout_completion_popup(
                             blaze_dust::SizeTier::GiB => theme::rgb(0xe8, 0x6a, 0x45),
                         }
                     };
-                    scene.overlay_round_rect(
-                        bar_x0,
-                        by0,
-                        bar_x0 + fill_w,
-                        by1,
-                        2.0,
-                        fill_col,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
+                    scene.overlay_fill_rect([bar_x0, by0, bar_x0 + fill_w, by1], 2.0, fill_col, 0);
                 }
             }
 
@@ -8264,8 +7860,8 @@ fn draw_overlay_scrollbar(
         scroll as f32 / max_scroll as f32
     };
     let ty0 = y0 + ratio * (track_h - thumb_h);
-    scene.overlay_round_rect(x, y0, x + 3.5, y1, 1.75, theme::rgba(0x28, 0x28, 0x2d, 0.45), 0.0, [0.0; 4], 0);
-    scene.overlay_round_rect(x, ty0, x + 3.5, ty0 + thumb_h, 1.75, theme::rgba(0x88, 0x88, 0x92, 0.72), 0.0, [0.0; 4], 0);
+    scene.overlay_fill_rect([x, y0, x + 3.5, y1], 1.75, theme::rgba(0x28, 0x28, 0x2d, 0.45), 0);
+    scene.overlay_fill_rect([x, ty0, x + 3.5, ty0 + thumb_h], 1.75, theme::rgba(0x88, 0x88, 0x92, 0.72), 0);
 }
 
 /// Floating pill rendered under the cursor while dragging a file/folder/crate into the hotbar.
@@ -8326,7 +7922,7 @@ fn layout_reverse_search_overlay(
     let y1 = y0 + modal_h;
 
     // Subtle full-window backdrop dim + elevated serene monochrome dark-glass card.
-    scene.overlay_round_rect(0.0, TOP_BAR_H, vw, vh, 0.0, theme::rgba(0x00, 0x00, 0x00, 0.42), 0.0, [0.0; 4], 0);
+    scene.overlay_fill_rect([0.0, TOP_BAR_H, vw, vh], 0.0, theme::rgba(0x00, 0x00, 0x00, 0.42), 0);
     scene.overlay_shadow(x0, y0 + 6.0, x1, y1 + 6.0, 10.0, 24.0, theme::SHADOW_SOFT, 0);
     scene.overlay_round_rect(x0, y0, x1, y1, 10.0, theme::BG_POPUP, 1.0, theme::LINE, 0);
 
@@ -8380,28 +7976,11 @@ fn layout_reverse_search_overlay(
             let ty = ry + (row_h - m.ch) * 0.5;
 
             if is_sel {
-                scene.overlay_round_rect(
-                    x0 + 6.0,
-                    ry,
-                    x1 - 6.0,
-                    ry + row_h,
-                    5.0,
-                    theme::rgb(0x1f, 0x1f, 0x24),
-                    0.0,
-                    [0.0; 4],
-                    0,
+                scene.overlay_fill_rect(
+                    [x0 + 6.0, ry, x1 - 6.0, ry + row_h],
+                    5.0, theme::rgb(0x1f, 0x1f, 0x24), 0,
                 );
-                scene.overlay_round_rect(
-                    x0 + 6.0,
-                    ry + 4.0,
-                    x0 + 8.0,
-                    ry + row_h - 4.0,
-                    1.0,
-                    theme::INK_1,
-                    0.0,
-                    [0.0; 4],
-                    0,
-                );
+                scene.overlay_fill_rect([x0 + 6.0, ry + 4.0, x0 + 8.0, ry + row_h - 4.0], 1.0, theme::INK_1, 0);
             }
 
             let mut cx = x0 + pad_x;
@@ -8460,17 +8039,7 @@ fn layout_reverse_search_overlay(
                         theme::BG_CHIP
                     };
                     let pill_fg = if is_other_host { theme::INK_2 } else { theme::INK_4 };
-                    scene.overlay_round_rect(
-                        cx,
-                        ry + 3.0,
-                        cx + pill_w,
-                        ry + row_h - 3.0,
-                        4.0,
-                        pill_bg,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
+                    scene.overlay_fill_rect([cx, ry + 3.0, cx + pill_w, ry + row_h - 3.0], 4.0, pill_bg, 0);
                     scene.overlay_text_run(cx + 4.0, ty, host_lbl, pill_fg, false, false, 0);
                 }
                 cx += host_col_w;
@@ -8493,16 +8062,9 @@ fn layout_reverse_search_overlay(
                     let rx = cx + start as f32 * m.cw;
                     if matched {
                         let rw = text.chars().count() as f32 * m.cw;
-                        scene.overlay_round_rect(
-                            rx - 0.5,
-                            ty,
-                            rx + rw + 0.5,
-                            ty + m.ch,
-                            2.5,
-                            [1.0, 1.0, 1.0, 0.10],
-                            0.0,
-                            [0.0; 4],
-                            0,
+                        scene.overlay_fill_rect(
+                            [rx - 0.5, ty, rx + rw + 0.5, ty + m.ch],
+                            2.5, [1.0, 1.0, 1.0, 0.10], 0,
                         );
                     }
                     let col = if matched { [1.0, 1.0, 1.0, 1.0] } else { base_col };
@@ -8562,7 +8124,7 @@ fn layout_reverse_search_overlay(
         scene.overlay_text_run(q_txt_x, in_ty, &rs.query, theme::INK_1, false, false, 0);
     }
     let cur_x = q_txt_x + rs.query.chars().count() as f32 * m.cw;
-    scene.overlay_round_rect(cur_x, in_ty + 1.0, cur_x + 1.8, in_ty + m.ch - 1.0, 0.9, theme::INK_1, 0.0, [0.0; 4], 0);
+    scene.overlay_fill_rect([cur_x, in_ty + 1.0, cur_x + 1.8, in_ty + m.ch - 1.0], 0.9, theme::INK_1, 0);
 
     // 4. Bottom full-command preview & host/dir/branch metadata strip.
     let pv_y0 = y1 - preview_h;
@@ -8642,6 +8204,12 @@ fn layout_active_popover(
 
     let is_hovered = |r: HitRect| -> bool {
         mouse_pos.is_some_and(|[mx, my]| r.contains(mx, my))
+    };
+
+    let highlight_row = |scene: &mut Scene, r: HitRect| {
+        if is_hovered(r) {
+            scene.overlay_fill_rect([r.x0, r.y0, r.x1, r.y1], 5.0, theme::BG_TRACK, 0);
+        }
     };
 
     // Compute exact popover dimensions per variant before placing relative to `pop.anchor`.
@@ -8914,30 +8482,13 @@ fn layout_active_popover(
         };
         scene.overlay_round_rect(ax0, ay0, ax1, ay1, 4.5, a_fill, 1.0, a_border, 0);
         if is_cmd_explain {
-            scene.overlay_round_rect(
-                ax0 + 2.0,
-                ay1 - 1.5,
-                ax1 - 2.0,
-                ay1,
-                0.75,
-                theme::rgba(0x7c, 0xb7, 0xff, 0.92),
-                0.0,
-                [0.0; 4],
-                0,
+            scene.overlay_fill_rect(
+                [ax0 + 2.0, ay1 - 1.5, ax1 - 2.0, ay1],
+                0.75, theme::rgba(0x7c, 0xb7, 0xff, 0.92), 0,
             );
         }
         if is_side_preview {
-            scene.overlay_round_rect(
-                ax0,
-                ay0 + 3.0,
-                ax0 + 2.0,
-                ay1 - 3.0,
-                1.0,
-                theme::INK_1,
-                0.0,
-                [0.0; 4],
-                0,
-            );
+            scene.overlay_fill_rect([ax0, ay0 + 3.0, ax0 + 2.0, ay1 - 3.0], 1.0, theme::INK_1, 0);
             let mid_y = ((ay0 + ay1) * 0.5).clamp(y0 + 10.0, (y1 - 10.0).max(y0 + 10.0));
             if x0 >= ax1 + 2.0 {
                 scene.overlay_line(
@@ -8964,17 +8515,7 @@ fn layout_active_popover(
     }
 
     // Soft shadow + dark glass body + 1px hairline border.
-    scene.overlay_round_rect(
-        x0 - 2.0,
-        y0 + 3.0,
-        x1 + 2.0,
-        y1 + 5.0,
-        10.0,
-        theme::rgba(0, 0, 0, 0.42),
-        0.0,
-        [0.0; 4],
-        0,
-    );
+    scene.overlay_fill_rect([x0 - 2.0, y0 + 3.0, x1 + 2.0, y1 + 5.0], 10.0, theme::rgba(0, 0, 0, 0.42), 0);
     scene.overlay_round_rect(
         x0,
         y0,
@@ -9064,7 +8605,7 @@ fn layout_active_popover(
                                   bg: [f32; 4]| {
                     let bw = label.chars().count() as f32 * m.cw + 10.0;
                     let bx0 = *rx - bw;
-                    scene.overlay_round_rect(bx0, pill_y0, *rx, pill_y0 + pill_h, 4.0, bg, 0.0, [0.0; 4], 0);
+                    scene.overlay_fill_rect([bx0, pill_y0, *rx, pill_y0 + pill_h], 4.0, bg, 0);
                     scene.overlay_text_run(bx0 + 5.0, row1_y, label, fg, true, false, 0);
                     *rx = bx0 - 5.0;
                 };
@@ -9140,16 +8681,9 @@ fn layout_active_popover(
                 // Visual GPU vector commit DAG inside the card.
                 if graph_rows > 0 {
                     let sep_y = ry + graph_hdr_h;
-                    scene.overlay_round_rect(
-                        card_x0 + 1.0,
-                        sep_y,
-                        card_x1 - 1.0,
-                        sep_y + 1.0,
-                        0.0,
-                        theme::LINE_FAINT,
-                        0.0,
-                        [0.0; 4],
-                        0,
+                    scene.overlay_fill_rect(
+                        [card_x0 + 1.0, sep_y, card_x1 - 1.0, sep_y + 1.0],
+                        0.0, theme::LINE_FAINT, 0,
                     );
 
                     let g_top = sep_y + 5.0;
@@ -9173,12 +8707,18 @@ fn layout_active_popover(
                             let gap = 1.0;
                             let avail = bar_w - gap;
                             let aw = ((added as f32 / total) * avail).clamp(2.5, avail - 2.5);
-                            scene.overlay_round_rect(bar_x0, bar_y0, bar_x0 + aw, bar_y0 + bar_h, 1.5, add_col, 0.0, [0.0; 4], 0);
-                            scene.overlay_round_rect(bar_x0 + aw + gap, bar_y0, cur_rx, bar_y0 + bar_h, 1.5, del_col, 0.0, [0.0; 4], 0);
+                            scene.overlay_fill_rect(
+                                [bar_x0, bar_y0, bar_x0 + aw, bar_y0 + bar_h],
+                                1.5, add_col, 0,
+                            );
+                            scene.overlay_fill_rect(
+                                [bar_x0 + aw + gap, bar_y0, cur_rx, bar_y0 + bar_h],
+                                1.5, del_col, 0,
+                            );
                         } else if added > 0 {
-                            scene.overlay_round_rect(bar_x0, bar_y0, cur_rx, bar_y0 + bar_h, 1.5, add_col, 0.0, [0.0; 4], 0);
+                            scene.overlay_fill_rect([bar_x0, bar_y0, cur_rx, bar_y0 + bar_h], 1.5, add_col, 0);
                         } else {
-                            scene.overlay_round_rect(bar_x0, bar_y0, cur_rx, bar_y0 + bar_h, 1.5, del_col, 0.0, [0.0; 4], 0);
+                            scene.overlay_fill_rect([bar_x0, bar_y0, cur_rx, bar_y0 + bar_h], 1.5, del_col, 0);
                         }
                         cur_rx = bar_x0 - 6.0;
 
@@ -9212,7 +8752,7 @@ fn layout_active_popover(
                         } else {
                             [accent[0], accent[1], accent[2], 0.10]
                         };
-                        scene.overlay_round_rect(r.x0, r.y0, r.x1, r.y1, 3.0, bg, 0.0, [0.0; 4], 0);
+                        scene.overlay_fill_rect([r.x0, r.y0, r.x1, r.y1], 3.0, bg, 0);
                         scene.overlay_text_run(sx, ty, &short, accent, false, false, 0);
                         scene.push_hit(r, HitAction::CopyText(sha.to_owned()));
                         sx + sw + 7.0
@@ -9437,16 +8977,9 @@ fn layout_active_popover(
                             let tag_shown = truncate_chars(tag_lbl, 14);
                             let tag_w = tag_shown.chars().count() as f32 * m.cw + 8.0;
                             let tag_x0 = inner_x1 - tag_w;
-                            scene.overlay_round_rect(
-                                tag_x0,
-                                ty - 1.0,
-                                inner_x1,
-                                ty + m.ch + 1.0,
-                                3.5,
-                                [node_col[0], node_col[1], node_col[2], 0.14],
-                                0.0,
-                                [0.0; 4],
-                                0,
+                            scene.overlay_fill_rect(
+                                [tag_x0, ty - 1.0, inner_x1, ty + m.ch + 1.0],
+                                3.5, [node_col[0], node_col[1], node_col[2], 0.14], 0,
                             );
                             scene.overlay_text_run(tag_x0 + 4.0, ty, &tag_shown, node_col, true, false, 0);
 
@@ -9493,31 +9026,12 @@ fn layout_active_popover(
                 let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + row_h);
                 let is_cur = br == current;
                 let is_base = !is_cur && relation.as_ref().is_some_and(|r| r.base_ref == *br);
-                if is_hovered(row_rect) {
-                    scene.overlay_round_rect(
-                        row_rect.x0,
-                        row_rect.y0,
-                        row_rect.x1,
-                        row_rect.y1,
-                        5.0,
-                        theme::BG_TRACK,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
-                }
+                highlight_row(scene, row_rect);
                 let ty = ry + (row_h - m.ch) * 0.5;
                 if is_cur {
-                    scene.overlay_round_rect(
-                        x0 + pad_x + 1.0,
-                        ty + m.ch * 0.5 - 2.5,
-                        x0 + pad_x + 6.0,
-                        ty + m.ch * 0.5 + 2.5,
-                        2.5,
-                        theme::OK,
-                        0.0,
-                        [0.0; 4],
-                        0,
+                    scene.overlay_fill_rect(
+                        [x0 + pad_x + 1.0, ty + m.ch * 0.5 - 2.5, x0 + pad_x + 6.0, ty + m.ch * 0.5 + 2.5],
+                        2.5, theme::OK, 0,
                     );
                 }
                 let right_tag = if is_cur {
@@ -9556,32 +9070,13 @@ fn layout_active_popover(
                         break;
                     }
                     let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + row_h);
-                    if is_hovered(row_rect) {
-                        scene.overlay_round_rect(
-                            row_rect.x0,
-                            row_rect.y0,
-                            row_rect.x1,
-                            row_rect.y1,
-                            5.0,
-                            theme::BG_TRACK,
-                            0.0,
-                            [0.0; 4],
-                            0,
-                        );
-                    }
+                    highlight_row(scene, row_rect);
                     let ty = ry + (row_h - m.ch) * 0.5;
                     let idx_lbl = format!("@{{{}}}", ent.index);
                     let idx_w = idx_lbl.len() as f32 * m.cw;
-                    scene.overlay_round_rect(
-                        x0 + pad_x - 2.0,
-                        ty,
-                        x0 + pad_x + idx_w + 4.0,
-                        ty + m.ch,
-                        3.5,
-                        theme::BG_TRACK,
-                        0.0,
-                        [0.0; 4],
-                        0,
+                    scene.overlay_fill_rect(
+                        [x0 + pad_x - 2.0, ty, x0 + pad_x + idx_w + 4.0, ty + m.ch],
+                        3.5, theme::BG_TRACK, 0,
                     );
                     scene.overlay_text_run(x0 + pad_x + 1.0, ty, &idx_lbl, theme::PROMPT_BRANCH, true, false, 0);
 
@@ -9727,19 +9222,7 @@ fn layout_active_popover(
             if !details.is_empty() {
                 for d in details.iter().take(12) {
                     let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + row_h);
-                    if is_hovered(row_rect) {
-                        scene.overlay_round_rect(
-                            row_rect.x0,
-                            row_rect.y0,
-                            row_rect.x1,
-                            row_rect.y1,
-                            5.0,
-                            theme::BG_TRACK,
-                            0.0,
-                            [0.0; 4],
-                            0,
-                        );
-                    }
+                    highlight_row(scene, row_rect);
                     let ty = ry + (row_h - m.ch) * 0.5;
                     scene.overlay_svg_icon(x0 + pad_x, ty + (m.ch - icon_s) * 0.5, icon_s, d.icon, 0);
 
@@ -9754,17 +9237,7 @@ fn layout_active_popover(
                     };
                     let badge_w = m.measure(d.status_label, TextFace::UiSmall) + 10.0;
                     let badge_x0 = x1 - pad_x - badge_w;
-                    scene.overlay_round_rect(
-                        badge_x0,
-                        ry + 3.0,
-                        x1 - pad_x,
-                        ry + row_h - 3.0,
-                        4.0,
-                        st_bg,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
+                    scene.overlay_fill_rect([badge_x0, ry + 3.0, x1 - pad_x, ry + row_h - 3.0], 4.0, st_bg, 0);
                     scene.overlay_ui_small(badge_x0 + 5.0, ty, d.status_label, st_fg, false, false, 0);
 
                     let mut right_edge = badge_x0 - 10.0;
@@ -9815,19 +9288,7 @@ fn layout_active_popover(
                 let max_c = ((pop_w - pad_x * 2.0 - icon_s - 28.0) / m.cw).floor().max(8.0) as usize;
                 for (path, icon, tag) in files.iter().take(12) {
                     let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + row_h);
-                    if is_hovered(row_rect) {
-                        scene.overlay_round_rect(
-                            row_rect.x0,
-                            row_rect.y0,
-                            row_rect.x1,
-                            row_rect.y1,
-                            5.0,
-                            theme::BG_TRACK,
-                            0.0,
-                            [0.0; 4],
-                            0,
-                        );
-                    }
+                    highlight_row(scene, row_rect);
                     let ty = ry + (row_h - m.ch) * 0.5;
                     scene.overlay_svg_icon(x0 + pad_x, ty + (m.ch - icon_s) * 0.5, icon_s, icon, 0);
                     scene.overlay_text_run(
@@ -9859,19 +9320,7 @@ fn layout_active_popover(
             for (i, (label, full_path)) in parts.iter().enumerate() {
                 let is_cur = i + 1 == total;
                 let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + row_h);
-                if is_hovered(row_rect) {
-                    scene.overlay_round_rect(
-                        row_rect.x0,
-                        row_rect.y0,
-                        row_rect.x1,
-                        row_rect.y1,
-                        5.0,
-                        theme::BG_TRACK,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
-                }
+                highlight_row(scene, row_rect);
                 let ty = ry + (row_h - m.ch) * 0.5;
                 let cy = ry + row_h * 0.5;
                 let ix = x0 + pad_x + i as f32 * indent_step;
@@ -10126,53 +9575,16 @@ fn layout_active_popover(
             let main_icon = 20.0;
             for item in summary.items.iter().take(10) {
                 let row_rect = HitRect::new(x0 + 4.0, ry, x1 - 4.0, ry + proc_row_h);
-                if is_hovered(row_rect) {
-                    scene.overlay_round_rect(
-                        row_rect.x0,
-                        row_rect.y0,
-                        row_rect.x1,
-                        row_rect.y1,
-                        5.0,
-                        theme::BG_TRACK,
-                        0.0,
-                        [0.0; 4],
-                        0,
-                    );
-                }
+                highlight_row(scene, row_rect);
                 let ty1 = ry + 6.5;
                 let ty2 = ty1 + m.ch + 3.0;
                 let ix = x0 + pad_x;
                 let iy = ry + (proc_row_h - main_icon) * 0.5;
-                let mut used_origin_as_main = false;
-                if let Some(app_ic) = item.app_icon_path.as_deref() {
-                    scene.overlay_image(ix, iy, main_icon, main_icon, app_ic.to_owned(), 0);
-                } else if is_shell_name(&item.name)
-                    && let Some(orig_ic) = item.origin_app_icon_path.as_deref()
-                {
-                    scene.overlay_image(ix, iy, main_icon, main_icon, orig_ic.to_owned(), 0);
-                    used_origin_as_main = true;
-                } else {
-                    let lc = item.name.to_ascii_lowercase();
-                    let svg = if lc.contains("rust") || lc.contains("cargo") || lc.contains("blaze") {
-                        if lc == "blaze-shell" {
-                            "shell_dark"
-                        } else {
-                            "rust_dark"
-                        }
-                    } else if lc.contains("node") || lc.contains("bun") || lc.contains("deno") {
-                        "javaScript_dark"
-                    } else if lc.contains("python") || lc == "pytest" || lc == "uv" {
-                        "python_dark"
-                    } else if lc == "go" || lc == "gopls" {
-                        "go_dark"
-                    } else if lc.contains("docker") || lc == "containerd" || lc == "orbstack" {
-                        "docker_dark"
-                    } else if lc.starts_with("swift") || lc == "sourcekit-lsp" {
-                        "swiftLang_dark"
-                    } else {
-                        "shell_dark"
-                    };
-                    scene.overlay_svg_icon(ix, iy, main_icon, svg, 0);
+                let badge = proc_badge_icon(item);
+                let used_origin_as_main = item.app_icon_path.is_none() && matches!(badge, ProcBadgeIcon::Image(_));
+                match badge {
+                    ProcBadgeIcon::Image(path) => scene.overlay_image(ix, iy, main_icon, main_icon, path.to_owned(), 0),
+                    ProcBadgeIcon::Svg(svg) => scene.overlay_svg_icon(ix, iy, main_icon, svg, 0),
                 }
 
                 // Line 1 right side: crimson `Kill` button (SIGTERM; Shift+click SIGKILL) +
@@ -10230,17 +9642,7 @@ fn layout_active_popover(
                 let act_w = m.measure(&act_lbl, TextFace::UiSmall) + 12.0;
                 let act_x1 = kill_x0 - 6.0;
                 let act_x0 = act_x1 - act_w;
-                scene.overlay_round_rect(
-                    act_x0,
-                    ty1 - 1.5,
-                    act_x1,
-                    ty1 + m.ch + 1.5,
-                    4.5,
-                    act_bg,
-                    0.0,
-                    [0.0; 4],
-                    0,
-                );
+                scene.overlay_fill_rect([act_x0, ty1 - 1.5, act_x1, ty1 + m.ch + 1.5], 4.5, act_bg, 0);
                 scene.overlay_ui_small(act_x0 + 6.0, ty1, &act_lbl, act_fg, item.shell_pane.is_some(), false, 0);
 
                 let mut rx = act_x0 - 8.0;
@@ -10263,7 +9665,7 @@ fn layout_active_popover(
                 let mem_bar_w = 30.0f32;
                 let mem_bx0 = rx - mem_bar_w;
                 let mem_frac = (item.mem_bytes as f32 / max_mem as f32).clamp(0.0, 1.0);
-                scene.overlay_round_rect(mem_bx0, bar_y0, rx, bar_y0 + bar_h, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], 0);
+                scene.overlay_fill_rect([mem_bx0, bar_y0, rx, bar_y0 + bar_h], 2.0, theme::BG_TRACK, 0);
                 if item.mem_bytes > 0 {
                     let mw = (mem_bar_w * mem_frac).max(2.5);
                     let m_col = if mem_frac >= 0.65 {
@@ -10271,7 +9673,7 @@ fn layout_active_popover(
                     } else {
                         theme::rgba(0x6e, 0xb5, 0xff, 0.65)
                     };
-                    scene.overlay_round_rect(mem_bx0, bar_y0, mem_bx0 + mw, bar_y0 + bar_h, 2.0, m_col, 0.0, [0.0; 4], 0);
+                    scene.overlay_fill_rect([mem_bx0, bar_y0, mem_bx0 + mw, bar_y0 + bar_h], 2.0, m_col, 0);
                 }
                 rx = mem_bx0 - 10.0;
 
@@ -10305,10 +9707,10 @@ fn layout_active_popover(
                 let cpu_bar_w = 30.0f32;
                 let cpu_bx0 = rx - cpu_bar_w;
                 let cpu_frac = (item.cpu_pct / 100.0).clamp(0.0, 1.0);
-                scene.overlay_round_rect(cpu_bx0, bar_y0, rx, bar_y0 + bar_h, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], 0);
+                scene.overlay_fill_rect([cpu_bx0, bar_y0, rx, bar_y0 + bar_h], 2.0, theme::BG_TRACK, 0);
                 if item.cpu_pct >= 0.5 {
                     let cw = (cpu_bar_w * cpu_frac).max(2.5);
-                    scene.overlay_round_rect(cpu_bx0, bar_y0, cpu_bx0 + cw, bar_y0 + bar_h, 2.0, cpu_col, 0.0, [0.0; 4], 0);
+                    scene.overlay_fill_rect([cpu_bx0, bar_y0, cpu_bx0 + cw, bar_y0 + bar_h], 2.0, cpu_col, 0);
                 }
                 rx = cpu_bx0 - 10.0;
 
@@ -10434,17 +9836,7 @@ fn layout_active_popover(
             // Header with colored role pill + monospace token title.
             let hy = y0 + (hdr_h - m.ch) * 0.5;
             let bw = m.measure(badge, TextFace::UiSmall) + 10.0;
-            scene.overlay_round_rect(
-                x0 + pad_x,
-                y0 + 5.0,
-                x0 + pad_x + bw,
-                y0 + hdr_h - 5.0,
-                4.0,
-                b_bg,
-                0.0,
-                [0.0; 4],
-                0,
-            );
+            scene.overlay_fill_rect([x0 + pad_x, y0 + 5.0, x0 + pad_x + bw, y0 + hdr_h - 5.0], 4.0, b_bg, 0);
             scene.overlay_ui_small(x0 + pad_x + 5.0, hy, *badge, b_fg, true, false, 0);
             scene.overlay_text_run(x0 + pad_x + bw + 8.0, hy, title, theme::INK_1, true, false, 0);
             if !source_note.is_empty() {
@@ -10509,7 +9901,7 @@ pub fn layout_command_palette(
     let y0 = (TOP_BAR_H + ((vh - TOP_BAR_H - modal_h) * 0.24)).max(TOP_BAR_H + 14.0);
     let y1 = y0 + modal_h;
 
-    scene.overlay_round_rect(0.0, TOP_BAR_H, vw, vh, 0.0, theme::rgba(0x00, 0x00, 0x00, 0.42), 0.0, [0.0; 4], 0);
+    scene.overlay_fill_rect([0.0, TOP_BAR_H, vw, vh], 0.0, theme::rgba(0x00, 0x00, 0x00, 0.42), 0);
     scene.overlay_shadow(x0, y0 + 6.0, x1, y1 + 6.0, 10.0, 26.0, theme::SHADOW_SOFT, 0);
     scene.overlay_round_rect(x0, y0, x1, y1, 10.0, theme::BG_POPUP, 1.0, theme::LINE_STRONG, 0);
 
@@ -10540,28 +9932,8 @@ pub fn layout_command_palette(
             let ty = ry + (row_h - m.ch) * 0.5;
 
             if is_sel {
-                scene.overlay_round_rect(
-                    x0 + 6.0,
-                    ry,
-                    x1 - 6.0 - sb_pad,
-                    ry + row_h,
-                    6.0,
-                    theme::BG_TRACK,
-                    0.0,
-                    [0.0; 4],
-                    0,
-                );
-                scene.overlay_round_rect(
-                    x0 + 6.0,
-                    ry + 5.0,
-                    x0 + 8.0,
-                    ry + row_h - 5.0,
-                    1.0,
-                    theme::INK_1,
-                    0.0,
-                    [0.0; 4],
-                    0,
-                );
+                scene.overlay_fill_rect([x0 + 6.0, ry, x1 - 6.0 - sb_pad, ry + row_h], 6.0, theme::BG_TRACK, 0);
+                scene.overlay_fill_rect([x0 + 6.0, ry + 5.0, x0 + 8.0, ry + row_h - 5.0], 1.0, theme::INK_1, 0);
             }
 
             // Right-aligned monospace shortcut keycap pill (`⌘D`, `⌘⇧↵`, `⌘T`).
@@ -10787,7 +10159,7 @@ pub fn apply_find_overlay(
     if fb.query.is_empty() {
         scene.overlay_ui_small(text_x, ty, "Find in output…  (⌘G next)", theme::INK_4, false, false, 0);
         if cursor_visible {
-            scene.overlay_round_rect(text_x, ty + 1.0, text_x + 1.5, ty + m.ch - 1.0, 0.5, theme::INK_1, 0.0, [0.0; 4], 0);
+            scene.overlay_fill_rect([text_x, ty + 1.0, text_x + 1.5, ty + m.ch - 1.0], 0.5, theme::INK_1, 0);
         }
     } else {
         let display_q = truncate_chars(&fb.query, max_ch);
@@ -10795,7 +10167,7 @@ pub fn apply_find_overlay(
         if cursor_visible {
             let cur_cols = fb.query[..fb.cursor.min(fb.query.len())].chars().count().min(max_ch);
             let cx = text_x + cur_cols as f32 * m.cw;
-            scene.overlay_round_rect(cx, ty + 1.0, cx + 1.5, ty + m.ch - 1.0, 0.5, theme::INK_1, 0.0, [0.0; 4], 0);
+            scene.overlay_fill_rect([cx, ty + 1.0, cx + 1.5, ty + m.ch - 1.0], 0.5, theme::INK_1, 0);
         }
     }
 

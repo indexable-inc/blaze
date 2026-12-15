@@ -388,7 +388,7 @@ impl<'src> Lexer<'src> {
     }
 
     fn lex_token_trees(&mut self, is_delimited: bool) -> Result<(Spacing, TokenStream), LexError> {
-        let open_spacing = self.bump_minimal();
+        let open_spacing = self.bump(false).1;
         let mut buf = Vec::new();
         loop {
             if let Some(delim) = self.token.kind.open_delim() {
@@ -416,7 +416,7 @@ impl<'src> Lexer<'src> {
                     Ok((open_spacing, TokenStream::new(buf)))
                 };
             } else {
-                let (this_tok, this_spacing) = self.bump();
+                let (this_tok, this_spacing) = self.bump(true);
                 buf.push(TokenTree::Token(this_tok, this_spacing));
             }
         }
@@ -430,7 +430,7 @@ impl<'src> Lexer<'src> {
         let close_spacing = match self.token.kind.close_delim() {
             Some(close_delim) if close_delim == open_delim => {
                 self.open_delimiters.pop();
-                self.bump_minimal()
+                self.bump(false).1
             }
             _ => {
                 return Err(LexError {
@@ -446,31 +446,24 @@ impl<'src> Lexer<'src> {
         Ok(TokenTree::Delimited(delim_span, spacing, open_delim, tts))
     }
 
-    fn bump(&mut self) -> (Token, Spacing) {
-        let (this_spacing, next_tok) = loop {
-            let (next_tok, is_next_tok_preceded_by_whitespace) = self.next_token_from_cursor();
-            if is_next_tok_preceded_by_whitespace {
-                break (Spacing::Alone, next_tok);
-            } else if let Some(glued) = self.token.glue(&next_tok) {
+    /// Delimiter boundaries advance one token. Elsewhere consume joint punctuation.
+    fn bump(&mut self, glue: bool) -> (Token, Spacing) {
+        loop {
+            let (next, spaced) = self.next_token_from_cursor();
+            if glue
+                && !spaced
+                && let Some(glued) = self.token.glue(&next)
+            {
                 self.token = glued;
-            } else {
-                let this_spacing = self.calculate_spacing(&next_tok);
-                break (this_spacing, next_tok);
+                continue;
             }
-        };
-        let this_tok = core::mem::replace(&mut self.token, next_tok);
-        (this_tok, this_spacing)
-    }
-
-    fn bump_minimal(&mut self) -> Spacing {
-        let (next_tok, is_next_tok_preceded_by_whitespace) = self.next_token_from_cursor();
-        let this_spacing = if is_next_tok_preceded_by_whitespace {
-            Spacing::Alone
-        } else {
-            self.calculate_spacing(&next_tok)
-        };
-        self.token = next_tok;
-        this_spacing
+            let spacing = if spaced {
+                Spacing::Alone
+            } else {
+                self.calculate_spacing(&next)
+            };
+            return (core::mem::replace(&mut self.token, next), spacing);
+        }
     }
 
     fn calculate_spacing(&self, next_tok: &Token) -> Spacing {

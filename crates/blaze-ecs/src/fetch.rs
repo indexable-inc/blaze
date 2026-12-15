@@ -6,7 +6,7 @@ use core::any::TypeId;
 use core::marker::PhantomData;
 
 use blaze_own::cap::{BitCol as CapBitCol, Vec as CapVec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::Alloc;
 
 use super::column::{downcast_slice_and_enabled, downcast_slice_mut_and_enabled};
 use super::error::EcsError;
@@ -163,1379 +163,476 @@ pub trait QueryFetch {
 // 1-component impls: &T, &mut T
 // -----------------------------------------------------------------------------
 
-impl<'q, T0: 'static> QueryFetch for &'q T0 {
-    type Item<'a> = &'a T0;
-    type Chunk<'a> = &'a [T0];
+macro_rules! is_write {
+    (mut) => { true };
+    () => { false };
+}
 
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        _writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        push_unique_id(reads, Id::Component(c0))
-    }
+macro_rules! single_fetch {
+    ([$($qual:ident)?], $column:ident, $get:ident, $borrow:ident, $downcast:ident) => {
+        impl<'q, T: 'static> QueryFetch for &'q $($qual)? T {
+            type Item<'a> = &'a $($qual)? T;
+            type Chunk<'a> = &'a $($qual)? [T];
 
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        QuerySpec::new().with_component(c0)
-    }
-
-    #[inline]
-    fn check_conflicts(_world: &World<'_>) -> Result<(), EcsError> {
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_1(world.component_id::<T0>()?))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let c0 = id_at(ids, 0)?;
-        let i0 = table.column_index(c0).ok_or(EcsError::MissingComponent(c0))?;
-        let e0 = table.columns.as_slice().get(i0).ok_or(EcsError::MissingComponent(c0))?;
-        let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
-        if b0.is_none() {
-            for v0 in s0 {
-                f(v0);
-            }
-        } else {
-            for (row, v0) in s0.iter().enumerate() {
-                if bit_enabled(b0, row) {
-                    f(v0);
+            fn register_access<'a>(
+                world: &mut World<'a>,
+                reads: &mut CapVec<Id>,
+                writes: &mut CapVec<Id>,
+            ) -> Result<(), EcsError>
+            using alloc: Alloc<'a> {
+                let id = Id::Component(world.component::<T>()?);
+                if is_write!($($qual)?) {
+                    push_unique_id(writes, id)
+                } else {
+                    push_unique_id(reads, id)
                 }
             }
-        }
-        Ok(())
-    }
 
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let c0 = id_at(ids, 0)?;
-        let s0 = table.column::<T0>(c0)?;
-        if !s0.is_empty() {
-            f(s0);
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let c0 = id_at(ids, 0)?;
-        let entities = table.entities();
-        let i0 = table.column_index(c0).ok_or(EcsError::MissingComponent(c0))?;
-        let e0 = table.columns.as_slice().get(i0).ok_or(EcsError::MissingComponent(c0))?;
-        let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
-        if b0.is_none() {
-            for (row, (&ent, v0)) in entities.iter().zip(s0.iter()).enumerate() {
-                f(row, ent, v0);
+            fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError>
+            using alloc: Alloc<'a> {
+                let cid = world.component::<T>()?;
+                QuerySpec::new().with_component(cid)
             }
-        } else {
-            for (row, (&ent, v0)) in entities.iter().zip(s0.iter()).enumerate() {
-                if bit_enabled(b0, row) {
-                    f(row, ent, v0);
+
+            #[inline]
+            fn check_conflicts(_world: &World<'_>) -> Result<(), EcsError> {
+                Ok(())
+            }
+
+            #[inline]
+            fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
+                Some(FetchIds::from_1(world.component_id::<T>()?))
+            }
+
+            fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
+                table: &mut Table<'_>,
+                ids: &[ComponentId],
+                f: &mut F,
+            ) -> Result<(), EcsError> {
+                let cid = id_at(ids, 0)?;
+                let (_, cols) = table.entities_and_columns_mut();
+                let i = column_index_in(cols, cid).ok_or(EcsError::MissingComponent(cid))?;
+                let entry = cols.$get(i).ok_or(EcsError::MissingComponent(cid))?;
+                let (slice, mask) = $downcast::<T>(entry.col.$borrow(), cid)?;
+                if mask.is_none() {
+                    for value in slice {
+                        f(value);
+                    }
+                } else {
+                    for (row, value) in slice.into_iter().enumerate() {
+                        if bit_enabled(mask, row) {
+                            f(value);
+                        }
+                    }
                 }
+                Ok(())
+            }
+
+            fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
+                table: &mut Table<'_>,
+                ids: &[ComponentId],
+                f: &mut F,
+            ) -> Result<(), EcsError> {
+                let slice = table.$column::<T>(id_at(ids, 0)?)?;
+                if !slice.is_empty() {
+                    f(slice);
+                }
+                Ok(())
+            }
+
+            fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
+                table: &mut Table<'_>,
+                ids: &[ComponentId],
+                f: &mut F,
+            ) -> Result<(), EcsError> {
+                let cid = id_at(ids, 0)?;
+                let (entities, cols) = table.entities_and_columns_mut();
+                let i = column_index_in(cols, cid).ok_or(EcsError::MissingComponent(cid))?;
+                let entry = cols.$get(i).ok_or(EcsError::MissingComponent(cid))?;
+                let (slice, mask) = $downcast::<T>(entry.col.$borrow(), cid)?;
+                let rows = entities.iter().zip(slice).enumerate();
+                if mask.is_none() {
+                    for (row, (&entity, value)) in rows {
+                        f(row, entity, value);
+                    }
+                } else {
+                    for (row, (&entity, value)) in rows {
+                        if bit_enabled(mask, row) {
+                            f(row, entity, value);
+                        }
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
+    };
+}
+
+single_fetch!([], column, get, as_ref, downcast_slice_and_enabled);
+single_fetch!([mut], column_mut, get_mut, as_mut, downcast_slice_mut_and_enabled);
+
+// Read aliases are legal. Report the first conflicting write in tuple order,
+// both before registration (TypeId) and after registration (ComponentId).
+#[inline]
+fn conflicting_write<T: Copy + Eq>(access: &[(T, bool)]) -> Option<T> {
+    for (i, &(id, write)) in access.iter().enumerate() {
+        if write && access.iter().enumerate().any(|(j, &(other, _))| i != j && id == other) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[inline]
+fn check_ids(access: &[(ComponentId, bool)]) -> Result<(), EcsError> {
+    match conflicting_write(access) {
+        Some(cid) => Err(EcsError::ConflictingAccess { id: Id::Component(cid) }),
+        None => Ok(()),
     }
 }
 
-impl<'q, T0: 'static> QueryFetch for &'q mut T0 {
-    type Item<'a> = &'a mut T0;
-    type Chunk<'a> = &'a mut [T0];
+// Keep the column splits explicit: they establish disjoint mutable borrows.
+// The qualifier on each reference drives both access registration and the
+// associated item/chunk types. The chunk method can require a different order.
+macro_rules! tuple_fetch {
+    (
+        $from:ident, $(($lt:lifetime, $ty:ident, [$($qual:ident)?], $cid:ident, $index:tt, $i:ident)),+;
+        chunk |$table:ident, $ids:ident| $chunk:block
+        rows |$entities:ident, $cols:ident, $visit:ident| $rows:block
+    ) => {
+        impl<$($lt,)+ $($ty: 'static),+> QueryFetch for ($(&$lt $($qual)? $ty),+) {
+            type Item<'a> = ($(&'a $($qual)? $ty),+);
+            type Chunk<'a> = ($(&'a $($qual)? [$ty]),+);
 
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        _reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        push_unique_id(writes, Id::Component(c0))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        QuerySpec::new().with_component(c0)
-    }
-
-    #[inline]
-    fn check_conflicts(_world: &World<'_>) -> Result<(), EcsError> {
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_1(world.component_id::<T0>()?))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let c0 = id_at(ids, 0)?;
-        let i0 = table.column_index(c0).ok_or(EcsError::MissingComponent(c0))?;
-        let e0 = table.columns.get_mut_at(i0).ok_or(EcsError::MissingComponent(c0))?;
-        let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
-        if b0.is_none() {
-            for v0 in s0 {
-                f(v0);
+            fn register_access<'a>(
+                world: &mut World<'a>,
+                reads: &mut CapVec<Id>,
+                writes: &mut CapVec<Id>,
+            ) -> Result<(), EcsError>
+            using alloc: Alloc<'a> {
+                $(let $cid = world.component::<$ty>()?;)+
+                check_ids(&[$(($cid, is_write!($($qual)?))),+])?;
+                $(
+                    if is_write!($($qual)?) {
+                        push_unique_id(writes, Id::Component($cid))?;
+                    } else {
+                        push_unique_id(reads, Id::Component($cid))?;
+                    }
+                )+
+                Ok(())
             }
-        } else {
-            for (row, v0) in s0.iter_mut().enumerate() {
-                if bit_enabled(b0, row) {
-                    f(v0);
+
+            fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError>
+            using alloc: Alloc<'a> {
+                $(let $cid = world.component::<$ty>()?;)+
+                check_ids(&[$(($cid, is_write!($($qual)?))),+])?;
+                add_spec_unique(QuerySpec::new(), &[$($cid),+])
+            }
+
+            #[inline]
+            fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
+                let access = [$( (TypeId::of::<$ty>(), is_write!($($qual)?)) ),+];
+                if let Some(id) = conflicting_write(&access) {
+                    $(
+                        if id == TypeId::of::<$ty>() {
+                            return Err(conflict_for_type::<$ty>(world));
+                        }
+                    )+
                 }
+                Ok(())
             }
-        }
-        Ok(())
-    }
 
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let c0 = id_at(ids, 0)?;
-        let s0 = table.column_mut::<T0>(c0)?;
-        if !s0.is_empty() {
-            f(s0);
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let c0 = id_at(ids, 0)?;
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let e0 = cols.get_mut(i0).ok_or(EcsError::MissingComponent(c0))?;
-        let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
-        if b0.is_none() {
-            for (row, (&ent, v0)) in entities.iter().zip(s0.iter_mut()).enumerate() {
-                f(row, ent, v0);
+            #[inline]
+            fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
+                Some(FetchIds::$from($(world.component_id::<$ty>()?),+))
             }
-        } else {
-            for (row, (&ent, v0)) in entities.iter().zip(s0.iter_mut()).enumerate() {
-                if bit_enabled(b0, row) {
-                    f(row, ent, v0);
+
+            fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
+                table: &mut Table<'_>,
+                ids: &[ComponentId],
+                f: &mut F,
+            ) -> Result<(), EcsError> {
+                Self::for_each_with_row_in_table(table, ids, &mut |_, _, item| f(item))
+            }
+
+            fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
+                $table: &mut Table<'_>,
+                $ids: &[ComponentId],
+                f: &mut F,
+            ) -> Result<(), EcsError> {
+                let chunk = $chunk;
+                if !chunk.0.is_empty() {
+                    f(chunk);
                 }
+                Ok(())
+            }
+
+            fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
+                table: &mut Table<'_>,
+                ids: &[ComponentId],
+                $visit: &mut F,
+            ) -> Result<(), EcsError> {
+                $(let $cid = id_at(ids, $index)?;)+
+                check_ids(&[$(($cid, is_write!($($qual)?))),+])?;
+                let ($entities, $cols) = table.entities_and_columns_mut();
+                $(let $i = column_index_in($cols, $cid).ok_or(EcsError::MissingComponent($cid))?;)+
+                $rows;
+                Ok(())
             }
         }
-        Ok(())
-    }
+    };
 }
 
-// -----------------------------------------------------------------------------
-// 2-component impls: (&T0, &T1), (&mut T0, &T1), (&T0, &mut T1), (&mut T0, &mut T1)
-// -----------------------------------------------------------------------------
-
-impl<'q0, 'q1, T0: 'static, T1: 'static> QueryFetch for (&'q0 T0, &'q1 T1) {
-    type Item<'a> = (&'a T0, &'a T1);
-    type Chunk<'a> = (&'a [T0], &'a [T1]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        _writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        push_unique_id(reads, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        add_spec_unique(QuerySpec::new(), &[c0, c1])
-    }
-
-    #[inline]
-    fn check_conflicts(_world: &World<'_>) -> Result<(), EcsError> {
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_2(world.component_id::<T0>()?, world.component_id::<T1>()?))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1) = table.columns_2_ref::<T0, T1>(id_at(ids, 0)?, id_at(ids, 1)?)?;
-        if !s0.is_empty() {
-            f((s0, s1));
+macro_rules! visit_rows {
+    ($entities:ident, $visit:ident, $pattern:pat,
+     ($first:ident, $mask:ident, $v0:ident), $(($slice:ident, $bits:ident, $value:ident)),+) => {
+        let rows = $entities.iter().zip($first.into_iter()$(.zip($slice))+);
+        if $mask.is_none() $(&& $bits.is_none())+ {
+            for (row, (&entity, $pattern)) in rows.enumerate() {
+                $visit(row, entity, ($v0, $($value),+));
+            }
+        } else {
+            for (row, (&entity, $pattern)) in rows.enumerate() {
+                if bit_enabled($mask, row) $(&& bit_enabled($bits, row))+ {
+                    $visit(row, entity, ($v0, $($value),+));
+                }
+            }
         }
-        Ok(())
-    }
+    };
+}
 
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1) = (id_at(ids, 0)?, id_at(ids, 1)?);
-        let entities = table.entities();
-        let cols = table.columns.as_slice();
-        let e0 = cols.get(column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?).ok_or(EcsError::MissingComponent(c0))?;
-        let e1 = cols.get(column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?).ok_or(EcsError::MissingComponent(c1))?;
+tuple_fetch! {
+    from_2,
+    ('q0, T0, [], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1);
+    chunk |table, ids| {
+        table.columns_2_ref::<T0, T1>(id_at(ids, 0)?, id_at(ids, 1)?)?
+    }
+    rows |entities, cols, f| {
+        let e0 = cols.get(i0).ok_or(EcsError::MissingComponent(c0))?;
+        let e1 = cols.get(i1).ok_or(EcsError::MissingComponent(c1))?;
         let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
-        if b0.is_none() && b1.is_none() {
-            for (row, (&ent, (v0, v1))) in entities.iter().zip(s0.iter().zip(s1.iter())).enumerate() {
-                f(row, ent, (v0, v1));
-            }
-        } else {
-            for (row, (&ent, (v0, v1))) in entities.iter().zip(s0.iter().zip(s1.iter())).enumerate() {
-                if bit_enabled(b0, row) && bit_enabled(b1, row) {
-                    f(row, ent, (v0, v1));
-                }
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (v0, v1),
+            (s0, b0, v0), (s1, b1, v1));
     }
 }
 
-impl<'q0, 'q1, T0: 'static, T1: 'static> QueryFetch for (&'q0 mut T0, &'q1 T1) {
-    type Item<'a> = (&'a mut T0, &'a T1);
-    type Chunk<'a> = (&'a mut [T0], &'a [T1]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))
+tuple_fetch! {
+    from_2,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1);
+    chunk |table, ids| {
+        table.columns_1_mut_1_ref::<T0, T1>(id_at(ids, 0)?, id_at(ids, 1)?)?
     }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        if TypeId::of::<T0>() == TypeId::of::<T1>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_2(world.component_id::<T0>()?, world.component_id::<T1>()?))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1) = table.columns_1_mut_1_ref::<T0, T1>(id_at(ids, 0)?, id_at(ids, 1)?)?;
-        if !s0.is_empty() {
-            f((s0, s1));
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1) = (id_at(ids, 0)?, id_at(ids, 1)?);
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
+    rows |entities, cols, f| {
         let (before, e0, after) = split_1mut(cols, i0, c0)?;
         let e1 = pick_ref_around_1(before, i0, after, i1, c1)?;
         let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
-        if b0.is_none() && b1.is_none() {
-            for (row, (&ent, (v0, v1))) in
-                entities.iter().zip(s0.iter_mut().zip(s1.iter())).enumerate()
-            {
-                f(row, ent, (v0, v1));
-            }
-        } else {
-            for (row, (&ent, (v0, v1))) in
-                entities.iter().zip(s0.iter_mut().zip(s1.iter())).enumerate()
-            {
-                if bit_enabled(b0, row) && bit_enabled(b1, row) {
-                    f(row, ent, (v0, v1));
-                }
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (v0, v1),
+            (s0, b0, v0), (s1, b1, v1));
     }
 }
 
-impl<'q0, 'q1, T0: 'static, T1: 'static> QueryFetch for (&'q0 T0, &'q1 mut T1) {
-    type Item<'a> = (&'a T0, &'a mut T1);
-    type Chunk<'a> = (&'a [T0], &'a mut [T1]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        push_unique_id(reads, Id::Component(c0))?;
-        push_unique_id(writes, Id::Component(c1))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        if TypeId::of::<T0>() == TypeId::of::<T1>() {
-            return Err(conflict_for_type::<T1>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_2(world.component_id::<T0>()?, world.component_id::<T1>()?))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
+tuple_fetch! {
+    from_2,
+    ('q0, T0, [], c0, 0, i0),
+    ('q1, T1, [mut], c1, 1, i1);
+    chunk |table, ids| {
         let (s1, s0) = table.columns_1_mut_1_ref::<T1, T0>(id_at(ids, 1)?, id_at(ids, 0)?)?;
-        if !s0.is_empty() {
-            f((s0, s1));
-        }
-        Ok(())
+        (s0, s1)
     }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1) = (id_at(ids, 0)?, id_at(ids, 1)?);
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
+    rows |entities, cols, f| {
         let (before, e1, after) = split_1mut(cols, i1, c1)?;
         let e0 = pick_ref_around_1(before, i1, after, i0, c0)?;
         let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
         let (s1, b1) = downcast_slice_mut_and_enabled::<T1>(e1.col.as_mut(), c1)?;
-        if b0.is_none() && b1.is_none() {
-            for (row, (&ent, (v0, v1))) in
-                entities.iter().zip(s0.iter().zip(s1.iter_mut())).enumerate()
-            {
-                f(row, ent, (v0, v1));
-            }
-        } else {
-            for (row, (&ent, (v0, v1))) in
-                entities.iter().zip(s0.iter().zip(s1.iter_mut())).enumerate()
-            {
-                if bit_enabled(b0, row) && bit_enabled(b1, row) {
-                    f(row, ent, (v0, v1));
-                }
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (v0, v1),
+            (s0, b0, v0), (s1, b1, v1));
     }
 }
 
-impl<'q0, 'q1, T0: 'static, T1: 'static> QueryFetch for (&'q0 mut T0, &'q1 mut T1) {
-    type Item<'a> = (&'a mut T0, &'a mut T1);
-    type Chunk<'a> = (&'a mut [T0], &'a mut [T1]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        _reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(writes, Id::Component(c1))
+tuple_fetch! {
+    from_2,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [mut], c1, 1, i1);
+    chunk |table, ids| {
+        table.columns_2_mut::<T0, T1>(id_at(ids, 0)?, id_at(ids, 1)?)?
     }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        if TypeId::of::<T0>() == TypeId::of::<T1>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_2(world.component_id::<T0>()?, world.component_id::<T1>()?))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1) = table.columns_2_mut::<T0, T1>(id_at(ids, 0)?, id_at(ids, 1)?)?;
-        if !s0.is_empty() {
-            f((s0, s1));
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1) = (id_at(ids, 0)?, id_at(ids, 1)?);
-        if c0 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
+    rows |entities, cols, f| {
         let (_, e0, _, e1, _, _, _) = split_2mut(cols, i0, c0, i1, c1)?;
         let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
         let (s1, b1) = downcast_slice_mut_and_enabled::<T1>(e1.col.as_mut(), c1)?;
-        if b0.is_none() && b1.is_none() {
-            for (row, (&ent, (v0, v1))) in
-                entities.iter().zip(s0.iter_mut().zip(s1.iter_mut())).enumerate()
-            {
-                f(row, ent, (v0, v1));
-            }
-        } else {
-            for (row, (&ent, (v0, v1))) in
-                entities.iter().zip(s0.iter_mut().zip(s1.iter_mut())).enumerate()
-            {
-                if bit_enabled(b0, row) && bit_enabled(b1, row) {
-                    f(row, ent, (v0, v1));
-                }
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (v0, v1),
+            (s0, b0, v0), (s1, b1, v1));
     }
 }
 
-// -----------------------------------------------------------------------------
-// 3-component impls
-// -----------------------------------------------------------------------------
-
-impl<'q0, 'q1, 'q2, T0: 'static, T1: 'static, T2: 'static> QueryFetch
-    for (&'q0 T0, &'q1 T1, &'q2 T2)
-{
-    type Item<'a> = (&'a T0, &'a T1, &'a T2);
-    type Chunk<'a> = (&'a [T0], &'a [T1], &'a [T2]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        _writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        push_unique_id(reads, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))
+tuple_fetch! {
+    from_3,
+    ('q0, T0, [], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2);
+    chunk |table, ids| {
+        table.columns_3_ref::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?
     }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2])
-    }
-
-    #[inline]
-    fn check_conflicts(_world: &World<'_>) -> Result<(), EcsError> {
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_3(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2) =
-            table.columns_3_ref::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?;
-        if !s0.is_empty() {
-            f((s0, s1, s2));
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?);
-        let entities = table.entities();
-        let cols = table.columns.as_slice();
-        let e0 = cols.get(column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?).ok_or(EcsError::MissingComponent(c0))?;
-        let e1 = cols.get(column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?).ok_or(EcsError::MissingComponent(c1))?;
-        let e2 = cols.get(column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?).ok_or(EcsError::MissingComponent(c2))?;
+    rows |entities, cols, f| {
+        let e0 = cols.get(i0).ok_or(EcsError::MissingComponent(c0))?;
+        let e1 = cols.get(i1).ok_or(EcsError::MissingComponent(c1))?;
+        let e2 = cols.get(i2).ok_or(EcsError::MissingComponent(c2))?;
         let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
-        for (row, (&ent, ((v0, v1), v2))) in
-            entities.iter().zip(s0.iter().zip(s1.iter()).zip(s2.iter())).enumerate()
-        {
-            if bit_enabled(b0, row) && bit_enabled(b1, row) && bit_enabled(b2, row) {
-                f(row, ent, (v0, v1, v2));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, ((v0, v1), v2),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2));
     }
 }
 
-impl<'q0, 'q1, 'q2, T0: 'static, T1: 'static, T2: 'static> QueryFetch
-    for (&'q0 mut T0, &'q1 T1, &'q2 T2)
-{
-    type Item<'a> = (&'a mut T0, &'a T1, &'a T2);
-    type Chunk<'a> = (&'a mut [T0], &'a [T1], &'a [T2]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))
+tuple_fetch! {
+    from_3,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2);
+    chunk |table, ids| {
+        table.columns_3_1mut_2ref::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?
     }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t0 = TypeId::of::<T0>();
-        if t0 == TypeId::of::<T1>() || t0 == TypeId::of::<T2>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_3(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2) =
-            table.columns_3_1mut_2ref::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?;
-        if !s0.is_empty() {
-            f((s0, s1, s2));
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?);
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
+    rows |entities, cols, f| {
         let (before, e0, after) = split_1mut(cols, i0, c0)?;
         let e1 = pick_ref_around_1(before, i0, after, i1, c1)?;
         let e2 = pick_ref_around_1(before, i0, after, i2, c2)?;
         let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
-        for (row, (&ent, ((v0, v1), v2))) in
-            entities.iter().zip(s0.iter_mut().zip(s1.iter()).zip(s2.iter())).enumerate()
-        {
-            if bit_enabled(b0, row) && bit_enabled(b1, row) && bit_enabled(b2, row) {
-                f(row, ent, (v0, v1, v2));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, ((v0, v1), v2),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2));
     }
 }
 
-impl<'q0, 'q1, 'q2, T0: 'static, T1: 'static, T2: 'static> QueryFetch
-    for (&'q0 T0, &'q1 mut T1, &'q2 T2)
-{
-    type Item<'a> = (&'a T0, &'a mut T1, &'a T2);
-    type Chunk<'a> = (&'a [T0], &'a mut [T1], &'a [T2]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c1 == c0 || c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        push_unique_id(reads, Id::Component(c0))?;
-        push_unique_id(writes, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c1 == c0 || c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t1 = TypeId::of::<T1>();
-        if t1 == TypeId::of::<T0>() || t1 == TypeId::of::<T2>() {
-            return Err(conflict_for_type::<T1>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_3(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
+tuple_fetch! {
+    from_3,
+    ('q0, T0, [], c0, 0, i0),
+    ('q1, T1, [mut], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2);
+    chunk |table, ids| {
         let (s1, s0, s2) =
             table.columns_3_1mut_2ref::<T1, T0, T2>(id_at(ids, 1)?, id_at(ids, 0)?, id_at(ids, 2)?)?;
-        if !s0.is_empty() {
-            f((s0, s1, s2));
-        }
-        Ok(())
+        (s0, s1, s2)
     }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?);
-        if c1 == c0 || c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
+    rows |entities, cols, f| {
         let (before, e1, after) = split_1mut(cols, i1, c1)?;
         let e0 = pick_ref_around_1(before, i1, after, i0, c0)?;
         let e2 = pick_ref_around_1(before, i1, after, i2, c2)?;
         let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
         let (s1, b1) = downcast_slice_mut_and_enabled::<T1>(e1.col.as_mut(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
-        for (row, (&ent, ((v0, v1), v2))) in
-            entities.iter().zip(s0.iter().zip(s1.iter_mut()).zip(s2.iter())).enumerate()
-        {
-            if bit_enabled(b0, row) && bit_enabled(b1, row) && bit_enabled(b2, row) {
-                f(row, ent, (v0, v1, v2));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, ((v0, v1), v2),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2));
     }
 }
 
-impl<'q0, 'q1, 'q2, T0: 'static, T1: 'static, T2: 'static> QueryFetch
-    for (&'q0 T0, &'q1 T1, &'q2 mut T2)
-{
-    type Item<'a> = (&'a T0, &'a T1, &'a mut T2);
-    type Chunk<'a> = (&'a [T0], &'a [T1], &'a mut [T2]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c2 == c0 || c2 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c2) });
-        }
-        push_unique_id(reads, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))?;
-        push_unique_id(writes, Id::Component(c2))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c2 == c0 || c2 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c2) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t2 = TypeId::of::<T2>();
-        if t2 == TypeId::of::<T0>() || t2 == TypeId::of::<T1>() {
-            return Err(conflict_for_type::<T2>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_3(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
+tuple_fetch! {
+    from_3,
+    ('q0, T0, [], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1),
+    ('q2, T2, [mut], c2, 2, i2);
+    chunk |table, ids| {
         let (s2, s0, s1) =
             table.columns_3_1mut_2ref::<T2, T0, T1>(id_at(ids, 2)?, id_at(ids, 0)?, id_at(ids, 1)?)?;
-        if !s0.is_empty() {
-            f((s0, s1, s2));
-        }
-        Ok(())
+        (s0, s1, s2)
     }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?);
-        if c2 == c0 || c2 == c1 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c2) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
+    rows |entities, cols, f| {
         let (before, e2, after) = split_1mut(cols, i2, c2)?;
         let e0 = pick_ref_around_1(before, i2, after, i0, c0)?;
         let e1 = pick_ref_around_1(before, i2, after, i1, c1)?;
         let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
         let (s2, b2) = downcast_slice_mut_and_enabled::<T2>(e2.col.as_mut(), c2)?;
-        for (row, (&ent, ((v0, v1), v2))) in
-            entities.iter().zip(s0.iter().zip(s1.iter()).zip(s2.iter_mut())).enumerate()
-        {
-            if bit_enabled(b0, row) && bit_enabled(b1, row) && bit_enabled(b2, row) {
-                f(row, ent, (v0, v1, v2));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, ((v0, v1), v2),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2));
     }
 }
 
-impl<'q0, 'q1, 'q2, T0: 'static, T1: 'static, T2: 'static> QueryFetch
-    for (&'q0 mut T0, &'q1 mut T1, &'q2 T2)
-{
-    type Item<'a> = (&'a mut T0, &'a mut T1, &'a T2);
-    type Chunk<'a> = (&'a mut [T0], &'a mut [T1], &'a [T2]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(writes, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))
+tuple_fetch! {
+    from_3,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [mut], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2);
+    chunk |table, ids| {
+        table.columns_3_2mut_1ref::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?
     }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t0 = TypeId::of::<T0>();
-        let t1 = TypeId::of::<T1>();
-        if t0 == t1 || t0 == TypeId::of::<T2>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        if t1 == TypeId::of::<T2>() {
-            return Err(conflict_for_type::<T1>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_3(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2) =
-            table.columns_3_2mut_1ref::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?;
-        if !s0.is_empty() {
-            f((s0, s1, s2));
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?);
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
+    rows |entities, cols, f| {
         let (seg0, e0, seg1, e1, seg2, lo, hi) = split_2mut(cols, i0, c0, i1, c1)?;
         let e2 = pick_ref_around_2(seg0, lo, seg1, hi, seg2, i2, c2)?;
         let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
         let (s1, b1) = downcast_slice_mut_and_enabled::<T1>(e1.col.as_mut(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
-        for (row, (&ent, ((v0, v1), v2))) in
-            entities.iter().zip(s0.iter_mut().zip(s1.iter_mut()).zip(s2.iter())).enumerate()
-        {
-            if bit_enabled(b0, row) && bit_enabled(b1, row) && bit_enabled(b2, row) {
-                f(row, ent, (v0, v1, v2));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, ((v0, v1), v2),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2));
     }
 }
 
-impl<'q0, 'q1, 'q2, T0: 'static, T1: 'static, T2: 'static> QueryFetch
-    for (&'q0 mut T0, &'q1 mut T1, &'q2 mut T2)
-{
-    type Item<'a> = (&'a mut T0, &'a mut T1, &'a mut T2);
-    type Chunk<'a> = (&'a mut [T0], &'a mut [T1], &'a mut [T2]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        _reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(writes, Id::Component(c1))?;
-        push_unique_id(writes, Id::Component(c2))
+tuple_fetch! {
+    from_3,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [mut], c1, 1, i1),
+    ('q2, T2, [mut], c2, 2, i2);
+    chunk |table, ids| {
+        table.columns_3_mut::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?
     }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t0 = TypeId::of::<T0>();
-        let t1 = TypeId::of::<T1>();
-        if t0 == t1 || t0 == TypeId::of::<T2>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        if t1 == TypeId::of::<T2>() {
-            return Err(conflict_for_type::<T1>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_3(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2) =
-            table.columns_3_mut::<T0, T1, T2>(id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?)?;
-        if !s0.is_empty() {
-            f((s0, s1, s2));
-        }
-        Ok(())
-    }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?);
-        if c0 == c1 || c0 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
+    rows |entities, cols, f| {
         let (e0, e1, e2) = split_3mut(cols, i0, c0, i1, c1, i2, c2)?;
         let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
         let (s1, b1) = downcast_slice_mut_and_enabled::<T1>(e1.col.as_mut(), c1)?;
         let (s2, b2) = downcast_slice_mut_and_enabled::<T2>(e2.col.as_mut(), c2)?;
-        for (row, (&ent, ((v0, v1), v2))) in
-            entities.iter().zip(s0.iter_mut().zip(s1.iter_mut()).zip(s2.iter_mut())).enumerate()
-        {
-            if bit_enabled(b0, row) && bit_enabled(b1, row) && bit_enabled(b2, row) {
-                f(row, ent, (v0, v1, v2));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, ((v0, v1), v2),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2));
     }
 }
 
-// -----------------------------------------------------------------------------
-// 4-component impls
-// -----------------------------------------------------------------------------
-
-impl<'q0, 'q1, 'q2, 'q3, T0: 'static, T1: 'static, T2: 'static, T3: 'static> QueryFetch
-    for (&'q0 T0, &'q1 T1, &'q2 T2, &'q3 T3)
-{
-    type Item<'a> = (&'a T0, &'a T1, &'a T2, &'a T3);
-    type Chunk<'a> = (&'a [T0], &'a [T1], &'a [T2], &'a [T3]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        _writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        let c3 = world.component::<T3>()?;
-        push_unique_id(reads, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))?;
-        push_unique_id(reads, Id::Component(c3))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        let c3 = world.component::<T3>()?;
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2, c3])
-    }
-
-    #[inline]
-    fn check_conflicts(_world: &World<'_>) -> Result<(), EcsError> {
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_4(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-            world.component_id::<T3>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2, s3) = table.columns_4_ref::<T0, T1, T2, T3>(
+tuple_fetch! {
+    from_4,
+    ('q0, T0, [], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2),
+    ('q3, T3, [], c3, 3, i3);
+    chunk |table, ids| {
+        table.columns_4_ref::<T0, T1, T2, T3>(
             id_at(ids, 0)?,
             id_at(ids, 1)?,
             id_at(ids, 2)?,
             id_at(ids, 3)?,
-        )?;
-        if !s0.is_empty() {
-            f((s0, s1, s2, s3));
-        }
-        Ok(())
+        )?
     }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2, c3) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?, id_at(ids, 3)?);
-        let entities = table.entities();
-        let cols = table.columns.as_slice();
-        let e0 = cols.get(column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?).ok_or(EcsError::MissingComponent(c0))?;
-        let e1 = cols.get(column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?).ok_or(EcsError::MissingComponent(c1))?;
-        let e2 = cols.get(column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?).ok_or(EcsError::MissingComponent(c2))?;
-        let e3 = cols.get(column_index_in(cols, c3).ok_or(EcsError::MissingComponent(c3))?).ok_or(EcsError::MissingComponent(c3))?;
+    rows |entities, cols, f| {
+        let e0 = cols.get(i0).ok_or(EcsError::MissingComponent(c0))?;
+        let e1 = cols.get(i1).ok_or(EcsError::MissingComponent(c1))?;
+        let e2 = cols.get(i2).ok_or(EcsError::MissingComponent(c2))?;
+        let e3 = cols.get(i3).ok_or(EcsError::MissingComponent(c3))?;
         let (s0, b0) = downcast_slice_and_enabled::<T0>(e0.col.as_ref(), c0)?;
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
         let (s3, b3) = downcast_slice_and_enabled::<T3>(e3.col.as_ref(), c3)?;
-        for (row, (&ent, (((v0, v1), v2), v3))) in
-            entities.iter().zip(s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter())).enumerate()
-        {
-            if bit_enabled(b0, row)
-                && bit_enabled(b1, row)
-                && bit_enabled(b2, row)
-                && bit_enabled(b3, row)
-            {
-                f(row, ent, (v0, v1, v2, v3));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (((v0, v1), v2), v3),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2), (s3, b3, v3));
     }
 }
 
-impl<'q0, 'q1, 'q2, 'q3, T0: 'static, T1: 'static, T2: 'static, T3: 'static> QueryFetch
-    for (&'q0 mut T0, &'q1 T1, &'q2 T2, &'q3 T3)
-{
-    type Item<'a> = (&'a mut T0, &'a T1, &'a T2, &'a T3);
-    type Chunk<'a> = (&'a mut [T0], &'a [T1], &'a [T2], &'a [T3]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        let c3 = world.component::<T3>()?;
-        if c0 == c1 || c0 == c2 || c0 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(reads, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))?;
-        push_unique_id(reads, Id::Component(c3))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        let c3 = world.component::<T3>()?;
-        if c0 == c1 || c0 == c2 || c0 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2, c3])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t0 = TypeId::of::<T0>();
-        if t0 == TypeId::of::<T1>() || t0 == TypeId::of::<T2>() || t0 == TypeId::of::<T3>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_4(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-            world.component_id::<T3>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2, s3) = table.columns_4_1mut_3ref::<T0, T1, T2, T3>(
+tuple_fetch! {
+    from_4,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2),
+    ('q3, T3, [], c3, 3, i3);
+    chunk |table, ids| {
+        table.columns_4_1mut_3ref::<T0, T1, T2, T3>(
             id_at(ids, 0)?,
             id_at(ids, 1)?,
             id_at(ids, 2)?,
             id_at(ids, 3)?,
-        )?;
-        if !s0.is_empty() {
-            f((s0, s1, s2, s3));
-        }
-        Ok(())
+        )?
     }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2, c3) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?, id_at(ids, 3)?);
-        if c0 == c1 || c0 == c2 || c0 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
-        let i3 = column_index_in(cols, c3).ok_or(EcsError::MissingComponent(c3))?;
+    rows |entities, cols, f| {
         let (before, e0, after) = split_1mut(cols, i0, c0)?;
         let e1 = pick_ref_around_1(before, i0, after, i1, c1)?;
         let e2 = pick_ref_around_1(before, i0, after, i2, c2)?;
@@ -1544,128 +641,26 @@ impl<'q0, 'q1, 'q2, 'q3, T0: 'static, T1: 'static, T2: 'static, T3: 'static> Que
         let (s1, b1) = downcast_slice_and_enabled::<T1>(e1.col.as_ref(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
         let (s3, b3) = downcast_slice_and_enabled::<T3>(e3.col.as_ref(), c3)?;
-        for (row, (&ent, (((v0, v1), v2), v3))) in
-            entities.iter().zip(s0.iter_mut().zip(s1.iter()).zip(s2.iter()).zip(s3.iter())).enumerate()
-        {
-            if bit_enabled(b0, row)
-                && bit_enabled(b1, row)
-                && bit_enabled(b2, row)
-                && bit_enabled(b3, row)
-            {
-                f(row, ent, (v0, v1, v2, v3));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (((v0, v1), v2), v3),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2), (s3, b3, v3));
     }
 }
 
-impl<'q0, 'q1, 'q2, 'q3, T0: 'static, T1: 'static, T2: 'static, T3: 'static> QueryFetch
-    for (&'q0 mut T0, &'q1 mut T1, &'q2 T2, &'q3 T3)
-{
-    type Item<'a> = (&'a mut T0, &'a mut T1, &'a T2, &'a T3);
-    type Chunk<'a> = (&'a mut [T0], &'a mut [T1], &'a [T2], &'a [T3]);
-
-    fn register_access<'a>(
-        world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        let c3 = world.component::<T3>()?;
-        if c0 == c1 || c0 == c2 || c0 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 || c1 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        push_unique_id(writes, Id::Component(c0))?;
-        push_unique_id(writes, Id::Component(c1))?;
-        push_unique_id(reads, Id::Component(c2))?;
-        push_unique_id(reads, Id::Component(c3))
-    }
-
-    fn build_spec<'a>(world: &mut World<'a>) -> Result<QuerySpec, EcsError> using alloc: Alloc<'a> {
-        let c0 = world.component::<T0>()?;
-        let c1 = world.component::<T1>()?;
-        let c2 = world.component::<T2>()?;
-        let c3 = world.component::<T3>()?;
-        if c0 == c1 || c0 == c2 || c0 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 || c1 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        add_spec_unique(QuerySpec::new(), &[c0, c1, c2, c3])
-    }
-
-    #[inline]
-    fn check_conflicts(world: &World<'_>) -> Result<(), EcsError> {
-        let t0 = TypeId::of::<T0>();
-        let t1 = TypeId::of::<T1>();
-        if t0 == t1 || t0 == TypeId::of::<T2>() || t0 == TypeId::of::<T3>() {
-            return Err(conflict_for_type::<T0>(world));
-        }
-        if t1 == TypeId::of::<T2>() || t1 == TypeId::of::<T3>() {
-            return Err(conflict_for_type::<T1>(world));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn lookup_ids(world: &World<'_>) -> Option<FetchIds> {
-        Some(FetchIds::from_4(
-            world.component_id::<T0>()?,
-            world.component_id::<T1>()?,
-            world.component_id::<T2>()?,
-            world.component_id::<T3>()?,
-        ))
-    }
-
-    fn for_each_in_table<F: FnMut(Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        Self::for_each_with_row_in_table(table, ids, &mut |_r, _e, item| f(item))
-    }
-
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (s0, s1, s2, s3) = table.columns_4_2mut_2ref::<T0, T1, T2, T3>(
+tuple_fetch! {
+    from_4,
+    ('q0, T0, [mut], c0, 0, i0),
+    ('q1, T1, [mut], c1, 1, i1),
+    ('q2, T2, [], c2, 2, i2),
+    ('q3, T3, [], c3, 3, i3);
+    chunk |table, ids| {
+        table.columns_4_2mut_2ref::<T0, T1, T2, T3>(
             id_at(ids, 0)?,
             id_at(ids, 1)?,
             id_at(ids, 2)?,
             id_at(ids, 3)?,
-        )?;
-        if !s0.is_empty() {
-            f((s0, s1, s2, s3));
-        }
-        Ok(())
+        )?
     }
-
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
-        table: &mut Table<'_>,
-        ids: &[ComponentId],
-        f: &mut F,
-    ) -> Result<(), EcsError> {
-        let (c0, c1, c2, c3) = (id_at(ids, 0)?, id_at(ids, 1)?, id_at(ids, 2)?, id_at(ids, 3)?);
-        if c0 == c1 || c0 == c2 || c0 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c0) });
-        }
-        if c1 == c2 || c1 == c3 {
-            return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
-        }
-        let (entities, cols) = table.entities_and_columns_mut();
-        let i0 = column_index_in(cols, c0).ok_or(EcsError::MissingComponent(c0))?;
-        let i1 = column_index_in(cols, c1).ok_or(EcsError::MissingComponent(c1))?;
-        let i2 = column_index_in(cols, c2).ok_or(EcsError::MissingComponent(c2))?;
-        let i3 = column_index_in(cols, c3).ok_or(EcsError::MissingComponent(c3))?;
+    rows |entities, cols, f| {
         let (seg0, e0, seg1, e1, seg2, lo, hi) = split_2mut(cols, i0, c0, i1, c1)?;
         let e2 = pick_ref_around_2(seg0, lo, seg1, hi, seg2, i2, c2)?;
         let e3 = pick_ref_around_2(seg0, lo, seg1, hi, seg2, i3, c3)?;
@@ -1673,18 +668,8 @@ impl<'q0, 'q1, 'q2, 'q3, T0: 'static, T1: 'static, T2: 'static, T3: 'static> Que
         let (s1, b1) = downcast_slice_mut_and_enabled::<T1>(e1.col.as_mut(), c1)?;
         let (s2, b2) = downcast_slice_and_enabled::<T2>(e2.col.as_ref(), c2)?;
         let (s3, b3) = downcast_slice_and_enabled::<T3>(e3.col.as_ref(), c3)?;
-        for (row, (&ent, (((v0, v1), v2), v3))) in
-            entities.iter().zip(s0.iter_mut().zip(s1.iter_mut()).zip(s2.iter()).zip(s3.iter())).enumerate()
-        {
-            if bit_enabled(b0, row)
-                && bit_enabled(b1, row)
-                && bit_enabled(b2, row)
-                && bit_enabled(b3, row)
-            {
-                f(row, ent, (v0, v1, v2, v3));
-            }
-        }
-        Ok(())
+        visit_rows!(entities, f, (((v0, v1), v2), v3),
+            (s0, b0, v0), (s1, b1, v1), (s2, b2, v2), (s3, b3, v3));
     }
 }
 
@@ -1709,14 +694,7 @@ impl<'w, 'a, Q: QueryFetch> TypedQuery<'w, 'a, Q> {
     /// Exclude entities carrying component or typed tag `T`.
     pub fn without<T: 'static>(#[blaze::consumes] self) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
-        let Self { world, mut spec, _marker } = self;
-        if let Some(cid) = world.component_id::<T>() {
-            spec = spec.without_component(cid)?;
-        }
-        if let Some(tag) = world.tag_entity_id::<T>() {
-            spec = spec.without_tag(tag)?;
-        }
-        Ok(Self { world, spec, _marker })
+        self.without_component::<T>()?.without_tag::<T>()
     }
 
     /// Exclude entities carrying component `T`.

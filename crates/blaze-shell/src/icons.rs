@@ -116,6 +116,13 @@ pub fn draw_icon(
     let cy = y + s * 0.5;
     let t = (s * 0.11).clamp(1.0, 1.8);
 
+    let outline = |scene: &mut Scene, [x0, y0, x1, y1]: [f32; 4], radius: f32| {
+        scene.round_rect(
+            x + s * x0, y + s * y0, x + s * x1, y + s * y1,
+            s * radius, [0.0; 4], t, color, clip_id,
+        );
+    };
+
     match icon {
         Icon::Folder => {
             // Classic sleek filled folder: top-left tab + rounded body (matches ix.dev/blaze `target/`).
@@ -177,17 +184,7 @@ pub fn draw_icon(
         }
         Icon::Doc => {
             // Clean document frame with 2 subtle text lines inside.
-            scene.round_rect(
-                x + s * 0.16,
-                y + s * 0.08,
-                x + s * 0.84,
-                y + s * 0.92,
-                s * 0.12,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.16, 0.08, 0.84, 0.92], 0.12);
             scene.line(x + s * 0.30, y + s * 0.38, x + s * 0.70, y + s * 0.38, t, color, clip_id);
             scene.line(x + s * 0.30, y + s * 0.60, x + s * 0.58, y + s * 0.60, t, color, clip_id);
         }
@@ -206,31 +203,11 @@ pub fn draw_icon(
         }
         Icon::File => {
             // Minimal single-stroke document rectangle.
-            scene.round_rect(
-                x + s * 0.18,
-                y + s * 0.10,
-                x + s * 0.82,
-                y + s * 0.90,
-                s * 0.12,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.18, 0.10, 0.82, 0.90], 0.12);
         }
         Icon::Crate => {
             // Isometric crate / package box outline with top divider.
-            scene.round_rect(
-                x + s * 0.12,
-                y + s * 0.14,
-                x + s * 0.88,
-                y + s * 0.86,
-                s * 0.14,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.12, 0.14, 0.88, 0.86], 0.14);
             scene.line(x + s * 0.14, y + s * 0.40, x + s * 0.86, y + s * 0.40, t, color, clip_id);
             scene.line(cx, y + s * 0.40, cx, y + s * 0.84, t, color, clip_id);
         }
@@ -249,17 +226,7 @@ pub fn draw_icon(
         }
         Icon::Cpu => {
             // Square chip die with tiny corner pins.
-            scene.round_rect(
-                x + s * 0.22,
-                y + s * 0.22,
-                x + s * 0.78,
-                y + s * 0.78,
-                s * 0.12,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.22, 0.22, 0.78, 0.78], 0.12);
             scene.over_round_rect(
                 x + s * 0.40,
                 y + s * 0.40,
@@ -278,17 +245,7 @@ pub fn draw_icon(
         }
         Icon::Memory => {
             // Horizontal memory bar with 3 vertical banks.
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.26,
-                x + s * 0.90,
-                y + s * 0.74,
-                s * 0.12,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.26, 0.90, 0.74], 0.12);
             for bx in [0.32f32, 0.50, 0.68] {
                 scene.line(x + s * bx, y + s * 0.38, x + s * bx, y + s * 0.62, t * 1.1, color, clip_id);
             }
@@ -301,33 +258,13 @@ pub fn draw_icon(
         }
         Icon::Host => {
             // Minimal monitor outline + stand line.
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.14,
-                x + s * 0.90,
-                y + s * 0.68,
-                s * 0.12,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.14, 0.90, 0.68], 0.12);
             scene.line(x + s * 0.34, y + s * 0.84, x + s * 0.66, y + s * 0.84, t, color, clip_id);
             scene.line(cx, y + s * 0.68, cx, y + s * 0.84, t, color, clip_id);
         }
         Icon::Terminal => {
             // Rounded mini terminal frame with `>` + `_`.
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.14,
-                x + s * 0.90,
-                y + s * 0.86,
-                s * 0.14,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.14, 0.90, 0.86], 0.14);
             scene.line(x + s * 0.26, y + s * 0.38, x + s * 0.44, cy, t, color, clip_id);
             scene.line(x + s * 0.44, cy, x + s * 0.26, y + s * 0.62, t, color, clip_id);
             scene.line(x + s * 0.52, y + s * 0.64, x + s * 0.74, y + s * 0.64, t, color, clip_id);
@@ -358,17 +295,7 @@ pub fn draw_icon(
         }
         Icon::Table => {
             // Crisp minimal table frame + header rule + vertical divider (switch to table view).
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.14,
-                x + s * 0.90,
-                y + s * 0.86,
-                s * 0.12,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.14, 0.90, 0.86], 0.12);
             scene.line(x + s * 0.12, y + s * 0.38, x + s * 0.88, y + s * 0.38, t, color, clip_id);
             scene.line(x + s * 0.44, y + s * 0.38, x + s * 0.44, y + s * 0.84, t, color, clip_id);
         }
@@ -390,74 +317,24 @@ pub fn draw_icon(
         }
         Icon::Laptop => {
             // Crisp minimal MacBook silhouette: rounded screen frame + wider base ledge.
-            scene.round_rect(
-                x + s * 0.16,
-                y + s * 0.18,
-                x + s * 0.84,
-                y + s * 0.70,
-                s * 0.10,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.16, 0.18, 0.84, 0.70], 0.10);
             scene.line(x + s * 0.06, y + s * 0.80, x + s * 0.94, y + s * 0.80, t * 1.2, color, clip_id);
         }
         Icon::Server => {
             // Crisp stacked rack-server blades with status dots.
-            scene.round_rect(
-                x + s * 0.12,
-                y + s * 0.14,
-                x + s * 0.88,
-                y + s * 0.46,
-                s * 0.09,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
-            scene.round_rect(
-                x + s * 0.12,
-                y + s * 0.54,
-                x + s * 0.88,
-                y + s * 0.86,
-                s * 0.09,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.12, 0.14, 0.88, 0.46], 0.09);
+            outline(scene, [0.12, 0.54, 0.88, 0.86], 0.09);
             scene.over_circle(x + s * 0.28, y + s * 0.30, s * 0.065, color, clip_id);
             scene.over_circle(x + s * 0.28, y + s * 0.70, s * 0.065, color, clip_id);
         }
         Icon::SplitV => {
             // Side-by-side vertical split icon (two columns inside a rounded frame).
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.14,
-                x + s * 0.90,
-                y + s * 0.86,
-                s * 0.14,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.14, 0.90, 0.86], 0.14);
             scene.line(cx, y + s * 0.16, cx, y + s * 0.84, t, color, clip_id);
         }
         Icon::SplitH => {
             // Stacked horizontal split icon (two rows inside a rounded frame).
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.14,
-                x + s * 0.90,
-                y + s * 0.86,
-                s * 0.14,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.14, 0.90, 0.86], 0.14);
             scene.line(x + s * 0.12, cy, x + s * 0.88, cy, t, color, clip_id);
         }
         Icon::Plus => {
@@ -482,34 +359,14 @@ pub fn draw_icon(
         }
         Icon::NewWindow => {
             // Crisp macOS window frame with subtle top bar + plus sign (`Cmd+N`).
-            scene.round_rect(
-                x + s * 0.10,
-                y + s * 0.14,
-                x + s * 0.90,
-                y + s * 0.86,
-                s * 0.14,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.10, 0.14, 0.90, 0.86], 0.14);
             scene.line(x + s * 0.12, y + s * 0.36, x + s * 0.88, y + s * 0.36, t * 0.9, color, clip_id);
             scene.line(cx, y + s * 0.48, cx, y + s * 0.74, t * 0.95, color, clip_id);
             scene.line(cx - s * 0.13, y + s * 0.61, cx + s * 0.13, y + s * 0.61, t * 0.95, color, clip_id);
         }
         Icon::Sidebar => {
             // Native macOS sidebar toggle icon: rounded frame with left rail + two item bars.
-            scene.round_rect(
-                x + s * 0.08,
-                y + s * 0.14,
-                x + s * 0.92,
-                y + s * 0.86,
-                s * 0.15,
-                [0.0; 4],
-                t,
-                color,
-                clip_id,
-            );
+            outline(scene, [0.08, 0.14, 0.92, 0.86], 0.15);
             let div_x = x + s * 0.38;
             scene.line(div_x, y + s * 0.16, div_x, y + s * 0.84, t, color, clip_id);
             scene.line(x + s * 0.17, y + s * 0.36, x + s * 0.29, y + s * 0.36, t * 0.9, color, clip_id);

@@ -1352,52 +1352,29 @@ fn layout_agent_hub_inner(
     let btn_y0 = TOP_BAR_H + (header_h - btn_h) * 0.5;
     let mut hdr_rx = vw - 12.0;
 
-    // Rightmost: `[↻ Probe]` pill
-    let probe_lbl = "↻ Probe";
-    let probe_w = pill_button_w(probe_lbl, true, m);
-    if hdr_rx - probe_w > 110.0 {
-        hdr_rx -= probe_w;
-        draw_pill_button(
-            &mut scene,
-            hdr_rx,
-            btn_y0,
-            probe_lbl,
-            theme::INK_2,
-            theme::BG_CHIP,
-            theme::LINE,
-            true,
-            m,
-            0,
-            HitAction::AgentReprobeServers,
-        );
-        hdr_rx -= 6.0;
-    }
-
-    // Left of Probe: `[Offline: N]` toggle pill
-    let offline_lbl = format!("Offline: {}", hub.offline_server_count);
-    let offline_w = pill_button_w(&offline_lbl, hub.show_offline, m);
-    if hdr_rx - offline_w > 96.0 {
-        hdr_rx -= offline_w;
-        let (ofg, obg, oborder) = if hub.show_offline {
-            (OFFLINE_ROSE, OFFLINE_BG, OFFLINE_BORDER)
-        } else {
-            (theme::INK_3, theme::BG_CHIP, theme::LINE)
-        };
-        draw_pill_button(
-            &mut scene,
-            hdr_rx,
-            btn_y0,
-            &offline_lbl,
-            ofg,
-            obg,
-            oborder,
-            hub.show_offline,
-            m,
-            0,
-            HitAction::AgentToggleOffline,
-        );
-        hdr_rx -= 10.0;
-    }
+    // Each row packs right to left. Reserve space for text before placing optional pills.
+    let place_pill = |scene: &mut Scene, x: &mut f32, y, clip, label: &str, bold,
+                      (fg, bg, border), min_x: Option<f32>, gap: f32, action| {
+        let left = *x - pill_button_w(label, bold, m);
+        if min_x.is_none_or(|limit| left > limit) {
+            draw_pill_button(scene, left, y, label, fg, bg, border, bold, m, clip, action);
+            *x = left - gap;
+        }
+    };
+    let neutral = (theme::INK_2, theme::BG_CHIP, theme::LINE);
+    place_pill(
+        &mut scene, &mut hdr_rx, btn_y0, 0, "↻ Probe", true, neutral,
+        Some(110.0), 6.0, HitAction::AgentReprobeServers,
+    );
+    let offline_colors = if hub.show_offline {
+        (OFFLINE_ROSE, OFFLINE_BG, OFFLINE_BORDER)
+    } else {
+        (theme::INK_3, theme::BG_CHIP, theme::LINE)
+    };
+    place_pill(
+        &mut scene, &mut hdr_rx, btn_y0, 0, &format!("Offline: {}", hub.offline_server_count),
+        hub.show_offline, offline_colors, Some(96.0), 10.0, HitAction::AgentToggleOffline,
+    );
 
     let hdr_left_clip = scene.push_clip(0.0, TOP_BAR_H, hdr_rx.max(80.0), body_top, 0.0);
     let hty = TOP_BAR_H + (header_h - m.line_h(TextFace::Ui)) * 0.5;
@@ -1479,7 +1456,9 @@ fn layout_agent_hub_inner(
         if !ag.is_remote {
             local_indices.push(idx);
         } else if matches!(ag.reachability, Some(ServerReachability::Offline)) {
-            offline_indices.push(idx);
+            if hub.show_offline {
+                offline_indices.push(idx);
+            }
         } else {
             online_indices.push(idx);
         }
@@ -1490,87 +1469,44 @@ fn layout_agent_hub_inner(
     let mut cur_y = 6.0f32;
     let mut sel_bounds: Option<(f32, f32)> = None;
 
-    if !local_indices.is_empty() {
-        items.push((
-            cur_y,
-            cur_y + sec_h,
-            SidebarEntry::SectionHeader {
-                label: "LOCAL AGENTS",
-                count: local_indices.len().to_string(),
-            },
-        ));
-        cur_y += sec_h + 4.0;
-        for idx in local_indices {
-            let y0 = cur_y;
-            let y1 = y0 + row_h;
-            if idx == hub.selected {
-                sel_bounds = Some((y0, y1));
-            }
-            items.push((y0, y1, SidebarEntry::AgentRow { idx }));
-            cur_y = y1 + 4.0;
-        }
-        cur_y += 6.0;
-    }
-
-    if !online_indices.is_empty() {
-        let badge = if hub.probing_server_count > 0 {
-            format!("{} +{}…", hub.online_server_count, hub.probing_server_count)
-        } else {
-            online_indices.len().to_string()
-        };
-        items.push((
-            cur_y,
-            cur_y + sec_h,
-            SidebarEntry::SectionHeader {
-                label: "ONLINE SERVERS",
-                count: badge,
-            },
-        ));
-        cur_y += sec_h + 4.0;
-        for idx in online_indices {
-            let y0 = cur_y;
-            let y1 = y0 + row_h;
-            if idx == hub.selected {
-                sel_bounds = Some((y0, y1));
-            }
-            items.push((y0, y1, SidebarEntry::AgentRow { idx }));
-            cur_y = y1 + 4.0;
-        }
-        cur_y += 6.0;
-    } else if hub.online_server_count == 0
+    let show_helper = online_indices.is_empty()
+        && hub.online_server_count == 0
         && hub.probing_server_count == 0
         && hub.offline_server_count > 0
-        && !hub.show_offline
-    {
+        && !hub.show_offline;
+    let probing = hub.probing_server_count > 0;
+    for (label, indices, probe_badge, gap) in [
+        ("LOCAL AGENTS", local_indices, false, 6.0),
+        ("ONLINE SERVERS", online_indices, probing, 6.0),
+        ("OFFLINE SERVERS", offline_indices, false, 0.0),
+    ] {
+        if indices.is_empty() {
+            continue;
+        }
+        let count = if probe_badge {
+            format!("{} +{}…", hub.online_server_count, hub.probing_server_count)
+        } else {
+            indices.len().to_string()
+        };
+        items.push((cur_y, cur_y + sec_h, SidebarEntry::SectionHeader { label, count }));
+        cur_y += sec_h + 4.0;
+        for idx in indices {
+            let y1 = cur_y + row_h;
+            if idx == hub.selected {
+                sel_bounds = Some((cur_y, y1));
+            }
+            items.push((cur_y, y1, SidebarEntry::AgentRow { idx }));
+            cur_y = y1 + 4.0;
+        }
+        cur_y += gap;
+    }
+    if show_helper {
         items.push((
             cur_y,
             cur_y + helper_h,
-            SidebarEntry::OfflineHelper {
-                count: hub.offline_server_count,
-            },
+            SidebarEntry::OfflineHelper { count: hub.offline_server_count },
         ));
         cur_y += helper_h + 6.0;
-    }
-
-    if hub.show_offline && !offline_indices.is_empty() {
-        items.push((
-            cur_y,
-            cur_y + sec_h,
-            SidebarEntry::SectionHeader {
-                label: "OFFLINE SERVERS",
-                count: offline_indices.len().to_string(),
-            },
-        ));
-        cur_y += sec_h + 4.0;
-        for idx in offline_indices {
-            let y0 = cur_y;
-            let y1 = y0 + row_h;
-            if idx == hub.selected {
-                sel_bounds = Some((y0, y1));
-            }
-            items.push((y0, y1, SidebarEntry::AgentRow { idx }));
-            cur_y = y1 + 4.0;
-        }
     }
 
     let sidebar_content_h = cur_y + 8.0;
@@ -1689,70 +1625,20 @@ fn layout_agent_hub_inner(
         let tool_y0 = cy + (hdr_row_h - tool_h) * 0.5;
         let mut tool_x = right_edge;
 
-        // Crimson `[Kill]` pill for live local agents
         if !ag.is_remote && ag.pid.is_some() {
-            let lbl = "Kill";
-            let bw = pill_button_w(lbl, true, m);
-            if tool_x - bw > rx + 90.0 {
-                tool_x -= bw;
-                draw_pill_button(
-                    &mut scene,
-                    tool_x,
-                    tool_y0,
-                    lbl,
-                    theme::DANGER,
-                    KILL_BG,
-                    KILL_BORDER,
-                    true,
-                    m,
-                    right_clip,
-                    HitAction::AgentRequestKill,
-                );
-                tool_x -= 6.0;
-            }
-        }
-
-        // Neutral `[Task]` pill
-        let task_lbl = "Task";
-        let task_w = pill_button_w(task_lbl, false, m);
-        if tool_x - task_w > rx + 80.0 {
-            tool_x -= task_w;
-            draw_pill_button(
-                &mut scene,
-                tool_x,
-                tool_y0,
-                task_lbl,
-                theme::INK_2,
-                theme::BG_CHIP,
-                theme::LINE,
-                false,
-                m,
-                right_clip,
-                HitAction::AgentNewTaskSelected,
+            place_pill(
+                &mut scene, &mut tool_x, tool_y0, right_clip, "Kill", true,
+                (theme::DANGER, KILL_BG, KILL_BORDER), Some(rx + 90.0), 6.0, HitAction::AgentRequestKill,
             );
-            tool_x -= 6.0;
         }
-
-        // Sky-blue primary `[Attach ↵]` pill
-        let attach_lbl = "Attach ↵";
-        let attach_w = pill_button_w(attach_lbl, true, m);
-        if tool_x - attach_w > rx + 60.0 {
-            tool_x -= attach_w;
-            draw_pill_button(
-                &mut scene,
-                tool_x,
-                tool_y0,
-                attach_lbl,
-                SERVER_WHITE,
-                PRIMARY_BG,
-                PRIMARY_BORDER,
-                true,
-                m,
-                right_clip,
-                HitAction::AgentAttachSelected,
-            );
-            tool_x -= 10.0;
-        }
+        place_pill(
+            &mut scene, &mut tool_x, tool_y0, right_clip, "Task", false, neutral,
+            Some(rx + 80.0), 6.0, HitAction::AgentNewTaskSelected,
+        );
+        place_pill(
+            &mut scene, &mut tool_x, tool_y0, right_clip, "Attach ↵", true,
+            (SERVER_WHITE, PRIMARY_BG, PRIMARY_BORDER), Some(rx + 60.0), 10.0, HitAction::AgentAttachSelected,
+        );
 
         // Left side of inspector header: icon + optional kind chip + bold title + status pill
         let title_clip = scene.push_clip(rx, cy - 2.0, tool_x.max(rx + 40.0), cy + hdr_row_h + 2.0, 0.0);
@@ -1860,63 +1746,20 @@ fn layout_agent_hub_inner(
             let b_y0 = cy + (banner_h - pill_button_h(m)) * 0.5;
             let mut bx = right_edge - 10.0;
 
-            let cancel_lbl = "Cancel (Esc)";
-            let cancel_w = pill_button_w(cancel_lbl, false, m);
-            bx -= cancel_w;
-            draw_pill_button(
-                &mut scene,
-                bx,
-                b_y0,
-                cancel_lbl,
-                theme::INK_2,
-                theme::BG_CHIP,
-                theme::LINE,
-                false,
-                m,
-                right_clip,
-                HitAction::AgentCancelKill,
+            place_pill(
+                &mut scene, &mut bx, b_y0, right_clip, "Cancel (Esc)", false, neutral,
+                None, 6.0, HitAction::AgentCancelKill,
             );
-            bx -= 6.0;
-
-            let kill9_lbl = "SIGKILL (K)";
-            let kill9_w = pill_button_w(kill9_lbl, true, m);
-            if bx - kill9_w > rx + 90.0 {
-                bx -= kill9_w;
-                draw_pill_button(
-                    &mut scene,
-                    bx,
-                    b_y0,
-                    kill9_lbl,
-                    SERVER_WHITE,
-                    theme::rgba(0xd8, 0x3b, 0x3b, 0.45),
-                    KILL_BORDER,
-                    true,
-                    m,
-                    right_clip,
-                    HitAction::AgentConfirmKill { sigkill: true },
-                );
-                bx -= 6.0;
-            }
-
-            let term_lbl = "SIGTERM (y)";
-            let term_w = pill_button_w(term_lbl, true, m);
-            if bx - term_w > rx + 70.0 {
-                bx -= term_w;
-                draw_pill_button(
-                    &mut scene,
-                    bx,
-                    b_y0,
-                    term_lbl,
-                    theme::DANGER,
-                    theme::rgba(0xff, 0x71, 0x68, 0.20),
-                    KILL_BORDER,
-                    true,
-                    m,
-                    right_clip,
-                    HitAction::AgentConfirmKill { sigkill: false },
-                );
-                bx -= 10.0;
-            }
+            place_pill(
+                &mut scene, &mut bx, b_y0, right_clip, "SIGKILL (K)", true,
+                (SERVER_WHITE, theme::rgba(0xd8, 0x3b, 0x3b, 0.45), KILL_BORDER),
+                Some(rx + 90.0), 6.0, HitAction::AgentConfirmKill { sigkill: true },
+            );
+            place_pill(
+                &mut scene, &mut bx, b_y0, right_clip, "SIGTERM (y)", true,
+                (theme::DANGER, theme::rgba(0xff, 0x71, 0x68, 0.20), KILL_BORDER),
+                Some(rx + 70.0), 10.0, HitAction::AgentConfirmKill { sigkill: false },
+            );
 
             let prompt_msg = format!("Terminate {kname} (PID {kpid})?");
             let max_km = ((bx - rx - 14.0) / (m.cw * 0.85).max(4.0)).floor().max(10.0) as usize;

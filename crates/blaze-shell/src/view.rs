@@ -878,6 +878,125 @@ pub struct Scene {
     pub clear_color: [f32; 3],
 }
 
+macro_rules! rect_methods {
+    ($layer:ident, $round_rect:ident, $shadow:ident) => {
+        pub fn $round_rect(
+            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
+            border_color: [f32; 4], clip_id: u32,
+        ) {
+            self.$layer.push(RectInst {
+                rect: [x0, y0, x1, y1],
+                color: fill,
+                border_color,
+                params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
+                clip_info: [clip_id, 0, 0, 0],
+            });
+        }
+
+        pub fn $shadow(
+            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4],
+            clip_id: u32,
+        ) {
+            self.$layer.push(RectInst {
+                rect: [x0, y0, x1, y1],
+                color,
+                border_color: [0.0; 4],
+                params: [radius, 0.0, blur, prim_kind::SHADOW],
+                clip_info: [clip_id, 0, 0, 0],
+            });
+        }
+    };
+}
+
+macro_rules! line_method {
+    ($layer:ident, $line:ident) => {
+        pub fn $line(
+            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4],
+            clip_id: u32,
+        ) {
+            self.$layer.push(RectInst {
+                rect: [x0, y0, x1, y1],
+                color,
+                border_color: [0.0; 4],
+                params: [thickness, 0.0, 0.0, prim_kind::LINE],
+                clip_info: [clip_id, 0, 0, 0],
+            });
+        }
+    };
+}
+
+macro_rules! circle_method {
+    ($layer:ident, $circle:ident) => {
+        pub fn $circle(
+            &mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32,
+        ) {
+            self.$layer.push(RectInst {
+                rect: [cx - radius, cy - radius, cx + radius, cy + radius],
+                color: fill,
+                border_color: [0.0; 4],
+                params: [radius, 0.0, 0.0, prim_kind::CIRCLE],
+                clip_info: [clip_id, 0, 0, 0],
+            });
+        }
+    };
+}
+
+macro_rules! image_methods {
+    ($layer:ident, $image:ident, $avatar_image:ident) => {
+        pub fn $image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
+            self.$layer.push(ImageQuad { x, y, w, h, path, alpha: 1.0, circle: false, clip_id });
+        }
+
+        pub fn $avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
+            self.$layer.push(ImageQuad {
+                x,
+                y,
+                w: size,
+                h: size,
+                path,
+                alpha: 1.0,
+                circle: true,
+                clip_id,
+            });
+        }
+    };
+}
+
+macro_rules! icon_method {
+    ($layer:ident, $svg_icon:ident) => {
+        pub fn $svg_icon(
+            &mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32,
+        ) {
+            self.$layer.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
+        }
+    };
+}
+
+macro_rules! text_method {
+    ($layer:ident, $text_with_face:ident) => {
+        pub fn $text_with_face(
+            &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+            italic: bool, face: TextFace, clip_id: u32,
+        ) {
+            let s = text.into();
+            if !s.is_empty() {
+                self.$layer.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
+            }
+        }
+    };
+}
+
+macro_rules! styled_text {
+    ($layer:ident, $method:ident, $face:ident) => {
+        pub fn $method(
+            &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+            italic: bool, clip_id: u32,
+        ) {
+            self.$layer(x, y, text, color, bold, italic, TextFace::$face, clip_id);
+        }
+    };
+}
+
 impl Scene {
     pub fn new() -> Self {
         let infinite_clip = ClipRectGpu {
@@ -925,91 +1044,26 @@ impl Scene {
         id
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn round_rect(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        radius: f32,
-        fill: [f32; 4],
-        border_w: f32,
-        border_color: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color: fill,
-            border_color,
-            params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_round_rect(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        radius: f32,
-        fill: [f32; 4],
-        border_w: f32,
-        border_color: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.overlay_rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color: fill,
-            border_color,
-            params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn shadow(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        radius: f32,
-        blur: f32,
-        color: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color,
-            border_color: [0.0; 4],
-            params: [radius, 0.0, blur, prim_kind::SHADOW],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_shadow(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        radius: f32,
-        blur: f32,
-        color: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.overlay_rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color,
-            border_color: [0.0; 4],
-            params: [radius, 0.0, blur, prim_kind::SHADOW],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
+    rect_methods!(rects, round_rect, shadow);
+    rect_methods!(overlay_rects, overlay_round_rect, overlay_shadow);
+    line_method!(over_rects, line);
+    line_method!(overlay_rects, overlay_line);
+    circle_method!(rects, circle);
+    circle_method!(over_rects, over_circle);
+    image_methods!(image_quads, image, avatar_image);
+    image_methods!(overlay_images, overlay_image, overlay_avatar_image);
+    icon_method!(icon_quads, svg_icon);
+    icon_method!(overlay_icons, overlay_svg_icon);
+    text_method!(text_runs, text_with_face);
+    text_method!(overlay_text, overlay_text_with_face);
+    styled_text!(text_with_face, text, Mono);
+    styled_text!(text_with_face, mono_small, MonoSmall);
+    styled_text!(text_with_face, ui_text, Ui);
+    styled_text!(text_with_face, ui_small, UiSmall);
+    styled_text!(overlay_text_with_face, overlay_text_run, Mono);
+    styled_text!(overlay_text_with_face, overlay_mono_small, MonoSmall);
+    styled_text!(overlay_text_with_face, overlay_ui_text, Ui);
+    styled_text!(overlay_text_with_face, overlay_ui_small, UiSmall);
 
     #[allow(clippy::too_many_arguments)]
     pub fn over_round_rect(
@@ -1031,60 +1085,6 @@ impl Scene {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn line(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        thickness: f32,
-        color: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.over_rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color,
-            border_color: [0.0; 4],
-            params: [thickness, 0.0, 0.0, prim_kind::LINE],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
-    pub fn circle(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        fill: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.rects.push(RectInst {
-            rect: [cx - radius, cy - radius, cx + radius, cy + radius],
-            color: fill,
-            border_color: [0.0; 4],
-            params: [radius, 0.0, 0.0, prim_kind::CIRCLE],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
-    pub fn over_circle(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        fill: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.over_rects.push(RectInst {
-            rect: [cx - radius, cy - radius, cx + radius, cy + radius],
-            color: fill,
-            border_color: [0.0; 4],
-            params: [radius, 0.0, 0.0, prim_kind::CIRCLE],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
     pub fn over_ring(
         &mut self,
         cx: f32,
@@ -1101,18 +1101,6 @@ impl Scene {
             params: [radius, ring_width, 0.0, prim_kind::CIRCLE],
             clip_info: [clip_id, 0, 0, 0],
         });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn svg_icon(
-        &mut self,
-        x: f32,
-        y: f32,
-        size: f32,
-        name: &'static str,
-        clip_id: u32,
-    ) {
-        self.icon_quads.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1169,156 +1157,6 @@ impl Scene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
-        self.image_quads.push(ImageQuad { x, y, w, h, path, alpha: 1.0, circle: false, clip_id });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
-        self.image_quads.push(ImageQuad {
-            x,
-            y,
-            w: size,
-            h: size,
-            path,
-            alpha: 1.0,
-            circle: true,
-            clip_id,
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_svg_icon(
-        &mut self,
-        x: f32,
-        y: f32,
-        size: f32,
-        name: &'static str,
-        clip_id: u32,
-    ) {
-        self.overlay_icons.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_image(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        path: String,
-        clip_id: u32,
-    ) {
-        self.overlay_images.push(ImageQuad {
-            x,
-            y,
-            w,
-            h,
-            path,
-            alpha: 1.0,
-            circle: false,
-            clip_id,
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_avatar_image(
-        &mut self,
-        x: f32,
-        y: f32,
-        size: f32,
-        path: String,
-        clip_id: u32,
-    ) {
-        self.overlay_images.push(ImageQuad {
-            x,
-            y,
-            w: size,
-            h: size,
-            path,
-            alpha: 1.0,
-            circle: true,
-            clip_id,
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_line(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        thickness: f32,
-        color: [f32; 4],
-        clip_id: u32,
-    ) {
-        self.overlay_rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color,
-            border_color: [0.0; 4],
-            params: [thickness, 0.0, 0.0, prim_kind::LINE],
-            clip_info: [clip_id, 0, 0, 0],
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn text(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn mono_small(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn ui_text(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn ui_small(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn heading_text(
         &mut self,
         x: f32,
@@ -1344,157 +1182,44 @@ impl Scene {
         self.text_with_face(x, y, text, color, bold, false, TextFace::Chrome, clip_id);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn text_with_face(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        face: TextFace,
-        clip_id: u32,
-    ) {
-        let s = text.into();
-        if !s.is_empty() {
-            self.text_runs.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_text_run(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_ui_text(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_mono_small(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_ui_small(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        clip_id: u32,
-    ) {
-        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn overlay_text_with_face(
-        &mut self,
-        x: f32,
-        y: f32,
-        text: impl Into<String>,
-        color: [f32; 4],
-        bold: bool,
-        italic: bool,
-        face: TextFace,
-        clip_id: u32,
-    ) {
-        let s = text.into();
-        if !s.is_empty() {
-            self.overlay_text.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
-        }
-    }
-
     pub fn push_hit(&mut self, rect: HitRect, action: HitAction) {
         self.hit_regions.push(HitRegion { rect, action });
+    }
+
+    fn clipped_rect(&self, rect: HitRect, clip_id: u32) -> Option<HitRect> {
+        let Some(clip) = self.clips.get(clip_id as usize) else {
+            return Some(rect);
+        };
+        let x0 = rect.x0.max(clip.rect[0]);
+        let y0 = rect.y0.max(clip.rect[1]);
+        let x1 = rect.x1.min(clip.rect[2]);
+        let y1 = rect.y1.min(clip.rect[3]);
+        (x1 > x0 && y1 > y0).then_some(HitRect::new(x0, y0, x1, y1))
     }
 
     /// Record a hit target clipped against `self.clips[clip_id]` so scrolled-off buttons
     /// behind the top bar or docked input card can never intercept mouse clicks.
     pub fn push_hit_clipped(&mut self, rect: HitRect, clip_id: u32, action: HitAction) {
-        let Some(clip) = self.clips.get(clip_id as usize) else {
+        if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.hit_regions.push(HitRegion { rect, action });
-            return;
-        };
-        let x0 = rect.x0.max(clip.rect[0]);
-        let y0 = rect.y0.max(clip.rect[1]);
-        let x1 = rect.x1.min(clip.rect[2]);
-        let y1 = rect.y1.min(clip.rect[3]);
-        if x1 > x0 && y1 > y0 {
-            self.hit_regions.push(HitRegion {
-                rect: HitRect::new(x0, y0, x1, y1),
-                action,
-            });
         }
     }
 
     /// Hit-test a logical point `(x, y)` against recorded regions (top-most wins).
     pub fn hit_test(&self, x: f32, y: f32) -> Option<HitAction> {
-        for region in self.hit_regions.iter().rev() {
-            if region.rect.contains(x, y) {
-                return Some(region.action.clone());
-            }
-        }
-        None
+        self.hit_regions.iter().rev().find(|r| r.rect.contains(x, y)).map(|region| region.action.clone())
     }
 
     /// Record a hoverable region clipped against `self.clips[clip_id]`.
     pub fn push_hover_clipped(&mut self, rect: HitRect, clip_id: u32, kind: HoverKind) {
-        let Some(clip) = self.clips.get(clip_id as usize) else {
+        if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.hover_regions.push(HoverRegion { rect, kind });
-            return;
-        };
-        let x0 = rect.x0.max(clip.rect[0]);
-        let y0 = rect.y0.max(clip.rect[1]);
-        let x1 = rect.x1.min(clip.rect[2]);
-        let y1 = rect.y1.min(clip.rect[3]);
-        if x1 > x0 && y1 > y0 {
-            self.hover_regions.push(HoverRegion {
-                rect: HitRect::new(x0, y0, x1, y1),
-                kind,
-            });
         }
     }
 
     /// Find the top-most hoverable region under `(x, y)`.
     pub fn hover_at(&self, x: f32, y: f32) -> Option<&HoverRegion> {
-        for reg in self.hover_regions.iter().rev() {
-            if reg.rect.contains(x, y) {
-                return Some(reg);
-            }
-        }
-        None
+        self.hover_regions.iter().rev().find(|r| r.rect.contains(x, y))
     }
 
     /// Record a scrollable table viewport clipped against `self.clips[clip_id]`.
@@ -1506,60 +1231,26 @@ impl Scene {
         max_scroll_y: f32,
         max_scroll_x: f32,
     ) {
-        let Some(clip) = self.clips.get(clip_id as usize) else {
+        if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.scroll_regions.push(ScrollRegion { rect, block, max_scroll_y, max_scroll_x });
-            return;
-        };
-        let x0 = rect.x0.max(clip.rect[0]);
-        let y0 = rect.y0.max(clip.rect[1]);
-        let x1 = rect.x1.min(clip.rect[2]);
-        let y1 = rect.y1.min(clip.rect[3]);
-        if x1 > x0 && y1 > y0 {
-            self.scroll_regions.push(ScrollRegion {
-                rect: HitRect::new(x0, y0, x1, y1),
-                block,
-                max_scroll_y,
-                max_scroll_x,
-            });
         }
     }
 
     /// Find the top-most scrollable table viewport under `(x, y)`.
     pub fn scroll_region_at(&self, x: f32, y: f32) -> Option<ScrollRegion> {
-        for reg in self.scroll_regions.iter().rev() {
-            if reg.rect.contains(x, y) {
-                return Some(*reg);
-            }
-        }
-        None
+        self.scroll_regions.iter().rev().find(|r| r.rect.contains(x, y)).copied()
     }
 
     /// Record a draggable item clipped against `self.clips[clip_id]`.
     pub fn push_drag_source_clipped(&mut self, rect: HitRect, clip_id: u32, payload: DragPayload) {
-        let Some(clip) = self.clips.get(clip_id as usize) else {
+        if let Some(rect) = self.clipped_rect(rect, clip_id) {
             self.drag_sources.push(DragSource { rect, payload });
-            return;
-        };
-        let x0 = rect.x0.max(clip.rect[0]);
-        let y0 = rect.y0.max(clip.rect[1]);
-        let x1 = rect.x1.min(clip.rect[2]);
-        let y1 = rect.y1.min(clip.rect[3]);
-        if x1 > x0 && y1 > y0 {
-            self.drag_sources.push(DragSource {
-                rect: HitRect::new(x0, y0, x1, y1),
-                payload,
-            });
         }
     }
 
     /// Find the top-most draggable item under `(x, y)`.
     pub fn drag_source_at(&self, x: f32, y: f32) -> Option<&DragPayload> {
-        for src in self.drag_sources.iter().rev() {
-            if src.rect.contains(x, y) {
-                return Some(&src.payload);
-            }
-        }
-        None
+        self.drag_sources.iter().rev().find(|r| r.rect.contains(x, y)).map(|src| &src.payload)
     }
 
     /// Composite a full pane sub-scene (rendered for `[0..pane_w, top_offset..top_offset+pane_h]`)
@@ -1634,13 +1325,7 @@ impl Scene {
             r.clip_info[0] = cid;
             r
         };
-        let xlat_hit = |r: HitRect| -> Option<HitRect> {
-            let x0 = (r.x0 + dx).max(pane_rect.x0);
-            let y0 = (r.y0 + dy).max(pane_rect.y0);
-            let x1 = (r.x1 + dx).min(pane_rect.x1);
-            let y1 = (r.y1 + dy).min(pane_rect.y1);
-            (x1 > x0 && y1 > y0).then_some(HitRect::new(x0, y0, x1, y1))
-        };
+        let translate = |r: HitRect| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy);
 
         for r in sub.rects {
             let cid = map_clip(r.clip_info[0]);
@@ -1653,60 +1338,37 @@ impl Scene {
             t.clip_id = map_clip(t.clip_id);
             self.text_runs.push(t);
         }
-        for mut ic in sub.icon_quads {
-            ic.x += dx;
-            ic.y += dy;
-            ic.clip_id = map_clip(ic.clip_id);
-            self.icon_quads.push(ic);
+        macro_rules! translate_quads {
+            ($map:ident, $($layer:ident),+) => {
+                $(
+                    for mut quad in sub.$layer {
+                        quad.x += dx;
+                        quad.y += dy;
+                        quad.clip_id = $map(quad.clip_id);
+                        self.$layer.push(quad);
+                    }
+                )+
+            };
         }
-        for mut em in sub.emoji_quads {
-            em.x += dx;
-            em.y += dy;
-            em.clip_id = map_clip(em.clip_id);
-            self.emoji_quads.push(em);
-        }
-        for mut cs in sub.custom_symbols {
-            cs.x += dx;
-            cs.y += dy;
-            cs.clip_id = map_clip(cs.clip_id);
-            self.custom_symbols.push(cs);
-        }
-        for mut img in sub.image_quads {
-            img.x += dx;
-            img.y += dy;
-            img.clip_id = map_clip(img.clip_id);
-            self.image_quads.push(img);
-        }
+        translate_quads!(map_clip, icon_quads, emoji_quads, custom_symbols, image_quads);
         for r in sub.over_rects {
             let cid = map_clip(r.clip_info[0]);
             self.over_rects.push(xlat_rect(r, cid));
         }
 
-        for h in sub.hit_regions {
-            if let Some(rect) = xlat_hit(h.rect) {
-                self.hit_regions.push(HitRegion { rect, action: h.action });
-            }
+        macro_rules! translate_regions {
+            ($($layer:ident),+) => {
+                $(
+                    for mut region in sub.$layer {
+                        if let Some(rect) = self.clipped_rect(translate(region.rect), pane_clip) {
+                            region.rect = rect;
+                            self.$layer.push(region);
+                        }
+                    }
+                )+
+            };
         }
-        for hv in sub.hover_regions {
-            if let Some(rect) = xlat_hit(hv.rect) {
-                self.hover_regions.push(HoverRegion { rect, kind: hv.kind });
-            }
-        }
-        for sc in sub.scroll_regions {
-            if let Some(rect) = xlat_hit(sc.rect) {
-                self.scroll_regions.push(ScrollRegion {
-                    rect,
-                    block: sc.block,
-                    max_scroll_y: sc.max_scroll_y,
-                    max_scroll_x: sc.max_scroll_x,
-                });
-            }
-        }
-        for ds in sub.drag_sources {
-            if let Some(rect) = xlat_hit(ds.rect) {
-                self.drag_sources.push(DragSource { rect, payload: ds.payload });
-            }
-        }
+        translate_regions!(hit_regions, hover_regions, scroll_regions, drag_sources);
 
         if is_focused {
             for (slug, ay) in sub.anchors {
@@ -1716,18 +1378,7 @@ impl Scene {
                 let cid = map_ov_clip(r.clip_info[0]);
                 self.overlay_rects.push(xlat_rect(r, cid));
             }
-            for mut ic in sub.overlay_icons {
-                ic.x += dx;
-                ic.y += dy;
-                ic.clip_id = map_ov_clip(ic.clip_id);
-                self.overlay_icons.push(ic);
-            }
-            for mut img in sub.overlay_images {
-                img.x += dx;
-                img.y += dy;
-                img.clip_id = map_ov_clip(img.clip_id);
-                self.overlay_images.push(img);
-            }
+            translate_quads!(map_ov_clip, overlay_icons, overlay_images);
             for mut t in sub.overlay_text {
                 t.font = font;
                 t.x += dx;
@@ -1735,23 +1386,14 @@ impl Scene {
                 t.clip_id = map_ov_clip(t.clip_id);
                 self.overlay_text.push(t);
             }
-            self.composer_rect = HitRect::new(
-                sub.composer_rect.x0 + dx,
-                sub.composer_rect.y0 + dy,
-                sub.composer_rect.x1 + dx,
-                sub.composer_rect.y1 + dy,
-            );
-            self.inline_pty_rect = sub
-                .inline_pty_rect
-                .map(|r| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy));
+            self.composer_rect = translate(sub.composer_rect);
+            self.inline_pty_rect = sub.inline_pty_rect.map(translate);
             self.composer_text_origin = [
                 sub.composer_text_origin[0] + dx,
                 sub.composer_text_origin[1] + dy,
             ];
             self.cursor_rect = sub.cursor_rect.map(|c| [c[0] + dx, c[1] + dy, c[2] + dx, c[3] + dy]);
-            self.popover_rect = sub
-                .popover_rect
-                .map(|r| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy));
+            self.popover_rect = sub.popover_rect.map(translate);
             self.total_content_height = sub.total_content_height;
             self.scroll_viewport_height = sub.scroll_viewport_height;
             self.input_top_y = sub.input_top_y + dy;

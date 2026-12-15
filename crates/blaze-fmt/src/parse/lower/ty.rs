@@ -76,19 +76,11 @@ impl Lower<'_> {
                 None => self.ty_kind_err(span),
             },
             ra::Type::PtrType(t) => {
-                let mutbl = if t.mut_token().is_some() {
-                    ast::Mutability::Mut
-                } else {
-                    ast::Mutability::Not
-                };
+                let mutbl = super::mutability(t.mut_token());
                 ast::TyKind::Ptr(self.opt_ty(t.ty(), span), mutbl)
             }
             ra::Type::RefType(t) => {
-                let mutbl = if t.mut_token().is_some() {
-                    ast::Mutability::Mut
-                } else {
-                    ast::Mutability::Not
-                };
+                let mutbl = super::mutability(t.mut_token());
                 let lt = t.lifetime().map(|l| self.lifetime(l));
                 ast::TyKind::Ref(lt, self.opt_ty(t.ty(), span), mutbl)
             }

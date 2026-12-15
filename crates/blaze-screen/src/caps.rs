@@ -37,14 +37,12 @@ pub fn alt_screen<S: AsRef<str>>(var: impl Fn(&str) -> Option<S>, is_live: bool)
 /// `BLAZE_UI=plain` does not ask for lines. `var` reads the environment for the caller, in
 /// whatever owned or borrowed text the caller holds it.
 pub fn live<S: AsRef<str>>(var: impl Fn(&str) -> Option<S>, terminal: bool) -> bool {
-    let is = |name: &str, value: &str| var(name).is_some_and(|it| it.as_ref() == value);
-    let set = |name: &str| {
-        var(name).is_some_and(|it| {
-            let it = it.as_ref();
-            !it.is_empty() && it != "false" && it != "0"
-        })
-    };
-    terminal && !is("TERM", "dumb") && !set("CI") && !set("TF_BUILD") && !is("BLAZE_UI", "plain")
+    terminal && interactive_env(&var) && !var("BLAZE_UI").is_some_and(|v| v.as_ref() == "plain")
+}
+
+pub(super) fn interactive_env<S: AsRef<str>>(var: &impl Fn(&str) -> Option<S>) -> bool {
+    let set = |name: &str| var(name).is_some_and(|v| !matches!(v.as_ref(), "" | "false" | "0"));
+    !var("TERM").is_some_and(|v| v.as_ref() == "dumb") && !set("CI") && !set("TF_BUILD")
 }
 
 /// Whether the terminal draws glyphs outside ASCII, as its locale says (`LC_ALL`, then

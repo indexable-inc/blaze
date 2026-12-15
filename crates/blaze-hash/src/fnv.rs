@@ -43,6 +43,35 @@ pub const fn fnv1a_32(bytes: &[u8]) -> u32 {
     Fnv1a32::new().bytes(bytes).get()
 }
 
+// Each step wraps at the width of its hash, including during const evaluation.
+macro_rules! fnv_bytes {
+    ($hash:ident, $word:ident, $prime:ident) => {
+        /// After one byte.
+        #[must_use]
+        pub const fn byte(self, byte: u8) -> $hash {
+            $hash { state: (self.state ^ byte as $word).wrapping_mul($prime) }
+        }
+
+        /// After `bytes`.
+        #[must_use]
+        pub const fn bytes(self, bytes: &[u8]) -> $hash {
+            let mut hash = self;
+            let mut at = 0;
+            while at < bytes.len() {
+                hash = hash.byte(bytes[at]);
+                at += 1;
+            }
+            hash
+        }
+
+        /// The hash of everything given so far.
+        #[must_use]
+        pub const fn get(self) -> $word {
+            self.state
+        }
+    };
+}
+
 /// A 32-bit FNV-1a of bytes given in parts: the same as [`fnv1a_32`] of them joined. A value, as
 /// [`Fnv1a64`] is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,29 +87,7 @@ impl Fnv1a32 {
         Fnv1a32 { state: FNV32_OFFSET }
     }
 
-    /// After one byte.
-    #[must_use]
-    pub const fn byte(self, byte: u8) -> Fnv1a32 {
-        Fnv1a32 { state: (self.state ^ byte as u32).wrapping_mul(FNV32_PRIME) }
-    }
-
-    /// After `bytes`.
-    #[must_use]
-    pub const fn bytes(self, bytes: &[u8]) -> Fnv1a32 {
-        let mut state = self.state;
-        let mut at = 0;
-        while at < bytes.len() {
-            state = (state ^ bytes[at] as u32).wrapping_mul(FNV32_PRIME);
-            at += 1;
-        }
-        Fnv1a32 { state }
-    }
-
-    /// The hash of everything given so far.
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.state
-    }
+    fnv_bytes!(Fnv1a32, u32, FNV32_PRIME);
 }
 
 /// A 64-bit FNV-1a of bytes given in parts: the same as [`fnv1a_64`] of them joined. A value,
@@ -104,23 +111,7 @@ impl Fnv1a64 {
         Fnv1a64 { state }
     }
 
-    /// After one byte.
-    #[must_use]
-    pub const fn byte(self, byte: u8) -> Fnv1a64 {
-        Fnv1a64 { state: (self.state ^ byte as u64).wrapping_mul(FNV64_PRIME) }
-    }
-
-    /// After `bytes`.
-    #[must_use]
-    pub const fn bytes(self, bytes: &[u8]) -> Fnv1a64 {
-        let mut state = self.state;
-        let mut at = 0;
-        while at < bytes.len() {
-            state = (state ^ bytes[at] as u64).wrapping_mul(FNV64_PRIME);
-            at += 1;
-        }
-        Fnv1a64 { state }
-    }
+    fnv_bytes!(Fnv1a64, u64, FNV64_PRIME);
 
     /// After the UTF-8 bytes of `text` (no length, no terminator: `"ab"` then `"c"` hashes as
     /// `"abc"`; a caller joining fields writes a separator byte).
@@ -162,12 +153,6 @@ impl Fnv1a64 {
     pub const fn word(self, word: u64) -> Fnv1a64 {
         Fnv1a64 { state: (self.state ^ word).wrapping_mul(FNV64_PRIME) }
     }
-
-    /// The hash of everything given so far.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.state
-    }
 }
 
 /// Every integer little-endian at its own width, `usize` and `isize` as 64 bits.
@@ -180,55 +165,7 @@ impl Hasher for Fnv1a64 {
         *self = self.bytes(bytes);
     }
 
-    fn write_u8(&mut self, value: u8) {
-        *self = self.byte(value);
-    }
-
-    fn write_u16(&mut self, value: u16) {
-        *self = self.u16_le(value);
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        *self = self.u32_le(value);
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        *self = self.u64_le(value);
-    }
-
-    fn write_u128(&mut self, value: u128) {
-        *self = self.u128_le(value);
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        // `usize` is at most 64 bits on every target blaze builds for (blaze-int's doc).
-        *self = self.u64_le(value as u64);
-    }
-
-    fn write_i8(&mut self, value: i8) {
-        self.write_u8(value.cast_unsigned());
-    }
-
-    fn write_i16(&mut self, value: i16) {
-        self.write_u16(value.cast_unsigned());
-    }
-
-    fn write_i32(&mut self, value: i32) {
-        self.write_u32(value.cast_unsigned());
-    }
-
-    fn write_i64(&mut self, value: i64) {
-        self.write_u64(value.cast_unsigned());
-    }
-
-    fn write_i128(&mut self, value: i128) {
-        self.write_u128(value.cast_unsigned());
-    }
-
-    fn write_isize(&mut self, value: isize) {
-        // As `write_usize`: sign-extended to 64 bits, then its bits.
-        self.write_i64(value as i64);
-    }
+    fixed_width_writes!();
 }
 
 /// Text written with `write!` is hashed as its UTF-8 bytes, with nothing allocated.

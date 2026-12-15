@@ -57,26 +57,21 @@ pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn
             out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
             status_text(line, terminal, out)?;
             out.write_str("\x1b[K\x1b[?7h\x1b8\x1b[?2026l")?;
-            write_osc_progress(out, line_osc_progress(line), terminal.progress, terminal.tmux)
+            write_osc_progress(out, osc_progress(line.progress, 100), terminal.progress, terminal.tmux)
         }
         StatusFrame::DrawBlock(block) => {
             encode_block(block, terminal, out)?;
-            write_osc_progress(out, block_osc_progress(block), terminal.progress, terminal.tmux)
+            let cap = block.progress_cap.min(10) * 10;
+            let cap = if block.active > 0 { cap.min(99) } else { cap };
+            write_osc_progress(out, osc_progress(block.progress, cap), terminal.progress, terminal.tmux)
         }
-        StatusFrame::EnterAltScreen(dash) => {
-            if dash.prev_inline_rows > 0 {
-                encode_erase_lines(dash.prev_inline_rows, out)?;
+        StatusFrame::EnterAltScreen(dash) | StatusFrame::DrawDashboard(dash) => {
+            if matches!(frame, StatusFrame::EnterAltScreen(_)) {
+                if dash.prev_inline_rows > 0 {
+                    encode_erase_lines(dash.prev_inline_rows, out)?;
+                }
+                out.write_str("\x1b[?1049h\x1b[?25l")?;
             }
-            out.write_str("\x1b[?1049h\x1b[?25l")?;
-            crate::dashboard::encode_dashboard(dash, terminal, out)?;
-            let osc = if dash.snapshot.total == 0 {
-                OscProgress::Indeterminate
-            } else {
-                OscProgress::Normal(dash.progress_percent())
-            };
-            write_osc_progress(out, osc, terminal.progress, terminal.tmux)
-        }
-        StatusFrame::DrawDashboard(dash) => {
             crate::dashboard::encode_dashboard(dash, terminal, out)?;
             let osc = if dash.snapshot.total == 0 {
                 OscProgress::Indeterminate
@@ -101,35 +96,42 @@ pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn
     }
 }
 
-fn line_osc_progress(line: &StatusLine<'_>) -> OscProgress {
-    match line.progress {
+fn osc_progress(progress: Option<(u32, u32)>, cap: u8) -> OscProgress {
+    match progress {
         Some((done, total)) if total > 0 => {
-            let pct = u8::try_from(u64::from(done.min(total)).saturating_mul(100) / u64::from(total))
-                .unwrap_or(100)
-                .min(100);
-            OscProgress::Normal(pct)
+            let pct = u64::from(done.min(total)) * 100 / u64::from(total);
+            OscProgress::Normal(u8::try_from(pct).unwrap_or(100).min(cap))
         }
         _ => OscProgress::Indeterminate,
     }
 }
 
-fn block_osc_progress(block: &StatusBlock<'_>) -> OscProgress {
-    match block.progress {
-        Some((done, total)) if total > 0 => {
-            let cap = block.progress_cap.min(10).saturating_mul(10);
-            let mut pct = u8::try_from(u64::from(done.min(total)).saturating_mul(100) / u64::from(total))
-                .unwrap_or(100)
-                .min(cap);
-            if block.active > 0 && done >= total && pct >= 100 {
-                pct = 99;
-            }
-            OscProgress::Normal(pct)
-        }
-        _ => OscProgress::Indeterminate,
-    }
+pub(super) fn spinner(elapsed_ms: u64) -> &'static str {
+    const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
+    let idx = usize::try_from((elapsed_ms / 80) % 10).unwrap_or(0);
+    SPINNER.get(idx).copied().unwrap_or("▶ ")
 }
 
-fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
+fn write_bar(
+    out: &mut dyn fmt::Write,
+    done: u32,
+    total: u32,
+    unicode: bool,
+    width: u8,
+    cap: u8,
+) -> fmt::Result {
+    let done = done.min(total);
+    let filled = u64::from(done) * u64::from(width) / u64::from(total);
+    let filled = u8::try_from(filled).unwrap_or(0).min(cap);
+    let (full, empty) = if unicode { ('█', '░') } else { ('#', '.') };
+    out.write_char('[')?;
+    for i in 0..width {
+        out.write_char(if i < filled { full } else { empty })?;
+    }
+    write!(out, "] {done}/{total}")
+}
+
+pub(super) fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
     if rows <= 1 {
         return out.write_str("\x1b[K");
     }
@@ -141,7 +143,7 @@ fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
 }
 
 /// Formats `ms` as a compact live timer (`0.4s`, `42.1s`, `2m05s`).
-fn write_timer(out: &mut dyn fmt::Write, ms: u64) -> fmt::Result {
+pub(super) fn write_timer(out: &mut dyn fmt::Write, ms: u64) -> fmt::Result {
     match ms {
         0..60_000 => write!(out, "{}.{}s", ms / 1000, ms % 1000 / 100),
         _ => write!(out, "{}m{:02}s", ms / 60_000, ms % 60_000 / 1000),
@@ -177,17 +179,11 @@ fn encode_block(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt:
 
 /// Line 0 of [`StatusBlock`]: `⠋ blaze build rg (release)  [████████░░] 482/538  14.2s  (12 active)`.
 fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
-    const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
     let budget = usize::from(block.cols).saturating_sub(1);
     if budget == 0 {
         return Ok(());
     }
-    let glyph = if block.unicode {
-        let idx = usize::try_from((block.elapsed_ms / 80) % 10).unwrap_or(0);
-        *SPINNER.get(idx).unwrap_or(&"▶ ")
-    } else {
-        "> "
-    };
+    let glyph = if block.unicode { spinner(block.elapsed_ms) } else { "> " };
     let mut cmd = LineBuf::<32>::new();
     let _ = write!(cmd, "blaze {}", block.command);
 
@@ -196,23 +192,8 @@ fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt
     let mut mid = LineBuf::<48>::new();
     let mid_is_bar = match block.progress {
         Some((done, total)) if total > 0 => {
-            let clamped = done.min(total);
-            let mut filled = usize::try_from(u64::from(clamped).saturating_mul(10) / u64::from(total))
-                .unwrap_or(0)
-                .min(10);
-            let cap = usize::from(block.progress_cap.min(10));
-            if filled > cap {
-                filled = cap;
-            }
-            if block.active > 0 && clamped >= total && filled >= 10 {
-                filled = 9;
-            }
-            let (full, empty) = if block.unicode { ('█', '░') } else { ('#', '.') };
-            let _ = mid.write_char('[');
-            for i in 0..10 {
-                let _ = mid.write_char(if i < filled { full } else { empty });
-            }
-            let _ = write!(mid, "] {clamped}/{total}");
+            let cap = block.progress_cap.min(if block.active > 0 { 9 } else { 10 });
+            let _ = write_bar(&mut mid, done, total, block.unicode, 10, cap);
             true
         }
         _ => {
@@ -358,57 +339,39 @@ fn block_group_row(
         let timer_w = columns(timer.as_str());
         let item_w = name_w + timer_w;
 
-        if shown == 0 {
-            if item_w <= items_room {
-                painted(out, terminal, item_token, item.label)?;
-                if !timer.as_str().is_empty() {
-                    painted(out, terminal, time_token, timer.as_str())?;
-                }
-                used += item_w;
-            } else if timer_w > 0 && items_room >= timer_w + ellipsis_w + 2 {
-                let keep = items_room - timer_w - ellipsis_w;
-                let code = terminal.sgr(item_token);
-                if !code.is_empty() {
-                    write!(out, "\x1b[{code}m")?;
-                }
-                let wrote = fitting(out, item.label, keep)?;
-                out.write_str(ellipsis)?;
-                if !code.is_empty() {
-                    out.write_str("\x1b[0m")?;
-                }
-                painted(out, terminal, time_token, timer.as_str())?;
-                used += wrote + ellipsis_w + timer_w;
-            } else if items_room > ellipsis_w {
-                let keep = items_room - ellipsis_w;
-                let code = terminal.sgr(item_token);
-                if !code.is_empty() {
-                    write!(out, "\x1b[{code}m")?;
-                }
-                let wrote = fitting(out, item.label, keep)?;
-                out.write_str(ellipsis)?;
-                if !code.is_empty() {
-                    out.write_str("\x1b[0m")?;
-                }
-                used += wrote + ellipsis_w;
-            } else {
-                used += fitting(out, item.label, items_room)?;
+        if shown > 0 {
+            // Only the first item may be truncated.
+            if used + 2 + item_w > items_room {
+                break;
             }
+            out.write_str(", ")?;
+            used += 2;
+        }
+        if item_w <= items_room {
+            painted(out, terminal, item_token, item.label)?;
+            used += name_w;
+        } else if items_room > ellipsis_w {
+            let keep_timer = timer_w > 0 && items_room >= timer_w + ellipsis_w + 2;
+            let keep = items_room - ellipsis_w - if keep_timer { timer_w } else { 0 };
+            used += styled(out, terminal, item_token, |out| {
+                let wrote = fitting(out, item.label, keep)?;
+                out.write_str(ellipsis)?;
+                Ok(wrote + ellipsis_w)
+            })?;
+            if !keep_timer {
+                shown += 1;
+                continue;
+            }
+        } else {
+            used += fitting(out, item.label, items_room)?;
             shown += 1;
             continue;
         }
-
-        // Subsequent items: only emit if `, ` + full item fits cleanly.
-        if used + 2 + item_w <= items_room {
-            out.write_str(", ")?;
-            painted(out, terminal, item_token, item.label)?;
-            if !timer.as_str().is_empty() {
-                painted(out, terminal, time_token, timer.as_str())?;
-            }
-            used += 2 + item_w;
-            shown += 1;
-        } else {
-            break;
+        if !timer.as_str().is_empty() {
+            painted(out, terminal, time_token, timer.as_str())?;
+            used += timer_w;
         }
+        shown += 1;
     }
 
     let omitted = usize::from(group.extra).saturating_add(count.saturating_sub(shown));
@@ -428,13 +391,13 @@ fn block_group_row(
 }
 
 /// The columns `text` takes, its control characters (which are never written) left out.
-fn columns(text: &str) -> usize {
+pub(super) fn columns(text: &str) -> usize {
     text.chars().filter(|c| !c.is_control()).map(|c| blaze_unicode::char_width(c).unwrap_or(0)).sum()
 }
 
 /// `text`'s characters that fit in `room` columns, control characters left out: the columns
 /// written.
-fn fitting(out: &mut dyn fmt::Write, text: &str, room: usize) -> Result<usize, fmt::Error> {
+pub(super) fn fitting(out: &mut dyn fmt::Write, text: &str, room: usize) -> Result<usize, fmt::Error> {
     let mut used = 0;
     for c in text.chars().filter(|c| !c.is_control()) {
         let w = blaze_unicode::char_width(c).unwrap_or(0);
@@ -449,14 +412,23 @@ fn fitting(out: &mut dyn fmt::Write, text: &str, room: usize) -> Result<usize, f
 
 /// `text` in `token`'s colour on `terminal` (none on a terminal without colour).
 fn painted(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
-    match terminal.sgr(token) {
-        "" => fitting(out, text, usize::MAX).map(drop),
-        code => {
-            write!(out, "\x1b[{code}m")?;
-            fitting(out, text, usize::MAX)?;
-            out.write_str("\x1b[0m")
-        }
+    styled(out, terminal, token, |out| fitting(out, text, usize::MAX).map(drop))
+}
+
+pub(super) fn styled<T>(
+    out: &mut dyn fmt::Write,
+    terminal: &Terminal,
+    token: Token,
+    render: impl FnOnce(&mut dyn fmt::Write) -> Result<T, fmt::Error>,
+) -> Result<T, fmt::Error> {
+    let code = terminal.sgr(token);
+    if code.is_empty() {
+        return render(out);
     }
+    write!(out, "\x1b[{code}m")?;
+    let result = render(out)?;
+    out.write_str("\x1b[0m")?;
+    Ok(result)
 }
 
 /// `path` in `room` columns: whole when it fits, else its first segment, the ellipsis and as
@@ -495,27 +467,16 @@ fn fit_path(out: &mut dyn fmt::Write, path: &str, cut: bool, room: usize, ellips
 /// when fewer than 8 columns are left for it), then the counts, then the time, then the word's
 /// end.
 fn status_text(line: &StatusLine<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
-    const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
     let budget = usize::from(line.cols).saturating_sub(1);
     let (glyph, sep, ellipsis) = match (line.unicode, line.progress.is_some()) {
-        (true, true) => {
-            let idx = usize::try_from((line.elapsed_ms / 80) % 10).unwrap_or(0);
-            (*SPINNER.get(idx).unwrap_or(&"▶ "), " · ", "…")
-        }
+        (true, true) => (spinner(line.elapsed_ms), " · ", "…"),
         (true, false) => ("▶ ", " · ", "…"),
         (false, _) => ("> ", " - ", "..."),
     };
     let mut counts = LineBuf::<48>::new();
     match line.progress {
         Some((done, total)) if total > 0 => {
-            let clamped = done.min(total);
-            let filled = usize::try_from(u64::from(clamped).saturating_mul(12) / u64::from(total)).unwrap_or(0).min(12);
-            let (full, empty) = if line.unicode { ('█', '░') } else { ('#', '.') };
-            counts.write_char('[')?;
-            for i in 0..12 {
-                counts.write_char(if i < filled { full } else { empty })?;
-            }
-            write!(counts, "] {clamped}/{total}")?;
+            write_bar(&mut counts, done, total, line.unicode, 12, 12)?;
         }
         _ => match (line.made, line.found) {
             (0, 0) => {}
@@ -525,11 +486,7 @@ fn status_text(line: &StatusLine<'_>, terminal: &Terminal, out: &mut dyn fmt::Wr
         },
     }
     let mut time = LineBuf::<24>::new();
-    let ms = line.elapsed_ms;
-    match ms {
-        0..60_000 => write!(time, "{}.{}s", ms / 1000, ms % 1000 / 100)?,
-        _ => write!(time, "{}m{:02}s", ms / 60_000, ms % 60_000 / 1000)?,
-    }
+    write_timer(&mut time, line.elapsed_ms)?;
     let head = columns(glyph) + columns(line.word);
     if head > budget {
         let used = fitting(out, glyph, budget)?;
@@ -551,14 +508,7 @@ fn status_text(line: &StatusLine<'_>, terminal: &Terminal, out: &mut dyn fmt::Wr
         && room >= 8
     {
         out.write_char(' ')?;
-        let code = terminal.sgr(Token::Code);
-        if !code.is_empty() {
-            write!(out, "\x1b[{code}m")?;
-        }
-        fit_path(out, path, line.cut, room, ellipsis)?;
-        if !code.is_empty() {
-            out.write_str("\x1b[0m")?;
-        }
+        styled(out, terminal, Token::Code, |out| fit_path(out, path, line.cut, room, ellipsis))?;
     }
     if show_counts {
         out.write_str(sep)?;

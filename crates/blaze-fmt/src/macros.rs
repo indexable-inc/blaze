@@ -76,10 +76,6 @@ impl MacroArg {
 }
 
 impl Rewrite for ast::Item {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         let mut visitor = crate::visitor::FmtVisitor::from_context(context);
         visitor.block_indent = shape.indent;
@@ -90,10 +86,6 @@ impl Rewrite for ast::Item {
 }
 
 impl Rewrite for MacroArg {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         match *self {
             MacroArg::Expr(ref expr) => expr.rewrite_result(context, shape),
@@ -834,29 +826,13 @@ impl MacroArgParser {
         }
     }
 
-    fn set_last_tok(&mut self, tok: &TokenTree) {
-        self.last_tok = last_tok(tok);
-    }
-
-    fn add_separator(&mut self) {
-        let prefix = if self.need_space_prefix() {
-            " ".to_owned()
-        } else {
-            "".to_owned()
-        };
+    fn flush_buffer(&mut self, kind: fn(String, String) -> MacroArgKind) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let prefix = if self.need_space_prefix() { " " } else { "" };
         self.result.push(ParsedMacroArg {
-            kind: MacroArgKind::Separator(core::mem::take(&mut self.buf), prefix),
-        });
-    }
-
-    fn add_other(&mut self) {
-        let prefix = if self.need_space_prefix() {
-            " ".to_owned()
-        } else {
-            "".to_owned()
-        };
-        self.result.push(ParsedMacroArg {
-            kind: MacroArgKind::Other(core::mem::take(&mut self.buf), prefix),
+            kind: kind(core::mem::take(&mut self.buf), prefix.to_owned()),
         });
     }
 
@@ -894,39 +870,17 @@ impl MacroArgParser {
         iter: &mut TokenStreamIter<'_>,
     ) -> Option<()> {
         let mut buffer = String::new();
-        let mut first = true;
-
-        // Parse '*', '+' or '?.
+        // Parse '*', '+' or '?'.
         for tok in iter {
-            self.set_last_tok(&tok);
-            if first {
-                first = false;
-            }
-
+            self.last_tok = last_tok(tok);
             match tok {
                 TokenTree::Token(
                     Token {
-                        kind: TokenKind::Plus,
+                        kind: TokenKind::Plus | TokenKind::Question | TokenKind::Star,
                         ..
                     },
                     _,
-                )
-                | TokenTree::Token(
-                    Token {
-                        kind: TokenKind::Question,
-                        ..
-                    },
-                    _,
-                )
-                | TokenTree::Token(
-                    Token {
-                        kind: TokenKind::Star,
-                        ..
-                    },
-                    _,
-                ) => {
-                    break;
-                }
+                ) => break,
                 TokenTree::Token(t, _) => {
                     buffer.push_str(&pprust::token_to_string(t));
                 }
@@ -968,25 +922,12 @@ impl MacroArgParser {
     }
 
     fn need_space_prefix(&self) -> bool {
-        if self.result.is_empty() {
+        let Some(last) = self.result.last() else {
             return false;
-        }
-
-        let last_arg = self.result.last().unwrap();
-        if let MacroArgKind::MetaVariable(..) = last_arg.kind {
-            if ident_like(&self.start_tok) {
-                return true;
-            }
-            if self.start_tok.kind == TokenKind::Colon {
-                return true;
-            }
-        }
-
-        if force_space_before(&self.start_tok.kind) {
-            return true;
-        }
-
-        false
+        };
+        (matches!(last.kind, MacroArgKind::MetaVariable(..))
+            && (ident_like(&self.start_tok) || self.start_tok.kind == TokenKind::Colon))
+            || force_space_before(&self.start_tok.kind)
     }
 
     /// Returns a collection of parsed macro def's arguments.
@@ -1003,9 +944,7 @@ impl MacroArgParser {
                     _,
                 ) => {
                     // We always want to add a separator before meta variables.
-                    if !self.buf.is_empty() {
-                        self.add_separator();
-                    }
+                    self.flush_buffer(MacroArgKind::Separator);
 
                     // Start keeping the name of this metavariable in the buffer.
                     self.is_meta_var = true;
@@ -1025,12 +964,10 @@ impl MacroArgParser {
                 }
                 &TokenTree::Token(t, _) => self.update_buffer(t),
                 &TokenTree::Delimited(_dspan, _spacing, delimited, ref tts) => {
-                    if !self.buf.is_empty() {
-                        if next_space(&self.last_tok.kind) == SpaceState::Always {
-                            self.add_separator();
-                        } else {
-                            self.add_other();
-                        }
+                    if !self.buf.is_empty() && next_space(&self.last_tok.kind) == SpaceState::Always {
+                        self.flush_buffer(MacroArgKind::Separator);
+                    } else {
+                        self.flush_buffer(MacroArgKind::Other);
                     }
 
                     // Parse the stuff inside delimiters.
@@ -1046,15 +983,11 @@ impl MacroArgParser {
                 }
             }
 
-            self.set_last_tok(&tok);
+            self.last_tok = last_tok(tok);
         }
 
-        // We are left with some stuff in the buffer. Since there is nothing
-        // left to separate, add this as `Other`.
-        if !self.buf.is_empty() {
-            self.add_other();
-        }
-
+        // Nothing follows the final buffer, so it cannot be a separator.
+        self.flush_buffer(MacroArgKind::Other);
         Some(self.result)
     }
 }

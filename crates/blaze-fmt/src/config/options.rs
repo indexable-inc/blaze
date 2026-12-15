@@ -472,12 +472,7 @@ impl Default for Edition {
 
 impl From<Edition> for crate::span::edition::Edition {
     fn from(edition: Edition) -> Self {
-        match edition {
-            Edition::Edition2015 => Self::Edition2015,
-            Edition::Edition2018 => Self::Edition2018,
-            Edition::Edition2021 => Self::Edition2021,
-            Edition::Edition2024 => Self::Edition2024,
-        }
+        Self::from(StyleEdition::from(edition))
     }
 }
 
