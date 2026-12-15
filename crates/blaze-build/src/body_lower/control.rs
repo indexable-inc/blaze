@@ -158,12 +158,69 @@ using alloc: Alloc<'a> {
                 Ok(())
             }
             Stmt::Let { pat, init, else_, .. } => {
-                if let Some(otherwise) = else_ && self.body.super_lets.binary_search(&stmt).is_ok() {
-                    return Err(self.unsupported(otherwise, "a `super let` with an `else` block"));
+                if let Some(otherwise) = else_ {
+                    if self.body.super_lets.binary_search(&stmt).is_ok() {
+                        return Err(self.unsupported(otherwise, "a `super let` with an `else` block"));
+                    }
                 }
                 self.let_stmt(block, pat, init, else_)
             }
         }
+    }
+
+    // Do this immediately after schedule, before even the initializer can
+    // build an unwind chain. Both drop_range and unwind_ranges skip None.
+    // Keep StorageLive/Dead and the region edges used by borrow checking.
+    fn schedule_binding(&mut self, place: PlaceId, span: Span) -> Result<(), BuildError> {
+        use blaze_typeck::drop_with::{DropItem, DropWithPlan, bump_drop_method, plan_drop_with};
+        use super::DropAction;
+
+        self.schedule(place, true, span)?;
+        let live = self.live.last_mut().ok_or(malformed("a missing scheduled binding"))?;
+        let DropAction::Context { binding, .. } = live.drop else { return Ok(()) };
+        let adts = self.adts;
+        let Some(names) = adts.type_names() else { return Ok(()) };
+        let row = self.air.0.places[place.index()];
+        let LocalKind::Var(source) = self.air.0.locals[row.local.index()].kind else {
+            return Err(malformed("a contextual drop without a variable"));
+        };
+        let pat = PatId(source);
+        let owner = self.checked.local_region_owner_of(pat)
+            .ok_or(malformed("a contextual drop without a region owner"))?;
+        let tys = self.checked.types.view();
+        let item = |key| {
+            let mut role = DropItem::Unknown;
+            if names.item_path(key, &mut |path| role = DropItem::from_path(path)) {
+                role
+            } else {
+                DropItem::Unknown
+            }
+        };
+        // The symbolic walk rejects every nominal field and generic parameter,
+        // including ones nested inside tuples, records and arrays.
+        let value = self.ground_types[row.ty.index()];
+        let context = self.ground_types[self.air.0.locals[binding.index()].ty.index()];
+        let backing = self.backing;
+        let ground = &mut *self.subst.ground;
+        let plan = plan_drop_with(
+            tys,
+            *self.checked.local_ty.get(pat.ix()).ok_or(malformed("a binding type"))?,
+            *self.checked.local_ty.get(owner.ix()).ok_or(malformed("a region owner type"))?,
+            item,
+            |ty| matches!(super::place::symbolic_needs_drop(tys, ty, backing), Ok(false)),
+            || {
+                let Ok(target) = adts.drop_with_impl(value, context, ground) else {
+                    // Retain the call. Normal layout resolution reports any error.
+                    return false;
+                };
+                let mut inert = false;
+                names.item_path(target.item, &mut |path| inert = bump_drop_method(path)) && inert
+            },
+        );
+        if plan == DropWithPlan::ElidedBumpNoDrop {
+            live.drop = DropAction::None;
+        }
+        Ok(())
     }
 
     fn let_stmt(
@@ -174,13 +231,12 @@ using alloc: Alloc<'a> {
         else_: Option<ExprId>,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let span = self.pat_span(pat);
-        if let Pat::Bind { ann, sub: None, .. } = self.pat(pat)?
-            && ann.by_ref.is_none()
-            && else_.is_none()
+        if let (Pat::Bind { ann: blaze_typeck::BindAnn { by_ref: None, mutable }, sub: None, .. }, None)
+            = (self.pat(pat)?, else_)
         {
             let ty = self.binding_type(pat)?;
-            let place = self.declare_var(ty, pat, ann.mutable)?;
-            self.schedule(place, true, span)?;
+            let place = self.declare_var(ty, pat, mutable)?;
+            self.schedule_binding(place, span)?;
             if let Some(init) = init {
                 // A reference initializer extends storage through the let scope.
                 let mark = self.live.len();
@@ -453,7 +509,8 @@ using alloc: Alloc<'a> {
         let mark = self.live.len();
         let defers = self.defers.len();
         let pre_2024 = self.body.expr_edition(expr) != blaze_typeck::Edition::E2024;
-        let keep = if pre_2024 && let Expr::Let { pat, init } = self.expr(cond)? {
+        let scrutinee = if pre_2024 { Some(self.expr(cond)?) } else { None };
+        let keep = if let Some(Expr::Let { pat, init }) = scrutinee {
             // Before 2024 the scrutinee is in scope in both arms of a plain if-let.
             let source = self.place_base(init)?;
             let keep = self.live.len();
@@ -842,7 +899,7 @@ using alloc: Alloc<'a> {
             };
             let ty = self.binding_type(pat)?;
             let place = self.declare_var(ty, pat, ann.mutable)?;
-            self.schedule(place, true, self.pat_span(pat))?;
+            self.schedule_binding(place, self.pat_span(pat))?;
             self.bind(pat, place)?;
         }
         Ok(())
@@ -961,13 +1018,16 @@ using alloc: Alloc<'a> {
                             self.binding(pat)?
                         } else {
                             let dest = self.declare_var(binding_ty, pat, ann.mutable)?;
-                            self.schedule(dest, true, span)?;
+                            self.schedule_binding(dest, span)?;
                             dest
                         };
                         if let Some(mutbl) = mode {
-                            if mutbl == Mutbl::Not
-                                && let Some(wide) = self.transparent_wide_source(source)?
-                            {
+                            let wide = if mutbl == Mutbl::Not {
+                                self.transparent_wide_source(source)?
+                            } else {
+                                None
+                            };
+                            if let Some(wide) = wide {
                                 self.assign(dest, Value::Cast {
                                     kind: CastKind::PtrToPtr, operand: Operand::Copy(wide), ty,
                                 }, span)?;
