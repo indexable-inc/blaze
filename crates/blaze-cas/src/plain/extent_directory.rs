@@ -27,6 +27,9 @@ pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
     by_key: Map<[u8; 32], (Location, usize), BuildKeyHasher, A>,
     by_segment: Map<[u8; 32], Vec<Key, A>, BuildKeyHasher, A>,
     positions: Map<u64, (ContentId, usize), BuildKeyHasher, A>,
+    /// A negative lookup proves absence only for an entirely indexed generation.
+    /// A non-tail edit can leave stale slots before retirement catches up.
+    complete_positions: bool,
     pub(super) bytes: usize,
     pub(super) repair: bool,
 }
@@ -38,15 +41,33 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
             by_key: Map::new(opts(alloc.clone())),
             by_segment: Map::new(opts(alloc.clone())),
             positions: Map::new(opts(alloc)),
+            complete_positions: true,
             bytes: 0,
             repair: false,
         }
     }
 
     pub(super) fn position_from(&mut self, manifest: &Manifest, start: usize) {
+        if start == 0 {
+            self.positions.clear();
+            self.complete_positions = true;
+        } else if start != self.positions.len() {
+            self.complete_positions = false;
+        }
         for (row, seg) in manifest.segments.iter().enumerate().skip(start) {
             self.position(seg, row);
         }
+        self.complete_positions &= self.positions.len() == manifest.segments.len();
+    }
+
+    pub(super) fn covers(&self, manifest: &Manifest) -> bool {
+        self.complete_positions && self.positions.len() == manifest.segments.len()
+    }
+
+    pub(super) fn named_row(&self, manifest: &Manifest, id: u64) -> Option<usize> {
+        let &(digest, row) = self.positions.get(&id)?;
+        let seg = manifest.segments.get(row)?;
+        (seg.id == id && seg.digest == digest).then_some(row)
     }
 
     fn position(&mut self, seg: &Segment, row: usize) {
@@ -103,6 +124,7 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
         let id = segment_id(&digest);
         if self.positions.get(&id).is_some_and(|&(current, _)| current == digest) {
             self.positions.remove(&id);
+            self.complete_positions = false;
         }
         if let Some(keys) = self.by_segment.remove(&digest.0) {
             for key in keys {

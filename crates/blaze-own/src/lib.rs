@@ -147,6 +147,7 @@ pub mod brand;
 pub mod btree;
 pub mod buckets;
 pub mod byte_cursor;
+pub mod cache_padded;
 pub mod cap;
 pub mod cow;
 pub mod deque;
@@ -250,6 +251,7 @@ pub use byte_cursor::{
     ByteCursor, PatchSlot, RevBitCursor, ScratchBuf, ScratchFull, SeqExecCtx, SeqLeafResult,
     SeqOp, SliceWriter, common_prefix_len,
 };
+pub use cache_padded::{CACHE_LINE_BYTES, CachePadded};
 pub use frame_vec::{
     FrameVec, FrameVecIdx, LargeFrameVec, LargeUnmanagedVec, LenIdx, SmallFrameVec, SmallUnmanagedVec,
     UnmanagedVec, UnmanagedVecIdx,

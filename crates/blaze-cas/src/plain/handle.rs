@@ -23,7 +23,7 @@ use core::{
 use std::{alloc::Global, sync::Arc, thread::ThreadId};
 
 use blaze_core::{Driver, Mapping, Native, SharedMap, lock::Lock};
-use blaze_own::Share;
+use blaze_own::{CachePadded, Share};
 use blaze_keyed::{
     kind::{Key as KeyOf, Kind, Namespace, Tag},
     store::{Compacted, ENTRY, Generation, Holder, Put, Read, RootRef, Store, StoreError, TwoValues},
@@ -106,16 +106,16 @@ impl Lane {
 /// The plain store, as one process holds it: lock-free reads, a lane per worker for puts, one
 /// writer for the commit and compaction.
 pub struct PlainStore<D: Driver, A: Allocator + Clone> {
-    writer: Lock<Driven<D, A>>,
+    writer: CachePadded<Lock<Driven<D, A>>>,
     /// Index `i` is the `i`th segment mapped; written under the writer's lock, read without it.
     table: SharedMap<usize, Mapped, Global>,
     /// Shared mapped `ribbon` sidecar handle (immutable after open; zero-lock reads).
     sidecars: Option<SidecarMapped>,
     /// How many of `table`'s indexes are in: published with `Release` after their inserts.
-    len: AtomicUsize,
+    len: CachePadded<AtomicUsize>,
     /// Seqlock-style parity counter bumped around retiring compacted segments from `live` so
     /// lock-free readers never miss a record moved into a newer merged segment.
-    table_epoch: AtomicU64,
+    table_epoch: CachePadded<AtomicU64>,
     /// The namespaces a read asks, in order.
     reads: Vec<Namespace>,
     /// The namespaces written, in order: each lane holds one batch for each.
@@ -125,16 +125,16 @@ pub struct PlainStore<D: Driver, A: Allocator + Clone> {
     /// which [`Driven::machine`] may have grown since.
     needles: MachineNeedles<A>,
     /// The lanes, by index; insert-only, each a lock its worker and the commit take.
-    lanes: SharedMap<usize, Lock<Lane>, Global>,
+    lanes: SharedMap<usize, CachePadded<Lock<Lane>>, Global>,
     /// The next lane's index.
-    next_lane: AtomicUsize,
+    next_lane: CachePadded<AtomicUsize>,
     /// The lane of each thread that put through [`Store::put`].
     by_thread: SharedMap<ThreadId, usize, Global>,
     /// The generation the table holds, for the proof of a record read from a lane.
-    generation: AtomicU64,
+    generation: CachePadded<AtomicU64>,
     /// Commits whose flushed batches were let go: a read that missed in the table and then in
     /// its lane while one ended asks the table again.
-    released: AtomicU64,
+    released: CachePadded<AtomicU64>,
 }
 
 impl<A: Allocator + Clone> PlainStore<Native, A> {
@@ -158,19 +158,19 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let needles = driven.core().needles().clone();
         let sidecars = driven.core().sidecar_shared_mapped();
         let it = PlainStore {
-            writer: Lock::new("store.plain.writer", driven),
+            writer: CachePadded::new(Lock::new("store.plain.writer", driven)),
             table: SharedMap::new_in("store.plain.table", Global),
             sidecars,
-            len: AtomicUsize::new(0),
-            table_epoch: AtomicU64::new(0),
+            len: CachePadded::new(AtomicUsize::new(0)),
+            table_epoch: CachePadded::new(AtomicU64::new(0)),
             reads,
             writes,
             needles,
             lanes: SharedMap::new_in("store.plain.lanes", Global),
-            next_lane: AtomicUsize::new(0),
+            next_lane: CachePadded::new(AtomicUsize::new(0)),
             by_thread: SharedMap::new_in("store.plain.by_thread", Global),
-            generation: AtomicU64::new(0),
-            released: AtomicU64::new(0),
+            generation: CachePadded::new(AtomicU64::new(0)),
+            released: CachePadded::new(AtomicU64::new(0)),
         };
         it.refresh(&it.writer.lock());
         Ok(it)
@@ -179,7 +179,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     /// The writer back, the handle let go of (a test's simulation, crashed and opened again).
     /// Puts not committed are dropped with their lanes.
     pub fn into_writer(self) -> Driven<D, S> {
-        self.writer.into_inner()
+        self.writer.into_inner().into_inner()
     }
 
     /// What the writer mapped since the last refresh, into the table; called under the
@@ -280,7 +280,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         // SAFETY: as for `table` in `find`: `lanes` is insert-only (each index inserted once,
         // by `lane`, never removed or replaced), its values allocated one by one, and the map
         // lives as long as `self`.
-        unsafe { &*(lane as *const Lock<Lane>) }
+        unsafe { &*(lane.as_ref() as *const Lock<Lane>) }
     }
 
     /// A new lane, for one worker: its puts touch only it until the commit. A worker that puts
@@ -294,7 +294,8 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let mut open = Vec::with_capacity_in(self.writes.len(), Global);
         open.extend(self.writes.iter().map(|it| Held::new(*it)));
         let lanes = self.lanes.pin();
-        let replaced = lanes.insert(id, Lock::new("store.plain.lane", Lane { open, flushing: None }));
+        let lane = Lock::new("store.plain.lane", Lane { open, flushing: None });
+        let replaced = lanes.insert(id, CachePadded::new(lane));
         assert!(replaced.is_none(), "lane {id} is made once");
         Ok(LaneId(id))
     }

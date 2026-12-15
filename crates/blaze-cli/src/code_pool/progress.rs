@@ -5,13 +5,12 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use blaze_ladder::front2::source::{NamesSource as _, Records};
-use blaze_own::{SharedAlloc, Vec};
+use blaze_own::{CachePadded, SharedAlloc, Vec};
 use blaze_screen::{
     ActiveGroupRef, ActiveItemRef, Activity, MAX_GROUP_ITEMS, RUN_EVERY_MS, Step, Watch, WorkKind,
 };
 use blaze_typeck::ItemKey;
 use bstd::clock::{Clock, Instant};
-use bstd::sync::CachePadded;
 
 use super::sched::MAX_WORKERS;
 use crate::engine_status::{Label, SlotHandle};
@@ -29,7 +28,7 @@ impl WorkerSlotAtomics {
     }
 }
 
-/// Lock-free per-worker active-item slots, 128-byte cache-line padded to eliminate false sharing
+/// Lock-free per-worker active-item slots, cache-line padded to eliminate false sharing
 /// across up to 256 workers.
 ///
 /// When `enabled == false` (unwatched run), [`Self::begin`] and [`Self::end`] return after a

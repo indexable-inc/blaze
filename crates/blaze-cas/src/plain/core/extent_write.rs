@@ -5,6 +5,7 @@
 use core::alloc::Allocator;
 
 use blaze_core::FileName;
+use blaze_int::Int;
 use blaze_keyed::{kind::Namespace, store::StoreError};
 
 use super::{Change, CommitScope, EffectList, Liveness, Plain, PutError, ReadySegment, RootEdit, Segment, Serial, SidecarBuilder, Width};
@@ -26,14 +27,28 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(self.private_segment_file())
     }
 
-    pub(in crate::plain) fn check_extent_write(&self, seg: &Segment, key: Key, record: &[u8]) -> Result<(), ExtentError> {
+    pub(in crate::plain) fn check_extent_write(
+        &self, seg: &Segment, key: Key, prefix: &[u8], payload: &[u8],
+    ) -> Result<(), ExtentError> {
         if self.dropped.contains(&seg.id)
             || self.by_id.get(&seg.id).is_some_and(|&i| self.maps[i].seg().digest != seg.digest)
         {
             return Err(ExtentError::Conflict);
         }
-        if seg.namespace != Namespace::LOCAL && let Some((at, needle)) = self.machine_at(record) {
-            return Err(PutError::Machine { key, namespace: seg.namespace, at, needle }.into_store(EXTENT_TAG).into());
+        if seg.namespace != Namespace::LOCAL {
+            // Scan across the split too, even for a spelling containing NULs.
+            let overlap = self.needles().iter().map(<[u8]>::len).max().unwrap_or(0).saturating_sub(1);
+            let start = prefix.len().saturating_sub(overlap);
+            let mut boundary = self.alloc_vec();
+            boundary.extend_from_slice(&prefix[start..]);
+            boundary.extend_from_slice(&payload[..payload.len().min(overlap)]);
+            let parts = [(0, prefix), (start, boundary.as_slice()), (prefix.len(), payload)];
+            let first = parts.into_iter().filter_map(|(base, part)| {
+                self.machine_at(part).map(|(at, needle)| (base.widen_to::<u64>() + at, needle))
+            }).min();
+            if let Some((at, needle)) = first {
+                return Err(PutError::Machine { key, namespace: seg.namespace, at, needle }.into_store(EXTENT_TAG).into());
+            }
         }
         Ok(())
     }

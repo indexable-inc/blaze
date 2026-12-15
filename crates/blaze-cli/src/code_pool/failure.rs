@@ -9,7 +9,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_core::lock::Lock;
-use blaze_own::{SharedAlloc, String, Vec};
+use blaze_own::{CachePadded, SharedAlloc, String, Vec};
 use blaze_typeck::ItemKey;
 
 /// Hard cap on individually stored failure entries in [`WalkFailureCollector`] (Rule 18).
@@ -83,18 +83,18 @@ struct WalkFailureEntry {
 /// Tracks total failures via lock-free [`AtomicUsize`] and stores up to [`MAX_RECORDED_FAILURES`]
 /// `(ItemKey, symbol_name, message)` records for deterministic deduplicated crash reporting.
 pub(crate) struct WalkFailureCollector {
-    total_failures: AtomicUsize,
-    overflow_dropped: AtomicUsize,
-    entries: Lock<Vec<WalkFailureEntry, SharedAlloc<'static>>>,
+    total_failures: CachePadded<AtomicUsize>,
+    overflow_dropped: CachePadded<AtomicUsize>,
+    entries: CachePadded<Lock<Vec<WalkFailureEntry, SharedAlloc<'static>>>>,
     alloc: SharedAlloc<'static>,
 }
 
 impl WalkFailureCollector {
     pub(crate) fn new_in(alloc: SharedAlloc<'static>) -> Self {
         Self {
-            total_failures: AtomicUsize::new(0),
-            overflow_dropped: AtomicUsize::new(0),
-            entries: Lock::new("code_pool.walk_failures", Vec::new_in(alloc)),
+            total_failures: CachePadded::new(AtomicUsize::new(0)),
+            overflow_dropped: CachePadded::new(AtomicUsize::new(0)),
+            entries: CachePadded::new(Lock::new("code_pool.walk_failures", Vec::new_in(alloc))),
             alloc,
         }
     }

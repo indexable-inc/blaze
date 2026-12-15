@@ -2893,6 +2893,9 @@ pub struct Plain<A: Allocator + Clone> {
     pending_extents: Vec<(Key, ExtentLoc), A>,
     /// A producer's conflict check must survive a rebase and any carry retries.
     direct_extent: Option<(Key, ExtentLoc)>,
+    /// Concurrent same-key candidates checked outside the flip lock for this
+    /// admission. A changed segment digest always needs its own proof.
+    direct_checks: Map<[u8; 32], bool, BuildKeyHasher, A>,
     pub(super) extent_reload: Option<usize>,
     sidecar_file: FileName,
     sidecar: SidecarIndex,
@@ -2994,6 +2997,8 @@ pub struct Plain<A: Allocator + Clone> {
     /// step and what was found, never text.
     broken: Option<StoreError>,
     seq: u64,
+    /// High word identifies the driver, low word counts private files on this open.
+    stage_ticket: u64,
     /// Lists and footers of the open's fallback, by tag index.
     listed: Vec<(FileName, u64), A>,
     /// A flip's state while its head is read under the lock.
@@ -3477,6 +3482,7 @@ impl<A: Allocator + Clone> Plain<A> {
             extents: ExtentDirectory::new(a()),
             pending_extents: Vec::new_in(a()),
             direct_extent: None,
+            direct_checks: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: a(), capacity: None }),
             extent_reload: None,
             sidecar_file: name(SIDECAR),
             sidecar: SidecarIndex::new(),
@@ -3544,6 +3550,7 @@ impl<A: Allocator + Clone> Plain<A> {
             sliced: None,
             broken: None,
             seq: 0,
+            stage_ticket: 0,
             listed: Vec::new_in(a()),
             flip_parked: None,
             orphans_for_compact: Vec::new_in(a()),
@@ -3603,6 +3610,17 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Current commit durability policy.
     pub fn commit_durability(&self) -> CommitDurability {
         self.commit_durability
+    }
+
+    // A direct admission synced the private data before taking the lock.
+    // Persist its rename and log before the slot, then persist the slot.
+    // Native Windows has no SyncDir and retains the configured flip policy.
+    fn flip_durability(&self) -> CommitDurability {
+        if self.direct_extent.is_some() && cfg!(unix) {
+            CommitDurability::Full
+        } else {
+            self.commit_durability
+        }
     }
 
     /// Records this process's OS PID (`0` when unknown/simulated) for committed [`Lease`] rows.
@@ -6352,6 +6370,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     fn reset_commit(&mut self) {
         self.direct_extent = None;
+        self.direct_checks.clear();
         self.committing.clear();
         self.carrying.clear();
         self.committed_in_commit.clear();
@@ -7248,8 +7267,16 @@ impl<A: Allocator + Clone> Plain<A> {
         Ok(self.segment_file(temp))
     }
 
+    pub(super) fn set_stage_owner(&mut self, owner: u32) {
+        assert_eq!(self.stage_ticket, 0, "stage owner is fixed before the first reservation");
+        self.stage_ticket = u64::from(owner) << 32;
+    }
+
     fn private_segment_file(&mut self) -> FileName {
-        self.seq += 1;
+        // Ordinary staging and direct extents share this sequence. Never carry
+        // into the high word belonging to the next driver.
+        assert_ne!(self.stage_ticket & u64::from(u32::MAX), u64::from(u32::MAX), "private segment tickets exhausted");
+        self.stage_ticket += 1;
         // The 48-byte leaf holds the owner and a per-owner sequence.
         const START: usize = STAGED_SEGMENT_PREFIX.len();
         let mut prefix = [b'-'; START + 8 + 1 + 16 + 1];
@@ -7259,7 +7286,7 @@ impl<A: Allocator + Clone> Plain<A> {
         prefix[START..START + 8].copy_from_slice(&hex[8..]);
         write_hex_u64(self.cfg.nonce, &mut hex);
         prefix[START + 9..START + 25].copy_from_slice(&hex);
-        self.prefixed_hex_file(super::utf8(&prefix).expect("ASCII stage name"), self.seq)
+        self.prefixed_hex_file(super::utf8(&prefix).expect("ASCII stage name"), self.stage_ticket)
     }
 
     /// Streams the next bounded-window chunks of a [`MapCopyStream`] from `self.maps[copy.map]`
@@ -9750,9 +9777,9 @@ impl<A: Allocator + Clone> Plain<A> {
                         pid if pid == self.pid => PidLiveness::Alive,
                         pid => self.staged_owner_check.check_pid(pid),
                     };
-                    if owner == PidLiveness::Dead
-                        || (owner == PidLiveness::Unknown && meta.modified_ns.saturating_add(LEASE_NS) <= now_ns)
-                    {
+                    // Age cannot prove that a producer has stopped. Removing its
+                    // private inode before Sync can recreate an empty file.
+                    if owner == PidLiveness::Dead {
                         effects.push(Effect::Remove { file: name.share(), tag: self.tag(SIDECAR_CLEANUP, 0) });
                     }
                 }
@@ -10333,12 +10360,13 @@ impl<A: Allocator + Clone> Plain<A> {
             if mapped.seg().digest != seg.digest {
                 return Err(StoreError::Other { what: "a concurrent segment name maps a different digest" });
             }
-            if let Some((_, entry)) = self.probe(at, &key) {
-                let conflict = || StoreError::Other { what: "a concurrent commit used the extent key for another value" };
-                let other = mapped.extent_location(entry).map_err(|_| conflict())?;
-                let lend = mapped.lend_extent(other, manifest.generation).map_err(|_| conflict())?;
-                if other.spec != loc.spec || !lend.verify_bytes() {
-                    return Err(conflict());
+            if self.probe(at, &key).is_some() {
+                match self.direct_checks.get(&seg.digest.0) {
+                    Some(true) => {}
+                    Some(false) => return Err(StoreError::Other {
+                        what: "a concurrent commit used the extent key for another value",
+                    }),
+                    None => self.carry_probe_segs.push(*seg),
                 }
             }
         }
@@ -10368,7 +10396,18 @@ impl<A: Allocator + Clone> Plain<A> {
         let same_base = base.slot == self.slot && base.chain == self.chain && base_gen == self.manifest.generation;
         if let Change::Commit { segs, .. } = &flip.change {
             let locked = if sparse { &self.manifest } else { &base.manifest };
-            if let Err(why) = self.check_staged_names(locked, segs) {
+            if same_base && self.direct_extent.is_some() && self.extents.covers(&self.manifest)
+                && let [item] = segs.as_slice()
+            {
+                // The head still names our complete index. A miss proves the
+                // single staged file's name is free.
+                if let Some(row) = self.extents.named_row(&self.manifest, item.seg.id)
+                    && self.manifest.segments[row].digest != item.seg.digest
+                {
+                    let why = StoreError::Other { what: "the staged segment name already holds a different digest" };
+                    return self.refuse_built(flip, None, why, effects);
+                }
+            } else if let Err(why) = self.check_staged_names(locked, segs) {
                 return self.refuse_built(flip, None, why, effects);
             }
             if !same_base && let Some((key, loc)) = self.direct_extent {
@@ -11500,7 +11539,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let Phase::Flipping(flip) = &mut self.phase else { unreachable!("a manifest is being installed") };
         if let Some(effect) = flip.extent_effect.take() {
             effects.push(effect);
-        } else if self.commit_durability.flushes_flip() && self.plant() != Plant::SkipDirSync {
+        } else if self.flip_durability().flushes_flip() && self.plant() != Plant::SkipDirSync {
             effects.push(Effect::SyncDir { dir: self.cfg.dir.share().into(), tag: self.tag(DIR_SYNC, 0) });
         } else {
             self.write_slot(effects);
@@ -12531,6 +12570,23 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
             }
             Then::RetryCarryProbe => {
+                // The stale-base retry has dropped the lock and mapped all candidates.
+                // Record the verdict by immutable digest before trying the flip again.
+                if let Some((key, loc)) = self.direct_extent {
+                    for seg in &self.carry_probe_segs {
+                        let Some(&at) = self.by_id.get(&seg.id) else { continue };
+                        let mapped = &self.maps[at];
+                        if mapped.seg().digest != seg.digest {
+                            continue;
+                        }
+                        let Some((_, entry)) = self.probe(at, &key) else { continue };
+                        let agrees = mapped.extent_location(entry).is_ok_and(|other| {
+                            other.spec == loc.spec && mapped.lend_extent(other, seg.generation)
+                                .is_ok_and(|lend| lend.verify_bytes())
+                        });
+                        self.direct_checks.insert(seg.digest.0, agrees);
+                    }
+                }
                 self.carry_probe_segs.clear();
                 if let Some(change) = self.retry_commit.take() {
                     self.start_flip(change, effects);
@@ -12623,7 +12679,7 @@ impl<A: Allocator + Clone> Plain<A> {
             (EXTENT_WRITE, Phase::Flipping(flip)) => {
                 let written = matches!((index, &done), (0, Done::Written | Done::Appended) | (1, Done::Ordered | Done::Synced));
                 self.extents.repair = !written;
-                if written && index == 0 && (self.commit_durability.orders_before_flip() || matches!(flip.change, Change::Seal { .. })) {
+                if written && index == 0 && (self.flip_durability().orders_before_flip() || matches!(flip.change, Change::Seal { .. })) {
                     self.put_path.barriers += 1;
                     effects.push(Effect::Barrier { file: self.extent_file(), tag: self.tag(EXTENT_WRITE, 1) });
                 } else {
@@ -13304,7 +13360,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some(why) = io("writing a manifest", &flip.log, done) {
                     return Err(why);
                 }
-                if self.commit_durability.orders_before_flip() {
+                if self.flip_durability().orders_before_flip() {
                     let log = flip.log.share();
                     self.put_path.barriers += 1;
                     effects.push(Effect::Barrier { file: log, tag: self.tag(LOG_SYNC, 0) });
@@ -13411,7 +13467,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     _ => {}
                 }
-                if self.commit_durability.flushes_flip() {
+                if self.flip_durability().flushes_flip() {
                     effects.push(Effect::Sync { file: self.head.share(), tag: self.tag(HEAD_SYNC, 0) });
                 } else {
                     self.retire_then_unlock(effects);
@@ -13973,12 +14029,19 @@ impl Projection {
                 retired |= base.retired.iter().any(|r| !r.log && ids.contains(&r.id));
             }
             let mut rows = Vec::new_in(Global);
-            for (i, seg) in base.segments.iter().enumerate() {
-                let stamp = !payloads_only && store.checked.contains(&seg.id)
-                    && seg.boot != store.cfg.boot && store.plant() != Plant::ForgetCheck;
-                if ids.contains(&seg.id) || stamp {
+            if payloads_only && ids.len() == 1 && store.extents.covers(base) {
+                if let Some(i) = store.extents.named_row(base, *ids.first().expect("one segment")) {
                     rows.push(i);
-                    draft.push_segment(*seg);
+                    draft.push_segment(base.segments[i]);
+                }
+            } else {
+                for (i, seg) in base.segments.iter().enumerate() {
+                    let stamp = !payloads_only && store.checked.contains(&seg.id)
+                        && seg.boot != store.cfg.boot && store.plant() != Plant::ForgetCheck;
+                    if ids.contains(&seg.id) || stamp {
+                        rows.push(i);
+                        draft.push_segment(*seg);
+                    }
                 }
             }
             Some(rows)

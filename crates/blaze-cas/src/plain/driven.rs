@@ -453,6 +453,13 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     fn bare(driver: D, root: &Path, mut core: Plain<A>) -> Driven<D, A> {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        // Several opens can share the process's PID and nonce. Reserve once
+        // per driver so no atomic access is needed per file or write.
+        static NEXT_OWNER: blaze_own::CachePadded<AtomicU32> = blaze_own::CachePadded::new(AtomicU32::new(0));
+        let owner = NEXT_OWNER.try_update(Relaxed, Relaxed, |n| n.checked_add(1))
+            .expect("private segment owner space exhausted") + 1;
+        core.set_stage_owner(owner);
         core.set_stream_commits(true);
         Driven {
             driver,
