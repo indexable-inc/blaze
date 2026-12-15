@@ -2,7 +2,8 @@
 //! spans for Rust, TypeScript/JS, Python, Go, C/C++, Shell, Nix, TOML, JSON, YAML, SQL, Lean,
 //! and Flecs with zero regexes and zero OS calls.
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith};
 
 /// Semantic syntax token class mapped to palette colors by any UI renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,17 +21,35 @@ pub enum TokenKind {
 }
 
 /// One highlighted slice on a single line of code.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodeSpan<'a> {
-    pub text: AString<'a>,
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct CodeSpan {
+    pub text: String,
     pub kind: TokenKind,
 }
 
 /// One syntax-highlighted source line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodeLine<'a> {
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct CodeLine {
     pub line_no: u32,
-    pub spans: AVec<'a, CodeSpan<'a>>,
+    pub spans: Vec<CodeSpan>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for CodeSpan {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { text, .. } = self;
+        text.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for CodeLine {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { spans, .. } = self;
+        spans.drop_with_alloc_elems(alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,42 +124,40 @@ fn is_keyword(word: &str, lang: &str) -> bool {
 }
 
 /// Tokenize up to `max_lines` of `src` into styled [`CodeLine`]s in `alloc`.
-pub fn highlight_code<'a>(
+pub fn highlight_code(
     src: &str,
     lang: &str,
     max_lines: usize,
-    alloc: Alloc<'a>,
-) -> AVec<'a, CodeLine<'a>> {
+) -> Vec<CodeLine> using alloc: Alloc<'_> {
     let style = lang_style(lang);
-    let mut out = AVec::new_in(alloc);
+    let mut out = Vec::new();
     for (idx, raw_line) in src.lines().take(max_lines).enumerate() {
-        let mut spans = AVec::new_in(alloc);
-        tokenize_line(raw_line, lang, style, &mut spans, alloc);
+        let mut spans = Vec::new();
+        tokenize_line(raw_line, lang, style, &mut spans);
         out.push(CodeLine { line_no: (idx + 1) as u32, spans });
     }
     out
 }
 
-fn push_span<'a>(spans: &mut AVec<'a, CodeSpan<'a>>, text: &str, kind: TokenKind, alloc: Alloc<'a>) {
+fn push_span(spans: &mut Vec<CodeSpan>, text: &str, kind: TokenKind) using alloc: Alloc<'_> {
     if text.is_empty() {
         return;
     }
-    if let Some(last) = spans.last_mut()
+    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1))
         && last.kind == kind
     {
         last.text.push_str(text);
         return;
     }
-    spans.push(CodeSpan { text: AString::from_str_in(text, alloc), kind });
+    spans.push(CodeSpan { text: String::from_str(text), kind });
 }
 
-fn tokenize_line<'a>(
+fn tokenize_line(
     line: &str,
     lang: &str,
     style: LangStyle,
-    spans: &mut AVec<'a, CodeSpan<'a>>,
-    alloc: Alloc<'a>,
-) {
+    spans: &mut Vec<CodeSpan>,
+) using alloc: Alloc<'_> {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -148,7 +165,7 @@ fn tokenize_line<'a>(
     // Leading `#` Rust attribute (`#[...]`, `#![...]`) or TOML `[section]` header.
     let trimmed = line.trim_start();
     if matches!(lang, "Rust") && (trimmed.starts_with("#[") || trimmed.starts_with("#![")) {
-        push_span(spans, line, TokenKind::Attr, alloc);
+        push_span(spans, line, TokenKind::Attr);
         return;
     }
     if matches!(
@@ -157,7 +174,7 @@ fn tokenize_line<'a>(
     ) && trimmed.starts_with('[')
         && trimmed.ends_with(']')
     {
-        push_span(spans, line, TokenKind::Attr, alloc);
+        push_span(spans, line, TokenKind::Attr);
         return;
     }
 
@@ -174,7 +191,7 @@ fn tokenize_line<'a>(
             LangStyle::Sql | LangStyle::Lean => b == b'-' && i + 1 < len && bytes[i + 1] == b'-',
         };
         if is_comment {
-            push_span(spans, &line[i..], TokenKind::Comment, alloc);
+            push_span(spans, &line[i..], TokenKind::Comment);
             return;
         }
 
@@ -195,7 +212,7 @@ fn tokenize_line<'a>(
                     break;
                 }
             }
-            push_span(spans, &line[start..i], TokenKind::String, alloc);
+            push_span(spans, &line[start..i], TokenKind::String);
             continue;
         }
 
@@ -208,7 +225,7 @@ fn tokenize_line<'a>(
             {
                 i += 1;
             }
-            push_span(spans, &line[start..i], TokenKind::Number, alloc);
+            push_span(spans, &line[start..i], TokenKind::Number);
             continue;
         }
 
@@ -253,7 +270,7 @@ fn tokenize_line<'a>(
             } else {
                 TokenKind::Plain
             };
-            push_span(spans, word, kind, alloc);
+            push_span(spans, word, kind);
             continue;
         }
 
@@ -263,14 +280,14 @@ fn tokenize_line<'a>(
             while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
                 i += 1;
             }
-            push_span(spans, &line[start..i], TokenKind::Plain, alloc);
+            push_span(spans, &line[start..i], TokenKind::Plain);
             continue;
         }
 
         // Advance one UTF-8 char safely.
         let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
         let kind = if b.is_ascii_punctuation() { TokenKind::Punct } else { TokenKind::Plain };
-        push_span(spans, &line[i..i + ch_len], kind, alloc);
+        push_span(spans, &line[i..i + ch_len], kind);
         i += ch_len;
     }
 }

@@ -680,10 +680,11 @@ mod macos_app {
     ) -> Vec<blaze_sysmon::ShellPanePid> {
         let mut out = Vec::new();
         let mut pane_num = 0u32;
+        let mut leaves = Vec::new();
         for tab in wm.tabs() {
-            let mut leaves = blaze_own::Vec::new_in(blaze_own::Alloc::global());
+            leaves.clear();
             tab.root.collect_leaves(&mut leaves);
-            for pid in leaves {
+            for &pid in &leaves {
                 pane_num += 1;
                 let Some(pane) = panes.get(&pid) else {
                     continue;

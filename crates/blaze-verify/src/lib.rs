@@ -4,7 +4,7 @@
 //!
 //! - [`ir`]: flat-arena IR (`VerifyIr`, `Expr`, `Pred`, `Stmt`, `FnContract`) with dense typed
 //!   IDs (`VarId`, `ExprId`, `PredId`, `StmtId`), `i128` internal arithmetic, and **zero stored
-//!   allocators** (`UnmanagedVec` + `&BrandedAlloc<'id, Alloc<'_>>` + `DropWith`).
+//!   allocators** (`CompactVec` + `&BrandedAlloc<'id, Alloc<'_>>` + `DropWith`).
 //! - [`vc`]: unbounded inductive Hoare/WP VC generator (`generate_vcs`) proving loop invariants
 //!   and safety obligations for ALL `N ∈ 0..usize::MAX` without loop unrolling, with
 //!   frame-preserving havoc over loop-modified variables.

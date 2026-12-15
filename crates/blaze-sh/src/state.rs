@@ -7,8 +7,10 @@
 //! - Transactional execution (run a line on a fork, commit back only on success);
 //! - Snapshotting closure environments and parallel stages with zero deep copies.
 
-use blaze_own::{ARc, AVec, Alloc, Rc, Share};
+use blaze_own::cap::Vec;
+use blaze_own::{ARc, Alloc, DropWith, LinearGuard, Rc, Share};
 
+use crate::Scoped;
 use crate::ast::{Block, ParamDef};
 use crate::persist::{PMap, PVec};
 use crate::span::Span;
@@ -27,7 +29,7 @@ impl<'a> Share for VarSlot<'a> {}
 #[derive(Clone, Debug)]
 pub struct DefData<'a> {
     pub name: ARc<'a, str>,
-    pub params: AVec<'a, ParamDef<'a>>,
+    pub params: Scoped<'a, Vec<ParamDef<'a>>>,
     pub body: ARc<'a, Block<'a>>,
     pub span: Span,
 }
@@ -131,11 +133,12 @@ impl<'a> EngineState<'a> {
 
     /// Materialize `$env` as a sorted `Record` (deterministic key order, rule 25).
     pub fn env_record(&self) -> Record<'a> {
-        let mut pairs = AVec::with_capacity_in(self.env.len(), self.alloc);
-        self.env.collect_entries(&mut pairs);
-        pairs.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+        let mut pairs = LinearGuard::new(Vec::new(), |v| v.drop_with(self.alloc));
+        with alloc = self.alloc { self.env.collect_entries(&mut pairs); }
+        // Pop in ascending order without shifting the remaining entries.
+        pairs.sort_unstable_by(|a, b| b.0.as_ref().cmp(a.0.as_ref()));
         let mut rec = Record::new(self.alloc);
-        for (k, v) in pairs.into_iter() {
+        while let Some((k, v)) = pairs.pop() {
             rec.insert(k, Value::String(v));
         }
         rec

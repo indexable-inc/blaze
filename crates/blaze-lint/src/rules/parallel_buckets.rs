@@ -4,9 +4,8 @@
 //! fields).
 //!
 //! Separate per-category vectors multiply heap allocations, capacities, and struct bloat. Pack
-//! variable-length category buckets into 1 `bstd::brand::UnmanagedBuckets<'id, T, K>` or
-//! `bstd::arena::FrameBuckets<'a, T, K>` (1 allocation + `[u32; K]` offsets), or `UnmanagedSoa`
-//! when the columns always have equal length.
+//! variable-length category buckets into 1 `blaze_own::cap::Buckets<T, K>`
+//! (one allocation and `[u32; K]` offsets), or `blaze_own::cap::Soa<Cols>` for equal lengths.
 //!
 //! Exempt in test code (`TestBits::ANY`).
 
@@ -26,7 +25,7 @@ pub(crate) const RULE: Module = Module {
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "parallel-buckets",
-        message: "3 or more vector fields share the same element type: pack into 1 `bstd::brand::UnmanagedBuckets<'id, T, K>` or `bstd::arena::FrameBuckets<'a, T, K>` (1 allocation + `[u32; K]` offsets), or `UnmanagedSoa` when equal-length columns",
+        message: "3 or more vector fields share the same element type: pack into 1 `blaze_own::cap::Buckets<T, K>` (1 allocation + `[u32; K]` offsets), or `blaze_own::cap::Soa<Cols>` when equal-length columns",
     }],
 };
 

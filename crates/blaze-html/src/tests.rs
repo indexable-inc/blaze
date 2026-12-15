@@ -1,4 +1,6 @@
+use blaze_own::cap::String;
 use blaze_own::testing::heap;
+use blaze_own::{DropWith, LinearGuard};
 
 use crate::{
     ColorScheme, HtmlLimits, RenderBlock, TextAlign, decode_entities, parse_html, render_html,
@@ -8,10 +10,11 @@ use crate::{
 fn decodes_named_and_numeric_entities() {
     let h = heap();
     let a = h.alloc();
-    assert_eq!(
-        decode_entities("Install &middot; Docs &amp; &lt;code&gt; &#x2192; &#65;", a).as_str(),
-        "Install · Docs & <code> → A"
-    );
+    let decoded = with alloc = a {
+        decode_entities("Install &middot; Docs &amp; &lt;code&gt; &#x2192; &#65;")
+    };
+    let decoded = LinearGuard::new(decoded, |text| text.drop_with(a));
+    assert_eq!(decoded.as_str(), "Install · Docs & <code> → A");
 }
 
 #[test]
@@ -34,14 +37,16 @@ fn renders_readme_hero_picture_dark_and_light() {
 </p>
 "##;
 
-    let dark = render_html(html, ColorScheme::Dark, HtmlLimits::SHIPPED, 64, a);
+    let dark = with alloc = a { render_html(html, ColorScheme::Dark, HtmlLimits::SHIPPED, 64) };
+    let dark = LinearGuard::new(dark, |blocks| blocks.drop_with_alloc_elems(a));
     assert!(matches!(
         dark.first(),
         Some(RenderBlock::Image { src, alt, width: Some(344), height: Some(184), align: TextAlign::Center })
             if src.as_str() == "docs/brand/readme-dark.gif" && alt.as_str() == "blaze"
     ));
 
-    let light = render_html(html, ColorScheme::Light, HtmlLimits::SHIPPED, 64, a);
+    let light = with alloc = a { render_html(html, ColorScheme::Light, HtmlLimits::SHIPPED, 64) };
+    let light = LinearGuard::new(light, |blocks| blocks.drop_with_alloc_elems(a));
     assert!(matches!(
         light.first(),
         Some(RenderBlock::Image { src, .. }) if src.as_str() == "docs/brand/readme-light.gif"
@@ -93,7 +98,8 @@ fn parses_html_tables_lists_code_and_skips_scripts_styles() {
 </body>
 </html>"#;
 
-    let blocks = render_html(html, ColorScheme::Dark, HtmlLimits::SHIPPED, 64, a);
+    let blocks = with alloc = a { render_html(html, ColorScheme::Dark, HtmlLimits::SHIPPED, 64) };
+    let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
     assert!(matches!(blocks.first(), Some(RenderBlock::Heading { level: 1, .. })));
     assert!(blocks.iter().any(|b| matches!(b, RenderBlock::Bullet { .. })));
     assert!(blocks.iter().any(|b| matches!(b, RenderBlock::Table(t) if t.headers.len() == 2 && t.rows.len() == 1 && t.alignments.get(1) == Some(&TextAlign::Right))));
@@ -111,13 +117,36 @@ fn parses_html_tables_lists_code_and_skips_scripts_styles() {
 }
 
 #[test]
+fn bounded_rendering_releases_nested_owners() {
+    let counting = blaze_own::testing::Counting::new(heap().alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let a = erased.handle();
+    let html = concat!(
+        "<ol><li><a href='x'> &nbsp;<em>label</em> </a></li><li></li></ol>",
+        "<summary> </summary><table><tr></tr></table>",
+        "<table><tr><th>head</th></tr><tr><td><a href='y'>cell</a></td></tr></table>",
+        "<p>tail<img src='pic'></p><pre>\ncode\n</pre>",
+    );
+    for max_nodes in [1, 3, HtmlLimits::SHIPPED.max_nodes] {
+        let limits = HtmlLimits { max_nodes, ..HtmlLimits::SHIPPED };
+        for max_blocks in [0, 1, 2, 3, 64] {
+            let blocks = with alloc = a { render_html(html, ColorScheme::Dark, limits, max_blocks) };
+            let len = blocks.len();
+            blocks.drop_with_alloc_elems(a);
+            assert!(len <= max_blocks);
+            counting.assert_empty();
+        }
+    }
+}
+
+#[test]
 fn sim_fuzz_never_panics_and_respects_bounds() {
     use blaze_sim::{Config, check};
 
     check(Config::cases(120), |t| {
         let h = heap();
         let a = h.alloc();
-        let mut s = blaze_own::AString::new_in(a);
+        let mut s = LinearGuard::new(String::new(), |s| s.drop_with(a));
         let tokens = [
             "<p align=\"center\">",
             "</p>",
@@ -143,13 +172,15 @@ fn sim_fuzz_never_panics_and_respects_bounds() {
         for _ in 0..count {
             let idx = usize::try_from(t.below(tokens.len() as u64, "tok")).unwrap_or(0);
             if let Some(piece) = tokens.get(idx) {
-                s.push_str(piece);
+                with alloc = a { s.push_str(piece); }
             }
         }
         let limits = HtmlLimits { max_nodes: 256, max_depth: 32, max_attrs_per_tag: 16 };
-        let doc = parse_html(s.as_str(), limits, a);
+        let doc = with alloc = a { parse_html(s.as_str(), limits) };
+        let doc = LinearGuard::new(doc, |doc| doc.drop_with(a));
         assert!(doc.nodes.len() <= limits.max_nodes);
-        let blocks = render_html(s.as_str(), ColorScheme::Dark, limits, 32, a);
+        let blocks = with alloc = a { render_html(s.as_str(), ColorScheme::Dark, limits, 32) };
+        let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
         assert!(blocks.len() <= 32);
         Ok::<(), blaze_sim::Broke>(())
     });

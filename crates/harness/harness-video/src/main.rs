@@ -594,7 +594,10 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     const SR: u32 = 48_000;
     if let Want::Audio(path) = want {
         let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
-        write_file(cx, fs, path, harness_native_blaze::sound::wav_in(alloc, SR, &sound).as_slice(), alloc)?;
+        let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
+        let written = write_file(cx, fs, path, wav.as_slice(), alloc);
+        blaze_own::DropWith::drop_with(wav, alloc);
+        written?;
         say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
         return Ok(());
     }

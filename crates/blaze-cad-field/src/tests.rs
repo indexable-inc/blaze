@@ -1093,20 +1093,44 @@ field_property! {
 
 // ---- 13. tapes round trip -------------------------------------------------------------------------------
 
+#[test]
+fn field_storage_released_on_success_and_decode_errors() {
+    let counting = blaze_own::testing::Counting::new(alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let alloc = erased.handle();
+    {
+        let mut g = Graph::new(GraphOpts { alloc, .. });
+        let sphere = g.sphere(SphereOpts { radius: nm(5_000_000), .. }).unwrap();
+        let tape = compile(&g, sphere.id(), CompileOpts { alloc, .. }).unwrap();
+        let mut scratch = Scratch::new(alloc);
+        assert!(eval_point(&tape, Vec3::ZERO, &mut scratch) < 0.0);
+        let mut bytes = with alloc = alloc { crate::work_vec::<u8>(0) };
+        with alloc = alloc { tape.encode(&mut bytes) };
+        let live = counting.live_bytes();
+        let limits = Limits { most_registers: 0, ..Limits::SHIPPED };
+        assert!(matches!(Tape::decode(&bytes, alloc, limits), Err(crate::DecodeError::TooWide { .. })));
+        assert_eq!(counting.live_bytes(), live);
+        let short = &bytes[..bytes.len() - 1];
+        assert!(matches!(Tape::decode(short, alloc, Limits::SHIPPED), Err(crate::DecodeError::Short { .. })));
+        assert_eq!(counting.live_bytes(), live);
+    }
+    counting.assert_empty();
+}
+
 fn round_trip(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let mut g = graph(NoPlant);
     let root = built(t, &mut g, &spec(t, ALL));
     let tape = tape_of(&g, root, alloc())?;
-    let mut bytes = blaze_own::Vec::new_in(alloc());
-    tape.encode_with(&mut bytes, plant);
+    let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0) };
+    with alloc = alloc() { tape.encode_with(&mut bytes, plant) };
     let Ok(back) = Tape::decode(&bytes, alloc(), Limits::SHIPPED) else {
         return broken(CadBroken::RoundTrip { what: "decode refused what encode wrote" });
     };
     if back.digest() != tape.digest() {
         return broken(CadBroken::RoundTrip { what: "the digest" });
     }
-    let mut again = blaze_own::Vec::new_in(alloc());
-    back.encode(&mut again);
+    let mut again = with alloc = alloc() { crate::work_vec::<u8>(0) };
+    with alloc = alloc() { back.encode(&mut again) };
     if again[..] != bytes[..] {
         return broken(CadBroken::RoundTrip { what: "the bytes" });
     }
@@ -1404,8 +1428,8 @@ fn gyroid_prop(t: &Draw) -> R {
     }
 
     // BCFT encode / decode round-trip.
-    let mut bytes = blaze_own::Vec::new_in(alloc());
-    tape.encode(&mut bytes);
+    let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0) };
+    with alloc = alloc() { tape.encode(&mut bytes) };
     let Ok(back) = Tape::decode(&bytes, alloc(), Limits::SHIPPED) else {
         return broken(CadBroken::RoundTrip { what: "gyroid decode" });
     };
@@ -1611,8 +1635,8 @@ fn grid3_coarse_summary_sound_and_round_trips() {
     let tape = compile(&g, rd.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
 
     // Round-trip through BCFT encode/decode.
-    let mut bytes = blaze_own::Vec::new_in(alloc());
-    tape.encode(&mut bytes);
+    let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0) };
+    with alloc = alloc() { tape.encode(&mut bytes) };
     let decoded = Tape::decode(&bytes, alloc(), Limits::SHIPPED).unwrap();
     assert_eq!(decoded.digest(), tape.digest());
 

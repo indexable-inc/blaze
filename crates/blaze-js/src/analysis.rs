@@ -7,7 +7,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use parser::SyntaxKind;
 
 use crate::cst::{Cst, NodeId};
@@ -16,7 +17,7 @@ use crate::types::{
     TsTypeUsage, classify_edge_binding, edge_binding_ts_type, emit_ts_type, first_type_child,
     last_path_segment, seg_ident_name,
 };
-use crate::{EdgeBindingKind, EnvBinding, JsCompileLimits, JsEmitError};
+use crate::{EdgeBindingKind, EnvBinding, JsCompileLimits, JsEmitError, TextSink, scoped};
 
 /// Shape of a single enum variant's payload for JS `{ tag, ... }` lowering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,14 +63,17 @@ pub(crate) enum ReturnWrapper {
 }
 
 /// Analyzed top-level function declaration.
-pub(crate) struct FnInfo<'src, 'alloc> {
+#[blaze::linear]
+pub(crate) struct FnInfo<'src> {
     pub(crate) node: NodeId,
     pub(crate) name: &'src str,
     pub(crate) is_pub: bool,
     pub(crate) is_async: bool,
     pub(crate) is_worker_fetch: bool,
-    pub(crate) params: AVec<'alloc, FnParamInfo<'src>>,
-    pub(crate) using_params: AVec<'alloc, UsingParamInfo<'src>>,
+    pub(crate) params: Vec<FnParamInfo<'src>>,
+    pub(crate) using_params: Vec<UsingParamInfo<'src>>,
+    pub(crate) requests: BTreeSet<&'src str>,
+    pub(crate) bindings: BTreeMap<&'src str, EdgeBindingKind>,
     pub(crate) ret_type: Option<NodeId>,
     pub(crate) ret_wrapper: ReturnWrapper,
     pub(crate) body: Option<NodeId>,
@@ -86,7 +90,8 @@ pub(crate) struct StructInfo<'src> {
 /// Analyzed top-level `enum` declaration.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EnumInfo<'src> {
-    pub(crate) node: NodeId,
+    pub(crate) variants_start: usize,
+    pub(crate) variants_end: usize,
     pub(crate) name: &'src str,
     pub(crate) is_pub: bool,
 }
@@ -111,36 +116,74 @@ pub(crate) struct ConstInfo<'src> {
 }
 
 /// Complete first-pass module summary in deterministic source order.
-pub(crate) struct ModuleInfo<'src, 'alloc> {
-    pub(crate) structs: AVec<'alloc, StructInfo<'src>>,
-    pub(crate) enums: AVec<'alloc, EnumInfo<'src>>,
-    pub(crate) variants: AVec<'alloc, VariantInfo<'src>>,
-    pub(crate) type_aliases: AVec<'alloc, TypeAliasInfo<'src>>,
-    pub(crate) consts: AVec<'alloc, ConstInfo<'src>>,
-    pub(crate) functions: AVec<'alloc, FnInfo<'src, 'alloc>>,
-    pub(crate) env_bindings: AVec<'alloc, EnvBinding<'alloc>>,
+#[blaze::linear]
+pub(crate) struct ModuleInfo<'src> {
+    pub(crate) structs: Vec<StructInfo<'src>>,
+    pub(crate) enums: Vec<EnumInfo<'src>>,
+    pub(crate) variants: Vec<VariantInfo<'src>>,
+    pub(crate) type_aliases: Vec<TypeAliasInfo<'src>>,
+    pub(crate) consts: Vec<ConstInfo<'src>>,
+    pub(crate) functions: Vec<FnInfo<'src>>,
+    pub(crate) env_bindings: Vec<EnvBinding>,
+    fn_index: BTreeMap<&'src str, usize>,
+    variant_index: BTreeMap<(Option<&'src str>, &'src str), usize>,
+    enum_names: BTreeSet<&'src str>,
     pub(crate) has_worker_fetch: bool,
     pub(crate) is_async_worker: bool,
 }
 
-impl<'src, 'alloc> ModuleInfo<'src, 'alloc> {
+impl<'a> DropWith<Alloc<'a>> for FnInfo<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { params, using_params, requests, bindings, .. } = self;
+        requests.drop_with(alloc);
+        bindings.drop_with(alloc);
+        params.drop_with(alloc);
+        using_params.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for ModuleInfo<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self {
+            fn_index, variant_index, enum_names, structs, enums,
+            variants, type_aliases, consts, functions, env_bindings, ..
+        } = self;
+        fn_index.drop_with(alloc);
+        variant_index.drop_with(alloc);
+        enum_names.drop_with(alloc);
+        structs.drop_with(alloc);
+        enums.drop_with(alloc);
+        variants.drop_with(alloc);
+        type_aliases.drop_with(alloc);
+        consts.drop_with(alloc);
+        functions.drop_with_alloc_elems(alloc);
+        env_bindings.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'src> ModuleInfo<'src> {
     pub(crate) fn analyze(
-        safe: &VerifiedSafeTree<'_, 'src, 'alloc>,
+        safe: &VerifiedSafeTree<'_, 'src>,
         limits: JsCompileLimits,
-        alloc: Alloc<'alloc>,
-    ) -> Result<ModuleInfo<'src, 'alloc>, JsEmitError> {
+    ) -> Result<ModuleInfo<'src>, JsEmitError> using alloc: Alloc<'_> {
         let cst = safe.cst();
-        let mut info = ModuleInfo {
-            structs: AVec::new_in(alloc),
-            enums: AVec::new_in(alloc),
-            variants: AVec::new_in(alloc),
-            type_aliases: AVec::new_in(alloc),
-            consts: AVec::new_in(alloc),
-            functions: AVec::new_in(alloc),
-            env_bindings: AVec::new_in(alloc),
+        let mut module = scoped(ModuleInfo {
+            fn_index: BTreeMap::new(),
+            variant_index: BTreeMap::new(),
+            enum_names: BTreeSet::new(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            variants: Vec::new(),
+            type_aliases: Vec::new(),
+            consts: Vec::new(),
+            functions: Vec::new(),
+            env_bindings: Vec::new(),
             has_worker_fetch: false,
             is_async_worker: false,
-        };
+        });
+        let info = &mut *module;
 
         let root = cst.root();
         for item in cst.children(root) {
@@ -157,11 +200,8 @@ impl<'src, 'alloc> ModuleInfo<'src, 'alloc> {
                 SyntaxKind::ENUM => {
                     if let Some(name_node) = cst.child_of_kind(item, SyntaxKind::NAME) {
                         let enum_name = cst.trimmed_text(name_node);
-                        info.enums.push(EnumInfo {
-                            node: item,
-                            name: enum_name,
-                            is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
-                        });
+                        let variants_start = info.variants.len();
+                        info.enum_names.insert(enum_name);
                         if let Some(vlist) = cst.child_of_kind(item, SyntaxKind::VARIANT_LIST) {
                             for v in cst.children(vlist) {
                                 if cst.kind(v) != SyntaxKind::VARIANT {
@@ -178,6 +218,12 @@ impl<'src, 'alloc> ModuleInfo<'src, 'alloc> {
                                 }
                             }
                         }
+                        info.enums.push(EnumInfo {
+                            name: enum_name,
+                            variants_start,
+                            variants_end: info.variants.len(),
+                            is_pub: cst.has_child_kind(item, SyntaxKind::VISIBILITY),
+                        });
                     }
                 }
                 SyntaxKind::TYPE_ALIAS => {
@@ -204,7 +250,8 @@ impl<'src, 'alloc> ModuleInfo<'src, 'alloc> {
                     }
                 }
                 SyntaxKind::FN => {
-                    if let Some(fn_info) = analyze_fn(cst, item, alloc) {
+                    info.functions.reserve(1);
+                    if let Some(fn_info) = analyze_fn(cst, item) {
                         info.functions.push(fn_info);
                     }
                 }
@@ -212,33 +259,19 @@ impl<'src, 'alloc> ModuleInfo<'src, 'alloc> {
             }
         }
 
-        // Transitive async propagation (bounded fixpoint: at most functions.len() rounds).
-        let fn_count = info.functions.len();
-        let mut round = 0usize;
-        while round < fn_count {
-            let mut changed = false;
-            let mut idx = 0usize;
-            while idx < fn_count {
-                if !info.functions[idx].is_async {
-                    if let Some(body) = info.functions[idx].body {
-                        if body_calls_async_fn(cst, body, info.functions.as_slice(), alloc) {
-                            info.functions[idx].is_async = true;
-                            changed = true;
-                        }
-                    }
-                }
-                idx += 1;
-            }
-            if !changed {
-                break;
-            }
-            round += 1;
+        // Reverse insertion preserves first-declaration lookup for ambiguous names.
+        for (idx, f) in info.functions.iter().enumerate().rev() {
+            let _ = info.fn_index.insert(f.name, idx);
         }
+        for (idx, v) in info.variants.iter().enumerate().rev() {
+            let _ = info.variant_index.insert((None, v.variant_name), idx);
+            let _ = info.variant_index.insert((Some(v.enum_name), v.variant_name), idx);
+        }
+        info.propagate_async(cst);
 
         // Detect Cloudflare Worker `fetch` entry point and collect unique `Env` bindings in order.
-        let mut idx = 0usize;
-        while idx < info.functions.len() {
-            let f = &info.functions[idx];
+        let mut seen = scoped(BTreeSet::new());
+        for f in info.functions.as_slice() {
             if f.is_worker_fetch {
                 info.has_worker_fetch = true;
                 if f.is_async {
@@ -246,82 +279,109 @@ impl<'src, 'alloc> ModuleInfo<'src, 'alloc> {
                 }
             }
             for u in f.using_params.as_slice() {
-                if !env_has_binding(info.env_bindings.as_slice(), u.name) {
-                    let mut name_s = AString::new_in(alloc);
-                    name_s.push_str(u.name);
-                    let mut rust_s = AString::new_in(alloc);
-                    rust_s.push_str(u.rust_type);
-                    let mut ts_s = AString::new_in(alloc);
+                if seen.insert(u.name) {
+                    let mut ts_s = scoped(String::new());
                     if let Some(known) = edge_binding_ts_type(u.kind) {
                         ts_s.push_str(known);
                     } else if let Some(ty_node) = u.type_node {
                         let mut usage = TsTypeUsage::default();
-                        emit_ts_type(cst, ty_node, &mut ts_s, &mut usage, 0, limits.max_depth)?;
+                        emit_ts_type(
+                            cst, ty_node, &mut TextSink(&mut ts_s, alloc), &mut usage,
+                            0, limits.max_depth,
+                        )?;
                     } else {
                         ts_s.push_str("unknown");
                     }
+                    info.env_bindings.reserve(1);
+                    let name = scoped(String::from_str(u.name));
+                    let rust_type = String::from_str(u.rust_type);
                     info.env_bindings.push(EnvBinding {
-                        name: name_s,
-                        rust_type: rust_s,
-                        ts_type: ts_s,
+                        name: LinearGuard::dismiss(name),
+                        rust_type,
+                        ts_type: LinearGuard::dismiss(ts_s),
                         kind: u.kind,
                     });
                 }
             }
-            idx += 1;
         }
 
-        Ok(info)
+        Ok(LinearGuard::dismiss(module))
     }
 
-    pub(crate) fn find_fn(&self, name: &str) -> Option<&FnInfo<'src, 'alloc>> {
-        for f in self.functions.as_slice() {
-            if f.name == name {
-                return Some(f);
-            }
-        }
-        None
+    pub(crate) fn find_fn(&self, name: &str) -> Option<&FnInfo<'src>> {
+        self.fn_index.get(name).map(|&idx| &self.functions[idx])
     }
 
     pub(crate) fn find_variant(
         &self,
-        enum_hint: Option<&str>,
-        variant_name: &str,
+        enum_hint: Option<&'src str>,
+        variant_name: &'src str,
     ) -> Option<VariantInfo<'src>> {
-        for v in self.variants.as_slice() {
-            if v.variant_name == variant_name {
-                if let Some(eh) = enum_hint {
-                    if v.enum_name == eh {
-                        return Some(*v);
-                    }
-                } else {
-                    return Some(*v);
-                }
-            }
-        }
-        None
+        self.variant_index.get(&(enum_hint, variant_name)).map(|&idx| self.variants[idx])
     }
 
     pub(crate) fn is_enum_name(&self, name: &str) -> bool {
-        for e in self.enums.as_slice() {
-            if e.name == name {
-                return true;
+        self.enum_names.contains(name)
+    }
+
+    /// Store each call once as a reverse edge, then visit only newly async functions.
+    fn propagate_async(&mut self, cst: &Cst<'src>) using alloc: Alloc<'_> {
+        let mut pending = scoped(Vec::new());
+        for f in self.functions.as_slice() {
+            if f.is_async {
+                pending.push(f.name);
             }
         }
-        false
-    }
-}
+        if pending.is_empty() {
+            return;
+        }
 
-fn env_has_binding(bindings: &[EnvBinding<'_>], name: &str) -> bool {
-    for b in bindings {
-        if b.name.as_str() == name {
-            return true;
+        let mut heads = scoped(Vec::<Option<usize>>::new());
+        heads.resize(self.functions.len(), None);
+        let mut edges = scoped(Vec::new());
+        let mut stack = scoped(Vec::new());
+        for (caller, f) in self.functions.iter().enumerate() {
+            if f.is_async {
+                continue;
+            }
+            let Some(root) = f.body else { continue };
+            stack.push(root);
+            while let Some(id) = stack.pop() {
+                let kind = cst.kind(id);
+                if id != root && matches!(kind, SyntaxKind::CLOSURE_EXPR | SyntaxKind::FN) {
+                    continue;
+                }
+                if kind == SyntaxKind::CALL_EXPR {
+                    if let Some(path) = cst.children(id).next() {
+                        if cst.kind(path) == SyntaxKind::PATH_EXPR {
+                            if let Some(&callee) = self.fn_index.get(cst.trimmed_text(path)) {
+                                let next = heads[callee].replace(edges.len());
+                                edges.push((caller, next));
+                            }
+                        }
+                    }
+                }
+                stack.extend_from_iter(cst.children(id));
+            }
+        }
+
+        while let Some(name) = pending.pop() {
+            let callee = *self.fn_index.get(name).expect("indexed function");
+            let mut edge = heads[callee].take();
+            while let Some(idx) = edge {
+                let (caller, next) = edges[idx];
+                let f = &mut self.functions[caller];
+                if !f.is_async {
+                    f.is_async = true;
+                    pending.push(f.name);
+                }
+                edge = next;
+            }
         }
     }
-    false
 }
 
-fn classify_variant_payload(cst: &Cst<'_, '_>, variant: NodeId) -> VariantPayload {
+fn classify_variant_payload(cst: &Cst<'_>, variant: NodeId) -> VariantPayload {
     if cst.has_child_kind(variant, SyntaxKind::RECORD_FIELD_LIST) {
         return VariantPayload::Record;
     }
@@ -341,7 +401,7 @@ fn classify_variant_payload(cst: &Cst<'_, '_>, variant: NodeId) -> VariantPayloa
     VariantPayload::Unit
 }
 
-fn find_const_value_expr(cst: &Cst<'_, '_>, item: NodeId) -> Option<NodeId> {
+fn find_const_value_expr(cst: &Cst<'_>, item: NodeId) -> Option<NodeId> {
     let mut saw_eq = false;
     for child in cst.children(item) {
         let kind = cst.kind(child);
@@ -356,17 +416,17 @@ fn find_const_value_expr(cst: &Cst<'_, '_>, item: NodeId) -> Option<NodeId> {
     None
 }
 
-fn analyze_fn<'src, 'alloc>(
-    cst: &Cst<'src, 'alloc>,
+fn analyze_fn<'src>(
+    cst: &Cst<'src>,
     fn_node: NodeId,
-    alloc: Alloc<'alloc>,
-) -> Option<FnInfo<'src, 'alloc>> {
+) -> Option<FnInfo<'src>> using alloc: Alloc<'_> {
     let name_node = cst.child_of_kind(fn_node, SyntaxKind::NAME)?;
     let name = cst.trimmed_text(name_node);
     let is_pub = cst.has_child_kind(fn_node, SyntaxKind::VISIBILITY);
     let explicit_async = cst.has_child_kind(fn_node, SyntaxKind::ASYNC_KW);
 
-    let mut params = AVec::new_in(alloc);
+    let mut requests = scoped(BTreeSet::new());
+    let mut params = scoped(Vec::new());
     if let Some(plist) = cst.child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
         for p in cst.children(plist) {
             if cst.kind(p) != SyntaxKind::PARAM {
@@ -378,6 +438,10 @@ fn analyze_fn<'src, 'alloc>(
                 Some(t) => cst.trimmed_text(t),
                 None => "",
             };
+            let ty = rust_type.trim_start_matches('&').trim();
+            if ty == "Request" || ty.ends_with("::Request") {
+                requests.insert(pname);
+            }
             params.push(FnParamInfo {
                 name: pname,
                 rust_type,
@@ -386,7 +450,8 @@ fn analyze_fn<'src, 'alloc>(
         }
     }
 
-    let mut using_params = AVec::new_in(alloc);
+    let mut bindings = scoped(BTreeMap::new());
+    let mut using_params = scoped(Vec::new());
     if let Some(uclause) = cst.child_of_kind(fn_node, SyntaxKind::USING_CLAUSE) {
         for up in cst.children(uclause) {
             if cst.kind(up) != SyntaxKind::USING_PARAM {
@@ -402,6 +467,9 @@ fn analyze_fn<'src, 'alloc>(
                 None => "",
             };
             let kind = classify_edge_binding(rust_type);
+            if !bindings.contains_key(uname) {
+                let _ = bindings.insert(uname, kind);
+            }
             using_params.push(UsingParamInfo {
                 name: uname,
                 rust_type,
@@ -419,7 +487,7 @@ fn analyze_fn<'src, 'alloc>(
 
     let direct_async = explicit_async
         || match body {
-            Some(b) => subtree_contains_suspension(cst, b, alloc),
+            Some(b) => subtree_contains_suspension(cst, b),
             None => false,
         };
 
@@ -438,15 +506,17 @@ fn analyze_fn<'src, 'alloc>(
         is_pub,
         is_async: direct_async,
         is_worker_fetch,
-        params,
-        using_params,
+        requests: LinearGuard::dismiss(requests),
+        bindings: LinearGuard::dismiss(bindings),
+        params: LinearGuard::dismiss(params),
+        using_params: LinearGuard::dismiss(using_params),
         ret_type,
         ret_wrapper,
         body,
     })
 }
 
-fn extract_param_name<'src>(cst: &Cst<'src, '_>, param: NodeId) -> Option<&'src str> {
+fn extract_param_name<'src>(cst: &Cst<'src>, param: NodeId) -> Option<&'src str> {
     for child in cst.children(param) {
         match cst.kind(child) {
             SyntaxKind::IDENT_PAT => {
@@ -462,7 +532,7 @@ fn extract_param_name<'src>(cst: &Cst<'src, '_>, param: NodeId) -> Option<&'src 
     None
 }
 
-fn classify_return_wrapper(cst: &Cst<'_, '_>, ret_type: Option<NodeId>) -> ReturnWrapper {
+fn classify_return_wrapper(cst: &Cst<'_>, ret_type: Option<NodeId>) -> ReturnWrapper {
     let Some(ty) = ret_type else {
         return ReturnWrapper::Plain;
     };
@@ -482,11 +552,10 @@ fn classify_return_wrapper(cst: &Cst<'_, '_>, ret_type: Option<NodeId>) -> Retur
 
 /// Returns true if `root` contains `.do` or `.await` outside nested closures/inner functions.
 pub(crate) fn subtree_contains_suspension(
-    cst: &Cst<'_, '_>,
+    cst: &Cst<'_>,
     root: NodeId,
-    alloc: Alloc<'_>,
-) -> bool {
-    let mut stack = AVec::new_in(alloc);
+) -> bool using alloc: Alloc<'_> {
+    let mut stack = scoped(Vec::new());
     stack.push(root);
     while let Some(id) = stack.pop() {
         let kind = cst.kind(id);
@@ -496,38 +565,6 @@ pub(crate) fn subtree_contains_suspension(
         // Do not cross closure or nested fn boundaries (they have their own asyncness).
         if id != root && matches!(kind, SyntaxKind::CLOSURE_EXPR | SyntaxKind::FN) {
             continue;
-        }
-        for child in cst.children(id) {
-            stack.push(child);
-        }
-    }
-    false
-}
-
-fn body_calls_async_fn(
-    cst: &Cst<'_, '_>,
-    root: NodeId,
-    fns: &[FnInfo<'_, '_>],
-    alloc: Alloc<'_>,
-) -> bool {
-    let mut stack = AVec::new_in(alloc);
-    stack.push(root);
-    while let Some(id) = stack.pop() {
-        let kind = cst.kind(id);
-        if id != root && matches!(kind, SyntaxKind::CLOSURE_EXPR | SyntaxKind::FN) {
-            continue;
-        }
-        if kind == SyntaxKind::CALL_EXPR {
-            if let Some(callee) = cst.children(id).next() {
-                if cst.kind(callee) == SyntaxKind::PATH_EXPR {
-                    let callee_name = cst.trimmed_text(callee);
-                    for f in fns {
-                        if f.is_async && f.name == callee_name {
-                            return true;
-                        }
-                    }
-                }
-            }
         }
         for child in cst.children(id) {
             stack.push(child);

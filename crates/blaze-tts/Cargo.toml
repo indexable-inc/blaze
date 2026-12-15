@@ -16,7 +16,7 @@ doctest = false
 [dependencies]
 # GPU safety verification, WGSL/MSL emission, deterministic shader identity, uniform schema hashing, and hot-reload delta metadata.
 blaze-gpu-emit.workspace = true
-# Zero-stored-allocator branded collections (`BrandedAlloc`, `UnmanagedVec`, `UnmanagedString`, `DropWith`) & `Pod`.
+# Capability-backed collections, allocator-aware teardown, and Pod.
 blaze-own.workspace = true
 # Blaze standard library (`bstd::gpu`, `bstd::math`, `bstd::digest`, `bstd::audio`, `bstd::machine`, `bstd::sync`).
 blaze-std.workspace = true

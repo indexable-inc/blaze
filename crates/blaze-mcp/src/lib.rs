@@ -1,8 +1,7 @@
 //! Thin zero-dependency `#![no_std]` sans-IO MCP JSON-RPC 2.0 connector (`blaze-mcp`).
 //!
-//! Uses Blaze's hardware-floor branded unmanaged containers (`UnmanagedString<'id>`,
-//! `BrandedAlloc<'id, A>`, `DropWith`) with **zero stored allocators** on all MCP-owned types
-//! (`RequestId`, `McpCore`, `Step::Reply`, `Step::CallEval`).
+//! Diagnostics use compact capability-owned buffers. JSON-RPC identifiers, replies, eval code
+//! and summaries retain branded strings until the stdio driver migrates its explicit frees.
 //!
 //! Exposes **exactly two tools** over blaze's canonical typed core (zero custom tool sprawl,
 //! zero schema drift):
@@ -33,8 +32,9 @@ use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
 };
+use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{
-    BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec, format_in,
+    Alloc, BrandedAlloc, DropWith, String as DataString, UnmanagedString, Vec as DataVec, format_in,
 };
 use blaze_repl::{EvalDiagnostic, EvalResponse, ReplEdition};
 
@@ -122,7 +122,7 @@ impl<B: Allocator + Clone> ToValue<B> for RequestId<'_> {
     fn to_value(&self, alloc: B) -> Value<B> {
         match self {
             Self::Int(n) => Value::Int(*n),
-            Self::Text(s) => Value::Text(String::from_str_in(s.as_str(), alloc)),
+            Self::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
             Self::Null => Value::Null,
         }
     }
@@ -512,8 +512,8 @@ fn decode_eval_tool_call<'id, A: Allocator + Clone>(
 ) -> Step<'id, A> {
     let raw_alloc = alloc.alloc().clone();
     let cursor = Cursor::root(args_val, raw_alloc.clone());
-    let parsed: Result<(String<A>, bool, Option<ReplEdition>), _> = cursor.fields(|f| {
-        let code: String<A> = f.take("code")?;
+    let parsed: Result<(DataString<A>, bool, Option<ReplEdition>), _> = cursor.fields(|f| {
+        let code: DataString<A> = f.take("code")?;
         let reset = match f.cursor_opt("reset")? {
             Some(c) => c.bool()?,
             None => false,
@@ -615,9 +615,9 @@ pub fn encode_result_in<'id, A: Allocator + Clone>(
     let raw_alloc = alloc.alloc().clone();
     let mut env = Map::new_in(raw_alloc.clone());
     insert_str(&mut env, "jsonrpc", "2.0", &raw_alloc);
-    env.insert(String::from_str_in("id", raw_alloc.clone()), id.to_value(raw_alloc.clone()));
+    env.insert(DataString::from_str_in("id", raw_alloc.clone()), id.to_value(raw_alloc.clone()));
     env.insert(
-        String::from_str_in("result", raw_alloc.clone()),
+        DataString::from_str_in("result", raw_alloc.clone()),
         clone_value_in(result, raw_alloc.clone()),
     );
     encode_map_compact(&env, alloc)
@@ -637,14 +637,14 @@ pub fn encode_tool_result_in<'id, A: Allocator + Clone>(
     insert_str(&mut item, "type", "text", &raw_alloc);
     insert_str(&mut item, "text", text, &raw_alloc);
 
-    let mut content = Vec::with_capacity_in(1, raw_alloc.clone());
+    let mut content = DataVec::with_capacity_in(1, raw_alloc.clone());
     content.push(Value::Map(item));
 
     let mut result = Map::new_in(raw_alloc.clone());
-    result.insert(String::from_str_in("content", raw_alloc.clone()), Value::List(content));
-    result.insert(String::from_str_in("isError", raw_alloc.clone()), Value::Bool(is_error));
+    result.insert(DataString::from_str_in("content", raw_alloc.clone()), Value::List(content));
+    result.insert(DataString::from_str_in("isError", raw_alloc.clone()), Value::Bool(is_error));
     result.insert(
-        String::from_str_in("structuredContent", raw_alloc.clone()),
+        DataString::from_str_in("structuredContent", raw_alloc.clone()),
         clone_value_in(structured, raw_alloc),
     );
 
@@ -673,13 +673,13 @@ pub fn encode_error_in<'id, A: Allocator + Clone>(
 ) -> UnmanagedString<'id> {
     let raw_alloc = alloc.alloc().clone();
     let mut err_obj = Map::new_in(raw_alloc.clone());
-    err_obj.insert(String::from_str_in("code", raw_alloc.clone()), Value::Int(Int::from_i64(code)));
+    err_obj.insert(DataString::from_str_in("code", raw_alloc.clone()), Value::Int(Int::from_i64(code)));
     insert_str(&mut err_obj, "message", message, &raw_alloc);
 
     let mut env = Map::new_in(raw_alloc.clone());
     insert_str(&mut env, "jsonrpc", "2.0", &raw_alloc);
-    env.insert(String::from_str_in("id", raw_alloc.clone()), id.to_value(raw_alloc.clone()));
-    env.insert(String::from_str_in("error", raw_alloc), Value::Map(err_obj));
+    env.insert(DataString::from_str_in("id", raw_alloc.clone()), id.to_value(raw_alloc.clone()));
+    env.insert(DataString::from_str_in("error", raw_alloc), Value::Map(err_obj));
 
     encode_map_compact(&env, alloc)
 }
@@ -692,7 +692,7 @@ fn build_initialize_result<A: Allocator + Clone>(server_version: &str, alloc: A)
     let tools_cap = Map::new_in(alloc.clone());
 
     let mut caps = Map::new_in(alloc.clone());
-    caps.insert(String::from_str_in("tools", alloc.clone()), Value::Map(tools_cap));
+    caps.insert(DataString::from_str_in("tools", alloc.clone()), Value::Map(tools_cap));
 
     let mut info = Map::new_in(alloc.clone());
     insert_str(&mut info, "name", SERVER_NAME, &alloc);
@@ -700,18 +700,18 @@ fn build_initialize_result<A: Allocator + Clone>(server_version: &str, alloc: A)
 
     let mut res = Map::new_in(alloc.clone());
     insert_str(&mut res, "protocolVersion", PROTOCOL_VERSION, &alloc);
-    res.insert(String::from_str_in("capabilities", alloc.clone()), Value::Map(caps));
-    res.insert(String::from_str_in("serverInfo", alloc), Value::Map(info));
+    res.insert(DataString::from_str_in("capabilities", alloc.clone()), Value::Map(caps));
+    res.insert(DataString::from_str_in("serverInfo", alloc), Value::Map(info));
     Value::Map(res)
 }
 
 fn build_tools_list_result<A: Allocator + Clone>(alloc: A) -> Value<A> {
-    let mut tools = Vec::with_capacity_in(2, alloc.clone());
+    let mut tools = DataVec::with_capacity_in(2, alloc.clone());
     tools.push(build_blaze_eval_tool(alloc.clone()));
     tools.push(build_blaze_rpc_tool(alloc.clone()));
 
     let mut res = Map::new_in(alloc.clone());
-    res.insert(String::from_str_in("tools", alloc), Value::List(tools));
+    res.insert(DataString::from_str_in("tools", alloc), Value::List(tools));
     Value::Map(res)
 }
 
@@ -734,27 +734,27 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
         &alloc,
     );
 
-    let mut ed_enum = Vec::with_capacity_in(2, alloc.clone());
-    ed_enum.push(Value::Text(String::from_str_in(ReplEdition::Blaze2026_11.as_str(), alloc.clone())));
-    ed_enum.push(Value::Text(String::from_str_in(ReplEdition::Rust2024.as_str(), alloc.clone())));
+    let mut ed_enum = DataVec::with_capacity_in(2, alloc.clone());
+    ed_enum.push(Value::Text(DataString::from_str_in(ReplEdition::Blaze2026_11.as_str(), alloc.clone())));
+    ed_enum.push(Value::Text(DataString::from_str_in(ReplEdition::Rust2024.as_str(), alloc.clone())));
     let mut edition_prop = Map::new_in(alloc.clone());
     insert_str(&mut edition_prop, "type", "string", &alloc);
-    edition_prop.insert(String::from_str_in("enum", alloc.clone()), Value::List(ed_enum));
+    edition_prop.insert(DataString::from_str_in("enum", alloc.clone()), Value::List(ed_enum));
     insert_str(&mut edition_prop, "description", "Optional REPL edition override.", &alloc);
 
     let mut props = Map::new_in(alloc.clone());
-    props.insert(String::from_str_in("code", alloc.clone()), Value::Map(code_prop));
-    props.insert(String::from_str_in("reset", alloc.clone()), Value::Map(reset_prop));
-    props.insert(String::from_str_in("edition", alloc.clone()), Value::Map(edition_prop));
+    props.insert(DataString::from_str_in("code", alloc.clone()), Value::Map(code_prop));
+    props.insert(DataString::from_str_in("reset", alloc.clone()), Value::Map(reset_prop));
+    props.insert(DataString::from_str_in("edition", alloc.clone()), Value::Map(edition_prop));
 
-    let mut req = Vec::with_capacity_in(1, alloc.clone());
-    req.push(Value::Text(String::from_str_in("code", alloc.clone())));
+    let mut req = DataVec::with_capacity_in(1, alloc.clone());
+    req.push(Value::Text(DataString::from_str_in("code", alloc.clone())));
 
     let mut schema = Map::new_in(alloc.clone());
     insert_str(&mut schema, "type", "object", &alloc);
-    schema.insert(String::from_str_in("required", alloc.clone()), Value::List(req));
-    schema.insert(String::from_str_in("additionalProperties", alloc.clone()), Value::Bool(false));
-    schema.insert(String::from_str_in("properties", alloc.clone()), Value::Map(props));
+    schema.insert(DataString::from_str_in("required", alloc.clone()), Value::List(req));
+    schema.insert(DataString::from_str_in("additionalProperties", alloc.clone()), Value::Bool(false));
+    schema.insert(DataString::from_str_in("properties", alloc.clone()), Value::Map(props));
 
     let mut tool = Map::new_in(alloc.clone());
     insert_str(&mut tool, "name", "blaze_eval", &alloc);
@@ -764,7 +764,7 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
         "Primary typed Blaze workflow interface: evaluate relational pipelines over workspace `crates` (`rdeps`/`deps`/`changed`/`fixpoint`/`reachable_from`/`sccs`/`inspect`) with single-batch `BuildSpec` actions (`jit|precompiled|bundle|standalone`) and persistent JIT Rust/bstd variables, returning compact `blaze-tab` output for relational tables and typed values/diagnostics for Rust expressions.",
         &alloc,
     );
-    tool.insert(String::from_str_in("inputSchema", alloc), Value::Map(schema));
+    tool.insert(DataString::from_str_in("inputSchema", alloc), Value::Map(schema));
     Value::Map(tool)
 }
 
@@ -779,16 +779,16 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     );
 
     let mut props = Map::new_in(alloc.clone());
-    props.insert(String::from_str_in("request", alloc.clone()), Value::Map(req_prop));
+    props.insert(DataString::from_str_in("request", alloc.clone()), Value::Map(req_prop));
 
-    let mut req = Vec::with_capacity_in(1, alloc.clone());
-    req.push(Value::Text(String::from_str_in("request", alloc.clone())));
+    let mut req = DataVec::with_capacity_in(1, alloc.clone());
+    req.push(Value::Text(DataString::from_str_in("request", alloc.clone())));
 
     let mut schema = Map::new_in(alloc.clone());
     insert_str(&mut schema, "type", "object", &alloc);
-    schema.insert(String::from_str_in("required", alloc.clone()), Value::List(req));
-    schema.insert(String::from_str_in("additionalProperties", alloc.clone()), Value::Bool(false));
-    schema.insert(String::from_str_in("properties", alloc.clone()), Value::Map(props));
+    schema.insert(DataString::from_str_in("required", alloc.clone()), Value::List(req));
+    schema.insert(DataString::from_str_in("additionalProperties", alloc.clone()), Value::Bool(false));
+    schema.insert(DataString::from_str_in("properties", alloc.clone()), Value::Map(props));
 
     let mut tool = Map::new_in(alloc.clone());
     insert_str(&mut tool, "name", "blaze_rpc", &alloc);
@@ -798,7 +798,7 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
         "Execute a single canonical typed blaze-api Request (check, build, run, test, why) and return a structured blaze-api Response. Prefer `blaze_eval` for multi-step relational pipelines and persistent sessions.",
         &alloc,
     );
-    tool.insert(String::from_str_in("inputSchema", alloc), Value::Map(schema));
+    tool.insert(DataString::from_str_in("inputSchema", alloc), Value::Map(schema));
     Value::Map(tool)
 }
 
@@ -818,8 +818,8 @@ fn strip_line_ending(mut bytes: &[u8]) -> &[u8] {
 
 fn insert_str<A: Allocator + Clone>(map: &mut Map<A>, key: &str, value: &str, alloc: &A) {
     map.insert(
-        String::from_str_in(key, alloc.clone()),
-        Value::Text(String::from_str_in(value, alloc.clone())),
+        DataString::from_str_in(key, alloc.clone()),
+        Value::Text(DataString::from_str_in(value, alloc.clone())),
     );
 }
 
@@ -838,7 +838,7 @@ fn encode_map_compact<'id, A: Allocator + Clone>(
 fn clone_map_in<A: Allocator, B: Allocator + Clone>(map: &Map<A>, alloc: B) -> Map<B> {
     let mut out = Map::with_capacity_in(map.len(), alloc.clone());
     for (k, v) in map.iter() {
-        out.insert(String::from_str_in(k, alloc.clone()), clone_value_in(v, alloc.clone()));
+        out.insert(DataString::from_str_in(k, alloc.clone()), clone_value_in(v, alloc.clone()));
     }
     out
 }
@@ -849,16 +849,16 @@ fn clone_value_in<A: Allocator, B: Allocator + Clone>(val: &Value<A>, alloc: B) 
         Value::Bool(b) => Value::Bool(*b),
         Value::Int(n) => Value::Int(*n),
         Value::Float(f) => Value::Float(*f),
-        Value::Text(s) => Value::Text(String::from_str_in(s.as_str(), alloc)),
+        Value::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
         Value::Bytes(bytes) => {
-            let mut out = Vec::with_capacity_in(bytes.len(), alloc);
+            let mut out = DataVec::with_capacity_in(bytes.len(), alloc);
             for &b in bytes.as_slice() {
                 out.push(b);
             }
             Value::Bytes(out)
         }
         Value::List(items) => {
-            let mut out = Vec::with_capacity_in(items.len(), alloc.clone());
+            let mut out = DataVec::with_capacity_in(items.len(), alloc.clone());
             for item in items.iter() {
                 out.push(clone_value_in(item, alloc.clone()));
             }
@@ -888,31 +888,25 @@ pub fn resolve_blaze_home_dir(blaze_home: &str) -> &str {
 }
 
 /// Parse compiler/runtime diagnostic lines emitted by `blaze` (e.g. `src/cell_1.rs:10:5: error[E0308]: ...`
-/// or `error: ...`) into branded [`EvalDiagnostic`] records.
-pub fn parse_blaze_diagnostics<'id, A: Allocator>(
-    text: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, EvalDiagnostic<'id>> {
-    let mut out = UnmanagedVec::new();
+/// or `error: ...`) into [`EvalDiagnostic`] records.
+pub fn parse_blaze_diagnostics(text: &str) -> CompactVec<EvalDiagnostic> using alloc: Alloc<'_> {
+    let mut out = CompactVec::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(diag) = parse_single_diag_line(line, alloc) {
-            out.push(alloc, diag);
+        if let Some(diag) = parse_single_diag_line(line) {
+            out.push(diag);
         }
     }
     out
 }
 
-fn parse_single_diag_line<'id, A: Allocator>(
-    line: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Option<EvalDiagnostic<'id>> {
+fn parse_single_diag_line(line: &str) -> Option<EvalDiagnostic> using alloc: Alloc<'_> {
     // Form 0: Blaze native format `<id>  <severity>[<code>]  <file>:<line>:<col>  <message>`
     // (or `<id>  <severity>[<code>]  <message>` when no source span is attached).
-    if let Some(diag) = parse_blaze_native_diag_line(line, alloc) {
+    if let Some(diag) = parse_blaze_native_diag_line(line) {
         return Some(diag);
     }
     // Form 1: `<file>:<line>:<col>: <severity>[<code>]: <message>`
@@ -920,9 +914,9 @@ fn parse_single_diag_line<'id, A: Allocator>(
         if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
             return Some(EvalDiagnostic {
                 severity,
-                code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
-                message: UnmanagedString::from_str_in(alloc, msg),
-                file: Some(UnmanagedString::from_str_in(alloc, loc.0)),
+                code: code.map(|c| CompactString::from_str(c)),
+                message: CompactString::from_str(msg),
+                file: Some(CompactString::from_str(loc.0)),
                 line: Some(loc.1),
                 column: Some(loc.2),
             });
@@ -932,8 +926,8 @@ fn parse_single_diag_line<'id, A: Allocator>(
     if let Some((severity, code, msg)) = parse_severity_prefix(line) {
         return Some(EvalDiagnostic {
             severity,
-            code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
-            message: UnmanagedString::from_str_in(alloc, msg),
+            code: code.map(|c| CompactString::from_str(c)),
+            message: CompactString::from_str(msg),
             file: None,
             line: None,
             column: None,
@@ -942,10 +936,7 @@ fn parse_single_diag_line<'id, A: Allocator>(
     None
 }
 
-fn parse_blaze_native_diag_line<'id, A: Allocator>(
-    line: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Option<EvalDiagnostic<'id>> {
+fn parse_blaze_native_diag_line(line: &str) -> Option<EvalDiagnostic> using alloc: Alloc<'_> {
     // Blaze emits: `<short-id>  <severity>[<kind>]  <file>:<line>:<col>  <message>`
     let (id_tok, after_id) = line.split_once("  ")?;
     if id_tok.is_empty() || id_tok.contains(' ') || id_tok.contains(':') {
@@ -959,9 +950,9 @@ fn parse_blaze_native_diag_line<'id, A: Allocator>(
         if let Some((file, line_no, col_no)) = parse_file_line_col_token(loc_tok) {
             return Some(EvalDiagnostic {
                 severity,
-                code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
-                message: UnmanagedString::from_str_in(alloc, msg.trim()),
-                file: Some(UnmanagedString::from_str_in(alloc, file)),
+                code: code.map(|c| CompactString::from_str(c)),
+                message: CompactString::from_str(msg.trim()),
+                file: Some(CompactString::from_str(file)),
                 line: Some(line_no),
                 column: Some(col_no),
             });
@@ -972,8 +963,8 @@ fn parse_blaze_native_diag_line<'id, A: Allocator>(
     }
     Some(EvalDiagnostic {
         severity,
-        code: code.map(|c| UnmanagedString::from_str_in(alloc, c)),
-        message: UnmanagedString::from_str_in(alloc, rest),
+        code: code.map(|c| CompactString::from_str(c)),
+        message: CompactString::from_str(rest),
         file: None,
         line: None,
         column: None,
@@ -1053,7 +1044,7 @@ fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &
 
 /// Format concise human-readable MCP `content[0].text` for an [`EvalResponse`].
 pub fn format_eval_summary_in<'id, A: Allocator>(
-    resp: &EvalResponse<'_>,
+    resp: &EvalResponse,
     alloc: &BrandedAlloc<'id, A>,
 ) -> UnmanagedString<'id> {
     let mut out = UnmanagedString::new();
@@ -1118,9 +1109,8 @@ pub fn format_rpc_summary_in<'id, A: Allocator>(
             } else if let Some(e) = stderr {
                 out.push_str(alloc, e.as_str().trim());
             } else {
-                out.push_str(alloc, "ok (exit_code=");
-                push_i32(&mut out, alloc, *exit_code);
-                out.push(alloc, ')');
+                fmt::write(&mut out.sink(alloc), format_args!("ok (exit_code={exit_code})"))
+                    .expect("writing an integer into a string cannot fail");
             }
         }
         Response::Err { error, diagnostics } => {
@@ -1136,24 +1126,4 @@ pub fn format_rpc_summary_in<'id, A: Allocator>(
         }
     }
     out
-}
-
-fn push_i32<'id, A: Allocator>(out: &mut UnmanagedString<'id>, alloc: &BrandedAlloc<'id, A>, val: i32) {
-    if val < 0 {
-        out.push(alloc, '-');
-    }
-    let mut n = val.unsigned_abs();
-    let mut buf = [0u8; 12];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10).to_le_bytes()[0];
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(alloc, s);
-    }
 }

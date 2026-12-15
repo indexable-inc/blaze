@@ -2,17 +2,18 @@
 //! `&mdash;`, `&nbsp;`, ...), decimal numeric references (`&#123;`), and hex numeric references
 //! (`&#x1F525;`).
 
-use blaze_own::{AString, Alloc};
+use blaze_own::cap::String;
+use blaze_own::Alloc;
 
-/// Decode all HTML character references in `src` into a new `AString<'a>` in `alloc`.
-pub fn decode_entities<'a>(src: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(src.len(), alloc);
+/// Decode all HTML character references in `src` into a new `String` in `alloc`.
+pub fn decode_entities(src: &str) -> String using alloc: Alloc<'_> {
+    let mut out = String::with_capacity(src.len());
     decode_entities_into(src, &mut out);
     out
 }
 
 /// Append `src` with HTML character references decoded into `out`.
-pub fn decode_entities_into(src: &str, out: &mut AString<'_>) {
+pub fn decode_entities_into(src: &str, out: &mut String) using alloc: Alloc<'_> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

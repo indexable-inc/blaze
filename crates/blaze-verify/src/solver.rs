@@ -19,7 +19,8 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, Vec as OwnVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
 
 use crate::ir::{
     CmpOp, Expr, ExprId, FnContract, FuncSymId, Model, ModelBinding, ModelKey, Pred, PredId,
@@ -2715,8 +2716,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> Result<Option<Model<'id>>, UnknownReason> {
         let mut bindings =
-            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ModelBinding>| {
-                v.free(alloc);
+            LinearGuard::new(CompactVec::new(), |v: CompactVec<ModelBinding>| {
+                v.drop_with(*alloc.alloc());
             });
 
         let n = self.terms.len();
@@ -2749,30 +2750,27 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 },
             };
 
-            // Enforce functional consistency on duplicate keys.
-            let mut dup = false;
-            let slice = bindings.as_slice();
-            let mut k = 0;
-            while k < slice.len() {
-                if slice[k].key == key {
-                    if slice[k].value != v {
-                        return Ok(None);
-                    }
-                    dup = true;
-                    break;
-                }
-                k += 1;
-            }
-            if !dup {
-                bindings
-                    .try_push(alloc, ModelBinding { key, value: v })
-                    .map_err(|_| UnknownReason::AllocFailure)?;
-            }
+            with alloc = *alloc.alloc() { bindings.try_push(ModelBinding { key, value: v }) }
+                .map_err(|_| UnknownReason::AllocFailure)?;
             i += 1;
         }
 
-        // Canonical deterministic order (Rule 25).
-        bindings.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        // Equal keys are adjacent in canonical order. Reject conflicting assignments and
+        // compact identical bindings in one pass over the sorted, Copy-only buffer.
+        bindings.as_mut_slice().sort_unstable_by_key(|binding| binding.key);
+        let mut unique = 0usize;
+        for i in 0..bindings.len() {
+            let current = bindings[i];
+            if unique > 0 && bindings[unique - 1].key == current.key {
+                if bindings[unique - 1].value != current.value {
+                    return Ok(None);
+                }
+            } else {
+                bindings[unique] = current;
+                unique += 1;
+            }
+        }
+        bindings.truncate(unique);
         let model = Model::from_bindings(LinearGuard::dismiss(bindings));
 
         // Self-verify: the counterexample MUST genuinely falsify the active obligation!

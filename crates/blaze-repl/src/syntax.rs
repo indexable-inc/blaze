@@ -1,15 +1,13 @@
 //! Pure sans-IO Rust snippet tokenizer, classifier, and variable-access analyzer.
 //!
-//! Uses Blaze's zero-stored-allocator branded containers (`UnmanagedString<'id>`,
-//! `UnmanagedVec<'id, T>`, `DropWith`) and never shadows `blaze_id::ItemKey` (session item keys
-//! are named [`ReplDefKey`]).
+//! Collections use the caller's `Alloc` capability for growth and teardown.
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedString, UnmanagedVec};
+use blaze_own::cap::{BTreeMap, CompactString, CompactVec};
+use blaze_own::{Alloc, DropWith};
 
 use crate::ReplEdition;
 use crate::state::{VarAccess, VarBinding};
@@ -57,43 +55,45 @@ impl ItemKind {
 /// Stable replacement key for an accumulated top-level REPL definition in `defs.rs`.
 ///
 /// Named [`ReplDefKey`] (never shadowing `blaze_id::ItemKey`). Stores zero allocators (`24 B`
-/// total on 64-bit targets: 1-byte `ItemKind` + 16-byte `UnmanagedString`).
+/// total on 64-bit targets: 1-byte `ItemKind` + 16-byte `CompactString`).
 #[blaze::linear]
-pub struct ReplDefKey<'id> {
+pub struct ReplDefKey {
     pub kind: ItemKind,
-    pub name: UnmanagedString<'id>,
+    pub name: CompactString,
 }
 
-impl<'id> ReplDefKey<'id> {
+impl ReplDefKey {
     /// Clone into `alloc`.
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        Self { kind: self.kind, name: self.name.clone_in(alloc) }
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self { kind: self.kind, name: CompactString::from_str(self.name.as_str()) }
     }
 
     /// Consume and free the key's name buffer in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.name.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.name.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ReplDefKey<'id> {
+impl<'a> DropWith<Alloc<'a>> for ReplDefKey {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl PartialEq<ReplDefKey<'_>> for ReplDefKey<'_> {
-    fn eq(&self, other: &ReplDefKey<'_>) -> bool {
+impl PartialEq for ReplDefKey {
+    fn eq(&self, other: &ReplDefKey) -> bool {
         self.kind == other.kind && self.name.as_str() == other.name.as_str()
     }
 }
 
-impl Eq for ReplDefKey<'_> {}
+impl Eq for ReplDefKey {}
 
-impl fmt::Debug for ReplDefKey<'_> {
+impl fmt::Debug for ReplDefKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReplDefKey")
             .field("kind", &self.kind)
@@ -104,12 +104,12 @@ impl fmt::Debug for ReplDefKey<'_> {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(core::mem::size_of::<ReplDefKey<'_>>() == 24);
+    assert!(core::mem::size_of::<ReplDefKey>() == 24);
 };
 
 /// Interactive REPL meta-command (`:help`, `:reset`, `:items`, `:bindings`, `:edition`, `:quit`).
 #[blaze::linear]
-pub enum MetaCommand<'id> {
+pub enum MetaCommand {
     Help,
     Reset,
     Items,
@@ -117,29 +117,32 @@ pub enum MetaCommand<'id> {
     Edition(ReplEdition),
     Quit,
     /// Unknown or malformed `:...` command (never silently ignored).
-    Unknown(UnmanagedString<'id>),
+    Unknown(CompactString),
 }
 
-impl<'id> MetaCommand<'id> {
+impl MetaCommand {
     /// Consume and free any owned payload string in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        if let Self::Unknown(s) = self {
-            s.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        match self {
+            Self::Unknown(s) => s.free(),
+            Self::Help | Self::Reset | Self::Items | Self::Bindings | Self::Edition(_) | Self::Quit => {}
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MetaCommand<'id> {
+impl<'a> DropWith<Alloc<'a>> for MetaCommand {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl PartialEq<MetaCommand<'_>> for MetaCommand<'_> {
-    fn eq(&self, other: &MetaCommand<'_>) -> bool {
+impl PartialEq for MetaCommand {
+    fn eq(&self, other: &MetaCommand) -> bool {
         match (self, other) {
             (Self::Help, MetaCommand::Help)
             | (Self::Reset, MetaCommand::Reset)
@@ -148,14 +151,15 @@ impl PartialEq<MetaCommand<'_>> for MetaCommand<'_> {
             | (Self::Quit, MetaCommand::Quit) => true,
             (Self::Edition(a), MetaCommand::Edition(b)) => a == b,
             (Self::Unknown(a), MetaCommand::Unknown(b)) => a.as_str() == b.as_str(),
-            _ => false,
+            (Self::Help | Self::Reset | Self::Items | Self::Bindings | Self::Edition(_)
+                | Self::Quit | Self::Unknown(_), _) => false,
         }
     }
 }
 
-impl Eq for MetaCommand<'_> {}
+impl Eq for MetaCommand {}
 
-impl fmt::Debug for MetaCommand<'_> {
+impl fmt::Debug for MetaCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Help => f.write_str("Help"),
@@ -171,59 +175,61 @@ impl fmt::Debug for MetaCommand<'_> {
 
 /// Classified REPL input snippet (zero stored allocator).
 #[blaze::linear]
-pub enum Snippet<'id> {
+pub enum Snippet {
     /// Blank or comment-only input.
     Empty,
     /// `:...` session meta-command.
-    Meta(MetaCommand<'id>),
+    Meta(MetaCommand),
     /// Top-level declaration (`fn`, `struct`, `enum`, `use`, `impl`, ...) kept in `defs.rs`.
-    Item { key: ReplDefKey<'id>, src: UnmanagedString<'id> },
+    Item { key: ReplDefKey, src: CompactString },
     /// Persistent `let [mut] <name> [: <ty>] = <rhs>[;]` binding stored into `ReplState`.
     Binding {
-        name: UnmanagedString<'id>,
+        name: CompactString,
         mutable: bool,
-        ty_text: Option<UnmanagedString<'id>>,
-        rhs: UnmanagedString<'id>,
-        src: UnmanagedString<'id>,
+        ty_text: Option<CompactString>,
+        rhs: CompactString,
+        src: CompactString,
     },
     /// Value-producing expression evaluated once and formatted with `{:?}` (never re-executed).
-    Expr { src: UnmanagedString<'id> },
+    Expr { src: CompactString },
     /// One or more statements executed once in the active cell (never retained).
-    Stmts { src: UnmanagedString<'id> },
+    Stmts { src: CompactString },
 }
 
-impl<'id> Snippet<'id> {
+impl Snippet {
     /// Consume and free all owned buffers in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         match self {
             Self::Empty => {}
-            Self::Meta(m) => m.free(alloc),
+            Self::Meta(m) => m.free(),
             Self::Item { key, src } => {
-                key.free(alloc);
-                src.free(alloc);
+                key.free();
+                src.free();
             }
             Self::Binding { name, ty_text, rhs, src, .. } => {
-                name.free(alloc);
+                name.free();
                 ty_text.drop_with(alloc);
-                rhs.free(alloc);
-                src.free(alloc);
+                rhs.free();
+                src.free();
             }
-            Self::Expr { src } | Self::Stmts { src } => src.free(alloc),
+            Self::Expr { src } | Self::Stmts { src } => src.free(),
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Snippet<'id> {
+impl<'a> DropWith<Alloc<'a>> for Snippet {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl PartialEq<Snippet<'_>> for Snippet<'_> {
-    fn eq(&self, other: &Snippet<'_>) -> bool {
+impl PartialEq for Snippet {
+    fn eq(&self, other: &Snippet) -> bool {
         match (self, other) {
             (Self::Empty, Snippet::Empty) => true,
             (Self::Meta(a), Snippet::Meta(b)) => a == b,
@@ -237,7 +243,7 @@ impl PartialEq<Snippet<'_>> for Snippet<'_> {
                 let ty_eq = match (ta, tb) {
                     (Some(x), Some(y)) => x.as_str() == y.as_str(),
                     (None, None) => true,
-                    _ => false,
+                    (Some(_), None) | (None, Some(_)) => false,
                 };
                 na.as_str() == nb.as_str()
                     && ma == mb
@@ -247,14 +253,15 @@ impl PartialEq<Snippet<'_>> for Snippet<'_> {
             }
             (Self::Expr { src: a }, Snippet::Expr { src: b })
             | (Self::Stmts { src: a }, Snippet::Stmts { src: b }) => a.as_str() == b.as_str(),
-            _ => false,
+            (Self::Empty | Self::Meta(_) | Self::Item { .. } | Self::Binding { .. }
+                | Self::Expr { .. } | Self::Stmts { .. }, _) => false,
         }
     }
 }
 
-impl Eq for Snippet<'_> {}
+impl Eq for Snippet {}
 
-impl fmt::Debug for Snippet<'_> {
+impl fmt::Debug for Snippet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("Empty"),
@@ -595,44 +602,24 @@ const fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-pub(crate) fn tokenize<'id, 'a, A: Allocator>(
-    src: &'a str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, Tok<'a>> {
-    let mut out = UnmanagedVec::new();
+pub(crate) fn tokenize<'a>(src: &'a str) -> CompactVec<Tok<'a>> using alloc: Alloc<'_> {
+    let mut out = CompactVec::new();
     for tok in TokenIter::new(src) {
-        out.push(alloc, tok);
+        out.push(tok);
     }
     out
 }
 
 /// Produce canonical whitespace-collapsed token text (comments stripped) for stable layout hashing.
-pub(crate) fn canonical_token_text<'id, A: Allocator>(
-    src: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
+pub(crate) fn canonical_token_text(src: &str) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
     let mut first = true;
     for tok in TokenIter::new(src) {
         if !first {
-            out.push(alloc, ' ');
+            out.push(' ');
         }
-        out.push_str(alloc, tok.text);
+        out.push_str(tok.text);
         first = false;
-    }
-    out
-}
-
-/// Extract every identifier appearing in `src` (deduplicated, in encounter order).
-pub(crate) fn collect_idents<'id, A: Allocator>(
-    src: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, UnmanagedString<'id>> {
-    let mut out: UnmanagedVec<'id, UnmanagedString<'id>> = UnmanagedVec::new();
-    for tok in TokenIter::new(src) {
-        if tok.kind == TokKind::Ident && !out.iter().any(|existing| existing.as_str() == tok.text) {
-            out.push(alloc, UnmanagedString::from_str_in(alloc, tok.text));
-        }
     }
     out
 }
@@ -644,23 +631,20 @@ pub(crate) fn collect_idents<'id, A: Allocator>(
 /// Split a multi-statement or multi-item REPL input into top-level executable units at
 /// delimiter-depth 0 (after `;` and after item-closing `}`), while keeping control-flow blocks
 /// (`if`/`else`, `match`, `loop`) and meta-commands (`:...`) intact.
-pub fn split_snippet_units<'id, A: Allocator>(
-    raw: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, UnmanagedString<'id>> {
-    let mut out = UnmanagedVec::new();
+pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: Alloc<'_> {
+    let mut out = CompactVec::new();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return out;
     }
     if trimmed.starts_with(':') && !trimmed.starts_with("::") {
-        out.push(alloc, UnmanagedString::from_str_in(alloc, trimmed));
+        out.push(CompactString::from_str(trimmed));
         return out;
     }
 
-    let toks = tokenize(trimmed, alloc);
+    let toks = tokenize(trimmed);
     if toks.is_empty() {
-        toks.free(alloc);
+        toks.free();
         return out;
     }
 
@@ -679,7 +663,7 @@ pub fn split_snippet_units<'id, A: Allocator>(
                         let end_byte = tok.start + tok.text.len();
                         let piece = trimmed[unit_start_byte..end_byte].trim();
                         if !piece.is_empty() {
-                            out.push(alloc, UnmanagedString::from_str_in(alloc, piece));
+                            out.push(CompactString::from_str(piece));
                         }
                         unit_start_byte = end_byte;
                         unit_start_tok = idx + 1;
@@ -690,28 +674,28 @@ pub fn split_snippet_units<'id, A: Allocator>(
                 let end_byte = tok.start + tok.text.len();
                 let piece = trimmed[unit_start_byte..end_byte].trim();
                 if !piece.is_empty() {
-                    out.push(alloc, UnmanagedString::from_str_in(alloc, piece));
+                    out.push(CompactString::from_str(piece));
                 }
                 unit_start_byte = end_byte;
                 unit_start_tok = idx + 1;
             }
-            _ => {}
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
     }
 
     if unit_start_byte < trimmed.len() {
         let tail = trimmed[unit_start_byte..].trim();
         if !tail.is_empty() {
-            let tail_toks = tokenize(tail, alloc);
+            let tail_toks = tokenize(tail);
             let non_empty = !tail_toks.is_empty();
-            tail_toks.free(alloc);
+            tail_toks.free();
             if non_empty {
-                out.push(alloc, UnmanagedString::from_str_in(alloc, tail));
+                out.push(CompactString::from_str(tail));
             }
         }
     }
 
-    toks.free(alloc);
+    toks.free();
     out
 }
 
@@ -732,66 +716,60 @@ fn unit_starts_with_item(unit_toks: &[Tok<'_>]) -> bool {
 
 /// Classify a raw REPL snippet into a meta-command, top-level item, persistent `let` binding,
 /// single-shot expression, or statement block.
-pub fn classify_snippet<'id, A: Allocator>(
-    raw: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Snippet<'id> {
+pub fn classify_snippet(raw: &str) -> Snippet using alloc: Alloc<'_> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Snippet::Empty;
     }
 
     if trimmed.starts_with(':') && !trimmed.starts_with("::") {
-        return Snippet::Meta(parse_meta_command(trimmed, alloc));
+        return Snippet::Meta(parse_meta_command(trimmed));
     }
 
-    let toks = tokenize(trimmed, alloc);
+    let toks = tokenize(trimmed);
     if toks.is_empty() {
-        toks.free(alloc);
+        toks.free();
         return Snippet::Empty;
     }
 
-    if let Some(key) = try_classify_item(trimmed, toks.as_slice(), alloc) {
-        toks.free(alloc);
-        return Snippet::Item { key, src: UnmanagedString::from_str_in(alloc, trimmed) };
+    if let Some(key) = try_classify_item(trimmed, toks.as_slice()) {
+        toks.free();
+        return Snippet::Item { key, src: CompactString::from_str(trimmed) };
     }
 
     let mut depth = 0usize;
-    let mut top_semis: UnmanagedVec<'id, usize> = UnmanagedVec::new();
+    let mut has_semis = false;
+    let mut single_stmt = true;
     for (idx, tok) in toks.iter().enumerate() {
         match tok.kind {
             TokKind::OpenDelim => depth += 1,
             TokKind::CloseDelim => depth = depth.saturating_sub(1),
-            TokKind::Punct if depth == 0 && tok.text == ";" => top_semis.push(alloc, idx),
-            _ => {}
+            TokKind::Punct if depth == 0 && tok.text == ";" => {
+                has_semis = true;
+                single_stmt = idx + 1 == toks.len();
+                break;
+            }
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
     }
 
-    let single_stmt =
-        top_semis.is_empty() || (top_semis.len() == 1 && top_semis[0] + 1 == toks.len());
     if single_stmt && toks[0].kind == TokKind::Ident && toks[0].text == "let" {
-        if let Some(binding) = try_parse_simple_binding(trimmed, toks.as_slice(), alloc) {
-            top_semis.free(alloc);
-            toks.free(alloc);
+        if let Some(binding) = try_parse_simple_binding(trimmed, toks.as_slice()) {
+            toks.free();
             return binding;
         }
     }
 
-    let has_semis = !top_semis.is_empty();
-    top_semis.free(alloc);
-    toks.free(alloc);
+    toks.free();
 
     if has_semis {
-        return Snippet::Stmts { src: UnmanagedString::from_str_in(alloc, trimmed) };
+        return Snippet::Stmts { src: CompactString::from_str(trimmed) };
     }
 
-    Snippet::Expr { src: UnmanagedString::from_str_in(alloc, trimmed) }
+    Snippet::Expr { src: CompactString::from_str(trimmed) }
 }
 
-fn parse_meta_command<'id, A: Allocator>(
-    trimmed: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> MetaCommand<'id> {
+fn parse_meta_command(trimmed: &str) -> MetaCommand using alloc: Alloc<'_> {
     let mut parts = trimmed.split_whitespace();
     let head = parts.next().unwrap_or("");
     let rest = parts.next();
@@ -804,9 +782,9 @@ fn parse_meta_command<'id, A: Allocator>(
         (":quit" | ":q", None, None) => MetaCommand::Quit,
         (":edition", Some(ed), None) => match ReplEdition::parse(ed) {
             Some(parsed) => MetaCommand::Edition(parsed),
-            None => MetaCommand::Unknown(UnmanagedString::from_str_in(alloc, trimmed)),
+            None => MetaCommand::Unknown(CompactString::from_str(trimmed)),
         },
-        _ => MetaCommand::Unknown(UnmanagedString::from_str_in(alloc, trimmed)),
+        _ => MetaCommand::Unknown(CompactString::from_str(trimmed)),
     }
 }
 
@@ -819,7 +797,7 @@ fn skip_leading_attrs(toks: &[Tok<'_>]) -> usize {
             match toks[i].kind {
                 TokKind::OpenDelim => depth += 1,
                 TokKind::CloseDelim => depth -= 1,
-                _ => {}
+                TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
             }
             i += 1;
         }
@@ -842,7 +820,7 @@ fn skip_item_qualifiers(toks: &[Tok<'_>], mut i: usize) -> usize {
                             break;
                         }
                     }
-                    _ => {}
+                    TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
                 }
                 i += 1;
             }
@@ -873,11 +851,10 @@ fn skip_item_qualifiers(toks: &[Tok<'_>], mut i: usize) -> usize {
     i
 }
 
-fn try_classify_item<'id, A: Allocator>(
+fn try_classify_item(
     src: &str,
     toks: &[Tok<'_>],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Option<ReplDefKey<'id>> {
+) -> Option<ReplDefKey> using alloc: Alloc<'_> {
     let start = skip_leading_attrs(toks);
     if start >= toks.len() {
         return None;
@@ -914,7 +891,7 @@ fn try_classify_item<'id, A: Allocator>(
             } else {
                 src.len()
             };
-            canonical_token_text(&src[body_start..body_end], alloc)
+            canonical_token_text(&src[body_start..body_end])
         }
         ItemKind::Impl => {
             let header_start = toks.get(idx + 1)?.start;
@@ -928,17 +905,17 @@ fn try_classify_item<'id, A: Allocator>(
                 match tok.kind {
                     TokKind::OpenDelim => depth += 1,
                     TokKind::CloseDelim => depth = depth.saturating_sub(1),
-                    _ => {}
+                    TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
                 }
             }
-            canonical_token_text(&src[header_start..header_end], alloc)
+            canonical_token_text(&src[header_start..header_end])
         }
         ItemKind::MacroRules => {
             let name_tok = toks.get(idx + 2)?;
             if name_tok.kind != TokKind::Ident {
                 return None;
             }
-            UnmanagedString::from_str_in(alloc, name_tok.text)
+            CompactString::from_str(name_tok.text)
         }
         ItemKind::Static => {
             let mut name_i = idx + 1;
@@ -949,14 +926,15 @@ fn try_classify_item<'id, A: Allocator>(
             if name_tok.kind != TokKind::Ident {
                 return None;
             }
-            UnmanagedString::from_str_in(alloc, name_tok.text)
+            CompactString::from_str(name_tok.text)
         }
-        _ => {
+        ItemKind::Fn | ItemKind::Struct | ItemKind::Enum | ItemKind::Trait
+        | ItemKind::TypeAlias | ItemKind::Const | ItemKind::Mod => {
             let name_tok = toks.get(idx + 1)?;
             if name_tok.kind != TokKind::Ident {
                 return None;
             }
-            UnmanagedString::from_str_in(alloc, name_tok.text)
+            CompactString::from_str(name_tok.text)
         }
     };
 
@@ -993,17 +971,16 @@ fn has_trailing_tokens_after_item(toks: &[Tok<'_>], start_idx: usize, kind: Item
             TokKind::Punct if depth == 0 && tok.text == ";" => {
                 return i + 1 < toks.len();
             }
-            _ => {}
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
     }
     false
 }
 
-fn try_parse_simple_binding<'id, A: Allocator>(
+fn try_parse_simple_binding(
     src: &str,
     toks: &[Tok<'_>],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Option<Snippet<'id>> {
+) -> Option<Snippet> using alloc: Alloc<'_> {
     let mut i = 1usize;
     let mut mutable = false;
     if toks.get(i).is_some_and(|t| t.kind == TokKind::Ident && t.text == "mut") {
@@ -1035,7 +1012,7 @@ fn try_parse_simple_binding<'id, A: Allocator>(
                     eq_idx = Some(j);
                     break;
                 }
-                _ => {}
+                TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
             }
         }
         let eq_i = eq_idx?;
@@ -1058,26 +1035,25 @@ fn try_parse_simple_binding<'id, A: Allocator>(
         return None;
     }
 
-    let ty_text = ty_slice.map(|s| UnmanagedString::from_str_in(alloc, s));
+    let ty_text = ty_slice.map(|s| CompactString::from_str(s));
     Some(Snippet::Binding {
-        name: UnmanagedString::from_str_in(alloc, name),
+        name: CompactString::from_str(name),
         mutable,
         ty_text,
-        rhs: UnmanagedString::from_str_in(alloc, rhs_slice),
-        src: UnmanagedString::from_str_in(alloc, src),
+        rhs: CompactString::from_str(rhs_slice),
+        src: CompactString::from_str(src),
     })
 }
 
 /// Best-effort syntactic type hint for an unannotated binding RHS.
-pub fn infer_rhs_type_hint<'id, A: Allocator>(
+pub fn infer_rhs_type_hint(
     rhs: &str,
     known_type_names: &[&str],
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let toks = tokenize(rhs, alloc);
+) -> CompactString using alloc: Alloc<'_> {
+    let toks = tokenize(rhs);
     let hint = infer_rhs_type_hint_str(toks.as_slice(), known_type_names);
-    toks.free(alloc);
-    UnmanagedString::from_str_in(alloc, hint)
+    toks.free();
+    CompactString::from_str(hint)
 }
 
 fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &'a str {
@@ -1162,7 +1138,7 @@ fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &
                     tok.text,
                     "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
                 ) => {}
-            _ => {
+            TokKind::Ident | TokKind::OpenDelim | TokKind::CloseDelim | TokKind::Punct => {
                 all_arith = false;
                 break;
             }
@@ -1190,41 +1166,53 @@ pub struct VarUseIndex {
 }
 
 /// Infer how `snippet` accesses each persistent variable in `vars`.
-pub fn infer_var_accesses<'id, A: Allocator>(
+pub fn infer_var_accesses(
     snippet: &str,
-    vars: &[VarBinding<'id>],
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, VarUseIndex> {
-    let toks = tokenize(snippet, alloc);
-    let mut out = UnmanagedVec::new();
-    for (idx, var) in vars.iter().enumerate() {
-        if let Some(access) = infer_single_var_access_tokens(toks.as_slice(), var) {
-            out.push(alloc, VarUseIndex { var_index: idx, access });
-        }
-    }
-    toks.free(alloc);
-    out
-}
-
-fn infer_single_var_access_tokens(toks: &[Tok<'_>], var: &VarBinding<'_>) -> Option<VarAccess> {
-    let name = var.name.as_str();
-    let mut merged: Option<VarAccess> = None;
-
+    vars: &[VarBinding],
+) -> CompactVec<VarUseIndex> using alloc: Alloc<'_> {
+    let toks = tokenize(snippet);
+    // Link identifiers to their enclosing delimiter and openers to their closer.
+    // The openers themselves form the stack until we fill their closing index.
+    let mut links: CompactVec<Option<usize>> = CompactVec::with_capacity(toks.len());
+    let mut enclosing = None;
     for (i, tok) in toks.iter().enumerate() {
-        if tok.kind != TokKind::Ident || tok.text != name {
-            continue;
+        links.push(enclosing);
+        match tok.kind {
+            TokKind::OpenDelim => enclosing = Some(i),
+            TokKind::CloseDelim => {
+                if let Some(open) = enclosing {
+                    enclosing = links[open];
+                    links[open] = Some(i);
+                }
+            }
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
-        if is_non_value_ident_position(toks, i) {
-            continue;
-        }
-        let acc = classify_occurrence(toks, i, var.mutable);
-        merged = Some(match merged {
-            Some(prev) => prev.join(acc),
-            None => acc,
-        });
     }
-
-    merged
+    let mut accesses: BTreeMap<(&str, bool), Option<VarAccess>> = BTreeMap::new();
+    for var in vars {
+        let _ = accesses.insert((var.name.as_str(), var.mutable), None);
+    }
+    for (i, tok) in toks.iter().enumerate() {
+        if tok.kind != TokKind::Ident || is_non_value_ident_position(toks.as_slice(), i) {
+            continue;
+        }
+        for mutable in [false, true] {
+            if let Some(merged) = accesses.get_mut(&(tok.text, mutable)) {
+                let access = classify_occurrence(toks.as_slice(), links.as_slice(), i, mutable);
+                *merged = Some(merged.map_or(access, |prev| prev.join(access)));
+            }
+        }
+    }
+    links.free();
+    toks.free();
+    let mut out = CompactVec::new();
+    for (idx, var) in vars.iter().enumerate() {
+        if let Some(&Some(access)) = accesses.get(&(var.name.as_str(), var.mutable)) {
+            out.push(VarUseIndex { var_index: idx, access });
+        }
+    }
+    accesses.free();
+    out
 }
 
 fn is_non_value_ident_position(toks: &[Tok<'_>], i: usize) -> bool {
@@ -1251,17 +1239,22 @@ fn is_non_value_ident_position(toks: &[Tok<'_>], i: usize) -> bool {
     false
 }
 
-fn classify_occurrence(toks: &[Tok<'_>], i: usize, var_mutable: bool) -> VarAccess {
+fn classify_occurrence(
+    toks: &[Tok<'_>],
+    links: &[Option<usize>],
+    i: usize,
+    var_mutable: bool,
+) -> VarAccess {
     if i >= 2 && toks[i - 1].text == "mut" && toks[i - 2].text == "&" {
         return VarAccess::BorrowMut;
     }
     if i >= 1 && toks[i - 1].text == "&" {
         return VarAccess::Borrow;
     }
-    if is_assignment_target(toks, i) {
+    if is_assignment_target(toks, links, i) {
         return VarAccess::BorrowMut;
     }
-    if is_consuming_method(toks, i) || is_direct_move_call_arg(toks, i) {
+    if is_consuming_method(toks, i) || is_direct_move_call_arg(toks, links[i], i) {
         return VarAccess::Move;
     }
     if i >= 1 && toks[i - 1].text == "=" && (i + 1 >= toks.len() || toks[i + 1].text == ";") {
@@ -1276,7 +1269,7 @@ fn classify_occurrence(toks: &[Tok<'_>], i: usize, var_mutable: bool) -> VarAcce
     VarAccess::Borrow
 }
 
-fn is_assignment_target(toks: &[Tok<'_>], i: usize) -> bool {
+fn is_assignment_target(toks: &[Tok<'_>], links: &[Option<usize>], i: usize) -> bool {
     let mut j = i + 1;
     while j < toks.len() {
         if toks[j].text == "." && j + 1 < toks.len() && toks[j + 1].kind == TokKind::Ident {
@@ -1285,16 +1278,11 @@ fn is_assignment_target(toks: &[Tok<'_>], i: usize) -> bool {
             }
             j += 2;
         } else if toks[j].text == "[" {
-            let mut depth = 1usize;
-            j += 1;
-            while j < toks.len() && depth > 0 {
-                match toks[j].kind {
-                    TokKind::OpenDelim => depth += 1,
-                    TokKind::CloseDelim => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
+            // An unmatched opener is still linked to its parent.
+            let Some(close) = links[j].filter(|&idx| idx > j) else {
+                return false;
+            };
+            j = close + 1;
         } else {
             break;
         }
@@ -1377,7 +1365,7 @@ fn is_mutating_method_name(m: &str) -> bool {
         || m.ends_with("_mut")
 }
 
-fn is_direct_move_call_arg(toks: &[Tok<'_>], i: usize) -> bool {
+fn is_direct_move_call_arg(toks: &[Tok<'_>], open_idx: Option<usize>, i: usize) -> bool {
     if i == 0 || i + 1 >= toks.len() {
         return false;
     }
@@ -1385,33 +1373,10 @@ fn is_direct_move_call_arg(toks: &[Tok<'_>], i: usize) -> bool {
         return false;
     }
 
-    let mut depth = 0usize;
-    let mut open_idx = None;
-    let mut k = i;
-    while k > 0 {
-        k -= 1;
-        match toks[k].text {
-            ")" | "]" | "}" => depth += 1,
-            "(" => {
-                if depth == 0 {
-                    open_idx = Some(k);
-                    break;
-                }
-                depth -= 1;
-            }
-            "[" | "{" => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
     let Some(open_i) = open_idx else {
         return false;
     };
-    if open_i == 0 || toks[open_i - 1].text == "!" {
+    if open_i == 0 || toks[open_i].text != "(" {
         return false;
     }
     toks[open_i - 1].kind == TokKind::Ident

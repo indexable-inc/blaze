@@ -3,8 +3,10 @@
 //! Pure, sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`. Every allocation goes into the
 //! caller's [`Alloc`], and every loop and recursion is explicitly bounded.
 
-use blaze_own::{ARc, AString, AVec, Alloc, Box, Rc, Share};
+use blaze_own::cap::{Box, String, Vec};
+use blaze_own::{ARc, Alloc, Rc, Share};
 
+use crate::Scoped;
 use crate::ast::{
     AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart,
     MatchArm, ParamDef, ParamKind, PathKey, PathStep, Pattern, Stmt, TypeAnn, UnaryOp,
@@ -27,8 +29,8 @@ const MAX_PARAMS: usize = 256;
 /// Lex and parse a complete `blaze-sh` source string into a [`Block`].
 pub fn parse<'a>(src: &str, alloc: Alloc<'a>) -> Result<Block<'a>, ShellError<'a>> {
     let tokens = tokenize(src, alloc)?;
-    let mut parser = Parser::new(src, tokens.as_slice(), alloc, 0);
-    parser.parse_block(false)
+    let mut parser = Parser::new(src, tokens.as_slice(), 0);
+    with alloc = alloc { parser.parse_block(false) }
 }
 
 #[derive(Clone, Copy)]
@@ -59,18 +61,16 @@ struct Parser<'s, 't, 'a> {
     src: &'s str,
     tokens: &'t [Token<'a>],
     pos: usize,
-    alloc: Alloc<'a>,
     depth: usize,
     flags: ParseFlags,
 }
 
 impl<'s, 't, 'a> Parser<'s, 't, 'a> {
-    fn new(src: &'s str, tokens: &'t [Token<'a>], alloc: Alloc<'a>, depth: usize) -> Self {
+    fn new(src: &'s str, tokens: &'t [Token<'a>], depth: usize) -> Self {
         Parser {
             src,
             tokens,
             pos: 0,
-            alloc,
             depth,
             flags: ParseFlags::DEFAULT,
         }
@@ -81,13 +81,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         &mut self,
         span: Span,
         f: impl FnOnce(&mut Self) -> Result<T, ShellError<'a>>,
-    ) -> Result<T, ShellError<'a>> {
+    ) -> Result<T, ShellError<'a>> using alloc: Alloc<'a> {
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(ShellError::new(
                 ErrorKind::Budget,
                 span,
                 "maximum parse nesting depth exceeded",
-                self.alloc,
+                alloc,
             ));
         }
         self.depth += 1;
@@ -190,15 +190,15 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn err(&self, span: Span, msg: &str) -> ShellError<'a> {
-        ShellError::new(ErrorKind::Parse, span, msg, self.alloc)
+    fn err(&self, span: Span, msg: &str) -> ShellError<'a> using alloc: Alloc<'a> {
+        ShellError::new(ErrorKind::Parse, span, msg, alloc)
     }
 
-    fn err_budget(&self, span: Span, msg: &str) -> ShellError<'a> {
-        ShellError::new(ErrorKind::Budget, span, msg, self.alloc)
+    fn err_budget(&self, span: Span, msg: &str) -> ShellError<'a> using alloc: Alloc<'a> {
+        ShellError::new(ErrorKind::Budget, span, msg, alloc)
     }
 
-    fn expect_lbrace(&mut self, what: &str) -> Result<Span, ShellError<'a>> {
+    fn expect_lbrace(&mut self, what: &str) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::LBrace, .. })) {
             let span = self.tokens[self.pos].span;
             self.pos += 1;
@@ -208,7 +208,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn expect_rbrace(&mut self) -> Result<Span, ShellError<'a>> {
+    fn expect_rbrace(&mut self) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
             let span = self.tokens[self.pos].span;
             self.pos += 1;
@@ -218,7 +218,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn expect_rparen(&mut self) -> Result<Span, ShellError<'a>> {
+    fn expect_rparen(&mut self) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::RParen, .. })) {
             let span = self.tokens[self.pos].span;
             self.pos += 1;
@@ -228,7 +228,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn expect_rbracket(&mut self) -> Result<Span, ShellError<'a>> {
+    fn expect_rbracket(&mut self) -> Result<Span, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
             let span = self.tokens[self.pos].span;
             self.pos += 1;
@@ -238,18 +238,20 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn token_word_arc(&self, tok: &Token<'a>) -> Option<ARc<'a, str>> {
+    fn token_word_arc(&self, tok: &Token<'a>) -> Option<ARc<'a, str>> using alloc: Alloc<'a> {
         match &tok.kind {
             TokKind::Ident(s) => Some(s.share()),
-            TokKind::Kw(kw) => Some(Rc::from_str_in(kw.as_str(), self.alloc)),
+            TokKind::Kw(kw) => Some(Rc::from_str_in(kw.as_str(), alloc)),
             _ => None,
         }
     }
 
     /// Parse a sequence of statements until `}` (if `stop_at_rbrace`) or EOF.
-    fn parse_block(&mut self, stop_at_rbrace: bool) -> Result<Block<'a>, ShellError<'a>> {
+    fn parse_block(&mut self, stop_at_rbrace: bool) -> Result<Block<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let start = self.cur_span();
-        let mut stmts = AVec::new_in(self.alloc);
+        let mut stmts = Scoped::new(Vec::new(), alloc);
         let mut end = start;
 
         loop {
@@ -291,7 +293,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Block { stmts, span })
     }
 
-    fn parse_braced_block(&mut self, what: &str) -> Result<Block<'a>, ShellError<'a>> {
+    fn parse_braced_block(&mut self, what: &str) -> Result<Block<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let open = self.expect_lbrace(what)?;
         let mut block = self.nested(open, |p| p.with_flags(ParseFlags::DEFAULT, |p| p.parse_block(true)))?;
         let close = self.expect_rbrace()?;
@@ -299,7 +301,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(block)
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_stmt(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let span = self.cur_span();
         self.nested(span, |p| {
             let Some(tok) = p.peek() else {
@@ -338,7 +340,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })
     }
 
-    fn parse_let(&mut self, mut mutable: bool) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_let(&mut self, mut mutable: bool) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `let` or `mut`
         if !mutable && self.eat_kw(Keyword::Mut).is_some() {
             mutable = true;
@@ -362,7 +364,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Stmt::Let { name, mutable, ty, value, span })
     }
 
-    fn parse_binding_name(&mut self, msg: &str) -> Result<ARc<'a, str>, ShellError<'a>> {
+    fn parse_binding_name(&mut self, msg: &str) -> Result<ARc<'a, str>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), msg));
         };
@@ -374,7 +378,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(name)
     }
 
-    fn parse_type_ann(&mut self) -> Result<TypeAnn, ShellError<'a>> {
+    fn parse_type_ann(&mut self) -> Result<TypeAnn, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected type name after `:`"));
         };
@@ -388,7 +392,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Speculatively parse `$var[.path...] (=|+=|-=|*=|/=|++=) pipeline`.
-    fn try_parse_assign(&mut self) -> Result<Option<Stmt<'a>>, ShellError<'a>> {
+    fn try_parse_assign(&mut self) -> Result<Option<Stmt<'a>>, ShellError<'a>> using alloc: Alloc<'a> {
         let saved = self.pos;
         let Some(Token { kind: TokKind::Var(var), span: var_span }) = self.peek() else {
             return Ok(None);
@@ -397,7 +401,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let var_span = *var_span;
         self.pos += 1;
 
-        let mut path = AVec::new_in(self.alloc);
+        let mut path = Scoped::new(Vec::new(), alloc);
         let mut target_end = var_span;
 
         while let Some(tok) = self.peek() {
@@ -444,19 +448,19 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }))
     }
 
-    fn parse_def(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_def(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `def`
         let Some(name_tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected command name after `def`"));
         };
         let name = match &name_tok.kind {
             TokKind::Ident(s) | TokKind::Str(s) => s.share(),
-            TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), self.alloc),
+            TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), alloc),
             _ => return Err(self.err(name_tok.span, "expected command name after `def`")),
         };
         self.pos += 1;
 
-        let mut params = AVec::new_in(self.alloc);
+        let mut params = Scoped::new(Vec::new(), alloc);
         if matches!(self.peek(), Some(Token { kind: TokKind::LBracket, .. })) {
             self.pos += 1; // `[`
             loop {
@@ -486,12 +490,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Stmt::Def {
             name,
             params,
-            body: Rc::new_in(body, self.alloc),
+            body: Rc::new_in(body, alloc),
             span,
         })
     }
 
-    fn parse_param_def(&mut self) -> Result<ParamDef<'a>, ShellError<'a>> {
+    fn parse_param_def(&mut self) -> Result<ParamDef<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.cur_span();
 
         // Rest parameter: `...rest[: ty]`
@@ -607,7 +611,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(ParamDef { name, short: None, kind, ty, default, span })
     }
 
-    fn parse_alias(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_alias(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `alias`
         let Some(name_tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected alias name after `alias`"));
@@ -639,12 +643,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Err(self.err(self.cur_span(), "expected expansion text after `=` in `alias`"));
         };
         let exp_span = first.merge(last_span);
-        let expansion = Rc::from_str_in(exp_span.slice(self.src).trim(), self.alloc);
+        let expansion = Rc::from_str_in(exp_span.slice(self.src).trim(), alloc);
         let span = start.merge(exp_span);
         Ok(Stmt::Alias { name, expansion, span })
     }
 
-    fn parse_for(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_for(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `for`
         let var = self.parse_binding_name("expected loop variable name after `for`")?;
         if self.eat_kw(Keyword::In).is_none() {
@@ -659,7 +663,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Stmt::For { var, iter, body, span })
     }
 
-    fn parse_while(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_while(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `while`
         let cond = self.with_flags(
             ParseFlags { stop_at_lbrace: true, ..ParseFlags::DEFAULT },
@@ -670,14 +674,14 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Stmt::While { cond, body, span })
     }
 
-    fn parse_loop(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_loop(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `loop`
         let body = self.parse_braced_block("expected `{` to start `loop` body")?;
         let span = start.merge(body.span);
         Ok(Stmt::Loop { body, span })
     }
 
-    fn parse_return(&mut self) -> Result<Stmt<'a>, ShellError<'a>> {
+    fn parse_return(&mut self) -> Result<Stmt<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `return`
         let has_val = !matches!(
             self.peek().map(|t| &t.kind),
@@ -701,7 +705,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Parse a pipeline `stage1 | stage2 | ...` (allowing newlines after `|`).
-    fn parse_pipeline(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_pipeline(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         // Leading `|` continues directly from the previous command's output (`$_` via `DotSubject`):
         // e.g. `| compact | uniq` or `| where size > 1kb | sort -size`.
         let first = if matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
@@ -718,7 +722,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
         let start = first.span;
         let mut end = start;
-        let mut stages = AVec::new_in(self.alloc);
+        let mut stages = Scoped::new(Vec::new(), alloc);
         stages.push(first);
 
         while matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
@@ -740,7 +744,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     /// Parse a single pipeline stage: either an expression (control flow, literal, var,
     /// container, unary, binary) or a command call (`ls -la`, `^git status`, `./tool`).
-    fn parse_stage(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_stage(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let span = self.cur_span();
         self.nested(span, |p| {
             let Some(tok) = p.peek() else {
@@ -863,7 +867,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Parse a command call (`cmd arg1 --flag=val ...`) with special Nushell ergonomics for `where`.
-    fn parse_call(&mut self, forced_external: bool) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_call(&mut self, forced_external: bool) -> Result<Expr<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let start = self.cur_span();
         if forced_external {
             self.pos += 1; // consume `^`
@@ -880,7 +886,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             && !self.is_stage_end()
             && !self.is_closure_start()
         {
-            let mut args = AVec::new_in(self.alloc);
+            let mut args = Scoped::new(Vec::new(), alloc);
             let pred = self.with_flags(
                 ParseFlags {
                     bare_path_mode: true,
@@ -915,8 +921,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 body.span = cspan;
                 Expr {
                     kind: ExprKind::Closure {
-                        params: AVec::new_in(self.alloc),
-                        body: Rc::new_in(body, self.alloc),
+                        params: Scoped::new(Vec::new(), alloc),
+                        body: Rc::new_in(body, alloc),
                     },
                     span: cspan,
                 }
@@ -932,18 +938,18 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     |p| p.parse_expr(),
                 )?;
                 let espan = expr.span;
-                let mut stmts = AVec::new_in(self.alloc);
+                let mut stmts = Scoped::new(Vec::new(), alloc);
                 stmts.push(Stmt::Expr(expr));
                 Expr {
                     kind: ExprKind::Closure {
-                        params: AVec::new_in(self.alloc),
-                        body: Rc::new_in(Block { stmts, span: espan }, self.alloc),
+                        params: Scoped::new(Vec::new(), alloc),
+                        body: Rc::new_in(Block { stmts, span: espan }, alloc),
                     },
                     span: espan,
                 }
             };
             let span = start.merge(body_expr.span);
-            let mut args = AVec::new_in(self.alloc);
+            let mut args = Scoped::new(Vec::new(), alloc);
             args.push(CallArg::Positional(body_expr));
             return Ok(Expr {
                 kind: ExprKind::Call(CallExpr { head, head_span, forced_external, args }),
@@ -951,7 +957,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             });
         }
 
-        let mut args = AVec::new_in(self.alloc);
+        let mut args = Scoped::new(Vec::new(), alloc);
         let mut end = head_span;
         let accepts_zero_param_block = !forced_external
             && matches!(head.as_ref(), "each" | "filter" | "any" | "all" | "sort-by");
@@ -966,8 +972,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             {
                 arg = CallArg::Positional(Expr {
                     kind: ExprKind::Closure {
-                        params: AVec::new_in(self.alloc),
-                        body: Rc::new_in(body, self.alloc),
+                        params: Scoped::new(Vec::new(), alloc),
+                        body: Rc::new_in(body, alloc),
                     },
                     span: bspan,
                 });
@@ -1011,7 +1017,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         matches!(self.peek_at(idx), Some(Token { kind: TokKind::Pipe, .. }))
     }
 
-    fn parse_call_arg(&mut self) -> Result<CallArg<'a>, ShellError<'a>> {
+    fn parse_call_arg(&mut self) -> Result<CallArg<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected command argument"));
         };
@@ -1044,7 +1050,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 self.pos += 2;
                 let span = Span::new(m1.start, m2_end);
                 return Ok(CallArg::Positional(Expr {
-                    kind: ExprKind::String(Rc::from_str_in("--", self.alloc)),
+                    kind: ExprKind::String(Rc::from_str_in("--", alloc)),
                     span,
                 }));
             }
@@ -1082,7 +1088,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // Standalone `-` (e.g. `cd -`, `cat -`)
             self.pos += 1;
             return Ok(CallArg::Positional(Expr {
-                kind: ExprKind::String(Rc::from_str_in("-", self.alloc)),
+                kind: ExprKind::String(Rc::from_str_in("-", alloc)),
                 span: m1,
             }));
         }
@@ -1094,7 +1100,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     fn parse_optional_flag_eq_value(
         &mut self,
         name_span: Span,
-    ) -> Result<(Option<Expr<'a>>, Span), ShellError<'a>> {
+    ) -> Result<(Option<Expr<'a>>, Span), ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::Eq, span: eq_span, .. }) if eq_span.start == name_span.end)
         {
             let eq_end = self.tokens[self.pos].span.end;
@@ -1113,20 +1119,22 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn parse_negated_literal(&mut self, minus_span: Span) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_negated_literal(&mut self, minus_span: Span) -> Result<Expr<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let tok = self.bump().unwrap();
         let span = minus_span.merge(tok.span);
         match tok.kind {
             TokKind::Int(n) => {
                 let neg = n.checked_neg().ok_or_else(|| {
-                    ShellError::new(ErrorKind::Overflow, span, "integer negation overflow", self.alloc)
+                    ShellError::new(ErrorKind::Overflow, span, "integer negation overflow", alloc)
                 })?;
                 Ok(Expr { kind: ExprKind::Int(neg), span })
             }
             TokKind::Float(f) => Ok(Expr { kind: ExprKind::Float(-f), span }),
             TokKind::Size(n) => {
                 let neg = n.checked_neg().ok_or_else(|| {
-                    ShellError::new(ErrorKind::Overflow, span, "size negation overflow", self.alloc)
+                    ShellError::new(ErrorKind::Overflow, span, "size negation overflow", alloc)
                 })?;
                 Ok(Expr { kind: ExprKind::Size(neg), span })
             }
@@ -1136,7 +1144,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         ErrorKind::Overflow,
                         span,
                         "duration negation overflow",
-                        self.alloc,
+                        alloc,
                     )
                 })?;
                 Ok(Expr { kind: ExprKind::Duration(neg), span })
@@ -1146,7 +1154,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Parse a single positional command argument or `--flag=<value>` expression.
-    fn parse_arg_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_arg_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected argument"));
         };
@@ -1265,7 +1273,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     /// Glue consecutive touching bare-word/path tokens (`Cargo.toml`, `./src/main.rs`, `*.rs`)
     /// into a single `ARc<str>` sliced directly from `self.src`.
-    fn parse_bare_word_token(&mut self, msg: &str) -> Result<(ARc<'a, str>, Span), ShellError<'a>> {
+    fn parse_bare_word_token(&mut self, msg: &str) -> Result<(ARc<'a, str>, Span), ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let Some(first) = self.peek() else {
             return Err(self.err(self.cur_span(), msg));
         };
@@ -1288,7 +1298,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
 
         let span = Span::new(start, end);
-        let text = Rc::from_str_in(span.slice(self.src), self.alloc);
+        let text = Rc::from_str_in(span.slice(self.src), alloc);
         Ok((text, span))
     }
 
@@ -1308,12 +1318,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     // 11. postfix .field, .0, ?.field, ?.0
     // -------------------------------------------------------------------------
 
-    fn parse_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let span = self.cur_span();
         self.nested(span, |p| p.parse_or())
     }
 
-    fn parse_or(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_or(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_xor()?;
         while self.eat_kw(Keyword::Or).is_some() {
             let right = self.parse_xor()?;
@@ -1321,8 +1331,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op: BinaryOp::Or,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1330,7 +1340,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_xor(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_xor(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_and()?;
         while self.eat_kw(Keyword::Xor).is_some() {
             let right = self.parse_and()?;
@@ -1338,8 +1348,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op: BinaryOp::Xor,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1347,7 +1357,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_and(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_comparison()?;
         while self.eat_kw(Keyword::And).is_some() {
             let right = self.parse_comparison()?;
@@ -1355,8 +1365,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op: BinaryOp::And,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1364,7 +1374,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_comparison(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_append()?;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
@@ -1388,8 +1398,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1397,7 +1407,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_append(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_append(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_range()?;
         while matches!(self.peek(), Some(Token { kind: TokKind::PlusPlus, .. })) {
             self.pos += 1;
@@ -1406,8 +1416,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op: BinaryOp::Append,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1415,7 +1425,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_range(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_range(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         // Prefix ranges: `..10`, `..<10`, `..`
         if matches!(self.peek(), Some(Token { kind: TokKind::DotDot | TokKind::DotDotLt, .. })) {
             let op_tok = self.bump().unwrap();
@@ -1427,7 +1437,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     kind: ExprKind::Range {
                         start: None,
                         step: None,
-                        end: Some(Box::new_in(end_expr, self.alloc)),
+                        end: Some(Scoped::new(Box::new(end_expr), alloc)),
                         inclusive,
                     },
                     span,
@@ -1462,9 +1472,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let span = start_expr.span.merge(end_expr.span);
             return Ok(Expr {
                 kind: ExprKind::Range {
-                    start: Some(Box::new_in(start_expr, self.alloc)),
+                    start: Some(Scoped::new(Box::new(start_expr), alloc)),
                     step: None,
-                    end: Some(Box::new_in(end_expr, self.alloc)),
+                    end: Some(Scoped::new(Box::new(end_expr), alloc)),
                     inclusive: false,
                 },
                 span,
@@ -1476,7 +1486,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let span = start_expr.span.merge(op1.span);
             return Ok(Expr {
                 kind: ExprKind::Range {
-                    start: Some(Box::new_in(start_expr, self.alloc)),
+                    start: Some(Scoped::new(Box::new(start_expr), alloc)),
                     step: None,
                     end: None,
                     inclusive: true,
@@ -1495,8 +1505,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let span = start_expr.span.merge(op2.span);
                 return Ok(Expr {
                     kind: ExprKind::Range {
-                        start: Some(Box::new_in(start_expr, self.alloc)),
-                        step: Some(Box::new_in(mid_expr, self.alloc)),
+                        start: Some(Scoped::new(Box::new(start_expr), alloc)),
+                        step: Some(Scoped::new(Box::new(mid_expr), alloc)),
                         end: None,
                         inclusive: true,
                     },
@@ -1507,9 +1517,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let span = start_expr.span.merge(end_expr.span);
             return Ok(Expr {
                 kind: ExprKind::Range {
-                    start: Some(Box::new_in(start_expr, self.alloc)),
-                    step: Some(Box::new_in(mid_expr, self.alloc)),
-                    end: Some(Box::new_in(end_expr, self.alloc)),
+                    start: Some(Scoped::new(Box::new(start_expr), alloc)),
+                    step: Some(Scoped::new(Box::new(mid_expr), alloc)),
+                    end: Some(Scoped::new(Box::new(end_expr), alloc)),
                     inclusive,
                 },
                 span,
@@ -1519,9 +1529,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         let span = start_expr.span.merge(mid_expr.span);
         Ok(Expr {
             kind: ExprKind::Range {
-                start: Some(Box::new_in(start_expr, self.alloc)),
+                start: Some(Scoped::new(Box::new(start_expr), alloc)),
                 step: None,
-                end: Some(Box::new_in(mid_expr, self.alloc)),
+                end: Some(Scoped::new(Box::new(mid_expr), alloc)),
                 inclusive: true,
             },
             span,
@@ -1564,7 +1574,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         )
     }
 
-    fn parse_additive(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_additive(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_multiplicative()?;
         loop {
             let op = match self.peek() {
@@ -1596,8 +1606,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1605,7 +1615,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_multiplicative(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_multiplicative(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let mut left = self.parse_pow()?;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
@@ -1621,8 +1631,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             left = Expr {
                 kind: ExprKind::Binary {
                     op,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             };
@@ -1631,7 +1641,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Right-associative exponentiation (`2 ** 3 ** 2` == `2 ** (3 ** 2)`).
-    fn parse_pow(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_pow(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let left = self.parse_unary()?;
         if matches!(self.peek(), Some(Token { kind: TokKind::StarStar, .. })) {
             let op_span = self.bump().unwrap().span;
@@ -1640,8 +1650,8 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Ok(Expr {
                 kind: ExprKind::Binary {
                     op: BinaryOp::Pow,
-                    left: Box::new_in(left, self.alloc),
-                    right: Box::new_in(right, self.alloc),
+                    left: Scoped::new(Box::new(left), alloc),
+                    right: Scoped::new(Box::new(right), alloc),
                 },
                 span,
             });
@@ -1649,7 +1659,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_unary(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         if matches!(self.peek(), Some(Token { kind: TokKind::Minus, .. })) {
             let start = self.bump().unwrap().span;
             let inner = self.nested(start, |p| p.parse_unary())?;
@@ -1657,7 +1667,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Ok(Expr {
                 kind: ExprKind::Unary {
                     op: UnaryOp::Neg,
-                    expr: Box::new_in(inner, self.alloc),
+                    expr: Scoped::new(Box::new(inner), alloc),
                 },
                 span,
             });
@@ -1668,7 +1678,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             return Ok(Expr {
                 kind: ExprKind::Unary {
                     op: UnaryOp::Not,
-                    expr: Box::new_in(inner, self.alloc),
+                    expr: Scoped::new(Box::new(inner), alloc),
                 },
                 span,
             });
@@ -1683,7 +1693,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// - `[]` (flatten one level and skip nulls)
     /// - `[0]`, `[-1]`, `[0..10]`, `["key"]` (index / negative index / range slice)
     /// - `[source == null]` (inline row/item filter predicate)
-    fn parse_postfix(&mut self, mut base: Expr<'a>) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_postfix(&mut self, mut base: Expr<'a>) -> Result<Expr<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let mut total_ops = 0usize;
 
         while let Some(tok) = self.peek() {
@@ -1705,7 +1717,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 let span = base.span.merge(close_span);
                 base = Expr {
                     kind: ExprKind::Project {
-                        base: Box::new_in(base, self.alloc),
+                        base: Scoped::new(Box::new(base), alloc),
                         fields,
                     },
                     span,
@@ -1736,11 +1748,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         base.span = span;
                     }
                     _ => {
-                        let mut steps = AVec::new_in(self.alloc);
+                        let mut steps = Scoped::new(Vec::new(), alloc);
                         steps.push(step);
                         base = Expr {
                             kind: ExprKind::CellPath {
-                                base: Box::new_in(base, self.alloc),
+                                base: Scoped::new(Box::new(base), alloc),
                                 steps,
                             },
                             span,
@@ -1761,7 +1773,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let span = base.span.merge(close);
                     base = Expr {
                         kind: ExprKind::Flatten {
-                            base: Box::new_in(base, self.alloc),
+                            base: Scoped::new(Box::new(base), alloc),
                         },
                         span,
                     };
@@ -1789,16 +1801,16 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if is_filter_expr(&inner) {
                     base = Expr {
                         kind: ExprKind::Filter {
-                            base: Box::new_in(base, self.alloc),
-                            pred: Box::new_in(inner, self.alloc),
+                            base: Scoped::new(Box::new(base), alloc),
+                            pred: Scoped::new(Box::new(inner), alloc),
                         },
                         span,
                     };
                 } else {
                     base = Expr {
                         kind: ExprKind::IndexSlice {
-                            base: Box::new_in(base, self.alloc),
-                            index: Box::new_in(inner, self.alloc),
+                            base: Scoped::new(Box::new(base), alloc),
+                            index: Scoped::new(Box::new(inner), alloc),
                         },
                         span,
                     };
@@ -1816,8 +1828,10 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// Parse `.{ name, ver: .version }` projection field list up to closing `}`.
     fn parse_project_fields(
         &mut self,
-    ) -> Result<(AVec<'a, (ARc<'a, str>, Option<Expr<'a>>)>, Span), ShellError<'a>> {
-        let mut fields = AVec::new_in(self.alloc);
+    ) -> Result<(Scoped<'a, Vec<(ARc<'a, str>, Option<Expr<'a>>)>>, Span), ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
+        let mut fields = Scoped::new(Vec::new(), alloc);
         loop {
             self.skip_newlines();
             if matches!(self.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
@@ -1835,7 +1849,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             };
             let key = match &ktok.kind {
                 TokKind::Ident(s) | TokKind::Str(s) => s.share(),
-                TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), self.alloc),
+                TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), alloc),
                 _ => return Err(self.err(ktok.span, "expected field name in `.{...}`")),
             };
             self.pos += 1;
@@ -1867,12 +1881,14 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     /// Detect a bare structured data file at stage start (`Cargo.lock`, `Cargo.toml.package.version`,
     /// `data.json[n > 10]`, `./items.csv | schema`) and desugar it into an implicit `open "<path>"`
     /// expression with full postfix & binary-expression support!
-    fn try_parse_implicit_data_file(&mut self) -> Option<Result<Expr<'a>, ShellError<'a>>> {
+    fn try_parse_implicit_data_file(&mut self) -> Option<Result<Expr<'a>, ShellError<'a>>>
+    using alloc: Alloc<'a>
+    {
         let start_pos = self.pos;
         let first_span = self.peek()?.span;
         let mut idx = start_pos;
         let mut last_end = first_span.start;
-        let mut raw = AString::new_in(self.alloc);
+        let mut raw = Scoped::new(String::new(), alloc);
         let mut data_ext_end: Option<(usize, usize, Span)> = None;
 
         while let Some(tok) = self.tokens.get(idx) {
@@ -1948,15 +1964,15 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
 
         self.pos = end_idx;
-        let path_str = Rc::from_str_in(&raw.as_str()[..str_len], self.alloc);
-        let mut args = AVec::new_in(self.alloc);
+        let path_str = Rc::from_str_in(&raw.as_str()[..str_len], alloc);
+        let mut args = Scoped::new(Vec::new(), alloc);
         args.push(CallArg::Positional(Expr {
             kind: ExprKind::String(path_str),
             span: file_span,
         }));
         let open_call = Expr {
             kind: ExprKind::Call(CallExpr {
-                head: Rc::from_str_in("open", self.alloc),
+                head: Rc::from_str_in("open", alloc),
                 head_span: file_span,
                 forced_external: false,
                 args,
@@ -1966,7 +1982,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Some(self.parse_postfix(open_call))
     }
 
-    fn try_parse_path_step(&mut self, dot_span: Span, mut optional: bool) -> Option<PathStep<'a>> {
+    fn try_parse_path_step(&mut self, dot_span: Span, mut optional: bool) -> Option<PathStep<'a>>
+    using alloc: Alloc<'a>
+    {
         let tok = self.peek()?;
         let (key, mut step_end) = match &tok.kind {
             TokKind::Int(n) if *n >= 0 => {
@@ -1974,7 +1992,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 (PathKey::Index(idx), tok.span)
             }
             TokKind::Ident(s) | TokKind::Str(s) => (PathKey::Field(s.share()), tok.span),
-            TokKind::Kw(kw) => (PathKey::Field(Rc::from_str_in(kw.as_str(), self.alloc)), tok.span),
+            TokKind::Kw(kw) => (PathKey::Field(Rc::from_str_in(kw.as_str(), alloc)), tok.span),
             _ => return None,
         };
         self.pos += 1;
@@ -1994,7 +2012,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })
     }
 
-    fn parse_primary(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_primary(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected expression"));
         };
@@ -2055,7 +2073,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     let (fields, close) = self.parse_project_fields()?;
                     return Ok(Expr {
                         kind: ExprKind::Project {
-                            base: Box::new_in(base, self.alloc),
+                            base: Scoped::new(Box::new(base), alloc),
                             fields,
                         },
                         span: span.merge(close),
@@ -2067,11 +2085,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if optional || touches_step {
                     if let Some(step) = self.try_parse_path_step(span, optional) {
                         let full_span = span.merge(step.span);
-                        let mut steps = AVec::new_in(self.alloc);
+                        let mut steps = Scoped::new(Vec::new(), alloc);
                         steps.push(step);
                         return Ok(Expr {
                             kind: ExprKind::CellPath {
-                                base: Box::new_in(base, self.alloc),
+                                base: Scoped::new(Box::new(base), alloc),
                                 steps,
                             },
                             span: full_span,
@@ -2089,7 +2107,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // Bare cell-path literal `$.a.b` or `$?.a`
             TokKind::Dollar => {
                 self.pos += 1;
-                let mut steps = AVec::new_in(self.alloc);
+                let mut steps = Scoped::new(Vec::new(), alloc);
                 let mut end = span;
                 while let Some(t) = self.peek() {
                     let optional = match t.kind {
@@ -2120,7 +2138,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 })
             }
             TokKind::RustCell(code) => {
-                let code = AString::from_str_in(code.as_str(), self.alloc);
+                let code = Scoped::new(String::from_str(code.as_str()), alloc);
                 self.pos += 1;
                 Ok(Expr { kind: ExprKind::RustCell { code }, span })
             }
@@ -2137,7 +2155,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 } else if self.flags.bare_path_mode {
                     let name = name.share();
                     self.pos += 1;
-                    let mut steps = AVec::new_in(self.alloc);
+                    let mut steps = Scoped::new(Vec::new(), alloc);
                     steps.push(PathStep {
                         key: PathKey::Field(name),
                         optional: false,
@@ -2156,13 +2174,13 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn parse_string_token(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_string_token(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let tok = self.bump().unwrap();
         let span = tok.span;
         match &tok.kind {
             TokKind::Str(s) => Ok(Expr { kind: ExprKind::String(s.share()), span }),
             TokKind::Interp(raw_parts) => {
-                let mut parts = AVec::with_capacity_in(raw_parts.len(), self.alloc);
+                let mut parts = Scoped::new(Vec::with_capacity(raw_parts.len()), alloc);
                 for part in raw_parts.as_slice() {
                     match part {
                         LexInterpPart::Literal(s, _) => {
@@ -2176,7 +2194,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                                 ));
                             }
                             let expr = self.nested(*ispan, |p| {
-                                let mut sub = Parser::new(p.src, inner.as_slice(), p.alloc, p.depth);
+                                let mut sub = Parser::new(p.src, inner.as_slice(), p.depth);
                                 sub.skip_newlines();
                                 let e = sub.parse_pipeline()?;
                                 sub.skip_newlines();
@@ -2198,7 +2216,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn parse_paren_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_paren_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let open = self.bump().unwrap().span; // `(`
         let inner_flags = ParseFlags {
             bare_path_mode: self.flags.bare_path_mode,
@@ -2216,7 +2234,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 if matches!(p.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
                     let pstart = first.span;
                     let mut pend = pstart;
-                    let mut stages = AVec::new_in(p.alloc);
+                    let mut stages = Scoped::new(Vec::new(), alloc);
                     stages.push(first);
                     while matches!(p.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
                         p.pos += 1;
@@ -2244,14 +2262,14 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Parse `[1 2 3]` / `[1, 2, 3]` list OR `[[a b]; [1 2] [3 4]]` table literal.
-    fn parse_bracket_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_bracket_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let open = self.bump().unwrap().span; // `[`
         self.nested(open, |p| {
             p.skip_newlines();
             if matches!(p.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
                 let close = p.bump().unwrap().span;
                 return Ok(Expr {
-                    kind: ExprKind::List(AVec::new_in(p.alloc)),
+                    kind: ExprKind::List(Scoped::new(Vec::new(), alloc)),
                     span: open.merge(close),
                 });
             }
@@ -2271,7 +2289,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 list_bare_words: !p.flags.bare_path_mode,
                 in_list: true,
             };
-            let mut items = AVec::new_in(p.alloc);
+            let mut items = Scoped::new(Vec::new(), alloc);
             p.with_flags(elem_flags, |p| {
                 loop {
                     p.skip_newlines();
@@ -2301,10 +2319,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })
     }
 
-    fn try_parse_table_after_open(&mut self, open: Span) -> Result<Option<Expr<'a>>, ShellError<'a>> {
+    fn try_parse_table_after_open(&mut self, open: Span) -> Result<Option<Expr<'a>>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let saved = self.pos;
         self.pos += 1; // inner `[`
-        let mut headers = AVec::new_in(self.alloc);
+        let mut headers = Scoped::new(Vec::new(), alloc);
         loop {
             self.skip_newlines();
             if matches!(self.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
@@ -2317,7 +2337,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             };
             let col = match &tok.kind {
                 TokKind::Ident(s) | TokKind::Str(s) => s.share(),
-                TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), self.alloc),
+                TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), alloc),
                 _ => {
                     self.pos = saved;
                     return Ok(None);
@@ -2349,7 +2369,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             list_bare_words: !self.flags.bare_path_mode,
             in_list: true,
         };
-        let mut rows = AVec::new_in(self.alloc);
+        let mut rows = Scoped::new(Vec::new(), alloc);
         self.with_flags(elem_flags, |p| {
             loop {
                 p.skip_newlines();
@@ -2366,7 +2386,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     return Err(p.err(p.cur_span(), "expected `[` for table row"));
                 }
                 let row_open = p.bump().unwrap().span;
-                let mut row = AVec::new_in(p.alloc);
+                let mut row = Scoped::new(Vec::new(), alloc);
                 loop {
                     p.skip_newlines();
                     if matches!(p.peek(), Some(Token { kind: TokKind::RBracket, .. })) {
@@ -2402,7 +2422,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
     }
 
     /// Parse `{|x, y| ... }` closure, `{a: 1, b: 2}` record, or `{ ... }` block.
-    fn parse_brace_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_brace_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let open = self.bump().unwrap().span; // `{`
         self.nested(open, |p| {
             p.skip_newlines();
@@ -2411,7 +2431,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             if matches!(p.peek(), Some(Token { kind: TokKind::RBrace, .. })) {
                 let close = p.bump().unwrap().span;
                 return Ok(Expr {
-                    kind: ExprKind::Record(AVec::new_in(p.alloc)),
+                    kind: ExprKind::Record(Scoped::new(Vec::new(), alloc)),
                     span: open.merge(close),
                 });
             }
@@ -2419,7 +2439,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             // Closure: `{|x, y| body }` or `{|| body }`
             if matches!(p.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
                 p.pos += 1; // opening `|`
-                let mut params = AVec::new_in(p.alloc);
+                let mut params = Scoped::new(Vec::new(), alloc);
                 loop {
                     if matches!(p.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
                         p.pos += 1; // closing `|`
@@ -2448,7 +2468,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 return Ok(Expr {
                     kind: ExprKind::Closure {
                         params,
-                        body: Rc::new_in(body, p.alloc),
+                        body: Rc::new_in(body, alloc),
                     },
                     span: open.merge(close),
                 });
@@ -2464,7 +2484,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             );
 
             if is_record {
-                let mut entries = AVec::new_in(p.alloc);
+                let mut entries = Scoped::new(Vec::new(), alloc);
                 p.with_flags(ParseFlags::DEFAULT, |p| {
                     loop {
                         p.skip_newlines();
@@ -2484,7 +2504,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         };
                         let key = match &key_tok.kind {
                             TokKind::Ident(s) | TokKind::Str(s) => s.share(),
-                            TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), p.alloc),
+                            TokKind::Kw(kw) => Rc::from_str_in(kw.as_str(), alloc),
                             _ => return Err(p.err(key_tok.span, "expected record key")),
                         };
                         p.pos += 1;
@@ -2520,7 +2540,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })
     }
 
-    fn parse_if(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_if(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `if`
         self.nested(start, |p| {
             let cond = p.with_flags(
@@ -2543,7 +2563,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     Expr { kind: ExprKind::Block(blk), span: bspan }
                 };
                 end = eb.span;
-                Some(Box::new_in(eb, p.alloc))
+                Some(Scoped::new(Box::new(eb), alloc))
             } else {
                 p.pos = saved;
                 None
@@ -2551,7 +2571,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
             Ok(Expr {
                 kind: ExprKind::If {
-                    cond: Box::new_in(cond, p.alloc),
+                    cond: Scoped::new(Box::new(cond), alloc),
                     then_block,
                     else_branch,
                 },
@@ -2560,7 +2580,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })
     }
 
-    fn parse_match(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_match(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `match`
         self.nested(start, |p| {
             let scrutinee = p.with_flags(
@@ -2568,7 +2588,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 |p| p.parse_stage(),
             )?;
             let open = p.expect_lbrace("expected `{` to start `match` arms")?;
-            let mut arms = AVec::new_in(p.alloc);
+            let mut arms = Scoped::new(Vec::new(), alloc);
 
             loop {
                 p.skip_newlines();
@@ -2610,7 +2630,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
             let close = p.expect_rbrace()?;
             Ok(Expr {
                 kind: ExprKind::Match {
-                    scrutinee: Box::new_in(scrutinee, p.alloc),
+                    scrutinee: Scoped::new(Box::new(scrutinee), alloc),
                     arms,
                 },
                 span: start.merge(close),
@@ -2618,12 +2638,12 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         })
     }
 
-    fn parse_pattern(&mut self) -> Result<Pattern<'a>, ShellError<'a>> {
+    fn parse_pattern(&mut self) -> Result<Pattern<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let first = self.parse_pattern_atom()?;
         if !matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
             return Ok(first);
         }
-        let mut pats = AVec::new_in(self.alloc);
+        let mut pats = Scoped::new(Vec::new(), alloc);
         pats.push(first);
         while matches!(self.peek(), Some(Token { kind: TokKind::Pipe, .. })) {
             self.pos += 1;
@@ -2635,7 +2655,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         Ok(Pattern::Or(pats))
     }
 
-    fn parse_pattern_atom(&mut self) -> Result<Pattern<'a>, ShellError<'a>> {
+    fn parse_pattern_atom(&mut self) -> Result<Pattern<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected pattern in `match` arm"));
         };
@@ -2706,7 +2726,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn finish_int_pattern(&mut self, start: i64, start_span: Span) -> Result<Pattern<'a>, ShellError<'a>> {
+    fn finish_int_pattern(&mut self, start: i64, start_span: Span) -> Result<Pattern<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         if matches!(self.peek(), Some(Token { kind: TokKind::DotDot | TokKind::DotDotLt, .. })) {
             let op = self.bump().unwrap();
             let inclusive = matches!(op.kind, TokKind::DotDot);
@@ -2720,7 +2742,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn parse_signed_int_pattern(&mut self) -> Result<i64, ShellError<'a>> {
+    fn parse_signed_int_pattern(&mut self) -> Result<i64, ShellError<'a>> using alloc: Alloc<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.err(self.cur_span(), "expected integer range bound in pattern"));
         };
@@ -2741,7 +2763,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         }
     }
 
-    fn parse_try(&mut self) -> Result<Expr<'a>, ShellError<'a>> {
+    fn parse_try(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.bump().unwrap().span; // `try`
         self.nested(start, |p| {
             let try_block = p.parse_braced_block("expected `{` after `try`")?;

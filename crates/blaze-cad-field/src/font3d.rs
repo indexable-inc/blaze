@@ -11,7 +11,6 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::Planted;
-use blaze_own::{AVec, Vec};
 use blaze_units::{Angle, Length};
 
 use crate::error::{CadError, NodeKind, Value, positive};
@@ -427,7 +426,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let x_offset = if o.center { -0.5 * total_w_m + 0.5 * s_m } else { 0.5 * s_m };
         let y_offset = if o.center { -0.5 * inner_h } else { 0.5 * s_m };
 
-        let mut pieces: AVec<'a, Solid<Exact>> = Vec::with_capacity_in(stroke_count, self.alloc());
+        let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(stroke_count) };
         let mut cursor_x = x_offset;
 
         for ch in o.text.chars() {
@@ -468,7 +467,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     let shift = Placement::shift(Length::m(mx), Length::m(my), Length::ZERO);
                     self.place(bar, shift.then_after(&rot))?
                 };
-                pieces.push(piece);
+                with alloc = self.alloc() { pieces.push(piece) };
             }
             cursor_x += advance_m;
         }

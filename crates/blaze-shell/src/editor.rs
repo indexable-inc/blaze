@@ -5382,8 +5382,7 @@ fn collect_value_path_completions(
                 is_container,
             ),
             other => {
-                let mut s = blaze_own::AString::new_in(Alloc::global());
-                let _ = other.format_cell(&mut s);
+                let s = other.to_display_string(Alloc::global());
                 let mut preview = s.as_str().to_owned();
                 if preview.chars().count() > 52 {
                     let cut = preview.char_indices().nth(51).map(|(i, _)| i).unwrap_or(preview.len());
@@ -5638,8 +5637,7 @@ fn format_preview_scalar(v: &Value<'_>, max_chars: usize) -> String {
         }
         Value::Table(t) => format!("table[{} × {}]", t.nrows(), t.ncols()),
         other => {
-            let mut s = blaze_own::AString::new_in(Alloc::global());
-            let _ = other.format_cell(&mut s);
+            let s = other.to_display_string(Alloc::global());
             let single_line = s.as_str().replace('\n', " ↵ ");
             truncate_preview_str(&single_line, max_chars)
         }

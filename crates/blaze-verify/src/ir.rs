@@ -1,5 +1,5 @@
 //! Flat-arena verification IR (`Expr`, `Pred`, `Stmt`, `FnContract`) with zero stored
-//! allocators (`UnmanagedVec` + `BrandedAlloc<'id, Alloc<'_>>` + `DropWith`).
+//! allocators (`CompactVec` + `BrandedAlloc<'id, Alloc<'_>>` + `DropWith`).
 //!
 //! Every node handle ([`VarId`], [`FuncSymId`], [`ExprId`], [`PredId`], [`StmtId`]) is a dense
 //! typed `u32` index (Rule 73). Arithmetic constants and evaluation use `i128` internally so
@@ -8,9 +8,10 @@
 
 #![blaze::sans_io]
 
-use core::fmt;
+use core::{fmt, marker::PhantomData};
 
-use blaze_own::{Alloc, BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith};
 
 /// Dense typed variable identifier inside a [`VerifyIr`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -398,22 +399,23 @@ pub struct ModelBinding {
     pub value: i128,
 }
 
-/// Concrete counterexample model with zero stored allocators (`UnmanagedVec` + `DropWith`).
+/// Concrete counterexample model with zero stored allocators (`CompactVec` + `DropWith`).
 pub struct Model<'id> {
-    bindings: UnmanagedVec<'id, ModelBinding>,
+    _brand: PhantomData<Brand<'id>>,
+    bindings: CompactVec<ModelBinding>,
 }
 
 impl<'id> Model<'id> {
     /// Creates an empty model.
     #[inline]
     pub const fn empty() -> Model<'id> {
-        Model { bindings: UnmanagedVec::new() }
+        Model { _brand: PhantomData, bindings: CompactVec::new() }
     }
 
     /// Creates a model from pre-built bindings.
     #[inline]
-    pub(crate) fn from_bindings(bindings: UnmanagedVec<'id, ModelBinding>) -> Model<'id> {
-        Model { bindings }
+    pub(crate) fn from_bindings(bindings: CompactVec<ModelBinding>) -> Model<'id> {
+        Model { _brand: PhantomData, bindings }
     }
 
     /// Returns all concrete bindings in deterministic sorted order.
@@ -458,7 +460,7 @@ impl<'id> Model<'id> {
     /// Releases the model's backing allocation explicitly.
     #[inline]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.bindings.free(alloc);
+        self.bindings.drop_with(*alloc.alloc());
     }
 }
 
@@ -480,13 +482,14 @@ impl fmt::Debug for Model<'_> {
 /// Stores **zero allocators**: every mutating method takes `&BrandedAlloc<'id, Alloc<'_>>`,
 /// and teardown runs through [`DropWith`] / [`VerifyIr::free`].
 pub struct VerifyIr<'id> {
-    vars: UnmanagedVec<'id, VarInfo>,
-    funcs: UnmanagedVec<'id, FuncSymInfo>,
-    names: UnmanagedVec<'id, u8>,
-    exprs: UnmanagedVec<'id, Expr>,
-    preds: UnmanagedVec<'id, Pred>,
-    stmts: UnmanagedVec<'id, Stmt>,
-    stmt_items: UnmanagedVec<'id, StmtId>,
+    _brand: PhantomData<Brand<'id>>,
+    vars: CompactVec<VarInfo>,
+    funcs: CompactVec<FuncSymInfo>,
+    names: CompactVec<u8>,
+    exprs: CompactVec<Expr>,
+    preds: CompactVec<Pred>,
+    stmts: CompactVec<Stmt>,
+    stmt_items: CompactVec<StmtId>,
     limits: VerifyLimits,
 }
 
@@ -495,13 +498,14 @@ impl<'id> VerifyIr<'id> {
     #[inline]
     pub const fn new(limits: VerifyLimits) -> VerifyIr<'id> {
         VerifyIr {
-            vars: UnmanagedVec::new(),
-            funcs: UnmanagedVec::new(),
-            names: UnmanagedVec::new(),
-            exprs: UnmanagedVec::new(),
-            preds: UnmanagedVec::new(),
-            stmts: UnmanagedVec::new(),
-            stmt_items: UnmanagedVec::new(),
+            _brand: PhantomData,
+            vars: CompactVec::new(),
+            funcs: CompactVec::new(),
+            names: CompactVec::new(),
+            exprs: CompactVec::new(),
+            preds: CompactVec::new(),
+            stmts: CompactVec::new(),
+            stmt_items: CompactVec::new(),
             limits,
         }
     }
@@ -514,13 +518,13 @@ impl<'id> VerifyIr<'id> {
 
     /// Releases all arena buffers into `alloc`.
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.vars.free(alloc);
-        self.funcs.free(alloc);
-        self.names.free(alloc);
-        self.exprs.free(alloc);
-        self.preds.free(alloc);
-        self.stmts.free(alloc);
-        self.stmt_items.free(alloc);
+        self.vars.drop_with(*alloc.alloc());
+        self.funcs.drop_with(*alloc.alloc());
+        self.names.drop_with(*alloc.alloc());
+        self.exprs.drop_with(*alloc.alloc());
+        self.preds.drop_with(*alloc.alloc());
+        self.stmts.drop_with(*alloc.alloc());
+        self.stmt_items.drop_with(*alloc.alloc());
     }
 
     /// Number of declared variables.
@@ -575,7 +579,8 @@ impl<'id> VerifyIr<'id> {
         let len = u16::try_from(bytes.len())
             .map_err(|_| VerifyError::NameTooLong { len: bytes.len() })?;
         let offset = u32::try_from(self.names.len()).map_err(|_| VerifyError::AllocFailure)?;
-        self.names.try_extend_from_slice(alloc, bytes).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.names.try_extend_from_slice(bytes) }
+            .map_err(|_| VerifyError::AllocFailure)?;
         Ok((offset, len))
     }
 
@@ -627,32 +632,24 @@ impl<'id> VerifyIr<'id> {
         let total_len = base_len + suffix_bytes.len() + idx_len;
         let name_len = u16::try_from(total_len)
             .map_err(|_| VerifyError::NameTooLong { len: total_len })?;
-        self.names.try_reserve(alloc, total_len).map_err(|_| VerifyError::AllocFailure)?;
-        let mut i = 0;
-        while i < base_len {
-            let b = self.names.as_slice()[base_start + i];
-            self.names.try_push(alloc, b).map_err(|_| VerifyError::AllocFailure)?;
-            i += 1;
-        }
-        self.names
-            .try_extend_from_slice(alloc, suffix_bytes)
-            .map_err(|_| VerifyError::AllocFailure)?;
-        self.names
-            .try_extend_from_slice(alloc, &idx_buf[..idx_len])
-            .map_err(|_| VerifyError::AllocFailure)?;
-
         let id = VarId(count);
-        self.vars
-            .try_push(
-                alloc,
-                VarInfo {
-                    name_offset: offset,
-                    name_len,
-                    sort: info.sort,
-                    synthetic: true,
-                },
-            )
-            .map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() {
+            self.vars.try_reserve(1).map_err(|_| VerifyError::AllocFailure)?;
+            self.names.try_reserve(total_len).map_err(|_| VerifyError::AllocFailure)?;
+            for i in 0..base_len {
+                let b = self.names.as_slice()[base_start + i];
+                self.names.try_push(b).map_err(|_| VerifyError::AllocFailure)?;
+            }
+            self.names.try_extend_from_slice(suffix_bytes).map_err(|_| VerifyError::AllocFailure)?;
+            self.names.try_extend_from_slice(&idx_buf[..idx_len])
+                .map_err(|_| VerifyError::AllocFailure)?;
+            self.vars.try_push(VarInfo {
+                name_offset: offset,
+                name_len,
+                sort: info.sort,
+                synthetic: true,
+            }).map_err(|_| VerifyError::AllocFailure)?;
+        }
         Ok(id)
     }
 
@@ -669,8 +666,9 @@ impl<'id> VerifyIr<'id> {
         }
         let (name_offset, name_len) = self.intern_name(name, alloc)?;
         let id = VarId(count);
-        self.vars
-            .try_push(alloc, VarInfo { name_offset, name_len, sort, synthetic })
+        with alloc = *alloc.alloc() {
+            self.vars.try_push(VarInfo { name_offset, name_len, sort, synthetic })
+        }
             .map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
@@ -685,8 +683,9 @@ impl<'id> VerifyIr<'id> {
         let count = self.func_count();
         let (name_offset, name_len) = self.intern_name(name, alloc)?;
         let id = FuncSymId(count);
-        self.funcs
-            .try_push(alloc, FuncSymInfo { name_offset, name_len, arity })
+        with alloc = *alloc.alloc() {
+            self.funcs.try_push(FuncSymInfo { name_offset, name_len, arity })
+        }
             .map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
@@ -793,7 +792,8 @@ impl<'id> VerifyIr<'id> {
     ) -> Result<ExprId, VerifyError> {
         self.check_node_cap()?;
         let id = ExprId(self.expr_count());
-        self.exprs.try_push(alloc, node).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.exprs.try_push(node) }
+            .map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
 
@@ -912,7 +912,8 @@ impl<'id> VerifyIr<'id> {
     ) -> Result<PredId, VerifyError> {
         self.check_node_cap()?;
         let id = PredId(self.pred_count());
-        self.preds.try_push(alloc, node).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.preds.try_push(node) }
+            .map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
 
@@ -1071,7 +1072,8 @@ impl<'id> VerifyIr<'id> {
     ) -> Result<StmtId, VerifyError> {
         self.check_node_cap()?;
         let id = StmtId(self.stmt_count());
-        self.stmts.try_push(alloc, node).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.stmts.try_push(node) }
+            .map_err(|_| VerifyError::AllocFailure)?;
         Ok(id)
     }
 
@@ -1089,8 +1091,7 @@ impl<'id> VerifyIr<'id> {
         }
         let start = u32::try_from(self.stmt_items.len()).map_err(|_| VerifyError::AllocFailure)?;
         let len = u32::try_from(stmts.len()).map_err(|_| VerifyError::AllocFailure)?;
-        self.stmt_items
-            .try_extend_from_slice(alloc, stmts)
+        with alloc = *alloc.alloc() { self.stmt_items.try_extend_from_slice(stmts) }
             .map_err(|_| VerifyError::AllocFailure)?;
         self.push_stmt(Stmt::Seq { start, len }, alloc)
     }

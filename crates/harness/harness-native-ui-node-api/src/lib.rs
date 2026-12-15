@@ -1,5 +1,5 @@
 //! Geometry and draw order shared by layout, drawing and hit testing. Component names stay stable across the host and module images.
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use harness_native_flecs::prelude::*;
 
 /// Where a node was drawn last frame (view points) and its opacity: the hit-test truth.
@@ -127,8 +127,8 @@ hyperion_api_layouts::api_layouts! {
 /// The Node children of `e` in layout and paint order: flecs's own order when `e` carries `OrderedChildren`, else creation
 /// order (entity id), which is the order a script declares them in.
 #[must_use]
-pub fn children_in<'a, 'b>(e: EntityView<'a>, alloc: Alloc<'b>) -> AVec<'b, EntityView<'a>> {
-    let mut kids = AVec::new_in(alloc);
+pub fn children_in<'a>(e: EntityView<'a>) -> CapVec<EntityView<'a>> using alloc: Alloc<'_> {
+    let mut kids = CapVec::new();
     e.each_child(|c| {
         if c.has(Node::id()) {
             kids.push(c);

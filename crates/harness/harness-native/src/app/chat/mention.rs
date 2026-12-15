@@ -25,6 +25,7 @@
 use super::*;
 use harness_native_ui_inline::files;
 use harness_native_ui_view::menu::{self as vmenu, Nav};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::String as CapString};
 use blaze_text::{Writes, text_in};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -276,11 +277,22 @@ pub(in crate::app) struct Mention {
     nav: Nav,
     shut: Option<usize>,
     /// Each place previewed while the menu is open, by its path as offered, read once (cleared when it closes).
-    previews: HashMap<String, Preview>,
+    previews: Option<LinearGuard<PreviewCache, fn(PreviewCache)>>,
+}
+
+// One allocator for every cached preview. Closing the menu and dropping the chat
+// both discharge the guard before discarding any of the preview owners.
+type PreviewCache = (HashMap<String, Preview>, Alloc<'static>);
+
+fn drop_previews((previews, alloc): PreviewCache) {
+    for preview in previews.into_values() {
+        if let Preview::Peeked(value) = preview {
+            value.drop_with(alloc);
+        }
+    }
 }
 
 /// What the preview shows of a place: a picture and its size in pixels, or what chat/peek.rs reads of it.
-#[derive(Clone)]
 enum Preview {
     Image { path: String, w: u32, h: u32 },
     Peeked(super::peek::Peeked),
@@ -317,14 +329,14 @@ pub(super) fn image_size(path: &str) -> Option<(u32, u32)> {
 
 /// Read what the preview shows of `path` (absolute): a picture's size, else a file's first `lines` lines with each cut
 /// to `cols` characters (the box cuts the rest; code never wraps), else a folder's first `entries`.
-fn read_preview(path: &str, lines: usize, cols: usize, entries: usize, alloc: blaze_own::Alloc<'static>) -> Preview {
+fn read_preview(path: &str, lines: usize, cols: usize, entries: usize) -> Preview using alloc: Alloc<'_> {
     if let Some((w, h)) = image_size(path).filter(|(w, h)| *w > 0 && *h > 0) {
         return Preview::Image { path: path.to_owned(), w, h };
     }
-    match super::peek::peek_place(path, lines, entries, alloc) {
+    match super::peek::peek_place(path, lines, entries) {
         super::peek::Peeked::Text(t) => {
             // Each line with its tabs as four spaces, cut to `cols` characters.
-            let mut cut = blaze_own::AString::with_capacity_in(t.len(), alloc);
+            let mut cut = CapString::with_capacity(t.len());
             for (i, l) in t.lines().enumerate() {
                 if i > 0 {
                     cut.push('\n');
@@ -333,6 +345,7 @@ fn read_preview(path: &str, lines: usize, cols: usize, entries: usize, alloc: bl
                     cut.push(c);
                 }
             }
+            t.drop_with(alloc);
             Preview::Peeked(super::peek::Peeked::Text(cut))
         }
         other => Preview::Peeked(other),
@@ -344,7 +357,7 @@ impl Mention {
     fn update(&mut self, d: &Draft, dir: &str, home: &str, wake: &crate::app::Wake) -> bool {
         let Some((start, q)) = token(d) else {
             (self.key, self.shut) = (None, None);
-            self.previews.clear();
+            self.previews = None;
             return false;
         };
         if self.shut.is_some_and(|s| s != start) {
@@ -475,13 +488,17 @@ impl App {
                 // As many as fit under the path: more would push the box's words up over it.
                 let fit = |h: f32| (look.image_h / h.max(1.0)).floor().max(1.0) as usize;
                 let (lines, cols, entries) = (fit(look.line), look.cols as usize, fit(look.entry));
-                Some(m.previews.entry(p.path.clone()).or_insert_with(|| read_preview(real, lines, cols, entries, self.alloc)).clone())
+                let cache = m.previews.get_or_insert_with(|| LinearGuard::new((HashMap::new(), self.alloc), drop_previews as fn(PreviewCache)));
+                let alloc = cache.1;
+                Some(&*cache.0.entry(p.path.clone()).or_insert_with(|| {
+                    with alloc = alloc { read_preview(real, lines, cols, entries) }
+                }))
             }
             _ => None,
         };
         let (box_w, box_h) = (look.image_w, look.image_h);
         let head = p.map(|_| ("head", "hn.ChatMentionHead", None));
-        let body = preview.as_ref().map(|pv| match pv {
+        let body = preview.map(|pv| match pv {
             Preview::Image { .. } => ("image", "hn.ChatMentionImage", Some(pv)),
             Preview::Peeked(Peeked::Text(_)) => ("code", "hn.ChatMentionCode", Some(pv)),
             Preview::Peeked(Peeked::Note(_)) => ("why", "hn.PeekMeta", Some(pv)),

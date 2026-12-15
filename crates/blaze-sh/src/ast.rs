@@ -1,13 +1,15 @@
 //! Abstract syntax tree for `blaze-sh` (`bstd::sh`).
 
-use blaze_own::{ARc, AString, AVec};
+use blaze_own::cap::{Box, String, Vec};
+use blaze_own::ARc;
 
+use crate::Scoped;
 use crate::span::Span;
 
 /// A sequence of statements separated by `;` or newlines.
 #[derive(Clone, Debug)]
 pub struct Block<'a> {
-    pub stmts: AVec<'a, Stmt<'a>>,
+    pub stmts: Scoped<'a, Vec<Stmt<'a>>>,
     pub span: Span,
 }
 
@@ -31,7 +33,7 @@ pub enum Stmt<'a> {
     /// `def name [params...] { body }`.
     Def {
         name: ARc<'a, str>,
-        params: AVec<'a, ParamDef<'a>>,
+        params: Scoped<'a, Vec<ParamDef<'a>>>,
         body: ARc<'a, Block<'a>>,
         span: Span,
     },
@@ -73,7 +75,7 @@ pub enum Stmt<'a> {
 #[derive(Clone, Debug)]
 pub struct AssignTarget<'a> {
     pub var: ARc<'a, str>,
-    pub path: AVec<'a, PathStep<'a>>,
+    pub path: Scoped<'a, Vec<PathStep<'a>>>,
     pub span: Span,
 }
 
@@ -165,15 +167,15 @@ pub enum ExprKind<'a> {
     String(ARc<'a, str>),
     Size(i64),
     Duration(i64),
-    Interpolated(AVec<'a, InterpPart<'a>>),
-    List(AVec<'a, Expr<'a>>),
-    Record(AVec<'a, (ARc<'a, str>, Expr<'a>)>),
+    Interpolated(Scoped<'a, Vec<InterpPart<'a>>>),
+    List(Scoped<'a, Vec<Expr<'a>>>),
+    Record(Scoped<'a, Vec<(ARc<'a, str>, Expr<'a>)>>),
     Table {
-        headers: AVec<'a, ARc<'a, str>>,
-        rows: AVec<'a, AVec<'a, Expr<'a>>>,
+        headers: Scoped<'a, Vec<ARc<'a, str>>>,
+        rows: Scoped<'a, Vec<Scoped<'a, Vec<Expr<'a>>>>>,
     },
     Closure {
-        params: AVec<'a, ARc<'a, str>>,
+        params: Scoped<'a, Vec<ARc<'a, str>>>,
         body: ARc<'a, Block<'a>>,
     },
     /// `$x` or `$in` or `$env` or `$it`.
@@ -184,55 +186,55 @@ pub enum ExprKind<'a> {
     DotSubject,
     /// Cell-path projection: `base.field.0?.sub`.
     CellPath {
-        base: blaze_own::ABox<'a, Expr<'a>>,
-        steps: AVec<'a, PathStep<'a>>,
+        base: Scoped<'a, Box<Expr<'a>>>,
+        steps: Scoped<'a, Vec<PathStep<'a>>>,
     },
     /// `base[]`: flatten one level and skip nulls (`Value::Nothing`).
     Flatten {
-        base: blaze_own::ABox<'a, Expr<'a>>,
+        base: Scoped<'a, Box<Expr<'a>>>,
     },
     /// `base[idx]` / `base[-1]` / `base[a..b]` / `base["key"]`: index, negative index, or slice.
     IndexSlice {
-        base: blaze_own::ABox<'a, Expr<'a>>,
-        index: blaze_own::ABox<'a, Expr<'a>>,
+        base: Scoped<'a, Box<Expr<'a>>>,
+        index: Scoped<'a, Box<Expr<'a>>>,
     },
     /// `base[source == null]`: inline row/item predicate filter.
     Filter {
-        base: blaze_own::ABox<'a, Expr<'a>>,
-        pred: blaze_own::ABox<'a, Expr<'a>>,
+        base: Scoped<'a, Box<Expr<'a>>>,
+        pred: Scoped<'a, Box<Expr<'a>>>,
     },
     /// `base.{name, ver: .version}`: inline record/table column projection & reshaping.
     Project {
-        base: blaze_own::ABox<'a, Expr<'a>>,
-        fields: AVec<'a, (ARc<'a, str>, Option<Expr<'a>>)>,
+        base: Scoped<'a, Box<Expr<'a>>>,
+        fields: Scoped<'a, Vec<(ARc<'a, str>, Option<Expr<'a>>)>>,
     },
     /// Bare cell-path literal (e.g. `size` inside `where size > 1mb` or `$.a.b`).
-    BarePath(AVec<'a, PathStep<'a>>),
+    BarePath(Scoped<'a, Vec<PathStep<'a>>>),
     Unary {
         op: UnaryOp,
-        expr: blaze_own::ABox<'a, Expr<'a>>,
+        expr: Scoped<'a, Box<Expr<'a>>>,
     },
     Binary {
         op: BinaryOp,
-        left: blaze_own::ABox<'a, Expr<'a>>,
-        right: blaze_own::ABox<'a, Expr<'a>>,
+        left: Scoped<'a, Box<Expr<'a>>>,
+        right: Scoped<'a, Box<Expr<'a>>>,
     },
     Range {
-        start: Option<blaze_own::ABox<'a, Expr<'a>>>,
-        step: Option<blaze_own::ABox<'a, Expr<'a>>>,
-        end: Option<blaze_own::ABox<'a, Expr<'a>>>,
+        start: Option<Scoped<'a, Box<Expr<'a>>>>,
+        step: Option<Scoped<'a, Box<Expr<'a>>>>,
+        end: Option<Scoped<'a, Box<Expr<'a>>>>,
         inclusive: bool,
     },
-    Pipeline(AVec<'a, Expr<'a>>),
+    Pipeline(Scoped<'a, Vec<Expr<'a>>>),
     Call(CallExpr<'a>),
     If {
-        cond: blaze_own::ABox<'a, Expr<'a>>,
+        cond: Scoped<'a, Box<Expr<'a>>>,
         then_block: Block<'a>,
-        else_branch: Option<blaze_own::ABox<'a, Expr<'a>>>,
+        else_branch: Option<Scoped<'a, Box<Expr<'a>>>>,
     },
     Match {
-        scrutinee: blaze_own::ABox<'a, Expr<'a>>,
-        arms: AVec<'a, MatchArm<'a>>,
+        scrutinee: Scoped<'a, Box<Expr<'a>>>,
+        arms: Scoped<'a, Vec<MatchArm<'a>>>,
     },
     Try {
         try_block: Block<'a>,
@@ -242,7 +244,7 @@ pub enum ExprKind<'a> {
     Block(Block<'a>),
     /// `rust { ... }` or `:rs ...` live blaze REPL cell.
     RustCell {
-        code: AString<'a>,
+        code: Scoped<'a, String>,
     },
 }
 
@@ -304,7 +306,7 @@ pub struct CallExpr<'a> {
     pub head_span: Span,
     /// `^cmd` forces external program dispatch even if a builtin or `def` shares the name.
     pub forced_external: bool,
-    pub args: AVec<'a, CallArg<'a>>,
+    pub args: Scoped<'a, Vec<CallArg<'a>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -336,5 +338,5 @@ pub enum Pattern<'a> {
         end: i64,
         inclusive: bool,
     },
-    Or(AVec<'a, Pattern<'a>>),
+    Or(Scoped<'a, Vec<Pattern<'a>>>),
 }

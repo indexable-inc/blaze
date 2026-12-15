@@ -9,7 +9,7 @@
 //! reads the same. With a width, the lines of the box wrap at words; a command never wraps,
 //! so it pastes whole.
 
-use blaze_data::{ToValue, Value};
+use blaze_data::ToValue;
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
 use blaze_own::{AString, Alloc};
 
@@ -103,7 +103,7 @@ pub fn json<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
 /// `{"reason":"blaze-report","report":{...}}`.
 pub fn json_message<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
     let message = crate::data::map_of(
-        [("reason", Value::Text(AString::from_str_in("blaze-report", alloc))), ("report", report.to_value(alloc))],
+        [("reason", "blaze-report".to_value(alloc)), ("report", report.to_value(alloc))],
         alloc,
     );
     match blaze_json::to_string_in(&message, JSON, alloc) {

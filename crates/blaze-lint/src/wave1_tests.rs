@@ -1,5 +1,5 @@
 use blaze_lint_defs::{Level, LintId, LintSet, group};
-use blaze_own::AVec;
+use blaze_own::{DropWith, LinearGuard, cap::Vec};
 
 use crate::wave1::Stream;
 use crate::{
@@ -14,7 +14,7 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     let active = ActiveLintMask::from_set(&LintSet::of(&[id]));
     assert!(!active.is_empty(), "{name}");
     let alloc = blaze_own::testing::heap().alloc();
-    let mut syntax = AVec::new_in(alloc);
+    let mut syntax = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut findings = Findings::new_in(alloc);
     for (text, expected) in core::iter::once((positive, 1))
         .chain(negative.iter().map(|&text| (text, 0)))
@@ -23,7 +23,7 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
         let unit = Unit { text, holes: &[], scope: FILE };
         lint_with_wave1(&RuleSet::only(&[]), &unit, Wave1Options { active }, alloc,
             &mut findings, &mut syntax).unwrap();
-        assert_eq!(syntax.len(), expected, "{name} on {text:?}: {syntax:?}");
+        assert_eq!(syntax.len(), expected, "{name} on {text:?}: {:?}", syntax.as_slice());
         for finding in &syntax[..] {
             assert_eq!(finding.lint, id);
             assert!(!finding.range.of(text).is_empty());
@@ -144,18 +144,19 @@ fn all_lints_share_the_walk() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut scratch = Scratch::new_in(alloc);
     let mut findings = Findings::new_in(alloc);
-    let mut syntax = AVec::new_in(alloc);
+    let mut syntax = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let text = "fn Child() {} fn demo() { while true { todo!(); } println!(\"{}\", x.to_string()); }";
     let holes = [Span::new(0, "fn Child() {}".len() as u32)];
     let unit = Unit { text, holes: &holes, scope: FILE };
     let variants = Variants::new_in(alloc);
-    let mut stream = Stream::new(ActiveLintMask::ALL, true, &mut syntax);
+    let mut stream = Stream::new(ActiveLintMask::ALL, true, &mut syntax, alloc);
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
     ).unwrap();
     assert!(done.tokens > 0);
     assert_eq!(done.walk_visits, done.tokens as usize + holes.len());
     assert!(stream.handlers > 0);
+    drop(stream);
     assert_eq!(syntax.len(), 2);
     assert_eq!(syntax[0].lint, LintId::named("while_true"));
     assert_eq!(syntax[1].lint, LintId::named("clippy::to_string_in_format_args"));
@@ -167,16 +168,17 @@ fn empty_mask_runs_no_handlers() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut scratch = Scratch::new_in(alloc);
     let mut findings = Findings::new_in(alloc);
-    let mut syntax = AVec::new_in(alloc);
+    let mut syntax = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let unit = Unit { text: "fn F() { while true { todo!(); } }", holes: &[], scope: FILE };
     let variants = Variants::new_in(alloc);
-    let mut stream = Stream::new(ActiveLintMask::EMPTY, true, &mut syntax);
+    let mut stream = Stream::new(ActiveLintMask::EMPTY, true, &mut syntax, alloc);
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
     ).unwrap();
     assert_eq!(done.walk_visits, done.tokens as usize);
     assert!(done.tokens > 0);
     assert_eq!(stream.handlers, 0);
+    drop(stream);
     assert!(syntax.is_empty());
     assert!(findings.list.iter().any(|f| f.template.rule() == Rule::LeftUndone));
 }

@@ -1,12 +1,13 @@
 //! Generic [`TextBuffer`] trait and UTF-8 / line / word / delimiter navigation primitives.
 
-use blaze_own::{AString, Alloc, String as OwnString};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 use crate::Span;
 
 /// Minimal text container interface operated on by [`crate::VimMachine`].
 ///
-/// Any host text representation (an `AString`, another crate's string, rope snapshot, or
+/// Any host text representation (a `String`, another crate's string, rope snapshot, or
 /// shell editor buffer) can implement these two methods and immediately gain full Vim editing.
 pub trait TextBuffer {
     /// Current UTF-8 contents of the buffer.
@@ -17,35 +18,67 @@ pub trait TextBuffer {
 }
 
 /// Allocator-explicit owned UTF-8 buffer for `no_std` callers and tests.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnedBuf<'a>(pub AString<'a>);
+pub struct OwnedBuf<'a> {
+    storage: LinearGuard<(String, Alloc<'a>), for<'b> fn((String, Alloc<'b>))>,
+}
+
+impl Clone for OwnedBuf<'_> {
+    fn clone(&self) -> Self {
+        Self::from_str_in(self.as_str(), self.storage.1)
+    }
+}
+
+impl core::fmt::Debug for OwnedBuf<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("OwnedBuf").field(&self.as_str()).finish()
+    }
+}
+
+impl PartialEq for OwnedBuf<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for OwnedBuf<'_> {}
 
 impl<'a> OwnedBuf<'a> {
     pub fn from_str_in(s: &str, alloc: Alloc<'a>) -> Self {
-        Self(OwnString::from_str_in(s, alloc))
+        let text = with alloc = alloc { String::from_str(s) };
+        fn release(#[blaze::consumes] (text, alloc): (String, Alloc<'_>)) {
+            text.drop_with(alloc);
+        }
+        let release: for<'b> fn((String, Alloc<'b>)) = release;
+        Self { storage: LinearGuard::new((text, alloc), release) }
     }
 
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.storage.0.as_str()
     }
 }
 
 impl TextBuffer for OwnedBuf<'_> {
     #[inline]
     fn text(&self) -> &str {
-        self.0.as_str()
+        self.storage.0.as_str()
     }
 
     fn replace_range(&mut self, start: usize, end: usize, insert: &str) {
-        let s = clamp_boundary(self.0.as_str(), start);
-        let e = clamp_boundary(self.0.as_str(), end).max(s);
-        let alloc = *self.0.allocator();
-        let old = self.0.as_str();
-        let mut next = OwnString::with_capacity_in(old.len() - (e - s) + insert.len(), alloc);
-        next.push_str(&old[..s]);
-        next.push_str(insert);
-        next.push_str(&old[e..]);
-        self.0 = next;
+        let s = clamp_boundary(self.storage.0.as_str(), start);
+        let e = clamp_boundary(self.storage.0.as_str(), end).max(s);
+        with alloc = self.storage.1 {
+            if e == self.storage.0.len() {
+                self.storage.0.truncate(s);
+                self.storage.0.push_str(insert);
+                return;
+            }
+            let old = self.storage.0.as_str();
+            let mut next = String::with_capacity(old.len() - (e - s) + insert.len());
+            next.push_str(&old[..s]);
+            next.push_str(insert);
+            next.push_str(&old[e..]);
+            replace_linear(&mut self.storage.0, next).free();
+        }
     }
 }
 

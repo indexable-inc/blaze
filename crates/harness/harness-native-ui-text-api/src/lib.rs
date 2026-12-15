@@ -7,7 +7,7 @@
 #[cfg(test)]
 extern crate std;
 
-use blaze_own::{AString, Alloc};
+use blaze_own::{Alloc, cap::String as CapString};
 use blaze_text::{Put, Show, Writes};
 use harness_native_flecs::prelude::*;
 
@@ -168,8 +168,13 @@ impl<'a> FirstLine<'a> {
 
     /// The text as it is shown, in `alloc`.
     #[must_use]
-    pub fn text_in<'b>(self, alloc: Alloc<'b>) -> AString<'b> {
-        blaze_text::text_in(alloc, |out| out.show(&self))
+    pub fn text_in(self) -> CapString using alloc: Alloc<'_> {
+        let mut text = CapString::with_capacity(self.line.len() + if self.more { " …".len() } else { 0 });
+        text.push_str(self.line);
+        if self.more {
+            text.push_str(" …");
+        }
+        text
     }
 }
 
@@ -473,13 +478,18 @@ mod tests {
     #[test]
     fn one_line_never_breaks() {
         let alloc = blaze_own::testing::heap().alloc();
-        let shown = |text: &str| first_line(text).text_in(alloc);
-        assert!(shown("plain") == "plain");
+        let shown = |text: &str, expected: &str| {
+            let value = with alloc = alloc { first_line(text).text_in() };
+            let same = value.as_str() == expected;
+            blaze_own::DropWith::drop_with(value, alloc);
+            assert!(same);
+        };
+        shown("plain", "plain");
         assert!(first_line("plain").as_str() == Some("plain"), "a single line is borrowed");
-        assert!(shown("395: a\n396: b") == "395: a \u{2026}");
+        shown("395: a\n396: b", "395: a \u{2026}");
         assert!(first_line("395: a\n396: b").as_str().is_none(), "the ellipsis is added only when shown");
-        assert!(shown("\n\n  first  \n") == "  first");
-        assert!(shown("a\r\nb") == "a \u{2026}");
-        assert!(shown("\n") == "");
+        shown("\n\n  first  \n", "  first");
+        shown("a\r\nb", "a \u{2026}");
+        shown("\n", "");
     }
 }

@@ -4,17 +4,43 @@ use std::collections::BTreeMap;
 use std::string::String as StdString;
 use std::vec::Vec as StdVec;
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 use blaze_sim::{Broken, Config, check};
 
 use crate::{
     Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalMode, ExternalResult,
-    FileKind, FsOp, Machine, Nanos, ProcEntry, Request, RustEvalResult, ShellError, Span, Step,
+    FileKind, FsOp, Machine, Nanos, ProcEntry, Request, RustEvalResult, Scoped, ShellError, Span, Step,
     StreamChunk, SysSnapshot, Value, highlight, is_incomplete,
 };
 
 fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+#[test]
+fn nested_shell_owners_release_on_error_clone_and_cancellation() {
+    let counting = blaze_own::testing::Counting::new(alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let a = erased.handle();
+    {
+        let block = crate::parse("1 + 2 * 3", a).unwrap();
+        let mut copy = block.clone();
+        copy.stmts.clear();
+        assert_eq!(block.stmts.len(), 1);
+        assert!(crate::parse("let x = [1 2 3", a).is_err());
+        let err = ShellError::new(ErrorKind::User, Span::ZERO, "failed", a)
+            .with_help("first", a)
+            .with_help("second", a);
+        assert_eq!(err.help.as_ref().unwrap().as_str(), "second");
+
+        let mut machine = Machine::new("open hello.txt", EngineState::new("/work", &[], a));
+        assert!(matches!(machine.step(), Step::Need(_)));
+        let bytes = with alloc = a { Vec::from_slice(b"hello") };
+        machine.answer(Answer::FileBytes(Scoped::new(bytes, a)));
+        // Cancel before the next step consumes the buffered answer.
+    }
+    counting.assert_empty();
 }
 
 /// Scripted in-memory host for testing every sans-IO request without touching real OS IO.
@@ -75,18 +101,18 @@ impl FakeHost {
         }
     }
 
-    fn answer(&mut self, req: Request<'static>, a: Alloc<'static>) -> Answer<'static> {
+    fn answer(&mut self, req: Request<'static>) -> Answer<'static> using alloc: Alloc<'static> {
         match req {
             Request::ReadDir { path, show_hidden } => {
                 let p = path.as_str();
                 if let Some(entries) = self.dirs.get(p) {
-                    let mut out = AVec::new_in(a);
+                    let mut out = Scoped::new(Vec::new(), alloc);
                     for (name, kind, size) in entries {
                         if !show_hidden && name.starts_with('.') {
                             continue;
                         }
                         out.push(DirEntry {
-                            name: AString::from_str_in(name, a),
+                            name: Scoped::new(String::from_str(name), alloc),
                             kind: *kind,
                             analysis: None,
                             size: Bytes(*size),
@@ -96,14 +122,14 @@ impl FakeHost {
                     }
                     Answer::DirEntries(out)
                 } else {
-                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "directory not found", a))
+                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "directory not found", alloc))
                 }
             }
             Request::Stat { path } => {
                 let p = path.as_str();
                 if let Some(bytes) = self.files.get(p) {
                     Answer::Stat(DirEntry {
-                        name: AString::from_str_in(p, a),
+                        name: Scoped::new(String::from_str(p), alloc),
                         kind: FileKind::File,
                         analysis: None,
                         size: Bytes(bytes.len() as i64),
@@ -112,7 +138,7 @@ impl FakeHost {
                     })
                 } else if self.dirs.contains_key(p) {
                     Answer::Stat(DirEntry {
-                        name: AString::from_str_in(p, a),
+                        name: Scoped::new(String::from_str(p), alloc),
                         kind: FileKind::Dir,
                         analysis: None,
                         size: Bytes(0),
@@ -120,16 +146,14 @@ impl FakeHost {
                         readonly: false,
                     })
                 } else {
-                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "path not found", a))
+                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "path not found", alloc))
                 }
             }
             Request::ReadFile { path } => {
                 if let Some(bytes) = self.files.get(path.as_str()) {
-                    let mut out = AVec::with_capacity_in(bytes.len(), a);
-                    out.extend_from_slice(bytes);
-                    Answer::FileBytes(out)
+                    Answer::FileBytes(Scoped::new(Vec::from_slice(bytes), alloc))
                 } else {
-                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "file not found", a))
+                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "file not found", alloc))
                 }
             }
             Request::WriteFile { path, bytes, append } => {
@@ -162,7 +186,7 @@ impl FakeHost {
                                 ErrorKind::Io,
                                 Span::ZERO,
                                 "cannot remove missing path",
-                                a,
+                                alloc,
                             ));
                         }
                     }
@@ -174,7 +198,7 @@ impl FakeHost {
                                 ErrorKind::Io,
                                 Span::ZERO,
                                 "copy source missing",
-                                a,
+                                alloc,
                             ));
                         }
                     }
@@ -186,7 +210,7 @@ impl FakeHost {
                                 ErrorKind::Io,
                                 Span::ZERO,
                                 "move source missing",
-                                a,
+                                alloc,
                             ));
                         }
                     }
@@ -197,12 +221,12 @@ impl FakeHost {
                 if self.dirs.contains_key(path.as_str()) {
                     Answer::ChangedDir(path)
                 } else {
-                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "no such directory", a))
+                    Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, "no such directory", alloc))
                 }
             }
             Request::Which { name } => {
                 if name.as_str() == "git" {
-                    Answer::FoundPath(Some(AString::from_str_in("/usr/bin/git", a)))
+                    Answer::FoundPath(Some(Scoped::new(String::from_str("/usr/bin/git"), alloc)))
                 } else {
                     Answer::FoundPath(None)
                 }
@@ -213,21 +237,21 @@ impl FakeHost {
                 Answer::Ok
             }
             Request::SysInfo => Answer::Sys(SysSnapshot {
-                host: AString::from_str_in("blaze-mac", a),
-                os: AString::from_str_in("macos", a),
-                arch: AString::from_str_in("aarch64", a),
+                host: Scoped::new(String::from_str("blaze-mac"), alloc),
+                os: Scoped::new(String::from_str("macos"), alloc),
+                arch: Scoped::new(String::from_str("aarch64"), alloc),
                 cpu_count: 16,
                 mem_total: Bytes(64 << 30),
                 mem_used: Bytes(16 << 30),
                 uptime_ns: 3_600_000_000_000,
             }),
             Request::ProcessList => {
-                let mut procs = AVec::new_in(a);
+                let mut procs = Scoped::new(Vec::new(), alloc);
                 procs.push(ProcEntry {
                     pid: 100,
                     ppid: 1,
-                    name: AString::from_str_in("blaze-shell", a),
-                    status: AString::from_str_in("running", a),
+                    name: Scoped::new(String::from_str("blaze-shell"), alloc),
+                    status: Scoped::new(String::from_str("running"), alloc),
                     cpu_pct: 1.5,
                     mem: Bytes(48 << 20),
                 });
@@ -235,7 +259,7 @@ impl FakeHost {
             }
             Request::SpawnExternal { program, args, stdin, mode, .. } => {
                 self.spawns.push((StdString::from(program.as_str()), mode));
-                let mut out = AVec::new_in(a);
+                let mut out = Scoped::new(Vec::new(), alloc);
                 if program.as_str() == "upper" {
                     if let Some(data) = stdin {
                         for &b in data.as_slice() {
@@ -253,8 +277,8 @@ impl FakeHost {
                     exit_code: 0,
                     duration_ns: 1_250_000,
                     stdout: out,
-                    stderr: AVec::new_in(a),
-                    chunks: AVec::new_in(a),
+                    stderr: Scoped::new(Vec::new(), alloc),
+                    chunks: Scoped::new(Vec::new(), alloc),
                     interactive: matches!(mode, ExternalMode::Interactive),
                 })
             }
@@ -273,9 +297,9 @@ impl FakeHost {
                 };
                 Answer::Rust(RustEvalResult {
                     ok: true,
-                    output_json: Some(AString::from_str_in(json, a)),
-                    stdout: AString::new_in(a),
-                    stderr: AString::new_in(a),
+                    output_json: Some(Scoped::new(String::from_str(json), alloc)),
+                    stdout: Scoped::new(String::new(), alloc),
+                    stderr: Scoped::new(String::new(), alloc),
                     compile_ms: 8,
                     run_ms: 1,
                 })
@@ -284,7 +308,7 @@ impl FakeHost {
                 self.fork_count += 1;
                 let name = match label {
                     Some(l) => l,
-                    None => AString::from_str_in("fork-1", a),
+                    None => Scoped::new(String::from_str("fork-1"), alloc),
                 };
                 Answer::Forked(name)
             }
@@ -298,7 +322,7 @@ impl FakeHost {
             match m.step() {
                 Step::Done(out) => return out,
                 Step::Need(req) => {
-                    let ans = self.answer(req, a);
+                    let ans = with alloc = a { self.answer(req) };
                     m.answer(ans);
                 }
                 Step::Stream(chunk) => match chunk {
@@ -377,6 +401,27 @@ fn cow_fork_and_transactional_rollback() {
     assert!(matches!(err.value, Value::Error(ref e) if e.kind == ErrorKind::Immutable));
     // `$y` rolled back to 25 because the line failed!
     assert_eq!(err.state.get_var("y").unwrap().value, Value::Int(25));
+}
+
+#[test]
+fn uniq_checks_numeric_collisions_in_input_order() {
+    let mut host = FakeHost::new();
+    let mut state = base_state();
+    let mut items = crate::PVec::new(alloc());
+    let n = 1i64 << 53;
+    for v in [
+        Value::Int(n), Value::Int(n + 1), Value::Float(n as f64),
+        Value::Float(-0.0), Value::Int(0), Value::Float(f64::NAN), Value::Float(f64::NAN),
+    ] {
+        items.push(v);
+    }
+    state.set_var("items", Value::List(items), false);
+    let result = host.run("$items | uniq --count", state);
+    let Value::Table(table) = result.value else { panic!("expected uniq counts") };
+    assert_eq!(table.nrows(), 5);
+    for (i, count) in [2, 1, 2, 1, 1].into_iter().enumerate() {
+        assert_eq!(table.cell(i, 1), Some(&Value::Int(count)));
+    }
 }
 
 #[test]
@@ -536,7 +581,7 @@ fn hostile_input_never_panics_and_stays_bounded() {
             match m.step() {
                 Step::Done(_) => break,
                 Step::Need(req) => {
-                    let ans = host.answer(req, a);
+                    let ans = with alloc = a { host.answer(req) };
                     m.answer(ans);
                 }
                 Step::Stream(_) => {}

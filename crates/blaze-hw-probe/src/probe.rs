@@ -612,10 +612,9 @@ fn ws_ratio(a: u64, b: u64) -> u64 {
 /// Real live CPU microbenchmark runner (test-only, uses `std::time::Instant`) executing a
 /// [`ProbeKind`] plan against real in-memory buffers allocated via explicit [`blaze_own::Alloc`].
 #[cfg(test)]
-pub fn run_live_cpu_probe<'a>(
-    plan: &[ProbeKind],
-    alloc: blaze_own::Alloc<'a>,
-) -> blaze_own::AVec<'a, ProbeMeasurement> {
+pub fn run_live_cpu_probe(plan: &[ProbeKind]) -> blaze_own::cap::Vec<ProbeMeasurement>
+using alloc: blaze_own::Alloc<'_> {
+    use blaze_own::cap::Vec;
     use core::hint::black_box;
     use std::time::Instant;
 
@@ -636,18 +635,18 @@ pub fn run_live_cpu_probe<'a>(
 
     // Allocate one reusable u64 buffer backing both pointer-chasing and bandwidth sweeps.
     let buf_words = ((max_ws / 8) as usize).max(2048);
-    let mut buf = blaze_own::AVec::<u64>::with_capacity_in(buf_words, alloc);
+    let mut buf = Vec::<u64>::with_capacity(buf_words);
     for i in 0..buf_words {
         buf.push(i as u64);
     }
 
     // Separate small scratch buffer for bank-stride simulation.
-    let mut small_buf = blaze_own::AVec::<u32>::with_capacity_in(4096, alloc);
+    let mut small_buf = Vec::<u32>::with_capacity(4096);
     for i in 0..4096u32 {
         small_buf.push(i);
     }
 
-    let mut out = blaze_own::AVec::with_capacity_in(plan.len(), alloc);
+    let mut out = Vec::with_capacity(plan.len());
 
     for &kind in plan {
         match kind {
@@ -659,7 +658,7 @@ pub fn run_live_cpu_probe<'a>(
                 let nodes = (words / LINE_WORDS).max(2);
 
                 // Sattolo random single-cycle permutation over `0..nodes`.
-                let mut order = blaze_own::AVec::<usize>::with_capacity_in(nodes, alloc);
+                let mut order = Vec::<usize>::with_capacity(nodes);
                 for idx in 0..nodes {
                     order.push(idx);
                 }
@@ -676,6 +675,8 @@ pub fn run_live_cpu_probe<'a>(
                     let to = order[(i + 1) % nodes] * LINE_WORDS;
                     buf[from] = to as u64;
                 }
+
+                order.free();
 
                 // Warm up once, then take the best of two 8x-unrolled pointer chases to filter
                 // single-trial OS preemption jitter.
@@ -793,5 +794,7 @@ pub fn run_live_cpu_probe<'a>(
         }
     }
 
+    small_buf.free();
+    buf.free();
     out
 }

@@ -51,6 +51,24 @@ impl<T: PartialEq> PartialEq for Guarded<'_, T> {
 
 impl<T: Eq> Eq for Guarded<'_, T> {}
 
+impl<T: PartialOrd> PartialOrd for Guarded<'_, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        self.0.partial_cmp(&other.0)
+    }
+}
+
+impl<T: Ord> Ord for Guarded<'_, T> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl core::borrow::Borrow<str> for Guarded<'_, String> {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 pub fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
@@ -105,6 +123,28 @@ impl<T: PartialEq> PartialEq for Scratch<'_, T> {
 }
 
 impl<T: Eq> Eq for Scratch<'_, T> {}
+
+/// Keeps the vector guarded even when a consumer stops before the last item.
+pub struct ScratchIntoIter<'a, T>(Scratch<'a, T>);
+
+impl<'a, T> IntoIterator for Scratch<'a, T> {
+    type Item = T;
+    type IntoIter = ScratchIntoIter<'a, T>;
+
+    fn into_iter(mut self) -> Self::IntoIter {
+        // Reverse once so each ordered move is an O(1) pop.
+        self.as_mut_slice().reverse();
+        ScratchIntoIter(self)
+    }
+}
+
+impl<T> Iterator for ScratchIntoIter<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+}
 
 pub fn format_into(out: &mut String, args: fmt::Arguments<'_>) using alloc: Alloc<'_> {
     struct Writer<'s, 'a>(&'s mut String, Alloc<'a>);

@@ -34,9 +34,9 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
-use blaze_own::{AVec, Alloc, Box, Erased, Vec};
+use blaze_own::{AVec, Alloc, DropWith, Erased, LinearGuard, cap::Vec};
 
-use crate::child::{self, ChildFault, ChildOpts, InstallError, Real, Transport, TransportError};
+use crate::child::{self, ChildFault, InstallError, Real, Transport, TransportError, TransportSlot};
 use crate::errno::Os;
 use crate::sys::{Limits, consts};
 
@@ -666,10 +666,41 @@ fn write_stderr(mut bytes: &[u8]) {
 
 // ---- FD 4 pipe transport (matches `blaze-launcher/src/comptime.rs`) ------------------------
 
-struct Pipe {
+/// Both transports consume a prefix at a time. Compact only after consuming at
+/// least half the buffer so each copied byte is charged to a consumed byte.
+struct Pending {
+    bytes: LinearGuard<Vec<u8>, fn(Vec<u8>)>,
+    start: usize,
+}
+
+fn release_bytes(bytes: Vec<u8>) {
+    bytes.drop_with(layer_alloc());
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self { bytes: LinearGuard::new(Vec::new(), release_bytes as fn(_)), start: 0 }
+    }
+
+    fn append(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn consume(&mut self, took: usize) {
+        self.start += took;
+        let remaining = self.bytes.len() - self.start;
+        if remaining <= self.start {
+            self.bytes.copy_within(self.start.., 0);
+            self.bytes.truncate(remaining);
+            self.start = 0;
+        }
+    }
+}
+
+pub(crate) struct Pipe {
     fd: c_int,
-    pending: AVec<'static, u8>,
-    chunk: [u8; CHUNK],
+    pending: Pending,
+    chunk: LinearGuard<Vec<u8>, fn(Vec<u8>)>,
 }
 
 impl Transport for Pipe {
@@ -690,11 +721,11 @@ impl Transport for Pipe {
         into.clear();
         let deadline = raw_os::mono_ns().map_err(|errno| TransportError::Io { errno })? + ANSWER_WITHIN_NS;
         loop {
-            match split_frame(&self.pending, WireLimits::SHIPPED) {
+            match split_frame(&self.pending.bytes[self.pending.start..], WireLimits::SHIPPED) {
                 Err(_) => return Err(TransportError::Frame),
                 Ok(Some((body, took))) => {
                     into.extend_from_slice(body);
-                    self.pending.drain(..took);
+                    self.pending.consume(took);
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -710,7 +741,7 @@ impl Transport for Pipe {
             }
             match raw_os::read(self.fd, &mut self.chunk) {
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(got) => self.pending.extend_from_slice(&self.chunk[..got]),
+                Ok(got) => with alloc = layer_alloc() { self.pending.append(&self.chunk[..got]); },
                 Err(EINTR) => {}
                 Err(errno) => return Err(TransportError::Io { errno }),
             }
@@ -769,8 +800,8 @@ static INPROC_HOOK: InprocHook = InprocHook {
     ended: AtomicBool::new(false),
 };
 
-struct InprocTransport {
-    pending: AVec<'static, u8>,
+pub(crate) struct InprocTransport {
+    pending: Pending,
 }
 
 impl Transport for InprocTransport {
@@ -799,21 +830,22 @@ impl Transport for InprocTransport {
             }
             // SAFETY: `cb` returned `0` and promised `reply_ptr[..reply_len]` is readable until return.
             let reply = unsafe { core::slice::from_raw_parts(reply_ptr, reply_len) };
-            self.pending.extend_from_slice(reply);
+            with alloc = layer_alloc() { self.pending.append(reply); }
         }
         Ok(())
     }
 
     fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError> {
         into.clear();
-        match split_frame(&self.pending, WireLimits::SHIPPED) {
+        match split_frame(&self.pending.bytes[self.pending.start..], WireLimits::SHIPPED) {
             Err(_) => {
-                self.pending.clear();
+                self.pending.bytes.clear();
+                self.pending.start = 0;
                 Err(TransportError::Frame)
             }
             Ok(Some((body, took))) => {
                 into.extend_from_slice(body);
-                self.pending.drain(..took);
+                self.pending.consume(took);
                 Ok(())
             }
             Ok(None) => Err(TransportError::Closed),
@@ -860,16 +892,14 @@ pub unsafe extern "C" fn __blaze_comptime_early_init() {
         raw_os::exit_now(STOPPED_EXIT_CODE);
     }
     let alloc = layer_alloc();
-    let pipe = Pipe { fd: HOST_FD, pending: Vec::new_in(alloc), chunk: [0; CHUNK] };
-    let transport: &'static mut dyn Transport = Box::leak_static(Box::new_in(pipe, alloc));
-    let opts = ChildOpts {
-        os: HOST_OS,
-        limits: Limits { page: raw_os::page_size(), .. },
-        alloc,
-        transport,
-        real: raw_os::host_real(),
+    let chunk = with alloc = alloc { Vec::from_elem(0, CHUNK) };
+    let pipe = Pipe {
+        fd: HOST_FD,
+        pending: Pending::new(),
+        chunk: LinearGuard::new(chunk, release_bytes as fn(_)),
     };
-    match child::install(opts) {
+    let limits = Limits { page: raw_os::page_size(), .. };
+    match child::install_layer(HOST_OS, limits, alloc, TransportSlot::Pipe(pipe), raw_os::host_real()) {
         Ok(()) | Err(InstallError::Twice) => {}
         Err(why) => {
             let mut msg = StackBuf::new();
@@ -905,18 +935,9 @@ pub unsafe fn install_inproc_callback(cb: InprocFrameFn, ctx: *mut u8) -> Result
         return Ok(());
     }
     let alloc = layer_alloc();
-    let transport: &'static mut dyn Transport = Box::leak_static(Box::new_in(
-        InprocTransport { pending: Vec::new_in(alloc) },
-        alloc,
-    ));
-    let opts = ChildOpts {
-        os: HOST_OS,
-        limits: Limits { page: raw_os::page_size(), .. },
-        alloc,
-        transport,
-        real: raw_os::host_real(),
-    };
-    match child::install(opts) {
+    let transport = TransportSlot::Inproc(InprocTransport { pending: Pending::new() });
+    let limits = Limits { page: raw_os::page_size(), .. };
+    match child::install_layer(HOST_OS, limits, alloc, transport, raw_os::host_real()) {
         Ok(()) => {
             INPROC_HOOK.installed.store(true, Ordering::Release);
             Ok(())

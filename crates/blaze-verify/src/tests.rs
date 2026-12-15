@@ -8,8 +8,9 @@
 
 use blaze_own::planted::NoPlant;
 use blaze_own::testing::{Counting, TestHeap};
+use blaze_own::cap::CompactVec;
 use blaze_own::{
-    Alloc, BrandedAlloc, Erased, LinearGuard, String as OwnString, UnmanagedVec, with_brand,
+    Alloc, BrandedAlloc, Erased, LinearGuard, String as OwnString, with_brand,
 };
 use blaze_sim::{Broke, Config, Tape, broke, check};
 
@@ -794,10 +795,13 @@ fn brute_force_all_valid_box3<'id>(
         while y <= 3 {
             let mut z = -3i128;
             while z <= 3 {
-                let mut b = UnmanagedVec::new();
-                b.try_push(alloc, ModelBinding { key: ModelKey::Var(vars[0]), value: x }).unwrap();
-                b.try_push(alloc, ModelBinding { key: ModelKey::Var(vars[1]), value: y }).unwrap();
-                b.try_push(alloc, ModelBinding { key: ModelKey::Var(vars[2]), value: z }).unwrap();
+                let b = with alloc = *alloc.alloc() {
+                    CompactVec::from_slice(&[
+                        ModelBinding { key: ModelKey::Var(vars[0]), value: x },
+                        ModelBinding { key: ModelKey::Var(vars[1]), value: y },
+                        ModelBinding { key: ModelKey::Var(vars[2]), value: z },
+                    ])
+                };
                 let m = Model::from_bindings(b);
                 let ok = ir.eval_pred(formula, &m) == Some(true);
                 m.free(alloc);
@@ -903,14 +907,11 @@ fn sim_unbounded_soundness_oracle_256_cases() {
                     // Sample 32 concrete assignments from the tape and verify NONE falsify `formula`.
                     let mut sample = 0;
                     while sample < 32 {
-                        let mut b = UnmanagedVec::new();
-                        let mut vi = 0;
-                        while vi < vars.len() {
-                            let val = i128::from(tape.int_in(-100..=100i32, "sample val"));
-                            b.try_push(alloc, ModelBinding { key: ModelKey::Var(vars[vi]), value: val })
-                                .unwrap();
-                            vi += 1;
-                        }
+                        let values = vars.map(|var| ModelBinding {
+                            key: ModelKey::Var(var),
+                            value: i128::from(tape.int_in(-100..=100i32, "sample val")),
+                        });
+                        let b = with alloc = *alloc.alloc() { CompactVec::from_slice(&values) };
                         let m = Model::from_bindings(b);
                         let eval = ir.eval_pred(formula, &m);
                         m.free(alloc);

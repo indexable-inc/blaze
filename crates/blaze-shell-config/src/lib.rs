@@ -1,5 +1,5 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO parser and resolver for `~/.config/blaze-shell/config.toml`
-//! built on `blaze-own` explicit allocators (`Alloc<'a>`, `AVec`, `AString`) and `blaze-toml`.
+//! built on `blaze-own` allocator capabilities and `blaze-toml`.
 //!
 //! Supports:
 //! - Custom host symbols/labels (`[host]`, `[hosts.<name>]`)
@@ -17,8 +17,11 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+use core::fmt;
+
 use blaze_data::Value as DataValue;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 /// Starter `~/.config/blaze-shell/config.toml` written by the thin host driver on first launch.
 pub const STARTER_CONFIG: &str = r#"# blaze-shell configuration (~/.config/blaze-shell/config.toml)
@@ -80,42 +83,50 @@ pub const STARTER_CONFIG: &str = r#"# blaze-shell configuration (~/.config/blaze
 "#;
 
 /// Custom symbol and optional display-label override for a host or project directory.
-#[derive(Debug, PartialEq, Eq)]
-pub struct SymbolRule<'a> {
+#[derive(PartialEq, Eq)]
+pub struct SymbolRule {
     /// Custom symbol / emoji string (e.g. `"🦑"`, `"👋🌎"`, `"🔥"`).
-    pub symbol: Option<AString<'a>>,
+    pub symbol: Option<String>,
     /// Optional label override: `Some("")` hides the text for symbol-only display;
     /// `None` keeps the default hostname or directory name.
-    pub label: Option<AString<'a>>,
+    pub label: Option<String>,
 }
 
-impl<'a> SymbolRule<'a> {
+impl SymbolRule {
     pub const fn empty() -> Self {
         Self { symbol: None, label: None }
     }
 
     pub fn symbol_str(&self) -> Option<&str> {
-        self.symbol.as_ref().map(AString::as_str)
+        self.symbol.as_ref().map(String::as_str)
     }
 
     pub fn label_str(&self) -> Option<&str> {
-        self.label.as_ref().map(AString::as_str)
+        self.label.as_ref().map(String::as_str)
     }
 }
 
 /// One key/value entry inside `[completions.<cmd>]` or `[abbreviations]`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct NamedDesc<'a> {
-    pub name: AString<'a>,
-    pub desc: AString<'a>,
+#[derive(PartialEq, Eq)]
+pub struct NamedDesc {
+    pub name: String,
+    pub desc: String,
+}
+
+impl NamedDesc {
+    fn new(name: &str, desc: &str) -> Self using alloc: Alloc<'_> {
+        let name = LinearGuard::new(String::from_str(name), |s| s.drop_with(alloc));
+        let desc = String::from_str(desc);
+        Self { name: LinearGuard::dismiss(name), desc }
+    }
 }
 
 /// User-defined flag or subcommand completion override in `[completions.<cmd>]`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct CompletionSpecOverride<'a> {
-    pub command: AString<'a>,
-    pub flags: AVec<'a, NamedDesc<'a>>,
-    pub subcommands: AVec<'a, NamedDesc<'a>>,
+#[derive(PartialEq, Eq)]
+pub struct CompletionSpecOverride {
+    pub command: String,
+    pub flags: Vec<NamedDesc>,
+    pub subcommands: Vec<NamedDesc>,
 }
 
 /// Where a command that switches its terminal to the alternate screen is shown
@@ -129,19 +140,19 @@ pub enum AltScreenPlacement {
     Inline,
 }
 
-/// Parsed `~/.config/blaze-shell/config.toml` allocated into an explicit [`Alloc`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct UserConfig<'a> {
+/// Read-only configuration exposed by [`UserConfig`].
+#[derive(PartialEq, Eq)]
+pub struct ConfigData {
     /// Default symbol/label for the local machine (`[host]`).
-    pub host: SymbolRule<'a>,
+    pub host: SymbolRule,
     /// Per-hostname overrides (`[hosts.<hostname>]`, case-insensitive match; works for SSH too).
-    pub hosts: AVec<'a, (AString<'a>, SymbolRule<'a>)>,
+    pub hosts: Vec<(String, SymbolRule)>,
     /// Per-project overrides (`[projects."/abs/path"]` or `[projects."~/path"]` or basename).
-    pub projects: AVec<'a, (AString<'a>, SymbolRule<'a>)>,
+    pub projects: Vec<(String, SymbolRule)>,
     /// Command-position abbreviations (`[abbreviations]`).
-    pub abbreviations: AVec<'a, NamedDesc<'a>>,
+    pub abbreviations: Vec<NamedDesc>,
     /// Manual CLI flag/subcommand overrides (`[completions.<cmd>]`).
-    pub completions: AVec<'a, CompletionSpecOverride<'a>>,
+    pub completions: Vec<CompletionSpecOverride>,
     /// Whether to display detected project toolchain/language badges (Rust, Python, Nix, etc.)
     /// in the prompt capsule (`[prompt] show_toolchains = true|false`, default `false`).
     pub show_toolchains: bool,
@@ -156,7 +167,7 @@ pub struct UserConfig<'a> {
     /// The `[terminal] alt_screen` value when it was neither `"pane"` nor `"inline"` (a string
     /// of anything else, or a non-string). The host refuses to place alternate-screen programs
     /// by a value it could not read and names this one instead.
-    pub alt_screen_rejected: Option<AString<'a>>,
+    pub alt_screen_rejected: Option<String>,
     /// The deadline, in seconds, of an external command nobody is watching: a stage captured
     /// into a pipeline or a variable, or any run of a headless shell (`[external]
     /// capture_deadline_secs`, default [`EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT`]). A command
@@ -164,7 +175,7 @@ pub struct UserConfig<'a> {
     pub external_capture_deadline_secs: u64,
     /// The `[external] capture_deadline_secs` value when it was not a whole number of seconds
     /// above zero. The host names it and keeps the default.
-    pub external_capture_deadline_rejected: Option<AString<'a>>,
+    pub external_capture_deadline_rejected: Option<String>,
 }
 
 /// Default of [`UserConfig::external_capture_deadline_secs`]: what the shell captures itself
@@ -173,15 +184,132 @@ pub struct UserConfig<'a> {
 /// longest expected and still ends a stage that hangs.
 pub const EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT: u64 = 600;
 
+impl fmt::Debug for SymbolRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SymbolRule")
+            .field("symbol", &self.symbol_str())
+            .field("label", &self.label_str())
+            .finish()
+    }
+}
+
+impl fmt::Debug for NamedDesc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamedDesc")
+            .field("name", &self.name.as_str())
+            .field("desc", &self.desc.as_str())
+            .finish()
+    }
+}
+
+impl fmt::Debug for CompletionSpecOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletionSpecOverride")
+            .field("command", &self.command.as_str())
+            .field("flags", &self.flags)
+            .field("subcommands", &self.subcommands)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ConfigData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Rules<'s>(&'s [(String, SymbolRule)]);
+        impl fmt::Debug for Rules<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_map().entries(self.0.iter().map(|(k, v)| (k.as_str(), v))).finish()
+            }
+        }
+        f.debug_struct("ConfigData")
+            .field("host", &self.host)
+            .field("hosts", &Rules(&self.hosts))
+            .field("projects", &Rules(&self.projects))
+            .field("abbreviations", &self.abbreviations)
+            .field("completions", &self.completions)
+            .field("show_toolchains", &self.show_toolchains)
+            .field("show_processes", &self.show_processes)
+            .field("auto_popup", &self.auto_popup)
+            .field("alt_screen", &self.alt_screen)
+            .field("alt_screen_rejected", &self.alt_screen_rejected.as_deref())
+            .field("external_capture_deadline_secs", &self.external_capture_deadline_secs)
+            .field("external_capture_deadline_rejected", &self.external_capture_deadline_rejected.as_deref())
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SymbolRule {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.symbol.drop_with(alloc);
+        self.label.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for NamedDesc {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        self.desc.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for CompletionSpecOverride {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.command.drop_with(alloc);
+        self.flags.drop_with_alloc_elems(alloc);
+        self.subcommands.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for ConfigData {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.host.drop_with(alloc);
+        self.hosts.drop_with_alloc_elems(alloc);
+        self.projects.drop_with_alloc_elems(alloc);
+        self.abbreviations.drop_with_alloc_elems(alloc);
+        self.completions.drop_with_alloc_elems(alloc);
+        self.alt_screen_rejected.drop_with(alloc);
+        self.external_capture_deadline_rejected.drop_with(alloc);
+    }
+}
+
+/// The shell caches this owner in an Rc. Keep one allocator for the entire tree
+/// so eviction releases all nested buffers even outside the parsing scope.
+pub struct UserConfig<'a>(LinearGuard<(ConfigData, Alloc<'a>), for<'b> fn((ConfigData, Alloc<'b>))>);
+
+impl core::ops::Deref for UserConfig<'_> {
+    type Target = ConfigData;
+
+    fn deref(&self) -> &ConfigData {
+        &self.0.0
+    }
+}
+
+impl core::fmt::Debug for UserConfig<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl PartialEq for UserConfig<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for UserConfig<'_> {}
+
 impl<'a> UserConfig<'a> {
     /// Empty config in `alloc`.
     pub fn empty_in(alloc: Alloc<'a>) -> Self {
-        Self {
+        fn release(#[blaze::consumes] (data, alloc): (ConfigData, Alloc<'_>)) {
+            data.drop_with(alloc);
+        }
+
+        let data = ConfigData {
             host: SymbolRule::empty(),
-            hosts: Vec::new_in(alloc),
-            projects: Vec::new_in(alloc),
-            abbreviations: Vec::new_in(alloc),
-            completions: Vec::new_in(alloc),
+            hosts: Vec::new(),
+            projects: Vec::new(),
+            abbreviations: Vec::new(),
+            completions: Vec::new(),
             show_toolchains: false,
             show_processes: false,
             auto_popup: false,
@@ -189,58 +317,67 @@ impl<'a> UserConfig<'a> {
             alt_screen_rejected: None,
             external_capture_deadline_secs: EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT,
             external_capture_deadline_rejected: None,
-        }
+        };
+        Self(LinearGuard::new((data, alloc), release))
     }
 
     /// Parse a TOML document into [`UserConfig`] using `blaze-toml` and explicit `alloc`.
     pub fn parse_in(toml_src: &str, alloc: Alloc<'a>) -> Self {
-        let Ok(val) = blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
-            doc.to_value_in(alloc)
+        with alloc = alloc {
+            Self::parse(toml_src)
+        }
+    }
+
+    fn parse(toml_src: &str) -> Self using alloc: Alloc<'a> {
+        let Ok(root) = blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+            doc.to_map_in(alloc)
         })
         else {
             return Self::empty_in(alloc);
         };
-        let DataValue::Map(ref root) = val else {
-            return Self::empty_in(alloc);
-        };
 
-        let mut cfg = Self::empty_in(alloc);
+        let mut owner = Self::empty_in(alloc);
+        let cfg = &mut owner.0.0;
         for (k, v) in root.iter() {
             match k {
                 "host" => {
-                    if let Some(rule) = parse_symbol_rule(v, alloc) {
-                        cfg.host = rule;
+                    if let Some(rule) = parse_symbol_rule(v) {
+                        replace_linear(&mut cfg.host, rule).drop_with(alloc);
                     }
                 }
                 "hosts" => {
                     if let DataValue::Map(m) = v {
+                        cfg.hosts.reserve(m.len());
                         for (hk, hv) in m.iter() {
-                            if let Some(rule) = parse_symbol_rule(hv, alloc) {
-                                cfg.hosts.push((lowercase_in(hk, alloc), rule));
+                            if let Some(rule) = parse_symbol_rule(hv) {
+                                let rule = LinearGuard::new(rule, |r| r.drop_with(alloc));
+                                let mut key = String::from_str(hk);
+                                key.as_mut_str().make_ascii_lowercase();
+                                cfg.hosts.push((key, LinearGuard::dismiss(rule)));
                             }
                         }
                     }
                 }
                 "projects" => {
                     if let DataValue::Map(m) = v {
+                        cfg.projects.reserve(m.len());
                         for (pk, pv) in m.iter() {
-                            if let Some(rule) = parse_symbol_rule(pv, alloc) {
-                                cfg.projects.push((String::from_str_in(pk, alloc), rule));
+                            if let Some(rule) = parse_symbol_rule(pv) {
+                                let rule = LinearGuard::new(rule, |r| r.drop_with(alloc));
+                                cfg.projects.push((String::from_str(pk), LinearGuard::dismiss(rule)));
                             }
                         }
                     }
                 }
                 "abbreviations" | "abbr" => {
                     if let DataValue::Map(m) = v {
+                        cfg.abbreviations.reserve(m.len());
                         for (ak, av) in m.iter() {
                             if let DataValue::Text(t) = av {
                                 let key = ak.trim();
                                 let val_s = t.as_str().trim();
                                 if !key.is_empty() && !val_s.is_empty() {
-                                    cfg.abbreviations.push(NamedDesc {
-                                        name: String::from_str_in(key, alloc),
-                                        desc: String::from_str_in(val_s, alloc),
-                                    });
+                                    cfg.abbreviations.push(NamedDesc::new(key, val_s));
                                 }
                             }
                         }
@@ -274,59 +411,45 @@ impl<'a> UserConfig<'a> {
                     }
                 }
                 "terminal" => {
-                    if let DataValue::Map(m) = v {
-                        for (tk, tv) in m.iter() {
-                            if tk == "alt_screen" {
-                                match tv {
-                                    DataValue::Text(t) if t.as_str().trim() == "pane" => {
-                                        cfg.alt_screen = AltScreenPlacement::Pane;
-                                    }
-                                    DataValue::Text(t) if t.as_str().trim() == "inline" => {
-                                        cfg.alt_screen = AltScreenPlacement::Inline;
-                                    }
-                                    DataValue::Text(t) => {
-                                        cfg.alt_screen_rejected =
-                                            Some(String::from_str_in(t.as_str(), alloc));
-                                    }
-                                    _ => {
-                                        cfg.alt_screen_rejected =
-                                            Some(String::from_str_in("<not a string>", alloc));
-                                    }
-                                }
+                    if let Some(value) = v.get("alt_screen") {
+                        if let DataValue::Text(t) = value {
+                            let placement = t.as_str().trim();
+                            if placement == "pane" {
+                                cfg.alt_screen = AltScreenPlacement::Pane;
+                            } else if placement == "inline" {
+                                cfg.alt_screen = AltScreenPlacement::Inline;
+                            } else {
+                                replace_linear(&mut cfg.alt_screen_rejected, Some(String::from_str(t.as_str())))
+                                    .drop_with(alloc);
                             }
+                        } else {
+                            replace_linear(&mut cfg.alt_screen_rejected, Some(String::from_str("<not a string>")))
+                                .drop_with(alloc);
                         }
                     }
                 }
                 "external" => {
-                    if let DataValue::Map(m) = v {
-                        for (xk, xv) in m.iter() {
-                            if xk != "capture_deadline_secs" {
-                                continue;
-                            }
-                            let secs = match xv {
-                                DataValue::Int(n) => n.as_u64().filter(|s| *s > 0),
-                                _ => None,
+                    if let Some(value) = v.get("capture_deadline_secs") {
+                        if let DataValue::Int(n) = value
+                            && let Some(secs) = n.as_u64().filter(|s| *s > 0)
+                        {
+                            cfg.external_capture_deadline_secs = secs;
+                        } else {
+                            let bad = if let DataValue::Text(t) = value {
+                                t.as_str()
+                            } else {
+                                "<not a whole number above 0>"
                             };
-                            match (secs, xv) {
-                                (Some(secs), _) => cfg.external_capture_deadline_secs = secs,
-                                (None, DataValue::Text(t)) => {
-                                    cfg.external_capture_deadline_rejected =
-                                        Some(String::from_str_in(t.as_str(), alloc));
-                                }
-                                (None, _) => {
-                                    cfg.external_capture_deadline_rejected = Some(
-                                        String::from_str_in("<not a whole number above 0>", alloc),
-                                    );
-                                }
-                            }
+                            replace_linear(&mut cfg.external_capture_deadline_rejected, Some(String::from_str(bad)))
+                                .drop_with(alloc);
                         }
                     }
                 }
                 "completions" => {
                     if let DataValue::Map(m) = v {
+                        cfg.completions.reserve(m.len());
                         for (cmd_name, spec_val) in m.iter() {
-                            if let Some(spec) = parse_completion_override(cmd_name, spec_val, alloc)
-                            {
+                            if let Some(spec) = parse_completion_override(cmd_name, spec_val) {
                                 cfg.completions.push(spec);
                             }
                         }
@@ -335,11 +458,11 @@ impl<'a> UserConfig<'a> {
                 _ => {}
             }
         }
-        cfg
+        owner
     }
 
     /// Resolve the effective symbol and label override for `(hostname, is_remote)`.
-    pub fn resolve_host(&self, hostname: &str, is_remote: bool) -> Option<&SymbolRule<'a>> {
+    pub fn resolve_host(&self, hostname: &str, is_remote: bool) -> Option<&SymbolRule> {
         let short = hostname.split('.').next().unwrap_or(hostname);
         for (hk, rule) in self.hosts.iter() {
             if hk.as_str().eq_ignore_ascii_case(hostname)
@@ -356,11 +479,11 @@ impl<'a> UserConfig<'a> {
 
     /// Resolve the best matching project rule for `cwd` (longest path prefix wins; falls back to
     /// exact directory basename match when the config key has no `/`).
-    pub fn resolve_project(&self, cwd: &str, home: &str) -> Option<&SymbolRule<'a>> {
+    pub fn resolve_project(&self, cwd: &str, home: &str) -> Option<&SymbolRule> {
         let norm_cwd = trim_trailing_slash(cwd.trim());
         let cwd_leaf = path_basename(norm_cwd);
         let home_trim = home.trim_end_matches('/');
-        let mut best: Option<(usize, &SymbolRule<'a>)> = None;
+        let mut best: Option<(usize, &SymbolRule)> = None;
 
         for (raw_key, rule) in self.projects.iter() {
             let key = raw_key.as_str().trim();
@@ -387,14 +510,14 @@ impl<'a> UserConfig<'a> {
     }
 
     /// Look up user completion overrides for `command`.
-    pub fn completion_override(&self, command: &str) -> Option<&CompletionSpecOverride<'a>> {
+    pub fn completion_override(&self, command: &str) -> Option<&CompletionSpecOverride> {
         self.completions
             .iter()
             .find(|c| c.command.as_str() == command)
     }
 }
 
-fn parse_symbol_rule<'a>(v: &DataValue<Alloc<'a>>, alloc: Alloc<'a>) -> Option<SymbolRule<'a>> {
+fn parse_symbol_rule(v: &DataValue<Alloc<'_>>) -> Option<SymbolRule> using alloc: Alloc<'_> {
     match v {
         DataValue::Text(s) => {
             let trimmed = s.as_str().trim();
@@ -402,30 +525,32 @@ fn parse_symbol_rule<'a>(v: &DataValue<Alloc<'a>>, alloc: Alloc<'a>) -> Option<S
                 None
             } else {
                 Some(SymbolRule {
-                    symbol: Some(String::from_str_in(trimmed, alloc)),
+                    symbol: Some(String::from_str(trimmed)),
                     label: None,
                 })
             }
         }
         DataValue::Map(m) => {
-            let mut rule = SymbolRule::empty();
+            // Resolve aliases before allocating so the last matching value wins.
+            let mut symbol = None;
+            let mut label = None;
             for (k, val) in m.iter() {
                 let DataValue::Text(t) = val else { continue };
-                match k {
-                    "symbol" | "icon" => {
-                        let s = t.as_str().trim();
-                        if !s.is_empty() {
-                            rule.symbol = Some(String::from_str_in(s, alloc));
-                        }
-                    }
-                    "label" | "name" => {
-                        rule.label = Some(String::from_str_in(t.as_str(), alloc));
-                    }
-                    _ => {}
+                if matches!(k, "symbol" | "icon") && !t.as_str().trim().is_empty() {
+                    symbol = Some(t.as_str().trim());
+                } else if matches!(k, "label" | "name") {
+                    label = Some(t.as_str());
                 }
             }
-            if rule.symbol.is_some() || rule.label.is_some() {
-                Some(rule)
+            if symbol.is_some() || label.is_some() {
+                let mut rule = LinearGuard::new(SymbolRule::empty(), |r| r.drop_with(alloc));
+                if let Some(s) = symbol {
+                    replace_linear(&mut rule.symbol, Some(String::from_str(s))).drop_with(alloc);
+                }
+                if let Some(s) = label {
+                    replace_linear(&mut rule.label, Some(String::from_str(s))).drop_with(alloc);
+                }
+                Some(LinearGuard::dismiss(rule))
             } else {
                 None
             }
@@ -434,62 +559,42 @@ fn parse_symbol_rule<'a>(v: &DataValue<Alloc<'a>>, alloc: Alloc<'a>) -> Option<S
     }
 }
 
-fn parse_completion_override<'a>(
+fn parse_completion_override(
     cmd_name: &str,
-    v: &DataValue<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Option<CompletionSpecOverride<'a>> {
+    v: &DataValue<Alloc<'_>>,
+) -> Option<CompletionSpecOverride> using alloc: Alloc<'_> {
     let DataValue::Map(m) = v else {
         return None;
     };
-    let mut flags = Vec::new_in(alloc);
-    let mut subcommands = Vec::new_in(alloc);
+    let mut spec = LinearGuard::new(
+        CompletionSpecOverride {
+            command: String::new(),
+            flags: Vec::new(),
+            subcommands: Vec::new(),
+        },
+        |s| s.drop_with(alloc),
+    );
     for (k, val) in m.iter() {
-        match k {
-            "flags" => {
-                if let DataValue::Map(fm) = val {
-                    for (fk, fv) in fm.iter() {
-                        if let DataValue::Text(t) = fv {
-                            flags.push(NamedDesc {
-                                name: String::from_str_in(fk.trim(), alloc),
-                                desc: String::from_str_in(t.as_str().trim(), alloc),
-                            });
-                        }
-                    }
-                }
+        let DataValue::Map(entries) = val else { continue };
+        let target = if k == "flags" {
+            &mut spec.flags
+        } else if matches!(k, "subcommands" | "commands") {
+            &mut spec.subcommands
+        } else {
+            continue;
+        };
+        target.reserve(entries.len());
+        for (name, value) in entries.iter() {
+            if let DataValue::Text(text) = value {
+                target.push(NamedDesc::new(name.trim(), text.as_str().trim()));
             }
-            "subcommands" | "commands" => {
-                if let DataValue::Map(sm) = val {
-                    for (sk, sv) in sm.iter() {
-                        if let DataValue::Text(t) = sv {
-                            subcommands.push(NamedDesc {
-                                name: String::from_str_in(sk.trim(), alloc),
-                                desc: String::from_str_in(t.as_str().trim(), alloc),
-                            });
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
     }
-    if flags.is_empty() && subcommands.is_empty() {
-        None
-    } else {
-        Some(CompletionSpecOverride {
-            command: String::from_str_in(cmd_name.trim(), alloc),
-            flags,
-            subcommands,
-        })
+    if spec.flags.is_empty() && spec.subcommands.is_empty() {
+        return None;
     }
-}
-
-fn lowercase_in<'a>(s: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
-    for ch in s.chars() {
-        out.push(ch.to_ascii_lowercase());
-    }
-    out
+    spec.command.push_str(cmd_name.trim());
+    Some(LinearGuard::dismiss(spec))
 }
 
 fn trim_trailing_slash(p: &str) -> &str {
@@ -591,12 +696,19 @@ mod tests {
 
     #[test]
     fn parses_host_project_abbreviations_and_completions_no_std() {
-        let alloc = test_alloc();
+        let counting = blaze_own::testing::Counting::new(test_alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let alloc = erased.handle();
         let cfg = UserConfig::parse_in(
             r#"
 [host]
+icon = "overridden"
 symbol = "🦑"
+name = "overridden"
 label = ""
+
+[hosts.Test]
+symbol = "remote"
 
 [projects."/Volumes/Projects/tmp/hello-world"]
 symbol = "👋🌎"
@@ -612,6 +724,9 @@ cl = "claude --dangerously-skip-permissions"
 
 [completions.mycli.subcommands]
 "run" = "Execute pipeline"
+
+[completions.empty.flags]
+ignored = false
 "#,
             alloc,
         );
@@ -637,6 +752,10 @@ cl = "claude --dangerously-skip-permissions"
         let ov = cfg.completion_override("mycli").expect("override");
         assert_eq!(ov.flags[0].name.as_str(), "--fast");
         assert_eq!(ov.subcommands[0].name.as_str(), "run");
+        assert!(cfg.completion_override("empty").is_none());
+        assert_eq!(cfg.resolve_host("TEST", true).and_then(SymbolRule::symbol_str), Some("remote"));
+        drop(cfg);
+        counting.assert_empty();
         assert_eq!(symbol_cluster_count("🦑"), 1);
         assert_eq!(symbol_cluster_count("👋🌎"), 2);
     }
@@ -646,14 +765,14 @@ cl = "claude --dangerously-skip-permissions"
         let alloc = test_alloc();
         let cfg = UserConfig::parse_in("", alloc);
         assert_eq!(cfg.alt_screen, AltScreenPlacement::Pane);
-        assert_eq!(cfg.alt_screen_rejected, None);
+        assert!(cfg.alt_screen_rejected.is_none());
 
         let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"inline\"\n", alloc);
         assert_eq!(cfg.alt_screen, AltScreenPlacement::Inline);
-        assert_eq!(cfg.alt_screen_rejected, None);
+        assert!(cfg.alt_screen_rejected.is_none());
 
         let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"tab\"\n", alloc);
-        assert_eq!(cfg.alt_screen_rejected.as_ref().map(AString::as_str), Some("tab"));
+        assert_eq!(cfg.alt_screen_rejected.as_ref().map(String::as_str), Some("tab"));
     }
 
     #[test]
@@ -661,11 +780,11 @@ cl = "claude --dangerously-skip-permissions"
         let alloc = test_alloc();
         let cfg = UserConfig::parse_in("", alloc);
         assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
-        assert_eq!(cfg.external_capture_deadline_rejected, None);
+        assert!(cfg.external_capture_deadline_rejected.is_none());
 
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 90\n", alloc);
         assert_eq!(cfg.external_capture_deadline_secs, 90);
-        assert_eq!(cfg.external_capture_deadline_rejected, None);
+        assert!(cfg.external_capture_deadline_rejected.is_none());
 
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 0\n", alloc);
         assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
@@ -673,7 +792,7 @@ cl = "claude --dangerously-skip-permissions"
 
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc);
         assert_eq!(
-            cfg.external_capture_deadline_rejected.as_ref().map(AString::as_str),
+            cfg.external_capture_deadline_rejected.as_ref().map(String::as_str),
             Some("5m")
         );
     }

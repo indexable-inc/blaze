@@ -3,11 +3,11 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_c::{CSafetyMode, FrontState, NONE};
-use blaze_own::{BrandedAlloc, LinearGuard, Refused, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, DropWith, LinearGuard, Refused};
 
 use crate::ast::{
     Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange,
@@ -30,7 +30,7 @@ impl From<AstError> for ParseError {
     }
 }
 
-impl<T> From<Refused<T>> for ParseError {
+impl<T: Copy> From<Refused<T>> for ParseError {
     fn from(error: Refused<T>) -> Self {
         Self::Ast(AstError::Alloc(error.why))
     }
@@ -65,21 +65,20 @@ impl fmt::Display for FrontParseError {
 
 /// Parses the completed preprocessor output, returning its translation unit and
 /// appending its declarations to [`Ast::roots`].
-pub fn parse_tokens<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    pp: &Preprocessor<'id>,
-    ast: &mut Ast<'id>,
-) -> Result<NodeId, ParseError> {
+pub fn parse_tokens(
+    pp: &Preprocessor,
+    ast: &mut Ast,
+) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
     if pp.state() != FrontState::Done {
         return Err(ParseError::PreprocessorIncomplete { state: pp.state() });
     }
     let checkpoint = ast.checkpoint();
     let mut bindings = LinearGuard::new(
-        UnmanagedVec::new(),
-        |v: UnmanagedVec<'id, Binding>| v.free(alloc),
+        CompactVec::new(),
+        |v: CompactVec<Binding>| v.drop_with(alloc),
     );
     let mut parser = Parser { pp, ast, bindings: &mut bindings, packed_record: None, pos: 0 };
-    let result = parser.translation_unit(alloc);
+    let result = parser.translation_unit();
     if result.is_err() {
         ast.rollback(checkpoint);
     }
@@ -92,10 +91,10 @@ struct Binding {
     is_typedef: bool,
 }
 
-struct Parser<'a, 'id> {
-    pp: &'a Preprocessor<'id>,
-    ast: &'a mut Ast<'id>,
-    bindings: &'a mut UnmanagedVec<'id, Binding>,
+struct Parser<'a> {
+    pp: &'a Preprocessor,
+    ast: &'a mut Ast,
+    bindings: &'a mut CompactVec<Binding>,
     packed_record: Option<(u32, Span)>,
     pos: usize,
 }
@@ -241,7 +240,7 @@ impl BuiltinSpec {
     }
 }
 
-impl<'id> Parser<'_, 'id> {
+impl Parser<'_> {
     fn token(&self, offset: usize) -> Option<PpToken> {
         self.pp.tokens().get(self.pos + offset).copied()
     }
@@ -339,47 +338,43 @@ impl<'id> Parser<'_, 'id> {
             | K::Extern | K::Inline | K::Register | K::Auto | K::Attribute))
     }
 
-    fn bind<A: Allocator>(
+    fn bind(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: Sym,
         is_typedef: bool,
-    ) -> Result<(), ParseError> {
+    ) -> Result<(), ParseError> using alloc: Alloc<'_> {
         if !name.is_none() {
-            self.bindings.try_push(alloc, Binding { name, is_typedef })?;
+            self.bindings.try_push(Binding { name, is_typedef })?;
         }
         Ok(())
     }
 
-    fn translation_unit<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<NodeId, ParseError> {
+    fn translation_unit(&mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let start = self.span();
         let mut declarations = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+            CompactVec::new(),
+            |v: CompactVec<NodeId>| v.drop_with(alloc),
         );
         while self.kind(0) != T::Eof {
             if self.keyword(0) == Some(K::Asm) {
                 let span = self.asm(false)?;
-                let decl = self.ast.push_node(alloc, NodeKind::AsmDecl, 0, NONE, NONE, span)?;
-                declarations.try_push(alloc, decl)?;
+                let decl = self.ast.push_node(NodeKind::AsmDecl, 0, NONE, NONE, span)?;
+                declarations.try_push(decl)?;
             } else {
-                self.declaration(alloc, &mut declarations, 1)?;
+                self.declaration(&mut declarations, 1)?;
             }
         }
         if let Some((pack, span)) = self.packed_record {
-            let marker = self.ast.push_node(alloc, NodeKind::PragmaPack, 0, pack, NONE, span)?;
-            declarations.try_push(alloc, marker)?;
+            let marker = self.ast.push_node(NodeKind::PragmaPack, 0, pack, NONE, span)?;
+            declarations.try_push(marker)?;
         }
-        let list = self.ast.push_list(alloc, declarations.as_slice())?;
+        let list = self.ast.push_list(declarations.as_slice())?;
         let span = self.through_previous(start);
-        let root = self.ast.push_translation_unit(alloc, list, span)?;
+        let root = self.ast.push_translation_unit(list, span)?;
         // Also bound trees grown by iterative productions, such as a long chain of additions.
-        self.ast.max_depth(alloc, root)?;
+        self.ast.max_depth(root)?;
         for &decl in declarations.iter() {
-            self.ast.push_root(alloc, decl)?;
+            self.ast.push_root(decl)?;
         }
         Ok(root)
     }
@@ -413,11 +408,10 @@ impl<'id> Parser<'_, 'id> {
         Ok(())
     }
 
-    fn specifiers<A: Allocator>(
+    fn specifiers(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         depth: usize,
-    ) -> Result<Specifiers, ParseError> {
+    ) -> Result<Specifiers, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let span = self.span();
         let mut ty = NodeId::NONE;
@@ -453,12 +447,12 @@ impl<'id> Parser<'_, 'id> {
                     self.pos += 1;
                 }
                 Some(word @ (K::Struct | K::Union)) if ty.is_none() && builtin.is_empty() => {
-                    (ty, record) = self.record_type(alloc, word, depth + 1)?;
+                    (ty, record) = self.record_type(word, depth + 1)?;
                 }
                 None if ty.is_none() && builtin.is_empty() && self.named_type(0) => {
                     let at = self.span();
                     let name = self.name()?;
-                    ty = self.ast.push_named_ty(alloc, name, at)?;
+                    ty = self.ast.push_named_ty(name, at)?;
                 }
                 _ => break,
             }
@@ -467,19 +461,18 @@ impl<'id> Parser<'_, 'id> {
         if ty.is_none() {
             let kind = (!builtin.is_empty()).then(|| builtin.kind()).flatten()
                 .ok_or_else(|| self.expected("C type specifier"))?;
-            ty = self.ast.push_builtin_ty(alloc, kind, quals as u8, NONE, self.through_previous(span))?;
+            ty = self.ast.push_builtin_ty(kind, quals as u8, NONE, self.through_previous(span))?;
         } else if quals != 0 {
-            ty = self.ast.push_qualified_ty(alloc, ty, quals as u8, self.through_previous(span))?;
+            ty = self.ast.push_qualified_ty(ty, quals as u8, self.through_previous(span))?;
         }
         Ok(Specifiers { ty, record, span, flags, is_typedef, safety })
     }
 
-    fn record_type<A: Allocator>(
+    fn record_type(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         word: K,
         depth: usize,
-    ) -> Result<(NodeId, NodeId), ParseError> {
+    ) -> Result<(NodeId, NodeId), ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start_pos = self.pos;
         let start = self.span();
@@ -489,11 +482,11 @@ impl<'id> Parser<'_, 'id> {
         let mut decl = NodeId::NONE;
         if self.eat(T::LBrace) {
             let mut fields = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+                CompactVec::new(),
+                |v: CompactVec<NodeId>| v.drop_with(alloc),
             );
             while !self.eat(T::RBrace) {
-                let spec = self.specifiers(alloc, depth + 1)?;
+                let spec = self.specifiers(depth + 1)?;
                 if spec.is_typedef || spec.safety.is_some() || spec.flags & !QUALIFIERS != 0 {
                     return Err(self.expected("record field type"));
                 }
@@ -501,25 +494,25 @@ impl<'id> Parser<'_, 'id> {
                     let (name, ty) = if self.kind(0) == T::Colon {
                         (Sym::NONE, spec.ty)
                     } else {
-                        self.object_declarator(alloc, spec.ty, DeclaratorMode::Named, depth + 1)?
+                        self.object_declarator(spec.ty, DeclaratorMode::Named, depth + 1)?
                     };
                     let width = if self.eat(T::Colon) {
-                        self.expression(alloc, CONDITIONAL, depth + 1)?
+                        self.expression(CONDITIONAL, depth + 1)?
                     } else {
                         NodeId::NONE
                     };
                     let span = self.through_previous(spec.span);
-                    let field = self.ast.push_field_decl(alloc, name, ty, width, span)?;
-                    fields.try_push(alloc, field)?;
+                    let field = self.ast.push_field_decl(name, ty, width, span)?;
+                    fields.try_push(field)?;
                     if !self.eat(T::Comma) {
                         break;
                     }
                 }
                 self.expect(T::Semi)?;
             }
-            let range = self.ast.push_list(alloc, fields.as_slice())?;
+            let range = self.ast.push_list(fields.as_slice())?;
             let span = self.through_previous(start);
-            decl = self.ast.push_record_decl(alloc, is_union, tag, range, span)?;
+            decl = self.ast.push_record_decl(is_union, tag, range, span)?;
             if self.packed_record.is_none()
                 && let Some(pack) = self.record_pack(start_pos)
             {
@@ -528,7 +521,7 @@ impl<'id> Parser<'_, 'id> {
         } else if tag.is_none() {
             return Err(self.expected("record tag or definition"));
         }
-        let ty = self.ast.push_record_ty(alloc, is_union, tag, decl, self.through_previous(start))?;
+        let ty = self.ast.push_record_ty(is_union, tag, decl, self.through_previous(start))?;
         Ok((ty, decl))
     }
 
@@ -543,13 +536,12 @@ impl<'id> Parser<'_, 'id> {
         })
     }
 
-    fn declarator<A: Allocator>(
+    fn declarator(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         mode: DeclaratorMode,
-        ops: &mut UnmanagedVec<'id, Derived>,
+        ops: &mut CompactVec<Derived>,
         depth: usize,
-    ) -> Result<Sym, ParseError> {
+    ) -> Result<Sym, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = ops.len();
         while self.kind(0) == T::Star {
@@ -557,7 +549,7 @@ impl<'id> Parser<'_, 'id> {
             let span = self.span();
             self.pos += 1;
             let quals = self.qualifiers();
-            ops.try_push(alloc, Derived::Pointer { quals, span: self.through_previous(span) })?;
+            ops.try_push(Derived::Pointer { quals, span: self.through_previous(span) })?;
         }
         let pointer_end = ops.len();
         // In an abstract declarator, a parenthesis followed by a type starts
@@ -567,7 +559,7 @@ impl<'id> Parser<'_, 'id> {
                 || !(self.kind(1) == T::RParen || self.starts_type(1)))
         {
             self.pos += 1;
-            let name = self.declarator(alloc, mode, ops, depth + 1)?;
+            let name = self.declarator(mode, ops, depth + 1)?;
             self.expect(T::RParen)?;
             name
         } else if matches!(mode, DeclaratorMode::Named)
@@ -586,7 +578,7 @@ impl<'id> Parser<'_, 'id> {
                     let len = if self.kind(0) == T::RBracket {
                         NodeId::NONE
                     } else {
-                        self.expression(alloc, ASSIGNMENT, depth + 1)?
+                        self.expression(ASSIGNMENT, depth + 1)?
                     };
                     self.expect(T::RBracket)?;
                     Derived::Array { len, span: self.through_previous(span) }
@@ -594,12 +586,12 @@ impl<'id> Parser<'_, 'id> {
                 T::LParen => {
                     check_depth(depth + ops.len())?;
                     self.pos += 1;
-                    let (params, variadic) = self.parameters(alloc, depth + 1)?;
+                    let (params, variadic) = self.parameters(depth + 1)?;
                     Derived::Function { params, variadic, span: self.through_previous(span) }
                 }
                 _ => break,
             };
-            ops.try_push(alloc, op)?;
+            ops.try_push(op)?;
         }
         // Operators are ordered from the name outwards. Move the pointer
         // prefix after the direct declarator and reverse its lexical order.
@@ -622,23 +614,22 @@ impl<'id> Parser<'_, 'id> {
         quals
     }
 
-    fn apply_declarator<A: Allocator>(
+    fn apply_declarator(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         mut ty: NodeId,
         ops: &[Derived],
         mode: DeclaratorMode,
-    ) -> Result<NodeId, ParseError> {
+    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         for (index, op) in ops.iter().enumerate().rev() {
             let adjust = index == 0 && matches!(mode, DeclaratorMode::Parameter);
             ty = match *op {
-                Derived::Pointer { quals, span } => self.ast.push_pointer_ty(alloc, ty, quals, span)?,
-                Derived::Array { span, .. } if adjust => self.ast.push_pointer_ty(alloc, ty, 0, span)?,
-                Derived::Array { len, span } => self.ast.push_array_ty(alloc, ty, len, span)?,
+                Derived::Pointer { quals, span } => self.ast.push_pointer_ty(ty, quals, span)?,
+                Derived::Array { span, .. } if adjust => self.ast.push_pointer_ty(ty, 0, span)?,
+                Derived::Array { len, span } => self.ast.push_array_ty(ty, len, span)?,
                 Derived::Function { params, variadic, span } => {
-                    let function = self.ast.push_function_ty(alloc, ty, params, variadic, span)?;
+                    let function = self.ast.push_function_ty(ty, params, variadic, span)?;
                     if adjust {
-                        self.ast.push_pointer_ty(alloc, function, 0, span)?
+                        self.ast.push_pointer_ty(function, 0, span)?
                     } else {
                         function
                     }
@@ -648,27 +639,25 @@ impl<'id> Parser<'_, 'id> {
         Ok(ty)
     }
 
-    fn object_declarator<A: Allocator>(
+    fn object_declarator(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         base: NodeId,
         mode: DeclaratorMode,
         depth: usize,
-    ) -> Result<(Sym, NodeId), ParseError> {
+    ) -> Result<(Sym, NodeId), ParseError> using alloc: Alloc<'_> {
         let mut ops = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'id, Derived>| v.free(alloc),
+            CompactVec::new(),
+            |v: CompactVec<Derived>| v.drop_with(alloc),
         );
-        let name = self.declarator(alloc, mode, &mut ops, depth)?;
-        let ty = self.apply_declarator(alloc, base, ops.as_slice(), mode)?;
+        let name = self.declarator(mode, &mut ops, depth)?;
+        let ty = self.apply_declarator(base, ops.as_slice(), mode)?;
         Ok((name, ty))
     }
 
-    fn parameters<A: Allocator>(
+    fn parameters(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         depth: usize,
-    ) -> Result<(NodeRange, bool), ParseError> {
+    ) -> Result<(NodeRange, bool), ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         if self.eat(T::RParen) {
             return Ok((NodeRange::EMPTY, false));
@@ -679,96 +668,91 @@ impl<'id> Parser<'_, 'id> {
         }
         let scope = self.bindings.len();
         let mut params = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+            CompactVec::new(),
+            |v: CompactVec<NodeId>| v.drop_with(alloc),
         );
         let variadic = loop {
             if self.kind(0) == T::Ellipsis {
-                let param = self.ast.push_variadic_param(alloc, self.span())?;
+                let param = self.ast.push_variadic_param(self.span())?;
                 self.pos += 1;
-                params.try_push(alloc, param)?;
+                params.try_push(param)?;
                 break true;
             }
-            let spec = self.specifiers(alloc, depth)?;
+            let spec = self.specifiers(depth)?;
             if spec.is_typedef || spec.safety.is_some() || spec.flags & !QUALIFIERS != 0 {
                 return Err(self.expected("parameter type"));
             }
-            let (name, ty) = self.object_declarator(alloc, spec.ty, DeclaratorMode::Parameter, depth + 1)?;
-            self.bind(alloc, name, false)?;
+            let (name, ty) = self.object_declarator(spec.ty, DeclaratorMode::Parameter, depth + 1)?;
+            self.bind(name, false)?;
             let span = self.through_previous(spec.span);
-            let param = self.ast.push_param_decl(alloc, name, ty, span)?;
-            params.try_push(alloc, param)?;
+            let param = self.ast.push_param_decl(name, ty, span)?;
+            params.try_push(param)?;
             if !self.eat(T::Comma) {
                 break false;
             }
         };
         self.expect(T::RParen)?;
         self.bindings.truncate(scope);
-        Ok((self.ast.push_list(alloc, params.as_slice())?, variadic))
+        Ok((self.ast.push_list(params.as_slice())?, variadic))
     }
 
-    fn type_name<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
-        let spec = self.specifiers(alloc, depth)?;
+    fn type_name(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
+        let spec = self.specifiers(depth)?;
         if spec.is_typedef || spec.safety.is_some() || spec.flags & !QUALIFIERS != 0 {
             return Err(self.expected("type name"));
         }
-        let (_, ty) = self.object_declarator(alloc, spec.ty, DeclaratorMode::Abstract, depth + 1)?;
+        let (_, ty) = self.object_declarator(spec.ty, DeclaratorMode::Abstract, depth + 1)?;
         Ok(ty)
     }
 
-    fn declaration<A: Allocator>(
+    fn declaration(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        out: &mut UnmanagedVec<'id, NodeId>,
+        out: &mut CompactVec<NodeId>,
         depth: usize,
-    ) -> Result<(), ParseError> {
-        let spec = self.specifiers(alloc, depth)?;
+    ) -> Result<(), ParseError> using alloc: Alloc<'_> {
+        let spec = self.specifiers(depth)?;
         if self.kind(0) == T::Semi && !spec.is_typedef && spec.safety.is_none() {
             let record = if spec.record.is_some() {
                 spec.record
             } else if let Some(row) = self.ast.get(spec.ty).filter(|row| row.kind == NodeKind::TyRecord) {
-                self.ast.push_record_decl(alloc, row.flags != 0, Sym(row.lhs), NodeRange::EMPTY, row.span)?
+                self.ast.push_record_decl(row.flags != 0, Sym(row.lhs), NodeRange::EMPTY, row.span)?
             } else {
                 return Err(self.expected("declarator"));
             };
             self.pos += 1;
-            out.try_push(alloc, record)?;
+            out.try_push(record)?;
             return Ok(());
         }
         // A tagged definition also introduces a tag when a declarator follows it.
         if spec.record.is_some() {
-            out.try_push(alloc, spec.record)?;
+            out.try_push(spec.record)?;
         }
         let mut ops = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'id, Derived>| v.free(alloc),
+            CompactVec::new(),
+            |v: CompactVec<Derived>| v.drop_with(alloc),
         );
         let mut first = true;
         loop {
             ops.clear();
-            let name = self.declarator(alloc, DeclaratorMode::Named, &mut ops, depth + 1)?;
+            let name = self.declarator(DeclaratorMode::Named, &mut ops, depth + 1)?;
             let mut safety = spec.safety;
             self.safety_attribute(&mut safety)?;
-            self.bind(alloc, name, spec.is_typedef)?;
+            self.bind(name, spec.is_typedef)?;
             if !spec.is_typedef
                 && let [Derived::Function { params, .. }, ret_ops @ ..] = ops.as_slice()
             {
-                let ret = self.apply_declarator(alloc, spec.ty, ret_ops, DeclaratorMode::Named)?;
+                let ret = self.apply_declarator(spec.ty, ret_ops, DeclaratorMode::Named)?;
                 let body = if self.kind(0) == T::LBrace {
                     if !first || depth != 1 {
                         return Err(self.expected("function definition at file scope"));
                     }
-                    self.function_body(alloc, *params, depth + 1)?
+                    self.function_body(*params, depth + 1)?
                 } else {
                     NodeId::NONE
                 };
                 let span = self.through_previous(spec.span);
-                let decl = self.ast.push_fn_decl(alloc, name, safety, ret, *params, body, span)?;
-                out.try_push(alloc, decl)?;
+                let decl = self.ast.push_fn_decl(name, safety, ret, *params, body, span)?;
+                out.try_push(decl)?;
                 if body.is_some() {
                     return Ok(());
                 }
@@ -776,20 +760,20 @@ impl<'id> Parser<'_, 'id> {
                 if safety.is_some() {
                     return Err(self.expected("function declaration for blaze_safety attribute"));
                 }
-                let ty = self.apply_declarator(alloc, spec.ty, ops.as_slice(), DeclaratorMode::Named)?;
+                let ty = self.apply_declarator(spec.ty, ops.as_slice(), DeclaratorMode::Named)?;
                 let decl = if spec.is_typedef {
                     let span = self.through_previous(spec.span);
-                    self.ast.push_typedef_decl(alloc, name, ty, span)?
+                    self.ast.push_typedef_decl(name, ty, span)?
                 } else {
                     let init = if self.eat(T::Eq) {
-                        self.initializer(alloc, depth + 1)?
+                        self.initializer(depth + 1)?
                     } else {
                         NodeId::NONE
                     };
                     let span = self.through_previous(spec.span);
-                    self.ast.push_var_decl(alloc, name, spec.flags, ty, init, span)?
+                    self.ast.push_var_decl(name, spec.flags, ty, init, span)?
                 };
-                out.try_push(alloc, decl)?;
+                out.try_push(decl)?;
             }
             if !self.eat(T::Comma) {
                 break;
@@ -799,137 +783,125 @@ impl<'id> Parser<'_, 'id> {
         self.expect(T::Semi)
     }
 
-    fn function_body<A: Allocator>(
+    fn function_body(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         params: NodeRange,
         depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let scope = self.bindings.len();
         for index in 0..params.len as usize {
             let param = self.ast.list(params)[index];
             let row = self.ast.get(param).ok_or(AstError::InvalidNode { id: param })?;
-            self.bind(alloc, Sym(row.lhs), false)?;
+            self.bind(Sym(row.lhs), false)?;
         }
-        let body = self.compound(alloc, depth)?;
+        let body = self.compound(depth)?;
         self.bindings.truncate(scope);
         Ok(body)
     }
 
-    fn initializer<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    fn initializer(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let span = self.span();
         if !self.eat(T::LBrace) {
-            return self.expression(alloc, ASSIGNMENT, depth);
+            return self.expression(ASSIGNMENT, depth);
         }
         let mut values = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+            CompactVec::new(),
+            |v: CompactVec<NodeId>| v.drop_with(alloc),
         );
         while self.kind(0) != T::RBrace {
-            let value = self.initializer(alloc, depth + 1)?;
-            values.try_push(alloc, value)?;
+            let value = self.initializer(depth + 1)?;
+            values.try_push(value)?;
             if !self.eat(T::Comma) {
                 break;
             }
         }
         self.expect(T::RBrace)?;
-        let list = self.ast.push_list(alloc, values.as_slice())?;
-        Ok(self.ast.push_init_list(alloc, list, self.through_previous(span))?)
+        let list = self.ast.push_list(values.as_slice())?;
+        Ok(self.ast.push_init_list(list, self.through_previous(span))?)
     }
 
-    fn compound<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    fn compound(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         self.expect(T::LBrace)?;
         let scope = self.bindings.len();
         let mut statements = LinearGuard::new(
-            UnmanagedVec::new(),
-            |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+            CompactVec::new(),
+            |v: CompactVec<NodeId>| v.drop_with(alloc),
         );
         while !self.eat(T::RBrace) {
             if self.starts_declaration() {
-                self.declaration(alloc, &mut statements, depth + 1)?;
+                self.declaration(&mut statements, depth + 1)?;
             } else {
-                let statement = self.statement(alloc, depth + 1)?;
-                statements.try_push(alloc, statement)?;
+                let statement = self.statement(depth + 1)?;
+                statements.try_push(statement)?;
             }
         }
         self.bindings.truncate(scope);
-        let list = self.ast.push_list(alloc, statements.as_slice())?;
-        Ok(self.ast.push_compound_stmt(alloc, list, self.through_previous(start))?)
+        let list = self.ast.push_list(statements.as_slice())?;
+        Ok(self.ast.push_compound_stmt(list, self.through_previous(start))?)
     }
 
-    fn optional_expression<A: Allocator>(
+    fn optional_expression(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         end: T,
         depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let expr = if self.kind(0) == end {
             NodeId::NONE
         } else {
-            self.expression(alloc, COMMA, depth)?
+            self.expression(COMMA, depth)?
         };
         self.expect(end)?;
         Ok(expr)
     }
 
-    fn parenthesized_expression<A: Allocator>(
+    fn parenthesized_expression(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         self.expect(T::LParen)?;
-        let expr = self.expression(alloc, COMMA, depth)?;
+        let expr = self.expression(COMMA, depth)?;
         self.expect(T::RParen)?;
         Ok(expr)
     }
 
-    fn for_statement<A: Allocator>(
+    fn for_statement(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         start: Span,
         depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         self.expect(T::LParen)?;
         let scope = self.bindings.len();
         let init_start = self.span();
         let init = if self.starts_declaration() {
             let mut declarations = LinearGuard::new(
-                UnmanagedVec::new(),
-                |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+                CompactVec::new(),
+                |v: CompactVec<NodeId>| v.drop_with(alloc),
             );
-            self.declaration(alloc, &mut declarations, depth)?;
+            self.declaration(&mut declarations, depth)?;
             match declarations.as_slice() {
                 [only] => *only,
                 many => {
                     // This list has the for statement's scope, including the condition and body.
-                    let list = self.ast.push_list(alloc, many)?;
-                    self.ast.push_compound_stmt(alloc, list, self.through_previous(init_start))?
+                    let list = self.ast.push_list(many)?;
+                    self.ast.push_compound_stmt(list, self.through_previous(init_start))?
                 }
             }
         } else {
-            let expr = self.optional_expression(alloc, T::Semi, depth)?;
+            let expr = self.optional_expression(T::Semi, depth)?;
             if expr.is_none() {
                 expr
             } else {
-                self.ast.push_expr_stmt(alloc, expr, self.through_previous(init_start))?
+                self.ast.push_expr_stmt(expr, self.through_previous(init_start))?
             }
         };
-        let cond = self.optional_expression(alloc, T::Semi, depth)?;
-        let step = self.optional_expression(alloc, T::RParen, depth)?;
-        let body = self.statement(alloc, depth)?;
+        let cond = self.optional_expression(T::Semi, depth)?;
+        let step = self.optional_expression(T::RParen, depth)?;
+        let body = self.statement(depth)?;
         self.bindings.truncate(scope);
-        Ok(self.ast.push_for_stmt(alloc, init, cond, step, body, self.through_previous(start))?)
+        Ok(self.ast.push_for_stmt(init, cond, step, body, self.through_previous(start))?)
     }
 
     // Keep an explicit marker so the safety policy can refuse asm before lowering any body.
@@ -962,94 +934,89 @@ impl<'id> Parser<'_, 'id> {
         Ok(self.through_previous(start))
     }
 
-    fn statement<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    fn statement(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         if self.kind(0) == T::LBrace {
-            return self.compound(alloc, depth);
+            return self.compound(depth);
         }
         if self.eat(T::Semi) {
-            return Ok(self.ast.push_empty_stmt(alloc, start)?);
+            return Ok(self.ast.push_empty_stmt(start)?);
         }
         let child = depth + 1;
         Ok(match self.keyword(0) {
             Some(K::If) => {
                 self.pos += 1;
-                let cond = self.parenthesized_expression(alloc, child)?;
-                let then_stmt = self.statement(alloc, child)?;
+                let cond = self.parenthesized_expression(child)?;
+                let then_stmt = self.statement(child)?;
                 let else_stmt = if self.eat_word(K::Else) {
-                    self.statement(alloc, child)?
+                    self.statement(child)?
                 } else {
                     NodeId::NONE
                 };
-                self.ast.push_if_stmt(alloc, cond, then_stmt, else_stmt, self.through_previous(start))?
+                self.ast.push_if_stmt(cond, then_stmt, else_stmt, self.through_previous(start))?
             }
             Some(K::While) => {
                 self.pos += 1;
-                let cond = self.parenthesized_expression(alloc, child)?;
-                let body = self.statement(alloc, child)?;
-                self.ast.push_while_stmt(alloc, cond, body, self.through_previous(start))?
+                let cond = self.parenthesized_expression(child)?;
+                let body = self.statement(child)?;
+                self.ast.push_while_stmt(cond, body, self.through_previous(start))?
             }
             Some(K::Do) => {
                 self.pos += 1;
-                let body = self.statement(alloc, child)?;
+                let body = self.statement(child)?;
                 if !self.eat_word(K::While) {
                     return Err(self.expected("while after do body"));
                 }
-                let cond = self.parenthesized_expression(alloc, child)?;
+                let cond = self.parenthesized_expression(child)?;
                 self.expect(T::Semi)?;
-                self.ast.push_do_while_stmt(alloc, body, cond, self.through_previous(start))?
+                self.ast.push_do_while_stmt(body, cond, self.through_previous(start))?
             }
             Some(K::For) => {
                 self.pos += 1;
-                return self.for_statement(alloc, start, child);
+                return self.for_statement(start, child);
             }
             Some(K::Return) => {
                 self.pos += 1;
-                let expr = self.optional_expression(alloc, T::Semi, child)?;
-                self.ast.push_return_stmt(alloc, expr, self.through_previous(start))?
+                let expr = self.optional_expression(T::Semi, child)?;
+                self.ast.push_return_stmt(expr, self.through_previous(start))?
             }
             Some(word @ (K::Break | K::Continue)) => {
                 self.pos += 1;
                 self.expect(T::Semi)?;
                 let span = self.through_previous(start);
                 if word == K::Break {
-                    self.ast.push_break_stmt(alloc, span)?
+                    self.ast.push_break_stmt(span)?
                 } else {
-                    self.ast.push_continue_stmt(alloc, span)?
+                    self.ast.push_continue_stmt(span)?
                 }
             }
             Some(K::Asm) => {
                 let span = self.asm(true)?;
-                self.ast.push_asm_stmt(alloc, span)?
+                self.ast.push_asm_stmt(span)?
             }
             _ => {
-                let expr = self.expression(alloc, COMMA, child)?;
+                let expr = self.expression(COMMA, child)?;
                 self.expect(T::Semi)?;
-                self.ast.push_expr_stmt(alloc, expr, self.through_previous(start))?
+                self.ast.push_expr_stmt(expr, self.through_previous(start))?
             }
         })
     }
 
-    fn expression<A: Allocator>(
+    fn expression(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         minimum: u8,
         depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
-        let mut lhs = self.prefix(alloc, depth)?;
+        let mut lhs = self.prefix(depth)?;
         loop {
             if minimum <= CONDITIONAL && self.eat(T::Question) {
-                let yes = self.expression(alloc, COMMA, depth + 1)?;
+                let yes = self.expression(COMMA, depth + 1)?;
                 self.expect(T::Colon)?;
-                let no = self.expression(alloc, CONDITIONAL, depth + 1)?;
-                lhs = self.ast.push_ternary(alloc, lhs, yes, no, self.through_previous(start))?;
+                let no = self.expression(CONDITIONAL, depth + 1)?;
+                lhs = self.ast.push_ternary(lhs, yes, no, self.through_previous(start))?;
                 continue;
             }
             let Some((op, rank)) = infix(self.kind(0)) else {
@@ -1060,35 +1027,31 @@ impl<'id> Parser<'_, 'id> {
             }
             self.pos += 1;
             let rhs_minimum = rank + u8::from(rank != ASSIGNMENT);
-            let rhs = self.expression(alloc, rhs_minimum, depth + 1)?;
-            lhs = self.ast.push_binary(alloc, op, lhs, rhs, self.through_previous(start))?;
+            let rhs = self.expression(rhs_minimum, depth + 1)?;
+            lhs = self.ast.push_binary(op, lhs, rhs, self.through_previous(start))?;
         }
         Ok(lhs)
     }
 
-    fn prefix<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    fn prefix(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
         if self.eat_word(K::Sizeof) {
             if self.kind(0) == T::LParen && self.starts_type(1) {
                 self.pos += 1;
-                let ty = self.type_name(alloc, depth + 1)?;
+                let ty = self.type_name(depth + 1)?;
                 self.expect(T::RParen)?;
-                return Ok(self.ast.push_sizeof_type(alloc, ty, self.through_previous(start))?);
+                return Ok(self.ast.push_sizeof_type(ty, self.through_previous(start))?);
             }
-            let expr = self.prefix(alloc, depth + 1)?;
-            return Ok(self.ast.push_sizeof_expr(alloc, expr, self.through_previous(start))?);
+            let expr = self.prefix(depth + 1)?;
+            return Ok(self.ast.push_sizeof_expr(expr, self.through_previous(start))?);
         }
         if self.kind(0) == T::LParen && self.starts_type(1) {
             self.pos += 1;
-            let ty = self.type_name(alloc, depth + 1)?;
+            let ty = self.type_name(depth + 1)?;
             self.expect(T::RParen)?;
-            let expr = self.prefix(alloc, depth + 1)?;
-            return Ok(self.ast.push_cast(alloc, ty, expr, self.through_previous(start))?);
+            let expr = self.prefix(depth + 1)?;
+            return Ok(self.ast.push_cast(ty, expr, self.through_previous(start))?);
         }
         let op = match self.kind(0) {
             T::Plus => Some(UnaryOp::Plus),
@@ -1104,55 +1067,51 @@ impl<'id> Parser<'_, 'id> {
         };
         if let Some(op) = op {
             self.pos += 1;
-            let expr = self.prefix(alloc, depth + 1)?;
-            return Ok(self.ast.push_unary(alloc, op, expr, self.through_previous(start))?);
+            let expr = self.prefix(depth + 1)?;
+            return Ok(self.ast.push_unary(op, expr, self.through_previous(start))?);
         }
-        self.postfix(alloc, depth)
+        self.postfix(depth)
     }
 
-    fn postfix<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    fn postfix(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let start = self.span();
-        let mut expr = self.primary(alloc, depth)?;
+        let mut expr = self.primary(depth)?;
         loop {
             expr = match self.kind(0) {
                 T::LParen => {
                     self.pos += 1;
                     let mut args = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        |v: UnmanagedVec<'id, NodeId>| v.free(alloc),
+                        CompactVec::new(),
+                        |v: CompactVec<NodeId>| v.drop_with(alloc),
                     );
                     if !self.eat(T::RParen) {
                         loop {
-                            let arg = self.expression(alloc, ASSIGNMENT, depth + 1)?;
-                            args.try_push(alloc, arg)?;
+                            let arg = self.expression(ASSIGNMENT, depth + 1)?;
+                            args.try_push(arg)?;
                             if !self.eat(T::Comma) {
                                 break;
                             }
                         }
                         self.expect(T::RParen)?;
                     }
-                    let list = self.ast.push_list(alloc, args.as_slice())?;
-                    self.ast.push_call(alloc, expr, list, self.through_previous(start))?
+                    let list = self.ast.push_list(args.as_slice())?;
+                    self.ast.push_call(expr, list, self.through_previous(start))?
                 }
                 T::LBracket => {
                     self.pos += 1;
-                    let index = self.expression(alloc, COMMA, depth + 1)?;
+                    let index = self.expression(COMMA, depth + 1)?;
                     self.expect(T::RBracket)?;
-                    self.ast.push_index(alloc, expr, index, self.through_previous(start))?
+                    self.ast.push_index(expr, index, self.through_previous(start))?
                 }
                 kind @ (T::Dot | T::Arrow) => {
                     self.pos += 1;
                     let member = self.name()?;
-                    self.ast.push_member(alloc, expr, member, kind == T::Arrow, self.through_previous(start))?
+                    self.ast.push_member(expr, member, kind == T::Arrow, self.through_previous(start))?
                 }
                 kind @ (T::PlusPlus | T::MinusMinus) => {
                     self.pos += 1;
                     let op = if kind == T::PlusPlus { UnaryOp::PostInc } else { UnaryOp::PostDec };
-                    self.ast.push_unary(alloc, op, expr, self.through_previous(start))?
+                    self.ast.push_unary(op, expr, self.through_previous(start))?
                 }
                 _ => break,
             };
@@ -1160,15 +1119,11 @@ impl<'id> Parser<'_, 'id> {
         Ok(expr)
     }
 
-    fn primary<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        depth: usize,
-    ) -> Result<NodeId, ParseError> {
+    fn primary(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let token = self.token(0).ok_or_else(|| self.expected("expression"))?;
         let span = token.span;
         if token.kind == T::LParen {
-            return self.parenthesized_expression(alloc, depth + 1);
+            return self.parenthesized_expression(depth + 1);
         }
         let expr = match token.kind {
             T::Number => {
@@ -1188,18 +1143,18 @@ impl<'id> Parser<'_, 'id> {
                 let wide = explicit_long || bits > max_narrow;
                 // Bit zero remains the sign flag read by Ast::int_lit_value.
                 let flags = u16::from(unsigned) | (u16::from(wide) << 1);
-                self.ast.push_node(alloc, NodeKind::ExprIntLit, flags, bits as u32, (bits >> 32) as u32, span)?
+                self.ast.push_node(NodeKind::ExprIntLit, flags, bits as u32, (bits >> 32) as u32, span)?
             }
             kind if kind.is_char_lit() => {
                 let value = parse_char_literal(self.bytes(token))
                     .ok_or_else(|| self.expected("character literal"))?;
-                self.ast.push_char_lit(alloc, value as u32, span)?
+                self.ast.push_char_lit(value as u32, span)?
             }
             T::Ident => match self.keyword(0) {
-                Some(K::True) => self.ast.push_bool_lit(alloc, true, span)?,
-                Some(K::False) => self.ast.push_bool_lit(alloc, false, span)?,
-                Some(K::Nullptr) => self.ast.push_nullptr(alloc, span)?,
-                None => self.ast.push_ident(alloc, token.sym, span)?,
+                Some(K::True) => self.ast.push_bool_lit(true, span)?,
+                Some(K::False) => self.ast.push_bool_lit(false, span)?,
+                Some(K::Nullptr) => self.ast.push_nullptr(span)?,
+                None => self.ast.push_ident(token.sym, span)?,
                 _ => return Err(self.expected("expression")),
             },
             _ => return Err(self.expected("expression")),

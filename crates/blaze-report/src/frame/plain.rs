@@ -19,9 +19,9 @@
 //! `command`, `not_checked`.
 
 use blaze_own::AString;
-use blaze_text::Writes;
+use blaze_text::{Put, Writes};
 
-use super::{Caps, Counts, Coverage, Edit, edition_fix_box, fix_box, line_col};
+use super::{Caps, Counts, Coverage, Edit, Output, edition_fix_box, fix_box_into, line_col};
 use crate::Severity;
 
 /// Which view a command prints its findings in (`--view person|agent|json`).
@@ -104,14 +104,14 @@ fn replaced<'t>(text: &'t [u8], edit: &Edit<'_>) -> Result<&'t str, PlainError> 
 }
 
 /// `text` with every control character a space: a plain line stays one line.
-fn plain_str(out: &mut AString<'_>, text: &str) {
+fn plain_str(out: &mut impl Put, text: &str) {
     for c in text.chars() {
-        out.push(if c.is_control() { ' ' } else { c });
+        out.char(if c.is_control() { ' ' } else { c });
     }
 }
 
 /// `line:col`.
-fn at(out: &mut AString<'_>, (line, col): (u32, u32)) {
+fn at(out: &mut impl Put, (line, col): (u32, u32)) {
     out.int(line).str(":").int(col);
 }
 
@@ -120,6 +120,11 @@ fn at(out: &mut AString<'_>, (line, col): (u32, u32)) {
 /// where one side is empty; a replaced text that ends a line is shown without its newline).
 /// An edition gate also lists its migration options as plain `fix` lines.
 pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> {
+    agent_into(out, plain)
+}
+
+/// [`agent`] for a caller-supplied text sink.
+pub(crate) fn agent_into<'a>(out: &mut impl Output<'a>, plain: &Plain<'_>) -> Result<(), PlainError> {
     // The fix's words first, so nothing is written for a fix that does not fit.
     let fix = match (plain.fix, plain.text) {
         (Some((edit, reason)), Some(text)) => Some((edit, reason, replaced(text, &edit)?, text)),
@@ -136,7 +141,7 @@ pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError>
     out.str("\n");
     if let Some((edit, reason, old, text)) = fix {
         for _ in 0..plain.id.chars().count() + 2 {
-            out.push(' ');
+            out.char(' ');
         }
         out.str("fix: ");
         let old = old.strip_suffix('\n').unwrap_or(old);
@@ -168,14 +173,14 @@ pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError>
         out.str("\n");
     }
     if let Some(guidance) = edition_fix_box(plain.code) {
-        fix_box(out, &guidance, Caps::LINES);
+        fix_box_into(out, &guidance, Caps::LINES);
     }
     Ok(())
 }
 
 /// `s` as a JSON string.
-pub(crate) fn json_str(out: &mut AString<'_>, s: &str) {
-    out.push('"');
+pub(crate) fn json_str(out: &mut impl Put, s: &str) {
+    out.char('"');
     for c in s.chars() {
         let escaped = match c {
             '"' => "\\\"",
@@ -185,23 +190,28 @@ pub(crate) fn json_str(out: &mut AString<'_>, s: &str) {
             '\t' => "\\t",
             c if (c as u32) < 0x20 => {
                 let [high, low] = blaze_hex::byte(c as u8);
-                out.push_str("\\u00");
-                out.push(char::from(high));
-                out.push(char::from(low));
+                out.str("\\u00");
+                out.char(char::from(high));
+                out.char(char::from(low));
                 continue;
             }
             c => {
-                out.push(c);
+                out.char(c);
                 continue;
             }
         };
-        out.push_str(escaped);
+        out.str(escaped);
     }
-    out.push('"');
+    out.char('"');
 }
 
 /// One finding as one JSON object and a newline, fields in the module's stated order.
 pub fn json(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> {
+    json_into(out, plain)
+}
+
+/// [`json`] for a caller-supplied text sink.
+pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), PlainError> {
     let fix = match (plain.fix, plain.text) {
         (Some((edit, reason)), Some(text)) => Some((edit, reason, replaced(text, &edit)?, text)),
         _ => None,
@@ -248,7 +258,7 @@ pub fn json(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> 
         out.str(",\"guidance\":[");
         for (index, option) in guidance.options.iter().enumerate() {
             if index != 0 {
-                out.push(',');
+                out.char(',');
             }
             out.str("{\"label\":");
             json_str(out, option.label);
@@ -259,13 +269,13 @@ pub fn json(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> 
             out.str(",\"code_lines\":[");
             for (index, line) in option.code_lines.iter().enumerate() {
                 if index != 0 {
-                    out.push(',');
+                    out.char(',');
                 }
                 json_str(out, line);
             }
             out.str("]}");
         }
-        out.push(']');
+        out.char(']');
     }
     out.str("}\n");
     Ok(())
@@ -274,6 +284,11 @@ pub fn json(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> 
 /// A note about the command in the JSON view: `{"note": ..}`. (The agent view's note is the
 /// line form's `note: words`, [`super::note`] off a terminal.)
 pub fn json_note(out: &mut AString<'_>, words: &str) {
+    json_note_into(out, words)
+}
+
+/// [`json_note`] for a caller-supplied text sink.
+pub(crate) fn json_note_into(out: &mut impl Put, words: &str) {
     out.str("{\"note\":");
     json_str(out, words);
     out.str("}\n");
@@ -281,6 +296,11 @@ pub fn json_note(out: &mut AString<'_>, words: &str) {
 
 /// `--fix` refused, in the JSON view: `{"refused": ..}`.
 pub fn json_refused(out: &mut AString<'_>, words: &str) {
+    json_refused_into(out, words)
+}
+
+/// [`json_refused`] for a caller-supplied text sink.
+pub(crate) fn json_refused_into(out: &mut impl Put, words: &str) {
     out.str("{\"refused\":");
     json_str(out, words);
     out.str("}\n");
@@ -311,6 +331,11 @@ fn fix_command<'a>(fixes: &[&'a str]) -> Option<&'a str> {
 /// pass that is not one), then `1 error, 1 fix: blaze check --fix e7k2q`, or `0 errors: blaze
 /// check`: the counts, and the command to run next.
 pub fn agent_closing(out: &mut AString<'_>, closing: &PlainClosing<'_>) {
+    agent_closing_into(out, closing)
+}
+
+/// [`agent_closing`] for a caller-supplied text sink.
+pub(crate) fn agent_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>) {
     if let Some(coverage) = closing.coverage {
         out.str("incomplete: NOT checked: ");
         for (i, stage) in coverage.not.iter().enumerate() {
@@ -344,6 +369,11 @@ pub fn agent_closing(out: &mut AString<'_>, closing: &PlainClosing<'_>) {
 /// The JSON view's end: one object, `{"errors":1,"warnings":0,"fixes":1,"command":"blaze check
 /// --fix e7k2q","not_checked":["types","borrows"]}`.
 pub fn json_closing(out: &mut AString<'_>, closing: &PlainClosing<'_>) {
+    json_closing_into(out, closing)
+}
+
+/// [`json_closing`] for a caller-supplied text sink.
+pub(crate) fn json_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>) {
     let counts = closing.counts;
     out.str("{");
     // Only when there are any: a run with none keeps its object as before.

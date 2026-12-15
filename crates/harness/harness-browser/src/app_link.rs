@@ -71,7 +71,7 @@ impl Show for LinkError {
 }
 
 /// The Mach source's handler.
-pub fn on_msg(m: Result<Msg<'static>, Error>) {
+pub fn on_msg(m: Result<Msg<&[u8]>, Error>) {
     let m = match m {
         Ok(m) => m,
         Err(e) => {
@@ -80,7 +80,7 @@ pub fn on_msg(m: Result<Msg<'static>, Error>) {
         }
     };
     let Some(alloc) = host::alloc() else { return };
-    let up = match cbor::decode::<AppUp<Al>, Al>(&m.body, alloc) {
+    let up = match cbor::decode::<AppUp<Al>, Al>(m.body, alloc) {
         Ok(u) => u,
         Err(e) => {
             let error = blaze_text::text_in(alloc, |out| out.str("the app sent a Mach message that is no AppUp: ").show(&e));
@@ -102,7 +102,7 @@ pub fn on_msg(m: Result<Msg<'static>, Error>) {
     }
 }
 
-fn hello(schema: u32, m: Msg<'static>, alloc: Al) {
+fn hello(schema: u32, m: Msg<&[u8]>, alloc: Al) {
     let mut ports = m.ports.into_iter();
     let (Some(port), None) = (ports.next(), ports.next()) else {
         eprintln!("harness-browser: the app's hello must carry exactly one port (its receive port); it was dropped");

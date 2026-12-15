@@ -55,7 +55,8 @@
 //! with each token's byte range in the call's text: an error names its argument and that range,
 //! which is item-relative (rule 71).
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::{BTreeSet, Vec};
 
 use crate::model::is_c_identifier;
 use crate::place::{PlaceError, RelPath};
@@ -82,7 +83,7 @@ pub enum TokKind<'t> {
 }
 
 /// Which argument an error is about.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Arg {
     Mod,
     Header,
@@ -233,20 +234,51 @@ pub struct MacroFn<'r> {
 /// in that order.
 #[derive(Debug)]
 pub struct Request<'r> {
+    alloc: Alloc<'r>,
     pub module: &'r str,
-    pub headers: AVec<'r, RelPath<'r>>,
-    pub include: AVec<'r, RelPath<'r>>,
-    pub defines: AVec<'r, Define<'r>>,
-    pub allow: AVec<'r, Pattern<'r>>,
-    pub block: AVec<'r, Pattern<'r>>,
+    pub headers: Vec<RelPath<'r>>,
+    pub include: Vec<RelPath<'r>>,
+    pub defines: Vec<Define<'r>>,
+    pub allow: Vec<Pattern<'r>>,
+    pub block: Vec<Pattern<'r>>,
     pub link: Option<&'r str>,
     /// `inline_bodies`: on unless the call says `off`.
     pub inline_bodies: bool,
-    pub macro_fns: AVec<'r, MacroFn<'r>>,
-    pub macro_params: AVec<'r, MacroParam<'r>>,
+    pub macro_fns: Vec<MacroFn<'r>>,
+    pub macro_params: Vec<MacroParam<'r>>,
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.headers.clear_and_free();
+            self.include.clear_and_free();
+            self.defines.clear_and_free();
+            self.allow.clear_and_free();
+            self.block.clear_and_free();
+            self.macro_fns.clear_and_free();
+            self.macro_params.clear_and_free();
+        }
+    }
 }
 
 impl<'r> Request<'r> {
+    pub fn new(module: &'r str, alloc: Alloc<'r>) -> Self {
+        Self {
+            module,
+            alloc,
+            link: None,
+            inline_bodies: true,
+            headers: Vec::new(),
+            include: Vec::new(),
+            defines: Vec::new(),
+            allow: Vec::new(),
+            block: Vec::new(),
+            macro_fns: Vec::new(),
+            macro_params: Vec::new(),
+        }
+    }
+
     /// The parameters of `f`, one of this request's `macro_fns`.
     pub fn params_of(&self, f: &MacroFn<'r>) -> &[MacroParam<'r>] {
         let start = crate::at(f.params_start);
@@ -383,19 +415,16 @@ impl<'k, 't> Cursor<'k, 't> {
 
 /// The request `toks` spell, in `alloc`. `end` is where the call's text ends (for an error at
 /// the end of the arguments).
-pub fn parse<'r>(toks: &[Tok<'r>], end: u32, alloc: Alloc<'r>) -> Result<Request<'r>, GrammarError> {
+pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError> using alloc: Alloc<'r> {
+    let mut result = Request::new("", alloc);
     let mut c = Cursor { toks, next: 0, end };
     let mut module: Option<&'r str> = None;
     let mut link: Option<&'r str> = None;
-    let mut headers: AVec<'r, RelPath<'r>> = Vec::new_in(alloc);
-    let mut include: AVec<'r, RelPath<'r>> = Vec::new_in(alloc);
-    let mut defines: AVec<'r, (Define<'r>, Tok<'r>)> = Vec::new_in(alloc);
-    let mut allow: AVec<'r, Pattern<'r>> = Vec::new_in(alloc);
-    let mut block: AVec<'r, Pattern<'r>> = Vec::new_in(alloc);
+    let mut seen = crate::scoped(BTreeSet::<(Arg, &'r str)>::new());
     let mut inline_bodies: Option<bool> = None;
     // Each `macro_fn` with its parameters, as written; laid out sorted at the end.
-    let mut macro_fns: AVec<'r, (MacroFn<'r>, Tok<'r>)> = Vec::new_in(alloc);
-    let mut written_params: AVec<'r, MacroParam<'r>> = Vec::new_in(alloc);
+    let mut macro_fns = crate::scoped(Vec::<(MacroFn<'r>, Tok<'r>)>::new());
+    let mut written_params = crate::scoped(Vec::<MacroParam<'r>>::new());
     let mut count = 0usize;
     while let Some(word) = c.take() {
         count += 1;
@@ -429,11 +458,11 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32, alloc: Alloc<'r>) -> Result<Request
                 }
                 module = Some(text);
             }
-            Arg::Header => headers.push(c.path(arg)?),
+            Arg::Header => result.headers.push(c.path(arg)?),
             Arg::Include => {
                 let dir = c.path(arg)?;
-                if !include.contains(&dir) {
-                    include.push(dir);
+                if seen.insert((arg, dir.as_str())) {
+                    result.include.push(dir);
                 }
             }
             Arg::Define => {
@@ -458,13 +487,13 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32, alloc: Alloc<'r>) -> Result<Request
                     }
                     _ => None,
                 };
-                if defines.iter().any(|(d, _)| d.name == name) {
+                if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));
                 }
-                defines.push((Define { name, value }, tok));
+                result.defines.push(Define { name, value });
             }
-            Arg::Allow => allow.push(c.pattern(arg)?),
-            Arg::Block => block.push(c.pattern(arg)?),
+            Arg::Allow => result.allow.push(c.pattern(arg)?),
+            Arg::Block => result.block.push(c.pattern(arg)?),
             Arg::Link => {
                 let (text, tok) = c.string(arg)?;
                 if link.is_some() {
@@ -516,7 +545,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32, alloc: Alloc<'r>) -> Result<Request
                 };
                 let params_len = narrow_count(written_params.len(), &c, arg, name_tok)? - params_start;
                 let tok = name_tok.expect("a name was taken");
-                if macro_fns.iter().any(|(f, _)| f.name == name) {
+                if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));
                 }
                 macro_fns.push((MacroFn { name, params_start, params_len, result }, tok));
@@ -527,40 +556,28 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32, alloc: Alloc<'r>) -> Result<Request
     let Some(module) = module else {
         return Err(c.error(Some(Arg::Mod), None, GrammarFault::Missing));
     };
-    if headers.is_empty() {
+    if result.headers.is_empty() {
         return Err(c.error(Some(Arg::Header), None, GrammarFault::Missing));
     }
-    defines.sort_unstable_by(|x, y| x.0.name.cmp(y.0.name));
-    let mut sorted: AVec<'r, Define<'r>> = Vec::with_capacity_in(defines.len(), alloc);
-    for (define, _) in defines.iter() {
-        sorted.push(*define);
-    }
-    for list in [&mut allow, &mut block] {
+    result.defines.sort_unstable_by_key(|define| define.name);
+    for list in [&mut result.allow, &mut result.block] {
         list.sort_unstable();
-        list.dedup();
+        crate::dedup(list, |pattern| pattern);
     }
     // `macro_fn`s by name (names are unique), each one's parameters laid out in that order.
     macro_fns.sort_unstable_by(|x, y| x.0.name.cmp(y.0.name));
-    let mut fns: AVec<'r, MacroFn<'r>> = Vec::with_capacity_in(macro_fns.len(), alloc);
-    let mut macro_params: AVec<'r, MacroParam<'r>> = Vec::with_capacity_in(written_params.len(), alloc);
+    result.macro_fns.reserve(macro_fns.len());
+    result.macro_params.reserve(written_params.len());
     for (f, tok) in macro_fns.iter() {
-        let start = narrow_count(macro_params.len(), &c, Arg::MacroFn, Some(*tok))?;
+        let start = narrow_count(result.macro_params.len(), &c, Arg::MacroFn, Some(*tok))?;
         let first = crate::at(f.params_start);
-        macro_params.extend_from_slice(&written_params[first..first + crate::at(f.params_len)]);
-        fns.push(MacroFn { params_start: start, ..*f });
+        result.macro_params.extend_from_slice(&written_params[first..first + crate::at(f.params_len)]);
+        result.macro_fns.push(MacroFn { params_start: start, ..*f });
     }
-    Ok(Request {
-        module,
-        headers,
-        include,
-        defines: sorted,
-        allow,
-        block,
-        link,
-        inline_bodies: inline_bodies.unwrap_or(true),
-        macro_fns: fns,
-        macro_params,
-    })
+    result.module = module;
+    result.link = link;
+    result.inline_bodies = inline_bodies.unwrap_or(true);
+    Ok(result)
 }
 
 /// `n` as a row number of the request, or the fault at `tok`.

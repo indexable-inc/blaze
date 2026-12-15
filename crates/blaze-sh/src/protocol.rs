@@ -4,8 +4,10 @@
 //! external effect comes out as a [`Request`] from [`Step::Need`] and resumes via
 //! `Machine::answer(Answer)`.
 
-use blaze_own::{ARc, AString, AVec};
+use blaze_own::ARc;
+use blaze_own::cap::{String, Vec};
 
+use crate::Scoped;
 use crate::error::ShellError;
 use crate::state::EngineState;
 use crate::value::{Bytes, DateTime, Nanos, OutputChunk, Value};
@@ -35,7 +37,7 @@ pub struct EvalOutcome<'a> {
 #[derive(Clone, Debug)]
 pub enum StreamChunk<'a> {
     Value(Value<'a>),
-    Text { text: AString<'a>, newline: bool },
+    Text { text: Scoped<'a, String>, newline: bool },
 }
 
 /// How an external command should run.
@@ -50,37 +52,37 @@ pub enum ExternalMode {
 /// Filesystem mutation requested by `cp`, `mv`, `rm`, `mkdir`, `touch`.
 #[derive(Clone, Debug)]
 pub enum FsOp<'a> {
-    Cp { src: AString<'a>, dst: AString<'a>, recursive: bool },
-    Mv { src: AString<'a>, dst: AString<'a> },
-    Rm { path: AString<'a>, recursive: bool, force: bool, permanent: bool },
-    Mkdir { path: AString<'a>, parents: bool },
-    Touch { path: AString<'a> },
+    Cp { src: Scoped<'a, String>, dst: Scoped<'a, String>, recursive: bool },
+    Mv { src: Scoped<'a, String>, dst: Scoped<'a, String> },
+    Rm { path: Scoped<'a, String>, recursive: bool, force: bool, permanent: bool },
+    Mkdir { path: Scoped<'a, String>, parents: bool },
+    Touch { path: Scoped<'a, String> },
 }
 
 /// Effect requested by the sans-IO shell machine.
 #[derive(Clone, Debug)]
 pub enum Request<'a> {
     ReadDir {
-        path: AString<'a>,
+        path: Scoped<'a, String>,
         show_hidden: bool,
     },
     Stat {
-        path: AString<'a>,
+        path: Scoped<'a, String>,
     },
     ReadFile {
-        path: AString<'a>,
+        path: Scoped<'a, String>,
     },
     WriteFile {
-        path: AString<'a>,
-        bytes: AVec<'a, u8>,
+        path: Scoped<'a, String>,
+        bytes: Scoped<'a, Vec<u8>>,
         append: bool,
     },
     FsOp(FsOp<'a>),
     ChangeDir {
-        path: AString<'a>,
+        path: Scoped<'a, String>,
     },
     Which {
-        name: AString<'a>,
+        name: Scoped<'a, String>,
     },
     Now,
     Sleep {
@@ -89,11 +91,11 @@ pub enum Request<'a> {
     SysInfo,
     ProcessList,
     SpawnExternal {
-        program: AString<'a>,
-        args: AVec<'a, AString<'a>>,
-        cwd: AString<'a>,
-        env: AVec<'a, (ARc<'a, str>, ARc<'a, str>)>,
-        stdin: Option<AVec<'a, u8>>,
+        program: Scoped<'a, String>,
+        args: Scoped<'a, Vec<Scoped<'a, String>>>,
+        cwd: Scoped<'a, String>,
+        env: Scoped<'a, Vec<(ARc<'a, str>, ARc<'a, str>)>>,
+        stdin: Option<Scoped<'a, Vec<u8>>>,
         mode: ExternalMode,
         /// `true` when invoked with an explicit `^cmd` external escape hatch (bypasses host
         /// in-process tool accelerators like `libbgit`).
@@ -101,24 +103,24 @@ pub enum Request<'a> {
     },
     /// Execute a live Rust cell (`rust { ... }` or `:rs ...`) via blaze.
     EvalRust {
-        prior_cells: AVec<'a, ARc<'a, str>>,
-        code: AString<'a>,
-        input_json: AString<'a>,
-        cwd: AString<'a>,
+        prior_cells: Scoped<'a, Vec<ARc<'a, str>>>,
+        code: Scoped<'a, String>,
+        input_json: Scoped<'a, String>,
+        cwd: Scoped<'a, String>,
     },
     /// Request the host to fork the active session branch (returned as branch name/id).
     ForkSession {
-        label: Option<AString<'a>>,
+        label: Option<Scoped<'a, String>>,
     },
 }
 
 /// Entry returned by [`Answer::DirEntries`].
 #[derive(Clone, Debug)]
 pub struct DirEntry<'a> {
-    pub name: AString<'a>,
+    pub name: Scoped<'a, String>,
     pub kind: FileKind,
     /// Optional rich file/directory classification from `blaze-sniff` (e.g. `"Git worktree"`, `"Rust crate"`).
-    pub analysis: Option<AString<'a>>,
+    pub analysis: Option<Scoped<'a, String>>,
     pub size: Bytes,
     pub modified: DateTime,
     pub readonly: bool,
@@ -148,8 +150,8 @@ impl FileKind {
 pub struct ProcEntry<'a> {
     pub pid: u32,
     pub ppid: u32,
-    pub name: AString<'a>,
-    pub status: AString<'a>,
+    pub name: Scoped<'a, String>,
+    pub status: Scoped<'a, String>,
     pub cpu_pct: f64,
     pub mem: Bytes,
 }
@@ -157,9 +159,9 @@ pub struct ProcEntry<'a> {
 /// System summary returned by [`Answer::Sys`].
 #[derive(Clone, Debug)]
 pub struct SysSnapshot<'a> {
-    pub host: AString<'a>,
-    pub os: AString<'a>,
-    pub arch: AString<'a>,
+    pub host: Scoped<'a, String>,
+    pub os: Scoped<'a, String>,
+    pub arch: Scoped<'a, String>,
     pub cpu_count: u32,
     pub mem_total: Bytes,
     pub mem_used: Bytes,
@@ -171,11 +173,11 @@ pub struct SysSnapshot<'a> {
 pub struct ExternalResult<'a> {
     pub exit_code: i32,
     pub duration_ns: i64,
-    pub stdout: AVec<'a, u8>,
-    pub stderr: AVec<'a, u8>,
+    pub stdout: Scoped<'a, Vec<u8>>,
+    pub stderr: Scoped<'a, Vec<u8>>,
     /// Optional time-ordered interleaved `stdout` + `stderr` chunks; if empty, `Machine`
     /// synthesizes chunks from `stdout` / `stderr`.
-    pub chunks: AVec<'a, OutputChunk<'a>>,
+    pub chunks: Scoped<'a, Vec<OutputChunk<'a>>>,
     /// True if the host attached stdout to an interactive `blaze-vt` terminal block.
     pub interactive: bool,
 }
@@ -222,9 +224,9 @@ impl ExternalOutcome {
 pub struct RustEvalResult<'a> {
     pub ok: bool,
     /// Structured JSON value returned by the cell (or raw stdout if not structured).
-    pub output_json: Option<AString<'a>>,
-    pub stdout: AString<'a>,
-    pub stderr: AString<'a>,
+    pub output_json: Option<Scoped<'a, String>>,
+    pub stdout: Scoped<'a, String>,
+    pub stderr: Scoped<'a, String>,
     pub compile_ms: u64,
     pub run_ms: u64,
 }
@@ -232,18 +234,18 @@ pub struct RustEvalResult<'a> {
 /// Host's reply to a [`Request`].
 #[derive(Clone, Debug)]
 pub enum Answer<'a> {
-    DirEntries(AVec<'a, DirEntry<'a>>),
+    DirEntries(Scoped<'a, Vec<DirEntry<'a>>>),
     Stat(DirEntry<'a>),
-    FileBytes(AVec<'a, u8>),
+    FileBytes(Scoped<'a, Vec<u8>>),
     Ok,
-    ChangedDir(AString<'a>),
-    FoundPath(Option<AString<'a>>),
+    ChangedDir(Scoped<'a, String>),
+    FoundPath(Option<Scoped<'a, String>>),
     Now(DateTime),
     Sys(SysSnapshot<'a>),
-    Processes(AVec<'a, ProcEntry<'a>>),
+    Processes(Scoped<'a, Vec<ProcEntry<'a>>>),
     External(ExternalResult<'a>),
     Rust(RustEvalResult<'a>),
-    Forked(AString<'a>),
+    Forked(Scoped<'a, String>),
     Err(ShellError<'a>),
 }
 

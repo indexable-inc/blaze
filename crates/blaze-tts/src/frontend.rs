@@ -12,9 +12,7 @@
 //!    generates natural `F0` intonation contours (declination, stress peaks, statement fall,
 //!    question rise, exclamation peak).
 
-use core::alloc::Allocator;
-
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::{CompactString, CompactVec}};
 
 use crate::{
     TtsError,
@@ -339,14 +337,14 @@ pub struct ProsodyOpts {
 /// Zero-stored-allocator utterance plan produced by [`plan_utterance`].
 ///
 /// Must be explicitly freed with [`UtterancePlan::free`] or [`DropWith::drop_with`].
-#[derive(Debug)]
-pub struct UtterancePlan<'id> {
-    pub normalized_text: UnmanagedString<'id>,
-    pub phonemes: UnmanagedVec<'id, PlannedPhoneme>,
-    pub frames: UnmanagedVec<'id, ProsodyFrame>,
+#[blaze::linear]
+pub struct UtterancePlan {
+    pub normalized_text: CompactString,
+    pub phonemes: CompactVec<PlannedPhoneme>,
+    pub frames: CompactVec<ProsodyFrame>,
 }
 
-impl<'id> UtterancePlan<'id> {
+impl UtterancePlan {
     /// Normalized plain-text form (e.g. `"blaze two thousand forty runs on gee pee you..."`).
     #[inline]
     pub fn normalized_str(&self) -> &str {
@@ -374,16 +372,18 @@ impl<'id> UtterancePlan<'id> {
     }
 
     /// Releases all owned buffers back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.normalized_text.free(alloc);
-        self.phonemes.free(alloc);
-        self.frames.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.normalized_text.free();
+        self.phonemes.free();
+        self.frames.free();
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for UtterancePlan<'id> {
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for UtterancePlan {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
@@ -391,43 +391,38 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for UtterancePlan
 // 1. Text Normalizer (Numbers, Decimals, Abbreviations, Punctuation)
 // =================================================================================================
 
-fn push_bounded_str<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn push_bounded_str(
+    out: &mut CompactString,
     s: &str,
-) -> Result<(), TtsError> {
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if out.len().saturating_add(s.len()) > MAX_NORMALIZED_BYTES {
         return Err(TtsError::OutputLimitExceeded {
             what: "normalized_text",
             limit: MAX_NORMALIZED_BYTES,
         });
     }
-    out.push_str(alloc, s);
+    out.push_str(s);
     Ok(())
 }
 
-fn push_word_sep<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TtsError> {
+fn push_word_sep(out: &mut CompactString) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if let Some(&last) = out.as_str().as_bytes().last()
         && last != b' '
     {
-        push_bounded_str(out, alloc, " ")?;
+        push_bounded_str(out, " ")?;
     }
     Ok(())
 }
 
-fn push_word<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn push_word(
+    out: &mut CompactString,
     word: &str,
-) -> Result<(), TtsError> {
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if word.is_empty() {
         return Ok(());
     }
-    push_word_sep(out, alloc)?;
-    push_bounded_str(out, alloc, word)
+    push_word_sep(out)?;
+    push_bounded_str(out, word)
 }
 
 const ONES: [&str; 20] = [
@@ -457,61 +452,59 @@ const TENS: [&str; 10] = [
     "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
 ];
 
-fn expand_under_1000<'id, A: Allocator>(
+fn expand_under_1000(
     n: u32,
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TtsError> {
+    out: &mut CompactString,
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     let hundreds = n / 100;
     let rem = n % 100;
     if hundreds > 0 {
         let idx = u32_to_usize(hundreds).unwrap_or(0);
         if let Some(&word) = ONES.get(idx) {
-            push_word(out, alloc, word)?;
-            push_word(out, alloc, "hundred")?;
+            push_word(out, word)?;
+            push_word(out, "hundred")?;
         }
     }
     if rem >= 20 {
         let ten = u32_to_usize(rem / 10).unwrap_or(0);
         let one = u32_to_usize(rem % 10).unwrap_or(0);
         if let Some(&tw) = TENS.get(ten) {
-            push_word(out, alloc, tw)?;
+            push_word(out, tw)?;
         }
         if one > 0
             && let Some(&ow) = ONES.get(one)
         {
-            push_word(out, alloc, ow)?;
+            push_word(out, ow)?;
         }
     } else if rem > 0 {
         let idx = u32_to_usize(rem).unwrap_or(0);
         if let Some(&ow) = ONES.get(idx) {
-            push_word(out, alloc, ow)?;
+            push_word(out, ow)?;
         }
     }
     Ok(())
 }
 
-fn expand_u32_words<'id, A: Allocator>(
+fn expand_u32_words(
     n: u32,
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TtsError> {
+    out: &mut CompactString,
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if n == 0 {
-        return push_word(out, alloc, "zero");
+        return push_word(out, "zero");
     }
     let millions = n / 1_000_000;
     let thousands = (n / 1_000) % 1_000;
     let rest = n % 1_000;
     if millions > 0 {
-        expand_under_1000(millions, out, alloc)?;
-        push_word(out, alloc, "million")?;
+        expand_under_1000(millions, out)?;
+        push_word(out, "million")?;
     }
     if thousands > 0 {
-        expand_under_1000(thousands, out, alloc)?;
-        push_word(out, alloc, "thousand")?;
+        expand_under_1000(thousands, out)?;
+        push_word(out, "thousand")?;
     }
     if rest > 0 {
-        expand_under_1000(rest, out, alloc)?;
+        expand_under_1000(rest, out)?;
     }
     Ok(())
 }
@@ -531,27 +524,25 @@ fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
     Some(acc)
 }
 
-fn expand_digit_by_digit<'id, A: Allocator>(
+fn expand_digit_by_digit(
     digits: &[u8],
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TtsError> {
+    out: &mut CompactString,
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     for &b in digits {
         if b.is_ascii_digit() {
             let idx = usize::from(b - b'0');
             if let Some(&word) = ONES.get(idx) {
-                push_word(out, alloc, word)?;
+                push_word(out, word)?;
             }
         }
     }
     Ok(())
 }
 
-fn expand_numeric_token<'id, A: Allocator>(
+fn expand_numeric_token(
     token: &str,
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<bool, TtsError> {
+    out: &mut CompactString,
+) -> Result<bool, TtsError> using alloc: Alloc<'_> {
     let bytes = token.as_bytes();
     if bytes.is_empty() {
         return Ok(false);
@@ -586,30 +577,30 @@ fn expand_numeric_token<'id, A: Allocator>(
     }
 
     if neg {
-        push_word(out, alloc, "minus")?;
+        push_word(out, "minus")?;
     }
     if let Some(dp) = dot_pos {
         let int_part = &num_part[..dp];
         let frac_part = &num_part[dp + 1..];
         if let Some(val) = parse_u32_ascii(int_part) {
-            expand_u32_words(val, out, alloc)?;
+            expand_u32_words(val, out)?;
         } else {
-            expand_digit_by_digit(int_part, out, alloc)?;
+            expand_digit_by_digit(int_part, out)?;
         }
-        push_word(out, alloc, "point")?;
-        expand_digit_by_digit(frac_part, out, alloc)?;
+        push_word(out, "point")?;
+        expand_digit_by_digit(frac_part, out)?;
     } else if let Some(val) = parse_u32_ascii(num_part) {
-        expand_u32_words(val, out, alloc)?;
+        expand_u32_words(val, out)?;
     } else {
-        expand_digit_by_digit(num_part, out, alloc)?;
+        expand_digit_by_digit(num_part, out)?;
     }
 
     if !suffix_part.is_empty() {
         let suffix_str = core::str::from_utf8(suffix_part).unwrap_or("");
         if let Some(expanded) = expand_abbreviation(suffix_str) {
-            push_word(out, alloc, expanded)?;
+            push_word(out, expanded)?;
         } else {
-            push_lowercase_word(suffix_str, out, alloc)?;
+            push_lowercase_word(suffix_str, out)?;
         }
     }
     Ok(true)
@@ -653,11 +644,10 @@ fn expand_abbreviation(token: &str) -> Option<&'static str> {
     }
 }
 
-fn push_lowercase_word<'id, A: Allocator>(
+fn push_lowercase_word(
     word: &str,
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TtsError> {
+    out: &mut CompactString,
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     let mut buf = [0u8; 64];
     let mut len = 0usize;
     for &b in word.as_bytes() {
@@ -673,7 +663,7 @@ fn push_lowercase_word<'id, A: Allocator>(
         return Ok(());
     }
     let s = core::str::from_utf8(&buf[..len]).unwrap_or("");
-    push_word(out, alloc, s)
+    push_word(out, s)
 }
 
 fn is_punct_byte(b: u8) -> bool {
@@ -687,17 +677,14 @@ fn is_punct_byte(b: u8) -> bool {
 /// - `"26.3"` -> `"twenty six point three"`
 /// - `"Blaze 2040 runs on GPU at 24 kHz!"` ->
 ///   `"blaze two thousand forty runs on gee pee you at twenty four kilohertz!"`
-pub fn normalize_text<'id, A: Allocator>(
-    input: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedString<'id>, TtsError> {
+pub fn normalize_text(input: &str) -> Result<CompactString, TtsError> using alloc: Alloc<'_> {
     if input.len() > MAX_INPUT_BYTES {
         return Err(TtsError::InputTooLarge {
             len: input.len(),
             max: MAX_INPUT_BYTES,
         });
     }
-    let mut out = LinearGuard::new(UnmanagedString::new(), |s| s.free(alloc));
+    let mut out = LinearGuard::new(CompactString::new(), |s| s.drop_with(alloc));
     let bytes = input.as_bytes();
     let mut i = 0usize;
 
@@ -748,20 +735,20 @@ pub fn normalize_text<'id, A: Allocator>(
         let core_tok = &raw[lo..hi];
         if !core_tok.is_empty() {
             if let Some(expanded) = expand_abbreviation(core_tok) {
-                push_word(&mut out, alloc, expanded)?;
-            } else if expand_numeric_token(core_tok, &mut out, alloc)? {
+                push_word(&mut out, expanded)?;
+            } else if expand_numeric_token(core_tok, &mut out)? {
                 // Already emitted number (and optional attached unit).
             } else if core_tok.contains('-') {
                 // Hyphenated compound word -> speak each component.
                 for part in core_tok.split('-') {
                     if let Some(exp) = expand_abbreviation(part) {
-                        push_word(&mut out, alloc, exp)?;
-                    } else if !expand_numeric_token(part, &mut out, alloc)? {
-                        push_lowercase_word(part, &mut out, alloc)?;
+                        push_word(&mut out, exp)?;
+                    } else if !expand_numeric_token(part, &mut out)? {
+                        push_lowercase_word(part, &mut out)?;
                     }
                 }
             } else {
-                push_lowercase_word(core_tok, &mut out, alloc)?;
+                push_lowercase_word(core_tok, &mut out)?;
             }
         }
 
@@ -776,7 +763,7 @@ pub fn normalize_text<'id, A: Allocator>(
                 _ => "",
             };
             if !p_str.is_empty() {
-                push_bounded_str(&mut out, alloc, p_str)?;
+                push_bounded_str(&mut out, p_str)?;
             }
         }
     }
@@ -946,11 +933,10 @@ fn lookup_lexicon(word: &str) -> Option<&'static [PhStress]> {
 }
 
 /// Deterministic English grapheme-to-phoneme conversion for a single lowercase word.
-pub fn word_to_phonemes<'id, A: Allocator>(
+pub fn word_to_phonemes(
     word: &str,
-    out: &mut UnmanagedVec<'id, (Phoneme, Stress)>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TtsError> {
+    out: &mut CompactVec<(Phoneme, Stress)>,
+) -> Result<(), TtsError> using alloc: Alloc<'_> {
     if word.is_empty() {
         return Ok(());
     }
@@ -962,7 +948,7 @@ pub fn word_to_phonemes<'id, A: Allocator>(
                     limit: MAX_PLANNED_PHONEMES,
                 });
             }
-            out.push(alloc, (ph, st));
+            out.push((ph, st));
         }
         return Ok(());
     }
@@ -974,17 +960,14 @@ pub fn word_to_phonemes<'id, A: Allocator>(
     let mut i = 0usize;
     let len = bytes.len();
 
-    let push_ph = |ph: Phoneme,
-                   vec: &mut UnmanagedVec<'id, (Phoneme, Stress)>,
-                   a: &BrandedAlloc<'id, A>|
-     -> Result<(), TtsError> {
+    let push_ph = |ph: Phoneme, vec: &mut CompactVec<(Phoneme, Stress)>| -> Result<(), TtsError> {
         if vec.len() >= MAX_PLANNED_PHONEMES {
             return Err(TtsError::OutputLimitExceeded {
                 what: "planned_phonemes",
                 limit: MAX_PLANNED_PHONEMES,
             });
         }
-        vec.push(a, (ph, Stress::None));
+        vec.push((ph, Stress::None));
         Ok(())
     };
 
@@ -997,130 +980,130 @@ pub fn word_to_phonemes<'id, A: Allocator>(
         let rest = &bytes[i..];
         // 4-letter suffixes
         if rest == b"tion" {
-            push_ph(SH, out, alloc)?;
-            push_ph(AH, out, alloc)?;
-            push_ph(N, out, alloc)?;
+            push_ph(SH, out)?;
+            push_ph(AH, out)?;
+            push_ph(N, out)?;
             i += 4;
             continue;
         }
         if rest == b"sion" {
-            push_ph(ZH, out, alloc)?;
-            push_ph(AH, out, alloc)?;
-            push_ph(N, out, alloc)?;
+            push_ph(ZH, out)?;
+            push_ph(AH, out)?;
+            push_ph(N, out)?;
             i += 4;
             continue;
         }
         // 3-letter clusters
         if rest.starts_with(b"igh") {
-            push_ph(AY, out, alloc)?;
+            push_ph(AY, out)?;
             i += 3;
             continue;
         }
         if rest.starts_with(b"tch") {
-            push_ph(CH, out, alloc)?;
+            push_ph(CH, out)?;
             i += 3;
             continue;
         }
         if rest == b"ing" {
-            push_ph(IH, out, alloc)?;
-            push_ph(NG, out, alloc)?;
+            push_ph(IH, out)?;
+            push_ph(NG, out)?;
             i += 3;
             continue;
         }
         // 2-letter consonant digraphs
         if rest.starts_with(b"ch") {
-            push_ph(CH, out, alloc)?;
+            push_ph(CH, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"sh") {
-            push_ph(SH, out, alloc)?;
+            push_ph(SH, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"th") {
             // Function-word initial "th" tends to be voiced, otherwise unvoiced.
             let ph = if i == 0 && len <= 4 { DH } else { TH };
-            push_ph(ph, out, alloc)?;
+            push_ph(ph, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"ph") {
-            push_ph(F, out, alloc)?;
+            push_ph(F, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"wh") {
-            push_ph(W, out, alloc)?;
+            push_ph(W, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"ng") {
-            push_ph(NG, out, alloc)?;
+            push_ph(NG, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"ck") {
-            push_ph(K, out, alloc)?;
+            push_ph(K, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"qu") {
-            push_ph(K, out, alloc)?;
-            push_ph(W, out, alloc)?;
+            push_ph(K, out)?;
+            push_ph(W, out)?;
             i += 2;
             continue;
         }
         // 2-letter vowel digraphs & r-colored vowels
         if rest.starts_with(b"ee") || rest.starts_with(b"ea") {
-            push_ph(IY, out, alloc)?;
+            push_ph(IY, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"oo") {
-            push_ph(UW, out, alloc)?;
+            push_ph(UW, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"ou") || rest.starts_with(b"ow") {
-            push_ph(AW, out, alloc)?;
+            push_ph(AW, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"ai") || rest.starts_with(b"ay") {
-            push_ph(EY, out, alloc)?;
+            push_ph(EY, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"oi") || rest.starts_with(b"oy") {
-            push_ph(OY, out, alloc)?;
+            push_ph(OY, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"au") || rest.starts_with(b"aw") {
-            push_ph(AO, out, alloc)?;
+            push_ph(AO, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"oa") {
-            push_ph(OW, out, alloc)?;
+            push_ph(OW, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"ar") {
-            push_ph(AA, out, alloc)?;
-            push_ph(R, out, alloc)?;
+            push_ph(AA, out)?;
+            push_ph(R, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"or") {
-            push_ph(AO, out, alloc)?;
-            push_ph(R, out, alloc)?;
+            push_ph(AO, out)?;
+            push_ph(R, out)?;
             i += 2;
             continue;
         }
         if rest.starts_with(b"er") || rest.starts_with(b"ir") || rest.starts_with(b"ur") {
-            push_ph(ER, out, alloc)?;
+            push_ph(ER, out)?;
             i += 2;
             continue;
         }
@@ -1141,32 +1124,32 @@ pub fn word_to_phonemes<'id, A: Allocator>(
         }
 
         match b {
-            b'a' => push_ph(if is_penultimate_vowel { EY } else { AE }, out, alloc)?,
-            b'e' => push_ph(if is_penultimate_vowel { IY } else { EH }, out, alloc)?,
-            b'i' => push_ph(if is_penultimate_vowel { AY } else { IH }, out, alloc)?,
-            b'o' => push_ph(if is_penultimate_vowel { OW } else { AA }, out, alloc)?,
-            b'u' => push_ph(if is_penultimate_vowel { UW } else { AH }, out, alloc)?,
-            b'y' => push_ph(if i == 0 { Y } else { IY }, out, alloc)?,
-            b'b' => push_ph(B, out, alloc)?,
+            b'a' => push_ph(if is_penultimate_vowel { EY } else { AE }, out)?,
+            b'e' => push_ph(if is_penultimate_vowel { IY } else { EH }, out)?,
+            b'i' => push_ph(if is_penultimate_vowel { AY } else { IH }, out)?,
+            b'o' => push_ph(if is_penultimate_vowel { OW } else { AA }, out)?,
+            b'u' => push_ph(if is_penultimate_vowel { UW } else { AH }, out)?,
+            b'y' => push_ph(if i == 0 { Y } else { IY }, out)?,
+            b'b' => push_ph(B, out)?,
             b'c' => {
                 let soft = matches!(next, Some(b'e' | b'i' | b'y'));
-                push_ph(if soft { S } else { K }, out, alloc)?;
+                push_ph(if soft { S } else { K }, out)?;
             }
-            b'd' => push_ph(D, out, alloc)?,
-            b'f' => push_ph(F, out, alloc)?,
+            b'd' => push_ph(D, out)?,
+            b'f' => push_ph(F, out)?,
             b'g' => {
                 let soft = matches!(next, Some(b'e' | b'i' | b'y'));
-                push_ph(if soft { JH } else { G }, out, alloc)?;
+                push_ph(if soft { JH } else { G }, out)?;
             }
-            b'h' => push_ph(HH, out, alloc)?,
-            b'j' => push_ph(JH, out, alloc)?,
-            b'k' => push_ph(K, out, alloc)?,
-            b'l' => push_ph(L, out, alloc)?,
-            b'm' => push_ph(M, out, alloc)?,
-            b'n' => push_ph(N, out, alloc)?,
-            b'p' => push_ph(P, out, alloc)?,
-            b'q' => push_ph(K, out, alloc)?,
-            b'r' => push_ph(R, out, alloc)?,
+            b'h' => push_ph(HH, out)?,
+            b'j' => push_ph(JH, out)?,
+            b'k' => push_ph(K, out)?,
+            b'l' => push_ph(L, out)?,
+            b'm' => push_ph(M, out)?,
+            b'n' => push_ph(N, out)?,
+            b'p' => push_ph(P, out)?,
+            b'q' => push_ph(K, out)?,
+            b'r' => push_ph(R, out)?,
             b's' => {
                 // Word-final 's' after a voiced phoneme becomes /z/.
                 let voiced_prev = out
@@ -1174,16 +1157,16 @@ pub fn word_to_phonemes<'id, A: Allocator>(
                     .last()
                     .is_some_and(|&(prev, _)| prev.is_voiced());
                 let ph = if i + 1 == len && voiced_prev { Z } else { S };
-                push_ph(ph, out, alloc)?;
+                push_ph(ph, out)?;
             }
-            b't' => push_ph(T, out, alloc)?,
-            b'v' => push_ph(V, out, alloc)?,
-            b'w' => push_ph(W, out, alloc)?,
+            b't' => push_ph(T, out)?,
+            b'v' => push_ph(V, out)?,
+            b'w' => push_ph(W, out)?,
             b'x' => {
-                push_ph(K, out, alloc)?;
-                push_ph(S, out, alloc)?;
+                push_ph(K, out)?;
+                push_ph(S, out)?;
             }
-            b'z' => push_ph(Z, out, alloc)?,
+            b'z' => push_ph(Z, out)?,
             _ => {}
         }
         i += 1;
@@ -1220,18 +1203,17 @@ fn scale_duration_frames(base: u16, stress: Stress, phrase_final: bool, speech_r
 
 /// Normalizes `text`, converts to phonemes, and plans `10 ms` prosody frames with natural `F0`
 /// contours.
-pub fn plan_utterance<'id, A: Allocator>(
+pub fn plan_utterance(
     text: &str,
     opts: ProsodyOpts,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UtterancePlan<'id>, TtsError> {
+) -> Result<UtterancePlan, TtsError> using alloc: Alloc<'_> {
     let base_f0 = f32_clamp(opts.base_f0_hz, 60.0, 400.0);
     let pitch_range = f32_clamp(opts.pitch_range, 0.05, 0.70);
     let speech_rate = f32_clamp(opts.speech_rate, 0.5, 2.0);
 
-    let normalized_text = normalize_text(text, alloc)?;
-    let mut raw_phonemes: UnmanagedVec<'id, (Phoneme, Stress)> = UnmanagedVec::new();
-    let mut planned: UnmanagedVec<'id, PlannedPhoneme> = UnmanagedVec::new();
+    let normalized_text = LinearGuard::new(normalize_text(text)?, |s| s.drop_with(alloc));
+    let mut raw_phonemes = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
+    let mut planned = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
 
     // Parse normalized text into clauses delimited by punctuation.
     let norm = normalized_text.as_str();
@@ -1239,17 +1221,14 @@ pub fn plan_utterance<'id, A: Allocator>(
     let mut cursor = 0usize;
 
     // Leading brief silence for clean attack.
-    planned.push(
-        alloc,
-        PlannedPhoneme {
-            phoneme: Phoneme::Sil,
-            stress: Stress::None,
-            duration_frames: 4,
-            target_f0_hz: 0.0,
-            energy: 0.0,
-            tone: BoundaryTone::Continuation,
-        },
-    );
+    planned.push(PlannedPhoneme {
+        phoneme: Phoneme::Sil,
+        stress: Stress::None,
+        duration_frames: 4,
+        target_f0_hz: 0.0,
+        energy: 0.0,
+        tone: BoundaryTone::Continuation,
+    });
 
     let mut clause_start_idx = planned.len();
 
@@ -1277,17 +1256,9 @@ pub fn plan_utterance<'id, A: Allocator>(
 
         if !word_part.is_empty() {
             raw_phonemes.clear();
-            if let Err(err) = word_to_phonemes(word_part, &mut raw_phonemes, alloc) {
-                raw_phonemes.free(alloc);
-                planned.free(alloc);
-                normalized_text.free(alloc);
-                return Err(err);
-            }
+            word_to_phonemes(word_part, &mut raw_phonemes)?;
             for &(ph, st) in raw_phonemes.as_slice() {
                 if planned.len() >= MAX_PLANNED_PHONEMES {
-                    raw_phonemes.free(alloc);
-                    planned.free(alloc);
-                    normalized_text.free(alloc);
                     return Err(TtsError::OutputLimitExceeded {
                         what: "planned_phonemes",
                         limit: MAX_PLANNED_PHONEMES,
@@ -1305,17 +1276,14 @@ pub fn plan_utterance<'id, A: Allocator>(
                 } else {
                     0.48
                 };
-                planned.push(
-                    alloc,
-                    PlannedPhoneme {
-                        phoneme: ph,
-                        stress: st,
-                        duration_frames: dur,
-                        target_f0_hz: if ph.is_voiced() { base_f0 } else { 0.0 },
-                        energy,
-                        tone: BoundaryTone::StatementFall,
-                    },
-                );
+                planned.push(PlannedPhoneme {
+                    phoneme: ph,
+                    stress: st,
+                    duration_frames: dur,
+                    target_f0_hz: if ph.is_voiced() { base_f0 } else { 0.0 },
+                    energy,
+                    tone: BoundaryTone::StatementFall,
+                });
             }
         }
 
@@ -1329,35 +1297,29 @@ pub fn plan_utterance<'id, A: Allocator>(
                 tone,
             );
             let pause_frames = scale_duration_frames(pause.frames(), Stress::None, false, speech_rate);
-            planned.push(
-                alloc,
-                PlannedPhoneme {
-                    phoneme: Phoneme::Sil,
-                    stress: Stress::None,
-                    duration_frames: pause_frames,
-                    target_f0_hz: 0.0,
-                    energy: 0.0,
-                    tone,
-                },
-            );
+            planned.push(PlannedPhoneme {
+                phoneme: Phoneme::Sil,
+                stress: Stress::None,
+                duration_frames: pause_frames,
+                target_f0_hz: 0.0,
+                energy: 0.0,
+                tone,
+            });
             clause_start_idx = planned.len();
         } else if cursor < bytes.len() {
             // Brief inter-word micro-gap for crisp word boundaries.
-            planned.push(
-                alloc,
-                PlannedPhoneme {
-                    phoneme: Phoneme::Sil,
-                    stress: Stress::None,
-                    duration_frames: PauseKind::WordGap.frames(),
-                    target_f0_hz: 0.0,
-                    energy: 0.0,
-                    tone: BoundaryTone::Continuation,
-                },
-            );
+            planned.push(PlannedPhoneme {
+                phoneme: Phoneme::Sil,
+                stress: Stress::None,
+                duration_frames: PauseKind::WordGap.frames(),
+                target_f0_hz: 0.0,
+                energy: 0.0,
+                tone: BoundaryTone::Continuation,
+            });
         }
     }
 
-    raw_phonemes.free(alloc);
+    drop(raw_phonemes);
 
     // Shape any remaining trailing clause without terminal punctuation as a statement fall.
     if clause_start_idx < planned.len() {
@@ -1368,21 +1330,18 @@ pub fn plan_utterance<'id, A: Allocator>(
             speech_rate,
             BoundaryTone::StatementFall,
         );
-        planned.push(
-            alloc,
-            PlannedPhoneme {
-                phoneme: Phoneme::Sil,
-                stress: Stress::None,
-                duration_frames: 8,
-                target_f0_hz: 0.0,
-                energy: 0.0,
-                tone: BoundaryTone::StatementFall,
-            },
-        );
+        planned.push(PlannedPhoneme {
+            phoneme: Phoneme::Sil,
+            stress: Stress::None,
+            duration_frames: 8,
+            target_f0_hz: 0.0,
+            energy: 0.0,
+            tone: BoundaryTone::StatementFall,
+        });
     }
 
     // Expand planned phonemes into per-10ms ProsodyFrames.
-    let mut frames: UnmanagedVec<'id, ProsodyFrame> = UnmanagedVec::new();
+    let mut frames = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
     let ph_slice = planned.as_slice();
     for idx in 0..ph_slice.len() {
         let cur = ph_slice[idx];
@@ -1400,9 +1359,6 @@ pub fn plan_utterance<'id, A: Allocator>(
 
         let n_frames = usize::from(cur.duration_frames.max(1));
         if frames.len().saturating_add(n_frames) > MAX_PROSODY_FRAMES {
-            frames.free(alloc);
-            planned.free(alloc);
-            normalized_text.free(alloc);
             return Err(TtsError::OutputLimitExceeded {
                 what: "prosody_frames",
                 limit: MAX_PROSODY_FRAMES,
@@ -1436,26 +1392,23 @@ pub fn plan_utterance<'id, A: Allocator>(
                 0.0
             };
 
-            frames.push(
-                alloc,
-                ProsodyFrame {
-                    phoneme: cur.phoneme,
-                    next_phoneme: next.phoneme,
-                    progress,
-                    coart_blend,
-                    f0_hz,
-                    energy: cur.energy,
-                    stress: cur.stress,
-                    tone: cur.tone,
-                },
-            );
+            frames.push(ProsodyFrame {
+                phoneme: cur.phoneme,
+                next_phoneme: next.phoneme,
+                progress,
+                coart_blend,
+                f0_hz,
+                energy: cur.energy,
+                stress: cur.stress,
+                tone: cur.tone,
+            });
         }
     }
 
     Ok(UtterancePlan {
-        normalized_text,
-        phonemes: planned,
-        frames,
+        normalized_text: LinearGuard::dismiss(normalized_text),
+        phonemes: LinearGuard::dismiss(planned),
+        frames: LinearGuard::dismiss(frames),
     })
 }
 

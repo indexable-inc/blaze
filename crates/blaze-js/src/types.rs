@@ -215,7 +215,7 @@ pub(crate) struct TsTypeUsage {
 
 /// Lowers a Blaze/Rust type CST node into an idiomatic TypeScript type expression.
 pub(crate) fn emit_ts_type<P: Put + ?Sized>(
-    cst: &Cst<'_, '_>,
+    cst: &Cst<'_>,
     node: NodeId,
     out: &mut P,
     usage: &mut TsTypeUsage,
@@ -399,7 +399,7 @@ pub(crate) fn emit_ts_type<P: Put + ?Sized>(
 }
 
 fn emit_path_ts_type<P: Put + ?Sized>(
-    cst: &Cst<'_, '_>,
+    cst: &Cst<'_>,
     node: NodeId,
     out: &mut P,
     usage: &mut TsTypeUsage,
@@ -433,7 +433,8 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str("bigint");
             return Ok(());
         }
-        "str" | "String" | "AString" | "FrameString" | "char" | "EdgeSecret" | "Secret" => {
+        "str" | "String" | "CompactString" | "AString" | "FrameString" | "char"
+        | "EdgeSecret" | "Secret" => {
             out.put_str("string");
             return Ok(());
         }
@@ -455,7 +456,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
             out.put_str(name);
             return Ok(());
         }
-        "Vec" | "AVec" | "FrameVec" => {
+        "Vec" | "CompactVec" | "AVec" | "FrameVec" => {
             if let Some(args) = generic_args {
                 if let Some(first_ty) = first_generic_type_arg(cst, args) {
                     if cst.trimmed_text(first_ty) == "u8" {
@@ -540,7 +541,7 @@ fn emit_path_ts_type<P: Put + ?Sized>(
 }
 
 /// Returns the final `PATH_SEGMENT` of a possibly qualified `PATH`.
-pub(crate) fn last_path_segment(cst: &Cst<'_, '_>, path: NodeId) -> Option<NodeId> {
+pub(crate) fn last_path_segment(cst: &Cst<'_>, path: NodeId) -> Option<NodeId> {
     let mut last = None;
     for child in cst.children(path) {
         if cst.kind(child) == SyntaxKind::PATH_SEGMENT {
@@ -551,7 +552,7 @@ pub(crate) fn last_path_segment(cst: &Cst<'_, '_>, path: NodeId) -> Option<NodeI
 }
 
 /// Returns the identifier text of a `PATH_SEGMENT`.
-pub(crate) fn seg_ident_name<'src>(cst: &Cst<'src, '_>, seg: NodeId) -> &'src str {
+pub(crate) fn seg_ident_name<'src>(cst: &Cst<'src>, seg: NodeId) -> &'src str {
     if let Some(name_ref) = cst.child_of_kind(seg, SyntaxKind::NAME_REF) {
         return cst.trimmed_text(name_ref);
     }
@@ -559,7 +560,7 @@ pub(crate) fn seg_ident_name<'src>(cst: &Cst<'src, '_>, seg: NodeId) -> &'src st
 }
 
 /// Returns the first `TYPE_ARG`'s inner type node inside a `GENERIC_ARG_LIST`.
-fn first_generic_type_arg(cst: &Cst<'_, '_>, args: NodeId) -> Option<NodeId> {
+fn first_generic_type_arg(cst: &Cst<'_>, args: NodeId) -> Option<NodeId> {
     for arg in cst.children(args) {
         if cst.kind(arg) == SyntaxKind::TYPE_ARG {
             if let Some(ty) = first_type_child(cst, arg) {
@@ -571,7 +572,7 @@ fn first_generic_type_arg(cst: &Cst<'_, '_>, args: NodeId) -> Option<NodeId> {
 }
 
 /// Returns the first direct child of `parent` that is a type AST node.
-pub(crate) fn first_type_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+pub(crate) fn first_type_child(cst: &Cst<'_>, parent: NodeId) -> Option<NodeId> {
     for child in cst.children(parent) {
         if is_type_node(cst.kind(child)) {
             return Some(child);
@@ -581,7 +582,7 @@ pub(crate) fn first_type_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<Node
 }
 
 /// Returns the last direct child of `parent` that is a type AST node.
-pub(crate) fn last_type_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+pub(crate) fn last_type_child(cst: &Cst<'_>, parent: NodeId) -> Option<NodeId> {
     let mut found = None;
     for child in cst.children(parent) {
         if is_type_node(cst.kind(child)) {

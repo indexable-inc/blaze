@@ -13,7 +13,7 @@ use core::mem;
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, replace_linear, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear, with_brand};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 use blaze_text::{Put, Show, Shown, Writes};
 
@@ -102,7 +102,7 @@ blaze_sim::plants! {
 fn octagon_relational_bounds_check_elision_and_strengthening() {
     #[cfg(target_pointer_width = "64")]
     {
-        // Zero stored allocator: only var_count + flags + UnmanagedVec (16 bytes) = 24 bytes.
+        // Zero stored allocator: only var_count + flags + CompactVec (16 bytes) = 24 bytes.
         assert!(mem::size_of::<Octagon<'_>>() <= 32);
     }
 
@@ -264,8 +264,9 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
 #[test]
 fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
 
         // (a) Ackermann `ack(m, n)`:
         //   call 1: ack(m - 1, 1)         => m' < m
@@ -297,7 +298,7 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             calls: &ack_calls,
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
-        let ack_proof = verify_termination(&ack_prog, &alloc).expect("Ackermann terminates");
+        let ack_proof = verify_termination(&ack_prog).expect("Ackermann terminates");
         assert_eq!(ack_proof.func_count(), 1);
         assert!(ack_proof.idempotent_cycles_checked() >= 2);
 
@@ -317,7 +318,7 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
         let mutual_proof =
-            verify_termination(&mutual_prog, &alloc).expect("mutual even/odd terminates");
+            verify_termination(&mutual_prog).expect("mutual even/odd terminates");
         assert_eq!(mutual_proof.func_count(), 2);
 
         // (c) Parameter-swapping terminating loop `f(x, y) -> f(y, x - 1)`:
@@ -340,7 +341,7 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             calls: &swap_ok_calls,
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
-        assert!(verify_termination(&swap_ok, &alloc).is_ok());
+        assert!(verify_termination(&swap_ok).is_ok());
 
         // (d) Non-terminating swap loop `f(x, y) -> f(y, x)` MUST be refused!
         let swap_inf = [
@@ -362,7 +363,7 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
         assert_eq!(
-            verify_termination(&swap_bad, &alloc),
+            verify_termination(&swap_bad),
             Err(SctFailure::NonTerminatingCycle { func: FuncId(0) })
         );
 
@@ -382,10 +383,10 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
         assert!(matches!(
-            verify_termination(&bad_mut, &alloc),
+            verify_termination(&bad_mut),
             Err(SctFailure::NonTerminatingCycle { .. })
         ));
-    });
+    }
     counting.assert_empty();
 }
 
@@ -396,8 +397,9 @@ fn sct_ackermann_mutual_recursion_swap_and_non_terminating_refusals() {
 #[test]
 fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
 
         // (a) Strength reduction + algebraic identity + GVN + DCE:
         //   before: t0 = param(0); t1 = t0 + 1; t2 = t0 + 2; dead = t0 * 99; ret (t1 + t2)
@@ -437,7 +439,7 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
             entry: BlockId(0),
         };
 
-        let proof = validate_transform(&before, &after, &alloc).expect("valid strength reduction");
+        let proof = validate_transform(&before, &after).expect("valid strength reduction");
         assert_eq!(proof.before_digest(), digest_ir(&before));
         assert_eq!(proof.after_digest(), digest_ir(&after));
 
@@ -478,7 +480,7 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
             blocks: &db_after_blocks,
             entry: BlockId(0),
         };
-        assert!(validate_transform(&db_before, &db_after, &alloc).is_ok());
+        assert!(validate_transform(&db_before, &db_after).is_ok());
 
         // (c) UB refinement: `AddNsw(x, y)` -> `Add(x, y)` is VALID (removes UB),
         //     but `Add(x, y)` -> `AddNsw(x, y)` is INVALID (`IntroducedUb`)!
@@ -488,8 +490,8 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
         let nsw_fn = FuncIr { param_count: 2, insts: &nsw_insts, blocks: &one_blk, entry: BlockId(0) };
         let wrap_fn =
             FuncIr { param_count: 2, insts: &wrap_insts, blocks: &one_blk, entry: BlockId(0) };
-        assert!(validate_transform(&nsw_fn, &wrap_fn, &alloc).is_ok());
-        assert_eq!(validate_transform(&wrap_fn, &nsw_fn, &alloc), Err(TvRejection::IntroducedUb));
+        assert!(validate_transform(&nsw_fn, &wrap_fn).is_ok());
+        assert_eq!(validate_transform(&wrap_fn, &nsw_fn), Err(TvRejection::IntroducedUb));
 
         // (d) Unsafe LICM hoisting of `SDiv(a, b)` out of `if b != 0` guard MUST be caught!
         let licm_src_insts = [
@@ -533,10 +535,10 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
             blocks: &licm_bad_blocks,
             entry: BlockId(0),
         };
-        assert_eq!(validate_transform(&licm_src, &licm_bad, &alloc), Err(TvRejection::IntroducedUb));
+        assert_eq!(validate_transform(&licm_src, &licm_bad), Err(TvRejection::IntroducedUb));
         // Concrete confirmation on `(10, 0)`: source returns `Value(0)`, hoisted hits `Ub`!
-        assert_eq!(eval_ir(&licm_src, &[10, 0], &alloc), EvalOutcome::Value(0));
-        assert_eq!(eval_ir(&licm_bad, &[10, 0], &alloc), EvalOutcome::Ub);
+        assert_eq!(eval_ir(&licm_src, &[10, 0]), EvalOutcome::Value(0));
+        assert_eq!(eval_ir(&licm_bad, &[10, 0]), EvalOutcome::Ub);
 
         // (e) Value mismatch rewrite (`x * 3` -> `x << 2`) MUST be caught!
         let mul3_insts = [IrOp::Param(0), IrOp::Const(3), IrOp::Mul(ValId(0), ValId(1))];
@@ -545,8 +547,8 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
             FuncIr { param_count: 1, insts: &mul3_insts, blocks: &one_blk, entry: BlockId(0) };
         let shl2_fn =
             FuncIr { param_count: 1, insts: &shl2_insts, blocks: &one_blk, entry: BlockId(0) };
-        assert_eq!(validate_transform(&mul3_fn, &shl2_fn, &alloc), Err(TvRejection::ValueMismatch));
-    });
+        assert_eq!(validate_transform(&mul3_fn, &shl2_fn), Err(TvRejection::ValueMismatch));
+    }
     counting.assert_empty();
 }
 
@@ -557,8 +559,9 @@ fn tv_validates_sound_optimizations_and_catches_buggy_rewrites() {
 #[test]
 fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
         let x = VarId(0);
         let y = VarId(1);
 
@@ -585,7 +588,7 @@ fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
             bad: &bad_safe,
             config: CegarConfig::DEFAULT,
         };
-        let outcome = verify_cegar(&safe_sys, &alloc).expect("CEGAR must converge");
+        let outcome = verify_cegar(&safe_sys).expect("CEGAR must converge");
         match outcome {
             CegarOutcome::Safe(proof) => {
                 assert!(proof.refinement_iterations() >= 1, "must refine from empty predicates");
@@ -593,7 +596,7 @@ fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
                 assert_ne!(proof.digest(), crate::ProofDigest::ZERO);
             }
             CegarOutcome::Unsafe(cex) => {
-                cex.drop_with(&alloc);
+                cex.drop_with(handle);
                 panic!("safe system falsely reported unsafe");
             }
         }
@@ -614,16 +617,16 @@ fn cegar_refines_spurious_trace_to_safety_and_finds_genuine_counterexample() {
             bad: &bad_unsafe,
             config: CegarConfig::DEFAULT,
         };
-        let u_outcome = verify_cegar(&unsafe_sys, &alloc).expect("CEGAR must find witness");
+        let u_outcome = verify_cegar(&unsafe_sys).expect("CEGAR must find witness");
         match u_outcome {
             CegarOutcome::Safe(_) => panic!("unsafe system falsely proved safe"),
             CegarOutcome::Unsafe(cex) => {
+                let cex = LinearGuard::new(cex, |witness| witness.drop_with(handle));
                 assert_eq!(cex.transition_trace.as_slice(), &[0, 0, 0]);
                 assert_eq!(cex.final_state.as_slice(), &[3]);
-                cex.drop_with(&alloc);
             }
         }
-    });
+    }
     counting.assert_empty();
 }
 
@@ -766,8 +769,9 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
 #[test]
 fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
         let running = ObsLabel(0);
         let done_100 = ObsLabel(100);
         let done_99 = ObsLabel(99);
@@ -796,7 +800,7 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             labels: &vec_labels,
             edges: &vec_edges,
         };
-        let res = verify_stuttering_simulation(&vec_impl, &spec, &alloc).expect("check");
+        let res = verify_stuttering_simulation(&vec_impl, &spec).expect("check");
         match res {
             StutterOutcome::Refines(proof) => {
                 assert!(proof.relation_size() >= 2);
@@ -827,7 +831,7 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             labels: &prep_labels,
             edges: &prep_edges,
         };
-        match verify_stuttering_simulation(&prep_impl, &short_spec, &alloc).expect("prep") {
+        match verify_stuttering_simulation(&prep_impl, &short_spec).expect("prep") {
             StutterOutcome::Refines(proof) => {
                 assert_eq!(proof.max_stutter_rank(), 2);
             }
@@ -843,7 +847,7 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             labels: &live_labels,
             edges: &live_edges,
         };
-        match verify_stuttering_simulation(&live_impl, &short_spec, &alloc).expect("livelock") {
+        match verify_stuttering_simulation(&live_impl, &short_spec).expect("livelock") {
             StutterOutcome::Refines(_) => panic!("silent livelock must be refused"),
             StutterOutcome::Refuted(cex) => {
                 assert_eq!(cex.impl_state, StateId(0));
@@ -861,10 +865,10 @@ fn stutter_vectorized_refines_scalar_and_refuses_livelock_or_wrong_result() {
             edges: &bad_edges,
         };
         assert!(matches!(
-            verify_stuttering_simulation(&bad_impl, &spec, &alloc).expect("wrong output"),
+            verify_stuttering_simulation(&bad_impl, &spec).expect("wrong output"),
             StutterOutcome::Refuted(_)
         ));
-    });
+    }
     counting.assert_empty();
 }
 
@@ -1037,9 +1041,8 @@ fn run_sct_soundness_oracle(
     plant: impl Planted<FormalPlant>,
 ) -> Result<(), Broken<Shown<FormalBroken>>> {
     let counting = Counting::new(TestHeap);
-    let verdict = with_brand(|brand| -> Result<(), Broken<Shown<FormalBroken>>> {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    let verdict = 'oracle: {
         // Draw a random 2-function, 2-parameter call graph (1..=3 call edges).
         let edge_count = usize::from(tape.int_in(1u8..=3, "sct_edges"));
         let mut arc_storage: [[CallArc; 2]; 3] = [[CallArc {
@@ -1083,7 +1086,8 @@ fn run_sct_soundness_oracle(
             max_closure_graphs: DEFAULT_MAX_CLOSURE_GRAPHS,
         };
 
-        if verify_termination_planted(&prog, &alloc, plant).is_ok() {
+        let result = with alloc = erased.handle() { verify_termination_planted(&prog, plant) };
+        if result.is_ok() {
             // Concrete termination oracle: simulate worst-case non-negative integer execution
             // starting from small non-negative inputs `(p0, p1)` taking matching outgoing calls!
             // If SCT accepted the graph, NO infinite concrete execution obeying the size-change
@@ -1148,11 +1152,11 @@ fn run_sct_soundness_oracle(
                 steps += 1;
             }
             if steps == max_steps {
-                return Err(Broken::Oracle(Shown(FormalBroken::SctAcceptedNonTerminating)));
+                break 'oracle Err(Broken::Oracle(Shown(FormalBroken::SctAcceptedNonTerminating)));
             }
         }
         Ok(())
-    });
+    };
     counting.assert_empty();
     verdict
 }
@@ -1187,11 +1191,13 @@ fn run_all_controls_oracle(
         let blk = [IrBlock { inst_start: 0, inst_len: 3, term: Terminator::Return(ValId(2)) }];
         let before = FuncIr { param_count: 2, insts: &wrap_insts, blocks: &blk, entry: BlockId(0) };
         let after = FuncIr { param_count: 2, insts: &nsw_insts, blocks: &blk, entry: BlockId(0) };
-        if validate_transform_planted(&before, &after, &alloc, plant).is_ok() {
+        let erased = Erased::new(&counting);
+        let result = with alloc = erased.handle() { validate_transform_planted(&before, &after, plant) };
+        if result.is_ok() {
             // Confirm concrete UB introduction witness!
             let k = tape.int_in(1i64..=10, "overflow_delta");
-            let s_out = eval_ir(&before, &[i64::MAX, k], &alloc);
-            let t_out = eval_ir(&after, &[i64::MAX, k], &alloc);
+            let s_out = with alloc = erased.handle() { eval_ir(&before, &[i64::MAX, k]) };
+            let t_out = with alloc = erased.handle() { eval_ir(&after, &[i64::MAX, k]) };
             if matches!(s_out, EvalOutcome::Value(_)) && t_out == EvalOutcome::Ub {
                 return Err(Broken::Oracle(Shown(FormalBroken::TvAcceptedUbIntroduction)));
             }

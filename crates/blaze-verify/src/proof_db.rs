@@ -10,13 +10,16 @@
 //!   `SmtUnsatCoreWitness`).
 //! - [`ProofKernel::check_witness`]: tiny Zero-TCB, zero-allocation, zero-recursion checker
 //!   returning a sealed [`ProofCert`] (Rule 74) or loud [`KernelReject`] (Rule 3).
-//! - [`ProofDb`]: bounded, zero-stored-allocator (`UnmanagedVec` + `BrandedAlloc` + `DropWith`)
+//! - [`ProofDb`]: bounded, zero-stored-allocator (`CompactVec` + `BrandedAlloc` + `DropWith`)
 //!   content-addressed proof store with canonical sorted lookup and integrity-checked binary
 //!   serialization/deserialization.
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use core::marker::PhantomData;
+
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::ir::{PredId, Stmt, StmtId, VerifyError, VerifyIr};
 use crate::smtlib2::SmtLogic;
@@ -99,10 +102,11 @@ impl BodyDigest {
     ) -> Result<BodyDigest, VerifyError> {
         let limits = ir.limits();
         let mut w = TaggedHasher::new(DOMAIN_BODY_DIGEST);
-        let mut work = LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, StmtId>| {
-            v.free(alloc);
+        let mut work = LinearGuard::new(CompactVec::new(), move |v: CompactVec<StmtId>| {
+            v.drop_with(*alloc.alloc());
         });
-        work.try_push(alloc, root).map_err(|_| VerifyError::AllocFailure)?;
+        with alloc = *alloc.alloc() { work.try_push(root) }
+            .map_err(|_| VerifyError::AllocFailure)?;
 
         let mut steps: u32 = 0;
         while let Some(stmt_id) = work.pop() {
@@ -125,7 +129,8 @@ impl BodyDigest {
                     while idx > 0 {
                         idx -= 1;
                         if let Some(&child) = children.get(idx) {
-                            work.try_push(alloc, child).map_err(|_| VerifyError::AllocFailure)?;
+                            with alloc = *alloc.alloc() { work.try_push(child) }
+                                .map_err(|_| VerifyError::AllocFailure)?;
                         }
                     }
                 }
@@ -137,14 +142,17 @@ impl BodyDigest {
                 Stmt::If { cond, then_branch, else_branch } => {
                     w.write_u8(4);
                     w.write_pred(ir, cond)?;
-                    work.try_push(alloc, else_branch).map_err(|_| VerifyError::AllocFailure)?;
-                    work.try_push(alloc, then_branch).map_err(|_| VerifyError::AllocFailure)?;
+                    with alloc = *alloc.alloc() { work.try_push(else_branch) }
+                        .map_err(|_| VerifyError::AllocFailure)?;
+                    with alloc = *alloc.alloc() { work.try_push(then_branch) }
+                        .map_err(|_| VerifyError::AllocFailure)?;
                 }
                 Stmt::While { invariant, cond, body } => {
                     w.write_u8(5);
                     w.write_pred(ir, invariant)?;
                     w.write_pred(ir, cond)?;
-                    work.try_push(alloc, body).map_err(|_| VerifyError::AllocFailure)?;
+                    with alloc = *alloc.alloc() { work.try_push(body) }
+                        .map_err(|_| VerifyError::AllocFailure)?;
                 }
                 Stmt::IndexCheck { idx, len, label } => {
                     w.write_u8(6);
@@ -985,14 +993,15 @@ pub enum ProofDbError {
 /// Entries are kept in canonical ascending [`ProofKey`] order for deterministic O(log N) lookups
 /// and byte-identical serialization across machines (Rule 25).
 pub struct ProofDb<'id> {
-    entries: UnmanagedVec<'id, ProofCert>,
+    _brand: PhantomData<Brand<'id>>,
+    entries: CompactVec<ProofCert>,
     limits: ProofDbLimits,
 }
 
 impl<'id> ProofDb<'id> {
     #[inline]
     pub const fn new(limits: ProofDbLimits) -> ProofDb<'id> {
-        ProofDb { entries: UnmanagedVec::new(), limits }
+        ProofDb { _brand: PhantomData, entries: CompactVec::new(), limits }
     }
 
     #[inline]
@@ -1043,10 +1052,8 @@ impl<'id> ProofDb<'id> {
                         limit: self.limits.max_entries,
                     });
                 }
-                self.entries.try_push(alloc, cert).map_err(|_| ProofDbError::AllocFailure)?;
-                if let Some(tail) = self.entries.as_mut_slice().get_mut(insert_pos..) {
-                    tail.rotate_right(1);
-                }
+                with alloc = *alloc.alloc() { self.entries.try_insert_shift(insert_pos, cert) }
+                    .map_err(|_| ProofDbError::AllocFailure)?;
                 Ok(InsertOutcome::Inserted)
             }
         }
@@ -1072,9 +1079,8 @@ impl<'id> ProofDb<'id> {
     /// format (`BLZPRF01` header + sorted entries + trailing 32-byte BLAKE3 checksum).
     pub fn encode(
         &self,
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<usize, ProofDbError> {
+        out: &mut CompactVec<u8>,
+    ) -> Result<usize, ProofDbError> using alloc: Alloc<'_> {
         let start_len = out.len();
         let entry_count = u32::try_from(self.entries.len()).map_err(|_| ProofDbError::InvalidCertRecord)?;
         let entries_bytes = self
@@ -1087,20 +1093,20 @@ impl<'id> ProofDb<'id> {
             .and_then(|v| v.checked_add(PROOF_DB_CHECKSUM_LEN))
             .ok_or(ProofDbError::InvalidCertRecord)?;
 
-        out.try_reserve(alloc, total_len).map_err(|_| ProofDbError::AllocFailure)?;
-        out.try_extend_from_slice(alloc, &PROOF_DB_MAGIC).map_err(|_| ProofDbError::AllocFailure)?;
+        out.try_reserve(total_len).map_err(|_| ProofDbError::AllocFailure)?;
+        out.try_extend_from_slice(&PROOF_DB_MAGIC).map_err(|_| ProofDbError::AllocFailure)?;
         let count_bytes = entry_count.to_le_bytes();
-        out.try_extend_from_slice(alloc, &count_bytes).map_err(|_| ProofDbError::AllocFailure)?;
+        out.try_extend_from_slice(&count_bytes).map_err(|_| ProofDbError::AllocFailure)?;
 
         for cert in self.entries.as_slice() {
-            out.try_extend_from_slice(alloc, &cert.proof_key.0)
+            out.try_extend_from_slice(&cert.proof_key.0)
                 .map_err(|_| ProofDbError::AllocFailure)?;
-            out.try_extend_from_slice(alloc, &cert.cert_digest.0)
+            out.try_extend_from_slice(&cert.cert_digest.0)
                 .map_err(|_| ProofDbError::AllocFailure)?;
             let mask_bytes = cert.checked_rules_mask.to_le_bytes();
-            out.try_extend_from_slice(alloc, &mask_bytes)
+            out.try_extend_from_slice(&mask_bytes)
                 .map_err(|_| ProofDbError::AllocFailure)?;
-            out.try_push(alloc, cert.witness_kind_tag)
+            out.try_push(cert.witness_kind_tag)
                 .map_err(|_| ProofDbError::AllocFailure)?;
         }
 
@@ -1109,7 +1115,7 @@ impl<'id> ProofDb<'id> {
             .get(start_len..)
             .ok_or(ProofDbError::InvalidCertRecord)?;
         let checksum = compute_proof_db_checksum(payload);
-        out.try_extend_from_slice(alloc, &checksum).map_err(|_| ProofDbError::AllocFailure)?;
+        out.try_extend_from_slice(&checksum).map_err(|_| ProofDbError::AllocFailure)?;
         Ok(total_len)
     }
 
@@ -1168,10 +1174,11 @@ impl<'id> ProofDb<'id> {
         }
 
         let mut entries =
-            LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ProofCert>| {
-                v.free(alloc);
+            LinearGuard::new(CompactVec::new(), move |v: CompactVec<ProofCert>| {
+                v.drop_with(*alloc.alloc());
             });
-        entries.try_reserve(alloc, count_usize).map_err(|_| ProofDbError::AllocFailure)?;
+        with alloc = *alloc.alloc() { entries.try_reserve(count_usize) }
+            .map_err(|_| ProofDbError::AllocFailure)?;
 
         let mut offset = PROOF_DB_HEADER_LEN;
         let mut prev_key: Option<ProofKey> = None;
@@ -1213,19 +1220,20 @@ impl<'id> ProofDb<'id> {
                 checked_rules_mask: mask,
                 witness_kind_tag: tag,
             };
-            entries.try_push(alloc, cert).map_err(|_| ProofDbError::AllocFailure)?;
+            with alloc = *alloc.alloc() { entries.try_push(cert) }
+                .map_err(|_| ProofDbError::AllocFailure)?;
             offset = tag_end;
             idx += 1;
         }
 
         let raw_entries = LinearGuard::dismiss(entries);
-        Ok(ProofDb { entries: raw_entries, limits })
+        Ok(ProofDb { _brand: PhantomData, entries: raw_entries, limits })
     }
 
     /// Releases the backing buffer explicitly.
     #[inline]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.entries.free(alloc);
+        self.entries.drop_with(*alloc.alloc());
     }
 }
 

@@ -1,8 +1,6 @@
 //! Transactional persistent REPL session (`ReplSession`) and incremental cell renderer (`render_cell`).
 //!
-//! Stores **zero allocators**: every collection field is a branded `UnmanagedVec<'id, _>` or
-//! `UnmanagedString<'id>` accepting `&BrandedAlloc<'id, A>` on allocating/teardown methods and
-//! implementing [`DropWith`].
+//! Collections use the caller's `Alloc` capability for growth and teardown.
 //!
 //! Every turn goes through a two-phase transaction:
 //! 1. [`ReplSession::stage`] classifies the snippet, computes transitive BLAKE3 layout hashes,
@@ -16,22 +14,23 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 use core::mem;
 
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedString, UnmanagedVec, replace_linear};
+use blaze_own::cap::{BTreeMap, BTreeSet, CompactString, CompactVec};
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 use crate::state::{
-    DropFnAddr, EvictedSlot, ReplStateTable, SlotAddr, StateSlot, VarAccess, VarBinding,
+    DropFnAddr, EvictReason, EvictedSlot, ReplStateTable, SlotAddr, StateSlot, VarAccess, VarBinding,
+    swap_survivor,
 };
 use crate::syntax::{
-    MetaCommand, ReplDefKey, Snippet, canonical_token_text, classify_snippet, collect_idents,
+    MetaCommand, ReplDefKey, Snippet, TokKind, TokenIter, canonical_token_text, classify_snippet,
     infer_rhs_type_hint, infer_var_accesses,
 };
 use crate::{ReplEdition, ReplError};
 
-fn push_u64<'id, A: Allocator>(out: &mut UnmanagedString<'id>, alloc: &BrandedAlloc<'id, A>, mut n: u64) {
+fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     loop {
@@ -43,55 +42,57 @@ fn push_u64<'id, A: Allocator>(out: &mut UnmanagedString<'id>, alloc: &BrandedAl
         }
     }
     if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(alloc, s);
+        out.push_str(s);
     }
 }
 
-fn push_hex_byte<'id, A: Allocator>(out: &mut UnmanagedString<'id>, alloc: &BrandedAlloc<'id, A>, byte: u8) {
+fn push_hex_byte(out: &mut CompactString, byte: u8) using alloc: Alloc<'_> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let buf = [b'0', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]];
     if let Ok(s) = core::str::from_utf8(&buf) {
-        out.push_str(alloc, s);
+        out.push_str(s);
     }
 }
 
 /// One accumulated top-level item stored in `defs.rs` (zero stored allocator).
 #[blaze::linear]
-pub struct ItemEntry<'id> {
-    pub key: ReplDefKey<'id>,
-    pub src: UnmanagedString<'id>,
+pub struct ItemEntry {
+    pub key: ReplDefKey,
+    pub src: CompactString,
     /// BLAKE3 digest of canonicalized tokens for this item alone.
     pub self_hash: [u8; 32],
     pub defined_turn: u64,
 }
 
-impl<'id> ItemEntry<'id> {
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+impl ItemEntry {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         Self {
-            key: self.key.clone_in(alloc),
-            src: self.src.clone_in(alloc),
+            key: self.key.clone_in(),
+            src: CompactString::from_str(self.src.as_str()),
             self_hash: self.self_hash,
             defined_turn: self.defined_turn,
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.key.free(alloc);
-        self.src.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.key.free();
+        self.src.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ItemEntry<'id> {
+impl<'a> DropWith<Alloc<'a>> for ItemEntry {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl PartialEq<ItemEntry<'_>> for ItemEntry<'_> {
-    fn eq(&self, other: &ItemEntry<'_>) -> bool {
+impl PartialEq for ItemEntry {
+    fn eq(&self, other: &ItemEntry) -> bool {
         self.key == other.key
             && self.src.as_str() == other.src.as_str()
             && self.self_hash == other.self_hash
@@ -99,9 +100,9 @@ impl PartialEq<ItemEntry<'_>> for ItemEntry<'_> {
     }
 }
 
-impl Eq for ItemEntry<'_> {}
+impl Eq for ItemEntry {}
 
-impl fmt::Debug for ItemEntry<'_> {
+impl fmt::Debug for ItemEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ItemEntry")
             .field("key", &self.key)
@@ -114,30 +115,32 @@ impl fmt::Debug for ItemEntry<'_> {
 
 /// One persistent variable imported into a rendered cell's auto-prelude (zero stored allocator).
 #[blaze::linear]
-pub struct CellVarUse<'id> {
-    pub name: UnmanagedString<'id>,
-    pub ty_text: UnmanagedString<'id>,
+pub struct CellVarUse {
+    pub name: CompactString,
+    pub ty_text: CompactString,
     pub layout_hash: [u8; 32],
     pub access: VarAccess,
 }
 
-impl<'id> CellVarUse<'id> {
+impl CellVarUse {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.name.free(alloc);
-        self.ty_text.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.name.free();
+        self.ty_text.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CellVarUse<'id> {
+impl<'a> DropWith<Alloc<'a>> for CellVarUse {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl fmt::Debug for CellVarUse<'_> {
+impl fmt::Debug for CellVarUse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CellVarUse")
             .field("name", &self.name.as_str())
@@ -157,41 +160,43 @@ pub struct RenderOpts<'a> {
 
 /// Rendered incremental crate sources produced by [`render_cell`] (zero stored allocator).
 #[blaze::linear]
-pub struct RenderedCell<'id> {
+pub struct RenderedCell {
     /// Cell turn number (`session.turn + 1`).
     pub turn: u64,
     /// `Cargo.toml` for the REPL session crate.
-    pub cargo_toml: UnmanagedString<'id>,
+    pub cargo_toml: CompactString,
     /// `src/defs.rs` holding all persistent items (unchanged across non-item turns → cache hit!).
-    pub defs_rs: UnmanagedString<'id>,
+    pub defs_rs: CompactString,
     /// `src/state_rt.rs` holding the typed `ReplState` slot ABI (`layout_hash`, `ptr`, `drop_fn`).
-    pub state_rt_rs: UnmanagedString<'id>,
+    pub state_rt_rs: CompactString,
     /// `src/cell.rs` holding `pub fn cell_<N>(state: &mut ReplState)` with auto-prelude borrows.
-    pub cell_rs: UnmanagedString<'id>,
+    pub cell_rs: CompactString,
     /// `src/main.rs` entry point invoking `cell_<N>` under `catch_unwind` isolation.
-    pub main_rs: UnmanagedString<'id>,
+    pub main_rs: CompactString,
 }
 
-impl<'id> RenderedCell<'id> {
+impl RenderedCell {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.cargo_toml.free(alloc);
-        self.defs_rs.free(alloc);
-        self.state_rt_rs.free(alloc);
-        self.cell_rs.free(alloc);
-        self.main_rs.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.cargo_toml.free();
+        self.defs_rs.free();
+        self.state_rt_rs.free();
+        self.cell_rs.free();
+        self.main_rs.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RenderedCell<'id> {
+impl<'a> DropWith<Alloc<'a>> for RenderedCell {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl fmt::Debug for RenderedCell<'_> {
+impl fmt::Debug for RenderedCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RenderedCell")
             .field("turn", &self.turn)
@@ -204,26 +209,28 @@ impl fmt::Debug for RenderedCell<'_> {
 
 /// Pending variable binding staged for commit (zero stored allocator).
 #[blaze::linear]
-pub struct StagedBinding<'id> {
-    pub name: UnmanagedString<'id>,
-    pub ty_text: UnmanagedString<'id>,
+pub struct StagedBinding {
+    pub name: CompactString,
+    pub ty_text: CompactString,
     pub layout_hash: [u8; 32],
     pub mutable: bool,
 }
 
-impl<'id> StagedBinding<'id> {
+impl StagedBinding {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.name.free(alloc);
-        self.ty_text.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.name.free();
+        self.ty_text.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StagedBinding<'id> {
+impl<'a> DropWith<Alloc<'a>> for StagedBinding {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
@@ -232,45 +239,55 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StagedBinding
 /// Pass to [`ReplSession::commit`] / [`ReplSession::commit_with_slot`] on success, or pass to
 /// [`ReplSession::rollback`] on compile error / runtime panic.
 #[blaze::linear]
-pub struct StagedCell<'id> {
+pub struct StagedCell {
     pub next_turn: u64,
-    pub snippet: Snippet<'id>,
+    pub snippet: Snippet,
     /// Persistent variables imported by this cell and their inferred access modes.
-    pub var_uses: UnmanagedVec<'id, CellVarUse<'id>>,
+    pub var_uses: CompactVec<CellVarUse>,
     /// Names of live variables whose `layout_hash` became stale because this turn redefined a type.
-    pub stale_var_names: UnmanagedVec<'id, UnmanagedString<'id>>,
+    pub stale_var_names: CompactVec<CompactString>,
     /// New or rebound persistent variable produced by this cell (if `Snippet::Binding`).
-    pub new_binding: Option<StagedBinding<'id>>,
+    pub new_binding: Option<StagedBinding>,
     /// Rendered incremental cell crate sources (`None` for `Empty` and `Meta` snippets).
-    pub rendered: Option<RenderedCell<'id>>,
+    pub rendered: Option<RenderedCell>,
 }
 
-impl<'id> StagedCell<'id> {
+impl StagedCell {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.snippet.free(alloc);
-        self.var_uses.free_elements_with(alloc);
-        self.stale_var_names.free_elements_with(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.snippet.free();
+        self.var_uses.drop_with_alloc_elems(alloc);
+        self.stale_var_names.drop_with_alloc_elems(alloc);
         self.new_binding.drop_with(alloc);
         self.rendered.drop_with(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StagedCell<'id> {
+impl<'a> DropWith<Alloc<'a>> for StagedCell {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
-impl fmt::Debug for StagedCell<'_> {
+impl fmt::Debug for StagedCell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Names<'a>(&'a [CompactString]);
+
+        impl fmt::Debug for Names<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.iter().map(|name| name.as_str())).finish()
+            }
+        }
+
         f.debug_struct("StagedCell")
             .field("next_turn", &self.next_turn)
             .field("snippet", &self.snippet)
             .field("var_uses", &self.var_uses.as_slice())
-            .field("stale_var_names", &self.stale_var_names.as_slice())
+            .field("stale_var_names", &Names(self.stale_var_names.as_slice()))
             .field("has_new_binding", &self.new_binding.is_some())
             .field("has_rendered", &self.rendered.is_some())
             .finish()
@@ -279,50 +296,52 @@ impl fmt::Debug for StagedCell<'_> {
 
 /// Summary returned by [`ReplSession::commit`] (zero stored allocator).
 #[blaze::linear]
-pub struct CommitOutcome<'id> {
+pub struct CommitOutcome {
     pub turn: u64,
     /// Slots evicted during this commit (moved, rebound, stale-type, or reset) to drop in runtime.
-    pub evicted_slots: UnmanagedVec<'id, EvictedSlot<'id>>,
+    pub evicted_slots: CompactVec<EvictedSlot>,
     /// Name of variable newly bound or rebound on this turn, if any.
-    pub bound_var: Option<UnmanagedString<'id>>,
+    pub bound_var: Option<CompactString>,
     /// Names of variables moved out of persistent state during this turn.
-    pub moved_vars: UnmanagedVec<'id, UnmanagedString<'id>>,
+    pub moved_vars: CompactVec<CompactString>,
 }
 
-impl<'id> CommitOutcome<'id> {
+impl CommitOutcome {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.evicted_slots.free_elements_with(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.evicted_slots.drop_with_alloc_elems(alloc);
         self.bound_var.drop_with(alloc);
-        self.moved_vars.free_elements_with(alloc);
+        self.moved_vars.drop_with_alloc_elems(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CommitOutcome<'id> {
+impl<'a> DropWith<Alloc<'a>> for CommitOutcome {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
 /// Persistent sans-IO REPL session state (zero stored allocator; `64 B` header on 64-bit targets).
 #[blaze::linear]
-pub struct ReplSession<'id> {
+pub struct ReplSession {
     edition: ReplEdition,
-    items: UnmanagedVec<'id, ItemEntry<'id>>,
-    vars: UnmanagedVec<'id, VarBinding<'id>>,
-    state_table: ReplStateTable<'id>,
+    items: CompactVec<ItemEntry>,
+    vars: CompactVec<VarBinding>,
+    state_table: ReplStateTable,
     turn: u64,
 }
 
-impl<'id> ReplSession<'id> {
+impl ReplSession {
     /// Start a new empty REPL session with zero allocations.
     pub const fn new(edition: ReplEdition) -> Self {
         Self {
             edition,
-            items: UnmanagedVec::new(),
-            vars: UnmanagedVec::new(),
+            items: CompactVec::new(),
+            vars: CompactVec::new(),
             state_table: ReplStateTable::new(),
             turn: 0,
         }
@@ -344,51 +363,49 @@ impl<'id> ReplSession<'id> {
     }
 
     /// Committed persistent top-level items (`defs.rs`).
-    pub fn items(&self) -> &[ItemEntry<'id>] {
+    pub fn items(&self) -> &[ItemEntry] {
         self.items.as_slice()
     }
 
     /// Committed persistent variable bindings.
-    pub fn vars(&self) -> &[VarBinding<'id>] {
+    pub fn vars(&self) -> &[VarBinding] {
         self.vars.as_slice()
     }
 
     /// Live type-erased slot protocol table.
-    pub fn state_table(&self) -> &ReplStateTable<'id> {
+    pub fn state_table(&self) -> &ReplStateTable {
         &self.state_table
     }
 
     /// Look up a committed variable binding by name.
-    pub fn var(&self, name: &str) -> Option<&VarBinding<'id>> {
+    pub fn var(&self, name: &str) -> Option<&VarBinding> {
         self.vars.iter().find(|v| v.name.as_str() == name)
     }
 
     /// Compute the deterministic transitive BLAKE3 `layout_hash` for `ty_text` against the
     /// session's committed item definitions.
-    pub fn compute_layout_hash<A: Allocator>(
+    pub fn compute_layout_hash(
         &self,
         ty_text: &str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> [u8; 32] {
-        compute_type_layout_hash(ty_text, self.items.as_slice(), alloc)
+    ) -> [u8; 32] using alloc: Alloc<'_> {
+        compute_type_layout_hash(ty_text, self.items.as_slice())
     }
 
     /// Stage a snippet transactionally **without mutating** committed state.
-    pub fn stage<A: Allocator>(
+    pub fn stage(
         &self,
         raw_snippet: &str,
         opts: RenderOpts<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<StagedCell<'id>, ReplError<'id>> {
-        let snippet = classify_snippet(raw_snippet, alloc);
+    ) -> Result<StagedCell, ReplError> using alloc: Alloc<'_> {
+        let snippet = classify_snippet(raw_snippet);
         let next_turn = self.turn + 1;
 
         match snippet {
             empty @ Snippet::Empty => Ok(StagedCell {
                 next_turn: self.turn,
                 snippet: empty,
-                var_uses: UnmanagedVec::new(),
-                stale_var_names: UnmanagedVec::new(),
+                var_uses: CompactVec::new(),
+                stale_var_names: CompactVec::new(),
                 new_binding: None,
                 rendered: None,
             }),
@@ -396,59 +413,55 @@ impl<'id> ReplSession<'id> {
             Snippet::Meta(cmd) => Ok(StagedCell {
                 next_turn: self.turn,
                 snippet: Snippet::Meta(cmd),
-                var_uses: UnmanagedVec::new(),
-                stale_var_names: UnmanagedVec::new(),
+                var_uses: CompactVec::new(),
+                stale_var_names: CompactVec::new(),
                 new_binding: None,
                 rendered: None,
             }),
             Snippet::Item { key, src } => {
-                let mut cand_items = UnmanagedVec::with_capacity_in(alloc, self.items.len() + 1);
+                let mut cand_items = CompactVec::with_capacity(self.items.len() + 1);
                 let mut replaced = false;
-                let new_hash = hash_item_tokens(src.as_str(), alloc);
+                let new_hash = hash_item_tokens(src.as_str());
                 for item in self.items.iter() {
                     if item.key.kind == key.kind && item.key.name.as_str() == key.name.as_str() {
                         cand_items.push(
-                            alloc,
                             ItemEntry {
-                                key: key.clone_in(alloc),
-                                src: src.clone_in(alloc),
+                                key: key.clone_in(),
+                                src: CompactString::from_str(src.as_str()),
                                 self_hash: new_hash,
                                 defined_turn: next_turn,
                             },
                         );
                         replaced = true;
                     } else {
-                        cand_items.push(alloc, item.clone_in(alloc));
+                        cand_items.push(item.clone_in());
                     }
                 }
                 if !replaced {
                     cand_items.push(
-                        alloc,
                         ItemEntry {
-                            key: key.clone_in(alloc),
-                            src: src.clone_in(alloc),
+                            key: key.clone_in(),
+                            src: CompactString::from_str(src.as_str()),
                             self_hash: new_hash,
                             defined_turn: next_turn,
                         },
                     );
                 }
 
-                let mut stale_var_names = UnmanagedVec::new();
+                let mut stale_var_names = CompactVec::new();
                 if key.kind.affects_type_layout() {
+                    let definitions = type_definitions(cand_items.as_slice());
                     for var in self.vars.iter() {
-                        let expected = compute_type_layout_hash(
-                            var.ty_text.as_str(),
-                            cand_items.as_slice(),
-                            alloc,
-                        );
+                        let expected = indexed_layout_hash(var.ty_text.as_str(), &definitions);
                         if var.layout_hash != expected {
-                            stale_var_names.push(alloc, var.name.clone_in(alloc));
+                            stale_var_names.push(CompactString::from_str(var.name.as_str()));
                         }
                     }
+                    definitions.free();
                 }
 
                 let snippet = Snippet::Item { key, src };
-                let var_uses = UnmanagedVec::new();
+                let var_uses = CompactVec::new();
                 let rendered = render_cell(
                     next_turn,
                     self.edition,
@@ -457,9 +470,8 @@ impl<'id> ReplSession<'id> {
                     var_uses.as_slice(),
                     None,
                     opts,
-                    alloc,
                 );
-                cand_items.free_elements_with(alloc);
+                cand_items.drop_with_alloc_elems(alloc);
 
                 Ok(StagedCell {
                     next_turn,
@@ -471,40 +483,39 @@ impl<'id> ReplSession<'id> {
                 })
             }
             Snippet::Binding { name, mutable, ty_text, rhs, src } => {
-                let uses_idx = infer_var_accesses(rhs.as_str(), self.vars.as_slice(), alloc);
-                let mut var_uses = UnmanagedVec::with_capacity_in(alloc, uses_idx.len());
+                let uses_idx = infer_var_accesses(rhs.as_str(), self.vars.as_slice());
+                let mut var_uses = CompactVec::with_capacity(uses_idx.len());
                 for u in uses_idx.iter() {
                     let v = &self.vars[u.var_index];
                     var_uses.push(
-                        alloc,
                         CellVarUse {
-                            name: v.name.clone_in(alloc),
-                            ty_text: v.ty_text.clone_in(alloc),
+                            name: CompactString::from_str(v.name.as_str()),
+                            ty_text: CompactString::from_str(v.ty_text.as_str()),
                             layout_hash: v.layout_hash,
                             access: u.access,
                         },
                     );
                 }
-                uses_idx.free(alloc);
+                uses_idx.free();
 
                 let resolved_ty = match &ty_text {
-                    Some(explicit) => explicit.clone_in(alloc),
+                    Some(explicit) => CompactString::from_str(explicit.as_str()),
                     None => {
-                        let mut known = UnmanagedVec::new();
+                        let mut known = CompactVec::new();
                         for item in self.items.iter() {
                             if item.key.kind.affects_type_layout() {
-                                known.push(alloc, item.key.name.as_str());
+                                known.push(item.key.name.as_str());
                             }
                         }
-                        let hint = infer_rhs_type_hint(rhs.as_str(), known.as_slice(), alloc);
-                        known.free(alloc);
+                        let hint = infer_rhs_type_hint(rhs.as_str(), known.as_slice());
+                        known.free();
                         hint
                     }
                 };
                 let layout_hash =
-                    compute_type_layout_hash(resolved_ty.as_str(), self.items.as_slice(), alloc);
+                    compute_type_layout_hash(resolved_ty.as_str(), self.items.as_slice());
                 let binding = StagedBinding {
-                    name: name.clone_in(alloc),
+                    name: CompactString::from_str(name.as_str()),
                     ty_text: resolved_ty,
                     layout_hash,
                     mutable,
@@ -519,37 +530,36 @@ impl<'id> ReplSession<'id> {
                     var_uses.as_slice(),
                     Some(&binding),
                     opts,
-                    alloc,
                 );
                 Ok(StagedCell {
                     next_turn,
                     snippet,
                     var_uses,
-                    stale_var_names: UnmanagedVec::new(),
+                    stale_var_names: CompactVec::new(),
                     new_binding: Some(binding),
                     rendered: Some(rendered),
                 })
             }
             Snippet::Expr { src } => {
                 let (var_uses, rendered) =
-                    self.stage_eval_body(next_turn, src.as_str(), true, opts, alloc);
+                    self.stage_eval_body(next_turn, src.as_str(), true, opts);
                 Ok(StagedCell {
                     next_turn,
                     snippet: Snippet::Expr { src },
                     var_uses,
-                    stale_var_names: UnmanagedVec::new(),
+                    stale_var_names: CompactVec::new(),
                     new_binding: None,
                     rendered: Some(rendered),
                 })
             }
             Snippet::Stmts { src } => {
                 let (var_uses, rendered) =
-                    self.stage_eval_body(next_turn, src.as_str(), false, opts, alloc);
+                    self.stage_eval_body(next_turn, src.as_str(), false, opts);
                 Ok(StagedCell {
                     next_turn,
                     snippet: Snippet::Stmts { src },
                     var_uses,
-                    stale_var_names: UnmanagedVec::new(),
+                    stale_var_names: CompactVec::new(),
                     new_binding: None,
                     rendered: Some(rendered),
                 })
@@ -557,31 +567,29 @@ impl<'id> ReplSession<'id> {
         }
     }
 
-    fn stage_eval_body<A: Allocator>(
+    fn stage_eval_body(
         &self,
         next_turn: u64,
         src: &str,
         is_expr: bool,
         opts: RenderOpts<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> (UnmanagedVec<'id, CellVarUse<'id>>, RenderedCell<'id>) {
-        let uses_idx = infer_var_accesses(src, self.vars.as_slice(), alloc);
-        let mut var_uses = UnmanagedVec::with_capacity_in(alloc, uses_idx.len());
+    ) -> (CompactVec<CellVarUse>, RenderedCell) using alloc: Alloc<'_> {
+        let uses_idx = infer_var_accesses(src, self.vars.as_slice());
+        let mut var_uses = CompactVec::with_capacity(uses_idx.len());
         for u in uses_idx.iter() {
             let v = &self.vars[u.var_index];
             var_uses.push(
-                alloc,
                 CellVarUse {
-                    name: v.name.clone_in(alloc),
-                    ty_text: v.ty_text.clone_in(alloc),
+                    name: CompactString::from_str(v.name.as_str()),
+                    ty_text: CompactString::from_str(v.ty_text.as_str()),
                     layout_hash: v.layout_hash,
                     access: u.access,
                 },
             );
         }
-        uses_idx.free(alloc);
+        uses_idx.free();
 
-        let dummy_src = UnmanagedString::from_str_in(alloc, src);
+        let dummy_src = CompactString::from_str(src);
         let temp_snippet = if is_expr {
             Snippet::Expr { src: dummy_src }
         } else {
@@ -595,132 +603,119 @@ impl<'id> ReplSession<'id> {
             var_uses.as_slice(),
             None,
             opts,
-            alloc,
         );
-        temp_snippet.free(alloc);
+        temp_snippet.free();
         (var_uses, rendered)
     }
 
     /// Commit a staged cell using symbolic slot addresses (`SlotAddr::NONE`, `DropFnAddr::NONE`).
-    pub fn commit<A: Allocator>(
+    pub fn commit(
         &mut self,
-        staged: StagedCell<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> CommitOutcome<'id> {
-        self.commit_with_slot(staged, SlotAddr::NONE, DropFnAddr::NONE, None, alloc)
+        staged: StagedCell,
+    ) -> CommitOutcome using alloc: Alloc<'_> {
+        self.commit_with_slot(staged, SlotAddr::NONE, DropFnAddr::NONE, None)
     }
 
     /// Commit a staged cell after compile + JIT execution succeeded, attaching the live runtime
     /// `(ptr, drop_fn)` and optional compiler-resolved concrete type for any newly bound variable.
-    pub fn commit_with_slot<A: Allocator>(
+    pub fn commit_with_slot(
         &mut self,
-        staged: StagedCell<'id>,
+        staged: StagedCell,
         ptr: SlotAddr,
         drop_fn: DropFnAddr,
         resolved_ty: Option<&str>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> CommitOutcome<'id> {
+    ) -> CommitOutcome using alloc: Alloc<'_> {
         let StagedCell { next_turn, snippet, var_uses, stale_var_names, new_binding, rendered } =
             staged;
-        stale_var_names.free_elements_with(alloc);
+        stale_var_names.drop_with_alloc_elems(alloc);
         rendered.drop_with(alloc);
 
-        let mut evicted_slots = UnmanagedVec::new();
-        let mut moved_vars = UnmanagedVec::new();
-        let mut bound_var = None;
-
-        match snippet {
+        let mut evicted_slots = CompactVec::new();
+        let mut moved_vars = CompactVec::new();
+        let bound_var = match snippet {
             empty @ Snippet::Empty => {
-                empty.free(alloc);
-                var_uses.free_elements_with(alloc);
+                empty.free();
+                var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
-                return CommitOutcome { turn: self.turn, evicted_slots, bound_var, moved_vars };
+                None
             }
             Snippet::Meta(cmd @ MetaCommand::Reset) => {
-                cmd.free(alloc);
-                var_uses.free_elements_with(alloc);
+                cmd.free();
+                var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
-                let cleared = self.reset(alloc);
-                evicted_slots.free_elements_with(alloc);
+                let cleared = self.reset();
+                evicted_slots.drop_with_alloc_elems(alloc);
                 return CommitOutcome {
                     turn: self.turn,
                     evicted_slots: cleared,
-                    bound_var,
+                    bound_var: None,
                     moved_vars,
                 };
             }
             Snippet::Meta(cmd @ MetaCommand::Edition(ed)) => {
-                cmd.free(alloc);
-                var_uses.free_elements_with(alloc);
+                cmd.free();
+                var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
                 self.edition = ed;
-                return CommitOutcome { turn: self.turn, evicted_slots, bound_var, moved_vars };
+                None
             }
             Snippet::Meta(other) => {
-                other.free(alloc);
-                var_uses.free_elements_with(alloc);
+                other.free();
+                var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
-                return CommitOutcome { turn: self.turn, evicted_slots, bound_var, moved_vars };
+                None
             }
             Snippet::Item { key, src } => {
-                var_uses.free_elements_with(alloc);
+                var_uses.drop_with_alloc_elems(alloc);
                 new_binding.drop_with(alloc);
                 let affects_layout = key.kind.affects_type_layout();
-                let self_hash = hash_item_tokens(src.as_str(), alloc);
+                let self_hash = hash_item_tokens(src.as_str());
                 let entry = ItemEntry { key, src, self_hash, defined_turn: next_turn };
 
                 if let Some(pos) = self.items.iter().position(|it| it.key == entry.key) {
                     let old = replace_linear(&mut self.items[pos], entry);
-                    old.free(alloc);
+                    old.free();
                 } else {
-                    self.items.push(alloc, entry);
+                    self.items.push(entry);
                 }
                 self.turn = next_turn;
 
                 if affects_layout {
-                    let items_ref = self.items.as_slice();
-                    let mut stale = self.state_table.evict_stale(alloc, |ty| {
-                        compute_type_layout_hash(ty, items_ref, alloc)
-                    });
-                    // Preserve eviction order by iterating index 0..len and moving out.
-                    while !stale.is_empty() {
-                        let ev = stale.remove_shift(0);
-                        if let Some(vpos) =
-                            self.vars.iter().position(|v| v.name.as_str() == ev.name.as_str())
-                        {
-                            let old_var = self.vars.remove_shift(vpos);
-                            old_var.free(alloc);
-                        }
-                        evicted_slots.push(alloc, ev);
-                    }
-                    stale.free(alloc);
+                    let definitions = type_definitions(self.items.as_slice());
+                    self.state_table.evict_matching(
+                        EvictReason::StaleType,
+                        &mut evicted_slots,
+                        |slot| indexed_layout_hash(slot.ty_text.as_str(), &definitions) != slot.layout_hash,
+                    );
+                    definitions.free();
+                    self.remove_evicted_vars(evicted_slots.as_slice());
                 }
+                None
             }
             Snippet::Binding { name, ty_text, rhs, src, .. } => {
-                name.free(alloc);
+                name.free();
                 ty_text.drop_with(alloc);
-                rhs.free(alloc);
-                src.free(alloc);
+                rhs.free();
+                src.free();
 
-                self.apply_moves(var_uses.as_slice(), &mut moved_vars, &mut evicted_slots, alloc);
-                var_uses.free_elements_with(alloc);
+                self.apply_moves(var_uses.as_slice(), &mut moved_vars, &mut evicted_slots);
+                var_uses.drop_with_alloc_elems(alloc);
 
-                if let Some(sb) = new_binding {
+                let bound = if let Some(sb) = new_binding {
                     let final_ty = match resolved_ty {
                         Some(ty) => {
-                            sb.ty_text.free(alloc);
-                            UnmanagedString::from_str_in(alloc, ty)
+                            sb.ty_text.free();
+                            CompactString::from_str(ty)
                         }
                         None => sb.ty_text,
                     };
                     let final_hash = compute_type_layout_hash(
                         final_ty.as_str(),
                         self.items.as_slice(),
-                        alloc,
                     );
                     let binding = VarBinding::new(
-                        sb.name.clone_in(alloc),
-                        final_ty.clone_in(alloc),
+                        CompactString::from_str(sb.name.as_str()),
+                        CompactString::from_str(final_ty.as_str()),
                         final_hash,
                         sb.mutable,
                         next_turn,
@@ -729,193 +724,231 @@ impl<'id> ReplSession<'id> {
                         self.vars.iter().position(|v| v.name.as_str() == binding.name.as_str())
                     {
                         let old = replace_linear(&mut self.vars[pos], binding);
-                        old.free(alloc);
+                        old.free();
                     } else {
-                        self.vars.push(alloc, binding);
+                        self.vars.push(binding);
                     }
 
                     let slot = StateSlot {
-                        name: sb.name.clone_in(alloc),
+                        name: CompactString::from_str(sb.name.as_str()),
                         ty_text: final_ty,
                         layout_hash: final_hash,
                         ptr,
                         drop_fn,
                         defined_turn: next_turn,
                     };
-                    if let Some(rebound) = self.state_table.store(alloc, slot) {
-                        evicted_slots.push(alloc, rebound);
+                    if let Some(rebound) = self.state_table.store(slot) {
+                        evicted_slots.push(rebound);
                     }
-                    bound_var = Some(sb.name);
-                }
+                    Some(sb.name)
+                } else {
+                    None
+                };
                 self.turn = next_turn;
+                bound
             }
             Snippet::Expr { src } | Snippet::Stmts { src } => {
-                src.free(alloc);
+                src.free();
                 new_binding.drop_with(alloc);
-                self.apply_moves(var_uses.as_slice(), &mut moved_vars, &mut evicted_slots, alloc);
-                var_uses.free_elements_with(alloc);
+                self.apply_moves(var_uses.as_slice(), &mut moved_vars, &mut evicted_slots);
+                var_uses.drop_with_alloc_elems(alloc);
                 self.turn = next_turn;
+                None
             }
-        }
+        };
 
         CommitOutcome { turn: self.turn, evicted_slots, bound_var, moved_vars }
     }
 
-    fn apply_moves<A: Allocator>(
+    fn apply_moves(
         &mut self,
-        var_uses: &[CellVarUse<'id>],
-        moved_vars: &mut UnmanagedVec<'id, UnmanagedString<'id>>,
-        evicted_slots: &mut UnmanagedVec<'id, EvictedSlot<'id>>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) {
+        var_uses: &[CellVarUse],
+        moved_vars: &mut CompactVec<CompactString>,
+        evicted_slots: &mut CompactVec<EvictedSlot>,
+    ) using alloc: Alloc<'_> {
+        if !var_uses.iter().any(|u| u.access == VarAccess::Move) {
+            return;
+        }
+        let mut moves = BTreeMap::new();
         for u in var_uses {
-            if u.access != VarAccess::Move {
-                continue;
+            if u.access == VarAccess::Move {
+                let _ = moves.insert(u.name.as_str(), u.layout_hash);
+                moved_vars.push(CompactString::from_str(u.name.as_str()));
             }
-            match self.state_table.take(alloc, u.name.as_str(), u.layout_hash) {
-                Ok(ev) => evicted_slots.push(alloc, ev),
-                Err(err) => err.free(alloc),
+        }
+        self.state_table.evict_matching(EvictReason::Moved, evicted_slots, |slot| {
+            moves.get(slot.name.as_str()) == Some(&slot.layout_hash)
+        });
+        moves.free();
+        self.remove_evicted_vars(evicted_slots.as_slice());
+    }
+
+    /// Bindings and slots share definition order, including after rebinding. Match the
+    /// ordered evictions in one pass, then free the removed bindings in the tail.
+    fn remove_evicted_vars(&mut self, evicted: &[EvictedSlot]) using alloc: Alloc<'_> {
+        if evicted.is_empty() {
+            return;
+        }
+        let mut removed = 0;
+        for i in 0..self.vars.len() {
+            if evicted.get(removed).is_some_and(|slot| {
+                slot.name.as_str() == self.vars[i].name.as_str()
+            }) {
+                removed += 1;
+            } else if removed != 0 {
+                swap_survivor(self.vars.as_mut_slice(), i, i - removed);
             }
-            if let Some(pos) = self.vars.iter().position(|v| v.name.as_str() == u.name.as_str()) {
-                let old = self.vars.remove_shift(pos);
-                old.free(alloc);
+        }
+        for _ in 0..removed {
+            if let Some(var) = self.vars.pop() {
+                var.free();
             }
-            moved_vars.push(alloc, u.name.clone_in(alloc));
         }
     }
 
     /// Explicitly roll back and free a staged cell (e.g., on compile error or `catch_unwind`
     /// panic), leaving `turn`, `items`, `vars`, and `state_table` 100% untouched.
-    pub fn rollback<A: Allocator>(&self, staged: StagedCell<'id>, alloc: &BrandedAlloc<'id, A>) {
-        staged.free(alloc);
+    pub fn rollback(&self, staged: StagedCell) using alloc: Alloc<'_> {
+        staged.free();
     }
 
     /// Reset the entire session, clearing items, variables, and turn count, and returning all
     /// previously live slots in LIFO drop order for cleanup by the host runtime.
-    pub fn reset<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedVec<'id, EvictedSlot<'id>> {
+    pub fn reset(&mut self) -> CompactVec<EvictedSlot> using alloc: Alloc<'_> {
         while let Some(it) = self.items.pop() {
-            it.free(alloc);
+            it.free();
         }
         while let Some(v) = self.vars.pop() {
-            v.free(alloc);
+            v.free();
         }
         self.turn = 0;
-        self.state_table.clear(alloc)
+        self.state_table.clear()
     }
 
     /// Deep-clone this session (items, vars, state table, edition, turn) into `alloc` for
     /// transactional multi-unit staging and rollback.
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut items = UnmanagedVec::with_capacity_in(alloc, self.items.len());
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        let mut items = CompactVec::with_capacity(self.items.len());
         for it in self.items.iter() {
-            items.push(alloc, it.clone_in(alloc));
+            items.push(it.clone_in());
         }
-        let mut vars = UnmanagedVec::with_capacity_in(alloc, self.vars.len());
+        let mut vars = CompactVec::with_capacity(self.vars.len());
         for v in self.vars.iter() {
-            vars.push(alloc, v.clone_in(alloc));
+            vars.push(v.clone_in());
         }
         Self {
             edition: self.edition,
             items,
             vars,
-            state_table: self.state_table.clone_in(alloc),
+            state_table: self.state_table.clone_in(),
             turn: self.turn,
         }
     }
 
     /// Consume and free all session items, variables, and state slots in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.items.free_elements_with(alloc);
-        self.vars.free_elements_with(alloc);
-        self.state_table.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.items.drop_with_alloc_elems(alloc);
+        self.vars.drop_with_alloc_elems(alloc);
+        self.state_table.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ReplSession<'id> {
+impl<'a> DropWith<Alloc<'a>> for ReplSession {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx {
+            self.free();
+        }
     }
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    // 3x 16-byte UnmanagedVecs (48 B) + u64 turn (8 B) + 1-byte ReplEdition (+7 pad) = 64 B.
-    assert!(mem::size_of::<ReplSession<'_>>() == 64);
+    // 3x 16-byte CompactVecs (48 B) + u64 turn (8 B) + 1-byte ReplEdition (+7 pad) = 64 B.
+    assert!(mem::size_of::<ReplSession>() == 64);
 };
 
 // ---------------------------------------------------------------------------
 // Deterministic transitive BLAKE3 layout hashing
 // ---------------------------------------------------------------------------
 
-fn hash_item_tokens<'id, A: Allocator>(src: &str, alloc: &BrandedAlloc<'id, A>) -> [u8; 32] {
-    let canonical = canonical_token_text(src, alloc);
+fn hash_item_tokens(src: &str) -> [u8; 32] using alloc: Alloc<'_> {
+    let canonical = canonical_token_text(src);
     let digest = blaze_blake3::hash(canonical.as_str().as_bytes());
-    canonical.free(alloc);
+    canonical.free();
     digest
 }
 
 /// Compute a deterministic 32-byte BLAKE3 layout hash for `ty_text`, transitively incorporating
 /// the canonical token hashes of every session-defined `struct`/`enum`/`type` referenced by
 /// `ty_text` (and their referenced types, cycle-safe via a visited set).
-pub fn compute_type_layout_hash<'id, A: Allocator>(
+pub fn compute_type_layout_hash(
     ty_text: &str,
-    items: &[ItemEntry<'id>],
-    alloc: &BrandedAlloc<'id, A>,
-) -> [u8; 32] {
-    let mut material: UnmanagedString<'id> = UnmanagedString::new();
-    material.push_str(alloc, "ty:");
-    let canon_ty = canonical_token_text(ty_text, alloc);
-    material.push_str(alloc, canon_ty.as_str());
+    items: &[ItemEntry],
+) -> [u8; 32] using alloc: Alloc<'_> {
+    let definitions = type_definitions(items);
+    let digest = indexed_layout_hash(ty_text, &definitions);
+    definitions.free();
+    digest
+}
 
-    let mut queue = collect_idents(canon_ty.as_str(), alloc);
-    canon_ty.free(alloc);
-    let mut visited: UnmanagedVec<'id, UnmanagedString<'id>> = UnmanagedVec::new();
-    let mut head = 0usize;
-
-    while head < queue.len() {
-        let name = queue[head].clone_in(alloc);
-        head += 1;
-        if visited.iter().any(|v| v.as_str() == name.as_str()) {
-            name.free(alloc);
-            continue;
+// Share one name index across an entire stale-slot scan. Reverse insertion
+// preserves the first definition when two kinds have the same name.
+fn type_definitions(items: &[ItemEntry]) -> BTreeMap<&str, &ItemEntry> using alloc: Alloc<'_> {
+    let mut definitions = BTreeMap::new();
+    for item in items.iter().rev() {
+        if item.key.kind.affects_type_layout() {
+            let _ = definitions.insert(item.key.name.as_str(), item);
         }
-        visited.push(alloc, name.clone_in(alloc));
+    }
+    definitions
+}
 
-        if let Some(item) = items
-            .iter()
-            .find(|it| it.key.kind.affects_type_layout() && it.key.name.as_str() == name.as_str())
-        {
-            material.push(alloc, '\n');
-            material.push_str(alloc, item.key.kind.as_str());
-            material.push(alloc, ':');
-            material.push_str(alloc, item.key.name.as_str());
-            material.push(alloc, '=');
-            let hex_arr = blaze_hex::encode_array::<32, 64>(&item.self_hash);
-            if let Ok(hex_str) = core::str::from_utf8(&hex_arr) {
-                material.push_str(alloc, hex_str);
-            }
+fn indexed_layout_hash(
+    ty_text: &str,
+    definitions: &BTreeMap<&str, &ItemEntry>,
+) -> [u8; 32] using alloc: Alloc<'_> {
+    let mut material = CompactString::from_str("ty:");
+    let canon_ty = canonical_token_text(ty_text);
+    material.push_str(canon_ty.as_str());
 
-            let nested = collect_idents(item.src.as_str(), alloc);
-            for dep in nested.iter() {
-                if !visited.iter().any(|v| v.as_str() == dep.as_str()) {
-                    queue.push(alloc, dep.clone_in(alloc));
+    let mut visited = BTreeSet::new();
+    let mut queue = CompactVec::new();
+    let mut head = 0;
+    let mut source = canon_ty.as_str();
+    loop {
+        for tok in TokenIter::new(source) {
+            if tok.kind == TokKind::Ident {
+                if let Some(&item) = definitions.get(tok.text) {
+                    if visited.insert(item.key.name.as_str()) {
+                        queue.push(item);
+                    }
                 }
             }
-            nested.free_elements_with(alloc);
         }
-        name.free(alloc);
+        let Some(&item) = queue.get(head) else {
+            break;
+        };
+        head += 1;
+        material.push('\n');
+        material.push_str(item.key.kind.as_str());
+        material.push(':');
+        material.push_str(item.key.name.as_str());
+        material.push('=');
+        let hex_arr = blaze_hex::encode_array::<32, 64>(&item.self_hash);
+        if let Ok(hex_str) = core::str::from_utf8(&hex_arr) {
+            material.push_str(hex_str);
+        }
+        source = item.src.as_str();
     }
+    visited.free();
+    queue.free();
+    canon_ty.free();
 
     let digest = blaze_blake3::hash(material.as_str().as_bytes());
-    visited.free_elements_with(alloc);
-    queue.free_elements_with(alloc);
-    material.free(alloc);
+    material.free();
     digest
 }
 
@@ -927,65 +960,59 @@ pub fn compute_type_layout_hash<'id, A: Allocator>(
 ///
 /// `defs.rs` stays byte-identical across non-item turns so Blaze's item-level cache hits every
 /// unchanged `struct`/`enum`/`fn` while only `cell_<turn>` compiles (~ms warm).
-pub fn render_cell<'id, A: Allocator>(
+pub fn render_cell(
     turn: u64,
     edition: ReplEdition,
-    items: &[ItemEntry<'id>],
-    snippet: &Snippet<'id>,
-    var_uses: &[CellVarUse<'id>],
-    new_binding: Option<&StagedBinding<'id>>,
+    items: &[ItemEntry],
+    snippet: &Snippet,
+    var_uses: &[CellVarUse],
+    new_binding: Option<&StagedBinding>,
     opts: RenderOpts<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> RenderedCell<'id> {
-    let cargo_toml = render_cargo_toml(edition, opts, alloc);
-    let defs_rs = render_defs_rs(items, alloc);
-    let state_rt_rs = render_state_rt_rs(alloc);
-    let cell_rs = render_cell_rs(turn, snippet, var_uses, new_binding, alloc);
-    let main_rs = render_main_rs(turn, alloc);
+) -> RenderedCell using alloc: Alloc<'_> {
+    let cargo_toml = render_cargo_toml(edition, opts);
+    let defs_rs = render_defs_rs(items);
+    let state_rt_rs = render_state_rt_rs();
+    let cell_rs = render_cell_rs(turn, snippet, var_uses, new_binding);
+    let main_rs = render_main_rs(turn);
 
     RenderedCell { turn, cargo_toml, defs_rs, state_rt_rs, cell_rs, main_rs }
 }
 
-fn render_cargo_toml<'id, A: Allocator>(
+fn render_cargo_toml(
     edition: ReplEdition,
     opts: RenderOpts<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
-    out.push_str(alloc, "[package]\n");
-    out.push_str(alloc, "name = \"blaze_repl_session\"\n");
-    out.push_str(alloc, "version = \"0.0.0\"\n");
-    out.push_str(alloc, "edition = \"");
-    out.push_str(alloc, edition.as_str());
-    out.push_str(alloc, "\"\n");
-    out.push_str(alloc, "publish = false\n\n");
-    out.push_str(alloc, "[dependencies]\n");
+) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
+    out.push_str("[package]\n");
+    out.push_str("name = \"blaze_repl_session\"\n");
+    out.push_str("version = \"0.0.0\"\n");
+    out.push_str("edition = \"");
+    out.push_str(edition.as_str());
+    out.push_str("\"\n");
+    out.push_str("publish = false\n\n");
+    out.push_str("[dependencies]\n");
     if let Some(api_path) = opts.blaze_api_path {
-        out.push_str(alloc, "blaze-api = { path = \"");
-        out.push_str(alloc, api_path);
-        out.push_str(alloc, "\" }\n");
+        out.push_str("blaze-api = { path = \"");
+        out.push_str(api_path);
+        out.push_str("\" }\n");
     }
     out
 }
 
-fn render_defs_rs<'id, A: Allocator>(
-    items: &[ItemEntry<'id>],
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
-    out.push_str(alloc, "// Generated by blaze-repl: persistent top-level definitions.\n");
-    out.push_str(alloc, "#![allow(dead_code, unused_imports)]\n");
+fn render_defs_rs(items: &[ItemEntry]) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
+    out.push_str("// Generated by blaze-repl: persistent top-level definitions.\n");
+    out.push_str("#![allow(dead_code, unused_imports)]\n");
     for item in items {
-        out.push_str(alloc, "\n");
-        out.push_str(alloc, item.src.as_str());
-        out.push_str(alloc, "\n");
+        out.push_str("\n");
+        out.push_str(item.src.as_str());
+        out.push_str("\n");
     }
     out
 }
 
-fn render_state_rt_rs<'id, A: Allocator>(alloc: &BrandedAlloc<'id, A>) -> UnmanagedString<'id> {
-    UnmanagedString::from_str_in(
-        alloc,
+fn render_state_rt_rs() -> CompactString using alloc: Alloc<'_> {
+    CompactString::from_str(
         "// Generated by blaze-repl: persistent cross-turn type-erased slot runtime ABI.\n\
          pub struct Slot {\n\
              pub layout_hash: [u8; 32],\n\
@@ -1040,89 +1067,87 @@ fn render_state_rt_rs<'id, A: Allocator>(alloc: &BrandedAlloc<'id, A>) -> Unmana
     )
 }
 
-fn format_hash_literal<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn format_hash_literal(
+    out: &mut CompactString,
     hash: &[u8; 32],
-) {
-    out.push_str(alloc, "[");
+) using alloc: Alloc<'_> {
+    out.push_str("[");
     for (i, byte) in hash.iter().enumerate() {
         if i > 0 {
-            out.push_str(alloc, ", ");
+            out.push_str(", ");
         }
-        push_hex_byte(out, alloc, *byte);
+        push_hex_byte(out, *byte);
     }
-    out.push_str(alloc, "]");
+    out.push_str("]");
 }
 
-fn render_cell_rs<'id, A: Allocator>(
+fn render_cell_rs(
     turn: u64,
-    snippet: &Snippet<'id>,
-    var_uses: &[CellVarUse<'id>],
-    new_binding: Option<&StagedBinding<'id>>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
-    out.push_str(alloc, "// Generated by blaze-repl: turn ");
-    push_u64(&mut out, alloc, turn);
-    out.push_str(alloc, " incremental cell.\n");
-    out.push_str(alloc, "#![allow(unused_variables, unused_mut)]\n");
-    out.push_str(alloc, "use crate::defs::*;\n");
-    out.push_str(alloc, "use crate::state_rt::ReplState;\n\n");
-    out.push_str(alloc, "pub fn cell_");
-    push_u64(&mut out, alloc, turn);
-    out.push_str(alloc, "(state: &mut ReplState) -> Option<String> {\n");
+    snippet: &Snippet,
+    var_uses: &[CellVarUse],
+    new_binding: Option<&StagedBinding>,
+) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
+    out.push_str("// Generated by blaze-repl: turn ");
+    push_u64(&mut out, turn);
+    out.push_str(" incremental cell.\n");
+    out.push_str("#![allow(unused_variables, unused_mut)]\n");
+    out.push_str("use crate::defs::*;\n");
+    out.push_str("use crate::state_rt::ReplState;\n\n");
+    out.push_str("pub fn cell_");
+    push_u64(&mut out, turn);
+    out.push_str("(state: &mut ReplState) -> Option<String> {\n");
 
     for u in var_uses {
         let name = u.name.as_str();
         let ty = u.ty_text.as_str();
         match u.access {
             VarAccess::Borrow => {
-                out.push_str(alloc, "    let ");
-                out.push_str(alloc, name);
-                out.push_str(alloc, ": &");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, " = state.borrow::<");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, ">(\"");
-                out.push_str(alloc, name);
-                out.push_str(alloc, "\", ");
-                format_hash_literal(&mut out, alloc, &u.layout_hash);
-                out.push_str(alloc, ");\n");
+                out.push_str("    let ");
+                out.push_str(name);
+                out.push_str(": &");
+                out.push_str(ty);
+                out.push_str(" = state.borrow::<");
+                out.push_str(ty);
+                out.push_str(">(\"");
+                out.push_str(name);
+                out.push_str("\", ");
+                format_hash_literal(&mut out, &u.layout_hash);
+                out.push_str(");\n");
             }
             VarAccess::BorrowMut => {
-                out.push_str(alloc, "    let ");
-                out.push_str(alloc, name);
-                out.push_str(alloc, ": &mut ");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, " = state.borrow_mut::<");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, ">(\"");
-                out.push_str(alloc, name);
-                out.push_str(alloc, "\", ");
-                format_hash_literal(&mut out, alloc, &u.layout_hash);
-                out.push_str(alloc, ");\n");
+                out.push_str("    let ");
+                out.push_str(name);
+                out.push_str(": &mut ");
+                out.push_str(ty);
+                out.push_str(" = state.borrow_mut::<");
+                out.push_str(ty);
+                out.push_str(">(\"");
+                out.push_str(name);
+                out.push_str("\", ");
+                format_hash_literal(&mut out, &u.layout_hash);
+                out.push_str(");\n");
             }
             VarAccess::Move => {
-                out.push_str(alloc, "    let ");
-                out.push_str(alloc, name);
-                out.push_str(alloc, ": ");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, " = state.take::<");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, ">(\"");
-                out.push_str(alloc, name);
-                out.push_str(alloc, "\", ");
-                format_hash_literal(&mut out, alloc, &u.layout_hash);
-                out.push_str(alloc, ");\n");
+                out.push_str("    let ");
+                out.push_str(name);
+                out.push_str(": ");
+                out.push_str(ty);
+                out.push_str(" = state.take::<");
+                out.push_str(ty);
+                out.push_str(">(\"");
+                out.push_str(name);
+                out.push_str("\", ");
+                format_hash_literal(&mut out, &u.layout_hash);
+                out.push_str(");\n");
             }
         }
     }
 
     match snippet {
         Snippet::Item { .. } | Snippet::Empty | Snippet::Meta(_) => {
-            out.push_str(alloc, "    let _ = state;\n");
-            out.push_str(alloc, "    None\n");
+            out.push_str("    let _ = state;\n");
+            out.push_str("    None\n");
         }
         Snippet::Binding { name, ty_text, rhs, .. } => {
             let inferred_ty = new_binding
@@ -1130,64 +1155,61 @@ fn render_cell_rs<'id, A: Allocator>(
                 .filter(|t| *t != "_" && !t.is_empty());
             let ann = ty_text.as_ref().map(|t| t.as_str()).or(inferred_ty);
             if let Some(ty) = ann {
-                out.push_str(alloc, "    let __bound_val: ");
-                out.push_str(alloc, ty);
-                out.push_str(alloc, " = { ");
-                out.push_str(alloc, rhs.as_str());
-                out.push_str(alloc, " };\n");
+                out.push_str("    let __bound_val: ");
+                out.push_str(ty);
+                out.push_str(" = { ");
+                out.push_str(rhs.as_str());
+                out.push_str(" };\n");
             } else {
-                out.push_str(alloc, "    let __bound_val = { ");
-                out.push_str(alloc, rhs.as_str());
-                out.push_str(alloc, " };\n");
+                out.push_str("    let __bound_val = { ");
+                out.push_str(rhs.as_str());
+                out.push_str(" };\n");
             }
             let hash = new_binding.map_or([0u8; 32], |b| b.layout_hash);
-            out.push_str(alloc, "    state.store(\"");
-            out.push_str(alloc, name.as_str());
-            out.push_str(alloc, "\", __bound_val, ");
-            format_hash_literal(&mut out, alloc, &hash);
-            out.push_str(alloc, ");\n");
-            out.push_str(alloc, "    None\n");
+            out.push_str("    state.store(\"");
+            out.push_str(name.as_str());
+            out.push_str("\", __bound_val, ");
+            format_hash_literal(&mut out, &hash);
+            out.push_str(");\n");
+            out.push_str("    None\n");
         }
         Snippet::Expr { src } => {
-            out.push_str(alloc, "    let __val = { ");
-            out.push_str(alloc, src.as_str());
-            out.push_str(alloc, " };\n");
-            out.push_str(alloc, "    Some(format!(\"{:?}\", &__val))\n");
+            out.push_str("    let __val = { ");
+            out.push_str(src.as_str());
+            out.push_str(" };\n");
+            out.push_str("    Some(format!(\"{:?}\", &__val))\n");
         }
         Snippet::Stmts { src } => {
-            out.push_str(alloc, "    {\n        ");
-            out.push_str(alloc, src.as_str());
-            out.push_str(alloc, "\n    }\n");
-            out.push_str(alloc, "    None\n");
+            out.push_str("    {\n        ");
+            out.push_str(src.as_str());
+            out.push_str("\n    }\n");
+            out.push_str("    None\n");
         }
     }
 
-    out.push_str(alloc, "}\n");
+    out.push_str("}\n");
     out
 }
 
-fn render_main_rs<'id, A: Allocator>(
-    turn: u64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
-    out.push_str(alloc, "// Generated by blaze-repl: turn ");
-    push_u64(&mut out, alloc, turn);
-    out.push_str(alloc, " isolated entry harness.\n");
-    out.push_str(alloc, "mod defs;\n");
-    out.push_str(alloc, "mod state_rt;\n");
-    out.push_str(alloc, "mod cell;\n\n");
-    out.push_str(alloc, "fn main() {\n");
-    out.push_str(alloc, "    let mut state = state_rt::ReplState::new();\n");
-    out.push_str(alloc, "    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell::cell_");
-    push_u64(&mut out, alloc, turn);
-    out.push_str(alloc, "(&mut state)));\n");
-    out.push_str(alloc, "    match res {\n");
-    out.push_str(alloc, "        Ok(Some(val)) => println!(\"{val}\"),\n");
-    out.push_str(alloc, "        Ok(None) => {}\n");
-    out.push_str(alloc, "        Err(_) => std::process::exit(101),\n");
-    out.push_str(alloc, "    }\n");
-    out.push_str(alloc, "}\n");
+fn render_main_rs(turn: u64) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
+    out.push_str("// Generated by blaze-repl: turn ");
+    push_u64(&mut out, turn);
+    out.push_str(" isolated entry harness.\n");
+    out.push_str("mod defs;\n");
+    out.push_str("mod state_rt;\n");
+    out.push_str("mod cell;\n\n");
+    out.push_str("fn main() {\n");
+    out.push_str("    let mut state = state_rt::ReplState::new();\n");
+    out.push_str("    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell::cell_");
+    push_u64(&mut out, turn);
+    out.push_str("(&mut state)));\n");
+    out.push_str("    match res {\n");
+    out.push_str("        Ok(Some(val)) => println!(\"{val}\"),\n");
+    out.push_str("        Ok(None) => {}\n");
+    out.push_str("        Err(_) => std::process::exit(101),\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
     out
 }
 
@@ -1195,71 +1217,73 @@ fn render_main_rs<'id, A: Allocator>(
 /// state-modifying turn lives in its own immutable `src/cell_<turn>.rs` module (hitting Blaze's
 /// item-level cache across turns), followed by `turn_marker`, followed by `active_turns` under
 /// `catch_unwind` isolation emitting `value_marker` before the final evaluated value.
-pub fn render_session_main_rs<'id, A: Allocator>(
+pub fn render_session_main_rs(
     replay_turns: &[u64],
     active_turns: &[u64],
     turn_marker: &str,
     value_marker: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
-    out.push_str(alloc, "// Generated by blaze-repl: incremental multi-turn session entry.\n");
-    out.push_str(alloc, "#![allow(dead_code, unused_imports)]\n");
-    out.push_str(alloc, "mod defs;\n");
-    out.push_str(alloc, "mod state_rt;\n");
+) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
+    out.push_str("// Generated by blaze-repl: incremental multi-turn session entry.\n");
+    out.push_str("#![allow(dead_code, unused_imports)]\n");
+    out.push_str("mod defs;\n");
+    out.push_str("mod state_rt;\n");
+    let mut replayed = BTreeSet::new();
     for &t in replay_turns {
-        out.push_str(alloc, "mod cell_");
-        push_u64(&mut out, alloc, t);
-        out.push_str(alloc, ";\n");
+        replayed.insert(t);
+        out.push_str("mod cell_");
+        push_u64(&mut out, t);
+        out.push_str(";\n");
     }
     for &t in active_turns {
-        if !replay_turns.contains(&t) {
-            out.push_str(alloc, "mod cell_");
-            push_u64(&mut out, alloc, t);
-            out.push_str(alloc, ";\n");
+        if !replayed.contains(&t) {
+            out.push_str("mod cell_");
+            push_u64(&mut out, t);
+            out.push_str(";\n");
         }
     }
-    out.push_str(alloc, "\nfn main() {\n");
-    out.push_str(alloc, "    let mut state = state_rt::ReplState::new();\n");
+    replayed.free();
+    out.push_str("\nfn main() {\n");
+    out.push_str("    let mut state = state_rt::ReplState::new();\n");
     for &t in replay_turns {
-        out.push_str(alloc, "    let _ = cell_");
-        push_u64(&mut out, alloc, t);
-        out.push_str(alloc, "::cell_");
-        push_u64(&mut out, alloc, t);
-        out.push_str(alloc, "(&mut state);\n");
+        out.push_str("    let _ = cell_");
+        push_u64(&mut out, t);
+        out.push_str("::cell_");
+        push_u64(&mut out, t);
+        out.push_str("(&mut state);\n");
     }
-    out.push_str(alloc, "    {\n");
-    out.push_str(alloc, "        use std::io::Write as _;\n");
-    out.push_str(alloc, "        let _ = std::io::stdout().flush();\n");
-    out.push_str(alloc, "    }\n");
-    out.push_str(alloc, "    print!(\"");
-    out.push_str(alloc, turn_marker);
-    out.push_str(alloc, "\");\n");
-    out.push_str(alloc, "    {\n");
-    out.push_str(alloc, "        use std::io::Write as _;\n");
-    out.push_str(alloc, "        let _ = std::io::stdout().flush();\n");
-    out.push_str(alloc, "    }\n");
-    out.push_str(alloc, "    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
-    out.push_str(alloc, "        let mut last: Option<String> = None;\n");
+    out.push_str("    {\n");
+    out.push_str("        use std::io::Write as _;\n");
+    out.push_str("        let _ = std::io::stdout().flush();\n");
+    out.push_str("    }\n");
+    out.push_str("    print!(\"");
+    out.push_str(turn_marker);
+    out.push_str("\");\n");
+    out.push_str("    {\n");
+    out.push_str("        use std::io::Write as _;\n");
+    out.push_str("        let _ = std::io::stdout().flush();\n");
+    out.push_str("    }\n");
+    out.push_str("    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n");
+    out.push_str("        let mut last: Option<String> = None;\n");
     for &t in active_turns {
-        out.push_str(alloc, "        if let Some(v) = cell_");
-        push_u64(&mut out, alloc, t);
-        out.push_str(alloc, "::cell_");
-        push_u64(&mut out, alloc, t);
-        out.push_str(alloc, "(&mut state) { last = Some(v); }\n");
+        out.push_str("        if let Some(v) = cell_");
+        push_u64(&mut out, t);
+        out.push_str("::cell_");
+        push_u64(&mut out, t);
+        out.push_str("(&mut state) { last = Some(v); }\n");
     }
-    out.push_str(alloc, "        last\n");
-    out.push_str(alloc, "    }));\n");
-    out.push_str(alloc, "    match res {\n");
-    out.push_str(alloc, "        Ok(Some(val)) => {\n");
-    out.push_str(alloc, "            print!(\"");
-    out.push_str(alloc, value_marker);
-    out.push_str(alloc, "{val}\");\n");
-    out.push_str(alloc, "        }\n");
-    out.push_str(alloc, "        Ok(None) => {}\n");
-    out.push_str(alloc, "        Err(_) => std::process::exit(101),\n");
-    out.push_str(alloc, "    }\n");
-    out.push_str(alloc, "}\n");
+    out.push_str("        last\n");
+    out.push_str("    }));\n");
+    out.push_str("    match res {\n");
+    out.push_str("        Ok(Some(val)) => {\n");
+    out.push_str("            print!(\"");
+    out.push_str(value_marker);
+    out.push_str("{val}\");\n");
+    out.push_str("        }\n");
+    out.push_str("        Ok(None) => {}\n");
+    out.push_str("        Err(_) => std::process::exit(101),\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
     out
 }
 

@@ -1,7 +1,7 @@
 //! Minimal 5-Kind Content-Addressed SoA Graph (`KernelGraph`).
 //!
 //! Stores every node of Blaze's public narrow-waist IR in a single-slab, alignment-sorted
-//! Struct-of-Arrays ([`UnmanagedSoa`]) paired with flat CSR adjacency/payload buffers
+//! Struct-of-Arrays ([`Soa`]) paired with flat CSR adjacency/payload buffers
 //! ([`UnmanagedLists`]) and an O(1) SwissTable interner keyed by BLAKE3 [`DefHash`].
 //!
 //! - Zero stored allocators: every mutating method takes `&BrandedAlloc<'id, A>` and teardown runs
@@ -19,7 +19,7 @@ use core::hash::{Hash, Hasher as CoreHasher};
 
 use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
-use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, UnmanagedLists, UnmanagedSoa};
+use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, UnmanagedLists, cap::Soa};
 use blaze_qtt::Qty;
 
 /// Domain tag for node content hashes.
@@ -245,7 +245,7 @@ pub type NodeColumns = (DefHash, NodeKind, Qty, u32, u32);
 /// matching `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
 pub struct KernelGraph<'id> {
-    nodes: UnmanagedSoa<'id, NodeColumns>,
+    nodes: Soa<NodeColumns>,
     children: UnmanagedLists<'id, NodeIdx<'id>>,
     payloads: UnmanagedLists<'id, u8>,
     by_hash: UnmanagedMap<'id, DefHash, NodeIdx<'id>, BuildKeyHasher>,
@@ -257,7 +257,7 @@ impl<'id> KernelGraph<'id> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            nodes: UnmanagedSoa::new(),
+            nodes: Soa::new(),
             children: UnmanagedLists::new(),
             payloads: UnmanagedLists::new(),
             by_hash: UnmanagedMap::with_hasher(BuildKeyHasher::new()),
@@ -439,8 +439,9 @@ impl<'id> KernelGraph<'id> {
         let raw_idx = u32::try_from(self.nodes.len()).map_err(|_| GraphError::NodeIndexOverflow)?;
         let idx = NodeIdx::new(raw_idx, alloc.brand());
 
-        // Pre-reserve all 4 structures before mutating so OOM leaves the graph untouched.
-        self.nodes.try_reserve(alloc, 1)?;
+        // Use the graph's branded allocator for the SoA as well as the CSR buffers.
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() { self.nodes.try_reserve(1) }?;
         self.by_hash.try_reserve(alloc, 1)?;
 
         let prev_len = self.nodes.len();
@@ -453,7 +454,8 @@ impl<'id> KernelGraph<'id> {
         }
 
         let row: NodeColumns = (hash, input.kind, input.qty, input.op_tag, input.aux);
-        if self.nodes.try_push(alloc, row).is_err() {
+        let pushed = with alloc = erased.handle() { self.nodes.try_push(row) };
+        if pushed.is_err() {
             let _ = self.payloads.pop_row();
             let _ = self.children.pop_row();
             return Err(GraphError::AllocFailed);
@@ -474,7 +476,8 @@ impl<'id> KernelGraph<'id> {
         self.by_hash.free(alloc);
         self.payloads.free(alloc);
         self.children.free(alloc);
-        self.nodes.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.nodes.drop_with(erased.handle());
     }
 }
 

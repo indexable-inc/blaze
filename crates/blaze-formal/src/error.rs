@@ -2,23 +2,12 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
-/// Allocates an [`UnmanagedVec`] with pre-reserved capacity `cap`, freeing on error.
-pub(crate) fn alloc_vec<'id, T, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    cap: usize,
-) -> Result<UnmanagedVec<'id, T>, FormalError> {
-    let mut vec = LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, T>| {
-        v.free(alloc);
-    });
-    if cap > 0 {
-        vec.try_reserve(alloc, cap).map_err(|_| FormalError::AllocFailure)?;
-    }
-    Ok(LinearGuard::dismiss(vec))
+/// Reserves a compact scratch buffer, translating allocator errors for the solver.
+pub(crate) fn alloc_vec<T>(cap: usize) -> Result<CompactVec<T>, FormalError> using alloc: Alloc<'_> {
+    CompactVec::try_with_capacity(cap).map_err(|_| FormalError::AllocFailure)
 }
 
 /// Content-addressed 32-byte BLAKE3 seal attached to every Rule-74 proof token.

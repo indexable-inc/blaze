@@ -407,10 +407,14 @@ fn out_write_ftruncate_and_pipe_enforce_caps_and_compact() {
         assert_eq!(buf, [i; 8]);
     }
 
-    // Buffer 8 bytes in pipe (held = 20), then close read end -> releases pipe buffer (held = 12).
+    // The pipe's bytes count toward the cap until the last reader closes.
+    let duplicate = sys.dup(pr, 0).unwrap();
     sys.write(pw, &[9u8; 8], None).unwrap();
     assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(8));
     sys.close(pr).unwrap();
+    sys.ftruncate(fd, 16).unwrap();
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Err(Errno::FBig));
+    sys.close(duplicate).unwrap();
     // Now ftruncate(fd, 16) fits within most_held (16 <= 20)!
     sys.ftruncate(fd, 16).unwrap();
     assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(0));
@@ -622,9 +626,11 @@ fn actions_destroy_reclaims_slot() {
     let a = sys.actions_new();
     sys.actions_dup2(a, 1, 2).unwrap();
     sys.actions_chdir(a, b"/pkg").unwrap();
+    sys.actions_chdir(a, b"/another/path").unwrap();
     sys.actions_destroy(a).unwrap();
     assert_eq!(sys.actions_destroy(a), Err(Errno::Inval));
     assert_eq!(sys.actions_dup2(a, 1, 2), Err(Errno::Inval));
+    assert_eq!(sys.actions_chdir(a, b"/gone"), Err(Errno::Inval));
     assert_eq!(sys.actions_new(), a, "freed actions slot must be reused");
 }
 

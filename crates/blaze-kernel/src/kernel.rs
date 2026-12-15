@@ -20,10 +20,8 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
 use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, FixedVec, UnmanagedVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::CompactVec};
 pub use blaze_qtt::Qty;
 
 use crate::graph::{DefHash, qty_tag};
@@ -273,25 +271,25 @@ pub struct ProofStep {
 /// Every premise step index strictly precedes the step that references it, enabling single-pass
 /// `O(|steps|)` verification with zero search.
 #[blaze::linear]
-pub struct ProofTree<'id> {
+pub struct ProofTree {
     pub goal: Fact,
-    pub steps: UnmanagedVec<'id, ProofStep>,
+    pub steps: CompactVec<ProofStep>,
     pub digest: DefHash,
 }
 
-impl<'id> ProofTree<'id> {
+impl ProofTree {
     /// Frees the step buffer back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.steps.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.steps.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ProofTree<'id> {
+impl<'a> DropWith<Alloc<'a>> for ProofTree {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -418,28 +416,28 @@ pub enum EqStep {
 
 /// Self-contained, linear-time checkable congruence & rewrite equality certificate.
 #[blaze::linear]
-pub struct EqualityProof<'id> {
+pub struct EqualityProof {
     pub lhs_term: u32,
     pub rhs_term: u32,
-    pub terms: UnmanagedVec<'id, EqTermNode>,
-    pub steps: UnmanagedVec<'id, EqStep>,
+    pub terms: CompactVec<EqTermNode>,
+    pub steps: CompactVec<EqStep>,
     pub digest: DefHash,
 }
 
-impl<'id> EqualityProof<'id> {
+impl EqualityProof {
     /// Frees the term and step buffers back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.steps.free(alloc);
-        self.terms.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.steps.free();
+        self.terms.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EqualityProof<'id> {
+impl<'a> DropWith<Alloc<'a>> for EqualityProof {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -803,24 +801,24 @@ pub enum ResourceOp {
 
 /// Linear resource & frame transition trace checked in `O(|ops|)` by [`ProofKernel::verify_resource`].
 #[blaze::linear]
-pub struct ResourceProof<'id> {
-    pub ops: UnmanagedVec<'id, ResourceOp>,
+pub struct ResourceProof {
+    pub ops: CompactVec<ResourceOp>,
     pub digest: DefHash,
 }
 
-impl<'id> ResourceProof<'id> {
+impl ResourceProof {
     /// Frees the operation buffer back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.ops.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.ops.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ResourceProof<'id> {
+impl<'a> DropWith<Alloc<'a>> for ResourceProof {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -996,49 +994,48 @@ pub struct CompositionProof {
 /// Unified certificate enum emitted by any untrusted [`ProofProducer`] and checked by
 /// [`ProofKernel`].
 #[blaze::linear]
-pub enum KernelProof<'id> {
-    Derivation(ProofTree<'id>),
-    Equality(EqualityProof<'id>),
+pub enum KernelProof {
+    Derivation(ProofTree),
+    Equality(EqualityProof),
     Arithmetic(ArithProof),
-    Resource(ResourceProof<'id>),
+    Resource(ResourceProof),
 }
 
-impl<'id> KernelProof<'id> {
+impl KernelProof {
     /// Frees any owned certificate buffers back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         match self {
-            Self::Derivation(t) => t.free(alloc),
-            Self::Equality(e) => e.free(alloc),
+            Self::Derivation(t) => t.free(),
+            Self::Equality(e) => e.free(),
             Self::Arithmetic(_) => {}
-            Self::Resource(r) => r.free(alloc),
+            Self::Resource(r) => r.free(),
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for KernelProof<'id> {
+impl<'a> DropWith<Alloc<'a>> for KernelProof {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
 /// Open pluggable solver seam: any untrusted solver (egglog, linear resource solver, interval
 /// arithmetic oracle, or future SMT/polyhedral/neural synthesizer) implements `ProofProducer`
 /// to emit a [`KernelProof`] checked by [`ProofKernel`].
-pub trait ProofProducer<'id> {
+pub trait ProofProducer {
     /// Solver-specific query input.
     type Query;
     /// Solver-specific failure diagnostic.
     type Error;
 
     /// Solves `query` and emits a self-contained [`KernelProof`] for linear-time kernel checking.
-    fn produce<A: Allocator>(
+    fn produce(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         query: &Self::Query,
-    ) -> Result<KernelProof<'id>, Self::Error>;
+    ) -> Result<KernelProof, Self::Error> using alloc: Alloc<'_>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,7 +1280,7 @@ impl ProofKernel {
     pub fn verify_proof_tree(
         rules: &[HornClause],
         base_facts: &[Fact],
-        tree: &ProofTree<'_>,
+        tree: &ProofTree,
     ) -> Result<VerifiedDerivation, KernelError> {
         let steps = tree.steps.as_slice();
         if steps.is_empty() {
@@ -1384,11 +1381,10 @@ impl ProofKernel {
 
     /// Verifies a definitional / congruence [`EqualityProof`] in strict linear time
     /// `O(|terms| + |steps|)`.
-    pub fn verify_equality<'id, A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
+    pub fn verify_equality(
         axioms: &[DeclaredEqAxiom],
-        proof: &EqualityProof<'_>,
-    ) -> Result<VerifiedEquality, KernelError> {
+        proof: &EqualityProof,
+    ) -> Result<VerifiedEquality, KernelError> using alloc: Alloc<'_> {
         let terms = proof.terms.as_slice();
         let steps = proof.steps.as_slice();
         if terms.is_empty() || steps.is_empty() {
@@ -1407,8 +1403,8 @@ impl ProofKernel {
         }
 
         // Single linear pass to validate term DAG acyclicity and compute canonical hashes.
-        let term_hashes = UnmanagedVec::<DefHash>::try_with_capacity_in(alloc, term_count)?;
-        let mut guard_hashes = blaze_own::LinearGuard::new(term_hashes, |v| v.free(alloc));
+        let term_hashes = CompactVec::<DefHash>::try_with_capacity(term_count)?;
+        let mut guard_hashes = blaze_own::LinearGuard::new(term_hashes, |v| v.drop_with(alloc));
         for (i, node) in terms.iter().enumerate() {
             let i_u32 = u32::try_from(i).map_err(|_| KernelError::InvalidEqTerm { term: u32::MAX })?;
             let arity = usize::from(node.arity);
@@ -1427,14 +1423,14 @@ impl ProofKernel {
                 a += 1;
             }
             let h = hash_eq_term(node.op, &ch[..arity]);
-            if guard_hashes.try_push(alloc, h).is_err() {
+            if guard_hashes.try_push(h).is_err() {
                 return Err(KernelError::AllocFailed);
             }
         }
 
         // Single linear pass over steps recording each step's proven `(lhs, rhs)` pair.
-        let proven = UnmanagedVec::<(u32, u32)>::try_with_capacity_in(alloc, steps.len())?;
-        let mut guard_proven = blaze_own::LinearGuard::new(proven, |v| v.free(alloc));
+        let proven = CompactVec::<(u32, u32)>::try_with_capacity(steps.len())?;
+        let mut guard_proven = blaze_own::LinearGuard::new(proven, |v| v.drop_with(alloc));
 
         for (idx, &step) in steps.iter().enumerate() {
             let idx_u32 = u32::try_from(idx).map_err(|_| KernelError::InvalidEqStep { step: u32::MAX })?;
@@ -1529,7 +1525,7 @@ impl ProofKernel {
                     (lhs, rhs)
                 }
             };
-            if guard_proven.try_push(alloc, pair).is_err() {
+            if guard_proven.try_push(pair).is_err() {
                 return Err(KernelError::AllocFailed);
             }
         }
@@ -1623,7 +1619,7 @@ impl ProofKernel {
 
     /// Replays and verifies a non-monotonic [`ResourceProof`] trace in strict `O(|ops|)`.
     pub fn verify_resource(
-        proof: &ResourceProof<'_>,
+        proof: &ResourceProof,
         boundary: &BoundaryContract,
     ) -> Result<VerifiedResource, KernelError> {
         let ops = proof.ops.as_slice();
@@ -2029,8 +2025,8 @@ impl ProofKernel {
         qtt_cert: &QttTermCert,
         rules: &[HornClause],
         base_facts: &[Fact],
-        derivation: &ProofTree<'_>,
-        resource_proof: &ResourceProof<'_>,
+        derivation: &ProofTree,
+        resource_proof: &ResourceProof,
         arith_proof: Option<&ArithProof>,
     ) -> Result<VerifiedMemSafety, KernelError> {
         if proof.runtime_tag_bytes != 0 {

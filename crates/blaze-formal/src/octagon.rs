@@ -3,7 +3,7 @@
 //! functions, standard & threshold widening (`nabla`), narrowing (`Delta`), and Rule-74
 //! [`BoundsCheckElidedProof`] discharge.
 //!
-//! Zero stored allocators: every DBM buffer is an [`UnmanagedVec<'id, Bound>`] paired with
+//! Zero stored allocators: every DBM buffer is a `CompactVec<Bound>` paired with
 //! [`DropWith<&BrandedAlloc<'id, A>>`].
 
 #![blaze::sans_io]
@@ -13,7 +13,7 @@ use core::cmp::Ordering;
 
 use blaze_blake3::Hasher;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, LinearGuard, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::error::{FormalError, ProofDigest, alloc_vec};
@@ -487,13 +487,15 @@ pub struct Octagon<'id> {
     bottom: bool,
     closed: bool,
     /// Flat row-major `(2n) x (2n)` matrix: `matrix[r * 2n + c]` bounds `x_c - x_r`.
-    matrix: UnmanagedVec<'id, Bound>,
+    matrix: CompactVec<Bound>,
+    // Preserve the allocator identity at the public type-checker boundary.
+    _brand: Brand<'id>,
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Octagon<'id> {
     #[inline]
     fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.matrix.free(alloc);
+        self.matrix.drop_with(Erased::new(alloc.alloc()).handle());
     }
 }
 
@@ -510,16 +512,19 @@ impl<'id> Octagon<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Octagon<'id>, FormalError> {
         let (dim, cells) = dbm_len(var_count)?;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, cells)?,
-            move |v: UnmanagedVec<'id, Bound>| v.free(alloc),
+            with alloc = handle { alloc_vec(cells) }?,
+            move |v: CompactVec<Bound>| v.drop_with(handle),
         );
         let mut r = 0usize;
         while r < dim {
             let mut c = 0usize;
             while c < dim {
                 let entry = if r == c { Bound::ZERO } else { Bound::PosInf };
-                matrix.try_push(alloc, entry).map_err(|_| FormalError::AllocFailure)?;
+                with alloc = handle { matrix.try_push(entry) }
+                    .map_err(|_| FormalError::AllocFailure)?;
                 c += 1;
             }
             r += 1;
@@ -529,20 +534,22 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: true,
             matrix: LinearGuard::dismiss(matrix),
+            _brand: alloc.brand(),
         })
     }
 
     /// Creates the empty (`bottom`) octagon over `var_count` variables.
     pub fn bottom<A: Allocator>(
         var_count: u16,
-        _alloc: &BrandedAlloc<'id, A>,
+        alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Octagon<'id>, FormalError> {
         let _ = dbm_len(var_count)?;
         Ok(Octagon {
             var_count,
             bottom: true,
             closed: true,
-            matrix: UnmanagedVec::new(),
+            matrix: CompactVec::new(),
+            _brand: alloc.brand(),
         })
     }
 
@@ -551,18 +558,15 @@ impl<'id> Octagon<'id> {
         &self,
         alloc: &BrandedAlloc<'dst, A>,
     ) -> Result<Octagon<'dst>, FormalError> {
-        let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, self.matrix.len())?,
-            move |v: UnmanagedVec<'dst, Bound>| v.free(alloc),
-        );
-        matrix
-            .try_extend_from_slice(alloc, self.matrix.as_slice())
+        let erased = Erased::new(alloc.alloc());
+        let matrix = with alloc = erased.handle() { self.matrix.try_clone_in() }
             .map_err(|_| FormalError::AllocFailure)?;
         Ok(Octagon {
             var_count: self.var_count,
             bottom: self.bottom,
             closed: self.closed,
-            matrix: LinearGuard::dismiss(matrix),
+            matrix,
+            _brand: alloc.brand(),
         })
     }
 
@@ -1213,9 +1217,11 @@ impl<'id> Octagon<'id> {
             return self.clone_in(alloc);
         }
         let (_, cells) = dbm_len(self.var_count)?;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, cells)?,
-            move |v: UnmanagedVec<'id, Bound>| v.free(alloc),
+            with alloc = handle { alloc_vec(cells) }?,
+            move |v: CompactVec<Bound>| v.drop_with(handle),
         );
         let a_slice = self.matrix.as_slice();
         let b_slice = other.matrix.as_slice();
@@ -1229,7 +1235,8 @@ impl<'id> Octagon<'id> {
                 Some(&v) => v,
                 None => Bound::PosInf,
             };
-            matrix.try_push(alloc, a.max(b)).map_err(|_| FormalError::AllocFailure)?;
+            with alloc = handle { matrix.try_push(a.max(b)) }
+                .map_err(|_| FormalError::AllocFailure)?;
             i += 1;
         }
         let mut out = Octagon {
@@ -1237,6 +1244,7 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
+            _brand: alloc.brand(),
         };
         out.close();
         Ok(out)
@@ -1268,9 +1276,11 @@ impl<'id> Octagon<'id> {
             return Octagon::bottom(self.var_count, alloc);
         }
         let (_, cells) = dbm_len(self.var_count)?;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, cells)?,
-            move |v: UnmanagedVec<'id, Bound>| v.free(alloc),
+            with alloc = handle { alloc_vec(cells) }?,
+            move |v: CompactVec<Bound>| v.drop_with(handle),
         );
         let a_slice = self.matrix.as_slice();
         let b_slice = other.matrix.as_slice();
@@ -1284,7 +1294,8 @@ impl<'id> Octagon<'id> {
                 Some(&v) => v,
                 None => Bound::PosInf,
             };
-            matrix.try_push(alloc, a.min(b)).map_err(|_| FormalError::AllocFailure)?;
+            with alloc = handle { matrix.try_push(a.min(b)) }
+                .map_err(|_| FormalError::AllocFailure)?;
             i += 1;
         }
         let mut out = Octagon {
@@ -1292,6 +1303,7 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
+            _brand: alloc.brand(),
         };
         out.close_planted(plant);
         Ok(out)
@@ -1332,9 +1344,11 @@ impl<'id> Octagon<'id> {
             return self.clone_in(alloc);
         }
         let (dim, cells) = dbm_len(self.var_count)?;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, cells)?,
-            move |v: UnmanagedVec<'id, Bound>| v.free(alloc),
+            with alloc = handle { alloc_vec(cells) }?,
+            move |v: CompactVec<Bound>| v.drop_with(handle),
         );
         let mut r = 0usize;
         while r < dim {
@@ -1374,7 +1388,8 @@ impl<'id> Octagon<'id> {
                         }
                     }
                 };
-                matrix.try_push(alloc, out_b).map_err(|_| FormalError::AllocFailure)?;
+                with alloc = handle { matrix.try_push(out_b) }
+                    .map_err(|_| FormalError::AllocFailure)?;
                 c += 1;
             }
             r += 1;
@@ -1384,6 +1399,7 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
+            _brand: alloc.brand(),
         })
     }
 
@@ -1404,9 +1420,11 @@ impl<'id> Octagon<'id> {
             return Octagon::bottom(self.var_count, alloc);
         }
         let (_, cells) = dbm_len(self.var_count)?;
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, cells)?,
-            move |v: UnmanagedVec<'id, Bound>| v.free(alloc),
+            with alloc = handle { alloc_vec(cells) }?,
+            move |v: CompactVec<Bound>| v.drop_with(handle),
         );
         let a_slice = self.matrix.as_slice();
         let b_slice = next.matrix.as_slice();
@@ -1421,7 +1439,8 @@ impl<'id> Octagon<'id> {
                 None => Bound::PosInf,
             };
             let chosen = if a == Bound::PosInf { b } else { a.min(b) };
-            matrix.try_push(alloc, chosen).map_err(|_| FormalError::AllocFailure)?;
+            with alloc = handle { matrix.try_push(chosen) }
+                .map_err(|_| FormalError::AllocFailure)?;
             i += 1;
         }
         let mut out = Octagon {
@@ -1429,6 +1448,7 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
+            _brand: alloc.brand(),
         };
         out.close();
         Ok(out)
@@ -1479,9 +1499,11 @@ impl<'id> Octagon<'id> {
                 });
             }
         }
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut matrix = LinearGuard::new(
-            alloc_vec(alloc, cells)?,
-            move |v: UnmanagedVec<'id, Bound>| v.free(alloc),
+            with alloc = handle { alloc_vec(cells) }?,
+            move |v: CompactVec<Bound>| v.drop_with(handle),
         );
         let mut r = 0usize;
         while r < dim {
@@ -1505,7 +1527,8 @@ impl<'id> Octagon<'id> {
                     Some(d) => Bound::from_i128_upper(d),
                     None => Bound::PosInf,
                 };
-                matrix.try_push(alloc, entry).map_err(|_| FormalError::AllocFailure)?;
+                with alloc = handle { matrix.try_push(entry) }
+                    .map_err(|_| FormalError::AllocFailure)?;
                 c += 1;
             }
             r += 1;
@@ -1515,6 +1538,7 @@ impl<'id> Octagon<'id> {
             bottom: false,
             closed: false,
             matrix: LinearGuard::dismiss(matrix),
+            _brand: alloc.brand(),
         };
         out.close();
         Ok(out)
@@ -1525,7 +1549,7 @@ impl<'id> Octagon<'id> {
     pub fn sample_point<A: Allocator>(
         &self,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Option<UnmanagedVec<'id, i64>>, FormalError> {
+    ) -> Result<Option<CompactVec<i64>>, FormalError> {
         if self.bottom {
             return Ok(None);
         }
@@ -1537,9 +1561,11 @@ impl<'id> Octagon<'id> {
             return Ok(None);
         }
         let n = usize::from(self.var_count);
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let mut out = LinearGuard::new(
-            alloc_vec(alloc, n)?,
-            move |v: UnmanagedVec<'id, i64>| v.free(alloc),
+            with alloc = handle { alloc_vec(n) }?,
+            move |v: CompactVec<i64>| v.drop_with(handle),
         );
         let mut i = 0u16;
         while i < self.var_count {
@@ -1572,7 +1598,8 @@ impl<'id> Octagon<'id> {
                 }
                 (None, None) => 0,
             };
-            out.try_push(alloc, chosen).map_err(|_| FormalError::AllocFailure)?;
+            with alloc = handle { out.try_push(chosen) }
+                .map_err(|_| FormalError::AllocFailure)?;
             work.add_constraint(OctConstraint::EqConst { var: VarId(i), value: chosen })?;
             work.close();
             if work.is_bottom() {

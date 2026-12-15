@@ -2,10 +2,11 @@
 //! error, an unresolved import, and the type checker's unknown name with its fix, and of their
 //! closing lines.
 
-use blaze_own::{AString};
-
-use super::plain::{Plain, PlainClosing, View, agent, agent_closing, json, json_closing, view};
-use super::{Counts, Coverage, Edit};
+use super::plain::{
+    Plain, PlainClosing, View, agent_into as agent, agent_closing_into as agent_closing, json_into as json,
+    json_closing_into as json_closing, view,
+};
+use super::{Buffer, Counts, Coverage, Edit};
 use crate::Severity;
 
 const OWNERS: &str = "fn add(a: u32, b: u32) -> u32 { a + c }\n";
@@ -63,19 +64,19 @@ fn import() -> Plain<'static> {
 }
 
 fn agent_of(plain: &Plain<'_>) -> String {
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     agent(&mut out, plain).expect("the fix is in its text");
     out.as_str().to_string()
 }
 
 fn json_of(plain: &Plain<'_>) -> String {
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     json(&mut out, plain).expect("the fix is in its text");
     out.as_str().to_string()
 }
 
 fn closing_of(errors: u32, fixes: &[&str], coverage: Option<Coverage<'_>>, as_json: bool) -> String {
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     let closing = PlainClosing { counts: Counts { errors, ..Counts::default() }, fixes, coverage, command: "blaze check" };
     match as_json {
         false => agent_closing(&mut out, &closing),

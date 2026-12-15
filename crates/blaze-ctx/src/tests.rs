@@ -8,12 +8,12 @@
 //! - Token-budget truncation & lossless `blaze-tab` round-trip/formatting
 //! - Incremental BLAKE3 cache reuse & deterministic `blaze-cbor` round-trip + schema version refusal
 
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 
 use crate::{
     AREA_KB_BUDGET_TOKENS, AREA_KB_MAX_ENTRIES, AreaOpts, CacheError, CrateSnapshot, CrateStatus, CtxIndex,
     DocStatus, EdgeKind, EmbedError, EmbeddingStore, FileSnapshot, HybridWeights, NodeKind, NoteKind, OutputFormat,
-    QueryOpts, RepoSnapshot, SCHEMA_VERSION, SearchError, area_report, area_to_value, collect_kb_anchor_paths,
+    QueryOpts, RepoSnapshot, SCHEMA_VERSION, SearchError, Text, area_report, area_to_value, collect_kb_anchor_paths,
     cosine_similarity, doc_outline, domain_map_to_value, estimate_tokens, extract_trigrams, outline_to_value,
     render_value, search, search_result_to_value, tokenize,
 };
@@ -25,7 +25,7 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn fixture_index(alloc: Alloc<'static>) -> CtxIndex<'static> {
+fn fixture_index<'a>(alloc: Alloc<'a>) -> CtxIndex<'a> {
     let crates = [
         CrateSnapshot {
             dir: "crates/blaze-ty",
@@ -194,10 +194,35 @@ Superseded refinement serialization notes.
 }
 
 #[test]
+fn nested_owners_release_on_replacement_early_exit_and_partial_decode() {
+    let counting = blaze_own::testing::Counting::new(heap());
+    let erased = blaze_own::Erased::new(&counting);
+    let alloc = erased.handle();
+    {
+        let mut tokens = tokenize("first second third fourth", alloc);
+        tokens.truncate(3);
+        let mut remaining = tokens.into_iter();
+        assert_eq!(remaining.next().unwrap().as_str(), "first");
+        drop(remaining);
+        let mut index = fixture_index(alloc);
+        index.embeddings.insert("crate:blaze-ty", &[1.0, 2.0]).unwrap();
+        index.embeddings.insert("crate:blaze-ty", &[3.0, 4.0]).unwrap();
+        let mut query = QueryOpts::new("refinement", 256);
+        query.dense = Some(&[1.0]);
+        assert!(matches!(search(&index, &query, alloc), Err(SearchError::Embed(_))));
+        let mut cache = index.to_value(alloc);
+        // Fail after the decoder has already built all crates, documents and notes.
+        *cache.get_mut("edges").unwrap() = blaze_data::Value::Null;
+        assert!(matches!(CtxIndex::from_value(&cache, alloc), Err(CacheError::Malformed(_))));
+    }
+    counting.check().expect("all index and temporary buffers released");
+}
+
+#[test]
 fn tokenizer_splits_identifiers_camel_snake_kebab_and_paths() {
     let a = heap();
     let toks = tokenize("HTTPServer::parse_refinement_predicates crates/blaze-ty/src/lib.rs FooBar2Baz", a);
-    let as_strs: alloc::vec::Vec<&str> = toks.as_slice().iter().map(AString::as_str).collect();
+    let as_strs: alloc::vec::Vec<&str> = toks.as_slice().iter().map(Text::as_str).collect();
     assert_eq!(
         as_strs,
         alloc::vec![
@@ -250,7 +275,7 @@ fn markdown_outline_skips_code_fences_and_computes_exact_line_ranges() {
         .find(|d| d.path.as_str() == "docs/plan/design/refined-values.md")
         .unwrap();
     assert_eq!(plan_doc.status, DocStatus::Plan);
-    assert_eq!(plan_doc.phase.as_deref(), Some("partial"));
+    assert_eq!(plan_doc.phase.as_ref().map(Text::as_str), Some("partial"));
     assert_eq!(plan_doc.unbuilt_count, 2);
 
     // Verify crate statuses were classified accurately.
@@ -457,7 +482,7 @@ fn incremental_blake3_reuse_and_cbor_round_trip() {
         .iter()
         .find(|d| d.path.as_str() == "docs/plan/design/refined-values.md")
         .unwrap();
-    assert_eq!(loaded_plan.phase.as_deref(), Some("partial"));
+    assert_eq!(loaded_plan.phase.as_ref().map(Text::as_str), Some("partial"));
     assert_eq!(loaded_plan.unbuilt_count, 2);
     let loaded_stale = loaded
         .notes
@@ -505,12 +530,8 @@ Everything kept is a record keyed by BLAKE3.
     assert_eq!(index2.docs.len(), 2);
 
     // Schema version mismatch is refused with typed CacheError::SchemaVersionMismatch.
-    let mut bad_map = blaze_data::Map::new_in(a);
-    bad_map.insert(
-        AString::from_str_in("schema_version", a),
-        blaze_data::Value::Int(blaze_data::Int::from_u64(999)),
-    );
-    let bad_cbor = blaze_cbor::to_vec_in(&blaze_data::Value::Map(bad_map), a);
+    let bad_map = blaze_data::value!(in a; {"schema_version": 999u64});
+    let bad_cbor = blaze_cbor::to_vec_in(&bad_map, a);
     match CtxIndex::from_cbor(bad_cbor.as_slice(), a) {
         Err(CacheError::SchemaVersionMismatch { found: 999, expected: SCHEMA_VERSION }) => {}
         other => panic!("expected SchemaVersionMismatch, got {:?}", other.err()),

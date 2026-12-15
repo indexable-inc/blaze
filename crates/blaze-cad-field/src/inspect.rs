@@ -8,7 +8,7 @@
 //! - [`ray`]: the first crossing along a ray, by sphere tracing with a stated stopping rule.
 
 use blaze_math::{Aabb3, Interval, Vec3, next_down, next_up};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::error::{CompileError, InspectError};
 use crate::eval::{Scratch, eval_box, eval_grad, eval_point};
@@ -58,9 +58,9 @@ pub fn bounds(t: &Tape<'_>, o: BoundsOpts, s: &mut Scratch<'_>) -> Result<Bounds
         return Err(InspectError::Unbounded { what: "the tape's box" });
     }
     let alloc = s.alloc();
-    let mut layer: AVec<'_, Aabb3> = Vec::new_in(alloc);
-    let mut next: AVec<'_, Aabb3> = Vec::new_in(alloc);
-    layer.push(root);
+    let mut layer = with alloc = alloc { crate::work_vec::<Aabb3>(0) };
+    let mut next = with alloc = alloc { crate::work_vec::<Aabb3>(0) };
+    with alloc = alloc { layer.push(root) };
     let mut found = Aabb3::EMPTY;
     let mut spent: u64 = 0;
     for _ in 0..o.depth {
@@ -75,7 +75,7 @@ pub fn bounds(t: &Tape<'_>, o: BoundsOpts, s: &mut Scratch<'_>) -> Result<Bounds
                 if iv.hi() < 0.0 {
                     found = found.union(&c);
                 } else if iv.lo() <= 0.0 {
-                    next.push(c);
+                    with alloc = alloc { next.push(c) };
                 }
             }
         }
@@ -122,8 +122,8 @@ pub fn classify(t: &Tape<'_>, p: Vec3, within: f64, most_boxes: u32, s: &mut Scr
         return Ok(Class::OnSurface { within });
     }
     let alloc = s.alloc();
-    let mut work: AVec<'_, Aabb3> = Vec::new_in(alloc);
-    work.push(Aabb3::around(p, Vec3::splat(within)));
+    let mut work = with alloc = alloc { crate::work_vec::<Aabb3>(0) };
+    with alloc = alloc { work.push(Aabb3::around(p, Vec3::splat(within))) };
     let mut spent: u64 = 0;
     while let Some(b) = work.pop() {
         spent += 1;
@@ -148,7 +148,7 @@ pub fn classify(t: &Tape<'_>, p: Vec3, within: f64, most_boxes: u32, s: &mut Scr
             }
         }
         for o in octants(&b) {
-            work.push(o);
+            with alloc = alloc { work.push(o) };
         }
     }
     Ok(side)
@@ -197,7 +197,7 @@ struct Cand {
     b: Aabb3,
 }
 
-fn heap_push(h: &mut AVec<'_, Cand>, c: Cand) {
+fn heap_push(h: &mut Vec<Cand>, c: Cand) using alloc: Alloc<'_> {
     h.push(c);
     let mut i = h.len() - 1;
     while i > 0 {
@@ -210,7 +210,7 @@ fn heap_push(h: &mut AVec<'_, Cand>, c: Cand) {
     }
 }
 
-fn heap_pop(h: &mut AVec<'_, Cand>) -> Option<Cand> {
+fn heap_pop(h: &mut Vec<Cand>) -> Option<Cand> {
     let n = h.len();
     if n == 0 {
         return None;
@@ -277,8 +277,8 @@ pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts
     let root_lb = box_lb(&root);
     let measures = b.level().at_least(Level::Outside);
     let alloc = s.alloc();
-    let mut heap: AVec<'_, Cand> = Vec::new_in(alloc);
-    heap_push(&mut heap, Cand { lb: root_lb, b: root });
+    let mut heap = with alloc = alloc { crate::work_vec::<Cand>(0) };
+    with alloc = alloc { heap_push(&mut heap, Cand { lb: root_lb, b: root }) };
     let mut ub = f64::INFINITY;
     let mut any = false;
     let mut spent: u64 = 0;
@@ -327,7 +327,7 @@ pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts
             let (fb, _) = eval_box(b, &q, s);
             let qlb = fb.lo().max(box_lb(&q)).max(0.0);
             if !ub.is_finite() || qlb < ub {
-                heap_push(&mut heap, Cand { lb: qlb, b: q });
+                with alloc = alloc { heap_push(&mut heap, Cand { lb: qlb, b: q }) };
             }
         }
     }

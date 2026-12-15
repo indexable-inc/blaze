@@ -1,5 +1,5 @@
 use blaze_lint_defs::LintSet;
-use blaze_own::AVec;
+use blaze_own::{DropWith, LinearGuard, cap::Vec};
 
 use crate::{
     ActiveLintMask, Findings, RuleSet, Scope, TestBits, Unit, Wave1Options, lint_with_wave1,
@@ -24,7 +24,7 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     assert!(disabled.is_empty());
 
     let alloc = blaze_own::testing::heap().alloc();
-    let mut syntax = AVec::new_in(alloc);
+    let mut syntax = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut findings = Findings::new_in(alloc);
     for (text, active, expected) in [(positive, active, 1), (positive, disabled, 0)]
         .into_iter()
@@ -35,7 +35,7 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
         lint_with_wave1(
             &RuleSet::only(&[]), &unit, Wave1Options { active }, alloc, &mut findings, &mut syntax,
         ).unwrap();
-        assert_eq!(syntax.len(), expected, "{name} on {text:?}: {syntax:?}");
+        assert_eq!(syntax.len(), expected, "{name} on {text:?}: {:?}", syntax.as_slice());
         for finding in &syntax[..] {
             assert_eq!(finding.lint, id);
             assert!(!finding.range.of(text).is_empty());
@@ -51,7 +51,7 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     lint_with_wave1(
         &RuleSet::only(&[]), &unit, Wave1Options { active }, alloc, &mut findings, &mut syntax,
     ).unwrap();
-    assert!(syntax.iter().all(|finding| finding.lint != id), "disabled {name}: {syntax:?}");
+    assert!(syntax.iter().all(|finding| finding.lint != id), "disabled {name}: {:?}", syntax.as_slice());
 }
 
 #[test]

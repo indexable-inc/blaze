@@ -1,7 +1,8 @@
 //! Pure `#![no_std]` bounded HTML5 tokenizer: zero-copy attribute & tag slices, comment &
 //! DOCTYPE handling, and raw-text element scanning (`<script>`, `<style>`, `<textarea>`, `<title>`).
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith};
 
 /// One raw attribute slice parsed from a start tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,11 +12,12 @@ pub struct RawAttr<'src> {
 }
 
 /// One HTML token emitted by [`Tokenizer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Token<'src, 'a> {
+#[derive(Debug, PartialEq, Eq)]
+#[blaze::linear]
+pub enum Token<'src> {
     StartTag {
         name: &'src str,
-        attrs: AVec<'a, RawAttr<'src>>,
+        attrs: Vec<RawAttr<'src>>,
         self_closing: bool,
     },
     EndTag {
@@ -24,6 +26,14 @@ pub enum Token<'src, 'a> {
     Text(&'src str),
     Comment(&'src str),
     Doctype(&'src str),
+}
+
+impl<'a> DropWith<Alloc<'a>> for Token<'_> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        if let Self::StartTag { attrs, .. } = self {
+            attrs.drop_with(alloc);
+        }
+    }
 }
 
 /// Incremental, zero-recursion HTML5 tokenizer over a borrowed `&'src str`.
@@ -45,7 +55,7 @@ impl<'src> Tokenizer<'src> {
     }
 
     /// Advance and return the next token, allocating attribute lists in `alloc`.
-    pub fn next_token<'a>(&mut self, max_attrs: usize, alloc: Alloc<'a>) -> Option<Token<'src, 'a>> {
+    pub fn next_token(&mut self, max_attrs: usize) -> Option<Token<'src>> using alloc: Alloc<'_> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
         if self.pos >= len {
@@ -83,7 +93,7 @@ impl<'src> Tokenizer<'src> {
             Some(b'!') => Some(self.scan_bang()),
             Some(b'?') => Some(self.scan_processing_instruction()),
             Some(b'/') => Some(self.scan_end_tag()),
-            Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs, alloc)),
+            Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs)),
             _ => {
                 // Lone `<` (e.g. `a < b` in prose): emit `<` plus text until the next `<`.
                 let start = self.pos;
@@ -96,7 +106,7 @@ impl<'src> Tokenizer<'src> {
         }
     }
 
-    fn scan_bang<'a>(&mut self) -> Token<'src, 'a> {
+    fn scan_bang(&mut self) -> Token<'src> {
         let rest = self.src.get(self.pos..).unwrap_or("");
         // Comment: `<!-- ... -->`
         if let Some(after) = rest.strip_prefix("<!--") {
@@ -134,7 +144,7 @@ impl<'src> Tokenizer<'src> {
         }
     }
 
-    fn scan_processing_instruction<'a>(&mut self) -> Token<'src, 'a> {
+    fn scan_processing_instruction(&mut self) -> Token<'src> {
         let rest = self.src.get(self.pos..).unwrap_or("");
         let start = self.pos.saturating_add(2);
         let end = rest.find('>').map_or(self.src.len(), |r| self.pos.saturating_add(r));
@@ -142,7 +152,7 @@ impl<'src> Tokenizer<'src> {
         Token::Comment(self.src.get(start..end).unwrap_or(""))
     }
 
-    fn scan_end_tag<'a>(&mut self) -> Token<'src, 'a> {
+    fn scan_end_tag(&mut self) -> Token<'src> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
         self.pos = self.pos.saturating_add(2); // skip `</`
@@ -161,7 +171,7 @@ impl<'src> Tokenizer<'src> {
         Token::EndTag { name }
     }
 
-    fn scan_start_tag<'a>(&mut self, max_attrs: usize, alloc: Alloc<'a>) -> Token<'src, 'a> {
+    fn scan_start_tag(&mut self, max_attrs: usize) -> Token<'src> using alloc: Alloc<'_> {
         let bytes = self.src.as_bytes();
         let len = bytes.len();
         self.pos = self.pos.saturating_add(1); // skip `<`
@@ -170,7 +180,7 @@ impl<'src> Tokenizer<'src> {
             self.pos = self.pos.saturating_add(1);
         }
         let name = self.src.get(name_start..self.pos).unwrap_or("");
-        let mut attrs = AVec::new_in(alloc);
+        let mut attrs = Vec::new();
         let mut self_closing = false;
 
         loop {

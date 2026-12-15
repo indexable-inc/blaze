@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 use blaze_tool_repl::{CliError, Phases, repl_command};
+use blaze_tool_rt::guarded::Scratch;
 use blaze_tool_rt::sibling::normalize_tool_argv;
 use bstd::args::{ArgList, Args};
 use bstd::entry::{Error, Exit, Os, Status};
@@ -34,10 +35,12 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     drop(io);
 
     let frame = cx.frame();
-    let mut raw: blaze_own::Vec<&str, &bstd::mem::Frame> =
-        blaze_own::Vec::with_capacity_in(args.len(), frame);
-    raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
+    let raw = with alloc = erased.handle() {
+        let mut raw = Scratch::with_capacity(args.len());
+        raw.extend_from_iter(args.each());
+        raw
+    };
     let norm = normalize_tool_argv("repl", &["repl", "eval"], raw.as_slice(), erased.handle());
     let arg_list = ArgList::from_slices_in(norm.as_slice(), heap.shared());
     let norm_args = Args::from_list(arg_list);

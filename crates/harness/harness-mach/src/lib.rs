@@ -14,8 +14,7 @@
 //!
 //! Driver over Mach, bootstrap, libdispatch and IOSurface: every call here is an FFI call into libsystem or a
 //! framework, and the one piece of logic, the message layout, is the sans-IO [`codec`]. Memory comes from the caller:
-//! a send encodes into the `Alloc` it is handed, a receive copies the body into the `Alloc` it is handed, and a
-//! [`Source`] keeps the `Alloc<'static>` it was built with for its buffer, its context and each message's body.
+//! A standalone receive copies its body. A dispatch source lends each handler the bytes in its receive buffer.
 //!
 //! Private interfaces (rule macos-private-apis): `bootstrap_check_in` for a name no launchd plist declares is
 //! undocumented, and wins over the alternatives: XPC's mach services need a launchd job, global IOSurfaces
@@ -38,7 +37,7 @@ extern crate std;
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 
-use blaze_own::{ABox, AVec, Alloc, AllocFailure, Box, FixedVec, OsStr, Vec};
+use blaze_own::{ABox, Alloc, AllocFailure, Box, DropWith, FixedVec, OsStr, cap::Vec, take_option};
 use blaze_text::{Put, Show, Writes};
 
 pub mod codec;
@@ -260,10 +259,16 @@ pub struct RecvPort(mach_port_t);
 /// A send right this process owns (its reference released on drop).
 pub struct SendRight(mach_port_t);
 
-/// One message received: its bytes, in the allocator the receive was handed, and the send rights it carried, in order.
-pub struct Msg<'a> {
-    pub body: AVec<'a, u8>,
+/// A standalone receive owns the body. A dispatch handler borrows it until the next receive.
+pub struct Msg<B = Vec<u8>> {
+    pub body: B,
     pub ports: FixedVec<SendRight, MAX_PORTS>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Msg {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.body.drop_with(alloc);
+    }
 }
 
 /// `service` as bootstrap's `name_t`: its bytes and a NUL, refused naming the NUL or the length.
@@ -336,13 +341,20 @@ impl RecvPort {
 
     /// The next message, waiting at most `timeout_ms` (0: only what is queued now). `Ok(None)`: none came by then.
     /// The receive buffer and the body are both in `alloc` (a drain loop keeps one buffer: [`Self::recv_with`]).
-    pub fn recv<'a>(&self, timeout_ms: u32, alloc: Alloc<'a>) -> Result<Option<Msg<'a>>, Error> {
-        let mut buf = codec::RecvBuf::new_in(alloc).map_err(|why| Error::NoMemory { port: self.0, why })?;
-        self.recv_with(&mut buf, timeout_ms, alloc)
+    pub fn recv(&self, timeout_ms: u32) -> Result<Option<Msg>, Error> using alloc: Alloc<'_> {
+        let mut buf = codec::RecvBuf::new().map_err(|why| Error::NoMemory { port: self.0, why })?;
+        let result = self.recv_with(&mut buf, timeout_ms).and_then(|message| {
+            message.map(|Msg { body, ports }| {
+                let body = Vec::try_from_slice(body).map_err(|why| Error::NoMemory { port: self.0, why })?;
+                Ok(Msg { body, ports })
+            }).transpose()
+        });
+        buf.drop_with(alloc);
+        result
     }
 
-    /// [`Self::recv`] into a buffer the caller keeps between receives (a drain loop's); the body is copied into `alloc`.
-    pub fn recv_with<'a>(&self, buf: &mut codec::RecvBuf<'_>, timeout_ms: u32, alloc: Alloc<'a>) -> Result<Option<Msg<'a>>, Error> {
+    /// Borrow the received bytes from the drain loop's buffer until the next receive.
+    pub fn recv_with<'a>(&self, buf: &'a mut codec::RecvBuf, timeout_ms: u32) -> Result<Option<Msg<&'a [u8]>>, Error> {
         // SAFETY: buf is RecvBuf::LEN bytes, 8-aligned, and the kernel writes at most that (it refuses a larger message).
         let kr = unsafe { mach_msg(buf.as_mut_ptr(), MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, codec::RecvBuf::LEN as u32, self.0, timeout_ms, MACH_PORT_NULL) };
         match kr {
@@ -351,16 +363,12 @@ impl RecvPort {
             kr => return Err(Error::Receive { port: self.0, kr: Kern(kr) }),
         }
         let d = buf.decode().map_err(|why| Error::Message { port: self.0, why })?;
-        // The rights first, so a refused body below still releases them on drop.
         let mut ports = FixedVec::new();
         for &name in d.ports.iter() {
             // Both hold MAX_PORTS: a refusal would be the decoder's own count, over MAX_PORTS.
             ports.push(SendRight(name)).map_err(|_| Error::Message { port: self.0, why: codec::DecodeError::Descriptors { n: d.ports.len() } })?;
         }
-        let mut body = Vec::try_with_capacity_in(d.body.len(), alloc).map_err(|why| Error::NoMemory { port: self.0, why })?;
-        // Within the capacity just reserved: no second allocation.
-        body.extend_from_slice(d.body);
-        Ok(Some(Msg { body, ports }))
+        Ok(Some(Msg { body: d.body, ports }))
     }
 
     #[must_use]
@@ -402,11 +410,12 @@ impl SendRight {
             // ports.len() <= MAX_PORTS was checked above.
             names.push(p.0).map_err(|_| SendError::TooBig { body: body.len(), ports: ports.len() })?;
         }
-        let mut buf = codec::encode(self.0, &names, body, alloc).map_err(|why| SendError::NoMemory { why })?;
+        let mut buf = with alloc = alloc { codec::encode(self.0, &names, body) }.map_err(|why| SendError::NoMemory { why })?;
         // The size mach_msg takes is in bytes; the buffer is words.
         let size = core::mem::size_of_val(buf.as_slice()) as u32;
         // SAFETY: buf is a whole message codec::encode laid out (header, body count, descriptors, bytes), 4-aligned.
         let kr = unsafe { mach_msg(buf.as_mut_ptr().cast(), MACH_SEND_MSG | MACH_SEND_TIMEOUT, size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) };
+        buf.drop_with(alloc);
         match kr {
             KERN_SUCCESS => Ok(()),
             MACH_SEND_TIMED_OUT => Err(SendError::Full),
@@ -456,22 +465,29 @@ unsafe extern "C" {
 
 /// What a [`Source`] hands each message to, or the error that ended its port; boxed in the source's `Alloc<'static>`
 /// (dispatch frees the context after the [`Source`] is dropped, so the allocator must outlive any borrow).
-pub type Handler = ABox<'static, dyn FnMut(Result<Msg<'static>, Error>)>;
+pub type Handler = ABox<'static, dyn for<'a> FnMut(Result<Msg<&'a [u8]>, Error>)>;
 
 struct Ctx {
     port: RecvPort,
-    buf: codec::RecvBuf<'static>,
+    buf: Option<codec::RecvBuf>,
     handler: Handler,
-    /// The allocator each message's body is copied into, and the one this context is boxed in (freed in on_cancel).
+    /// The buffer and its context box share this grant until dispatch cancels the source.
     alloc: Alloc<'static>,
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        take_option(&mut self.buf).drop_with(self.alloc);
+    }
 }
 
 extern "C" fn on_event(ctx: *mut c_void) {
     // SAFETY: ctx is the Box<Ctx> `Source::on_main_queue` gave up; dispatch calls this on the main queue only, never
     // after the cancel handler has run, and never twice at once.
     let ctx = unsafe { &mut *ctx.cast::<Ctx>() };
+    let buf = ctx.buf.as_mut().expect("the receive buffer lives until cancellation");
     for _ in 0..DRAIN_MAX {
-        match ctx.port.recv_with(&mut ctx.buf, 0, ctx.alloc) {
+        match ctx.port.recv_with(buf, 0) {
             Ok(Some(m)) => (ctx.handler)(Ok(m)),
             Ok(None) => return,
             Err(e) => return (ctx.handler)(Err(e)),
@@ -494,12 +510,12 @@ pub struct Source(*mut c_void);
 
 impl Source {
     /// Drain `port` on the main queue. The handler runs on the main thread, so it may touch AppKit, Metal objects made
-    /// there, and CEF's UI-thread objects. `alloc` holds the receive buffer, the source's context and each message's
-    /// body; dispatch's callbacks have no place to pass one, so the context keeps it.
+    /// there, and CEF's UI-thread objects. The context keeps the allocator for the buffer and its own box.
     pub fn on_main_queue(port: RecvPort, handler: Handler, alloc: Alloc<'static>) -> Result<Self, Error> {
         let raw = port.raw();
-        let buf = codec::RecvBuf::new_in(alloc).map_err(|why| Error::NoMemory { port: raw, why })?;
-        let ctx = Box::try_new_in(Ctx { port, buf, handler, alloc }, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
+        let buf = with alloc = alloc { codec::RecvBuf::new() }.map_err(|why| Error::NoMemory { port: raw, why })?;
+        let ctx = Ctx { port, buf: Some(buf), handler, alloc };
+        let ctx = Box::try_new_in(ctx, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
         // SAFETY: dispatch's mach-receive source type and main queue are libdispatch statics; `raw` is our receive right.
         let src = unsafe { dispatch_source_create(&raw const _dispatch_source_type_mach_recv, raw as usize, 0, &raw const _dispatch_main_q) };
         if src.is_null() {
@@ -530,6 +546,7 @@ impl Drop for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::LinearGuard;
 
     /// Every private or undocumented symbol this crate calls still resolves (rule macos-private-apis).
     #[test]
@@ -553,12 +570,18 @@ mod tests {
         let to_a = a.make_send().unwrap();
         let to_b = b.make_send().unwrap();
         to_a.send(b"hello", &[&to_b], alloc).unwrap();
-        let m = a.recv(1000, alloc).unwrap().expect("the message");
+        let m = with alloc = alloc { a.recv(1000) }.unwrap().expect("the message");
+        let m = LinearGuard::new(m, move |msg: Msg| msg.drop_with(alloc));
         assert_eq!(m.body.as_slice(), b"hello");
         assert_eq!(m.ports.len(), 1);
         m.ports[0].send(b"back", &[], alloc).unwrap();
-        assert_eq!(b.recv(1000, alloc).unwrap().expect("the reply").body.as_slice(), b"back");
-        assert!(a.recv(0, alloc).unwrap().is_none());
+        let reply = with alloc = alloc { b.recv(1000) }.unwrap().expect("the reply");
+        let reply = LinearGuard::new(reply, move |msg: Msg| msg.drop_with(alloc));
+        assert_eq!(reply.body.as_slice(), b"back");
+        if let Some(extra) = (with alloc = alloc { a.recv(0) }).unwrap() {
+            extra.drop_with(alloc);
+            panic!("unexpected message");
+        }
     }
 
     #[test]

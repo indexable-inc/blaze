@@ -1,6 +1,6 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO CLI schema, help/usage renderer, and
 //! flag/subcommand completion spec parser built on `blaze-own` explicit allocators
-//! (`Alloc<'a>`, `AVec`, `AString`) and `bstd::cli::CommandSpec`.
+//! (`Alloc<'a>`, `cap::Vec`, `cap::String`) and `bstd::cli::CommandSpec`.
 //!
 //! Combines five pure parsing/data layers with zero OS IO:
 //! 1. **Blaze CLI single source of truth** ([`blaze_app`]) — `bstd::cli::CommandSpec` for commands, flags, help, man pages, and shell completions
@@ -31,10 +31,18 @@ pub mod man_parser;
 pub mod manual;
 pub mod remote;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use core::fmt;
+
+use blaze_own::cap::{BTreeMap, String, Vec};
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 /// Canonical CLI flag selecting all workspace members (`--workspace`, rule 30).
 pub const FLAG_WORKSPACE: &str = "--workspace";
+
+/// Populate an empty slot without discarding an existing linear payload.
+fn fill_missing<T>(#[blaze::consumes] slot: &mut Option<T>, init: impl FnOnce() -> T) -> &mut T {
+    slot.get_or_insert_with(init)
+}
 
 /// Origin of a parsed [`CliSpec`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,70 +55,129 @@ pub enum SpecSource {
 }
 
 /// One CLI option/flag parsed from `--help`, fish completions, `man`, or manual specs.
-#[derive(Debug, PartialEq, Eq)]
-pub struct FlagSpec<'a> {
-    /// Long flag including leading `--` (e.g. `"--dangerously-skip-permissions"`).
-    pub long: Option<AString<'a>>,
-    /// Short flag including leading `-` (e.g. `"-p"`).
-    pub short: Option<AString<'a>>,
-    /// Optional argument placeholder (e.g. `"<model>"`, `"<directories...>"`).
-    pub value_hint: Option<AString<'a>>,
-    /// Single-line human description shown in quick-doc / detail column.
-    pub description: AString<'a>,
+#[derive(PartialEq, Eq)]
+pub struct FlagSpec {
+    /// Long flag including leading `--`.
+    pub long: Option<String>,
+    /// Short flag including leading `-`.
+    pub short: Option<String>,
+    pub value_hint: Option<String>,
+    pub description: String,
 }
 
-impl<'a> FlagSpec<'a> {
-    /// Primary completion token (prefers `--long`, falls back to `-s`).
+impl FlagSpec {
     pub fn primary(&self) -> &str {
-        self.long
-            .as_ref()
-            .map(AString::as_str)
-            .or_else(|| self.short.as_ref().map(AString::as_str))
-            .unwrap_or("")
+        self.long.as_deref().or(self.short.as_deref()).unwrap_or("")
     }
 
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> FlagSpec<'b> {
-        FlagSpec {
-            long: self.long.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
-            short: self.short.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
-            value_hint: self.value_hint.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
-            description: String::from_str_in(self.description.as_str(), alloc),
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self {
+            long: self.long.as_deref().map(|s| String::from_str(s)),
+            short: self.short.as_deref().map(|s| String::from_str(s)),
+            value_hint: self.value_hint.as_deref().map(|s| String::from_str(s)),
+            description: String::from_str(&self.description),
         }
+    }
+}
+
+impl fmt::Debug for FlagSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlagSpec")
+            .field("long", &self.long.as_deref())
+            .field("short", &self.short.as_deref())
+            .field("value_hint", &self.value_hint.as_deref())
+            .field("description", &self.description.as_str())
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for FlagSpec {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.long.drop_with(alloc);
+        self.short.drop_with(alloc);
+        self.value_hint.drop_with(alloc);
+        self.description.drop_with(alloc);
     }
 }
 
 /// One CLI subcommand parsed from `--help`, fish completions, or manual specs.
-#[derive(Debug, PartialEq, Eq)]
-pub struct SubcommandSpec<'a> {
-    pub name: AString<'a>,
-    pub description: AString<'a>,
+#[derive(PartialEq, Eq)]
+pub struct SubcommandSpec {
+    pub name: String,
+    pub description: String,
 }
 
-impl<'a> SubcommandSpec<'a> {
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> SubcommandSpec<'b> {
-        SubcommandSpec {
-            name: String::from_str_in(self.name.as_str(), alloc),
-            description: String::from_str_in(self.description.as_str(), alloc),
+impl SubcommandSpec {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self {
+            name: String::from_str(&self.name),
+            description: String::from_str(&self.description),
         }
     }
 }
 
-/// Complete flag and subcommand specification for a command (or `cmd subcmd`).
-#[derive(Debug, PartialEq, Eq)]
+impl fmt::Debug for SubcommandSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubcommandSpec")
+            .field("name", &self.name.as_str())
+            .field("description", &self.description.as_str())
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SubcommandSpec {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        self.description.drop_with(alloc);
+    }
+}
+
+/// Complete command spec. The shell caches it in an Rc, so the root owns the
+/// teardown capability for all its rows, even when the last reader drops it.
 pub struct CliSpec<'a> {
-    pub command: AString<'a>,
-    pub flags: AVec<'a, FlagSpec<'a>>,
-    pub subcommands: AVec<'a, SubcommandSpec<'a>>,
+    pub command: String,
+    pub flags: Vec<FlagSpec>,
+    pub subcommands: Vec<SubcommandSpec>,
     pub source: SpecSource,
+    alloc: Alloc<'a>,
+}
+
+impl fmt::Debug for CliSpec<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliSpec")
+            .field("command", &self.command.as_str())
+            .field("flags", &self.flags)
+            .field("subcommands", &self.subcommands)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl PartialEq for CliSpec<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.command == other.command && self.flags == other.flags
+            && self.subcommands == other.subcommands && self.source == other.source
+    }
+}
+
+impl Eq for CliSpec<'_> {}
+
+impl Drop for CliSpec<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.command, String::new()).drop_with(self.alloc);
+        replace_linear(&mut self.flags, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.subcommands, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 impl<'a> CliSpec<'a> {
     pub fn empty_in(command: &str, source: SpecSource, alloc: Alloc<'a>) -> Self {
         Self {
-            command: String::from_str_in(command, alloc),
-            flags: Vec::new_in(alloc),
-            subcommands: Vec::new_in(alloc),
+            command: with alloc = alloc { String::from_str(command) },
+            flags: Vec::new(),
+            subcommands: Vec::new(),
             source,
+            alloc,
         }
     }
 
@@ -118,50 +185,91 @@ impl<'a> CliSpec<'a> {
         self.flags.is_empty() && self.subcommands.is_empty()
     }
 
-    /// Merge `other` into `self`, deduplicating flags by `(long, short)` and subcommands by name,
-    /// preferring non-empty descriptions and value hints.
+    /// Prefer existing descriptions and value hints. Borrow keys only from the
+    /// incoming rows so growing the destination never invalidates an index.
     pub fn merge_from(&mut self, other: &CliSpec<'_>, alloc: Alloc<'a>) {
-        for f in other.flags.iter() {
-            if let Some(existing) = self.flags.iter_mut().find(|e| {
-                (f.long.is_some()
-                    && e.long.as_ref().map(AString::as_str) == f.long.as_ref().map(AString::as_str))
-                    || (f.long.is_none()
-                        && f.short.is_some()
-                        && e.short.as_ref().map(AString::as_str)
-                            == f.short.as_ref().map(AString::as_str))
-            }) {
-                if existing.description.as_str().is_empty() && !f.description.as_str().is_empty() {
-                    existing.description = String::from_str_in(f.description.as_str(), alloc);
-                }
-                if existing.value_hint.is_none()
-                    && let Some(h) = f.value_hint.as_ref()
-                {
-                    existing.value_hint = Some(String::from_str_in(h.as_str(), alloc));
-                }
-                if existing.short.is_none()
-                    && let Some(s) = f.short.as_ref()
-                {
-                    existing.short = Some(String::from_str_in(s.as_str(), alloc));
-                }
-                continue;
-            }
-            self.flags.push(f.clone_in(alloc));
+        if other.is_empty() {
+            return;
         }
+        assert!(self.alloc.same(alloc), "merge must use the destination allocator");
+        with alloc = alloc {
+            let mut longs = BTreeMap::<&str, Option<usize>>::new();
+            let mut shorts = BTreeMap::<&str, Option<usize>>::new();
+            for flag in other.flags.iter() {
+                if let Some(long) = flag.long.as_deref() {
+                    let _previous = longs.insert(long, None);
+                } else if let Some(short) = flag.short.as_deref() {
+                    let _previous = shorts.insert(short, None);
+                }
+            }
+            // Reverse iteration preserves the original first-match rule.
+            for (i, flag) in self.flags.iter().enumerate().rev() {
+                if let Some(slot) = flag.long.as_deref().and_then(|key| longs.get_mut(key)) {
+                    *slot = Some(i);
+                }
+                if let Some(slot) = flag.short.as_deref().and_then(|key| shorts.get_mut(key)) {
+                    *slot = Some(i);
+                }
+            }
+            for flag in other.flags.iter() {
+                let slot = if let Some(key) = flag.long.as_deref() {
+                    longs.get_mut(key)
+                } else {
+                    flag.short.as_deref().and_then(|key| shorts.get_mut(key))
+                };
+                let i = if let Some(i) = slot.as_deref().copied().flatten() {
+                    let existing = &mut self.flags[i];
+                    if existing.description.is_empty() {
+                        existing.description.push_str(&flag.description);
+                    }
+                    if let Some(h) = flag.value_hint.as_deref() {
+                        fill_missing(&mut existing.value_hint, || String::from_str(h));
+                    }
+                    if let Some(s) = flag.short.as_deref() {
+                        fill_missing(&mut existing.short, || String::from_str(s));
+                    }
+                    i
+                } else {
+                    let i = self.flags.len();
+                    self.flags.push(flag.clone_in());
+                    if let Some(slot) = slot {
+                        *slot = Some(i);
+                    }
+                    i
+                };
+                if let Some(key) = self.flags[i].short.as_deref()
+                    && let Some(slot) = shorts.get_mut(key)
+                {
+                    *slot = Some(slot.map_or(i, |old| old.min(i)));
+                }
+            }
+            longs.free();
+            shorts.free();
 
-        for s in other.subcommands.iter() {
-            if let Some(existing) = self
-                .subcommands
-                .iter_mut()
-                .find(|e| e.name.as_str() == s.name.as_str())
-            {
-                if existing.description.as_str().is_empty() && !s.description.as_str().is_empty() {
-                    existing.description = String::from_str_in(s.description.as_str(), alloc);
-                }
-                continue;
+            let mut names = BTreeMap::<&str, Option<usize>>::new();
+            for sub in other.subcommands.iter() {
+                let _previous = names.insert(sub.name.as_str(), None);
             }
-            self.subcommands.push(s.clone_in(alloc));
+            for (i, sub) in self.subcommands.iter().enumerate().rev() {
+                if let Some(slot) = names.get_mut(sub.name.as_str()) {
+                    *slot = Some(i);
+                }
+            }
+            for sub in other.subcommands.iter() {
+                let slot = names.get_mut(sub.name.as_str()).expect("indexed incoming subcommand");
+                if let Some(i) = *slot {
+                    let existing = &mut self.subcommands[i];
+                    if existing.description.is_empty() {
+                        existing.description.push_str(&sub.description);
+                    }
+                } else {
+                    *slot = Some(self.subcommands.len());
+                    self.subcommands.push(sub.clone_in());
+                }
+            }
+            names.free();
         }
-        if !other.is_empty() && self.source != other.source {
+        if self.source != other.source {
             self.source = SpecSource::Merged;
         }
     }

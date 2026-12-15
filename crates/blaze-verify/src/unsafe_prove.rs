@@ -16,7 +16,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith};
 
 use crate::ir::{
     ExprId, Model, PredId, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
@@ -318,12 +319,11 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnsafeDischargeOutcome<'id
 ///
 /// Returns `Ok(true)` if a diagnostic was written, or `Ok(false)` if the obligation is already
 /// `Proved` or `TrustedAxiom`.
-pub fn write_unproven_diagnostic<'id>(
+pub fn write_unproven_diagnostic(
     ob: &UnsafeObligation,
     item_name: &str,
-    out: &mut UnmanagedVec<'id, u8>,
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<bool, UnsafeProveError> {
+    out: &mut CompactVec<u8>,
+) -> Result<bool, UnsafeProveError> using alloc: Alloc<'_> {
     if !ob.status.is_unproven() {
         return Ok(false);
     }
@@ -331,24 +331,23 @@ pub fn write_unproven_diagnostic<'id>(
     let offset_len = format_u32_decimal(ob.span_offset, &mut offset_buf);
     let offset_slice = offset_buf.get(0..offset_len).ok_or(UnsafeProveError::AllocFailure)?;
 
-    push_bytes(out, b"unproven unsafe obligation: ", alloc)?;
-    push_bytes(out, item_name.as_bytes(), alloc)?;
-    push_bytes(out, b" (+", alloc)?;
-    push_bytes(out, offset_slice, alloc)?;
-    push_bytes(out, b"): ", alloc)?;
-    push_bytes(out, ob.kind.tag().as_bytes(), alloc)?;
-    push_bytes(out, b" (", alloc)?;
-    push_bytes(out, ob.kind.guidance().as_bytes(), alloc)?;
-    push_bytes(out, b") \xe2\x80\x94 discharge with ProofWitness", alloc)?;
+    push_bytes(out, b"unproven unsafe obligation: ")?;
+    push_bytes(out, item_name.as_bytes())?;
+    push_bytes(out, b" (+")?;
+    push_bytes(out, offset_slice)?;
+    push_bytes(out, b"): ")?;
+    push_bytes(out, ob.kind.tag().as_bytes())?;
+    push_bytes(out, b" (")?;
+    push_bytes(out, ob.kind.guidance().as_bytes())?;
+    push_bytes(out, b") \xe2\x80\x94 discharge with ProofWitness")?;
     Ok(true)
 }
 
-fn push_bytes<'id>(
-    out: &mut UnmanagedVec<'id, u8>,
+fn push_bytes(
+    out: &mut CompactVec<u8>,
     bytes: &[u8],
-    alloc: &BrandedAlloc<'id, Alloc<'_>>,
-) -> Result<(), UnsafeProveError> {
-    out.try_extend_from_slice(alloc, bytes).map_err(|_| UnsafeProveError::AllocFailure)
+) -> Result<(), UnsafeProveError> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(bytes).map_err(|_| UnsafeProveError::AllocFailure)
 }
 
 // ============================================================================

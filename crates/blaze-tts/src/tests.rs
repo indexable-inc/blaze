@@ -21,9 +21,8 @@
 //!    allocations under `blaze_own::testing::Counting::assert_empty()` on every test.
 
 use blaze_own::{
-    BrandedAlloc,
+    Erased,
     testing::{Counting, TestHeap},
-    with_brand,
 };
 use bstd::{
     audio::Pcm,
@@ -82,11 +81,10 @@ fn band_peak_energy(samples: &[f32], sample_rate_hz: u32, lo_hz: u32, hi_hz: u32
 #[test]
 fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         // 1. Prompt showcase sentence
-        let plan = plan_utterance("Blaze 2040 runs on GPU at 24 kHz!", ProsodyOpts { .. }, &alloc)
+        let plan = plan_utterance("Blaze 2040 runs on GPU at 24 kHz!", ProsodyOpts { .. })
             .expect("plan Blaze 2040 sentence");
         assert_eq!(
             plan.normalized_str(),
@@ -97,24 +95,24 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
         assert!(plan.duration_ms() >= 1500);
         // Must contain exclamation boundary tone on phrase phonemes
         assert!(plan.phonemes().iter().any(|p| p.tone == BoundaryTone::ExclamationPeak));
-        plan.free(&alloc);
+        plan.free();
 
         // 2. Decimals & tech abbreviations
-        let norm_dec = normalize_text("API CPU TTS latency is 26.3 ms at 24kHz.", &alloc)
+        let norm_dec = normalize_text("API CPU TTS latency is 26.3 ms at 24kHz.")
             .expect("normalize decimals & tech abbreviations");
         assert_eq!(
             norm_dec.as_str(),
             "ay pee eye see pee you tee tee ess latency is twenty six point three milliseconds at twenty four kilohertz."
         );
-        norm_dec.free(&alloc);
+        norm_dec.free();
 
         // 3. Intonation contour comparison: statement fall (`.`) vs question rise (`?`)
         let stmt =
-            plan_utterance("Blaze is ready.", ProsodyOpts { .. }, &alloc).expect("plan statement");
+            plan_utterance("Blaze is ready.", ProsodyOpts { .. }).expect("plan statement");
         let ques =
-            plan_utterance("Blaze is ready?", ProsodyOpts { .. }, &alloc).expect("plan question");
+            plan_utterance("Blaze is ready?", ProsodyOpts { .. }).expect("plan question");
 
-        let last_voiced_f0 = |p: &crate::UtterancePlan<'_>| -> f32 {
+        let last_voiced_f0 = |p: &crate::UtterancePlan| -> f32 {
             p.phonemes()
                 .iter()
                 .rev()
@@ -128,22 +126,21 @@ fn frontend_normalizes_numbers_abbreviations_and_plans_prosody() {
             ques_end_f0 > stmt_end_f0 + 30.0,
             "expected question rise ({ques_end_f0} Hz) > statement fall ({stmt_end_f0} Hz)"
         );
-        stmt.free(&alloc);
-        ques.free(&alloc);
-    });
+        stmt.free();
+        ques.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let plan =
-            plan_utterance("Hello from Blaze GPU text to speech.", ProsodyOpts { .. }, &alloc)
+            plan_utterance("Hello from Blaze GPU text to speech.", ProsodyOpts { .. })
                 .expect("plan showcase speech");
-        let track = synthesize_klatt(&plan, SynthOpts { .. }, &alloc).expect("synthesize Klatt");
+        let track = synthesize_klatt(&plan, SynthOpts { .. }).expect("synthesize Klatt");
 
         assert_eq!(track.sample_rate_hz, SAMPLE_RATE_HZ);
         assert!(!track.samples().is_empty());
@@ -165,7 +162,6 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
                 pcm: Pcm { rate: SAMPLE_RATE_HZ, channels: 1 },
                 format: WavFormat::Pcm16,
             },
-            &alloc,
         )
         .expect("encode PCM16 WAV");
         let expected_pcm_len = WAV_HEADER_BYTES + track.samples().len() * 2;
@@ -184,7 +180,6 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
                 pcm: Pcm { rate: SAMPLE_RATE_HZ, channels: 1 },
                 format: WavFormat::Float32,
             },
-            &alloc,
         )
         .expect("encode Float32 WAV");
         let expected_f32_len = WAV_HEADER_BYTES + track.samples().len() * 4;
@@ -195,29 +190,28 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
         assert_eq!(hdr_f32.block_align, 4);
         assert_eq!(hdr_f32.byte_rate, SAMPLE_RATE_HZ * 4);
 
-        wav_f32.free(&alloc);
-        wav_pcm.free(&alloc);
-        track.free(&alloc);
-        plan.free(&alloc);
-    });
+        wav_f32.free();
+        wav_pcm.free();
+        track.free();
+        plan.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn distinct_spectral_formant_peaks_for_vowels_a_i_u() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         // Synthesize 250 ms (25 frames) of steady /a/ (AA), /i/ (IY), /u/ (UW) at 120 Hz.
         let track_a =
-            synthesize_sustained_phoneme(Phoneme::AA, 120.0, 25, SynthOpts { .. }, &alloc)
+            synthesize_sustained_phoneme(Phoneme::AA, 120.0, 25, SynthOpts { .. })
                 .expect("synth /a/");
         let track_i =
-            synthesize_sustained_phoneme(Phoneme::IY, 120.0, 25, SynthOpts { .. }, &alloc)
+            synthesize_sustained_phoneme(Phoneme::IY, 120.0, 25, SynthOpts { .. })
                 .expect("synth /i/");
         let track_u =
-            synthesize_sustained_phoneme(Phoneme::UW, 120.0, 25, SynthOpts { .. }, &alloc)
+            synthesize_sustained_phoneme(Phoneme::UW, 120.0, 25, SynthOpts { .. })
                 .expect("synth /u/");
 
         // Skip initial 40 ms transient (960 samples) to inspect steady-state vowel spectrum.
@@ -255,21 +249,20 @@ fn distinct_spectral_formant_peaks_for_vowels_a_i_u() {
             "expected /i/ F2 energy ({i_f2_hi}) >> /u/ F2 energy ({u_f2_hi})"
         );
 
-        track_u.free(&alloc);
-        track_i.free(&alloc);
-        track_a.free(&alloc);
-    });
+        track_u.free();
+        track_i.free();
+        track_a.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         // 1. Build all 5 neural TTS vocoder kernels in Stage A AIR and verify via `blaze-gpu-emit`.
-        let kernels = VocoderKernelBundle::compile_and_verify(&alloc, 100_000)
+        let kernels = VocoderKernelBundle::compile_and_verify(100_000)
             .expect("verify all 5 vocoder GPU kernels");
 
         // Every kernel has a real non-zero BLAKE3 AirGpuSafetyCert digest & distinct ShaderId.
@@ -291,7 +284,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         for verified in [kernels.conv1d, kernels.istft] {
             let stage = verified.stage;
             let emitted =
-                emit_verified_stage_shaders(stage, &alloc, verified.kernel_ref.max_gpu_fuel())
+                emit_verified_stage_shaders(stage, verified.kernel_ref.max_gpu_fuel())
                     .expect("emit verified structured WGSL & MSL");
             assert_eq!(emitted.safety_cert, verified.safety_cert);
             assert!(
@@ -319,18 +312,18 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
                 "expected structured for loop in MSL:\n{}",
                 emitted.msl.as_str()
             );
-            emitted.free(&alloc);
+            emitted.free();
         }
 
         // 2. Build deterministic quantized weight table (`Int8PerChannel` + `Fp32`).
-        let weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT, &alloc)
+        let weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT)
             .expect("build quantized weight table");
         assert!(weights.blake3_digest.iter().any(|&b| b != 0));
         assert!(weights.find("conv1d.weight").is_some());
         assert!(weights.find("layernorm.gamma").is_some());
 
         // 3. Plan a short utterance (take first 16 prosody frames for fast full-graph execution).
-        let plan = plan_utterance("Blaze GPU TTS.", ProsodyOpts { .. }, &alloc)
+        let plan = plan_utterance("Blaze GPU TTS.", ProsodyOpts { .. })
             .expect("plan vocoder test utterance");
         let frames = &plan.frames()[..plan.frames().len().min(16)];
 
@@ -348,7 +341,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
             .expect("grant Gpu capability");
         let mut backend = VocoderComputeBackend::new(limits);
 
-        let gpu_res = run_vocoder_gpu(&gpu, &backend, &kernels, &weights, frames, &alloc)
+        let gpu_res = run_vocoder_gpu(&gpu, &backend, &kernels, &weights, frames)
             .expect("execute 5-stage GPU vocoder pipeline");
 
         // Verify all 5 dispatches completed cleanly with real billing receipts and ZERO VRAM leaks!
@@ -370,7 +363,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         // Verify `bstd::machine::Handler<GpuDispatchNeed>` works on `VocoderComputeBackend`
         // and `bstd::gpu::SimGpuBackend` validates our exact `GpuDispatchNeed` records too!
         let sim_backend = SimGpuBackend::new(limits);
-        for need in &gpu_res.dispatch_needs {
+        for need in gpu_res.dispatch_needs.iter() {
             assert!(need.validate(&limits).is_ok());
             let _ = &sim_backend;
         }
@@ -387,7 +380,7 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         assert_eq!(handler_status, GpuDispatchStatus::DeviceRejected);
 
         // 5. Execute bit-exact CPU reference over the exact same weights & frames!
-        let cpu_samples = run_vocoder_cpu_reference(&weights, frames, &alloc)
+        let cpu_samples = run_vocoder_cpu_reference(&weights, frames)
             .expect("execute CPU reference vocoder");
 
         assert_eq!(gpu_res.samples.len(), cpu_samples.len());
@@ -413,27 +406,25 @@ fn gpu_vocoder_pipeline_verifies_kernels_and_matches_cpu_bit_exact() {
         }
         assert!(max_abs > 0.01, "vocoder output unexpectedly silent (max_abs={max_abs})");
 
-        cpu_samples.free(&alloc);
-        gpu_res.free(&alloc);
-        plan.free(&alloc);
-        weights.free(&alloc);
-    });
+        cpu_samples.free();
+        gpu_res.free();
+        plan.free();
+        weights.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn double_run_wav_determinism_blake3_and_zero_leaks() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let text = "Hello from Blaze GPU text to speech. Blaze 2040 runs at 24 kHz!";
         let wav_a = synthesize_text_to_wav(
             text,
             ProsodyOpts { .. },
             SynthOpts { .. },
             WavFormat::Pcm16,
-            &alloc,
         )
         .expect("run 1 WAV");
         let wav_b = synthesize_text_to_wav(
@@ -441,7 +432,6 @@ fn double_run_wav_determinism_blake3_and_zero_leaks() {
             ProsodyOpts { .. },
             SynthOpts { .. },
             WavFormat::Pcm16,
-            &alloc,
         )
         .expect("run 2 WAV");
 
@@ -449,20 +439,19 @@ fn double_run_wav_determinism_blake3_and_zero_leaks() {
         assert_eq!(wav_a.blake3_digest(), wav_b.blake3_digest());
         assert_eq!(wav_a.as_bytes(), wav_b.as_bytes());
 
-        wav_b.free(&alloc);
-        wav_a.free(&alloc);
-    });
+        wav_b.free();
+        wav_a.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn oov_g2p_stereo_wav_and_typed_refusals() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         // 1. Out-of-vocabulary English G2P rules (digraphs, -tion, -igh, silent-e, negative numbers, commas).
-        let plan = plan_utterance("Bright action, -42, coding!", ProsodyOpts { .. }, &alloc)
+        let plan = plan_utterance("Bright action, -42, coding!", ProsodyOpts { .. })
             .expect("plan OOV sentence");
         assert_eq!(plan.normalized_str(), "bright action, minus forty two, coding!");
         let syms = plan.phonemes();
@@ -472,7 +461,7 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
         assert!(syms.iter().any(|p| p.phoneme == Phoneme::NG));
         // Comma pause present (14 frames @ 1.0x rate)
         assert!(syms.iter().any(|p| p.phoneme == Phoneme::Sil && p.duration_frames >= 14));
-        plan.free(&alloc);
+        plan.free();
 
         // 2. Stereo WAV encoding round-trip (channels = 2, exact byte count & header fields).
         let stereo_samples = [0.25_f32, -0.25_f32, 0.5_f32, -0.5_f32, 0.0_f32, 1.0_f32];
@@ -482,7 +471,6 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
                 pcm: Pcm { rate: SAMPLE_RATE_HZ, channels: 2 },
                 format: WavFormat::Pcm16,
             },
-            &alloc,
         )
         .expect("encode stereo PCM16 WAV");
         assert_eq!(wav_stereo.as_bytes().len(), WAV_HEADER_BYTES + stereo_samples.len() * 2);
@@ -490,7 +478,7 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
         assert_eq!(hdr.pcm, Pcm { rate: SAMPLE_RATE_HZ, channels: 2 });
         assert_eq!(hdr.block_align, 4);
         assert_eq!(hdr.byte_rate, SAMPLE_RATE_HZ * 4);
-        wav_stereo.free(&alloc);
+        wav_stereo.free();
 
         // 3. Loud typed refusals (Rule 3 no-fallback): invalid WAV header, odd stereo buffer, empty vocoder input.
         assert!(WavHeader::parse(b"NOT_A_WAV").is_err());
@@ -500,24 +488,36 @@ fn oov_g2p_stereo_wav_and_typed_refusals() {
                 pcm: Pcm { rate: SAMPLE_RATE_HZ, channels: 2 },
                 format: WavFormat::Pcm16,
             },
-            &alloc,
         ) {
             Ok(w) => {
-                w.free(&alloc);
+                w.free();
                 panic!("expected odd stereo sample count to fail");
             }
             Err(_) => {}
         }
-        let weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT, &alloc)
+        let mut weights = QuantizedWeightTable::build_deterministic(VocoderConfig::COMPACT)
             .expect("build weights");
-        match run_vocoder_cpu_reference(&weights, &[], &alloc) {
+        let empty_result = run_vocoder_cpu_reference(&weights, &[]);
+        // Truncate the first tensor descriptor to force an error after allocating the output.
+        weights.tensors.as_mut_slice()[0].byte_len = 0;
+        let truncated_result = weights.dequantize_tensor("conv1d.weight");
+        weights.free();
+        let empty_rejected = match empty_result {
             Ok(v) => {
-                v.free(&alloc);
-                panic!("expected empty vocoder frames to fail");
+                v.free();
+                false
             }
-            Err(_) => {}
-        }
-        weights.free(&alloc);
-    });
+            Err(_) => true,
+        };
+        let truncated_rejected = match truncated_result {
+            Ok(v) => {
+                v.free();
+                false
+            }
+            Err(error) => matches!(error, crate::TtsError::InvalidVocoderConfig),
+        };
+        assert!(empty_rejected, "expected empty vocoder frames to fail");
+        assert!(truncated_rejected, "expected truncated tensor to fail");
+    }
     counting.assert_empty();
 }

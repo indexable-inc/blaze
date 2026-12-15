@@ -1,7 +1,8 @@
 //! Sans-IO HTML-to-visual-blocks renderer: lowers a [`Document`] into layout-ready
 //! [`RenderBlock`]s using an explicit stack worklist (zero recursion, zero IO, bounded output).
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith};
 
 use crate::dom::{ColorScheme, Document, HtmlLimits, NodeId, NodeKind, Tag, TextAlign, parse_html};
 
@@ -19,71 +20,117 @@ pub struct InlineStyle {
 }
 
 /// One styled inline span inside a rendered HTML block.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderSpan<'a> {
-    pub text: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct RenderSpan {
+    pub text: String,
     pub style: InlineStyle,
-    pub href: Option<AString<'a>>,
+    pub href: Option<String>,
 }
 
 /// Structured HTML table ready for direct grid/column layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenderTable<'a> {
-    pub headers: AVec<'a, AVec<'a, RenderSpan<'a>>>,
-    pub alignments: AVec<'a, TextAlign>,
-    pub rows: AVec<'a, AVec<'a, AVec<'a, RenderSpan<'a>>>>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct RenderTable {
+    pub headers: Vec<Vec<RenderSpan>>,
+    pub alignments: Vec<TextAlign>,
+    pub rows: Vec<Vec<Vec<RenderSpan>>>,
 }
 
 /// One layout-ready visual block emitted by [`render_document`] / [`render_html`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RenderBlock<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub enum RenderBlock {
     Heading {
         level: u8,
         align: TextAlign,
-        spans: AVec<'a, RenderSpan<'a>>,
+        spans: Vec<RenderSpan>,
     },
     Paragraph {
         align: TextAlign,
-        spans: AVec<'a, RenderSpan<'a>>,
+        spans: Vec<RenderSpan>,
     },
     Image {
-        src: AString<'a>,
-        alt: AString<'a>,
+        src: String,
+        alt: String,
         width: Option<u32>,
         height: Option<u32>,
         align: TextAlign,
     },
     Bullet {
         indent: u8,
-        marker: AString<'a>,
-        spans: AVec<'a, RenderSpan<'a>>,
+        marker: String,
+        spans: Vec<RenderSpan>,
     },
     Quote {
-        spans: AVec<'a, RenderSpan<'a>>,
+        spans: Vec<RenderSpan>,
     },
     CodeFence {
-        lang: AString<'a>,
-        code: AString<'a>,
+        lang: String,
+        code: String,
     },
-    Table(RenderTable<'a>),
+    Table(RenderTable),
     Details {
-        summary: AVec<'a, RenderSpan<'a>>,
+        summary: Vec<RenderSpan>,
         open: bool,
     },
     Rule,
     Blank,
 }
 
+impl<'a> DropWith<Alloc<'a>> for RenderSpan {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.text.drop_with(alloc);
+        self.href.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for RenderTable {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.headers.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
+        self.alignments.drop_with(alloc);
+        self.rows.drop_with_fn(alloc, |row| {
+            row.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
+        });
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for RenderBlock {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Heading { spans, .. }
+            | Self::Paragraph { spans, .. }
+            | Self::Quote { spans }
+            | Self::Details { summary: spans, .. } => spans.drop_with_alloc_elems(alloc),
+            Self::Bullet { marker, spans, .. } => {
+                marker.drop_with(alloc);
+                spans.drop_with_alloc_elems(alloc);
+            }
+            Self::Image { src, alt, .. } => {
+                src.drop_with(alloc);
+                alt.drop_with(alloc);
+            }
+            Self::CodeFence { lang, code } => {
+                lang.drop_with(alloc);
+                code.drop_with(alloc);
+            }
+            Self::Table(table) => table.drop_with(alloc),
+            Self::Rule | Self::Blank => {}
+        }
+    }
+}
+
 /// Parse HTML `src` and immediately lower it into up to `max_blocks` [`RenderBlock`]s.
-pub fn render_html<'a>(
+pub fn render_html(
     src: &str,
     scheme: ColorScheme,
     limits: HtmlLimits,
     max_blocks: usize,
-    alloc: Alloc<'a>,
-) -> AVec<'a, RenderBlock<'a>> {
-    let doc = parse_html(src, limits, alloc);
-    render_document(&doc, scheme, max_blocks, alloc)
+) -> Vec<RenderBlock> using alloc: Alloc<'_> {
+    let doc = parse_html(src, limits);
+    let blocks = render_document(&doc, scheme, max_blocks);
+    doc.drop_with(alloc);
+    blocks
 }
 
 #[derive(Clone, Copy)]
@@ -109,23 +156,22 @@ enum Frame {
 }
 
 /// Lower an already-parsed [`Document`] into layout-ready [`RenderBlock`]s via an explicit worklist.
-pub fn render_document<'a>(
-    doc: &Document<'a>,
+pub fn render_document(
+    doc: &Document,
     scheme: ColorScheme,
     max_blocks: usize,
-    alloc: Alloc<'a>,
-) -> AVec<'a, RenderBlock<'a>> {
-    let mut blocks: AVec<'a, RenderBlock<'a>> = AVec::new_in(alloc);
-    let mut cur_spans: AVec<'a, RenderSpan<'a>> = AVec::new_in(alloc);
+) -> Vec<RenderBlock> using alloc: Alloc<'_> {
+    let mut blocks: Vec<RenderBlock> = Vec::new();
+    let mut cur_spans: Vec<RenderSpan> = Vec::new();
     let mut cur_align = TextAlign::Left;
     let mut cur_style = InlineStyle::default();
-    let mut href_stack: AVec<'a, AString<'a>> = AVec::new_in(alloc);
-    let mut list_stack: AVec<'a, ListKind> = AVec::new_in(alloc);
+    let mut href_stack: Vec<&str> = Vec::new();
+    let mut list_stack: Vec<ListKind> = Vec::new();
     let mut quote_depth: u8 = 0;
     let mut active_heading: Option<u8> = None;
-    let mut pending_li_marker: Option<(u8, AString<'a>)> = None;
+    let mut pending_li_marker: Option<(u8, Option<u32>)> = None;
 
-    let mut work: AVec<'a, Frame> = AVec::new_in(alloc);
+    let mut work: Vec<Frame> = Vec::new();
     work.push(Frame::Enter(NodeId::ROOT));
 
     while let Some(frame) = work.pop() {
@@ -151,7 +197,6 @@ pub fn render_document<'a>(
                             &mut cur_spans,
                             FlushTarget::Heading(level, cur_align),
                             max_blocks,
-                            alloc,
                         );
                     }
                 } else if entered_li {
@@ -161,7 +206,6 @@ pub fn render_document<'a>(
                             &mut cur_spans,
                             FlushTarget::Bullet(indent, marker),
                             max_blocks,
-                            alloc,
                         );
                     } else if !cur_spans.is_empty() {
                         flush_spans(
@@ -169,7 +213,6 @@ pub fn render_document<'a>(
                             &mut cur_spans,
                             FlushTarget::Paragraph(cur_align),
                             max_blocks,
-                            alloc,
                         );
                     }
                 } else if entered_p || matches!(tag, Tag::Div | Tag::Center | Tag::Figcaption | Tag::Dt | Tag::Dd) {
@@ -181,11 +224,11 @@ pub fn render_document<'a>(
                         } else {
                             FlushTarget::Paragraph(cur_align)
                         };
-                        flush_spans(&mut blocks, &mut cur_spans, target, max_blocks, alloc);
+                        flush_spans(&mut blocks, &mut cur_spans, target, max_blocks);
                     }
                 } else if entered_quote {
                     if !cur_spans.is_empty() {
-                        flush_spans(&mut blocks, &mut cur_spans, FlushTarget::Quote, max_blocks, alloc);
+                        flush_spans(&mut blocks, &mut cur_spans, FlushTarget::Quote, max_blocks);
                     }
                     quote_depth = quote_depth.saturating_sub(1);
                 }
@@ -207,11 +250,11 @@ pub fn render_document<'a>(
                 match &node.kind {
                     NodeKind::Comment => {}
                     NodeKind::Document => {
-                        push_children_rev(doc, id, &mut work, alloc);
+                        push_children_rev(doc, id, &mut work, Frame::Enter);
                     }
                     NodeKind::Text(text) => {
-                        let href = href_stack.last().map(|s| s.as_str());
-                        append_collapsed_text(&mut cur_spans, text.as_str(), cur_style, href, alloc);
+                        let href = href_stack.last().copied();
+                        append_collapsed_text(&mut cur_spans, text.as_str(), cur_style, href);
                     }
                     NodeKind::Element { tag, .. } => {
                         let tag = *tag;
@@ -232,7 +275,7 @@ pub fn render_document<'a>(
                                 } else {
                                     FlushTarget::Paragraph(cur_align)
                                 };
-                                flush_spans(&mut blocks, &mut cur_spans, target, max_blocks, alloc);
+                                flush_spans(&mut blocks, &mut cur_spans, target, max_blocks);
                             }
                             continue;
                         }
@@ -246,7 +289,6 @@ pub fn render_document<'a>(
                                 &mut pending_li_marker,
                                 cur_align,
                                 max_blocks,
-                                alloc,
                             );
                             if blocks.len() < max_blocks {
                                 blocks.push(RenderBlock::Rule);
@@ -263,11 +305,10 @@ pub fn render_document<'a>(
                                 &mut pending_li_marker,
                                 cur_align,
                                 max_blocks,
-                                alloc,
                             );
                             let align = doc.element_align(id).unwrap_or(cur_align);
-                            if let Some(choice) = doc.resolve_picture(id, scheme, alloc)
-                                && blocks.len() < max_blocks
+                            if blocks.len() < max_blocks
+                                && let Some(choice) = doc.resolve_picture(id, scheme)
                             {
                                 blocks.push(RenderBlock::Image {
                                     src: choice.src,
@@ -289,11 +330,10 @@ pub fn render_document<'a>(
                                 &mut pending_li_marker,
                                 cur_align,
                                 max_blocks,
-                                alloc,
                             );
                             let align = doc.element_align(id).unwrap_or(cur_align);
-                            if let Some(choice) = doc.resolve_img(id, alloc)
-                                && blocks.len() < max_blocks
+                            if blocks.len() < max_blocks
+                                && let Some(choice) = doc.resolve_img(id)
                             {
                                 blocks.push(RenderBlock::Image {
                                     src: choice.src,
@@ -315,10 +355,9 @@ pub fn render_document<'a>(
                                 &mut pending_li_marker,
                                 cur_align,
                                 max_blocks,
-                                alloc,
                             );
-                            let (lang, code) = collect_pre_code(doc, id, alloc);
                             if blocks.len() < max_blocks {
+                                let (lang, code) = collect_pre_code(doc, id);
                                 blocks.push(RenderBlock::CodeFence { lang, code });
                             }
                             continue;
@@ -333,10 +372,9 @@ pub fn render_document<'a>(
                                 &mut pending_li_marker,
                                 cur_align,
                                 max_blocks,
-                                alloc,
                             );
-                            if let Some(tbl) = collect_table(doc, id, alloc)
-                                && blocks.len() < max_blocks
+                            if blocks.len() < max_blocks
+                                && let Some(tbl) = collect_table(doc, id)
                             {
                                 blocks.push(RenderBlock::Table(tbl));
                             }
@@ -344,12 +382,14 @@ pub fn render_document<'a>(
                         }
 
                         if tag == Tag::Summary {
-                            let summary = collect_inline_spans(doc, id, alloc);
+                            let summary = collect_inline_spans(doc, id);
                             if !summary.is_empty() && blocks.len() < max_blocks {
                                 let open_flag = node
                                     .parent
                                     .is_some_and(|pid| doc.attr(pid, "open").is_some());
                                 blocks.push(RenderBlock::Details { summary, open: open_flag });
+                            } else {
+                                summary.drop_with_alloc_elems(alloc);
                             }
                             continue;
                         }
@@ -376,7 +416,6 @@ pub fn render_document<'a>(
                                 &mut pending_li_marker,
                                 prev_align,
                                 max_blocks,
-                                alloc,
                             );
                             active_heading = Some(level);
                             entered_heading = true;
@@ -391,7 +430,6 @@ pub fn render_document<'a>(
                                         &mut pending_li_marker,
                                         prev_align,
                                         max_blocks,
-                                        alloc,
                                     );
                                     entered_p = true;
                                 }
@@ -404,7 +442,6 @@ pub fn render_document<'a>(
                                         &mut pending_li_marker,
                                         prev_align,
                                         max_blocks,
-                                        alloc,
                                     );
                                 }
                                 Tag::Blockquote => {
@@ -416,7 +453,6 @@ pub fn render_document<'a>(
                                         &mut pending_li_marker,
                                         prev_align,
                                         max_blocks,
-                                        alloc,
                                     );
                                     quote_depth = quote_depth.saturating_add(1);
                                     entered_quote = true;
@@ -430,7 +466,6 @@ pub fn render_document<'a>(
                                         &mut pending_li_marker,
                                         prev_align,
                                         max_blocks,
-                                        alloc,
                                     );
                                     list_stack.push(ListKind::Unordered);
                                     pushed_list = true;
@@ -444,7 +479,6 @@ pub fn render_document<'a>(
                                         &mut pending_li_marker,
                                         prev_align,
                                         max_blocks,
-                                        alloc,
                                     );
                                     let start = doc
                                         .attr(id, "start")
@@ -462,7 +496,6 @@ pub fn render_document<'a>(
                                         &mut pending_li_marker,
                                         prev_align,
                                         max_blocks,
-                                        alloc,
                                     );
                                     let indent = u8::try_from(list_stack.len().saturating_sub(1))
                                         .unwrap_or(4)
@@ -471,9 +504,9 @@ pub fn render_document<'a>(
                                         Some(ListKind::Ordered(n)) => {
                                             let cur_n = *n;
                                             *n = n.saturating_add(1);
-                                            format_ordered_marker(cur_n, alloc)
+                                            Some(cur_n)
                                         }
-                                        _ => AString::from_str_in("•", alloc),
+                                        Some(ListKind::Unordered) | None => None,
                                     };
                                     pending_li_marker = Some((indent, marker));
                                     entered_li = true;
@@ -505,7 +538,7 @@ pub fn render_document<'a>(
                                 Tag::A => {
                                     cur_style.link = true;
                                     if let Some(h) = doc.attr(id, "href") {
-                                        href_stack.push(AString::from_str_in(h, alloc));
+                                        href_stack.push(h);
                                         had_href = true;
                                     }
                                 }
@@ -524,7 +557,7 @@ pub fn render_document<'a>(
                             entered_li,
                             entered_p,
                         });
-                        push_children_rev(doc, id, &mut work, alloc);
+                        push_children_rev(doc, id, &mut work, Frame::Enter);
                     }
                 }
             }
@@ -540,31 +573,32 @@ pub fn render_document<'a>(
             &mut pending_li_marker,
             cur_align,
             max_blocks,
-            alloc,
         );
     }
 
+    work.drop_with(alloc);
+    href_stack.drop_with(alloc);
+    list_stack.drop_with(alloc);
+    cur_spans.drop_with_alloc_elems(alloc);
     blocks
 }
 
-enum FlushTarget<'a> {
+enum FlushTarget {
     Heading(u8, TextAlign),
     Paragraph(TextAlign),
-    Bullet(u8, AString<'a>),
+    Bullet(u8, Option<u32>),
     Quote,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_open<'a>(
-    blocks: &mut AVec<'a, RenderBlock<'a>>,
-    cur_spans: &mut AVec<'a, RenderSpan<'a>>,
+fn flush_open(
+    blocks: &mut Vec<RenderBlock>,
+    cur_spans: &mut Vec<RenderSpan>,
     active_heading: Option<u8>,
     quote_depth: u8,
-    pending_li_marker: &mut Option<(u8, AString<'a>)>,
+    pending_li_marker: &mut Option<(u8, Option<u32>)>,
     cur_align: TextAlign,
     max_blocks: usize,
-    alloc: Alloc<'a>,
-) {
+) using alloc: Alloc<'_> {
     if cur_spans.is_empty() {
         return;
     }
@@ -577,61 +611,69 @@ fn flush_open<'a>(
     } else {
         FlushTarget::Paragraph(cur_align)
     };
-    flush_spans(blocks, cur_spans, target, max_blocks, alloc);
+    flush_spans(blocks, cur_spans, target, max_blocks);
 }
 
-fn flush_spans<'a>(
-    blocks: &mut AVec<'a, RenderBlock<'a>>,
-    cur_spans: &mut AVec<'a, RenderSpan<'a>>,
-    target: FlushTarget<'a>,
+fn flush_spans(
+    blocks: &mut Vec<RenderBlock>,
+    cur_spans: &mut Vec<RenderSpan>,
+    target: FlushTarget,
     max_blocks: usize,
-    alloc: Alloc<'a>,
-) {
+) using alloc: Alloc<'_> {
     trim_span_edges(cur_spans);
-    if cur_spans.is_empty() || blocks.len() >= max_blocks {
-        cur_spans.clear();
+    let taken = blaze_own::replace_linear(cur_spans, Vec::new());
+    if taken.is_empty() || blocks.len() >= max_blocks {
+        taken.drop_with_alloc_elems(alloc);
         return;
     }
-    let mut taken = AVec::with_capacity_in(cur_spans.len(), alloc);
-    core::mem::swap(&mut taken, cur_spans);
     let blk = match target {
         FlushTarget::Heading(level, align) => RenderBlock::Heading { level, align, spans: taken },
         FlushTarget::Paragraph(align) => RenderBlock::Paragraph { align, spans: taken },
-        FlushTarget::Bullet(indent, marker) => RenderBlock::Bullet { indent, marker, spans: taken },
+        FlushTarget::Bullet(indent, number) => {
+            let marker = match number {
+                Some(n) => format_ordered_marker(n),
+                None => String::from_str("•"),
+            };
+            RenderBlock::Bullet { indent, marker, spans: taken }
+        }
         FlushTarget::Quote => RenderBlock::Quote { spans: taken },
     };
     blocks.push(blk);
 }
 
-fn trim_span_edges(spans: &mut AVec<'_, RenderSpan<'_>>) {
-    // Trim leading spaces from first span (if not code/kbd).
-    while let Some(first) = spans.first_mut() {
-        if first.style.code || first.style.kbd {
-            break;
+fn trim_span_edges(spans: &mut Vec<RenderSpan>) using alloc: Alloc<'_> {
+    // Move surviving spans forward in order, then consume the whitespace spans.
+    let leading = spans.iter().take_while(|span| {
+        !span.style.code && !span.style.kbd && span.text.as_str().trim_start().is_empty()
+    }).count();
+    if leading > 0 {
+        for i in leading..spans.len() {
+            let [blank, .., kept] = &mut spans[i - leading..=i] else {
+                unreachable!("a nonempty whitespace prefix separates the two spans");
+            };
+            blaze_own::swap_linear(blank, kept);
         }
-        let trimmed_len = first.text.as_str().trim_start().len();
-        if trimmed_len == 0 {
-            let _ = spans.remove_shift(0);
-        } else if trimmed_len < first.text.len() {
-            let cut = first.text.len().saturating_sub(trimmed_len);
-            if let Some(rest) = first.text.as_str().get(cut..) {
-                let mut shifted = AString::with_capacity_in(rest.len(), *first.text.allocator());
-                shifted.push_str(rest);
-                first.text = shifted;
-            }
-            break;
-        } else {
-            break;
+        for _ in 0..leading {
+            spans.pop().drop_with(alloc);
+        }
+    }
+    if let Some(first) = spans.get_mut_at(0)
+        && !first.style.code && !first.style.kbd
+    {
+        let rest = first.text.as_str().trim_start();
+        if rest.len() < first.text.len() {
+            let shifted = String::from_str(rest);
+            blaze_own::replace_linear(&mut first.text, shifted).drop_with(alloc);
         }
     }
     // Trim trailing spaces from last span (if not code/kbd).
-    while let Some(last) = spans.last_mut() {
+    while let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1)) {
         if last.style.code || last.style.kbd {
             break;
         }
         let trimmed_len = last.text.as_str().trim_end().len();
         if trimmed_len == 0 {
-            let _ = spans.pop();
+            spans.pop().drop_with(alloc);
         } else {
             last.text.truncate(trimmed_len);
             break;
@@ -639,26 +681,30 @@ fn trim_span_edges(spans: &mut AVec<'_, RenderSpan<'_>>) {
     }
 }
 
-fn push_children_rev<'a>(doc: &Document<'a>, parent: NodeId, work: &mut AVec<'a, Frame>, alloc: Alloc<'a>) {
-    let mut children: AVec<'a, NodeId> = AVec::new_in(alloc);
+fn push_children_rev<T>(
+    doc: &Document,
+    parent: NodeId,
+    work: &mut Vec<T>,
+    frame: impl Fn(NodeId) -> T,
+) using alloc: Alloc<'_> {
+    let start = work.len();
     let mut cur = doc.node(parent).and_then(|n| n.first_child);
     while let Some(cid) = cur {
-        children.push(cid);
+        work.push(frame(cid));
         cur = doc.node(cid).and_then(|n| n.next_sibling);
     }
-    while let Some(cid) = children.pop() {
-        work.push(Frame::Enter(cid));
+    if let Some(children) = work.as_mut_slice().get_mut(start..) {
+        children.reverse();
     }
 }
 
-fn append_collapsed_text<'a>(
-    spans: &mut AVec<'a, RenderSpan<'a>>,
+fn append_collapsed_text(
+    spans: &mut Vec<RenderSpan>,
     raw: &str,
     style: InlineStyle,
     href: Option<&str>,
-    alloc: Alloc<'a>,
-) {
-    let mut buf = AString::with_capacity_in(raw.len(), alloc);
+) using alloc: Alloc<'_> {
+    let mut buf = String::with_capacity(raw.len());
     let mut prev_ws = spans
         .last()
         .is_some_and(|s| s.text.as_str().ends_with(' '));
@@ -680,26 +726,28 @@ fn append_collapsed_text<'a>(
     }
 
     if buf.is_empty() {
+        buf.drop_with(alloc);
         return;
     }
-    if let Some(last) = spans.last_mut()
+    if let Some(last) = spans.get_mut_at(spans.len().saturating_sub(1))
         && last.style == style
         && last.href.as_deref() == href
     {
         last.text.push_str(buf.as_str());
+        buf.drop_with(alloc);
         return;
     }
     spans.push(RenderSpan {
         text: buf,
         style,
-        href: href.map(|h| AString::from_str_in(h, alloc)),
+        href: href.map(|h| String::from_str(h)),
     });
 }
 
-fn collect_pre_code<'a>(doc: &Document<'a>, pre_id: NodeId, alloc: Alloc<'a>) -> (AString<'a>, AString<'a>) {
-    let mut lang = AString::new_in(alloc);
-    let mut code = AString::new_in(alloc);
-    let mut stack: AVec<'a, NodeId> = AVec::new_in(alloc);
+fn collect_pre_code(doc: &Document, pre_id: NodeId) -> (String, String) using alloc: Alloc<'_> {
+    let mut lang = String::new();
+    let mut code = String::new();
+    let mut stack: Vec<NodeId> = Vec::new();
     stack.push(pre_id);
 
     while let Some(nid) = stack.pop() {
@@ -722,41 +770,29 @@ fn collect_pre_code<'a>(doc: &Document<'a>, pre_id: NodeId, alloc: Alloc<'a>) ->
                         }
                     }
                 }
-                let mut kids: AVec<'a, NodeId> = AVec::new_in(alloc);
-                let mut cur = node.first_child;
-                while let Some(cid) = cur {
-                    kids.push(cid);
-                    cur = doc.node(cid).and_then(|c| c.next_sibling);
-                }
-                while let Some(cid) = kids.pop() {
-                    stack.push(cid);
-                }
+                push_children_rev(doc, nid, &mut stack, |cid| cid);
             }
             _ => {}
         }
     }
-    // Trim a single leading/trailing newline inside `<pre><code>\n...\n</code></pre>`.
+    stack.drop_with(alloc);
+    // Trim leading/trailing newline inside `<pre><code>\n...\n</code></pre>`.
     let trimmed = code.as_str().trim_matches('\n');
-    let mut out = AString::with_capacity_in(trimmed.len(), alloc);
-    out.push_str(trimmed);
+    if trimmed.len() == code.len() {
+        return (lang, code);
+    }
+    let out = String::from_str(trimmed);
+    code.drop_with(alloc);
     (lang, out)
 }
 
-fn collect_inline_spans<'a>(doc: &Document<'a>, root: NodeId, alloc: Alloc<'a>) -> AVec<'a, RenderSpan<'a>> {
-    let mut spans: AVec<'a, RenderSpan<'a>> = AVec::new_in(alloc);
+fn collect_inline_spans(doc: &Document, root: NodeId) -> Vec<RenderSpan> using alloc: Alloc<'_> {
+    let mut spans: Vec<RenderSpan> = Vec::new();
     let mut style = InlineStyle::default();
-    let mut href_stack: AVec<'a, AString<'a>> = AVec::new_in(alloc);
-    let mut stack: AVec<'a, (NodeId, bool, InlineStyle, bool)> = AVec::new_in(alloc);
+    let mut href_stack: Vec<&str> = Vec::new();
+    let mut stack: Vec<(NodeId, bool, InlineStyle, bool)> = Vec::new();
 
-    let mut kids: AVec<'a, NodeId> = AVec::new_in(alloc);
-    let mut cur = doc.node(root).and_then(|n| n.first_child);
-    while let Some(cid) = cur {
-        kids.push(cid);
-        cur = doc.node(cid).and_then(|c| c.next_sibling);
-    }
-    while let Some(cid) = kids.pop() {
-        stack.push((cid, true, style, false));
-    }
+    push_children_rev(doc, root, &mut stack, |cid| (cid, true, style, false));
 
     while let Some((nid, entering, prev_style, had_href)) = stack.pop() {
         if !entering {
@@ -771,8 +807,8 @@ fn collect_inline_spans<'a>(doc: &Document<'a>, root: NodeId, alloc: Alloc<'a>) 
         };
         match &node.kind {
             NodeKind::Text(t) => {
-                let href = href_stack.last().map(|s| s.as_str());
-                append_collapsed_text(&mut spans, t.as_str(), style, href, alloc);
+                let href = href_stack.last().copied();
+                append_collapsed_text(&mut spans, t.as_str(), style, href);
             }
             NodeKind::Element { tag, .. } => {
                 if tag.is_non_visual() {
@@ -791,42 +827,36 @@ fn collect_inline_spans<'a>(doc: &Document<'a>, root: NodeId, alloc: Alloc<'a>) 
                     Tag::A => {
                         style.link = true;
                         if let Some(h) = doc.attr(nid, "href") {
-                            href_stack.push(AString::from_str_in(h, alloc));
+                            href_stack.push(h);
                             pushed_href = true;
                         }
                     }
                     Tag::Br => {
-                        append_collapsed_text(&mut spans, " ", style, None, alloc);
+                        append_collapsed_text(&mut spans, " ", style, None);
                         continue;
                     }
                     _ => {}
                 }
                 stack.push((nid, false, saved, pushed_href));
-                let mut sub: AVec<'a, NodeId> = AVec::new_in(alloc);
-                let mut c = node.first_child;
-                while let Some(cid) = c {
-                    sub.push(cid);
-                    c = doc.node(cid).and_then(|cn| cn.next_sibling);
-                }
-                while let Some(cid) = sub.pop() {
-                    stack.push((cid, true, style, false));
-                }
+                push_children_rev(doc, nid, &mut stack, |cid| (cid, true, style, false));
             }
             _ => {}
         }
     }
+    stack.drop_with(alloc);
+    href_stack.drop_with(alloc);
     trim_span_edges(&mut spans);
     spans
 }
 
-fn collect_table<'a>(doc: &Document<'a>, table_id: NodeId, alloc: Alloc<'a>) -> Option<RenderTable<'a>> {
-    let mut headers: AVec<'a, AVec<'a, RenderSpan<'a>>> = AVec::new_in(alloc);
-    let mut alignments: AVec<'a, TextAlign> = AVec::new_in(alloc);
-    let mut rows: AVec<'a, AVec<'a, AVec<'a, RenderSpan<'a>>>> = AVec::new_in(alloc);
+fn collect_table(doc: &Document, table_id: NodeId) -> Option<RenderTable> using alloc: Alloc<'_> {
+    let mut headers: Vec<Vec<RenderSpan>> = Vec::new();
+    let mut alignments: Vec<TextAlign> = Vec::new();
+    let mut rows: Vec<Vec<Vec<RenderSpan>>> = Vec::new();
 
     // Gather `<tr>` elements in document order via an explicit stack.
-    let mut tr_ids: AVec<'a, NodeId> = AVec::new_in(alloc);
-    let mut stack: AVec<'a, NodeId> = AVec::new_in(alloc);
+    let mut tr_ids: Vec<NodeId> = Vec::new();
+    let mut stack: Vec<NodeId> = Vec::new();
     stack.push(table_id);
     while let Some(nid) = stack.pop() {
         let Some(node) = doc.node(nid) else {
@@ -843,25 +873,18 @@ fn collect_table<'a>(doc: &Document<'a>, table_id: NodeId, alloc: Alloc<'a>) -> 
                 continue; // Do not descend into nested tables.
             }
         }
-        let mut kids: AVec<'a, NodeId> = AVec::new_in(alloc);
-        let mut c = node.first_child;
-        while let Some(cid) = c {
-            kids.push(cid);
-            c = doc.node(cid).and_then(|cn| cn.next_sibling);
-        }
-        while let Some(cid) = kids.pop() {
-            stack.push(cid);
-        }
+        push_children_rev(doc, nid, &mut stack, |cid| cid);
     }
 
+    stack.drop_with(alloc);
     for &tr_id in tr_ids.iter() {
         let mut is_header_row = doc
             .node(tr_id)
             .and_then(|n| n.parent)
             .and_then(|pid| doc.node(pid))
             .is_some_and(|p| matches!(p.kind, NodeKind::Element { tag: Tag::Thead, .. }));
-        let mut cells: AVec<'a, AVec<'a, RenderSpan<'a>>> = AVec::new_in(alloc);
-        let mut cell_aligns: AVec<'a, TextAlign> = AVec::new_in(alloc);
+        let mut cells: Vec<Vec<RenderSpan>> = Vec::new();
+        let mut cell_aligns: Vec<TextAlign> = Vec::new();
         let mut saw_th = false;
 
         let mut c = doc.node(tr_id).and_then(|n| n.first_child);
@@ -873,18 +896,22 @@ fn collect_table<'a>(doc: &Document<'a>, table_id: NodeId, alloc: Alloc<'a>) -> 
                 if matches!(cell_node.kind, NodeKind::Element { tag: Tag::Th, .. }) {
                     saw_th = true;
                 }
-                cells.push(collect_inline_spans(doc, cid, alloc));
+                cells.push(collect_inline_spans(doc, cid));
                 cell_aligns.push(doc.element_align(cid).unwrap_or(TextAlign::Left));
             }
             c = cell_node.next_sibling;
         }
         if cells.is_empty() {
+            cells.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
+            cell_aligns.drop_with(alloc);
             continue;
         }
         if saw_th && headers.is_empty() && rows.is_empty() {
             is_header_row = true;
         }
         if is_header_row && headers.is_empty() {
+            headers.drop_with_fn(alloc, |cell| cell.drop_with_alloc_elems(alloc));
+            alignments.drop_with(alloc);
             headers = cells;
             alignments = cell_aligns;
         } else {
@@ -893,17 +920,21 @@ fn collect_table<'a>(doc: &Document<'a>, table_id: NodeId, alloc: Alloc<'a>) -> 
                     alignments.push(al);
                 }
             }
+            cell_aligns.drop_with(alloc);
             rows.push(cells);
         }
     }
 
-    if headers.is_empty() && rows.is_empty() {
+    tr_ids.drop_with(alloc);
+    let table = RenderTable { headers, alignments, rows };
+    if table.headers.is_empty() && table.rows.is_empty() {
+        table.drop_with(alloc);
         return None;
     }
-    Some(RenderTable { headers, alignments, rows })
+    Some(table)
 }
 
-fn format_ordered_marker<'a>(n: u32, alloc: Alloc<'a>) -> AString<'a> {
+fn format_ordered_marker(n: u32) -> String using alloc: Alloc<'_> {
     let mut digits = [0u8; 12];
     let mut idx = digits.len();
     let mut val = n;
@@ -922,7 +953,7 @@ fn format_ordered_marker<'a>(n: u32, alloc: Alloc<'a>) -> AString<'a> {
             val /= 10;
         }
     }
-    let mut out = AString::with_capacity_in(14, alloc);
+    let mut out = String::with_capacity(14);
     if let Some(slice) = digits.get(idx..).and_then(|s| core::str::from_utf8(s).ok()) {
         out.push_str(slice);
     }

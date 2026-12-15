@@ -1,7 +1,7 @@
 //! Additional canonical syntax lints for the shared token walk.
 
 use blaze_lint_defs::{LintId, Level};
-use blaze_own::AVec;
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::wave1::{Tokens, SyntaxFinding, FLOAT_CLASS, INT_CLASS, LIT_CLASS, LIFE_CLASS,
     OTHER_CLASS, OTHER_WORD, WORD_BASE};
@@ -131,8 +131,8 @@ pub(super) fn token(
     i: usize,
     in_use: bool,
     function_end: Option<usize>,
-    out: &mut AVec<'_, SyntaxFinding>,
-) {
+    out: &mut Vec<SyntaxFinding>,
+) using alloc: Alloc<'_> {
     let mut checks = MASKS[class] & active;
     while checks != 0 {
         let at = checks.trailing_zeros() as usize;

@@ -11,7 +11,8 @@ use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNodeId, ComputeOp, ElemOp, MonoidOp,
     ScalarTy, Shape, VerifiedGraph,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
 
 use crate::numeric::{
     f32_trunc_integer, f64_to_f32, f64_trunc_integer, u32_to_usize, u64_low_u32, u64_to_f32,
@@ -57,15 +58,28 @@ impl fmt::Display for EvalError {
 /// Output tensor buffers returned by [`eval_f32`], ordered identically to
 /// [`ComputeGraph::outputs`].
 #[derive(Debug)]
-pub struct EvalOutputs<'a> {
-    pub buffers: AVec<'a, AVec<'a, f32>>,
+#[blaze::linear]
+pub struct EvalOutputs {
+    pub buffers: Vec<Vec<f32>>,
 }
 
-impl<'a> EvalOutputs<'a> {
+impl<'a> DropWith<Alloc<'a>> for EvalOutputs {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.buffers.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl EvalOutputs {
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+
     /// Returns output buffer `idx` as a flat `f32` slice.
     #[inline]
     pub fn output(&self, idx: usize) -> Option<&[f32]> {
-        self.buffers.get(idx).map(AVec::as_slice)
+        self.buffers.get(idx).map(Vec::as_slice)
     }
 
     #[inline]
@@ -81,41 +95,41 @@ impl<'a> EvalOutputs<'a> {
 
 /// Verifies `graph` and evaluates all live nodes deterministically in `f32`, allocating
 /// intermediate and output buffers from `alloc`.
-pub fn eval_f32<'a>(
-    graph: &ComputeGraph<'_>,
+pub fn eval_f32(
+    graph: &ComputeGraph,
     inputs: &[&[f32]],
-    alloc: Alloc<'a>,
-) -> Result<EvalOutputs<'a>, EvalError> {
+) -> Result<EvalOutputs, EvalError> using alloc: Alloc<'_> {
     graph.verify().map_err(EvalError::InvalidGraph)?;
-    eval_graph(graph, inputs, alloc)
+    eval_graph(graph, inputs)
 }
 
 /// Evaluates an already-verified [`ComputeGraph`] deterministically in `f32` (`verify-once`,
 /// Rule 74).
-pub fn eval_f32_verified<'a>(
-    graph: &ComputeGraph<'_>,
+pub fn eval_f32_verified(
+    graph: &ComputeGraph,
     proof: &VerifiedGraph,
     inputs: &[&[f32]],
-    alloc: Alloc<'a>,
-) -> Result<EvalOutputs<'a>, EvalError> {
+) -> Result<EvalOutputs, EvalError> using alloc: Alloc<'_> {
     if proof.digest() != graph.content_id() {
         return Err(EvalError::ProofGraphMismatch);
     }
-    eval_graph(graph, inputs, alloc)
+    eval_graph(graph, inputs)
 }
 
-fn eval_graph<'a>(
-    graph: &ComputeGraph<'_>,
+fn eval_graph(
+    graph: &ComputeGraph,
     inputs: &[&[f32]],
-    alloc: Alloc<'a>,
-) -> Result<EvalOutputs<'a>, EvalError> {
+) -> Result<EvalOutputs, EvalError> using alloc: Alloc<'_> {
     let nodes = graph.nodes();
-    let mut values: AVec<'a, AVec<'a, f32>> = AVec::with_capacity_in(nodes.len(), alloc);
+    let mut values = LinearGuard::new(
+        Vec::with_capacity(nodes.len()),
+        move |v: Vec<Vec<f32>>| v.drop_with_alloc_elems(alloc),
+    );
 
     for (idx, node) in nodes.iter().enumerate() {
         let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if graph.is_dead(id) {
-            values.push(AVec::new_in(alloc));
+            values.push(Vec::new());
             continue;
         }
 
@@ -133,12 +147,12 @@ fn eval_graph<'a>(
                         actual: slice.len(),
                     });
                 }
-                AVec::from_slice_in(slice, alloc)
+                Vec::from_slice(slice)
             }
             ComputeOp::Map { inputs: [a_id, b_id], arity, kind, .. } => {
                 let a = values[a_id.index()].as_slice();
                 let b = if arity == 2 { values[b_id.index()].as_slice() } else { a };
-                eval_map(a, b, kind, u32_to_usize(node.shape.dims[1]), node.ty, alloc)
+                eval_map(a, b, kind, u32_to_usize(node.shape.dims[1]), node.ty)
             }
             ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => eval_matmul(
                 values[lhs.index()].as_slice(),
@@ -147,7 +161,6 @@ fn eval_graph<'a>(
                 u32_to_usize(n),
                 u32_to_usize(k),
                 transpose_rhs,
-                alloc,
             ),
             ComputeOp::Softmax { input, axis, rows, cols } => eval_softmax(
                 values[input.index()].as_slice(),
@@ -155,11 +168,10 @@ fn eval_graph<'a>(
                 axis,
                 u32_to_usize(rows),
                 u32_to_usize(cols),
-                alloc,
             ),
             ComputeOp::Reduce { input, op, axis } => {
                 let in_shape = nodes[input.index()].shape;
-                eval_reduce(values[input.index()].as_slice(), in_shape, op, axis, alloc)
+                eval_reduce(values[input.index()].as_slice(), in_shape, op, axis)
             }
             ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
                 let in_shape = nodes[input.index()].shape;
@@ -170,7 +182,6 @@ fn eval_graph<'a>(
                     reduce_op,
                     axis,
                     node.ty,
-                    alloc,
                 )
             }
             ComputeOp::FusedFlashAttention {
@@ -193,10 +204,9 @@ fn eval_graph<'a>(
                     tile_k: u32_to_usize(tile_k).max(1),
                     scale: f32::from_bits(scale_bits),
                 },
-                alloc,
             ),
             ComputeOp::Worklist { initial, .. } => {
-                AVec::from_slice_in(values[initial.index()].as_slice(), alloc)
+                Vec::from_slice(values[initial.index()].as_slice())
             }
             ComputeOp::Fft2d { input, width, height, inverse } => eval_fft2d(
                 values[input.index()].as_slice(),
@@ -204,7 +214,6 @@ fn eval_graph<'a>(
                 u32_to_usize(width),
                 u32_to_usize(height),
                 inverse,
-                alloc,
             ),
             ComputeOp::Stencil2d { input, width, height, radius, boundary } => eval_stencil2d(
                 values[input.index()].as_slice(),
@@ -213,7 +222,6 @@ fn eval_graph<'a>(
                 radius,
                 boundary,
                 None,
-                alloc,
             ),
             ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
                 eval_stencil2d(
@@ -223,7 +231,6 @@ fn eval_graph<'a>(
                     radius,
                     boundary,
                     Some((map_op, node.ty)),
-                    alloc,
                 )
             }
         };
@@ -231,23 +238,22 @@ fn eval_graph<'a>(
         values.push(buf);
     }
 
-    let mut buffers = AVec::with_capacity_in(graph.outputs().len(), alloc);
+    let mut buffers = Vec::with_capacity(graph.outputs().len());
     for &out_id in graph.outputs() {
-        buffers.push(AVec::from_slice_in(values[out_id.index()].as_slice(), alloc));
+        buffers.push(Vec::from_slice(values[out_id.index()].as_slice()));
     }
 
     Ok(EvalOutputs { buffers })
 }
 
-fn eval_map<'a>(
+fn eval_map(
     a: &[f32],
     b: &[f32],
     kind: ElemOp,
     cols_2d: usize,
     target_ty: ScalarTy,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
-    let mut out = AVec::with_capacity_in(a.len(), alloc);
+) -> Vec<f32> using alloc: Alloc<'_> {
+    let mut out = Vec::with_capacity(a.len());
     match kind {
         ElemOp::Add => {
             for (&x, &y) in a.iter().zip(b.iter()) {
@@ -292,16 +298,15 @@ fn eval_map<'a>(
     out
 }
 
-fn eval_matmul<'a>(
+fn eval_matmul(
     lhs: &[f32],
     rhs: &[f32],
     m: usize,
     n: usize,
     k: usize,
     transpose_rhs: bool,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
-    let mut out = AVec::from_elem_in(0.0_f32, m * n, alloc);
+) -> Vec<f32> using alloc: Alloc<'_> {
+    let mut out = Vec::from_elem(0.0_f32, m * n);
     for i in 0..m {
         let lhs_row = &lhs[i * k..(i + 1) * k];
         for j in 0..n {
@@ -322,15 +327,14 @@ fn eval_matmul<'a>(
     out
 }
 
-fn eval_softmax<'a>(
+fn eval_softmax(
     input: &[f32],
     rank: u8,
     axis: u8,
     rows: usize,
     cols: usize,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
-    let mut out = AVec::from_elem_in(0.0_f32, input.len(), alloc);
+) -> Vec<f32> using alloc: Alloc<'_> {
+    let mut out = Vec::from_elem(0.0_f32, input.len());
     if rank == 1 || axis == 1 {
         for r in 0..rows {
             let base = r * cols;
@@ -404,15 +408,14 @@ fn reduce_strides(shape: Shape, axis: u8) -> (usize, usize, usize) {
     (outer, axis_len, inner)
 }
 
-fn eval_reduce<'a>(
+fn eval_reduce(
     input: &[f32],
     in_shape: Shape,
     op: MonoidOp,
     axis: u8,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
+) -> Vec<f32> using alloc: Alloc<'_> {
     let (outer, axis_len, inner) = reduce_strides(in_shape, axis);
-    let mut out = AVec::from_elem_in(0.0_f32, outer * inner, alloc);
+    let mut out = Vec::from_elem(0.0_f32, outer * inner);
 
     for o in 0..outer {
         for inn in 0..inner {
@@ -427,18 +430,17 @@ fn eval_reduce<'a>(
     out
 }
 
-fn eval_fused_map_reduce<'a>(
+fn eval_fused_map_reduce(
     input: &[f32],
     in_shape: Shape,
     map_op: ElemOp,
     reduce_op: MonoidOp,
     axis: u8,
     target_ty: ScalarTy,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
+) -> Vec<f32> using alloc: Alloc<'_> {
     let (outer, axis_len, inner) = reduce_strides(in_shape, axis);
     let cols_2d = u32_to_usize(in_shape.dims[1]).max(1);
-    let mut out = AVec::from_elem_in(0.0_f32, outer * inner, alloc);
+    let mut out = Vec::from_elem(0.0_f32, outer * inner);
 
     for o in 0..outer {
         for inn in 0..inner {
@@ -480,10 +482,10 @@ struct FlashEval<'b> {
 
 /// Tiled FlashAttention-2 online-softmax evaluator using only `O(tile_k)` scratch memory (never
 /// materializing the `O(seq_len^2)` attention matrix).
-fn eval_flash_attention<'a>(p: FlashEval<'_>, alloc: Alloc<'a>) -> AVec<'a, f32> {
+fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
     let FlashEval { q, k, v, seq_len, head_dim, causal, tile_k, scale } = p;
-    let mut out = AVec::from_elem_in(0.0_f32, seq_len * head_dim, alloc);
-    let mut scores = AVec::from_elem_in(0.0_f32, tile_k, alloc);
+    let mut out = Vec::from_elem(0.0_f32, seq_len * head_dim);
+    let mut scores = Vec::from_elem(0.0_f32, tile_k);
 
     for i in 0..seq_len {
         let q_row = &q[i * head_dim..(i + 1) * head_dim];
@@ -555,6 +557,7 @@ fn eval_flash_attention<'a>(p: FlashEval<'_>, alloc: Alloc<'a>) -> AVec<'a, f32>
         }
     }
 
+    scores.free();
     out
 }
 
@@ -735,18 +738,17 @@ fn fft_1d_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
 
 /// Deterministic `#![no_std]` 2D Radix-2 FFT reference oracle over `[height, width]` (real) or
 /// `[height, width, 2]` (interleaved complex `(re, im)`).
-fn eval_fft2d<'a>(
+fn eval_fft2d(
     input: &[f32],
     shape: Shape,
     width: usize,
     height: usize,
     inverse: bool,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
+) -> Vec<f32> using alloc: Alloc<'_> {
     let is_complex = shape.rank == 3 && shape.dims[2] == 2;
     let total = width * height;
-    let mut re = AVec::from_elem_in(0.0_f64, total, alloc);
-    let mut im = AVec::from_elem_in(0.0_f64, total, alloc);
+    let mut re = Vec::from_elem(0.0_f64, total);
+    let mut im = Vec::from_elem(0.0_f64, total);
 
     if is_complex {
         for i in 0..total {
@@ -766,8 +768,8 @@ fn eval_fft2d<'a>(
     }
 
     // Column pass.
-    let mut col_re = AVec::from_elem_in(0.0_f64, height, alloc);
-    let mut col_im = AVec::from_elem_in(0.0_f64, height, alloc);
+    let mut col_re = Vec::from_elem(0.0_f64, height);
+    let mut col_im = Vec::from_elem(0.0_f64, height);
     for x in 0..width {
         for y in 0..height {
             col_re[y] = re[y * width + x];
@@ -780,20 +782,25 @@ fn eval_fft2d<'a>(
         }
     }
 
-    if is_complex {
-        let mut out = AVec::with_capacity_in(total * 2, alloc);
+    col_re.free();
+    col_im.free();
+    let output = if is_complex {
+        let mut out = Vec::with_capacity(total * 2);
         for i in 0..total {
             out.push(f64_to_f32(re[i]));
             out.push(f64_to_f32(im[i]));
         }
         out
     } else {
-        let mut out = AVec::with_capacity_in(total, alloc);
+        let mut out = Vec::with_capacity(total);
         for i in 0..total {
             out.push(f64_to_f32(re[i]));
         }
         out
-    }
+    };
+    re.free();
+    im.free();
+    output
 }
 
 #[inline]
@@ -823,16 +830,15 @@ fn apply_unary_elem_f32(
 
 /// Deterministic `#![no_std]` 2D `(2*radius + 1) x (2*radius + 1)` symmetric stencil reference
 /// oracle (optionally fused with an inline single-source [`ElemOp`]).
-fn eval_stencil2d<'a>(
+fn eval_stencil2d(
     input: &[f32],
     width: usize,
     height: usize,
     radius: u8,
     boundary: BoundaryMode,
     fused_map: Option<(ElemOp, ScalarTy)>,
-    alloc: Alloc<'a>,
-) -> AVec<'a, f32> {
-    let mut out = AVec::from_elem_in(0.0_f32, width * height, alloc);
+) -> Vec<f32> using alloc: Alloc<'_> {
+    let mut out = Vec::from_elem(0.0_f32, width * height);
     let r = i32::from(radius);
     let diam = 2 * usize::from(radius) + 1;
     let inv_area = 1.0_f32 / u64_to_f32(usize_to_u64(diam * diam));

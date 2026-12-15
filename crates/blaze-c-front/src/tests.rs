@@ -3,7 +3,6 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::mem::size_of;
 
 use blaze_c::{
@@ -11,10 +10,8 @@ use blaze_c::{
     HeaderId, Place, RelPath, Request, Root, Scalar, SearchList,
 };
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec, Vec,
-    with_brand,
-};
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, broke, check};
 
 use crate::ast::{Ast, AstError, BinaryOp, BuiltinTyKind, MOST_DEPTH, NodeId, NodeKind, UnaryOp};
@@ -92,41 +89,36 @@ fn big_endian_32_target() -> CTarget<'static> {
 }
 
 /// Joins preprocessed tokens into a single space-separated string for crisp assertions.
-fn render_tokens<'id, A: Allocator>(
-    pp: &Preprocessor<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let mut out = UnmanagedString::new();
+fn render_tokens(pp: &Preprocessor) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
     for (i, &tok) in pp.tokens().iter().enumerate() {
         if i > 0 {
-            out.push(alloc, ' ');
+            out.push(' ');
         }
-        out.push_str(alloc, pp.token_text(tok));
+        out.push_str(pp.token_text(tok));
     }
     out
 }
 
-fn push_i64_decimal<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn push_i64_decimal(
+    out: &mut CompactString,
     v: i64,
-) {
+) using alloc: Alloc<'_> {
     if v < 0 {
-        out.push(alloc, '-');
+        out.push('-');
         let mag = v.unsigned_abs();
-        push_u64_decimal(out, alloc, mag);
+        push_u64_decimal(out, mag);
     } else {
-        push_u64_decimal(out, alloc, v as u64);
+        push_u64_decimal(out, v as u64);
     }
 }
 
-fn push_u64_decimal<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn push_u64_decimal(
+    out: &mut CompactString,
     mut v: u64,
-) {
+) using alloc: Alloc<'_> {
     if v == 0 {
-        out.push(alloc, '0');
+        out.push('0');
         return;
     }
     let mut buf = [0u8; 24];
@@ -137,39 +129,23 @@ fn push_u64_decimal<'id, A: Allocator>(
         v /= 10;
     }
     let s = core::str::from_utf8(&buf[i..]).expect("ASCII");
-    out.push_str(alloc, s);
+    out.push_str(s);
 }
 
 fn make_request<'r>(
-    alloc: Alloc<'r>,
     headers: &[&'r str],
     includes: &[&'r str],
     defines: &[Define<'r>],
-) -> Request<'r> {
-    let mut hvec = Vec::new_in(alloc);
-    for &h in headers {
-        hvec.push(RelPath::new(h).expect("valid relpath"));
+) -> Request<'r> using alloc: Alloc<'r> {
+    let mut request = Request::new("test_mod", alloc);
+    for &header in headers {
+        request.headers.push(RelPath::new(header).expect("valid relpath"));
     }
-    let mut ivec = Vec::new_in(alloc);
-    for &d in includes {
-        ivec.push(RelPath::new(d).expect("valid relpath"));
+    for &dir in includes {
+        request.include.push(RelPath::new(dir).expect("valid relpath"));
     }
-    let mut dvec = Vec::new_in(alloc);
-    for &def in defines {
-        dvec.push(def);
-    }
-    Request {
-        module: "test_mod",
-        headers: hvec,
-        include: ivec,
-        defines: dvec,
-        allow: Vec::new_in(alloc),
-        block: Vec::new_in(alloc),
-        link: None,
-        inline_bodies: true,
-        macro_fns: Vec::new_in(alloc),
-        macro_params: Vec::new_in(alloc),
-    }
+    request.defines.extend_from_slice(defines);
+    request
 }
 
 #[test]
@@ -181,24 +157,23 @@ fn zero_stored_allocators_layout_and_counting_drop_with() {
         assert_eq!(size_of::<PpToken>(), 20);
         assert_eq!(size_of::<NodeId>(), 4);
         assert_eq!(size_of::<Sym>(), 4);
-        assert_eq!(size_of::<SourceMap<'_>>(), 16);
-        assert_eq!(size_of::<Interner<'_>>(), 48);
-        assert_eq!(size_of::<MacroTable<'_>>(), 64);
-        assert_eq!(size_of::<Ast<'_>>(), 128);
+        assert_eq!(size_of::<SourceMap>(), 16);
+        assert_eq!(size_of::<Interner>(), 48);
+        assert_eq!(size_of::<MacroTable>(), 64);
+        assert_eq!(size_of::<Ast>(), 128);
         assert_eq!(size_of::<Lexer<'_>>(), 24);
-        assert_eq!(size_of::<crate::source::SourceFile<'_>>(), 112);
+        assert_eq!(size_of::<crate::source::SourceFile>(), 112);
         // Zero stored allocator handles anywhere inside Preprocessor or AroFrontEnd.
-        assert_eq!(size_of::<Preprocessor<'_>>(), 568);
-        assert_eq!(size_of::<AroFrontEnd<'_>>(), 696);
+        assert_eq!(size_of::<Preprocessor>(), 568);
+        assert_eq!(size_of::<AroFrontEnd>(), 696);
     }
 
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut front = AroFrontEnd::new();
         front
             .preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -206,24 +181,24 @@ fn zero_stored_allocators_layout_and_counting_drop_with() {
                 b"#define X 42\nint y = X;\n",
             )
             .expect("preprocess");
-        let rendered = render_tokens(front.preprocessor(), &alloc);
+        let rendered = render_tokens(front.preprocessor());
         assert_eq!(rendered.as_str(), "int y = 42 ;");
-        rendered.drop_with(&alloc);
-        front.drop_with(&alloc);
-    });
+        rendered.drop_with(alloc);
+        front.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn phase_1_2_line_splicing_and_item_relative_spans() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut sm = SourceMap::new();
         // UTF-8 BOM (3 bytes) + CRLF + backslash-space-CRLF splice inside identifier.
         let raw = b"\xEF\xBB\xBFint a;\r\nfo\\  \r\no = 1;\rbar";
         let id = sm
-            .add_file(&alloc, Root::Package, RelPath::new("dir/splice.h").expect("path"), raw)
+            .add_file(Root::Package, RelPath::new("dir/splice.h").expect("path"), raw)
             .expect("add file");
         let sf = sm.get(id).expect("exists");
         assert_eq!(sf.spliced_bytes(), b"int a;\nfoo = 1;\nbar");
@@ -253,8 +228,8 @@ fn phase_1_2_line_splicing_and_item_relative_spans() {
         // Item-relative span helper (Rule 71).
         assert_eq!(s_foo.relative_to(s_int.at), (8, 8));
 
-        sm.drop_with(&alloc);
-    });
+        sm.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
@@ -344,8 +319,8 @@ fn lexer_c11_c23_gnu_and_cxx_gating() {
 #[test]
 fn pcre2_suffix_token_pasting_and_rescan() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let src = br#"
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -357,7 +332,6 @@ int pcre2_compile(void);
 int PCRE2_JOIN(pcre2_compile_, PCRE2_CODE_UNIT_WIDTH)(void);
 "#;
         pp.preprocess_buffer(
-            &alloc,
             arm64_macos_target(),
             CDialect::Gnu11,
             Lang::C,
@@ -365,22 +339,22 @@ int PCRE2_JOIN(pcre2_compile_, PCRE2_CODE_UNIT_WIDTH)(void);
             src,
         )
         .expect("preprocess");
-        let text = render_tokens(&pp, &alloc);
+        let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
             "int pcre2_compile_8 ( void ) ; int pcre2_compile_PCRE2_CODE_UNIT_WIDTH ( void ) ;"
         );
-        text.drop_with(&alloc);
-        pp.drop_with(&alloc);
-    });
+        text.drop_with(alloc);
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn blue_paint_direct_mutual_and_deferred_recursion() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let src = br#"
 #define SELF SELF
@@ -394,7 +368,6 @@ fn blue_paint_direct_mutual_and_deferred_recursion() {
 SELF FN(9) A DEFER(HI)() EXPAND(DEFER(HI)())
 "#;
         pp.preprocess_buffer(
-            &alloc,
             arm64_macos_target(),
             CDialect::Gnu11,
             Lang::C,
@@ -402,20 +375,20 @@ SELF FN(9) A DEFER(HI)() EXPAND(DEFER(HI)())
             src,
         )
         .expect("preprocess");
-        let text = render_tokens(&pp, &alloc);
+        let text = render_tokens(&pp);
         // `SELF` -> SELF, `FN(9)` -> FN ( 9 ), `A` -> A + 2 + 1, `DEFER(HI)()` -> HI ( ), `EXPAND(DEFER(HI)())` -> 77
         assert_eq!(text.as_str(), "SELF FN ( 9 ) A + 2 + 1 HI ( ) 77");
-        text.drop_with(&alloc);
-        pp.drop_with(&alloc);
-    });
+        text.drop_with(alloc);
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn stringification_variadic_and_va_opt() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let src = br#"
 #define STR(x) #x
@@ -434,7 +407,6 @@ GLOG("d")
 GLOG("e", 9)
 "#;
         pp.preprocess_buffer(
-            &alloc,
             arm64_macos_target(),
             CDialect::Gnu23,
             Lang::C,
@@ -442,22 +414,22 @@ GLOG("e", 9)
             src,
         )
         .expect("preprocess");
-        let text = render_tokens(&pp, &alloc);
+        let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
             "\"VAL\" \"123\" \"a + \\\"hi\\\\n\\\"\" printf ( \"a\" ) printf ( \"b\" , 1 , 2 ) printf ( \"c\" ) printf ( \"d\" ) printf ( \"e\" , 9 )"
         );
-        text.drop_with(&alloc);
-        pp.drop_with(&alloc);
-    });
+        text.drop_with(alloc);
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn if_signed_unsigned_promotion_short_circuit_and_builtins() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let src = br#"
 #define FLAG 1
@@ -495,7 +467,6 @@ ELIFDEF_OK
 #endif
 "#;
         pp.preprocess_buffer(
-            &alloc,
             arm64_macos_target(),
             CDialect::Gnu23,
             Lang::C,
@@ -503,26 +474,25 @@ ELIFDEF_OK
             src,
         )
         .expect("preprocess");
-        let text = render_tokens(&pp, &alloc);
+        let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
             "SIGNED_OK UNSIGNED_PROMOTED_OK TERNARY_OK SHORT_CIRCUIT_OK BUILTINS_OK SHIFT_CHAR_OK ELIFDEF_OK C23_BOOL_OK"
         );
-        text.drop_with(&alloc);
-        pp.drop_with(&alloc);
-    });
+        text.drop_with(alloc);
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn if_divide_by_zero_is_typed_error() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let err = pp
             .preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu11,
                 Lang::C,
@@ -531,8 +501,8 @@ fn if_divide_by_zero_is_typed_error() {
             )
             .expect_err("must refuse divide by zero");
         assert!(matches!(err, PpError::DivideByZero { .. }));
-        pp.drop_with(&alloc);
-    });
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
@@ -540,16 +510,12 @@ fn if_divide_by_zero_is_typed_error() {
 fn error_warning_line_and_computed_include_directives() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let req_alloc = erased.handle();
-
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    with alloc = erased.handle() {
 
         // 1. `#error` produces typed `PpError::ErrorDirective`.
         let mut pp_err = Preprocessor::new();
         let err = pp_err
             .preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu11,
                 Lang::C,
@@ -563,13 +529,12 @@ fn error_warning_line_and_computed_include_directives() {
             }
             other => panic!("expected ErrorDirective, got {other:?}"),
         }
-        pp_err.drop_with(&alloc);
+        pp_err.drop_with(alloc);
 
         // 2. `#warning` records warning + `#line` adjusts `__LINE__`.
         let mut pp_warn = Preprocessor::new();
         pp_warn
             .preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu11,
                 Lang::C,
@@ -579,13 +544,13 @@ fn error_warning_line_and_computed_include_directives() {
             .expect("warn + line");
         assert_eq!(pp_warn.warnings().len(), 1);
         assert_eq!(pp_warn.interner().get_str(pp_warn.warnings()[0].message), Some("heads up"));
-        let rendered = render_tokens(&pp_warn, &alloc);
+        let rendered = render_tokens(&pp_warn);
         assert_eq!(rendered.as_str(), "500");
-        rendered.drop_with(&alloc);
-        pp_warn.drop_with(&alloc);
+        rendered.drop_with(alloc);
+        pp_warn.drop_with(alloc);
 
         // 3. Computed `#include MACRO` + `#undef` invalidating include guard memoization!
-        let req = make_request(req_alloc, &["root.h"], &["inc"], &[]);
+        let req = make_request(&["root.h"], &["inc"], &[]);
         let vfs: &[(Root, &str, &[u8])] = &[
             (
                 Root::Package,
@@ -601,7 +566,6 @@ fn error_warning_line_and_computed_include_directives() {
         let mut pp = Preprocessor::new();
         let mut st = pp
             .step(
-                &alloc,
                 PpInput::Begin {
                     request: &req,
                     target: arm64_macos_target(),
@@ -617,50 +581,52 @@ fn error_warning_line_and_computed_include_directives() {
             if pending.name().as_str() == "dyn.h" {
                 dyn_reads += 1;
             }
+            let mut cand = LinearGuard::new(
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
+            );
             let mut found = None;
             for k in 0..pending.len() {
                 let d = pending.dir(k).expect("dir");
-                let mut cand: UnmanagedString<'_> = UnmanagedString::new();
+                cand.clear();
                 if let Some(p) = d.path {
-                    cand.push_str(&alloc, p.as_str());
-                    cand.push(&alloc, '/');
+                    cand.push_str(p.as_str());
+                    cand.push('/');
                 }
-                cand.push_str(&alloc, pending.name().as_str());
+                cand.push_str(pending.name().as_str());
                 if let Some(&(r, _, bytes)) =
                     vfs.iter().find(|&&(vr, vp, _)| vr == d.root && vp == cand.as_str())
                 {
-                    found = Some((r, cand, bytes));
+                    found = Some((r, bytes));
                     break;
                 }
-                cand.free(&alloc);
             }
             st = match found {
-                Some((r, pstr, bytes)) => {
-                    let place = Place { root: r, path: RelPath::new(pstr.as_str()).expect("rel") };
-                    let res = pp.step(&alloc, PpInput::File { file: FileNo(fno), place, text: bytes });
+                Some((r, bytes)) => {
+                    let place = Place { root: r, path: RelPath::new(cand.as_str()).expect("rel") };
+                    let res = pp.step(PpInput::File { file: FileNo(fno), place, text: bytes });
                     fno += 1;
-                    pstr.free(&alloc);
                     res.expect("file")
                 }
-                None => pp.step(&alloc, PpInput::Missing).expect("missing"),
+                None => pp.step(PpInput::Missing).expect("missing"),
             };
         }
         assert_eq!(st, FrontState::Done);
         // 1st include reads dyn.h; 2nd is skipped by DYN_H guard; after `#undef DYN_H`, 3rd reads again!
         assert_eq!(dyn_reads, 2);
-        let text = render_tokens(&pp, &alloc);
+        let text = render_tokens(&pp);
         assert_eq!(text.as_str(), "DYN_TOK DYN_TOK");
-        text.drop_with(&alloc);
-        pp.drop_with(&alloc);
-    });
+        text.drop_with(alloc);
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn pragma_pack_push_pop_stack_and_labels() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut pp = Preprocessor::new();
         let src = br#"
 a
@@ -676,7 +642,6 @@ e
 f
 "#;
         pp.preprocess_buffer(
-            &alloc,
             arm64_macos_target(),
             CDialect::Gnu11,
             Lang::C,
@@ -695,8 +660,8 @@ f
                 PackEvent { token_index: 5, pack: None },
             ]
         );
-        pp.drop_with(&alloc);
-    });
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
@@ -704,16 +669,12 @@ f
 fn sans_io_includes_search_order_pragma_once_guards_and_has_include() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
-    let req_alloc = erased.handle();
-
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    with alloc = erased.handle() {
         let defines = [Define {
             name: "USER_DEF",
             value: Some(DefineValue { negative: false, text: "99" }),
         }];
         let req = make_request(
-            req_alloc,
             &["pkg/root.h"],
             &["inc1", "inc2"],
             &defines,
@@ -755,7 +716,6 @@ USER_DEF
         let mut pp = Preprocessor::new();
         let mut state = pp
             .step(
-                &alloc,
                 PpInput::Begin {
                     request: &req,
                     target: arm64_macos_target(),
@@ -772,7 +732,7 @@ USER_DEF
 
         while state == FrontState::Reading {
             // Verify `next_front_effect` constructs a real `blaze_c::FrontEffect::Read`.
-            let mut search_list = SearchList::new(req_alloc);
+            let mut search_list = SearchList::new(alloc);
             let effect = pp
                 .next_front_effect(&mut search_list)
                 .expect("reading must yield effect")
@@ -787,39 +747,41 @@ USER_DEF
             }
 
             // Probe search dirs in exact order, matching `blaze_c::import::Import`.
-            let mut found: Option<(Root, UnmanagedString<'_>, &'static [u8])> = None;
+            let mut candidate = LinearGuard::new(
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
+            );
+            let mut found = None;
             for k in 0..search.len() {
                 let dir = search.get(k).expect("in range");
-                let mut candidate = UnmanagedString::new();
+                candidate.clear();
                 if let Some(p) = dir.path {
-                    candidate.push_str(&alloc, p.as_str());
-                    candidate.push(&alloc, '/');
+                    candidate.push_str(p.as_str());
+                    candidate.push('/');
                 }
-                candidate.push_str(&alloc, name.as_str());
+                candidate.push_str(name.as_str());
                 if let Some(&(r, _, bytes)) =
                     vfs.iter().find(|&&(vr, vp, _)| vr == dir.root && vp == candidate.as_str())
                 {
-                    found = Some((r, candidate, bytes));
+                    found = Some((r, bytes));
                     break;
                 }
-                candidate.free(&alloc);
             }
 
             drop(search_list);
 
             state = match found {
-                Some((root, path_str, bytes)) => {
+                Some((root, bytes)) => {
                     let place = Place {
                         root,
-                        path: RelPath::new(path_str.as_str()).expect("valid"),
+                        path: RelPath::new(candidate.as_str()).expect("valid"),
                     };
                     let fno = FileNo(file_no);
                     file_no += 1;
-                    let res = pp.step(&alloc, PpInput::File { file: fno, place, text: bytes });
-                    path_str.free(&alloc);
+                    let res = pp.step(PpInput::File { file: fno, place, text: bytes });
                     res.expect("step file")
                 }
-                None => pp.step(&alloc, PpInput::Missing).expect("step missing"),
+                None => pp.step(PpInput::Missing).expect("step missing"),
             };
         }
 
@@ -830,22 +792,22 @@ USER_DEF
         assert_eq!(guarded_reads, 1);
         assert!(reads_issued >= 6);
 
-        let text = render_tokens(&pp, &alloc);
+        let text = render_tokens(&pp);
         assert_eq!(
             text.as_str(),
             "FROM_LOCAL FROM_GUARDED LAYER1 LAYER2 LAYER_SHELF HAS_INC_OK 99"
         );
-        text.drop_with(&alloc);
-        pp.drop_with(&alloc);
-    });
+        text.drop_with(alloc);
+        pp.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn deterministic_target_predefined_macros_zero_clock() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let snippet = br#"
 __BYTE_ORDER__ __SIZEOF_POINTER__ __STDC_VERSION__ __DATE__ __TIME__ __TIMESTAMP__ __COUNTER__ __COUNTER__ __FILE__ __LINE__
 #ifdef __aarch64__
@@ -871,7 +833,6 @@ UCHAR
         let mut pp_mac = Preprocessor::new();
         pp_mac
             .preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu17,
                 Lang::C,
@@ -879,25 +840,24 @@ UCHAR
                 snippet,
             )
             .expect("mac");
-        let t_mac = render_tokens(&pp_mac, &alloc);
-        let mut expected_mac: UnmanagedString<'_> = UnmanagedString::new();
-        expected_mac.push_str(&alloc, "1234 8 201710L ");
-        expected_mac.push_str(&alloc, FIXED_DATE);
-        expected_mac.push(&alloc, ' ');
-        expected_mac.push_str(&alloc, FIXED_TIME);
-        expected_mac.push(&alloc, ' ');
-        expected_mac.push_str(&alloc, FIXED_TIMESTAMP);
-        expected_mac.push_str(&alloc, " 0 1 \"m.h\" 2 ARM64 APPLE");
+        let t_mac = render_tokens(&pp_mac);
+        let mut expected_mac: CompactString = CompactString::new();
+        expected_mac.push_str("1234 8 201710L ");
+        expected_mac.push_str(FIXED_DATE);
+        expected_mac.push(' ');
+        expected_mac.push_str(FIXED_TIME);
+        expected_mac.push(' ');
+        expected_mac.push_str(FIXED_TIMESTAMP);
+        expected_mac.push_str(" 0 1 \"m.h\" 2 ARM64 APPLE");
         assert_eq!(t_mac.as_str(), expected_mac.as_str());
-        expected_mac.free(&alloc);
-        t_mac.free(&alloc);
-        pp_mac.free(&alloc);
+        expected_mac.free();
+        t_mac.free();
+        pp_mac.free();
 
         // 2. x86_64-unknown-linux-gnu
         let mut pp_lin = Preprocessor::new();
         pp_lin
             .preprocess_buffer(
-                &alloc,
                 x86_64_linux_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -905,18 +865,17 @@ UCHAR
                 snippet,
             )
             .expect("linux");
-        let t_lin = render_tokens(&pp_lin, &alloc);
+        let t_lin = render_tokens(&pp_lin);
         assert!(t_lin.as_str().contains("202311L"));
         assert!(t_lin.as_str().contains("X64 LINUX"));
         assert!(!t_lin.as_str().contains("APPLE"));
-        t_lin.free(&alloc);
-        pp_lin.free(&alloc);
+        t_lin.free();
+        pp_lin.free();
 
         // 3. big-endian 32-bit unsigned-char target
         let mut pp_be = Preprocessor::new();
         pp_be
             .preprocess_buffer(
-                &alloc,
                 big_endian_32_target(),
                 CDialect::Gnu11,
                 Lang::C,
@@ -924,36 +883,36 @@ UCHAR
                 snippet,
             )
             .expect("be");
-        let t_be = render_tokens(&pp_be, &alloc);
+        let t_be = render_tokens(&pp_be);
         assert!(t_be.as_str().starts_with("4321 4 201112L"));
         assert!(t_be.as_str().contains("LINUX BE UCHAR"));
-        t_be.free(&alloc);
-        pp_be.free(&alloc);
-    });
+        t_be.free();
+        pp_be.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn ast_soa_arena_and_iterative_depth_bound() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut ast = Ast::new();
         let span = Span::new(HeaderId(0), 0, 4);
 
-        let lit_a = ast.push_int_lit(&alloc, 0x1234_5678_9ABC_DEF0, true, span).expect("lit");
-        let lit_b = ast.push_int_lit(&alloc, 7, false, span).expect("lit");
+        let lit_a = ast.push_int_lit(0x1234_5678_9ABC_DEF0, true, span).expect("lit");
+        let lit_b = ast.push_int_lit(7, false, span).expect("lit");
         assert_eq!(ast.int_lit_value(lit_a), Some((0x1234_5678_9ABC_DEF0, true)));
         assert_eq!(ast.int_lit_value(lit_b), Some((7, false)));
 
-        let add = ast.push_binary(&alloc, BinaryOp::Add, lit_a, lit_b, span).expect("add");
-        let neg = ast.push_unary(&alloc, UnaryOp::Neg, add, span).expect("neg");
-        let cond = ast.push_ternary(&alloc, lit_b, neg, lit_a, span).expect("ternary");
-        ast.push_root(&alloc, cond).expect("root");
+        let add = ast.push_binary(BinaryOp::Add, lit_a, lit_b, span).expect("add");
+        let neg = ast.push_unary(UnaryOp::Neg, add, span).expect("neg");
+        let cond = ast.push_ternary(lit_b, neg, lit_a, span).expect("ternary");
+        ast.push_root(cond).expect("root");
 
         let mut count = 0usize;
         let visited = ast
-            .walk_preorder(&alloc, cond, |row, _depth| {
+            .walk_preorder(cond, |row, _depth| {
                 if count == 0 {
                     assert_eq!(row.kind, NodeKind::ExprTernary);
                 }
@@ -961,39 +920,38 @@ fn ast_soa_arena_and_iterative_depth_bound() {
             })
             .expect("walk");
         assert_eq!(visited, 7);
-        assert_eq!(ast.max_depth(&alloc, cond).expect("depth"), 3);
+        assert_eq!(ast.max_depth(cond).expect("depth"), 3);
 
         // Record + field with bitfield.
-        let ty_int = ast.push_builtin_ty(&alloc, BuiltinTyKind::Int, 0, 0, span).expect("ty");
-        let ty_ptr = ast.push_pointer_ty(&alloc, ty_int, 1, span).expect("ptr");
-        let f0 = ast.push_field_decl(&alloc, Sym(1), ty_ptr, NodeId::NONE, span).expect("f0");
-        let f1 = ast.push_field_decl(&alloc, Sym(2), ty_int, lit_b, span).expect("f1");
-        let flist = ast.push_list(&alloc, &[f0, f1]).expect("list");
-        let rec = ast.push_record_decl(&alloc, false, Sym(0), flist, span).expect("rec");
-        assert_eq!(ast.walk_preorder(&alloc, rec, |_, _| {}).expect("walk rec"), 7);
+        let ty_int = ast.push_builtin_ty(BuiltinTyKind::Int, 0, 0, span).expect("ty");
+        let ty_ptr = ast.push_pointer_ty(ty_int, 1, span).expect("ptr");
+        let f0 = ast.push_field_decl(Sym(1), ty_ptr, NodeId::NONE, span).expect("f0");
+        let f1 = ast.push_field_decl(Sym(2), ty_int, lit_b, span).expect("f1");
+        let flist = ast.push_list(&[f0, f1]).expect("list");
+        let rec = ast.push_record_decl(false, Sym(0), flist, span).expect("rec");
+        assert_eq!(ast.walk_preorder(rec, |_, _| {}).expect("walk rec"), 7);
 
         // Deep chain exceeding MOST_DEPTH must fail cleanly with DepthExceeded (no stack overflow!).
         let mut cur = lit_b;
         for _ in 0..(MOST_DEPTH + 10) {
-            cur = ast.push_unary(&alloc, UnaryOp::BitNot, cur, span).expect("push");
+            cur = ast.push_unary(UnaryOp::BitNot, cur, span).expect("push");
         }
-        let err = ast.max_depth(&alloc, cur).expect_err("must hit depth bound");
+        let err = ast.max_depth(cur).expect_err("must hit depth bound");
         assert_eq!(err, AstError::DepthExceeded { max_depth: MOST_DEPTH });
 
-        ast.drop_with(&alloc);
-    });
+        ast.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn parser_array_parameters_loops_and_initializers() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut front = AroFrontEnd::new();
         front
             .preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -1012,7 +970,7 @@ int sum(const int a[], int n) {
 "#,
             )
             .expect("preprocess");
-        let root = front.parse_preprocessed(&alloc).expect("parse");
+        let root = front.parse_preprocessed().expect("parse");
         let ast = front.ast();
         assert_eq!(ast.get(root).expect("root").kind, NodeKind::TranslationUnit);
         assert_eq!(ast.list(ast.node_range(root).expect("declarations")), ast.roots());
@@ -1033,7 +991,7 @@ int sum(const int a[], int n) {
         let mut seen = [false; NodeKind::ExprVaArg as usize + 1];
         let mut saw_offsets = false;
         let mut saw_add_assign = false;
-        ast.walk_preorder(&alloc, root, |row, _| {
+        ast.walk_preorder(root, |row, _| {
             seen[row.kind as usize] = true;
             match row.kind {
                 NodeKind::VarDecl => {
@@ -1078,20 +1036,19 @@ int sum(const int a[], int n) {
         ] {
             assert!(seen[kind as usize], "preorder missed {kind:?}");
         }
-        front.drop_with(&alloc);
-    });
+        front.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn parser_typedef_scope_members_casts_and_safety() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut front = AroFrontEnd::new();
         let root = front
             .preprocess_and_parse(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -1136,7 +1093,7 @@ __attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
         let mut casts = 0;
         let mut members = [false; 2];
         let mut seen = [false; 6];
-        ast.walk_preorder(&alloc, root, |row, _| match row.kind {
+        ast.walk_preorder(root, |row, _| match row.kind {
             NodeKind::ExprCast => {
                 casts += 1;
                 let ty = ast.get(NodeId(row.lhs)).expect("cast type");
@@ -1170,20 +1127,19 @@ __attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
         assert_eq!(casts, 2);
         assert_eq!(members, [true; 2]);
         assert_eq!(seen, [true; 6]);
-        front.drop_with(&alloc);
-    });
+        front.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn parser_preserves_dialect_macro_and_integer_literal_semantics() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut front = AroFrontEnd::new();
         let root = front
             .preprocess_and_parse(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::C11,
                 Lang::C,
@@ -1220,8 +1176,8 @@ unsigned int narrow = 0x80000000;
             assert_eq!(ast.int_lit_value(init), Some((bits, unsigned)));
             assert_eq!(ast.get(init).expect("literal").flags & 2 != 0, wide);
         }
-        front.drop_with(&alloc);
-    });
+        front.drop_with(alloc);
+    }
     counting.assert_empty();
     assert_eq!(parse_int_literal(b"18446744073709551616U"), None);
     assert_eq!(parse_int_literal(b"0x10000000000000000"), None);
@@ -1237,11 +1193,10 @@ fn parser_marks_packed_definitions_after_pack_is_restored() {
         b"#pragma pack(push, 1)\nstruct Pair { char a; int b; };\n#pragma pack(pop)\n".as_slice(),
         b"void f(void) {\n#pragma pack(push, 1)\nstruct Pair { char a; int b; };\n#pragma pack(pop)\n}\n",
     ] {
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
             let mut front = AroFrontEnd::new();
             front.preprocess_and_parse(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -1253,8 +1208,8 @@ fn parser_marks_packed_definitions_after_pack_is_restored() {
             let marker = ast.get(ast.roots()[1]).expect("packed record marker");
             assert_eq!(marker.kind, NodeKind::PragmaPack);
             assert_eq!(marker.lhs, 1);
-            front.drop_with(&alloc);
-        });
+            front.drop_with(alloc);
+        }
         counting.assert_empty();
     }
 }
@@ -1262,20 +1217,19 @@ fn parser_marks_packed_definitions_after_pack_is_restored() {
 #[test]
 fn parser_refusals_restore_ast_and_release_scratch() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut front = AroFrontEnd::new();
         assert!(matches!(
-            front.parse_preprocessed(&alloc),
+            front.parse_preprocessed(),
             Err(ParseError::PreprocessorIncomplete { state: FrontState::Begin })
         ));
         let prior = front.ast_mut()
-            .push_int_lit(&alloc, 42, false, Span::SYNTHETIC)
+            .push_int_lit(42, false, Span::SYNTHETIC)
             .expect("prior node");
-        front.ast_mut().push_root(&alloc, prior).expect("prior root");
+        front.ast_mut().push_root(prior).expect("prior root");
         assert!(matches!(
             front.preprocess_and_parse(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -1289,7 +1243,7 @@ fn parser_refusals_restore_ast_and_release_scratch() {
         assert_eq!(ast.len(), 1);
         assert!(ast.extra().is_empty());
         assert_eq!(ast.int_lit_value(prior), Some((42, false)));
-        front.drop_with(&alloc);
+        front.drop_with(alloc);
 
         const PREFIX: &[u8] = b"int deep(void) { return ";
         const SUFFIX: &[u8] = b"1; }";
@@ -1300,7 +1254,6 @@ fn parser_refusals_restore_ast_and_release_scratch() {
         let mut front = AroFrontEnd::new();
         assert!(matches!(
             front.preprocess_and_parse(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -1312,8 +1265,8 @@ fn parser_refusals_restore_ast_and_release_scratch() {
         ));
         assert!(front.ast().is_empty());
         assert!(front.ast().roots().is_empty());
-        front.drop_with(&alloc);
-    });
+        front.drop_with(alloc);
+    }
     counting.assert_empty();
 }
 
@@ -1362,39 +1315,41 @@ fn sim_if_expr_signed_unsigned_oracle() {
         };
 
         let counting = Counting::new(TestHeap);
-        let got = with_brand(|brand| -> Result<bool, Broke> {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let erased = Erased::new(&counting);
+        let got = with alloc = erased.handle() {
             let mut src = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
-            src.push_str(&alloc, "#if (");
+            src.push_str("#if (");
             if a_neg {
-                src.push(&alloc, '-');
+                src.push('-');
             }
-            push_u64_decimal(&mut src, &alloc, a_mag);
+            push_u64_decimal(&mut src, a_mag);
             if a_uns {
-                src.push_str(&alloc, "ULL");
+                src.push_str("ULL");
             } else {
-                src.push_str(&alloc, "LL");
+                src.push_str("LL");
             }
-            src.push_str(&alloc, ") ");
-            src.push_str(&alloc, op_str);
-            src.push_str(&alloc, " (");
+            src.push_str(") ");
+            src.push_str(op_str);
+            src.push_str(" (");
             if b_neg {
-                src.push(&alloc, '-');
+                src.push('-');
             }
-            push_u64_decimal(&mut src, &alloc, b_mag);
+            push_u64_decimal(&mut src, b_mag);
             if b_uns {
-                src.push_str(&alloc, "ULL");
+                src.push_str("ULL");
             } else {
-                src.push_str(&alloc, "LL");
+                src.push_str("LL");
             }
-            src.push_str(&alloc, ")\nOK\n#endif\n");
+            src.push_str(")\nOK\n#endif\n");
 
-            let mut pp = LinearGuard::new(Preprocessor::new(), move |p: Preprocessor<'_>| p.free(&alloc));
+            let mut pp = LinearGuard::new(
+                Preprocessor::new(),
+                move |p: Preprocessor| p.drop_with(alloc),
+            );
             pp.preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu11,
                 Lang::C,
@@ -1403,8 +1358,8 @@ fn sim_if_expr_signed_unsigned_oracle() {
             )
             .map_err(|_| broke!(oracle: "preprocessor error on valid #if expression"))?;
             let truthy = pp.tokens().len() == 1 && pp.token_text(pp.tokens()[0]) == "OK";
-            Ok(truthy)
-        })?;
+            truthy
+        };
         counting.assert_empty();
 
         if got != expected {
@@ -1419,16 +1374,16 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
     check(Config::cases(150), |tape: &Tape| -> Result<(), Broke> {
         let steps = tape.int_in::<usize>(1..=16, "steps");
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| -> Result<(), Broke> {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
             let mut src = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
             // Reference pack stack model.
             let mut model_stack = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'_, (u8, Option<u32>)>| v.free(&alloc),
+                CompactVec::new(),
+                move |v: CompactVec<(u8, Option<u32>)>| v.drop_with(alloc),
             );
             let mut model_pack: Option<u32> = None;
 
@@ -1440,10 +1395,10 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 2 => "32",
                 _ => "64",
             };
-            src.push_str(&alloc, "#define W ");
-            src.push_str(&alloc, suffix_str);
-            src.push_str(&alloc, "\n#define J(a,b) a##b\n#define G(a,b) J(a,b)\n#define REC REC\n");
-            src.push_str(&alloc, "G(fn_, W) REC\n");
+            src.push_str("#define W ");
+            src.push_str(suffix_str);
+            src.push_str("\n#define J(a,b) a##b\n#define G(a,b) J(a,b)\n#define REC REC\n");
+            src.push_str("G(fn_, W) REC\n");
 
             for step in 0..steps {
                 let action = tape.int_in::<u8>(0..=4, "action");
@@ -1453,26 +1408,26 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 match action {
                     0 => {
                         // push, align
-                        src.push_str(&alloc, "#pragma pack(push, ");
-                        push_u64_decimal(&mut src, &alloc, align_val as u64);
-                        src.push_str(&alloc, ")\n");
-                        model_stack.push(&alloc, (0, model_pack));
+                        src.push_str("#pragma pack(push, ");
+                        push_u64_decimal(&mut src, align_val as u64);
+                        src.push_str(")\n");
+                        model_stack.push((0, model_pack));
                         model_pack = Some(align_val);
                     }
                     1 => {
                         // push, label, align
-                        src.push_str(&alloc, "#pragma pack(push, ");
+                        src.push_str("#pragma pack(push, ");
                         let tag = if label <= 1 { 1 } else { 2 };
-                        src.push_str(&alloc, if tag == 1 { "L1" } else { "L2" });
-                        src.push_str(&alloc, ", ");
-                        push_u64_decimal(&mut src, &alloc, align_val as u64);
-                        src.push_str(&alloc, ")\n");
-                        model_stack.push(&alloc, (tag, model_pack));
+                        src.push_str(if tag == 1 { "L1" } else { "L2" });
+                        src.push_str(", ");
+                        push_u64_decimal(&mut src, align_val as u64);
+                        src.push_str(")\n");
+                        model_stack.push((tag, model_pack));
                         model_pack = Some(align_val);
                     }
                     2 => {
                         // pop (unlabeled)
-                        src.push_str(&alloc, "#pragma pack(pop)\n");
+                        src.push_str("#pragma pack(pop)\n");
                         if let Some((_, saved)) = model_stack.pop() {
                             model_pack = saved;
                         }
@@ -1480,9 +1435,9 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                     3 => {
                         // pop (labeled)
                         let tag = if label <= 1 { 1 } else { 2 };
-                        src.push_str(&alloc, "#pragma pack(pop, ");
-                        src.push_str(&alloc, if tag == 1 { "L1" } else { "L2" });
-                        src.push_str(&alloc, ")\n");
+                        src.push_str("#pragma pack(pop, ");
+                        src.push_str(if tag == 1 { "L1" } else { "L2" });
+                        src.push_str(")\n");
                         if let Some(pos) = model_stack.as_slice().iter().rposition(|&(t, _)| t == tag) {
                             model_pack = model_stack[pos].1;
                             while model_stack.len() > pos {
@@ -1493,25 +1448,27 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                     _ => {
                         // direct set or reset
                         if align_choice == 0 {
-                            src.push_str(&alloc, "#pragma pack()\n");
+                            src.push_str("#pragma pack()\n");
                             model_pack = None;
                         } else {
-                            src.push_str(&alloc, "#pragma pack(");
-                            push_u64_decimal(&mut src, &alloc, align_val as u64);
-                            src.push_str(&alloc, ")\n");
+                            src.push_str("#pragma pack(");
+                            push_u64_decimal(&mut src, align_val as u64);
+                            src.push_str(")\n");
                             model_pack = Some(align_val);
                         }
                     }
                 }
                 // Emit a marker token at each step so pack events stay distinct.
-                src.push_str(&alloc, "t");
-                push_i64_decimal(&mut src, &alloc, step as i64);
-                src.push(&alloc, '\n');
+                src.push_str("t");
+                push_i64_decimal(&mut src, step as i64);
+                src.push('\n');
             }
 
-            let mut pp = LinearGuard::new(Preprocessor::new(), move |p: Preprocessor<'_>| p.free(&alloc));
+            let mut pp = LinearGuard::new(
+                Preprocessor::new(),
+                move |p: Preprocessor| p.drop_with(alloc),
+            );
             pp.preprocess_buffer(
-                &alloc,
                 arm64_macos_target(),
                 CDialect::Gnu23,
                 Lang::C,
@@ -1525,19 +1482,18 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
             }
             // Verify pasted token and blue-painted recursion token.
             let mut expected_fn = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
-            expected_fn.push_str(&alloc, "fn_");
-            expected_fn.push_str(&alloc, suffix_str);
+            expected_fn.push_str("fn_");
+            expected_fn.push_str(suffix_str);
             if pp.tokens().len() < 2
                 || pp.token_text(pp.tokens()[0]) != expected_fn.as_str()
                 || pp.token_text(pp.tokens()[1]) != "REC"
             {
                 return Err(broke!(oracle: "macro paste or blue-paint mismatch"));
             }
-            Ok(())
-        })?;
+        }
         counting.assert_empty();
         Ok(())
     });
@@ -1554,60 +1510,54 @@ fn sim_deterministic_include_dag_and_read_lists() {
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
-        let req_alloc = erased.handle();
-
-        with_brand(|brand| -> Result<(), Broke> {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        with alloc = erased.handle() {
             let mut root_src = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
-            root_src.push_str(&alloc, "#include \"a.h\"\n");
+            root_src.push_str("#include \"a.h\"\n");
             if inc_a_twice {
-                root_src.push_str(&alloc, "#include \"a.h\"\n");
+                root_src.push_str("#include \"a.h\"\n");
             }
-            root_src.push_str(&alloc, if angled_b { "#include <b.h>\n" } else { "#include \"b.h\"\n" });
-            root_src.push_str(&alloc, "ROOT_END\n");
+            root_src.push_str(if angled_b { "#include <b.h>\n" } else { "#include \"b.h\"\n" });
+            root_src.push_str("ROOT_END\n");
 
             let mut a_src = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
             if use_once_a {
-                a_src.push_str(&alloc, "#pragma once\n");
+                a_src.push_str("#pragma once\n");
             }
             if inc_b_from_a {
-                a_src.push_str(&alloc, if angled_b { "#include <b.h>\n" } else { "#include \"b.h\"\n" });
+                a_src.push_str(if angled_b { "#include <b.h>\n" } else { "#include \"b.h\"\n" });
             }
-            a_src.push_str(&alloc, "IN_A\n");
+            a_src.push_str("IN_A\n");
 
             let mut b_src = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
             if use_guard_b {
-                b_src.push_str(&alloc, "#ifndef B_GUARD\n#define B_GUARD\nIN_B\n#endif\n");
+                b_src.push_str("#ifndef B_GUARD\n#define B_GUARD\nIN_B\n#endif\n");
             } else {
-                b_src.push_str(&alloc, "IN_B\n");
+                b_src.push_str("IN_B\n");
             }
 
-            fn run_once<'id, 'r, A: Allocator>(
-                alloc: &BrandedAlloc<'id, A>,
-                req_alloc: Alloc<'r>,
+            fn run_once(
                 root_bytes: &[u8],
                 a_bytes: &[u8],
                 b_bytes: &[u8],
-                out_tokens: &mut UnmanagedString<'id>,
-                out_reads: &mut UnmanagedString<'id>,
-            ) -> Result<(), Broke> {
-                let req = make_request(req_alloc, &["root.h"], &["inc"], &[]);
+                out_tokens: &mut CompactString,
+                out_reads: &mut CompactString,
+            ) -> Result<(), Broke> using alloc: Alloc<'_> {
+                let req = make_request(&["root.h"], &["inc"], &[]);
                 let mut pp = LinearGuard::new(
                     Preprocessor::new(),
-                    move |p: Preprocessor<'id>| p.free(alloc),
+                    move |p: Preprocessor| p.drop_with(alloc),
                 );
                 let mut st = pp
                     .step(
-                        alloc,
                         PpInput::Begin {
                             request: &req,
                             target: arm64_macos_target(),
@@ -1622,18 +1572,22 @@ fn sim_deterministic_include_dag_and_read_lists() {
                         .pending_read()
                         .ok_or_else(|| broke!(oracle: "missing pending read"))?;
                     let req_name = pending.name().as_str();
-                    out_reads.push_str(alloc, req_name);
-                    out_reads.push(alloc, ';');
+                    out_reads.push_str(req_name);
+                    out_reads.push(';');
 
-                    let mut resolved: Option<(Root, UnmanagedString<'id>, &[u8])> = None;
+                    let mut cand = LinearGuard::new(
+                        CompactString::new(),
+                        move |s: CompactString| s.drop_with(alloc),
+                    );
+                    let mut resolved = None;
                     for k in 0..pending.len() {
                         let dir = pending.dir(k).expect("dir");
-                        let mut cand: UnmanagedString<'_> = UnmanagedString::new();
+                        cand.clear();
                         if let Some(p) = dir.path {
-                            cand.push_str(alloc, p.as_str());
-                            cand.push(alloc, '/');
+                            cand.push_str(p.as_str());
+                            cand.push('/');
                         }
-                        cand.push_str(alloc, req_name);
+                        cand.push_str(req_name);
                         let found_bytes: Option<&[u8]> = match (dir.root, cand.as_str()) {
                             (Root::Package, "root.h") => Some(root_bytes),
                             (Root::Package, "a.h") => Some(a_bytes),
@@ -1641,59 +1595,54 @@ fn sim_deterministic_include_dag_and_read_lists() {
                             _ => None,
                         };
                         if let Some(bytes) = found_bytes {
-                            resolved = Some((dir.root, cand, bytes));
+                            resolved = Some((dir.root, bytes));
                             break;
                         }
-                        cand.free(alloc);
                     }
                     st = match resolved {
-                        Some((r, pstr, bytes)) => {
+                        Some((r, bytes)) => {
                             let place = Place {
                                 root: r,
-                                path: RelPath::new(pstr.as_str()).expect("rel"),
+                                path: RelPath::new(cand.as_str()).expect("rel"),
                             };
                             let step_res = pp.step(
-                                alloc,
                                 PpInput::File { file: FileNo(fno), place, text: bytes },
                             );
                             fno += 1;
-                            pstr.free(alloc);
                             step_res.map_err(|_| broke!(oracle: "step file failed"))?
                         }
                         None => pp
-                            .step(alloc, PpInput::Missing)
+                            .step(PpInput::Missing)
                             .map_err(|_| broke!(oracle: "unexpected missing"))?,
                     };
                 }
                 if st != FrontState::Done {
                     return Err(broke!(oracle: "did not reach Done"));
                 }
-                let rendered = render_tokens(&pp, alloc);
-                out_tokens.push_str(alloc, rendered.as_str());
-                rendered.free(alloc);
+                let rendered = render_tokens(&pp);
+                out_tokens.push_str(rendered.as_str());
+                rendered.free();
                 Ok(())
             }
 
             let mut toks1 = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
             let mut reads1 = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
             let mut toks2 = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
             let mut reads2 = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'_>| s.free(&alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(alloc),
             );
 
             run_once(
-                &alloc,
-                req_alloc,
                 root_src.as_str().as_bytes(),
                 a_src.as_str().as_bytes(),
                 b_src.as_str().as_bytes(),
@@ -1701,8 +1650,6 @@ fn sim_deterministic_include_dag_and_read_lists() {
                 &mut reads1,
             )?;
             run_once(
-                &alloc,
-                req_alloc,
                 root_src.as_str().as_bytes(),
                 a_src.as_str().as_bytes(),
                 b_src.as_str().as_bytes(),
@@ -1716,8 +1663,7 @@ fn sim_deterministic_include_dag_and_read_lists() {
             if reads1.as_str() != reads2.as_str() {
                 return Err(broke!(oracle: "non-deterministic read list"));
             }
-            Ok(())
-        })?;
+        }
         counting.assert_empty();
         Ok(())
     });

@@ -1,9 +1,9 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO progressive directory-size (`dust` / `du`) state
-//! machine built on `blaze-own` explicit allocators (`Alloc<'a>`, `AVec`, `AString`).
+//! machine built on allocator capabilities.
 //!
 //! A thin host driver creates a [`DustMachine`], loops on [`DustMachine::next_need`], reads the
 //! requested directory entries from the OS (or a deterministic simulation), and feeds them back
-//! via [`DustMachine::feed_entries`]. Running byte/file totals are readable after every single
+//! via [`DustMachine::feed_entry`]. Running byte/file totals are readable after every single
 //! step so UIs like `blaze-shell`'s `ll` table can stream live folder sizes without blocking.
 
 #![no_std]
@@ -19,7 +19,8 @@
 #[cfg(test)]
 extern crate std;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{BTreeSet, String, Vec};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
 
 /// Explicit traversal bounds so scanning a huge or recursive mount always terminates cleanly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,38 +87,59 @@ pub enum DustNeed<'a> {
     Done(DustProgress),
 }
 
-struct QueuedDir<'a> {
-    path: AString<'a>,
+#[blaze::linear]
+struct QueuedDir {
+    path: String,
     depth: u16,
 }
 
 /// Sans-IO depth-first progressive directory-size accumulator.
-pub struct DustMachine<'a> {
-    alloc: Alloc<'a>,
+#[blaze::linear]
+pub struct DustMachine {
     limits: DustLimits,
-    queue: AVec<'a, QueuedDir<'a>>,
-    active_dir: Option<QueuedDir<'a>>,
+    queue: Vec<QueuedDir>,
+    active_dir: Option<QueuedDir>,
     /// Seen `(dev, ino)` pairs for multi-link files (`nlink > 1`) so hardlinks are counted once.
-    seen_inodes: AVec<'a, (u64, u64)>,
+    seen_inodes: BTreeSet<(u64, u64)>,
     progress: DustProgress,
 }
 
-impl<'a> DustMachine<'a> {
-    /// Start a new progressive scan rooted at `root_path` in `alloc`.
-    pub fn new_in(root_path: &str, limits: DustLimits, alloc: Alloc<'a>) -> Self {
-        let mut queue = Vec::new_in(alloc);
-        queue.push(QueuedDir {
-            path: String::from_str_in(root_path, alloc),
-            depth: 0,
-        });
-        Self {
-            alloc,
+impl<'a> DropWith<Alloc<'a>> for QueuedDir {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { path, .. } = self;
+        path.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for DustMachine {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { queue, active_dir, seen_inodes, .. } = self;
+        active_dir.drop_with(alloc);
+        queue.drop_with_alloc_elems(alloc);
+        seen_inodes.drop_with(alloc);
+    }
+}
+
+impl DustMachine {
+    /// Start a scan rooted at `root_path`. Use the same allocator for all steps.
+    /// Dropping the guard also releases any unread paths after cancellation.
+    pub fn new_in<'a>(
+        root_path: &str,
+        limits: DustLimits,
+    ) -> LinearGuard<Self, impl FnOnce(Self) + use<'a>> using alloc: Alloc<'a> {
+        let machine = Self {
             limits,
-            queue,
+            queue: Vec::new(),
             active_dir: None,
-            seen_inodes: Vec::new_in(alloc),
+            seen_inodes: BTreeSet::new(),
             progress: DustProgress::default(),
-        }
+        };
+        let mut scan = LinearGuard::new(machine, move |m| m.drop_with(alloc));
+        scan.queue.reserve(1);
+        scan.queue.push(QueuedDir { path: String::from_str(root_path), depth: 0 });
+        scan
     }
 
     /// Current live running totals (safe to read after every directory batch!).
@@ -126,14 +148,14 @@ impl<'a> DustMachine<'a> {
     }
 
     /// Ask the machine for the next directory to read (or `Done`).
-    pub fn next_need(&mut self) -> DustNeed<'_> {
+    pub fn next_need(&mut self) -> DustNeed<'_> using alloc: Alloc<'_> {
         if self.progress.done {
             return DustNeed::Done(self.progress);
         }
         if self.active_dir.is_none() {
             match self.queue.pop() {
                 Some(next) => {
-                    self.active_dir = Some(next);
+                    replace_linear(&mut self.active_dir, Some(next)).drop_with(alloc);
                 }
                 None => {
                     self.progress.done = true;
@@ -150,7 +172,7 @@ impl<'a> DustMachine<'a> {
 
     /// Feed one entry discovered inside the currently active directory.
     /// Returns `false` once [`DustLimits::max_entries`] is reached so the driver can stop early.
-    pub fn feed_entry(&mut self, entry: DirEntryMeta<'_>) -> bool {
+    pub fn feed_entry(&mut self, entry: DirEntryMeta<'_>) -> bool using alloc: Alloc<'_> {
         if self.progress.done {
             return false;
         }
@@ -158,8 +180,8 @@ impl<'a> DustMachine<'a> {
         if total_seen >= self.limits.max_entries {
             self.progress.capped = true;
             self.progress.done = true;
-            self.queue.clear();
-            self.active_dir = None;
+            replace_linear(&mut self.queue, Vec::new()).drop_with_alloc_elems(alloc);
+            take_option(&mut self.active_dir).drop_with(alloc);
             return false;
         }
 
@@ -191,7 +213,9 @@ impl<'a> DustMachine<'a> {
                     && entry.name != "."
                     && entry.name != ".."
                 {
-                    let mut child = String::from_str_in(cur.path.as_str(), self.alloc);
+                    self.queue.reserve(1);
+                    let mut child = String::with_capacity(cur.path.len() + 1 + entry.name.len());
+                    child.push_str(cur.path.as_str());
                     if !child.as_str().ends_with('/') {
                         child.push('/');
                     }
@@ -209,23 +233,19 @@ impl<'a> DustMachine<'a> {
     }
 
     /// Mark the currently active directory as finished (or unreadable/skipped).
-    pub fn finish_dir(&mut self) {
-        self.active_dir = None;
+    pub fn finish_dir(&mut self) using alloc: Alloc<'_> {
+        take_option(&mut self.active_dir).drop_with(alloc);
         if self.queue.is_empty() {
             self.progress.done = true;
         }
     }
 
     /// Deduplicate multi-link inodes (capped to avoid unbounded memory on pathological trees).
-    fn record_hardlink(&mut self, key: (u64, u64)) -> bool {
+    fn record_hardlink(&mut self, key: (u64, u64)) -> bool using alloc: Alloc<'_> {
         if self.seen_inodes.len() >= 16_384 {
             return true;
         }
-        if self.seen_inodes.iter().any(|&k| k == key) {
-            return false;
-        }
-        self.seen_inodes.push(key);
-        true
+        self.seen_inodes.insert(key)
     }
 }
 
@@ -317,16 +337,18 @@ pub fn recency_heat(age_secs: u64) -> f32 {
 }
 
 /// Format `bytes` in IEC binary units (`8 B`, `44.9 KiB`, `43.9 MiB`, `2.1 GiB`, `1.4 TiB`) into `alloc`.
-pub fn format_iec_bytes_in<'a>(bytes: u64, alloc: Alloc<'a>) -> AString<'a> {
+pub fn format_iec_bytes_in<'a>(
+    bytes: u64,
+) -> LinearGuard<String, impl FnOnce(String) + use<'a>> using alloc: Alloc<'a> {
     use core::fmt::Write as _;
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
     const TIB: u64 = 1024 * 1024 * 1024 * 1024;
-    let mut out = String::new_in(alloc);
+    // At most eight whole TiB digits, a decimal point, a tenth and " TiB".
+    let mut out = FixedString::<14>::new();
     let (unit, suffix) = if bytes < KIB {
-        let _ = write!(out, "{bytes} B");
-        return out;
+        (1, "B")
     } else if bytes < MIB {
         (KIB, "KiB")
     } else if bytes < GIB {
@@ -339,12 +361,13 @@ pub fn format_iec_bytes_in<'a>(bytes: u64, alloc: Alloc<'a>) -> AString<'a> {
     let tenths = ((bytes as u128 * 10 + (unit as u128 / 2)) / unit as u128) as u64;
     let whole = tenths / 10;
     let frac = tenths % 10;
-    if frac == 0 && whole >= 100 {
-        let _ = write!(out, "{whole} {suffix}");
+    if unit == 1 || (frac == 0 && whole >= 100) {
+        write!(out, "{whole} {suffix}")
     } else {
-        let _ = write!(out, "{whole}.{frac} {suffix}");
+        write!(out, "{whole}.{frac} {suffix}")
     }
-    out
+    .expect("bounded IEC byte count");
+    LinearGuard::new(String::from_str(out.as_str()), move |s| s.drop_with(alloc))
 }
 
 #[cfg(test)]
@@ -353,136 +376,144 @@ mod tests {
 
     #[test]
     fn sans_io_dust_accumulates_nested_dirs_and_dedups_hardlinks() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut m = DustMachine::new_in("/repo", DustLimits::INTERACTIVE, alloc);
+        with alloc = blaze_own::testing::heap().alloc() {
+            let mut m = DustMachine::new_in("/repo", DustLimits::INTERACTIVE);
 
-        let DustNeed::ReadDir { path, depth } = m.next_need() else {
-            panic!("expected root ReadDir");
-        };
-        assert_eq!(path, "/repo");
-        assert_eq!(depth, 0);
-        assert!(m.feed_entry(DirEntryMeta {
-            name: "a.rs",
-            kind: EntryKind::File,
-            bytes: 1000,
-            inode: Some((1, 10)),
-            nlink: 2,
-            mtime_ns: 1_000_000_000,
-        }));
-        // Hardlink to the same inode must only be counted once!
-        assert!(m.feed_entry(DirEntryMeta {
-            name: "a_link.rs",
-            kind: EntryKind::File,
-            bytes: 1000,
-            inode: Some((1, 10)),
-            nlink: 2,
-            mtime_ns: 1_000_000_000,
-        }));
-        assert!(m.feed_entry(DirEntryMeta {
-            name: "sub",
-            kind: EntryKind::Dir,
-            bytes: 0,
-            inode: None,
-            nlink: 1,
-            mtime_ns: 500_000_000,
-        }));
-        m.finish_dir();
-        assert!(!m.progress().done);
-        assert_eq!(m.progress().bytes, 1000);
+            let DustNeed::ReadDir { path, depth } = m.next_need() else {
+                panic!("expected root ReadDir");
+            };
+            assert_eq!(path, "/repo");
+            assert_eq!(depth, 0);
+            assert!(m.feed_entry(DirEntryMeta {
+                name: "a.rs",
+                kind: EntryKind::File,
+                bytes: 1000,
+                inode: Some((1, 10)),
+                nlink: 2,
+                mtime_ns: 1_000_000_000,
+            }));
+            // Hardlink to the same inode must only be counted once!
+            assert!(m.feed_entry(DirEntryMeta {
+                name: "a_link.rs",
+                kind: EntryKind::File,
+                bytes: 1000,
+                inode: Some((1, 10)),
+                nlink: 2,
+                mtime_ns: 1_000_000_000,
+            }));
+            assert!(m.feed_entry(DirEntryMeta {
+                name: "sub",
+                kind: EntryKind::Dir,
+                bytes: 0,
+                inode: None,
+                nlink: 1,
+                mtime_ns: 500_000_000,
+            }));
+            m.finish_dir();
+            assert!(!m.progress().done);
+            assert_eq!(m.progress().bytes, 1000);
 
-        let DustNeed::ReadDir { path, depth } = m.next_need() else {
-            panic!("expected sub ReadDir");
-        };
-        assert_eq!(path, "/repo/sub");
-        assert_eq!(depth, 1);
-        assert!(m.feed_entry(DirEntryMeta {
-            name: "b.bin",
-            kind: EntryKind::File,
-            bytes: 4096,
-            inode: Some((1, 11)),
-            nlink: 1,
-            mtime_ns: 9_000_000_000,
-        }));
-        m.finish_dir();
+            let DustNeed::ReadDir { path, depth } = m.next_need() else {
+                panic!("expected sub ReadDir");
+            };
+            assert_eq!(path, "/repo/sub");
+            assert_eq!(depth, 1);
+            assert!(m.feed_entry(DirEntryMeta {
+                name: "b.bin",
+                kind: EntryKind::File,
+                bytes: 4096,
+                inode: Some((1, 11)),
+                nlink: 1,
+                mtime_ns: 9_000_000_000,
+            }));
+            m.finish_dir();
 
-        let DustNeed::Done(final_prog) = m.next_need() else {
-            panic!("expected Done");
-        };
-        assert!(final_prog.done);
-        assert!(!final_prog.capped);
-        assert_eq!(final_prog.bytes, 5096);
-        assert_eq!(final_prog.files, 2);
-        assert_eq!(final_prog.dirs, 1);
-        assert_eq!(final_prog.max_mtime_ns, 9_000_000_000);
+            let DustNeed::Done(final_prog) = m.next_need() else {
+                panic!("expected Done");
+            };
+            assert!(final_prog.done);
+            assert!(!final_prog.capped);
+            assert_eq!(final_prog.bytes, 5096);
+            assert_eq!(final_prog.files, 2);
+            assert_eq!(final_prog.dirs, 1);
+            assert_eq!(final_prog.max_mtime_ns, 9_000_000_000);
+        }
     }
 
     #[test]
     fn sans_io_dust_respects_entry_cap() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let limits = DustLimits {
-            max_entries: 2,
-            max_depth: 4,
-            max_queued_dirs: 16,
-        };
-        let mut m = DustMachine::new_in("/huge", limits, alloc);
-        assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
-        assert!(m.feed_entry(DirEntryMeta {
-            name: "f1",
-            kind: EntryKind::File,
-            bytes: 512,
-            inode: None,
-            nlink: 1,
-            mtime_ns: 100,
-        }));
-        assert!(m.feed_entry(DirEntryMeta {
-            name: "f2",
-            kind: EntryKind::File,
-            bytes: 512,
-            inode: None,
-            nlink: 1,
-            mtime_ns: 200,
-        }));
-        assert!(!m.feed_entry(DirEntryMeta {
-            name: "f3",
-            kind: EntryKind::File,
-            bytes: 512,
-            inode: None,
-            nlink: 1,
-            mtime_ns: 300,
-        }));
-        assert!(m.progress().capped);
-        assert!(m.progress().done);
-        assert_eq!(m.progress().bytes, 1024);
+        with alloc = blaze_own::testing::heap().alloc() {
+            let limits = DustLimits {
+                max_entries: 2,
+                max_depth: 4,
+                max_queued_dirs: 16,
+            };
+            let mut m = DustMachine::new_in("/huge", limits);
+            assert!(matches!(m.next_need(), DustNeed::ReadDir { .. }));
+            assert!(m.feed_entry(DirEntryMeta {
+                name: "queued",
+                kind: EntryKind::Dir,
+                bytes: 0,
+                inode: None,
+                nlink: 1,
+                mtime_ns: 100,
+            }));
+            assert!(m.feed_entry(DirEntryMeta {
+                name: "f2",
+                kind: EntryKind::File,
+                bytes: 512,
+                inode: None,
+                nlink: 1,
+                mtime_ns: 200,
+            }));
+            assert!(!m.feed_entry(DirEntryMeta {
+                name: "f3",
+                kind: EntryKind::File,
+                bytes: 512,
+                inode: None,
+                nlink: 1,
+                mtime_ns: 300,
+            }));
+            assert!(m.progress().capped);
+            assert!(m.progress().done);
+            assert_eq!(m.progress().bytes, 512);
+            assert!(m.queue.is_empty());
+            assert!(m.active_dir.is_none());
+            m.finish_dir();
+            assert!(matches!(m.next_need(), DustNeed::Done(_)));
+        }
     }
 
     #[test]
     fn log2_bar_fraction_and_iec_formatting() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let max_b = 44 * 1024 * 1024; // 44 MiB
-        let f_8b = bar_fraction(8, max_b);
-        let f_92k = bar_fraction(92 * 1024, max_b);
-        let f_max = bar_fraction(max_b, max_b);
-        assert!(f_8b > 0.08 && f_8b < 0.20, "8 B should be a visible stub: {f_8b}");
-        assert!(f_92k > 0.55 && f_92k < 0.72, "92 KiB beside 44 MiB should be ~65%: {f_92k}");
-        assert_eq!(f_max, 1.0);
+        with alloc = blaze_own::testing::heap().alloc() {
+            let max_b = 44 * 1024 * 1024; // 44 MiB
+            let f_8b = bar_fraction(8, max_b);
+            let f_92k = bar_fraction(92 * 1024, max_b);
+            let f_max = bar_fraction(max_b, max_b);
+            assert!(f_8b > 0.08 && f_8b < 0.20, "8 B should be a visible stub: {f_8b}");
+            assert!(f_92k > 0.55 && f_92k < 0.72, "92 KiB beside 44 MiB should be ~65%: {f_92k}");
+            assert_eq!(f_max, 1.0);
 
-        assert_eq!(format_iec_bytes_in(8, alloc).as_str(), "8 B");
-        assert_eq!(format_iec_bytes_in(1024, alloc).as_str(), "1.0 KiB");
-        assert_eq!(format_iec_bytes_in(44 * 1024 * 1024, alloc).as_str(), "44.0 MiB");
-        assert_eq!(size_tier(512), SizeTier::Bytes);
-        assert_eq!(size_tier(92 * 1024), SizeTier::KiB);
-        assert_eq!(size_tier(44 * 1024 * 1024), SizeTier::MiB);
-        assert_eq!(size_tier(2 * 1024 * 1024 * 1024), SizeTier::GiB);
+            assert_eq!(format_iec_bytes_in(8).as_str(), "8 B");
+            assert_eq!(format_iec_bytes_in(1024).as_str(), "1.0 KiB");
+            assert_eq!(format_iec_bytes_in(44 * 1024 * 1024).as_str(), "44.0 MiB");
+            assert_eq!(format_iec_bytes_in(u64::MAX).as_str(), "16777216 TiB");
+            assert_eq!(size_tier(512), SizeTier::Bytes);
+            assert_eq!(size_tier(92 * 1024), SizeTier::KiB);
+            assert_eq!(size_tier(44 * 1024 * 1024), SizeTier::MiB);
+            assert_eq!(size_tier(2 * 1024 * 1024 * 1024), SizeTier::GiB);
 
-        // Log-scale recency heatmap is strictly decreasing with age.
-        let h_now = recency_heat(0);
-        let h_5m = recency_heat(300);
-        let h_5h = recency_heat(5 * 3600);
-        let h_3d = recency_heat(3 * 86_400);
-        let h_13d = recency_heat(13 * 86_400);
-        let h_1y = recency_heat(365 * 86_400);
-        assert_eq!(h_now, 1.0);
-        assert!(h_now > h_5m && h_5m > h_5h && h_5h > h_3d && h_3d > h_13d && h_13d > h_1y);
-        assert_eq!(h_1y, 0.0);
+            // Log-scale recency heatmap is strictly decreasing with age.
+            let h_now = recency_heat(0);
+            let h_5m = recency_heat(300);
+            let h_5h = recency_heat(5 * 3600);
+            let h_3d = recency_heat(3 * 86_400);
+            let h_13d = recency_heat(13 * 86_400);
+            let h_1y = recency_heat(365 * 86_400);
+            assert_eq!(h_now, 1.0);
+            assert!(h_now > h_5m && h_5m > h_5h && h_5h > h_3d && h_3d > h_13d && h_13d > h_1y);
+            assert_eq!(h_1y, 0.0);
+        }
     }
 }

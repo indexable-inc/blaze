@@ -10,10 +10,8 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_hash::{FixedState, UnmanagedMap};
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::CompactVec};
 
 use crate::graph::DefHash;
 use crate::kernel::{
@@ -111,34 +109,34 @@ struct ProofEdge {
 /// E-Graph with union-find, hashconsing, worklist congruence closure, and proof-forest
 /// explanation generation (zero stored allocators).
 #[blaze::linear]
-pub struct EGraph<'id> {
-    nodes: UnmanagedVec<'id, ConcreteNode>,
-    uf_parent: UnmanagedVec<'id, u32>,
-    proof_parent: UnmanagedVec<'id, Option<ProofEdge>>,
-    hashcons: UnmanagedMap<'id, CanonicalENode, u32, FixedState>,
+pub struct EGraph {
+    nodes: CompactVec<ConcreteNode>,
+    uf_parent: CompactVec<u32>,
+    proof_parent: CompactVec<Option<ProofEdge>>,
+    hashcons: Map<CanonicalENode, u32>,
     /// Intrusive per-class list of parent node IDs that use that e-class as an argument.
-    use_head: UnmanagedVec<'id, u32>,
-    use_node: UnmanagedVec<'id, u32>,
-    use_next: UnmanagedVec<'id, u32>,
+    use_head: CompactVec<u32>,
+    use_node: CompactVec<u32>,
+    use_next: CompactVec<u32>,
     /// Pending canonical class roots / nodes needing congruence rebuild.
-    rebuild_worklist: UnmanagedVec<'id, u32>,
+    rebuild_worklist: CompactVec<u32>,
     merges: u32,
 }
 
-impl<'id> EGraph<'id> {
+impl EGraph {
     /// Creates an empty e-graph with zero allocations.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            nodes: UnmanagedVec::new(),
-            uf_parent: UnmanagedVec::new(),
-            proof_parent: UnmanagedVec::new(),
-            hashcons: UnmanagedMap::new(),
-            use_head: UnmanagedVec::new(),
-            use_node: UnmanagedVec::new(),
-            use_next: UnmanagedVec::new(),
-            rebuild_worklist: UnmanagedVec::new(),
+            nodes: CompactVec::new(),
+            uf_parent: CompactVec::new(),
+            proof_parent: CompactVec::new(),
+            hashcons: Map::new(),
+            use_head: CompactVec::new(),
+            use_node: CompactVec::new(),
+            use_next: CompactVec::new(),
+            rebuild_worklist: CompactVec::new(),
             merges: 0,
         }
     }
@@ -208,12 +206,11 @@ impl<'id> EGraph<'id> {
     /// Adds a concrete term `op(args[..])` to the e-graph, deduplicating identical concrete
     /// terms and automatically recording congruence if a distinct concrete term hashes to an
     /// already-canonicalized e-node.
-    pub fn add_term<A: Allocator>(
+    pub fn add_term(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         op: TermOp,
         args: &[u32],
-    ) -> Result<u32, EgglogError> {
+    ) -> Result<u32, EgglogError> using alloc: Alloc<'_> {
         let arity = u8::try_from(args.len()).map_err(|_| EgglogError::InvalidArity(u8::MAX))?;
         if args.len() > MAX_ENODE_ARITY {
             return Err(EgglogError::InvalidArity(arity));
@@ -251,16 +248,16 @@ impl<'id> EGraph<'id> {
 
         let node_id = u32::try_from(self.nodes.len()).map_err(|_| EgglogError::AllocFailed)?;
         self.nodes
-            .try_push(alloc, ConcreteNode { op, arity, args: concrete_args, hash: term_hash })
+            .try_push(ConcreteNode { op, arity, args: concrete_args, hash: term_hash })
             .map_err(|_| EgglogError::AllocFailed)?;
         self.uf_parent
-            .try_push(alloc, node_id)
+            .try_push(node_id)
             .map_err(|_| EgglogError::AllocFailed)?;
         self.proof_parent
-            .try_push(alloc, None)
+            .try_push(None)
             .map_err(|_| EgglogError::AllocFailed)?;
         self.use_head
-            .try_push(alloc, SENTINEL)
+            .try_push(SENTINEL)
             .map_err(|_| EgglogError::AllocFailed)?;
 
         // Register parent-use links on each child's canonical class for O(|affected|) rebuild.
@@ -270,10 +267,10 @@ impl<'id> EGraph<'id> {
             let edge_id = u32::try_from(self.use_node.len()).map_err(|_| EgglogError::AllocFailed)?;
             let prev_head = self.use_head.as_slice()[c_class];
             self.use_node
-                .try_push(alloc, node_id)
+                .try_push(node_id)
                 .map_err(|_| EgglogError::AllocFailed)?;
             self.use_next
-                .try_push(alloc, prev_head)
+                .try_push(prev_head)
                 .map_err(|_| EgglogError::AllocFailed)?;
             self.use_head.as_mut_slice()[c_class] = edge_id;
             j += 1;
@@ -283,14 +280,13 @@ impl<'id> EGraph<'id> {
             // Distinct concrete term whose canonical children already match `rep`: merge by
             // congruence immediately so `are_equal(node_id, rep)` holds!
             self.union_internal(
-                alloc,
                 rep,
                 node_id,
                 ProofReason::Congruence { lhs: rep, rhs: node_id },
             )?;
         } else {
             self.hashcons
-                .try_insert(alloc, canon, node_id)
+                .try_insert(canon, node_id)
                 .map_err(|_| EgglogError::AllocFailed)?;
         }
 
@@ -299,27 +295,25 @@ impl<'id> EGraph<'id> {
 
     /// Merges two terms `lhs` and `rhs` using a declared rewrite axiom `rule_id` and records the
     /// exact [`DeclaredEqAxiom`] needed by [`ProofKernel::verify_equality`].
-    pub fn union_axiom<A: Allocator>(
+    pub fn union_axiom(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         lhs: u32,
         rhs: u32,
         rule_id: RuleId,
-    ) -> Result<DeclaredEqAxiom, EgglogError> {
+    ) -> Result<DeclaredEqAxiom, EgglogError> using alloc: Alloc<'_> {
         let l_hash = self.term_hash(lhs).ok_or(EgglogError::InvalidNode(lhs))?;
         let r_hash = self.term_hash(rhs).ok_or(EgglogError::InvalidNode(rhs))?;
         let axiom = DeclaredEqAxiom { rule_id, lhs_hash: l_hash, rhs_hash: r_hash };
-        self.union_internal(alloc, lhs, rhs, ProofReason::Axiom { rule_id, lhs, rhs })?;
+        self.union_internal(lhs, rhs, ProofReason::Axiom { rule_id, lhs, rhs })?;
         Ok(axiom)
     }
 
-    fn union_internal<A: Allocator>(
+    fn union_internal(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         a: u32,
         b: u32,
         reason: ProofReason,
-    ) -> Result<bool, EgglogError> {
+    ) -> Result<bool, EgglogError> using alloc: Alloc<'_> {
         let ra = self.find(a).0;
         let rb = self.find(b).0;
         if ra == rb {
@@ -343,7 +337,7 @@ impl<'id> EGraph<'id> {
             let parent_node = self.use_node.as_slice()[c_idx];
             let next = self.use_next.as_slice()[c_idx];
             self.rebuild_worklist
-                .try_push(alloc, parent_node)
+                .try_push(parent_node)
                 .map_err(|_| EgglogError::AllocFailed)?;
             // Splice edge onto `ra`'s use list.
             let ra_head = self.use_head.as_slice()[ra_idx];
@@ -373,11 +367,7 @@ impl<'id> EGraph<'id> {
 
     /// Restores the congruence-closure invariant across all affected parent e-nodes up to
     /// `max_merges`.
-    pub fn rebuild<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        max_merges: u32,
-    ) -> Result<u32, EgglogError> {
+    pub fn rebuild(&mut self, max_merges: u32) -> Result<u32, EgglogError> using alloc: Alloc<'_> {
         let start_merges = self.merges;
         while !self.rebuild_worklist.is_empty() {
             if self.merges >= max_merges {
@@ -404,7 +394,6 @@ impl<'id> EGraph<'id> {
             if let Some(&existing) = self.hashcons.get(&canon) {
                 if self.find(existing) != self.find(node_id) {
                     self.union_internal(
-                        alloc,
                         existing,
                         node_id,
                         ProofReason::Congruence { lhs: existing, rhs: node_id },
@@ -412,7 +401,7 @@ impl<'id> EGraph<'id> {
                 }
             } else {
                 self.hashcons
-                    .try_insert(alloc, canon, node_id)
+                    .try_insert(canon, node_id)
                     .map_err(|_| EgglogError::AllocFailed)?;
             }
         }
@@ -421,12 +410,11 @@ impl<'id> EGraph<'id> {
 
     /// Extracts a self-contained, linear-time checkable [`EqualityProof`] witnessing `lhs == rhs`,
     /// or `Ok(None)` if `lhs` and `rhs` are not in the same e-class.
-    pub fn explain_eq<A: Allocator>(
+    pub fn explain_eq(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         lhs: u32,
         rhs: u32,
-    ) -> Result<Option<EqualityProof<'id>>, EgglogError> {
+    ) -> Result<Option<EqualityProof>, EgglogError> using alloc: Alloc<'_> {
         let total = self.nodes.len();
         if usize::try_from(lhs).unwrap_or(usize::MAX) >= total
             || usize::try_from(rhs).unwrap_or(usize::MAX) >= total
@@ -440,17 +428,17 @@ impl<'id> EGraph<'id> {
         // Export the term DAG prefix in topological order (since concrete node children always
         // have smaller IDs than their parents, `0..total` is already topologically sorted!).
         let mut terms = LinearGuard::new(
-            UnmanagedVec::<EqTermNode>::try_with_capacity_in(alloc, total)?,
-            |v| v.free(alloc),
+            CompactVec::<EqTermNode>::try_with_capacity(total)?,
+            |v| v.drop_with(alloc),
         );
         for node in self.nodes.as_slice() {
             terms
-                .try_push(alloc, EqTermNode { op: node.op, arity: node.arity, args: node.args })
+                .try_push(EqTermNode { op: node.op, arity: node.arity, args: node.args })
                 .map_err(|_| EgglogError::AllocFailed)?;
         }
 
-        let mut steps = LinearGuard::new(UnmanagedVec::<EqStep>::new(), |v| v.free(alloc));
-        let _root_step = self.emit_eq_path(alloc, lhs, rhs, 0, &mut steps)?;
+        let mut steps = LinearGuard::new(CompactVec::<EqStep>::new(), |v| v.drop_with(alloc));
+        let _root_step = self.emit_eq_path(lhs, rhs, 0, &mut steps)?;
 
         let digest = compute_eq_proof_digest(lhs, rhs, terms.as_slice(), steps.as_slice());
         Ok(Some(EqualityProof {
@@ -462,27 +450,27 @@ impl<'id> EGraph<'id> {
         }))
     }
 
-    fn emit_eq_path<A: Allocator>(
+    fn emit_eq_path(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         from: u32,
         to: u32,
         depth: usize,
-        steps: &mut LinearGuard<UnmanagedVec<'id, EqStep>, impl FnOnce(UnmanagedVec<'id, EqStep>)>,
-    ) -> Result<u32, EgglogError> {
+        steps: &mut LinearGuard<CompactVec<EqStep>, impl FnOnce(CompactVec<EqStep>)>,
+    ) -> Result<u32, EgglogError> using alloc: Alloc<'_> {
         if depth > MAX_EXPLAIN_DEPTH {
             return Err(EgglogError::ExplanationDepthExceeded);
         }
         if from == to {
             let idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
             steps
-                .try_push(alloc, EqStep::Refl { term: from })
+                .try_push(EqStep::Refl { term: from })
                 .map_err(|_| EgglogError::AllocFailed)?;
             return Ok(idx);
         }
 
         // Collect ancestor chains of `from` and `to` in the proof spanning tree to locate LCA.
-        let mut path_a = LinearGuard::new(UnmanagedVec::<(u32, ProofEdge)>::new(), |v| v.free(alloc));
+        let mut path_a =
+            LinearGuard::new(CompactVec::<(u32, ProofEdge)>::new(), |v| v.drop_with(alloc));
         let mut cur = from;
         let mut hops = 0usize;
         while let Some(edge) = self.proof_parent.as_slice()[usize::try_from(cur).unwrap_or(0)] {
@@ -490,14 +478,15 @@ impl<'id> EGraph<'id> {
                 return Err(EgglogError::ExplanationDepthExceeded);
             }
             path_a
-                .try_push(alloc, (cur, edge))
+                .try_push((cur, edge))
                 .map_err(|_| EgglogError::AllocFailed)?;
             cur = edge.parent;
             hops += 1;
         }
         let root_a = cur;
 
-        let mut path_b = LinearGuard::new(UnmanagedVec::<(u32, ProofEdge)>::new(), |v| v.free(alloc));
+        let mut path_b =
+            LinearGuard::new(CompactVec::<(u32, ProofEdge)>::new(), |v| v.drop_with(alloc));
         cur = to;
         hops = 0;
         while let Some(edge) = self.proof_parent.as_slice()[usize::try_from(cur).unwrap_or(0)] {
@@ -505,7 +494,7 @@ impl<'id> EGraph<'id> {
                 return Err(EgglogError::ExplanationDepthExceeded);
             }
             path_b
-                .try_push(alloc, (cur, edge))
+                .try_push((cur, edge))
                 .map_err(|_| EgglogError::AllocFailed)?;
             cur = edge.parent;
             hops += 1;
@@ -534,8 +523,8 @@ impl<'id> EGraph<'id> {
         let mut i = 0usize;
         while i < len_a {
             let (node, edge) = path_a.as_slice()[i];
-            let s = self.emit_single_edge(alloc, node, edge.parent, edge.reason, depth, steps)?;
-            acc_step = Some(Self::chain_trans(alloc, acc_step, s, steps)?);
+            let s = self.emit_single_edge(node, edge.parent, edge.reason, depth, steps)?;
+            acc_step = Some(Self::chain_trans(acc_step, s, steps)?);
             i += 1;
         }
 
@@ -543,8 +532,8 @@ impl<'id> EGraph<'id> {
         while j > 0 {
             j -= 1;
             let (node, edge) = path_b.as_slice()[j];
-            let s = self.emit_single_edge(alloc, edge.parent, node, edge.reason, depth, steps)?;
-            acc_step = Some(Self::chain_trans(alloc, acc_step, s, steps)?);
+            let s = self.emit_single_edge(edge.parent, node, edge.reason, depth, steps)?;
+            acc_step = Some(Self::chain_trans(acc_step, s, steps)?);
         }
 
         match acc_step {
@@ -552,34 +541,33 @@ impl<'id> EGraph<'id> {
             None => {
                 let idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
-                    .try_push(alloc, EqStep::Refl { term: from })
+                    .try_push(EqStep::Refl { term: from })
                     .map_err(|_| EgglogError::AllocFailed)?;
                 Ok(idx)
             }
         }
     }
 
-    fn emit_single_edge<A: Allocator>(
+    fn emit_single_edge(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         want_lhs: u32,
         want_rhs: u32,
         reason: ProofReason,
         depth: usize,
-        steps: &mut LinearGuard<UnmanagedVec<'id, EqStep>, impl FnOnce(UnmanagedVec<'id, EqStep>)>,
-    ) -> Result<u32, EgglogError> {
+        steps: &mut LinearGuard<CompactVec<EqStep>, impl FnOnce(CompactVec<EqStep>)>,
+    ) -> Result<u32, EgglogError> using alloc: Alloc<'_> {
         match reason {
             ProofReason::Axiom { rule_id, lhs, rhs } => {
                 let ax_step = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
-                    .try_push(alloc, EqStep::Axiom { rule_id, lhs, rhs })
+                    .try_push(EqStep::Axiom { rule_id, lhs, rhs })
                     .map_err(|_| EgglogError::AllocFailed)?;
                 if lhs == want_lhs && rhs == want_rhs {
                     Ok(ax_step)
                 } else {
                     let sym = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                     steps
-                        .try_push(alloc, EqStep::Sym { step: ax_step })
+                        .try_push(EqStep::Sym { step: ax_step })
                         .map_err(|_| EgglogError::AllocFailed)?;
                     Ok(sym)
                 }
@@ -594,13 +582,12 @@ impl<'id> EGraph<'id> {
                 let mut a = 0usize;
                 while a < arity {
                     arg_steps[a] =
-                        self.emit_eq_path(alloc, ln.args[a], rn.args[a], depth + 1, steps)?;
+                        self.emit_eq_path(ln.args[a], rn.args[a], depth + 1, steps)?;
                     a += 1;
                 }
                 let cong_step = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
                     .try_push(
-                        alloc,
                         EqStep::Cong {
                             lhs: actual_l,
                             rhs: actual_r,
@@ -614,18 +601,17 @@ impl<'id> EGraph<'id> {
         }
     }
 
-    fn chain_trans<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
+    fn chain_trans(
         acc: Option<u32>,
         next: u32,
-        steps: &mut LinearGuard<UnmanagedVec<'id, EqStep>, impl FnOnce(UnmanagedVec<'id, EqStep>)>,
-    ) -> Result<u32, EgglogError> {
+        steps: &mut LinearGuard<CompactVec<EqStep>, impl FnOnce(CompactVec<EqStep>)>,
+    ) -> Result<u32, EgglogError> using alloc: Alloc<'_> {
         match acc {
             None => Ok(next),
             Some(prev) => {
                 let idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
-                    .try_push(alloc, EqStep::Trans { left: prev, right: next })
+                    .try_push(EqStep::Trans { left: prev, right: next })
                     .map_err(|_| EgglogError::AllocFailed)?;
                 Ok(idx)
             }
@@ -634,23 +620,23 @@ impl<'id> EGraph<'id> {
 
     /// Frees all e-graph buffers back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.rebuild_worklist.free(alloc);
-        self.use_next.free(alloc);
-        self.use_node.free(alloc);
-        self.use_head.free(alloc);
-        self.hashcons.free(alloc);
-        self.proof_parent.free(alloc);
-        self.uf_parent.free(alloc);
-        self.nodes.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.rebuild_worklist.free();
+        self.use_next.free();
+        self.use_node.free();
+        self.use_head.free();
+        self.hashcons.free();
+        self.proof_parent.free();
+        self.uf_parent.free();
+        self.nodes.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EGraph<'id> {
+impl<'a> DropWith<Alloc<'a>> for EGraph {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -698,63 +684,63 @@ pub enum EgglogQuery {
 /// Fused Egglog engine combining [`EGraph`] congruence closure with a seminaive indexed
 /// hash-join Horn-clause evaluator (`O(|delta|)` per iteration, zero stored allocators).
 #[blaze::linear]
-pub struct EgglogEngine<'id> {
-    egraph: EGraph<'id>,
-    facts: UnmanagedVec<'id, Fact>,
-    derivs: UnmanagedVec<'id, FactDeriv>,
-    fact_map: UnmanagedMap<'id, Fact, u32, FixedState>,
+pub struct EgglogEngine {
+    egraph: EGraph,
+    facts: CompactVec<Fact>,
+    derivs: CompactVec<FactDeriv>,
+    fact_map: Map<Fact, u32>,
     /// Relation-level intrusive index: `rel -> head fact_id`.
-    rel_head: UnmanagedMap<'id, RelationId, u32, FixedState>,
-    rel_next: UnmanagedVec<'id, u32>,
+    rel_head: Map<RelationId, u32>,
+    rel_next: CompactVec<u32>,
     /// Column-level hash index: `(rel, col, val) -> head fact_id`.
-    col_head: UnmanagedMap<'id, (RelationId, u8, u32), u32, FixedState>,
-    col_next_0: UnmanagedVec<'id, u32>,
-    col_next_1: UnmanagedVec<'id, u32>,
-    col_next_2: UnmanagedVec<'id, u32>,
-    col_next_3: UnmanagedVec<'id, u32>,
+    col_head: Map<(RelationId, u8, u32), u32>,
+    col_next_0: CompactVec<u32>,
+    col_next_1: CompactVec<u32>,
+    col_next_2: CompactVec<u32>,
+    col_next_3: CompactVec<u32>,
     /// Horn-clause rules and e-graph equality-action rules.
-    rules: UnmanagedVec<'id, HornClause>,
-    eq_rules: UnmanagedVec<'id, EqUnionRule>,
+    rules: CompactVec<HornClause>,
+    eq_rules: CompactVec<EqUnionRule>,
     /// Newly inserted fact IDs waiting to drive the next seminaive iteration.
-    delta: UnmanagedVec<'id, u32>,
+    delta: CompactVec<u32>,
     /// Ground axioms emitted by `union_axiom` / `eq_rules` (passed to kernel verification).
-    axioms: UnmanagedVec<'id, DeclaredEqAxiom>,
+    axioms: CompactVec<DeclaredEqAxiom>,
 }
 
-impl<'id> EgglogEngine<'id> {
+impl EgglogEngine {
     /// Creates an empty engine with zero allocations.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             egraph: EGraph::new(),
-            facts: UnmanagedVec::new(),
-            derivs: UnmanagedVec::new(),
-            fact_map: UnmanagedMap::new(),
-            rel_head: UnmanagedMap::new(),
-            rel_next: UnmanagedVec::new(),
-            col_head: UnmanagedMap::new(),
-            col_next_0: UnmanagedVec::new(),
-            col_next_1: UnmanagedVec::new(),
-            col_next_2: UnmanagedVec::new(),
-            col_next_3: UnmanagedVec::new(),
-            rules: UnmanagedVec::new(),
-            eq_rules: UnmanagedVec::new(),
-            delta: UnmanagedVec::new(),
-            axioms: UnmanagedVec::new(),
+            facts: CompactVec::new(),
+            derivs: CompactVec::new(),
+            fact_map: Map::new(),
+            rel_head: Map::new(),
+            rel_next: CompactVec::new(),
+            col_head: Map::new(),
+            col_next_0: CompactVec::new(),
+            col_next_1: CompactVec::new(),
+            col_next_2: CompactVec::new(),
+            col_next_3: CompactVec::new(),
+            rules: CompactVec::new(),
+            eq_rules: CompactVec::new(),
+            delta: CompactVec::new(),
+            axioms: CompactVec::new(),
         }
     }
 
     /// Mutable access to the fused [`EGraph`].
     #[inline]
-    pub fn egraph_mut(&mut self) -> &mut EGraph<'id> {
+    pub fn egraph_mut(&mut self) -> &mut EGraph {
         &mut self.egraph
     }
 
     /// Read-only access to the fused [`EGraph`].
     #[inline]
     #[must_use]
-    pub fn egraph(&self) -> &EGraph<'id> {
+    pub fn egraph(&self) -> &EGraph {
         &self.egraph
     }
 
@@ -794,77 +780,69 @@ impl<'id> EgglogEngine<'id> {
     }
 
     /// Registers a Horn-clause inference rule.
-    pub fn add_rule<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        rule: HornClause,
-    ) -> Result<(), EgglogError> {
+    pub fn add_rule(&mut self, rule: HornClause) -> Result<(), EgglogError> using alloc: Alloc<'_> {
         self.rules
-            .try_push(alloc, rule)
+            .try_push(rule)
             .map_err(|_| EgglogError::AllocFailed)
     }
 
     /// Registers an equality-action rule that unions e-graph nodes upon Horn-body match.
-    pub fn add_eq_rule<A: Allocator>(
+    pub fn add_eq_rule(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         rule: EqUnionRule,
-    ) -> Result<(), EgglogError> {
+    ) -> Result<(), EgglogError> using alloc: Alloc<'_> {
         self.eq_rules
-            .try_push(alloc, rule)
+            .try_push(rule)
             .map_err(|_| EgglogError::AllocFailed)
     }
 
     /// Adds a ground e-graph equality axiom directly and records it for kernel verification.
-    pub fn add_eq_axiom<A: Allocator>(
+    pub fn add_eq_axiom(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         lhs: u32,
         rhs: u32,
         rule_id: RuleId,
-    ) -> Result<DeclaredEqAxiom, EgglogError> {
-        let ax = self.egraph.union_axiom(alloc, lhs, rhs, rule_id)?;
+    ) -> Result<DeclaredEqAxiom, EgglogError> using alloc: Alloc<'_> {
+        let ax = self.egraph.union_axiom(lhs, rhs, rule_id)?;
         self.axioms
-            .try_push(alloc, ax)
+            .try_push(ax)
             .map_err(|_| EgglogError::AllocFailed)?;
         Ok(ax)
     }
 
     /// Inserts a trusted EDB base fact (deduplicated in `O(1)`).
-    pub fn add_base_fact<A: Allocator>(
+    pub fn add_base_fact(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         fact: Fact,
-    ) -> Result<bool, EgglogError> {
-        self.insert_fact(alloc, fact, FactDeriv::Base)
+    ) -> Result<bool, EgglogError> using alloc: Alloc<'_> {
+        self.insert_fact(fact, FactDeriv::Base)
     }
 
-    fn insert_fact<A: Allocator>(
+    fn insert_fact(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         fact: Fact,
         deriv: FactDeriv,
-    ) -> Result<bool, EgglogError> {
+    ) -> Result<bool, EgglogError> using alloc: Alloc<'_> {
         if self.fact_map.contains_key(&fact) {
             return Ok(false);
         }
         let id = u32::try_from(self.facts.len()).map_err(|_| EgglogError::AllocFailed)?;
         self.facts
-            .try_push(alloc, fact)
+            .try_push(fact)
             .map_err(|_| EgglogError::AllocFailed)?;
         self.derivs
-            .try_push(alloc, deriv)
+            .try_push(deriv)
             .map_err(|_| EgglogError::AllocFailed)?;
         self.fact_map
-            .try_insert(alloc, fact, id)
+            .try_insert(fact, id)
             .map_err(|_| EgglogError::AllocFailed)?;
 
         let prev_rel = self.rel_head.get(&fact.rel).copied().unwrap_or(SENTINEL);
         self.rel_next
-            .try_push(alloc, prev_rel)
+            .try_push(prev_rel)
             .map_err(|_| EgglogError::AllocFailed)?;
         self.rel_head
-            .try_insert(alloc, fact.rel, id)
+            .try_insert(fact.rel, id)
             .map_err(|_| EgglogError::AllocFailed)?;
 
         // Update column hash indices for all active columns (`0..arity`).
@@ -876,17 +854,17 @@ impl<'id> EgglogEngine<'id> {
             let key = (fact.rel, c_u8, fact.args[c]);
             nexts[c] = self.col_head.get(&key).copied().unwrap_or(SENTINEL);
             self.col_head
-                .try_insert(alloc, key, id)
+                .try_insert(key, id)
                 .map_err(|_| EgglogError::AllocFailed)?;
             c += 1;
         }
-        self.col_next_0.try_push(alloc, nexts[0]).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_1.try_push(alloc, nexts[1]).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_2.try_push(alloc, nexts[2]).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_3.try_push(alloc, nexts[3]).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_0.try_push(nexts[0]).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_1.try_push(nexts[1]).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_2.try_push(nexts[2]).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_3.try_push(nexts[3]).map_err(|_| EgglogError::AllocFailed)?;
 
         self.delta
-            .try_push(alloc, id)
+            .try_push(id)
             .map_err(|_| EgglogError::AllocFailed)?;
         Ok(true)
     }
@@ -905,17 +883,16 @@ impl<'id> EgglogEngine<'id> {
     ///
     /// Each iteration joins ONLY the new `delta` facts against indexed columns (`O(|delta|)`),
     /// fires any matched equality-action rules into [`EGraph`], and rebuilds congruence closure.
-    pub fn saturate<A: Allocator>(
+    pub fn saturate(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         budget: FuelBudget,
-    ) -> Result<SaturationStats, EgglogError> {
+    ) -> Result<SaturationStats, EgglogError> using alloc: Alloc<'_> {
         let initial_facts = u32::try_from(self.facts.len()).unwrap_or(u32::MAX);
         let mut iterations = 0u32;
         let mut join_steps = 0u64;
 
         // First rebuild any eagerly added e-graph unions.
-        let _ = self.egraph.rebuild(alloc, budget.max_merges)?;
+        let _ = self.egraph.rebuild(budget.max_merges)?;
 
         while !self.delta.is_empty() {
             if iterations >= budget.max_iterations {
@@ -930,40 +907,37 @@ impl<'id> EgglogEngine<'id> {
 
             // Snapshot current delta and index it by RelationId in O(|delta|).
             let delta_count = self.delta.len();
-            let mut cur_delta = LinearGuard::new(
-                UnmanagedVec::<u32>::try_with_capacity_in(alloc, delta_count)?,
-                |v| v.free(alloc),
+            let cur_delta = LinearGuard::new(
+                CompactVec::try_from_slice(self.delta.as_slice())?,
+                |v| v.drop_with(alloc),
             );
-            cur_delta
-                .try_extend_from_slice(alloc, self.delta.as_slice())
-                .map_err(|_| EgglogError::AllocFailed)?;
             self.delta.clear();
 
             let delta_min_id = cur_delta.as_slice()[0];
 
             let mut delta_rel_head =
-                LinearGuard::new(UnmanagedMap::<RelationId, u32, FixedState>::new(), |m| m.free(alloc));
+                LinearGuard::new(Map::<RelationId, u32>::new(), |m| m.drop_with(alloc));
             let mut delta_rel_next = LinearGuard::new(
-                UnmanagedVec::<u32>::try_with_capacity_in(alloc, delta_count)?,
-                |v| v.free(alloc),
+                CompactVec::<u32>::try_with_capacity(delta_count)?,
+                |v| v.drop_with(alloc),
             );
             for (pos, &fid) in cur_delta.as_slice().iter().enumerate() {
                 let rel = self.facts.as_slice()[usize::try_from(fid).unwrap_or(0)].rel;
                 let prev = delta_rel_head.get(&rel).copied().unwrap_or(SENTINEL);
                 delta_rel_next
-                    .try_push(alloc, prev)
+                    .try_push(prev)
                     .map_err(|_| EgglogError::AllocFailed)?;
                 let pos_u32 = u32::try_from(pos).map_err(|_| EgglogError::AllocFailed)?;
                 delta_rel_head
-                    .try_insert(alloc, rel, pos_u32)
+                    .try_insert(rel, pos_u32)
                     .map_err(|_| EgglogError::AllocFailed)?;
             }
 
             // Collect newly derived facts & equality merges before mutating indices.
             let mut pending_facts =
-                LinearGuard::new(UnmanagedVec::<(Fact, FactDeriv)>::new(), |v| v.free(alloc));
+                LinearGuard::new(CompactVec::<(Fact, FactDeriv)>::new(), |v| v.drop_with(alloc));
             let mut pending_eqs =
-                LinearGuard::new(UnmanagedVec::<(u32, u32, RuleId)>::new(), |v| v.free(alloc));
+                LinearGuard::new(CompactVec::<(u32, u32, RuleId)>::new(), |v| v.drop_with(alloc));
 
             // 1. Evaluate Horn clauses semi-naively over `delta_rel_head`.
             for &clause in self.rules.as_slice() {
@@ -988,7 +962,6 @@ impl<'id> EgglogEngine<'id> {
                         let cfg = JoinCfg { delta_pos: d_pos, delta_min_id, budget };
 
                         self.eval_body_rest(
-                            alloc,
                             &clause,
                             &cfg,
                             0,
@@ -1022,7 +995,6 @@ impl<'id> EgglogEngine<'id> {
                         }
                         let cfg = JoinCfg { delta_pos: d_pos, delta_min_id, budget };
                         self.eval_eq_body_rest(
-                            alloc,
                             &eq_rule,
                             &cfg,
                             0,
@@ -1045,19 +1017,19 @@ impl<'id> EgglogEngine<'id> {
                         join_steps,
                     });
                 }
-                let _ = self.insert_fact(alloc, fact, deriv)?;
+                let _ = self.insert_fact(fact, deriv)?;
             }
 
             // Commit derived equalities into EGraph and run congruence closure rebuild.
             for &(lhs, rhs, rule_id) in pending_eqs.as_slice() {
                 if self.egraph.term_hash(lhs).is_some() && self.egraph.term_hash(rhs).is_some() {
-                    let ax = self.egraph.union_axiom(alloc, lhs, rhs, rule_id)?;
+                    let ax = self.egraph.union_axiom(lhs, rhs, rule_id)?;
                     self.axioms
-                        .try_push(alloc, ax)
+                        .try_push(ax)
                         .map_err(|_| EgglogError::AllocFailed)?;
                 }
             }
-            let _ = self.egraph.rebuild(alloc, budget.max_merges)?;
+            let _ = self.egraph.rebuild(budget.max_merges)?;
         }
 
         let facts_total = u32::try_from(self.facts.len()).unwrap_or(u32::MAX);
@@ -1070,9 +1042,8 @@ impl<'id> EgglogEngine<'id> {
         })
     }
 
-    fn eval_body_rest<A: Allocator>(
+    fn eval_body_rest(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         clause: &HornClause,
         cfg: &JoinCfg,
         atom_idx: usize,
@@ -1080,10 +1051,10 @@ impl<'id> EgglogEngine<'id> {
         premises: &mut [u32; MAX_BODY_ATOMS],
         join_steps: &mut u64,
         out: &mut LinearGuard<
-            UnmanagedVec<'id, (Fact, FactDeriv)>,
-            impl FnOnce(UnmanagedVec<'id, (Fact, FactDeriv)>),
+            CompactVec<(Fact, FactDeriv)>,
+            impl FnOnce(CompactVec<(Fact, FactDeriv)>),
         >,
-    ) -> Result<(), EgglogError> {
+    ) -> Result<(), EgglogError> using alloc: Alloc<'_> {
         let body_n = usize::from(clause.body_len).min(MAX_BODY_ATOMS);
         if atom_idx == body_n {
             // Check inequality guards `neq`.
@@ -1103,7 +1074,6 @@ impl<'id> EgglogEngine<'id> {
                 && !self.fact_map.contains_key(&head_fact)
             {
                 out.try_push(
-                    alloc,
                     (
                         head_fact,
                         FactDeriv::Derived {
@@ -1120,7 +1090,6 @@ impl<'id> EgglogEngine<'id> {
 
         if atom_idx == cfg.delta_pos {
             return self.eval_body_rest(
-                alloc,
                 clause,
                 cfg,
                 atom_idx + 1,
@@ -1159,7 +1128,6 @@ impl<'id> EgglogEngine<'id> {
             if unify_atom(&atom, &fact, &mut next_env) {
                 premises[atom_idx] = fid;
                 self.eval_body_rest(
-                    alloc,
                     clause,
                     cfg,
                     atom_idx + 1,
@@ -1173,19 +1141,18 @@ impl<'id> EgglogEngine<'id> {
         Ok(())
     }
 
-    fn eval_eq_body_rest<A: Allocator>(
+    fn eval_eq_body_rest(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         rule: &EqUnionRule,
         cfg: &JoinCfg,
         atom_idx: usize,
         env: &[Option<u32>; MAX_RULE_VARS],
         join_steps: &mut u64,
         out: &mut LinearGuard<
-            UnmanagedVec<'id, (u32, u32, RuleId)>,
-            impl FnOnce(UnmanagedVec<'id, (u32, u32, RuleId)>),
+            CompactVec<(u32, u32, RuleId)>,
+            impl FnOnce(CompactVec<(u32, u32, RuleId)>),
         >,
-    ) -> Result<(), EgglogError> {
+    ) -> Result<(), EgglogError> using alloc: Alloc<'_> {
         let body_n = usize::from(rule.body_len).min(MAX_BODY_ATOMS);
         if atom_idx == body_n {
             if let (Some(l), Some(r)) = (
@@ -1193,14 +1160,13 @@ impl<'id> EgglogEngine<'id> {
                 env.get(usize::from(rule.rhs_var)).and_then(|v| *v),
             ) && !self.egraph.are_equal(l, r)
             {
-                out.try_push(alloc, (l, r, rule.id))
+                out.try_push((l, r, rule.id))
                     .map_err(|_| EgglogError::AllocFailed)?;
             }
             return Ok(());
         }
         if atom_idx == cfg.delta_pos {
             return self.eval_eq_body_rest(
-                alloc,
                 rule,
                 cfg,
                 atom_idx + 1,
@@ -1234,7 +1200,6 @@ impl<'id> EgglogEngine<'id> {
             let mut next_env = *env;
             if unify_atom(&atom, &fact, &mut next_env) {
                 self.eval_eq_body_rest(
-                    alloc,
                     rule,
                     cfg,
                     atom_idx + 1,
@@ -1278,21 +1243,19 @@ impl<'id> EgglogEngine<'id> {
 
     /// Extracts a self-contained, topologically ordered [`ProofTree`] for `target` using an
     /// iterative post-order DFS (zero recursion, DAG-deduplicated).
-    pub fn extract_proof<A: Allocator>(
+    pub fn extract_proof(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         target: Fact,
-    ) -> Result<Option<ProofTree<'id>>, EgglogError> {
+    ) -> Result<Option<ProofTree>, EgglogError> using alloc: Alloc<'_> {
         let Some(&root_fid) = self.fact_map.get(&target) else {
             return Ok(None);
         };
 
-        let mut steps = LinearGuard::new(UnmanagedVec::<ProofStep>::new(), |v| v.free(alloc));
-        let mut emitted =
-            LinearGuard::new(UnmanagedMap::<u32, u32, FixedState>::new(), |m| m.free(alloc));
-        let mut stack = LinearGuard::new(UnmanagedVec::<(u32, bool)>::new(), |v| v.free(alloc));
+        let mut steps = LinearGuard::new(CompactVec::<ProofStep>::new(), |v| v.drop_with(alloc));
+        let mut emitted = LinearGuard::new(Map::<u32, u32>::new(), |m| m.drop_with(alloc));
+        let mut stack = LinearGuard::new(CompactVec::<(u32, bool)>::new(), |v| v.drop_with(alloc));
         stack
-            .try_push(alloc, (root_fid, false))
+            .try_push((root_fid, false))
             .map_err(|_| EgglogError::AllocFailed)?;
 
         while let Some((fid, expanded)) = stack.pop() {
@@ -1303,7 +1266,7 @@ impl<'id> EgglogEngine<'id> {
             let deriv = self.derivs.as_slice()[f_idx];
             if !expanded {
                 stack
-                    .try_push(alloc, (fid, true))
+                    .try_push((fid, true))
                     .map_err(|_| EgglogError::AllocFailed)?;
                 if let FactDeriv::Derived { premise_len, premises, .. } = deriv {
                     let n = usize::from(premise_len).min(MAX_BODY_ATOMS);
@@ -1313,7 +1276,7 @@ impl<'id> EgglogEngine<'id> {
                         let p = premises[i];
                         if !emitted.contains_key(&p) {
                             stack
-                                .try_push(alloc, (p, false))
+                                .try_push((p, false))
                                 .map_err(|_| EgglogError::AllocFailed)?;
                         }
                     }
@@ -1338,10 +1301,10 @@ impl<'id> EgglogEngine<'id> {
                 };
                 let step_idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
-                    .try_push(alloc, ProofStep { fact, derivation: step_deriv })
+                    .try_push(ProofStep { fact, derivation: step_deriv })
                     .map_err(|_| EgglogError::AllocFailed)?;
                 emitted
-                    .try_insert(alloc, fid, step_idx)
+                    .try_insert(fid, step_idx)
                     .map_err(|_| EgglogError::AllocFailed)?;
             }
         }
@@ -1356,48 +1319,47 @@ impl<'id> EgglogEngine<'id> {
 
     /// Frees all engine buffers back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.axioms.free(alloc);
-        self.delta.free(alloc);
-        self.eq_rules.free(alloc);
-        self.rules.free(alloc);
-        self.col_next_3.free(alloc);
-        self.col_next_2.free(alloc);
-        self.col_next_1.free(alloc);
-        self.col_next_0.free(alloc);
-        self.col_head.free(alloc);
-        self.rel_next.free(alloc);
-        self.rel_head.free(alloc);
-        self.fact_map.free(alloc);
-        self.derivs.free(alloc);
-        self.facts.free(alloc);
-        self.egraph.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.axioms.free();
+        self.delta.free();
+        self.eq_rules.free();
+        self.rules.free();
+        self.col_next_3.free();
+        self.col_next_2.free();
+        self.col_next_1.free();
+        self.col_next_0.free();
+        self.col_head.free();
+        self.rel_next.free();
+        self.rel_head.free();
+        self.fact_map.free();
+        self.derivs.free();
+        self.facts.free();
+        self.egraph.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EgglogEngine<'id> {
+impl<'a> DropWith<Alloc<'a>> for EgglogEngine {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
-impl<'id> ProofProducer<'id> for EgglogEngine<'id> {
+impl ProofProducer for EgglogEngine {
     type Query = EgglogQuery;
     type Error = EgglogError;
 
-    fn produce<A: Allocator>(
+    fn produce(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         query: &Self::Query,
-    ) -> Result<KernelProof<'id>, Self::Error> {
+    ) -> Result<KernelProof, Self::Error> using alloc: Alloc<'_> {
         match *query {
-            EgglogQuery::Fact(fact) => match self.extract_proof(alloc, fact)? {
+            EgglogQuery::Fact(fact) => match self.extract_proof(fact)? {
                 Some(tree) => Ok(KernelProof::Derivation(tree)),
                 None => Err(EgglogError::NotProvable),
             },
-            EgglogQuery::Equality { lhs, rhs } => match self.egraph.explain_eq(alloc, lhs, rhs)? {
+            EgglogQuery::Equality { lhs, rhs } => match self.egraph.explain_eq(lhs, rhs)? {
                 Some(eq_proof) => Ok(KernelProof::Equality(eq_proof)),
                 None => Err(EgglogError::NotProvable),
             },

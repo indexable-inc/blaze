@@ -27,9 +27,10 @@
 
 use core::fmt;
 
-use blaze_format_core::{FormatError, Own, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
+use blaze_format_core::{FormatError, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
 use crate::grammar::{MacroType, Request};
 use crate::place::{Place, PlaceError, RelPath, Root};
@@ -327,9 +328,10 @@ impl UnitKey {
     /// `__blaze_c_<16 hex digits of the key>_<name>`. Equal for the rendering and the compile
     /// side, which both compute it from the key; `__` begins a name C reserves, so no header's
     /// own symbol is one.
-    pub fn symbol(&self, name: &str, out: &mut AString<'_>) {
+    pub fn symbol(&self, name: &str, out: &mut String) using alloc: Alloc<'_> {
         out.push_str("__blaze_c_");
-        blaze_hex::encode_append(&self.0.0[..SYMBOL_KEY_BYTES], out);
+        let mut hex = [0; 2 * SYMBOL_KEY_BYTES];
+        out.push_str(blaze_hex::encode_into(&self.0.0[..SYMBOL_KEY_BYTES], &mut hex).expect("two digits per byte"));
         out.push('_');
         out.push_str(name);
     }
@@ -391,59 +393,83 @@ pub enum ReadsError {
 
 /// The reads of an import while it runs: in the order asked, possibly with repeats.
 pub(crate) struct ReadsBuilder<'a> {
-    text: AVec<'a, u8>,
-    entries: AVec<'a, Entry>,
+    text: Vec<u8>,
+    entries: Vec<Entry>,
     alloc: Alloc<'a>,
+}
+
+impl Drop for ReadsBuilder<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.text.clear_and_free();
+            self.entries.clear_and_free();
+        }
+    }
 }
 
 impl<'a> ReadsBuilder<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> ReadsBuilder<'a> {
-        ReadsBuilder { text: Vec::new_in(alloc), entries: Vec::new_in(alloc), alloc }
+        ReadsBuilder { text: Vec::new(), entries: Vec::new(), alloc }
     }
 
     pub(crate) fn push(&mut self, place: Place<'_>, bytes: Option<&[u8]>) -> Result<(), ReadsError> {
-        let start = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
-        self.text.extend_from_slice(place.path.as_str().as_bytes());
-        let end = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
-        narrow(self.entries.len()).ok_or(ReadsError::TooMany)?;
-        self.entries.push(Entry { root: place.root, start, end, digest: bytes.map(crate::model::content_digest) });
-        Ok(())
+        with alloc = self.alloc {
+            let start = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
+            self.text.extend_from_slice(place.path.as_str().as_bytes());
+            let end = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
+            narrow(self.entries.len()).ok_or(ReadsError::TooMany)?;
+            self.entries.push(Entry { root: place.root, start, end, digest: bytes.map(crate::model::content_digest) });
+            Ok(())
+        }
     }
 
     /// The read list: sorted by place, one entry a place, refused when a place was answered two
     /// ways.
     pub(crate) fn seal(mut self) -> Result<ReadList<'a>, ReadsError> {
-        let text = &self.text;
-        let path = |e: &Entry| &text[at(e.start)..at(e.end)];
-        self.entries.sort_unstable_by(|x, y| (x.root, path(x)).cmp(&(y.root, path(y))));
-        let mut kept: AVec<'a, Entry> = Vec::new_in(self.alloc);
-        for entry in self.entries.iter() {
-            match kept.last() {
-                Some(last) if last.root == entry.root && path(last) == path(entry) => {
-                    if last.digest != entry.digest {
-                        let entry = narrow(kept.len() - 1).ok_or(ReadsError::TooMany)?;
-                        return Err(ReadsError::Changed { entry });
+        with alloc = self.alloc {
+            let text = &self.text;
+            let path = |e: &Entry| &text[at(e.start)..at(e.end)];
+            self.entries.sort_unstable_by(|x, y| (x.root, path(x)).cmp(&(y.root, path(y))));
+            let mut list = ReadList { text: Vec::new(), entries: Vec::new(), alloc: self.alloc };
+            let kept = &mut list.entries;
+            for entry in self.entries.iter() {
+                match kept.last() {
+                    Some(last) if last.root == entry.root && path(last) == path(entry) => {
+                        if last.digest != entry.digest {
+                            let entry = narrow(kept.len() - 1).ok_or(ReadsError::TooMany)?;
+                            return Err(ReadsError::Changed { entry });
+                        }
                     }
+                    None | Some(_) => kept.push(*entry),
                 }
-                _ => kept.push(*entry),
             }
+            // The text of the kept entries alone, in their order, so equal lists are equal bytes.
+            let packed = &mut list.text;
+            for entry in kept.iter_mut() {
+                let start = narrow(packed.len()).ok_or(ReadsError::TooMany)?;
+                packed.extend_from_slice(&self.text[at(entry.start)..at(entry.end)]);
+                entry.start = start;
+                entry.end = narrow(packed.len()).ok_or(ReadsError::TooMany)?;
+            }
+            Ok(list)
         }
-        // The text of the kept entries alone, in their order, so equal lists are equal bytes.
-        let mut packed: AVec<'a, u8> = Vec::new_in(self.alloc);
-        for entry in kept.iter_mut() {
-            let start = narrow(packed.len()).ok_or(ReadsError::TooMany)?;
-            packed.extend_from_slice(&self.text[at(entry.start)..at(entry.end)]);
-            entry.start = start;
-            entry.end = narrow(packed.len()).ok_or(ReadsError::TooMany)?;
-        }
-        Ok(ReadList { text: packed, entries: kept })
     }
 }
 
 /// An import's read list: sorted by place, one entry a place (see the module's text).
 pub struct ReadList<'a> {
-    text: AVec<'a, u8>,
-    entries: AVec<'a, Entry>,
+    alloc: Alloc<'a>,
+    text: Vec<u8>,
+    entries: Vec<Entry>,
+}
+
+impl Drop for ReadList<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.text.clear_and_free();
+            self.entries.clear_and_free();
+        }
+    }
 }
 
 impl<'a> ReadList<'a> {
@@ -478,10 +504,10 @@ impl<'a> ReadList<'a> {
     }
 
     /// The list as a record (equal lists, equal bytes), read back by [`ReadsView::open`].
-    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, u8> {
-        let mut out = Writer::new(WriterOpts { schema: reads_schema(), alloc: Own(alloc), capacity: None });
-        let rows: AVec<'_, ReadRow> = {
-            let mut rows = Vec::with_capacity_in(self.entries.len(), alloc);
+    pub fn encode<'b>(&self) -> crate::RecordBytes<'b> using alloc: Alloc<'b> {
+        let mut out = Writer::new(WriterOpts { schema: reads_schema(), alloc: crate::RecordIn(alloc), capacity: None });
+        let rows = {
+            let mut rows = crate::scoped(Vec::<ReadRow>::with_capacity(self.entries.len()));
             for e in self.entries.iter() {
                 rows.push(ReadRow {
                     digest: e.digest.unwrap_or_default(),

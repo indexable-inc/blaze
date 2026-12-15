@@ -18,7 +18,9 @@ use core::fmt;
 use alloc::{format, string::String as StdString, vec::Vec as StdVec};
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, Erased};
+use blaze_own::cap::String;
+use blaze_own::testing::{Counting, TestHeap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::canon::{CanonPlant, encode};
@@ -116,7 +118,7 @@ fn toks(text: &'static str) -> StdVec<Tok<'static>> {
 
 fn request(text: &'static str) -> Request<'static> {
     let toks = toks(text);
-    match parse(&toks, offset(text.len()), heap()) {
+    match (with alloc = heap() { parse(&toks, offset(text.len())) }) {
         Ok(request) => request,
         Err(e) => panic!("{text}: {e:?}"),
     }
@@ -124,7 +126,7 @@ fn request(text: &'static str) -> Request<'static> {
 
 fn parse_error(text: &'static str) -> GrammarError {
     let toks = toks(text);
-    match parse(&toks, offset(text.len()), heap()) {
+    match (with alloc = heap() { parse(&toks, offset(text.len())) }) {
         Ok(_) => panic!("{text} parsed"),
         Err(e) => e,
     }
@@ -257,8 +259,8 @@ fn record(b: &mut DeclsBuilder<'_>, name: &str, body: RecordBody<'_>) -> Result<
     b.ty(CType::Record { record: rec, quals: Quals::NONE })
 }
 
-fn encoded(b: &DeclsBuilder<'_>) -> AVec<'static, u8> {
-    encode(b, heap(), NoPlant).expect("the model encodes")
+fn encoded(b: &DeclsBuilder<'_>) -> crate::RecordBytes<'static> {
+    with alloc = heap() { encode(b, NoPlant) }.expect("the model encodes")
 }
 
 /// The rendering of `b` for `args`, with no unit.
@@ -270,7 +272,7 @@ fn rendered(b: &DeclsBuilder<'_>, args: &'static str) -> (StdString, StdVec<crat
 fn rendered_in(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> (StdString, StdVec<crate::finding::Finding>) {
     let record = encoded(b);
     let request = request(args);
-    let out = render(&record, &request, unit, heap()).expect("the record renders");
+    let out = with alloc = heap() { render(&record, &request, unit) }.expect("the record renders");
     (out.rust.as_str().into(), out.findings.iter().copied().collect())
 }
 
@@ -359,7 +361,7 @@ fn one_order(tape: &Tape, plant: impl Planted<CanonPlant>) -> Result<(), Broken<
     let mut order = canonical.clone();
     tape.shuffle(&mut order, "order");
     let fresh = tape.coin("fresh");
-    let bytes = encode(&build_in(&order, fresh), heap(), plant).map_err(|e| Broken::Harness(format!("{e:?}")))?;
+    let bytes = with alloc = heap() { encode(&build_in(&order, fresh), plant) }.map_err(|e| Broken::Harness(format!("{e:?}")))?;
     if bytes[..] != reference[..] {
         return Err(Broken::Oracle(CanonBroken::Differs { order, fresh }));
     }
@@ -703,7 +705,7 @@ fn named_causes(b: &DeclsBuilder<'_>, findings: &[crate::finding::Finding]) -> C
 fn render_error(b: &DeclsBuilder<'_>, args: &'static str, unit: Option<UnitKey>) -> RenderError {
     let record = encoded(b);
     let request = request(args);
-    match render(&record, &request, unit, heap()) {
+    match (with alloc = heap() { render(&record, &request, unit) }) {
         Ok(out) => panic!("{args} rendered:\n{}", out.rust.as_str()),
         Err(e) => e,
     }
@@ -814,7 +816,7 @@ fn a_forward_declaration_and_its_body_are_one_row() {
     // Two bodies, or a declaration of another linkage: two declarations, refused by name.
     for (linkage, body_twice) in [(Linkage::Inline, true), (Linkage::External, false)] {
         let b = build(true, linkage, body_twice);
-        let e = encode(&b, heap(), NoPlant).map(|_| ()).unwrap_err();
+        let e = with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()).unwrap_err();
         assert!(matches!(e, ModelError::Redeclared { .. }), "{linkage:?} {body_twice}: {e:?}");
     }
 }
@@ -1182,8 +1184,8 @@ fn bodies_and_macro_fns_key_the_unit_and_the_rendering_never_the_record() {
     let owt = r#"mod m; header "a.h"; macro_fn A(p: *mut *const c_char) -> c_long; macro_fn B(x: c_int);"#;
     assert_eq!(unit(&request(two), site), unit(&request(owt), site));
     // The symbol is the key's: golden for a fixed key.
-    let mut symbol = blaze_own::String::new_in(heap());
-    test_unit().symbol("PyArray_NDIM", &mut symbol);
+    let mut symbol = with alloc = heap() { crate::scoped(String::new()) };
+    with alloc = heap() { test_unit().symbol("PyArray_NDIM", &mut symbol); }
     assert_eq!(symbol.as_str(), "__blaze_c_0102030405060708_PyArray_NDIM");
 }
 
@@ -1232,7 +1234,7 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     let got: StdVec<(Root, &str, bool)> = list.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
     assert_eq!(got, [(Root::Package, "a.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
     // Its record reads back equal, and says which read today's files change.
-    let bytes = list.encode(heap());
+    let bytes = with alloc = heap() { list.encode() };
     let view = ReadsView::open(&bytes).unwrap();
     assert_eq!(view.len(), 3);
     for (a, b) in view.iter().zip(list.iter()) {
@@ -1260,10 +1262,13 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
 
 #[test]
 fn a_file_that_changes_during_an_import_is_refused() {
-    let mut reads = ReadsBuilder::new(heap());
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let mut reads = ReadsBuilder::new(erased.handle());
     reads.push(place(Root::Package, "a.h"), Some(b"int a;")).unwrap();
     reads.push(place(Root::Package, "a.h"), None).unwrap();
     assert!(matches!(reads.seal(), Err(ReadsError::Changed { entry: 0 })));
+    counting.assert_empty();
 }
 
 // ------------------------------------------------------------------- the import
@@ -1288,48 +1293,55 @@ const INCLUDES: [ModelInclude<'static>; 1] = [ModelInclude { name: "stddef.h", a
 
 #[test]
 fn an_import_reads_renders_and_keys_by_its_reads() {
-    let request = request(r#"mod rocksdb; header "rocksdb/c.h"; include "vendor"; link "rocksdb";"#);
-    let run = |files: StdVec<(Root, &'static str, &'static [u8])>| {
-        let front = ModelFrontEnd::new(&INCLUDES, rocksdb, heap());
-        let opts = ImportOpts {
-            front,
-            request: &request,
-            target: TARGET,
-            dialect: CDialect::Gnu17,
-            toolchain: ContentId([1; 32]),
-            now: 0,
-            alloc: heap(),
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let text = r#"mod rocksdb; header "rocksdb/c.h"; include "vendor"; link "rocksdb";"#;
+        let request = parse(&toks(text), offset(text.len())).unwrap();
+        let run = |files: StdVec<(Root, &'static str, &'static [u8])>| {
+            let front = ModelFrontEnd::new(&INCLUDES, rocksdb, alloc);
+            let opts = ImportOpts {
+                front,
+                request: &request,
+                target: TARGET,
+                dialect: CDialect::Gnu17,
+                toolchain: ContentId([1; 32]),
+                now: 0,
+                alloc,
+            };
+            import(opts, &mut MapFiles { files, clock: 0 }, 1000)
         };
-        import(opts, &mut MapFiles { files, clock: 0 }, 1000)
-    };
-    let files = || StdVec::from([(Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]), (Root::Shelf, "stddef.h", &b"/* stddef */"[..])]);
-    let done = run(files()).expect("the import runs");
-    assert_has(done.rust.as_str(), "pub unsafe fn rocksdb_open(");
-    assert!(done.findings.is_empty());
-    // The read list: the root header, the miss in `vendor`, the shelf's header.
-    let reads: StdVec<(Root, &str, bool)> = done.imported.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
-    assert_eq!(reads, [(Root::Package, "rocksdb/c.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
-    // The same files: the same key and record. Another header text, or the miss filled: another key.
-    let again = run(files()).unwrap();
-    assert_eq!(again.imported.key, done.imported.key);
-    assert_eq!(&again.imported.record[..], &done.imported.record[..]);
-    let mut changed = files();
-    changed[1].2 = &b"/* stddef, edited */"[..];
-    assert_ne!(run(changed).unwrap().imported.key, done.imported.key);
-    let mut shadowed = files();
-    shadowed.push((Root::Package, "vendor/stddef.h", &b"/* vendored */"[..]));
-    assert_ne!(run(shadowed).unwrap().imported.key, done.imported.key);
-    // A root header no folder holds: the front end's typed error.
-    let missing = run(StdVec::new());
-    let error = missing.as_ref().err();
-    assert!(matches!(error, Some(ImportError::Front { fault: FrontFault::NotFound, .. })), "{error:?}");
+        let files = || StdVec::from([(Root::Package, "rocksdb/c.h", &b"/* rocksdb */"[..]), (Root::Shelf, "stddef.h", &b"/* stddef */"[..])]);
+        let done = run(files()).expect("the import runs");
+        assert_has(done.rust.as_str(), "pub unsafe fn rocksdb_open(");
+        assert!(done.findings.is_empty());
+        // The read list: the root header, the miss in `vendor`, the shelf's header.
+        let reads: StdVec<(Root, &str, bool)> = done.imported.reads.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
+        assert_eq!(reads, [(Root::Package, "rocksdb/c.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
+        // The same files: the same key and record. Another header text, or the miss filled: another key.
+        let again = run(files()).unwrap();
+        assert_eq!(again.imported.key, done.imported.key);
+        assert_eq!(&again.imported.record[..], &done.imported.record[..]);
+        let mut changed = files();
+        changed[1].2 = &b"/* stddef, edited */"[..];
+        assert_ne!(run(changed).unwrap().imported.key, done.imported.key);
+        let mut shadowed = files();
+        shadowed.push((Root::Package, "vendor/stddef.h", &b"/* vendored */"[..]));
+        assert_ne!(run(shadowed).unwrap().imported.key, done.imported.key);
+        // A root header no folder holds: the front end's typed error.
+        let missing = run(StdVec::new());
+        let error = missing.as_ref().err();
+        assert!(matches!(error, Some(ImportError::Front { fault: FrontFault::NotFound, .. })), "{error:?}");
+    }
+    counting.assert_empty();
 }
 
 // ------------------------------------------------------------------- the differential compare
 
 /// The two sides of one difference: `0` a field's offset, `1` a macro's value, `2` a typedef's
 /// type.
-fn variant(which: usize, second: bool) -> AVec<'static, u8> {
+fn variant(which: usize, second: bool) -> crate::RecordBytes<'static> {
     let mut b = builder();
     let mut t = Types::new(false);
     match which {

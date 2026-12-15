@@ -21,11 +21,12 @@
 //!
 //! The record's schema is derived from its rows' layouts (D162); nothing is versioned by hand.
 
-use blaze_format_core::{Own, Part, Placed, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
+use blaze_format_core::{Part, Placed, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::planted::{Planted, Plants};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
 
 use crate::model::{
     AbiRow, BaseRow, ConstRow, DeclKind, DeclsBuilder, EnumRow, FieldRow, FnRow, HeaderRow, MOST_DEPTH, MacroRow,
@@ -91,20 +92,35 @@ struct TypeKey {
 struct Canon<'m, 'd, 'a, P> {
     model: &'m DeclsBuilder<'d>,
     plant: P,
-    name_map: AVec<'a, u32>,
-    header_map: AVec<'a, u32>,
-    ns_map: AVec<'a, u32>,
-    rec_map: AVec<'a, u32>,
-    enum_map: AVec<'a, u32>,
-    typedef_map: AVec<'a, u32>,
-    type_memo: AVec<'a, u32>,
+    name_map: Vec<u32>,
+    header_map: Vec<u32>,
+    ns_map: Vec<u32>,
+    rec_map: Vec<u32>,
+    enum_map: Vec<u32>,
+    typedef_map: Vec<u32>,
+    type_memo: Vec<u32>,
     type_ids: Map<TypeKey, u32, FixedState, Alloc<'a>>,
     /// Old record ids in their new order; the named ones first.
-    rec_order: AVec<'a, u32>,
+    rec_order: Vec<u32>,
     rec_walked: usize,
-    types: AVec<'a, TypeRow>,
-    type_lists: AVec<'a, u32>,
-    alloc: Alloc<'a>,
+    types: Vec<TypeRow>,
+    type_lists: Vec<u32>,
+}
+
+impl<'a, P> DropWith<Alloc<'a>> for Canon<'_, '_, '_, P> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name_map.drop_with(alloc);
+        self.header_map.drop_with(alloc);
+        self.ns_map.drop_with(alloc);
+        self.rec_map.drop_with(alloc);
+        self.enum_map.drop_with(alloc);
+        self.typedef_map.drop_with(alloc);
+        self.type_memo.drop_with(alloc);
+        self.rec_order.drop_with(alloc);
+        self.types.drop_with(alloc);
+        self.type_lists.drop_with(alloc);
+    }
 }
 
 fn too_large(what: &'static str) -> ModelError {
@@ -125,7 +141,7 @@ fn opt(map: &[u32], old: u32) -> u32 {
 
 impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
     /// The new number of record `old`, numbering an anonymous one now (first reach).
-    fn record(&mut self, old: u32) -> Result<u32, ModelError> {
+    fn record(&mut self, old: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
         if self.rec_map[at(old)] == NONE {
             let new = count(self.rec_order.len(), "records")?;
             self.rec_map[at(old)] = new;
@@ -134,7 +150,7 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
         Ok(self.rec_map[at(old)])
     }
 
-    fn ty(&mut self, old: u32, depth: u32) -> Result<u32, ModelError> {
+    fn ty(&mut self, old: u32, depth: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
         if depth > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(old) });
         }
@@ -143,7 +159,7 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
         }
         let mut row = self.model.types[at(old)];
         let mut params = ContentId::default();
-        let mut list: AVec<'a, u32> = Vec::new_in(self.alloc);
+        let mut list = crate::scoped(Vec::<u32>::new());
         match row.kind {
             tag::POINTER | tag::REFERENCE | tag::ARRAY | tag::VA_LIST => row.a = self.ty(row.a, depth + 1)?,
             tag::FUNCTION => {
@@ -189,7 +205,7 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
     }
 
     /// Walks the fields and bases of every record numbered and not yet walked.
-    fn drain(&mut self) -> Result<(), ModelError> {
+    fn drain(&mut self) -> Result<(), ModelError> using alloc: Alloc<'_> {
         while self.rec_walked < self.rec_order.len() {
             let old = self.rec_order[self.rec_walked];
             self.rec_walked += 1;
@@ -208,13 +224,12 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
 
 /// `items` (old indices `0..len`) sorted by `key`, refused where two keys are equal: the
 /// declarations a canonical order must tell apart.
-fn sorted<'a, K: Ord>(
+fn sorted<K: Ord>(
     len: usize,
-    alloc: Alloc<'a>,
     key: impl Fn(usize) -> K,
     duplicate: impl Fn(usize) -> ModelError,
-) -> Result<AVec<'a, u32>, ModelError> {
-    let mut order: AVec<'a, u32> = Vec::with_capacity_in(len, alloc);
+) -> Result<Vec<u32>, ModelError> using alloc: Alloc<'_> {
+    let mut order = crate::scoped(Vec::<u32>::with_capacity(len));
     for k in 0..len {
         order.push(count(k, "declarations")?);
     }
@@ -224,23 +239,23 @@ fn sorted<'a, K: Ord>(
             return Err(duplicate(at(pair[1])));
         }
     }
-    Ok(order)
+    Ok(LinearGuard::dismiss(order))
 }
 
 /// The record of `model`, in `alloc`. `plant` is [`blaze_own::planted::NoPlant`] but in a
 /// control.
-pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Planted<CanonPlant>) -> Result<AVec<'b, u8>, ModelError> {
+pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> Result<crate::RecordBytes<'b>, ModelError> using alloc: Alloc<'b> {
     let names = model.name_ends.len();
     // Names: sorted by text, each once.
-    let mut name_order: AVec<'b, u32> = Vec::with_capacity_in(names, alloc);
+    let mut name_order = crate::scoped(Vec::<u32>::with_capacity(names));
     for k in 0..names {
         name_order.push(count(k, "names")?);
     }
     name_order.sort_unstable_by(|x, y| model.text(Name(*x)).cmp(model.text(Name(*y))));
-    let mut name_map: AVec<'b, u32> = Vec::with_capacity_in(names, alloc);
+    let mut name_map = crate::scoped(Vec::<u32>::with_capacity(names));
     name_map.resize(names, NONE);
-    let mut name_bytes: AVec<'b, u8> = Vec::new_in(alloc);
-    let mut name_ends: AVec<'b, u32> = Vec::new_in(alloc);
+    let mut name_bytes = crate::scoped(Vec::<u8>::new());
+    let mut name_ends = crate::scoped(Vec::<u32>::new());
     let mut last: Option<&str> = None;
     for old in name_order.iter() {
         let text = model.text(Name(*old));
@@ -253,14 +268,14 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
     }
 
     // Headers: sorted by digest and root, each once.
-    let mut header_order: AVec<'b, u32> = Vec::new_in(alloc);
+    let mut header_order = crate::scoped(Vec::<u32>::new());
     for k in 0..model.headers.len() {
         header_order.push(count(k, "headers")?);
     }
     header_order.sort_unstable_by_key(|h| model.headers[at(*h)]);
-    let mut header_map: AVec<'b, u32> = Vec::with_capacity_in(model.headers.len(), alloc);
+    let mut header_map = crate::scoped(Vec::<u32>::with_capacity(model.headers.len()));
     header_map.resize(model.headers.len(), NONE);
-    let mut headers: AVec<'b, HeaderRow> = Vec::new_in(alloc);
+    let mut headers = crate::scoped(Vec::<HeaderRow>::new());
     for old in header_order.iter() {
         let row = model.headers[at(*old)];
         if headers.last() != Some(&row) {
@@ -271,7 +286,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
 
     // Namespaces: by depth (a parent is made before its children), then by new parent and name.
     let ns_len = model.namespaces.len();
-    let mut depth: AVec<'b, u32> = Vec::with_capacity_in(ns_len, alloc);
+    let mut depth = crate::scoped(Vec::<u32>::with_capacity(ns_len));
     for row in model.namespaces.iter() {
         let d = match row.parent {
             NONE => 0,
@@ -282,10 +297,10 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         }
         depth.push(d);
     }
-    let mut ns_map: AVec<'b, u32> = Vec::with_capacity_in(ns_len, alloc);
+    let mut ns_map = crate::scoped(Vec::<u32>::with_capacity(ns_len));
     ns_map.resize(ns_len, NONE);
-    let mut namespaces: AVec<'b, NamespaceRow> = Vec::new_in(alloc);
-    let mut by_depth: AVec<'b, u32> = Vec::new_in(alloc);
+    let mut namespaces = crate::scoped(Vec::<NamespaceRow>::new());
+    let mut by_depth = crate::scoped(Vec::<u32>::new());
     for k in 0..ns_len {
         by_depth.push(count(k, "namespaces")?);
     }
@@ -321,8 +336,8 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
     let nm = |old: u32| opt(&name_map, old);
 
     // Named records, enums (anonymous ones by their first constant), typedefs.
-    let named_records: AVec<'b, u32> = {
-        let mut named: AVec<'b, u32> = Vec::new_in(alloc);
+    let named_records = {
+        let mut named = crate::scoped(Vec::<u32>::new());
         for (k, row) in model.records.iter().enumerate() {
             if row.name != NONE {
                 named.push(count(k, "records")?);
@@ -348,24 +363,24 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         };
         (ns(row.ns), nm(row.name), first)
     };
-    let enum_order = sorted(model.enums.len(), alloc, enum_key, |k| ModelError::Duplicate {
+    let enum_order = crate::scoped(sorted(model.enums.len(), enum_key, |k| ModelError::Duplicate {
         kind: DeclKind::Enum,
         name: Name(model.enums[k].name),
-    })?;
+    })?);
     let typedef_key = |k: usize| {
         let row = model.typedefs[k];
         (ns(row.ns), nm(row.name))
     };
-    let typedef_order = sorted(model.typedefs.len(), alloc, typedef_key, |k| ModelError::Duplicate {
+    let typedef_order = crate::scoped(sorted(model.typedefs.len(), typedef_key, |k| ModelError::Duplicate {
         kind: DeclKind::Typedef,
         name: Name(model.typedefs[k].name),
-    })?;
-    let mut enum_map: AVec<'b, u32> = Vec::with_capacity_in(model.enums.len(), alloc);
+    })?);
+    let mut enum_map = crate::scoped(Vec::<u32>::with_capacity(model.enums.len()));
     enum_map.resize(model.enums.len(), NONE);
     for (new, old) in enum_order.iter().enumerate() {
         enum_map[at(*old)] = count(new, "enums")?;
     }
-    let mut typedef_map: AVec<'b, u32> = Vec::with_capacity_in(model.typedefs.len(), alloc);
+    let mut typedef_map = crate::scoped(Vec::<u32>::with_capacity(model.typedefs.len()));
     typedef_map.resize(model.typedefs.len(), NONE);
     for (new, old) in typedef_order.iter().enumerate() {
         typedef_map[at(*old)] = count(new, "typedefs")?;
@@ -382,7 +397,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         (fn_key(k), core::cmp::Reverse(row.body), opt(&header_map, row.header), row.at, row.len)
     };
     let fn_order = {
-        let mut order: AVec<'b, u32> = Vec::new_in(alloc);
+        let mut order = crate::scoped(Vec::<u32>::new());
         for k in 0..model.fns.len() {
             order.push(count(k, "functions")?);
         }
@@ -392,62 +407,59 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         order
     };
     // Each row's key, by its builder row, for the merge below (the name maps move into the walk).
-    let mut fn_keys: AVec<'b, (u32, u32, u32)> = Vec::with_capacity_in(model.fns.len(), alloc);
+    let mut fn_keys = crate::scoped(Vec::<(u32, u32, u32)>::with_capacity(model.fns.len()));
     for k in 0..model.fns.len() {
         fn_keys.push(fn_key(k));
     }
-    let var_order = sorted(
+    let var_order = crate::scoped(sorted(
         model.vars.len(),
-        alloc,
         |k| (ns(model.vars[k].ns), nm(model.vars[k].name)),
         |k| ModelError::Duplicate { kind: DeclKind::Variable, name: Name(model.vars[k].name) },
-    )?;
-    let macro_order = sorted(
+    )?);
+    let macro_order = crate::scoped(sorted(
         model.macros.len(),
-        alloc,
         |k| nm(model.macros[k].name),
         |k| ModelError::Duplicate { kind: DeclKind::Macro, name: Name(model.macros[k].name) },
-    )?;
+    )?);
     let unexpressed_key = |k: usize| {
         let row = model.unexpressed[k];
         (ns(row.ns), nm(row.name), row.kind, row.cause, opt(&header_map, row.header), row.at, row.len)
     };
-    let mut unexpressed_order: AVec<'b, u32> = Vec::new_in(alloc);
+    let mut unexpressed_order = crate::scoped(Vec::<u32>::new());
     for k in 0..model.unexpressed.len() {
         unexpressed_order.push(count(k, "unexpressed declarations")?);
     }
     unexpressed_order.sort_unstable_by_key(|k| unexpressed_key(at(*k)));
-    unexpressed_order.dedup_by_key(|k| unexpressed_key(at(*k)));
+    crate::dedup(&mut unexpressed_order, |k| unexpressed_key(at(k)));
 
-    let mut rec_map: AVec<'b, u32> = Vec::with_capacity_in(model.records.len(), alloc);
+    let mut rec_map = crate::scoped(Vec::<u32>::with_capacity(model.records.len()));
     rec_map.resize(model.records.len(), NONE);
-    let mut rec_order: AVec<'b, u32> = Vec::with_capacity_in(model.records.len(), alloc);
+    let mut rec_order = crate::scoped(Vec::<u32>::with_capacity(model.records.len()));
     for (new, old) in named_records.iter().enumerate() {
         rec_map[at(*old)] = count(new, "records")?;
         rec_order.push(*old);
     }
-    let mut type_memo: AVec<'b, u32> = Vec::with_capacity_in(model.types.len(), alloc);
+    let mut type_memo = crate::scoped(Vec::<u32>::with_capacity(model.types.len()));
     type_memo.resize(model.types.len(), NONE);
-    let mut c = Canon {
+    let mut c = crate::scoped(Canon {
         model,
         plant,
-        name_map,
-        header_map,
-        ns_map,
-        rec_map,
-        enum_map,
-        typedef_map,
-        type_memo,
         type_ids: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(model.types.len()) }),
-        rec_order,
+        name_map: LinearGuard::dismiss(name_map),
+        header_map: LinearGuard::dismiss(header_map),
+        ns_map: LinearGuard::dismiss(ns_map),
+        rec_map: LinearGuard::dismiss(rec_map),
+        enum_map: LinearGuard::dismiss(enum_map),
+        typedef_map: LinearGuard::dismiss(typedef_map),
+        type_memo: LinearGuard::dismiss(type_memo),
+        rec_order: LinearGuard::dismiss(rec_order),
         rec_walked: 0,
-        types: Vec::new_in(alloc),
-        type_lists: Vec::new_in(alloc),
-        alloc,
-    };
+        types: Vec::new(),
+        type_lists: Vec::new(),
+    });
     // The walk that numbers types and anonymous records.
     c.drain()?;
-    let mut enum_types: AVec<'b, u32> = Vec::with_capacity_in(enum_order.len(), alloc);
+    let mut enum_types = crate::scoped(Vec::<u32>::with_capacity(enum_order.len()));
     for old in enum_order.iter() {
         let row = model.enums[at(*old)];
         enum_types.push(match row.underlying {
@@ -456,7 +468,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         });
     }
     c.drain()?;
-    let mut typedef_types: AVec<'b, u32> = Vec::with_capacity_in(typedef_order.len(), alloc);
+    let mut typedef_types = crate::scoped(Vec::<u32>::with_capacity(typedef_order.len()));
     for old in typedef_order.iter() {
         typedef_types.push(c.ty(model.typedefs[at(*old)].ty, 0)?);
         c.drain()?;
@@ -466,8 +478,8 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
     // later header) is the one row, the definition's. Rows of one key are merged only when
     // their types (as numbered here: structurally equal is equal) and linkages agree and at
     // most one has a body; anything else is two declarations, refused.
-    let mut fn_kept: AVec<'b, u32> = Vec::with_capacity_in(fn_order.len(), alloc);
-    let mut fn_types: AVec<'b, u32> = Vec::with_capacity_in(fn_order.len(), alloc);
+    let mut fn_kept = crate::scoped(Vec::<u32>::with_capacity(fn_order.len()));
+    let mut fn_types = crate::scoped(Vec::<u32>::with_capacity(fn_order.len()));
     for old in fn_order.iter() {
         let row = model.fns[at(*old)];
         let ty = c.ty(row.ty, 0)?;
@@ -490,22 +502,22 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         fn_types.push(ty);
     }
     let fn_order = fn_kept;
-    let mut var_types: AVec<'b, u32> = Vec::with_capacity_in(var_order.len(), alloc);
+    let mut var_types = crate::scoped(Vec::<u32>::with_capacity(var_order.len()));
     for old in var_order.iter() {
         var_types.push(c.ty(model.vars[at(*old)].ty, 0)?);
         c.drain()?;
     }
-    let mut macro_types: AVec<'b, u32> = Vec::with_capacity_in(macro_order.len(), alloc);
+    let mut macro_types = crate::scoped(Vec::<u32>::with_capacity(macro_order.len()));
     for old in macro_order.iter() {
         macro_types.push(c.ty(model.macros[at(*old)].ty, 0)?);
     }
 
     // The rows, in their new order, with every reference new.
     let hd = |old: u32| opt(&c.header_map, old);
-    let mut records: AVec<'b, RecordRow> = Vec::with_capacity_in(c.rec_order.len(), alloc);
-    let mut fields: AVec<'b, FieldRow> = Vec::new_in(alloc);
-    let mut units: AVec<'b, UnitRow> = Vec::new_in(alloc);
-    let mut bases: AVec<'b, BaseRow> = Vec::new_in(alloc);
+    let mut records = crate::scoped(Vec::<RecordRow>::with_capacity(c.rec_order.len()));
+    let mut fields = crate::scoped(Vec::<FieldRow>::new());
+    let mut units = crate::scoped(Vec::<UnitRow>::new());
+    let mut bases = crate::scoped(Vec::<BaseRow>::new());
     for old in c.rec_order.iter() {
         let mut row = model.records[at(*old)];
         let fields_start = count(fields.len(), "fields")?;
@@ -532,8 +544,8 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         row.bases_start = bases_start;
         records.push(row);
     }
-    let mut enums: AVec<'b, EnumRow> = Vec::with_capacity_in(enum_order.len(), alloc);
-    let mut consts: AVec<'b, ConstRow> = Vec::new_in(alloc);
+    let mut enums = crate::scoped(Vec::<EnumRow>::with_capacity(enum_order.len()));
+    let mut consts = crate::scoped(Vec::<ConstRow>::new());
     for (k, old) in enum_order.iter().enumerate() {
         let mut row = model.enums[at(*old)];
         let start = count(consts.len(), "enum constants")?;
@@ -547,7 +559,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         row.consts_start = start;
         enums.push(row);
     }
-    let mut typedefs: AVec<'b, TypedefRow> = Vec::with_capacity_in(typedef_order.len(), alloc);
+    let mut typedefs = crate::scoped(Vec::<TypedefRow>::with_capacity(typedef_order.len()));
     for (k, old) in typedef_order.iter().enumerate() {
         let row = model.typedefs[at(*old)];
         typedefs.push(TypedefRow {
@@ -558,8 +570,8 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
             ..row
         });
     }
-    let mut fns: AVec<'b, FnRow> = Vec::with_capacity_in(fn_order.len(), alloc);
-    let mut name_lists: AVec<'b, u32> = Vec::new_in(alloc);
+    let mut fns = crate::scoped(Vec::<FnRow>::with_capacity(fn_order.len()));
+    let mut name_lists = crate::scoped(Vec::<u32>::new());
     for (k, old) in fn_order.iter().enumerate() {
         let row = model.fns[at(*old)];
         let start = count(name_lists.len(), "parameter names")?;
@@ -577,7 +589,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
             ..row
         });
     }
-    let mut vars: AVec<'b, VarRow> = Vec::with_capacity_in(var_order.len(), alloc);
+    let mut vars = crate::scoped(Vec::<VarRow>::with_capacity(var_order.len()));
     for (k, old) in var_order.iter().enumerate() {
         let row = model.vars[at(*old)];
         vars.push(VarRow {
@@ -590,13 +602,13 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         });
     }
     // A slot's table and an address's variable by their new rows.
-    let mut var_map: AVec<'b, u32> = Vec::with_capacity_in(model.vars.len(), alloc);
+    let mut var_map = crate::scoped(Vec::<u32>::with_capacity(model.vars.len()));
     var_map.resize(model.vars.len(), NONE);
     for (new, old) in var_order.iter().enumerate() {
         var_map[at(*old)] = count(new, "variables")?;
     }
-    let mut macros: AVec<'b, MacroRow> = Vec::with_capacity_in(macro_order.len(), alloc);
-    let mut strings: AVec<'b, u8> = Vec::new_in(alloc);
+    let mut macros = crate::scoped(Vec::<MacroRow>::with_capacity(macro_order.len()));
+    let mut strings = crate::scoped(Vec::<u8>::new());
     for (k, old) in macro_order.iter().enumerate() {
         let row = model.macros[at(*old)];
         let str_start = count(strings.len(), "string bytes")?;
@@ -610,7 +622,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
             ..row
         });
     }
-    let mut unexpressed: AVec<'b, UnexpressedRow> = Vec::with_capacity_in(unexpressed_order.len(), alloc);
+    let mut unexpressed = crate::scoped(Vec::<UnexpressedRow>::with_capacity(unexpressed_order.len()));
     for old in unexpressed_order.iter() {
         let row = model.unexpressed[at(*old)];
         unexpressed.push(UnexpressedRow {
@@ -621,7 +633,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, alloc: Alloc<'b>, plant: impl Plante
         });
     }
 
-    let mut out = Writer::new(WriterOpts { schema: decls_schema(), alloc: Own(alloc), capacity: None });
+    let mut out = Writer::new(WriterOpts { schema: decls_schema(), alloc: crate::RecordIn(alloc), capacity: None });
     let p_name_bytes = Placed::push(&mut out, name_bytes.as_slice());
     let p_name_ends = Placed::push(&mut out, name_ends.as_slice());
     let p_headers = Placed::push(&mut out, headers.as_slice());

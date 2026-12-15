@@ -32,9 +32,26 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_text::{Put, Show, Writes};
 use parser::SyntaxKind;
+
+/// Keep scratch buffers and partial results alive until the pass exits, including on error.
+fn scoped<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+) -> LinearGuard<T, impl FnOnce(T) + use<'a, T>> using alloc: Alloc<'a> {
+    LinearGuard::new(value, move |value| value.drop_with(alloc))
+}
+
+/// Borrow the allocation capability for the duration of a callback to `blaze_text`.
+struct TextSink<'s, 'a>(&'s mut String, Alloc<'a>);
+
+impl Put for TextSink<'_, '_> {
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.1 { self.0.push_str(text) }
+    }
+}
 
 /// BLAKE3 content digest of a compiled `(js, dts)` emission artifact (Rule 21, Rule 25).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -73,12 +90,23 @@ pub enum EdgeBindingKind {
 }
 
 /// One Cloudflare Worker `Env` capability binding lowered from a `using (...)` clause.
-#[derive(PartialEq, Eq, Debug)]
-pub struct EnvBinding<'a> {
-    pub name: AString<'a>,
-    pub rust_type: AString<'a>,
-    pub ts_type: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct EnvBinding {
+    pub name: String,
+    pub rust_type: String,
+    pub ts_type: String,
     pub kind: EdgeBindingKind,
+}
+
+impl<'a> DropWith<Alloc<'a>> for EnvBinding {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { name, rust_type, ts_type, .. } = self;
+        name.drop_with(alloc);
+        rust_type.drop_with(alloc);
+        ts_type.drop_with(alloc);
+    }
 }
 
 /// Resource bounds enforced on every compilation pass (Rule 18: bounded-progress).
@@ -129,13 +157,23 @@ impl JsCompileOpts {
 }
 
 /// Deterministic output of compiling Blaze Rust source into ES2024 JS + TypeScript `.d.ts`.
-#[derive(Debug)]
-pub struct JsEmitOutput<'a> {
-    pub js: AString<'a>,
-    pub dts: AString<'a>,
-    pub exported_env_bindings: AVec<'a, EnvBinding<'a>>,
+#[blaze::linear]
+pub struct JsEmitOutput {
+    pub js: String,
+    pub dts: String,
+    pub exported_env_bindings: Vec<EnvBinding>,
     pub is_async_worker: bool,
     pub digest: JsDigest,
+}
+
+impl<'a> DropWith<Alloc<'a>> for JsEmitOutput {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { js, dts, exported_env_bindings, .. } = self;
+        js.drop_with(alloc);
+        dts.drop_with(alloc);
+        exported_env_bindings.drop_with_alloc_elems(alloc);
+    }
 }
 
 /// Fail-closed typed error returned by [`compile_source_to_js`] (Rule 3, Rule 19).
@@ -225,32 +263,32 @@ impl Show for JsEmitError {
 }
 
 /// Compiles Blaze Rust source code into clean, deterministic ES2024 JavaScript + TypeScript
-/// `.d.ts` declarations using Blaze's own parser and explicit caller-supplied `alloc`.
-pub fn compile_source_to_js<'a>(
+/// `.d.ts` declarations using Blaze's own parser. Consume the returned output with
+/// `output.drop_with(alloc)` using the same allocator that compiled it.
+pub fn compile_source_to_js(
     source: &str,
     opts: JsCompileOpts,
-    alloc: Alloc<'a>,
-) -> Result<JsEmitOutput<'a>, JsEmitError> {
-    let cst = cst::Cst::parse(source, opts.limits, alloc)?;
+) -> Result<JsEmitOutput, JsEmitError> using alloc: Alloc<'_> {
+    let cst = scoped(cst::Cst::parse(source, opts.limits)?);
     let safe = safety::verify_safe_for_js(&cst)?;
-    let module = analysis::ModuleInfo::analyze(&safe, opts.limits, alloc)?;
+    let mut module = scoped(analysis::ModuleInfo::analyze(&safe, opts.limits)?);
 
-    let js = emit_js::emit_js(&cst, &module, opts.limits, alloc)?;
-    let dts = emit_dts::emit_dts(&cst, &module, opts.limits, alloc)?;
+    let js = scoped(emit_js::emit_js(&cst, &module, opts.limits)?);
+    let dts = scoped(emit_dts::emit_dts(&cst, &module, opts.limits)?);
 
-    let digest = compute_output_digest(js.as_str(), dts.as_str(), alloc);
+    let digest = compute_output_digest(js.as_str(), dts.as_str());
 
     Ok(JsEmitOutput {
-        js,
-        dts,
-        exported_env_bindings: module.env_bindings,
+        js: LinearGuard::dismiss(js),
+        dts: LinearGuard::dismiss(dts),
+        exported_env_bindings: replace_linear(&mut module.env_bindings, Vec::new()),
         is_async_worker: module.is_async_worker,
         digest,
     })
 }
 
-fn compute_output_digest(js: &str, dts: &str, alloc: Alloc<'_>) -> JsDigest {
-    let mut payload = AVec::new_in(alloc);
+fn compute_output_digest(js: &str, dts: &str) -> JsDigest using alloc: Alloc<'_> {
+    let mut payload = scoped(Vec::new());
     let js_len = u64::try_from(js.len()).unwrap_or(u64::MAX);
     let dts_len = u64::try_from(dts.len()).unwrap_or(u64::MAX);
     payload.extend_from_slice(&js_len.to_le_bytes());

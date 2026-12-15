@@ -1,5 +1,5 @@
 //! Translation Phases 1–2 (newline normalization + backslash-newline splicing) and
-//! item-relative byte spans ([`Span`]) backed by zero-stored-allocator branded storage.
+//! item-relative byte spans ([`Span`]) backed by zero-stored-allocator storage.
 //!
 //! Every [`SourceFile`] keeps the spliced logical byte stream so the lexer runs linearly with
 //! zero line-splice checks in its hot loop, alongside a compact splice-delta table and physical
@@ -8,14 +8,12 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_c::{HeaderId, NONE, Origin, RelPath, Root};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{
-    AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, UnmanagedString, UnmanagedVec,
-};
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
 /// Domain tag for raw source content digests.
 const SOURCE_DIGEST_DOMAIN: &str = "blaze-c-front source bytes";
@@ -102,7 +100,7 @@ impl From<AllocFailure> for SourceError {
     }
 }
 
-impl<T> From<Refused<T>> for SourceError {
+impl<T: Copy> From<Refused<T>> for SourceError {
     #[inline]
     fn from(err: Refused<T>) -> SourceError {
         SourceError::Alloc(err.why)
@@ -135,19 +133,19 @@ pub struct SpliceEntry {
 ///
 /// Stores **zero** allocators; free via [`SourceFile::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
-pub struct SourceFile<'id> {
+pub struct SourceFile {
     header: HeaderId,
     root: Root,
     synthetic: bool,
     raw_len: u32,
     content_digest: ContentId,
-    path: UnmanagedString<'id>,
-    spliced: UnmanagedVec<'id, u8>,
-    splices: UnmanagedVec<'id, SpliceEntry>,
-    raw_line_starts: UnmanagedVec<'id, u32>,
+    path: CompactString,
+    spliced: CompactVec<u8>,
+    splices: CompactVec<SpliceEntry>,
+    raw_line_starts: CompactVec<u32>,
 }
 
-impl<'id> SourceFile<'id> {
+impl SourceFile {
     /// Header identifier within the owning [`SourceMap`].
     #[inline]
     pub const fn header(&self) -> HeaderId {
@@ -260,32 +258,33 @@ impl<'id> SourceFile<'id> {
 
     /// Releases all buffers owned by this source file back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.path.free(alloc);
-        self.spliced.free(alloc);
-        self.splices.free(alloc);
-        self.raw_line_starts.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.path.free();
+        self.spliced.free();
+        self.splices.free();
+        self.raw_line_starts.free();
     }
 }
 
-impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for SourceFile<'id> {
+impl<'a> DropWith<Alloc<'a>> for SourceFile {
     #[inline]
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
 /// Phase 1–2 source file registry with **zero stored allocators** (`16 B` header).
 #[blaze::linear]
-pub struct SourceMap<'id> {
-    files: UnmanagedVec<'id, SourceFile<'id>>,
+pub struct SourceMap {
+    files: CompactVec<SourceFile>,
 }
 
-impl<'id> SourceMap<'id> {
+impl SourceMap {
     /// Creates an empty source map with zero allocations.
     #[inline]
-    pub const fn new() -> SourceMap<'id> {
-        SourceMap { files: UnmanagedVec::new() }
+    pub const fn new() -> SourceMap {
+        SourceMap { files: CompactVec::new() }
     }
 
     /// Number of registered files (including synthetic buffers).
@@ -302,7 +301,7 @@ impl<'id> SourceMap<'id> {
 
     /// Fetches a registered file by [`HeaderId`].
     #[inline]
-    pub fn get(&self, id: HeaderId) -> Option<&SourceFile<'id>> {
+    pub fn get(&self, id: HeaderId) -> Option<&SourceFile> {
         if id.0 == NONE {
             return None;
         }
@@ -310,34 +309,31 @@ impl<'id> SourceMap<'id> {
     }
 
     /// Adds a real source file loaded from `(root, path)` and performs Phase 1–2 splicing.
-    pub fn add_file<A: Allocator>(
+    pub fn add_file(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         root: Root,
         path: RelPath<'_>,
         raw: &[u8],
-    ) -> Result<HeaderId, SourceError> {
-        self.add_internal(alloc, root, path.as_str(), raw, false)
+    ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
+        self.add_internal(root, path.as_str(), raw, false)
     }
 
     /// Adds a synthetic source buffer (e.g., `<predefined>` or `<command-line>`).
-    pub fn add_synthetic<A: Allocator>(
+    pub fn add_synthetic(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         label: &str,
         raw: &[u8],
-    ) -> Result<HeaderId, SourceError> {
-        self.add_internal(alloc, Root::Shelf, label, raw, true)
+    ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
+        self.add_internal(Root::Shelf, label, raw, true)
     }
 
-    fn add_internal<A: Allocator>(
+    fn add_internal(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         root: Root,
         path_str: &str,
         raw: &[u8],
         synthetic: bool,
-    ) -> Result<HeaderId, SourceError> {
+    ) -> Result<HeaderId, SourceError> using alloc: Alloc<'_> {
         let raw_len = u32::try_from(raw.len())
             .ok()
             .filter(|&n| n <= MAX_SOURCE_BYTES)
@@ -353,26 +349,25 @@ impl<'id> SourceMap<'id> {
         let content_digest = hasher.finish();
 
         let path = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, path_str)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            CompactString::try_from_str(path_str)?,
+            move |s: CompactString| s.drop_with(alloc),
         );
         let mut spliced = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, raw.len())?,
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+            CompactVec::try_with_capacity(raw.len())?,
+            move |v: CompactVec<u8>| v.drop_with(alloc),
         );
         let mut splices = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, SpliceEntry>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<SpliceEntry>| v.drop_with(alloc),
         );
         let mut raw_line_starts = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, 16)?,
-            move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+            CompactVec::try_with_capacity(16)?,
+            move |v: CompactVec<u32>| v.drop_with(alloc),
         );
-        raw_line_starts.try_push(alloc, 0)?;
+        raw_line_starts.try_push(0)?;
 
         splice_phase_1_2(
             raw,
-            alloc,
             &mut spliced,
             &mut splices,
             &mut raw_line_starts,
@@ -389,11 +384,11 @@ impl<'id> SourceMap<'id> {
             splices: LinearGuard::dismiss(splices),
             raw_line_starts: LinearGuard::dismiss(raw_line_starts),
         };
-        let file_guard = LinearGuard::new(file, move |f: SourceFile<'id>| f.free(alloc));
-        self.files.try_reserve(alloc, 1)?;
+        let file_guard = LinearGuard::new(file, move |f: SourceFile| f.drop_with(alloc));
+        self.files.try_reserve(1)?;
         let file = LinearGuard::dismiss(file_guard);
-        if let Err(refused) = self.files.try_push(alloc, file) {
-            refused.value.free(alloc);
+        if let Err(refused) = self.files.try_push(file) {
+            refused.value.free();
             return Err(SourceError::Alloc(refused.why));
         }
         Ok(header)
@@ -419,18 +414,16 @@ impl<'id> SourceMap<'id> {
 
     /// Frees every [`SourceFile`] and the backing vector back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
-        while let Some(file) = self.files.pop() {
-            file.free(alloc);
-        }
-        self.files.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.files.drop_with_alloc_elems(alloc);
     }
 }
 
-impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for SourceMap<'id> {
+impl<'a> DropWith<Alloc<'a>> for SourceMap {
     #[inline]
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -443,21 +436,21 @@ impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for SourceMap<'id> {
 ///    lone `\r` to `\n`.
 /// 4. Records cumulative removed byte counts in `splices` so [`SourceFile::logical_to_raw`]
 ///    recovers exact raw byte positions.
-fn splice_phase_1_2<'id, A: Allocator>(
+fn splice_phase_1_2(
     raw: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-    spliced: &mut UnmanagedVec<'id, u8>,
-    splices: &mut UnmanagedVec<'id, SpliceEntry>,
-    raw_line_starts: &mut UnmanagedVec<'id, u32>,
-) -> Result<(), AllocFailure> {
+    spliced: &mut CompactVec<u8>,
+    splices: &mut CompactVec<SpliceEntry>,
+    raw_line_starts: &mut CompactVec<u32>,
+) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     let mut i: usize = 0;
     let mut removed: u32 = 0;
 
-    let record_removal = |splices: &mut UnmanagedVec<'id, SpliceEntry>,
-                              logical_pos: u32,
-                              delta: u32,
-                              removed: &mut u32|
-     -> Result<(), AllocFailure> {
+    fn record_removal(
+        splices: &mut CompactVec<SpliceEntry>,
+        logical_pos: u32,
+        delta: u32,
+        removed: &mut u32,
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if delta == 0 {
             return Ok(());
         }
@@ -469,9 +462,9 @@ fn splice_phase_1_2<'id, A: Allocator>(
             return Ok(());
         }
         splices
-            .try_push(alloc, SpliceEntry { logical_pos, cumulative_removed: *removed })
+            .try_push(SpliceEntry { logical_pos, cumulative_removed: *removed })
             .map_err(|r| r.why)
-    };
+    }
 
     // Strip UTF-8 BOM if present at byte 0.
     if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
@@ -494,35 +487,35 @@ fn splice_phase_1_2<'id, A: Allocator>(
                 } else {
                     j + 1
                 };
-                raw_line_starts.try_push(alloc, nl_end as u32).map_err(|r| r.why)?;
+                raw_line_starts.try_push(nl_end as u32).map_err(|r| r.why)?;
                 let delta = (nl_end - i) as u32;
                 let logical_pos = spliced.len() as u32;
                 record_removal(splices, logical_pos, delta, &mut removed)?;
                 i = nl_end;
                 continue;
             }
-            spliced.try_push(alloc, b'\\').map_err(|r| r.why)?;
+            spliced.try_push(b'\\').map_err(|r| r.why)?;
             i += 1;
         } else if b == b'\r' {
             if i + 1 < len && raw[i + 1] == b'\n' {
                 // `\r\n` -> `\n`: 1 byte removed at this logical position.
                 let logical_pos = spliced.len() as u32;
                 record_removal(splices, logical_pos, 1, &mut removed)?;
-                spliced.try_push(alloc, b'\n').map_err(|r| r.why)?;
+                spliced.try_push(b'\n').map_err(|r| r.why)?;
                 i += 2;
-                raw_line_starts.try_push(alloc, i as u32).map_err(|r| r.why)?;
+                raw_line_starts.try_push(i as u32).map_err(|r| r.why)?;
             } else {
                 // Lone `\r` -> `\n`: 1-to-1 replacement, no byte count delta.
-                spliced.try_push(alloc, b'\n').map_err(|r| r.why)?;
+                spliced.try_push(b'\n').map_err(|r| r.why)?;
                 i += 1;
-                raw_line_starts.try_push(alloc, i as u32).map_err(|r| r.why)?;
+                raw_line_starts.try_push(i as u32).map_err(|r| r.why)?;
             }
         } else if b == b'\n' {
-            spliced.try_push(alloc, b'\n').map_err(|r| r.why)?;
+            spliced.try_push(b'\n').map_err(|r| r.why)?;
             i += 1;
-            raw_line_starts.try_push(alloc, i as u32).map_err(|r| r.why)?;
+            raw_line_starts.try_push(i as u32).map_err(|r| r.why)?;
         } else {
-            spliced.try_push(alloc, b).map_err(|r| r.why)?;
+            spliced.try_push(b).map_err(|r| r.why)?;
             i += 1;
         }
     }

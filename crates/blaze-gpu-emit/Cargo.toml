@@ -19,7 +19,7 @@ blaze-blake3.workspace = true
 blaze-hw-probe.workspace = true
 blaze-ids.workspace = true
 blaze-lir.workspace = true
-# Zero-stored-allocator branded collections (`BrandedAlloc`, `DropWith`, `UnmanagedVec`, `UnmanagedString`, `LinearGuard`).
+# Capability-based collections and linear teardown.
 blaze-own.workspace = true
 
 [dev-dependencies]

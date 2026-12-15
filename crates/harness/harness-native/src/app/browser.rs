@@ -357,10 +357,10 @@ impl Browser {
         let inbox = self.inbox.clone();
         let (wake, alloc, a) = (self.wake.clone(), self.alloc, self.shared);
         let handler: harness_mach::Handler = blaze_own::Box::new_in(
-            move |m: Result<Msg<'static>, harness_mach::Error>| {
+            move |m: Result<Msg<&[u8]>, harness_mach::Error>| {
                 let mut i = inbox.borrow_mut();
                 match m {
-                    Ok(Msg { body, ports }) => match proto::decode::<AppDown>(&body, a) {
+                    Ok(Msg { body, ports }) => match proto::decode::<AppDown>(body, a) {
                         Ok(d) => i.downs.push((d, ports.into_iter().collect())),
                         Err(e) => i.broke = Some(format!("the host sent {e}")),
                     },

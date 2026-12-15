@@ -14,7 +14,10 @@
 
 use core::fmt::Write as _;
 
-use blaze_own::{AString, AVec, Alloc, Rc, Share, Vec};
+use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
+use blaze_own::{Alloc, DropWith, Rc, Share};
+
+use crate::{Scoped, Writer};
 
 use crate::persist::PVec;
 use crate::value::{Record, Table, Value};
@@ -31,91 +34,109 @@ const MAX_FIELDS: usize = 128;
 const MAX_SAMPLE_ROWS: usize = 4096;
 const MAX_DISTINCT_TRACK: usize = 256;
 
-struct FieldRow<'a> {
-    path: AString<'a>,
-    name: AString<'a>,
+#[blaze::linear]
+struct FieldRow {
+    path: String,
+    name: String,
     depth: i64,
-    ty: AString<'a>,
-    pattern: AString<'a>,
+    ty: String,
+    pattern: String,
     present: i64,
     total: i64,
     unique: i64,
-    sample: AString<'a>,
-    hist: AString<'a>,
+    sample: String,
+    hist: String,
+}
+
+impl<'a> DropWith<Alloc<'a>> for FieldRow {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { path, name, ty, pattern, sample, hist, .. } = self;
+        path.drop_with(alloc);
+        name.drop_with(alloc);
+        ty.drop_with(alloc);
+        pattern.drop_with(alloc);
+        sample.drop_with(alloc);
+        hist.drop_with(alloc);
+    }
 }
 
 /// Infer a recursive structural schema and statistical data profile for `value`.
 pub fn infer_schema_value<'a>(value: &Value<'a>, alloc: Alloc<'a>) -> Value<'a> {
-    let mut rows: AVec<'a, FieldRow<'a>> = Vec::new_in(alloc);
+    with alloc = alloc { infer_schema(value) }
+}
+
+fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
+    let mut rows: Vec<FieldRow> = Vec::new();
     let kind_str = value.type_name();
-    let mut summary = AString::new_in(alloc);
+    let mut summary = String::new();
     let root_count: i64;
 
     match value {
         Value::Record(rec) => {
             root_count = rec.len() as i64;
             let _ = write!(
-                summary,
+                Writer(&mut summary, alloc),
                 "record · {} {}",
                 rec.len(),
                 if rec.len() == 1 { "field" } else { "fields" }
             );
-            profile_record_fields(rec, "", 0, &mut rows, alloc);
+            profile_record_fields(rec, "", 0, &mut rows);
         }
         Value::Table(tbl) => {
             root_count = tbl.nrows() as i64;
             let _ = write!(
-                summary,
+                Writer(&mut summary, alloc),
                 "table · {} {} × {} {}",
                 tbl.nrows(),
                 if tbl.nrows() == 1 { "row" } else { "rows" },
                 tbl.ncols(),
                 if tbl.ncols() == 1 { "col" } else { "cols" }
             );
-            profile_table_columns(tbl, "", 0, &mut rows, alloc);
+            profile_table_columns(tbl, "", 0, &mut rows);
         }
         Value::List(items) => {
             root_count = items.len() as i64;
             let _ = write!(
-                summary,
+                Writer(&mut summary, alloc),
                 "list · {} {}",
                 items.len(),
                 if items.len() == 1 { "item" } else { "items" }
             );
-            profile_list_root(items, "", 0, &mut rows, alloc);
+            profile_list_root(items, "", 0, &mut rows);
         }
         Value::Output(out) => {
             root_count = 5;
             let _ = write!(
-                summary,
+                Writer(&mut summary, alloc),
                 "output · exit {} · {} B stdout",
                 out.exit_code,
                 out.stdout_len()
             );
-            profile_output_fields(out, "", 0, &mut rows, alloc);
+            profile_output_fields(out, "", 0, &mut rows);
         }
         scalar => {
             root_count = 1;
-            let mut val_preview = AString::new_in(alloc);
+            let mut val_preview = String::new();
             format_compact_value(scalar, 64, &mut val_preview);
-            let _ = write!(summary, "{} · {}", kind_str, val_preview.as_str());
-            let mut pat = AString::new_in(alloc);
+            let _ = write!(Writer(&mut summary, alloc), "{} · {}", kind_str, val_preview.as_str());
+            let mut pat = String::new();
             if let Value::String(s) = scalar
                 && let Some(fmt) = detect_string_format(s.as_ref())
             {
                 pat.push_str(fmt);
             }
             rows.push(FieldRow {
-                path: AString::from_str_in(".", alloc),
-                name: AString::from_str_in(".", alloc),
+                path: String::from_str("."),
+                name: String::from_str("."),
                 depth: 0,
-                ty: AString::from_str_in(kind_str, alloc),
+                ty: String::from_str(kind_str),
                 pattern: pat,
                 present: i64::from(!matches!(scalar, Value::Nothing)),
                 total: 1,
                 unique: i64::from(!matches!(scalar, Value::Nothing)),
                 sample: val_preview,
-                hist: AString::new_in(alloc),
+                hist: String::new(),
             });
         }
     }
@@ -143,18 +164,21 @@ pub fn infer_schema_value<'a>(value: &Value<'a>, alloc: Alloc<'a>) -> Value<'a> 
         table.push_row_values(&vals);
     }
 
+    rows.drop_with_alloc_elems(alloc);
+
     let mut out = Record::new(alloc);
     out.insert(Rc::from_str_in(SCHEMA_MARKER_KEY, alloc), Value::Bool(true));
     out.insert(Rc::from_str_in(SCHEMA_SUBJECT_KEY, alloc), value.share());
     out.insert(Rc::from_str_in("kind", alloc), Value::string(kind_str, alloc));
     out.insert(Rc::from_str_in("summary", alloc), Value::string(summary.as_str(), alloc));
+    summary.free();
     out.insert(Rc::from_str_in("rows", alloc), Value::Int(root_count));
     out.insert(Rc::from_str_in("fields", alloc), Value::Table(table));
     Value::Record(out)
 }
 
-fn push_child_path<'a>(parent: &str, key: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut p = AString::with_capacity_in(parent.len() + key.len() + 2, alloc);
+fn push_child_path(parent: &str, key: &str) -> String using alloc: Alloc<'_> {
+    let mut p = String::with_capacity(parent.len() + key.len() + 2);
     p.push_str(parent);
     p.push('.');
     p.push_str(key);
@@ -165,9 +189,8 @@ fn profile_record_fields<'a>(
     rec: &Record<'a>,
     parent_path: &str,
     depth: usize,
-    rows: &mut AVec<'a, FieldRow<'a>>,
-    alloc: Alloc<'a>,
-) {
+    rows: &mut Vec<FieldRow>,
+) using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH {
         return;
     }
@@ -175,12 +198,12 @@ fn profile_record_fields<'a>(
         if rows.len() >= MAX_FIELDS {
             break;
         }
-        let path = push_child_path(parent_path, k, alloc);
+        let path = push_child_path(parent_path, k);
         match v {
             Value::Record(sub) => {
-                let mut ty = AString::new_in(alloc);
-                let _ = write!(ty, "record{{{}}}", sub.len());
-                let mut sample = AString::new_in(alloc);
+                let mut ty = String::new();
+                let _ = write!(Writer(&mut ty, alloc), "record{{{}}}", sub.len());
+                let mut sample = String::new();
                 for (i, (sk, _)) in sub.iter().take(4).enumerate() {
                     if i > 0 {
                         sample.push_str(", ");
@@ -188,40 +211,42 @@ fn profile_record_fields<'a>(
                     sample.push_str(sk);
                 }
                 if sub.len() > 4 {
-                    let _ = write!(sample, ", +{}", sub.len() - 4);
+                    let _ = write!(Writer(&mut sample, alloc), ", +{}", sub.len() - 4);
                 }
                 rows.push(FieldRow {
-                    path: AString::from_str_in(path.as_str(), alloc),
-                    name: AString::from_str_in(k, alloc),
+                    path: String::from_str(path.as_str()),
+                    name: String::from_str(k),
                     depth: depth as i64,
                     ty,
-                    pattern: AString::new_in(alloc),
+                    pattern: String::new(),
                     present: 1,
                     total: 1,
                     unique: 1,
                     sample,
-                    hist: AString::new_in(alloc),
+                    hist: String::new(),
                 });
-                profile_record_fields(sub, path.as_str(), depth + 1, rows, alloc);
+                profile_record_fields(sub, path.as_str(), depth + 1, rows);
+                path.free();
             }
             Value::Table(tbl) => {
-                let mut ty = AString::new_in(alloc);
-                let _ = write!(ty, "table[{}]", tbl.nrows());
-                let mut sample = AString::new_in(alloc);
-                let _ = write!(sample, "{} rows × {} cols", tbl.nrows(), tbl.ncols());
+                let mut ty = String::new();
+                let _ = write!(Writer(&mut ty, alloc), "table[{}]", tbl.nrows());
+                let mut sample = String::new();
+                let _ = write!(Writer(&mut sample, alloc), "{} rows × {} cols", tbl.nrows(), tbl.ncols());
                 rows.push(FieldRow {
-                    path: AString::from_str_in(path.as_str(), alloc),
-                    name: AString::from_str_in(k, alloc),
+                    path: String::from_str(path.as_str()),
+                    name: String::from_str(k),
                     depth: depth as i64,
                     ty,
-                    pattern: AString::new_in(alloc),
+                    pattern: String::new(),
                     present: 1,
                     total: 1,
                     unique: tbl.nrows() as i64,
                     sample,
-                    hist: AString::new_in(alloc),
+                    hist: String::new(),
                 });
-                profile_table_columns(tbl, path.as_str(), depth + 1, rows, alloc);
+                profile_table_columns(tbl, path.as_str(), depth + 1, rows);
+                path.free();
             }
             Value::List(items) => {
                 let is_record_list = !items.is_empty()
@@ -231,63 +256,65 @@ fn profile_record_fields<'a>(
                         .all(|it| matches!(it, Value::Record(_) | Value::Nothing))
                     && items.iter().take(32).any(|it| matches!(it, Value::Record(_)));
                 if is_record_list {
-                    let mut ty = AString::new_in(alloc);
-                    let _ = write!(ty, "list<record>[{}]", items.len());
-                    let mut sample = AString::new_in(alloc);
-                    let _ = write!(sample, "{} records", items.len());
+                    let mut ty = String::new();
+                    let _ = write!(Writer(&mut ty, alloc), "list<record>[{}]", items.len());
+                    let mut sample = String::new();
+                    let _ = write!(Writer(&mut sample, alloc), "{} records", items.len());
                     rows.push(FieldRow {
-                        path: AString::from_str_in(path.as_str(), alloc),
-                        name: AString::from_str_in(k, alloc),
+                        path: String::from_str(path.as_str()),
+                        name: String::from_str(k),
                         depth: depth as i64,
                         ty,
-                        pattern: AString::new_in(alloc),
+                        pattern: String::new(),
                         present: 1,
                         total: 1,
                         unique: items.len() as i64,
                         sample,
-                        hist: AString::new_in(alloc),
+                        hist: String::new(),
                     });
-                    profile_list_of_records(items, path.as_str(), depth + 1, rows, alloc);
+                    profile_list_of_records(items, path.as_str(), depth + 1, rows);
+                    path.free();
                 } else {
-                    let mut ty = AString::new_in(alloc);
+                    let mut ty = String::new();
                     let elem_ty = infer_list_elem_type(items);
-                    let _ = write!(ty, "list<{elem_ty}>[{}]", items.len());
-                    let mut sample = AString::new_in(alloc);
+                    let _ = write!(Writer(&mut ty, alloc), "list<{elem_ty}>[{}]", items.len());
+                    let mut sample = String::new();
                     format_compact_value(v, 52, &mut sample);
                     rows.push(FieldRow {
                         path,
-                        name: AString::from_str_in(k, alloc),
+                        name: String::from_str(k),
                         depth: depth as i64,
                         ty,
-                        pattern: AString::new_in(alloc),
+                        pattern: String::new(),
                         present: 1,
                         total: 1,
                         unique: 1,
                         sample,
-                        hist: AString::new_in(alloc),
+                        hist: String::new(),
                     });
                 }
             }
             Value::Output(out) => {
-                let mut sample = AString::new_in(alloc);
-                let _ = write!(sample, "exit {} · {} B stdout", out.exit_code, out.stdout_len());
+                let mut sample = String::new();
+                let _ = write!(Writer(&mut sample, alloc), "exit {} · {} B stdout", out.exit_code, out.stdout_len());
                 rows.push(FieldRow {
-                    path: AString::from_str_in(path.as_str(), alloc),
-                    name: AString::from_str_in(k, alloc),
+                    path: String::from_str(path.as_str()),
+                    name: String::from_str(k),
                     depth: depth as i64,
-                    ty: AString::from_str_in("output", alloc),
-                    pattern: AString::new_in(alloc),
+                    ty: String::from_str("output"),
+                    pattern: String::new(),
                     present: 1,
                     total: 1,
                     unique: 1,
                     sample,
-                    hist: AString::new_in(alloc),
+                    hist: String::new(),
                 });
-                profile_output_fields(out, path.as_str(), depth + 1, rows, alloc);
+                profile_output_fields(out, path.as_str(), depth + 1, rows);
+                path.free();
             }
             scalar => {
-                let mut sample = AString::new_in(alloc);
-                let mut pat = AString::new_in(alloc);
+                let mut sample = String::new();
+                let mut pat = String::new();
                 if matches!(scalar, Value::Nothing) {
                     sample.push_str("null");
                 } else {
@@ -303,15 +330,15 @@ fn profile_record_fields<'a>(
                 }
                 rows.push(FieldRow {
                     path,
-                    name: AString::from_str_in(k, alloc),
+                    name: String::from_str(k),
                     depth: depth as i64,
-                    ty: AString::from_str_in(scalar.type_name(), alloc),
+                    ty: String::from_str(scalar.type_name()),
                     pattern: pat,
                     present: i64::from(!matches!(scalar, Value::Nothing)),
                     total: 1,
                     unique: i64::from(!matches!(scalar, Value::Nothing)),
                     sample,
-                    hist: AString::new_in(alloc),
+                    hist: String::new(),
                 });
             }
         }
@@ -322,9 +349,8 @@ fn profile_table_columns<'a>(
     tbl: &Table<'a>,
     parent_path: &str,
     depth: usize,
-    rows: &mut AVec<'a, FieldRow<'a>>,
-    alloc: Alloc<'a>,
-) {
+    rows: &mut Vec<FieldRow>,
+) using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH {
         return;
     }
@@ -335,11 +361,11 @@ fn profile_table_columns<'a>(
             break;
         }
         let col_name = tbl.columns.get(ci).unwrap().as_ref();
-        let path = push_child_path(parent_path, col_name, alloc);
         let Some(col) = tbl.cols.get(ci) else {
             continue;
         };
-        let mut samples: AVec<'a, Value<'a>> = Vec::with_capacity_in(scan_n.min(256), alloc);
+        let path = push_child_path(parent_path, col_name);
+        let mut samples: Vec<Value<'a>> = Vec::with_capacity(scan_n.min(256));
         for ri in 0..scan_n {
             if let Some(v) = col.get(ri) {
                 samples.push(v.share());
@@ -351,7 +377,6 @@ fn profile_table_columns<'a>(
             depth,
             samples.as_slice(),
             total,
-            alloc,
         );
         rows.push(row);
 
@@ -366,9 +391,11 @@ fn profile_table_columns<'a>(
                 }
             }
             if any_rec {
-                profile_list_of_records(&rec_list, path.as_str(), depth + 1, rows, alloc);
+                profile_list_of_records(&rec_list, path.as_str(), depth + 1, rows);
             }
         }
+        samples.free();
+        path.free();
     }
 }
 
@@ -376,9 +403,8 @@ fn profile_list_root<'a>(
     items: &PVec<'a, Value<'a>>,
     parent_path: &str,
     depth: usize,
-    rows: &mut AVec<'a, FieldRow<'a>>,
-    alloc: Alloc<'a>,
-) {
+    rows: &mut Vec<FieldRow>,
+) using alloc: Alloc<'a> {
     let is_record_list = !items.is_empty()
         && items
             .iter()
@@ -386,38 +412,39 @@ fn profile_list_root<'a>(
             .all(|it| matches!(it, Value::Record(_) | Value::Nothing))
         && items.iter().take(64).any(|it| matches!(it, Value::Record(_)));
     if is_record_list {
-        profile_list_of_records(items, parent_path, depth, rows, alloc);
+        profile_list_of_records(items, parent_path, depth, rows);
         return;
     }
     let total = items.len();
     let scan_n = total.min(MAX_SAMPLE_ROWS);
-    let mut samples: AVec<'a, Value<'a>> = Vec::with_capacity_in(scan_n.min(256), alloc);
+    let mut samples: Vec<Value<'a>> = Vec::with_capacity(scan_n.min(256));
     for i in 0..scan_n {
         if let Some(v) = items.get(i) {
             samples.push(v.share());
         }
     }
-    rows.push(profile_value_series(".*", "items", depth, samples.as_slice(), total, alloc));
+    rows.push(profile_value_series(".*", "items", depth, samples.as_slice(), total));
+    samples.free();
 }
 
 fn profile_list_of_records<'a>(
     items: &PVec<'a, Value<'a>>,
     parent_path: &str,
     depth: usize,
-    rows: &mut AVec<'a, FieldRow<'a>>,
-    alloc: Alloc<'a>,
-) {
+    rows: &mut Vec<FieldRow>,
+) using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH {
         return;
     }
     let total = items.len();
     let scan_n = total.min(MAX_SAMPLE_ROWS);
-    let mut keys: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    let mut keys = Vec::new();
+    let mut seen = BTreeSet::new();
     for i in 0..scan_n {
         if let Some(Value::Record(r)) = items.get(i) {
             for (k, _) in r.iter() {
-                if !keys.iter().any(|existing| existing.as_str() == k) {
-                    keys.push(AString::from_str_in(k, alloc));
+                if seen.insert(k) {
+                    keys.push(k);
                     if keys.len() >= 48 {
                         break;
                     }
@@ -425,95 +452,98 @@ fn profile_list_of_records<'a>(
             }
         }
     }
-    for k in keys.iter() {
+    seen.free();
+    for &k in keys.iter() {
         if rows.len() >= MAX_FIELDS {
             break;
         }
-        let path = push_child_path(parent_path, k.as_str(), alloc);
-        let mut samples: AVec<'a, Value<'a>> = Vec::with_capacity_in(scan_n.min(256), alloc);
+        let path = push_child_path(parent_path, k);
+        let mut samples: Vec<Value<'a>> = Vec::with_capacity(scan_n.min(256));
         for i in 0..scan_n {
-            let v = match items.get(i) {
-                Some(Value::Record(r)) => r.get(k.as_str()).map(Share::share).unwrap_or(Value::Nothing),
-                _ => Value::Nothing,
+            let v = if let Some(Value::Record(r)) = items.get(i) {
+                r.get(k).map(Share::share).unwrap_or(Value::Nothing)
+            } else {
+                Value::Nothing
             };
             samples.push(v);
         }
         rows.push(profile_value_series(
             path.as_str(),
-            k.as_str(),
+            k,
             depth,
             samples.as_slice(),
             total,
-            alloc,
         ));
+        samples.free();
+        path.free();
     }
+    keys.free();
 }
 
 fn profile_output_fields<'a>(
     out: &crate::value::CommandOutput<'a>,
     parent_path: &str,
     depth: usize,
-    rows: &mut AVec<'a, FieldRow<'a>>,
-    alloc: Alloc<'a>,
-) {
+    rows: &mut Vec<FieldRow>,
+) using alloc: Alloc<'a> {
     if depth >= MAX_DEPTH {
         return;
     }
-    let mut exit_s = AString::new_in(alloc);
-    let _ = write!(exit_s, "= {}", out.exit_code);
+    let mut exit_s = String::new();
+    let _ = write!(Writer(&mut exit_s, alloc), "= {}", out.exit_code);
     rows.push(FieldRow {
-        path: push_child_path(parent_path, "exit_code", alloc),
-        name: AString::from_str_in("exit_code", alloc),
+        path: push_child_path(parent_path, "exit_code"),
+        name: String::from_str("exit_code"),
         depth: depth as i64,
-        ty: AString::from_str_in("int", alloc),
-        pattern: AString::from_str_in("const", alloc),
+        ty: String::from_str("int"),
+        pattern: String::from_str("const"),
         present: 1,
         total: 1,
         unique: 1,
         sample: exit_s,
-        hist: AString::new_in(alloc),
+        hist: String::new(),
     });
-    let mut dur_s = AString::new_in(alloc);
-    let _ = Value::Duration(out.duration).format_cell(&mut dur_s);
+    let mut dur_s = String::new();
+    let _ = Value::Duration(out.duration).format_cell(&mut Writer(&mut dur_s, alloc));
     rows.push(FieldRow {
-        path: push_child_path(parent_path, "duration", alloc),
-        name: AString::from_str_in("duration", alloc),
+        path: push_child_path(parent_path, "duration"),
+        name: String::from_str("duration"),
         depth: depth as i64,
-        ty: AString::from_str_in("duration", alloc),
-        pattern: AString::new_in(alloc),
+        ty: String::from_str("duration"),
+        pattern: String::new(),
         present: 1,
         total: 1,
         unique: 1,
         sample: dur_s,
-        hist: AString::new_in(alloc),
+        hist: String::new(),
     });
-    let mut out_s = AString::new_in(alloc);
-    let _ = write!(out_s, "{} bytes", out.stdout_len());
+    let mut out_s = String::new();
+    let _ = write!(Writer(&mut out_s, alloc), "{} bytes", out.stdout_len());
     rows.push(FieldRow {
-        path: push_child_path(parent_path, "stdout", alloc),
-        name: AString::from_str_in("stdout", alloc),
+        path: push_child_path(parent_path, "stdout"),
+        name: String::from_str("stdout"),
         depth: depth as i64,
-        ty: AString::from_str_in("string", alloc),
-        pattern: AString::new_in(alloc),
+        ty: String::from_str("string"),
+        pattern: String::new(),
         present: i64::from(out.stdout_len() > 0),
         total: 1,
         unique: 1,
         sample: out_s,
-        hist: AString::new_in(alloc),
+        hist: String::new(),
     });
-    let mut err_s = AString::new_in(alloc);
-    let _ = write!(err_s, "{} bytes", out.stderr_len());
+    let mut err_s = String::new();
+    let _ = write!(Writer(&mut err_s, alloc), "{} bytes", out.stderr_len());
     rows.push(FieldRow {
-        path: push_child_path(parent_path, "stderr", alloc),
-        name: AString::from_str_in("stderr", alloc),
+        path: push_child_path(parent_path, "stderr"),
+        name: String::from_str("stderr"),
         depth: depth as i64,
-        ty: AString::from_str_in("string", alloc),
-        pattern: AString::new_in(alloc),
+        ty: String::from_str("string"),
+        pattern: String::new(),
         present: i64::from(out.stderr_len() > 0),
         total: 1,
         unique: 1,
         sample: err_s,
-        hist: AString::new_in(alloc),
+        hist: String::new(),
     });
 }
 
@@ -523,8 +553,7 @@ fn profile_value_series<'a>(
     depth: usize,
     samples: &[Value<'a>],
     total: usize,
-    alloc: Alloc<'a>,
-) -> FieldRow<'a> {
+) -> FieldRow using alloc: Alloc<'_> {
     let mut present = 0usize;
     let mut primary_ty: Option<&'static str> = None;
     let mut mixed_types = false;
@@ -535,13 +564,13 @@ fn profile_value_series<'a>(
     let mut list_count = 0usize;
 
     // Numeric tracking (int, float, size, duration)
-    let mut nums: AVec<'a, f64> = Vec::new_in(alloc);
+    let mut nums: Vec<f64> = Vec::new();
     let mut num_min = f64::INFINITY;
     let mut num_max = f64::NEG_INFINITY;
     let mut num_sum = 0.0f64;
 
     // Distinct value frequency tracking (bounded cleanly)
-    let mut distinct: AVec<'a, (AString<'a>, u32)> = Vec::new_in(alloc);
+    let mut counts: BTreeMap<Scoped<'_, String>, u32> = BTreeMap::new();
     let mut distinct_overflow = false;
 
     // String format counters & common prefix
@@ -555,8 +584,8 @@ fn profile_value_series<'a>(
     let mut fmt_date = 0usize;
     let mut fmt_email = 0usize;
     let mut fmt_path = 0usize;
-    let mut common_prefix: Option<AString<'a>> = None;
-    let mut first_list_sample: Option<AString<'a>> = None;
+    let mut common_prefix: Option<&str> = None;
+    let mut first_list_sample = None;
 
     for v in samples {
         if matches!(v, Value::Nothing) {
@@ -624,13 +653,10 @@ fn profile_value_series<'a>(
                     fmt_path += 1;
                 }
                 if !st.is_empty() {
-                    match &mut common_prefix {
-                        None => common_prefix = Some(AString::from_str_in(st, alloc)),
-                        Some(cp) => {
-                            let new_len = common_char_prefix_len(cp.as_str(), st);
-                            cp.truncate(new_len);
-                        }
-                    }
+                    common_prefix = Some(match common_prefix {
+                        None => st,
+                        Some(cp) => &cp[..common_char_prefix_len(cp, st)],
+                    });
                 }
             }
             Value::List(items) => {
@@ -648,9 +674,7 @@ fn profile_value_series<'a>(
                     list_elem_ty = Some(infer_list_elem_type(items));
                 }
                 if first_list_sample.is_none() && !items.is_empty() {
-                    let mut ls = AString::new_in(alloc);
-                    format_compact_value(v, 44, &mut ls);
-                    first_list_sample = Some(ls);
+                    first_list_sample = Some(v);
                 }
             }
             _ => {}
@@ -658,12 +682,12 @@ fn profile_value_series<'a>(
 
         // Track distinct formatted values (for non-list / non-record values)
         if !matches!(v, Value::List(_) | Value::Record(_) | Value::Table(_)) {
-            let mut key = AString::new_in(alloc);
+            let mut key = Scoped::new(String::new(), alloc);
             format_compact_value(v, 48, &mut key);
-            if let Some((_, count)) = distinct.iter_mut().find(|(d, _)| d.as_str() == key.as_str()) {
+            if let Some(count) = counts.get_mut(&key) {
                 *count = count.saturating_add(1);
-            } else if distinct.len() < MAX_DISTINCT_TRACK {
-                distinct.push((key, 1));
+            } else if counts.len() < MAX_DISTINCT_TRACK {
+                let _ = counts.insert(key, 1);
             } else {
                 distinct_overflow = true;
             }
@@ -679,14 +703,14 @@ fn profile_value_series<'a>(
     let nullable = present < samples.len();
 
     // Build readable type label (`string?`, `list<string>?`, `int`, `mixed`)
-    let mut ty = AString::new_in(alloc);
+    let mut ty = String::new();
     if present == 0 {
         ty.push_str("null");
     } else if mixed_types {
         ty.push_str("mixed");
     } else if primary_ty == Some("list") {
         let et = list_elem_ty.unwrap_or("any");
-        let _ = write!(ty, "list<{et}>");
+        let _ = write!(Writer(&mut ty, alloc), "list<{et}>");
     } else {
         ty.push_str(primary_ty.unwrap_or("any"));
     }
@@ -695,10 +719,17 @@ fn profile_value_series<'a>(
     }
 
     // Sort distinct entries descending by frequency for top-value reporting.
-    distinct.as_mut_slice().sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+    let mut distinct = Vec::with_capacity(counts.len());
+    while let Some(entry) = counts.pop_first() {
+        distinct.push(entry);
+    }
+    counts.free();
+    distinct.as_mut_slice().sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    });
 
     // Infer semantic pattern label
-    let mut pattern = AString::new_in(alloc);
+    let mut pattern = String::new();
     let unique_count = if distinct_overflow {
         present
     } else {
@@ -719,16 +750,16 @@ fn profile_value_series<'a>(
         pattern.push_str("uuid");
     } else if str_count > 0 && fmt_hex >= threshold {
         if hex_uniform && hex_len > 0 {
-            let _ = write!(pattern, "hex-{hex_len}");
+            let _ = write!(Writer(&mut pattern, alloc), "hex-{hex_len}");
         } else {
             pattern.push_str("hex");
         }
     } else if str_count > 0 && fmt_url >= threshold {
-        if let Some(cp) = &common_prefix
+        if let Some(cp) = common_prefix
             && cp.len() >= 10
         {
-            let short = truncate_prefix_display(cp.as_str(), 22);
-            let _ = write!(pattern, "{short}...");
+            let short = truncate_prefix_display(cp, 22);
+            let _ = write!(Writer(&mut pattern, alloc), "{short}...");
         } else {
             pattern.push_str("url");
         }
@@ -739,13 +770,13 @@ fn profile_value_series<'a>(
     } else if str_count > 0 && fmt_path >= threshold {
         pattern.push_str("path");
     } else if str_count >= 3
-        && let Some(cp) = &common_prefix
+        && let Some(cp) = common_prefix
         && cp.len() >= 4
     {
-        let short = truncate_prefix_display(cp.as_str(), 20);
-        let _ = write!(pattern, "{short}...");
+        let short = truncate_prefix_display(cp, 20);
+        let _ = write!(Writer(&mut pattern, alloc), "{short}...");
     } else if primary_ty == Some("list") && list_count > 0 {
-        let _ = write!(pattern, "{list_min_len}..{list_max_len}");
+        let _ = write!(Writer(&mut pattern, alloc), "{list_min_len}..{list_max_len}");
     } else if present >= 3
         && !distinct_overflow
         && !distinct.is_empty()
@@ -760,7 +791,7 @@ fn profile_value_series<'a>(
     }
 
     // Build 8-bin histogram string for numeric/size/duration OR categorical top-K bars.
-    let mut hist = AString::new_in(alloc);
+    let mut hist = String::new();
     if !nums.is_empty() && num_max > num_min {
         let mut bins = [0u32; 8];
         let span = num_max - num_min;
@@ -774,7 +805,7 @@ fn profile_value_series<'a>(
             if i > 0 {
                 hist.push(',');
             }
-            let _ = write!(hist, "{b}");
+            let _ = write!(Writer(&mut hist, alloc), "{b}");
         }
     } else if !distinct.is_empty() && present > 0 {
         // Encode up to 5 top-value shares (`cat:c0,c1,c2,...`) for proportional stacked bar!
@@ -784,59 +815,62 @@ fn profile_value_series<'a>(
             if i > 0 {
                 hist.push(',');
             }
-            let _ = write!(hist, "{c}");
+            let _ = write!(Writer(&mut hist, alloc), "{c}");
         }
         let top_sum: u32 = distinct.iter().take(take_n).map(|(_, c)| *c).sum();
         let rest = (present as u32).saturating_sub(top_sum);
         if rest > 0 {
-            let _ = write!(hist, ",{rest}");
+            let _ = write!(Writer(&mut hist, alloc), ",{rest}");
         }
     }
 
     // Build crisp, scannable sample / summary string.
-    let mut sample = AString::new_in(alloc);
+    let mut sample = String::new();
     if present == 0 {
         sample.push_str("all null");
     } else if !nums.is_empty() && matches!(primary_ty, Some("int" | "float" | "size" | "duration")) {
         let mean = num_sum / (nums.len() as f64);
         match primary_ty {
             Some("size") => {
-                let _ = Value::Size(crate::value::Bytes(num_min as i64)).format_cell(&mut sample);
+                let _ = Value::Size(crate::value::Bytes(num_min as i64)).format_cell(&mut Writer(&mut sample, alloc));
                 if num_max > num_min {
                     sample.push_str(" .. ");
-                    let _ = Value::Size(crate::value::Bytes(num_max as i64)).format_cell(&mut sample);
+                    let _ = Value::Size(crate::value::Bytes(num_max as i64)).format_cell(&mut Writer(&mut sample, alloc));
                     sample.push_str(" · avg ");
-                    let _ = Value::Size(crate::value::Bytes(mean as i64)).format_cell(&mut sample);
+                    let _ = Value::Size(crate::value::Bytes(mean as i64)).format_cell(&mut Writer(&mut sample, alloc));
                 }
             }
             Some("duration") => {
-                let _ = Value::Duration(crate::value::Nanos(num_min as i64)).format_cell(&mut sample);
+                let _ = Value::Duration(crate::value::Nanos(num_min as i64)).format_cell(&mut Writer(&mut sample, alloc));
                 if num_max > num_min {
                     sample.push_str(" .. ");
-                    let _ = Value::Duration(crate::value::Nanos(num_max as i64)).format_cell(&mut sample);
+                    let _ = Value::Duration(crate::value::Nanos(num_max as i64)).format_cell(&mut Writer(&mut sample, alloc));
                 }
             }
             Some("int") => {
                 if (num_max - num_min).abs() < f64::EPSILON {
-                    let _ = write!(sample, "= {}", num_min as i64);
+                    let _ = write!(Writer(&mut sample, alloc), "= {}", num_min as i64);
                 } else {
-                    let _ = write!(sample, "{} .. {} · avg {:.1}", num_min as i64, num_max as i64, mean);
+                    let _ = write!(Writer(&mut sample, alloc), "{} .. {} · avg {:.1}", num_min as i64, num_max as i64, mean);
                 }
             }
             _ => {
                 if (num_max - num_min).abs() < 1e-9 {
-                    let _ = write!(sample, "= {:.2}", num_min);
+                    let _ = write!(Writer(&mut sample, alloc), "= {:.2}", num_min);
                 } else {
-                    let _ = write!(sample, "{:.2} .. {:.2} · avg {:.2}", num_min, num_max, mean);
+                    let _ = write!(Writer(&mut sample, alloc), "{:.2} .. {:.2} · avg {:.2}", num_min, num_max, mean);
                 }
             }
         }
     } else if primary_ty == Some("list") && list_count > 0 {
         let avg = list_sum_len as f64 / list_count as f64;
-        let _ = write!(sample, "{list_min_len}..{list_max_len} items · avg {avg:.1}");
+        let _ = write!(Writer(&mut sample, alloc), "{list_min_len}..{list_max_len} items · avg {avg:.1}");
         if let Some(ex) = first_list_sample {
             sample.push_str(" · ");
-            sample.push_str(ex.as_str());
+            let mut preview = String::new();
+            format_compact_value(ex, 44, &mut preview);
+            sample.push_str(preview.as_str());
+            preview.free();
         }
     } else if !distinct.is_empty() {
         if !distinct_overflow && distinct.len() == 1 {
@@ -849,15 +883,15 @@ fn profile_value_series<'a>(
                 }
                 sample.push_str(val.as_str());
                 if *cnt > 1 {
-                    let _ = write!(sample, " ({cnt})");
+                    let _ = write!(Writer(&mut sample, alloc), " ({cnt})");
                 }
             }
         } else {
             // Show distinct count + top/representative examples
             if distinct_overflow {
-                let _ = write!(sample, "{present}+ unique · ");
+                let _ = write!(Writer(&mut sample, alloc), "{present}+ unique · ");
             } else {
-                let _ = write!(sample, "{} unique · ", distinct.len());
+                let _ = write!(Writer(&mut sample, alloc), "{} unique · ", distinct.len());
             }
             for (i, (val, cnt)) in distinct.iter().take(3).enumerate() {
                 if i > 0 {
@@ -865,15 +899,17 @@ fn profile_value_series<'a>(
                 }
                 sample.push_str(val.as_str());
                 if *cnt > 1 && distinct.len() < present {
-                    let _ = write!(sample, " ({cnt})");
+                    let _ = write!(Writer(&mut sample, alloc), " ({cnt})");
                 }
             }
         }
     }
 
+    nums.free();
+    distinct.free();
     FieldRow {
-        path: AString::from_str_in(path, alloc),
-        name: AString::from_str_in(name, alloc),
+        path: String::from_str(path),
+        name: String::from_str(name),
         depth: depth as i64,
         ty,
         pattern,
@@ -901,7 +937,7 @@ fn infer_list_elem_type<'a>(items: &PVec<'a, Value<'a>>) -> &'static str {
     ty.unwrap_or("any")
 }
 
-fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut AString<'a>) {
+fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) using alloc: Alloc<'_> {
     match v {
         Value::List(items) => {
             out.push('[');
@@ -909,18 +945,18 @@ fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut AString<'
                 if i > 0 {
                     out.push_str(", ");
                 }
-                let _ = it.format_cell(out);
+                let _ = it.format_cell(&mut Writer(out, alloc));
                 if out.len() >= max_chars {
                     break;
                 }
             }
             if items.len() > 3 {
-                let _ = write!(out, ", +{}", items.len() - 3);
+                let _ = write!(Writer(out, alloc), ", +{}", items.len() - 3);
             }
             out.push(']');
         }
         _ => {
-            let _ = v.format_cell(out);
+            let _ = v.format_cell(&mut Writer(out, alloc));
         }
     }
     if out.chars().count() > max_chars {

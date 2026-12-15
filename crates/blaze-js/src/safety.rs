@@ -16,22 +16,22 @@ use crate::cst::{Cst, NodeId};
 
 /// Proof wrapper certifying that every node in the wrapped [`Cst`] passed the fail-closed
 /// safe-JS gate (Rule 74: verify-once).
-pub(crate) struct VerifiedSafeTree<'a, 'src, 'alloc> {
-    cst: &'a Cst<'src, 'alloc>,
+pub(crate) struct VerifiedSafeTree<'a, 'src> {
+    cst: &'a Cst<'src>,
 }
 
-impl<'a, 'src, 'alloc> VerifiedSafeTree<'a, 'src, 'alloc> {
+impl<'a, 'src> VerifiedSafeTree<'a, 'src> {
     #[inline]
-    pub(crate) fn cst(&self) -> &'a Cst<'src, 'alloc> {
+    pub(crate) fn cst(&self) -> &'a Cst<'src> {
         self.cst
     }
 }
 
 /// Scans every node in `cst` iteratively (O(N), zero recursion) and returns a
 /// [`VerifiedSafeTree`] proof if and only if no disallowed low-level construct appears.
-pub(crate) fn verify_safe_for_js<'a, 'src, 'alloc>(
-    cst: &'a Cst<'src, 'alloc>,
-) -> Result<VerifiedSafeTree<'a, 'src, 'alloc>, JsEmitError> {
+pub(crate) fn verify_safe_for_js<'a, 'src>(
+    cst: &'a Cst<'src>,
+) -> Result<VerifiedSafeTree<'a, 'src>, JsEmitError> {
     let nodes = cst.all_nodes();
     let mut idx = 0usize;
     while idx < nodes.len() {
@@ -90,7 +90,7 @@ pub(crate) fn verify_safe_for_js<'a, 'src, 'alloc>(
     Ok(VerifiedSafeTree { cst })
 }
 
-fn find_direct_path(cst: &Cst<'_, '_>, first_child: NodeId) -> Option<NodeId> {
+fn find_direct_path(cst: &Cst<'_>, first_child: NodeId) -> Option<NodeId> {
     let mut cur = Some(first_child);
     while let Some(id) = cur {
         let n = cst.node(id);

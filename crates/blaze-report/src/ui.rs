@@ -94,7 +94,10 @@ pub fn fmt_delta_pct(prev: u64, cur: u64) -> String {
 
 /// Display columns after removing CSI and OSC sequences.
 pub fn visible_width(text: &str) -> usize {
-    crate::frame::text::columns(text, std::alloc::Global)
+    let heap = blaze_own::Erased::new(std::alloc::Global);
+    with alloc = heap.handle() {
+        crate::frame::text::columns(text)
+    }
 }
 
 /// Wraps `text` cleanly on word boundaries to `max_cols`, prefixing the first line with
@@ -102,25 +105,31 @@ pub fn visible_width(text: &str) -> usize {
 /// single token exceeds the available line width. If a prefix would take the entire
 /// row, put the label on its own rows and omit any full-width continuation indent.
 pub fn wrap_words(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -> String {
-    use crate::frame::text::styled_rows;
-    use std::alloc::Global;
+    let heap = blaze_own::Erased::new(std::alloc::Global);
+    with alloc = heap.handle() {
+        wrap_in(text, max_cols, first_prefix, hang_prefix)
+    }
+}
+
+fn wrap_in(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -> String using alloc: blaze_own::Alloc<'_> {
+    use crate::frame::text::{columns, styled_rows};
 
     if max_cols == 0 {
         return String::new();
     }
     let mut out = String::with_capacity(text.len() + 32);
-    let hang_width = visible_width(hang_prefix);
+    let hang_width = columns(hang_prefix);
     let (hang_prefix, rest) = if hang_width >= max_cols {
         ("", max_cols)
     } else {
         (hang_prefix, max_cols - hang_width)
     };
-    let label_width = visible_width(first_prefix);
+    let label_width = columns(first_prefix);
     let mut initial = label_width < max_cols;
     let first = if initial {
         max_cols - label_width
     } else {
-        styled_rows(first_prefix, max_cols, max_cols, Global, |line, _| {
+        styled_rows(first_prefix, max_cols, max_cols, |line, _| {
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -141,7 +150,7 @@ pub fn wrap_words(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: 
     } else {
         text
     };
-    styled_rows(text, first, rest, Global, |line, _| {
+    styled_rows(text, first, rest, |line, _| {
         if initial {
             out.push_str(first_prefix);
             initial = false;

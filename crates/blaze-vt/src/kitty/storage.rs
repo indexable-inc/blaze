@@ -5,7 +5,8 @@
 //! every question about positions goes through [`GraphicsScreen`], which the screen implements.
 //! Positions are plain rows and columns, so the storage is independent of how pages are kept.
 
-use blaze_own::{ABTreeMap, AVec, Alloc, AllocFailure};
+use blaze_own::cap::Vec;
+use blaze_own::{ABTreeMap, Alloc, AllocFailure, DropWith, LinearGuard};
 use core::ops::Bound::{Excluded, Unbounded};
 
 use super::command::{Delete, FreeImages};
@@ -606,12 +607,16 @@ impl<'a> ImageStorage<'a> {
             generation: Generation,
             used: bool,
         }
-        let mut candidates: AVec<'a, Candidate> = AVec::new_in(self.alloc);
-        candidates.try_reserve(self.images.len())?;
-        for img in self.images.values() {
-            let used = image_used(&self.placements, img.id);
-            let _ = candidates.try_push(Candidate { id: img.id, generation: img.generation, used });
-        }
+        let owner = self.alloc;
+        let mut candidates = with alloc = owner {
+            let items = Vec::<Candidate>::try_with_capacity(self.images.len())?;
+            let mut items = LinearGuard::new(items, move |v| v.drop_with(owner));
+            for img in self.images.values() {
+                let used = image_used(&self.placements, img.id);
+                items.push(Candidate { id: img.id, generation: img.generation, used });
+            }
+            items
+        };
         candidates.sort_unstable_by(|a, b| {
             a.used.cmp(&b.used).then(a.generation.cmp(&b.generation)).then(a.id.cmp(&b.id))
         });

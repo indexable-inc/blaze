@@ -23,7 +23,7 @@ use core::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith};
 use blaze_sysmon::{RawSnapshot, ShellPanePid, SysMonEngine};
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -157,7 +157,7 @@ pub fn read_proc_cmdline(pid: u32) -> String {
 
 /// Capture a complete system telemetry snapshot (CPU cores, memory, swap, GPU, per-process metrics,
 /// load average, and uptime) in one native FFI pass with zero subprocesses.
-pub fn sample_snapshot(alloc: Alloc<'static>) -> RawSnapshot<'static> {
+pub fn sample_snapshot(alloc: Alloc<'static>) -> RawSnapshot {
     let timestamp_ns = monotonic_now_ns();
     let wall_time_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -165,10 +165,10 @@ pub fn sample_snapshot(alloc: Alloc<'static>) -> RawSnapshot<'static> {
 
     #[cfg(target_os = "macos")]
     {
-        let cores = macos::sample_cores(alloc);
+        let cores = with alloc = alloc { macos::sample_cores() };
         let (mem, load_avg, uptime_secs) = macos::sample_memory_and_host();
-        let (gpu, gpu_by_pid) = macos::sample_macos_gpu(alloc);
-        let processes = macos::sample_processes(alloc, &gpu_by_pid);
+        let (gpu, gpu_by_pid) = with alloc = alloc { macos::sample_macos_gpu() };
+        let processes = with alloc = alloc { macos::sample_processes(&gpu_by_pid) };
         RawSnapshot {
             timestamp_ns,
             wall_time_secs,
@@ -183,32 +183,17 @@ pub fn sample_snapshot(alloc: Alloc<'static>) -> RawSnapshot<'static> {
 
     #[cfg(not(target_os = "macos"))]
     {
-        use blaze_own::{AString, AVec};
+        use blaze_own::cap::Vec;
         use blaze_sysmon::{RawGpuSample, RawMemSample};
 
+        let _ = alloc;
         RawSnapshot {
             timestamp_ns,
             wall_time_secs,
-            cores: AVec::new_in(alloc),
-            mem: RawMemSample {
-                total_bytes: 0,
-                app_bytes: 0,
-                wired_bytes: 0,
-                compressed_bytes: 0,
-                cached_bytes: 0,
-                swap_used_bytes: 0,
-                swap_total_bytes: 0,
-            },
-            gpu: RawGpuSample {
-                model: AString::new_in(alloc),
-                core_count: 0,
-                device_util_pct: 0.0,
-                renderer_util_pct: 0.0,
-                tiler_util_pct: 0.0,
-                vram_in_use_bytes: 0,
-                vram_alloc_bytes: 0,
-            },
-            processes: AVec::new_in(alloc),
+            cores: Vec::new(),
+            mem: RawMemSample::default(),
+            gpu: RawGpuSample::empty(),
+            processes: Vec::new(),
             load_avg: [0.0; 3],
             uptime_secs: 0,
         }
@@ -675,7 +660,7 @@ fn folder_proc_worker_loop() {
 
         let mut updated: Vec<(String, FolderProcSnapshot)> = Vec::with_capacity(active.len());
         for (folder, roots) in &active {
-            let summary = engine.folder_processes_in(folder, own_pid, roots, alloc);
+            let summary = with alloc = alloc { engine.folder_processes_in(folder, own_pid, roots) };
             let mut items = Vec::with_capacity(summary.entries.len());
             for entry in summary.entries.iter() {
                 let app_icon_path = entry
@@ -722,6 +707,7 @@ fn folder_proc_worker_loop() {
                     primary_name: summary.primary_name.as_str().to_owned(),
                 },
             ));
+            summary.drop_with(alloc);
         }
 
         if let Ok(mut cache) = watcher.cache.lock() {
@@ -755,7 +741,7 @@ mod macos {
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use blaze_own::{AString, AVec, Alloc};
+    use blaze_own::{Alloc, cap};
     use blaze_sys::macos_proc;
     use blaze_sysmon::{
         CoreTicks, RawGpuSample, RawMemSample, RawProcess, extract_app_bundle_path,
@@ -1052,7 +1038,7 @@ mod macos {
     // 1. Per-core CPU ticks (via `blaze_sys::macos_proc`)
     // -------------------------------------------------------------------------
 
-    pub(super) fn sample_cores(alloc: Alloc<'static>) -> AVec<'static, CoreTicks> {
+    pub(super) fn sample_cores() -> cap::Vec<CoreTicks> using alloc: Alloc<'_> {
         let mut raw = [const {
             macos_proc::CpuCoreTicks {
                 user: 0,
@@ -1062,10 +1048,10 @@ mod macos {
             }
         }; MAX_CPU_CORES];
         let Ok(count) = macos_proc::cpu_core_ticks(&mut raw) else {
-            return AVec::new_in(alloc);
+            return cap::Vec::new();
         };
         let n = count.min(raw.len());
-        let mut vec = AVec::with_capacity_in(n, alloc);
+        let mut vec = cap::Vec::with_capacity(n);
         for core in &raw[..n] {
             vec.push(CoreTicks {
                 user: u64::from(core.user),
@@ -1123,18 +1109,10 @@ mod macos {
     // 3. Apple Silicon GPU Telemetry (System + Per-Process via IOKit)
     // -------------------------------------------------------------------------
 
-    pub(super) fn sample_macos_gpu(
-        alloc: Alloc<'static>,
-    ) -> (RawGpuSample<'static>, HashMap<u32, (u64, u32)>) {
-        let mut gpu = RawGpuSample {
-            model: AString::new_in(alloc),
-            core_count: 0,
-            device_util_pct: 0.0,
-            renderer_util_pct: 0.0,
-            tiler_util_pct: 0.0,
-            vram_in_use_bytes: 0,
-            vram_alloc_bytes: 0,
-        };
+    pub(super) fn sample_macos_gpu() -> (RawGpuSample, HashMap<u32, (u64, u32)>)
+        using alloc: Alloc<'_>
+    {
+        let mut gpu = RawGpuSample::empty();
         let mut gpu_by_pid: HashMap<u32, (u64, u32)> = HashMap::new();
 
         // SAFETY: `c"IOAccelerator"` is a valid NUL-terminated C string.
@@ -1174,7 +1152,8 @@ mod macos {
                     // SAFETY: `props.0` is a valid retained `CFMutableDictionaryRef`.
                     unsafe {
                         if let Some(model) = cf_to_string(cf_dict_get(props.0, "model")) {
-                            gpu.model = AString::from_str_in(&model, alloc);
+                            gpu.model.clear();
+                            gpu.model.push_str(&model);
                         }
                         if let Some(cores) = cf_to_i64(cf_dict_get(props.0, "gpu-core-count"))
                             && cores > 0
@@ -1290,9 +1269,8 @@ mod macos {
     }
 
     pub(super) fn sample_processes(
-        alloc: Alloc<'static>,
         gpu_by_pid: &HashMap<u32, (u64, u32)>,
-    ) -> AVec<'static, RawProcess<'static>> {
+    ) -> cap::Vec<RawProcess> using alloc: Alloc<'_> {
         let (tb_numer, tb_denom) = cached_mach_timebase();
         let to_ns = |ticks: u64| {
             macos_proc::ticks_to_ns(
@@ -1305,23 +1283,23 @@ mod macos {
         };
 
         let Ok(estimated) = macos_proc::count_all_pids() else {
-            return AVec::new_in(alloc);
+            return cap::Vec::new();
         };
         if estimated == 0 {
-            return AVec::new_in(alloc);
+            return cap::Vec::new();
         }
 
         let cap = estimated.saturating_add(128).min(65_536);
         let mut pids = vec![0i32; cap];
         let Ok(actual_count) = macos_proc::list_all_pids(&mut pids) else {
-            return AVec::new_in(alloc);
+            return cap::Vec::new();
         };
         if actual_count == 0 {
-            return AVec::new_in(alloc);
+            return cap::Vec::new();
         }
         let pid_slice = &pids[..actual_count.min(pids.len())];
 
-        let mut out = AVec::with_capacity_in(pid_slice.len(), alloc);
+        let mut out = cap::Vec::with_capacity(pid_slice.len());
         let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
         let mut cwd_buf = [0u8; MAXPATHLEN];
 
@@ -1373,7 +1351,7 @@ mod macos {
                 _ => String::new(),
             };
             let app_bundle_path =
-                extract_app_bundle_path(&exe_path_str).map(|s| AString::from_str_in(s, alloc));
+                extract_app_bundle_path(&exe_path_str).map(|s| cap::String::from_str(s));
 
             // Prefer `pbi_name` (32 chars) over `pbi_comm` (16 chars); if the kernel name hit its
             // truncation cap and the executable basename extends it, use the full basename.
@@ -1422,19 +1400,19 @@ mod macos {
             // Process current working directory. Kernel / other-UID processes may return EPERM,
             // leaving `cwd` empty.
             let cwd = match macos_proc::proc_cwd(raw_pid, &mut cwd_buf) {
-                Ok(len) if len > 0 => {
+                Ok(0) | Err(_) => cap::String::new(),
+                Ok(len) => {
                     let used = len.min(cwd_buf.len());
-                    AString::from_str_in(c_bytes_to_str(&cwd_buf[..used]), alloc)
+                    cap::String::from_str(c_bytes_to_str(&cwd_buf[..used]))
                 }
-                _ => AString::new_in(alloc),
             };
 
             out.push(RawProcess {
                 pid: proc_pid,
                 ppid,
                 uid,
-                name: AString::from_str_in(chosen_name, alloc),
-                exe_path: AString::from_str_in(&exe_path_str, alloc),
+                name: cap::String::from_str(chosen_name),
+                exe_path: cap::String::from_str(&exe_path_str),
                 cwd,
                 app_bundle_path,
                 cpu_time_ns,
@@ -1825,5 +1803,7 @@ mod tests {
                 "current process cwd from PROC_PIDVNODEPATHINFO should match current_dir"
             );
         }
+        s2.drop_with(alloc);
+        s1.drop_with(alloc);
     }
 }

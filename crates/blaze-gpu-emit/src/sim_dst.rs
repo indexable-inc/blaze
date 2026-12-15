@@ -1,15 +1,15 @@
-use core::{alloc::Allocator, fmt::Write};
+use core::fmt::Write;
 
 use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteLayoutAnnotation,
     CuteSwizzleAnnotation, CuteTileAnnotation, EffectMask, NodeId, NodeKind, RegionKind,
     Uniformity, ValId,
 };
+use crate::tests::Sink;
 use blaze_lir::eval::{Outcome, Val, run_in};
 use blaze_own::{
-    BrandedAlloc, Erased, String,
+    Alloc, Erased, cap::String,
     testing::{Counting, TestHeap},
-    with_brand,
 };
 use blaze_sim::{Config, Tape};
 
@@ -39,15 +39,13 @@ struct KernelCase {
     input: f32,
 }
 
-fn scalar<'id, A: Allocator>(
-    module: &mut AirGpuModule<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn scalar(
+    module: &mut AirGpuModule,
     kind: NodeKind,
     ty: AirGpuTy,
     uniformity: Uniformity,
-) -> (NodeId, ValId) {
+) -> (NodeId, ValId) using alloc: Alloc<'_> {
     let node = module.push_node(
-        alloc,
         kind,
         PURE,
         uniformity,
@@ -59,35 +57,33 @@ fn scalar<'id, A: Allocator>(
 
 // Use one builder for the kernel's arithmetic and the scalar entry used by the CPU evaluator.
 // The evaluator's run_in has no host-buffer binding API.
-fn add_kernel<'id, A: Allocator>(
-    module: &mut AirGpuModule<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn add_kernel(
+    module: &mut AirGpuModule,
     case: &KernelCase,
     gpu: bool,
     divergent_barrier: bool,
     cute_extra_shared_bytes: Option<u32>,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     let buffer = AirGpuTy::Ptr { elem: ScalarTy::F32, space: AddrSpace::Global };
     let state_port = (AirGpuTy::State, Uniform, PURE);
     let gpu_ports = [(buffer, Uniform, PURE), (buffer, Uniform, PURE), state_port];
     let cpu_ports = [(AirGpuTy::F32, Uniform, PURE), state_port];
     let ports: &[_] = if gpu { &gpu_ports } else { &cpu_ports };
-    let root = module.create_region(alloc, RegionKind::FuncRoot, ports);
+    let root = module.create_region(RegionKind::FuncRoot, ports);
     let first = module.region_params(root)[0];
     let second = module.region_params(root)[1];
     let mut state = module.region_params(root)[ports.len() - 1];
     let data_u = if gpu { Divergent } else { Uniform };
-    let (zero_node, zero) = scalar(module, alloc, NodeKind::ConstU32(0), AirGpuTy::U32, Uniform);
-    let (one_node, one) = scalar(module, alloc, NodeKind::ConstU32(1), AirGpuTy::U32, Uniform);
+    let (zero_node, zero) = scalar(module, NodeKind::ConstU32(0), AirGpuTy::U32, Uniform);
+    let (one_node, one) = scalar(module, NodeKind::ConstU32(1), AirGpuTy::U32, Uniform);
     let (end_node, end) =
-        scalar(module, alloc, NodeKind::ConstU32(case.iters), AirGpuTy::U32, Uniform);
+        scalar(module, NodeKind::ConstU32(case.iters), AirGpuTy::U32, Uniform);
     let (bias_node, bias) =
-        scalar(module, alloc, NodeKind::ConstF32(case.bias.to_bits()), AirGpuTy::F32, Uniform);
+        scalar(module, NodeKind::ConstF32(case.bias.to_bits()), AirGpuTy::F32, Uniform);
     let (index_node, index) =
-        scalar(module, alloc, NodeKind::GpuThreadId { axis: 0 }, AirGpuTy::U32, Divergent);
+        scalar(module, NodeKind::GpuThreadId { axis: 0 }, AirGpuTy::U32, Divergent);
     let load = if gpu {
         let node = module.push_node(
-            alloc,
             NodeKind::Load { buf: first, idx: index, state },
             READ_MEM,
             Divergent,
@@ -102,11 +98,10 @@ fn add_kernel<'id, A: Allocator>(
     let input = load.map_or(first, |node| module.node_outputs(node)[0]);
 
     // CuTe's swizzle toggles the low offset bit within a two-element row.
-    let tile_body = module.create_region(alloc, RegionKind::TileBody, &[]);
-    module.seal_region(alloc, tile_body, &[], &[]);
+    let tile_body = module.create_region(RegionKind::TileBody, &[]);
+    module.seal_region(tile_body, &[], &[]);
     let layout = CuteLayoutAnnotation::row_major(case.width, 2);
     let tile = module.push_node(
-        alloc,
         NodeKind::Tile {
             input,
             tile_m: u16::try_from(case.width).expect("workgroup width fits in u16"),
@@ -131,12 +126,11 @@ fn add_kernel<'id, A: Allocator>(
         let (lhs, rhs) = if case.add { (one, zero) } else { (zero, one) };
         (NodeKind::Binary { op: BinaryOp::Gt, lhs, rhs }, Uniform)
     };
-    let (condition_node, cond) = scalar(module, alloc, condition, AirGpuTy::BOOL, condition_u);
+    let (condition_node, cond) = scalar(module, condition, AirGpuTy::BOOL, condition_u);
     let [then_region, else_region] = [RegionKind::IfThen, RegionKind::IfElse].map(|kind| {
-        let branch = module.create_region(alloc, kind, &[state_port]);
+        let branch = module.create_region(kind, &[state_port]);
         let incoming = module.region_params(branch)[0];
         let barrier = module.push_node(
-            alloc,
             NodeKind::Barrier { state: incoming, scope: BarrierScope::Workgroup },
             BARRIER,
             Uniform,
@@ -146,22 +140,19 @@ fn add_kernel<'id, A: Allocator>(
         let op = if kind == RegionKind::IfThen { BinaryOp::Add } else { BinaryOp::Sub };
         let (adjust, value) = scalar(
             module,
-            alloc,
             NodeKind::Binary { op, lhs: input, rhs: bias },
             AirGpuTy::F32,
             data_u,
         );
         module.seal_region(
-            alloc,
             branch,
             &[barrier, adjust],
             &[value, module.node_outputs(barrier)[0]],
         );
         branch
     });
-    let inputs = module.push_val_list(alloc, &[state]);
+    let inputs = module.push_val_list(&[state]);
     let if_node = module.push_node(
-        alloc,
         NodeKind::If { cond, inputs, then_region, else_region },
         BARRIER,
         data_u,
@@ -170,22 +161,19 @@ fn add_kernel<'id, A: Allocator>(
     );
     state = module.node_outputs(if_node)[1];
     let body = module.create_region(
-        alloc,
         RegionKind::ForBody,
         &[(AirGpuTy::U32, Uniform, PURE), (AirGpuTy::F32, data_u, PURE)],
     );
     let acc = module.region_params(body)[1];
     let (step_node, step_value) = scalar(
         module,
-        alloc,
         NodeKind::Binary { op: BinaryOp::Add, lhs: acc, rhs: bias },
         AirGpuTy::F32,
         data_u,
     );
-    module.seal_region(alloc, body, &[step_node], &[step_value]);
-    let init_vals = module.push_val_list(alloc, &[module.node_outputs(if_node)[0]]);
+    module.seal_region(body, &[step_node], &[step_value]);
+    let init_vals = module.push_val_list(&[module.node_outputs(if_node)[0]]);
     let loop_node = module.push_node(
-        alloc,
         NodeKind::For { start: zero, end, step: one, init_vals, body_region: body, unroll_hint: 0 },
         PURE,
         data_u,
@@ -196,7 +184,6 @@ fn add_kernel<'id, A: Allocator>(
     let prefix = [zero_node, one_node, end_node, bias_node];
     if let Some(load) = load {
         let store = module.push_node(
-            alloc,
             NodeKind::Store { buf: second, idx: index, val: result, state },
             WRITE_MEM,
             Divergent,
@@ -205,7 +192,6 @@ fn add_kernel<'id, A: Allocator>(
         );
         let [zero, one, end, bias] = prefix;
         module.seal_region(
-            alloc,
             root,
             &[
                 zero,
@@ -225,14 +211,12 @@ fn add_kernel<'id, A: Allocator>(
     } else {
         let [zero, one, end, bias] = prefix;
         module.seal_region(
-            alloc,
             root,
             &[zero, one, end, bias, index_node, tile, condition_node, if_node, loop_node],
             &[result, state],
         );
     }
     module.push_func(
-        alloc,
         if gpu { "dst_kernel" } else { "dst_scalar" },
         root,
         gpu,
@@ -256,16 +240,16 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
             add: tape.coin("add bias in the branch"),
             input: crate::numeric::i32_to_f32(tape.int_in(-16..=16_i32, "loaded value")) * 0.25,
         };
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
             let mut module = AirGpuModule::new();
-            let gpu = add_kernel(&mut module, &alloc, &case, true, false, Some(0));
-            let portable = add_kernel(&mut module, &alloc, &case, true, false, None);
-            let cpu = add_kernel(&mut module, &alloc, &case, false, false, None);
-            let verified = verify_module(&module, &alloc).unwrap();
+            let gpu = add_kernel(&mut module, &case, true, false, Some(0));
+            let portable = add_kernel(&mut module, &case, true, false, None);
+            let cpu = add_kernel(&mut module, &case, false, false, None);
+            let verified = verify_module(&module).unwrap();
             let policy = GpuSafetyPolicy::default();
-            let safe = verify_safe_gpu_air(&module, &verified, gpu, policy, &alloc).unwrap();
-            let repeated = verify_safe_gpu_air(&module, &verified, gpu, policy, &alloc).unwrap();
+            let safe = verify_safe_gpu_air(&module, &verified, gpu, policy).unwrap();
+            let repeated = verify_safe_gpu_air(&module, &verified, gpu, policy).unwrap();
             assert_eq!(safe.cert(), repeated.cert());
             assert_ne!(safe.cert().digest, [0; 32]);
             assert_eq!(safe.cert().uniform_barriers, 2);
@@ -274,19 +258,19 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
             assert_eq!(safe.cert().shared_memory_bytes, case.width * 8);
 
             let opts = GpuEmitOpts::new().with_msl_version(MslTargetVersion::V4_1);
-            emit_msl(&module, safe.verified(), gpu, opts, &alloc).unwrap().free(&alloc);
-            emit_wgsl(&module, safe.verified(), gpu, opts, &alloc).unwrap().free(&alloc);
+            emit_msl(&module, safe.verified(), gpu, opts).unwrap().free();
+            emit_wgsl(&module, safe.verified(), gpu, opts).unwrap().free();
             let portable_safe =
-                verify_safe_gpu_air(&module, &verified, portable, policy, &alloc).unwrap();
+                verify_safe_gpu_air(&module, &verified, portable, policy).unwrap();
             let ptx_error = match emit_ptx(
                 &module,
                 &verified,
                 gpu,
                 PtxEmitOpts::new().with_target(PtxTarget::Sm90a),
-                &alloc,
             ) {
                 Ok(ptx) => {
-                    ptx.free(&alloc);
+                    ptx.free();
+                    module.free();
                     panic!("PTX unexpectedly accepted CuTe tile storage");
                 }
                 Err(error) => error,
@@ -297,9 +281,10 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
                     what: "PTX: CuTe tile storage is unsupported"
                 }
             ));
-            let spirv_error = match emit_spirv(&module, &verified, gpu, opts, &alloc) {
+            let spirv_error = match emit_spirv(&module, &verified, gpu, opts) {
                 Ok(spirv) => {
-                    spirv.free(&alloc);
+                    spirv.free();
+                    module.free();
                     panic!("SPIR-V unexpectedly accepted CuTe tile storage");
                 }
                 Err(error) => error,
@@ -316,36 +301,35 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
                     portable_safe.verified(),
                     portable,
                     PtxEmitOpts::new().with_target(target),
-                    &alloc,
                 )
                 .unwrap();
                 assert!(ptx.as_str().contains(target.sm_arch()));
-                ptx.free(&alloc);
+                ptx.free();
             }
             let mut spirv =
-                emit_spirv(&module, portable_safe.verified(), portable, opts, &alloc).unwrap();
+                emit_spirv(&module, portable_safe.verified(), portable, opts).unwrap();
             assert_eq!(spirv.as_words()[1], SPIRV_VERSION_1_6);
-            let stats = validate_spirv(spirv.as_words(), &alloc).unwrap();
+            let stats = validate_spirv(spirv.as_words()).unwrap();
             assert_eq!(stats.loop_merges, 1);
             spirv.words.as_mut_slice()[0] ^= 1;
             assert!(matches!(
-                validate_spirv(spirv.as_words(), &alloc),
+                validate_spirv(spirv.as_words()),
                 Err(SpirvValidationError::BadMagic { .. })
             ));
-            spirv.free(&alloc);
+            spirv.free();
 
             assert!(matches!(
-                lower_func_to_lir(&module, &verified, gpu, &alloc, &counting),
+                lower_func_to_lir(&module, &verified, gpu, &counting),
                 Err(LowerLirError::UnsupportedFeature {
                     what: "GPU AIR->LIR: CuTe tile storage is unsupported"
                 })
             ));
-            let gpu_lir = lower_func_to_lir(&module, &verified, portable, &alloc, &counting)
+            let gpu_lir = lower_func_to_lir(&module, &verified, portable, &counting)
                 .unwrap_or_else(|err| {
                     panic!("lower portable GPU kernel to LIR: {}", err.describe())
                 });
             blaze_lir::verify_in(gpu_lir.view(), &counting).unwrap();
-            let cpu_lir = lower_func_to_lir(&module, &verified, cpu, &alloc, &counting)
+            let cpu_lir = lower_func_to_lir(&module, &verified, cpu, &counting)
                 .unwrap_or_else(|err| panic!("lower scalar kernel to LIR: {}", err.describe()));
             blaze_lir::verify_in(cpu_lir.view(), &counting).unwrap();
             let result = run_in(
@@ -355,50 +339,48 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
                 &counting,
             )
             .unwrap();
+            module.free();
             let Outcome::Returned(values) = result else { panic!("scalar kernel did not return") };
             assert_eq!(&values[..], &[Val::Int(u128::from(reference_kernel(&case).to_bits()))]);
-            module.free(&alloc);
 
             let mut divergent = AirGpuModule::new();
-            add_kernel(&mut divergent, &alloc, &case, true, true, Some(0));
+            add_kernel(&mut divergent, &case, true, true, Some(0));
             assert!(matches!(
-                verify_module(&divergent, &alloc),
+                verify_module(&divergent),
                 Err(GpuAirVerifyError::NonUniformBarrier { .. })
             ));
-            divergent.free(&alloc);
+            divergent.free();
 
             let mut over_budget = AirGpuModule::new();
             let index = add_kernel(
                 &mut over_budget,
-                &alloc,
                 &case,
                 true,
                 false,
                 Some(policy.max_shared_bytes),
             );
-            let verified = verify_module(&over_budget, &alloc).unwrap();
+            let verified = verify_module(&over_budget).unwrap();
             assert!(matches!(
-                verify_safe_gpu_air(&over_budget, &verified, index, policy, &alloc),
+                verify_safe_gpu_air(&over_budget, &verified, index, policy),
                 Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes, limit })
                     if bytes == policy.max_shared_bytes + case.width * 8 && limit == policy.max_shared_bytes
             ));
-            over_budget.free(&alloc);
+            over_budget.free();
 
             let mut non_pod = AirGpuModule::new();
             let root = non_pod.create_region(
-                &alloc,
                 RegionKind::FuncRoot,
                 &[(AirGpuTy::F64, Uniform, PURE)],
             );
-            non_pod.seal_region(&alloc, root, &[], &[]);
-            let index = non_pod.push_func(&alloc, "non_pod_kernel", root, true, [case.width, 1, 1]);
-            let verified = verify_module(&non_pod, &alloc).unwrap();
+            non_pod.seal_region(root, &[], &[]);
+            let index = non_pod.push_func("non_pod_kernel", root, true, [case.width, 1, 1]);
+            let verified = verify_module(&non_pod).unwrap();
             assert!(matches!(
-                verify_safe_gpu_air(&non_pod, &verified, index, policy, &alloc),
+                verify_safe_gpu_air(&non_pod, &verified, index, policy),
                 Err(GpuAirVerifyError::NonPodGpuType { ty: ScalarTy::F64, .. })
             ));
-            non_pod.free(&alloc);
-        });
+            non_pod.free();
+        }
         counting.assert_empty();
     });
 }
@@ -422,7 +404,7 @@ fn draw_shape(tape: &Tape) -> [u32; 3] {
     [m, k, n]
 }
 
-fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
+fn check_mil_abi(graph: &ComputeGraph) using alloc: Alloc<'_> {
     let proof = check_npu_eligible(graph, u64::MAX).unwrap();
     assert!(proof.graph_id() == graph.content_id());
     let required = proof.required_sram_bytes();
@@ -441,12 +423,12 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
         check_npu_eligible(graph, required - 1),
         Err(NpuIneligibleReason::ExceedsSramBudget { required, available: required - 1 }),
     );
-    let mut mil = String::new_in(storage);
-    emit_ane_mil(graph, &proof, &mut mil).unwrap();
+    let mut mil = String::new();
+    emit_ane_mil(graph, &proof, &mut Sink(&mut mil, alloc)).unwrap();
     assert!(mil.as_str().starts_with("program(1.3)\n"));
-    let mut declaration = String::new_in(storage);
-    let mut legacy = String::new_in(storage);
-    let mut returns = String::new_in(storage);
+    let mut declaration = String::new();
+    let mut legacy = String::new();
+    let mut returns = String::new();
     let mut assert_tensor =
         |shape: Shape, abi: crate::AneTensorAbi, variable: &str, suffix: &str| {
             let [rows, cols] = match shape.rank {
@@ -459,15 +441,23 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
             assert_eq!(abi.row_stride_bytes, 64);
             assert_eq!(abi.total_bytes, u64::from(rows * 64));
             declaration.clear();
-            write!(declaration, "tensor<fp16, [1, 1, {rows}, {cols}]> {variable}{suffix}").unwrap();
+            write!(
+                Sink(&mut declaration, alloc),
+                "tensor<fp16, [1, 1, {rows}, {cols}]> {variable}{suffix}"
+            )
+            .unwrap();
             assert!(mil.as_str().contains(declaration.as_str()), "{}", declaration.as_str());
             if rows != cols {
                 legacy.clear();
-                write!(legacy, "tensor<fp16, [1, {cols}, 1, {rows}]> {variable}{suffix}").unwrap();
+                write!(
+                    Sink(&mut legacy, alloc),
+                    "tensor<fp16, [1, {cols}, 1, {rows}]> {variable}{suffix}"
+                )
+                .unwrap();
                 assert!(!mil.as_str().contains(legacy.as_str()), "{}", legacy.as_str());
             }
         };
-    let mut name = String::new_in(storage);
+    let mut name = String::new();
     for (node, &dead) in graph.nodes().iter().zip(graph.dead_flags()) {
         if let ComputeOp::Input { slot, .. } = node.op
             && !dead
@@ -476,28 +466,32 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
             assert_eq!(abi.slot, slot);
             assert_eq!(abi, ane_tensor_abi_for(node.shape).with_slot(slot));
             name.clear();
-            write!(name, "in{slot}").unwrap();
+            write!(Sink(&mut name, alloc), "in{slot}").unwrap();
             assert_tensor(node.shape, abi, name.as_str(), "");
         }
     }
-    write!(returns, "}} -> (").unwrap();
+    returns.push_str("} -> (");
     for (slot, &id) in graph.outputs().iter().enumerate() {
         let slot = u16::try_from(slot).expect("output slot fits in u16");
         let shape = graph.node(id).unwrap().shape;
         let abi = ane_output_abi(graph, &proof, slot).unwrap();
         assert_eq!(abi, ane_tensor_abi_for(shape).with_slot(slot));
         name.clear();
-        write!(name, "v{}", id.0).unwrap();
+        write!(Sink(&mut name, alloc), "v{}", id.0).unwrap();
         assert_tensor(shape, abi, name.as_str(), " =");
         if slot > 0 {
-            write!(returns, ", ").unwrap();
+            returns.push_str(", ");
         }
-        write!(returns, "{}", name.as_str()).unwrap();
+        returns.push_str(name.as_str());
     }
-    write!(returns, ");").unwrap();
+    returns.push_str(");");
     assert!(mil.as_str().contains(returns.as_str()));
+    returns.free();
+    name.free();
+    legacy.free();
+    declaration.free();
 
-    let mut other = ComputeGraph::new(storage);
+    let mut other = ComputeGraph::new();
     let lhs = other.input(7, Shape::d2(2, 3), ScalarTy::F32, NumericPolicy::STRICT);
     let rhs = other.input(0, Shape::d2(3, 37), ScalarTy::F32, NumericPolicy::STRICT);
     let output = other.matmul(lhs, rhs, false, NumericPolicy::STRICT);
@@ -510,17 +504,18 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
     assert_eq!(second_input.row_stride_bytes, 128);
     mil.clear();
     assert!(matches!(
-        emit_ane_mil(&other, &proof, &mut mil),
+        emit_ane_mil(&other, &proof, &mut Sink(&mut mil, alloc)),
         Err(AneEmitError::ProofGraphMismatch)
     ));
     assert!(mil.as_str().is_empty());
     assert_eq!(ane_input_abi(&other, &proof, 0), Err(AneEmitError::ProofGraphMismatch));
     assert_eq!(ane_output_abi(&other, &proof, 0), Err(AneEmitError::ProofGraphMismatch));
-    emit_ane_mil(&other, &other_proof, &mut mil).unwrap();
+    emit_ane_mil(&other, &other_proof, &mut Sink(&mut mil, alloc)).unwrap();
     assert!(mil.as_str().contains(
         "func main<ios18>(tensor<fp16, [1, 1, 2, 3]> in7, tensor<fp16, [1, 1, 3, 37]> in0)"
     ));
 
+    mil.free();
     let unsupported = other.input(1, Shape::d2(2, 3), ScalarTy::F64, NumericPolicy::STRICT);
     other.set_output(unsupported);
     assert_eq!(
@@ -528,7 +523,8 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
         Err(NpuIneligibleReason::UnsupportedScalarTy { node: unsupported, ty: ScalarTy::F64 }),
     );
 
-    let mut empty = ComputeGraph::new(storage);
+    other.free();
+    let mut empty = ComputeGraph::new();
     let input = empty.input(0, Shape::d2(2, 0), ScalarTy::F32, NumericPolicy::STRICT);
     empty.add_output(input);
     assert_eq!(
@@ -536,7 +532,8 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
         Err(NpuIneligibleReason::EmptyTensor { node: input })
     );
 
-    let mut unrepresentable = ComputeGraph::new(storage);
+    empty.free();
+    let mut unrepresentable = ComputeGraph::new();
     let input = unrepresentable.input(
         0,
         Shape::d2(i32::MAX.cast_unsigned() + 1, 1),
@@ -548,6 +545,7 @@ fn check_mil_abi(graph: &ComputeGraph<'_>, storage: blaze_own::Alloc<'_>) {
         check_npu_eligible(&unrepresentable, u64::MAX),
         Err(NpuIneligibleReason::AbiOverflow)
     );
+    unrepresentable.free();
 }
 
 #[test]
@@ -562,9 +560,9 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
             3 => Workload::Attention { causal: false },
             _ => Workload::Attention { causal: true },
         };
-        {
-            let storage = allocator.handle();
-            let mut graph = ComputeGraph::new(storage);
+        let alloc = allocator.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
             let strict = NumericPolicy::STRICT;
             let rearrange = NumericPolicy::FLASH_F32;
             let ty = ScalarTy::F32;
@@ -604,7 +602,7 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
                 }
                 *input = data;
             }
-            let reference = eval_f32(&graph, &inputs, storage).unwrap();
+            let reference = eval_f32(&graph, &inputs).unwrap();
             let rewrites = optimize_graph(&mut graph);
             match workload {
                 Workload::MapReduce => assert_eq!(rewrites.map_reduce_fused, 1),
@@ -618,7 +616,7 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
                 }
                 Workload::MatMul | Workload::Softmax { .. } => {}
             }
-            let optimized = eval_f32(&graph, &inputs, storage).unwrap();
+            let optimized = eval_f32(&graph, &inputs).unwrap();
             let expected = reference.output(0).unwrap();
             let actual = optimized.output(0).unwrap();
             assert_eq!(expected.len(), actual.len());
@@ -632,27 +630,37 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
                     assert!((sum - 1.0).abs() <= 2e-6, "column {col} sums to {sum}");
                 }
             }
-            check_mil_abi(&graph, storage);
-            let mut shader = String::new_in(storage);
+            optimized.free();
+            reference.free();
+            check_mil_abi(&graph);
+            let mut shader = String::new();
             emit_compute_msl_for_target(
                 &graph,
                 None,
                 "dst_graph",
                 MslTarget::Msl41NeuralAccelerator,
                 Msl41ElemMode::FromGraph,
-                &mut shader,
+                &mut Sink(&mut shader, alloc),
             )
             .unwrap();
             assert!(shader.as_str().contains("dst_graph"));
             shader.clear();
-            emit_compute_wgsl(&graph, None, "dst_graph", &mut shader).unwrap();
+            emit_compute_wgsl(&graph, None, "dst_graph", &mut Sink(&mut shader, alloc)).unwrap();
             assert!(shader.as_str().contains("dst_graph"));
             shader.clear();
-            emit_compute_ptx(&graph, None, "dst_graph", ComputePtxOpts::BLACKWELL, &mut shader)
-                .unwrap();
+            emit_compute_ptx(
+                &graph,
+                None,
+                "dst_graph",
+                ComputePtxOpts::BLACKWELL,
+                &mut Sink(&mut shader, alloc),
+            )
+            .unwrap();
             assert!(shader.as_str().contains("dst_graph"));
-            let lowered = lower_graph_to_lir(&graph, None, storage).unwrap();
-            blaze_lir::verify_in(lowered.func.view(), storage).unwrap();
+            shader.free();
+            let lowered = lower_graph_to_lir(&graph, None, alloc).unwrap();
+            blaze_lir::verify_in(lowered.func.view(), alloc).unwrap();
+            graph.free();
         }
         allocator.inner().assert_empty();
     });

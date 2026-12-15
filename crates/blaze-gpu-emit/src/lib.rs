@@ -14,8 +14,7 @@
 //! [`diff_shader_blobs`], [`diff_shader_and_const_blobs`]).
 //!
 //! The emitter is `#![no_std]`, `#![blaze::sans_io]`, and `#![forbid(unsafe_code)]`.
-//! Structured GPU emission uses branded buffers. Compute optimization, differentiation, and
-//! reference evaluation still use allocator-carrying Blaze collections.
+//! GPU buffers use [`blaze_own::cap`] collections with an [`blaze_own::Alloc`] capability.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes, allocator_api)]
@@ -145,13 +144,12 @@ pub use verify::{
 /// `Tile` matmul-bridge-matmul pipeline directly through [`emit_msl41_coop_matmul_chain`] into
 /// Metal 4.1 (`-std=metal4.1`) register-resident `get_left_input_cooperative_tensor` MSL with
 /// zero `threadgroup` spills.
-pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
-    module: &crate::gpu::AirGpuModule<'id>,
+pub fn lower_air_to_msl41_coop_chain(
+    module: &AirGpuModule,
     verified: &VerifiedGpuAir,
     func_idx: usize,
     entry_name: Option<&str>,
-    alloc: &blaze_own::BrandedAlloc<'id, A>,
-) -> Result<blaze_own::UnmanagedString<'id>, MslCoopError> {
+) -> Result<blaze_own::cap::String, MslCoopError> using alloc: blaze_own::Alloc<'_> {
     if !verified.matches_module(module) {
         return Err(MslCoopError::InvalidSpec {
             what: "GPU AIR proof does not match module contents",
@@ -220,7 +218,7 @@ pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
         if n.is_empty() { "air_msl41_coop_chain" } else { n }
     });
     let spec = MslCoopMatmulSpec::chained_attention(kernel_name, first, second).with_bridge(bridge);
-    emit_msl41_coop_matmul_chain(&spec, alloc)
+    emit_msl41_coop_matmul_chain(&spec)
 }
 
 #[cfg(test)]
@@ -230,18 +228,21 @@ mod air_coop_bridge_tests {
         RegionKind, ScalarTy, Uniformity,
     };
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, DropWith, with_brand};
+    use blaze_own::{DropWith, Erased, LinearGuard, cap::String};
 
     use super::{lower_air_to_msl41_coop_chain, verify_module};
 
     #[test]
     fn air_chained_tile_delegates_through_emit_msl41_coop_matmul_chain() {
         let alloc_raw = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&alloc_raw, brand);
-            let mut m = AirGpuModule::new();
+        let erased = Erased::new(&alloc_raw);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut module = LinearGuard::new(AirGpuModule::new(), move |m: AirGpuModule| {
+                m.drop_with(alloc)
+            });
+            let m = &mut *module;
             let root = m.create_region(
-                &alloc,
                 RegionKind::FuncRoot,
                 &[
                     (
@@ -255,7 +256,6 @@ mod air_coop_bridge_tests {
             let in_buf = m.region_params(root)[0];
             let s0 = m.region_params(root)[1];
             let src = m.push_node(
-                &alloc,
                 NodeKind::Source { buf: in_buf, len: 256, elem: ScalarTy::F32, state: s0 },
                 EffectMask::READ_MEM,
                 Uniformity::Uniform,
@@ -272,10 +272,9 @@ mod air_coop_bridge_tests {
             let stream0 = m.node_outputs(src)[0];
             let s1 = m.node_outputs(src)[1];
 
-            let t0_body = m.create_region(&alloc, RegionKind::TileBody, &[]);
-            m.seal_region(&alloc, t0_body, &[], &[]);
+            let t0_body = m.create_region(RegionKind::TileBody, &[]);
+            m.seal_region(t0_body, &[], &[]);
             let tile0 = m.push_node(
-                &alloc,
                 NodeKind::Tile {
                     input: stream0,
                     tile_m: 16,
@@ -296,13 +295,11 @@ mod air_coop_bridge_tests {
             let t0_out = m.node_outputs(tile0)[0];
 
             let bridge_r = m.create_region(
-                &alloc,
                 RegionKind::Combinator,
                 &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
             let bx = m.region_params(bridge_r)[0];
             let zero_c = m.push_node(
-                &alloc,
                 NodeKind::ConstF32(0.0_f32.to_bits()),
                 EffectMask::PURE,
                 Uniformity::Uniform,
@@ -310,16 +307,14 @@ mod air_coop_bridge_tests {
                 &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
             let relu_n = m.push_node(
-                &alloc,
                 NodeKind::Binary { op: BinaryOp::Max, lhs: bx, rhs: m.node_outputs(zero_c)[0] },
                 EffectMask::PURE,
                 Uniformity::Uniform,
                 NumericPolicy::STRICT,
                 &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
             );
-            m.seal_region(&alloc, bridge_r, &[zero_c, relu_n], &[m.node_outputs(relu_n)[0]]);
+            m.seal_region(bridge_r, &[zero_c, relu_n], &[m.node_outputs(relu_n)[0]]);
             let bridge_map = m.push_node(
-                &alloc,
                 NodeKind::Map { input: t0_out, body_region: bridge_r },
                 EffectMask::PURE,
                 Uniformity::Uniform,
@@ -332,10 +327,9 @@ mod air_coop_bridge_tests {
             );
             let bridged = m.node_outputs(bridge_map)[0];
 
-            let t1_body = m.create_region(&alloc, RegionKind::TileBody, &[]);
-            m.seal_region(&alloc, t1_body, &[], &[]);
+            let t1_body = m.create_region(RegionKind::TileBody, &[]);
+            m.seal_region(t1_body, &[], &[]);
             let tile1 = m.push_node(
-                &alloc,
                 NodeKind::Tile {
                     input: bridged,
                     tile_m: 16,
@@ -355,24 +349,22 @@ mod air_coop_bridge_tests {
             );
             let t1_out = m.node_outputs(tile1)[0];
 
-            m.seal_region(&alloc, root, &[src, tile0, bridge_map, tile1], &[t1_out, s1]);
-            m.push_func(&alloc, "air_gpu_emit_chain", root, true, [32, 1, 1]);
+            m.seal_region(root, &[src, tile0, bridge_map, tile1], &[t1_out, s1]);
+            m.push_func("air_gpu_emit_chain", root, true, [32, 1, 1]);
 
-            let Ok(ver) = verify_module(&m, &alloc) else {
+            let Ok(ver) = verify_module(m) else {
                 panic!("GPU AIR verifies");
             };
-            let Ok(msl) = lower_air_to_msl41_coop_chain(&m, &ver, 0, None, &alloc) else {
+            let Ok(msl) = lower_air_to_msl41_coop_chain(m, &ver, 0, None) else {
                 panic!("GPU AIR lowers via emit_msl41_coop_matmul_chain");
             };
+            let msl = LinearGuard::new(msl, move |s: String| s.drop_with(alloc));
             let s = msl.as_str();
             assert!(s.contains("-std=metal4.1"));
             assert!(s.contains("is_compatible_as_left_input"));
             assert!(s.contains("get_left_input_cooperative_tensor"));
             assert!(!s.contains("threadgroup "));
-
-            msl.drop_with(&alloc);
-            m.drop_with(&alloc);
-        });
+        };
         assert_eq!(alloc_raw.live(), 0, "zero leaks");
     }
 }

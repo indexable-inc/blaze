@@ -101,7 +101,7 @@ impl NpuProof {
         self.required_sram_bytes
     }
 
-    pub fn matches_graph(&self, graph: &ComputeGraph<'_>) -> bool {
+    pub fn matches_graph(&self, graph: &ComputeGraph) -> bool {
         self.graph_id == graph.content_id()
     }
 }
@@ -200,7 +200,7 @@ pub fn ane_tensor_abi_for(shape: Shape) -> AneTensorAbi {
 
 /// Verifies a static dense graph and accounts for every live tensor in its FP16 footprint.
 pub fn check_npu_eligible(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     sram_bytes: u64,
 ) -> Result<NpuProof, NpuIneligibleReason> {
     if graph.outputs().is_empty() || graph.live_node_count() == 0 {
@@ -292,12 +292,12 @@ pub fn check_npu_eligible(
 // ============================================================================
 
 /// Zero-alloc SSA variable name formatter (`in<slot>` for inputs, `v<id>` for computed nodes).
-struct MilVar<'g, 'a> {
-    graph: &'g ComputeGraph<'a>,
+struct MilVar<'g> {
+    graph: &'g ComputeGraph,
     id: ComputeNodeId,
 }
 
-impl fmt::Display for MilVar<'_, '_> {
+impl fmt::Display for MilVar<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(node) = self.graph.node(self.id)
             && let ComputeOp::Input { slot, .. } = node.op
@@ -394,7 +394,7 @@ const fn mil_axis_4d(in_shape: Shape, axis: u8) -> i32 {
 ///
 /// The proof must come from eligibility checking the same graph.
 pub fn emit_ane_mil<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     proof: &NpuProof,
     out: &mut W,
 ) -> Result<(), AneEmitError> {
@@ -442,14 +442,14 @@ pub fn emit_ane_mil<W: Write>(
     Ok(())
 }
 
-fn require_matching_graph(graph: &ComputeGraph<'_>, proof: &NpuProof) -> Result<(), AneEmitError> {
+fn require_matching_graph(graph: &ComputeGraph, proof: &NpuProof) -> Result<(), AneEmitError> {
     if proof.matches_graph(graph) { Ok(()) } else { Err(AneEmitError::ProofGraphMismatch) }
 }
 
 /// Returns the IOSurface ABI for a live graph input. The returned `slot` is the input's
 /// position in the emitted MIL signature, which the ANE runtime uses for binding.
 pub fn ane_input_abi(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     proof: &NpuProof,
     graph_slot: u16,
 ) -> Result<AneTensorAbi, AneEmitError> {
@@ -464,16 +464,18 @@ pub fn ane_input_abi(
     Err(AneEmitError::UnknownSlot { slot: graph_slot })
 }
 
-fn live_inputs<'g>(graph: &'g ComputeGraph<'_>) -> impl Iterator<Item = (u16, Shape)> + 'g {
-    graph.nodes().iter().zip(graph.dead_flags()).filter_map(|(node, &dead)| match node.op {
-        ComputeOp::Input { slot, .. } if !dead => Some((slot, node.shape)),
-        _ => None,
+fn live_inputs<'g>(graph: &'g ComputeGraph) -> impl Iterator<Item = (u16, Shape)> + 'g {
+    graph.nodes().iter().zip(graph.dead_flags()).filter_map(|(node, &dead)| {
+        let ComputeOp::Input { slot, .. } = node.op else {
+            return None;
+        };
+        (!dead).then_some((slot, node.shape))
     })
 }
 
 /// Returns the IOSurface ABI for a result by its position in the MIL return tuple.
 pub fn ane_output_abi(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     proof: &NpuProof,
     slot: u16,
 ) -> Result<AneTensorAbi, AneEmitError> {
@@ -487,7 +489,7 @@ pub fn ane_output_abi(
 }
 
 fn emit_mil_node<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     id: ComputeNodeId,
     node: &ComputeNode,
     out: &mut W,
@@ -772,8 +774,8 @@ fn emit_mil_elem_op<W: Write>(
     kind: ElemOp,
     ty: &'static str,
     dims: [u32; 4],
-    lhs_v: &MilVar<'_, '_>,
-    rhs_v: &MilVar<'_, '_>,
+    lhs_v: &MilVar<'_>,
+    rhs_v: &MilVar<'_>,
     v: u32,
     suffix: &'static str,
     out: &mut W,

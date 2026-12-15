@@ -6,8 +6,11 @@
 use core::fmt;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{ABTreeMap, AString, AVec, Alloc};
+use blaze_own::{ABTreeMap, AVec, Alloc};
+use blaze_tool_rt::guarded::Scratch;
 
+use crate::Text;
+use crate::format::DataFields;
 use crate::math::sqrt_f64;
 
 /// Errors returned by [`EmbeddingStore`] operations and cosine scoring.
@@ -74,7 +77,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f64, EmbedError> {
 /// Optional fixed-dimension dense vector store keyed by canonical node ID (`crate:...`, `doc:...`, `note:...`).
 pub struct EmbeddingStore<'a> {
     dim: usize,
-    vectors: ABTreeMap<'a, AString<'a>, AVec<'a, f32>>,
+    vectors: ABTreeMap<'a, Text<'a>, Scratch<'a, f32>>,
     alloc: Alloc<'a>,
 }
 
@@ -119,16 +122,17 @@ impl<'a> EmbeddingStore<'a> {
                 return Err(EmbedError::NonFiniteValue { index: i });
             }
         }
-        let mut owned = AVec::with_capacity_in(vec.len(), self.alloc);
-        owned.extend_from_slice(vec);
-        let key = AString::from_str_in(node_id, self.alloc);
-        self.vectors.insert(key, owned);
+        with alloc = self.alloc {
+            let mut owned = Scratch::with_capacity(vec.len());
+            owned.extend_from_slice(vec);
+            self.vectors.insert(Text::from_str(node_id), owned);
+        }
         Ok(())
     }
 
     /// Looks up the embedding vector for `node_id`.
     pub fn get(&self, node_id: &str) -> Option<&[f32]> {
-        self.vectors.get(node_id).map(AVec::as_slice)
+        self.vectors.get(node_id).map(|v| v.as_slice())
     }
 
     /// Validates a dense query vector against this store's dimension.
@@ -160,19 +164,16 @@ impl<'a> EmbeddingStore<'a> {
     /// Serializes this store to a [`blaze_data::Value`] (little-endian `f32` byte blobs for compactness).
     pub fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
         let mut root = Map::with_capacity_in(2, alloc);
-        root.insert(
-            AString::from_str_in("dim", alloc),
-            Value::Int(Int::from_u64(self.dim as u64)),
-        );
+        root.field("dim", Value::Int(Int::from_u64(self.dim as u64)), alloc);
         let mut vecs = Map::with_capacity_in(self.vectors.len(), alloc);
         for (k, v) in self.vectors.iter() {
             let mut bytes = AVec::with_capacity_in(v.len() * 4, alloc);
             for &f in v.as_slice() {
                 bytes.extend_from_slice(&f.to_le_bytes());
             }
-            vecs.insert(AString::from_str_in(k.as_str(), alloc), Value::Bytes(bytes));
+            vecs.field(k.as_str(), Value::Bytes(bytes), alloc);
         }
-        root.insert(AString::from_str_in("vectors", alloc), Value::Map(vecs));
+        root.field("vectors", Value::Map(vecs), alloc);
         Value::Map(root)
     }
 
@@ -181,11 +182,11 @@ impl<'a> EmbeddingStore<'a> {
         let Value::Map(map) = value else {
             return Err(EmbedError::MalformedCache);
         };
-        let dim = match map.get("dim") {
-            Some(Value::Int(n)) => usize::try_from(n.as_u64().ok_or(EmbedError::MalformedCache)?)
-                .map_err(|_| EmbedError::MalformedCache)?,
-            _ => return Err(EmbedError::MalformedCache),
+        let Some(Value::Int(n)) = map.get("dim") else {
+            return Err(EmbedError::MalformedCache);
         };
+        let dim = usize::try_from(n.as_u64().ok_or(EmbedError::MalformedCache)?)
+            .map_err(|_| EmbedError::MalformedCache)?;
         let Some(Value::Map(vecs_map)) = map.get("vectors") else {
             return Err(EmbedError::MalformedCache);
         };
@@ -197,12 +198,15 @@ impl<'a> EmbeddingStore<'a> {
             if raw.len() % 4 != 0 {
                 return Err(EmbedError::MalformedCache);
             }
-            let count = raw.len() / 4;
-            let mut floats = AVec::with_capacity_in(count, alloc);
-            for chunk in raw.as_slice().chunks_exact(4) {
-                floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            with alloc = alloc {
+                let mut floats = Scratch::with_capacity(raw.len() / 4);
+                for chunk in raw.as_slice().chunks_exact(4) {
+                    floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                store.validate_query(floats.as_slice())?;
+                store.dim = floats.len();
+                store.vectors.insert(Text::from_str(k), floats);
             }
-            store.insert(k, floats.as_slice())?;
         }
         Ok(store)
     }
@@ -210,10 +214,12 @@ impl<'a> EmbeddingStore<'a> {
     /// Clones this store into another allocator.
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> EmbeddingStore<'b> {
         let mut out = EmbeddingStore::with_dim_in(self.dim, alloc);
-        for (k, v) in self.vectors.iter() {
-            let mut owned = AVec::with_capacity_in(v.len(), alloc);
-            owned.extend_from_slice(v.as_slice());
-            out.vectors.insert(AString::from_str_in(k.as_str(), alloc), owned);
+        with alloc = alloc {
+            for (k, v) in self.vectors.iter() {
+                let mut owned = Scratch::with_capacity(v.len());
+                owned.extend_from_slice(v.as_slice());
+                out.vectors.insert(Text::from_str(k.as_str()), owned);
+            }
         }
         out
     }

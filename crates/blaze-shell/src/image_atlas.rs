@@ -578,12 +578,13 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
         let mut tok = blaze_html::Tokenizer::new(&svg);
         let alloc = blaze_own::Alloc::global();
         let mut in_text: Option<HashMap<String, String>> = None;
-        let mut text_buf = String::new();
+        let mut text_buf = blaze_sh::Scoped::new(blaze_own::cap::String::new(), alloc);
         let mut skip_style = false;
 
-        while let Some(token) = tok.next_token(24, alloc) {
+        while let Some(token) = (with alloc = alloc { tok.next_token(24) }) {
             match token {
                 blaze_html::Token::StartTag { name, attrs, self_closing } => {
+                    let attrs = blaze_sh::Scoped::new(attrs, alloc);
                     let tag = name.to_ascii_lowercase();
                     if tag == "style" || tag == "title" || tag == "defs" {
                         if !self_closing {
@@ -702,8 +703,9 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                 }
                 blaze_html::Token::Text(t) => {
                     if in_text.is_some() && !skip_style {
-                        let dec = blaze_html::decode_entities(t, alloc);
-                        text_buf.push_str(dec.as_str());
+                        with alloc = alloc {
+                            blaze_html::entities::decode_entities_into(t, &mut text_buf);
+                        }
                     }
                 }
                 blaze_html::Token::EndTag { name } => {
@@ -744,7 +746,7 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
                         text_buf.clear();
                     }
                 }
-                _ => {}
+                blaze_html::Token::Comment(_) | blaze_html::Token::Doctype(_) => {}
             }
         }
     })

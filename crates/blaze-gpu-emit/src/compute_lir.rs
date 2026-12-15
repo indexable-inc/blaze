@@ -20,6 +20,8 @@ use blaze_lir::numeric::{
 use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
 use blaze_lir::verify::{VerifyError, verify_in};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased};
 
 use crate::compute_gpu::count_live_inputs;
 
@@ -126,7 +128,7 @@ pub const fn policy_to_lir_contract_mask(policy: NumericPolicy) -> NumericContra
 /// [`apply_numeric_contract`] and verifies BOTH LIR validity ([`verify_in`]) and float contract
 /// compliance ([`verify_float_contract`]) before returning.
 pub fn lower_graph_to_lir<A: Allocator + Clone>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
     alloc: A,
 ) -> Result<ComputeLirResult<A>, ComputeLirError> {
@@ -386,7 +388,7 @@ pub fn lower_graph_to_lir<A: Allocator + Clone>(
 
 /// Computes the conservative meet of [`NumericPolicy`] across all live compute nodes so fast-math
 /// promises are never granted unless every live compute node permits them.
-fn effective_graph_policy(graph: &ComputeGraph<'_>, primary_out: ComputeNodeId) -> NumericPolicy {
+fn effective_graph_policy(graph: &ComputeGraph, primary_out: ComputeNodeId) -> NumericPolicy {
     let mut acc: Option<NumericPolicy> = None;
     for (idx, node) in graph.nodes().iter().enumerate() {
         if graph.is_dead(ComputeNodeId(u32::try_from(idx).expect("node index fits in u32"))) || matches!(node.op, ComputeOp::Input { .. }) {
@@ -407,7 +409,7 @@ fn effective_graph_policy(graph: &ComputeGraph<'_>, primary_out: ComputeNodeId) 
 }
 
 fn select_tiles(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     primary_out: ComputeNodeId,
     schedule: Option<&SynthesizedSchedule>,
 ) -> (u32, u32, u32) {
@@ -1230,7 +1232,7 @@ fn emit_stencil2d<A: Allocator + Clone>(
 /// `Switch`, `Thunk`, `Sequence`, `Stepper`, `Jumper`, plus sparse two-pointer co-iteration
 /// intersection) into a structurally valid, contract-verified CPU [`blaze_lir::Func`].
 pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     policy: NumericPolicy,
     alloc: A,
 ) -> Result<ComputeLirResult<A>, ComputeLirError> {
@@ -1335,7 +1337,8 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
         contract_fma: policy.contract_fma,
         consts: &consts,
     };
-    emit_looplet_iter(&mut b, &ctx, root, out_ptr, alloc);
+    let scratch = Erased::new(alloc);
+    with alloc = scratch.handle() { emit_looplet_iter(&mut b, &ctx, root, out_ptr) };
 
     b.ret(&[]);
     let mut func = b.finish().map_err(ComputeLirError::Build)?;
@@ -1398,8 +1401,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     ctx: &LoopletLowerCtx<'_>,
     root: LoopletId,
     root_dst: Value,
-    alloc: A,
-) {
+) using alloc: Alloc<'_> {
     enum EmitWork {
         Visit {
             id: LoopletId,
@@ -1429,7 +1431,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
     }
 
     let c = ctx.consts;
-    let mut stack = blaze_own::Vec::new_in(alloc);
+    let mut stack = Vec::new();
     stack.push(EmitWork::Visit { id: root, dst_ptr: root_dst, depth: 0 });
 
     while let Some(step) = stack.pop() {
@@ -1653,6 +1655,7 @@ fn emit_looplet_iter<A: Allocator + Copy>(
             }
         }
     }
+    stack.free();
 }
 
 fn emit_looplet_sparse_scan<A: Allocator + Copy>(
@@ -1749,14 +1752,18 @@ fn emit_looplet_sparse_coiter_mul<A: Allocator + Copy>(
         | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => {
             (idx_slot, val_slot, pos, nnz)
         }
-        _ => return,
+        LoopletKind::Run { .. } | LoopletKind::Lookup { .. } | LoopletKind::Spike { .. }
+        | LoopletKind::Switch { .. } | LoopletKind::Thunk { .. }
+        | LoopletKind::Sequence { .. } => return,
     };
     let (b_idx_slot, b_val_slot, b_pos, b_nnz) = match rhs_node.kind {
         LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. }
         | LoopletKind::Jumper { idx_slot, val_slot, pos, nnz, .. } => {
             (idx_slot, val_slot, pos, nnz)
         }
-        _ => return,
+        LoopletKind::Run { .. } | LoopletKind::Lookup { .. } | LoopletKind::Spike { .. }
+        | LoopletKind::Switch { .. } | LoopletKind::Thunk { .. }
+        | LoopletKind::Sequence { .. } => return,
     };
 
     let (Some(&a_idx_ptr), Some(&a_val_ptr), Some(&b_idx_ptr), Some(&b_val_ptr)) = (

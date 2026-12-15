@@ -10,12 +10,11 @@
 
 #![feature(allocator_api)]
 
-use blaze_own::AString;
 use blaze_report::Severity;
-use blaze_report::frame::words::{Area, say, wording};
+use blaze_report::frame::words::{Area, say_into, wording};
 use blaze_report::frame::{
-    Background, Caps, Closing, Colour, Counts, Edit, Finding, Fixes, Form, Input, LINK_FILE, Mark, Source, background, closing,
-    render,
+    Background, Buffer, Caps, Closing, Colour, Counts, Edit, Finding, Fixes, Form, Input, LINK_FILE, Mark, Source,
+    background, closing_into, render_into,
 };
 
 const PROJECT: &str = "/Volumes/Projects/tmp/hello-world";
@@ -120,9 +119,9 @@ fn main() {
     };
     let second = Finding { primary: span(&main_rs, "?", 1, refused.label), ..first };
 
-    let mut headline = AString::new_in(heap.alloc());
-    let mut label = AString::new_in(heap.alloc());
-    let name = say(Area::Cli, 2, &["bstd"], &mut headline, &mut label).expect("cli rule 2 has words");
+    let mut headline = Buffer::new(heap.alloc());
+    let mut label = Buffer::new(heap.alloc());
+    let name = say_into(Area::Cli, 2, &["bstd"], &mut headline, &mut label).expect("cli rule 2 has words");
     let dependency = Finding {
         severity: Severity::Error,
         rule: name,
@@ -215,10 +214,10 @@ fn main() {
         &[Finding { severity: Severity::Warning, ..advice }],
         &[advice],
     ];
-    let mut out = AString::new_in(heap.alloc());
+    let mut out = Buffer::new(heap.alloc());
     let mut counts = Counts { files: 8, ..Counts::default() };
     for findings in fixtures {
-        render(&mut out, &Input { findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] }, caps, heap.alloc())
+        render_into(&mut out, &Input { findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] }, caps, heap.alloc())
             .expect("every range is in its file");
         out.push_str("\n");
         for finding in findings {
@@ -228,6 +227,6 @@ fn main() {
     if caps.form == Form::Frames {
         out.push_str("── the closing line ──\n");
     }
-    closing(&mut out, &Closing { counts, checked: 8, nanos: 2_400_000, changed: Some(0), fixes: Fixes::ByHand, coverage: None, fix_with: "" }, caps);
+    closing_into(&mut out, &Closing { counts, checked: 8, nanos: 2_400_000, changed: Some(0), fixes: Fixes::ByHand, coverage: None, fix_with: "" }, caps);
     print!("{}", out.as_str());
 }

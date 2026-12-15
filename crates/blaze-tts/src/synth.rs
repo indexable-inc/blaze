@@ -12,10 +12,8 @@
 //!   followed by a deterministic smooth `tanh` soft limiter guaranteeing `|sample| <= 1.0` and
 //!   zero NaN/Inf.
 
-use core::alloc::Allocator;
-
 use bstd::math::{cosf, expf, sinf, sqrtf};
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, cap::CompactVec};
 
 use crate::{
     TtsError,
@@ -783,12 +781,13 @@ pub struct SynthOpts {
 
 /// Zero-stored-allocator synthesized audio track (`24,000 Hz` mono `f32`).
 #[derive(Debug)]
-pub struct AudioTrack<'id> {
+#[blaze::linear]
+pub struct AudioTrack {
     pub sample_rate_hz: u32,
-    pub samples: UnmanagedVec<'id, f32>,
+    pub samples: CompactVec<f32>,
 }
 
-impl<'id> AudioTrack<'id> {
+impl AudioTrack {
     /// Borrowed mono `f32` PCM samples in `[-1.0, 1.0]`.
     #[inline]
     pub fn samples(&self) -> &[f32] {
@@ -822,33 +821,33 @@ impl<'id> AudioTrack<'id> {
     }
 
     /// Releases the sample buffer back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.samples.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.samples.free();
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for AudioTrack<'id> {
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for AudioTrack {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
 /// Synthesizes a [`UtterancePlan`] into `24,000 Hz` mono `f32` audio using the built-in
 /// zero-weight parallel Klatt formant synthesizer.
-pub fn synthesize_klatt<'id, A: Allocator>(
-    plan: &UtterancePlan<'id>,
+pub fn synthesize_klatt(
+    plan: &UtterancePlan,
     opts: SynthOpts,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<AudioTrack<'id>, TtsError> {
-    synthesize_frames(plan.frames(), opts, alloc)
+) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
+    synthesize_frames(plan.frames(), opts)
 }
 
 /// Synthesizes an arbitrary slice of `10 ms` [`ProsodyFrame`]s into `24,000 Hz` mono `f32` audio.
-pub fn synthesize_frames<'id, A: Allocator>(
+pub fn synthesize_frames(
     frames: &[ProsodyFrame],
     opts: SynthOpts,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<AudioTrack<'id>, TtsError> {
+) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
     let total_samples = frames
         .len()
         .checked_mul(FRAME_HOP_SAMPLES)
@@ -863,8 +862,7 @@ pub fn synthesize_frames<'id, A: Allocator>(
         });
     }
 
-    let mut samples = UnmanagedVec::new();
-    samples.reserve(alloc, total_samples);
+    let mut samples = CompactVec::with_capacity(total_samples);
 
     let fs = u32_to_f32(SAMPLE_RATE_HZ);
     let master_gain = f32_clamp(opts.master_gain, 0.05, 2.5);
@@ -971,7 +969,7 @@ pub fn synthesize_frames<'id, A: Allocator>(
                 let raw = (out_f1 - out_f2 + out_f3 + out_nasal + out_fric) * energy * master_gain;
                 // Deterministic soft limiter guaranteeing |y| <= 0.98 <= 1.0, zero NaN/Inf.
                 let limited = f32_sanitize(0.98 * tanh_f32(raw * drive) * inv_tanh_drive);
-                samples.push(alloc, limited);
+                samples.push(limited);
             }
         }
 
@@ -987,34 +985,29 @@ pub fn synthesize_frames<'id, A: Allocator>(
 }
 
 /// Synthesizes a sustained single vowel/phoneme for acoustic formant verification and calibration.
-pub fn synthesize_sustained_phoneme<'id, A: Allocator>(
+pub fn synthesize_sustained_phoneme(
     phoneme: Phoneme,
     f0_hz: f32,
     duration_frames: u16,
     opts: SynthOpts,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<AudioTrack<'id>, TtsError> {
+) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
     let n = usize::from(duration_frames.max(1));
-    let mut frames = UnmanagedVec::new();
-    frames.reserve(alloc, n);
+    let mut frames = CompactVec::with_capacity(n);
     let denom = usize_to_f32(n);
     for i in 0..n {
         let progress = (usize_to_f32(i) + 0.5) / denom;
-        frames.push(
-            alloc,
-            ProsodyFrame {
-                phoneme,
-                next_phoneme: phoneme,
-                progress,
-                coart_blend: 0.0,
-                f0_hz,
-                energy: 1.0,
-                stress: crate::frontend::Stress::Primary,
-                tone: crate::frontend::BoundaryTone::Continuation,
-            },
-        );
+        frames.push(ProsodyFrame {
+            phoneme,
+            next_phoneme: phoneme,
+            progress,
+            coart_blend: 0.0,
+            f0_hz,
+            energy: 1.0,
+            stress: crate::frontend::Stress::Primary,
+            tone: crate::frontend::BoundaryTone::Continuation,
+        });
     }
-    let result = synthesize_frames(frames.as_slice(), opts, alloc);
-    frames.free(alloc);
+    let result = synthesize_frames(frames.as_slice(), opts);
+    frames.free();
     result
 }

@@ -17,7 +17,7 @@
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_own::{AVec, Alloc, cap::Vec};
-use crate::Span;
+use crate::{LintOutput, Span};
 
 /// One extracted function item with its alpha-normalized BLAKE3 fingerprint and 5-gram shingles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,10 +259,10 @@ fn mix64(mut x: u64) -> u64 {
 
 /// Extracts alpha-normalized function fingerprints from `text` (`file_id`) for functions with at
 /// least `min_tokens` non-trivia body tokens.
-pub fn fingerprint_file<'a>(file_id: u32, text: &str, min_tokens: u32, alloc: Alloc<'a>) -> AVec<'a, FnFingerprint> {
+pub fn fingerprint_file<'a>(file_id: u32, text: &str, min_tokens: u32, alloc: Alloc<'a>) -> LintOutput<'a, Vec<FnFingerprint>> {
     with alloc = alloc {
-        let mut out = AVec::new_in(alloc);
-        fingerprint_file_into(file_id, text, min_tokens, &mut out);
+        let mut out = LintOutput::keep(Vec::new(), alloc);
+        fingerprint_file_into(file_id, text, min_tokens, out.columns_mut());
         out
     }
 }
@@ -271,7 +271,7 @@ fn fingerprint_file_into(
     file_id: u32,
     text: &str,
     min_tokens: u32,
-    out: &mut AVec<'_, FnFingerprint>,
+    out: &mut Vec<FnFingerprint>,
 ) using alloc: Alloc<'_> {
     let toks = lex(text);
     let mut locals = Vec::new();
@@ -411,13 +411,24 @@ fn fingerprint_file_into(
 /// across a slice of [`FnFingerprint`]s, returning findings sorted by wasted tokens descending.
 pub fn find_duplicates<'a>(fingerprints: &[FnFingerprint], alloc: Alloc<'a>) -> AVec<'a, DuplicateFinding> {
     with alloc = alloc {
+        // scripts/dups returns this buffer directly to its caller.
         let mut out = AVec::new_in(alloc);
-        find_duplicates_into(fingerprints, &mut out);
+        find_duplicates_into(fingerprints, |finding| out.push(finding));
+        out.sort_unstable_by(|a, b| {
+            b.wasted_tokens
+                .cmp(&a.wasted_tokens)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.first_file.cmp(&b.first_file))
+                .then_with(|| a.first_range.cmp(&b.first_range))
+                .then_with(|| a.second_file.cmp(&b.second_file))
+                .then_with(|| a.second_range.cmp(&b.second_range))
+                .then_with(|| a.similarity_pct.cmp(&b.similarity_pct))
+        });
         out
     }
 }
 
-fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, DuplicateFinding>) using alloc: Alloc<'_> {
+fn find_duplicates_into(fingerprints: &[FnFingerprint], mut emit: impl FnMut(DuplicateFinding)) using alloc: Alloc<'_> {
     if fingerprints.len() < 2 {
         return;
     }
@@ -447,7 +458,7 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
         let mut j = i + 1;
         while j < by_hash.len() && fingerprints[by_hash[j]].exact_hash == fp.exact_hash {
             let dup = &fingerprints[by_hash[j]];
-            out.push(DuplicateFinding {
+            emit(DuplicateFinding {
                 kind: CloneKind::ExactClone,
                 first_file: fp.file_id,
                 first_range: fp.range,
@@ -483,7 +494,7 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
             let shared = a.minhash.iter().filter(|&&h| b.minhash.contains(&h)).count();
             if shared >= 7 {
                 let (first, second) = if site(a) <= site(b) { (a, b) } else { (b, a) };
-                out.push(DuplicateFinding {
+                emit(DuplicateFinding {
                     kind: CloneKind::NearClone,
                     first_file: first.file_id,
                     first_range: first.range,
@@ -496,17 +507,6 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
         }
     }
     by_sig.free();
-
-    out.sort_unstable_by(|a, b| {
-        b.wasted_tokens
-            .cmp(&a.wasted_tokens)
-            .then_with(|| a.kind.cmp(&b.kind))
-            .then_with(|| a.first_file.cmp(&b.first_file))
-            .then_with(|| a.first_range.cmp(&b.first_range))
-            .then_with(|| a.second_file.cmp(&b.second_file))
-            .then_with(|| a.second_range.cmp(&b.second_range))
-            .then_with(|| a.similarity_pct.cmp(&b.similarity_pct))
-    });
 }
 
 // At expression start, && borrows twice and || opens a closure.

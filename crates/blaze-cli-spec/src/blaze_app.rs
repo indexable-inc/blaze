@@ -4,14 +4,15 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 pub use bstd::cli::CommandSpec;
 use bstd::cli::{
     FlagSpec, OptSpec, PositionalSpec, PossibleValue, RenamedSpec, SubcommandSpec,
     ValueCompleter, ValueHint,
 };
 
-use crate::{CliSpec, FlagSpec as LegacyFlagSpec, SpecSource, SubcommandSpec as LegacySubcommandSpec};
+use crate::{CliSpec, FlagSpec as CompletionFlag, SpecSource, SubcommandSpec as CompletionSubcommand};
 
 // ---------------------------------------------------------------------------
 // Shared static value sets & dynamic completers
@@ -3030,77 +3031,61 @@ pub fn render_usage(out: &mut impl fmt::Write) -> fmt::Result {
 /// Convert `BLAZE_APP` (or a specific subcommand when `Some`) into a [`CliSpec`] for
 /// `blaze-shell` completions.
 pub fn to_cli_spec_in<'a>(subcommand: Option<&str>, alloc: Alloc<'a>) -> CliSpec<'a> {
-    if let Some(sub) = subcommand {
-        let mut command = String::from_str_in(BLAZE_APP.name, alloc);
-        command.push(' ');
-        if let Some(entry) = find_subcommand(sub) {
-            command.push_str(entry.name);
-            let flags = collect_legacy_flags(entry.spec, alloc);
-            return CliSpec {
-                command,
-                flags,
-                subcommands: Vec::new_in(alloc),
-                source: SpecSource::Manual,
-            };
-        }
-        command.push_str(sub);
-        return CliSpec {
-            command,
-            flags: Vec::new_in(alloc),
-            subcommands: Vec::new_in(alloc),
-            source: SpecSource::Manual,
-        };
-    }
-
-    let flags = collect_legacy_flags(&BLAZE_APP, alloc);
-    let mut subcommands = Vec::new_in(alloc);
-    for sub in BLAZE_APP.subcommands {
-        if !sub.hidden {
-            subcommands.push(LegacySubcommandSpec {
-                name: String::from_str_in(sub.name, alloc),
-                description: String::from_str_in(sub.about, alloc),
-            });
+    let mut cli = CliSpec::empty_in(BLAZE_APP.name, SpecSource::Manual, alloc);
+    with alloc = alloc {
+        if let Some(sub) = subcommand {
+            cli.command.push(' ');
+            if let Some(entry) = find_subcommand(sub) {
+                cli.command.push_str(entry.name);
+                collect_flags(entry.spec, &mut cli.flags);
+            } else {
+                cli.command.push_str(sub);
+            }
+        } else {
+            collect_flags(&BLAZE_APP, &mut cli.flags);
+            for sub in BLAZE_APP.subcommands {
+                if !sub.hidden {
+                    cli.subcommands.push(CompletionSubcommand {
+                        name: String::from_str(sub.name),
+                        description: String::from_str(sub.about),
+                    });
+                }
+            }
         }
     }
-    CliSpec {
-        command: String::from_str_in(BLAZE_APP.name, alloc),
-        flags,
-        subcommands,
-        source: SpecSource::Manual,
-    }
+    cli
 }
 
-fn collect_legacy_flags<'a>(spec: &CommandSpec<'_>, alloc: Alloc<'a>) -> blaze_own::AVec<'a, LegacyFlagSpec<'a>> {
-    let mut flags = Vec::new_in(alloc);
+fn collect_flags(spec: &CommandSpec<'_>, flags: &mut Vec<CompletionFlag>) using alloc: Alloc<'_> {
     for f in spec.flags {
         if f.hidden {
             continue;
         }
-        let mut long = String::new_in(alloc);
+        let mut long = String::new();
         long.push_str("--");
         long.push_str(f.long);
         let short = f.short.map(|ch| {
-            let mut s = String::new_in(alloc);
+            let mut s = String::new();
             s.push('-');
             s.push(ch);
             s
         });
-        flags.push(LegacyFlagSpec {
+        flags.push(CompletionFlag {
             long: Some(long),
             short,
             value_hint: None,
-            description: String::from_str_in(f.help, alloc),
+            description: String::from_str(f.help),
         });
     }
     for o in spec.opts {
         if o.hidden {
             continue;
         }
-        let mut long = String::new_in(alloc);
+        let mut long = String::new();
         long.push_str("--");
         long.push_str(o.long);
         let short = o.short.map(|ch| {
-            let mut s = String::new_in(alloc);
+            let mut s = String::new();
             s.push('-');
             s.push(ch);
             s
@@ -3108,25 +3093,24 @@ fn collect_legacy_flags<'a>(spec: &CommandSpec<'_>, alloc: Alloc<'a>) -> blaze_o
         let value_hint = if o.value_name.is_empty() {
             None
         } else {
-            let mut h = String::new_in(alloc);
+            let mut h = String::new();
             h.push('<');
             h.push_str(o.value_name);
             h.push('>');
             Some(h)
         };
-        flags.push(LegacyFlagSpec {
+        flags.push(CompletionFlag {
             long: Some(long),
             short,
             value_hint,
-            description: String::from_str_in(o.help, alloc),
+            description: String::from_str(o.help),
         });
     }
-    flags
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String;
+    use blaze_own::FixedString;
     use bstd::cli::{
         CliError, ParseOutcome,
         complete::{DynamicNeed, Shell, plan_completions_in, render_completions_in},
@@ -3533,7 +3517,7 @@ mod tests {
         }
 
         // Legacy CliSpec bridge and usage helper stay in sync.
-        let mut usage = String::new_in(alloc);
+        let mut usage = FixedString::<4096>::new();
         render_usage(&mut usage).expect("usage");
         assert!(usage.as_str().contains("commands: check, build, run, test"));
         let root_cli = to_cli_spec_in(None, alloc);
@@ -3682,7 +3666,7 @@ mod tests {
             Err(CliError::UnknownFlag { flag: "json", .. })
         ));
 
-        let mut usage = String::new_in(alloc);
+        let mut usage = FixedString::<4096>::new();
         render_usage(&mut usage).expect("usage");
         assert!(usage.as_str().contains("rpc"));
         let root_cli = to_cli_spec_in(None, alloc);
@@ -3745,7 +3729,7 @@ mod tests {
         assert!(help.as_str().contains("--token <TOKEN>"));
         assert!(help.as_str().contains("--dry-run"));
 
-        let mut usage = String::new_in(alloc);
+        let mut usage = FixedString::<4096>::new();
         render_usage(&mut usage).expect("usage");
         assert!(usage.as_str().contains("deploy"));
         let root_cli = to_cli_spec_in(None, alloc);

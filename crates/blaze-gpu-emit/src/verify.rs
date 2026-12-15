@@ -18,10 +18,9 @@
 //! 7. **Deterministic BLAKE3 proof token:** mints [`VerifiedGpuAir`] (private fields; cannot be
 //!    forged outside this module).
 
-use core::alloc::Allocator;
-
 use blaze_blake3::{Engine, Hasher, Mode};
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::numeric::{u32_to_usize, usize_to_u32_sat};
 use crate::gpu::{
@@ -276,7 +275,7 @@ impl VerifiedGpuAir {
     }
 
     /// Checks the complete module identity, including side tables and scheduling metadata.
-    pub fn matches_module(&self, module: &AirGpuModule<'_>) -> bool {
+    pub fn matches_module(&self, module: &AirGpuModule) -> bool {
         self.func_count == usize_to_u32_sat(module.func_count())
             && self.region_count == usize_to_u32_sat(module.region_count())
             && self.node_count == usize_to_u32_sat(module.node_count())
@@ -304,39 +303,32 @@ struct VerifyFrame {
 }
 
 /// Verifies `module` once and mints a [`VerifiedGpuAir`] proof token.
-pub fn verify_module<'id, A: Allocator>(
-    module: &AirGpuModule<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<VerifiedGpuAir, GpuAirVerifyError> {
+pub fn verify_module(
+    module: &AirGpuModule,
+) -> Result<VerifiedGpuAir, GpuAirVerifyError> using alloc: Alloc<'_> {
     if module.func_count() == 0 {
         return Err(GpuAirVerifyError::EmptyModule);
     }
-    verify_tables(module, alloc)?;
+    verify_tables(module)?;
 
     let r_count = module.region_count();
     let v_count = module.val_count();
     let n_count = module.node_count();
 
-    let mut region_seen =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
-    region_seen.resize(alloc, r_count, false);
+    let mut region_seen = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
+    region_seen.resize(r_count, false);
 
-    let mut in_scope =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-    in_scope.resize(alloc, v_count, 0);
+    let mut in_scope = LinearGuard::new(CompactVec::<u8>::new(), |v| v.drop_with(alloc));
+    in_scope.resize(v_count, 0);
 
-    let mut state_consumed =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
-    state_consumed.resize(alloc, v_count, false);
+    let mut state_consumed = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
+    state_consumed.resize(v_count, false);
 
-    let mut node_region =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    node_region.resize(alloc, n_count, u32::MAX);
+    let mut node_region = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    node_region.resize(n_count, u32::MAX);
 
-    let mut scope_stack =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, ValId>| v.free(alloc));
-    let mut stack =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, VerifyFrame>| v.free(alloc));
+    let mut scope_stack = LinearGuard::new(CompactVec::<ValId>::new(), |v| v.drop_with(alloc));
+    let mut stack = LinearGuard::new(CompactVec::<VerifyFrame>::new(), |v| v.drop_with(alloc));
 
     for func_idx in 0..module.func_count() {
         let Some(&func) = module.funcs.as_slice().get(func_idx) else {
@@ -349,7 +341,6 @@ pub fn verify_module<'id, A: Allocator>(
             false,
             region_seen.as_mut_slice(),
             &mut stack,
-            alloc,
         )?;
 
         while let Some(frame) = stack.as_mut_slice().last_mut() {
@@ -368,7 +359,7 @@ pub fn verify_module<'id, A: Allocator>(
                         return Err(GpuAirVerifyError::OutOfScopeValue { region: rid, val: p });
                     };
                     *slot = slot.saturating_add(1);
-                    scope_stack.push(alloc, p);
+                    scope_stack.push(p);
                 }
             }
 
@@ -382,7 +373,7 @@ pub fn verify_module<'id, A: Allocator>(
                         return Err(GpuAirVerifyError::OutOfScopeValue { region: rid, val: out_v });
                     };
                     *slot = slot.saturating_add(1);
-                    scope_stack.push(alloc, out_v);
+                    scope_stack.push(out_v);
                 }
             }
 
@@ -448,7 +439,6 @@ pub fn verify_module<'id, A: Allocator>(
                             require_pure || child_pure,
                             region_seen.as_mut_slice(),
                             &mut stack,
-                            alloc,
                         )?;
                     }
                 }
@@ -472,7 +462,7 @@ pub fn verify_module<'id, A: Allocator>(
         }
     }
 
-    verify_events(module, node_region.as_slice(), alloc)?;
+    verify_events(module, node_region.as_slice())?;
 
     let digest = compute_digest(module);
     Ok(VerifiedGpuAir {
@@ -584,7 +574,7 @@ fn verify_tile_annotation(
     Ok(())
 }
 
-fn verify_type(module: &AirGpuModule<'_>, ty: AirGpuTy) -> Result<(), GpuAirVerifyError> {
+fn verify_type(module: &AirGpuModule, ty: AirGpuTy) -> Result<(), GpuAirVerifyError> {
     let bad = || GpuAirVerifyError::InvalidTypeOrTable { what: "GPU AIR malformed value type" };
     match ty {
         AirGpuTy::VecN { lanes, .. } if !matches!(lanes, 2 | 3 | 4 | 8 | 16) => return Err(bad()),
@@ -616,10 +606,7 @@ fn verify_type(module: &AirGpuModule<'_>, ty: AirGpuTy) -> Result<(), GpuAirVeri
     Ok(())
 }
 
-fn verify_tables<'id, A: Allocator>(
-    module: &AirGpuModule<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), GpuAirVerifyError> {
+fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
     for func in module.funcs.as_slice() {
         let range = checked_range(func.name, module.names.len())?;
         if module.names.as_str().get(range).is_none() {
@@ -708,16 +695,15 @@ fn verify_tables<'id, A: Allocator>(
     }
     // Each tuple-pool entry is checked once. Grey entries detect recursive tuple types;
     // the explicit DFS stack bounds nesting without recursion or exponential revisits.
-    let mut marks = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
-    marks.resize(alloc, module.type_pool.len(), 0);
-    let mut stack =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, (usize, usize)>| v.free(alloc));
+    let mut marks = LinearGuard::new(CompactVec::<u8>::new(), |v| v.drop_with(alloc));
+    marks.resize(module.type_pool.len(), 0);
+    let mut stack = LinearGuard::new(CompactVec::<(usize, usize)>::new(), |v| v.drop_with(alloc));
     for root in 0..module.type_pool.len() {
         if marks.as_slice()[root] == 2 {
             continue;
         }
         marks.as_mut_slice()[root] = 1;
-        stack.push(alloc, (root, 0));
+        stack.push((root, 0));
         while let Some((index, next)) = stack.as_mut_slice().last_mut() {
             let AirGpuTy::Tuple { fields } = module.type_pool.as_slice()[*index] else {
                 marks.as_mut_slice()[*index] = 2;
@@ -745,21 +731,20 @@ fn verify_tables<'id, A: Allocator>(
                 return Err(GpuAirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
             }
             marks.as_mut_slice()[child] = 1;
-            stack.push(alloc, (child, 0));
+            stack.push((child, 0));
         }
     }
     Ok(())
 }
 
-fn push_region_frame<'id, A: Allocator>(
-    module: &AirGpuModule<'id>,
+fn push_region_frame(
+    module: &AirGpuModule,
     region: RegionId,
     ctrl_uniformity: Uniformity,
     require_pure: bool,
     region_seen: &mut [bool],
-    stack: &mut UnmanagedVec<'id, VerifyFrame>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), GpuAirVerifyError> {
+    stack: &mut CompactVec<VerifyFrame>,
+) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
     if region.index() >= module.region_count() {
         return Err(GpuAirVerifyError::InvalidRegion { region });
     }
@@ -774,7 +759,6 @@ fn push_region_frame<'id, A: Allocator>(
     }
     *seen_slot = true;
     stack.push(
-        alloc,
         VerifyFrame {
             region,
             next_node: 0,
@@ -790,7 +774,7 @@ fn push_region_frame<'id, A: Allocator>(
 
 #[inline]
 fn require_val(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     region: RegionId,
     in_scope: &[u8],
     val: ValId,
@@ -803,7 +787,7 @@ fn require_val(
 
 #[inline]
 fn consume_state(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     region: RegionId,
     node: NodeId,
     in_scope: &[u8],
@@ -844,7 +828,7 @@ fn push_child(
 }
 
 fn verify_node(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     region: RegionId,
     node: NodeId,
     kind: NodeKind,
@@ -1886,7 +1870,7 @@ fn verify_node(
 }
 
 fn verify_region_ports(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     parent: RegionId,
     node: NodeId,
     child: RegionId,
@@ -1933,7 +1917,7 @@ fn verify_region_ports(
     Ok(())
 }
 
-fn compute_digest(module: &AirGpuModule<'_>) -> [u8; 32] {
+fn compute_digest(module: &AirGpuModule) -> [u8; 32] {
     let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
     // Keep the original v1 domain bytes independent of the crate owning the IR.
     h.update(b"blaze-");
@@ -2112,11 +2096,10 @@ struct SignalEntry {
 /// 2. Every `Signal` declares a unique `EventId` and has at least one matching `Wait`.
 /// 3. Every `Wait` refers to a declared `Signal` in the exact same region scope.
 /// 4. The combined RVSDG dataflow + `EventArray` dependency graph is strictly acyclic (Kahn's DAG).
-fn verify_events<'id, A: Allocator>(
-    module: &AirGpuModule<'id>,
+fn verify_events(
+    module: &AirGpuModule,
     node_region: &[u32],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), GpuAirVerifyError> {
+) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
     let ops = module.events.as_slice();
     if ops.is_empty() {
         return Ok(());
@@ -2124,8 +2107,7 @@ fn verify_events<'id, A: Allocator>(
     let n_count = module.node_count();
 
     // Pass 1: collect all Signal declarations and check producer node scope.
-    let mut signals =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SignalEntry>| v.free(alloc));
+    let mut signals = LinearGuard::new(CompactVec::<SignalEntry>::new(), |v| v.drop_with(alloc));
     for &op in ops {
         if let EventOp::Signal { event, producer_node, .. } = op {
             let p_idx = producer_node.index();
@@ -2134,7 +2116,6 @@ fn verify_events<'id, A: Allocator>(
                 return Err(GpuAirVerifyError::InvalidEventNode { event, node: producer_node });
             }
             signals.push(
-                alloc,
                 SignalEntry { event, producer_node, region: RegionId(p_reg), wait_count: 0 },
             );
         }
@@ -2149,8 +2130,7 @@ fn verify_events<'id, A: Allocator>(
     }
 
     // Pass 2: verify every Wait references a declared Signal in the same region scope.
-    let mut event_edges =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc));
+    let mut event_edges = LinearGuard::new(CompactVec::<(u32, u32)>::new(), |v| v.drop_with(alloc));
     for &op in ops {
         if let EventOp::Wait { event, consumer_node, .. } = op {
             let c_idx = consumer_node.index();
@@ -2180,7 +2160,7 @@ fn verify_events<'id, A: Allocator>(
                 });
             }
             sig.wait_count = sig.wait_count.saturating_add(1);
-            event_edges.push(alloc, (sig.producer_node.0, consumer_node.0));
+            event_edges.push((sig.producer_node.0, consumer_node.0));
         }
     }
 
@@ -2195,12 +2175,10 @@ fn verify_events<'id, A: Allocator>(
     }
 
     // Pass 4: combined RVSDG dataflow + EventArray DAG check (CSR + Kahn topological sort).
-    let mut out_deg =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    out_deg.resize(alloc, n_count, 0);
-    let mut in_deg =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    in_deg.resize(alloc, n_count, 0);
+    let mut out_deg = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    out_deg.resize(n_count, 0);
+    let mut in_deg = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    in_deg.resize(n_count, 0);
 
     let val_defs = module.val_defs();
     let node_kinds = module.node_kinds();
@@ -2240,9 +2218,8 @@ fn verify_events<'id, A: Allocator>(
         total_edges += 1;
     }
 
-    let mut out_off =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    out_off.resize(alloc, n_count + 1, 0);
+    let mut out_off = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    out_off.resize(n_count + 1, 0);
     let mut running = 0u32;
     for (slot, &deg) in out_off.as_mut_slice().iter_mut().zip(out_deg.as_slice().iter()) {
         *slot = running;
@@ -2252,15 +2229,14 @@ fn verify_events<'id, A: Allocator>(
         *last = running;
     }
 
-    let mut cursor =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    cursor.resize(alloc, n_count, 0);
+    let mut cursor = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    cursor.resize(n_count, 0);
     if let Some(src) = out_off.as_slice().get(..n_count) {
         cursor.as_mut_slice().copy_from_slice(src);
     }
 
-    let mut adj = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
-    adj.resize(alloc, total_edges, 0);
+    let mut adj = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    adj.resize(total_edges, 0);
 
     for (v, &v_reg) in node_region.iter().enumerate() {
         if v_reg == u32::MAX {
@@ -2294,11 +2270,10 @@ fn verify_events<'id, A: Allocator>(
         }
     }
 
-    let mut queue =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u32>| v.free(alloc));
+    let mut queue = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
     for (v, (&v_reg, &deg)) in node_region.iter().zip(in_deg.as_slice().iter()).enumerate() {
         if v_reg != u32::MAX && deg == 0 {
-            queue.push(alloc, usize_to_u32_sat(v));
+            queue.push(usize_to_u32_sat(v));
         }
     }
 
@@ -2316,7 +2291,7 @@ fn verify_events<'id, A: Allocator>(
                 if let Some(slot) = in_deg.as_mut_slice().get_mut(v) {
                     *slot = slot.saturating_sub(1);
                     if *slot == 0 {
-                        queue.push(alloc, v_raw);
+                        queue.push(v_raw);
                     }
                 }
             }
@@ -2649,7 +2624,7 @@ pub struct VerifiedSafeGpuAir {
 
 impl VerifiedSafeGpuAir {
     /// Checks that the module still has the identity certified by this proof.
-    pub fn matches_module(&self, module: &AirGpuModule<'_>) -> bool {
+    pub fn matches_module(&self, module: &AirGpuModule) -> bool {
         self.verified.matches_module(module)
     }
     /// Returns the deterministic GPU safety certificate.
@@ -2687,13 +2662,12 @@ struct SafeGpuFrame {
 /// Verifies GPU safety invariants (uniform barriers, static vs. fuel-bounded loops, checked memory
 /// accesses, Pod scalar types, and workgroup-shared SRAM ceiling) iteratively over `func_idx` and
 /// mints a [`VerifiedSafeGpuAir`] proof token.
-pub fn verify_safe_gpu_air<'id, A: Allocator>(
-    module: &AirGpuModule<'id>,
+pub fn verify_safe_gpu_air(
+    module: &AirGpuModule,
     verified: &VerifiedGpuAir,
     func_idx: usize,
     policy: GpuSafetyPolicy,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<VerifiedSafeGpuAir, GpuAirVerifyError> {
+) -> Result<VerifiedSafeGpuAir, GpuAirVerifyError> using alloc: Alloc<'_> {
     if !verified.matches_module(module) {
         return Err(GpuAirVerifyError::ProofMismatch);
     }
@@ -2712,13 +2686,11 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
 
     // Keep the largest explicit footprint per shared pointer; repeated reads allocate no storage.
     let mut wg_ptr_accounted =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Option<u64>>| v.free(alloc));
-    wg_ptr_accounted.resize(alloc, module.val_count(), None);
+        LinearGuard::new(CompactVec::<Option<u64>>::new(), |v| v.drop_with(alloc));
+    wg_ptr_accounted.resize(module.val_count(), None);
 
-    let mut stack =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SafeGpuFrame>| v.free(alloc));
+    let mut stack = LinearGuard::new(CompactVec::<SafeGpuFrame>::new(), |v| v.drop_with(alloc));
     stack.push(
-        alloc,
         SafeGpuFrame {
             region: func.root_region,
             next_node: 0,
@@ -2729,7 +2701,7 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
     // Check root region parameter Pod types up front.
     if policy.require_pod {
         for &p in module.region_params(func.root_region) {
-            check_val_pod(module, func.root_region, p, alloc)?;
+            check_val_pod(module, func.root_region, p)?;
         }
     }
 
@@ -2750,7 +2722,7 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                     });
                 }
                 for &ov in module.node_outputs(nid) {
-                    check_val_pod(module, rid, ov, alloc)?;
+                    check_val_pod(module, rid, ov)?;
                 }
             }
 
@@ -2780,16 +2752,16 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                 NodeKind::If { cond, then_region, else_region, .. } => {
                     let cond_u = module.val_uniformity(cond).unwrap_or(Uniformity::Divergent);
                     let branch_u = ctrl_u.join(cond_u);
-                    push_safe_frame(&mut stack, else_region, branch_u, module, policy, alloc)?;
-                    push_safe_frame(&mut stack, then_region, branch_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, else_region, branch_u, module, policy)?;
+                    push_safe_frame(&mut stack, then_region, branch_u, module, policy)?;
                 }
 
                 NodeKind::Switch { scrutinee, arms, default_region, .. } => {
                     let sc_u = module.val_uniformity(scrutinee).unwrap_or(Uniformity::Divergent);
                     let arm_u = ctrl_u.join(sc_u);
-                    push_safe_frame(&mut stack, default_region, arm_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, default_region, arm_u, module, policy)?;
                     for &arm in module.switch_arm_slice(arms).iter().rev() {
-                        push_safe_frame(&mut stack, arm.region, arm_u, module, policy, alloc)?;
+                        push_safe_frame(&mut stack, arm.region, arm_u, module, policy)?;
                     }
                 }
 
@@ -2805,7 +2777,7 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                         .join(module.val_uniformity(start).unwrap_or(Uniformity::Divergent))
                         .join(module.val_uniformity(end).unwrap_or(Uniformity::Divergent))
                         .join(module.val_uniformity(step).unwrap_or(Uniformity::Divergent));
-                    push_safe_frame(&mut stack, body_region, loop_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, body_region, loop_u, module, policy)?;
                 }
 
                 NodeKind::While { cond_region, body_region, .. } => {
@@ -2816,8 +2788,8 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                         .and_then(|&v| module.val_uniformity(v))
                         .unwrap_or(Uniformity::Divergent);
                     let body_u = ctrl_u.join(cond_u);
-                    push_safe_frame(&mut stack, body_region, body_u, module, policy, alloc)?;
-                    push_safe_frame(&mut stack, cond_region, ctrl_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, body_region, body_u, module, policy)?;
+                    push_safe_frame(&mut stack, cond_region, ctrl_u, module, policy)?;
                 }
 
                 NodeKind::Tile { input, tile_m, tile_n, body_region, cute_tile, .. } => {
@@ -2833,7 +2805,7 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                         tile_bytes.max(output_tile_bytes(module, nid)),
                         policy.max_shared_bytes,
                     )?;
-                    push_safe_frame(&mut stack, body_region, ctrl_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, body_region, ctrl_u, module, policy)?;
                 }
 
                 NodeKind::MatMulTile { lhs, tile_m, tile_n, tile_k, cute_tile, .. } => {
@@ -2930,15 +2902,15 @@ pub fn verify_safe_gpu_air<'id, A: Allocator>(
                             | FusedStage::ZipMap { region }
                             | FusedStage::Filter { region } => region,
                         };
-                        push_safe_frame(&mut stack, sr, ctrl_u, module, policy, alloc)?;
+                        push_safe_frame(&mut stack, sr, ctrl_u, module, policy)?;
                     }
                 }
 
                 NodeKind::Map { body_region, .. } => {
-                    push_safe_frame(&mut stack, body_region, ctrl_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, body_region, ctrl_u, module, policy)?;
                 }
                 NodeKind::Filter { pred_region, .. } => {
-                    push_safe_frame(&mut stack, pred_region, ctrl_u, module, policy, alloc)?;
+                    push_safe_frame(&mut stack, pred_region, ctrl_u, module, policy)?;
                 }
 
                 NodeKind::ConstI32(_)
@@ -3033,7 +3005,7 @@ fn add_shared_bytes(total: &mut u32, bytes: u64, limit: u32) -> Result<(), GpuAi
     Ok(())
 }
 
-fn output_tile_bytes(module: &AirGpuModule<'_>, node: NodeId) -> u64 {
+fn output_tile_bytes(module: &AirGpuModule, node: NodeId) -> u64 {
     module
         .node_outputs(node)
         .iter()
@@ -3058,7 +3030,7 @@ fn output_tile_bytes(module: &AirGpuModule<'_>, node: NodeId) -> u64 {
 }
 
 fn account_shared_pointer(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     val: ValId,
     len: u32,
     accounted: &mut [Option<u64>],
@@ -3074,37 +3046,34 @@ fn account_shared_pointer(
     Ok(())
 }
 
-fn push_safe_frame<'id, A: Allocator>(
-    stack: &mut UnmanagedVec<'id, SafeGpuFrame>,
+fn push_safe_frame(
+    stack: &mut CompactVec<SafeGpuFrame>,
     region: RegionId,
     ctrl_uniformity: Uniformity,
-    module: &AirGpuModule<'id>,
+    module: &AirGpuModule,
     policy: GpuSafetyPolicy,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), GpuAirVerifyError> {
+) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
     if stack.len() >= MAX_REGION_DEPTH {
         return Err(GpuAirVerifyError::NestingTooDeep { limit: MAX_REGION_DEPTH });
     }
     if policy.require_pod {
         for &p in module.region_params(region) {
-            check_val_pod(module, region, p, alloc)?;
+            check_val_pod(module, region, p)?;
         }
     }
-    stack.push(alloc, SafeGpuFrame { region, next_node: 0, ctrl_uniformity });
+    stack.push(SafeGpuFrame { region, next_node: 0, ctrl_uniformity });
     Ok(())
 }
 
-fn check_val_pod<'id, A: Allocator>(
-    module: &AirGpuModule<'id>,
+fn check_val_pod(
+    module: &AirGpuModule,
     region: RegionId,
     val: ValId,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), GpuAirVerifyError> {
+) -> Result<(), GpuAirVerifyError> using alloc: Alloc<'_> {
     let mut ty = module.val_ty(val).ok_or(GpuAirVerifyError::OutOfScopeValue { region, val })?;
-    let mut seen =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, bool>| v.free(alloc));
+    let mut seen = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
     if matches!(ty, AirGpuTy::Tuple { .. }) {
-        seen.resize(alloc, module.type_pool.len(), false);
+        seen.resize(module.type_pool.len(), false);
     }
     let mut stack = [RangeU32::EMPTY; MAX_REGION_DEPTH];
     let mut depth = 0;
@@ -3148,7 +3117,7 @@ fn check_val_pod<'id, A: Allocator>(
     }
 }
 
-fn const_int_val(module: &AirGpuModule<'_>, v: ValId) -> Option<i128> {
+fn const_int_val(module: &AirGpuModule, v: ValId) -> Option<i128> {
     let ValDef::NodeOutput { node, output: 0 } = *module.val_defs().get(v.index())? else {
         return None;
     };
@@ -3190,7 +3159,7 @@ fn const_int_val(module: &AirGpuModule<'_>, v: ValId) -> Option<i128> {
 }
 
 fn static_for_trip_count(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     start: ValId,
     end: ValId,
     step: ValId,

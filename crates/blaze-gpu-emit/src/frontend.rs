@@ -1,4 +1,4 @@
-//! Zero-allocation `#![no_std]` frontend lowering Blaze's compute surface syntax into a
+//! `#![no_std]` frontend lowering Blaze's compute surface syntax into a
 //! verified [`ComputeGraph`], running bounded e-graph fusion, hardware schedule synthesis, and
 //! automatic CPU/GPU placement.
 
@@ -11,9 +11,10 @@ use crate::gpu::{
 use blaze_hw_probe::{
     HardwareProfile, ProblemSpec, SynthError, SynthGoal, SynthesizedSchedule, synthesize_schedule,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
-use crate::diff::{CotangentSeed, DiffError, differentiate_reverse};
+use crate::diff::{CotangentSeed, DiffError, ReverseDiffResult, differentiate_reverse};
 use crate::egraph::{RewriteStats, optimize_graph};
 use crate::placement::{DeviceCostModel, Placement, PlacementDecision, choose_placement};
 
@@ -25,12 +26,27 @@ const MAX_CONSTANTS: usize = 64;
 /// Output of end-to-end compilation from surface compute syntax through e-graph fusion,
 /// schedule synthesis, and device placement.
 #[derive(Debug)]
-pub struct CompiledCompute<'a> {
-    pub graph: ComputeGraph<'a>,
+#[blaze::linear]
+pub struct CompiledCompute {
+    pub graph: ComputeGraph,
     pub policy: NumericPolicy,
     pub rewrite_stats: RewriteStats,
     pub schedule: Option<SynthesizedSchedule>,
     pub placement: PlacementDecision,
+}
+
+impl<'a> DropWith<Alloc<'a>> for CompiledCompute {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.graph.drop_with(alloc);
+    }
+}
+
+impl CompiledCompute {
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
 }
 
 /// Typed frontend parse, lowering, or verification error.
@@ -117,11 +133,9 @@ impl core::error::Error for FrontendError {}
 ///   `for [i: M, j: N] { x[i, j] * scale }`, `for [i: M] { sum[j: N](y[i, j]) }`)
 /// - Structured tensor builtins (`causal_mask(s)`, `softmax(s)`, `exp(x)`, `scale(x, c)`)
 /// - Explicit `output <name>` or implicit last `let` binding as graph output.
-pub fn parse_and_lower_compute<'a>(
-    src: &str,
-    alloc: Alloc<'a>,
-) -> Result<ComputeGraph<'a>, FrontendError> {
-    let mut graph = ComputeGraph::new(alloc);
+pub fn parse_and_lower_compute(src: &str) -> Result<ComputeGraph, FrontendError>
+    using alloc: Alloc<'_> {
+    let mut graph = LinearGuard::new(ComputeGraph::new(), |g: ComputeGraph| g.drop_with(alloc));
     let mut ctx = LowerCtx::new(&mut graph);
     let mut parser = Parser::new(src);
 
@@ -130,7 +144,7 @@ pub fn parse_and_lower_compute<'a>(
     let out_id = ctx.explicit_output.or(ctx.last_binding).ok_or(FrontendError::EmptyKernel)?;
     ctx.graph.set_output(out_id);
     ctx.graph.verify().map_err(FrontendError::InvalidGraph)?;
-    Ok(graph)
+    Ok(LinearGuard::dismiss(graph))
 }
 
 /// Converts a probed [`HardwareProfile`] into a [`DeviceCostModel`] for CPU/GPU placement.
@@ -149,7 +163,7 @@ pub fn cost_model_from_profile(name: &'static str, profile: &HardwareProfile) ->
 }
 
 /// Extracts the primary schedulable matrix/tiling [`ProblemSpec`] from a [`ComputeGraph`].
-pub fn problem_spec_for_graph(graph: &ComputeGraph<'_>) -> Option<ProblemSpec> {
+pub fn problem_spec_for_graph(graph: &ComputeGraph) -> Option<ProblemSpec> {
     // Prefer the graph's primary output node, then scan backward for the dominant tiled op.
     if let Some(&out_id) = graph.outputs().first()
         && let Some(spec) = problem_spec_for_node(graph, out_id)
@@ -169,7 +183,7 @@ pub fn problem_spec_for_graph(graph: &ComputeGraph<'_>) -> Option<ProblemSpec> {
     None
 }
 
-fn problem_spec_for_node(graph: &ComputeGraph<'_>, id: ComputeNodeId) -> Option<ProblemSpec> {
+fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<ProblemSpec> {
     let node = graph.node(id)?;
     let elem_bytes = u8::try_from(node.ty.byte_width().clamp(1, 16)).expect("clamped byte width fits in u8");
     match node.op {
@@ -229,7 +243,7 @@ fn problem_spec_for_node(graph: &ComputeGraph<'_>, id: ComputeNodeId) -> Option<
 
 /// Synthesizes a constraint-verified [`SynthesizedSchedule`] for `graph` on `profile`.
 pub fn synthesize_graph_schedule(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     profile: &HardwareProfile,
 ) -> Result<SynthesizedSchedule, SynthError> {
     let spec = problem_spec_for_graph(graph).ok_or(SynthError::InvalidProblem)?;
@@ -242,13 +256,14 @@ pub fn synthesize_graph_schedule(
 /// 3. Computes CPU-vs-GPU placement ([`choose_placement`]) from calibrated profiles
 /// 4. Synthesizes a constraint-verified hardware schedule ([`synthesize_schedule`]) for the chosen
 ///    target profile.
-pub fn compile_end_to_end<'a>(
+pub fn compile_end_to_end(
     src: &str,
     cpu_profile: &HardwareProfile,
     gpu_profile: &HardwareProfile,
-    alloc: Alloc<'a>,
-) -> Result<CompiledCompute<'a>, FrontendError> {
-    let mut graph = parse_and_lower_compute(src, alloc)?;
+) -> Result<CompiledCompute, FrontendError> using alloc: Alloc<'_> {
+    let mut graph = LinearGuard::new(parse_and_lower_compute(src)?, |g: ComputeGraph| {
+        g.drop_with(alloc);
+    });
     let rewrite_stats = optimize_graph(&mut graph);
     graph.verify().map_err(FrontendError::InvalidGraph)?;
 
@@ -269,7 +284,13 @@ pub fn compile_end_to_end<'a>(
     let schedule = problem_spec_for_graph(&graph)
         .and_then(|spec| synthesize_schedule(spec, target_profile).ok());
 
-    Ok(CompiledCompute { graph, policy, rewrite_stats, schedule, placement })
+    Ok(CompiledCompute {
+        graph: LinearGuard::dismiss(graph),
+        policy,
+        rewrite_stats,
+        schedule,
+        placement,
+    })
 }
 
 // ============================================================================
@@ -282,8 +303,8 @@ enum ConstVal {
     Float(f32),
 }
 
-struct LowerCtx<'g, 'a, 'src> {
-    graph: &'g mut ComputeGraph<'a>,
+struct LowerCtx<'g, 'src> {
+    graph: &'g mut ComputeGraph,
     bindings: [(&'src str, ComputeNodeId); MAX_BINDINGS],
     binding_len: usize,
     consts: [(&'src str, ConstVal); MAX_CONSTANTS],
@@ -293,8 +314,8 @@ struct LowerCtx<'g, 'a, 'src> {
     explicit_output: Option<ComputeNodeId>,
 }
 
-impl<'g, 'a, 'src> LowerCtx<'g, 'a, 'src> {
-    fn new(graph: &'g mut ComputeGraph<'a>) -> Self {
+impl<'g, 'src> LowerCtx<'g, 'src> {
+    fn new(graph: &'g mut ComputeGraph) -> Self {
         Self {
             graph,
             bindings: [("", ComputeNodeId(0)); MAX_BINDINGS],
@@ -559,7 +580,7 @@ impl<'src> Parser<'src> {
         tok.parse::<f32>().map_err(|_| FrontendError::InvalidNumber { line })
     }
 
-    fn parse_dim(&mut self, ctx: &LowerCtx<'_, '_, 'src>) -> Result<u32, FrontendError> {
+    fn parse_dim(&mut self, ctx: &LowerCtx<'_, 'src>) -> Result<u32, FrontendError> {
         let line = self.line;
         if self.peek_number_start() {
             self.parse_u32()
@@ -569,7 +590,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn parse_scalar_f32(&mut self, ctx: &LowerCtx<'_, '_, 'src>) -> Result<f32, FrontendError> {
+    fn parse_scalar_f32(&mut self, ctx: &LowerCtx<'_, 'src>) -> Result<f32, FrontendError> {
         let line = self.line;
         if self.peek_number_start() {
             self.parse_f32()
@@ -627,10 +648,10 @@ const fn is_ident_continue(b: u8) -> bool {
 
 fn parse_block_items<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     mut policy: NumericPolicy,
     stop_at_rbrace: bool,
-) -> Result<(), FrontendError> {
+) -> Result<(), FrontendError> using alloc: Alloc<'_> {
     loop {
         p.skip_ws();
         while p.eat_byte(b';') {
@@ -739,7 +760,7 @@ fn parse_with_numeric(p: &mut Parser<'_>) -> Result<NumericPolicy, FrontendError
 
 fn parse_const_decls<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
 ) -> Result<(), FrontendError> {
     loop {
         let name = p.parse_ident()?;
@@ -763,9 +784,9 @@ fn parse_const_decls<'src>(
 
 fn parse_input_decl<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
-) -> Result<(), FrontendError> {
+) -> Result<(), FrontendError> using alloc: Alloc<'_> {
     let name = p.parse_ident()?;
     p.expect_byte(b':', "`:`")?;
     let shape = if p.eat_byte(b'[') {
@@ -801,9 +822,9 @@ fn parse_input_decl<'src>(
 
 fn parse_expr<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     if p.eat_kw("for") {
         return parse_for_comprehension(p, ctx, policy);
     }
@@ -831,11 +852,11 @@ fn parse_expr<'src>(
 
 fn lower_infix_tensor_op<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
     lhs: ComputeNodeId,
     op_byte: u8,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     let line = p.line;
     if op_byte == b'*' {
         if p.peek_number_start() {
@@ -862,11 +883,11 @@ fn lower_infix_tensor_op<'src>(
 
 fn parse_builtin_call<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
     name: &'src str,
     line: usize,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     match name {
         "causal_mask" => {
             let arg = parse_arg_node(p, ctx)?;
@@ -1032,22 +1053,24 @@ fn remap_compute_op(op: ComputeOp, remap: &[ComputeNodeId]) -> ComputeOp {
     }
 }
 
-fn lower_grad_builtin<'a>(
-    ctx: &mut LowerCtx<'_, 'a, '_>,
+fn lower_grad_builtin(
+    ctx: &mut LowerCtx<'_, '_>,
     out_id: ComputeNodeId,
     inp_id: ComputeNodeId,
     line: usize,
-) -> Result<ComputeNodeId, FrontendError> {
-    let alloc = ctx.graph.allocator();
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     ctx.graph.set_output(out_id);
-    let rev = differentiate_reverse(ctx.graph, out_id, CotangentSeed::Unit, alloc)
+    let rev = differentiate_reverse(ctx.graph, out_id, CotangentSeed::Unit)
         .map_err(|error| FrontendError::DiffFailed { line, error })?;
+    let rev = LinearGuard::new(rev, |r: ReverseDiffResult| r.drop_with(alloc));
     let grad_in_rev = rev
         .grad_of(inp_id)
         .ok_or(FrontendError::DiffFailed { line, error: DiffError::InvalidNode })?;
 
-    let mut slot_to_existing: AVec<'a, Option<ComputeNodeId>> =
-        AVec::from_elem_in(None, usize::from(ctx.next_slot), alloc);
+    let mut slot_to_existing = LinearGuard::new(
+        Vec::from_elem(None, usize::from(ctx.next_slot)),
+        |v: Vec<Option<ComputeNodeId>>| v.drop_with(alloc),
+    );
     for (idx, node) in ctx.graph.nodes().iter().enumerate() {
         if let ComputeOp::Input { slot, .. } = node.op {
             let s = usize::from(slot);
@@ -1058,8 +1081,10 @@ fn lower_grad_builtin<'a>(
     }
 
     let rev_nodes = rev.graph.nodes();
-    let mut remap: AVec<'a, ComputeNodeId> =
-        AVec::from_elem_in(ComputeNodeId(0), rev_nodes.len(), alloc);
+    let mut remap = LinearGuard::new(
+        Vec::from_elem(ComputeNodeId(0), rev_nodes.len()),
+        |v: Vec<ComputeNodeId>| v.drop_with(alloc),
+    );
     for (idx, node) in rev_nodes.iter().enumerate() {
         let rev_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
         if rev.graph.is_dead(rev_id) {
@@ -1094,7 +1119,7 @@ fn lower_grad_builtin<'a>(
 
 fn parse_arg_node<'src>(
     p: &mut Parser<'src>,
-    ctx: &LowerCtx<'_, '_, 'src>,
+    ctx: &LowerCtx<'_, 'src>,
 ) -> Result<ComputeNodeId, FrontendError> {
     let line = p.line;
     let name = p.parse_ident()?;
@@ -1116,7 +1141,7 @@ struct IndexedRef<'src> {
 
 fn parse_indexed_ref<'src>(
     p: &mut Parser<'src>,
-    ctx: &LowerCtx<'_, '_, 'src>,
+    ctx: &LowerCtx<'_, 'src>,
 ) -> Result<IndexedRef<'src>, FrontendError> {
     let line = p.line;
     let name = p.parse_ident()?;
@@ -1150,9 +1175,9 @@ fn parse_monoid_name(name: &str) -> Option<MonoidOp> {
 
 fn parse_for_comprehension<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     let line = p.line;
     p.expect_byte(b'[', "`[`")?;
     let mut outer = [LoopDim { var: "", extent: 0 }; 4];
@@ -1182,11 +1207,11 @@ fn parse_for_comprehension<'src>(
 
 fn parse_for_body<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
     outer: &[LoopDim<'src>],
     line: usize,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     // Check for leading scalar constant (`scale * expr` or `0.5 * sum[...]`).
     let mut leading_scale: Option<f32> = None;
     let save = *p;
@@ -1253,13 +1278,13 @@ fn parse_for_body<'src>(
 
 fn lower_reduction_body<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
     outer: &[LoopDim<'src>],
     red: LoopDim<'src>,
     monoid: MonoidOp,
     line: usize,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     // 2D outer `[i: M, j: N]` + `sum[k: K](lhs[...] * rhs[...])` -> MatMul!
     if outer.len() == 2 && monoid == MonoidOp::Add {
         let lhs = parse_indexed_ref(p, ctx)?;
@@ -1327,11 +1352,11 @@ fn lower_reduction_body<'src>(
 
 fn parse_map_body_expr<'src>(
     p: &mut Parser<'src>,
-    ctx: &mut LowerCtx<'_, '_, 'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
     policy: NumericPolicy,
     expected_dims: &[LoopDim<'src>],
     line: usize,
-) -> Result<ComputeNodeId, FrontendError> {
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     // Unary call inside comprehension: `exp(x[i, j])` or `causal_mask(x[i, j])`.
     let save = *p;
     if let Ok(fname) = p.parse_ident()
@@ -1387,7 +1412,7 @@ fn parse_map_body_expr<'src>(
 }
 
 fn verify_indexed_ref(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     iref: &IndexedRef<'_>,
     expected_dims: &[LoopDim<'_>],
     line: usize,

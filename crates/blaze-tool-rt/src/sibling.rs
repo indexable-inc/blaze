@@ -3,8 +3,11 @@
 
 use core::fmt;
 
+use blaze_own::cap::String;
 use blaze_own::{AString, AVec, Alloc};
 use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
+
+use crate::guarded::guard;
 
 /// Optional heavy tool binaries split out of lean core `blaze` (`crates/blaze-cli`) and
 /// dispatched transparently via `git`-style sibling binary lookup.
@@ -119,8 +122,11 @@ fn parent_dir(exe_path: &str) -> Option<&str> {
     }
 }
 
-fn join_path<'a>(dir: &str, parts: &[&str], sep: char, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::from_str_in(dir.trim_end_matches(['/', '\\']), alloc);
+fn join_path(out: &mut String, dir: &str, parts: &[&str], sep: char, suffix: &str)
+    using alloc: Alloc<'_>
+{
+    out.clear();
+    out.push_str(dir.trim_end_matches(['/', '\\']));
     if out.is_empty() && dir.starts_with(sep) {
         out.push(sep);
     }
@@ -130,7 +136,7 @@ fn join_path<'a>(dir: &str, parts: &[&str], sep: char, alloc: Alloc<'a>) -> AStr
         }
         out.push_str(part);
     }
-    out
+    out.push_str(suffix);
 }
 
 /// Computes the deterministic candidate paths for `binary_name` (plus `exe_suffix`, e.g. `""` on
@@ -144,33 +150,28 @@ pub fn candidate_paths<'a>(
     alloc: Alloc<'a>,
 ) -> CandidatePaths<'a> {
     let sep = if exe_suffix == ".exe" { '\\' } else { '/' };
-    let mut filename = AString::with_capacity_in(binary_name.len() + exe_suffix.len(), alloc);
-    filename.push_str(binary_name);
-    filename.push_str(exe_suffix);
+    let beside = [binary_name];
+    let under_blaze = ["bin", binary_name];
+    let under_user = [blaze_paths::ROOT, "bin", binary_name];
+    let local = exe_path.and_then(parent_dir).map(|dir| (dir, &beside[..]));
+    let home = blaze_home_dir
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| (dir, &under_blaze[..]))
+        .or_else(|| user_home_dir.filter(|dir| !dir.is_empty()).map(|dir| (dir, &under_user[..])));
 
-    let mut paths = AVec::with_capacity_in(2, alloc);
-    if let Some(exe) = exe_path
-        && let Some(dir) = parent_dir(exe)
-    {
-        paths.push(join_path(dir, &[filename.as_str()], sep, alloc));
-    }
-
-    let home_candidate = if let Some(bh) = blaze_home_dir.filter(|s| !s.is_empty()) {
-        Some(join_path(bh, &["bin", filename.as_str()], sep, alloc))
-    } else if let Some(uh) = user_home_dir.filter(|s| !s.is_empty()) {
-        Some(join_path(uh, &[blaze_paths::ROOT, "bin", filename.as_str()], sep, alloc))
-    } else {
-        None
-    };
-
-    if let Some(cand) = home_candidate {
-        let duplicate = paths.as_slice().iter().any(|p| p.as_str() == cand.as_str());
-        if !duplicate {
-            paths.push(cand);
+    // Only the returned paths need to carry their allocator across the tool boundary.
+    let mut candidates = CandidatePaths { paths: AVec::with_capacity_in(2, alloc) };
+    let mut path = guard(String::new(), alloc);
+    with alloc = alloc {
+        for (dir, parts) in [local, home].into_iter().flatten() {
+            join_path(&mut path.0, dir, parts, sep, exe_suffix);
+            if candidates.paths.is_empty() || candidates.paths[0].as_str() != path.0.as_str() {
+                candidates.paths.push(AString::from_str_in(path.0.as_str(), alloc));
+            }
         }
     }
 
-    CandidatePaths { paths }
+    candidates
 }
 
 /// Typed refusal returned when a required sibling tool binary is not installed (Rule 3: never
@@ -249,7 +250,7 @@ pub fn resolve_tool_with<'a>(
     mut exists: impl FnMut(&str) -> bool,
     alloc: Alloc<'a>,
 ) -> Result<AString<'a>, MissingTool<'a>> {
-    let candidates = candidate_paths(
+    let mut candidates = candidate_paths(
         exe_path,
         blaze_home_dir,
         user_home_dir,
@@ -257,10 +258,8 @@ pub fn resolve_tool_with<'a>(
         exe_suffix,
         alloc,
     );
-    for cand in candidates.paths.as_slice() {
-        if exists(cand.as_str()) {
-            return Ok(AString::from_str_in(cand.as_str(), alloc));
-        }
+    if let Some(index) = candidates.paths.as_slice().iter().position(|cand| exists(cand.as_str())) {
+        return Ok(candidates.paths.remove_swap(index));
     }
     Err(MissingTool { tool, searched: candidates.paths })
 }
@@ -271,12 +270,7 @@ pub fn resolve_tool_with<'a>(
 /// forwards `["eval", "-e", "1+1"]` to `blaze-repl`, and `blaze prove --fuel 100` forwards
 /// `["prove", "--fuel", "100"]` to `blaze-prove`).
 pub fn forwarded_args<'a, 'b>(raw_argv: &[&'a str], alloc: Alloc<'b>) -> AVec<'b, &'a str> {
-    let tail = raw_argv.get(1..).unwrap_or(&[]);
-    let mut out = AVec::with_capacity_in(tail.len(), alloc);
-    for &arg in tail {
-        out.push(arg);
-    }
-    out
+    AVec::from_slice_in(raw_argv.get(1..).unwrap_or(&[]), alloc)
 }
 
 /// Normalizes a sibling binary's own argv so BOTH direct invocation (`blaze-prove --fuel 100`)
@@ -297,9 +291,7 @@ pub fn normalize_tool_argv<'a, 'b>(
     if !already_has_sub {
         out.push(default_sub);
     }
-    for &arg in tail {
-        out.push(arg);
-    }
+    out.extend_from_slice(tail);
     out
 }
 

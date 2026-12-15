@@ -5,13 +5,33 @@
 
 use core::fmt;
 
-use blaze_data::{Int, Map, Value};
+use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder as JsonKeyOrder, Style as JsonStyle, WriteOptions as JsonWriteOptions};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AString, Alloc};
 use blaze_tab::{KeyOrder as TabKeyOrder, Style as TabStyle, TableMode, WriteOptions as TabWriteOptions};
 
-use crate::search::{AreaNote, AreaReport, OutlineReport, SearchHit, SearchResult};
+use crate::Text;
+use crate::search::{
+    AreaDoc, AreaExport, AreaNote, AreaReport, OutlineEntry, OutlineReport, SearchHit, SearchResult, SectionHit,
+};
 use crate::tree::{DomainSummary, IndexStats, KbSummary};
+
+// Map owns allocator-carrying keys. Keep that conversion at the data boundary.
+pub(crate) trait DataFields<'a> {
+    fn field(&mut self, key: &str, value: Value<Alloc<'a>>, alloc: Alloc<'a>);
+}
+
+impl<'a> DataFields<'a> for Map<Alloc<'a>> {
+    fn field(&mut self, key: &str, value: Value<Alloc<'a>>, alloc: Alloc<'a>) {
+        self.insert(AString::from_str_in(key, alloc), value);
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for Text<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        self.as_str().to_value(alloc)
+    }
+}
 
 /// Output encoding requested by the caller.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,84 +105,20 @@ pub fn render_value<'a>(
 /// Converts a [`SearchResult`] into a tabular [`Value`] (`hits` + `sections` union-schema tables).
 pub fn search_result_to_value<'a>(res: &SearchResult<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
     let mut root = Map::with_capacity_in(8, alloc);
-    root.insert(AString::from_str_in("query", alloc), Value::Text(AString::from_str_in(res.query.as_str(), alloc)));
-    root.insert(
-        AString::from_str_in("budget_tokens", alloc),
-        Value::Int(Int::from_u64(res.budget_tokens as u64)),
-    );
-    root.insert(
-        AString::from_str_in("used_tokens", alloc),
-        Value::Int(Int::from_u64(res.used_tokens as u64)),
-    );
-    root.insert(
-        AString::from_str_in("total_candidates", alloc),
-        Value::Int(Int::from_u64(res.total_candidates as u64)),
-    );
-    root.insert(
-        AString::from_str_in("omitted", alloc),
-        Value::Int(Int::from_u64(res.omitted as u64)),
-    );
-    root.insert(
-        AString::from_str_in("kb_stale_omitted", alloc),
-        Value::Int(Int::from_u64(u64::from(res.kb_stale_omitted))),
-    );
+    root.field("query", res.query.as_str().to_value(alloc), alloc);
+    root.field("budget_tokens", res.budget_tokens.to_value(alloc), alloc);
+    root.field("used_tokens", res.used_tokens.to_value(alloc), alloc);
+    root.field("total_candidates", res.total_candidates.to_value(alloc), alloc);
+    root.field("omitted", res.omitted.to_value(alloc), alloc);
+    root.field("kb_stale_omitted", res.kb_stale_omitted.to_value(alloc), alloc);
 
-    root.insert(AString::from_str_in("hits", alloc), hits_to_value(res.hits.as_slice(), alloc));
+    root.field("hits", res.hits.as_slice().to_value(alloc), alloc);
 
     if !res.sections.is_empty() {
-        let mut sec_rows = AVec::with_capacity_in(res.sections.len(), alloc);
-        for s in res.sections.as_slice() {
-            let mut row = Map::with_capacity_in(4, alloc);
-            row.insert(
-                AString::from_str_in("status", alloc),
-                Value::Text(AString::from_str_in(s.doc_status.as_str(), alloc)),
-            );
-            row.insert(AString::from_str_in("score", alloc), Value::Float(s.score));
-            row.insert(
-                AString::from_str_in("heading", alloc),
-                Value::Text(AString::from_str_in(s.heading.as_str(), alloc)),
-            );
-            row.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(s.ptr.as_str(), alloc)));
-            sec_rows.push(Value::Map(row));
-        }
-        root.insert(AString::from_str_in("sections", alloc), Value::List(sec_rows));
+        root.field("sections", res.sections.as_slice().to_value(alloc), alloc);
     }
 
     Value::Map(root)
-}
-
-pub(crate) fn hits_to_value<'a>(hits: &[SearchHit<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut hit_rows = AVec::with_capacity_in(hits.len(), alloc);
-    for h in hits {
-        let mut row = Map::with_capacity_in(9, alloc);
-        row.insert(AString::from_str_in("rank", alloc), Value::Int(Int::from_u64(u64::from(h.rank))));
-        row.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(h.kind.as_str(), alloc)));
-        row.insert(AString::from_str_in("status", alloc), Value::Text(AString::from_str_in(h.status.as_str(), alloc)));
-        row.insert(AString::from_str_in("score", alloc), Value::Float(h.score));
-        row.insert(AString::from_str_in("match", alloc), Value::Text(AString::from_str_in(h.match_source.as_str(), alloc)));
-        row.insert(AString::from_str_in("id", alloc), Value::Text(AString::from_str_in(h.id.as_str(), alloc)));
-        row.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(h.ptr.as_str(), alloc)));
-        row.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(h.summary.as_str(), alloc)));
-        if let Some(via) = &h.via {
-            row.insert(AString::from_str_in("via", alloc), Value::Text(AString::from_str_in(via.as_str(), alloc)));
-        }
-        hit_rows.push(Value::Map(row));
-    }
-    Value::List(hit_rows)
-}
-
-pub(crate) fn kb_notes_to_value<'a>(notes: &[AreaNote<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut note_rows = AVec::with_capacity_in(notes.len(), alloc);
-    for n in notes {
-        let mut row = Map::with_capacity_in(5, alloc);
-        row.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(n.kind.as_str(), alloc)));
-        row.insert(AString::from_str_in("id", alloc), Value::Text(AString::from_str_in(n.note_id.as_str(), alloc)));
-        row.insert(AString::from_str_in("state", alloc), Value::Text(AString::from_str_in(n.state.as_str(), alloc)));
-        row.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(n.ptr.as_str(), alloc)));
-        row.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(n.summary.as_str(), alloc)));
-        note_rows.push(Value::Map(row));
-    }
-    Value::List(note_rows)
 }
 
 /// Converts the Level-0 Domain Map into a tabular [`Value`].
@@ -176,115 +132,68 @@ pub fn domain_map_to_value<'a>(
     alloc: Alloc<'a>,
 ) -> Value<Alloc<'a>> {
     let mut root = Map::with_capacity_in(7, alloc);
-    root.insert(
-        AString::from_str_in("reality_ptr", alloc),
-        Value::Text(AString::from_str_in("agents/LIVE_REALITY.md", alloc)),
-    );
-    root.insert(AString::from_str_in("crates", alloc), Value::Int(Int::from_u64(total_crates as u64)));
-    root.insert(AString::from_str_in("docs", alloc), Value::Int(Int::from_u64(total_docs as u64)));
-    root.insert(AString::from_str_in("notes", alloc), Value::Int(Int::from_u64(total_notes as u64)));
-    root.insert(AString::from_str_in("edges", alloc), Value::Int(Int::from_u64(total_edges as u64)));
+    root.field("reality_ptr", "agents/LIVE_REALITY.md".to_value(alloc), alloc);
+    root.field("crates", total_crates.to_value(alloc), alloc);
+    root.field("docs", total_docs.to_value(alloc), alloc);
+    root.field("notes", total_notes.to_value(alloc), alloc);
+    root.field("edges", total_edges.to_value(alloc), alloc);
 
     let mut kb_map = Map::with_capacity_in(4, alloc);
-    kb_map.insert(AString::from_str_in("fresh", alloc), Value::Int(Int::from_u64(u64::from(kb.fresh))));
-    kb_map.insert(AString::from_str_in("stale", alloc), Value::Int(Int::from_u64(u64::from(kb.stale))));
-    kb_map.insert(AString::from_str_in("dead_ends", alloc), Value::Int(Int::from_u64(u64::from(kb.dead_ends))));
-    kb_map.insert(AString::from_str_in("baselines", alloc), Value::Int(Int::from_u64(u64::from(kb.baselines))));
-    root.insert(AString::from_str_in("kb", alloc), Value::Map(kb_map));
+    kb_map.field("fresh", kb.fresh.to_value(alloc), alloc);
+    kb_map.field("stale", kb.stale.to_value(alloc), alloc);
+    kb_map.field("dead_ends", kb.dead_ends.to_value(alloc), alloc);
+    kb_map.field("baselines", kb.baselines.to_value(alloc), alloc);
+    root.field("kb", Value::Map(kb_map), alloc);
 
-    let mut rows = AVec::with_capacity_in(domains.len(), alloc);
-    for d in domains {
-        let mut row = Map::with_capacity_in(10, alloc);
-        row.insert(AString::from_str_in("domain", alloc), Value::Text(AString::from_str_in(d.domain.as_str(), alloc)));
-        row.insert(AString::from_str_in("crates", alloc), Value::Int(Int::from_u64(u64::from(d.crate_count))));
-        row.insert(AString::from_str_in("live", alloc), Value::Int(Int::from_u64(u64::from(d.live_crates))));
-        row.insert(AString::from_str_in("parked", alloc), Value::Int(Int::from_u64(u64::from(d.parked_crates))));
-        row.insert(AString::from_str_in("exp", alloc), Value::Int(Int::from_u64(u64::from(d.experimental_crates))));
-        row.insert(AString::from_str_in("docs", alloc), Value::Int(Int::from_u64(u64::from(d.doc_count))));
-        row.insert(AString::from_str_in("notes", alloc), Value::Int(Int::from_u64(u64::from(d.note_count))));
-        row.insert(AString::from_str_in("kb_fresh", alloc), Value::Int(Int::from_u64(u64::from(d.kb_fresh))));
-        row.insert(AString::from_str_in("key_crates", alloc), str_list_val(d.key_crates.as_slice(), alloc));
-        row.insert(AString::from_str_in("key_docs", alloc), str_list_val(d.key_docs.as_slice(), alloc));
-        rows.push(Value::Map(row));
-    }
-    root.insert(AString::from_str_in("domains", alloc), Value::List(rows));
+    root.field("domains", domains.to_value(alloc), alloc);
     Value::Map(root)
 }
 
 /// Converts a document [`OutlineReport`] into a tabular [`Value`].
 pub fn outline_to_value<'a>(report: &OutlineReport<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
     let mut root = Map::with_capacity_in(7, alloc);
-    root.insert(AString::from_str_in("path", alloc), Value::Text(AString::from_str_in(report.path.as_str(), alloc)));
-    root.insert(AString::from_str_in("status", alloc), Value::Text(AString::from_str_in(report.status.as_str(), alloc)));
+    root.field("path", report.path.as_str().to_value(alloc), alloc);
+    root.field("status", report.status.as_str().to_value(alloc), alloc);
     if let Some(date) = &report.date {
-        root.insert(AString::from_str_in("date", alloc), Value::Text(AString::from_str_in(date.as_str(), alloc)));
+        root.field("date", date.as_str().to_value(alloc), alloc);
     }
-    root.insert(AString::from_str_in("title", alloc), Value::Text(AString::from_str_in(report.title.as_str(), alloc)));
-    root.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(report.summary.as_str(), alloc)));
-    root.insert(AString::from_str_in("lines", alloc), Value::Int(Int::from_u64(u64::from(report.line_count))));
+    root.field("title", report.title.as_str().to_value(alloc), alloc);
+    root.field("summary", report.summary.as_str().to_value(alloc), alloc);
+    root.field("lines", report.line_count.to_value(alloc), alloc);
 
-    let mut rows = AVec::with_capacity_in(report.headings.len(), alloc);
-    for h in report.headings.as_slice() {
-        let mut row = Map::with_capacity_in(4, alloc);
-        row.insert(AString::from_str_in("level", alloc), Value::Int(Int::from_u64(u64::from(h.level))));
-        row.insert(AString::from_str_in("heading", alloc), Value::Text(AString::from_str_in(h.heading.as_str(), alloc)));
-        row.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(h.ptr.as_str(), alloc)));
-        row.insert(AString::from_str_in("lines", alloc), Value::Int(Int::from_u64(u64::from(h.lines))));
-        rows.push(Value::Map(row));
-    }
-    root.insert(AString::from_str_in("headings", alloc), Value::List(rows));
+    root.field("headings", report.headings.as_slice().to_value(alloc), alloc);
     Value::Map(root)
 }
 
 /// Converts an [`AreaReport`] into a tabular [`Value`].
 pub fn area_to_value<'a>(report: &AreaReport<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
     let mut root = Map::with_capacity_in(11, alloc);
-    root.insert(AString::from_str_in("target", alloc), Value::Text(AString::from_str_in(report.target.as_str(), alloc)));
-    root.insert(AString::from_str_in("domain", alloc), Value::Text(AString::from_str_in(report.domain.as_str(), alloc)));
+    root.field("target", report.target.as_str().to_value(alloc), alloc);
+    root.field("domain", report.domain.as_str().to_value(alloc), alloc);
 
     if report.found_crate {
         if let Some(name) = &report.crate_name {
-            root.insert(AString::from_str_in("crate", alloc), Value::Text(AString::from_str_in(name.as_str(), alloc)));
+            root.field("crate", name.as_str().to_value(alloc), alloc);
         }
         if let Some(st) = &report.status {
-            root.insert(AString::from_str_in("status", alloc), Value::Text(AString::from_str_in(st.as_str(), alloc)));
+            root.field("status", st.as_str().to_value(alloc), alloc);
         }
         if let Some(ptr) = &report.ptr {
-            root.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(ptr.as_str(), alloc)));
+            root.field("ptr", ptr.as_str().to_value(alloc), alloc);
         }
         if let Some(sum) = &report.summary {
-            root.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(sum.as_str(), alloc)));
+            root.field("summary", sum.as_str().to_value(alloc), alloc);
         }
-        root.insert(AString::from_str_in("deps", alloc), str_list_val(report.deps.as_slice(), alloc));
-        root.insert(AString::from_str_in("dependents", alloc), str_list_val(report.dependents.as_slice(), alloc));
+        root.field("deps", report.deps.as_slice().to_value(alloc), alloc);
+        root.field("dependents", report.dependents.as_slice().to_value(alloc), alloc);
 
-        let mut exp_rows = AVec::with_capacity_in(report.exports.len(), alloc);
-        for ex in report.exports.as_slice() {
-            let mut row = Map::with_capacity_in(3, alloc);
-            row.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(ex.kind.as_str(), alloc)));
-            row.insert(AString::from_str_in("name", alloc), Value::Text(AString::from_str_in(ex.name.as_str(), alloc)));
-            row.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(ex.ptr.as_str(), alloc)));
-            exp_rows.push(Value::Map(row));
-        }
-        root.insert(AString::from_str_in("exports", alloc), Value::List(exp_rows));
+        root.field("exports", report.exports.as_slice().to_value(alloc), alloc);
     }
 
-    let mut doc_rows = AVec::with_capacity_in(report.design_docs.len(), alloc);
-    for d in report.design_docs.as_slice() {
-        let mut row = Map::with_capacity_in(5, alloc);
-        row.insert(AString::from_str_in("status", alloc), Value::Text(AString::from_str_in(d.status.as_str(), alloc)));
-        row.insert(AString::from_str_in("rel", alloc), Value::Text(AString::from_str_in(d.relation.as_str(), alloc)));
-        row.insert(AString::from_str_in("title", alloc), Value::Text(AString::from_str_in(d.title.as_str(), alloc)));
-        row.insert(AString::from_str_in("ptr", alloc), Value::Text(AString::from_str_in(d.ptr.as_str(), alloc)));
-        doc_rows.push(Value::Map(row));
-    }
-    root.insert(AString::from_str_in("design_docs", alloc), Value::List(doc_rows));
+    root.field("design_docs", report.design_docs.as_slice().to_value(alloc), alloc);
 
-    root.insert(AString::from_str_in("kb", alloc), kb_notes_to_value(report.kb.as_slice(), alloc));
-    root.insert(
-        AString::from_str_in("kb_stale_omitted", alloc),
-        Value::Int(Int::from_u64(u64::from(report.kb_stale_omitted))),
-    );
+    root.field("kb", report.kb.as_slice().to_value(alloc), alloc);
+    root.field("kb_stale_omitted", report.kb_stale_omitted.to_value(alloc), alloc);
 
     Value::Map(root)
 }
@@ -298,24 +207,106 @@ pub fn index_stats_to_value<'a>(
     alloc: Alloc<'a>,
 ) -> Value<Alloc<'a>> {
     let mut root = Map::with_capacity_in(11, alloc);
-    root.insert(AString::from_str_in("cache", alloc), Value::Text(AString::from_str_in(cache_path, alloc)));
-    root.insert(AString::from_str_in("cache_bytes", alloc), Value::Int(Int::from_u64(cache_bytes as u64)));
-    root.insert(AString::from_str_in("elapsed_ms", alloc), Value::Float(crate::math::round3(elapsed_ms)));
-    root.insert(AString::from_str_in("domains", alloc), Value::Int(Int::from_u64(u64::from(stats.total_domains))));
-    root.insert(AString::from_str_in("crates", alloc), Value::Int(Int::from_u64(u64::from(stats.total_crates))));
-    root.insert(AString::from_str_in("docs", alloc), Value::Int(Int::from_u64(u64::from(stats.total_docs))));
-    root.insert(AString::from_str_in("notes", alloc), Value::Int(Int::from_u64(u64::from(stats.total_notes))));
-    root.insert(AString::from_str_in("edges", alloc), Value::Int(Int::from_u64(u64::from(stats.total_edges))));
-    root.insert(AString::from_str_in("reused", alloc), Value::Int(Int::from_u64(u64::from(stats.reused))));
-    root.insert(AString::from_str_in("reindexed", alloc), Value::Int(Int::from_u64(u64::from(stats.reindexed))));
-    root.insert(AString::from_str_in("removed", alloc), Value::Int(Int::from_u64(u64::from(stats.removed))));
+    root.field("cache", cache_path.to_value(alloc), alloc);
+    root.field("cache_bytes", cache_bytes.to_value(alloc), alloc);
+    root.field("elapsed_ms", Value::Float(crate::math::round3(elapsed_ms)), alloc);
+    root.field("domains", stats.total_domains.to_value(alloc), alloc);
+    root.field("crates", stats.total_crates.to_value(alloc), alloc);
+    root.field("docs", stats.total_docs.to_value(alloc), alloc);
+    root.field("notes", stats.total_notes.to_value(alloc), alloc);
+    root.field("edges", stats.total_edges.to_value(alloc), alloc);
+    root.field("reused", stats.reused.to_value(alloc), alloc);
+    root.field("reindexed", stats.reindexed.to_value(alloc), alloc);
+    root.field("removed", stats.removed.to_value(alloc), alloc);
     Value::Map(root)
 }
 
-fn str_list_val<'a>(list: &[AString<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut out = AVec::with_capacity_in(list.len(), alloc);
-    for s in list {
-        out.push(Value::Text(AString::from_str_in(s.as_str(), alloc)));
+impl<'a> ToValue<Alloc<'a>> for SectionHit<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(4, alloc);
+        row.field("status", self.doc_status.as_str().to_value(alloc), alloc);
+        row.field("score", Value::Float(self.score), alloc);
+        row.field("heading", self.heading.as_str().to_value(alloc), alloc);
+        row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
+        Value::Map(row)
     }
-    Value::List(out)
+}
+
+impl<'a> ToValue<Alloc<'a>> for SearchHit<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(9, alloc);
+        row.field("rank", self.rank.to_value(alloc), alloc);
+        row.field("kind", self.kind.as_str().to_value(alloc), alloc);
+        row.field("status", self.status.as_str().to_value(alloc), alloc);
+        row.field("score", Value::Float(self.score), alloc);
+        row.field("match", self.match_source.as_str().to_value(alloc), alloc);
+        row.field("id", self.id.as_str().to_value(alloc), alloc);
+        row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
+        row.field("summary", self.summary.as_str().to_value(alloc), alloc);
+        if let Some(via) = &self.via {
+            row.field("via", via.as_str().to_value(alloc), alloc);
+        }
+        Value::Map(row)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for AreaNote<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(5, alloc);
+        row.field("kind", self.kind.as_str().to_value(alloc), alloc);
+        row.field("id", self.note_id.as_str().to_value(alloc), alloc);
+        row.field("state", self.state.as_str().to_value(alloc), alloc);
+        row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
+        row.field("summary", self.summary.as_str().to_value(alloc), alloc);
+        Value::Map(row)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for DomainSummary<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(10, alloc);
+        row.field("domain", self.domain.as_str().to_value(alloc), alloc);
+        row.field("crates", self.crate_count.to_value(alloc), alloc);
+        row.field("live", self.live_crates.to_value(alloc), alloc);
+        row.field("parked", self.parked_crates.to_value(alloc), alloc);
+        row.field("exp", self.experimental_crates.to_value(alloc), alloc);
+        row.field("docs", self.doc_count.to_value(alloc), alloc);
+        row.field("notes", self.note_count.to_value(alloc), alloc);
+        row.field("kb_fresh", self.kb_fresh.to_value(alloc), alloc);
+        row.field("key_crates", self.key_crates.as_slice().to_value(alloc), alloc);
+        row.field("key_docs", self.key_docs.as_slice().to_value(alloc), alloc);
+        Value::Map(row)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for OutlineEntry<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(4, alloc);
+        row.field("level", self.level.to_value(alloc), alloc);
+        row.field("heading", self.heading.as_str().to_value(alloc), alloc);
+        row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
+        row.field("lines", self.lines.to_value(alloc), alloc);
+        Value::Map(row)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for AreaExport<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(3, alloc);
+        row.field("kind", self.kind.as_str().to_value(alloc), alloc);
+        row.field("name", self.name.as_str().to_value(alloc), alloc);
+        row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
+        Value::Map(row)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for AreaDoc<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut row = Map::with_capacity_in(5, alloc);
+        row.field("status", self.status.as_str().to_value(alloc), alloc);
+        row.field("rel", self.relation.as_str().to_value(alloc), alloc);
+        row.field("title", self.title.as_str().to_value(alloc), alloc);
+        row.field("ptr", self.ptr.as_str().to_value(alloc), alloc);
+        Value::Map(row)
+    }
 }

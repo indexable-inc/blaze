@@ -682,7 +682,11 @@ impl Painter {
                     // Only a one-line node reads it: other words are never copied.
                     None if truncate.is_none() => "",
                     None => {
-                        first_owned = first.text_in(self.alloc);
+                        let alloc = self.alloc;
+                        let owned = with alloc = alloc { first.text_in() };
+                        first_owned = blaze_own::LinearGuard::new(owned, move |s: blaze_own::cap::String| {
+                            blaze_own::DropWith::drop_with(s, alloc);
+                        });
                         &first_owned
                     }
                 };

@@ -29,6 +29,7 @@ blaze-sha256.workspace = true
 blaze-std.workspace = true
 blaze-tab.workspace = true
 blaze-toml.workspace = true
+blaze-tool-rt = { path = "../blaze-tool-rt" }
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }

@@ -6,10 +6,10 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
 use blaze_own::testing::{Counting, heap};
-use blaze_own::{BrandedAlloc, DropWith, FixedVec, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{
+    Alloc, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, cap::CompactVec, with_brand,
+};
 
 use crate::arith::{ArithError, ArithOracle, ArithQuery, Interval};
 use crate::egglog::{EgglogEngine, EgglogError, EgglogQuery, FuelBudget};
@@ -244,9 +244,10 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
 #[test]
 fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.free(&alloc));
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.drop_with(handle));
 
         let edge = RelationId(1);
         let reach = RelationId(2);
@@ -256,13 +257,11 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
 
         engine
             .add_rule(
-                &alloc,
                 HornClause::rule1(RuleId(1), Atom::new2(reach, v0, v1), Atom::new2(edge, v0, v1)),
             )
             .expect("rule1");
         engine
             .add_rule(
-                &alloc,
                 HornClause::rule2(
                     RuleId(2),
                     Atom::new2(reach, v0, v2),
@@ -272,22 +271,22 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
             )
             .expect("rule2");
 
-        let mut base = LinearGuard::new(UnmanagedVec::<Fact>::new(), |v| v.free(&alloc));
+        let mut base = LinearGuard::new(CompactVec::<Fact>::new(), |v| v.drop_with(handle));
         for i in 0u32..10 {
             let f = Fact::new2(edge, i, i + 1);
-            let _ = engine.add_base_fact(&alloc, f).expect("base fact");
-            base.try_push(&alloc, f).expect("push base");
+            let _ = engine.add_base_fact(f).expect("base fact");
+            base.try_push(f).expect("push base");
         }
 
-        let stats = engine.saturate(&alloc, FuelBudget::DEFAULT).expect("saturate");
+        let stats = engine.saturate(FuelBudget::DEFAULT).expect("saturate");
         assert!(stats.facts_derived >= 55);
         assert!(stats.iterations <= 12);
 
         let goal = Fact::new2(reach, 0, 10);
         assert!(engine.contains_fact(&goal));
         let mut tree = LinearGuard::new(
-            engine.extract_proof(&alloc, goal).expect("extract").expect("present"),
-            |t| t.free(&alloc),
+            engine.extract_proof(goal).expect("extract").expect("present"),
+            |t| t.drop_with(handle),
         );
         let verified =
             ProofKernel::verify_proof_tree(engine.rules(), base.as_slice(), &tree).expect("valid");
@@ -305,14 +304,19 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
 
         // Adversarial tampering #2: forged base fact (not in declared base set) must fail.
         let forged_goal = Fact::new2(reach, 0, 999);
-        let mut forged_steps = UnmanagedVec::<ProofStep>::new();
+        let mut forged_steps =
+            LinearGuard::new(CompactVec::<ProofStep>::new(), |v| v.drop_with(handle));
         forged_steps
-            .try_push(&alloc, ProofStep { fact: forged_goal, derivation: StepDerivation::Base })
+            .try_push(ProofStep { fact: forged_goal, derivation: StepDerivation::Base })
             .expect("push");
         let forged_digest = compute_proof_tree_digest(forged_goal, forged_steps.as_slice());
         let forged_tree = LinearGuard::new(
-            ProofTree { goal: forged_goal, steps: forged_steps, digest: forged_digest },
-            |t| t.free(&alloc),
+            ProofTree {
+                goal: forged_goal,
+                steps: LinearGuard::dismiss(forged_steps),
+                digest: forged_digest,
+            },
+            |t| t.drop_with(handle),
         );
         assert_eq!(
             ProofKernel::verify_proof_tree(engine.rules(), base.as_slice(), &forged_tree),
@@ -320,16 +324,14 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
         );
 
         // Adversarial tampering #3: tight fuel cap must reject deterministically without hanging.
-        let mut tight = LinearGuard::new(EgglogEngine::new(), |e| e.free(&alloc));
+        let mut tight = LinearGuard::new(EgglogEngine::new(), |e| e.drop_with(handle));
         tight
             .add_rule(
-                &alloc,
                 HornClause::rule1(RuleId(1), Atom::new2(reach, v0, v1), Atom::new2(edge, v0, v1)),
             )
             .expect("r1");
         tight
             .add_rule(
-                &alloc,
                 HornClause::rule2(
                     RuleId(2),
                     Atom::new2(reach, v0, v2),
@@ -339,7 +341,7 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
             )
             .expect("r2");
         for i in 0u32..8 {
-            let _ = tight.add_base_fact(&alloc, Fact::new2(edge, i, i + 1)).expect("e");
+            let _ = tight.add_base_fact(Fact::new2(edge, i, i + 1)).expect("e");
         }
         let tiny_budget = FuelBudget {
             max_iterations: 2,
@@ -348,19 +350,20 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
             max_join_steps: 1000,
         };
         assert!(matches!(
-            tight.saturate(&alloc, tiny_budget),
+            tight.saturate(tiny_budget),
             Err(EgglogError::FuelExhausted { .. })
         ));
-    });
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn egglog_congruence_closure_and_forged_equality_rejection() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.free(&alloc));
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.drop_with(handle));
 
         // Associated type normalization: `<VecU32 as Iter>::Item == u32` implies
         // `Pair<Slice<<VecU32 as Iter>::Item>, Slice<<VecU32 as Iter>::Item>>
@@ -371,73 +374,75 @@ fn egglog_congruence_closure_and_forged_equality_rejection() {
         let op_slice = TermOp(4);
         let op_pair = TermOp(5);
 
-        let vec_u32 = engine.egraph_mut().add_term(&alloc, op_vec_u32, &[]).expect("t");
-        let assoc_proj = engine.egraph_mut().add_term(&alloc, op_iter_item, &[vec_u32]).expect("t");
-        let u32_ty = engine.egraph_mut().add_term(&alloc, op_u32, &[]).expect("t");
-        let slice_proj = engine.egraph_mut().add_term(&alloc, op_slice, &[assoc_proj]).expect("t");
-        let slice_u32 = engine.egraph_mut().add_term(&alloc, op_slice, &[u32_ty]).expect("t");
+        let vec_u32 = engine.egraph_mut().add_term(op_vec_u32, &[]).expect("t");
+        let assoc_proj = engine.egraph_mut().add_term(op_iter_item, &[vec_u32]).expect("t");
+        let u32_ty = engine.egraph_mut().add_term(op_u32, &[]).expect("t");
+        let slice_proj = engine.egraph_mut().add_term(op_slice, &[assoc_proj]).expect("t");
+        let slice_u32 = engine.egraph_mut().add_term(op_slice, &[u32_ty]).expect("t");
         let pair_proj =
-            engine.egraph_mut().add_term(&alloc, op_pair, &[slice_proj, slice_proj]).expect("t");
+            engine.egraph_mut().add_term(op_pair, &[slice_proj, slice_proj]).expect("t");
         let pair_u32 =
-            engine.egraph_mut().add_term(&alloc, op_pair, &[slice_u32, slice_u32]).expect("t");
+            engine.egraph_mut().add_term(op_pair, &[slice_u32, slice_u32]).expect("t");
 
         assert!(!engine.egraph().are_equal(pair_proj, pair_u32));
 
         let _ax = engine
-            .add_eq_axiom(&alloc, assoc_proj, u32_ty, RuleId(77))
+            .add_eq_axiom(assoc_proj, u32_ty, RuleId(77))
             .expect("axiom");
-        let merges = engine.egraph_mut().rebuild(&alloc, 64).expect("rebuild");
+        let merges = engine.egraph_mut().rebuild(64).expect("rebuild");
         assert!(merges >= 2);
         assert!(engine.egraph().are_equal(pair_proj, pair_u32));
 
         let eq_proof = LinearGuard::new(
-            engine.egraph().explain_eq(&alloc, pair_proj, pair_u32).expect("explain").expect("eq"),
-            |p| p.free(&alloc),
+            engine.egraph().explain_eq(pair_proj, pair_u32).expect("explain").expect("eq"),
+            |p| p.drop_with(handle),
         );
-        let verified = ProofKernel::verify_equality(&alloc, engine.declared_axioms(), &eq_proof)
+        let verified = ProofKernel::verify_equality(engine.declared_axioms(), &eq_proof)
             .expect("kernel verifies congruence proof");
         assert!(verified.steps_checked >= 3);
 
         // Test non-root proof-tree rerooting: union `c == d` then `e == f` then attach through
         // non-root `d == f`, verifying `explain_eq(c, e)` passes `ProofKernel::verify_equality`.
-        let c = engine.egraph_mut().add_term(&alloc, TermOp(100), &[]).expect("c");
-        let d = engine.egraph_mut().add_term(&alloc, TermOp(101), &[]).expect("d");
-        let e = engine.egraph_mut().add_term(&alloc, TermOp(102), &[]).expect("e");
-        let f = engine.egraph_mut().add_term(&alloc, TermOp(103), &[]).expect("f");
-        let _ = engine.add_eq_axiom(&alloc, c, d, RuleId(100)).expect("c==d");
-        let _ = engine.add_eq_axiom(&alloc, e, f, RuleId(101)).expect("e==f");
-        let _ = engine.add_eq_axiom(&alloc, d, f, RuleId(102)).expect("d==f");
+        let c = engine.egraph_mut().add_term(TermOp(100), &[]).expect("c");
+        let d = engine.egraph_mut().add_term(TermOp(101), &[]).expect("d");
+        let e = engine.egraph_mut().add_term(TermOp(102), &[]).expect("e");
+        let f = engine.egraph_mut().add_term(TermOp(103), &[]).expect("f");
+        let _ = engine.add_eq_axiom(c, d, RuleId(100)).expect("c==d");
+        let _ = engine.add_eq_axiom(e, f, RuleId(101)).expect("e==f");
+        let _ = engine.add_eq_axiom(d, f, RuleId(102)).expect("d==f");
         let reroot_eq = LinearGuard::new(
-            engine.egraph().explain_eq(&alloc, c, e).expect("explain").expect("eq"),
-            |p| p.free(&alloc),
+            engine.egraph().explain_eq(c, e).expect("explain").expect("eq"),
+            |p| p.drop_with(handle),
         );
-        let _ = ProofKernel::verify_equality(&alloc, engine.declared_axioms(), &reroot_eq)
+        let _ = ProofKernel::verify_equality(engine.declared_axioms(), &reroot_eq)
             .expect("kernel verifies rerooted equality chain");
 
         // Adversarial falsification: forged axiom without declaring it must be rejected.
-        let mut forged_terms = UnmanagedVec::<EqTermNode>::new();
-        forged_terms.try_push(&alloc, EqTermNode::leaf(op_vec_u32)).expect("t0");
-        forged_terms.try_push(&alloc, EqTermNode::leaf(op_u32)).expect("t1");
-        let mut forged_steps = UnmanagedVec::<EqStep>::new();
+        let mut forged_terms =
+            LinearGuard::new(CompactVec::<EqTermNode>::new(), |v| v.drop_with(handle));
+        forged_terms.try_push(EqTermNode::leaf(op_vec_u32)).expect("t0");
+        forged_terms.try_push(EqTermNode::leaf(op_u32)).expect("t1");
+        let mut forged_steps =
+            LinearGuard::new(CompactVec::<EqStep>::new(), |v| v.drop_with(handle));
         forged_steps
-            .try_push(&alloc, EqStep::Axiom { rule_id: RuleId(999), lhs: 0, rhs: 1 })
+            .try_push(EqStep::Axiom { rule_id: RuleId(999), lhs: 0, rhs: 1 })
             .expect("s0");
         let digest = compute_eq_proof_digest(0, 1, forged_terms.as_slice(), forged_steps.as_slice());
         let forged = LinearGuard::new(
             EqualityProof {
                 lhs_term: 0,
                 rhs_term: 1,
-                terms: forged_terms,
-                steps: forged_steps,
+                terms: LinearGuard::dismiss(forged_terms),
+                steps: LinearGuard::dismiss(forged_steps),
                 digest,
             },
-            |p| p.free(&alloc),
+            |p| p.drop_with(handle),
         );
         assert_eq!(
-            ProofKernel::verify_equality(&alloc, engine.declared_axioms(), &forged),
+            ProofKernel::verify_equality(engine.declared_axioms(), &forged),
             Err(KernelError::InvalidEqStep { step: 0 })
         );
-    });
+    }
     counting.assert_empty();
 }
 
@@ -528,15 +533,15 @@ fn qtt_zero_one_many_enforcement_and_branch_agreement() {
 #[test]
 fn resource_solver_non_monotonic_transitions_and_rejection() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut solver = LinearGuard::new(ResourceSolver::new(), |s| s.free(&alloc));
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut solver = LinearGuard::new(ResourceSolver::new(), |s| s.drop_with(handle));
 
         let outer = ScopeId(1);
         let inner = ScopeId(2);
         solver
             .alloc_resource(
-                &alloc,
                 ResourceId(10),
                 AccessMode::ExclusiveWrite,
                 Qty::One,
@@ -548,28 +553,27 @@ fn resource_solver_non_monotonic_transitions_and_rejection() {
             .expect("alloc");
 
         // Non-monotonic borrow & release cycle: `&mut` -> release -> two `&` -> release!
-        solver.borrow_mut(&alloc, ResourceId(10), LoanId(1), inner).expect("mut loan");
+        solver.borrow_mut(ResourceId(10), LoanId(1), inner).expect("mut loan");
         // Simultaneous `&` while `&mut` active MUST fail.
         assert_eq!(
-            solver.borrow_shared(&alloc, ResourceId(10), LoanId(2), inner),
+            solver.borrow_shared(ResourceId(10), LoanId(2), inner),
             Err(ResourceError::AliasConflict { res: ResourceId(10) })
         );
-        solver.release_loan(&alloc, LoanId(1)).expect("release mut");
+        solver.release_loan(LoanId(1)).expect("release mut");
 
-        solver.borrow_shared(&alloc, ResourceId(10), LoanId(2), inner).expect("shared 1");
-        solver.borrow_shared(&alloc, ResourceId(10), LoanId(3), inner).expect("shared 2");
+        solver.borrow_shared(ResourceId(10), LoanId(2), inner).expect("shared 1");
+        solver.borrow_shared(ResourceId(10), LoanId(3), inner).expect("shared 2");
         // Simultaneous `&mut` while `&` active MUST fail.
         assert_eq!(
-            solver.borrow_mut(&alloc, ResourceId(10), LoanId(4), inner),
+            solver.borrow_mut(ResourceId(10), LoanId(4), inner),
             Err(ResourceError::AliasConflict { res: ResourceId(10) })
         );
-        solver.release_loan(&alloc, LoanId(2)).expect("release s1");
-        solver.release_loan(&alloc, LoanId(3)).expect("release s2");
+        solver.release_loan(LoanId(2)).expect("release s1");
+        solver.release_loan(LoanId(3)).expect("release s2");
 
         // Separating conjunction `SplitFrame` -> `JoinFrame` -> `Consume`.
         solver
             .split_frame(
-                &alloc,
                 ResourceId(10),
                 ResourceId(11),
                 ResourceId(12),
@@ -579,27 +583,27 @@ fn resource_solver_non_monotonic_transitions_and_rejection() {
             )
             .expect("split");
         solver
-            .join_frame(&alloc, ResourceId(11), ResourceId(12), ResourceId(13), DisjointClass(13))
+            .join_frame(ResourceId(11), ResourceId(12), ResourceId(13), DisjointClass(13))
             .expect("join");
-        solver.consume(&alloc, ResourceId(13)).expect("consume");
+        solver.consume(ResourceId(13)).expect("consume");
         // Double-consume MUST fail.
         assert_eq!(
-            solver.consume(&alloc, ResourceId(13)),
+            solver.consume(ResourceId(13)),
             Err(ResourceError::UnknownResource(ResourceId(13)))
         );
-        solver.end_scope(&alloc, inner).expect("end inner");
+        solver.end_scope(inner).expect("end inner");
 
         let boundary = BoundaryContract::new();
         let res_proof =
-            LinearGuard::new(solver.emit_proof(&alloc, &boundary).expect("emit"), |p| p.free(&alloc));
+            LinearGuard::new(solver.emit_proof(&boundary).expect("emit"), |p| p.drop_with(handle));
         let verified = ProofKernel::verify_resource(&res_proof, &boundary).expect("kernel ok");
         assert_eq!(verified.ops_checked, 11);
 
         // Forged raw ResourceProof with overlapping exclusive allocations MUST be rejected by kernel.
-        let mut forged_ops = UnmanagedVec::<ResourceOp>::new();
+        let mut forged_ops =
+            LinearGuard::new(CompactVec::<ResourceOp>::new(), |v| v.drop_with(handle));
         forged_ops
             .try_push(
-                &alloc,
                 ResourceOp::Alloc {
                     res: ResourceId(1),
                     mode: AccessMode::ExclusiveWrite,
@@ -613,7 +617,6 @@ fn resource_solver_non_monotonic_transitions_and_rejection() {
             .expect("op0");
         forged_ops
             .try_push(
-                &alloc,
                 ResourceOp::Alloc {
                     res: ResourceId(2),
                     mode: AccessMode::ExclusiveWrite,
@@ -627,14 +630,14 @@ fn resource_solver_non_monotonic_transitions_and_rejection() {
             .expect("op1");
         let forged_digest = compute_resource_proof_digest(forged_ops.as_slice());
         let forged = LinearGuard::new(
-            ResourceProof { ops: forged_ops, digest: forged_digest },
-            |p| p.free(&alloc),
+            ResourceProof { ops: LinearGuard::dismiss(forged_ops), digest: forged_digest },
+            |p| p.drop_with(handle),
         );
         assert_eq!(
             ProofKernel::verify_resource(&forged, &boundary),
             Err(KernelError::ResourceViolation { op_index: 1 })
         );
-    });
+    }
     counting.assert_empty();
 }
 
@@ -688,12 +691,12 @@ fn arith_oracle_bounds_disjoint_slices_diff_chains_and_rejection() {
 #[test]
 fn four_games_positive_and_planted_bug_rejection() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
 
         // --- Game 1: RustTraitGame (supertraits + blankets + coherence + assoc type eq) ---
         let trait_ok = RustTraitGame::solve_and_verify(
-            &alloc,
             &TraitQuery {
                 impls: &[(1, 10, 100)],              // MyType: Ord (crate 100)
                 supertraits: &[(10, 11), (11, 12)],  // Ord: PartialOrd: Eq
@@ -708,7 +711,6 @@ fn four_games_positive_and_planted_bug_rejection() {
         // Planted coherence overlap: two crates (100, 200) implement (1, 10).
         assert_eq!(
             RustTraitGame::solve_and_verify(
-                &alloc,
                 &TraitQuery {
                     impls: &[(1, 10, 100), (1, 10, 200)],
                     supertraits: &[],
@@ -722,7 +724,6 @@ fn four_games_positive_and_planted_bug_rejection() {
 
         // Associated-type congruence proof via Egglog e-graph!
         let assoc_eq = RustTraitGame::prove_assoc_type_congruence(
-            &alloc,
             TermOp(50), // Vec<_>
             TermOp(51), // <_ as Iter>::Item
             TermOp(52), // MyIter
@@ -740,7 +741,6 @@ fn four_games_positive_and_planted_bug_rejection() {
             disjoint_group: DisjointClass(1),
         }];
         let borrow_ok = BorrowGame::check_and_certify(
-            &alloc,
             &BorrowProgram {
                 fn_id: 1,
                 fn_hash: DefHash::hash_domain(b"fn", b"borrow_ok"),
@@ -760,7 +760,6 @@ fn four_games_positive_and_planted_bug_rejection() {
         // Planted bug #1: `&mut` + `&` active simultaneously at point 1.
         assert_eq!(
             BorrowGame::check_and_certify(
-                &alloc,
                 &BorrowProgram {
                     fn_id: 2,
                     fn_hash: DefHash::hash_domain(b"fn", b"borrow_alias"),
@@ -779,7 +778,6 @@ fn four_games_positive_and_planted_bug_rejection() {
         // Planted bug #2: use-after-move along CFG.
         assert_eq!(
             BorrowGame::check_and_certify(
-                &alloc,
                 &BorrowProgram {
                     fn_id: 3,
                     fn_hash: DefHash::hash_domain(b"fn", b"borrow_uam"),
@@ -806,7 +804,6 @@ fn four_games_positive_and_planted_bug_rejection() {
             disjoint_group: DisjointClass(20),
         }];
         let region_ok = RegionGame::check_and_certify(
-            &alloc,
             &RegionProgram {
                 fn_id: 10,
                 fn_hash: DefHash::hash_domain(b"fn", b"region_ok"),
@@ -826,7 +823,6 @@ fn four_games_positive_and_planted_bug_rejection() {
         // Planted bug #1: inner allocation escapes into outer region.
         assert_eq!(
             RegionGame::check_and_certify(
-                &alloc,
                 &RegionProgram {
                     fn_id: 11,
                     fn_hash: DefHash::hash_domain(b"fn", b"region_escape"),
@@ -846,7 +842,6 @@ fn four_games_positive_and_planted_bug_rejection() {
         // Planted bug #2: use-after-region-end (`use_pt = 6 > end_pt = 5`).
         assert_eq!(
             RegionGame::check_and_certify(
-                &alloc,
                 &RegionProgram {
                     fn_id: 12,
                     fn_hash: DefHash::hash_domain(b"fn", b"region_uaf"),
@@ -881,7 +876,6 @@ fn four_games_positive_and_planted_bug_rejection() {
             },
         ];
         let sep_ok = SepLogicGame::check_and_certify(
-            &alloc,
             &SepLogicProgram {
                 fn_id: 20,
                 fn_hash: DefHash::hash_domain(b"fn", b"sep_ok"),
@@ -908,7 +902,6 @@ fn four_games_positive_and_planted_bug_rejection() {
         // Planted bug: overlapping cell `2` owned by BOTH `left (1)` and `right (2)` in `P * Q`.
         assert_eq!(
             SepLogicGame::check_and_certify(
-                &alloc,
                 &SepLogicProgram {
                     fn_id: 21,
                     fn_hash: DefHash::hash_domain(b"fn", b"sep_overlap"),
@@ -920,7 +913,7 @@ fn four_games_positive_and_planted_bug_rejection() {
             ),
             Err(GameError::SepLogicFrameOverlap)
         );
-    });
+    }
     counting.assert_empty();
 }
 
@@ -931,8 +924,9 @@ fn four_games_positive_and_planted_bug_rejection() {
 #[test]
 fn cross_game_composition_and_adversarial_falsification() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
 
         let outer = ScopeId(1);
         let helper_inner = ScopeId(2);
@@ -978,7 +972,6 @@ fn cross_game_composition_and_adversarial_falsification() {
             },
         ];
         let caller = BorrowGame::check_and_certify(
-            &alloc,
             &BorrowProgram {
                 fn_id: 500,
                 fn_hash: DefHash::hash_domain(b"fn", b"pipeline_borrow_caller"),
@@ -1002,7 +995,6 @@ fn cross_game_composition_and_adversarial_falsification() {
             disjoint_group: DisjointClass(50),
         }];
         let region_helper = RegionGame::check_and_certify(
-            &alloc,
             &RegionProgram {
                 fn_id: 501,
                 fn_hash: DefHash::hash_domain(b"fn", b"arena_parse_region_helper"),
@@ -1027,7 +1019,6 @@ fn cross_game_composition_and_adversarial_falsification() {
             disjoint_group: DisjointClass(51),
         }];
         let long_region_helper = RegionGame::check_and_certify(
-            &alloc,
             &RegionProgram {
                 fn_id: 503,
                 fn_hash: DefHash::hash_domain(b"fn", b"long_scope_region_helper"),
@@ -1061,7 +1052,6 @@ fn cross_game_composition_and_adversarial_falsification() {
             },
         ];
         let sep_kernel = SepLogicGame::check_and_certify(
-            &alloc,
             &SepLogicProgram {
                 fn_id: 502,
                 fn_hash: DefHash::hash_domain(b"fn", b"disjoint_copy_sep_kernel"),
@@ -1223,18 +1213,23 @@ fn cross_game_composition_and_adversarial_falsification() {
 
         // --- Adversarial Falsification #6: Forged MemSafetyProof directly at kernel waist ---
         let dummy_goal = Fact::new1(RelationId(999), 1);
-        let mut dummy_steps = UnmanagedVec::<ProofStep>::new();
+        let mut dummy_steps =
+            LinearGuard::new(CompactVec::<ProofStep>::new(), |v| v.drop_with(handle));
         dummy_steps
-            .try_push(&alloc, ProofStep { fact: dummy_goal, derivation: StepDerivation::Base })
+            .try_push(ProofStep { fact: dummy_goal, derivation: StepDerivation::Base })
             .expect("step");
         let dummy_tree_digest = compute_proof_tree_digest(dummy_goal, dummy_steps.as_slice());
         let dummy_tree = LinearGuard::new(
-            ProofTree { goal: dummy_goal, steps: dummy_steps, digest: dummy_tree_digest },
-            |t| t.free(&alloc),
+            ProofTree {
+                goal: dummy_goal,
+                steps: LinearGuard::dismiss(dummy_steps),
+                digest: dummy_tree_digest,
+            },
+            |t| t.drop_with(handle),
         );
         let dummy_res = LinearGuard::new(
-            ResourceProof { ops: UnmanagedVec::new(), digest: compute_resource_proof_digest(&[]) },
-            |r| r.free(&alloc),
+            ResourceProof { ops: CompactVec::new(), digest: compute_resource_proof_digest(&[]) },
+            |r| r.drop_with(handle),
         );
         let dummy_qtt = QttTermCert::new();
 
@@ -1335,7 +1330,7 @@ fn cross_game_composition_and_adversarial_falsification() {
             ),
             Err(KernelError::InvalidBoundaryContract)
         );
-    });
+    }
     counting.assert_empty();
 }
 
@@ -1343,47 +1338,46 @@ fn cross_game_composition_and_adversarial_falsification() {
 // 7. Polymorphic `ProofProducer` Seam + Deterministic Property Fuzz
 // ---------------------------------------------------------------------------
 
-fn invoke_producer<'id, #[blaze::linear] P: ProofProducer<'id>, A: Allocator>(
+fn invoke_producer<#[blaze::linear] P: ProofProducer>(
     producer: &mut P,
-    alloc: &BrandedAlloc<'id, A>,
     query: &P::Query,
-) -> Result<KernelProof<'id>, P::Error> {
-    producer.produce(alloc, query)
+) -> Result<KernelProof, P::Error> using alloc: Alloc<'_> {
+    producer.produce(query)
 }
 
 #[test]
 fn proof_producer_polymorphic_dispatch_across_all_three_solvers() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
 
         // 1. EgglogEngine via ProofProducer
-        let mut egg = LinearGuard::new(EgglogEngine::new(), |e| e.free(&alloc));
-        let a = egg.egraph_mut().add_term(&alloc, TermOp(1), &[]).expect("a");
-        let b = egg.egraph_mut().add_term(&alloc, TermOp(2), &[]).expect("b");
-        let _ = egg.add_eq_axiom(&alloc, a, b, RuleId(5)).expect("ax");
-        let eq_kp = invoke_producer(&mut *egg, &alloc, &EgglogQuery::Equality { lhs: a, rhs: b })
+        let mut egg = LinearGuard::new(EgglogEngine::new(), |e| e.drop_with(handle));
+        let a = egg.egraph_mut().add_term(TermOp(1), &[]).expect("a");
+        let b = egg.egraph_mut().add_term(TermOp(2), &[]).expect("b");
+        let _ = egg.add_eq_axiom(a, b, RuleId(5)).expect("ax");
+        let eq_kp = invoke_producer(&mut *egg, &EgglogQuery::Equality { lhs: a, rhs: b })
             .expect("produce eq");
         match eq_kp {
             KernelProof::Equality(p) => {
-                let g = LinearGuard::new(p, |x| x.free(&alloc));
-                let _ = ProofKernel::verify_equality(&alloc, egg.declared_axioms(), &g).expect("ok");
+                let g = LinearGuard::new(p, |x| x.drop_with(handle));
+                let _ = ProofKernel::verify_equality(egg.declared_axioms(), &g).expect("ok");
             }
             KernelProof::Derivation(t) => {
-                t.drop_with(&alloc);
+                t.drop_with(handle);
                 panic!("expected Equality");
             }
             KernelProof::Arithmetic(_) => panic!("expected Equality"),
             KernelProof::Resource(r) => {
-                r.drop_with(&alloc);
+                r.drop_with(handle);
                 panic!("expected Equality");
             }
         }
 
         // 2. ResourceSolver via ProofProducer
-        let mut res = LinearGuard::new(ResourceSolver::new(), |s| s.free(&alloc));
+        let mut res = LinearGuard::new(ResourceSolver::new(), |s| s.drop_with(handle));
         res.alloc_resource(
-            &alloc,
             ResourceId(1),
             AccessMode::ExclusiveWrite,
             Qty::One,
@@ -1393,21 +1387,21 @@ fn proof_producer_polymorphic_dispatch_across_all_three_solvers() {
             64,
         )
         .expect("alloc");
-        res.consume(&alloc, ResourceId(1)).expect("consume");
+        res.consume(ResourceId(1)).expect("consume");
         let boundary = BoundaryContract::new();
-        let res_kp = invoke_producer(&mut *res, &alloc, &ResourceQuery { boundary: boundary.clone() })
+        let res_kp = invoke_producer(&mut *res, &ResourceQuery { boundary: boundary.clone() })
             .expect("produce resource");
         match res_kp {
             KernelProof::Resource(p) => {
-                let g = LinearGuard::new(p, |x| x.free(&alloc));
+                let g = LinearGuard::new(p, |x| x.drop_with(handle));
                 let _ = ProofKernel::verify_resource(&g, &boundary).expect("ok");
             }
             KernelProof::Derivation(t) => {
-                t.drop_with(&alloc);
+                t.drop_with(handle);
                 panic!("expected Resource");
             }
             KernelProof::Equality(e) => {
-                e.drop_with(&alloc);
+                e.drop_with(handle);
                 panic!("expected Resource");
             }
             KernelProof::Arithmetic(_) => panic!("expected Resource"),
@@ -1417,7 +1411,6 @@ fn proof_producer_polymorphic_dispatch_across_all_three_solvers() {
         let mut arith = ArithOracle::new();
         let arith_kp = invoke_producer(
             &mut arith,
-            &alloc,
             &ArithQuery::SlicePartition { base: 1024, len: 256, mid: 64 },
         )
         .expect("produce arith");
@@ -1426,19 +1419,19 @@ fn proof_producer_polymorphic_dispatch_across_all_three_solvers() {
                 let _ = ProofKernel::verify_arith(&p).expect("ok");
             }
             KernelProof::Derivation(t) => {
-                t.drop_with(&alloc);
+                t.drop_with(handle);
                 panic!("expected Arithmetic");
             }
             KernelProof::Equality(e) => {
-                e.drop_with(&alloc);
+                e.drop_with(handle);
                 panic!("expected Arithmetic");
             }
             KernelProof::Resource(r) => {
-                r.drop_with(&alloc);
+                r.drop_with(handle);
                 panic!("expected Arithmetic");
             }
         }
-    });
+    }
     counting.assert_empty();
 }
 
@@ -1453,8 +1446,9 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
         u32::try_from(rng_state & 0xFFFF_FFFF).unwrap_or(0)
     };
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
         let edge = RelationId(1);
         let reach = RelationId(2);
         let v0 = ArgPattern::Var(0);
@@ -1462,10 +1456,9 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
         let v2 = ArgPattern::Var(2);
 
         for _seed in 0..24u32 {
-            let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.free(&alloc));
+            let mut engine = LinearGuard::new(EgglogEngine::new(), |e| e.drop_with(handle));
             engine
                 .add_rule(
-                    &alloc,
                     HornClause::rule1(
                         RuleId(1),
                         Atom::new2(reach, v0, v1),
@@ -1475,7 +1468,6 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
                 .expect("r1");
             engine
                 .add_rule(
-                    &alloc,
                     HornClause::rule2(
                         RuleId(2),
                         Atom::new2(reach, v0, v2),
@@ -1487,7 +1479,7 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
 
             // Random 8-node directed graph compared against an exact adjacency-matrix oracle.
             let mut adj = [[false; 8]; 8];
-            let mut base = LinearGuard::new(UnmanagedVec::<Fact>::new(), |v| v.free(&alloc));
+            let mut base = LinearGuard::new(CompactVec::<Fact>::new(), |v| v.drop_with(handle));
             for _ in 0..12 {
                 let u = next_u32() % 8;
                 let v = next_u32() % 8;
@@ -1495,11 +1487,11 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
                 let vi = usize::try_from(v).unwrap_or(0);
                 adj[ui][vi] = true;
                 let f = Fact::new2(edge, u, v);
-                if engine.add_base_fact(&alloc, f).expect("base") {
-                    base.try_push(&alloc, f).expect("push");
+                if engine.add_base_fact(f).expect("base") {
+                    base.try_push(f).expect("push");
                 }
             }
-            let _ = engine.saturate(&alloc, FuelBudget::DEFAULT).expect("saturate");
+            let _ = engine.saturate(FuelBudget::DEFAULT).expect("saturate");
 
             // Exact Floyd-Warshall oracle.
             for k in 0..8 {
@@ -1521,8 +1513,8 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
                     assert_eq!(engine.contains_fact(&goal), expected);
                     if expected {
                         let tree = LinearGuard::new(
-                            engine.extract_proof(&alloc, goal).expect("extract").expect("some"),
-                            |t| t.free(&alloc),
+                            engine.extract_proof(goal).expect("extract").expect("some"),
+                            |t| t.drop_with(handle),
                         );
                         let _ =
                             ProofKernel::verify_proof_tree(engine.rules(), base.as_slice(), &tree)
@@ -1531,6 +1523,6 @@ fn deterministic_property_fuzz_reachability_and_kernel_verification() {
                 }
             }
         }
-    });
+    }
     counting.assert_empty();
 }

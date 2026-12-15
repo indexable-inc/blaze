@@ -3,8 +3,10 @@
 //! Pure, sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`. Every allocation goes into the
 //! caller's [`Alloc`], and every recursive descent or scan loop is explicitly bounded.
 
-use blaze_own::{ARc, AString, AVec, Alloc, Rc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{ARc, Alloc, Rc};
 
+use crate::Scoped;
 use crate::error::{ErrorKind, ShellError};
 use crate::span::Span;
 
@@ -148,7 +150,7 @@ impl Keyword {
 #[derive(Clone, Debug)]
 pub enum LexInterpPart<'a> {
     Literal(ARc<'a, str>, Span),
-    Tokens(AVec<'a, Token<'a>>, Span),
+    Tokens(Scoped<'a, Vec<Token<'a>>>, Span),
 }
 
 /// Lexer token payload.
@@ -165,9 +167,9 @@ pub enum TokKind<'a> {
     Size(i64),
     Duration(i64),
     Str(ARc<'a, str>),
-    Interp(AVec<'a, LexInterpPart<'a>>),
+    Interp(Scoped<'a, Vec<LexInterpPart<'a>>>),
     /// Captured Rust source from `rust { ... }` or `:rs ...`.
-    RustCell(AString<'a>),
+    RustCell(Scoped<'a, String>),
 
     // Multi-char punctuation & operators
     DotDotDot,
@@ -281,31 +283,31 @@ fn is_ident_continue(b: u8) -> bool {
 }
 
 /// Tokenize `src` into a vector of tokens terminated by [`TokKind::Eof`].
-pub fn tokenize<'a>(src: &str, alloc: Alloc<'a>) -> Result<AVec<'a, Token<'a>>, ShellError<'a>> {
-    let mut lex = Lexer::new(src, alloc, 0);
-    let mut out = lex.lex_until(false)?;
-    let end = Span::from_usize(src.len(), src.len());
-    out.push(Token { kind: TokKind::Eof, span: end });
-    Ok(out)
+pub fn tokenize<'a>(src: &str, alloc: Alloc<'a>) -> Result<Scoped<'a, Vec<Token<'a>>>, ShellError<'a>> {
+    let mut lex = Lexer::new(src, 0);
+    with alloc = alloc {
+        let mut out = lex.lex_until(false)?;
+        let end = Span::from_usize(src.len(), src.len());
+        out.push(Token { kind: TokKind::Eof, span: end });
+        Ok(out)
+    }
 }
 
-struct Lexer<'s, 'a> {
+struct Lexer<'s> {
     src: &'s str,
     bytes: &'s [u8],
     pos: usize,
-    alloc: Alloc<'a>,
     depth: usize,
     /// True when at the start of a statement (start of input, or immediately after `\n`, `;`, `{`).
     at_stmt_start: bool,
 }
 
-impl<'s, 'a> Lexer<'s, 'a> {
-    fn new(src: &'s str, alloc: Alloc<'a>, depth: usize) -> Self {
+impl<'s> Lexer<'s> {
+    fn new(src: &'s str, depth: usize) -> Self {
         Lexer {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            alloc,
             depth,
             at_stmt_start: true,
         }
@@ -332,8 +334,10 @@ impl<'s, 'a> Lexer<'s, 'a> {
         }
     }
 
-    fn lex_until(&mut self, stop_rparen: bool) -> Result<AVec<'a, Token<'a>>, ShellError<'a>> {
-        let mut tokens = AVec::new_in(self.alloc);
+    fn lex_until<'a>(&mut self, stop_rparen: bool) -> Result<Scoped<'a, Vec<Token<'a>>>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
+        let mut tokens = Scoped::new(Vec::new(), alloc);
         let mut paren_depth: usize = 0;
 
         while self.pos < self.bytes.len() {
@@ -342,7 +346,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                     ErrorKind::Budget,
                     Span::from_usize(self.pos, self.pos),
                     "token count limit exceeded",
-                    self.alloc,
+                    alloc,
                 ));
             }
 
@@ -416,7 +420,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                     self.pos += 1;
                 }
                 let code_slice = self.src[code_start..self.pos].trim();
-                let code = AString::from_str_in(code_slice, self.alloc);
+                let code = Scoped::new(String::from_str(code_slice), alloc);
                 tokens.push(Token {
                     kind: TokKind::RustCell(code),
                     span: Span::from_usize(start, self.pos),
@@ -455,7 +459,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
         matches!(self.peek_at(3), Some(b' ' | b'\t'))
     }
 
-    fn lex_one(&mut self) -> Result<Token<'a>, ShellError<'a>> {
+    fn lex_one<'a>(&mut self) -> Result<Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let start = self.pos;
         let b = self.bytes[self.pos];
 
@@ -487,7 +491,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                         break;
                     }
                 }
-                let name = Rc::from_str_in(&self.src[name_start..self.pos], self.alloc);
+                let name = Rc::from_str_in(&self.src[name_start..self.pos], alloc);
                 return Ok(Token {
                     kind: TokKind::Var(name),
                     span: Span::from_usize(start, self.pos),
@@ -599,12 +603,14 @@ impl<'s, 'a> Lexer<'s, 'a> {
         Ok(Token { kind: TokKind::Other(ch), span: Span::from_usize(start, self.pos) })
     }
 
-    fn lex_single_string(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> {
+    fn lex_single_string<'a>(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         self.pos += 1; // opening `'`
         let content_start = self.pos;
         while self.pos < self.bytes.len() {
             if self.bytes[self.pos] == b'\'' {
-                let content = Rc::from_str_in(&self.src[content_start..self.pos], self.alloc);
+                let content = Rc::from_str_in(&self.src[content_start..self.pos], alloc);
                 self.pos += 1; // closing `'`
                 return Ok(Token {
                     kind: TokKind::Str(content),
@@ -617,11 +623,13 @@ impl<'s, 'a> Lexer<'s, 'a> {
             ErrorKind::Lex,
             Span::from_usize(start, self.pos),
             "unterminated single-quoted string",
-            self.alloc,
+            alloc,
         ))
     }
 
-    fn try_lex_raw_hash_string(&mut self, start: usize) -> Result<Option<Token<'a>>, ShellError<'a>> {
+    fn try_lex_raw_hash_string<'a>(&mut self, start: usize) -> Result<Option<Token<'a>>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         let mut hashes = 0usize;
         let mut p = self.pos + 1;
         while p < self.bytes.len() && self.bytes[p] == b'#' {
@@ -632,7 +640,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                     ErrorKind::Budget,
                     Span::from_usize(start, p),
                     "raw string delimiter exceeds maximum `#` count",
-                    self.alloc,
+                    alloc,
                 ));
             }
         }
@@ -651,7 +659,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                     matched += 1;
                 }
                 if matched == hashes {
-                    let content = Rc::from_str_in(&self.src[content_start..p], self.alloc);
+                    let content = Rc::from_str_in(&self.src[content_start..p], alloc);
                     self.pos = p + 1 + hashes;
                     return Ok(Some(Token {
                         kind: TokKind::Str(content),
@@ -665,22 +673,24 @@ impl<'s, 'a> Lexer<'s, 'a> {
             ErrorKind::Lex,
             Span::from_usize(start, self.bytes.len()),
             "unterminated raw string",
-            self.alloc,
+            alloc,
         ))
     }
 
-    fn lex_double_string(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> {
+    fn lex_double_string<'a>(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         if self.depth >= MAX_LEX_DEPTH {
             return Err(ShellError::new(
                 ErrorKind::Budget,
                 Span::from_usize(start, self.pos),
                 "string interpolation nesting depth exceeded",
-                self.alloc,
+                alloc,
             ));
         }
         self.pos += 1; // opening `"`
-        let mut parts = AVec::new_in(self.alloc);
-        let mut buf = AString::new_in(self.alloc);
+        let mut parts = Scoped::new(Vec::new(), alloc);
+        let mut buf = Scoped::new(String::new(), alloc);
         let mut lit_start = self.pos;
         let mut has_interp = false;
 
@@ -690,7 +700,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                 let lit_end = self.pos;
                 self.pos += 1; // closing `"`
                 if !has_interp {
-                    let text = Rc::from_str_in(buf.as_str(), self.alloc);
+                    let text = Rc::from_str_in(buf.as_str(), alloc);
                     return Ok(Token {
                         kind: TokKind::Str(text),
                         span: Span::from_usize(start, self.pos),
@@ -698,7 +708,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                 }
                 if !buf.is_empty() {
                     parts.push(LexInterpPart::Literal(
-                        Rc::from_str_in(buf.as_str(), self.alloc),
+                        Rc::from_str_in(buf.as_str(), alloc),
                         Span::from_usize(lit_start, lit_end),
                     ));
                 }
@@ -716,7 +726,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                         ErrorKind::Lex,
                         Span::from_usize(esc_start, self.pos),
                         "unterminated escape sequence in string",
-                        self.alloc,
+                        alloc,
                     ));
                 };
                 self.pos += 1;
@@ -735,9 +745,9 @@ impl<'s, 'a> Lexer<'s, 'a> {
                             ErrorKind::Lex,
                             Span::from_usize(esc_start, self.pos),
                             "unknown escape sequence in double-quoted string",
-                            self.alloc,
+                            alloc,
                         )
-                        .with_help("use single quotes `'...'` for raw strings without escapes", self.alloc));
+                        .with_help("use single quotes `'...'` for raw strings without escapes", alloc));
                     }
                 }
                 continue;
@@ -747,7 +757,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                 has_interp = true;
                 if !buf.is_empty() {
                     parts.push(LexInterpPart::Literal(
-                        Rc::from_str_in(buf.as_str(), self.alloc),
+                        Rc::from_str_in(buf.as_str(), alloc),
                         Span::from_usize(lit_start, self.pos),
                     ));
                     buf.clear();
@@ -758,7 +768,6 @@ impl<'s, 'a> Lexer<'s, 'a> {
                     src: self.src,
                     bytes: self.bytes,
                     pos: self.pos,
-                    alloc: self.alloc,
                     depth: self.depth + 1,
                     at_stmt_start: false,
                 };
@@ -769,9 +778,9 @@ impl<'s, 'a> Lexer<'s, 'a> {
                         ErrorKind::Lex,
                         Span::from_usize(interp_start, self.pos),
                         "unterminated `(...)` interpolation inside double-quoted string",
-                        self.alloc,
+                        alloc,
                     )
-                    .with_help("escape a literal parenthesis as `\\(`", self.alloc));
+                    .with_help("escape a literal parenthesis as `\\(`", alloc));
                 }
                 self.pos += 1; // consume `)`
                 parts.push(LexInterpPart::Tokens(
@@ -792,11 +801,11 @@ impl<'s, 'a> Lexer<'s, 'a> {
             ErrorKind::Lex,
             Span::from_usize(start, self.pos),
             "unterminated double-quoted string",
-            self.alloc,
+            alloc,
         ))
     }
 
-    fn lex_number(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> {
+    fn lex_number<'a>(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         // Radix prefixes: 0x, 0b (only if followed by binary digits so `0b` = 0 bytes), 0o
         if self.bytes[self.pos] == b'0'
             && let Some(prefix) = self.peek_at(1)
@@ -833,7 +842,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                             ErrorKind::Lex,
                             Span::from_usize(start, self.pos),
                             "invalid integer literal",
-                            self.alloc,
+                            alloc,
                         )
                     },
                 )?;
@@ -904,7 +913,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                 let span = Span::from_usize(start, self.pos);
                 let scaled = if is_float {
                     let f = parse_f64_clean(&self.src[start..num_end]).ok_or_else(|| {
-                        ShellError::new(ErrorKind::Lex, span, "invalid float literal", self.alloc)
+                        ShellError::new(ErrorKind::Lex, span, "invalid float literal", alloc)
                     })?;
                     let mult = match unit {
                         UnitKind::Size(m) | UnitKind::Duration(m) => m as f64,
@@ -915,13 +924,13 @@ impl<'s, 'a> Lexer<'s, 'a> {
                             ErrorKind::Overflow,
                             span,
                             "unit literal overflows 64-bit signed integer",
-                            self.alloc,
+                            alloc,
                         ));
                     }
                     prod as i64
                 } else {
                     let n = parse_i64_radix(&self.src[start..num_end], 10).ok_or_else(|| {
-                        ShellError::new(ErrorKind::Lex, span, "invalid integer literal", self.alloc)
+                        ShellError::new(ErrorKind::Lex, span, "invalid integer literal", alloc)
                     })?;
                     let mult = match unit {
                         UnitKind::Size(m) | UnitKind::Duration(m) => m,
@@ -931,7 +940,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                             ErrorKind::Overflow,
                             span,
                             "unit literal overflows 64-bit signed integer",
-                            self.alloc,
+                            alloc,
                         )
                     })?
                 };
@@ -946,18 +955,20 @@ impl<'s, 'a> Lexer<'s, 'a> {
         let span = Span::from_usize(start, num_end);
         if is_float {
             let f = parse_f64_clean(&self.src[start..num_end]).ok_or_else(|| {
-                ShellError::new(ErrorKind::Lex, span, "invalid float literal", self.alloc)
+                ShellError::new(ErrorKind::Lex, span, "invalid float literal", alloc)
             })?;
             Ok(Token { kind: TokKind::Float(f), span })
         } else {
             let n = parse_i64_radix(&self.src[start..num_end], 10).ok_or_else(|| {
-                ShellError::new(ErrorKind::Lex, span, "invalid integer literal", self.alloc)
+                ShellError::new(ErrorKind::Lex, span, "invalid integer literal", alloc)
             })?;
             Ok(Token { kind: TokKind::Int(n), span })
         }
     }
 
-    fn lex_ident_or_kw(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> {
+    fn lex_ident_or_kw<'a>(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>>
+    using alloc: Alloc<'a>
+    {
         self.pos += 1;
         while let Some(c) = self.peek() {
             if is_ident_continue(c) {
@@ -984,9 +995,9 @@ impl<'s, 'a> Lexer<'s, 'a> {
                     match scan_rust_braced_block(self.src, brace_open) {
                         RustBlockScan::Closed { body_start, body_end, close_end } => {
                             self.pos = close_end;
-                            let code = AString::from_str_in(
-                                self.src[body_start..body_end].trim(),
-                                self.alloc,
+                            let code = Scoped::new(
+                                String::from_str(self.src[body_start..body_end].trim()),
+                                alloc,
                             );
                             return Ok(Token {
                                 kind: TokKind::RustCell(code),
@@ -998,7 +1009,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                                 ErrorKind::Lex,
                                 Span::from_usize(start, self.bytes.len()),
                                 "unterminated `rust { ... }` block",
-                                self.alloc,
+                                alloc,
                             ));
                         }
                         RustBlockScan::DepthExceeded(at) => {
@@ -1006,7 +1017,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
                                 ErrorKind::Budget,
                                 Span::from_usize(start, at),
                                 "maximum brace nesting depth exceeded inside `rust { ... }` block",
-                                self.alloc,
+                                alloc,
                             ));
                         }
                     }
@@ -1018,7 +1029,7 @@ impl<'s, 'a> Lexer<'s, 'a> {
             });
         }
         Ok(Token {
-            kind: TokKind::Ident(Rc::from_str_in(text, self.alloc)),
+            kind: TokKind::Ident(Rc::from_str_in(text, alloc)),
             span: Span::from_usize(start, self.pos),
         })
     }
@@ -1542,19 +1553,19 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
 /// Infallible live syntax highlighter for the GUI shell editor.
 ///
 /// Never fails even on partial or malformed input; malformed runs emit [`HighlightKind::Error`].
-pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> AVec<'a, HighlightSpan> {
-    let mut out = AVec::new_in(alloc);
-    highlight_range(src, 0, src.len(), 0, &mut out);
+pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> Scoped<'a, Vec<HighlightSpan>> {
+    let mut out = Scoped::new(Vec::new(), alloc);
+    with alloc = alloc { highlight_range(src, 0, src.len(), 0, &mut out); }
     out
 }
 
-fn highlight_range<'a>(
+fn highlight_range(
     src: &str,
     start: usize,
     limit: usize,
     depth: usize,
-    out: &mut AVec<'a, HighlightSpan>,
-) -> usize {
+    out: &mut Vec<HighlightSpan>,
+) -> usize using alloc: Alloc<'_> {
     if depth >= MAX_LEX_DEPTH {
         if start < limit {
             out.push(HighlightSpan {
@@ -2161,13 +2172,13 @@ fn highlight_range<'a>(
     i
 }
 
-fn highlight_double_string<'a>(
+fn highlight_double_string(
     src: &str,
     start: usize,
     limit: usize,
     depth: usize,
-    out: &mut AVec<'a, HighlightSpan>,
-) -> usize {
+    out: &mut Vec<HighlightSpan>,
+) -> usize using alloc: Alloc<'_> {
     let bytes = src.as_bytes();
     let mut i = start;
     if bytes[i] == b'$' {

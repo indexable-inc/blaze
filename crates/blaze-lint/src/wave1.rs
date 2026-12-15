@@ -2,7 +2,7 @@
 //! and delimiter links from the shared lex. Unresolved syntax is left to later lint passes.
 
 use blaze_lint_defs::{Level, LintId, LintSet};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::engine::{K, NO_MATCH_POS, Tok};
 use crate::{Findings, LintError, Linted, Rule, RuleSet, Scratch, Span, Unit, Variants};
@@ -140,13 +140,14 @@ pub struct SyntaxFinding {
 
 /// Lint one unit with Blaze rules and the selected canonical syntax checks from both waves.
 /// Canonical findings use a separate sink so existing Blaze finding records retain their format.
+/// Supply an empty new vector or one grown with this same allocator.
 pub fn lint_with_wave1<'a>(
     rules: &RuleSet,
     unit: &Unit<'_>,
     options: Wave1Options,
     alloc: Alloc<'a>,
     out: &mut Findings<'a>,
-    syntax: &mut AVec<'_, SyntaxFinding>,
+    syntax: &mut Vec<SyntaxFinding>,
 ) -> Result<Linted<'a>, LintError> {
     let variants = if rules.runs(Rule::VariantCount) {
         Variants::gather(unit.text, alloc)?
@@ -154,7 +155,7 @@ pub fn lint_with_wave1<'a>(
         Variants::new_in(alloc)
     };
     let mut scratch = Scratch::new_in(alloc);
-    let mut stream = Stream::new(options.active, unit.holes.is_empty(), syntax);
+    let mut stream = Stream::new(options.active, unit.holes.is_empty(), syntax, alloc);
     let done = crate::lint_in_scratch_with_wave1(
         rules, unit, &variants, 0, &mut scratch, out, &mut stream,
     )?;
@@ -240,7 +241,7 @@ enum MacroBody {
 pub(crate) struct Stream<'o, 'a> {
     wave2_state: Option<crate::wave2::State<'a>>,
     pub(crate) active: ActiveLintMask,
-    out: Option<&'o mut AVec<'a, SyntaxFinding>>,
+    out: Option<&'o mut Vec<SyntaxFinding>>,
     macro_body: MacroBody,
     macro_first: usize,
     macro_bang: usize,
@@ -298,9 +299,9 @@ impl<'o, 'a> Stream<'o, 'a> {
         }
     }
 
-    fn new(active: ActiveLintMask, complete: bool, out: &'o mut AVec<'a, SyntaxFinding>) -> Self {
+    pub(crate) fn new(active: ActiveLintMask, complete: bool, out: &'o mut Vec<SyntaxFinding>, alloc: Alloc<'a>) -> Self {
         let wave2_state = if complete {
-            crate::wave2::State::new(active.1, *out.allocator())
+            crate::wave2::State::new(active.1, alloc)
         } else {
             None
         };
@@ -326,7 +327,7 @@ impl<'o, 'a> Stream<'o, 'a> {
         in_use: bool,
         function_end: Option<usize>,
         parent: usize,
-    ) {
+    ) using alloc: Alloc<'_> {
         let v = Tokens { text, toks, links };
         let t = toks[i];
         let in_macro = i < self.macro_end;

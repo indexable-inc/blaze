@@ -11,11 +11,11 @@
 //! places of the unit's text today by giving each child before them its length again
 //! ([`real_place`], from today's outline), so a child that grows moves no stored place (rule 71).
 
-use blaze_own::{AString, AVec, Alloc, cap::Vec};
+use blaze_own::{AVec, Alloc, DropWith, cap::{String, Vec}};
 use blaze_surface::Item;
 use blaze_zir::{ItemKind, ZirView};
 
-use crate::{Findings, LintError, Rule, Run, RuleSet, Scope, Scratch, Span, TestBits, Unit, Variants, count, lint_in_scratch};
+use crate::{Findings, LintError, LintOutput, Rule, Run, RuleSet, Scope, Scratch, Span, TestBits, Unit, Variants, count, lint_in_scratch};
 use crate::engine::{ZirTokens, run_with_zir};
 
 /// What a child item is in its parent's own text ([`Units::own`]): two bytes that are no token
@@ -30,9 +30,21 @@ pub const HOLE_MARK_LEN: u32 = HOLE_MARK.len() as u32;
 
 /// One unit's own text ([`Units::own`]): its bytes, each child's replaced by [`HOLE_MARK`], and
 /// the marks' places in it (own-relative, in order). What its key hashes and its pass reads.
-pub struct OwnUnit<'a> {
-    pub text: AString<'a>,
-    pub holes: AVec<'a, Span>,
+pub type OwnUnit<'a> = LintOutput<'a, UnitText>;
+
+#[blaze::linear]
+pub struct UnitText {
+    pub text: String,
+    pub holes: Vec<Span>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for UnitText {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { text, holes } = self;
+        text.drop_with(alloc);
+        holes.drop_with(alloc);
+    }
 }
 
 impl OwnUnit<'_> {
@@ -150,11 +162,12 @@ pub struct UnitPlan {
 
 /// Every unit of one file, as columns in the caller's allocator.
 pub struct Units<'a> {
-    pub list: AVec<'a, UnitPlan>,
+    pub list: LintOutput<'a, Vec<UnitPlan>>,
     /// Each unit's children's ranges, relative to the unit's `base`, in order.
+    // blaze-cli moves this column into PreparedUnits independently of the plan.
     pub holes: AVec<'a, Span>,
     /// Each unit's children's unit numbers, beside [`Units::holes`].
-    pub children: AVec<'a, u32>,
+    pub children: LintOutput<'a, Vec<u32>>,
 }
 
 /// What [`Units::lint_all`] tells of one unit as it goes.
@@ -169,11 +182,11 @@ pub struct UnitLinted {
 }
 
 impl<'a> Units<'a> {
-    fn with_capacity(items: usize, alloc: Alloc<'a>) -> Self {
+    fn with_capacity(items: usize) -> Self using alloc: Alloc<'a> {
         Self {
-            list: AVec::with_capacity_in(items + 1, alloc),
+            list: LintOutput::keep(Vec::with_capacity(items + 1), alloc),
             holes: AVec::with_capacity_in(items, alloc),
-            children: AVec::with_capacity_in(items, alloc),
+            children: LintOutput::keep(Vec::with_capacity(items), alloc),
         }
     }
 
@@ -181,58 +194,62 @@ impl<'a> Units<'a> {
     /// each `end` one past its last descendant).
     pub fn plan(items: &[Item], len: usize, alloc: Alloc<'a>) -> Result<Units<'a>, LintError> {
         let len = u32::try_from(len).map_err(|_| LintError::TooLong { len })?;
-        let mut units = Self::with_capacity(items.len(), alloc);
-        // Unit 0 walks the top-level entries; unit `i + 1` the entries from `i + 1` to its
-        // `end`, stepping over each child's descendants. Every entry is visited once as a
-        // child, so the walks together are bounded by the number of entries.
-        for unit in 0..=items.len() {
-            let (base, end) = match unit {
-                0 => (0, len),
-                _ => (items[unit - 1].range.start, items[unit - 1].range.end),
-            };
-            let from = count(units.holes.len())?;
-            let mut children = ChildHoles::of(items, unit);
-            for (entry, hole) in children.by_ref() {
-                units.holes.push(hole);
-                units.children.push(count(entry + 1)?);
+        with alloc = alloc {
+            let mut units = Self::with_capacity(items.len());
+            // Unit 0 walks the top-level entries; unit `i + 1` the entries from `i + 1` to its
+            // `end`, stepping over each child's descendants. Every entry is visited once as a
+            // child, so the walks together are bounded by the number of entries.
+            for unit in 0..=items.len() {
+                let (base, end) = match unit {
+                    0 => (0, len),
+                    _ => (items[unit - 1].range.start, items[unit - 1].range.end),
+                };
+                let from = count(units.holes.len())?;
+                let mut children = ChildHoles::of(items, unit);
+                for (entry, hole) in children.by_ref() {
+                    units.holes.push(hole);
+                    units.children.columns_mut().push(count(entry + 1)?);
+                }
+                if let Some(bad) = children.bad {
+                    return Err(bad);
+                }
+                let to = count(units.holes.len())?;
+                units.list.columns_mut().push(UnitPlan { base, end, children: Run { from, to } });
             }
-            if let Some(bad) = children.bad {
-                return Err(bad);
-            }
-            let to = count(units.holes.len())?;
-            units.list.push(UnitPlan { base, end, children: Run { from, to } });
+            Ok(units)
         }
-        Ok(units)
     }
 
     /// Plan file root and item units from the ZIR forest. Each direct child contributes one hole.
     pub fn plan_zir(view: ZirView<'_>, alloc: Alloc<'a>) -> Result<Self, LintError> {
         let tree = view.item_bp_tree();
         let len = tree.len() as usize;
-        let mut units = Self::with_capacity(len, alloc);
-        for unit in 0..=len {
-            let range = zir_unit_span(view, unit)?;
-            let mut child = match unit.checked_sub(1) {
-                None => (!tree.is_empty()).then_some(0),
-                Some(item) => tree.first_child(item as u32),
-            };
-            let from = count(units.holes.len())?;
-            let mut previous_end = range.start;
-            while let Some(item) = child {
-                let child_unit = item as usize + 1;
-                let hole = zir_unit_span(view, child_unit)?;
-                if hole.start < previous_end || hole.end > range.end {
-                    return Err(LintError::BadHole { index: child_unit, hole });
+        with alloc = alloc {
+            let mut units = Self::with_capacity(len);
+            for unit in 0..=len {
+                let range = zir_unit_span(view, unit)?;
+                let mut child = match unit.checked_sub(1) {
+                    None => (!tree.is_empty()).then_some(0),
+                    Some(item) => tree.first_child(item as u32),
+                };
+                let from = count(units.holes.len())?;
+                let mut previous_end = range.start;
+                while let Some(item) = child {
+                    let child_unit = item as usize + 1;
+                    let hole = zir_unit_span(view, child_unit)?;
+                    if hole.start < previous_end || hole.end > range.end {
+                        return Err(LintError::BadHole { index: child_unit, hole });
+                    }
+                    units.holes.push(Span::new(hole.start - range.start, hole.end - range.start));
+                    units.children.columns_mut().push(count(child_unit)?);
+                    previous_end = hole.end;
+                    child = tree.next_sibling(item);
                 }
-                units.holes.push(Span::new(hole.start - range.start, hole.end - range.start));
-                units.children.push(count(child_unit)?);
-                previous_end = hole.end;
-                child = tree.next_sibling(item);
+                let to = count(units.holes.len())?;
+                units.list.columns_mut().push(UnitPlan { base: range.start, end: range.end, children: Run { from, to } });
             }
-            let to = count(units.holes.len())?;
-            units.list.push(UnitPlan { base: range.start, end: range.end, children: Run { from, to } });
+            Ok(units)
         }
-        Ok(units)
     }
 
     pub fn holes_of(&self, unit: usize) -> &[Span] {
@@ -294,21 +311,25 @@ pub fn holes_in<'h>(plan: UnitPlan, holes: &'h [Span]) -> &'h [Span] {
 pub fn own_text<'b>(plan: UnitPlan, holes: &[Span], text: &str, alloc: Alloc<'b>) -> Result<OwnUnit<'b>, LintError> {
     let whole = text.get(plan.base as usize..plan.end as usize).ok_or(LintError::BadHole { index: 0, hole: Span::new(plan.base, plan.end) })?;
     let cut: usize = holes.iter().map(|hole| hole.end.saturating_sub(hole.start) as usize).sum();
-    let mut own = AString::with_capacity_in(whole.len().saturating_sub(cut) + holes.len() * HOLE_MARK.len(), alloc);
-    let mut marks = AVec::with_capacity_in(holes.len(), alloc);
-    let mut from = 0usize;
-    for (index, hole) in holes.iter().enumerate() {
-        let piece = whole.get(from..hole.start as usize).ok_or(LintError::BadHole { index, hole: *hole })?;
-        own.push_str(piece);
-        let start = count(own.len())?;
-        own.push_str(HOLE_MARK);
-        marks.push(Span::new(start, start + HOLE_MARK_LEN));
-        from = hole.end as usize;
+    with alloc = alloc {
+        let mut result = LintOutput::keep(UnitText { text: String::new(), holes: Vec::new() }, alloc);
+        let UnitText { text: own, holes: marks } = result.columns_mut();
+        own.reserve(whole.len().saturating_sub(cut) + holes.len() * HOLE_MARK.len());
+        marks.reserve(holes.len());
+        let mut from = 0usize;
+        for (index, hole) in holes.iter().enumerate() {
+            let piece = whole.get(from..hole.start as usize).ok_or(LintError::BadHole { index, hole: *hole })?;
+            own.push_str(piece);
+            let start = count(own.len())?;
+            own.push_str(HOLE_MARK);
+            marks.push(Span::new(start, count(own.len())?));
+            from = hole.end as usize;
+        }
+        let rest = whole.get(from..).ok_or(LintError::BadHole { index: holes.len(), hole: Span::new(count(from)?, count(whole.len())?) })?;
+        own.push_str(rest);
+        count(own.len())?;
+        Ok(result)
     }
-    let rest = whole.get(from..).ok_or(LintError::BadHole { index: holes.len(), hole: Span::new(count(from)?, count(whole.len())?) })?;
-    own.push_str(rest);
-    count(own.len())?;
-    Ok(OwnUnit { text: own, holes: marks })
 }
 
 impl<'a> Units<'a> {

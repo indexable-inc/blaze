@@ -5,58 +5,171 @@
 //! with usage synopses, categorized subcommand/option sections, status/default badges,
 //! runnable examples (parsed from `EXAMPLES:` or curated TLDR defaults), and footer notes.
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use core::fmt;
+
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AString, Alloc, DropWith, LinearGuard, replace_linear, take_option};
 
 /// Structured representation of a parsed CLI `--help` or `man` page.
-#[derive(Debug, PartialEq, Eq)]
 pub struct HelpDoc<'a> {
+    // The shell caches this document beyond the parser's allocation scope.
+    alloc: Alloc<'a>,
     /// Root command / subcommand title (e.g. `"git"`, `"git switch"`, `"rg"`, `"blaze"`).
-    pub command: AString<'a>,
+    pub command: String,
     /// Optional introductory summary paragraph above the sections.
-    pub summary: Option<AString<'a>>,
+    pub summary: Option<String>,
     /// Usage / synopsis lines (e.g. `["git [-v | --version] ... <command> [<args>]"]`).
-    pub usage: AVec<'a, AString<'a>>,
+    pub usage: Vec<String>,
     /// Categorized command / option / flag sections.
-    pub sections: AVec<'a, HelpSection<'a>>,
+    pub sections: Vec<HelpSection>,
     /// Runnable practical examples (from tool output or curated TLDR examples).
-    pub examples: AVec<'a, HelpExample<'a>>,
+    pub examples: Vec<HelpExample>,
     /// Trailing footer notes / references.
-    pub notes: AVec<'a, AString<'a>>,
+    pub notes: Vec<String>,
 }
 
 /// One categorized section of subcommands, options, or flags in a [`HelpDoc`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct HelpSection<'a> {
-    pub title: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct HelpSection {
+    pub title: String,
     /// Optional `(see also: <cmd>)` reference extracted from the section heading.
-    pub see_also: Option<AString<'a>>,
-    pub items: AVec<'a, HelpItem<'a>>,
+    pub see_also: Option<String>,
+    pub items: Vec<HelpItem>,
 }
 
 /// One subcommand or flag row inside a [`HelpSection`].
-#[derive(Debug, PartialEq, Eq)]
-pub struct HelpItem<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct HelpItem {
     /// Subcommand or flag syntax (e.g. `"switch"`, `"-C <path>"`, `"-p, --paginate"`).
-    pub name: AString<'a>,
+    pub name: String,
     pub is_flag: bool,
-    pub desc: AString<'a>,
+    pub desc: String,
     /// Optional status/default pill badge (e.g. `"EXPERIMENTAL"`, `"default: auto"`).
-    pub badge: Option<AString<'a>>,
+    pub badge: Option<String>,
 }
 
 /// One runnable example command and its description.
-#[derive(Debug, PartialEq, Eq)]
-pub struct HelpExample<'a> {
-    pub cmd: AString<'a>,
-    pub desc: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct HelpExample {
+    pub cmd: String,
+    pub desc: String,
 }
 
-enum CleanLine<'s, 'a> {
+impl Drop for HelpDoc<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.command, String::new()).drop_with(self.alloc);
+        take_option(&mut self.summary).drop_with(self.alloc);
+        replace_linear(&mut self.usage, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.sections, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.examples, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.notes, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
+}
+
+impl PartialEq for HelpDoc<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.command == other.command && self.summary == other.summary
+            && self.usage == other.usage && self.sections == other.sections
+            && self.examples == other.examples && self.notes == other.notes
+    }
+}
+
+impl Eq for HelpDoc<'_> {}
+
+impl fmt::Debug for HelpDoc<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Lines<'s>(&'s [String]);
+        impl fmt::Debug for Lines<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.iter().map(String::as_str)).finish()
+            }
+        }
+        f.debug_struct("HelpDoc")
+            .field("command", &self.command.as_str())
+            .field("summary", &self.summary.as_deref())
+            .field("usage", &Lines(self.usage.as_slice()))
+            .field("sections", &self.sections)
+            .field("examples", &self.examples)
+            .field("notes", &Lines(self.notes.as_slice()))
+            .finish()
+    }
+}
+
+impl fmt::Debug for HelpSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelpSection")
+            .field("title", &self.title.as_str())
+            .field("see_also", &self.see_also.as_deref())
+            .field("items", &self.items)
+            .finish()
+    }
+}
+
+impl fmt::Debug for HelpItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelpItem")
+            .field("name", &self.name.as_str())
+            .field("is_flag", &self.is_flag)
+            .field("desc", &self.desc.as_str())
+            .field("badge", &self.badge.as_deref())
+            .finish()
+    }
+}
+
+impl fmt::Debug for HelpExample {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelpExample")
+            .field("cmd", &self.cmd.as_str())
+            .field("desc", &self.desc.as_str())
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for HelpSection {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.title.drop_with(alloc);
+        self.see_also.drop_with(alloc);
+        self.items.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for HelpItem {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        self.desc.drop_with(alloc);
+        self.badge.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for HelpExample {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.cmd.drop_with(alloc);
+        self.desc.drop_with(alloc);
+    }
+}
+
+#[blaze::linear]
+enum CleanLine<'s> {
     Borrowed(&'s str),
-    Owned(AString<'a>),
+    Owned(String),
 }
 
-impl<'s, 'a> CleanLine<'s, 'a> {
+impl<'a> DropWith<Alloc<'a>> for CleanLine<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        if let Self::Owned(line) = self {
+            line.drop_with(alloc);
+        }
+    }
+}
+
+impl CleanLine<'_> {
     fn as_str(&self) -> &str {
         match self {
             Self::Borrowed(s) => s,
@@ -66,11 +179,11 @@ impl<'s, 'a> CleanLine<'s, 'a> {
 }
 
 /// Strip ANSI CSI/OSC escape sequences so colored `--help` output parses cleanly.
-fn strip_ansi_in<'s, 'a>(s: &'s str, alloc: Alloc<'a>) -> CleanLine<'s, 'a> {
+fn strip_ansi_in(s: &str) -> CleanLine<'_> using alloc: Alloc<'_> {
     if !s.contains('\x1b') {
         return CleanLine::Borrowed(s);
     }
-    let mut out = String::with_capacity_in(s.len(), alloc);
+    let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -147,14 +260,10 @@ pub fn is_help_invocation(cmd_source: &str) -> bool {
 
 /// Extract clean base command name from the user's invocation
 /// (e.g. `"git switch --help"` -> `"git switch"`).
-fn extract_command_name_in<'a>(
-    cmd_source: &str,
-    usage: &[AString<'a>],
-    alloc: Alloc<'a>,
-) -> AString<'a> {
+fn extract_command_name_in(cmd_source: &str, usage: &[String]) -> String using alloc: Alloc<'_> {
     let mut toks = cmd_source.split_whitespace();
     if let Some(first) = toks.next() {
-        let mut out = String::new_in(alloc);
+        let mut out = String::new();
         let mut count = 0usize;
         let skip_first = matches!(first, "man" | "tldr");
         let mut push_part = |t: &str| -> bool {
@@ -185,13 +294,14 @@ fn extract_command_name_in<'a>(
         if count > 0 {
             return out;
         }
+        out.free();
     }
     if let Some(first_u) = usage.first()
         && let Some(word) = first_u.as_str().split_whitespace().next()
     {
-        return String::from_str_in(word, alloc);
+        return String::from_str(word);
     }
-    String::from_str_in("command", alloc)
+    String::from_str("command")
 }
 
 /// Split an indented two-column help row (`   clone      Clone a repo`, `  -v, --verbose  Desc`)
@@ -295,12 +405,21 @@ fn extract_item_badge(raw_desc: &str) -> (&str, Option<&str>) {
             return (rest.trim_start(), Some(prefix.trim_end_matches(':')));
         }
     }
-    if let Some(open) = d.rfind("[default:")
-        && d.ends_with(']')
-    {
+    // A wrapped description may grow over many lines. Only the final 28
+    // non-padding bytes can contain a valid badge, plus the opening '['.
+    const MAX_BADGE: usize = 28;
+    if let Some(body) = d.strip_suffix(']') {
+        let body = body.trim_end();
+        let start = body.len().saturating_sub(MAX_BADGE + 1);
+        let Some(offset) = body.as_bytes()[start..].windows(b"[default:".len())
+            .rposition(|bytes| bytes == b"[default:")
+        else {
+            return (d, None);
+        };
+        let open = start + offset;
         let badge = d[open + 1..d.len() - 1].trim();
         let clean = d[..open].trim_end();
-        if !clean.is_empty() && badge.len() <= 28 {
+        if !clean.is_empty() {
             return (clean, Some(badge));
         }
     }
@@ -314,24 +433,38 @@ pub fn parse_help_doc_in<'a>(
     raw_lines: &[&str],
     alloc: Alloc<'a>,
 ) -> Option<HelpDoc<'a>> {
+    with alloc = alloc { parse_help_doc(cmd_source, raw_lines) }
+}
+
+fn last_mut<T>(#[blaze::consumes] items: &mut Vec<T>) -> Option<&mut T> {
+    items.get_mut_at(items.len().checked_sub(1)?)
+}
+
+fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a>> using alloc: Alloc<'a> {
     if raw_lines.len() < 4 {
         return None;
     }
     let explicit_help = is_help_invocation(cmd_source);
-    let mut clean_lines: AVec<'a, CleanLine<'_, 'a>> = Vec::with_capacity_in(raw_lines.len(), alloc);
-    for &l in raw_lines {
-        clean_lines.push(strip_ansi_in(l, alloc));
+    let mut clean_lines = LinearGuard::new(Vec::<CleanLine<'_>>::with_capacity(raw_lines.len()), move |v| {
+        v.drop_with_alloc_elems(alloc);
+    });
+    for &line in raw_lines {
+        clean_lines.push(strip_ansi_in(line));
     }
 
-    let mut usage: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    let mut summary = String::new_in(alloc);
-    let mut sections: AVec<'a, HelpSection<'a>> = Vec::new_in(alloc);
-    let mut examples: AVec<'a, HelpExample<'a>> = Vec::new_in(alloc);
-    let mut notes: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-
+    let mut doc = HelpDoc {
+        alloc,
+        command: String::new(),
+        usage: Vec::new(),
+        summary: None,
+        sections: Vec::new(),
+        examples: Vec::new(),
+        notes: Vec::new(),
+    };
+    let HelpDoc { usage, summary, sections, examples, notes, .. } = &mut doc;
     let mut in_usage = false;
     let mut in_examples = false;
-    let mut pending_example_desc: Option<AString<'a>> = None;
+    let mut pending_example_desc: Option<&str> = None;
 
     let n = clean_lines.len();
     let mut i = 0usize;
@@ -356,14 +489,14 @@ pub fn parse_help_doc_in<'a>(
             if let Some((_, rest)) = trimmed.split_once(':') {
                 let r = rest.trim();
                 if !r.is_empty() {
-                    usage.push(String::from_str_in(r, alloc));
+                    usage.push(String::from_str(r));
                 }
             }
             i += 1;
             continue;
         }
         if in_usage && (raw.starts_with(' ') || raw.starts_with('\t')) {
-            usage.push(String::from_str_in(trimmed, alloc));
+            usage.push(String::from_str(trimmed));
             i += 1;
             continue;
         }
@@ -372,35 +505,33 @@ pub fn parse_help_doc_in<'a>(
         // 2. Indented `EXAMPLES` section parsing.
         if in_examples && (raw.starts_with(' ') || raw.starts_with('\t')) {
             if let Some(comment) = trimmed.strip_prefix('#') {
-                pending_example_desc = Some(String::from_str_in(comment.trim(), alloc));
+                pending_example_desc = Some(comment.trim());
             } else if let Some((cmd_part, desc_part)) = split_help_item_line(raw) {
                 examples.push(HelpExample {
-                    cmd: String::from_str_in(cmd_part.trim_start_matches("$ "), alloc),
-                    desc: String::from_str_in(desc_part, alloc),
+                    cmd: String::from_str(cmd_part.trim_start_matches("$ ")),
+                    desc: String::from_str(desc_part),
                 });
             } else if let Some(cmd_s) = trimmed
                 .strip_prefix("$ ")
                 .or_else(|| trimmed.strip_prefix("> "))
             {
                 examples.push(HelpExample {
-                    cmd: String::from_str_in(cmd_s.trim(), alloc),
-                    desc: pending_example_desc
-                        .take()
-                        .unwrap_or_else(|| String::new_in(alloc)),
+                    cmd: String::from_str(cmd_s.trim()),
+                    desc: String::from_str(pending_example_desc.take().unwrap_or("")),
                 });
             } else if let Some(desc) = pending_example_desc.take() {
                 examples.push(HelpExample {
-                    cmd: String::from_str_in(trimmed, alloc),
-                    desc,
+                    cmd: String::from_str(trimmed),
+                    desc: String::from_str(desc),
                 });
-            } else if let Some(last) = examples.last_mut()
+            } else if let Some(last) = last_mut(examples)
                 && last.desc.is_empty()
             {
-                last.desc = String::from_str_in(trimmed, alloc);
+                last.desc.push_str(trimmed);
             } else {
                 examples.push(HelpExample {
-                    cmd: String::from_str_in(trimmed, alloc),
-                    desc: String::new_in(alloc),
+                    cmd: String::from_str(trimmed),
+                    desc: String::new(),
                 });
             }
             i += 1;
@@ -439,9 +570,9 @@ pub fn parse_help_doc_in<'a>(
                 {
                     in_examples = false;
                     sections.push(HelpSection {
-                        title: String::from_str_in(title, alloc),
-                        see_also: see_also.map(|s| String::from_str_in(s, alloc)),
-                        items: Vec::new_in(alloc),
+                        title: String::from_str(title),
+                        see_also: see_also.map(|s| String::from_str(s)),
+                        items: Vec::new(),
                     });
                     i += 1;
                     continue;
@@ -456,28 +587,25 @@ pub fn parse_help_doc_in<'a>(
                 let (desc, badge) = extract_item_badge(raw_desc);
                 if sections.is_empty() {
                     sections.push(HelpSection {
-                        title: String::from_str_in(
-                            if is_flag { "Options" } else { "Commands" },
-                            alloc,
-                        ),
+                        title: String::from_str(if is_flag { "Options" } else { "Commands" }),
                         see_also: None,
-                        items: Vec::new_in(alloc),
+                        items: Vec::new(),
                     });
                 }
-                if let Some(sec) = sections.last_mut() {
+                if let Some(sec) = last_mut(sections) {
                     sec.items.push(HelpItem {
-                        name: String::from_str_in(name, alloc),
+                        name: String::from_str(name),
                         is_flag,
-                        desc: String::from_str_in(desc, alloc),
-                        badge: badge.map(|b| String::from_str_in(b, alloc)),
+                        desc: String::from_str(desc),
+                        badge: badge.map(|b| String::from_str(b)),
                     });
                 }
                 i += 1;
                 continue;
             }
             // Wrapped continuation of the previous item's description.
-            if let Some(sec) = sections.last_mut()
-                && let Some(item) = sec.items.last_mut()
+            if let Some(sec) = last_mut(sections)
+                && let Some(item) = last_mut(&mut sec.items)
             {
                 if !item.desc.is_empty() {
                     item.desc.push(' ');
@@ -486,10 +614,15 @@ pub fn parse_help_doc_in<'a>(
                 if item.badge.is_none() {
                     let (clean_d, new_badge) = extract_item_badge(item.desc.as_str());
                     if let Some(b) = new_badge {
-                        let badge_owned = String::from_str_in(b, alloc);
-                        let clean_owned = String::from_str_in(clean_d, alloc);
-                        item.desc = clean_owned;
-                        item.badge = Some(badge_owned);
+                        let badge_owned = String::from_str(b);
+                        let clean_len = clean_d.len();
+                        if item.desc.as_str().starts_with(clean_d) {
+                            item.desc.truncate(clean_len);
+                        } else {
+                            let clean_owned = String::from_str(clean_d);
+                            replace_linear(&mut item.desc, clean_owned).free();
+                        }
+                        replace_linear(&mut item.badge, Some(badge_owned)).drop_with(alloc);
                     }
                 }
                 i += 1;
@@ -500,13 +633,14 @@ pub fn parse_help_doc_in<'a>(
         // 5. Unindented intro prose or trailing footer notes.
         in_examples = false;
         if sections.is_empty() {
+            let summary = crate::fill_missing(summary, String::new);
             if !summary.is_empty() {
                 summary.push(' ');
             }
             summary.push_str(trimmed);
         } else {
             // Join consecutive non-blank footer lines into clean paragraphs.
-            if let Some(last_note) = notes.last_mut()
+            if let Some(last_note) = last_mut(notes)
                 && i > 0
                 && !clean_lines[i - 1].as_str().trim().is_empty()
                 && !trimmed.starts_with('\'')
@@ -514,14 +648,14 @@ pub fn parse_help_doc_in<'a>(
                 last_note.push(' ');
                 last_note.push_str(trimmed);
             } else {
-                notes.push(String::from_str_in(trimmed, alloc));
+                notes.push(String::from_str(trimmed));
             }
         }
         i += 1;
     }
 
     // Drop empty sections that captured no items.
-    sections.retain(|s| !s.items.is_empty());
+    crate::help_parser::compact(sections, |_, section| !section.items.is_empty());
     let total_items: usize = sections.iter().map(|s| s.items.len()).sum();
 
     // Guard against false positives on ordinary stdout:
@@ -534,29 +668,16 @@ pub fn parse_help_doc_in<'a>(
         return None;
     }
 
-    let command = extract_command_name_in(cmd_source, usage.as_slice(), alloc);
+    let command = extract_command_name_in(cmd_source, usage.as_slice());
     if examples.is_empty() {
-        examples = curated_examples_for_in(command.as_str(), alloc);
+        replace_linear(examples, curated_examples_for_in(command.as_str())).drop_with_alloc_elems(alloc);
     }
-
-    let summary = if summary.is_empty() {
-        None
-    } else {
-        Some(summary)
-    };
-
-    Some(HelpDoc {
-        command,
-        summary,
-        usage,
-        sections,
-        examples,
-        notes,
-    })
+    replace_linear(&mut doc.command, command).free();
+    Some(doc)
 }
 
 /// Curated practical TLDR-style examples for common CLIs when their `--help` omits an `EXAMPLES` block.
-pub fn curated_examples_for_in<'a>(command: &str, alloc: Alloc<'a>) -> AVec<'a, HelpExample<'a>> {
+pub fn curated_examples_for_in(command: &str) -> Vec<HelpExample> using alloc: Alloc<'_> {
     let pairs: &[(&str, &str)] = match command {
         "git" => &[
             ("git status", "Inspect modified, staged, and untracked files"),
@@ -645,11 +766,11 @@ pub fn curated_examples_for_in<'a>(command: &str, alloc: Alloc<'a>) -> AVec<'a, 
         ],
         _ => &[],
     };
-    let mut out = Vec::with_capacity_in(pairs.len(), alloc);
+    let mut out = Vec::with_capacity(pairs.len());
     for &(cmd, desc) in pairs {
         out.push(HelpExample {
-            cmd: String::from_str_in(cmd, alloc),
-            desc: String::from_str_in(desc, alloc),
+            cmd: String::from_str(cmd),
+            desc: String::from_str(desc),
         });
     }
     out
@@ -663,7 +784,7 @@ pub fn promote_single_quoted_commands_in<'a>(
     alloc: Alloc<'a>,
 ) -> AString<'a> {
     let root = root_cmd.split_whitespace().next().unwrap_or(root_cmd);
-    let mut out = String::with_capacity_in(text.len() + 16, alloc);
+    let mut out = AString::with_capacity_in(text.len() + 16, alloc);
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -757,21 +878,21 @@ mod tests {
         let doc = parse_help_doc_in("git --help", &sample, alloc).expect("git --help parsed");
         assert_eq!(doc.command.as_str(), "git");
         assert_eq!(
-            doc.summary.as_ref().map(AString::as_str),
+            doc.summary.as_deref(),
             Some("These are common Git commands used in various situations:")
         );
         assert_eq!(doc.usage.len(), 2);
         assert_eq!(doc.sections.len(), 2);
         assert_eq!(doc.sections[0].title.as_str(), "start a working area");
         assert_eq!(
-            doc.sections[0].see_also.as_ref().map(AString::as_str),
+            doc.sections[0].see_also.as_deref(),
             Some("git help tutorial")
         );
         assert_eq!(doc.sections[0].items.len(), 2);
         assert_eq!(doc.sections[0].items[0].name.as_str(), "clone");
         assert!(!doc.sections[0].items[0].is_flag);
         assert_eq!(
-            doc.sections[1].items[0].badge.as_ref().map(AString::as_str),
+            doc.sections[1].items[0].badge.as_deref(),
             Some("EXPERIMENTAL")
         );
         assert_eq!(doc.sections[1].items[0].desc.as_str(), "Rewrite history");
@@ -801,7 +922,7 @@ mod tests {
         let doc = parse_help_doc_in("rg --help", &sample, alloc).expect("clap/GNU help parsed");
         assert_eq!(doc.command.as_str(), "rg");
         assert_eq!(
-            doc.summary.as_ref().map(AString::as_str),
+            doc.summary.as_deref(),
             Some("ripgrep — recursively search directories for a regex pattern")
         );
         assert_eq!(doc.usage.len(), 1);
@@ -820,13 +941,13 @@ mod tests {
             "Controls when to use color across output lines"
         );
         assert_eq!(
-            opts.items[1].badge.as_ref().map(AString::as_str),
+            opts.items[1].badge.as_deref(),
             Some("default: auto")
         );
 
         // Leading DEPRECATED: badge stripped cleanly.
         assert_eq!(
-            opts.items[2].badge.as_ref().map(AString::as_str),
+            opts.items[2].badge.as_deref(),
             Some("DEPRECATED")
         );
         assert_eq!(opts.items[2].desc.as_str(), "Follow symbolic links");
@@ -868,15 +989,18 @@ mod tests {
     #[test]
     fn curated_examples_returns_entries_for_known_and_empty_for_unknown() {
         let alloc = blaze_own::testing::heap().alloc();
-        let git_ex = curated_examples_for_in("git", alloc);
+        let git_ex = with alloc = alloc { curated_examples_for_in("git") };
         assert!(git_ex.len() >= 4);
         assert_eq!(git_ex[0].cmd.as_str(), "git status");
 
-        let sub_ex = curated_examples_for_in("git switch", alloc);
+        let sub_ex = with alloc = alloc { curated_examples_for_in("git switch") };
         assert_eq!(sub_ex.len(), 3);
 
-        let unknown = curated_examples_for_in("nonexistent-cli-xyz", alloc);
+        let unknown = with alloc = alloc { curated_examples_for_in("nonexistent-cli-xyz") };
         assert!(unknown.is_empty());
+        unknown.drop_with_alloc_elems(alloc);
+        sub_ex.drop_with_alloc_elems(alloc);
+        git_ex.drop_with_alloc_elems(alloc);
     }
 
     #[test]

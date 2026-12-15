@@ -1,10 +1,8 @@
 //! Real `BoundKernel -> blaze_gpu_emit::gpu::AirGpuModule -> blaze_gpu_emit::verify_safe_gpu_air ->
 //! MSL 4.1 / WGSL / SPIR-V 1.6 / NVIDIA PTX 8.7` structured RVSDG lowering bridge (zero Relooper).
 //!
-//! Strictly `#![no_std]`, zero implicit heap allocations (every temporary and output buffer lives
-//! in the caller-supplied `BrandedAlloc<'id, A>`), and zero `unsafe`.
+//! The caller's [`Alloc`] capability supplies all temporary and output buffers.
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_gpu_emit::gpu::{
@@ -17,7 +15,8 @@ use blaze_gpu_emit::{
     PtxEmitOpts, PtxTarget, SpirvModule, SpirvStats, SpirvValidationError, emit_msl, emit_ptx,
     emit_spirv, emit_wgsl, validate_spirv, verify_module, verify_safe_gpu_air,
 };
-use blaze_own::{BrandedAlloc, DropWith, FixedVec, LinearGuard, UnmanagedString};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, DropWith, FixedVec, LinearGuard};
 
 use crate::layout::CuteLayout;
 use crate::schedule::BoundKernel;
@@ -66,19 +65,20 @@ impl fmt::Display for LowerGpuError {
 /// Verified compiled GPU shader bundle produced by [`compile_bound_kernel_verified`], carrying
 /// the deterministic BLAKE3 [`AirGpuSafetyCert`] from `blaze-gpu-emit`.
 ///
-/// Uses zero-stored-allocator branded buffers released via [`Self::free`] or [`DropWith`].
-pub struct CompiledGpuKernel<'id> {
+/// Release all shader buffers with the original allocator via [`Self::free`] or [`DropWith`].
+#[blaze::linear]
+pub struct CompiledGpuKernel {
     pub entry_name: &'static str,
     pub workgroup_size: [u32; 3],
     pub safety_cert: AirGpuSafetyCert,
-    pub msl: Option<UnmanagedString<'id>>,
-    pub wgsl: Option<UnmanagedString<'id>>,
-    pub spirv: Option<SpirvModule<'id>>,
+    pub msl: Option<String>,
+    pub wgsl: Option<String>,
+    pub spirv: Option<SpirvModule>,
     pub spirv_stats: Option<SpirvStats>,
-    pub ptx: Option<UnmanagedString<'id>>,
+    pub ptx: Option<String>,
 }
 
-impl fmt::Debug for CompiledGpuKernel<'_> {
+impl fmt::Debug for CompiledGpuKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledGpuKernel")
             .field("entry_name", &self.entry_name)
@@ -93,17 +93,17 @@ impl fmt::Debug for CompiledGpuKernel<'_> {
     }
 }
 
-impl<'id> CompiledGpuKernel<'id> {
+impl CompiledGpuKernel {
     /// Emitted Metal 4 / MSL source, if requested.
     #[inline]
     pub fn msl_str(&self) -> Option<&str> {
-        self.msl.as_ref().map(UnmanagedString::as_str)
+        self.msl.as_ref().map(String::as_str)
     }
 
     /// Emitted WGSL source, if requested.
     #[inline]
     pub fn wgsl_str(&self) -> Option<&str> {
-        self.wgsl.as_ref().map(UnmanagedString::as_str)
+        self.wgsl.as_ref().map(String::as_str)
     }
 
     /// Emitted SPIR-V 1.6 binary word stream, if requested.
@@ -115,30 +115,31 @@ impl<'id> CompiledGpuKernel<'id> {
     /// Emitted NVIDIA PTX 8.7 source, if requested.
     #[inline]
     pub fn ptx_str(&self) -> Option<&str> {
-        self.ptx.as_ref().map(UnmanagedString::as_str)
+        self.ptx.as_ref().map(String::as_str)
     }
 
     /// Releases every emitted shader buffer back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
         if let Some(s) = self.msl {
-            s.free(alloc);
+            s.free();
         }
         if let Some(s) = self.wgsl {
-            s.free(alloc);
+            s.free();
         }
         if let Some(m) = self.spirv {
-            m.free(alloc);
+            m.free();
         }
         if let Some(p) = self.ptx {
-            p.free(alloc);
+            p.free();
         }
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CompiledGpuKernel<'id> {
+impl<'a> DropWith<Alloc<'a>> for CompiledGpuKernel {
     #[inline]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
@@ -177,16 +178,14 @@ struct SharedSwizzleOperands {
 }
 
 impl SharedSwizzleOperands {
-    fn emit_index<'id, A: Allocator>(
+    fn emit_index(
         self,
-        module: &mut AirGpuModule<'id>,
-        alloc: &BrandedAlloc<'id, A>,
+        module: &mut AirGpuModule,
         index: ValId,
         uniformity: Uniformity,
-    ) -> (ValId, [NodeId; 3]) {
+    ) -> (ValId, [NodeId; 3]) using alloc: Alloc<'_> {
         let mut emit = |op, lhs, rhs| {
             let node = module.push_node(
-                alloc,
                 NodeKind::Binary { op, lhs, rhs },
                 EffectMask::PURE,
                 uniformity,
@@ -209,11 +208,10 @@ impl SharedSwizzleOperands {
 /// - Statically bounded `0..tile_k` structured `NodeKind::For` multiply-accumulate reduction loop
 ///   (0% loop-fuel overhead, zero Relooper).
 /// - Convergent post-loop workgroup barrier + scaled output writeback.
-pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
+pub fn lower_bound_kernel_to_gpu_air(
     kernel: &BoundKernel,
     entry_name: &'static str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<AirGpuModule<'id>, LowerGpuError> {
+) -> Result<AirGpuModule, LowerGpuError> using alloc: Alloc<'_> {
     let cfg = kernel.config();
     let target = kernel.target();
     if cfg.tile_m == 0
@@ -257,7 +255,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     };
     let mut m = AirGpuModule::new();
     let root = m.create_region(
-        alloc,
         RegionKind::FuncRoot,
         &[
             (
@@ -300,14 +297,13 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let sh_a = m.region_params(root)[4];
     let sh_b = m.region_params(root)[5];
     let s0 = m.region_params(root)[6];
-    m.shared_tiles.extend_from_slice(alloc, &[(sh_a, tile_a), (sh_b, tile_b)]);
+    m.shared_tiles.extend_from_slice(&[(sh_a, tile_a), (sh_b, tile_b)]);
 
     // Both verified operand layouts are dense row-major with the same swizzle. The root
     // annotations size their allocations, and indexed loads/stores take physical offsets.
     let swizzle = swizzle_bits.map(|(shift, mask)| {
         let [shift_node, mask_node] = [shift, mask].map(|value| {
             m.push_node(
-                alloc,
                 NodeKind::ConstU32(value),
                 EffectMask::PURE,
                 Uniformity::Uniform,
@@ -325,7 +321,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     });
 
     let gid_n = m.push_node(
-        alloc,
         NodeKind::GpuThreadId { axis: 0 },
         EffectMask::PURE,
         Uniformity::Divergent,
@@ -335,7 +330,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let gx = m.node_outputs(gid_n)[0];
 
     let lid_n = m.push_node(
-        alloc,
         NodeKind::GpuBuiltin { kind: GpuBuiltinKind::LocalId, axis: 0 },
         EffectMask::PURE,
         Uniformity::Divergent,
@@ -345,14 +339,13 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let lx = m.node_outputs(lid_n)[0];
     let (staged_index, stage_swizzle_nodes) = match swizzle {
         Some((swizzle, _)) => {
-            let (index, nodes) = swizzle.emit_index(&mut m, alloc, lx, Uniformity::Divergent);
+            let (index, nodes) = swizzle.emit_index(&mut m, lx, Uniformity::Divergent);
             (index, Some(nodes))
         }
         None => (lx, None),
     };
 
     let c0_n = m.push_node(
-        alloc,
         NodeKind::ConstU32(0),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -362,7 +355,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let c0 = m.node_outputs(c0_n)[0];
 
     let c1_n = m.push_node(
-        alloc,
         NodeKind::ConstU32(1),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -372,7 +364,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let c1 = m.node_outputs(c1_n)[0];
 
     let ck_n = m.push_node(
-        alloc,
         NodeKind::ConstU32(cfg.tile_k),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -382,7 +373,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let k_bound = m.node_outputs(ck_n)[0];
 
     let czf_n = m.push_node(
-        alloc,
         NodeKind::ConstF32(0.0_f32.to_bits()),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -392,7 +382,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let zero_f = m.node_outputs(czf_n)[0];
 
     let ld_scale = m.push_node(
-        alloc,
         NodeKind::Load { buf: p_dims, idx: c0, state: s0 },
         EffectMask::READ_MEM,
         Uniformity::Uniform,
@@ -406,7 +395,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let s1 = m.node_outputs(ld_scale)[1];
 
     let ld_a = m.push_node(
-        alloc,
         NodeKind::Load { buf: p_a, idx: gx, state: s1 },
         EffectMask::READ_MEM,
         Uniformity::Divergent,
@@ -420,7 +408,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let s2 = m.node_outputs(ld_a)[1];
 
     let ld_b = m.push_node(
-        alloc,
         NodeKind::Load { buf: p_b, idx: gx, state: s2 },
         EffectMask::READ_MEM,
         Uniformity::Divergent,
@@ -434,7 +421,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let s3 = m.node_outputs(ld_b)[1];
 
     let st_sh_a = m.push_node(
-        alloc,
         NodeKind::Store { buf: sh_a, idx: staged_index, val: a_tile, state: s3 },
         EffectMask::WRITE_MEM,
         Uniformity::Divergent,
@@ -444,7 +430,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let s4 = m.node_outputs(st_sh_a)[0];
 
     let st_sh_b = m.push_node(
-        alloc,
         NodeKind::Store { buf: sh_b, idx: staged_index, val: b_tile, state: s4 },
         EffectMask::WRITE_MEM,
         Uniformity::Divergent,
@@ -455,7 +440,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
 
     // Uniform workgroup barrier separating global->SRAM tile staging from K-loop reads.
     let bar1 = m.push_node(
-        alloc,
         NodeKind::Barrier { state: s5, scope: BarrierScope::Workgroup },
         EffectMask::BARRIER,
         Uniformity::Uniform,
@@ -466,7 +450,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
 
     // Statically bounded structured K-loop (`0..tile_k`): 0% loop-fuel overhead.
     let for_body = m.create_region(
-        alloc,
         RegionKind::ForBody,
         &[
             (AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE),
@@ -479,14 +462,13 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let loop_s0 = m.region_params(for_body)[2];
     let (read_index, read_swizzle_nodes) = match swizzle {
         Some((swizzle, _)) => {
-            let (index, nodes) = swizzle.emit_index(&mut m, alloc, k_iv, Uniformity::Uniform);
+            let (index, nodes) = swizzle.emit_index(&mut m, k_iv, Uniformity::Uniform);
             (index, Some(nodes))
         }
         None => (k_iv, None),
     };
 
     let ld_ka = m.push_node(
-        alloc,
         NodeKind::Load { buf: sh_a, idx: read_index, state: loop_s0 },
         EffectMask::READ_MEM,
         Uniformity::Uniform,
@@ -500,7 +482,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let loop_s1 = m.node_outputs(ld_ka)[1];
 
     let ld_kb = m.push_node(
-        alloc,
         NodeKind::Load { buf: sh_b, idx: read_index, state: loop_s1 },
         EffectMask::READ_MEM,
         Uniformity::Uniform,
@@ -514,7 +495,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let loop_s2 = m.node_outputs(ld_kb)[1];
 
     let prod_n = m.push_node(
-        alloc,
         NodeKind::Binary { op: BinaryOp::Mul, lhs: va, rhs: vb },
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -524,7 +504,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let prod = m.node_outputs(prod_n)[0];
 
     let acc_next_n = m.push_node(
-        alloc,
         NodeKind::Binary { op: BinaryOp::Add, lhs: acc_in, rhs: prod },
         EffectMask::PURE,
         Uniformity::Divergent,
@@ -537,11 +516,10 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     body_nodes
         .try_extend(read_swizzle_nodes.into_iter().flatten().chain([ld_ka, ld_kb, prod_n, acc_next_n]))
         .expect("fixed loop capacity covers all AIR nodes");
-    m.seal_region(alloc, for_body, body_nodes.as_slice(), &[acc_next, loop_s2]);
+    m.seal_region(for_body, body_nodes.as_slice(), &[acc_next, loop_s2]);
 
-    let for_inits = m.push_val_list(alloc, &[zero_f, s6]);
+    let for_inits = m.push_val_list(&[zero_f, s6]);
     let for_n = m.push_node(
-        alloc,
         NodeKind::For {
             start: c0,
             end: k_bound,
@@ -562,7 +540,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let s7 = m.node_outputs(for_n)[1];
 
     let bar2 = m.push_node(
-        alloc,
         NodeKind::Barrier { state: s7, scope: BarrierScope::Workgroup },
         EffectMask::BARRIER,
         Uniformity::Uniform,
@@ -572,7 +549,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let s8 = m.node_outputs(bar2)[0];
 
     let scaled_n = m.push_node(
-        alloc,
         NodeKind::Binary { op: BinaryOp::Mul, lhs: final_acc, rhs: scale },
         EffectMask::PURE,
         Uniformity::Divergent,
@@ -582,7 +558,6 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
     let scaled = m.node_outputs(scaled_n)[0];
 
     let st_c = m.push_node(
-        alloc,
         NodeKind::Store { buf: p_c, idx: gx, val: scaled, state: s8 },
         EffectMask::WRITE_MEM,
         Uniformity::Divergent,
@@ -604,8 +579,8 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
                 ]),
         )
         .expect("fixed root capacity covers all AIR nodes");
-    m.seal_region(alloc, root, root_nodes.as_slice(), &[s9]);
-    m.push_func(alloc, entry_name, root, true, wg);
+    m.seal_region(root, root_nodes.as_slice(), &[s9]);
+    m.push_func(entry_name, root, true, wg);
     Ok(m)
 }
 
@@ -614,25 +589,23 @@ pub fn lower_bound_kernel_to_gpu_air<'id, A: Allocator>(
 /// structurally validated SPIR-V 1.6, and/or NVIDIA PTX 8.7 (`sm_90a`) carrying a real
 /// deterministic BLAKE3 [`AirGpuSafetyCert`].
 /// Backends that cannot preserve the explicit CuTe storage annotation return an emission error.
-pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
+pub fn compile_bound_kernel_verified(
     kernel: &BoundKernel,
     entry_name: &'static str,
     target_backend: GpuBackendTarget,
-    alloc: &BrandedAlloc<'id, A>,
-    _raw_alloc: A,
-) -> Result<CompiledGpuKernel<'id>, LowerGpuError> {
+) -> Result<CompiledGpuKernel, LowerGpuError> using alloc: Alloc<'_> {
     let module = LinearGuard::new(
-        lower_bound_kernel_to_gpu_air(kernel, entry_name, alloc)?,
-        |m: AirGpuModule<'id>| m.free(alloc),
+        lower_bound_kernel_to_gpu_air(kernel, entry_name)?,
+        |m: AirGpuModule| m.drop_with(alloc),
     );
-    let verified = verify_module(&module, alloc).map_err(LowerGpuError::Safety)?;
+    let verified = verify_module(&module).map_err(LowerGpuError::Safety)?;
 
     let policy = GpuSafetyPolicy {
         max_shared_bytes: kernel.target().shared_mem_bytes,
         ..GpuSafetyPolicy::default()
     };
     let safe =
-        verify_safe_gpu_air(&module, &verified, 0, policy, alloc).map_err(LowerGpuError::Safety)?;
+        verify_safe_gpu_air(&module, &verified, 0, policy).map_err(LowerGpuError::Safety)?;
     let safety_cert = *safe.cert();
     let wg = kernel.workgroup_size();
     let emit_opts = GpuEmitOpts::new()
@@ -654,45 +627,45 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
 
     let msl = if want_msl {
         Some(
-            emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+            emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts)
                 .map_err(LowerGpuError::Emit)?,
         )
     } else {
         None
     };
-    let msl_guard = LinearGuard::new(msl, |opt: Option<UnmanagedString<'id>>| {
+    let msl_guard = LinearGuard::new(msl, |opt: Option<String>| {
         if let Some(s) = opt {
-            s.free(alloc);
+            s.drop_with(alloc);
         }
     });
 
     let wgsl = if want_wgsl {
         Some(
-            emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+            emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
                 .map_err(LowerGpuError::Emit)?,
         )
     } else {
         None
     };
-    let wgsl_guard = LinearGuard::new(wgsl, |opt: Option<UnmanagedString<'id>>| {
+    let wgsl_guard = LinearGuard::new(wgsl, |opt: Option<String>| {
         if let Some(s) = opt {
-            s.free(alloc);
+            s.drop_with(alloc);
         }
     });
 
     let (spirv, spirv_stats) = if want_spirv {
-        let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+        let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts)
             .map_err(LowerGpuError::Emit)?;
-        let spv_guard = LinearGuard::new(spv, |m: SpirvModule<'id>| m.free(alloc));
+        let spv_guard = LinearGuard::new(spv, |m: SpirvModule| m.drop_with(alloc));
         let stats =
-            validate_spirv(spv_guard.as_words(), alloc).map_err(LowerGpuError::SpirvValidation)?;
+            validate_spirv(spv_guard.as_words()).map_err(LowerGpuError::SpirvValidation)?;
         (Some(LinearGuard::dismiss(spv_guard)), Some(stats))
     } else {
         (None, None)
     };
-    let spv_guard = LinearGuard::new(spirv, |opt: Option<SpirvModule<'id>>| {
+    let spv_guard = LinearGuard::new(spirv, |opt: Option<SpirvModule>| {
         if let Some(m) = opt {
-            m.free(alloc);
+            m.drop_with(alloc);
         }
     });
 
@@ -706,7 +679,6 @@ pub fn compile_bound_kernel_verified<'id, A: Allocator + Copy>(
                     .with_entry_name(entry_name)
                     .with_target(PtxTarget::Sm90a)
                     .with_workgroup_size(wg[0], wg[1], wg[2]),
-                alloc,
             )
             .map_err(LowerGpuError::Emit)?,
         )

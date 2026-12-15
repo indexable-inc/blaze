@@ -9,7 +9,10 @@
 use core::borrow::Borrow;
 use core::hash::{Hash, Hasher};
 
-use blaze_own::{ARc, AVec, Alloc, Rc, Share};
+use blaze_own::cap::Vec;
+use blaze_own::{ARc, Alloc, Rc, Share};
+
+use crate::Scoped;
 
 /// 5 bits per trie level -> 32-way branching (`1 << 5`).
 const BITS: u32 = 5;
@@ -20,13 +23,13 @@ const MAX_SHIFT: u32 = 60;
 const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Deterministic 64-bit hasher for `PMap` keys (fixed seed, rule 25).
-struct FixedHasher {
+pub(crate) struct FixedHasher {
     state: u64,
 }
 
 impl FixedHasher {
     #[inline]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { state: HASH_SEED }
     }
 }
@@ -60,9 +63,9 @@ enum MapNode<'a, K, V> {
     /// Leaf holding a single key-value entry with its full hash.
     Leaf { hash: u64, key: K, val: V },
     /// Collision node when distinct keys share a 64-bit hash.
-    Collision { hash: u64, entries: AVec<'a, (K, V)> },
+    Collision { hash: u64, entries: Scoped<'a, Vec<(K, V)>> },
     /// Compressed 32-way internal branch node indexed by popcount of `bitmap`.
-    Branch { bitmap: u32, children: AVec<'a, ARc<'a, MapNode<'a, K, V>>> },
+    Branch { bitmap: u32, children: Scoped<'a, Vec<ARc<'a, MapNode<'a, K, V>>>> },
 }
 
 /// Persistent copy-on-write hash map with O(1) [`PMap::fork`] / [`Clone`].
@@ -186,7 +189,7 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
                 None
             }
             Some(root) => {
-                let prev = insert_node(root, hash, 0, key, val, alloc);
+                let prev = with alloc = alloc { insert_node(root, hash, 0, key, val) };
                 if prev.is_none() {
                     self.len += 1;
                 }
@@ -217,32 +220,15 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
     }
 
     /// Collect all `(K, V)` pairs into `out` (deterministic by hash/trie traversal order).
-    pub fn collect_entries(&self, out: &mut AVec<'a, (K, V)>) {
-        if let Some(root) = &self.root {
-            collect_map_node(root, out);
-        }
+    pub fn collect_entries(&self, out: &mut Vec<(K, V)>) using alloc: Alloc<'_> {
+        out.reserve(self.len);
+        self.for_each(&mut |k, v| with alloc = alloc { out.push((k.clone(), v.clone())) });
     }
 
     /// Visit every `(&K, &V)` in deterministic hash-trie order.
     pub fn for_each(&self, f: &mut impl FnMut(&K, &V)) {
         if let Some(root) = &self.root {
             visit_map_node(root, f);
-        }
-    }
-}
-
-fn collect_map_node<'a, K: Clone, V: Clone>(node: &MapNode<'a, K, V>, out: &mut AVec<'a, (K, V)>) {
-    match node {
-        MapNode::Leaf { key, val, .. } => out.push((key.clone(), val.clone())),
-        MapNode::Collision { entries, .. } => {
-            for (k, v) in entries.iter() {
-                out.push((k.clone(), v.clone()));
-            }
-        }
-        MapNode::Branch { children, .. } => {
-            for c in children.iter() {
-                collect_map_node(c, out);
-            }
         }
     }
 }
@@ -269,8 +255,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
     shift: u32,
     key: K,
     val: V,
-    alloc: Alloc<'a>,
-) -> Option<V> {
+) -> Option<V> using alloc: Alloc<'a> {
     let node = Rc::make_mut(slot);
     match node {
         MapNode::Leaf { hash: eh, key: ek, val: ev } => {
@@ -278,7 +263,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
                 return Some(core::mem::replace(ev, val));
             }
             if *eh == hash || shift >= MAX_SHIFT {
-                let mut entries = AVec::with_capacity_in(2, alloc);
+                let mut entries = Scoped::new(Vec::with_capacity(2), alloc);
                 entries.push((ek.clone(), ev.clone()));
                 entries.push((key, val));
                 *node = MapNode::Collision { hash, entries };
@@ -290,7 +275,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
                 alloc,
             );
             let new_leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
-            *node = merge_two_leaves(existing_hash, existing_leaf, hash, new_leaf, shift, alloc);
+            *node = merge_two_leaves(existing_hash, existing_leaf, hash, new_leaf, shift);
             None
         }
         MapNode::Collision { hash: eh, entries } => {
@@ -309,7 +294,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
                     alloc,
                 );
                 let new_leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
-                *node = merge_two_leaves(old_hash, old_node, hash, new_leaf, shift, alloc);
+                *node = merge_two_leaves(old_hash, old_node, hash, new_leaf, shift);
                 None
             }
         }
@@ -317,7 +302,7 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
             let bit = 1u32 << ((hash >> shift) as usize & MASK);
             let idx = (*bitmap & (bit - 1)).count_ones() as usize;
             if *bitmap & bit != 0 {
-                insert_node(&mut children[idx], hash, shift + BITS, key, val, alloc)
+                insert_node(&mut children[idx], hash, shift + BITS, key, val)
             } else {
                 let leaf = Rc::new_in(MapNode::Leaf { hash, key, val }, alloc);
                 children.insert_shift(idx, leaf);
@@ -334,14 +319,13 @@ fn merge_two_leaves<'a, K: Clone, V: Clone>(
     h2: u64,
     n2: ARc<'a, MapNode<'a, K, V>>,
     shift: u32,
-    alloc: Alloc<'a>,
-) -> MapNode<'a, K, V> {
+) -> MapNode<'a, K, V> using alloc: Alloc<'a> {
     let i1 = (h1 >> shift) as usize & MASK;
     let i2 = (h2 >> shift) as usize & MASK;
     if i1 != i2 {
         let b1 = 1u32 << i1;
         let b2 = 1u32 << i2;
-        let mut children = AVec::with_capacity_in(2, alloc);
+        let mut children = Scoped::new(Vec::with_capacity(2), alloc);
         if i1 < i2 {
             children.push(n1);
             children.push(n2);
@@ -351,8 +335,8 @@ fn merge_two_leaves<'a, K: Clone, V: Clone>(
         }
         MapNode::Branch { bitmap: b1 | b2, children }
     } else {
-        let sub = merge_two_leaves(h1, n1, h2, n2, shift + BITS, alloc);
-        let mut children = AVec::with_capacity_in(1, alloc);
+        let sub = merge_two_leaves(h1, n1, h2, n2, shift + BITS);
+        let mut children = Scoped::new(Vec::with_capacity(1), alloc);
         children.push(Rc::new_in(sub, alloc));
         MapNode::Branch { bitmap: 1u32 << i1, children }
     }
@@ -499,8 +483,8 @@ impl<'a, K: Eq + Hash + Clone, V: Eq + Clone> Eq for PMap<'a, K, V> {}
 
 #[derive(Clone, Debug)]
 enum VecNode<'a, T> {
-    Internal(AVec<'a, ARc<'a, VecNode<'a, T>>>),
-    Leaf(AVec<'a, T>),
+    Internal(Scoped<'a, Vec<ARc<'a, VecNode<'a, T>>>>),
+    Leaf(Scoped<'a, Vec<T>>),
 }
 
 /// Persistent copy-on-write vector with O(1) [`PVec::fork`] / [`Clone`], O(1) amortized `push`
@@ -510,7 +494,7 @@ pub struct PVec<'a, T> {
     len: usize,
     shift: u32,
     root: Option<ARc<'a, VecNode<'a, T>>>,
-    tail: ARc<'a, AVec<'a, T>>,
+    tail: ARc<'a, Scoped<'a, Vec<T>>>,
     alloc: Alloc<'a>,
 }
 
@@ -536,7 +520,7 @@ impl<'a, T> PVec<'a, T> {
             len: 0,
             shift: BITS,
             root: None,
-            tail: Rc::new_in(AVec::new_in(alloc), alloc),
+            tail: Rc::new_in(Scoped::new(Vec::new(), alloc), alloc),
             alloc,
         }
     }
@@ -625,39 +609,35 @@ impl<'a, T: Clone> PVec<'a, T> {
     /// Push `val` to the end in O(1) amortized time, copying only shared path nodes.
     pub fn push(&mut self, val: T) {
         let alloc = self.alloc;
-        if self.len - self.tail_offset() < WIDTH {
-            Rc::make_mut(&mut self.tail).push(val);
-            self.len += 1;
-            return;
-        }
-        // Tail is full (WIDTH elements): flush it into the trie.
-        let tail_leaf = Rc::new_in(VecNode::Leaf((*self.tail).clone()), alloc);
-        let mut new_tail = AVec::with_capacity_in(1, alloc);
-        new_tail.push(val);
-        self.tail = Rc::new_in(new_tail, alloc);
+        with alloc = alloc {
+            if self.len - self.tail_offset() < WIDTH {
+                Rc::make_mut(&mut self.tail).push(val);
+                self.len += 1;
+                return;
+            }
+            // Tail is full (WIDTH elements): flush it into the trie.
+            let tail_leaf = Rc::new_in(VecNode::Leaf((*self.tail).clone()), alloc);
+            let mut new_tail = Scoped::new(Vec::with_capacity(1), alloc);
+            new_tail.push(val);
+            self.tail = Rc::new_in(new_tail, alloc);
 
-        if self.root.is_none() {
-            // Transition from tail-only (len == WIDTH) to a root branch at shift = BITS.
-            let mut children = AVec::with_capacity_in(2, alloc);
-            children.push(tail_leaf);
-            self.root = Some(Rc::new_in(VecNode::Internal(children), alloc));
-            self.shift = BITS;
-            self.len += 1;
-            return;
-        }
-
-        // Check if root overflows: (len >> BITS) > (1 << shift).
-        if (self.len >> BITS) > (1usize << self.shift) {
-            let old_root = self.root.take().unwrap();
-            let path = new_path(self.shift, tail_leaf, alloc);
-            let mut children = AVec::with_capacity_in(2, alloc);
-            children.push(old_root);
-            children.push(path);
-            self.root = Some(Rc::new_in(VecNode::Internal(children), alloc));
-            self.shift += BITS;
-        } else {
-            let root = self.root.as_mut().unwrap();
-            push_tail(self.shift, root, self.len, tail_leaf, alloc);
+            if self.root.is_none() {
+                let mut children = Scoped::new(Vec::with_capacity(2), alloc);
+                children.push(tail_leaf);
+                self.root = Some(Rc::new_in(VecNode::Internal(children), alloc));
+                self.shift = BITS;
+            } else if (self.len >> BITS) > (1usize << self.shift) {
+                let old_root = self.root.take().unwrap();
+                let path = new_path(self.shift, tail_leaf);
+                let mut children = Scoped::new(Vec::with_capacity(2), alloc);
+                children.push(old_root);
+                children.push(path);
+                self.root = Some(Rc::new_in(VecNode::Internal(children), alloc));
+                self.shift += BITS;
+            } else {
+                let root = self.root.as_mut().unwrap();
+                push_tail(self.shift, root, self.len, tail_leaf);
+            }
         }
         self.len += 1;
     }
@@ -697,7 +677,7 @@ impl<'a, T: Clone> PVec<'a, T> {
         let popped = Rc::make_mut(&mut self.tail).pop();
         let new_tail_items = match self.root.as_ref() {
             Some(r) => rightmost_leaf(r, self.shift).clone(),
-            None => AVec::new_in(self.alloc),
+            None => Scoped::new(Vec::new(), self.alloc),
         };
         self.tail = Rc::new_in(new_tail_items, self.alloc);
         let new_root = if let Some(mut r) = self.root.take() {
@@ -726,23 +706,23 @@ impl<'a, T: Clone> PVec<'a, T> {
         popped
     }
 
-    pub fn to_avec(&self) -> AVec<'a, T> {
-        let mut out = AVec::with_capacity_in(self.len, self.alloc);
-        for i in 0..self.len {
-            if let Some(v) = self.get(i) {
-                out.push(v.clone());
-            }
+    pub fn to_avec(&self) -> Scoped<'a, Vec<T>> {
+        let alloc = self.alloc;
+        with alloc = alloc {
+            let mut out = Scoped::new(Vec::with_capacity(self.len), alloc);
+            out.extend_from_iter(self.iter().cloned());
+            out
         }
-        out
     }
 }
 
-fn new_path<'a, T>(level: u32, node: ARc<'a, VecNode<'a, T>>, alloc: Alloc<'a>) -> ARc<'a, VecNode<'a, T>> {
+fn new_path<'a, T>(level: u32, node: ARc<'a, VecNode<'a, T>>) -> ARc<'a, VecNode<'a, T>>
+using alloc: Alloc<'a> {
     if level == 0 {
         node
     } else {
-        let child = new_path(level - BITS, node, alloc);
-        let mut children = AVec::with_capacity_in(1, alloc);
+        let child = new_path(level - BITS, node);
+        let mut children = Scoped::new(Vec::with_capacity(1), alloc);
         children.push(child);
         Rc::new_in(VecNode::Internal(children), alloc)
     }
@@ -753,8 +733,7 @@ fn push_tail<'a, T: Clone>(
     parent: &mut ARc<'a, VecNode<'a, T>>,
     len: usize,
     tail: ARc<'a, VecNode<'a, T>>,
-    alloc: Alloc<'a>,
-) {
+) using alloc: Alloc<'a> {
     let sub = ((len - 1) >> level) & MASK;
     let VecNode::Internal(children) = Rc::make_mut(parent) else {
         return;
@@ -766,9 +745,9 @@ fn push_tail<'a, T: Clone>(
             children.push(tail);
         }
     } else if sub < children.len() {
-        push_tail(level - BITS, &mut children[sub], len, tail, alloc);
+        push_tail(level - BITS, &mut children[sub], len, tail);
     } else {
-        children.push(new_path(level - BITS, tail, alloc));
+        children.push(new_path(level - BITS, tail));
     }
 }
 
@@ -787,7 +766,7 @@ fn set_in_trie<'a, T: Clone>(
     }
 }
 
-fn rightmost_leaf<'a, 'b, T>(node: &'b VecNode<'a, T>, level: u32) -> &'b AVec<'a, T> {
+fn rightmost_leaf<'a, 'b, T>(node: &'b VecNode<'a, T>, level: u32) -> &'b Scoped<'a, Vec<T>> {
     let mut cur = node;
     let mut lvl = level;
     while lvl > 0 {

@@ -10,6 +10,55 @@ mod num;
 pub mod storage;
 pub mod unicode;
 
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+
+/// A payload can outlive its parser and move between host requests, images and
+/// the image store. Keep its release capability with it across those transfers.
+pub struct Payload<'a> {
+    storage: LinearGuard<PayloadStorage<'a>, for<'b> fn(PayloadStorage<'b>)>,
+}
+
+struct PayloadStorage<'a> {
+    bytes: Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> Payload<'a> {
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        fn release(#[blaze::consumes] storage: PayloadStorage<'_>) {
+            storage.bytes.drop_with(storage.alloc);
+        }
+        let release: for<'b> fn(PayloadStorage<'b>) = release;
+        Self { storage: LinearGuard::new(PayloadStorage { bytes: Vec::new(), alloc }, release) }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.storage.bytes.as_slice()
+    }
+
+    pub fn try_extend_from_slice(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        with alloc = self.storage.alloc { self.storage.bytes.try_extend_from_slice(bytes) }
+    }
+}
+
+impl core::ops::Deref for Payload<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl core::fmt::Debug for Payload<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Payload")
+            .field("bytes", &self.storage.bytes)
+            .field("alloc", &self.storage.alloc)
+            .finish()
+    }
+}
+
 /// A reply's bytes, built in place: the longest kitty or glyph reply fits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Wire {

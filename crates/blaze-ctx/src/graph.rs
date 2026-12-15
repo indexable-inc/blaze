@@ -7,8 +7,10 @@
 //! - `applies_to`: `note -> crate | doc`
 //! - `references_doc`: `doc -> doc`
 
-use blaze_own::{ABTreeMap, ABTreeSet, AString, AVec, Alloc, format_in};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
+use blaze_tool_rt::guarded::Scratch;
 
+use crate::Text;
 use crate::tree::{AgentNoteNode, CrateNode, DocNode};
 
 /// Typed relation between two Level-1 concept nodes.
@@ -63,84 +65,78 @@ impl EdgeKind {
 
 /// Directed typed edge in the concept graph.
 pub struct GraphEdge<'a> {
-    pub from: AString<'a>,
-    pub to: AString<'a>,
+    pub from: Text<'a>,
+    pub to: Text<'a>,
     pub kind: EdgeKind,
 }
 
 impl<'a> GraphEdge<'a> {
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> GraphEdge<'b> {
-        GraphEdge {
-            from: AString::from_str_in(self.from.as_str(), alloc),
-            to: AString::from_str_in(self.to.as_str(), alloc),
-            kind: self.kind,
+        with alloc = alloc {
+            GraphEdge {
+                from: Text::from_str(self.from.as_str()),
+                to: Text::from_str(self.to.as_str()),
+                kind: self.kind,
+            }
         }
     }
 }
 
 /// A neighbor surfaced by 1-hop graph expansion from a seed hit.
 pub struct ExpandedNeighbor<'a> {
-    pub node_id: AString<'a>,
+    pub node_id: Text<'a>,
     pub score: f64,
     pub edge_kind: EdgeKind,
     /// Human-readable provenance, e.g. `designed_by(crate:blaze-ty)`.
-    pub via: AString<'a>,
+    pub via: Text<'a>,
 }
 
 /// Builds the deduplicated, deterministically sorted graph edges from Level-1 nodes.
-pub(crate) fn build_edges<'a>(
-    crates: &[CrateNode<'_>],
-    docs: &[DocNode<'_>],
-    notes: &[AgentNoteNode<'_>],
+pub(crate) fn build_edges<'a, 'nodes>(
+    crates: &'nodes [CrateNode<'_>],
+    docs: &'nodes [DocNode<'_>],
+    notes: &'nodes [AgentNoteNode<'_>],
     alloc: Alloc<'a>,
-) -> AVec<'a, GraphEdge<'a>> {
-    // Lookup tables of valid node IDs.
-    let mut crate_ids: ABTreeMap<'a, AString<'a>, AString<'a>> = ABTreeMap::new_in(alloc);
+) -> Scratch<'a, GraphEdge<'a>> {
+    // Borrow IDs through deduplication. Only the surviving edges need their own text.
+    let mut crate_ids = ABTreeMap::new_in(alloc);
     for c in crates {
-        crate_ids.insert(
-            AString::from_str_in(c.name.as_str(), alloc),
-            AString::from_str_in(c.id.as_str(), alloc),
-        );
+        crate_ids.insert(c.name.as_str(), c.id.as_str());
     }
-    let mut doc_ids: ABTreeMap<'a, AString<'a>, AString<'a>> = ABTreeMap::new_in(alloc);
+    let mut doc_ids = ABTreeMap::new_in(alloc);
     for d in docs {
-        doc_ids.insert(
-            AString::from_str_in(d.path.as_str(), alloc),
-            AString::from_str_in(d.id.as_str(), alloc),
-        );
+        doc_ids.insert(d.path.as_str(), d.id.as_str());
     }
 
     // Deduplicate using a sorted set of (from, to, kind).
-    let mut seen: ABTreeSet<'a, (AString<'a>, AString<'a>, EdgeKind)> = ABTreeSet::new_in(alloc);
-    let mut add = |from: &str, to: &str, kind: EdgeKind| {
+    let mut seen = ABTreeSet::new_in(alloc);
+    let mut add = |from: &'nodes str, to: &'nodes str, kind: EdgeKind| {
         if from != to {
-            seen.insert((
-                AString::from_str_in(from, alloc),
-                AString::from_str_in(to, alloc),
-                kind,
-            ));
+            seen.insert((from, to, kind));
         }
     };
 
     // 1. Crate -> dep (`depends_on`) and Crate <-> design doc (`designed_by` / `implemented_in`).
     for c in crates {
         for dep in c.deps.as_slice() {
-            if let Some(target_id) = crate_ids.get(dep.as_str()) {
-                add(c.id.as_str(), target_id.as_str(), EdgeKind::DependsOn);
+            if let Some(&target_id) = crate_ids.get(dep.as_str()) {
+                add(c.id.as_str(), target_id, EdgeKind::DependsOn);
             }
         }
         for doc_path in c.design_docs.as_slice() {
-            if let Some(doc_id) = doc_ids.get(doc_path.as_str()) {
-                add(c.id.as_str(), doc_id.as_str(), EdgeKind::DesignedBy);
-                add(doc_id.as_str(), c.id.as_str(), EdgeKind::ImplementedIn);
+            if let Some(&doc_id) = doc_ids.get(doc_path.as_str()) {
+                add(c.id.as_str(), doc_id, EdgeKind::DesignedBy);
+                add(doc_id, c.id.as_str(), EdgeKind::ImplementedIn);
             }
         }
         // Heuristic naming convention: `crates/blaze-<stem>` <-> `docs/plan/design/<stem>.md`.
         if let Some(stem) = c.name.as_str().strip_prefix("blaze-") {
-            let candidate = format_in!(alloc, "docs/plan/design/{stem}.md");
-            if let Some(doc_id) = doc_ids.get(candidate.as_str()) {
-                add(c.id.as_str(), doc_id.as_str(), EdgeKind::DesignedBy);
-                add(doc_id.as_str(), c.id.as_str(), EdgeKind::ImplementedIn);
+            let candidate = with alloc = alloc {
+                Text::formatted(format_args!("docs/plan/design/{stem}.md"))
+            };
+            if let Some(&doc_id) = doc_ids.get(candidate.as_str()) {
+                add(c.id.as_str(), doc_id, EdgeKind::DesignedBy);
+                add(doc_id, c.id.as_str(), EdgeKind::ImplementedIn);
             }
         }
     }
@@ -148,14 +144,14 @@ pub(crate) fn build_edges<'a>(
     // 2. Doc -> Crate (`implemented_in` + inverse `designed_by`) and Doc -> Doc (`references_doc`).
     for d in docs {
         for crate_name in d.mentioned_crates.as_slice() {
-            if let Some(crate_id) = crate_ids.get(crate_name.as_str()) {
-                add(d.id.as_str(), crate_id.as_str(), EdgeKind::ImplementedIn);
-                add(crate_id.as_str(), d.id.as_str(), EdgeKind::DesignedBy);
+            if let Some(&crate_id) = crate_ids.get(crate_name.as_str()) {
+                add(d.id.as_str(), crate_id, EdgeKind::ImplementedIn);
+                add(crate_id, d.id.as_str(), EdgeKind::DesignedBy);
             }
         }
         for linked in d.linked_docs.as_slice() {
-            if let Some(target_id) = doc_ids.get(linked.as_str()) {
-                add(d.id.as_str(), target_id.as_str(), EdgeKind::ReferencesDoc);
+            if let Some(&target_id) = doc_ids.get(linked.as_str()) {
+                add(d.id.as_str(), target_id, EdgeKind::ReferencesDoc);
             }
         }
     }
@@ -168,75 +164,76 @@ pub(crate) fn build_edges<'a>(
         }
         for tag in n.tags.as_slice() {
             let t = tag.as_str();
-            if let Some(crate_id) = crate_ids.get(t) {
-                add(n.id.as_str(), crate_id.as_str(), EdgeKind::AppliesTo);
-            } else if let Some(doc_id) = doc_ids.get(t) {
-                add(n.id.as_str(), doc_id.as_str(), EdgeKind::AppliesTo);
+            if let Some(&crate_id) = crate_ids.get(t) {
+                add(n.id.as_str(), crate_id, EdgeKind::AppliesTo);
+            } else if let Some(&doc_id) = doc_ids.get(t) {
+                add(n.id.as_str(), doc_id, EdgeKind::AppliesTo);
             }
         }
         for path in n.paths.as_slice() {
             let p = path.as_str();
             if let Some(rest) = p.strip_prefix("crates/") {
                 let crate_name = rest.split('/').next().unwrap_or(rest);
-                if let Some(crate_id) = crate_ids.get(crate_name) {
-                    add(n.id.as_str(), crate_id.as_str(), EdgeKind::AppliesTo);
+                if let Some(&crate_id) = crate_ids.get(crate_name) {
+                    add(n.id.as_str(), crate_id, EdgeKind::AppliesTo);
                 }
             } else if p.starts_with("docs/")
-                && let Some(doc_id) = doc_ids.get(p)
+                && let Some(&doc_id) = doc_ids.get(p)
             {
-                add(n.id.as_str(), doc_id.as_str(), EdgeKind::AppliesTo);
+                add(n.id.as_str(), doc_id, EdgeKind::AppliesTo);
             }
         }
     }
 
-    let mut edges = AVec::with_capacity_in(seen.len(), alloc);
-    for (from, to, kind) in seen {
-        edges.push(GraphEdge { from, to, kind });
+    with alloc = alloc {
+        let mut edges = Scratch::with_capacity(seen.len());
+        for (from, to, kind) in seen {
+            edges.push(GraphEdge { from: Text::from_str(from), to: Text::from_str(to), kind });
+        }
+        edges
     }
-    edges
 }
 
 /// Expands top seed hits by 1 hop across `edges` (both outgoing and incoming links).
 ///
 /// Nodes already present in `seed_ids` are excluded from the returned expansion list.
 /// When multiple seeds reach the same neighbor, the strongest path wins deterministically.
-pub fn expand_1hop<'a>(
-    edges: &[GraphEdge<'_>],
+pub fn expand_1hop<'a, 'edges>(
+    edges: &'edges [GraphEdge<'_>],
     seeds: &[(&str, f64)],
     max_neighbors: usize,
     alloc: Alloc<'a>,
-) -> AVec<'a, ExpandedNeighbor<'a>> {
+) -> Scratch<'a, ExpandedNeighbor<'a>> {
     if seeds.is_empty() || max_neighbors == 0 {
-        return AVec::new_in(alloc);
+        return with alloc = alloc { Scratch::new() };
     }
 
-    let mut seed_scores: ABTreeMap<'a, AString<'a>, f64> = ABTreeMap::new_in(alloc);
+    let mut seed_scores = ABTreeMap::new_in(alloc);
     for &(id, score) in seeds {
-        let key = AString::from_str_in(id, alloc);
         if let Some(prev) = seed_scores.get_mut(id) {
             if score > *prev {
                 *prev = score;
             }
         } else {
-            seed_scores.insert(key, score);
+            seed_scores.insert(id, score);
         }
     }
 
     // Best candidate per non-seed neighbor ID: (score, edge_kind, via).
-    let mut best: ABTreeMap<'a, AString<'a>, (f64, EdgeKind, AString<'a>)> = ABTreeMap::new_in(alloc);
+    let mut best: ABTreeMap<'a, &'edges str, (f64, EdgeKind, Text<'a>)> = ABTreeMap::new_in(alloc);
 
-    let mut consider = |neighbor: &str, seed_id: &str, seed_score: f64, kind: EdgeKind, dir_label: &str| {
+    let mut consider = |neighbor: &'edges str, seed_id: &str, seed_score: f64, kind: EdgeKind, dir_label: &str| {
         if seed_scores.contains_key(neighbor) {
             return;
         }
         let cand_score = seed_score * kind.expansion_weight();
-        let via = format_in!(alloc, "{dir_label}({seed_id})");
+        let via = with alloc = alloc { Text::formatted(format_args!("{dir_label}({seed_id})")) };
         if let Some(entry) = best.get_mut(neighbor) {
             if cand_score > entry.0 || (cand_score == entry.0 && via.as_str() < entry.2.as_str()) {
                 *entry = (cand_score, kind, via);
             }
         } else {
-            best.insert(AString::from_str_in(neighbor, alloc), (cand_score, kind, via));
+            best.insert(neighbor, (cand_score, kind, via));
         }
     };
 
@@ -259,17 +256,17 @@ pub fn expand_1hop<'a>(
         }
     }
 
-    let mut out = AVec::with_capacity_in(best.len(), alloc);
-    for (node_id, (score, edge_kind, via)) in best {
-        out.push(ExpandedNeighbor { node_id, score, edge_kind, via });
-    }
-    out.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.node_id.as_str().cmp(b.node_id.as_str()))
-    });
-    if out.len() > max_neighbors {
+    with alloc = alloc {
+        let mut out = Scratch::with_capacity(best.len());
+        for (node_id, (score, edge_kind, via)) in best {
+            out.push(ExpandedNeighbor { node_id: Text::from_str(node_id), score, edge_kind, via });
+        }
+        out.as_mut_slice().sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.node_id.as_str().cmp(b.node_id.as_str()))
+        });
         out.truncate(max_neighbors);
+        out
     }
-    out
 }

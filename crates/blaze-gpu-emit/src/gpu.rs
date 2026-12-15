@@ -1,8 +1,6 @@
 //! Stage A AIR GPU/ANE kernel RVSDG and shared compute vocabulary.
 //!
-//! RVSDG module tables use branded SoA storage ([`UnmanagedSoa`], [`UnmanagedVec`],
-//! [`UnmanagedString`]) with explicit [`BrandedAlloc`] growth and [`DropWith`] teardown.
-//! The separate [`ComputeGraph`] still uses allocator-carrying columns.
+//! The module and compute graph use capability-backed tables with [`DropWith`] teardown.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -11,11 +9,11 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use core::alloc::Allocator;
 use core::ops::{BitAnd, BitOr};
 
 use blaze_ids::Hasher;
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedSoa, UnmanagedString, UnmanagedVec};
+use blaze_own::cap::{CompactString, CompactVec, Soa};
+use blaze_own::{Alloc, DropWith};
 
 use crate::numeric::{u8_to_usize, u32_to_usize, u64_from_u32, usize_to_u16_sat, usize_to_u32_sat};
 
@@ -129,20 +127,20 @@ pub enum EventOp {
 
 /// Compile-time erased linear async dependency table (Cypress PLDI '25 + Mojo `TilePipeline`).
 ///
-/// Backed by zero-stored-allocator [`UnmanagedVec`] with explicit [`BrandedAlloc`] growth and
-/// [`DropWith`] teardown.
-pub struct EventArray<'id> {
+/// The [`CompactVec`] grows under [`Alloc`] and is released through [`DropWith`].
+#[blaze::linear]
+pub struct EventArray {
     /// Ordered sequence of linear `Signal` and `Wait` event operations.
-    pub ops: UnmanagedVec<'id, EventOp>,
+    pub ops: CompactVec<EventOp>,
     /// Next dense [`EventId`] allocated by [`Self::push_signal`].
     pub next_event: u32,
 }
 
-impl<'id> EventArray<'id> {
+impl EventArray {
     /// Creates an empty zero-allocation linear event table.
     #[inline]
     pub const fn new() -> Self {
-        Self { ops: UnmanagedVec::new(), next_event: 0 }
+        Self { ops: CompactVec::new(), next_event: 0 }
     }
 
     /// Total number of recorded `Signal` and `Wait` event operations.
@@ -176,51 +174,51 @@ impl<'id> EventArray<'id> {
     }
 
     /// Allocates a fresh linear [`EventId`] and records `EventOp::Signal` for `producer_node`.
-    pub fn push_signal<A: Allocator>(
+    pub fn push_signal(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         producer_node: NodeId,
         proc_kind: ProcKind,
-    ) -> EventId {
+    ) -> EventId using alloc: Alloc<'_> {
         let event = EventId(self.next_event);
         self.next_event = self.next_event.saturating_add(1);
-        self.ops.push(alloc, EventOp::Signal { event, producer_node, proc_kind });
+        self.ops.push(EventOp::Signal { event, producer_node, proc_kind });
         event
     }
 
     /// Records `EventOp::Wait` making `consumer_node` await `event` on `proc_kind`.
-    pub fn push_wait<A: Allocator>(
+    pub fn push_wait(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         event: EventId,
         consumer_node: NodeId,
         proc_kind: ProcKind,
-    ) {
-        self.ops.push(alloc, EventOp::Wait { event, consumer_node, proc_kind });
+    ) using alloc: Alloc<'_> {
+        self.ops.push(EventOp::Wait { event, consumer_node, proc_kind });
     }
 
     /// Appends a raw [`EventOp`] directly without modifying [`Self::next_event`].
-    pub fn push_op<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, op: EventOp) {
-        self.ops.push(alloc, op);
+    pub fn push_op(&mut self, op: EventOp) using alloc: Alloc<'_> {
+        self.ops.push(op);
     }
 
     /// Frees the underlying event buffer in `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.ops.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.ops.free();
     }
 }
 
-impl<'id> Default for EventArray<'id> {
+impl Default for EventArray {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EventArray<'id> {
+impl<'a> DropWith<Alloc<'a>> for EventArray {
     #[inline]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -419,12 +417,11 @@ impl IndexSpace {
 
     /// Materializes a standalone [`LoopletProgram`] for this [`IndexSpace`] bound to `val_slot`
     /// and (for ragged/sparse spaces) coordinate index slot `idx_slot`.
-    pub fn to_looplet_program<'id, A: Allocator>(
+    pub fn to_looplet_program(
         self,
         val_slot: u16,
         idx_slot: u16,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> LoopletProgram<'id> {
+    ) -> LoopletProgram using alloc: Alloc<'_> {
         let mut prog = LoopletProgram::new();
         let mut node = self.to_looplet();
         match &mut node.kind {
@@ -440,7 +437,7 @@ impl IndexSpace {
             | LoopletKind::Thunk { .. }
             | LoopletKind::Sequence { .. } => {}
         }
-        let root = prog.push(node, alloc);
+        let root = prog.push(node);
         prog.set_root(root);
         prog
     }
@@ -1433,51 +1430,51 @@ pub type NodeColumns = (NodeKind, RangeU32, EffectMask, Uniformity, NumericPolic
 /// SoA column tuple for RVSDG regions: `(kind, params, nodes, results)`.
 pub type RegionColumns = (RegionKind, RangeU32, RangeU32, RangeU32);
 
-/// Unified RVSDG module backed by zero-stored-allocator branded SoA tables (`UnmanagedSoa` +
-/// `UnmanagedVec` + `UnmanagedString`).
-pub struct AirGpuModule<'id> {
+/// Unified RVSDG module backed by [`Soa`] tables and compact side pools.
+#[blaze::linear]
+pub struct AirGpuModule {
     /// Function descriptors.
-    pub funcs: UnmanagedVec<'id, AirGpuFunc>,
+    pub funcs: CompactVec<AirGpuFunc>,
     /// CuTe storage contracts for shared-memory root bindings, keyed by parameter value.
-    pub shared_tiles: UnmanagedVec<'id, (ValId, CuteTileAnnotation)>,
+    pub shared_tiles: CompactVec<(ValId, CuteTileAnnotation)>,
     /// UTF-8 name pool for function identifiers.
-    pub names: UnmanagedString<'id>,
+    pub names: CompactString,
     /// SoA value table: `(AirGpuTy, Uniformity, EffectMask, ValDef)`.
-    pub vals: UnmanagedSoa<'id, ValColumns>,
+    pub vals: Soa<ValColumns>,
     /// SoA node table: `(NodeKind, RangeU32 /* outputs */, EffectMask, Uniformity, NumericPolicy)`.
-    pub nodes: UnmanagedSoa<'id, NodeColumns>,
+    pub nodes: Soa<NodeColumns>,
     /// SoA region table: `(RegionKind, RangeU32 /* params */, RangeU32 /* nodes */, RangeU32 /* results */)`.
-    pub regions: UnmanagedSoa<'id, RegionColumns>,
+    pub regions: Soa<RegionColumns>,
     /// Flat `ValId` pool for region params, region results, node outputs, and structured inputs.
-    pub val_pool: UnmanagedVec<'id, ValId>,
+    pub val_pool: CompactVec<ValId>,
     /// Flat field type pool for tuple types.
-    pub type_pool: UnmanagedVec<'id, AirGpuTy>,
+    pub type_pool: CompactVec<AirGpuTy>,
     /// Flat `NodeId` pool for region node lists.
-    pub node_pool: UnmanagedVec<'id, NodeId>,
+    pub node_pool: CompactVec<NodeId>,
     /// Flat `SwitchArm` pool for [`NodeKind::Switch`].
-    pub switch_arms: UnmanagedVec<'id, SwitchArm>,
+    pub switch_arms: CompactVec<SwitchArm>,
     /// Flat `FusedStage` pool for [`NodeKind::FusedPipeline`].
-    pub fused_stages: UnmanagedVec<'id, FusedStage>,
+    pub fused_stages: CompactVec<FusedStage>,
     /// Compile-time erased Cypress linear async event table (`Signal` / `Wait` edges).
-    pub events: EventArray<'id>,
+    pub events: EventArray,
 }
 
-impl<'id> AirGpuModule<'id> {
+impl AirGpuModule {
     /// Creates an empty zero-allocation RVSDG module.
     #[inline]
     pub const fn new() -> Self {
         Self {
-            funcs: UnmanagedVec::new(),
-            shared_tiles: UnmanagedVec::new(),
-            names: UnmanagedString::new(),
-            vals: UnmanagedSoa::new(),
-            nodes: UnmanagedSoa::new(),
-            regions: UnmanagedSoa::new(),
-            val_pool: UnmanagedVec::new(),
-            type_pool: UnmanagedVec::new(),
-            node_pool: UnmanagedVec::new(),
-            switch_arms: UnmanagedVec::new(),
-            fused_stages: UnmanagedVec::new(),
+            funcs: CompactVec::new(),
+            shared_tiles: CompactVec::new(),
+            names: CompactString::new(),
+            vals: Soa::new(),
+            nodes: Soa::new(),
+            regions: Soa::new(),
+            val_pool: CompactVec::new(),
+            type_pool: CompactVec::new(),
+            node_pool: CompactVec::new(),
+            switch_arms: CompactVec::new(),
+            fused_stages: CompactVec::new(),
             events: EventArray::new(),
         }
     }
@@ -1665,113 +1662,78 @@ impl<'id> AirGpuModule<'id> {
     // ---- Builder mutation helpers ----
 
     /// Interns a function name string and returns its [`RangeU32`].
-    pub fn push_name<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        name: &str,
-    ) -> RangeU32 {
+    pub fn push_name(&mut self, name: &str) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.names.len());
-        self.names.push_str(alloc, name);
+        self.names.push_str(name);
         RangeU32::new(start, usize_to_u32_sat(name.len()))
     }
 
     /// Appends a slice of `ValId`s to [`Self::val_pool`] and returns its range.
-    pub fn push_val_list<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        vals: &[ValId],
-    ) -> RangeU32 {
+    pub fn push_val_list(&mut self, vals: &[ValId]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.val_pool.len());
-        for &v in vals {
-            self.val_pool.push(alloc, v);
-        }
+        self.val_pool.extend_from_slice(vals);
         RangeU32::new(start, usize_to_u32_sat(vals.len()))
     }
 
     /// Appends tuple field types and returns their range.
-    pub fn push_type_list<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        types: &[AirGpuTy],
-    ) -> RangeU32 {
+    pub fn push_type_list(&mut self, types: &[AirGpuTy]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.type_pool.len());
-        self.type_pool.extend_from_slice(alloc, types);
+        self.type_pool.extend_from_slice(types);
         RangeU32::new(start, usize_to_u32_sat(types.len()))
     }
 
     /// Appends a slice of `NodeId`s to [`Self::node_pool`] and returns its range.
-    pub fn push_node_list<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        nodes: &[NodeId],
-    ) -> RangeU32 {
+    pub fn push_node_list(&mut self, nodes: &[NodeId]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.node_pool.len());
-        for &n in nodes {
-            self.node_pool.push(alloc, n);
-        }
+        self.node_pool.extend_from_slice(nodes);
         RangeU32::new(start, usize_to_u32_sat(nodes.len()))
     }
 
     /// Appends switch arms to [`Self::switch_arms`] and returns their range.
-    pub fn push_switch_arms<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        arms: &[SwitchArm],
-    ) -> RangeU32 {
+    pub fn push_switch_arms(&mut self, arms: &[SwitchArm]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.switch_arms.len());
-        for &arm in arms {
-            self.switch_arms.push(alloc, arm);
-        }
+        self.switch_arms.extend_from_slice(arms);
         RangeU32::new(start, usize_to_u32_sat(arms.len()))
     }
 
     /// Appends fused stages to [`Self::fused_stages`] and returns their range.
-    pub fn push_fused_stages<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        stages: &[FusedStage],
-    ) -> RangeU32 {
+    pub fn push_fused_stages(&mut self, stages: &[FusedStage]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.fused_stages.len());
-        for &st in stages {
-            self.fused_stages.push(alloc, st);
-        }
+        self.fused_stages.extend_from_slice(stages);
         RangeU32::new(start, usize_to_u32_sat(stages.len()))
     }
 
     /// Allocates a new region slot with formal parameters `(ty, uniformity, effects)`.
     ///
     /// Nodes and results are sealed via [`Self::seal_region`].
-    pub fn create_region<A: Allocator>(
+    pub fn create_region(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         kind: RegionKind,
         param_specs: &[(AirGpuTy, Uniformity, EffectMask)],
-    ) -> RegionId {
+    ) -> RegionId using alloc: Alloc<'_> {
         let rid = RegionId(usize_to_u32_sat(self.regions.len()));
         let p_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in param_specs.iter().enumerate() {
             let vid = ValId(usize_to_u32_sat(self.vals.len()));
             self.vals.push(
-                alloc,
                 (ty, unif, eff, ValDef::RegionParam { region: rid, index: usize_to_u16_sat(i) }),
             );
-            self.val_pool.push(alloc, vid);
+            self.val_pool.push(vid);
         }
         let params = RangeU32::new(p_start, usize_to_u32_sat(param_specs.len()));
-        self.regions.push(alloc, (kind, params, RangeU32::EMPTY, RangeU32::EMPTY));
+        self.regions.push((kind, params, RangeU32::EMPTY, RangeU32::EMPTY));
         rid
     }
 
     /// Seals `region` with its ordered node list and result values.
-    pub fn seal_region<A: Allocator>(
+    pub fn seal_region(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         region: RegionId,
         nodes: &[NodeId],
         results: &[ValId],
-    ) {
-        let node_range = self.push_node_list(alloc, nodes);
-        let res_range = self.push_val_list(alloc, results);
+    ) using alloc: Alloc<'_> {
+        let node_range = self.push_node_list(nodes);
+        let res_range = self.push_val_list(results);
         if let Some(slot) = self.regions.column_mut::<2>().get_mut(region.index()) {
             *slot = node_range;
         }
@@ -1781,43 +1743,39 @@ impl<'id> AirGpuModule<'id> {
     }
 
     /// Appends an RVSDG node with output port specs `(ty, uniformity, effects)`.
-    pub fn push_node<A: Allocator>(
+    pub fn push_node(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         kind: NodeKind,
         effects: EffectMask,
         uniformity: Uniformity,
         policy: NumericPolicy,
         out_specs: &[(AirGpuTy, Uniformity, EffectMask)],
-    ) -> NodeId {
+    ) -> NodeId using alloc: Alloc<'_> {
         let nid = NodeId(usize_to_u32_sat(self.nodes.len()));
         let out_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in out_specs.iter().enumerate() {
             let vid = ValId(usize_to_u32_sat(self.vals.len()));
             self.vals.push(
-                alloc,
                 (ty, unif, eff, ValDef::NodeOutput { node: nid, output: usize_to_u16_sat(i) }),
             );
-            self.val_pool.push(alloc, vid);
+            self.val_pool.push(vid);
         }
         let outputs = RangeU32::new(out_start, usize_to_u32_sat(out_specs.len()));
-        self.nodes.push(alloc, (kind, outputs, effects, uniformity, policy));
+        self.nodes.push((kind, outputs, effects, uniformity, policy));
         nid
     }
 
     /// Registers a function in [`Self::funcs`] and returns its index.
-    pub fn push_func<A: Allocator>(
+    pub fn push_func(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: &str,
         root_region: RegionId,
         is_gpu_kernel: bool,
         workgroup_size: [u32; 3],
-    ) -> usize {
-        let name_range = self.push_name(alloc, name);
+    ) -> usize using alloc: Alloc<'_> {
+        let name_range = self.push_name(name);
         let idx = self.funcs.len();
         self.funcs.push(
-            alloc,
             AirGpuFunc { name: name_range, root_region, is_gpu_kernel, workgroup_size },
         );
         idx
@@ -1831,25 +1789,23 @@ impl<'id> AirGpuModule<'id> {
 
     /// Declares and signals a fresh linear async [`EventId`] on [`Self::events`].
     #[inline]
-    pub fn signal_event<A: Allocator>(
+    pub fn signal_event(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         producer_node: NodeId,
         proc_kind: ProcKind,
-    ) -> EventId {
-        self.events.push_signal(alloc, producer_node, proc_kind)
+    ) -> EventId using alloc: Alloc<'_> {
+        self.events.push_signal(producer_node, proc_kind)
     }
 
     /// Records a linear async wait on [`Self::events`] making `consumer_node` await `event`.
     #[inline]
-    pub fn wait_event<A: Allocator>(
+    pub fn wait_event(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         event: EventId,
         consumer_node: NodeId,
         proc_kind: ProcKind,
-    ) {
-        self.events.push_wait(alloc, event, consumer_node, proc_kind);
+    ) using alloc: Alloc<'_> {
+        self.events.push_wait(event, consumer_node, proc_kind);
     }
 
     /// Recorded asynchronous signal and wait operations, in insertion order.
@@ -1971,25 +1927,27 @@ impl<'id> AirGpuModule<'id> {
     }
 
     /// Frees every SoA table and side pool owned by this module in `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.funcs.free(alloc);
-        self.shared_tiles.free(alloc);
-        self.names.free(alloc);
-        self.vals.free(alloc);
-        self.nodes.free(alloc);
-        self.regions.free(alloc);
-        self.val_pool.free(alloc);
-        self.type_pool.free(alloc);
-        self.node_pool.free(alloc);
-        self.switch_arms.free(alloc);
-        self.fused_stages.free(alloc);
-        self.events.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.funcs.free();
+        self.shared_tiles.free();
+        self.names.free();
+        self.vals.free();
+        self.nodes.free();
+        self.regions.free();
+        self.val_pool.free();
+        self.type_pool.free();
+        self.node_pool.free();
+        self.switch_arms.free();
+        self.fused_stages.free();
+        self.events.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for AirGpuModule<'id> {
+impl<'a> DropWith<Alloc<'a>> for AirGpuModule {
     #[inline]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }

@@ -10,9 +10,7 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{BrandedAlloc, FixedVec};
+use blaze_own::{Alloc, FixedVec};
 
 use crate::kernel::{
     ArithClaim, ArithProof, DiffEdgeWitness, KernelProof, MAX_DIFF_CHAIN, ProofProducer,
@@ -316,15 +314,14 @@ impl ArithOracle {
     }
 }
 
-impl<'id> ProofProducer<'id> for ArithOracle {
+impl ProofProducer for ArithOracle {
     type Query = ArithQuery;
     type Error = ArithError;
 
-    fn produce<A: Allocator>(
+    fn produce(
         &mut self,
-        _alloc: &BrandedAlloc<'id, A>,
         query: &Self::Query,
-    ) -> Result<KernelProof<'id>, Self::Error> {
+    ) -> Result<KernelProof, Self::Error> using alloc: Alloc<'_> {
         let proof = match *query {
             ArithQuery::InBounds { idx_var, len_var } => self.prove_in_bounds(idx_var, len_var)?,
             ArithQuery::DisjointSlices { a_base_var, a_len_var, b_base_var, b_len_var } => {

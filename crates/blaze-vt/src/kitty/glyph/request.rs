@@ -1,10 +1,10 @@
 //! The glyph protocol request (ghostty's apc/glyph/request.zig): the APC body after `25a1;`
 //! buffered, then classified by its verb. Options are read when asked for, as ghostty does.
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use super::glyf::{Entry, GlyfError, Outline};
-use crate::kitty::num;
+use crate::kitty::{Payload, num};
 
 /// The most bytes a decoded `glyf` payload may have (`max_payload_size`, the spec's 64 KiB).
 pub const MAX_PAYLOAD_SIZE: usize = 64 * 1024;
@@ -21,13 +21,13 @@ pub enum RequestError {
 /// The bytes of one request, buffered up to a cap (`CommandParser`).
 #[derive(Debug)]
 pub struct Parser<'a> {
-    data: AVec<'a, u8>,
+    data: Payload<'a>,
     max_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(max_bytes: usize, alloc: Alloc<'a>) -> Parser<'a> {
-        Parser { data: AVec::new_in(alloc), max_bytes }
+        Parser { data: Payload::new(alloc), max_bytes }
     }
 
     /// One byte (`feed`): refused once `max_bytes` are held.
@@ -35,7 +35,7 @@ impl<'a> Parser<'a> {
         if self.data.len() >= self.max_bytes {
             return Err(RequestError::OutOfMemory);
         }
-        self.data.try_push(byte).map_err(|_| RequestError::OutOfMemory)
+        self.data.try_extend_from_slice(&[byte]).map_err(|_| RequestError::OutOfMemory)
     }
 
     /// Many bytes (`feedSlice`): refused whole if they would pass `max_bytes`.
@@ -49,7 +49,7 @@ impl<'a> Parser<'a> {
     /// The request (`complete`). A bare one-byte verb such as `s` reads as `s;`.
     pub fn complete(mut self) -> Result<Request<'a>, RequestError> {
         if self.data.len() == 1 {
-            self.data.try_push(b';').map_err(|_| RequestError::OutOfMemory)?;
+            self.data.try_extend_from_slice(&[b';']).map_err(|_| RequestError::OutOfMemory)?;
         }
         Request::parse(self.data)
     }
@@ -70,7 +70,7 @@ pub enum Request<'a> {
 
 impl<'a> Request<'a> {
     /// `Request.parse`.
-    fn parse(raw: AVec<'a, u8>) -> Result<Request<'a>, RequestError> {
+    fn parse(raw: Payload<'a>) -> Result<Request<'a>, RequestError> {
         if raw.len() < 2 || raw[1] != b';' {
             return Err(RequestError::InvalidFormat);
         }
@@ -87,7 +87,7 @@ impl<'a> Request<'a> {
 /// `q;...`.
 #[derive(Debug)]
 pub struct Query<'a> {
-    raw: AVec<'a, u8>,
+    raw: Payload<'a>,
 }
 
 impl Query<'_> {
@@ -100,7 +100,7 @@ impl Query<'_> {
 /// `c;...`.
 #[derive(Debug)]
 pub struct Clear<'a> {
-    raw: AVec<'a, u8>,
+    raw: Payload<'a>,
 }
 
 impl Clear<'_> {
@@ -118,7 +118,7 @@ impl Clear<'_> {
 /// `r;options;payload`: the payload follows the last `;`.
 #[derive(Debug)]
 pub struct Register<'a> {
-    raw: AVec<'a, u8>,
+    raw: Payload<'a>,
     payload_idx: usize,
 }
 
@@ -213,7 +213,7 @@ pub enum PayloadError {
 
 impl<'a> Register<'a> {
     /// `Register.init`: `r;`, then at least one more `;`.
-    fn new(raw: AVec<'a, u8>) -> Option<Register<'a>> {
+    fn new(raw: Payload<'a>) -> Option<Register<'a>> {
         if raw.len() < 2 || raw[0] != b'r' || raw[1] != b';' {
             return None;
         }
@@ -361,13 +361,12 @@ impl<'a> Register<'a> {
         if size > MAX_PAYLOAD_SIZE {
             return Err(PayloadError::PayloadTooLarge);
         }
-        let mut data: AVec<'o, u8> = AVec::new_in(alloc);
-        data.try_reserve(size).map_err(|_| PayloadError::OutOfMemory)?;
-        for _ in 0..size {
-            data.try_push(0).map_err(|_| PayloadError::OutOfMemory)?;
+        let mut data = Payload::new(alloc);
+        with alloc = alloc {
+            data.storage.bytes.try_resize(size, 0).map_err(|_| PayloadError::OutOfMemory)?;
         }
         let n = blaze_base64::STANDARD
-            .decode_into(payload, &mut data)
+            .decode_into(payload, data.storage.bytes.as_mut_slice())
             .map_err(|_| PayloadError::MalformedPayload)?;
         let entry = Entry::new(&data[..n]).map_err(|_| PayloadError::MalformedPayload)?;
         entry.decode(alloc).map_err(|e| match e {

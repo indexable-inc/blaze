@@ -4,6 +4,7 @@
 //! carries its rule and arguments as data; the words are chosen here and nowhere else.
 
 use blaze_own::AString;
+use blaze_text::{Put, Writes};
 
 use crate::Severity;
 
@@ -785,6 +786,11 @@ pub const HELPS: &[HelpWording] = &[
 
 /// The words of help `kind` filled from `args` into `out`.
 pub fn help_words(out: &mut AString<'_>, kind: HelpKind, args: &[&str]) -> Result<(), WordsError> {
+    help_words_into(out, kind, args)
+}
+
+/// [`help_words`] for a caller-supplied text sink.
+pub(crate) fn help_words_into(out: &mut impl Put, kind: HelpKind, args: &[&str]) -> Result<(), WordsError> {
     let Some(w) = HELPS.iter().find(|w| w.kind == kind) else {
         return Err(WordsError::Arguments { name: "help", given: args.len(), takes: 0 });
     };
@@ -833,6 +839,17 @@ pub fn say(
     headline: &mut AString<'_>,
     label: &mut AString<'_>,
 ) -> Result<&'static str, WordsError> {
+    say_into(area, number, args, headline, label)
+}
+
+/// [`say`] for a caller-supplied text sink.
+pub fn say_into(
+    area: Area,
+    number: u16,
+    args: &[&str],
+    headline: &mut impl Put,
+    label: &mut impl Put,
+) -> Result<&'static str, WordsError> {
     let wording = wording(area, number).ok_or(WordsError::NoWording { area, number })?;
     if args.len() != usize::from(wording.args) {
         return Err(WordsError::Arguments { name: wording.name, given: args.len(), takes: wording.args });
@@ -844,10 +861,10 @@ pub fn say(
 
 /// `template` with each `{n}` the `n`th of `args` as words and each `{code:n}` as code (set
 /// in backticks, which the frame draws as code); any other `{` is itself.
-pub fn fill(out: &mut AString<'_>, template: &str, args: &[&str]) {
+pub fn fill(out: &mut impl Put, template: &str, args: &[&str]) {
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
+        out.str(&rest[..open]);
         let after = &rest[open + 1..];
         let (code, body) = match after.strip_prefix("code:") {
             Some(body) => (true, body),
@@ -857,21 +874,21 @@ pub fn fill(out: &mut AString<'_>, template: &str, args: &[&str]) {
         match (digit, body.as_bytes().get(1)) {
             (Some(&digit), Some(b'}')) if usize::from(digit - b'0') < args.len() => {
                 if code {
-                    out.push('`');
+                    out.char('`');
                 }
-                out.push_str(args[usize::from(digit - b'0')]);
+                out.str(args[usize::from(digit - b'0')]);
                 if code {
-                    out.push('`');
+                    out.char('`');
                 }
                 rest = &body[2..];
             }
             _ => {
-                out.push('{');
+                out.char('{');
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
+    out.str(rest);
 }
 
 /// [`fill`] over typed arguments into any writer: a [`Arg::Count`] is drawn in decimal, a
