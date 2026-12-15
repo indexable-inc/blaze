@@ -3,7 +3,8 @@
 
 use core::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -13,10 +14,9 @@ use std::time::{Duration, Instant};
 use blaze_sys::posix::io::OpenFlags;
 use bstd::out::{Out, OutSink, Stream};
 use bstd::term::{Size, Tty};
-use bstd::workers::{Limits, Workers, WorkersSetup};
 
 use super::protocol::{ClientMsg, DaemonStatus, Frame, OutputStream, ProtocolError, ServerMsg, handshake};
-use super::watch::{DirtySnapshot, DirtyWatchSet, OsWatcher};
+use super::watch::{Coverage, DirtyWatchSet, OsWatcher};
 use super::{Endpoint, REFUSED, Request, client, eligible, invalid, owned, receive, secure_socket, send, verify_dir, verify_peer};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -105,11 +105,11 @@ impl Bound<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct DiagnosticFailed;
+pub(super) struct DiagnosticFailed;
 
 impl bstd::error::Why for DiagnosticFailed {
     fn id(self) -> &'static str {
-        "blazed-cleanup: stderr closed during socket cleanup, stale recovery runs at next bind"
+        "blazed: stderr closed while reporting a transport failure, preserve the command status"
     }
 }
 
@@ -124,32 +124,31 @@ impl Drop for Bound<'_> {
     }
 }
 
-/// Disposable worker cells and a pinned store directory. The command owns
+/// A pinned store directory and disposable watch coverage. The command owns
 /// its CAS snapshot and GC lease. Neither borrowed UnitGraph views nor
 /// unchecked filesystem answers may escape that lifetime.
 struct DaemonWarmState {
     store: File,
-    workers: Option<Workers>,
-    dirty: DirtyWatchSet,
-    watcher: OsWatcher,
+    coverage: Arc<Mutex<Coverage>>,
     started: Instant,
     requests: u64,
     idle: Duration,
 }
 
 impl DaemonWarmState {
-    fn new(endpoint: &Endpoint, idle: Duration) -> io::Result<Self> {
+    fn new(os: &'static bstd::entry::Os, endpoint: &Endpoint, idle: Duration) -> io::Result<Self> {
         let flags = OpenFlags::DIRECTORY.with(OpenFlags::NO_FOLLOW);
         let store = OpenOptions::new().read(true)
             .custom_flags(i32::try_from(flags.bits()).map_err(io::Error::other)?)
             .open(&endpoint.store)?;
         Ok(Self {
-            store, workers: None, dirty: DirtyWatchSet::default(), watcher: OsWatcher::new(),
+            store,
+            coverage: Arc::new(Mutex::new(Coverage { dirty: DirtyWatchSet::default(), watcher: OsWatcher::new(os) })),
             started: Instant::now(), requests: 0, idle,
         })
     }
 
-    fn prepare(&mut self, endpoint: &Endpoint, cwd: &Path, argv: &[String]) -> io::Result<(PathBuf, Workers)> {
+    fn prepare(&self, endpoint: &Endpoint, cwd: &Path, argv: &[String]) -> io::Result<PathBuf> {
         if !eligible(argv) || argv.iter().any(|arg| arg.contains('\0')) || !cwd.is_absolute()
             || identity(&self.store.metadata()?) != identity(&endpoint.store.symlink_metadata()?)
         {
@@ -159,29 +158,16 @@ impl DaemonWarmState {
         if !cwd.metadata()?.is_dir() {
             return Err(io::Error::other(Refused));
         }
-        // Consume only the previous generation. Events during registration
-        // or execution belong to the next request, even on command failure.
-        self.watcher.poll_root(&mut self.dirty, &cwd);
-        match self.dirty.take_dirty(&cwd) {
-            DirtySnapshot::Clean { .. } => {}
-            DirtySnapshot::Dirty { .. } | DirtySnapshot::FullRescan { .. } => self.workers = None,
-        }
-        if let Err(error) = self.watcher.register(&mut self.dirty, &cwd) {
-            writeln!(io::stderr().lock(), "blazed: {}: {error}, verifying without watch hints", cwd.display())?;
-        }
-        if let Some(workers) = &self.workers {
-            return Ok((cwd, workers.clone()));
-        }
-        let workers = Workers::bare(WorkersSetup { limits: Limits::BARE, seed: None, models: 0 })
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        self.workers = Some(workers.clone());
-        Ok((cwd, workers))
+        Ok(cwd)
     }
 
-    fn status(&self, endpoint: &Endpoint) -> DaemonStatus {
-        let (watched_roots, dirty_paths, full_rescan_roots) = self.dirty.counts();
+    fn status(&self, endpoint: &Endpoint) -> io::Result<DaemonStatus> {
+        let mut coverage = self.coverage.lock().map_err(|_| io::Error::other("blazed watch poisoned"))?;
+        let Coverage { watcher, dirty } = &mut *coverage;
+        watcher.poll(dirty);
+        let (watched_roots, dirty_paths, full_rescan_roots) = dirty.counts();
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        DaemonStatus {
+        Ok(DaemonStatus {
             pid: std::process::id(),
             build_id: endpoint.build_id.clone(),
             store_id: endpoint.store_id.clone(),
@@ -189,7 +175,7 @@ impl DaemonWarmState {
             requests_served: self.requests,
             watched_roots, dirty_paths, full_rescan_roots,
             idle_timeout_ms: millis(self.idle),
-        }
+        })
     }
 }
 
@@ -226,8 +212,14 @@ impl Output {
         } else {
             Tty::NotTerminal
         };
-        let sink = |stream, channel| Out::with_sink_in(stream, tty, Sink(self.clone(), channel), heap.shared());
-        (sink(Stream::Out, OutputStream::Stdout), sink(Stream::Err, OutputStream::Stderr))
+        let sink = |stream, channel, terminal| {
+            let mode = if terminal { tty } else { Tty::NotTerminal };
+            Out::with_sink_in(stream, mode, Sink(self.clone(), channel), heap.shared())
+        };
+        (
+            sink(Stream::Out, OutputStream::Stdout, io::stdout().is_terminal()),
+            sink(Stream::Err, OutputStream::Stderr, io::stderr().is_terminal()),
+        )
     }
 }
 
@@ -250,30 +242,33 @@ fn handle(
     socket: &mut UnixStream,
     endpoint: &Endpoint,
     state: &mut DaemonWarmState,
-    run: &mut impl FnMut(&Request, &Output) -> io::Result<i32>,
+    run: &mut impl FnMut(Request, &Output, [OwnedFd; 3]) -> io::Result<i32>,
 ) -> io::Result<bool> {
     verify_peer(socket)?;
     let reply = handshake(&request(socket)?, &endpoint.build_id, &endpoint.store_id, std::process::id()).map_err(invalid)?;
     let accepted = matches!(reply, ServerMsg::HelloAck { .. });
     send(socket, &Frame::Server(reply))?;
     let msg = request(socket)?;
-    // Explicit start can retire an incompatible instance. A rejection
+    // A client can retire an incompatible instance. A rejection
     // never grants permission to run a command or inspect its state.
     if !accepted && msg != ClientMsg::Shutdown {
         return Err(invalid(ProtocolError::HandshakeMismatch));
     }
     let reply = match msg {
         ClientMsg::Shutdown => return Ok(true),
-        ClientMsg::Status => {
-            state.watcher.poll(&mut state.dirty);
-            ServerMsg::StatusReply(state.status(endpoint))
-        }
+        ClientMsg::Status => ServerMsg::StatusReply(state.status(endpoint)?),
         ClientMsg::RunRequest { cwd, argv, env_subset, tty_cols, color } => {
+            // Drain the commit marker even on refusal. Closing with unread
+            // rights can reset the stream before the client sees REFUSED.
+            socket.set_read_timeout(Some(TIMEOUT))?;
+            let descriptors = super::protocol::receive_stdio(socket)?;
             let output = Output(Arc::new(Mutex::new(Some(socket.try_clone()?))));
-            let result = state.prepare(endpoint, Path::new(&cwd), &argv).and_then(|(cwd, workers)| {
-                let input = Request { cwd, argv, env_subset, tty_cols, color, workers };
-                run(&input, &output)
-            });
+            let result = state.prepare(endpoint, Path::new(&cwd), &argv)
+                .map_err(|_| io::Error::other(Refused))
+                .and_then(|cwd| {
+                    let coverage = state.coverage.clone();
+                    run(Request { cwd, argv, env_subset, tty_cols, color, coverage }, &output, descriptors)
+                });
             output.finish()?;
             match result {
                 Ok(code) => {
@@ -293,16 +288,16 @@ fn handle(
 }
 
 pub(super) fn serve(
+    os: &'static bstd::entry::Os,
     endpoint: &Endpoint,
     idle: Duration,
-    mut run: impl FnMut(&Request, &Output) -> io::Result<i32>,
+    mut run: impl FnMut(Request, &Output, [OwnedFd; 3]) -> io::Result<i32>,
 ) -> io::Result<()> {
-    let mut state = DaemonWarmState::new(endpoint, idle)?;
+    let mut state = DaemonWarmState::new(os, endpoint, idle)?;
     let mut bound = Bound::bind(endpoint)?;
     let cancel = bstd::procs::CancelToken::active();
     let mut last = Instant::now();
     while !cancel.is_cancelled() && last.elapsed() < idle {
-        state.watcher.poll(&mut state.dirty);
         match bound.listener.accept() {
             Ok((mut socket, _)) => {
                 socket.set_nonblocking(false)?;

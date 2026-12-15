@@ -7,6 +7,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 mod watch;
+pub(crate) use watch::Shipped;
 
 use std::fs::{self, DirBuilder, Metadata};
 use std::io::{self, Read, Write};
@@ -20,7 +21,7 @@ use bstd::boot::{DAEMONIZED_MARKER_VALUE, DEFAULT_DAEMONIZED_MARKER_ENV as RESID
 use bstd::entry::{Error, Status};
 use bstd::out::Out;
 use bstd::{Cx, Io};
-use protocol::{Frame, FrameDecoder, ProtocolError, encode_frame};
+use protocol::{Frame, Decoder, ProtocolError, encode_frame};
 
 const REFUSED: &str = "blazed: incompatible request context, execute locally";
 
@@ -42,9 +43,9 @@ fn current_exe_build_id(version: &str) -> io::Result<String> {
     let file = fs::metadata(std::env::current_exe()?)?;
     let mut hash = blaze_blake3::Hasher::new_derive_key("blazed executable v1");
     hash.update(version.as_bytes());
-    if let Some(id) = bstd::host::build_id_self() {
-        hash.update(id.as_bytes());
-    }
+    let id = bstd::host::build_id_self().ok_or_else(|| io::Error::other("missing mapped executable build ID"))?;
+    hash.update(id.as_bytes());
+    hash.update(&protocol::PROTOCOL_VERSION.to_le_bytes());
     hash.update(&file.dev().to_le_bytes()).update(&file.ino().to_le_bytes())
         .update(&file.len().to_le_bytes()).update(&file.ctime().to_le_bytes())
         .update(&file.ctime_nsec().to_le_bytes());
@@ -181,7 +182,7 @@ fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
 
 fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
     let start = Instant::now();
-    let mut decoder = FrameDecoder::default();
+    let mut decoder = Decoder::default();
     let mut buffer = [0; 8192];
     loop {
         let budget = timeout.saturating_sub(start.elapsed());
@@ -200,22 +201,26 @@ fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
     }
 }
 
-// Guest programs, raw terminal owners, stdin consumers and process-exiting
-// helpers stay on the direct path. Check both sides of the wire.
+// The command parser owns everything after the guest separator.
 fn eligible(argv: &[String]) -> bool {
-    matches!(argv.first().map(String::as_str), Some("check" | "build" | "explain" | "version" | "--version" | "-V" | "help" | "--help" | "-h"))
-        && !argv.iter().any(|s| {
+    matches!(argv.first().map(String::as_str), Some("check" | "build" | "run" | "test"))
+        && !argv.iter().take_while(|word| word.as_str() != "--").any(|s| {
             let flag = s.split_once('=').map_or(s.as_str(), |(name, _)| name);
-            s.trim_start().starts_with('{') || matches!(flag,
-                "-" | "@-" | "--live" | "--hot" | "--watch" | "--interactive" | "--stats" |
-                "--fix" | "--grant" | "--grants" | "--jit" | "--api")
+            s.trim_start().starts_with('{') || flag.starts_with("--internal") || flag.starts_with("--__")
+                || matches!(flag,
+                    "--no-daemon" | "--help" | "-h" | "--version" | "-V" | "--open" |
+                    "-" | "@-" | "--live" | "--hot" | "--watch" | "--interactive" | "--stats" |
+                    "--fix" | "--grant" | "--grants" | "--jit" | "--api")
         })
 }
 
-// Keep secrets off the wire. Only overlay shell-local presentation and
-// directory variables. All other inputs must agree with the resident process
+// Keep secrets off the wire. Only overlay shell-local presentation,
+// directory and transport variables. Other inputs must agree with the resident process
 // (including values a proc macro or native library may read directly).
-const OVERLAY: &[&str] = &["PWD", "OLDPWD", "_", "COLUMNS", "LINES", "TERM", "NO_COLOR", "CLICOLOR_FORCE", "BLAZE_DAEMON"];
+const OVERLAY: &[&str] = &[
+    "PWD", "OLDPWD", "_", "COLUMNS", "LINES", "TERM", "NO_COLOR", "CLICOLOR_FORCE",
+    "BLAZE_DAEMON", "BLAZE_NO_DAEMON",
+];
 const ENV_ID: &str = "BLZD_ENV_DIGEST";
 
 // Hash and materialize the fixed entries from the same snapshot. A second
@@ -234,7 +239,7 @@ fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::
             continue;
         }
         left = left.checked_sub(key.len()).and_then(|n| n.checked_sub(value.len()))
-            .ok_or_else(|| invalid(ProtocolError::FrameTooLarge))?;
+            .ok_or_else(|| invalid(ProtocolError::OversizedFrame))?;
         let key = key.into_string().map_err(|_| io::Error::other("non-UTF8 environment key"))?;
         // Vars::given holds text only. Refuse before submission if it cannot
         // reproduce the native world's byte-valued get_os lookups.
@@ -281,7 +286,7 @@ struct Request {
     env_subset: Vec<(String, String)>,
     tty_cols: Option<u16>,
     color: bool,
-    workers: bstd::workers::Workers,
+    coverage: std::sync::Arc<std::sync::Mutex<watch::Coverage>>,
 }
 
 enum ClientDispatch {
@@ -294,20 +299,20 @@ enum ClientDispatch {
 pub(super) fn dispatch(
     os: &'static bstd::entry::Os,
     io: &Io,
+    args: &bstd::args::Args,
     heap: bstd::mem::Heap,
     version: &str,
-    run: impl Fn(&Cx, Io, bstd::mem::Heap, (&Out, &Out)) -> Result<Status, Error>,
+    run: impl Fn(&Cx, Io, bstd::args::Args, bstd::mem::Heap, (&Out, &Out)) -> Result<Status, Error>,
 ) -> Result<Option<Status>, Error> {
-    let args = io.need_args()?;
     if args.get(1) != Some("daemon") {
-        return match client::try_run_via_daemon(&args, version)? {
+        return match client::try_run_via_daemon(args, version)? {
             ClientDispatch::Direct => Ok(None),
             ClientDispatch::Exit(code) => Ok(Some(Status(u8::try_from(code)?))),
         };
     }
-    client::control(&args, version, |endpoint, idle| {
+    client::control(args, version, |endpoint, idle| {
         let host = io.need_host().map_err(io::Error::other)?;
-        server::serve(endpoint, idle, |request, output| {
+        server::serve(os, endpoint, idle, |request, output, descriptors| protocol::with_stdio(descriptors, || {
             let argv = core::iter::once("blaze".to_owned()).chain(request.argv.iter().cloned()).collect();
             let world = bstd::io::NativeWorld {
                 root: &request.cwd,
@@ -321,19 +326,25 @@ pub(super) fn dispatch(
                 above: u8::MAX,
                 limits: io.limits(),
             };
-            let child = Io::native_in_on_heap(os, world, request.workers.clone(), heap)
-                .map_err(io::Error::other)?;
+            let child = Io::native_in_heap(os, world, heap)
+                .map_err(|_| io::Error::other(server::Refused))?;
             let cx = child.cx(bstd::entry::MAIN_BUDGET, bstd::entry::MAIN_SCRATCH)
-                .map_err(|e| io::Error::other(format!("blazed request context: {e:?}")))?;
-            let (out, err) = output.sinks(request, heap);
-            let result = run(&cx, child, heap, (&out, &err));
+                .map_err(|_| io::Error::other(server::Refused))?;
+            let (out, err) = output.sinks(&request, heap);
+            let args = child.need_args().map_err(|_| io::Error::other(server::Refused))?;
+            // The sandbox resolves relative checkout names with realpath.
+            // Only the serialized command may own the process cwd. On unwind
+            // serve discards the entire daemon before accepting another client.
+            std::env::set_current_dir(&request.cwd).map_err(|_| io::Error::other(server::Refused))?;
+            let result = watch::in_request(request, || run(&cx, child, args, heap, (&out, &err)));
+            std::env::set_current_dir("/").expect("blazed cannot release request cwd");
             out.flush(&cx).map_err(io::Error::other)?;
             if let Err(error) = &result {
                 err.write_all(&cx, format!("error: {error}\n").as_bytes()).map_err(io::Error::other)?;
             }
             err.flush(&cx).map_err(io::Error::other)?;
             Ok(i32::from(result.unwrap_or(Status::FAILED).0))
-        })
+        }))
     })?;
     Ok(Some(Status::OK))
 }

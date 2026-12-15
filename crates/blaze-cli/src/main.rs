@@ -144,7 +144,21 @@ mod journal_sweep;
 // The journal's checkpoint: a certificate's places, so a no-op replays only what came since (D150).
 mod journal_checkpoint;
 // The checkout's journal helper: a command's ask (journal_ask.rs), wire (journal_wire.rs), and helper (journal_helper.rs).
-mod journal_ask;
+#[path = "journal_ask.rs"]
+mod journal_driver;
+mod journal_ask {
+    pub(crate) use crate::journal_driver::{HelperStart, Me, ReadFail, ReplayPolicy, SMALL_CHECKOUT_LEAVES, SocketFits, read_frame};
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    pub(crate) use crate::daemon::Shipped;
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
+    pub(crate) use crate::journal_driver::Shipped;
+}
 mod journal_helper;
 mod journal_wire;
 mod graph;
@@ -566,19 +580,20 @@ pub(crate) fn check_cancelled() -> Result<(), CliError> {
 /// cancellation across all commands (`check`, `build`, `run`, `test`, `warm-toolchain`, `gc`,
 /// `store`, `ci`, `prof`, `codemod`).
 pub(crate) fn interrupted_by(error: &CliError) -> Option<bstd::procs::By> {
-    match error {
-        CliError::Interrupted(by) => Some(*by),
-        CliError::EngineCheck(engine_check::EngineCheckError::Stopped { by, .. }) => Some(*by),
-        CliError::Test(err) => match err.as_ref() {
-            test_drive::DriveError::Interrupted { by, .. } => Some(*by),
-            _ => None,
-        },
-        CliError::Export(err) => match err.as_ref() {
-            build::ExportCliError::Interrupted(by) => Some(*by),
-            _ => None,
-        },
-        _ => None,
+    if let CliError::Interrupted(by) | CliError::EngineCheck(engine_check::EngineCheckError::Stopped { by, .. }) = error {
+        return Some(*by);
     }
+    if let CliError::Test(err) = error {
+        if let test_drive::DriveError::Interrupted { by, .. } = err.as_ref() {
+            return Some(*by);
+        }
+    }
+    if let CliError::Export(err) = error {
+        if let build::ExportCliError::Interrupted(by) = err.as_ref() {
+            return Some(*by);
+        }
+    }
+    None
 }
 
 impl core::error::Error for CliError {}
@@ -863,10 +878,9 @@ impl<'a> Flags<'a> {
     }
 
     pub(crate) fn validate_offline_origin(&self) -> Result<(), CliError> {
-        if self.offline
-            && let Some((scheme, _)) = self.origin.and_then(|raw| raw.split_once("://"))
-            && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        {
+        if self.offline && self.origin.and_then(|raw| raw.split_once("://")).is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
             return Err(CliError::Usage("--offline requires a local folder for --origin"));
         }
         Ok(())
@@ -1144,9 +1158,7 @@ pub(crate) fn parse_flags_in<'a>(
         let Some(policy) = crate::code_pool::FailurePolicy::parse(raw_policy) else {
             return Err(CliError::Usage("invalid `--on-failure` policy (valid: `keep-going`, `fail-fast`)"));
         };
-        if let Some(ff) = flags.test_fail_fast
-            && crate::code_pool::FailurePolicy::from_test_fail_fast(ff) != policy
-        {
+        if flags.test_fail_fast.is_some_and(|ff| crate::code_pool::FailurePolicy::from_test_fail_fast(ff) != policy) {
             return Err(CliError::Usage(
                 "conflicting `--on-failure` and `--fail-fast`/`--no-fail-fast` flags",
             ));
@@ -1463,7 +1475,7 @@ fn color_choice(word: &str) -> Option<Choice> {
         "auto" => Some(Choice::Auto),
         "always" => Some(Choice::Always),
         "never" => Some(Choice::Never),
-        _ => None,
+        _invalid => None,
     }
 }
 
@@ -1707,30 +1719,47 @@ impl bstd::error::Why for Ignore {
     }
 }
 
+// Transport options never reach the command parser or consume guest arguments.
+fn transport_args(args: Args, alloc: blaze_own::SharedAlloc<'static>) -> (Args, bool) {
+    if !args.each().skip(1).take_while(|word| *word != "--").any(|word| word == "--no-daemon") {
+        return (args, false);
+    }
+    let mut words = Vec::with_capacity_in(args.len(), alloc);
+    let mut guest = false;
+    for (index, word) in args.each().enumerate() {
+        if index != 0 && !guest && word == "--no-daemon" {
+            continue;
+        }
+        guest |= index != 0 && word == "--";
+        words.push(word);
+    }
+    (Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), alloc)), true)
+}
+
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
 fn run(_os: &'static bstd::entry::Os, cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     // ONE unified DRY `CommandInterrupt` installed at command entry across ALL `blaze` commands
     // (Rule 30). Restores all signal dispositions and closes its self-pipe on drop.
     let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
+    let (args, _local) = transport_args(io.need_args()?, heap.shared());
     #[cfg(any(
         target_os = "macos",
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
-    if !cx.is_simulated()
-        && let Some(status) = daemon::dispatch(_os, &io, heap, BLAZE_VERSION, run_command)?
-    {
-        return Ok(status);
+    if !cx.is_simulated() && (!_local || args.get(1) == Some("daemon")) {
+        if let Some(status) = daemon::dispatch(_os, &io, &args, heap, BLAZE_VERSION, run_command)? {
+            return Ok(status);
+        }
     }
     let out = io.need_out()?;
     let err = io.need_err()?;
-    run_command(cx, io, heap, (&out, &err))
+    run_command(cx, io, args, heap, (&out, &err))
 }
 
-fn run_command(cx: &Cx, io: Io, heap: bstd::mem::Heap, (out, err): (&Out, &Out)) -> Result<Status, Error> {
+fn run_command(cx: &Cx, io: Io, args: Args, heap: bstd::mem::Heap, (out, err): (&Out, &Out)) -> Result<Status, Error> {
     let heap = heap.root();
     let clock = io.need_clock()?;
     let mut phases = Phases::new(clock.clone());
-    let args = io.need_args()?;
     let fs = io.need_fs()?;
     let env = io.env();
     let net = io.net();
@@ -2009,7 +2038,7 @@ fn command(
             print_blaze_version(cx, out)?;
             return Ok(Status::OK);
         }
-        _ => {}
+        _command => {}
     }
     if let Some(renamed) = blaze_cli_spec::blaze_app::BLAZE_APP.renamed.iter().find(|r| r.old == sub) {
         return Err(CliError::NoSuchCommand { command: renamed.old, instead: renamed.message });
@@ -2181,7 +2210,7 @@ fn command(
         "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
         "os" => env_cmd::run_os(cx, args, fs, env, out, heap),
         "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
-        _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
+        _unknown => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
             name: sub,
             suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
         })),
@@ -2260,7 +2289,7 @@ fn expand_json_spec_args(
                 return Ok(JsonSpecExpansion::ReportedError);
             }
         },
-        _ => return Ok(JsonSpecExpansion::Passthrough),
+        _other => return Ok(JsonSpecExpansion::Passthrough),
     };
     let mut slices: Vec<&str, &Frame> = Vec::with_capacity_in(argv_owned.len(), cx.frame());
     for word in argv_owned.iter() {
@@ -2286,14 +2315,14 @@ fn emit_json_spec_fix_box(
         }
         "test" => r#"blaze test '{"packages":["blaze-api"],"filter":"dst"}'"#,
         "run" => r#"blaze run '{"packages":["demo"],"bin":"app","args":["--help"]}'"#,
-        _ => r#"blaze check '{"packages":["blaze-api"]}'"#,
+        _other => r#"blaze check '{"packages":["blaze-api"]}'"#,
     };
     let example_repl = match sub {
         "build" => {
             r#"blaze eval 'crates.rdeps("blaze-flow").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'"#
         }
         "test" => r#"blaze eval 'crates.named("blaze-*").test(.{ filter: "dst" })'"#,
-        _ => r#"blaze eval 'crates.named("blaze-*").check()'"#,
+        _other => r#"blaze eval 'crates.named("blaze-*").check()'"#,
     };
 
     let caps = diagnostic_caps(env, err, Choice::Auto)?;
@@ -2349,10 +2378,7 @@ fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> Vec<&'a str, &'
             return out;
         }
         if matches!(arg, "-p" | "--package") {
-            if let Some(val) = iter.next()
-                && !val.is_empty()
-                && !val.starts_with('-')
-            {
+            if let Some(val) = iter.next().filter(|val| !val.is_empty()).filter(|val| !val.starts_with('-')) {
                 out.push(val);
             }
         } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
@@ -2740,31 +2766,20 @@ fn parse_json_diagnostics<'a>(
                 "error" => DiagnosticSeverity::Error,
                 "warning" | "advice" => DiagnosticSeverity::Warning,
                 "help" => DiagnosticSeverity::Help,
-                _ => DiagnosticSeverity::Note,
+                _other => DiagnosticSeverity::Note,
             };
-            let code = match map.get("code") {
-                Some(Value::Text(s)) if !s.is_empty() => Some(blaze_own::String::from_str_in(s.as_str(), alloc)),
-                _ => None,
+            let text_field = |key: &str| {
+                map.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+                    .map(|s| blaze_own::String::from_str_in(s, alloc))
             };
-            let file = match map.get("path") {
-                Some(Value::Text(s)) if !s.is_empty() => Some(blaze_own::String::from_str_in(s.as_str(), alloc)),
-                _ => None,
-            };
-            let line_no = match map.get("line") {
-                Some(Value::Int(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
-                _ => None,
-            };
-            let col_no = match map.get("col") {
-                Some(Value::Int(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
-                _ => None,
-            };
+            let position = |key: &str| map.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
             diags.push(Diagnostic {
                 severity,
                 message: blaze_own::String::from_str_in(msg.as_str(), alloc),
-                code,
-                file,
-                line: line_no,
-                column: col_no,
+                code: text_field("code"),
+                file: text_field("path"),
+                line: position("line"),
+                column: position("col"),
             });
         } else if let Some(Value::Text(note)) = map.get("note") {
             diags.push(Diagnostic {
@@ -2931,7 +2946,7 @@ fn rpc_command(
             }
         },
         [json] => *json,
-        _ => {
+        [_, _, ..] => {
             return emit_rpc_error(
                 cx,
                 out,
@@ -3672,7 +3687,7 @@ mod tests {
                 put(files, "src/lib.rs", text)?;
             }
             6 => put(files, "src/lib.rs", format!("mod x;\npub use x::{name};\n"))?,
-            _ => {}
+            7.. => {}
         }
         Ok(())
     }
@@ -4992,7 +5007,7 @@ mod tests {
                 assert!(parsed.release);
                 assert_eq!(parsed.packages, vec!["blaze-api", "blaze-repl"]);
             }
-            _ => panic!("expected Expanded for valid BuildSpec JSON"),
+            JsonSpecExpansion::Passthrough | JsonSpecExpansion::ReportedError => panic!("expected Expanded for valid BuildSpec JSON"),
         }
 
         let standalone_full_json = make_args(&[
@@ -5015,7 +5030,7 @@ mod tests {
                 assert_eq!(parsed.lto_mode, Some(blaze_api::LtoMode::Full));
                 assert!(parsed.release);
             }
-            _ => panic!("expected Expanded for valid standalone full BuildSpec JSON"),
+            JsonSpecExpansion::Passthrough | JsonSpecExpansion::ReportedError => panic!("expected Expanded for valid standalone full BuildSpec JSON"),
         }
 
         let bad_args = make_args(&["blaze", "build", r#"{"emit":"lazy","bogus":1}"#]);

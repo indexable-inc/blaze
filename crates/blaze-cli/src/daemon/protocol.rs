@@ -1,16 +1,150 @@
-//! BLZD v1. The little-endian u32 body length includes the tag. Strings and
+//! BLZD v2. The little-endian u32 body length includes the tag. Strings and
 //! lists have u32 lengths, raw stream bytes occupy the remainder of a frame.
 //! A decoding error terminates the connection. Never scan ahead for magic.
 
 use core::fmt;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 
-pub(super) const PROTOCOL_VERSION: u16 = 1;
+use blaze_sys::Fd;
+use blaze_sys::posix::{io as fd, net};
+
+pub(super) const PROTOCOL_VERSION: u16 = 2;
 pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_STR_LEN: usize = 1024 * 1024;
 pub(super) const MAX_ARGS: usize = 4096;
 pub(super) const MAX_ENV_ENTRIES: usize = 512;
 const MAGIC: &[u8; 4] = b"BLZD";
 const HEADER: usize = 8;
+
+// The guest launcher inherits native descriptors. A single byte after the
+// request carries exactly three rights, so a partial write cannot start it.
+#[repr(C)]
+struct Rights {
+    header: net::cmsghdr,
+    descriptors: [i32; 3],
+}
+
+const STDIO: [i32; 3] = [0, 1, 2];
+const MARKER: u8 = b'S';
+
+impl Rights {
+    fn message(&mut self, part: &mut fd::IoSliceMut<'_>) -> net::msghdr {
+        let mut msg = net::msghdr::ZERO;
+        msg.msg_iov = core::ptr::from_mut(part).cast();
+        msg.msg_iovlen = 1;
+        msg.msg_control = core::ptr::from_mut(self).cast();
+        // Exclude tail padding. On Linux it could hold a fourth descriptor.
+        msg.msg_controllen = self.header.cmsg_len;
+        msg
+    }
+
+    fn new(descriptors: [i32; 3]) -> io::Result<Self> {
+        let bytes = u32::try_from(size_of::<[i32; 3]>()).map_err(io::Error::other)?;
+        let header = net::cmsghdr {
+            cmsg_len: net::CMSG_LEN(bytes).try_into().map_err(io::Error::other)?,
+            cmsg_level: net::SOL_SOCKET,
+            cmsg_type: net::SCM_RIGHTS,
+        };
+        Ok(Self { header, descriptors })
+    }
+}
+
+#[expect(unsafe_code, reason = "sendmsg borrows the live stdio control message for one syscall")]
+pub(super) fn send_stdio(stream: &UnixStream) -> io::Result<()> {
+    let mut rights = Rights::new(STDIO)?;
+    let mut byte = [MARKER];
+    let mut part = fd::IoSliceMut::new(&mut byte);
+    let msg = rights.message(&mut part);
+    let socket = Fd::new(stream.as_raw_fd());
+    // SAFETY: msg points to the live iovec, byte and repr(C) rights until sendmsg returns.
+    let sent = unsafe { net::sendmsg(socket, &msg, net::MsgFlags::NO_SIGNAL) }.map_err(io::Error::other)?;
+    if sent != 1 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
+}
+
+#[expect(unsafe_code, reason = "recvmsg installs new descriptors owned by this request")]
+pub(super) fn receive_stdio(stream: &UnixStream) -> io::Result<[OwnedFd; 3]> {
+    let mut rights = Rights::new([-1; 3])?;
+    let expected = rights.header;
+    let mut byte = [0];
+    let mut part = fd::IoSliceMut::new(&mut byte);
+    let mut msg = rights.message(&mut part);
+    let socket = Fd::new(stream.as_raw_fd());
+    #[cfg(target_os = "linux")]
+    let flags = net::MsgFlags::CMSG_CLOSE_ON_EXEC;
+    #[cfg(target_os = "macos")]
+    let flags = net::MsgFlags::NONE;
+    // SAFETY: the writable byte, iovec and aligned control buffer stay live for the call.
+    let received = unsafe { net::recvmsg(socket, &mut msg, flags) }.map_err(io::Error::other)?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid blazed stdio transfer");
+    if rights.header.cmsg_level != net::SOL_SOCKET || rights.header.cmsg_type != net::SCM_RIGHTS {
+        return Err(invalid());
+    }
+    // Own all delivered rights before rejecting a truncated or malformed transfer.
+    let used = usize::try_from(msg.msg_controllen.min(rights.header.cmsg_len)).map_err(io::Error::other)?;
+    let count = used.saturating_sub(size_of::<net::cmsghdr>()) / size_of::<i32>();
+    let mut descriptors = [None, None, None];
+    for (slot, raw) in descriptors.iter_mut().zip(rights.descriptors).take(count) {
+        if raw >= 0 {
+            // SAFETY: each complete SCM_RIGHTS slot is a newly installed descriptor.
+            *slot = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+    }
+    if received != 1 || byte != [MARKER] || msg.msg_flags & net::MSG_CTRUNC != 0
+        || rights.header != expected || msg.msg_controllen != expected.cmsg_len
+    {
+        return Err(invalid());
+    }
+    let [Some(input), Some(output), Some(error)] = descriptors else { return Err(invalid()) };
+    #[cfg(target_os = "macos")]
+    for descriptor in [&input, &output, &error] {
+        fd::set_close_on_exec(Fd::new(descriptor.as_raw_fd()), true).map_err(io::Error::other)?;
+    }
+    Ok([input, output, error])
+}
+
+fn install_stdio(descriptors: &[OwnedFd; 3]) -> io::Result<()> {
+    for (source, target) in descriptors.iter().zip(STDIO) {
+        fd::dup2(Fd::new(source.as_raw_fd()), Fd::new(target)).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+struct RestoreStdio([OwnedFd; 3]);
+
+impl Drop for RestoreStdio {
+    fn drop(&mut self) {
+        // Never accept another client with any previous client's streams attached.
+        if let Err(error) = install_stdio(&self.0) {
+            panic!("blazed cannot restore standard descriptors: {error}");
+        }
+    }
+}
+
+/// Only the serial server may change process-wide descriptors. Save all
+/// three before the first dup2, including on a partial install or unwind.
+pub(super) fn with_stdio<T>(descriptors: [OwnedFd; 3], run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    // Only failures before entering run can authorize local execution.
+    let refuse = |_: io::Error| io::Error::other(super::server::Refused);
+    io::stdout().flush().map_err(refuse)?;
+    io::stderr().flush().map_err(refuse)?;
+    let restore = RestoreStdio([
+        io::stdin().as_fd().try_clone_to_owned().map_err(refuse)?,
+        io::stdout().as_fd().try_clone_to_owned().map_err(refuse)?,
+        io::stderr().as_fd().try_clone_to_owned().map_err(refuse)?,
+    ]);
+    install_stdio(&descriptors).map_err(refuse)?;
+    drop(descriptors);
+    let result = run();
+    io::stdout().flush()?;
+    io::stderr().flush()?;
+    drop(restore);
+    result
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Frame {
@@ -36,7 +170,7 @@ pub(super) enum ClientMsg {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ServerMsg {
-    HelloAck { protocol_version: u16, build_id: String, pid: u32 },
+    HelloAck { protocol_version: u16, build_id: String, store_id: String, pid: u32 },
     HelloReject { reason: RejectReason, daemon_build_id: String, daemon_protocol_version: u16 },
     StreamChunk { stream: OutputStream, data: Vec<u8> },
     Exit { code: i32 },
@@ -74,7 +208,7 @@ pub(super) struct DaemonStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProtocolError {
     BadMagic,
-    FrameTooLarge,
+    OversizedFrame,
     UnexpectedEof,
     InvalidTag(u8),
     InvalidUtf8,
@@ -104,7 +238,9 @@ pub(super) fn handshake(hello: &ClientMsg, build_id: &str, store_id: &str, pid: 
     } else if store != store_id {
         RejectReason::StoreId
     } else {
-        return Ok(ServerMsg::HelloAck { protocol_version: PROTOCOL_VERSION, build_id: build_id.into(), pid });
+        return Ok(ServerMsg::HelloAck {
+            protocol_version: PROTOCOL_VERSION, build_id: build_id.into(), store_id: store_id.into(), pid,
+        });
     };
     Ok(ServerMsg::HelloReject {
         reason,
@@ -118,7 +254,7 @@ struct Writer(Vec<u8>);
 impl Writer {
     fn put(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
         if bytes.len() > HEADER + MAX_FRAME_BYTES - self.0.len() {
-            return Err(ProtocolError::FrameTooLarge);
+            return Err(ProtocolError::OversizedFrame);
         }
         self.0.extend_from_slice(bytes);
         Ok(())
@@ -175,9 +311,10 @@ pub(super) fn encode_frame(frame: &Frame) -> Result<Vec<u8>, ProtocolError> {
         Client(ClientMsg::StdinEof) => 4,
         Client(ClientMsg::Status) => 5,
         Client(ClientMsg::Shutdown) => 6,
-        Server(ServerMsg::HelloAck { protocol_version, build_id, pid }) => {
+        Server(ServerMsg::HelloAck { protocol_version, build_id, store_id, pid }) => {
             w.put(&protocol_version.to_le_bytes())?;
             w.string(build_id)?;
+            w.string(store_id)?;
             w.put(&pid.to_le_bytes())?;
             129
         }
@@ -225,7 +362,7 @@ pub(super) fn encode_frame(frame: &Frame) -> Result<Vec<u8>, ProtocolError> {
             135
         }
     };
-    let len = u32::try_from(w.0.len() - HEADER).map_err(|_| ProtocolError::FrameTooLarge)?;
+    let len = u32::try_from(w.0.len() - HEADER).map_err(|_| ProtocolError::OversizedFrame)?;
     w.0[..4].copy_from_slice(MAGIC);
     w.0[4..HEADER].copy_from_slice(&len.to_le_bytes());
     w.0[HEADER] = tag;
@@ -254,7 +391,7 @@ impl Reader<'_> {
     }
 
     fn read_len(&mut self) -> Result<usize, ProtocolError> {
-        usize::try_from(u32::from_le_bytes(self.fixed()?)).map_err(|_| ProtocolError::FrameTooLarge)
+        usize::try_from(u32::from_le_bytes(self.fixed()?)).map_err(|_| ProtocolError::OversizedFrame)
     }
 
     fn string(&mut self) -> Result<String, ProtocolError> {
@@ -303,6 +440,7 @@ fn decode_body(bytes: &[u8]) -> Result<Frame, ProtocolError> {
         129 => Server(ServerMsg::HelloAck {
             protocol_version: u16::from_le_bytes(r.fixed()?),
             build_id: r.string()?,
+            store_id: r.string()?,
             pid: u32::from_le_bytes(r.fixed()?),
         }),
         130 => Server(ServerMsg::HelloReject {
@@ -347,12 +485,12 @@ fn decode_body(bytes: &[u8]) -> Result<Frame, ProtocolError> {
 
 /// At most one partial frame. Body parsing runs once, even on single-byte feeds.
 #[derive(Default)]
-pub(super) struct FrameDecoder {
+pub(super) struct Decoder {
     bytes: Vec<u8>,
     body_len: usize,
 }
 
-impl FrameDecoder {
+impl Decoder {
     /// Maximum read without crossing the next header or body boundary.
     pub(super) fn remaining(&self) -> usize {
         HEADER + self.body_len - self.bytes.len()
@@ -376,7 +514,7 @@ impl FrameDecoder {
                 return Err(ProtocolError::UnexpectedEof);
             }
             if n > MAX_FRAME_BYTES {
-                return Err(ProtocolError::FrameTooLarge);
+                return Err(ProtocolError::OversizedFrame);
             }
             self.body_len = n;
         }
