@@ -79,6 +79,28 @@ fn read_chunks(input: &[u8]) -> Result<(u16, u32), ()> {
     Ok((head, u32::from_be_bytes(*last)))
 }
 
+struct Cursor {
+    at: usize,
+}
+
+impl Cursor {
+    fn read(&mut self) -> usize {
+        let index = self.at;
+        self.at += 1;
+        index
+    }
+}
+
+fn check_index_once(values: &mut [u32]) {
+    let mut cursor = Cursor { at: 0 };
+    assert_eq!(*values.get(cursor.read()).unwrap(), 10);
+    assert_eq!(cursor.at, 1);
+    *values.get_mut(cursor.read()).unwrap() = 42;
+    assert_eq!(values[1], 42);
+    assert!(values.get(cursor.read()).is_none());
+    assert_eq!(cursor.at, 3);
+}
+
 fn main() {
     let (low, high) = read_chunks(&[1u8, 2, 3, 4, 5, 6]).unwrap();
     assert_eq!(low, 0x0201u16);

@@ -15764,16 +15764,28 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                  * address must share one evaluation of the index. */
                 MbStr sl = emit_value_temp(em, e->lhs->resolved_ty, recv);
                 bool is_g = (e->rt_method == MB_RT_SLICE_GET || e->rt_method == MB_RT_SLICE_GET_MUT);
-                MbStr idx_v = is_g ? emit_value_temp(em, e->args[0]->resolved_ty, emit_expr(em, e->args[0]))
-                                   : mb_str_empty();
+                MbStr ix = mb_str_empty();
+                em_indent(em);
+                push_c_decl(em->out, e->lhs->resolved_ty, sl);
+                mb_strbuf_push_cstr(em->out, " = ");
+                mb_strbuf_push_str(em->out, recv);
+                mb_strbuf_push_cstr(em->out, ";\n");
+                if (is_g) {
+                    /* The index may consume an operand from a cursor. The
+                     * bounds check and the load must share that one read. */
+                    MbStr index = emit_expr(em, e->args[0]);
+                    ix = em_fresh_tmp(em, "_mb_sgi");
+                    iter_line(em, iter_format(em, "size_t %s = (size_t)(%.*s);",
+                                              ix.ptr, (int)index.len, index.ptr));
+                }
                 em_indent(em);
                 push_c_decl(em->out, e->resolved_ty, tmp);
                 mb_strbuf_push_cstr(em->out, ";\n");
                 em_indent(em);
                 if (is_g) {
-                    mb_strbuf_push_cstr(em->out, "if ((size_t)(");
-                    mb_strbuf_push_str(em->out, idx_v);
-                    mb_strbuf_push_cstr(em->out, ") < ");
+                    mb_strbuf_push_cstr(em->out, "if (");
+                    mb_strbuf_push_str(em->out, ix);
+                    mb_strbuf_push_cstr(em->out, " < ");
                     mb_strbuf_push_str(em->out, sl);
                     mb_strbuf_push_cstr(em->out, ".len) { ");
                     mb_strbuf_push_str(em->out, tmp);
@@ -15781,9 +15793,9 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     mb_strbuf_push_str(em->out, en->name);
                     mb_strbuf_push_cstr(em->out, "__make_Some(&");
                     mb_strbuf_push_str(em->out, sl);
-                    mb_strbuf_push_cstr(em->out, ".ptr[(size_t)(");
-                    mb_strbuf_push_str(em->out, idx_v);
-                    mb_strbuf_push_cstr(em->out, ")]); } else { ");
+                    mb_strbuf_push_cstr(em->out, ".ptr[");
+                    mb_strbuf_push_str(em->out, ix);
+                    mb_strbuf_push_cstr(em->out, "]); } else { ");
                 } else {
                     mb_strbuf_push_cstr(em->out, "if (");
                     mb_strbuf_push_str(em->out, sl);
