@@ -171,7 +171,7 @@ pub struct CfgAnalysis<A: Allocator> {
 /// Replay the same ordered rows twice. A row's count at offset i+1 becomes its
 /// write cursor, then its end offset, so filling needs no extra cursor array.
 /// The caller resizes its own storage (including capability-backed columns).
-pub(crate) fn build_csr<T, V: AsMut<[T]>>(
+pub(crate) fn build_csr<T, #[blaze::linear] V: AsMut<[T]>>(
     offsets: &mut [u32],
     data: &mut V,
     mut resize: impl FnMut(&mut V, usize),

@@ -314,6 +314,14 @@ list in one `ITEM` or `--check-item` argument. Stage 1 resolves all selectors
 against one workspace graph before checking bodies in order. The first
 error stops the batch.
 
+For a named free constant, pass its hex key to evaluate the initializer and
+its dependencies without linking. For example, to replay `RESOLVE_CRATE`
+from the CLI build, use the constant's key from the error.
+
+```sh
+make -j2 -C tools/mblaze stage1-check-item ITEM=671685cefdec49623e0a745ff99be8f6
+```
+
 ### Check bodies touched by a Git diff
 
 Run from the repository root. By default, `stage1-check-changes` compares the

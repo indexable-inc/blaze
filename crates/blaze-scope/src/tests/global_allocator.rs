@@ -23,9 +23,14 @@ const USER: &str = "#![no_core]
 #![feature(no_core, rustc_attrs, decl_macro)]
 #[rustc_builtin_macro]
 pub macro global_allocator($item:item) {}
+#[rustc_builtin_macro]
+pub macro alloc_error_handler($item:item) {}
 pub struct Counting;
 #[global_allocator]
 static ALLOC: Counting = Counting;
+#[cfg(not(test))]
+#[alloc_error_handler]
+pub fn rust_oom(layout: Layout) -> ! { loop {} }
 ";
 
 static TEXTS: Texts = Texts(&[&[("/user/lib.rs", USER)]]);
@@ -62,5 +67,10 @@ fn a_global_allocator_declares_the_static_and_the_four_fns() {
     assert_eq!(rows.len(), 1, "one `global_allocator` lang row: {rows:?}");
     let named = user.tables.texts.get(&rows[0].key).and_then(|(t, _)| t.name);
     assert_eq!(named, Some("ALLOC"), "{}", format!("the row names the expansion's static: {:?}", rows[0]));
+    let handlers: Vec<_> = user.tables.langs.iter().filter(|l| l.name == "alloc_error_handler").collect();
+    assert_eq!(handlers.len(), 1, "the handler is registered once: {:?}", user.notes);
+    let handler = user.tables.texts.get(&handlers[0].key).expect("registered handler has its own text");
+    assert_eq!(handler.0.name, Some("rust_oom"));
+    assert!(user.expansions.values().all(|expansion| expansion.refusal.is_none()), "{:?}", user.notes);
     println!("global allocator expansion in the root: {in_root:?}; lang row names ALLOC");
 }

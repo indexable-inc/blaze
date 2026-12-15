@@ -85,6 +85,31 @@ fn record<'s>(split: &'s Split<'s>, key: ContentId) -> ExpansionRecord<'s> {
     ExpansionRecord::open_in(&split.records[at].bytes, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("record {key:?} opens: {e}"))
 }
 
+#[test]
+fn code_identity_distinguishes_absent_origins_from_broken_ones() {
+    use crate::expansion_origins::{OriginsError, code_identity};
+    use crate::resolve::ExpansionText;
+
+    let bump = super::SyncFrame::leaked();
+    let names = solve(source(None), bump);
+    let (call, made) = names.expansions.iter()
+        .find_map(|(&call, expansion)| expansion.made.map(|made| (call, made)))
+        .expect("a rendered many! call");
+    let origins = made.origins.expect("the call has an origin column");
+    let rendered = code_identity(made).expect("valid origin column");
+    let identity = |text, origins| {
+        let outline = blaze_zir::file_items::outline(text, names.edition, bump.alloc());
+        code_identity(&ExpansionText::new(text, outline, origins))
+    };
+    let rewritten = Err(OriginsError::Rewritten { what: "a block's module text" });
+    let plain = identity(made.text, rewritten).expect("block modules have no column");
+    assert_ne!(plain, rendered);
+    assert_eq!(identity(made.text, Err(OriginsError::Unplaced { call })), Some(plain));
+    assert_ne!(identity("struct Changed;", rewritten).expect("changed module"), plain);
+    assert_eq!(identity(made.text, Err(OriginsError::InputNotInText { call })), None);
+    assert_eq!(identity(made.text, Ok(&origins[..origins.len() - 1])), None);
+}
+
 /// Rule: 50 calls of one macro with equal input name ONE expansion record, from 50 directory
 /// rows; the record's key is its bytes' digest; the directory is a row and a call part a call,
 /// and with the one record it is under half the old texts section (each call's text, origins

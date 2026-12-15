@@ -406,8 +406,8 @@ fn lex_bfs(
     let mut links = scratch_vec(Vec::from_elem(Vertex { link: UNLINKED, class: u32::MAX }, pos.len()));
     let mut classes = scratch_vec(Vec::from_elem(EMPTY_CLASS, vertices.len()));
     let mut free = u32::MAX;
-    for (i, class) in classes.iter_mut().enumerate().skip(1).rev() {
-        class.link.next = free;
+    for i in (1..classes.len()).rev() {
+        slice_set(&mut classes, i, Class { link: Link { prev: u32::MAX, next: free }, ..EMPTY_CLASS });
         free = list_index(i)?;
     }
     let mut next = u32::MAX;

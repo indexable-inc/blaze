@@ -7,11 +7,16 @@ enum Flags {
 
 trait CopyBytes {
     fn copy_bytes(&self) -> [u8; 3];
+    fn into_bytes(self) -> [u8; 3];
 }
 
 impl CopyBytes for [u8; 3] {
     fn copy_bytes(&self) -> [u8; 3] {
         *self
+    }
+
+    fn into_bytes(self) -> [u8; 3] {
+        self
     }
 }
 
@@ -54,6 +59,7 @@ fn main() {
 
     let bytes = [11u8, 22u8, 33u8];
     let copied = bytes.copy_bytes();
+    assert!(bytes.into_bytes() == copied);
     assert_eq!(copied[0], 11u8);
     assert_eq!(copied[1], 22u8);
     assert_eq!(copied[2], 33u8);

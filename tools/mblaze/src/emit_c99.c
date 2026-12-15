@@ -2073,6 +2073,17 @@ static const MbItem *drop_type_item(const MbEmitter *em, const MbType *ty) {
     return idx < em->prog->struct_count ? em->prog->structs[idx] : NULL;
 }
 
+/* Shards share one definition in main.c. Both the header and definition
+ * need TLS so each worker gets its own value and interior borrow flags. */
+static void emit_static_decl(MbEmitter *em, const MbItem *s, bool sharded, bool forward) {
+    const MbItem *item = drop_type_item(em, s->const_ty);
+    bool tls = item != NULL && item->field_count == 1u && drop_type_named(item->name, "MbThreadLocal");
+    if (!sharded) { mb_strbuf_push_cstr(em->out, "static "); }
+    else if (forward) { mb_strbuf_push_cstr(em->out, "extern "); }
+    if (tls) { mb_strbuf_push_cstr(em->out, "__thread "); }
+    push_c_decl(em->out, s->const_ty, s->name);
+}
+
 static bool is_drop_guard(const MbItem *item) {
     return item != NULL && item->name.len > 11u && drop_type_named(item->name, "DropGuard") &&
            item->field_count == 2u && mb_str_eq_cstr(item->fields[0].name, "value") &&
@@ -5826,7 +5837,7 @@ static MbStr emit_fmt_value_to_string(MbEmitter *em, const MbExpr *e, const MbTy
     if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbLocation")) {
         return iter_format(em, "mb_fmt_location(%s)", value.ptr);
     }
-    if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbUtf8Error")) {
+    if (is_debug && ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbUtf8Error")) {
         return iter_format(em, "mb_fmt_utf8_error(%s)", value.ptr);
     }
     if (ty->kind == MB_TY_NAMED && mb_str_eq_cstr(ty->name, "MbIpv4Addr")) {
@@ -6479,13 +6490,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
             mb_strbuf_push_cstr(em->out, "__TAG_Err) {\n");
             em->indent += 1u;
             MbStr error = iter_format(em, "%s.data.Err._0", tmp.ptr);
-            if (ret_en->variant_count >= 2u && ret_en->variants[1].tuple_count >= 1u &&
-                ret_en->variants[1].tuple_tys[0]->kind == MB_TY_NAMED &&
-                mb_str_eq_cstr(ret_en->variants[1].tuple_tys[0]->name, "MbTryFromIntError") &&
-                src_en->variant_count >= 2u && src_en->variants[1].tuple_count >= 1u &&
-                mb_type_is_unit(src_en->variants[1].tuple_tys[0])) {
-                error = mb_str_from_cstr("(MbTryFromIntError){0u}");
-            } else if (e->resolved_fn_idx >= 0) {
+            if (e->resolved_fn_idx >= 0) {
                 error = iter_format(em, "%s(%s)", iter_fn(em, e->resolved_fn_idx).ptr, error.ptr);
             }
             emit_return_value(em, iter_format(em, "%.*s__make_Err(%s)", (int)ret_en->name.len,
@@ -8902,7 +8907,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 }
                 mb_strbuf_push_cstr(em->out, ") : ");
                 mb_strbuf_push_str(em->out, en->name);
-                mb_strbuf_push_cstr(em->out, "__make_Err((uint8_t)0u);\n");
+                mb_strbuf_push_cstr(em->out, "__make_Err((MbTryFromIntError){0u});\n");
                 return out;
             }
             if (e->rt_method == MB_RT_INT_FROM || e->rt_method == MB_RT_INT_FROM_LE || e->rt_method == MB_RT_INT_TO_LE) {
@@ -15510,14 +15515,12 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     return tmp;
                 }
                 {
-                MbStr sl = em_fresh_tmp(em, "_mb_sg");
+                /* Evaluate the receiver first. The bounds check and element
+                 * address must share one evaluation of the index. */
+                MbStr sl = emit_value_temp(em, e->lhs->resolved_ty, recv);
                 bool is_g = (e->rt_method == MB_RT_SLICE_GET || e->rt_method == MB_RT_SLICE_GET_MUT);
-                MbStr idx_v = is_g ? emit_expr(em, e->args[0]) : mb_str_empty();
-                em_indent(em);
-                push_c_decl(em->out, e->lhs->resolved_ty, sl);
-                mb_strbuf_push_cstr(em->out, " = ");
-                mb_strbuf_push_str(em->out, recv);
-                mb_strbuf_push_cstr(em->out, ";\n");
+                MbStr idx_v = is_g ? emit_value_temp(em, e->args[0]->resolved_ty, emit_expr(em, e->args[0]))
+                                   : mb_str_empty();
                 em_indent(em);
                 push_c_decl(em->out, e->resolved_ty, tmp);
                 mb_strbuf_push_cstr(em->out, ";\n");
@@ -23607,6 +23610,55 @@ static MbStr emit_using_name(const MbUsingParam *param) {
     return param->resolved_c_name.len != 0u ? param->resolved_c_name : param->name;
 }
 
+/* C adjusts array parameters to pointers. Copy each by-value array,
+ * including self, into a local before evaluating the method body. */
+static void emit_array_param(MbEmitter *em, const MbType *ty, MbStr pname) {
+    MbStrBuf ap_sb;
+    MbStr ap_name;
+    const MbType *leaf = ty;
+    while (leaf->kind == MB_TY_ARRAY) { leaf = leaf->inner; }
+    mb_strbuf_init(&ap_sb);
+    mb_strbuf_push_cstr(&ap_sb, "_mb_ap_");
+    mb_strbuf_push_str(&ap_sb, pname);
+    ap_name = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&ap_sb));
+    mb_strbuf_free(&ap_sb);
+    if (leaf->kind != MB_TY_REF && leaf->kind != MB_TY_RAW_PTR) {
+        mb_strbuf_push_cstr(em->out, "const ");
+    }
+    push_c_decl(em->out, ty, ap_name);
+}
+
+static void emit_param_local(MbEmitter *em, const MbType *ty, MbStr pname, bool trap_fn) {
+    MbStrBuf *out_c = em->out;
+    bool array_param = ty != NULL && ty->kind == MB_TY_ARRAY;
+    if (!trap_fn && array_param) {
+        em_indent(em);
+        push_c_decl(out_c, ty, pname);
+        if (ty->array_len == 0u) {
+            /* Empty literals pass NULL. The C placeholder has no Rust bytes to copy. */
+            mb_strbuf_push_cstr(out_c, " = {0};\n    (void)_mb_ap_");
+            mb_strbuf_push_str(out_c, pname);
+            mb_strbuf_push_cstr(out_c, ";\n");
+        } else {
+            mb_strbuf_push_cstr(out_c, ";\n");
+            em_indent(em);
+            mb_strbuf_push_cstr(out_c, "memcpy(");
+            mb_strbuf_push_str(out_c, pname);
+            mb_strbuf_push_cstr(out_c, ", _mb_ap_");
+            mb_strbuf_push_str(out_c, pname);
+            mb_strbuf_push_cstr(out_c, ", sizeof(");
+            mb_strbuf_push_str(out_c, pname);
+            mb_strbuf_push_cstr(out_c, "));\n");
+        }
+    }
+    em_indent(em);
+    mb_strbuf_push_cstr(out_c, "(void)");
+    if (trap_fn && array_param) { mb_strbuf_push_cstr(out_c, "_mb_ap_"); }
+    mb_strbuf_push_str(out_c, pname);
+    mb_strbuf_push_cstr(out_c, ";\n");
+    if (!trap_fn) { emit_drop_register(em, ty, pname, true); }
+}
+
 static void emit_fn_sig(MbEmitter *em, const MbItem *fn, bool sharded) {
     size_t i;
     bool need_comma = false;
@@ -23684,6 +23736,9 @@ static void emit_fn_sig(MbEmitter *em, const MbItem *fn, bool sharded) {
             push_c_type(em->out, fn->impl_target_ty);
             mb_strbuf_push_cstr(em->out, " self");
         } else if (fn->impl_target_ty != NULL && fn->impl_target_ty->kind == MB_TY_ARRAY &&
+                   fn->self_kind == MB_SELF_VAL) {
+            emit_array_param(em, fn->impl_target_ty, mb_str_from_cstr("self"));
+        } else if (fn->impl_target_ty != NULL && fn->impl_target_ty->kind == MB_TY_ARRAY &&
                    (fn->self_kind == MB_SELF_REF || fn->self_kind == MB_SELF_REF_MUT)) {
             MbType receiver = { .kind = MB_TY_REF, .inner = fn->impl_target_ty,
                                 .is_mut = fn->self_kind == MB_SELF_REF_MUT };
@@ -23724,19 +23779,7 @@ static void emit_fn_sig(MbEmitter *em, const MbItem *fn, bool sharded) {
         MbStr pname = emit_param_c_name(em->arena, fn->params[i].name, i);
         if (need_comma) { mb_strbuf_push_cstr(em->out, ", "); }
         if (fn->params[i].ty != NULL && fn->params[i].ty->kind == MB_TY_ARRAY) {
-            MbStrBuf ap_sb;
-            MbStr ap_name;
-            const MbType *leaf = fn->params[i].ty;
-            while (leaf->kind == MB_TY_ARRAY) { leaf = leaf->inner; }
-            mb_strbuf_init(&ap_sb);
-            mb_strbuf_push_cstr(&ap_sb, "_mb_ap_");
-            mb_strbuf_push_str(&ap_sb, pname);
-            ap_name = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&ap_sb));
-            mb_strbuf_free(&ap_sb);
-            if (leaf->kind != MB_TY_REF && leaf->kind != MB_TY_RAW_PTR) {
-                mb_strbuf_push_cstr(em->out, "const ");
-            }
-            push_c_decl(em->out, fn->params[i].ty, ap_name);
+            emit_array_param(em, fn->params[i].ty, pname);
         } else {
             push_c_decl(em->out, fn->params[i].ty, pname);
         }
@@ -24963,8 +25006,7 @@ bool mb_emit_c99_shards(
     for (i = 0u; i < prog->static_count; i += 1u) {
         const MbItem *s = prog->statics[i];
         if (em_skip_const_static(&em, s)) { continue; }
-        mb_strbuf_push_cstr(out_c, sharded ? "extern " : "static ");
-        push_c_decl(out_c, s->const_ty, s->name);
+        emit_static_decl(&em, s, sharded, true);
         mb_strbuf_push_cstr(out_c, ";\n");
     }
     em.out = out_c = main_c;
@@ -25040,10 +25082,7 @@ bool mb_emit_c99_shards(
     for (i = 0u; i < prog->static_count; i += 1u) {
         const MbItem *s = prog->statics[i];
         if (em_skip_const_static(&em, s)) { continue; }
-        /* Rust `static` items may contain interior mutability (`Cell`/`UnsafeCell`/`Atomic*`/`thread_local!`),
-         * so always emit mutable C99 `static` storage (never `static const` in .rodata). */
-        if (!sharded) { mb_strbuf_push_cstr(out_c, "static "); }
-        push_c_decl(out_c, s->const_ty, s->name);
+        emit_static_decl(&em, s, sharded, false);
         mb_strbuf_push_cstr(out_c, " = ");
         emit_const_initializer(&em, s, false);
         mb_strbuf_push_cstr(out_c, ";\n");
@@ -25083,48 +25122,18 @@ bool mb_emit_c99_shards(
         mb_strbuf_push_cstr(out_c, " {\n");
         em.indent = 1u;
 
-        if (!trap_fn && fn->self_kind == MB_SELF_VAL) {
-            emit_drop_register(&em, fn->impl_target_ty, mb_str_from_cstr("self"), true);
-        }
         if (fn->self_kind != MB_SELF_NONE) {
             MbStr self = mb_str_from_cstr("self");
             em_record_local_alias(&em, self, self, self);
-            em_indent(&em);
-            mb_strbuf_push_cstr(out_c, "(void)self;\n");
+            emit_param_local(&em, fn->self_kind == MB_SELF_VAL ? fn->impl_target_ty : NULL, self, trap_fn);
         }
         if (trap_fn && fn->ret_ty != NULL && fn->ret_ty->kind == MB_TY_ARRAY) {
             mb_strbuf_push_cstr(out_c, "    (void)_mb_sret;\n");
         }
         for (j = 0u; j < fn->param_count; j += 1u) {
             MbStr pname = emit_param_c_name(arena, fn->params[j].name, j);
-            bool array_param = fn->params[j].ty != NULL && fn->params[j].ty->kind == MB_TY_ARRAY;
             em_record_local_alias(&em, fn->params[j].name, fn->params[j].name, pname);
-            if (!trap_fn && array_param) {
-                em_indent(&em);
-                push_c_decl(out_c, fn->params[j].ty, pname);
-                if (fn->params[j].ty->array_len == 0u) {
-                    /* Empty literals pass NULL. The C placeholder has no Rust bytes to copy. */
-                    mb_strbuf_push_cstr(out_c, " = {0};\n    (void)_mb_ap_");
-                    mb_strbuf_push_str(out_c, pname);
-                    mb_strbuf_push_cstr(out_c, ";\n");
-                } else {
-                    mb_strbuf_push_cstr(out_c, ";\n");
-                    em_indent(&em);
-                    mb_strbuf_push_cstr(out_c, "memcpy(");
-                    mb_strbuf_push_str(out_c, pname);
-                    mb_strbuf_push_cstr(out_c, ", _mb_ap_");
-                    mb_strbuf_push_str(out_c, pname);
-                    mb_strbuf_push_cstr(out_c, ", sizeof(");
-                    mb_strbuf_push_str(out_c, pname);
-                    mb_strbuf_push_cstr(out_c, "));\n");
-                }
-            }
-            em_indent(&em);
-            mb_strbuf_push_cstr(out_c, "(void)");
-            if (trap_fn && array_param) { mb_strbuf_push_cstr(out_c, "_mb_ap_"); }
-            mb_strbuf_push_str(out_c, pname);
-            mb_strbuf_push_cstr(out_c, ";\n");
-            if (!trap_fn) { emit_drop_register(&em, fn->params[j].ty, pname, true); }
+            emit_param_local(&em, fn->params[j].ty, pname, trap_fn);
         }
         for (j = 0u; j < fn->using_count; j += 1u) {
             MbStr uname = emit_using_name(&fn->usings[j]);

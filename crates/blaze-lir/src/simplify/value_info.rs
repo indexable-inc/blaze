@@ -1455,7 +1455,7 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
             Vec::new(),
             move |v: Vec<InEdge>| with alloc = scratch_alloc { v.free() },
         );
-        build_csr(
+        build_csr::<InEdge, _>(
             in_start.as_mut_slice(),
             &mut *in_edges,
             |v, n| with alloc = scratch_alloc { v.resize(n, dummy); },

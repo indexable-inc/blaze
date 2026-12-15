@@ -5910,7 +5910,7 @@ impl X64ScalarAddr {
 // A fill arrives with XMM14 already set, a copy reloads it for each chunk.
 fn emit_x64_bulk_chunks(buf: &mut Vec<u8, Alloc<'_>>, len: usize, dst: XReg, src: Option<XReg>) {
     let last = len - 16;
-    let mut off = 0;
+    let mut off = 0usize;
     loop {
         if let Some(base) = src {
             x64::movdqu_load(buf, XMM14, base, i32_of(off));

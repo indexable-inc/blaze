@@ -1286,6 +1286,27 @@ const char *mb_core_float_const_literal(const char *name, size_t len) {
 }
 
 /* Parse ordinary trait bodies so dispatch and overrides share the normal resolver. */
+const char *mb_core_error_source(void) {
+    /* TryFromIntError has one value. Its runtime padding is not part of equality. */
+    return "impl Copy for core::num::TryFromIntError {}\n"
+           "impl Clone for core::num::TryFromIntError { fn clone(&self) -> Self { *self } }\n"
+           "impl PartialEq for core::num::TryFromIntError { fn eq(&self, other: &Self) -> bool { true } }\n"
+           "impl Eq for core::num::TryFromIntError {}\n"
+           "impl Debug for core::num::TryFromIntError {\n"
+           " fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {\n"
+           "  f.write_str(\"TryFromIntError(())\") } }\n"
+           "impl Display for core::num::TryFromIntError {\n"
+           " fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {\n"
+           "  f.write_str(\"out of range integral type conversion attempted\") } }\n"
+           "impl Display for core::str::Utf8Error {\n"
+           " fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {\n"
+           "  let index = self.valid_up_to();\n"
+           "  match self.error_len() {\n"
+           "   Some(len) => write!(f, \"invalid utf-8 sequence of {} bytes from index {}\", len, index),\n"
+           "   None => write!(f, \"incomplete utf-8 byte sequence from index {}\", index),\n"
+           "  } } }\n";
+}
+
 const char *mb_core_hash_source(void) {
 #define HASH_INT(T) \
     "impl Hash for " #T " { fn hash<H: Hasher>(&self, state: &mut H) {" \

@@ -102,6 +102,7 @@ impl LentDriver {
             | Effect::Stat { file, .. }
             | Effect::Lstat { file, .. }
             | Effect::Map { file, .. }
+            | Effect::MapWrite { file, .. }
             | Effect::Append { file, .. }
             | Effect::Sync { file, .. }
             | Effect::Barrier { file, .. }

@@ -3596,6 +3596,8 @@ fn build_member_group<'f, 'r>(
         bodies: 0,
         goals: bstd::sync::Once::new("bodies group goals"),
         shared_any: bstd::sync::Once::new("bodies group shared any-filter"),
+        solver_snapshot: std::sync::OnceLock::new(),
+        frozen_scope: std::sync::OnceLock::new(),
         own_module_cache: std::sync::OnceLock::new(),
         d189_parts,
     });
@@ -4496,6 +4498,11 @@ struct Group<'f, 'r> {
     /// Group-scoped immutable inverted `NoImplsOf` filter shared across all workers and stretches
     /// of this member group (eliminates 32× per-worker `AnyFilterCache` rebuilds).
     shared_any: bstd::sync::Once<Option<blaze_ladder::front2::buckets::SharedAnyFilter>>,
+    /// All stretches see this request's same ordered records, proc-macro flags and impl
+    /// shelf. A new setup gets a new group even when its BSF1 front survives an edit.
+    solver_snapshot: std::sync::OnceLock<Option<ContentId>>,
+    /// The group's crate keys, read grains and head subjects are immutable for this setup.
+    frozen_scope: std::sync::OnceLock<FrozenScope<'static>>,
     /// Separate module bitmaps for the member's names and exports records.
     own_module_cache: std::sync::OnceLock<(
         blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>,
@@ -6834,6 +6841,7 @@ pub(crate) struct BodyRunner<'v, 'f, 'r> {
     verified_texts: &'v SharedVerifiedTexts,
     dep_flights: &'v BodyDepFlights,
     heads: &'v crate::engine_heads::Subjects,
+    subject_digests: crate::engine_heads::SubjectDigests<'v>,
     heap: &'static blaze_own::Heap,
     stage: StageReads<'v>,
     seeds: Option<&'v crate::engine_seeds::RequestTable<'v>>,
@@ -6931,6 +6939,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             verified_texts: &self.verified_texts,
             dep_flights: &self.dep_flights,
             heads: &found.heads,
+            subject_digests: crate::engine_heads::SubjectDigests::new(&found.heads, self.heap.shared()),
             heap: self.heap,
             stage,
             seeds: self.seeds,
@@ -9633,11 +9642,14 @@ impl FrozenEntry {
     }
 }
 
-/// Immutable stretch-local directory. Ordinals identify complete CellIds, so even
+/// Immutable member-group directory. Ordinals identify complete CellIds, so even
 /// graphs without per-crate cells share a single bit for UnitGraph::WHOLE.
 struct FrozenScope<'a> {
-    by_prefix: crate::guarded::Guarded<'a, blaze_hash::cap::Map<u64, CertifiedCrate, blaze_hash::BuildKeyHasher>>,
-    targets: blaze_own::AVec<'a, CertifiedTarget>,
+    /// Owners resolve even ambiguous prefixes to the first crate in reader order.
+    /// Certification below instead excludes all ambiguous prefixes.
+    first_by_prefix: crate::engine_heads::FirstByPrefix,
+    by_prefix: blaze_hash::Map<u64, CertifiedCrate, blaze_hash::BuildKeyHasher, SharedAlloc<'a>>,
+    targets: Vec<CertifiedTarget, SharedAlloc<'a>>,
 }
 
 impl<'a> FrozenScope<'a> {
@@ -9659,22 +9671,22 @@ impl<'a> FrozenScope<'a> {
         alloc: blaze_own::Alloc<'a>,
     ) -> Self {
         let crate_count = records.crate_count();
+        let shared = SharedAlloc::global();
+        let mut first_by_prefix = blaze_hash::Map::with_capacity_and_hasher_in(crate_count, blaze_hash::BuildKeyHasher::default(), shared);
         let mut keys = with alloc = alloc {
             let mut keys = crate::guarded::Scratch::with_capacity(crate_count);
             keys.extend_from_iter((0..crate_count).filter_map(|k| {
-                records.crate_key(k).map(|key| (u64::from_ne_bytes(key.prefix()), key))
+                let key = records.crate_key(k)?;
+                let prefix = u64::from_ne_bytes(key.prefix());
+                first_by_prefix.entry(prefix).or_insert(k);
+                Some((prefix, key))
             }));
             keys
         };
         keys.sort_unstable_by_key(|&(prefix, _)| prefix);
         let capacity = crate_count.min(usize::try_from(grains.frozen_count()).unwrap_or(crate_count));
-        let mut by_prefix = with alloc = alloc {
-            crate::guarded::guard(
-                blaze_hash::cap::Map::with_capacity_and_hasher(capacity, blaze_hash::BuildKeyHasher::default()),
-                alloc,
-            )
-        };
-        let mut targets = blaze_own::AVec::with_capacity_in(capacity, alloc);
+        let mut by_prefix = blaze_hash::Map::with_capacity_and_hasher_in(capacity, blaze_hash::BuildKeyHasher::default(), shared);
+        let mut targets = Vec::with_capacity_in(capacity, shared);
         let mut ordinals = blaze_hash::HashMap::<CellId, u32, _>::with_capacity_in(capacity, alloc);
         let mut intern = |target: CertifiedTarget| {
             let id = target.cell();
@@ -9724,9 +9736,9 @@ impl<'a> FrozenScope<'a> {
                     .then(|| intern(CertifiedTarget::ImplWhole(whole)));
                 (names, tables)
             };
-            with alloc = alloc { by_prefix.0.insert(prefix_u64, CertifiedCrate { key16, names, tables }); }
+            by_prefix.insert(prefix_u64, CertifiedCrate { key16, names, tables });
         }
-        Self { by_prefix, targets }
+        Self { first_by_prefix, by_prefix, targets }
     }
 
     #[inline]
@@ -9741,7 +9753,7 @@ impl<'a> FrozenScope<'a> {
 
     #[inline]
     fn contains_prefix(&self, prefix: [u8; 8]) -> bool {
-        self.by_prefix.0.get(&u64::from_ne_bytes(prefix)).is_some()
+        self.by_prefix.get(&u64::from_ne_bytes(prefix)).is_some()
     }
 
     #[inline]
@@ -9775,7 +9787,7 @@ impl<'a> FrozenScope<'a> {
 
     #[inline]
     fn entry_for_read(&self, read: TableRead, fine_buckets: bool) -> Option<FrozenEntry> {
-        self.classify(read, fine_buckets, |prefix| self.by_prefix.0.get(&u64::from_ne_bytes(prefix)).copied())
+        self.classify(read, fine_buckets, |prefix| self.by_prefix.get(&u64::from_ne_bytes(prefix)).copied())
     }
 
     #[inline]
@@ -10036,7 +10048,7 @@ impl<'g, 'ga, 'fs, 't, 'n, 'a, 'w> BodyReadKeyer<'g, 'ga, 'fs, 't, 'n, 'a, 'w> {
         {
             return entry;
         }
-        let entry = self.frozen.by_prefix.0.get(&key).copied();
+        let entry = self.frozen.by_prefix.get(&key).copied();
         self.last_frozen.set(Some((key, entry)));
         entry
     }
@@ -11555,6 +11567,7 @@ where
         Some(any) => impls_val.with_shared_any(any),
         None => impls_val,
     });
+    opened.records.share_solver_snapshot(impls, &group.solver_snapshot);
     // D189 (`BZHB` v2): open the member's verified `HeldBodiesRecord` + `TreeRecord` once per
     // stretch in O(1) header-check time when the member's `CrateScope` record carries them.
     use crate::engine_body_plan::HeldBodiesLoadError;
@@ -11572,9 +11585,11 @@ where
     // A stack owner drops the memo when this stretch ends. Its caller's heap reclaims old
     // buffers as it grows; a bump frame would retain every superseded capacity.
     let mut ids = ReadIds::new(tables, g);
-    // Certify foreign graph and whole-scope placements once for this stretch.
+    // Certify foreign graph and whole-scope placements once across all workers.
     let own = group.crates.own().map(|c| c.records.key.prefix());
-    let frozen_scope = FrozenScope::for_stretch(opened.records, shared.grains, shared.heads, own, g);
+    let frozen_scope = group.frozen_scope.get_or_init(|| {
+        FrozenScope::for_stretch(opened.records, shared.grains, shared.heads, own, g)
+    });
     // `First`: under `All` clap-root's `Cmd` was refused with a false cycle among core's
     // iterator traits (front2 heads.rs `Store::new`; lane FL).
     // The request's frozen heads (engine_seeds.rs): each head a body needs imported from them,
@@ -11583,7 +11598,12 @@ where
     // frame runs no drop: the freezer's lists are in the frame too, through `fa`). A want is
     // placed by this stretch's names the one way `widen` places a read (engine_seeds.rs
     // `StretchHeads`), on the stack so its `Owners` is dropped with the stretch.
-    let stretch_heads = shared.seeds.map(|table| crate::engine_seeds::StretchHeads::new(table, shared.stage.heads_failed, opened.records, shared.heads, group.crates.scope(shared.by_need), shared.listings, g));
+    let open_owners = || crate::engine_heads::Owners::for_bodies(
+        &shared.subject_digests, group.crates.scope(shared.by_need), shared.listings, g, &frozen_scope.first_by_prefix,
+    );
+    let stretch_heads = shared.seeds.map(|table| crate::engine_seeds::StretchHeads::new(
+        table, shared.stage.heads_failed, opened.records, open_owners(), g,
+    ));
     let set_heads = clock.now();
     // Group-scoped lang IndexIn and receiver Pointers persisted as a content-addressed `BSF1`
     // CAS record: look up from the committed snapshot first (skipping lang-crate scanning and
@@ -11648,7 +11668,7 @@ where
     let mut front_deps = blaze_own::AVec::new_in(fa);
     let mut front_blooms = blaze_own::AVec::new_in(fa);
     let preplaced_front = front_ref.and_then(|sf| {
-        let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &preplaced_frozen, shared.plants.fine_buckets, &mut ids)
+        let keyer = BodyReadKeyer::new(shared.grains, frozen_scope, &preplaced_frozen, shared.plants.fine_buckets, &mut ids)
             .with_interface_own(interface_own);
         let front = Recorder::new(RecorderOpts { alloc: g });
         for &read in sf.reads() {
@@ -11758,7 +11778,7 @@ where
     // Each crate's listing from the request's table (engine_heads.rs `Listings`): made once a
     // request, not once a stretch that places a read in it.
     let set_lang = clock.now();
-    let mut owners = crate::engine_heads::Owners::new(shared.heads, group.crates.scope(shared.by_need), shared.listings, g);
+    let mut owners = open_owners();
     let set_done = clock.now();
     driver.record_setup(StretchSetup {
         stretches: 1,
@@ -11938,7 +11958,7 @@ where
                 #[cfg(test)]
                 crate::engine_check::stack_probe::at("run_stretch: a body's check");
                 let result = {
-                    let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &frozen_seen, shared.plants.fine_buckets, &mut ids)
+                    let keyer = BodyReadKeyer::new(shared.grains, frozen_scope, &frozen_seen, shared.plants.fine_buckets, &mut ids)
                         .with_interface_own(interface_own)
                         .with_impl_widener(&impl_widener);
                     let mut check = || check_body_item(tables, &asked, &body_frame, body_alloc, &mut active, Some(&keyer), &mut encoding, stretch_store.as_mut());
@@ -11982,7 +12002,7 @@ where
                 // Only unplaced reads still need source or table lookup.
                 let mut resolve = |key, placement: Option<PlacedCell>| match placement {
                     Some(cell) => Ok(Some(retained_cell_id(cell))),
-                    None => EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets, interface_own),
+                    None => EvalReadError::place(key, &mut ids, opened.records, shared.heads, frozen_scope, shared.plants.fine_buckets, interface_own),
                 };
                 match result {
                     Ok(body) => {
@@ -12333,7 +12353,7 @@ where
             mem.allocating = "the constant evaluator's cell ID list";
             let index_reads = seed.map_or(0, |s| s.index_reads());
             let placed = if !scope_required {
-                eval.update(evaluated, index_reads, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets, interface_own)
+                eval.update(evaluated, index_reads, &mut ids, opened.records, shared.heads, frozen_scope, shared.plants.fine_buckets, interface_own)
                     .map_err(|error| error.words(&group.crates.opened(shared.by_need, g), g))
             } else {
                 Ok(())
@@ -12539,7 +12559,7 @@ where
             if !eval.ids.is_empty() {
                 raw_blooms.extend_from_slice(&evaluated.mod_blooms());
             }
-            let mod_blooms = collect_mod_blooms(opened.records, own_prefix, &raw_blooms, Some(&frozen_scope), sc);
+            let mod_blooms = collect_mod_blooms(opened.records, own_prefix, &raw_blooms, Some(frozen_scope), sc);
             Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
         };
         #[cfg(test)]
@@ -13229,7 +13249,11 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
             Kind::CrateScope => id.of != group.own,
             Kind::ImplBucket => id.of.subject != ABSENT && own_tables != Some(id.of),
             Kind::Signature => own_key.is_none_or(|k| id.of.subject.0[..8] != k.prefix()),
-            Kind::FileItems => own_key.is_none_or(|k| !shared.heads.iter().any(|subject| subject.prefix == k.prefix() && subject.slot == id.of)),
+            Kind::FileItems => own_key.is_none_or(|k| {
+                let prefix = k.prefix();
+                let from = shared.heads.partition_point(|subject| subject.prefix < prefix);
+                !shared.heads[from..].iter().take_while(|subject| subject.prefix == prefix).any(|subject| subject.slot == id.of)
+            }),
             Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group
             | Kind::Expansion | Kind::BodyCheck | Kind::Code | Kind::Test | Kind::MacroModule
             | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => false,

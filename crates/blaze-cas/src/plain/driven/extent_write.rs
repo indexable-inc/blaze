@@ -1,5 +1,5 @@
-//! Producers fill a private mapping. Borrowed large payloads use preallocated
-//! positional writes, concurrent with sealing. Both join at the same synced flip.
+//! Producers fill a private mapping. Borrowed bytes use disjoint positional
+//! writes, concurrent with sealing for large payloads. Both sync before the flip.
 use core::alloc::Allocator;
 
 use blaze_core::{Done, Driver, Effect, FileName, Tag as EffectTag};
@@ -26,14 +26,6 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if bytes.len().widen_to::<u64>() != spec.extent.len {
             return Err(ExtentError::DigestMismatch);
         }
-        // Native Allocate is implemented on macOS and Linux. Sim implements
-        // it independently on every test host.
-        if !cfg!(any(test, target_os = "macos", target_os = "linux")) || spec.extent.len < STORE_EXTENT_ALIGNMENT {
-            return self.write_extent(ns, spec, |payload| {
-                payload.copy_from_slice(bytes);
-                Ok(())
-            });
-        }
         let len = segment_len(spec)?;
         let temp = self.core.reserve_extent(ns, len.widen_to::<u64>())?;
         let staged = self.stage_borrowed(&temp, len, ns, spec, bytes);
@@ -45,30 +37,44 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     ) -> Result<(Key, Segment), ExtentError> {
         let total = len.widen_to::<u64>();
         let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, total).ok_or(ExtentError::LengthOverflow)?;
-        // Allocate never shrinks an inode. A stale file after a process restart
-        // must not leave a suffix beyond our authenticated footer.
+        let large = spec.extent.len >= STORE_EXTENT_ALIGNMENT;
+        // Allocate never shrinks a stale inode. Reset before preallocation on
+        // Linux, macOS and Sim. Otherwise size the file exactly for WriteAt.
+        let preallocate = large && cfg!(any(test, target_os = "macos", target_os = "linux"));
         let doing = "resetting a private extent";
-        let done = self.extent_effect(doing, |tag| Effect::Truncate { file: temp.share(), len: 0, tag })?;
+        let initial = if preallocate { 0 } else { total };
+        let done = self.extent_effect(doing, |tag| Effect::Truncate { file: temp.share(), len: initial, tag })?;
         if !matches!(done, Done::Truncated) {
             return Err(extent_io(doing, temp, done).into());
         }
-        let doing = "preallocating a private extent";
-        let done = self.extent_effect(doing, |tag| Effect::Allocate { file: temp.share(), len: total, tag })?;
-        if !matches!(done, Done::Allocated) {
-            return Err(extent_io(doing, temp, done).into());
+        if preallocate {
+            let doing = "preallocating a private extent";
+            let done = self.extent_effect(doing, |tag| Effect::Allocate { file: temp.share(), len: total, tag })?;
+            if !matches!(done, Done::Allocated) {
+                return Err(extent_io(doing, temp, done).into());
+            }
         }
         let mut head = vec![0; range.start];
-        let mut tail = vec![0; len - range.end];
-        let (left, right) = data.split_at(data.len().div_ceil(2).next_multiple_of(4096));
-        let pieces = [
-            (STORE_EXTENT_ALIGNMENT, left.to_vec()),
-            (STORE_EXTENT_ALIGNMENT + left.len().widen_to::<u64>(), right.to_vec()),
-        ];
-        let (key, desc) = self.write_pair(temp, pieces, || seal_segment_parts(ns, spec, &mut head, data, &mut tail))??;
+        // A small payload travels with the footer, keeping both writes
+        // nonempty even for an empty extent.
+        let second = if large { range.end } else { range.start };
+        let mut tail = vec![0; len - second];
+        let (key, desc) = if large {
+            let (left, right) = data.split_at(data.len().div_ceil(2).next_multiple_of(4096));
+            let pieces = [
+                (STORE_EXTENT_ALIGNMENT, left.to_vec()),
+                (STORE_EXTENT_ALIGNMENT + left.len().widen_to::<u64>(), right.to_vec()),
+            ];
+            self.write_pair(temp, pieces, || seal_segment_parts(ns, spec, &mut head, data, &mut tail))??
+        } else {
+            let (payload, footer) = tail.split_at_mut(data.len());
+            payload.copy_from_slice(data);
+            seal_segment_parts(ns, spec, &mut head, payload, footer)?
+        };
         let mut seg = Segment::of(&desc, total);
         seg.temperature = format::temperature(&tail);
         self.check_record(&seg, key, &head[HEADER..], data)?;
-        self.write_pair(temp, [(0, head), (range.end.widen_to::<u64>(), tail)], || ())?;
+        self.write_pair(temp, [(0, head), (second.widen_to::<u64>(), tail)], || ())?;
         Ok((key, seg))
     }
 
@@ -163,10 +169,6 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         let done = self.extent_effect("mapping a private extent", |tag| Effect::MapWrite { file: temp.share(), len, tag })?;
         let mut map = match done {
             Done::MappedWrite(map) => map,
-            Done::Failed(error) => {
-                blaze_trace::warn!(target: "blaze_cas::plain", file = %temp, "writable mapping refused: {error}");
-                return Err(ExtentError::UnsupportedDirectMapping);
-            }
             other => return Err(extent_io("mapping a private extent", temp, other).into()),
         };
         let bytes = map.bytes_mut();

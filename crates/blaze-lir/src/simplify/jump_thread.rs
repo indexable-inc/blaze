@@ -174,7 +174,7 @@ impl<A: Allocator + Copy> Cfg<A> {
         let mut in_start = filled(blocks + 1, 0u32, &alloc);
         let mut in_edges = Vec::new_in(alloc);
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0, args_len: 0 };
-        build_csr(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
+        build_csr::<InEdge, _>(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
             for &pred in &inner.rpo {
                 each(view, view.terminator(Block(pred)), |item| {
                     if let Item::Edge(Edge { block, args: Some((args_start, args_len)), ordinal }) = item {
@@ -2624,7 +2624,7 @@ impl<A: Allocator + Copy> PostCfg<A> {
         let mut in_start = filled(q_nodes + 1, 0u32, &alloc);
         let mut in_edges = Vec::new_in(alloc);
         let dummy = PostInEdge { pred: 0, is_threaded: false };
-        build_csr(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
+        build_csr::<PostInEdge, _>(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
             for &pred in &post_cfg.rpo {
                 let ui = to_idx(pred);
                 let start = to_idx(at(&succ_start, ui, 0));

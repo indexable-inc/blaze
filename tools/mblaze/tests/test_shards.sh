@@ -13,8 +13,11 @@ fixture() {
     cat > "$src" <<EOF
 static BASE: i32 = 40;
 const STEP: i32 = 1;
-fn a() -> i32 { BASE + $1 }
-fn b() -> i32 { a() + STEP }
+thread_local! {
+    static LOCAL: core::cell::Cell<i32> = core::cell::Cell::new(0);
+}
+fn a() -> i32 { LOCAL.with(|x| x.set(BASE)); $1 }
+fn b() -> i32 { let delta = a(); LOCAL.with(|x| x.get()) + delta + STEP }
 fn main() -> i32 { b() - 42 }
 EOF
 }
@@ -52,6 +55,7 @@ reject --emit-shards
 "$mb" "$src" -o "$work/out.c"
 "$mb" "$src" > "$work/stdout.c"
 cmp "$work/out.c" "$work/stdout.c"
+awk '/^static __thread .*LOCAL/ { n++ } END { exit n != 2 }' "$work/out.c"
 
 for dest in "$first" "$second"; do
     "$mb" "$src" --emit-shards "$dest" --shards 4
@@ -60,7 +64,9 @@ diff -r "$first" "$second"
 printf '%s\n' shard_main.c shard_00.c shard_01.c shard_02.c shard_03.c | cmp - "$first/shards.list"
 compile "$first"
 
-# FNV-1a modulo 4 puts mb_fn_a in 03 and mb_fn_b in 02.
+# FNV-1a modulo 4 puts the TLS write in 03 and the read in 02.
+awk '/^extern __thread .*LOCAL;/ { n++ } END { exit n != 1 }' "$first/shared.h"
+awk '/^__thread .*LOCAL = / { n++ } END { exit n != 1 }' "$first/shard_main.c"
 awk '/mb_fn_a\(void\) \{/ { found=1 } END { exit !found }' "$first/shard_03.c"
 awk '/mb_fn_b\(void\) \{/ { found=1 } END { exit !found }' "$first/shard_02.c"
 fixture 2

@@ -278,6 +278,28 @@ pub fn split(bytes: &[u8]) -> Result<(&[u8], &[u8]), OriginsError> {
     Ok(bytes.split_at(at))
 }
 
+/// Rewritten and unplaced texts have no origins by construction. Every other
+/// error means a required column is missing and must invalidate the record.
+pub(crate) fn stored_parts(origins: Result<&[u8], OriginsError>) -> Result<(&[u8], &[u8]), OriginsError> {
+    match origins {
+        Ok(bytes) => split(bytes),
+        Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => Ok((&[][..], &[][..])),
+        Err(error) => Err(error),
+    }
+}
+
+/// Hash the expansion and the same two origin parts kept by the record writer.
+/// The caller pairs this digest with the call key.
+pub fn code_identity(made: &crate::resolve::ExpansionText<'_>) -> Option<ContentId> {
+    if made.id.0 == [0; 32] || (made.origins.is_ok() && made.column.is_err()) {
+        return None;
+    }
+    let (call_part, column) = stored_parts(made.origins).ok()?;
+    let mut output = blaze_ids::Hasher::new("blaze code identity expanded source 2");
+    output.id(&made.id).part(call_part).part(column);
+    Some(output.finish())
+}
+
 /// The length of the call part that begins `bytes`: the fixed words and the macro's path,
 /// padded to 4.
 fn call_len(bytes: &[u8]) -> Result<usize, OriginsError> {

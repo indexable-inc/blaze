@@ -52,6 +52,14 @@ fn main() {
     let mut text = String::new();
     write!(text, "{err:?} {}", '\n'.escape_debug()).unwrap();
     assert_eq!(text.as_str(), "Utf8Error { valid_up_to: 0, error_len: Some(1) } \\n");
+    let invalid = [b'a', 0xe2, 0x82, b'b'];
+    let invalid = core::str::from_utf8(&invalid).err().unwrap();
+    let truncated = [b'a', 0xe2, 0x82];
+    let truncated = core::str::from_utf8(&truncated).err().unwrap();
+    assert_eq!(format!("{invalid}").as_str(), "invalid utf-8 sequence of 2 bytes from index 1");
+    let mut errors = Writer { text: String::new() };
+    errors.show(&truncated);
+    assert_eq!(errors.text.as_str(), " incomplete utf-8 byte sequence from index 1");
     let message = &Message;
     out.show(message);
     assert_eq!(out.text.as_str(), "closure 1 E2024\n[  1] u007 bin    é  -002\n0x0a [01, ff] 1.2 Some(05) [01] ff ok");

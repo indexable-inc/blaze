@@ -222,7 +222,7 @@ pub(super) fn incoming<A: Allocator + Copy>(
     let mut args = Vec::new_in(*alloc);
     let mut targets_only = filled(blocks, true, alloc);
     targets_only[0] = false;
-    crate::cfg::build_csr(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
+    crate::cfg::build_csr::<u32, _>(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
         for b in 0..blocks {
             if !reached[b] {
                 continue;
@@ -1689,15 +1689,17 @@ pub(super) enum EdgeEdit<'a> {
     Append { exit: u32, values: &'a [u32] },
 }
 
-struct RemapSink<'a, A: Allocator, V, B> {
+struct RemapSink<'a, A: Allocator, V, B, E> {
     extra: &'a mut alloc::vec::Vec<u32, A>,
     map_val: V,
     map_blk: B,
     edges: EdgeEdit<'a>,
     ordinal: u32,
+    // Stage-0 projects RewriteSink::Error from the sink type before checking callback bounds.
+    error: core::marker::PhantomData<E>,
 }
 
-impl<A, V, B, E> RewriteSink for RemapSink<'_, A, V, B>
+impl<A, V, B, E> RewriteSink for RemapSink<'_, A, V, B, E>
 where
     A: Allocator,
     V: FnMut(u32, bool, usize) -> Result<u32, E>,
@@ -1788,7 +1790,8 @@ pub(super) fn copy_remapped_impl<A: Allocator, E>(
         Layout::Extra(fields) => {
             let src = super::to_idx(inst_data);
             let dst = to_u32(func.extra.len());
-            let mut sink = RemapSink { extra: &mut func.extra, map_val, map_blk, edges, ordinal: 0 };
+            let error: core::marker::PhantomData<E> = core::marker::PhantomData;
+            let mut sink = RemapSink { extra: &mut func.extra, map_val, map_blk, edges, ordinal: 0, error };
             rewrite_fields(&view.extra[src..], fields, Ty(ty), view.tys, &mut sink)?;
             dst
         }

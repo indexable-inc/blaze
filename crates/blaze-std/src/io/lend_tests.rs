@@ -93,6 +93,23 @@ fn a_file_outside_the_folder_is_refused_by_name() {
     assert!(why.contains("completed as"), "{why}");
 }
 
+#[test]
+fn writable_mappings_are_confined_to_the_lent_folder() {
+    let io = Io::sim(6);
+    let mut driver = lent(&io, LendPlant::None);
+    let mut effects = vec![
+        Effect::MapWrite { file: name("store/stage"), len: 4, tag: Tag(1) },
+        Effect::MapWrite { file: name("store-other/stage"), len: 4, tag: Tag(2) },
+    ];
+    driver.submit(&mut effects);
+    let mut got = collect(&mut driver, &io, 2);
+    got.sort_unstable_by_key(|it| it.tag.0);
+    assert!(matches!(got.as_slice(), [
+        Completion { tag: Tag(1), done: Done::MappedWrite(map) },
+        Completion { tag: Tag(2), done: Done::Failed(why) },
+    ] if map.len() == 4 && why.0.contains("store-other/stage is outside store")), "{got:?}");
+}
+
 /// A lock taken and let go through the lent driver: the unlock names the asker's lock tag and
 /// the driver rewrites it to the world's (the plain store's flip lock does exactly this).
 /// Expected: `test io::lend::tests::an_unlock_names_the_lock_by_the_askers_tag ... ok`.

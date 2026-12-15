@@ -1505,12 +1505,26 @@ pub const MOST_MARKED_TEXTS: usize = 1 << 20;
 pub const MOST_BEGINNINGS: usize = 1 << 20;
 
 #[derive(Clone, Copy)]
-struct SolverSnapshot<'n> {
-    tables: Option<&'n super::buckets::TableSet<'n>>,
-    digest: Option<blaze_id::ContentId>,
+enum SolverSnapshot<'n> {
+    Local {
+        tables: Option<&'n super::buckets::TableSet<'n>>,
+        digest: Option<blaze_id::ContentId>,
+    },
+    Shared {
+        tables: &'n super::buckets::TableSet<'n>,
+        group: &'n std::sync::OnceLock<Option<blaze_id::ContentId>>,
+    },
 }
 
 impl<'n> Records<'n> {
+    /// Bind this stretch's reader and table view to one member group's lazy digest.
+    /// The group must have a single ordered crate inventory, immutable records,
+    /// proc-macro flags and shelf generation. Never keep the slot in a BSF1 front
+    /// or reuse it in another request, even for the same member.
+    pub fn share_solver_snapshot(&'n self, tables: &'n super::buckets::TableSet<'n>, group: &'n std::sync::OnceLock<Option<blaze_id::ContentId>>) {
+        self.solver_snapshot.set(Some(SolverSnapshot::Shared { tables, group }));
+    }
+
     /// A fault-injected reader no longer answers the immutable records.
     fn solver_snapshot_intact(&self) -> bool {
         !self.stale_scratch.get() && !self.reread_origins.get()
@@ -1524,16 +1538,9 @@ impl<'n> Records<'n> {
         if !self.solver_snapshot_intact() {
             return None;
         }
-        if let Some(saved) = self.solver_snapshot.get() {
-            match (saved.tables, tables) {
-                (None, None) => return saved.digest,
-                (Some(old), Some(new)) if core::ptr::eq(old, new) => return saved.digest,
-                (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {}
-            }
-        }
         // Raw immutable records, outside Tables' recorder. Even with a shelf,
         // directory rows alone cannot identify trait flags, roots or externs.
-        let digest = (|| {
+        let compute = || {
             let mut h = blaze_ids::Hasher::new("front2 solver records");
             h.update(&[u8::from(tables.is_some())]);
             for (i, key) in self.keys.iter().enumerate() {
@@ -1547,8 +1554,30 @@ impl<'n> Records<'n> {
                 }
             }
             Some(h.finish())
-        })();
-        self.solver_snapshot.set(Some(SolverSnapshot { tables, digest }));
+        };
+        let digest = match self.solver_snapshot.get() {
+            Some(SolverSnapshot::Shared { tables: bound, group }) => {
+                if tables.is_some_and(|current| core::ptr::eq(bound, current)) {
+                    // A failed read can also set the loader's per-stretch refusal.
+                    // Only share success. Replay a failure once on each other reader.
+                    let mut initialized_here = false;
+                    let result = *group.get_or_init(|| {
+                        initialized_here = true;
+                        compute()
+                    });
+                    if initialized_here { result } else { result.or_else(compute) }
+                } else {
+                    compute()
+                }
+            }
+            Some(SolverSnapshot::Local { tables: saved, digest }) => match (saved, tables) {
+                (None, None) => return digest,
+                (Some(old), Some(new)) if core::ptr::eq(old, new) => return digest,
+                (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => compute(),
+            },
+            None => compute(),
+        };
+        self.solver_snapshot.set(Some(SolverSnapshot::Local { tables, digest }));
         digest
     }
 
@@ -2891,6 +2920,49 @@ mod tests {
 
         fn expansion(&self, _krate: usize, _call: ItemKey) -> Option<LoadedExpansion<'n>> {
             None
+        }
+    }
+
+    #[test]
+    fn solver_snapshot_once_per_member_generation() {
+        use crate::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet, finish_impl_tables};
+        use std::sync::OnceLock;
+
+        let g = blaze_own::testing::heap().alloc();
+        let keys = [CrateItemKey(ContentId::of("solver test", b"lib"))];
+        let mut shelf = ImplShelf::new(ImplShelfOpts {});
+        let tables = finish_impl_tables::<Alloc<'_>>(keys[0], &[], g).expect("empty impls");
+        shelf.put(keys[0], &tables.records).expect("shelf");
+        let mut previous = None;
+        for items in [b"before".as_slice(), b"after".as_slice()] {
+            // Same crate key and shelf across edits, fresh group each time.
+            let group = OnceLock::new();
+            let load = FastLoad {
+                names_bytes: &[b"names"], proofs: &[], items_bytes: &[items],
+                proc_macros: &[false], use_fast: true,
+                names_calls: Cell::new(0), items_calls: Cell::new(0),
+            };
+            for stretch in 0..3 {
+                let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("stretch");
+                let view = &*frame.alloc(TableSet::lent(&shelf, g));
+                let log = frame.alloc(Log::new(&["lib"], g));
+                let records = frame.alloc(Records::new(&keys, &load, log, &frame, g));
+                records.share_solver_snapshot(view, &group);
+                if stretch == 0 {
+                    records.plant_no_impls(0);
+                    assert_eq!(records.solver_snapshot(Some(view)), None);
+                    assert!(group.get().is_none());
+                    continue;
+                }
+                let digest = records.solver_snapshot(Some(view)).expect("complete snapshot");
+                assert_eq!(group.get(), Some(&Some(digest)));
+                assert_eq!((load.names_calls.get(), load.items_calls.get()), (1, 1));
+                records.plant_no_impls(0);
+                assert_eq!(records.solver_snapshot(Some(view)), None);
+            }
+            let current = group.into_inner().expect("initialized").expect("complete snapshot");
+            assert_ne!(previous, Some(current));
+            previous = Some(current);
         }
     }
 

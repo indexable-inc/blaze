@@ -6569,7 +6569,7 @@ impl<'n> Store<'n> {
         let ck = checker_of(key);
         let mut lowered = None;
         let frame = self.lower_frame(names, key, &mut lowered).map_err(AssocRegionsFailed::Head)?;
-        let module = frame.module;
+        let module = frame.scope;
         let v = frame.low.view();
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(alloc);

@@ -48,6 +48,7 @@ blaze-lex.workspace = true
 parser.workspace = true
 # `Edition`, `ItemDetail`, `ItemKind`: the outline's value types.
 blaze-surface.workspace = true
+blaze-format.workspace = true
 # `suggest::pick`: the type checker's fix for an unknown name, made a finding (fix.rs).
 blaze-typeck.workspace = true
 # `BlazeEdition`: the one home of the blaze editions' spellings (std.md, "The blaze edition").
@@ -178,7 +179,6 @@ sandbox = ["blaze-proc-macro/runtime"]
 publish = ["blaze-remote/sign"]
 
 [dev-dependencies]
-blaze-format.workspace = true
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.
 blaze-meter = { workspace = true, features = ["testing"] }
 # The names fixture runs a real worker pool over its simulated filesystem.

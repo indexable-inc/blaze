@@ -14,15 +14,21 @@ pub enum MacroInput<'a> {
     Env(AString<'a>),
 }
 
-/// Consume a documentation attribute after its leading `#`. Its Markdown
-/// includes are not code and need not be present in a source pack.
-fn skip_doc<'t, I: Iterator<Item = &'t str>>(tokens: &mut core::iter::Peekable<I>) -> Option<()> {
-    if tokens.peek() == Some(&"!") {
-        tokens.next()?;
-    }
-    if tokens.peek() == Some(&"[") {
-        tokens.next()?;
-        if tokens.peek() == Some(&"doc") {
+/// Skip documentation attributes whose Markdown includes need not be in a
+/// source pack. Return the first token of any other attribute to the caller.
+/// `Some(None)` means EOF. An unterminated doc attribute returns `None`.
+fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Option<&'t str>> {
+    let mut word = tokens.next();
+    while word == Some("#") {
+        word = tokens.next();
+        if word == Some("!") {
+            word = tokens.next();
+        }
+        if word == Some("[") {
+            word = tokens.next();
+            if word != Some("doc") {
+                continue;
+            }
             let mut depth = 1usize;
             while depth != 0 {
                 let token = tokens.next()?;
@@ -32,9 +38,10 @@ fn skip_doc<'t, I: Iterator<Item = &'t str>>(tokens: &mut core::iter::Peekable<I
                     depth -= 1;
                 }
             }
+            word = tokens.next();
         }
     }
-    Some(())
+    Some(word)
 }
 
 /// Conservative name graph for host reads introduced by macros. Only a
@@ -106,22 +113,32 @@ impl<'a> DeferredReads<'a> {
     }
 
     pub fn template<'t>(&mut self, name: &str, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
-        self.calls(Some(name), tokens)
+        self.calls(Some(name), tokens, false)
     }
 
     pub fn body<'t>(&mut self, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
-        self.calls(None, tokens)
+        self.calls(None, tokens, false)
     }
 
-    fn calls<'t>(&mut self, template: Option<&str>, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+    /// Use only with the inventory of the crate in which this body expands.
+    pub fn body_with_environment<'t>(
+        &mut self,
+        tokens: impl Iterator<Item = &'t str>,
+        _environment: HashedEnvironment,
+    ) -> Option<()> {
+        self.calls(None, tokens, true)
+    }
+
+    fn calls<'t>(
+        &mut self,
+        template: Option<&str>,
+        tokens: impl Iterator<Item = &'t str>,
+        hashed_environment: bool,
+    ) -> Option<()> {
         let mut tokens = tokens.peekable();
         let mut previous = "";
         let mut arguments = 0usize;
-        while let Some(word) = tokens.next() {
-            if word == "#" {
-                skip_doc(&mut tokens)?;
-                continue;
-            }
+        while let Some(word) = next_code_token(&mut tokens)? {
             let word = word.strip_prefix("r#").unwrap_or(word);
             let before = previous;
             previous = word;
@@ -139,7 +156,11 @@ impl<'a> DeferredReads<'a> {
                 {
                     continue;
                 }
-                if matches!(word, "include" | "include_str" | "include_bytes" | "option_env" | "env") {
+                // A forwarded env builtin can only observe the hashed inventory.
+                // Still track the name below in case it denotes another macro.
+                if matches!(word, "include" | "include_str" | "include_bytes")
+                    || (!hashed_environment && matches!(word, "option_env" | "env"))
+                {
                     self.opaque(template?)?;
                     continue;
                 }
@@ -181,11 +202,7 @@ pub fn macro_inputs<'t, 'a>(
 ) -> Option<AVec<'a, MacroInput<'a>>> {
     let mut tokens = tokens.peekable();
     let mut reads = AVec::new_in(alloc);
-    while let Some(word) = tokens.next() {
-        if word == "#" {
-            skip_doc(&mut tokens)?;
-            continue;
-        }
+    while let Some(word) = next_code_token(&mut tokens)? {
         let name = word.strip_prefix("r#").unwrap_or(word);
         if !matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
             || tokens.peek() != Some(&"!")
@@ -263,6 +280,10 @@ pub fn macro_inputs<'t, 'a>(
     Some(reads)
 }
 
+/// Evidence that the complete crate environment was included in the identity.
+#[derive(Clone, Copy)]
+pub struct HashedEnvironment(());
+
 /// One resolved unit. Keep the categories tagged so omitting a field or
 /// moving bytes between categories can never preserve the encoded stream.
 pub struct CrateInputs {
@@ -290,6 +311,22 @@ impl CrateInputs {
 
     pub fn environment(&mut self, name: &str, value: &str) {
         self.hash.update(b"v").part(name.as_bytes()).part(value.as_bytes());
+    }
+
+    /// Hash both sorted inventories. A refused lookup differs from an absent
+    /// variable and from a known variable whose value is empty.
+    pub fn environment_inventory<'v, 'u>(
+        &mut self,
+        vars: impl Iterator<Item = (&'v str, &'v str)>,
+        unknown: impl Iterator<Item = &'u str>,
+    ) -> HashedEnvironment {
+        for (name, value) in vars {
+            self.environment(name, value);
+        }
+        for name in unknown {
+            self.hash.update(b"u").part(name.as_bytes());
+        }
+        HashedEnvironment(())
     }
 
     pub fn external(&mut self, alias: &str, key: ContentId) {
@@ -348,7 +385,7 @@ fn write_rows(
     alloc: Alloc<'_>,
 ) -> Option<()> {
     if rows.len() > 1 {
-        let mut scratch = AVec::try_with_capacity_in(rows.len(), alloc).ok()?;
+        let mut scratch: AVec<'_, (ContentId, ContentId)> = AVec::try_with_capacity_in(rows.len(), alloc).ok()?;
         scratch.extend_from_slice(rows);
         for byte in (0..32).rev() {
             let mut next = [0usize; 256];
@@ -436,10 +473,58 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_environment_names_require_an_inventory_and_keep_alias_edges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).unwrap();
+        let proof = inputs.environment_inventory([("NAME", "value")].into_iter(), ["UNKNOWN"].into_iter());
+        for name in ["env", "option_env"] {
+            let tokens = ["require_capability", "!", "(", name, ",", "need_env", ",", "Env", ")"];
+            assert!(DeferredReads::new(alloc).body(tokens.into_iter()).is_none());
+            let mut tracked = DeferredReads::new(alloc);
+            tracked.body_with_environment(tokens.into_iter(), proof).unwrap();
+            assert!(tracked.complete().is_some());
+            let mut aliased = DeferredReads::new(alloc);
+            aliased.body_with_environment(tokens.into_iter(), proof).unwrap();
+            aliased.alias("include_str", name).unwrap();
+            assert!(aliased.complete().is_none());
+        }
+        for name in ["include", "include_str", "include_bytes"] {
+            let tokens = ["forward", "!", "(", name, ",", "\"file\"", ")"];
+            assert!(DeferredReads::new(alloc).body_with_environment(tokens.into_iter(), proof).is_none());
+        }
+    }
+
+    #[test]
+    fn refused_absent_and_known_environment_values_hash_differently() {
+        let digest = |known: Option<(&str, &str)>, unknown: Option<&str>| {
+            let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).unwrap();
+            inputs.digested_file("lib.rs", ContentId([2; 32]));
+            inputs.environment_inventory(known.into_iter(), unknown.into_iter());
+            inputs.finish().unwrap()
+        };
+        let absent = digest(None, None);
+        let refused = digest(None, Some("NAME"));
+        let empty = digest(Some(("NAME", "")), None);
+        assert_ne!(absent, refused);
+        assert_ne!(empty, refused);
+        assert_ne!(empty, absent);
+        assert_ne!(refused, digest(None, Some("OTHER")));
+        assert_ne!(empty, digest(Some(("NAME", "value")), None));
+    }
+
+    #[test]
     fn template_tokens_and_generated_items_keep_source_reads_distinct() {
         let alloc = blaze_own::testing::heap().alloc();
         let doc = ["#", "!", "[", "doc", "=", "include_str", "!", "(", "\"readme\"", ")", "]"];
         assert!(macro_inputs(doc.into_iter(), alloc).unwrap().is_empty());
+        assert!(macro_inputs(doc[..doc.len() - 1].iter().copied(), alloc).is_none());
+        let attributes = [
+            "#", "[", "doc", "=", "concat", "!", "(", "stringify", "!", "[", "]", ",",
+            "env", "!", "(", "\"DOC\"", ")", ")", "]",
+            "#", "[", "env", "!", "(", "\"FEATURE\"", ")", "]",
+        ];
+        let reads = macro_inputs(attributes.into_iter(), alloc).unwrap();
+        assert!(matches!(reads.as_slice(), [MacroInput::Env(name)] if name.as_str() == "FEATURE"));
         assert!(macro_inputs(["\"include!\""].into_iter(), alloc).unwrap().is_empty());
         let template = ["r#include_bytes", "!", "(", "$", "path", ")"];
         assert!(macro_inputs(template.into_iter(), alloc).is_none());
