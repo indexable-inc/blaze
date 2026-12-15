@@ -28,6 +28,8 @@ pub enum Metadata {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scalar {
+    Bool,
+    Char,
     Integer { bytes: u8, signed: bool },
     Float(u8),
     Vector(u8),
@@ -37,6 +39,8 @@ pub enum Scalar {
 impl Scalar {
     fn bytes(self) -> Option<u64> {
         match self {
+            Self::Bool => Some(1),
+            Self::Char => Some(4),
             Self::Integer { bytes: n @ (1 | 2 | 4 | 8 | 16), .. }
             | Self::Float(n @ (2 | 4 | 8 | 16))
             | Self::Vector(n @ (8 | 16)) => Some(u64::from(n)),
@@ -85,7 +89,7 @@ pub enum Passing {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Layout<'a> {
+pub enum AbiClass<'a> {
     Zst { align: u64 },
     Scalar(Scalar),
     /// Raw pointers allow null. References, NonNull, Box and function pointers
@@ -94,7 +98,124 @@ pub enum Layout<'a> {
     Aggregate { size: u64, align: u64, fields: &'a [Field], niche: Option<Niche> },
 }
 
-impl Layout<'_> {
+// Bootstrap projects an individual argument through this public name.
+pub use AbiClass as Layout;
+
+impl AbiClass<'_> {
+    /// Keep the aggregate constructor (hence its repr and field declarations)
+    /// intact. Only replace direct data-pointer arguments. A projection can
+    /// change a field even if size and alignment are unchanged, so compare
+    /// every instantiated field as well as the actual target layout.
+    pub fn aggregate_representative<A: Allocator + Copy>(
+        ty: blaze_typeck::PTy,
+        layouts: &mut crate::layout::Layouts<A>,
+        cx: &mut crate::layout::LayoutCx<'_, '_>,
+    ) -> Result<Option<blaze_typeck::PTy>, crate::BuildError> {
+        use blaze_typeck::{List, PNode};
+        let invalid = || crate::BuildError::Malformed { what: "invalid ground table in ABI projection" };
+        let node = cx.ground.view().node(ty).map_err(|_| invalid())?;
+        let (PNode::Adt(_, args) | PNode::Tuple(args)) = node else { return Ok(None) };
+        if args.len == 0 || args.len > 64 || layouts.ptr_bytes() != 8 {
+            return Ok(None);
+        }
+        if let Some(rep) = pointer_wrapper(ty, layouts, cx)? {
+            return Ok(Some(rep));
+        }
+        if let PNode::Adt(owner, _) = node {
+            // Do not instantiate a projected field at a synthetic argument.
+            // Its trait bounds may hold only for the original substitution.
+            let adt = cx.facts.adt(owner).ok_or(crate::BuildError::NoAdt { adt: owner })?;
+            if adt.fields.len() > 64 {
+                return Ok(None);
+            }
+            for field in adt.fields {
+                let field = adt.types.node(field.ty).map_err(|_| invalid())?;
+                if !matches!(field, PNode::Param(_) | PNode::Bool | PNode::Char
+                    | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))
+                {
+                    let (PNode::Ptr(_, inner) | PNode::Ref(_, inner)) = field else { return Ok(None) };
+                    if !matches!(adt.types.node(inner).map_err(|_| invalid())?, PNode::Param(_)) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let alloc = layouts.alloc();
+        let mut parts = Vec::from_slice_in(cx.ground.view().list(args).map_err(|_| invalid())?, alloc);
+        let mut pointers = 0;
+        for part in parts.iter_mut() {
+            let arg = cx.ground.view().node(*part).map_err(|_| invalid())?;
+            if let Some(wrapper) = pointer_wrapper(*part, layouts, cx)? {
+                *part = wrapper;
+                pointers += 1;
+                continue;
+            }
+            let (PNode::Ptr(m, inner) | PNode::Ref(m, inner)) = arg else { continue };
+            if !erasable_pointee(cx.ground.view().node(inner).map_err(|_| invalid())?) {
+                continue;
+            }
+            let id = layouts.of(*part, cx).map_err(crate::shims::layout_error)?;
+            if !matches!(Self::from_ground(layouts.get(id), cx.ground.view()),
+                Some(Self::Pointer { metadata: Metadata::Thin, .. }))
+            {
+                return Ok(None);
+            }
+            let unit = cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| invalid())?;
+            let erased = if matches!(arg, PNode::Ptr(..)) { PNode::Ptr(m, unit) } else { PNode::Ref(m, unit) };
+            *part = cx.ground.intern(erased).map_err(|_| invalid())?;
+            pointers += 1;
+        }
+        if pointers == 0 {
+            return Ok(None);
+        }
+        let list = cx.ground.intern_list(&parts).map_err(|_| invalid())?;
+        let normalized = if let PNode::Adt(owner, _) = node {
+            PNode::Adt(owner, list)
+        } else {
+            PNode::Tuple(list)
+        };
+        let rep = cx.ground.intern(normalized).map_err(|_| invalid())?;
+        let a = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
+        let b = layouts.of(rep, cx).map_err(crate::shims::layout_error)?;
+        let pass = |id| layouts.get(id).rust_pass(cx.ground.view());
+        let (Ok(left_pass), Ok(right_pass)) = (pass(a), pass(b)) else { return Ok(None) };
+        if left_pass != right_pass || !same_layout(layouts, a, b) {
+            return Ok(None);
+        }
+        // Layouts::field_types appends to the allocator-parametric alloc Vec.
+        let mut left = alloc::vec::Vec::new_in(alloc);
+        let mut right = alloc::vec::Vec::new_in(alloc);
+        layouts.field_types(ty, cx, &mut left).map_err(crate::shims::layout_error)?;
+        layouts.field_types(rep, cx, &mut right).map_err(crate::shims::layout_error)?;
+        if left.len() != right.len() || left.len() > 64 {
+            return Ok(None);
+        }
+        for (&x, &y) in left.iter().zip(right.iter()) {
+            if x == y {
+                continue;
+            }
+            let types = cx.ground.view();
+            let first = types.node(x).map_err(|_| invalid())?;
+            let second = types.node(y).map_err(|_| invalid())?;
+            if matches!((first, second), (PNode::Adt(k, _), PNode::Adt(l, _)) if k == l)
+                && same_pointer_wrapper(x, y, layouts, cx)?
+            {
+                continue;
+            }
+            if !matches!((first, second),
+                (PNode::Ptr(m, _), PNode::Ptr(n, _)) | (PNode::Ref(m, _), PNode::Ref(n, _)) if m == n)
+            {
+                return Ok(None);
+            }
+            let x = layouts.of(x, cx).map_err(crate::shims::layout_error)?;
+            let y = layouts.of(y, cx).map_err(crate::shims::layout_error)?;
+            if !same_layout(layouts, x, y) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(rep))
+    }
+
     /// Project a *ground*, native 64-bit Rust argument. In particular, a
     /// pointer-sized struct does not necessarily use a pointer register.
     /// Only inherit a transparent wrapper's shape if rust_pass agrees. This
@@ -159,6 +280,13 @@ impl Layout<'_> {
             }
             return Some(Self::Pointer { nonnull: scalar.valid.start == 1, metadata });
         }
+        let base = ground.node(layout.call_ty).ok()?;
+        if matches!(base, blaze_typeck::PNode::Bool) {
+            return (scalar.valid == WrappingRange { start: 0, end: 1 }).then_some(Self::Scalar(Scalar::Bool));
+        }
+        if matches!(base, blaze_typeck::PNode::Char) {
+            return (scalar.valid == WrappingRange { start: 0, end: 0x10ffff }).then_some(Self::Scalar(Scalar::Char));
+        }
         if scalar.valid != full {
             return None;
         }
@@ -211,7 +339,7 @@ impl Layout<'_> {
             if end > size {
                 return None;
             }
-            if let Some(n) = niche && n.offset == field.offset {
+            if let Some(n) = niche.filter(|n| n.offset == field.offset) {
                 let mask = crate::layout::mask((bytes * 8) as u32);
                 let span = n.last_variant.checked_sub(n.first_variant)?;
                 valid_niche = !matches!(field.scalar, Scalar::Vector(_))
@@ -224,7 +352,7 @@ impl Layout<'_> {
                 let last = ((end - 1) / 8) as usize;
                 for (i, slot) in slots[first..=last].iter_mut().enumerate() {
                     match field.scalar {
-                        Scalar::Pointer { .. } | Scalar::Integer { .. } => *slot = Integer,
+                        Scalar::Bool | Scalar::Char | Scalar::Pointer { .. } | Scalar::Integer { .. } => *slot = Integer,
                         Scalar::Float(_) | Scalar::Vector(_) => {
                             if *slot != Integer {
                                 *slot = if i == 0 { Sse } else { SseUp };
@@ -252,6 +380,141 @@ impl Layout<'_> {
     }
 }
 
+/// Erase only leaves. A compound pointee can hide const arguments,
+/// unresolved projections, function signatures or a second pointer kind.
+/// The caller must separately establish thin metadata from the target layout.
+pub fn erasable_pointee(node: blaze_typeck::PNode) -> bool {
+    use blaze_typeck::PNode;
+    matches!(node, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))
+        || matches!(node, PNode::Adt(_, args) | PNode::Tuple(args) if args.len == 0)
+}
+
+/// Preserve the wrapper itself. Substituting a bare reference can change
+/// the enclosing enum's representation or a function's pointer attributes.
+fn pointer_wrapper<A: Allocator + Copy>(
+    ty: blaze_typeck::PTy, layouts: &mut crate::layout::Layouts<A>,
+    cx: &mut crate::layout::LayoutCx<'_, '_>,
+) -> Result<Option<blaze_typeck::PTy>, crate::BuildError> {
+    use blaze_typeck::{List, PNode};
+    let invalid = || crate::BuildError::Malformed { what: "invalid ground table in ABI projection" };
+    let PNode::Adt(owner, args) = cx.ground.view().node(ty).map_err(|_| invalid())? else { return Ok(None) };
+    let &[param] = cx.ground.view().list(args).map_err(|_| invalid())? else { return Ok(None) };
+    if !erasable_pointee(cx.ground.view().node(param).map_err(|_| invalid())?) {
+        return Ok(None);
+    }
+    let adt = cx.facts.adt(owner).ok_or(crate::BuildError::NoAdt { adt: owner })?;
+    let [field] = adt.fields else { return Ok(None) };
+    let mut field = adt.types.node(field.ty).map_err(|_| invalid())?;
+    // Core spells NonNull's field as a nonzero address pattern over *const T.
+    if let PNode::Pat(base, bounds) = field {
+        let &[lo, hi] = adt.types.list(bounds).map_err(|_| invalid())? else { return Ok(None) };
+        for (bound, expected) in [(lo, 1), (hi, u128::from(u64::MAX))] {
+            let PNode::ConstValue { ty, bits } = adt.types.node(bound).map_err(|_| invalid())? else {
+                return Ok(None);
+            };
+            if bits != expected || !matches!(adt.types.node(ty), Ok(PNode::Uint(blaze_typeck::UintTy::Usize))) {
+                return Ok(None);
+            }
+        }
+        field = adt.types.node(base).map_err(|_| invalid())?;
+    }
+    let (PNode::Ptr(_, inner) | PNode::Ref(_, inner)) = field else { return Ok(None) };
+    if !matches!(adt.types.node(inner).map_err(|_| invalid())?, PNode::Param(0)) {
+        return Ok(None);
+    }
+    let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
+    if !matches!(AbiClass::from_ground(layouts.get(id), cx.ground.view()),
+        Some(AbiClass::Pointer { nonnull: true, metadata: Metadata::Thin }))
+    {
+        return Ok(None);
+    }
+    let unit = cx.ground.intern(PNode::Tuple(List::EMPTY)).map_err(|_| invalid())?;
+    let erased = cx.ground.intern_list(&[unit]).map_err(|_| invalid())?;
+    let wrapper = cx.ground.intern(PNode::Adt(owner, erased)).map_err(|_| invalid())?;
+    Ok(same_pointer_wrapper(ty, wrapper, layouts, cx)?.then_some(wrapper))
+}
+
+/// Accept a transparent non-null wrapper only when its single field
+/// remains a data pointer with the identical valid range.
+fn same_pointer_wrapper<A: Allocator + Copy>(
+    x: blaze_typeck::PTy, y: blaze_typeck::PTy,
+    layouts: &mut crate::layout::Layouts<A>, cx: &mut crate::layout::LayoutCx<'_, '_>,
+) -> Result<bool, crate::BuildError> {
+    let mut fields = alloc::vec::Vec::new_in(layouts.alloc());
+    let mut rows = [crate::layout::LayoutId(0); 2];
+    for (slot, ty) in rows.iter_mut().zip([x, y]) {
+        let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
+        let class = AbiClass::from_ground(layouts.get(id), cx.ground.view());
+        if !matches!(class, Some(AbiClass::Pointer { nonnull: true, metadata: Metadata::Thin })) {
+            return Ok(false);
+        }
+        *slot = id;
+        let before = fields.len();
+        layouts.field_types(ty, cx, &mut fields).map_err(crate::shims::layout_error)?;
+        if fields.len() != before + 1 {
+            return Ok(false);
+        }
+    }
+    let [a, b] = rows;
+    let &[left, right] = fields.as_slice() else { return Ok(false) };
+    let l = layouts.of(left, cx).map_err(crate::shims::layout_error)?;
+    let r = layouts.of(right, cx).map_err(crate::shims::layout_error)?;
+    let types = cx.ground.view();
+    Ok(same_layout(layouts, a, b) && same_layout(layouts, l, r)
+        && matches!(AbiClass::from_ground(layouts.get(l), types),
+            Some(AbiClass::Pointer { metadata: Metadata::Thin, .. }))
+        && AbiClass::from_ground(layouts.get(l), types) == AbiClass::from_ground(layouts.get(r), types))
+}
+
+/// Physical row equality independent of offsets into the layout arena.
+/// Compare enum variants individually, including direct discriminants and
+/// which variant owns the payload pointer in a top-byte encoding.
+fn same_layout<A: Allocator + Copy>(
+    layouts: &crate::layout::Layouts<A>,
+    a: crate::layout::LayoutId,
+    b: crate::layout::LayoutId,
+) -> bool {
+    use crate::layout::{Fields, Tail, Variants};
+    let row = |a, b| {
+        let x = layouts.get(a);
+        let y = layouts.get(b);
+        if x.size != y.size || x.align != y.align || x.tail != Tail::Sized || y.tail != Tail::Sized
+            || x.uninhabited != y.uninhabited || x.scalar != y.scalar || x.pair != y.pair
+            || x.niche != y.niche || x.niche_scalar != y.niche_scalar
+        {
+            return false;
+        }
+        if let (Fields::Struct { len, .. }, Fields::Struct { len: other, .. }) = (x.fields, y.fields) {
+            return len == other && len <= 64 && (0..len).all(|i| {
+                layouts.field_offset(a, i).is_some_and(|offset| Some(offset) == layouts.field_offset(b, i))
+                    && layouts.field_bit_layout(a, i) == layouts.field_bit_layout(b, i)
+            });
+        }
+        x.fields == Fields::Primitive && y.fields == Fields::Primitive
+    };
+    if !row(a, b) {
+        return false;
+    }
+    let x = layouts.get(a).variants;
+    let y = layouts.get(b).variants;
+    if let (Variants::Multiple { tag, tag_offset, encoding, count, .. },
+        Variants::Multiple { tag: t, tag_offset: off, encoding: enc, count: n, .. }) = (x, y)
+    {
+        return tag == t && tag_offset == off && encoding == enc && count == n && n <= 64
+            && (0..n).all(|v| {
+                let Some(left) = layouts.variant(a, v) else { return false };
+                let Some(right) = layouts.variant(b, v) else { return false };
+                layouts.discriminant(a, v) == layouts.discriminant(b, v)
+                    && layouts.is_tbi_ptr_variant(a, v) == layouts.is_tbi_ptr_variant(b, v)
+                    && row(left, right)
+            });
+    }
+    if let (Variants::Single { index }, Variants::Single { index: other }) = (x, y) {
+        return index == other && layouts.discriminant(a, index) == layouts.discriminant(b, other);
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     UnresolvedDispatch,
@@ -276,14 +539,43 @@ pub struct Dependencies<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AbiShapeKey<'a> {
+pub struct QuotientKey<'a> {
     owner: ItemKey,
     target: TargetAbi,
-    args: &'a [Layout<'a>],
-    dependencies: Dependencies<'a>,
+    arguments: Arguments<'a>,
 }
 
-impl<'a> AbiShapeKey<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Arguments<'a> {
+    Projected(&'a [AbiClass<'a>], Dependencies<'a>),
+    // The list is interned in the maker's one ground table. Never persist
+    // it. Stable cross-worker lookup uses the structural forest digest.
+    Ground(blaze_typeck::List, blaze_ids::ContentId),
+}
+
+impl QuotientKey<'static> {
+    /// The checked usage analysis must prove that lowering the representative
+    /// preserves every operation. Equal ground lists then instantiate the same
+    /// signature, nested ADTs, resolved calls and drop glue in this world.
+    pub fn ground(
+        owner: ItemKey, target: TargetAbi, representative: blaze_typeck::List,
+        forest: blaze_ids::ContentId,
+    ) -> Result<Self, Refusal> {
+        if representative.len == 0 || representative.len > 64 {
+            return Err(Refusal::UnknownLayout);
+        }
+        Ok(Self { owner, target, arguments: Arguments::Ground(representative, forest) })
+    }
+
+    pub fn pointer(owner: ItemKey, target: TargetAbi, nonnull: bool) -> Result<Self, Refusal> {
+        const RAW: &[Layout<'static>] = &[Layout::Pointer { nonnull: false, metadata: Metadata::Thin }];
+        const REF: &[Layout<'static>] = &[Layout::Pointer { nonnull: true, metadata: Metadata::Thin }];
+        Self::new(owner, target, if nonnull { REF } else { RAW },
+            Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
+    }
+}
+
+impl<'a> QuotientKey<'a> {
     /// Passing class is a pure function of the retained layout and target.
     /// Use only for layout-only operations. Dereference, arithmetic, observation
     /// of pointee properties and unresolved effects require a nominal entry.
@@ -299,10 +591,13 @@ impl<'a> AbiShapeKey<'a> {
         {
             return Err(Refusal::UnknownBody);
         }
-        if args.len() > 64 || args.iter().any(|arg| arg.passing(target).is_none()) {
+        // A machine code pointer alone omits its signature. Only the ground
+        // form can carry the full function type and calling convention.
+        if args.len() > 64 || args.iter().any(|arg| arg.passing(target).is_none()
+            || matches!(arg, Layout::Pointer { metadata: Metadata::Function, .. })) {
             return Err(Refusal::UnknownLayout);
         }
-        Ok(Self { owner, target, args, dependencies })
+        Ok(Self { owner, target, arguments: Arguments::Projected(args, dependencies) })
     }
 }
 
@@ -322,9 +617,21 @@ pub struct Stats {
 }
 
 impl Stats {
+    pub fn quotient_hits(&self) -> u64 {
+        self.nominal_instances - self.canonical_shapes
+    }
+
+    pub fn quotient_misses(&self) -> u64 {
+        self.canonical_shapes - self.ineligible
+    }
+
+    pub fn quotient_ineligible(&self) -> u64 {
+        self.ineligible
+    }
+
     /// Fraction of bodies saved, zero for an empty session.
     pub fn dedup_ratio(&self) -> f64 {
-        (self.nominal_instances - self.canonical_shapes) as f64 / self.nominal_instances.max(1) as f64
+        self.quotient_hits() as f64 / self.nominal_instances.max(1) as f64
     }
 }
 
@@ -341,7 +648,7 @@ impl Hasher for BucketHash {
 }
 
 struct Entry<'a> {
-    key: AbiShapeKey<'a>,
+    key: QuotientKey<'a>,
     representative: CanonicalShapeId,
     hash: usize,
     next: usize,
@@ -375,11 +682,7 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
         self.aliases.get(nominal).copied()
     }
 
-    pub fn dedup_ratio(&self) -> f64 {
-        self.stats.dedup_ratio()
-    }
-
-    pub fn push(&mut self, decision: Result<AbiShapeKey<'a>, Refusal>) -> CanonicalShapeId {
+    pub fn push(&mut self, decision: Result<QuotientKey<'a>, Refusal>) -> CanonicalShapeId {
         self.push_checked(decision, |_| true)
     }
 
@@ -387,7 +690,7 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
     /// A vetoed row stays nominal and cannot become a new alias target.
     pub fn push_checked(
         &mut self,
-        decision: Result<AbiShapeKey<'a>, Refusal>,
+        decision: Result<QuotientKey<'a>, Refusal>,
         verify: impl FnOnce(usize) -> bool,
     ) -> CanonicalShapeId {
         let nominal = CanonicalShapeId(self.aliases.len());
@@ -458,7 +761,7 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
 mod tests {
     use super::*;
     use crate::layout::tests::{F, G, World, lay};
-    use crate::layout::{Layouts, ReprAttrs};
+    use crate::layout::{LayoutCx, Layouts, ReprAttrs};
     use blaze_own::HeapArena;
     use blaze_typeck::{Mutbl, PNode, UintTy};
 
@@ -534,12 +837,12 @@ mod tests {
         let mut table = ShapeDeduper::new_in(arena.alloc());
         let len = ItemKey(1);
         let is_some = ItemKey(2);
-        let first = table.push(AbiShapeKey::new(len, ARM, &a, Ok(PURE)));
-        assert_eq!(first, table.push(AbiShapeKey::new(len, ARM, &b, Ok(PURE))));
+        let first = table.push(QuotientKey::new(len, ARM, &a, Ok(PURE)));
+        assert_eq!(first, table.push(QuotientKey::new(len, ARM, &b, Ok(PURE))));
         assert_eq!(table.stats().canonical_shapes, 1);
-        let some = table.push(AbiShapeKey::new(is_some, ARM, &ra, Ok(PURE)));
-        assert_eq!(some, table.push(AbiShapeKey::new(is_some, ARM, &rb, Ok(PURE))));
-        assert_ne!(some, table.push(AbiShapeKey::new(is_some, ARM, &a, Ok(PURE))));
+        let some = table.push(QuotientKey::new(is_some, ARM, &ra, Ok(PURE)));
+        assert_eq!(some, table.push(QuotientKey::new(is_some, ARM, &rb, Ok(PURE))));
+        assert_ne!(some, table.push(QuotientKey::new(is_some, ARM, &a, Ok(PURE))));
         assert_eq!(table.representative(3), Some(some));
         assert_eq!(table.stats().nominal_instances, 5);
         assert_eq!(table.stats().canonical_shapes, 3);
@@ -548,6 +851,124 @@ mod tests {
         assert_eq!(wide, pointer(UintTy::U64, true, true));
         assert_ne!(wide, ra[0]);
         assert_ne!(wide, Layout::Pointer { nonnull: true, metadata: Metadata::Vtable });
+    }
+
+    #[test]
+    fn aggregate_keys_keep_the_constructor_and_erase_only_pointer_payloads() {
+        use crate::layout::{LayoutArch, LayoutFacts, Missing, ValidRange};
+        use blaze_typeck::AdtKind;
+        struct WithNonNull(World, ItemKey, G, [blaze_typeck::Field; 1]);
+        impl LayoutFacts for WithNonNull {
+            fn adt(&self, key: ItemKey) -> Option<blaze_typeck::Adt<'_>> {
+                let mut adt = self.0.adt(key)?;
+                if key == self.1 {
+                    adt.types = self.2.t.view();
+                    adt.fields = &self.3;
+                }
+                Some(adt)
+            }
+            fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+                self.0.repr(key)
+            }
+            fn discriminant(&self, key: ItemKey, v: u32) -> Result<Option<i128>, Missing> {
+                self.0.discriminant(key, v)
+            }
+            fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
+                self.0.valid_range(key)
+            }
+        }
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let mut world = World::default();
+        let vec = world.strukt(1, &[F::RawP(0), F::Leaf(PNode::Uint(UintTy::Usize))], ReprAttrs::RUST);
+        let option = world.option();
+        let result = world.def(AdtKind::Enum, 2, &[&[F::P(0)], &[F::P(1)]], ReprAttrs::RUST);
+        let nn = world.strukt(1, &[F::RawP(0)], ReprAttrs { transparent: true, ..ReprAttrs::RUST });
+        let mut def = G::new();
+        let param = def.n(PNode::Param(0));
+        let raw = def.n(PNode::Ptr(Mutbl::Not, param));
+        let word = def.n(PNode::Uint(UintTy::Usize));
+        let ty = def.t.pattern(raw, word, 64, &[(1, u128::from(u64::MAX))]).unwrap();
+        let world = WithNonNull(world, nn, def, [blaze_typeck::Field { name: blaze_typeck::Name(0), ty }]);
+        let mut g = G::new();
+        let error = g.n(PNode::Uint(UintTy::U32));
+        let pairs = [UintTy::U8, UintTy::U64].map(|width| {
+            let elem = g.n(PNode::Uint(width));
+            let raw = g.n(PNode::Ptr(Mutbl::Not, elem));
+            let reference = g.r(elem);
+            let nonnull = g.adt(nn, &[elem]);
+            [g.adt(vec, &[reference]), g.adt(option, &[raw]), g.adt(result, &[nonnull, error])]
+        });
+        for arch in [LayoutArch::Aarch64, LayoutArch::X86_64] {
+            let mut layouts = Layouts::with_target_in(8, arch, alloc);
+            let mut cx = LayoutCx { ground: &mut g.t, facts: &world, scratch: alloc };
+            let mut table = ShapeDeduper::new_in(alloc);
+            let target = if arch == LayoutArch::Aarch64 { ARM } else { X86 };
+            for row in pairs {
+                for (i, ty) in row.into_iter().enumerate() {
+                    let rep = AbiClass::aggregate_representative(ty, &mut layouts, &mut cx).unwrap().unwrap();
+                    let args = cx.ground.intern_list(&[rep]).unwrap();
+                    let id = crate::instance_key(blaze_ids::ContentId([0; 32]), args, cx.ground.view(), alloc).unwrap();
+                    assert_eq!(table.push(QuotientKey::ground(ItemKey(8), target, args, id.0)), CanonicalShapeId(i));
+                }
+            }
+            let stats = table.stats();
+            assert_eq!((stats.quotient_hits(), stats.quotient_misses(), stats.quotient_ineligible()), (3, 3, 0));
+        }
+    }
+
+    #[test]
+    fn pointer_projection_keeps_nested_constants_and_wide_metadata_nominal() {
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::new_in(arena.alloc());
+        let mut world = World::default();
+        let option = world.option();
+        let mut g = G::new();
+        let byte = g.n(PNode::Uint(UintTy::U8));
+        let slice = g.n(PNode::Slice(byte));
+        let a = g.array(byte, 4);
+        let b = g.array(byte, 8);
+        for inner in [a, b, slice] {
+            let ptr = g.n(PNode::Ptr(Mutbl::Not, inner));
+            let ty = g.adt(option, &[ptr]);
+            let mut cx = LayoutCx { ground: &mut g.t, facts: &world, scratch: arena.alloc() };
+            assert_eq!(AbiClass::aggregate_representative(ty, &mut layouts, &mut cx).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn rust_return_pass_and_scalar_categories_are_not_size_classes() {
+        use crate::abi::Pass;
+        use blaze_typeck::IntTy;
+        let arena = HeapArena::new();
+        let mut layouts = Layouts::new_in(arena.alloc());
+        let mut world = World::default();
+        let plain = world.strukt(1, &[F::P(0)], ReprAttrs::RUST);
+        let transparent = world.strukt(1, &[F::P(0)], ReprAttrs { transparent: true, ..ReprAttrs::RUST });
+        let mut g = G::new();
+        let u = g.n(PNode::Uint(UintTy::U32));
+        let ptr = g.n(PNode::Ptr(Mutbl::Not, u));
+        let [a, b] = [plain, transparent].map(|k| {
+            let ty = g.adt(k, &[ptr]);
+            lay(&world, &mut g, &mut layouts, ty).unwrap()
+        });
+        assert_eq!(layouts.get(a).size, layouts.get(b).size);
+        assert_eq!(layouts.get(a).rust_pass(g.t.view()).unwrap(), Pass::Ref);
+        assert!(matches!(layouts.get(b).rust_pass(g.t.view()), Ok(Pass::Scalar { .. })));
+        let args = [
+            PNode::Bool, PNode::Char, PNode::Uint(UintTy::U8), PNode::Uint(UintTy::U32),
+            PNode::Int(IntTy::I32), PNode::Int(IntTy::I64), PNode::Float(blaze_typeck::FloatTy::F64),
+        ].map(|node| {
+            let ty = g.n(node);
+            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
+            [AbiClass::from_ground(layouts.get(id), g.t.view()).unwrap()]
+        });
+        let mut table = ShapeDeduper::new_in(arena.alloc());
+        for arg in &args {
+            table.push(QuotientKey::new(ItemKey(1), ARM, arg, Ok(PURE)));
+        }
+        assert_eq!(table.stats().quotient_misses(), 7);
+        assert_ne!(AbiClass::Zst { align: 4 }, AbiClass::Zst { align: 8 });
     }
 
     #[test]
@@ -569,7 +990,7 @@ mod tests {
             Dependencies { constants: &[0], ..PURE },
             Dependencies { constants: &[1 << 100], ..PURE },
         ] {
-            table.push(AbiShapeKey::new(ItemKey(1), ARM, &args, Ok(deps)));
+            table.push(QuotientKey::new(ItemKey(1), ARM, &args, Ok(deps)));
         }
         assert_eq!(table.stats().canonical_shapes, 8);
     }
@@ -584,7 +1005,7 @@ mod tests {
             Refusal::AddressTaken, Refusal::TrackCaller, Refusal::Intrinsic,
             Refusal::UnknownBody, Refusal::UnknownLayout,
         ] {
-            let key = AbiShapeKey::new(ItemKey(7), ARM, &[], Err(reason));
+            let key = QuotientKey::new(ItemKey(7), ARM, &[], Err(reason));
             let first = table.push(key);
             assert_ne!(first, table.push(key));
         }
@@ -617,8 +1038,8 @@ mod tests {
         assert_eq!(f[0].passing(X86), Some(Passing::Eightbytes([Sse, Sse])));
         assert_eq!(i[0].passing(X86), Some(Passing::Eightbytes([Integer, Integer])));
         for abi in [ARM, X86] {
-            assert_ne!(AbiShapeKey::new(ItemKey(2), abi, &f, Ok(PURE)).unwrap(),
-                AbiShapeKey::new(ItemKey(2), abi, &i, Ok(PURE)).unwrap());
+            assert_ne!(QuotientKey::new(ItemKey(2), abi, &f, Ok(PURE)).unwrap(),
+                QuotientKey::new(ItemKey(2), abi, &i, Ok(PURE)).unwrap());
         }
         let vectors = [0u32, 1].map(|index| Field {
             index, offset: u64::from(index) * 16, scalar: Scalar::Vector(16),
@@ -670,12 +1091,12 @@ mod tests {
         let mut table = ShapeDeduper::new_in(arena.alloc());
         for arg in &args {
             for abi in [ARM, X86, TargetAbi::AppleArm64] {
-                table.push(AbiShapeKey::new(ItemKey(9), abi, arg, Ok(PURE)));
+                table.push(QuotientKey::new(ItemKey(9), abi, arg, Ok(PURE)));
             }
         }
         assert_eq!(table.stats().canonical_shapes, 18);
         for (i, arg) in args.iter().enumerate() {
-            let id = table.push(AbiShapeKey::new(ItemKey(9), ARM, arg, Ok(PURE)));
+            let id = table.push(QuotientKey::new(ItemKey(9), ARM, arg, Ok(PURE)));
             assert_eq!(id, CanonicalShapeId(i * 3));
         }
     }
@@ -703,7 +1124,7 @@ mod tests {
         let arena = HeapArena::new();
         let mut table = ShapeDeduper::new_in(arena.alloc());
         for arg in &args {
-            table.push(AbiShapeKey::new(ItemKey(4), ARM, arg, Ok(PURE)));
+            table.push(QuotientKey::new(ItemKey(4), ARM, arg, Ok(PURE)));
         }
         assert_eq!(table.stats().canonical_shapes, 5);
         assert_eq!(table.stats().ineligible, 0);

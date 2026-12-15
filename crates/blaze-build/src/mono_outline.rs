@@ -17,11 +17,9 @@ use blaze_typeck::{
     PNode, PTy, PTys, Pat, PatId, PortableTys, StableHasher, Stmt, StructBase,
 };
 
-use crate::checked_lookup::adjustments;
+use crate::checked_lookup::{adjustments, expr_def};
 use crate::instance::{PtyMap, each_child, type_id_hash};
-use crate::shape_mono::{
-    AbiShapeKey, CanonicalShapeId, Dependencies, Layout, Metadata, Refusal, ShapeDeduper, TargetAbi,
-};
+use crate::shape_mono::{CanonicalShapeId, QuotientKey, Refusal, ShapeDeduper, TargetAbi};
 use crate::{Adts, BuildError, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
@@ -77,8 +75,6 @@ impl<A: Allocator + Copy> ShapeDeduper<'static, A> {
     ) -> CanonicalShapeId {
         use blaze_lir::func::{Conv, Ext, ParamKind};
         use blaze_lir::{Op, Ty};
-        const RAW: &[Layout<'static>] = &[Layout::Pointer { nonnull: false, metadata: Metadata::Thin }];
-        const REF: &[Layout<'static>] = &[Layout::Pointer { nonnull: true, metadata: Metadata::Thin }];
         let view = body.view();
         if !view.refs.is_empty() || !view.datas.is_empty() || !view.data_bytes.is_empty()
             || !view.data_relocs.is_empty() || !view.data_positions.is_empty()
@@ -101,10 +97,7 @@ impl<A: Allocator + Copy> ShapeDeduper<'static, A> {
         {
             return self.push(Err(Refusal::UnknownBody));
         }
-        let key = declaration().and_then(|(owner, nonnull)| {
-            AbiShapeKey::new(owner, abi, if nonnull { REF } else { RAW },
-                Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
-        });
+        let key = declaration().and_then(|(owner, nonnull)| QuotientKey::pointer(owner, abi, nonnull));
         // Includes the entire signature, extension and aliasing facts, calling
         // convention, instruction operands, attributes and source positions.
         self.push_checked(key, |first| representative(first).is_some_and(|f| f.view() == view))
@@ -139,7 +132,13 @@ fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, 
             {
                 return false;
             }
-            _ => {}
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+            | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+            | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Coroutine { .. }
+            | PNode::ConstValue { .. } | PNode::Dynamic(_) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {}
         }
         if each_child(tys, node, &mut pending).is_err() {
             return false;
@@ -410,20 +409,17 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     pat_simple_bind.resize(n_pats, 0);
 
     for i in 0..n_pats {
-        if let Some(&ty) = checked.pat_ty.get(i)
-            && is_concrete(tys, ty, owner, alloc)
-        {
+        if checked.pat_ty.get(i).is_some_and(|&ty| is_concrete(tys, ty, owner, alloc)) {
             pat_concrete[i] = 1;
         }
-        if let Pat::Bind { ann, sub: None, .. } = body.pats[i]
-            && ann.by_ref.is_none()
-            && let Some(&lty) = checked.local_ty.get(i)
-            && is_concrete(tys, lty, owner, alloc)
-        {
+        let Pat::Bind { ann, sub: None, .. } = body.pats[i] else { continue };
+        let Some(&lty) = checked.local_ty.get(i) else { continue };
+        if ann.by_ref.is_none() && is_concrete(tys, lty, owner, alloc) {
+            let Ok(copy) = crate::body_lower::place::is_copy_pty(tys, lty, None, alloc) else {
+                return MonoOutlinePlan::empty_in(alloc);
+            };
             pat_simple_bind[i] = 1;
-            if crate::body_lower::place::is_copy_pty(tys, lty, None, alloc).unwrap_or(false) {
-                pat_copy[i] = 1;
-            }
+            pat_copy[i] = u8::from(copy);
         }
     }
 
@@ -530,12 +526,28 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     // 4. Candidate 1: Root block concrete suffix (`fn f<P: ...>(p: P, ...) { let x = p.as_ref(); <suffix> }`).
     let sig_output_concrete = is_concrete(sig.types, sig.output, owner, alloc);
     let root_has_adjusts = !adjustments(checked, body.root).is_empty();
-    if sig_output_concrete
-        && !root_has_adjusts
-        && let Some(Expr::Block { stmts, tail, .. }) = body.exprs.get(body.root.ix()).copied()
-        && let Some(stmt_ids) = body.stmt_lists.get(stmts.range())
-        && !is_break_target(body, body.root)
-    {
+    let root_suffix = body.exprs.get(body.root.ix()).and_then(|&root| {
+        if !sig_output_concrete || root_has_adjusts {
+            return None;
+        }
+        let Expr::Block { stmts, tail, .. } = root else { return None };
+        let stmt_ids = body.stmt_lists.get(stmts.range())?;
+        // Before 2024 tail temporaries can outlive block locals. A helper
+        // would instead drop them before any locals retained by the thunk.
+        if tail.is_some() && body.expr_edition(body.root) != blaze_typeck::Edition::E2024 {
+            return None;
+        }
+        // AIR runs the block's defers before dropping its locals. A defer
+        // left in the prefix would run after the helper's locals dropped.
+        for &sid in stmt_ids {
+            let Stmt::Expr { expr, .. } = *body.stmts.get(sid.ix())? else { continue };
+            if matches!(body.exprs.get(expr.ix())?, Expr::Defer(_)) {
+                return None;
+            }
+        }
+        (!is_break_target(body, body.root)).then_some((stmt_ids, tail))
+    });
+    if let Some((stmt_ids, tail)) = root_suffix {
         let tail_ok = match tail {
             Some(t) => t.ix() < n_exprs && expr_concrete[t.ix()] != 0,
             None => true,
@@ -580,21 +592,23 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                     alloc,
                 );
 
-                if targets_contained(body, &suffix_set)
-                    && let Some(live_ins) = collect_root_suffix_live_ins(
-                        body,
-                        checked,
-                        &stmt_ids[..split],
-                        &suffix_declared,
-                        &suffix_used,
-                        &pat_simple_bind,
-                        &pat_copy,
-                        &pat_borrowed,
-                        &pat_mutated,
-                        opts.max_live_ins,
-                        alloc,
-                    )
-                {
+                if !targets_contained(body, &suffix_set) {
+                    continue;
+                }
+                if let Some(live_ins) = collect_root_suffix_live_ins(
+                    body,
+                    checked,
+                    &stmt_ids[..split],
+                    &suffix_set,
+                    &suffix_declared,
+                    &suffix_used,
+                    &pat_simple_bind,
+                    &pat_copy,
+                    &pat_borrowed,
+                    &pat_mutated,
+                    opts.max_live_ins,
+                    alloc,
+                ) {
                     let region_index = plan.regions.len() as u32;
                     let Some(key) = hash_ast_region_key(
                         owner,
@@ -736,13 +750,6 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     plan
 }
 
-// Keep the planner's binary-search selection for repeated expression rows.
-// AIR lowering takes the first row instead.
-fn expr_def(checked: &Checked<'_>, e: ExprId) -> Option<Def> {
-    let col = checked.expr_defs.column::<0>();
-    col.binary_search(&e).ok().map(|at| checked.expr_defs.column::<1>()[at])
-}
-
 /// Visit the expressions whose temporaries belong to the enclosing let scope.
 /// A visitor returning true ends the search.
 pub(crate) fn visit_extended_temps(
@@ -868,7 +875,16 @@ pub(crate) fn visit_extended_place(
             | Expr::Field { base: inner, .. }
             | Expr::TupleField { base: inner, .. }
             | Expr::Index { base: inner, .. } => inner,
-            _ => return Some(false),
+            Expr::Unary { op: blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not, .. } | Expr::Missing
+            | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Block { .. } | Expr::If { .. }
+            | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+            | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+            | Expr::MethodCall { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+            | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+            | Expr::Struct { .. } | Expr::Record { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+            | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+            | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+            | Expr::Asm { .. } => return Some(false),
         };
     }
     None
@@ -1048,7 +1064,15 @@ fn record_pat_effects(
         Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } => {
             mark(lhs, pat_mutated)?;
         }
-        _ => {}
+        Expr::Missing | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Paren(_)
+        | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+        | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+        | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+        | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Cast { .. }
+        | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. }
+        | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+        | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+        | Expr::OffsetOf { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
     }
     Some(())
 }
@@ -1077,7 +1101,59 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
         | Expr::FormatArgs { .. }
         | Expr::Become { .. }
         | Expr::Missing => return false,
-        _ => {}
+        Expr::Local(p) => {
+            if p.ix() >= pat_concrete.len() || pat_concrete[p.ix()] == 0 {
+                return false;
+            }
+        }
+        Expr::Cast { ty, .. } | Expr::OffsetOf { ty, .. } => {
+            if !is_concrete(body.types, ty, owner, alloc) {
+                return false;
+            }
+        }
+        Expr::Repeat { len, .. } => {
+            if !is_concrete(body.types, len, owner, alloc) {
+                return false;
+            }
+        }
+        Expr::Let { pat, .. } => {
+            if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
+                return false;
+            }
+        }
+        Expr::Match { arms, .. } => {
+            let Some(list) = body.arms.get(arms.range()) else {
+                return false;
+            };
+            for arm in list {
+                if !pat_tree_concrete(body, checked, arm.pat, pat_concrete, alloc) {
+                    return false;
+                }
+            }
+        }
+        Expr::Block { stmts, .. } => {
+            let Some(list) = body.stmt_lists.get(stmts.range()) else {
+                return false;
+            };
+            for &sid in list {
+                match body.stmts.get(sid.ix()) {
+                    Some(&Stmt::Let { pat, .. }) => {
+                        if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
+                            return false;
+                        }
+                    }
+                    Some(Stmt::Expr { .. }) => {}
+                    Some(Stmt::Item) | None => return false,
+                }
+            }
+        }
+        Expr::Lit(_) | Expr::Path(_) | Expr::Paren(_) | Expr::If { .. }
+        | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+        | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+        | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+        | Expr::Ref { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. }
+        | Expr::Record { .. } | Expr::Index { .. } | Expr::Underscore | Expr::RawRef { .. }
+        | Expr::OutRef { .. } => {}
     }
 
     // 2. Promoted borrows and `using` calls depend on owner's tables / outer capability bindings.
@@ -1117,61 +1193,12 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
         match def {
             Def::TyParam(_) | Def::SelfTy => return false,
             Def::Fn(k) if reflection_items.binary_search(&k).is_ok() => return false,
-            _ => {}
+            Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Ctor { .. } | Def::Adt(_)
+            | Def::Trait(_) | Def::Prim(_) | Def::Alias(_) => {}
         }
     }
     if checked.const_args_of(e).is_some() {
         return false;
-    }
-
-    // 6. Expression-kind-specific checks.
-    match expr {
-        Expr::Local(p) => {
-            if p.ix() >= pat_concrete.len() || pat_concrete[p.ix()] == 0 {
-                return false;
-            }
-        }
-        Expr::Cast { ty, .. } | Expr::OffsetOf { ty, .. } => {
-            if !is_concrete(body.types, ty, owner, alloc) {
-                return false;
-            }
-        }
-        Expr::Repeat { len, .. } => {
-            if !is_concrete(body.types, len, owner, alloc) {
-                return false;
-            }
-        }
-        Expr::Let { pat, .. } => {
-            if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
-                return false;
-            }
-        }
-        Expr::Match { arms, .. } => {
-            let Some(list) = body.arms.get(arms.range()) else {
-                return false;
-            };
-            for arm in list {
-                if !pat_tree_concrete(body, checked, arm.pat, pat_concrete, alloc) {
-                    return false;
-                }
-            }
-        }
-        Expr::Block { stmts, .. } => {
-            let Some(list) = body.stmt_lists.get(stmts.range()) else {
-                return false;
-            };
-            for &sid in list {
-                if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix())
-                    && !pat_tree_concrete(body, checked, pat, pat_concrete, alloc)
-                {
-                    return false;
-                }
-                if matches!(body.stmts.get(sid.ix()), Some(Stmt::Item)) {
-                    return false;
-                }
-            }
-        }
-        _ => {}
     }
 
     true
@@ -1271,17 +1298,8 @@ fn stmt_is_concrete<A: Allocator + Copy>(
             if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
                 return false;
             }
-            if let Some(i) = init
-                && (i.ix() >= expr_concrete.len() || expr_concrete[i.ix()] == 0)
-            {
-                return false;
-            }
-            if let Some(el) = else_
-                && (el.ix() >= expr_concrete.len() || expr_concrete[el.ix()] == 0)
-            {
-                return false;
-            }
-            true
+            let concrete = |e: ExprId| expr_concrete.get(e.ix()).is_some_and(|&flag| flag != 0);
+            init.is_none_or(concrete) && else_.is_none_or(concrete)
         }
     }
 }
@@ -1294,7 +1312,7 @@ fn stmt_expr_size(body: &BodyView<'_>, sid: blaze_typeck::StmtId, expr_size: &[u
             let b = else_.and_then(|e| expr_size.get(e.ix()).copied()).unwrap_or(0);
             1u32.saturating_add(a).saturating_add(b)
         }
-        _ => 0,
+        Some(Stmt::Item) | None => 0,
     }
 }
 
@@ -1387,7 +1405,16 @@ fn mark_expr_sets<A: Allocator + Copy>(
                     }
                 }
             }
-            _ => {}
+            Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Paren(_) | Expr::If { .. }
+            | Expr::Loop { .. } | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. }
+            | Expr::Become { .. } | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
+            | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
+            | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Record { .. }
+            | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(_)
+            | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+            | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+            | Expr::Asm { .. } => {}
         }
         kids.clear();
         collect_expr_children(body, e, &mut kids);
@@ -1439,7 +1466,33 @@ fn targets_contained(body: &BodyView<'_>, expr_set: &[u8]) -> bool {
                     return false;
                 }
             }
-            _ => {}
+            Expr::Missing | Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Paren(_)
+            | Expr::Block { .. } | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. }
+            | Expr::Loop { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+            | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Unary { .. }
+            | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. }
+            | Expr::Cast { .. } | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. }
+            | Expr::Struct { .. } | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. }
+            | Expr::FormatArgs { .. } | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_)
+            | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+            | Expr::OutRef { .. } | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
+        }
+    }
+    true
+}
+
+// Parameters drop in reverse declaration order. The helper returns before
+// the thunk drops any retained parameters, including destructured ones.
+fn parameter_drops_preserved(params: &[PatId], pat_copy: &[u8], in_live: &[u8]) -> bool {
+    let mut moved = false;
+    for &param in params {
+        if pat_copy.get(param.ix()) == Some(&1) {
+            continue;
+        }
+        if in_live.get(param.ix()) == Some(&1) {
+            moved = true;
+        } else if moved {
+            return false;
         }
     }
     true
@@ -1450,6 +1503,7 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     prefix_stmts: &[blaze_typeck::StmtId],
+    suffix_set: &[u8],
     suffix_declared: &[u8],
     suffix_used: &[u8],
     pat_simple_bind: &[u8],
@@ -1465,16 +1519,15 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
     prefix_stmt_of.resize(body.pats.len(), None);
 
     for &p in body.params {
-        if let Pat::Bind { sub: None, .. } = body.pats.get(p.ix()).copied().unwrap_or(Pat::Missing)
-        {
+        if matches!(body.pats.get(p.ix())?, Pat::Bind { sub: None, .. }) {
             decl_order.push(p);
         }
     }
     for (s_idx, &sid) in prefix_stmts.iter().enumerate() {
-        if let Some(&Stmt::Let { pat, .. }) = body.stmts.get(sid.ix())
-            && let Pat::Bind { sub: None, .. } =
-                body.pats.get(pat.ix()).copied().unwrap_or(Pat::Missing)
-        {
+        // A later assignment may initialize this binding inside the suffix.
+        // Never read an uninitialized value to make a helper argument.
+        let Some(&Stmt::Let { pat, init: Some(_), .. }) = body.stmts.get(sid.ix()) else { continue };
+        if matches!(body.pats.get(pat.ix())?, Pat::Bind { sub: None, .. }) {
             decl_order.push(pat);
             prefix_stmt_of[pat.ix()] = Some(s_idx);
         }
@@ -1533,21 +1586,31 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
         }
     }
 
+    if prefix_stmts.is_empty() && !parameter_drops_preserved(body.params, pat_copy, &in_live) {
+        return None;
+    }
+
     // Drop-order guard: if any non-Copy prefix `let` binding at `s_idx` is moved into the helper,
     // no later prefix `let` statement (`> s_idx`) may leave an unmoved non-Copy binding in the
     // thunk (which would otherwise drop AFTER the helper instead of BEFORE `s_idx`).
     if let Some(first_moved) = earliest_non_copy_prefix_stmt {
+        // A prefix use can move just one field. Passing the whole binding
+        // would then read the moved field and recreate its drop flag.
+        for (i, expr) in body.exprs.iter().enumerate() {
+            let Expr::Local(p) = expr else { continue };
+            if suffix_set[i] == 0 && *in_live.get(p.ix())? != 0 && pat_copy[p.ix()] == 0 {
+                return None;
+            }
+        }
         for &sid in &prefix_stmts[first_moved + 1..] {
             if let Stmt::Let { pat, init, .. } = *body.stmts.get(sid.ix())? {
                 let ix = pat.ix();
-                if ix < pat_copy.len() && pat_copy[ix] == 0 && in_live[ix] == 0 {
+                if *pat_copy.get(ix)? == 0 && in_live[ix] == 0 {
                     return None;
                 }
-                if let Some(init) = init
-                    && visit_extended_temps(body, checked, init, &mut |_| true)?
-                {
-                    // This initializer's extended temporaries stay in the
-                    // thunk and must drop before the earlier moved binding.
+                let Some(init) = init else { continue };
+                // Extended temporaries stay in the thunk and must drop first.
+                if visit_extended_temps(body, checked, init, &mut |_| true)? {
                     return None;
                 }
             }
@@ -1638,6 +1701,15 @@ fn hash_ast_region_key<A: Allocator + Copy>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn moving_a_parameter_cannot_reverse_two_drops() {
+        let params = [PatId(1), PatId(0)];
+        assert!(!parameter_drops_preserved(&params, &[0, 0], &[0, 1]));
+        assert!(parameter_drops_preserved(&params, &[0, 0], &[1, 0]));
+        assert!(parameter_drops_preserved(&params, &[0, 0], &[1, 1]));
+        assert!(parameter_drops_preserved(&params, &[1, 0], &[0, 1]));
+    }
+
     /// A shared DAG with 41 nodes has more paths than MAX_TYPE_NODES. Only
     /// distinct reachable nodes should consume the budget or scratch storage.
     fn concrete_scratch(unrelated: u64) -> usize {
@@ -1668,5 +1740,28 @@ mod tests {
     #[test]
     fn concreteness_scratch_is_independent_of_the_signature_table() {
         assert_eq!(concrete_scratch(0), concrete_scratch(4096));
+    }
+
+    #[test]
+    fn unresolved_or_owner_dependent_fields_prevent_outlining() {
+        let heap = blaze_own::testing::heap();
+        let mut tys = PortableTys::new_in(heap.alloc());
+        let scratch = blaze_own::HeapArena::new();
+        let owner = ItemKey(1);
+        let unrelated = ItemKey(2);
+        let concrete = tys.intern(PNode::Bool).unwrap();
+        let len = tys.intern(PNode::ConstParam(0)).unwrap();
+        for node in [
+            PNode::Opaque(unrelated, List::EMPTY),
+            PNode::Closure { owner, ordinal: 0, args: List::EMPTY },
+            PNode::Coroutine { owner, ordinal: 0, args: List::EMPTY },
+            PNode::Param(0),
+            PNode::Array(concrete, len),
+        ] {
+            let field = tys.intern(node).unwrap();
+            let fields = tys.intern_list(&[concrete, field]).unwrap();
+            let aggregate = tys.intern(PNode::Tuple(fields)).unwrap();
+            assert!(!is_concrete(tys.view(), aggregate, owner, scratch.alloc()));
+        }
     }
 }

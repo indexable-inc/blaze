@@ -22,7 +22,7 @@
 //!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
 //!    consuming in-memory `BuiltLir`s with zero `BLZLIR03` encode/decode round-trip.
 
-use blaze_build::shape_mono::{Refusal, ShapeDeduper, TargetAbi};
+use blaze_build::shape_mono::Stats as ShapeStats;
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
@@ -83,6 +83,7 @@ use crate::body_ids::Walk;
 use crate::code_records::{Callee, CodeRecordError, DirectIselAttempt, InstanceNames};
 use crate::front2::builtins_shim::BoundRef;
 use crate::guarded::{Covariant, Guarded, dedup_sorted, guard};
+use crate::run::make_one::quotient_arguments;
 use crate::run::make_one::session::{self, CompileSession, MachineDeclarations};
 use crate::symbols::{static_symbol, tls_symbol};
 
@@ -337,6 +338,13 @@ pub struct ExportAllLtoOut<'a> {
     pub nominal_instances: u64,
     pub canonical_shapes: u64,
     pub dedup_saved: u64,
+    /// Generic rows folded by exact post-lowering equality. Pre-lowering
+    /// sharing happens upstream in the walk, before these rows exist.
+    pub quotient_hits: u64,
+    /// Eligible generic representatives retained by this LTO run.
+    pub quotient_misses: u64,
+    /// Missed generic rows without sufficient evidence for sharing.
+    pub quotient_ineligible: u64,
     /// Optimized rows replacing their baseline `HomeCodeStore` entries in the exported binary.
     pub rows: Vec<LtoRowResult, SharedAlloc<'static>>,
     /// Any `Space::Func` targets referenced by post-LTO records or vtables not yet in `Walk`.
@@ -5089,6 +5097,14 @@ where
             .map_err(ExportLtoError::Optimize)?;
         for (&u, (src, est)) in missed_nodes.iter().zip(probed.into_iter()) {
             match src {
+                // The synchronous handoff is take-only. Move private generic
+                // rows once into the borrowable slab so hashing and emission
+                // see the same immutable input without a second decode.
+                MissedLirSource::SyncInMemory if nodes.flags()[u].has(NodeFlags::GENERIC)
+                    && !nodes.flags()[u].has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN) =>
+                {
+                    with alloc = alloc { fallback_nodes.0.push((u, true)); }
+                }
                 MissedLirSource::OptsInMemorySlab
                 | MissedLirSource::SyncInMemory
                 | MissedLirSource::SyncMmap => {
@@ -5101,7 +5117,7 @@ where
                 }
                 MissedLirSource::FallbackSlab => {
                     with alloc = alloc {
-                        fallback_nodes.0.push(u);
+                        fallback_nodes.0.push((u, false));
                     }
                 }
                 MissedLirSource::None => {
@@ -5127,7 +5143,7 @@ where
                 }
             } else {
                 with alloc = alloc {
-                    fallback_nodes.0.push(u);
+                    fallback_nodes.0.push((u, false));
                 }
             }
         }
@@ -5150,14 +5166,20 @@ where
             }
         };
 
-        for &u in fallback_nodes.0.iter() {
+        for &(u, from_sync) in fallback_nodes.0.iter() {
             let Some(&row) = eligible_rows.get(u) else {
                 continue;
             };
             let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
             let lir_key = nodes.lir_keys().get(u).copied().flatten();
             // Direct in-memory handoff from `ExportLtoCache` bypasses `BLZLIR03` decode completely.
-            if let Some(im) = cache.take_in_memory_lir(row) {
+            let handoff = if from_sync {
+                Some(sync_reader.and_then(|reader| reader.take_in_memory_lir(row))
+                    .ok_or(ExportLtoError::MissingBuiltLir { symbol: nodes.symbols()[u].0 })?)
+            } else {
+                cache.take_in_memory_lir(row)
+            };
+            if let Some(im) = handoff {
                 if let Some(key) = lir_key {
                     cache.touch_with_class(is_tc, key);
                 }
@@ -5905,7 +5927,7 @@ fn compute_scc_depths<'a>(
 /// Result of Unlock #1 Phase 1 pre-emit `BLZLIR03` / `BuiltLir` content-hash dedup across missed
 /// non-PGO singleton SCCs.
 struct PreEmitDedupPlan<'a> {
-    shapes: blaze_build::shape_mono::Stats,
+    shapes: ShapeStats,
     /// `rep_of[u] = Some(rep)` iff singleton missed node `u` folds onto deterministic lowest-symbol
     /// representative `rep` (`rep != u`, `rep_of[rep] == None`).
     rep_of: Guarded<'a, CapVec<Option<usize>>>,
@@ -5924,111 +5946,89 @@ struct PreEmitDedupPlan<'a> {
     folded_count: usize,
 }
 
-// LTO has no type checker. Require a ground thin pointer argument and a
-// dependency-free pointer body. The full verified view, including signature,
-// operands and source positions, must match the representative exactly.
-fn pointer_argument(name: &[u8], owner: ItemKey, scratch: Alloc<'_>) -> Option<bool> {
-    use blaze_typeck::{PNode, PortableTys};
-    if crate::symbols::witness_call_context(name).is_some() {
-        return None;
-    }
-    let mut ground = PortableTys::new_in(scratch);
-    let (item, args) = crate::symbols::decode_instance(name, &mut ground, scratch).ok()?;
-    if item != owner || blaze_build::synthetic_item::is_synthetic_item_key(item) {
-        return None;
-    }
-    let ground = ground.view();
-    let &[ty] = ground.list(args).ok()? else { return None };
-    let node = ground.node(ty).ok()?;
-    let (PNode::Ref(_, inner) | PNode::Ptr(_, inner)) = node else { return None };
-    if !super::super::trivial_thin_pointee(ground.node(inner).ok()?) {
-        return None;
-    }
-    Some(matches!(node, PNode::Ref(..)))
+/// The LIR verifier sees local reference IDs, but only the enclosing
+/// BLZLIR03 record knows the bounds of the external reference tables.
+struct QuotientBindings<'a> {
+    funcs: usize,
+    statics: usize,
+    tls: usize,
+    vtables: usize,
+    c_text: &'a [u8],
+    declared: &'a [u8],
 }
 
-struct PointerOutlines<'a> {
-    shapes: ShapeDeduper<'static, Alloc<'a>>,
-    // Only canonical, accepted leaves own a snapshot. Refusals and aliases
-    // cost one dense ID each, independent of the size of VerifiedFunc.
-    first: Map<usize, (usize, NodeFlags, blaze_lir::VerifiedFunc<Alloc<'a>>), FixedState, Alloc<'a>>,
-    alloc: Alloc<'a>,
-}
-
-impl<'a> PointerOutlines<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
+impl<'a> QuotientBindings<'a> {
+    fn in_memory(built: &'a BuiltLir<SharedAlloc<'static>>, declared: &'a [u8]) -> Self {
         Self {
-            shapes: ShapeDeduper::new_in(alloc),
-            first: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            alloc,
+            funcs: built.funcs.len(),
+            statics: built.statics.len(),
+            tls: built.tls.len(),
+            vtables: built.vtables.len(),
+            c_text: built.c_text.as_slice(),
+            declared,
         }
     }
 
-    fn refuse(&mut self, reason: Refusal) {
-        self.shapes.push(Err(reason));
+    fn mapped(lir: super::BuiltLirView<'a>) -> Option<Self> {
+        Some(Self {
+            funcs: ByteReader::new(lir.funcs_bytes()).len()?,
+            statics: ByteReader::new(lir.statics_bytes()).len()?,
+            tls: ByteReader::new(lir.tls_bytes()).len()?,
+            vtables: ByteReader::new(lir.vtables_bytes()).len()?,
+            c_text: lir.c_text_bytes(),
+            declared: lir.declared_bytes(),
+        })
     }
+}
 
-    fn private(&mut self, flags: NodeFlags) -> bool {
-        if flags.has(NodeFlags::ROOT) {
-            self.refuse(Refusal::ExternallyVisible);
-            return false;
-        }
-        if flags.has(NodeFlags::ADDR_TAKEN) {
-            self.refuse(Refusal::AddressTaken);
-            return false;
-        }
-        true
+/// The walk already lowered each input. A source quotient alone cannot prove
+/// equality at this boundary. Bind the complete BLZLIR03 digest to its nominal
+/// owner, ABI arguments, policy, and declaration table. In particular, never
+/// normalize a self address or a callee through another row's ICF result.
+fn quotient_lir_hash(
+    arguments: blaze_ids::ContentId,
+    flags: NodeFlags,
+    hash: PreEmitLirHash,
+    view: blaze_lir::View<'_>,
+    bindings: QuotientBindings<'_>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    if flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN)
+        || hash.used_alias || hash.is_self_recursive
+        || !view.intrinsics.is_empty() || !view.asms.is_empty()
+        || view.head.attrs & FnAttrs::NAKED != 0 || view.head.ptr_bits != 64
+    {
+        return None;
     }
-
-    fn push(
-        &mut self, u: usize, flags: NodeFlags, abi: TargetAbi, owner: ItemKey,
-        nonnull: bool, body: blaze_lir::Verified<'_>,
-    ) -> Option<usize> {
-        // The outline opcode filter permits loads and stores for spills.
-        // LTO lacks the source proof, so check the actual address operand.
-        let view = body.view();
-        if view.len() > 64 || !view.param_facts.is_empty()
-            || view.slots.iter().any(|slot| slot.size != 8
-                || slot.kind == blaze_lir::func::SlotKind::WorkgroupShared as u8)
-        {
-            self.refuse(Refusal::UnknownBody);
+    let view = blaze_lir::verify_in(view, scratch).ok()?.view();
+    for r in view.refs {
+        let count = match RefKind::from_word(r.kind)? {
+            RefKind::Func => bindings.funcs,
+            RefKind::Static => bindings.statics,
+            RefKind::Tls => bindings.tls,
+            RefKind::Vtable => bindings.vtables,
+            RefKind::Data => view.datas.len(),
+        };
+        if u32_idx(r.place) >= count {
             return None;
         }
-        let mut returned = false;
-        for at in 0..view.len() {
-            let op = view.op(at);
-            returned |= op == Op::Return;
-            if op != Op::Load && op != Op::Store {
-                continue;
-            }
-            let mut operands = view.operands(at);
-            let ty = if op == Op::Store { view.ty(operands.value()).0 } else { view.tys[at] };
-            let addr = operands.value().index();
-            if ty != Ty::PTR.0 || view.op(addr) != Op::SlotAddr || operands.offset() != 0
-                || view.mem_attrs(at).is_some_and(|a| a.pointee_align != 0 || a.range != 0)
-            {
-                self.refuse(Refusal::UnknownBody);
-                return None;
-            }
-        }
-        if !returned {
-            self.refuse(Refusal::UnknownBody);
-            return None;
-        }
-        let before = self.shapes.stats();
-        let policy = NodeFlags::WORKSPACE | NodeFlags::TOOLCHAIN | NodeFlags::LIR_ONLY | NodeFlags::EXTERNAL_REF;
-        let id = self.shapes.push_pointer_outline(abi, body, || Ok((owner, nonnull)), |i| {
-            let (_, other, func) = self.first.get(&i)?;
-            ((flags.0 ^ other.0) & policy == 0).then(|| func.verified())
-        });
-        if id.0 as u64 == before.nominal_instances {
-            if self.shapes.stats().ineligible == before.ineligible {
-                self.first.insert(id.0, (u, flags, body.to_verified_in(self.alloc)));
-            }
-            return None;
-        }
-        Some(self.first[&id.0].0)
     }
+    if (0..view.len()).any(|at| matches!(view.op(at),
+        Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect
+    )) {
+        return None;
+    }
+    let policy = NodeFlags::WORKSPACE | NodeFlags::TOOLCHAIN | NodeFlags::LIR_ONLY | NodeFlags::EXTERNAL_REF;
+    let mut h = blaze_ids::Hasher::new("blaze v2 export exact generic lir 1");
+    h.update(&arguments.0);
+    h.update(&(flags.0 & policy).to_le_bytes());
+    h.update(&hash.digest);
+    // The general ICF hash normalizes C names by their referenced slices.
+    // Keep the complete backing bytes and frame them separately from declarations.
+    h.update(&u64::try_from(bindings.c_text.len()).ok()?.to_le_bytes());
+    h.update(bindings.c_text);
+    h.update(bindings.declared);
+    Some(PreEmitLirHash { digest: h.finish().0, ..hash })
 }
 
 /// Runs Unlock #1 Phase 1 pre-emit canonical BLAKE3 LIR dedup over missed non-PGO singleton SCCs:
@@ -6036,7 +6036,8 @@ impl<'a> PointerOutlines<'a> {
 ///   c_statics, vtables, vtable_data, tls, traps, c_text, adj callees)` directly from zero-copy
 ///   `BLZLIR03` mmap bytes (`SyncMmap`) or in-memory `BuiltLir` (`OptsInMemorySlab` /
 ///   `FallbackSlab`), selecting the deterministic lowest-symbol representative (`sym.0`).
-/// - Pass 2 (mold-ICF style) re-hashes remaining depth > 0 singletons through Pass 1's alias map,
+/// - Generic rows use only Pass 1 and require exact callee symbols on both Thin and Full.
+/// - Pass 2 (mold-ICF style) re-hashes remaining non-generic depth > 0 singletons through Pass 1's alias map,
 ///   folding callers whose only difference was calling Pass-1-deduped callees.
 /// - Guards every fold with `scc_depths[rep_scc] == scc_depths[dup_scc]` so redirecting
 ///   `dup_scc -> caller` edges to `rep_scc -> caller` is strictly acyclic by construction.
@@ -6079,119 +6080,48 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
     };
 
     let abi = CompileSession::target_abi(machine.arch, machine.os);
-    let mut pointers = PointerOutlines::new(alloc);
+    let mut shapes = ShapeStats::default();
     let mut eligible = with alloc = alloc {
         guard(CapVec::with_capacity(missed_nodes.len()), alloc)
     };
-    {
-        let node_symbols = nodes.symbols();
-        let node_sccs = nodes.sccs();
-        for &u in missed_nodes {
-            let scc_idx = u32_idx(node_sccs.get(u).copied().unwrap_or(u32::MAX));
-            let row = eligible_rows[u];
-            let name = walk.name(row);
-            // Keep generics out of both general ICF passes, even after refusal.
-            if nodes.flags()[u].has(NodeFlags::GENERIC) {
-                let flags = nodes.flags()[u];
-                if !pointers.private(flags) {
-                    continue;
-                }
-                if sccs.component(scc_idx).len() != 1
-                    || !csr_row(adj_offsets, adj, u).is_empty()
-                    || node_has_pgo_data(node_symbols[u], persisted_pgo)
-                {
-                    pointers.refuse(Refusal::UnknownBody);
-                    continue;
-                }
-                let Some(abi) = abi else {
-                    pointers.refuse(Refusal::UnknownLayout);
-                    continue;
-                };
-                let before = pointers.shapes.stats().nominal_instances;
-                let mut consider = |view: blaze_lir::View<'_>| {
-                    if view.len() > 64 || !view.refs.is_empty() || !view.intrinsics.is_empty() {
-                        return None;
-                    }
-                    let owner = walk.tabled(row);
-                    let nonnull = pointer_argument(name, owner, alloc)?;
-                    let verified = blaze_lir::verify_in(view, alloc).ok()?;
-                    pointers.push(u, flags, abi, owner, nonnull, verified)
-                };
-                let slab = match sources[u] {
-                    MissedLirSource::OptsInMemorySlab => in_memory_lir,
-                    MissedLirSource::FallbackSlab => Some(fallback_slab),
-                    MissedLirSource::SyncMmap => {
-                        if let (Some(reader), Some(key)) = (sync_reader, nodes.lir_keys()[u]) {
-                            reader.get_slice_with(key, &mut |bytes| {
-                                let Ok(lir) = super::BuiltLirView::open(bytes) else { return };
-                                // Each framed table starts with a little-endian count.
-                                if lir.c_text_bytes().is_empty()
-                                    && [lir.funcs_bytes(), lir.statics_bytes(), lir.c_statics_bytes(),
-                                        lir.vtables_bytes(), lir.vtable_data_bytes(), lir.tls_bytes(),
-                                        lir.traps_bytes(), lir.declared_bytes()].iter().all(|s| *s == [0u8; 4])
-                                    && let Ok(view) = lir.func_view()
-                                {
-                                    rep_of.0[u] = consider(view);
-                                }
-                            });
-                        }
-                        None
-                    }
-                    MissedLirSource::SyncInMemory | MissedLirSource::None => None,
-                };
-                if let Some(slab) = slab {
-                    rep_of.0[u] = slab.with_ref(row, |im| {
-                        if im.declared.is_empty() && im.built.is_dependency_free() {
-                            consider(im.built.func.view())
-                        } else {
-                            None
-                        }
-                    }).flatten();
-                }
-                if pointers.shapes.stats().nominal_instances == before {
-                    pointers.refuse(Refusal::UnknownBody);
-                }
+    for &u in missed_nodes {
+        let flags = nodes.flags()[u];
+        let generic = flags.has(NodeFlags::GENERIC);
+        if generic {
+            // Count refusals provisionally. Only a successful digest in pass
+            // one proves that both the ABI and complete body were available.
+            shapes.nominal_instances += 1;
+            shapes.canonical_shapes += 1;
+            shapes.ineligible += 1;
+            if flags.has(NodeFlags::ROOT) {
+                shapes.externally_visible += 1;
                 continue;
             }
-            // Thin only shares exact leaves. Transitive ICF needs Full's SCC depths.
-            if scc_depths.is_none() || sccs.component(scc_idx).len() != 1 {
+            if flags.has(NodeFlags::ADDR_TAKEN) {
+                shapes.address_taken += 1;
                 continue;
             }
-            let Some(&sym) = node_symbols.get(u) else {
-                continue;
-            };
-            if node_has_pgo_data(sym, persisted_pgo) {
+            if abi.is_none() {
                 continue;
             }
-            let src = sources.get(u).copied().unwrap_or(MissedLirSource::None);
-            if matches!(
-                src,
-                MissedLirSource::OptsInMemorySlab
-                    | MissedLirSource::FallbackSlab
-                    | MissedLirSource::SyncMmap
-            ) {
-                with alloc = alloc {
-                    eligible.0.push(u);
-                }
-            }
+        } else if scc_depths.is_none() {
+            // General transitive ICF requires Full's SCC depths.
+            continue;
+        }
+        if sccs.component(u32_idx(nodes.sccs()[u])).len() != 1
+            || node_has_pgo_data(nodes.symbols()[u], persisted_pgo)
+            || matches!(sources[u], MissedLirSource::SyncInMemory | MissedLirSource::None)
+        {
+            continue;
+        }
+        let row = eligible_rows[u];
+        let instance = generic.then(|| (walk.tabled(row), walk.name(row)));
+        with alloc = alloc {
+            eligible.0.push((u, instance));
         }
     }
 
-    let shapes = pointers.shapes.stats();
-    let mut folded_count = (shapes.nominal_instances - shapes.canonical_shapes) as usize;
-    drop(pointers);
-    if eligible.0.len() < 2 && folded_count == 0 {
-        return Ok(PreEmitDedupPlan {
-            shapes,
-            rep_of,
-            aliases_diff_sym,
-            rep_has_dups,
-            has_live_dup,
-            scc_rep,
-            folded_count: 0,
-        });
-    }
-
+    let mut folded_count = 0usize;
     let mut pass1_aliases: Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>> =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(64) });
     let node_symbols = nodes.symbols();
@@ -6202,7 +6132,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 
     // Fold direct matches first. Only surviving non-leaves can gain matches from those aliases.
     for rehash in [false, true] {
-        if eligible.0.len() < 2 {
+        if eligible.0.is_empty() || (eligible.0.len() == 1 && eligible.0[0].1.is_none()) {
             break;
         }
         let mut remaining = guard(CapVec::new(), alloc);
@@ -6210,10 +6140,11 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             if pass1_aliases.is_empty() {
                 break;
             }
-            for &u in eligible.0.iter() {
-                if rep_of.0.get(u).copied().flatten().is_none() && depth(u).copied().unwrap_or(0) > 0 {
+            for &(u, instance) in eligible.0.iter() {
+                // A post-lower quotient always retains exact callee identities.
+                if instance.is_none() && rep_of.0[u].is_none() && depth(u).copied().unwrap_or(0) > 0 {
                     with alloc = alloc {
-                        remaining.0.push(u);
+                        remaining.0.push((u, instance));
                     }
                 }
             }
@@ -6227,21 +6158,28 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         let alias_map = rehash.then_some(&pass1_aliases);
         let hashes = runner
             .par_map(candidates.len(), shared, |pos, scratch| -> Option<PreEmitLirHash> {
-                let &u = candidates.get(pos)?;
+                let &(u, instance) = candidates.get(pos)?;
+                let arguments = match instance {
+                    Some((owner, name)) => Some(quotient_arguments(name, owner, scratch)?),
+                    None => None,
+                };
                 let &row = eligible_rows.get(u)?;
                 let &sym = node_symbols.get(u)?;
                 let flags = node_flags.get(u).copied().unwrap_or(NodeFlags::EMPTY);
                 let is_ws = flags.has(NodeFlags::WORKSPACE);
                 let is_lir_only = flags.has(NodeFlags::LIR_ONLY);
                 let edges = csr_row(adj_offsets, adj, u);
+                if arguments.is_some() && edges.iter().any(|&v| u32_idx(v) == u) {
+                    // General ICF deliberately drops self edges from its adjacency hash.
+                    return None;
+                }
                 let mut adj_syms = with alloc = scratch {
                     guard(CapVec::with_capacity(edges.len()), alloc)
                 };
                 for &callee_u32 in edges {
-                    if let Some(&csym) = node_symbols.get(u32_idx(callee_u32)) {
-                        with alloc = scratch {
-                            adj_syms.0.push(csym);
-                        }
+                    let &csym = node_symbols.get(u32_idx(callee_u32))?;
+                    with alloc = scratch {
+                        adj_syms.0.push(csym);
                     }
                 }
                 let src = sources.get(u).copied().unwrap_or(MissedLirSource::None);
@@ -6261,7 +6199,13 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                                 adj_syms.0.as_slice(),
                                 alias_map,
                                 scratch,
-                            );
+                            ).and_then(|hash| {
+                                let Some(args) = arguments else { return Some(hash) };
+                                let lir = super::BuiltLirView::open(bytes).ok()?;
+                                quotient_lir_hash(
+                                    args, flags, hash, lir.func_view().ok()?, QuotientBindings::mapped(lir)?, scratch,
+                                )
+                            });
                         });
                         return if hit { out } else { None };
                     }
@@ -6269,7 +6213,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                 };
 
                 slab.with_ref(row, |im| {
-                    hash_built_lir_for_dedup(
+                    let hash = hash_built_lir_for_dedup(
                         &im.built,
                         sym,
                         is_ws,
@@ -6277,6 +6221,13 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                         adj_syms.0.as_slice(),
                         alias_map,
                         scratch,
+                    )?;
+                    let Some(args) = arguments else { return Some(hash) };
+                    let mut declared = Vec::new_in(scratch);
+                    codec::put_declared_rows(&mut declared, im.declared.as_slice())?;
+                    quotient_lir_hash(
+                        args, flags, hash, im.built.func.view(),
+                        QuotientBindings::in_memory(&im.built, declared.as_slice()), scratch,
                     )
                 })?
             })
@@ -6286,8 +6237,11 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
         let mut best_by_digest = with alloc = alloc {
             guard(CapMap::<[u8; 32], (usize, Symbol, bool)>::with_capacity(candidates.len()), alloc)
         };
-        for (&u, h_opt) in candidates.iter().zip(hashes.iter()) {
+        for (&(u, instance), h_opt) in candidates.iter().zip(hashes.iter()) {
             let Some(h) = h_opt else { continue };
+            if instance.is_some() {
+                shapes.ineligible -= 1;
+            }
             let Some(&sym) = node_symbols.get(u) else { continue };
             with alloc = alloc {
                 let best = best_by_digest.0.entry(h.digest).or_insert((u, sym, h.used_alias));
@@ -6296,7 +6250,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                 }
             }
         }
-        for (&u, h_opt) in candidates.iter().zip(hashes.iter()) {
+        for (&(u, instance), h_opt) in candidates.iter().zip(hashes.iter()) {
             let Some(h) = h_opt else { continue };
             let Some(&(rep, rep_sym, rep_used_alias)) = best_by_digest.0.get(&h.digest) else { continue };
             if rep == u || depth(u) != depth(rep) {
@@ -6308,8 +6262,10 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
             if let Some(slot) = aliases_diff_sym.0.get_mut(u) {
                 *slot = h.is_self_recursive || (rehash && (h.used_alias || rep_used_alias));
             }
-            if !rehash && let Some(&u_sym) = node_symbols.get(u) {
-                pass1_aliases.insert(u_sym.0, rep_sym);
+            if instance.is_some() {
+                shapes.canonical_shapes -= 1;
+            } else if !rehash {
+                pass1_aliases.insert(node_symbols[u].0, rep_sym);
             }
             folded_count = folded_count.saturating_add(1);
         }
@@ -6384,6 +6340,9 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 /// Materializes all pre-emit LIR deduped duplicate rows deterministically after Stage D and
 /// Phase D, reusing each representative's emitted `CodeRecord` / `BLZOLT01` cache entry (or
 /// `DeadStripped` / `Skipped` outcome) with zero re-optimization and zero re-emission.
+/// Keep both walk symbols so pinned exports and independently patchable slots
+/// remain addressable. Compact blaze-export layout folds these identical
+/// records and resolves relocations through the final ICF representative.
 #[expect(clippy::too_many_arguments, reason = "deterministic post-Phase-D materialization of pre-emit LIR dedup duplicates")]
 fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     num_nodes: usize,
@@ -6486,9 +6445,10 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
                         && let Some(dk) = node_lto_keys.get(u).copied().flatten()
                     {
                         let dup_persist_key = emitted_lto_key(dk, rep_rec.force_emitted);
-                        if dup_persist_key != rep_key
-                            && let (true, Some(buf)) = copy_cached(rep_key)
-                        {
+                        if dup_persist_key != rep_key {
+                            let (true, Some(buf)) = copy_cached(rep_key) else {
+                                return Err(ExportLtoError::CacheRecordGone { key: rep_key });
+                            };
                             dedup_puts.push((dup_is_tc, dup_persist_key, buf));
                             chosen_key = dup_persist_key;
                         }
@@ -8085,6 +8045,9 @@ where
             nominal_instances: 0,
             canonical_shapes: 0,
             dedup_saved: 0,
+            quotient_hits: 0,
+            quotient_misses: 0,
+            quotient_ineligible: 0,
             rows: Vec::new_in(shared),
             extra_walk_instances: Vec::new_in(shared),
             extra_walk_statics: Vec::new_in(shared),
@@ -9075,7 +9038,10 @@ where
     Ok(ExportAllLtoOut {
         nominal_instances: shapes.nominal_instances,
         canonical_shapes: shapes.canonical_shapes,
-        dedup_saved: shapes.nominal_instances - shapes.canonical_shapes,
+        dedup_saved: shapes.quotient_hits(),
+        quotient_hits: shapes.quotient_hits(),
+        quotient_misses: shapes.quotient_misses(),
+        quotient_ineligible: shapes.quotient_ineligible(),
         rows: out_rows,
         extra_walk_instances,
         extra_walk_statics,
@@ -9156,15 +9122,15 @@ mod tests {
     }
 
     #[test]
-    fn pointer_outlines_require_private_equal_leaves_and_the_same_pointer_niche() {
+    fn quotient_requires_private_equal_bodies_arguments_and_exact_targets() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut plan = PointerOutlines::new(alloc);
-        let build = |callee: Option<u32>, offset: bool, deref: bool| {
-            let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let shared = blaze_own::testing::heap().shared();
+        let build = |callee: Option<Symbol>, offset: bool, deref: bool| {
+            let mut b = Builder::<_, Full>::new_in(64, shared);
             let ptr = [Param::of(Ty::PTR)];
             let sig = b.sig(Conv::C, Variadic::No, &ptr, &ptr);
             b.set_signature(sig);
-            let target = callee.map(|place| b.reference(RefKind::Func, place));
+            let target = callee.map(|_| b.reference(RefKind::Func, 0));
             let start = b.create_block(BlockKind::Normal);
             b.begin(start);
             let mut x = b.param(Ty::PTR);
@@ -9179,33 +9145,63 @@ mod tests {
                 x = b.load(Ty::PTR, Flags::NONE, x, 0, blaze_lir::builder::MemAttrs::aligned(3));
             }
             b.ret(&[x]);
-            b.finish_verified().unwrap()
+            let mut funcs = Vec::new_in(shared);
+            if let Some(sym) = callee {
+                funcs.push(BuiltCallee::Symbol(sym));
+            }
+            BuiltLir {
+                func: b.finish_checked().unwrap(), funcs,
+                statics: Vec::new_in(shared), c_statics: Vec::new_in(shared),
+                vtables: Vec::new_in(shared), vtable_data: Vec::new_in(shared),
+                tls: Vec::new_in(shared), traps: Vec::new_in(shared), c_text: Vec::new_in(shared),
+            }
         };
+        let symbol = Symbol::of_name("quotient");
+        let digest = |body: &BuiltLir<SharedAlloc<'static>>, flags: NodeFlags, args, decl: &[u8]| {
+            let hash = hash_built_lir_for_dedup(body, symbol, false, false, &[], None, alloc).unwrap();
+            quotient_lir_hash(args, flags, hash, body.func.view(), QuotientBindings::in_memory(body, decl), alloc)
+        };
+        let flags = NodeFlags(NodeFlags::GENERIC);
+        let args = blaze_ids::ContentId([1; 32]);
         let id = build(None, false, false);
-        let flags = NodeFlags::EMPTY;
-        let abi = TargetAbi::AppleArm64;
-        let owner = ItemKey(37);
-        assert!(!plan.private(NodeFlags(NodeFlags::ADDR_TAKEN)));
-        assert!(!plan.private(NodeFlags(NodeFlags::ROOT)));
-        assert_eq!(plan.push(9, flags, abi, owner, false, id.verified()), None);
-        assert_eq!(plan.push(11, flags, abi, owner, false, id.verified()), Some(9));
-        assert_eq!(plan.push(12, flags, abi, owner, true, id.verified()), None);
-        assert_eq!(plan.push(13, flags, abi, ItemKey(38), false, id.verified()), None);
-        // Even matching local reference indices say nothing about selected
-        // trait methods or drop glue. Both call-bearing rows stay nominal.
-        for u in [14, 15] {
-            let with_call = build(Some(0), false, false);
-            assert_eq!(plan.push(u, flags, abi, owner, false, with_call.verified()), None);
+        let first = digest(&id, flags, args, &[]).unwrap();
+        assert_eq!(digest(&id, flags, args, &[]), Some(first));
+        assert_eq!(digest(&id, NodeFlags(NodeFlags::ROOT), args, &[]), None);
+        assert_eq!(digest(&id, NodeFlags(NodeFlags::ADDR_TAKEN), args, &[]), None);
+        assert_ne!(digest(&id, flags, blaze_ids::ContentId([2; 32]), &[]).unwrap(), first);
+        assert_ne!(digest(&id, flags, args, b"extra").unwrap(), first);
+        let mut cold = build(None, false, false);
+        cold.func.head.attrs |= FnAttrs::COLD;
+        assert_ne!(digest(&cold, flags, args, &[]).unwrap(), first);
+        let mut foreign = build(None, false, false);
+        foreign.c_text.extend_from_slice(b"extra");
+        assert_ne!(digest(&foreign, flags, args, &[]), digest(&id, flags, args, b"extra"));
+        let encoded = encode_built_lir(&foreign, &[], shared).unwrap();
+        let mapped = super::super::BuiltLirView::open(encoded.as_slice()).unwrap();
+        let mapped_hash = hash_blzlir02_bytes_for_dedup(
+            encoded.as_slice(), symbol, false, false, &[], None, alloc,
+        ).unwrap();
+        assert_eq!(
+            quotient_lir_hash(
+                args, flags, mapped_hash, mapped.func_view().unwrap(), QuotientBindings::mapped(mapped).unwrap(), alloc,
+            ).unwrap(),
+            digest(&foreign, flags, args, &[0; 4]).unwrap(),
+        );
+        assert_ne!(digest(&build(None, true, false), flags, args, &[]).unwrap(), first);
+        assert_ne!(digest(&build(None, false, true), flags, args, &[]).unwrap(), first);
+        // The LIR contains local reference 0 in both cases. Its binding is
+        // part of the proof even if this is a trait call or drop glue.
+        let caller = |sym| digest(&build(Some(sym), false, false), flags, args, &[]);
+        assert_ne!(caller(Symbol::of_name("a")).unwrap(), caller(Symbol::of_name("b")).unwrap());
+        assert_eq!(caller(symbol), None);
+        let mut unbound = build(Some(Symbol::of_name("unbound")), false, false);
+        unbound.funcs.clear();
+        assert_eq!(digest(&unbound, flags, args, &[]), None);
+        for kind in [RefKind::Static, RefKind::Tls, RefKind::Vtable] {
+            let mut unbound = build(None, false, false);
+            unbound.func.refs.push(RefRec { kind: kind as u32, place: 0 });
+            assert_eq!(digest(&unbound, flags, args, &[]), None);
         }
-        let arithmetic = build(None, true, false);
-        assert_eq!(plan.push(16, flags, abi, owner, false, arithmetic.verified()), None);
-        // Equal dereferences would pass a byte comparison against each other.
-        let load = build(None, false, true);
-        for u in [17, 18] {
-            assert_eq!(plan.push(u, flags, abi, ItemKey(39), false, load.verified()), None);
-        }
-        let stats = plan.shapes.stats();
-        assert_eq!((stats.nominal_instances, stats.canonical_shapes, stats.address_taken), (11, 10, 1));
     }
 
     #[test]
@@ -10088,6 +10084,37 @@ mod tests {
     impl ExportLtoCache for NoExportLtoCache {}
 
     #[test]
+    fn quotient_pointer_metadata_and_owner_are_part_of_the_lto_partition() {
+        use blaze_typeck::{Mutbl, PNode, PortableTys, UintTy};
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = |owner, width, reference, slice| {
+            let mut tys = PortableTys::new_in(alloc);
+            let mut inner = tys.intern(PNode::Uint(width)).unwrap();
+            if slice {
+                inner = tys.intern(PNode::Slice(inner)).unwrap();
+            }
+            let ptr = tys.intern(if reference {
+                PNode::Ref(Mutbl::Not, inner)
+            } else {
+                PNode::Ptr(Mutbl::Not, inner)
+            }).unwrap();
+            let args = tys.intern_list(&[ptr]).unwrap();
+            let mut name = guard(CapVec::new(), alloc);
+            with alloc = alloc {
+                crate::symbols::encode_instance_into(owner, args, tys.view(), &mut name.0).unwrap();
+            }
+            quotient_arguments(&name.0, owner, alloc).unwrap()
+        };
+        let owner = ItemKey(21);
+        let raw = key(owner, UintTy::U8, false, false);
+        assert_eq!(raw, key(owner, UintTy::U32, false, false));
+        assert_ne!(raw, key(owner, UintTy::U8, true, false));
+        assert_ne!(raw, key(owner, UintTy::U8, false, true));
+        assert_ne!(raw, key(ItemKey(22), UintTy::U8, false, false));
+        assert_eq!(key(owner, UintTy::U8, true, true), key(owner, UintTy::U32, true, true));
+    }
+
+    #[test]
     fn pointer_instances_emit_once_and_keep_both_walk_symbols_in_thin_and_full_lto() {
         use blaze_typeck::{Mutbl, PNode, PortableTys, UintTy};
         let shared = blaze_own::testing::heap().shared();
@@ -10127,6 +10154,7 @@ mod tests {
                 &mut builder, opts, shared, alloc, &SequentialLtoRunner, &NoExportLtoCache,
             ).unwrap();
             assert_eq!((result.nominal_instances, result.canonical_shapes, result.dedup_saved), (2, 1, 1));
+            assert_eq!((result.quotient_hits, result.quotient_misses, result.quotient_ineligible), (1, 1, 0));
             assert_eq!(result.times.pre_emit_lir_dedup_folded, 1);
             let [LtoRowResult::Inline(a), LtoRowResult::Inline(b)] = result.rows.as_slice() else {
                 panic!("expected both uncached nominal outputs");
