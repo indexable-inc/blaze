@@ -45,7 +45,7 @@
 #![cfg_attr(test, allow(dead_code, reason = "under the test harness `main` and what only it calls are not called"))]
 
 #[path = "../tests/rungs/mod.rs"]
-mod rungs;
+pub mod rungs;
 
 use std::fmt;
 use std::io::Write as _;
@@ -434,9 +434,16 @@ mod tests {
                 _ => std::process::abort(),
             }
         };
-        let mut lines = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+        use blaze_own::{DropWith, LinearGuard, cap};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut lines = LinearGuard::new(cap::Vec::<String>::new(), |lines| lines.drop_with(alloc));
         let started = Instant::now();
-        let counts = table(&names, Duration::from_secs(1), &mut rung, &mut |line| lines.push(line.to_string()));
+        let counts = table(&names, Duration::from_secs(1), &mut rung, &mut |line| {
+            with alloc = alloc {
+                lines.push(line.to_string());
+            }
+        });
         assert_eq!(
             lines.as_slice(),
             [

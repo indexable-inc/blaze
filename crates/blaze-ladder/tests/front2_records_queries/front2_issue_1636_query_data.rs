@@ -714,9 +714,9 @@ pub fn touch_tuple<'w, 's>(
         for name in ["touch", "touch_tuple", "touch_bad_option_static_control"] {
             let b = bodies
                 .iter()
-                .find_map(|&(body, _)| match body {
-                    BodyRef::Free(k) if names.item_text(k).and_then(|t| t.name) == Some(name) => Some(body),
-                    _ => None,
+                .find_map(|&(body, _)| {
+                    let BodyRef::Free(k) = body else { return None };
+                    (names.item_text(k).and_then(|t| t.name) == Some(name)).then_some(body)
                 })
                 .unwrap_or_else(|| panic!("missing body {name}"));
             let (types, borrows) = world.check_borrows(b, alloc);

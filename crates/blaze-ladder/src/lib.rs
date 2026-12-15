@@ -32,6 +32,7 @@ mod fn_shim;
 pub mod front2;
 pub mod front_words;
 pub(crate) mod guarded;
+pub use guarded::{Covariant, format_covariant};
 pub mod hot_meta;
 pub mod library_set;
 pub mod native_links;

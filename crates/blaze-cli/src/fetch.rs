@@ -1399,8 +1399,6 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                         let Some(code) = exit.code else {
                             return Err(ProcessFailure::Signaled { signal: exit.signal });
                         };
-                        let mut stdout = blaze_own::UnmanagedVec::with_capacity_in(alloc, exit.stdout.len());
-                        stdout.extend_from_slice(alloc, exit.stdout.as_slice());
                         let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
                         let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
                         let stderr_str = match core::str::from_utf8(stderr_slice) {
@@ -1420,7 +1418,12 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                         match stderr.try_push_str(stderr_str) {
                             Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
                         }
-                        return Ok(ProcessOutput { exit_code: code, stdout, stderr });
+                        // The provider ABI owns and scrubs this branded buffer on teardown.
+                        return Ok(ProcessOutput {
+                            exit_code: code,
+                            stdout: blaze_own::UnmanagedVec::from_slice_in(alloc, exit.stdout.as_slice()),
+                            stderr,
+                        });
                     }
                     Done::Failed(_) => return Err(ProcessFailure::SpawnFailed),
                     _ => {}

@@ -130,7 +130,10 @@ fn expand_census() {
             let Some(it) = names.item_text(*k) else { continue };
             let module = cn.path_of(it.module).unwrap_or("?");
             match d {
-                ItemDetail::Fn { .. } if !member_of.contains(k) => {
+                ItemDetail::Fn { .. } => {
+                    if member_of.contains(k) {
+                        continue;
+                    }
                     texts.push((it.text, it.module, format!("{w}: {module}::{}", it.name.unwrap_or("?"))));
                 }
                 ItemDetail::Impl | ItemDetail::Trait => {
@@ -141,7 +144,24 @@ fn expand_census() {
                         }
                     }
                 }
-                _ => {}
+                ItemDetail::Struct
+                | ItemDetail::Enum
+                | ItemDetail::Union
+                | ItemDetail::TraitAlias
+                | ItemDetail::Const { .. }
+                | ItemDetail::Static { .. }
+                | ItemDetail::TypeAlias
+                | ItemDetail::Mod { .. }
+                | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. }
+                | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef
+                | ItemDetail::MacroCall { .. }
+                | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. }
+                | ItemDetail::Error
+                | ItemDetail::Unhandled { .. } => {}
             }
         }
         let (mut cb, mut cs) = (0usize, 0usize);

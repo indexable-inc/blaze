@@ -37,7 +37,8 @@ use crate::front2::body::lower_fn;
 
 use core::fmt::{self, Write as _};
 
-use blaze_own::{AString, cap::Vec};
+use blaze_hash::cap::Map;
+use blaze_own::cap::{String, Vec};
 use crate::guarded::Covariant;
 
 /// The resolved world a walk runs over: the names (every crate, every dependency, with the
@@ -232,13 +233,32 @@ const MOST_SAID: usize = 300;
 
 /// `what` on one line (a newline written as a space), cut at [`MOST_SAID`] characters.
 fn write_cut(out: &mut dyn fmt::Write, what: &dyn fmt::Display, alloc: Alloc<'_>) -> fmt::Result {
-    let mut text = AString::new_in(alloc);
+    let mut text = Covariant::new(String::new(), alloc);
     write!(text, "{what}")?;
-    let end = text.char_indices().nth(MOST_SAID).map_or(text.len(), |(at, _)| at);
-    for c in text[..end].chars() {
+    for c in text.chars().take(MOST_SAID) {
         out.write_char(if c == '\n' { ' ' } else { c })?;
     }
     Ok(())
+}
+
+/// Count each class once, retaining the first example and its encounter order.
+fn classes_of<'a, 's, T: Copy>(
+    examples: impl Iterator<Item = (&'s str, T)>,
+    alloc: Alloc<'a>,
+) -> Covariant<'a, Vec<(&'s str, usize, T)>> {
+    let mut by_class = Covariant::new(Map::new(), alloc);
+    let mut classes = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc {
+        for (class, example) in examples {
+            let at = *by_class.entry(class).or_insert(classes.len());
+            if at == classes.len() {
+                classes.push((class, 1usize, example));
+            } else {
+                classes[at].1 += 1;
+            }
+        }
+    }
+    classes
 }
 
 /// The walk of `world` from `ask`'s roots, its report written to `out` (module docs), `hooks`'
@@ -368,22 +388,13 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
         census.capped
     )?;
     // The failure classes: a count and the first fn, by count, ties in the order first met.
-    let mut causes: Covariant<'_, Vec<(&str, usize, AString<'_>)>> = Covariant::new(Vec::new(), alloc);
-    for (k, r) in census.fns.iter() {
+    let causes = classes_of(census.fns.iter().filter_map(|(k, r)| {
         if let Reached::Failed { class, detail, .. } = r {
-            match causes.iter_mut().find(|x| (**x).0 == &**class) {
-                Some(x) => (*x).1 += 1,
-                None => {
-                    let mut first = AString::new_in(alloc);
-                    match records.keys.library_in(records.names, *k) {
-                        Some(l) => write!(first, "{}: {detail}", shown(l))?,
-                        None => write!(first, "{k:?}: {detail}")?,
-                    }
-                    with alloc = alloc { causes.push((class, 1, first)); }
-                }
-            }
+            Some((&**class, (*k, &**detail)))
+        } else {
+            None
         }
-    }
+    }), alloc);
     // A stable order with no buffer of the sort's own: each class's first place breaks a tie.
     let mut order = with alloc = alloc { Covariant::new(Vec::with_capacity(causes.len()), alloc) };
     for (at, c) in causes.iter().enumerate() {
@@ -391,8 +402,12 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
     }
     order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     for &(_, at) in order.iter() {
-        let (class, n, first) = &causes[at];
-        write!(out, "  {n} x {class}; the first: {first}\n")?;
+        let (class, n, (k, detail)) = causes[at];
+        write!(out, "  {n} x {class}; the first: ")?;
+        match records.keys.library_in(records.names, k) {
+            Some(l) => write!(out, "{}: {detail}\n", shown(l))?,
+            None => write!(out, "{k:?}: {detail}\n")?,
+        }
     }
 
     // D: what the CODE BUILDER makes of the clean ones: the program with every clean fn tabled
@@ -429,13 +444,7 @@ pub fn walk<'n>(world: &World<'_, 'n>, ask: &Ask<'_>, hooks: &mut dyn WalkHooks<
                         left_out.len()
                     )?;
                     counts.builds = Some(BuildCounts { built: survey.built, tried: survey.tried, no_instance: survey.no_instance.len(), left_out: left_out.len() });
-                    let mut classes: Covariant<'_, Vec<(&str, usize, &str)>> = Covariant::new(Vec::new(), alloc);
-                    for (f, class) in refused.iter() {
-                        match classes.iter_mut().find(|x| (**x).0 == &**class) {
-                            Some(x) => (*x).1 += 1,
-                            None => with alloc = alloc { classes.push((class, 1, f)) },
-                        }
-                    }
+                    let mut classes = classes_of(refused.iter().map(|(f, class)| (&**class, &**f)), alloc);
                     // By count, then the class's text: no two classes are equal.
                     classes.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
                     for (class, n, first) in classes.iter() {

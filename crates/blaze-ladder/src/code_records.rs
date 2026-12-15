@@ -61,7 +61,7 @@ use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::{Op, Verified};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 pub use blaze_tier::TierName;
 use blaze_tier::{Arch, CallClobbers, Machine, Named, Names, Outside, TierError};
 use blaze_tier::record::{
@@ -77,13 +77,20 @@ use crate::front2::poly_canon::{OptTier, PolyShapeKey};
 use crate::front2::program::lazy::SharedBytes;
 use parser::{Edition, LexedStr};
 
-use crate::guarded::{Covariant, dedup_sorted, guard};
-use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees_into};
+use crate::guarded::{Covariant, dedup_sorted, guard, unique_prefix_by};
+use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees};
 
 #[path = "code_reads.rs"]
 pub mod reads;
 
 use reads::ReadList;
+
+/// Output shared by the machine-code and static-datum encoders. Both
+/// `blaze_tier::record::encode` and `blaze_code::datum::SealedDatum::encode` require
+/// a vector with a stored allocator. Keep that allocation through publication.
+/// Neither writer accepts a capability vector or a byte sink, and converting
+/// after encoding would copy the entire record.
+pub type EncodedRecord<'a> = blaze_own::Vec<u8, Alloc<'a>>;
 
 /// A static's entry (its datum record and what its words reach): run.md, "Statics in the run".
 #[path = "static_entry.rs"]
@@ -118,6 +125,12 @@ pub const ENTRY_FORM: u32 = 11;
 pub struct VtableDatum<'d> {
     pub symbol: Symbol,
     pub datum: &'d [u8],
+}
+
+/// The symbol is the entire identity, even if multiple call sites name one table.
+pub(crate) fn canonical_vtables<'v, 'd>(tables: &'v mut [VtableDatum<'d>]) -> &'v [VtableDatum<'d>] {
+    tables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
+    unique_prefix_by(tables, |a, b| a.symbol == b.symbol)
 }
 
 /// The first eight bytes of every entry.
@@ -335,7 +348,7 @@ fn hash_builder(h: &mut Hasher, builder: &Builder, plant: KeyPlant) {
 
 /// A `core::hash::Hasher` that appends every integer little-endian at a fixed width (`usize`
 /// and `isize` as 8 bytes), so a derived `Hash` writes the same bytes on every machine.
-pub(crate) struct Fixed<'v, 'a>(pub(crate) &'v mut AVec<'a, u8>);
+pub(crate) struct Fixed<'v, 'a>(pub(crate) &'v mut Covariant<'a, CapVec<u8>>);
 
 impl core::hash::Hasher for Fixed<'_, '_> {
     /// Never asked by a derived `Hash`; the bytes written are the value.
@@ -343,10 +356,10 @@ impl core::hash::Hasher for Fixed<'_, '_> {
         self.0.len() as u64
     }
     fn write(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        with alloc = self.0.get().1 { self.0.extend_from_slice(bytes) };
     }
     fn write_u8(&mut self, v: u8) {
-        self.0.push(v);
+        with alloc = self.0.get().1 { self.0.push(v) };
     }
     fn write_u16(&mut self, v: u16) {
         self.write(&v.to_le_bytes());
@@ -495,7 +508,7 @@ impl Names for Routed<'_> {
 }
 
 /// One instance an entry declares: the fn it is tabled as (whose body or signature builds it)
-/// and its instance name (symbols.rs `encode_instance`).
+/// and its instance name (symbols.rs `encode_instance_into`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Declared<'b> {
     pub tabled: ItemKey,
@@ -568,7 +581,8 @@ impl core::error::Error for CodeRecordError {}
 /// One instance's entry: `func` (an instance's built LIR, blaze-build `Built::func`, or the
 /// thread-local getter's) emitted for `isa` with its references named by `names` (from the
 /// instance's reference tables), sealed and encoded, then `declared`. The unit the parent
-/// makes for a stub's first call.
+/// makes for a stub's first call. Allocate `declared` with `alloc` since legalization
+/// can append declarations for soft-float routines.
 ///
 /// The form, little-endian: [`ENTRY_MAGIC`], [`ENTRY_FORM`] (4), the bytes of instructions at
 /// the code's start (4), the record's length (4) and bytes (blaze-code `Sealed::encode`), the
@@ -585,10 +599,10 @@ pub fn make_entry<'a, 'd>(
     func: Verified<'_>,
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
-    declared: &mut AVec<'_, Declared<'d>>,
+    declared: &mut CapVec<Declared<'d>>,
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, CodeRecordError> {
+) -> Result<EncodedRecord<'a>, CodeRecordError> {
     make_entry_reading(func, names, routines, declared, &ReadList::empty(alloc), isa, alloc)
 }
 
@@ -597,12 +611,12 @@ pub fn make_entry_reading<'a, 'd>(
     func: Verified<'_>,
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
-    declared: &mut AVec<'_, Declared<'d>>,
+    declared: &mut CapVec<Declared<'d>>,
     reads: &ReadList<'_>,
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, CodeRecordError> {
-    make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], isa, alloc)
+) -> Result<EncodedRecord<'a>, CodeRecordError> {
+    make_entry_with_vtables(func, names, &mut [], routines, declared, reads, &[], isa, alloc)
 }
 
 /// Target declarer for sealing `bzcode10` code records emitted by `make_entry_with_vtables`
@@ -809,8 +823,8 @@ fn collect_direct_call_clobbers<'a>(
     view: blaze_lir::View<'_>,
     callee_clobbers: &[(u32, CallClobbers)],
     alloc: Alloc<'a>,
-) -> AVec<'a, (u32, CallClobbers)> {
-    let mut inst_call_clobbers: AVec<'a, (u32, CallClobbers)> = Vec::new_in(alloc);
+) -> Covariant<'a, CapVec<(u32, CallClobbers)>> {
+    let mut inst_call_clobbers = Covariant::new(CapVec::new(), alloc);
     if !callee_clobbers.is_empty() {
         for inst in 0..view.len() {
             if view.op(inst) == Op::Call
@@ -822,7 +836,9 @@ fn collect_direct_call_clobbers<'a>(
                 && let Ok(pos) = callee_clobbers.binary_search_by_key(&rec.place, |&(p, _)| p)
                 && let Ok(inst_u32) = u32::try_from(inst)
             {
-                inst_call_clobbers.push((inst_u32, callee_clobbers[pos].1));
+                with alloc = alloc {
+                    inst_call_clobbers.push((inst_u32, callee_clobbers[pos].1));
+                }
             }
         }
     }
@@ -911,14 +927,14 @@ fn finish_direct_record<'a>(
 pub fn make_entry_with_vtables<'a, 'd>(
     func: Verified<'_>,
     names: &InstanceNames<'_>,
-    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    vtables: &mut [VtableDatum<'_>],
     routines: crate::front2::builtins_shim::Routines<'d>,
-    declared: &mut AVec<'_, Declared<'d>>,
+    declared: &mut CapVec<Declared<'d>>,
     reads: &ReadList<'_>,
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, CodeRecordError> {
+) -> Result<EncodedRecord<'a>, CodeRecordError> {
     let (out, _attempt) =
         make_entry_with_vtables_tracked(func, names, vtables, routines, declared, reads, traps, isa, alloc)?;
     Ok(out)
@@ -930,14 +946,14 @@ pub fn make_entry_with_vtables<'a, 'd>(
 pub fn make_entry_with_vtables_tracked<'a, 'd>(
     func: Verified<'_>,
     names: &InstanceNames<'_>,
-    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    vtables: &mut [VtableDatum<'_>],
     routines: crate::front2::builtins_shim::Routines<'d>,
-    declared: &mut AVec<'_, Declared<'d>>,
+    declared: &mut CapVec<Declared<'d>>,
     reads: &ReadList<'_>,
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
     make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, alloc)
 }
 
@@ -945,14 +961,14 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
 pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     body: CodeBody<'_, '_>,
     names: &InstanceNames<'_>,
-    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    vtables: &mut [VtableDatum<'_>],
     routines: crate::front2::builtins_shim::Routines<'d>,
-    declared: &mut AVec<'_, Declared<'d>>,
+    declared: &mut CapVec<Declared<'d>>,
     reads: &ReadList<'_>,
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
     // The entry key records the target ISA and LSE setting. Use the same baseline
     // on every host that can build this entry.
     let opts = portable_selection(isa);
@@ -985,10 +1001,10 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
     for r in called.iter() {
-        declared.push(routines.declared(r)?);
+        with alloc = alloc { declared.push(routines.declared(r)?) };
     }
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
-    declared.dedup();
+    dedup_sorted(declared);
     // Seal into canonical `bzcode10` (carries landing pads, unwind frame/rows, traps, positions).
     let entry_declares = EntryDeclares {
         declared: declared.as_slice(),
@@ -998,7 +1014,7 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     };
     declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
-    let mut out: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut out = EncodedRecord::new_in(alloc);
     out.extend_from_slice(&ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
     out.extend_from_slice(&insts.to_le_bytes());
@@ -1015,20 +1031,16 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
         out.extend_from_slice(&len(d.name.len(), "declared instance's name")?.to_le_bytes());
         out.extend_from_slice(d.name);
     }
-    // A foreign static has no entry to send (its place is its C symbol): not declared.
-    let own = with alloc = alloc {
-        let mut own = guard(CapVec::with_capacity(names.statics.len()), alloc);
-        own.0.extend_from_iter(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
-        own
-    };
-    put_statics(&own.0, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
+    let own = local_statics(names.statics, names.c_statics, alloc);
+    put_statics(&own.0, |bytes| out.extend_from_slice(bytes), alloc)
+        .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 5: the thread-locals, in the same keys form (each one's template is sent before the
     // record, as a static is).
-    put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
+    put_statics(names.tls, |bytes| out.extend_from_slice(bytes), alloc)
+        .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 6: the vtables' data, ascending by symbol, each once (one vtable named at two sites
     // is one datum: its symbol is its whole identity).
-    vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
-    vtables.dedup_by(|a, b| a.symbol == b.symbol);
+    let vtables = canonical_vtables(vtables);
     out.extend_from_slice(&len(vtables.len(), "entry's vtables")?.to_le_bytes());
     for v in vtables.iter() {
         out.extend_from_slice(&v.symbol.0);
@@ -1084,7 +1096,7 @@ pub fn emit_code_record_for_machine<'a, 'd>(
     traps: &[TrapSource],
     machine: blaze_tier::Machine,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>), CodeRecordError> {
     let (code, extra_declared, _clobbers) = emit_code_record_for_machine_with_abi(
         func,
         names,
@@ -1112,7 +1124,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi<'a, 'd>(
     profile: EmitProfile,
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, CallClobbers), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>, CallClobbers), CodeRecordError> {
     let (code, extra_declared, clobbers, _attempt) =
         emit_code_record_for_machine_with_profile_and_abi_tracked(
             func, names, routines, traps, profile, abi_opts, alloc,
@@ -1131,14 +1143,14 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     profile: EmitProfile,
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
     let inst_call_clobbers = if profile == EmitProfile::Fast
         && abi_opts.machine.arch == Arch::Arm64
         && abi_opts.internal_fast_callees.is_empty()
     {
         collect_direct_call_clobbers(func.view(), abi_opts.callee_clobbers, alloc)
     } else {
-        Vec::new_in(alloc)
+        Covariant::new(CapVec::new(), alloc)
     };
     let (mut record, called, clobbers, direct_attempt) = if profile == EmitProfile::Fast
         && abi_opts.machine.arch == Arch::Arm64
@@ -1190,9 +1202,9 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
             .map_err(|why| routines.refusal(why))?;
         (rec, called, clob, None)
     };
-    let mut extra_declared: AVec<'a, Declared<'d>> = Vec::new_in(alloc);
+    let mut extra_declared = Covariant::new(CapVec::new(), alloc);
     for r in called.iter() {
-        extra_declared.push(routines.declared(r)?);
+        with alloc = alloc { extra_declared.push(routines.declared(r)?) };
     }
     let entry_declares = EntryDeclares {
         declared: extra_declared.as_slice(),
@@ -1202,7 +1214,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     };
     declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
-    let mut code: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut code = EncodedRecord::new_in(alloc);
     encode(&sealed, &mut code);
     Ok((code, extra_declared, clobbers, direct_attempt))
 }
@@ -1217,7 +1229,7 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     traps: &[TrapSource],
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>, blaze_tier::CallClobbers), CodeRecordError> {
     emit_code_record_for_machine_with_profile_and_abi(
         func,
         names,
@@ -1229,16 +1241,33 @@ pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     )
 }
 
-/// The declared statics block onto `out`: their count (4), then each item key (16), ascending
+/// Foreign statics are resolved by C symbol and have no entry to send.
+pub(crate) fn local_statics<'a>(
+    statics: &[ItemKey],
+    foreign: &[ForeignStatic<'_>],
+    alloc: Alloc<'a>,
+) -> crate::guarded::Guarded<'a, CapVec<ItemKey>> {
+    with alloc = alloc {
+        let mut excluded = guard(blaze_hash::cap::Set::with_capacity(foreign.len()), alloc);
+        for entry in foreign {
+            excluded.0.insert(entry.item);
+        }
+        let mut own = guard(CapVec::with_capacity(statics.len()), alloc);
+        own.0.extend_from_iter(statics.iter().copied().filter(|s| !excluded.0.contains(s)));
+        own
+    }
+}
+
+/// Emit the declared statics block, their count (4), then each item key (16), ascending
 /// and each once (a record may name one static at two places). `Err` names what is too large.
-pub(crate) fn put_statics(statics: &[ItemKey], out: &mut AVec<'_, u8>, alloc: Alloc<'_>) -> Result<(), &'static str> {
+pub(crate) fn put_statics(statics: &[ItemKey], mut write: impl FnMut(&[u8]), alloc: Alloc<'_>) -> Result<(), &'static str> {
     let mut sorted = with alloc = alloc { guard(CapVec::from_slice(statics), alloc) };
     sorted.0.sort_unstable();
     dedup_sorted(&mut sorted.0);
     let count = u32::try_from(sorted.0.len()).map_err(|_| "entry's declared statics")?;
-    out.extend_from_slice(&count.to_le_bytes());
+    write(&count.to_le_bytes());
     for item in sorted.0.iter() {
-        out.extend_from_slice(&item.0.to_le_bytes());
+        write(&item.0.to_le_bytes());
     }
     Ok(())
 }
@@ -1267,11 +1296,11 @@ pub fn getter_parts() -> KeyParts {
 
 /// The thread-local getter's entry: its LIR emitted with its calls named as the C functions
 /// they are, declaring no instance.
-pub fn make_getter_entry<'a>(isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+pub fn make_getter_entry<'a>(isa: Isa, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, CodeRecordError> {
     let func = tls::index::getter(alloc).map_err(CodeRecordError::Getter)?;
     let funcs = tls::index::GETTER_IMPORTS.map(Callee::C);
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-    let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
+    let mut declared = Covariant::new(CapVec::new(), alloc);
     make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, isa, alloc)
 }
 
@@ -1761,7 +1790,7 @@ pub fn instance_declares(
     for &table in vtables {
         trees.0.clear();
         with alloc = alloc {
-            vtable_trees_into(table, ground, &mut trees.0).map_err(CodeRecordError::Symbol)?;
+            vtable_trees(table, ground, &mut trees.0).map_err(CodeRecordError::Symbol)?;
         }
         d.vtable(table.principal, &trees.0, alloc).map_err(large)?;
     }

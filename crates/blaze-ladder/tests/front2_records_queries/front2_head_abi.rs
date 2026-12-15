@@ -104,9 +104,9 @@ fn a_left_out_fn_has_the_abi_of_its_head() {
     let tys = program.types();
     let tr = tys
         .nodes()
-        .find_map(|n| match *n {
-            PNode::Dynamic(l) => blaze_typeck::object_principal(tys, l),
-            _ => None,
+        .find_map(|n| {
+            let PNode::Dynamic(l) = *n else { return None };
+            blaze_typeck::object_principal(tys, l)
         })
         .expect("`dyn Tr` among the program's types");
     let table = program.object_trait(tr).expect("`Tr`'s table");

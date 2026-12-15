@@ -2,7 +2,7 @@
 //! expansion records, including the token origins returned by the attribute runner.
 
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, TokenStream, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, TokenOrigin, TokenStream, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::{Body, lower_fn};
@@ -14,7 +14,7 @@ use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::resolve::Ns;
 use blaze_scope::body_macros::Prepares;
 use blaze_mem::Frame;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::expansion_records::{self, Directory, ExpansionRecord, Split};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::package_path::PackagePath;
@@ -74,8 +74,9 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
             return Err(refused);
         }
         let count = call.input.tokens().len();
-        let mut tokens = TokenStream::new_in(alloc);
-        let mut origins = AVec::new_in(alloc);
+        let mut produced = crate::proc_macro_fixture::produced(TokenStream::new_in(alloc), alloc, Transparency::Transparent);
+        let tokens = &mut produced.tokens;
+        let origins = &mut produced.origins;
         if (call.kind, def.proc_name()) == (ProcKind::Attr, Some("layout")) {
             // One named field per fixture. The slot name derives from the field spelling.
             let field = call.input.tokens().windows(2).find_map(|pair| {
@@ -116,7 +117,7 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
             // The real helper returns vec![RustStorageField::new(...)]. Forward the
             // three slot paths through one more macro in the consumer, as vec! does.
             let fields = format!("one_field![(slots::{slot}, slots::{slot}_OFFSET, slots::{slot}_BYTES)]");
-            tokens = lex(&fields, Edition::E2021, alloc).map_err(|_| refused)?;
+            *tokens = lex(&fields, Edition::E2021, alloc).map_err(|_| refused)?;
             for i in 0..tokens.len() {
                 origins.push(if tokens.text_at(i).starts_with(slot.as_str()) { TokenOrigin::Input(0) } else { TokenOrigin::Made(Transparency::Transparent) });
             }
@@ -140,7 +141,7 @@ impl<'s, 't: 's> SourceTexts<'s> for Files<'t> {
         } else {
             return Err(refused);
         }
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(produced)
     }
 }
 
@@ -205,9 +206,12 @@ fn check_recording_captures(body: &Body<'_>) {
     use blaze_typeck::{Expr, Name, Pat};
 
     let lowered = &body.typeck;
-    let mut formats = lowered.exprs.iter().filter_map(|expr| match expr {
-        Expr::FormatArgs { args, .. } => Some(&lowered.expr_lists[args.range()]),
-        _ => None,
+    let mut formats = lowered.exprs.iter().filter_map(|expr| {
+        if let Expr::FormatArgs { args, .. } = expr {
+            Some(&lowered.expr_lists[args.range()])
+        } else {
+            None
+        }
     });
     // format_args! places explicit arguments first. Every implicit argument must
     // refer to the let binding named by its placeholder in this recording step.

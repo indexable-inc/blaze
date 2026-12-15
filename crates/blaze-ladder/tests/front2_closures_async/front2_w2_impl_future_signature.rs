@@ -70,7 +70,7 @@ fn impl_future_body_uses_the_signature_output_region() {
     let body = |name: &str| {
         bodies.iter().find_map(|&(body, _)| match body {
             BodyRef::Free(key) if names.item_text(key)?.name == Some(name) => Some(body),
-            _ => None,
+            BodyRef::Free(_) | BodyRef::Member { .. } => None,
         }).unwrap_or_else(|| panic!("missing body {name}"))
     };
 

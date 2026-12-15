@@ -58,10 +58,11 @@ impl<'a> Drain<'a> {
                 return Err(text);
             }
         };
-        let mut target_crates: blaze_own::AVec<'static, usize> = blaze_own::AVec::new_in(alloc);
-        for krate in self.crates.package_crates(self.package) {
-            target_crates.push(krate);
-        }
+        let target_crates = with alloc = alloc {
+            let mut targets = crate::guarded::Scratch::new();
+            targets.extend_from_iter(self.crates.package_crates(self.package));
+            targets
+        };
         let stats = drain_records(
             cx,
             names.records,

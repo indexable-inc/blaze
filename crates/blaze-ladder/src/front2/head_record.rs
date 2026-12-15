@@ -3886,21 +3886,24 @@ impl<'r> In<'r, '_, '_, '_> {
         let marks = self.coherence_marks()?;
         let always_sized = self.flag("an ADT's syntactic always-sized flag")?;
         let lifetimes = self.u32("an ADT's declared lifetime arity")?;
-        let mut field_region_at = Vec::with_capacity_in(fields.len(), self.alloc);
-        let mut field_region_list = Vec::new_in(self.alloc);
-        for _ in &fields {
-            if self.flag("a field's region row is present")? {
-                let len = self.count("a field's region count")?;
-                let end = field_region_list.len().checked_add(len).ok_or(E::TooBig { what: "an ADT's field regions" })?;
-                u32::try_from(end).map_err(|_| E::TooBig { what: "an ADT's field regions" })?;
-                field_region_at.push((field_region_list.len() as u32, len as u32));
-                for _ in 0..len {
-                    field_region_list.push(self.field_region(lifetimes, generics)?);
+        let (field_region_at, field_region_list) = with alloc = self.alloc {
+            let mut field_region_at = Covariant::new(CapVec::with_capacity(fields.len()), self.alloc);
+            let mut field_region_list = Covariant::new(CapVec::new(), self.alloc);
+            for _ in &fields {
+                if self.flag("a field's region row is present")? {
+                    let len = self.count("a field's region count")?;
+                    let end = field_region_list.len().checked_add(len).ok_or(E::TooBig { what: "an ADT's field regions" })?;
+                    u32::try_from(end).map_err(|_| E::TooBig { what: "an ADT's field regions" })?;
+                    field_region_at.push((field_region_list.len() as u32, len as u32));
+                    for _ in 0..len {
+                        field_region_list.push(self.field_region(lifetimes, generics)?);
+                    }
+                } else {
+                    field_region_at.push(super::borrows::NO_ROW);
                 }
-            } else {
-                field_region_at.push(super::borrows::NO_ROW);
             }
-        }
+            (field_region_at, field_region_list)
+        };
         let discrs = self.own("an enum's discriminants", |r| Ok(i128::from_le_bytes(r.array("a discriminant")?)))?;
         let defaults = self.defaults()?;
         let const_params = self.const_params_own()?;

@@ -130,7 +130,7 @@ fn why_range(why: &Why) -> Option<Range> {
 /// impl"`); the text of a `Program` or `PatternType` cut to 60 characters.
 fn why_refusal(base: blaze_id::ItemKey, why: &Why) -> Refusal {
     let debug = format!("{why:?}");
-    let variant = cls(&debug).to_string();
+    let variant = cls(&debug);
     let (class, file) = match why {
         Why::Unsupported(s, _) => (format!("Unsupported \"{s}\""), files_with(&format!("\"{s}\""))),
         // A formatted text: found by its longest part outside backticks (the names put in).
@@ -143,23 +143,33 @@ fn why_refusal(base: blaze_id::ItemKey, why: &Why) -> Refusal {
             let e = format!("{e:?}");
             (format!("Resolve {}", cls(&e)), files_with("Why::Resolve("))
         }
-        _ => (variant.clone(), files_with(&format!("Why::{variant}("))),
+        Why::Need(_)
+        | Why::Regions(_)
+        | Why::UnsupportedIn(..)
+        | Why::NoCheckerType(..)
+        | Why::AssocNotFound(..)
+        | Why::AssocAmbiguous(..)
+        | Why::TwoPrincipals(..)
+        | Why::ConstPath(..)
+        | Why::NeedConst(..) => (variant.to_string(), files_with(&format!("Why::{variant}("))),
     };
     Refusal { class, file, base: Some(base), range: why_range(why), owner: None }
 }
 
 fn head_refusal(e: &HeadError) -> Refusal {
-    match e {
-        HeadError::Item(k, why) => why_refusal(*k, why),
-        other => {
-            let d = format!("{other:?}");
-            let detail = match other {
-                HeadError::NotAHead(_, what) => format!(" {what}"),
-                _ => String::new(),
-            };
-            Refusal { class: format!("HeadError::{}{detail}", cls(&d)), file: "heads.rs".to_string(), base: None, range: None, owner: None }
-        }
-    }
+    let detail = match e {
+        HeadError::Item(k, why) => return why_refusal(*k, why),
+        HeadError::NotAHead(_, what) => format!(" {what}"),
+        HeadError::NoText(_)
+        | HeadError::Cfg(_)
+        | HeadError::Cycle(_)
+        | HeadError::NeedMade { .. }
+        | HeadError::Key(_)
+        | HeadError::Seed { .. }
+        | HeadError::Filed { .. } => String::new(),
+    };
+    let class = format!("HeadError::{}{detail}", cls(&format!("{e:?}")));
+    Refusal { class, file: "heads.rs".to_string(), base: None, range: None, owner: None }
 }
 
 /// Makes `w`, evaluating an array length naming a constant as needed.
@@ -345,9 +355,10 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     for (_, at, k, d) in &ordered {
         let Some(it) = names.item_text(*k) else { continue };
         let module = cn.path_of(it.module).unwrap_or("?");
-        let path = match d {
-            ItemDetail::Impl => format!("{module}::<{}>", short(it.impl_header.unwrap_or("impl"), 60)),
-            _ => format!("{module}::{}", it.name.unwrap_or("?")),
+        let path = if matches!(d, ItemDetail::Impl) {
+            format!("{module}::<{}>", short(it.impl_header.unwrap_or("impl"), 60))
+        } else {
+            format!("{module}::{}", it.name.unwrap_or("?"))
         };
         let mut r = Records { names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, &prepared)) };
         let got = catch_unwind(AssertUnwindSafe(|| -> Vec<Row> {
@@ -374,7 +385,17 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                     });
                     ("type alias", got, None)
                 }
-                _ => return rs,
+                ItemDetail::Mod { .. }
+                | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. }
+                | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef
+                | ItemDetail::MacroCall { .. }
+                | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. }
+                | ItemDetail::Error
+                | ItemDetail::Unhandled { .. } => return rs,
             };
             let built = got.is_ok();
             rs.push(Row { kind, path: path.clone(), at: at.clone(), got, trait_ });
@@ -384,14 +405,28 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
             }
             for m in names.members(*k).unwrap_or(&[]) {
                 let Some(name) = m.name else { continue };
-                let (mk, kind) = match (m.detail, is_trait) {
-                    (ItemDetail::Fn { .. }, true) => (MemberKind::Fn, "trait fn"),
-                    (ItemDetail::Fn { .. }, false) => (MemberKind::Fn, "impl fn"),
-                    (ItemDetail::Const { .. }, true) => (MemberKind::Const, "trait assoc const"),
-                    (ItemDetail::Const { .. }, false) => (MemberKind::Const, "impl assoc const"),
-                    (ItemDetail::TypeAlias, true) => (MemberKind::Type, "trait assoc type"),
-                    (ItemDetail::TypeAlias, false) => (MemberKind::Type, "impl assoc type"),
-                    _ => continue,
+                let (mk, kind) = match m.detail {
+                    ItemDetail::Fn { .. } => (MemberKind::Fn, if is_trait { "trait fn" } else { "impl fn" }),
+                    ItemDetail::Const { .. } => (MemberKind::Const, if is_trait { "trait assoc const" } else { "impl assoc const" }),
+                    ItemDetail::TypeAlias => (MemberKind::Type, if is_trait { "trait assoc type" } else { "impl assoc type" }),
+                    ItemDetail::Struct
+                    | ItemDetail::Enum
+                    | ItemDetail::Union
+                    | ItemDetail::Trait
+                    | ItemDetail::TraitAlias
+                    | ItemDetail::Impl
+                    | ItemDetail::Static { .. }
+                    | ItemDetail::Mod { .. }
+                    | ItemDetail::Use { .. }
+                    | ItemDetail::ExternCrate { .. }
+                    | ItemDetail::ExternBlock { .. }
+                    | ItemDetail::MacroRules { .. }
+                    | ItemDetail::MacroDef
+                    | ItemDetail::MacroCall { .. }
+                    | ItemDetail::Variant { .. }
+                    | ItemDetail::Field { .. }
+                    | ItemDetail::Error
+                    | ItemDetail::Unhandled { .. } => continue,
                 };
                 let (_, _, _, mat) = pos(*k, m.text);
                 let mpath = format!("{path}::{name}");
@@ -402,9 +437,10 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                     // An impl's fn's signature is its own want (heads.rs `Want::MemberFn`),
                     // never made with the impl's head: asked here. Its own refusal is its
                     // `fn_gaps` row; a want that does not settle is the made want's refusal.
-                    let member_made = match (mk, filed) {
-                        (MemberKind::Fn, Some(fk)) if !is_trait => make(&mut r, Want::MemberFn(*k, fk)),
-                        _ => Ok(()),
+                    let member_made = if let (MemberKind::Fn, Some(fk), false) = (mk, filed, is_trait) {
+                        make(&mut r, Want::MemberFn(*k, fk))
+                    } else {
+                        Ok(())
                     };
                     match (mk, filed) {
                         (MemberKind::Fn, Some(fk)) => match (member_made, r.store.fn_gaps.get(&fk)) {
@@ -424,9 +460,9 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                             let has = r.store.impls.get(&ck).is_some_and(|h| h.assoc.iter().any(|(n, _)| *n == blaze_typeck::Name::of(name)));
                             if has { Ok(()) } else { Err(Refusal { class: "cfg".to_string(), file: String::new(), base: None, range: None, owner: None }) }
                         }
-                        (_, Some(_)) => Ok(()),
+                        (MemberKind::Type | MemberKind::Ctor | MemberKind::Anon, Some(_)) => Ok(()),
                         // The container skipped it for its cfg.
-                        (_, None) => Err(Refusal { class: "cfg".to_string(), file: String::new(), base: None, range: None, owner: None }),
+                        (MemberKind::Fn | MemberKind::Type | MemberKind::Const | MemberKind::Ctor | MemberKind::Anon, None) => Err(Refusal { class: "cfg".to_string(), file: String::new(), base: None, range: None, owner: None }),
                     }
                 };
                 rs.push(Row { kind, path: mpath, at: mat, got, trait_: None });

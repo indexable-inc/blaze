@@ -28,10 +28,11 @@ use blaze_fetch::unpack::{
 #[cfg(feature = "fetch")]
 use blaze_fetch::Limits as FetchLimits;
 use blaze_fetch::NetFailure;
-use blaze_own::{AString, AVec, Alloc, Erased};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::{Alloc, Erased};
 use blaze_own::cap::String as CapString;
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
-use blaze_text::Writes as _;
+use blaze_text::adapt::Shown;
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, ReadWrite, Unsynced};
 use bstd::mem::Frame;
@@ -75,21 +76,25 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub enum RemoteCheckoutError {
     /// The remote specifier was malformed or refused by `blaze_fetch::github::parse_remote_spec`.
-    Spec { raw: AString<'static>, why: AString<'static> },
+    Spec { raw: Covariant<'static, CapString>, why: Covariant<'static, CapString> },
     /// `HOME` was not set or could not be opened as a second filesystem tree (`Fs::home`).
-    NoHome { home: Option<AString<'static>>, why: AString<'static> },
+    NoHome { home: Option<Covariant<'static, CapString>>, why: Covariant<'static, CapString> },
     /// HTTPS client setup or an HTTP/HTTPS request failed (TLS, driver, timeout, non-200 status,
     /// response over limit, or blaze built without the `fetch` feature).
-    Http { url: AString<'static>, why: AString<'static> },
+    Http { url: Covariant<'static, CapString>, why: Covariant<'static, CapString> },
     /// `RemoteResolveMachine` could not resolve the ref to a 40-hex commit SHA or exceeded its
     /// step bound.
-    Resolve { raw: AString<'static>, why: AString<'static> },
+    Resolve { raw: Covariant<'static, CapString>, why: Covariant<'static, CapString> },
     /// Tarball decompression, path validation, permission preservation, or extraction failed.
-    Unpack { sha: AString<'static>, url: AString<'static>, why: AString<'static> },
+    Unpack {
+        sha: Covariant<'static, CapString>,
+        url: Covariant<'static, CapString>,
+        why: Covariant<'static, CapString>,
+    },
     /// A filesystem operation on the remote checkout cache or staging directory failed.
-    Fs { path: AString<'static>, error: FsError },
+    Fs { path: Covariant<'static, CapString>, error: FsError },
     /// A relative path inside the remote checkout cache or tarball was invalid.
-    Path { raw: AString<'static>, error: PathError },
+    Path { raw: Covariant<'static, CapString>, error: PathError },
 }
 
 impl fmt::Display for RemoteCheckoutError {
@@ -141,16 +146,12 @@ fn stage_leaf_name<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> G
 }
 
 
-fn owned_str(text: &str, alloc: Alloc<'static>) -> AString<'static> {
-    let mut out = AString::with_capacity_in(text.len(), alloc);
-    out.push_str(text);
-    out
+fn owned_str(text: &str, alloc: Alloc<'static>) -> Covariant<'static, CapString> {
+    with alloc = alloc { Covariant::new(CapString::from_str(text), alloc) }
 }
 
-fn format_owned(args: fmt::Arguments<'_>, alloc: Alloc<'static>) -> AString<'static> {
-    let mut out = AString::new_in(alloc);
-    let _ = fmt::write(&mut out, args);
-    out
+fn format_owned(args: fmt::Arguments<'_>, alloc: Alloc<'static>) -> Covariant<'static, CapString> {
+    format_covariant(alloc, args)
 }
 
 fn make_path(raw: &str, alloc: Alloc<'static>) -> Result<Path, RemoteCheckoutError> {
@@ -265,7 +266,10 @@ fn resolve_commit(
     fetching();
     let reply = http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes, true)?;
     let event = match reply {
-        HttpReply::Response { status, body } => RemoteEvent::HttpResponse { status, body },
+        HttpReply::Response { status, body } => RemoteEvent::HttpResponse {
+            status,
+            body: blaze_own::Vec::from_slice_in(body.as_slice(), alloc),
+        },
         HttpReply::TransportError { net, detail } => {
             let _ = machine.step(RemoteEvent::HttpError(net));
             return Err(RemoteCheckoutError::Http { url: owned_str(url.as_str(), alloc), why: detail });
@@ -391,11 +395,11 @@ pub(crate) fn prepare_inner<'f>(
     Ok(located)
 }
 
-fn pack_leaf(sha: blaze_git::Oid, alloc: Alloc<'static>) -> AString<'static> {
+fn pack_leaf(sha: blaze_git::Oid, alloc: Alloc<'static>) -> Covariant<'static, CapString> {
     format_owned(format_args!("{sha}.pack"), alloc)
 }
 
-fn tree_leaf(sha: blaze_git::Oid, alloc: Alloc<'static>) -> AString<'static> {
+fn tree_leaf(sha: blaze_git::Oid, alloc: Alloc<'static>) -> Covariant<'static, CapString> {
     format_owned(format_args!("{sha}.tree-v1"), alloc)
 }
 
@@ -573,7 +577,8 @@ fn fetch_github_pack_v2_into_source_tree(
         format_args!("https://github.com/{}/{}.git/git-upload-pack", spec.owner, spec.repo),
         alloc,
     );
-    let mut req_body = AVec::new_in(alloc);
+    // The Git wire and sideband encoders require allocator-bearing output sinks.
+    let mut req_body = blaze_own::Vec::new_in(alloc);
     blaze_git::wire::WireClient::encode_fetch(&[commit_oid], &[], Some(1), &mut req_body)
         .map_err(|err| RemoteCheckoutError::Resolve {
             raw: owned_str(upload_url.as_str(), alloc),
@@ -600,7 +605,7 @@ fn fetch_github_pack_v2_into_source_tree(
         }
     };
 
-    let mut pack_bytes = AVec::new_in(alloc);
+    let mut pack_bytes = blaze_own::Vec::new_in(alloc);
     blaze_git_fetch::fetched_pack(resp_body.as_slice(), MAX_TARBALL_BYTES, &mut pack_bytes)
         .map_err(|pkt_err| RemoteCheckoutError::Unpack {
             sha: format_owned(format_args!("{commit_oid}"), alloc),
@@ -743,11 +748,11 @@ fn prepare_crate_checkout<'f>(
     if !has_complete_crate_checkout(cx, &checkouts_dir, leaf.as_str(), alloc)? {
         // Resolve the registry `dl` template (`config.json` when using a custom/loopback index,
         // or canonical crates.io static CDN template by default).
-        let dl_template: AString<'static> = if custom_base.is_some() {
-            let mut cfg_url = AString::with_capacity_in(index_base.len() + 16, alloc);
-            cfg_url.push_str(index_base.trim_end_matches('/'));
-            cfg_url.push('/');
-            cfg_url.push_str(RegistryConfig::NAME);
+        let registry = if custom_base.is_some() {
+            let cfg_url = format_covariant(
+                alloc,
+                format_args!("{}/{}", index_base.trim_end_matches('/'), RegistryConfig::NAME),
+            );
             match http.execute(
                 HttpMethod::Get,
                 cfg_url.as_str(),
@@ -763,7 +768,7 @@ fn prepare_crate_checkout<'f>(
                             why: format_owned(format_args!("invalid registry config.json: {cfg_err:?}"), alloc),
                         }
                     })?;
-                    parsed_cfg.dl
+                    Some(parsed_cfg.dl)
                 }
                 HttpReply::Response { status, .. } => {
                     return Err(RemoteCheckoutError::Http {
@@ -776,11 +781,11 @@ fn prepare_crate_checkout<'f>(
                 }
             }
         } else {
-            owned_str(CRATES_IO_STATIC_DL, alloc)
+            None
         };
 
         let dl_url = crate_download_url_in(
-            dl_template.as_str(),
+            registry.as_ref().map_or(CRATES_IO_STATIC_DL, |dl| dl.as_str()),
             resolved.name.as_str(),
             resolved.version.as_str(),
             &resolved.sha256,
@@ -972,9 +977,7 @@ fn materialize_tarball(
         Unsynced::No,
     ) {
         let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
-        let mut full = owned_str(stage_rel.0.as_str(), alloc);
-        full.push('/');
-        full.push_str(COMPLETE_SENTINEL);
+        let full = format_covariant(alloc, format_args!("{}/{COMPLETE_SENTINEL}", stage_rel.0.as_str()));
         return Err(RemoteCheckoutError::Fs { path: full, error });
     }
 
@@ -1109,12 +1112,10 @@ fn unpack_tarball_into_stage(
     match unpack_res {
         Ok(_made) => writer.finish(),
         Err(TarGzError::Unpack(unpack_err)) => {
-            let mut why = AString::new_in(alloc);
-            why.show(&unpack_err);
             Err(RemoteCheckoutError::Unpack {
                 sha: owned_str(sha_hex, alloc),
                 url: owned_str(url, alloc),
-                why,
+                why: format_covariant(alloc, format_args!("{}", Shown(unpack_err))),
             })
         }
         Err(TarGzError::Callback(err)) => Err(err),
@@ -1323,8 +1324,9 @@ enum HttpMethod {
 /// Result of one single-try HTTPS request (D172).
 #[cfg_attr(not(feature = "fetch"), expect(dead_code, reason = "without fetch, execute returns an error before constructing either reply"))]
 enum HttpReply {
-    Response { status: u16, body: AVec<'static, u8> },
-    TransportError { net: NetFailure, detail: AString<'static> },
+    // Keep the driver's buffer. Only the ref resolver needs a local copy.
+    Response { status: u16, body: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>> },
+    TransportError { net: NetFailure, detail: Covariant<'static, CapString> },
 }
 
 /// Lazy single-client `blaze-http` handle created on the first network request (never on a
@@ -1449,11 +1451,7 @@ impl<'a> HttpClient<'a> {
         let wait = within.saturating_add(HTTP_WAIT_SLACK);
         match mailbox::answer("remote checkout HTTPS answer", &answers, wait) {
             Ok(Some((got_key, fetched))) if got_key == key => match fetched {
-                Fetched::Answered { status, body, .. } => {
-                    let mut out = AVec::with_capacity_in(body.len(), self.alloc);
-                    out.extend_from_slice(body.as_slice());
-                    Ok(HttpReply::Response { status, body: out })
-                }
+                Fetched::Answered { status, body, .. } => Ok(HttpReply::Response { status, body }),
                 Fetched::Failed(err) => {
                     let net = match &err.kind {
                         Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
@@ -1565,14 +1563,14 @@ mod tests {
         let alloc = heap.alloc();
         let mut store = MemStore::new(alloc);
         let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").expect("blob");
-        let mut scratch = AVec::new_in(alloc);
+        let mut scratch = blaze_own::Vec::new_in(alloc);
         let entries = [TreeBuildEntry { mode: 0o100755, name: b"main.rs", oid: blob }];
         encode_tree(&entries, alloc, &mut scratch).expect("tree");
         let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
         encode_commit(root, &[], author, author, "demo", &mut scratch);
         let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
-        let mut pack = AVec::new_in(alloc);
+        let mut pack = blaze_own::Vec::new_in(alloc);
         write_pack_from_store(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
 
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));

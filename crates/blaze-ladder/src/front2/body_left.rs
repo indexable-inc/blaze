@@ -19,7 +19,7 @@ use core::cell::LazyCell;
 use blaze_expand::Reads;
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::call_reads::CallReads;
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::left_reads::CallAt;
 use blaze_scope::resolve::At;
 
@@ -88,8 +88,8 @@ pub fn file_body_left_reads(sources: &dyn BodySources, krate: usize, body: Optio
 /// reads here nothing its host did not; one with an include reads what its host already read.
 /// `None`: the body has no file, and its host refused every include (`HostAsk::Include`):
 /// nothing to tell.
-pub fn file_body_left_includes<'c>(
-    sources: &dyn BodySources, krate: usize, body: Option<BodyPlace<'_>>, calling: impl FnOnce() -> Option<AString<'c>>, calls: &[CallReads<'_>], reads: &Reads<'_>,
+pub fn file_body_left_includes<P: core::ops::Deref<Target = str>>(
+    sources: &dyn BodySources, krate: usize, body: Option<BodyPlace<'_>>, calling: impl FnOnce() -> Option<P>, calls: &[CallReads<'_>], reads: &Reads<'_>,
     alloc: Alloc<'_>,
 ) -> u32 {
     use blaze_expand::ReadKind;

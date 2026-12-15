@@ -44,16 +44,7 @@ type Rows<K, V> = super::rows::Rows<K, V, Alloc<'static>>;
 use crate::resolve::Paths;
 use crate::guarded::{Covariant, Guarded, format_scratch, guard};
 
-/// Borrows a capability vector for visitors whose output is typed as `Extend`.
-pub(super) struct ExtendScratch<'v, 'a, T>(pub(super) &'v mut CapVec<T>, pub(super) Alloc<'a>);
-
-impl<T> Extend<T> for ExtendScratch<'_, '_, T> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        with alloc = self.1 {
-            self.0.extend_from_iter(iter);
-        }
-    }
-}
+pub(super) use crate::guarded::ExtendScratch;
 
 mod member_fn;
 pub use member_fn::{MemberFrame, member_fn_want, member_head_want};
@@ -697,14 +688,14 @@ impl Maps {
     }
 }
 
-pub(super) type ConstInputs = Result<blaze_own::AVec<'static, TableRead>, ReadsFull>;
+pub(super) type ConstInputs = Result<Covariant<'static, CapVec<TableRead>>, ReadsFull>;
 
 pub(super) struct ConstCapture(Option<Recorder<'static>>);
 
 pub(super) struct ConstProofs {
     rows: Covariant<'static, CapVec<ConstInputs>>,
     by_key: Covariant<'static, Map<LibKey, usize>>,
-    pub(super) filled: blaze_own::AVec<'static, LibKey>,
+    pub(super) filled: Covariant<'static, CapVec<LibKey>>,
 }
 
 impl ConstProofs {
@@ -712,7 +703,7 @@ impl ConstProofs {
         Self {
             rows: Covariant::new(CapVec::new(), alloc),
             by_key: Covariant::new(Map::new(), alloc),
-            filled: blaze_own::AVec::new_in(alloc),
+            filled: Covariant::new(CapVec::new(), alloc),
         }
     }
 
@@ -722,9 +713,10 @@ impl ConstProofs {
         with alloc = self.rows.get().1 {
             self.rows.push(inputs);
             self.by_key.insert(key, at);
-            for derived in self.filled.drain(start..) {
+            for &derived in &self.filled[start..] {
                 self.by_key.insert(derived, at);
             }
+            self.filled.truncate(start);
         }
     }
 }
@@ -746,13 +738,15 @@ impl Maps {
 
     pub(super) fn read_inputs(&self, inputs: Option<&ConstInputs>) {
         if let (Some(recorder), Some(inputs)) = (&self.const_text_reads, inputs) {
-            recorder.replay(inputs.as_deref().map_err(|e| *e));
+            recorder.replay(inputs.as_deref().map(CapVec::as_slice).map_err(|e| *e));
         }
     }
 
     pub(super) fn noted_const_result(&mut self, key: LibKey) {
         if let Some(proofs) = &mut self.const_proofs {
-            proofs.filled.push(key);
+            with alloc = proofs.filled.get().1 {
+                proofs.filled.push(key);
+            }
         }
     }
 
@@ -772,7 +766,7 @@ impl Maps {
         if let (Some(reads), Some(proofs)) = (&self.const_text_reads, &self.const_proofs)
             && let Some(&at) = proofs.by_key.get().0.get(&key)
         {
-            reads.replay(proofs.rows[at].as_deref().map_err(|e| *e));
+            reads.replay(proofs.rows[at].as_deref().map(CapVec::as_slice).map_err(|e| *e));
         }
     }
 }
@@ -1880,7 +1874,7 @@ pub(super) struct FreeBodyHead<'s, 'n> {
 
 impl<'n> FnHead<'n> {
     /// Anonymous constants have synthetic text and no written qualifiers.
-    fn inline_const(lib: LibKey, text: &'n str, module: LibKey, output: PTy, alloc: Alloc<'static>) -> Self {
+    pub(super) fn inline_const(lib: LibKey, text: &'n str, module: LibKey, output: PTy, alloc: Alloc<'static>) -> Self {
         Self::constant(lib, text, module, output, FnQualifiers::CONST.note_lifetimes(text), alloc)
     }
 
@@ -5342,9 +5336,10 @@ impl<'n> Store<'n> {
         noted: &mut dyn FnMut(Want),
         seed: &mut dyn FnMut(&mut Store<'n>, &mut Keys, Want) -> Result<Seeded, SeedFailed>,
     ) -> Result<(), HeadError> {
-        let mut stack: blaze_own::Vec<HeadFrame<'n>, Alloc<'static>> = blaze_own::Vec::new_in(self.work_alloc());
-        stack.push(HeadFrame::new(want));
-        self.ensure_seeded_in(names, keys, &mut stack, noted, seed)
+        let work = self.work_alloc();
+        let mut stack = guard(CapVec::new(), work);
+        with alloc = work { stack.0.push(HeadFrame::new(want)); }
+        self.ensure_seeded_in(names, keys, &mut stack.0, noted, seed)
     }
 
     /// Resumable [`Store::ensure_seeded`]: operates on a caller-owned `stack` of parked
@@ -5353,7 +5348,7 @@ impl<'n> Store<'n> {
         &mut self,
         names: S,
         keys: &mut Keys,
-        stack: &mut blaze_own::Vec<HeadFrame<'n>, Alloc<'static>>,
+        stack: &mut CapVec<HeadFrame<'n>>,
         noted: &mut dyn FnMut(Want),
         seed: &mut dyn FnMut(&mut Store<'n>, &mut Keys, Want) -> Result<Seeded, SeedFailed>,
     ) -> Result<(), HeadError> {
@@ -5422,8 +5417,10 @@ impl<'n> Store<'n> {
                     match seed(self, keys, w) {
                         Ok(Seeded::Filed) => {}
                         Ok(Seeded::Lower) => {
-                            stack.push(HeadFrame { want: w, supers_only: ws, lowered: None });
-                            with alloc = work { pending.0.insert((w, ws)); }
+                            with alloc = work {
+                                stack.push(HeadFrame { want: w, supers_only: ws, lowered: None });
+                                pending.0.insert((w, ws));
+                            }
                         }
                         Err(SeedFailed) => return Err(HeadError::Seed { need: w, by: top }),
                     }
@@ -5441,8 +5438,10 @@ impl<'n> Store<'n> {
                 Ok(Seeded::Lower) => {}
                 Err(SeedFailed) => return Err(HeadError::Seed { need, by: top }),
             }
-            with alloc = work { pending.0.insert((need, need_supers)); }
-            stack.push(HeadFrame { want: need, supers_only: need_supers, lowered: None });
+            with alloc = work {
+                pending.0.insert((need, need_supers));
+                stack.push(HeadFrame { want: need, supers_only: need_supers, lowered: None });
+            }
         }
         Err(HeadError::Cycle(cycle(stack)))
     }

@@ -2005,7 +2005,8 @@ fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: Repro
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
-    let mut report = blaze_own::Vec::new_in(heap.alloc());
+    use core::fmt::Write as _;
+    let mut report = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), heap.alloc());
     for (b, _) in bodies.iter() {
         let name = match b {
             BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name).unwrap_or("?").to_string(),
@@ -2018,11 +2019,11 @@ fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: Repro
         let (types, v) = world.check_borrows_shown(*b, &mut flows, heap.alloc());
         if name.starts_with("control_") {
             if !types.is_clean() || v.refused.is_some() || v.findings.is_empty() {
-                report.push(format!("{name} (control): types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused));
+                writeln!(report, "{name} (control): types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused).expect("control report");
             }
         } else if !types.is_clean() || v.refused.is_some() || !v.findings.is_empty() {
-            report.push(format!("{name}: types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused));
+            writeln!(report, "{name}: types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused).expect("borrow report");
         }
     }
-    assert!(report.is_empty(), "Bucket repros:\n{}", report.join("\n"));
+    assert!(report.is_empty(), "Bucket repros:\n{report}");
 }

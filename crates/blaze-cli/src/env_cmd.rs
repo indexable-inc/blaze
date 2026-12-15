@@ -22,7 +22,7 @@ use blaze_env::{
     parse_latest_stable_json, plan_env_update, render_freshness_banner, render_shell_delta,
     render_shell_hook, validate_repo_env, verify_and_decode_lock, verify_artifact,
 };
-use blaze_own::{Box as OwnBox, Erased, FrameVec, Heap, Vec as OwnVec};
+use blaze_own::{Box as OwnBox, Erased, Heap, Vec as OwnVec};
 use blaze_own::cap::String as CapString;
 use blaze_text::{Put, Shown, Writes};
 use crate::guarded::{Guarded, format_scratch, guard};
@@ -498,8 +498,8 @@ pub(crate) fn run_update(
                 layer: LayerKind::Home,
                 manifest_digest,
                 blaze_pin: verified_blaze.as_locked(),
-                packages: FrameVec::new(),
-                vars: FrameVec::new(),
+                packages: Default::default(),
+                vars: Default::default(),
             },
             arena,
         )
@@ -687,8 +687,7 @@ pub(crate) fn run_env(
             let prev_cache_key = read_opt_env(env, BLAZE_ENV_CACHE).and_then(EnvCacheKey::decode_hex);
             let prev_state = AppliedEnvState {
                 active_env_key: prev_cache_key,
-                applied_path_entries: FrameVec::new(),
-                applied_vars: FrameVec::new(),
+                ..AppliedEnvState::empty()
             };
 
             let blaze_home = blaze_home_path_str(env, arena);
@@ -779,7 +778,15 @@ fn run_home_action(
             let blaze_art =
                 synthesize_verified_artifact("blaze", ver, plat, CapProfile::Workspace, arena)
                     .map_err(|e| core_err(e, heap))?;
-            let mut pkgs = FrameVec::new();
+            let mut lock = EnvLock {
+                layer: LayerKind::Home,
+                manifest_digest: spec.manifest_digest(),
+                blaze_pin: blaze_art.as_locked(),
+                packages: Default::default(),
+                vars: spec.vars,
+            };
+            lock.packages.try_reserve_exact(&arena, spec.packages.len())
+                .map_err(|_| core_err(EnvError::AllocFailed, heap))?;
             for p in spec.packages.as_slice() {
                 let art = synthesize_verified_artifact(
                     p.name,
@@ -789,25 +796,10 @@ fn run_home_action(
                     arena,
                 )
                 .map_err(|e| core_err(e, heap))?;
-                pkgs.try_push(&arena, art.as_locked())
+                lock.packages.try_push(&arena, art.as_locked())
                     .map_err(|_| core_err(EnvError::AllocFailed, heap))?;
             }
-            let mut vars = FrameVec::new();
-            for &v in spec.vars.as_slice() {
-                vars.try_push(&arena, v)
-                    .map_err(|_| core_err(EnvError::AllocFailed, heap))?;
-            }
-            let sealed = VerifiedEnvLock::seal(
-                EnvLock {
-                    layer: LayerKind::Home,
-                    manifest_digest: spec.manifest_digest(),
-                    blaze_pin: blaze_art.as_locked(),
-                    packages: pkgs,
-                    vars,
-                },
-                arena,
-            )
-            .map_err(|e| core_err(e, heap))?;
+            let sealed = VerifiedEnvLock::seal(lock, arena).map_err(|e| core_err(e, heap))?;
             let encoded = encode_lock(&sealed, arena).map_err(|e| core_err(e, heap))?;
             write_file_synced(cx, &home_dir, HOME_LOCK_FILE, encoded.as_str().as_bytes())?;
             let mut msg = EnvText::new(arena);
@@ -971,8 +963,8 @@ pub(crate) fn run_os(
                     layer: LayerKind::System,
                     manifest_digest: spec.manifest_digest(),
                     blaze_pin: blaze_art.as_locked(),
-                    packages: FrameVec::new(),
-                    vars: FrameVec::new(),
+                    packages: Default::default(),
+                    vars: Default::default(),
                 },
                 arena,
             )

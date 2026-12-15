@@ -25,6 +25,8 @@ use blaze_ladder::code_records::TierName;
 use blaze_toolchain::ToolchainId;
 
 use super::HomeCodeStore;
+use crate::guarded::{Guarded, Scratch, format_scratch};
+use blaze_own::cap::String;
 use blaze_keyed::kind::ReservedTag;
 use crate::store::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx as root_cx};
 
@@ -47,8 +49,8 @@ impl bstd::error::Why for TestIgnore {
 }
 
 /// The DST oracle's words `what: e`, `e` ended once said ([`TestIgnore::OracleWords`]).
-fn told<#[blaze::linear] E: core::fmt::Display>(alloc: blaze_own::Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> blaze_own::AString<'static> {
-    let words = bstd::mem::format_in!(alloc, "{what}: {e}");
+fn told<#[blaze::linear] E: core::fmt::Display>(alloc: blaze_own::Alloc<'static>, what: &str, #[blaze::consumes] e: E) -> Guarded<'static, String> {
+    let words = format_scratch(alloc, format_args!("{what}: {e}"));
     bstd::error::ignored(e, TestIgnore::OracleWords);
     words
 }
@@ -77,8 +79,8 @@ fn builder() -> Builder {
 }
 
 /// The text of model fn `n`.
-fn text(n: u32) -> blaze_own::AString<'static> {
-    bstd::mem::format_in!(blaze_own::testing::heap().alloc(), "fn f{n}() -> u32 {{ {n} }}")
+fn text(n: u32) -> Guarded<'static, String> {
+    format_scratch(blaze_own::testing::heap().alloc(), format_args!("fn f{n}() -> u32 {{ {n} }}"))
 }
 
 /// The digest of what model fn `n`'s check read, version `v` (a callee's signature that moved
@@ -92,14 +94,16 @@ fn reads(n: u32, v: u8) -> ReadsDigest {
 
 /// Model instance `n`'s own parts of its key.
 fn parts(n: u32) -> KeyParts {
-    KeyParts { symbol: fn_symbol_of_name(&n.to_le_bytes()), body: body_digest(&text(n), Some(reads(n, 0))), ground: ContentId::of("code store test ground", &n.to_le_bytes()) }
+    KeyParts { symbol: fn_symbol_of_name(&n.to_le_bytes()), body: body_digest(text(n).0.as_str(), Some(reads(n, 0))), ground: ContentId::of("code store test ground", &n.to_le_bytes()) }
 }
 
 /// Instance `n`'s one entry (rule 21): 1 to 300 bytes.
-fn entry(n: u32) -> blaze_own::AVec<'static, u8> {
-    let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-    out.extend((0..1 + (n as usize * 41) % 300).map(|i| (n as usize).wrapping_mul(151).wrapping_add(i) as u8));
-    out
+fn entry(n: u32) -> Scratch<'static, u8> {
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut out = Scratch::new();
+        out.extend_from_iter((0..1 + (n as usize * 41) % 300).map(|i| (n as usize).wrapping_mul(151).wrapping_add(i) as u8));
+        out
+    }
 }
 
 /// An entry put by one process is read in place by the next, through the commit after the
@@ -192,7 +196,7 @@ fn every_covered_input_moved_alone_is_a_miss() {
     let with_builder = |b: Builder| code_key(&base_parts, &b);
     let moved = [
         ("the body's text", with_parts(KeyParts { body: body_digest("fn f1() -> u32 { 2 }", Some(reads(1, 0))), ..base_parts })),
-        ("a callee's signature (the check's read list)", with_parts(KeyParts { body: body_digest(text(1).as_str(), Some(reads(1, 1))), ..base_parts })),
+        ("a callee's signature (the check's read list)", with_parts(KeyParts { body: body_digest(text(1).0.as_str(), Some(reads(1, 1))), ..base_parts })),
         ("the ground facts", with_parts(KeyParts { ground: ContentId::of("code store test ground", b"moved"), ..base_parts })),
         ("the symbol", with_parts(KeyParts { symbol: fn_symbol_of_name(b"other ground arguments"), ..base_parts })),
         ("overflow checks", with_builder(Builder { settings: Settings { overflow_checks: OverflowChecks::Off, ..base.settings }, ..base })),
@@ -342,23 +346,25 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
         x
     }
 
-    let run_protocol_schedule = |seed: u64, plant: ProtocolPlant| -> Result<(), blaze_own::AString<'static>> {
+    let run_protocol_schedule = |seed: u64, plant: ProtocolPlant| -> Result<(), Guarded<'static, String>> {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(seed, Faults::default())));
         let mut next_nonce = 10u64;
         let mut boot_id = 1u64;
 
-        let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, nonce: u64, boot: u64, durable: bool| -> Result<Lent<SharedSim, StoreAlloc>, blaze_own::AString<'static>> {
+        let open_reached = |sim: &std::rc::Rc<core::cell::RefCell<Sim>>, nonce: u64, boot: u64, durable: bool| -> Result<Lent<SharedSim, StoreAlloc>, Guarded<'static, String>> {
             let mut settings = StoreSettings::default();
             settings.durable = durable;
             let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(boot), nonce }, alloc);
             cfg.liveness = Liveness::Reached;
             open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc).map_err(|e| told(alloc, "open failed", e))
         };
-        let big_entry = |id: u32| -> blaze_own::AVec<'static, u8> {
-            let mut out = blaze_own::Vec::with_capacity_in(4096, alloc);
-            out.extend((0..4096).map(|i| (id as usize).wrapping_mul(67).wrapping_add(i).wrapping_mul(13) as u8));
-            out
+        let big_entry = |id: u32| -> Scratch<'static, u8> {
+            with alloc = alloc {
+                let mut out = Scratch::with_capacity(4096);
+                out.extend_from_iter((0..4096).map(|i| (id as usize).wrapping_mul(67).wrapping_add(i).wrapping_mul(13) as u8));
+                out
+            }
         };
         let ptr_key = |id: u32| CodeKey(ContentId::of("dst lease gc ptr", &id.to_le_bytes()));
         let content_key = |id: u32| CodeKey(ContentId::of("dst lease gc content", &id.to_le_bytes()));
@@ -381,8 +387,8 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
             let mut codes = HomeCodeStore::new(&s);
             for id in 0..4u32 {
                 let bytes = big_entry(id);
-                codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "seed put {id}: {e}"))?;
-                codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "seed point {id}: {e}"))?;
+                codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| format_scratch(alloc, format_args!("seed put {id}: {e}")))?;
+                codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| format_scratch(alloc, format_args!("seed point {id}: {e}")))?;
             }
             drop(codes);
             after_answer(&root_cx(), &s, 0).map_err(|e| told(alloc, "commit unrooted seed", e))?;
@@ -413,20 +419,20 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
 
         // Step initial pre-existing entries (0,1 via `pointed`+`get`, 2,3 via `Put::Same`) before GC sweeps S1.
         for id in 0..2u32 {
-            let under = codes.pointed(ptr_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "pointed {id}: {e}"))?.ok_or_else(|| bstd::mem::format_in!(alloc, "seed ptr {id} missing"))?;
+            let under = codes.pointed(ptr_key(id)).map_err(|e| format_scratch(alloc, format_args!("pointed {id}: {e}")))?.ok_or_else(|| format_scratch(alloc, format_args!("seed ptr {id} missing")))?;
             if under != content_key(id) {
-                return Err(bstd::mem::format_in!(alloc, "seed ptr {id} pointed to wrong key"));
+                return Err(format_scratch(alloc, format_args!("seed ptr {id} pointed to wrong key")));
             }
-            let got = codes.get(under).map_err(|e| bstd::mem::format_in!(alloc, "get {id}: {e}"))?.ok_or_else(|| bstd::mem::format_in!(alloc, "seed content {id} missing"))?;
+            let got = codes.get(under).map_err(|e| format_scratch(alloc, format_args!("get {id}: {e}")))?.ok_or_else(|| format_scratch(alloc, format_args!("seed content {id} missing")))?;
             if got != big_entry(id).as_slice() {
-                return Err(bstd::mem::format_in!(alloc, "seed content {id} mismatch"));
+                return Err(format_scratch(alloc, format_args!("seed content {id} mismatch")));
             }
             stepped.push((id, true));
         }
         for id in 2..4u32 {
             let bytes = big_entry(id);
-            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put same {id}: {e}"))?;
-            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point same {id}: {e}"))?;
+            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| format_scratch(alloc, format_args!("put same {id}: {e}")))?;
+            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| format_scratch(alloc, format_args!("point same {id}: {e}")))?;
             stepped.push((id, true));
         }
 
@@ -439,28 +445,28 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
             if force_gc || (!force_commit && !force_second_commit && choice < 3) {
                 next_nonce += 1;
                 let lent_gc = open_reached(&sim, next_nonce, boot_id, durable)?;
-                let _ = lent_gc.compact_foreground(32).map_err(|e| told(alloc, bstd::mem::format_in!(alloc, "concurrent gc step {step}").as_str(), e))?;
+                let _ = lent_gc.compact_foreground(32).map_err(|e| told(alloc, format_scratch(alloc, format_args!("concurrent gc step {step}")).0.as_str(), e))?;
                 gc_runs += 1;
             } else if force_commit || force_second_commit || choice < 6 {
                 let id = next_new_id;
                 next_new_id += 1;
                 let class = if (id % 3) == 0 { CodeClass::Toolchain } else { CodeClass::Program };
                 let bytes = big_entry(id);
-                codes.put(class, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put new {id}: {e}"))?;
-                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point new {id}: {e}"))?;
+                codes.put(class, content_key(id), &bytes).map_err(|e| format_scratch(alloc, format_args!("put new {id}: {e}")))?;
+                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| format_scratch(alloc, format_args!("point new {id}: {e}")))?;
                 stepped.push((id, true));
-                lent_build.commit().map_err(|e| told(alloc, bstd::mem::format_in!(alloc, "mid-walk commit step {step}").as_str(), e))?;
+                lent_build.commit().map_err(|e| told(alloc, format_scratch(alloc, format_args!("mid-walk commit step {step}")).0.as_str(), e))?;
                 mid_commits += 1;
                 if lent_build.leases_len() == 0 {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed} step {step}: mid-walk commit acquired 0 leases (unprotected against concurrent GC)"));
+                    return Err(format_scratch(alloc, format_args!("seed {seed} step {step}: mid-walk commit acquired 0 leases (unprotected against concurrent GC)")));
                 }
             } else {
                 let id = next_new_id;
                 next_new_id += 1;
                 let class = if (id % 3) == 0 { CodeClass::Toolchain } else { CodeClass::Program };
                 let bytes = big_entry(id);
-                codes.put(class, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put new {id}: {e}"))?;
-                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point new {id}: {e}"))?;
+                codes.put(class, content_key(id), &bytes).map_err(|e| format_scratch(alloc, format_args!("put new {id}: {e}")))?;
+                codes.point(class, ptr_key(id), content_key(id)).map_err(|e| format_scratch(alloc, format_args!("point new {id}: {e}")))?;
                 stepped.push((id, true));
             }
         }
@@ -475,23 +481,23 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
             let id = next_new_id;
             next_new_id += 1;
             let bytes = big_entry(id);
-            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| bstd::mem::format_in!(alloc, "put tail {id}: {e}"))?;
-            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "point tail {id}: {e}"))?;
+            codes.put(CodeClass::Program, content_key(id), &bytes).map_err(|e| format_scratch(alloc, format_args!("put tail {id}: {e}")))?;
+            codes.point(CodeClass::Program, ptr_key(id), content_key(id)).map_err(|e| format_scratch(alloc, format_args!("point tail {id}: {e}")))?;
             stepped.push((id, true));
             lent_build.commit().map_err(|e| told(alloc, "tail mid-walk commit", e))?;
         }
 
         // Oracle Check A (in-build post-walk assembly): every stepped content key MUST be readable via `entry_of`.
         for &(id, _) in stepped.as_slice() {
-            let got = entry_of(&codes, content_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "post-walk entry_of {id}: {e}"))?;
+            let got = entry_of(&codes, content_key(id)).map_err(|e| format_scratch(alloc, format_args!("post-walk entry_of {id}: {e}")))?;
             if got != Some(big_entry(id).as_slice()) {
-                return Err(bstd::mem::format_in!(alloc, "seed {seed}: post-walk MissingEntry for stepped id {id}"));
+                return Err(format_scratch(alloc, format_args!("seed {seed}: post-walk MissingEntry for stepped id {id}")));
             }
         }
 
         // Restore any swept entries/pointers and root everything under `keep_program` + `keep_toolchain`.
         if plant != ProtocolPlant::SkipEnsurePersisted {
-            let _ = codes.ensure_persisted().map_err(|e| bstd::mem::format_in!(alloc, "ensure_persisted: {e}"))?;
+            let _ = codes.ensure_persisted().map_err(|e| format_scratch(alloc, format_args!("ensure_persisted: {e}")))?;
         }
         let walked = codes.reached();
         let tool_made = codes.toolchain_made();
@@ -516,7 +522,7 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
             let doomed = CasKey(ContentId::of("dst doomed sync", &seed.to_le_bytes()));
             failing.put(&doomed, Namespace::LOCAL, ReservedTag::Code.tag(), b"sync-will-fail").map_err(|e| told(alloc, "put doomed", e))?;
             match failing.commit() {
-                Ok(_) => return Err(bstd::mem::format_in!(alloc, "seed {seed}: expected durable commit under fail_syncs to fail")),
+                Ok(_) => return Err(format_scratch(alloc, format_args!("seed {seed}: expected durable commit under fail_syncs to fail"))),
                 Err(refused) => bstd::error::ignored(refused, TestIgnore::PlantedSync),
             }
             drop(failing);
@@ -544,28 +550,28 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
         next_nonce += 1;
         let verify = open_reached(&sim, next_nonce, boot_id, durable)?;
         if verify.leases_len() != 0 {
-            return Err(bstd::mem::format_in!(alloc, "seed {seed}: leaked {} lease(s) after closing commit", verify.leases_len()));
+            return Err(format_scratch(alloc, format_args!("seed {seed}: leaked {} lease(s) after closing commit", verify.leases_len())));
         }
         if verify.get(&base_key).map_err(|e| told(alloc, "verify base", e))?.map(|l| l.bytes) != Some(&b"baseline-durable"[..]) {
-            return Err(bstd::mem::format_in!(alloc, "seed {seed}: durable baseline missing after crash/sync-fault"));
+            return Err(format_scratch(alloc, format_args!("seed {seed}: durable baseline missing after crash/sync-fault")));
         }
         if verify.get(&ids_table).map_err(|e| told(alloc, "verify ids", e))?.map(|l| l.bytes) != Some(&b"run-ids-bytes"[..]) {
-            return Err(bstd::mem::format_in!(alloc, "seed {seed}: RunIds table missing after post-commit GC"));
+            return Err(format_scratch(alloc, format_args!("seed {seed}: RunIds table missing after post-commit GC")));
         }
         let verify_codes = HomeCodeStore::new(&verify);
         for &(id, expect_ptr) in stepped.as_slice() {
             if expect_ptr {
                 let target = verify_codes
                     .pointed(ptr_key(id))
-                    .map_err(|e| bstd::mem::format_in!(alloc, "fresh pointed {id}: {e}"))?
-                    .ok_or_else(|| bstd::mem::format_in!(alloc, "seed {seed}: fresh store missing pointer for id {id} (hole in closing root)"))?;
+                    .map_err(|e| format_scratch(alloc, format_args!("fresh pointed {id}: {e}")))?
+                    .ok_or_else(|| format_scratch(alloc, format_args!("seed {seed}: fresh store missing pointer for id {id} (hole in closing root)")))?;
                 if target != content_key(id) {
-                    return Err(bstd::mem::format_in!(alloc, "seed {seed}: fresh store wrong pointer target for id {id}"));
+                    return Err(format_scratch(alloc, format_args!("seed {seed}: fresh store wrong pointer target for id {id}")));
                 }
             }
-            let got = entry_of(&verify_codes, ptr_key(id)).map_err(|e| bstd::mem::format_in!(alloc, "fresh entry_of {id}: {e}"))?;
+            let got = entry_of(&verify_codes, ptr_key(id)).map_err(|e| format_scratch(alloc, format_args!("fresh entry_of {id}: {e}")))?;
             if got != Some(big_entry(id).as_slice()) {
-                return Err(bstd::mem::format_in!(alloc, "seed {seed}: fresh store missing/corrupt content for id {id}"));
+                return Err(format_scratch(alloc, format_args!("seed {seed}: fresh store missing/corrupt content for id {id}")));
             }
         }
         Ok(())
@@ -573,7 +579,7 @@ fn run_lease_rearm_manifest_adoption_and_gc_dst() using alloc: blaze_own::Alloc<
 
     for seed in 1..=24u64 {
         run_protocol_schedule(seed, ProtocolPlant::None)
-            .unwrap_or_else(|why| panic!("DST invariant violated on seed {seed}: {why}"));
+            .unwrap_or_else(|why| panic!("DST invariant violated on seed {seed}: {}", why.0.as_str()));
     }
 
     // Planted-bug controls (Rules 23, 43): each disabled mechanism MUST be caught by the oracle.

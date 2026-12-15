@@ -25,7 +25,7 @@ use std::alloc::Global;
 
 use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, ReadList};
@@ -33,7 +33,7 @@ use blaze_typeck::{ItemKey, ReadList};
 use super::body::Body;
 use super::check::{BodyScope, CheckFail, Records};
 use super::source::NamesSource;
-use crate::guarded::Covariant;
+use crate::guarded::{Covariant, ExtendScratch, guard};
 
 const READS_DOMAIN: &str = "blaze-ladder checked body read list 1";
 
@@ -57,7 +57,7 @@ fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Co
     let questions = list.questions();
     let answers = list.rows.column::<1>();
     h.update(&(questions.len() as u64).to_le_bytes());
-    let mut bytes: AVec<'_, u8> = Vec::new_in(scratch);
+    let mut bytes = Covariant::new(CapVec::new(), scratch);
     for (q, answer) in questions.iter().zip(answers) {
         bytes.clear();
         q.hash(&mut crate::code_records::Fixed(&mut bytes));
@@ -454,15 +454,15 @@ pub(crate) fn check_body_keyed<'n, S: NamesSource<'n>>(
     // Its opaques' hidden types, for an auto trait asked by another body (front2 opaque_auto.rs).
     super::opaque_auto::file(r, body, &done)?;
     if !done.stalled.is_empty() {
-        let mut decision_reads: AVec<'_, super::reads::Read> = AVec::new_in(scratch);
+        let mut decision_reads = guard(CapVec::new(), scratch);
         let at = body.typeck.expr_ranges.get(body.typeck.root.ix()).copied().unwrap_or(tc::Range { start: 0, end: 0 });
-        match super::borrows::witness_and_decide(r, body, &done, &mut decision_reads, scratch) {
+        match super::borrows::witness_and_decide(r, body, &done, &mut ExtendScratch(&mut decision_reads.0, scratch), scratch) {
             super::stalled_goals::Decision::Nothing | super::stalled_goals::Decision::Proved => {
                 done.stalled.clear();
             }
             super::stalled_goals::Decision::Findings(found) => {
                 let diags = found
-                    .into_iter()
+                    .into_items()
                     .map(|d| (tc::DiagCode::Unsatisfied, tc::Range { start: d.start, end: d.end }, d.text.as_str().into()))
                     .collect();
                 return Err(super::check::said(r, owner, diags, scratch));

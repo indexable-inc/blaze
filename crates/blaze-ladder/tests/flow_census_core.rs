@@ -53,6 +53,8 @@ fn flow_census_core() {
     let krate = crates.iter().position(|c| c.name == cname).unwrap_or_else(|| panic!("no crate named `{cname}` among the probe's crates (FLOW_CENSUS_CRATE)"));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let mut world = ProjectWorld::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
-    let report = flow_census_shared::census(&names, &mut world, krate, cname, cap, frame, a, start);
+    let report = with alloc = a {
+        flow_census_shared::census(&names, &mut world, krate, cname, cap, frame, start)
+    };
     flow_census_shared::finish(&report, out_path.as_deref());
 }

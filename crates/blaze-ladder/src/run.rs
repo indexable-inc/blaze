@@ -2555,17 +2555,17 @@ fn finish_code_record<'d>(
     alloc: Alloc<'static>,
 ) -> Result<(), RunError> {
     let fail = |error| RunError::CodeRecord { function: function_name(), error };
+    let mut declared = with alloc = alloc { Covariant::new(CapVec::with_capacity(reaches.len()), alloc) };
+    with alloc = alloc {
+        for (tabled, bytes) in reaches.iter() {
+            declared.push(Declared { tabled: *tabled, name: &bytes[..] });
+        }
+    }
     // A census walk (`RecordRun::census`): the instance's LIR and names go to the census,
     // which emits them itself; no record is made. The walk goes on to the slots it filled.
     if let Some(seen) = run.seen.as_deref_mut() {
         let function = format!("{}", function_name());
-        let mut reached = guard(with alloc = alloc { CapVec::with_capacity(reaches.len()) }, alloc);
-        with alloc = alloc {
-            for (tabled, bytes) in reaches.iter() {
-                reached.0.push(Declared { tabled: *tabled, name: &bytes[..] });
-            }
-        }
-        let declares = crate::code_records::instance_declares(&reached.0, names, built_vtables, ground.view(), &routines, alloc).map_err(fail)?;
+        let declares = crate::code_records::instance_declares(&declared, names, built_vtables, ground.view(), &routines, alloc).map_err(fail)?;
         let instance = crate::code_records::SeenInstance {
             function: &function,
             symbol: parts.symbol,
@@ -2577,10 +2577,6 @@ fn finish_code_record<'d>(
         seen.seen(instance);
         run.met.push(crate::code_records::Met { symbol: parts.symbol, key, parts, function: function.into_boxed_str(), found: false });
         return Ok(());
-    }
-    let mut declared = blaze_own::Vec::new_in(alloc);
-    for (tabled, bytes) in reaches.iter() {
-        declared.push(Declared { tabled: *tabled, name: &bytes[..] });
     }
     let reads = run.reads.seal(ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))?;
     let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, run.builder.isa, alloc).map_err(fail)?;
@@ -3532,26 +3528,26 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             with alloc = alloc { reaches.push((tabled, bytes)) };
             Ok(symbol)
         };
-        let mut funcs: blaze_own::AVec<'_, Callee<'_>> = blaze_own::Vec::with_capacity_in(out.targets.len(), alloc);
+        let mut funcs = with alloc = alloc { Covariant::new(CapVec::with_capacity(out.targets.len()), alloc) };
         for target in out.targets.iter() {
-            match target {
-                Target::Slot(n) => funcs.push(Callee::Symbol(name_of(*n, &mut reaches.0)?)),
-                Target::Symbol(c_name) => funcs.push(Callee::C(&**c_name)),
+            let callee = match target {
+                Target::Slot(n) => Callee::Symbol(name_of(*n, &mut reaches.0)?),
+                Target::Symbol(c_name) => Callee::C(&**c_name),
                 // A stub's words (crate::stub) are in a stub's own body only, never a built one's.
                 Target::Stops | Target::Stop => {
                     return Err(RunError::Build { function: name(), error: BuildError::Malformed { what: "a stub's word among a built body's targets" }, range: None });
                 }
-            }
+            };
+            with alloc = alloc { funcs.push(callee); }
         }
         // The methods and drop glue of each vtable the body names, and of the tables above
         // it, by a work list.
         let mut todo = guard(with alloc = alloc { CapVec::from_slice(&out.table_of) }, alloc);
-        let mut seen = guard(CapVec::new(), alloc);
+        let mut seen = guard(Set::new(), alloc);
         while let Some(t) = todo.0.pop() {
-            if seen.0.contains(&t) {
+            if !(with alloc = alloc { seen.0.insert(t) }) {
                 continue;
             }
-            with alloc = alloc { seen.0.push(t) };
             for &(_, word) in self.tables.images[t as usize].words.iter() {
                 match word {
                     VtableWord::Slot(n) => {
@@ -3568,7 +3564,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         }
         // The soft-float routines after the instance's own references, as run/make_one.rs
         // binds them: `make_entry` declares those the emitter says the record calls.
-        let routines = self.bound.bind(&mut funcs).map_err(fail)?;
+        let routines = with alloc = alloc { self.bound.bind(&mut funcs) }.map_err(fail)?;
         let mut c_statics = guard(CapVec::new(), alloc);
         for &s in built.statics.iter() {
             if let Some(c) = program.foreign_static(s) {
@@ -4429,7 +4425,7 @@ pub extern \"C\" fn main() -> i32 {
         let mut state = make_one::MakerState::new(&lazy, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
-        let mut entry = blaze_own::Vec::new_in(alloc);
+        let mut entry = crate::body_ids::EntryBuffer::new(CapVec::new(), alloc);
         make_one::make_instance(&mut lazy, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
             .expect("make_instance retries MissingRecord/NoAdt and succeeds");
         assert!(lazy.make_asked_calls >= 3, "expected make_one retries for repr, valid_range, and discriminant, got {}", lazy.make_asked_calls);

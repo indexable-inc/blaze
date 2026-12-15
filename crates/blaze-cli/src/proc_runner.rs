@@ -123,6 +123,8 @@ mod with_sandbox {
     use std::alloc::Global;
     use std::sync::Arc;
 
+    use blaze_own::cap::{String, Vec};
+    use blaze_own::{DropWith, Heap, LinearGuard};
     use blaze_proc_macro::hook::{ProcMacros, RunRefused, crate_key};
     use blaze_proc_macro::module::{LockedPackages, ModuleError, module_key, read_module};
     use blaze_proc_macro::sandbox::Package;
@@ -130,9 +132,23 @@ mod with_sandbox {
     use blaze_world::procs::files::{PackageAt, sandbox_files};
     use blaze_world::procs::{git_folders, identify};
 
-    /// Typed error when constructing a calling crate's sandbox package lazily.
-    #[derive(Clone, Copy)]
-    struct CallerError(&'static str);
+    // The pool shares these owners. Keep the Sync heap grant, deriving its local
+    // allocation handle only on the thread constructing or releasing the buffer.
+    type HeapOwner<T> = LinearGuard<(T, &'static Heap), fn((T, &'static Heap))>;
+
+    fn heap_owner<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T, heap: &'static Heap) -> HeapOwner<T> {
+        fn release<T: DropWith<Alloc<'static>>>(#[blaze::consumes] (value, heap): (T, &'static Heap)) {
+            value.drop_with(heap.alloc());
+        }
+        LinearGuard::new((value, heap), release::<T> as fn((T, &'static Heap)))
+    }
+
+    struct CallerError(HeapOwner<String>);
+
+    enum CallerFailure<'a> {
+        Missing,
+        Build(&'a str),
+    }
 
     /// Shared sandbox package handle for one calling crate.
     struct CallerPkg(Arc<Package>);
@@ -141,11 +157,11 @@ mod with_sandbox {
     /// `CrateEnv`) on first proc-macro invocation in that crate, instead of eagerly building all
     /// 1,200+ crates up front in `proc_runner::make`.
     struct LazyCallers {
-        slots: &'static [bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>],
+        slots: HeapOwner<Vec<bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>>>,
         list: CrateList<'static>,
         placed: blaze_own::Vec<(blaze_manifest::lock::LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>>,
-        package_of: &'static [Option<blaze_manifest::lock::LockId>],
-        checkout: &'static str,
+        package_of: HeapOwner<Vec<Option<blaze_manifest::lock::LockId>>>,
+        checkout: HeapOwner<String>,
         heap: &'static blaze_own::Heap,
     }
 
@@ -156,36 +172,32 @@ mod with_sandbox {
             checkout: &str,
             heap: &'static blaze_own::Heap,
         ) -> Result<LazyCallers, MakeError> {
-            let g = heap.alloc();
-            let mut slots: blaze_own::AVec<'static, bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>> = blaze_own::AVec::new_in(g);
-            if slots.try_reserve_exact(list.len()).is_err() {
-                return Err(MakeError::Trees("the heap refused room for the proc-macro callers table"));
-            }
-            slots.extend((0..list.len()).map(|_| bstd::sync::PublishOnce::new()));
             let graph = names.graph();
             let world = names.world();
-            let mut package_of: blaze_own::AVec<'static, Option<blaze_manifest::lock::LockId>> = blaze_own::AVec::new_in(g);
-            if package_of.try_reserve_exact(world.crates.len()).is_err() {
-                return Err(MakeError::Trees("the heap refused room for the proc-macro caller packages"));
+            with alloc = heap.alloc() {
+                let mut slots = heap_owner(Vec::try_with_capacity(list.len())
+                    .map_err(|_| MakeError::Trees("the heap refused room for the proc-macro callers table"))?, heap);
+                slots.0.extend_from_iter((0..list.len()).map(|_| bstd::sync::PublishOnce::new()));
+                let mut package_of = heap_owner(Vec::try_with_capacity(world.crates.len())
+                    .map_err(|_| MakeError::Trees("the heap refused room for the proc-macro caller packages"))?, heap);
+                package_of.0.extend_from_iter(world.crates.iter().map(|krate| match krate.origin {
+                    blaze_world::Origin::Unit(unit) => graph.units.get(unit.index()).map(|u| u.package),
+                    blaze_world::Origin::Toolchain(_) => None,
+                }));
+                let checkout = heap_owner(String::try_from_str(checkout)
+                    .map_err(|_| MakeError::Trees("the heap refused room for the proc-macro checkout path"))?, heap);
+                Ok(LazyCallers { slots, list, placed: names.proc_places(heap.shared()), package_of, checkout, heap })
             }
-            package_of.extend(world.crates.iter().map(|krate| match krate.origin {
-                blaze_world::Origin::Unit(unit) => graph.units.get(unit.index()).map(|u| u.package),
-                blaze_world::Origin::Toolchain(_) => None,
-            }));
-            let checkout: &'static str = &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(checkout, g).into_boxed_str());
-            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.proc_places(heap.shared()), package_of: package_of.leak_static(), checkout, heap })
         }
 
         fn keep_err(&self, words: &str) -> CallerError {
-            CallerError(&*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, self.heap.alloc()).into_boxed_str()))
+            with alloc = self.heap.alloc() {
+                CallerError(heap_owner(String::from_str(words), self.heap))
+            }
         }
 
-        fn of(&self, cx: &bstd::cx::Cx, packs: crate::job_texts::Packs<'_>, krate: usize) -> Result<&CallerPkg, CallerError> {
-            let Some(slot) = self.slots.get(krate) else {
-                let mut msg = blaze_own::AString::new_in(self.heap.alloc());
-                let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("the calling crate (index {krate} of the names world) was given no package, so no proc macro runs for it (proc_env.rs)"));
-                return Err(CallerError(&*blaze_own::Box::leak_static(msg.into_boxed_str())));
-            };
+        fn of(&self, cx: &bstd::cx::Cx, packs: crate::job_texts::Packs<'_>, krate: usize) -> Result<&CallerPkg, CallerFailure<'_>> {
+            let slot = self.slots.0.get(krate).ok_or(CallerFailure::Missing)?;
             let got = match slot.get() {
                 Some(got) => got,
                 None => {
@@ -194,7 +206,7 @@ mod with_sandbox {
                     slot.get().expect("just set")
                 }
             };
-            got.as_ref().map_err(|err| *err)
+            got.as_ref().map_err(|CallerError(words)| CallerFailure::Build(words.0.as_str()))
         }
 
         fn build(&self, cx: &bstd::cx::Cx, packs: crate::job_texts::Packs<'_>, krate: usize) -> Result<CallerPkg, CallerError> {
@@ -206,17 +218,18 @@ mod with_sandbox {
                 let words = bstd::mem::format_in!(&frame, "{pkg} (crate {kname}): {args}");
                 self.keep_err(words.as_str())
             };
+            let checkout = self.checkout.0.as_str();
             let files = if CrateGraph::toolchain(&self.list, krate) {
                 sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
-            } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed, pkg_id)) {
-                crate::proc_callers::shown(place, self.checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
+            } else if let Some(place) = self.package_of.0.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed, pkg_id)) {
+                crate::proc_callers::shown(place, checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
                 let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');
-                crate::proc_callers::shown(blaze_world::Place::Checkout { dir }, self.checkout, self.heap.shared())
+                crate::proc_callers::shown(blaze_world::Place::Checkout { dir }, checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             } else if let Some(rest) = self.list.shown_from(krate).strip_prefix("/0/") {
                 let dir = rest.trim_end_matches('/');
-                crate::proc_callers::shown(blaze_world::Place::Path { dir }, self.checkout, self.heap.shared())
+                crate::proc_callers::shown(blaze_world::Place::Path { dir }, checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             } else {
                 let shown_from = self.list.shown_from(krate);
@@ -239,7 +252,7 @@ mod with_sandbox {
                         return Err(fail(format_args!("the names world never placed its package, so a proc macro called in it cannot be shown its files")));
                     }
                 };
-                crate::proc_callers::shown(blaze_world::Place::Pack { view, dir }, self.checkout, self.heap.shared())
+                crate::proc_callers::shown(blaze_world::Place::Pack { view, dir }, checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             };
             let erased = blaze_own::Erased::new(&frame);
@@ -322,8 +335,11 @@ mod with_sandbox {
         /// here, or the module the store holds or lacks under the key asked. `None`: nothing
         /// about the module stops it.
         pub(crate) fn unusable(&self, cx: &bstd::cx::Cx, packs: crate::job_texts::Packs<'_>, krate: usize, def: &MacroDefinition<'_>) -> Option<std::string::String> {
-            if let Err(CallerError(why)) = self.callers.of(cx, packs, krate) {
-                return Some(why.into());
+            if let Err(failure) = self.callers.of(cx, packs, krate) {
+                return Some(match failure {
+                    CallerFailure::Missing => std::format!("the calling crate (index {krate} of the names world) was given no package, so no proc macro runs for it (proc_env.rs)"),
+                    CallerFailure::Build(why) => why.into(),
+                });
             }
             self.procs.refusal_of(def).map(|finding| finding.to_string())
         }
@@ -414,11 +430,11 @@ mod with_sandbox {
             crate_names.sort_unstable_by_key(|(key, _)| *key);
             crate_names.dedup_by_key(|(key, _)| *key);
             let callers = LazyCallers {
-                slots: &[],
+                slots: heap_owner(Vec::new(), self.heap),
                 list,
                 placed: blaze_own::Vec::new_in(self.heap.shared()),
-                package_of: &[],
-                checkout: "",
+                package_of: heap_owner(Vec::new(), self.heap),
+                checkout: heap_owner(String::new(), self.heap),
                 heap: self.heap,
             };
             ProcRunner { procs, keys, crate_names, callers }
@@ -455,6 +471,10 @@ mod with_sandbox {
         let mut crate_names = blaze_own::Vec::new_in(side.heap.shared());
         let callers = LazyCallers::new(list, names, side.place.checkout, side.heap)?;
         let compiler_id = crate::producers::proc_macro_compiler_id(side.scripts_producer);
+        let check_elision = side.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+            && !side.elided_macros.is_empty();
+        let alloc = side.heap.alloc();
+        let mut registered = crate::guarded::guard(blaze_hash::cap::Set::new(), alloc);
         for (at, krate) in world.crates.iter().enumerate() {
             let blaze_world::Origin::Unit(unit) = krate.origin else { continue };
             if !krate.proc_macro {
@@ -462,13 +482,13 @@ mod with_sandbox {
             }
             let unit_id = unit;
             let unit = &graph.units[unit.0 as usize];
-            if side.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
-                && side.elided_macros.binary_search(&crate::macros::subject(unit)).is_ok()
+            if check_elision && side.elided_macros.binary_search(&crate::macros::subject(unit)).is_ok()
             {
                 let name = unit.name.as_str();
                 let version = unit.version.as_str();
                 let key = crate::macros::elided_crate_key(name, version);
-                if !crate_names.iter().any(|(registered, _)| *registered == key) {
+                let first = with alloc = alloc { registered.0.insert(key) };
+                if first {
                     if !procs.add_elided_crate(key, name, version) {
                         return Err(MakeError::Module {
                             krate: std::format!("{name} {version}"),
@@ -504,6 +524,9 @@ mod with_sandbox {
                 return Err(MakeError::Module { krate: std::format!("{} {}", identity.package, identity.version), why: error.to_string() });
             }
             procs.add_crate_from_store(&modules, key, &identity.package, &identity.version, module);
+            if check_elision {
+                with alloc = alloc { registered.0.insert(key); }
+            }
             keys.push((at, key));
             crate_names.push((key, blaze_own::String::from_str_in(identity.package.as_str(), side.heap.shared())));
         }

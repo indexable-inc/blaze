@@ -21,7 +21,6 @@
 //! `impls differential: AGREE ..`, `impls control: ..`.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
-use blaze_own::AVec;
 use blaze_scope::body_scope::{BodyScope, BodyScopeReadError, BodyScopeView, ImplHeaders, ImplRow, bodies_impl_table, body_scope, impl_diff, modules_impl_table};
 use blaze_scope::items_record::buckets::Filing;
 use blaze_scope::graph::{CrateId, Sysroot};
@@ -86,7 +85,8 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The external scope driver owns this allocator-typed output buffer.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 
@@ -117,7 +117,7 @@ fn the_impl_table_is_the_same_under_both_strategies() {
     // Every held body solved as its own; a refusal is a verdict, never skipped.
     let deps = BodyDeps::of_names(bodies, 0, alloc);
     let prepares = Prepares::new_in(bump);
-    let mut scopes: AVec<'static, BodyScope<'static>> = AVec::new_in(alloc);
+    let mut scopes = blaze_ladder::Covariant::new(blaze_own::cap::Vec::<BodyScope<'static>>::new(), alloc);
     let mut refused = Vec::new();
     let mut deterministic = true;
     for held in c_bod.bodies.iter() {
@@ -126,7 +126,9 @@ fn the_impl_table_is_the_same_under_both_strategies() {
                 let again = body_scope(c_bod, &deps, &crates[0], 0, *held, texts, prepares, bump).unwrap_or_else(|e| panic!("body_scope again: {e}"));
                 let (one, two) = (scope.write(alloc).unwrap_or_else(|e| panic!("write: {e:?}")), again.write(alloc).unwrap_or_else(|e| panic!("write again: {e:?}")));
                 deterministic &= one.as_slice() == two.as_slice() && scope.key == again.key;
-                scopes.push(scope);
+                with alloc = alloc {
+                    scopes.push(scope);
+                }
             }
             Err(e) => refused.push(format!("{e}")),
         }
@@ -313,7 +315,7 @@ fn a_body_s_globs_reach_modules_an_expansion_wrote_enums_and_its_own_modules() {
     let (c_mod, c_bod) = (modules.crates()[0], bodies.crates()[0]);
     let deps = BodyDeps::of_names(bodies, 0, alloc);
     let prepares = Prepares::new_in(bump);
-    let mut scopes: AVec<'static, BodyScope<'static>> = AVec::new_in(alloc);
+    let mut scopes = blaze_ladder::Covariant::new(blaze_own::cap::Vec::<BodyScope<'static>>::new(), alloc);
     let mut refused: Vec<String> = Vec::new();
     // Each fixture body by the struct only it declares.
     let marks = ["struct L;", "struct R;", "struct S;", "struct K;", "mod m ", "mod a "];
@@ -322,7 +324,9 @@ fn a_body_s_globs_reach_modules_an_expansion_wrote_enums_and_its_own_modules() {
         match body_scope(c_bod, &deps, &crates[0], 0, *held, texts, prepares, bump) {
             Ok(scope) => {
                 solved_marks.extend(marks.iter().copied().filter(|m| held.src.text.contains(m)));
-                scopes.push(scope);
+                with alloc = alloc {
+                    scopes.push(scope);
+                }
             }
             Err(e) => refused.push(format!("{e}")),
         }

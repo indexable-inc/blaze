@@ -7,8 +7,14 @@
 //! the virtual source tree or `bstd::fs::Dir` and git status is inspected via `blaze_build_script::git::answer` only when
 //! the selector includes `changed()`.
 
+use core::hash::BuildHasherDefault;
+
 use blaze_build_script::git::{self, FileKind, FileStat, GitFiles, LinkUnread, Question, Vcs};
-use blaze_own::{AString, AVec, Alloc, Box as OwnBox, String as OwnString, Vec as OwnVec};
+use blaze_hash::FixedHasher;
+use blaze_hash::cap::Map;
+use blaze_ladder::Covariant;
+use blaze_own::Alloc;
+use blaze_own::cap::{Box, String, Vec};
 use blaze_toml::{Document, Item, Limits};
 use bstd::Cx;
 use bstd::fs::{Dir, EntryKind, FsError, FsKind, ReadWrite};
@@ -17,6 +23,7 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use crate::CliError;
+use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
 use crate::source_tree::{Lookup, SourceTree};
 
 /// Maximum workspace member manifests scanned when building the package graph.
@@ -61,12 +68,13 @@ fn invalid_manifest(path: &str, text: &str, error: &blaze_toml::Error) -> CliErr
     )))
 }
 
+type Text = Covariant<'static, String>;
+
 fn workspace_patterns(
     workspace: Option<Item<'_, '_, '_>>,
     key: &str,
-    alloc: Alloc<'static>,
-) -> Result<AVec<'static, AString<'static>>, CliError> {
-    let mut patterns = OwnVec::new_in(alloc);
+) -> Result<Scratch<'static, Text>, CliError> using alloc: Alloc<'static> {
+    let mut patterns = Scratch::new();
     if let Some(list) = workspace.and_then(|table| table.get(key)) {
         let invalid = || CliError::UsageText(crate::format_usage_text(&format_args!(
             "package selector: workspace.{key} must be an array of strings"
@@ -76,43 +84,46 @@ fn workspace_patterns(
         }
         for entry in list.children() {
             let value = entry.as_str().ok_or_else(invalid)?;
-            patterns.push(OwnString::from_str_in(value, alloc));
+            patterns.push(Covariant::new(String::from_str(value), alloc));
         }
     }
     Ok(patterns)
 }
 
-type WorkspacePaths = AVec<'static, (AString<'static>, AString<'static>)>;
+type WorkspacePaths = Scratch<'static, (Text, Text)>;
 
 fn workspace_paths(
     workspace: Option<Item<'_, '_, '_>>,
-    alloc: Alloc<'static>,
-) -> WorkspacePaths {
-    let mut paths = OwnVec::new_in(alloc);
+) -> WorkspacePaths using alloc: Alloc<'static> {
+    let mut paths = Scratch::new();
     if let Some(deps) = workspace.and_then(|table| table.get("dependencies")) {
         for dep in deps.children() {
             if let Some(path) = dep.get("path").and_then(|item| item.as_str()) {
                 paths.push((
-                    OwnString::from_str_in(dep.key(), alloc),
-                    OwnString::from_str_in(path, alloc),
+                    Covariant::new(String::from_str(dep.key()), alloc),
+                    Covariant::new(String::from_str(path), alloc),
                 ));
             }
         }
     }
+    paths.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     paths
 }
 
 /// Resolves a manifest path relative to its directory and refuses paths outside the checkout.
-fn resolve_dir(base: &str, path: &str, alloc: Alloc<'static>) -> Option<AString<'static>> {
+fn resolve_dir(base: &str, path: &str) -> Option<Text> using alloc: Alloc<'static> {
     if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') || path.contains(['\\', '\0']) {
         return None;
     }
-    let mut dir = OwnString::from_str_in(base, alloc);
+    let mut dir = Covariant::new(String::from_str(base), alloc);
     for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." if dir.is_empty() => return None,
-            ".." => dir.truncate(dir.rfind('/').unwrap_or(0)),
+            ".." => {
+                let end = dir.rfind('/').unwrap_or(0);
+                dir.truncate(end);
+            }
             _ => {
                 if !dir.is_empty() {
                     dir.push('/');
@@ -125,15 +136,19 @@ fn resolve_dir(base: &str, path: &str, alloc: Alloc<'static>) -> Option<AString<
 }
 
 struct WorkspacePackage {
-    name: AString<'static>,
-    dir: AString<'static>,
+    name: Text,
+    dir: Text,
     // The dependency directories are normalized relative to the workspace root.
-    deps: AVec<'static, AString<'static>>,
+    deps: Scratch<'static, Text>,
 }
 
 struct WorkspaceGraph {
     // Sorted by name before selector evaluation.
-    packages: AVec<'static, WorkspacePackage>,
+    packages: Scratch<'static, WorkspacePackage>,
+    // Use the same Hash implementation for owned keys and borrowed [u8] probes.
+    // FixedState specializes only the latter to a raw byte hash.
+    by_dir: Guarded<'static, Map<Covariant<'static, Vec<u8>>, usize, BuildHasherDefault<FixedHasher>>>,
+    dependents: Scratch<'static, Scratch<'static, usize>>,
 }
 
 impl WorkspaceGraph {
@@ -142,8 +157,7 @@ impl WorkspaceGraph {
         dir: &str,
         root: Item<'_, '_, '_>,
         inherited_paths: &WorkspacePaths,
-        alloc: Alloc<'static>,
-    ) -> Result<(), CliError> {
+    ) -> Result<(), CliError> using alloc: Alloc<'static> {
         let Some(package) = root.get("package") else {
             return Ok(());
         };
@@ -154,27 +168,21 @@ impl WorkspaceGraph {
         else {
             return Err(CliError::Usage("package selector: [package] requires a nonempty string name"));
         };
-        if self.packages.iter().any(|pkg| pkg.name.as_str() == name) {
-            return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                "package selector: duplicate workspace package name {name}"
-            ))));
-        }
-        let mut deps = OwnVec::new_in(alloc);
+        let mut deps = Scratch::new();
         let mut collect = |parent: Item<'_, '_, '_>| {
             for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 if let Some(table) = parent.get(section) {
                     for dep in table.children() {
                         let source = if dep.get("workspace").and_then(|item| item.as_bool()) == Some(true) {
-                            inherited_paths.iter()
-                                .find(|(alias, _)| alias.as_str() == dep.key())
-                                .map(|(_, path)| ("", path.as_str()))
+                            inherited_paths.binary_search_by(|(alias, _)| alias.as_str().cmp(dep.key()))
+                                .ok().map(|index| ("", inherited_paths[index].1.as_str()))
                         } else {
                             dep.get("path").and_then(|item| item.as_str()).map(|path| (dir, path))
                         };
                         // A registry or git dependency with the same name as a workspace
                         // member still belongs to a different source.
                         if let Some((base, path)) = source
-                            && let Some(resolved) = resolve_dir(base, path, alloc)
+                            && let Some(resolved) = resolve_dir(base, path)
                         {
                             deps.push(resolved);
                         }
@@ -189,53 +197,52 @@ impl WorkspaceGraph {
             }
         }
         deps.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        deps.dedup_by(|a, b| a.as_str() == b.as_str());
+        let mut kept = 0;
+        for i in 0..deps.len() {
+            if kept == 0 || deps[kept - 1] != deps[i] {
+                deps.swap(kept, i);
+                kept += 1;
+            }
+        }
+        deps.truncate(kept);
         self.packages.push(WorkspacePackage {
-            name: OwnString::from_str_in(name, alloc),
-            dir: OwnString::from_str_in(dir, alloc),
+            name: Covariant::new(String::from_str(name), alloc),
+            dir: Covariant::new(String::from_str(dir), alloc),
             deps,
         });
         Ok(())
     }
 
-    fn index_of_dir(&self, dir: &str) -> Option<usize> {
-        self.packages.iter().position(|pkg| pkg.dir.as_str() == dir)
-    }
-
-    fn changed_packages(&self, paths: &[AString<'_>], alloc: Alloc<'static>) -> PackageSet {
-        let mut changed = self.empty_set(alloc);
+    fn changed_packages(&self, paths: &[Text]) -> PackageSet using alloc: Alloc<'static> {
+        let mut changed = self.empty_set();
         for path in paths {
-            let path = path.as_str().trim_start_matches("./");
-            let owner = self
-                .packages
-                .iter()
-                .enumerate()
-                .filter(|(_, pkg)| {
-                    let dir = pkg.dir.as_str();
-                    dir.is_empty()
-                        || path == dir
-                        || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))
-                })
-                .max_by_key(|(_, pkg)| pkg.dir.len());
-            if let Some((i, _)) = owner {
-                changed[i] = true;
+            let mut dir = path.as_str().trim_start_matches("./");
+            loop {
+                if let Some(&i) = self.by_dir.0.get(dir.as_bytes()) {
+                    changed[i] = true;
+                    break;
+                }
+                if dir.is_empty() {
+                    break;
+                }
+                dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
             }
         }
         changed
     }
 
-    fn empty_set(&self, alloc: Alloc<'static>) -> PackageSet {
-        OwnVec::from_elem_in(false, self.packages.len(), alloc)
+    fn empty_set(&self) -> PackageSet using alloc: Alloc<'static> {
+        Covariant::new(Vec::from_elem(false, self.packages.len()), alloc)
     }
 
-    fn traverse(&self, seeds: &[bool], reverse: bool, alloc: Alloc<'static>) -> PackageSet {
-        let mut pending = OwnVec::new_in(alloc);
+    fn traverse(&self, seeds: &[bool], reverse: bool) -> PackageSet using alloc: Alloc<'static> {
+        let mut pending = Scratch::new();
         for (i, &selected) in seeds.iter().enumerate() {
             if selected {
                 pending.push(i);
             }
         }
-        let mut reached = self.empty_set(alloc);
+        let mut reached = self.empty_set();
         let mut cursor = 0;
         while let Some(&next) = pending.get(cursor) {
             cursor += 1;
@@ -245,15 +252,12 @@ impl WorkspaceGraph {
                 }
             };
             if reverse {
-                let dir = self.packages[next].dir.as_str();
-                for (i, pkg) in self.packages.iter().enumerate() {
-                    if pkg.deps.binary_search_by(|dep| dep.as_str().cmp(dir)).is_ok() {
-                        visit(i);
-                    }
+                for &i in self.dependents[next].iter() {
+                    visit(i);
                 }
             } else {
                 for dep in self.packages[next].deps.iter() {
-                    if let Some(i) = self.index_of_dir(dep.as_str()) {
+                    if let Some(&i) = self.by_dir.0.get(dep.as_bytes()) {
                         visit(i);
                     }
                 }
@@ -296,7 +300,7 @@ fn glob_match(mut pattern: &str, mut text: &str) -> bool {
     pattern.bytes().all(|b| b == b'*')
 }
 
-type PackageSet = AVec<'static, bool>;
+type PackageSet = Covariant<'static, Vec<bool>>;
 
 #[derive(Clone, Copy)]
 enum SetOp {
@@ -310,9 +314,9 @@ enum Expr<'a> {
     Changed,
     Dependencies {
         reverse: bool,
-        input: OwnBox<Expr<'a>, Alloc<'static>>,
+        input: Covariant<'static, Box<Expr<'a>>>,
     },
-    Set(SetOp, OwnBox<Expr<'a>, Alloc<'static>>, OwnBox<Expr<'a>, Alloc<'static>>),
+    Set(SetOp, Covariant<'static, Box<Expr<'a>>>, Covariant<'static, Box<Expr<'a>>>),
 }
 
 impl Expr<'_> {
@@ -320,28 +324,23 @@ impl Expr<'_> {
         &self,
         graph: &WorkspaceGraph,
         changed: &[bool],
-        alloc: Alloc<'static>,
-    ) -> PackageSet {
+    ) -> PackageSet using alloc: Alloc<'static> {
         match self {
             Self::Pattern(pattern) => {
-                let mut selected = graph.empty_set(alloc);
+                let mut selected = graph.empty_set();
                 for (i, pkg) in graph.packages.iter().enumerate() {
                     selected[i] = glob_match(pattern, pkg.name.as_str());
                 }
                 selected
             }
-            Self::Changed => {
-                let mut selected = OwnVec::new_in(alloc);
-                selected.extend_from_slice(changed);
-                selected
-            }
+            Self::Changed => Covariant::new(Vec::from_slice(changed), alloc),
             Self::Dependencies { reverse, input } => {
-                let seeds = input.evaluate(graph, changed, alloc);
-                graph.traverse(seeds.as_slice(), *reverse, alloc)
+                let seeds = input.evaluate(graph, changed);
+                graph.traverse(seeds.as_slice(), *reverse)
             }
             Self::Set(op, left, right) => {
-                let mut selected = left.evaluate(graph, changed, alloc);
-                let other = right.evaluate(graph, changed, alloc);
+                let mut selected = left.evaluate(graph, changed);
+                let other = right.evaluate(graph, changed);
                 for (a, &b) in selected.iter_mut().zip(other.iter()) {
                     *a = match op {
                         SetOp::Union => *a || b,
@@ -360,17 +359,15 @@ struct SelectorParser<'a> {
     input_len: usize,
     remaining_nodes: usize,
     uses_changed: bool,
-    alloc: Alloc<'static>,
 }
 
 impl<'a> SelectorParser<'a> {
-    fn parse(spec: &'a str, alloc: Alloc<'static>) -> Result<(Expr<'a>, bool), CliError> {
+    fn parse(spec: &'a str) -> Result<(Expr<'a>, bool), CliError> using alloc: Alloc<'static> {
         let mut parser = Self {
             rest: spec,
             input_len: spec.len(),
             remaining_nodes: 256,
             uses_changed: false,
-            alloc,
         };
         let expr = parser.expression(0)?;
         if !parser.rest.trim().is_empty() {
@@ -414,7 +411,7 @@ impl<'a> SelectorParser<'a> {
 
     /// Intersection binds more tightly than union and difference. Hyphens inside bare names
     /// are literal, so use spaces or call boundaries to separate a difference.
-    fn expression(&mut self, min_precedence: u8) -> Result<Expr<'a>, CliError> {
+    fn expression(&mut self, min_precedence: u8) -> Result<Expr<'a>, CliError> using alloc: Alloc<'static> {
         let mut left = self.atom()?;
         loop {
             self.rest = self.rest.trim_start();
@@ -432,14 +429,14 @@ impl<'a> SelectorParser<'a> {
             let right = self.expression(precedence + 1)?;
             left = Expr::Set(
                 op,
-                OwnBox::new_in(left, self.alloc),
-                OwnBox::new_in(right, self.alloc),
+                Covariant::new(Box::new(left), alloc),
+                Covariant::new(Box::new(right), alloc),
             );
         }
         Ok(left)
     }
 
-    fn atom(&mut self) -> Result<Expr<'a>, CliError> {
+    fn atom(&mut self) -> Result<Expr<'a>, CliError> using alloc: Alloc<'static> {
         self.node()?;
         if self.eat('(') {
             let grouped = self.expression(0)?;
@@ -482,7 +479,7 @@ impl<'a> SelectorParser<'a> {
                 self.close()?;
                 Ok(Expr::Dependencies {
                     reverse: bare == "rdeps",
-                    input: OwnBox::new_in(input, self.alloc),
+                    input: Covariant::new(Box::new(input), alloc),
                 })
             }
             "changed" => {
@@ -505,18 +502,18 @@ fn expand_member_patterns(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     tree: Option<&SourceTree>,
-    raw_members: &[AString<'static>],
+    raw_members: &[Text],
     excludes: &[MemberPattern<'_>],
-    alloc: Alloc<'static>,
-) -> Result<AVec<'static, MemberDir>, CliError> {
+    indices: &mut Map<Text, usize>,
+) -> Result<Scratch<'static, MemberDir>, CliError> using alloc: Alloc<'static> {
     let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
-    let mut member_dirs = OwnVec::new_in(alloc);
+    let mut member_dirs = Scratch::new();
     for raw in raw_members.iter() {
-        let pattern = member_pattern(raw.as_str(), alloc)?;
+        let pattern = member_pattern(raw.as_str())?;
         let explicit = !pattern.parts.iter().any(Pattern::has_metachars);
-        for dir in pattern.expand(cx, root, tree, alloc)? {
+        for dir in pattern.expand(cx, root, tree)?.into_items() {
             if explicit || !is_excluded(dir.as_str()) {
-                add_member_dir(&mut member_dirs, dir, explicit)?;
+                add_member_dir(&mut member_dirs, indices, dir, explicit)?;
             }
         }
     }
@@ -551,8 +548,7 @@ fn load_workspace_graph(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     read_buf: &mut Bytes<'_>,
-    alloc: Alloc<'static>,
-) -> Result<WorkspaceGraph, CliError> {
+) -> Result<WorkspaceGraph, CliError> using alloc: Alloc<'static> {
     let virtual_tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
     let tree = virtual_tree.as_deref();
     let root_toml = if let Some(tree) = tree {
@@ -570,28 +566,34 @@ fn load_workspace_graph(
             .map_err(|_| CliError::Usage("package selector: root Cargo.toml must contain valid UTF-8"))?
     };
 
-    let mut graph = WorkspaceGraph { packages: OwnVec::new_in(alloc) };
+    let mut graph = WorkspaceGraph {
+        packages: Scratch::new(),
+        by_dir: guard(Map::with_hasher(BuildHasherDefault::default()), alloc),
+        dependents: Scratch::new(),
+    };
     let (has_workspace, raw_members, raw_excludes, inherited_paths) =
         Document::with_parsed(root_toml, Limits::CARGO, alloc, |doc| {
             let workspace = doc.root().get("workspace");
-            let inherited_paths = workspace_paths(workspace, alloc);
-            graph.add_package("", doc.root(), &inherited_paths, alloc)?;
+            let inherited_paths = workspace_paths(workspace);
+            graph.add_package("", doc.root(), &inherited_paths)?;
             Ok::<_, CliError>((
                 workspace.is_some(),
-                workspace_patterns(workspace, "members", alloc)?,
-                workspace_patterns(workspace, "exclude", alloc)?,
+                workspace_patterns(workspace, "members")?,
+                workspace_patterns(workspace, "exclude")?,
                 inherited_paths,
             ))
         })
         .map_err(|error| invalid_manifest("Cargo.toml", root_toml, &error))??;
     if has_workspace {
-        let mut excludes = OwnVec::with_capacity_in(raw_excludes.len(), alloc);
+        let mut excludes = Scratch::with_capacity(raw_excludes.len());
         for raw in raw_excludes.iter() {
-            excludes.push(member_pattern(raw.as_str(), alloc)?);
+            excludes.push(member_pattern(raw.as_str())?);
         }
         let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
-        let mut member_dirs =
-            expand_member_patterns(cx, root, tree, raw_members.as_slice(), excludes.as_slice(), alloc)?;
+        let mut indices = guard(Map::new(), alloc);
+        let mut member_dirs = expand_member_patterns(
+            cx, root, tree, raw_members.as_slice(), excludes.as_slice(), &mut indices.0,
+        )?;
 
         let mut loader = None;
         let mut total_manifest_bytes = 0usize;
@@ -602,7 +604,7 @@ fn load_workspace_graph(
             for package in &graph.packages[scanned_packages..] {
                 for dir in package.deps.iter() {
                     if !is_excluded(dir.as_str()) {
-                        add_member_dir(&mut member_dirs, dir.clone_in(alloc), true)?;
+                        add_member_dir(&mut member_dirs, &mut indices.0, dir.clone(), true)?;
                     }
                 }
             }
@@ -611,21 +613,21 @@ fn load_workspace_graph(
             if pending.is_empty() {
                 break;
             }
-            let mut manifest_paths = OwnVec::with_capacity_in(pending.len(), alloc);
+            let mut manifest_paths = Scratch::with_capacity(pending.len());
             for member in pending.iter() {
-                let mut path = member.dir.clone_in(alloc);
+                let mut path = member.dir.clone();
                 path.push_str("/Cargo.toml");
                 manifest_paths.push(path);
             }
-            let mut path_refs = OwnVec::with_capacity_in(pending.len(), alloc);
-            path_refs.extend(manifest_paths.iter().map(OwnString::as_str));
-            let mut read = OwnVec::from_elem_in(false, pending.len(), alloc);
+            let mut path_refs = Scratch::with_capacity(pending.len());
+            path_refs.extend_from_iter(manifest_paths.iter().map(|path| path.as_str()));
+            let mut read = Covariant::new(Vec::from_elem(false, pending.len()), alloc);
             let mut invalid = None;
             let mut on_file = |idx: usize, toml: &str| {
                 read[idx] = true;
                 if invalid.is_none() {
                     let parsed = Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
-                        graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths, alloc)
+                        graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths)
                     });
                     let new_err = match parsed {
                         Ok(Ok(())) => None,
@@ -677,11 +679,30 @@ fn load_workspace_graph(
         }
     }
     graph.packages.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    // Build both lookup directions once, after indices are stable. Traversals then visit
+    // each reachable edge at most once, including cyclic dependencies.
+    for (i, pkg) in graph.packages.iter().enumerate() {
+        if i != 0 && graph.packages[i - 1].name == pkg.name {
+            return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                "package selector: duplicate workspace package name {}", pkg.name.as_str()
+            ))));
+        }
+        let previous = graph.by_dir.0.insert(Covariant::new(Vec::from_slice(pkg.dir.as_bytes()), alloc), i);
+        debug_assert!(previous.is_none());
+        graph.dependents.push(Scratch::new());
+    }
+    for (i, pkg) in graph.packages.iter().enumerate() {
+        for dep in pkg.deps.iter() {
+            if let Some(&owner) = graph.by_dir.0.get(dep.as_bytes()) {
+                graph.dependents[owner].push(i);
+            }
+        }
+    }
     Ok(graph)
 }
 
 struct MemberDir {
-    dir: AString<'static>,
+    dir: Text,
     required: bool,
     missing_manifest: bool,
 }
@@ -691,14 +712,16 @@ fn member_limit() -> CliError {
 }
 
 fn add_member_dir(
-    members: &mut AVec<'static, MemberDir>,
-    dir: AString<'static>,
+    members: &mut Vec<MemberDir>,
+    indices: &mut Map<Text, usize>,
+    dir: Text,
     required: bool,
-) -> Result<(), CliError> {
+) -> Result<(), CliError> using alloc: Alloc<'static> {
     if dir.is_empty() {
         return Ok(());
     }
-    if let Some(member) = members.iter_mut().find(|member| member.dir.as_str() == dir.as_str()) {
+    if let Some(&index) = indices.get(&dir) {
+        let member = &mut members[index];
         if required && member.missing_manifest {
             return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
                 "package selector: no readable workspace manifest at {}/Cargo.toml", dir.as_str()
@@ -710,16 +733,18 @@ fn add_member_dir(
     if members.len() >= MAX_WORKSPACE_MEMBERS {
         return Err(member_limit());
     }
+    let previous = indices.insert(dir.clone(), members.len());
+    debug_assert!(previous.is_none());
     members.push(MemberDir { dir, required, missing_manifest: false });
     Ok(())
 }
 
 struct MemberPattern<'a> {
-    parts: AVec<'static, Pattern<'a, Alloc<'static>>>,
+    parts: Scratch<'static, Pattern<'a, Alloc<'static>>>,
 }
 
-fn member_pattern<'a>(raw: &'a str, alloc: Alloc<'static>) -> Result<MemberPattern<'a>, CliError> {
-    let mut parts = OwnVec::new_in(alloc);
+fn member_pattern<'a>(raw: &'a str) -> Result<MemberPattern<'a>, CliError> using alloc: Alloc<'static> {
+    let mut parts = Scratch::new();
     if raw.starts_with('/') || raw.as_bytes().get(1) == Some(&b':') || raw.contains(['\\', '\0']) {
         return Err(CliError::Usage("package selector: workspace member patterns must be checkout-relative"));
     }
@@ -748,13 +773,12 @@ impl MemberPattern<'_> {
         cx: &Cx,
         root: &Dir<ReadWrite>,
         tree: Option<&SourceTree>,
-        alloc: Alloc<'static>,
-    ) -> Result<AVec<'static, AString<'static>>, CliError> {
-        let mut dirs = OwnVec::new_in(alloc);
-        dirs.push(OwnString::new_in(alloc));
+    ) -> Result<Covariant<'static, Vec<Text>>, CliError> using alloc: Alloc<'static> {
+        let mut dirs = Covariant::new(Vec::new(), alloc);
+        dirs.push(Covariant::new(String::new(), alloc));
         for part in self.parts.iter() {
-            let mut next = OwnVec::new_in(alloc);
-            for dir in dirs {
+            let mut next = Covariant::new(Vec::new(), alloc);
+            for dir in dirs.into_items() {
                 if !part.has_metachars() {
                     next.push(join_dir(dir, part.as_str()));
                     continue;
@@ -764,7 +788,7 @@ impl MemberPattern<'_> {
                         if next.len() >= MAX_WORKSPACE_MEMBERS {
                             return Err(member_limit());
                         }
-                        next.push(join_dir(dir.clone_in(alloc), name));
+                        next.push(join_dir(dir.clone(), name));
                     }
                     Ok(())
                 };
@@ -799,7 +823,7 @@ impl MemberPattern<'_> {
     }
 }
 
-fn join_dir(mut base: AString<'static>, name: &str) -> AString<'static> {
+fn join_dir(mut base: Text, name: &str) -> Text using alloc: Alloc<'static> {
     if !base.is_empty() {
         base.push('/');
     }
@@ -838,8 +862,10 @@ impl<'a> CheckoutGitFiles<'a> {
     }
 }
 
+// The external GitFiles trait supplies allocator-parametric output buffers. Only this
+// adapter writes those buffers. The selector owns its results through capability guards.
 impl GitFiles for CheckoutGitFiles<'_> {
-    fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
         let Some(path) = Self::plain_path(rel) else {
             return false;
         };
@@ -869,7 +895,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         }
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
         let Ok(count) = usize::try_from(len) else {
             return false;
         };
@@ -903,7 +929,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         }
     }
 
-    fn read_link(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> Result<(), LinkUnread> {
+    fn read_link(&mut self, rel: &str, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<(), LinkUnread> {
         let Some(path) = Self::plain_path(rel) else {
             return Err(LinkUnread::NotALink);
         };
@@ -968,7 +994,12 @@ impl GitFiles for CheckoutGitFiles<'_> {
         })
     }
 
-    fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut AVec<'a, AString<'a>>) {
+    fn list<'a>(
+        &mut self,
+        rel: &str,
+        alloc: Alloc<'a>,
+        into: &mut blaze_own::Vec<blaze_own::String<Alloc<'a>>, Alloc<'a>>,
+    ) {
         let trimmed = rel.trim_start_matches("./").trim_end_matches('/');
         let listed = if trimmed.is_empty() || trimmed == "." {
             match self.root.own_entries(self.cx) {
@@ -994,7 +1025,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         };
         let start = into.len();
         for i in 0..listed.len() {
-            into.push(OwnString::from_str_in(listed.name(i), alloc));
+            into.push(blaze_own::String::from_str_in(listed.name(i), alloc));
         }
         into[start..].sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     }
@@ -1014,7 +1045,7 @@ pub(crate) fn detect_changed_files<'a>(
     root: &Dir<ReadWrite>,
     frame: &Frame,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, AString<'a>>, CliError> {
+) -> Result<Scratch<'a, Covariant<'a, String>>, CliError> {
     let mut files = CheckoutGitFiles::new(cx, root, frame);
     let answer = git::answer(
         Question::Status { untracked: true, all: true },
@@ -1037,15 +1068,19 @@ pub(crate) fn detect_changed_files<'a>(
         ));
     }
 
-    let mut out: AVec<'a, AString<'a>> = OwnVec::new_in(alloc);
     // The served status emits one plain path after a three-byte status prefix. A literal
     // " -> " is valid inside that path. The reader refuses paths that need quoting.
-    for path in answer.stdout.lines().filter_map(|line| line.get(3..)) {
-        out.push(OwnString::from_str_in(path, alloc));
+    with alloc = alloc {
+        let mut paths = Scratch::new();
+        paths.extend_from_iter(answer.stdout.lines().filter_map(|line| line.get(3..)));
+        paths.sort_unstable();
+        dedup_sorted(&mut paths);
+        let mut out = Scratch::with_capacity(paths.len());
+        for &path in paths.iter() {
+            out.push(Covariant::new(String::from_str(path), alloc));
+        }
+        Ok(out)
     }
-    out.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    out.dedup_by(|a, b| a.as_str() == b.as_str());
-    Ok(out)
 }
 
 /// Expands `-p <SPEC>` package selectors into either [`ExpandedPackages::Plain`] (zero-IO fast
@@ -1065,47 +1100,48 @@ pub(crate) fn expand_package_specs<'f>(
         return Ok(ExpandedPackages::Plain);
     }
 
-    let mut expressions = OwnVec::with_capacity_in(specs.len(), alloc);
-    let mut uses_changed = false;
-    for &spec in specs {
-        let (expr, needs_changed) = SelectorParser::parse(spec, alloc)?;
-        expressions.push(expr);
-        uses_changed |= needs_changed;
-    }
-
-    let mut read_buf = Bytes::new_in(frame, "pkg_selector manifest read");
-    let graph = load_workspace_graph(cx, root, &mut read_buf, alloc)?;
-    let changed = if uses_changed {
-        let paths = detect_changed_files(cx, root, frame, alloc)?;
-        graph.changed_packages(paths.as_slice(), alloc)
-    } else {
-        graph.empty_set(alloc)
-    };
-
-    let mut selected = graph.empty_set(alloc);
-    for expr in expressions.iter() {
-        let result = expr.evaluate(&graph, changed.as_slice(), alloc);
-        for (a, &b) in selected.iter_mut().zip(result.iter()) {
-            *a |= b;
+    with alloc = alloc {
+        let mut expressions = Scratch::with_capacity(specs.len());
+        let mut uses_changed = false;
+        for &spec in specs {
+            let (expr, needs_changed) = SelectorParser::parse(spec)?;
+            expressions.push(expr);
+            uses_changed |= needs_changed;
         }
-    }
-    let mut names: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
-    for (pkg, &keep) in graph.packages.iter().zip(selected.iter()) {
-        if keep {
-            names.push(OwnString::from_str_in(pkg.name.as_str(), frame).into_bump_str());
-        }
-    }
 
-    Ok(ExpandedPackages::Query {
-        packages: names.into_bump_slice(),
-        total_members: graph.packages.len(),
-    })
+        let mut read_buf = Bytes::new_in(frame, "pkg_selector manifest read");
+        let graph = load_workspace_graph(cx, root, &mut read_buf)?;
+        let changed = if uses_changed {
+            let paths = detect_changed_files(cx, root, frame, alloc)?;
+            graph.changed_packages(paths.as_slice())
+        } else {
+            graph.empty_set()
+        };
+
+        let mut selected = graph.empty_set();
+        for expr in expressions.iter() {
+            let result = expr.evaluate(&graph, changed.as_slice());
+            for (a, &b) in selected.iter_mut().zip(result.iter()) {
+                *a |= b;
+            }
+        }
+        let mut names: Scratch<'static, &'f str> = Scratch::new();
+        for (pkg, &keep) in graph.packages.iter().zip(selected.iter()) {
+            if keep {
+                names.push(frame.alloc_str(pkg.name.as_str()));
+            }
+        }
+
+        Ok(ExpandedPackages::Query {
+            packages: frame.alloc_slice_copy(names.as_slice()),
+            total_members: graph.packages.len(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_git_fetch::{Kind as GitKind, Oid, oid_of};
-    use blaze_own::{String as OwnString, Vec as OwnVec};
     use bstd::fs::{Content, Dir, FsKind, ReadWrite};
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::path::Path;
@@ -1407,12 +1443,6 @@ blaze-core-pkg = { path = "../core" }
             "changed() must resolve untracked/modified files under crates/cli to blaze-cli-pkg",
         );
 
-        // Verify pure OwnVec/OwnString helper types remain usable.
-        let mut check_vec: OwnVec<OwnString<blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>> =
-            OwnVec::new_in(alloc);
-        for &p in packages {
-            check_vec.push(OwnString::from_str_in(p, alloc));
-        }
-        assert_eq!(check_vec.len(), packages.len());
+        assert!(changed.iter().any(|path| path.as_str() == "crates/cli/src/main.rs"));
     }
 }

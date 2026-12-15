@@ -26,7 +26,7 @@
 use blaze_hash::cap::Map;
 use blaze_typeck::borrow_air::FieldRegion;
 use blaze_zir::body::{ZirBodyView, form as lf, head};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 use blaze_typeck::region_facts::RegionFacts;
@@ -82,7 +82,7 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
     kind: tc::AdtKind,
     fields: &[tc::Field],
     alloc: Alloc<'a>,
-) -> Result<(u32, AVec<'a, (u32, u32)>, AVec<'a, FieldRegion>), Why> {
+) -> Result<(u32, Covariant<'a, Vec<(u32, u32)>>, Covariant<'a, Vec<FieldRegion>>), Why> {
     let lifetimes = declared_lifetimes(v)?;
     // Each field's (variant, field within it, written type), in the erased fields' order: the
     // key its column is filed under (heads_regions.rs `FieldAt`; a struct's and a union's
@@ -109,12 +109,12 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
     // was laid by in every store.
     let arity = HeadsArity { heads: &store.maps, opaques: &[], names };
     let reader = store.regions.reader(store.work_alloc());
-    let mut at = AVec::with_capacity_in(fields.len(), alloc);
-    let mut list = AVec::new_in(alloc);
+    let mut at = Covariant::new(with alloc = alloc { Vec::with_capacity(fields.len()) }, alloc);
+    let mut list = Covariant::new(Vec::new(), alloc);
     for (field, &(variant, index, written_ty)) in fields.iter().zip(written.iter()) {
         let start = list.len();
         let Ok(col) = reader.field(adt, variant, index) else {
-            at.push(NO_ROW);
+            with alloc = alloc { at.push(NO_ROW) };
             continue;
         };
         if col.ty() != field.ty {
@@ -128,11 +128,11 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
                 if list.len() >= u32::MAX as usize {
                     return Err(Why::Unsupported("the ADT has too many field region positions for its frozen head", v.site(v.type_range(written_ty)?)?));
                 }
-                at.push((start as u32, (list.len() - start) as u32));
+                with alloc = alloc { at.push((start as u32, (list.len() - start) as u32)) };
             }
             Err(Unlaid::Unnamed) => {
                 list.truncate(start);
-                at.push(NO_ROW);
+                with alloc = alloc { at.push(NO_ROW) };
             }
             // A head the counter needs and the store has not made: ask for it (the head is
             // made again after it), as for any head a head names.
@@ -299,7 +299,7 @@ pub fn copy_args_of<'n, 'a, S: NamesSource<'n>>(
     langs: super::BorrowLangs,
     adt: tc::ItemKey,
     copy_answered: Option<bool>,
-    need: &mut AVec<'a, bool>,
+    need: &mut Covariant<'a, Vec<bool>>,
     alloc: Alloc<'a>,
 ) -> Result<Option<(u32, u32)>, FactUnread> {
     let mut scratch = Covariant::new(Vec::new(), alloc);
@@ -310,7 +310,7 @@ pub fn copy_args_of<'n, 'a, S: NamesSource<'n>>(
         return Ok(None);
     }
     let start = need.len();
-    need.extend_from_slice(&scratch);
+    with alloc = need.get().1 { need.extend_from_slice(&scratch) };
     Ok(Some((start as u32, scratch.len() as u32)))
 }
 
@@ -861,10 +861,10 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
     adt: tc::ItemKey,
     adt_drop_impl: Option<bool>,
     adt_uncond_copy: bool,
-    need: &mut AVec<'a, bool>,
-    strict_need: &mut AVec<'a, bool>,
-    lt_need: &mut AVec<'a, bool>,
-    reads: &mut AVec<'a, Read>,
+    need: &mut Covariant<'a, Vec<bool>>,
+    strict_need: &mut Covariant<'a, Vec<bool>>,
+    lt_need: &mut Covariant<'a, Vec<bool>>,
+    reads: &mut Covariant<'a, Vec<Read>>,
     unread: &mut Option<FactUnread>,
     alloc: Alloc<'a>,
 ) -> DropFactsSummary {
@@ -1022,7 +1022,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
         let fields_end = field_tys.len();
         with alloc = alloc { field_spans.push((fields_start, fields_end)) };
         if !is_root {
-            reads.push(drop_adt_read(key.0, made, union, inert, uncond_copy, drop_impl, generics, fhash.finish()));
+            with alloc = reads.get().1 { reads.push(drop_adt_read(key.0, made, union, inert, uncond_copy, drop_impl, generics, fhash.finish())) };
         }
 
         let fixed = if inert || uncond_copy {
@@ -1410,15 +1410,15 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
     }
 }
 
-fn push_bool_mask(generics: u32, mask: u64, out: &mut AVec<'_, bool>) -> Option<(u32, u32)> {
+fn push_bool_mask(generics: u32, mask: u64, out: &mut Covariant<'_, Vec<bool>>) -> Option<(u32, u32)> {
     let start = u32::try_from(out.len()).ok()?;
     for j in 0..generics {
-        out.push(j < 64 && (mask & (1u64 << j)) != 0);
+        with alloc = out.get().1 { out.push(j < 64 && (mask & (1u64 << j)) != 0) };
     }
     Some((start, generics))
 }
 
-fn push_drop_mask(generics: u32, mask: u64, need: &mut AVec<'_, bool>) -> (bool, Option<(u32, u32)>) {
+fn push_drop_mask(generics: u32, mask: u64, need: &mut Covariant<'_, Vec<bool>>) -> (bool, Option<(u32, u32)>) {
     match push_bool_mask(generics, mask, need) {
         Some(span) => (false, Some(span)),
         None => (true, None),
@@ -1506,7 +1506,7 @@ struct InstAdtInfo {
 pub(super) enum InstCopyOwned<'a> {
     Yes,
     No,
-    IfOutlives(AVec<'a, blaze_typeck::borrow_air::CopyOutlives>),
+    IfOutlives(Covariant<'a, Vec<blaze_typeck::borrow_air::CopyOutlives>>),
     Unknown,
 }
 
@@ -1750,7 +1750,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         };
         let res = match self.prove_trait(r, langs, copy, &[root], Some(&[]), 0, &mut budget) {
             Truth::True => Some(InstCopyOwned::Yes),
-            Truth::TrueIfOutlives(obs) => Some(InstCopyOwned::IfOutlives(AVec::from_slice_in(&obs, self.alloc))),
+            Truth::TrueIfOutlives(obs) => Some(InstCopyOwned::IfOutlives(obs)),
             Truth::False | Truth::OutlivesUnproven if !self.owner_clauses_incomplete => Some(InstCopyOwned::No),
             Truth::False | Truth::OutlivesUnproven | Truth::Unknown => Some(InstCopyOwned::Unknown),
         };
@@ -2216,9 +2216,9 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     }
 
     /// Flushes deduplicated Rule 21 read rows for every ADT, impl, and trait query inspected.
-    pub(super) fn push_reads(&self, reads: &mut AVec<'a, Read>) {
+    pub(super) fn push_reads(&self, reads: &mut Covariant<'a, Vec<Read>>) {
         for &(adt, digest) in self.read_adts.iter() {
-            reads.push(inst_drop_adt_read(adt, digest));
+            with alloc = reads.get().1 { reads.push(inst_drop_adt_read(adt, digest)) };
         }
         if !self.read_impls.is_empty() {
             let mut sorted = Covariant::new(with alloc = self.alloc { Vec::with_capacity(self.read_impls.len()) }, self.alloc);
@@ -2229,7 +2229,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             }
             sorted.sort_unstable_by_key(|&(imp, _)| imp);
             for &(imp, digest) in sorted.iter() {
-                reads.push(inst_drop_impl_read(imp, digest));
+                with alloc = reads.get().1 { reads.push(inst_drop_impl_read(imp, digest)) };
             }
         }
         if !self.read_queries.is_empty() {
@@ -2248,7 +2248,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                     h.u64(sorted[i].2);
                     i += 1;
                 }
-                reads.push(inst_drop_trait_read(tr, h.finish()));
+                with alloc = reads.get().1 { reads.push(inst_drop_trait_read(tr, h.finish())) };
             }
         }
     }
@@ -5646,12 +5646,12 @@ impl<'a> FieldAliasGuard<'a> {
         self.unread
     }
 
-    pub(super) fn push_reads(&self, reads: &mut AVec<'a, Read>) {
+    pub(super) fn push_reads(&self, reads: &mut Covariant<'a, Vec<Read>>) {
         for &(tr, digest) in self.read_blankets.iter() {
-            reads.push(field_alias_blanket_read(tr, digest));
+            with alloc = reads.get().1 { reads.push(field_alias_blanket_read(tr, digest)) };
         }
         for &(tr, digest) in self.read_supers.iter() {
-            reads.push(field_alias_super_read(tr, digest));
+            with alloc = reads.get().1 { reads.push(field_alias_super_read(tr, digest)) };
         }
     }
 
@@ -5792,7 +5792,7 @@ impl<'a> FieldAliasGuard<'a> {
         owner: tc::ItemKey,
         body_tys: tc::PTys<'_>,
         adt: tc::ItemKey,
-        out: &mut AVec<'a, u32>,
+        out: &mut Covariant<'a, Vec<u32>>,
     ) -> Option<(u32, u32)> {
         if self.owner_projs.is_none() {
             let mut projs = Covariant::new(Vec::new(), self.alloc);
@@ -5956,7 +5956,7 @@ impl<'a> FieldAliasGuard<'a> {
                 }
             }
             if !safe {
-                out.push(fe.field_idx);
+                with alloc = out.get().1 { out.push(fe.field_idx) };
             }
         }
         let added = out.len() - start;

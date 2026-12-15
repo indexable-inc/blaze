@@ -125,8 +125,8 @@ static CFG_OUT_INIT: extern \"C\" fn() = f;\n";
     );
 
     // Round-trip through `native_links::write_table` / `open_table` (TABLE_FORM 2).
-    let mut table_bytes = blaze_own::AVec::new_in(alloc);
-    crate::native_links::write_table(&links, &mut table_bytes).expect("write_table");
+    let mut table_bytes = crate::guarded::Covariant::new(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc { crate::native_links::write_table(&links, &mut table_bytes) }.expect("write_table");
     let opened = match crate::native_links::open_table(table_bytes.as_slice(), alloc).expect("open_table") {
         crate::native_links::Table::Links(opened) => opened,
         crate::native_links::Table::Refused(msg) => panic!("unexpected refusal: {msg}"),

@@ -25,7 +25,8 @@ use blaze_ladder::front2::reads::FactKind;
 use blaze_ladder::front2::shared_keys::{ByPlace, Look, Relative, SharedReads, SharedRecords, UnitBase, atom_digest, cfg_reads, relative_reads, shared_key};
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::seam::FrontEnd;
-use blaze_own::{AVec, Alloc};
+use blaze_ladder::Covariant;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::resolve::{Names, aligned};
 use blaze_scope::tests_record::{ShouldPanic, TestsRecord, encode};
 use blaze_surface::Edition;
@@ -253,18 +254,18 @@ fn check_items(names: &Names<'_>, cfg: &[(&str, Option<&str>)], sources: &[Sourc
     for name in ITEMS {
         let (body, lib) = bodies
             .iter()
-            .find_map(|(b, _)| match b {
-                BodyRef::Free(k) if names.item_text(*k).and_then(|t| t.name) == Some(name) => Some((*b, *k)),
-                _ => None,
+            .find_map(|(b, _)| {
+                let BodyRef::Free(k) = b else { return None };
+                (names.item_text(*k).and_then(|t| t.name) == Some(name)).then_some((*b, *k))
             })
             .unwrap_or_else(|| panic!("`{name}` is not listed"));
         let text = names.item_text(lib).expect("its text").text;
         let verdict = world.check(body, g);
         let facts = verdict.facts.as_ref().unwrap_or_else(|e| panic!("`{name}`'s read list: {e:?}"));
         let cfg_read = cfg_reads(text, Edition::E2024, cfg, g).unwrap_or_else(|e| panic!("`{name}`'s cfg reads: {e:?}"));
-        let mut kept = AVec::new_in(g);
+        let mut kept = Covariant::new(CapVec::new(), g);
         for c in cfg_read.iter().filter(|c| c.atom != test_atom) {
-            kept.push(*c);
+            with alloc = g { kept.push(*c); }
         }
         let reads = relative_reads(&base, cfg_read, &facts.rows, g);
         let planted = relative_reads(&base, kept, &facts.rows, g);
@@ -324,18 +325,18 @@ fn lib_and_test_units_share_what_reads_no_test() {
         for name in ITEMS {
             let (body, lib_key) = bodies
                 .iter()
-                .find_map(|(b, _)| match b {
-                    BodyRef::Free(k) if names.item_text(*k).and_then(|t| t.name) == Some(name) => Some((*b, *k)),
-                    _ => None,
+                .find_map(|(b, _)| {
+                    let BodyRef::Free(k) = b else { return None };
+                    (names.item_text(*k).and_then(|t| t.name) == Some(name)).then_some((*b, *k))
                 })
                 .unwrap_or_else(|| panic!("`{name}` is not listed"));
             let text = names.item_text(lib_key).expect("its text").text;
             let verdict = world.check(body, g);
             let facts = verdict.facts.as_ref().unwrap_or_else(|e| panic!("`{name}`'s read list: {e:?}"));
             let cfg_read = cfg_reads(text, Edition::E2024, cfg, g).unwrap_or_else(|e| panic!("`{name}`'s cfg reads: {e:?}"));
-            let mut kept = AVec::new_in(g);
+            let mut kept = Covariant::new(CapVec::new(), g);
             for c in cfg_read.iter().filter(|c| c.atom != test_atom) {
-                kept.push(*c);
+                with alloc = g { kept.push(*c); }
             }
             let reads = relative_reads(&base, cfg_read, &facts.rows, g);
             let planted_reads = relative_reads(&base, kept, &facts.rows, g);

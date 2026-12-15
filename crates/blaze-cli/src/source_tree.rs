@@ -1691,8 +1691,8 @@ mod tests {
     fn remote_github_pack_symlinks() {
         use blaze_git::ObjectKind;
         use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
-        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
-        use blaze_own::AVec;
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
+        use crate::guarded::Scratch;
 
         fn import(target: &str) -> Result<SourceTree, String> {
             let heap = test_heap();
@@ -1701,26 +1701,32 @@ mod tests {
             let formula = store.write_object(ObjectKind::Blob, b"formula bytes").expect("formula");
             let file_link = store.write_object(ObjectKind::Blob, b"../formula.rb").expect("file link");
             let dir_link = store.write_object(ObjectKind::Blob, target.as_bytes()).expect("directory link");
-            let mut scratch = AVec::new_in(alloc);
-            encode_tree(&[
-                TreeBuildEntry { mode: 0o120000, name: b"rg.rb", oid: file_link },
-            ], alloc, &mut scratch).expect("brew tree");
+            let mut scratch = with alloc = alloc { Scratch::new() };
+            with alloc = alloc {
+                encode_tree_into(&[
+                    TreeBuildEntry { mode: 0o120000, name: b"rg.rb", oid: file_link },
+                ], &mut scratch)
+            }.expect("brew tree");
             let brew = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store brew");
-            encode_tree(&[
-                TreeBuildEntry { mode: 0o040000, name: b"brew", oid: brew },
-                TreeBuildEntry { mode: 0o100755, name: b"formula.rb", oid: formula },
-            ], alloc, &mut scratch).expect("pkg tree");
+            with alloc = alloc {
+                encode_tree_into(&[
+                    TreeBuildEntry { mode: 0o040000, name: b"brew", oid: brew },
+                    TreeBuildEntry { mode: 0o100755, name: b"formula.rb", oid: formula },
+                ], &mut scratch)
+            }.expect("pkg tree");
             let pkg = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store pkg");
-            encode_tree(&[
-                TreeBuildEntry { mode: 0o120000, name: b"HomebrewFormula", oid: dir_link },
-                TreeBuildEntry { mode: 0o040000, name: b"pkg", oid: pkg },
-            ], alloc, &mut scratch).expect("root tree");
+            with alloc = alloc {
+                encode_tree_into(&[
+                    TreeBuildEntry { mode: 0o120000, name: b"HomebrewFormula", oid: dir_link },
+                    TreeBuildEntry { mode: 0o040000, name: b"pkg", oid: pkg },
+                ], &mut scratch)
+            }.expect("root tree");
             let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store root");
             let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1_700_000_000, tz: "+0000" };
-            encode_commit(root, &[], author, author, "remote links", &mut scratch);
+            with alloc = alloc { encode_commit_into(root, &[], author, author, "remote links", &mut scratch); }
             let commit = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
             let oids = [commit, root, pkg, brew, formula, file_link, dir_link];
-            let mut pack = AVec::new_in(alloc);
+            let mut pack = blaze_own::Vec::new_in(alloc);
             write_pack_from_store(&store, &oids, PackWriteOpts::FAST, alloc, &mut pack).expect("write pack");
             SourceTree::open_or_import_remote_pack(commit, pack.as_slice(), heap)
         }
@@ -1751,8 +1757,8 @@ mod tests {
     fn remote_github_pack_v2_serves_base_tree_with_zero_unpacked_files() {
         use blaze_git::ObjectKind;
         use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
-        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
-        use blaze_own::AVec;
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
+        use crate::guarded::Scratch;
 
         let heap = test_heap();
         let alloc = heap.alloc();
@@ -1774,22 +1780,26 @@ panic = "abort"
         let manifest = store.write_object(ObjectKind::Blob, manifest).expect("manifest blob");
         let lib = store.write_object(ObjectKind::Blob, lib).expect("lib blob");
         let helper = store.write_object(ObjectKind::Blob, helper).expect("helper blob");
-        let mut scratch = AVec::new_in(alloc);
-        encode_tree(&[
-            TreeBuildEntry { mode: 0o100644, name: b"lib.rs", oid: lib },
-            TreeBuildEntry { mode: 0o100644, name: b"helper.rs", oid: helper },
-        ], alloc, &mut scratch).expect("src tree");
+        let mut scratch = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            encode_tree_into(&[
+                TreeBuildEntry { mode: 0o100644, name: b"lib.rs", oid: lib },
+                TreeBuildEntry { mode: 0o100644, name: b"helper.rs", oid: helper },
+            ], &mut scratch)
+        }.expect("src tree");
         let src = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store src tree");
-        encode_tree(&[
-            TreeBuildEntry { mode: 0o100644, name: b"Cargo.toml", oid: manifest },
-            TreeBuildEntry { mode: 0o040000, name: b"src", oid: src },
-        ], alloc, &mut scratch).expect("root tree");
+        with alloc = alloc {
+            encode_tree_into(&[
+                TreeBuildEntry { mode: 0o100644, name: b"Cargo.toml", oid: manifest },
+                TreeBuildEntry { mode: 0o040000, name: b"src", oid: src },
+            ], &mut scratch)
+        }.expect("root tree");
         let root_oid = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store root tree");
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1_700_000_000, tz: "+0000" };
-        encode_commit(root_oid, &[], author, author, "remote commit", &mut scratch);
+        with alloc = alloc { encode_commit_into(root_oid, &[], author, author, "remote commit", &mut scratch); }
         let commit_oid = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("store commit");
         let oids = [commit_oid, root_oid, src, manifest, lib, helper];
-        let mut pack_bytes = AVec::new_in(alloc);
+        let mut pack_bytes = blaze_own::Vec::new_in(alloc);
         write_pack_from_store(&store, &oids, PackWriteOpts::FAST, alloc, &mut pack_bytes).expect("write pack");
         let tree = Arc::new(
             SourceTree::open_or_import_remote_pack(commit_oid, pack_bytes.as_slice(), heap)

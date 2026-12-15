@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use blaze_emit::{Isa, Os};
 use blaze_ids::Hasher;
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
-use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, Fixture as Grant, Make, Read};
+use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, EntryBuffer, Fixture as Grant, Make, Read};
 use blaze_ladder::code_records::reads::Verdict;
 use blaze_ladder::code_records::{Builder, MemoryStore, Settings, TierName};
 use blaze_ladder::crates::UserCrate;
@@ -50,7 +50,7 @@ use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::source::{NamesSource, Records};
 use blaze_ladder::run::make_one::{Maker, NamesRecords, walk_records};
 use blaze_ladder::run::{OverflowChecks, RunError};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::ItemKind;
 use blaze_toolchain::ToolchainId;
 use blaze_typeck::ItemKey;
@@ -149,9 +149,9 @@ struct Recording<M> {
 }
 
 impl<M: Make<Error = RunError, Grant = Grant>> Recording<M> {
-    fn keep(&mut self, grant: &Grant, what: What, tabled: ItemKey, name: &[u8], entry: &AVec<'_, u8>, start: usize) {
+    fn keep(&mut self, grant: &Grant, what: What, tabled: ItemKey, name: &[u8], entry: &[u8], start: usize) {
         self.grant = Some(*grant);
-        self.made.push(Made { what, tabled, name: name.to_vec(), bytes: entry.as_slice()[start..].to_vec() });
+        self.made.push(Made { what, tabled, name: name.to_vec(), bytes: entry[start..].to_vec() });
     }
 }
 
@@ -167,21 +167,21 @@ impl<M: Make<Error = RunError, Grant = Grant>> Make for Recording<M> {
         self.inner.set_checked_body_digest(digest);
     }
 
-    fn make(&mut self, grant: &Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make(&mut self, grant: &Grant, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         let start = entry.len();
         self.inner.make(grant, tabled, name, entry)?;
         self.keep(grant, What::Fn, tabled, name, entry, start);
         Ok(())
     }
 
-    fn make_static(&mut self, grant: &Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_static(&mut self, grant: &Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         let start = entry.len();
         self.inner.make_static(grant, item, entry)?;
         self.keep(grant, What::Static, item, &[], entry, start);
         Ok(())
     }
 
-    fn make_thread_local(&mut self, grant: &Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_thread_local(&mut self, grant: &Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         let start = entry.len();
         self.inner.make_thread_local(grant, item, entry)?;
         self.keep(grant, What::ThreadLocal, item, &[], entry, start);
@@ -410,7 +410,7 @@ fn fresh(p: &dyn Program) -> (Maker<'static>, NamesRecords<'static>) {
 
 /// `m` made again by `maker`: its bytes, or the refusal's words.
 fn make_again(maker: &mut Maker<'static>, grant: &Grant, m: &Made) -> Result<Vec<u8>, String> {
-    let mut entry: AVec<'_, u8> = blaze_own::Vec::new_in(alloc());
+    let mut entry = EntryBuffer::new(blaze_own::cap::Vec::new(), alloc());
     let made = match m.what {
         What::Fn => maker.make(grant, m.tabled, &m.name, &mut entry),
         What::Static => maker.make_static(grant, m.tabled, &mut entry),

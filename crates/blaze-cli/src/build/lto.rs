@@ -20,7 +20,7 @@ use blaze_ladder::run::make_one::export_lto::{
     extract_direct_calls, optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
-use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -1546,20 +1546,19 @@ pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     Ok(true)
 }
 
-/// Borrow-preserving wrapper for resolved export `BPG1` bytes (zero-copy pass-through when no
-/// stale remapping was needed, or re-encoded `BPG1` bytes when 2-tier stale matching remapped
-/// edited functions).
+/// Borrow the verified store bytes until a profile merge or stale remap supplies
+/// a new buffer from the BPG1 encoder.
 pub(super) enum ResolvedBpg1<'pgo, 'a> {
-    Original(AVec<'pgo, u8>),
-    Resolved(AVec<'a, u8>),
+    Original(&'pgo [u8]),
+    Encoded(Vec<u8, Alloc<'a>>),
 }
 
 impl ResolvedBpg1<'_, '_> {
     #[inline]
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            ResolvedBpg1::Original(bytes) => bytes.as_slice(),
-            ResolvedBpg1::Resolved(bytes) => bytes.as_slice(),
+            ResolvedBpg1::Original(bytes) => bytes,
+            ResolvedBpg1::Encoded(bytes) => bytes.as_slice(),
         }
     }
 }
@@ -1582,7 +1581,7 @@ pub(super) struct PreparedExportPgo<'pgo, 'a> {
 pub(super) fn prepare_export_pgo<'pgo, 'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     build_shape: blaze_ids::ContentId,
-    persisted_pgo: Option<AVec<'pgo, u8>>,
+    persisted_pgo: Option<ResolvedBpg1<'pgo, 'a>>,
     current_identities: &[blaze_lir::pgo::BodyIdentity],
     dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     alloc: Alloc<'a>,
@@ -1610,7 +1609,7 @@ pub(super) fn prepare_export_pgo<'pgo, 'a, D: blaze_core::Driver>(
                             heap,
                         )
                     })?;
-                Some(ResolvedBpg1::Original(raw_bytes))
+                Some(raw_bytes)
             } else {
                 let (resolved_bytes, stats) = crate::pgo_store::resolve_bpg1_with_stale(
                     raw_bytes.as_slice(),
@@ -1626,9 +1625,9 @@ pub(super) fn prepare_export_pgo<'pgo, 'a, D: blaze_core::Driver>(
                 })?;
                 stale_stats = stats;
                 if stats.total_stale_hits() > 0 {
-                    Some(ResolvedBpg1::Resolved(resolved_bytes))
+                    Some(ResolvedBpg1::Encoded(resolved_bytes))
                 } else {
-                    Some(ResolvedBpg1::Original(raw_bytes))
+                    Some(raw_bytes)
                 }
             }
         }
@@ -1643,7 +1642,7 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) lto_times: ExportLtoTimes,
     pub(super) lto_bodies: usize,
     pub(super) lto_inlined: usize,
-    pub(super) lto_hot_symbols: AVec<'static, CodeSymbol>,
+    pub(super) lto_hot_symbols: blaze_ladder::Covariant<'static, blaze_own::cap::Vec<CodeSymbol>>,
     pub(super) lto_profile_digest: [u8; 32],
     pub(super) lto_touched_keys: blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>,
     pub(super) lto_touched_toolchain_any: bool,
@@ -1754,7 +1753,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     codes: &mut HomeCodeStore<'_, D>,
     row_lir_keys: crate::guarded::Scratch<'static, Option<[u8; 32]>>,
-    persisted_pgo: Option<AVec<'_, u8>>,
+    persisted_pgo: Option<ResolvedBpg1<'_, 'static>>,
     mut pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
     mut pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
@@ -1894,9 +1893,9 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Workspace),
             |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain),
             |row| matches!(row_sources_slice.get(row), Some(Some(DirectCallSource::LirStub(_)))),
-            |row, node_by_sym, out| match row_sources_slice.get(row).and_then(Option::as_ref) {
+            |row, node_by_sym, out, scratch| match row_sources_slice.get(row).and_then(Option::as_ref) {
                 Some(DirectCallSource::Record(rec_bytes)) => {
-                    extract_direct_calls(rec_bytes, arch, node_by_sym, out);
+                    with alloc = scratch { extract_direct_calls(rec_bytes, arch, node_by_sym, out); }
                 }
                 Some(DirectCallSource::LirStub(view)) => {
                     out.clear();
@@ -1904,7 +1903,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                         if let Some(&node_idx) = node_by_sym.get(&sym)
                             && let Ok(node_u32) = u32::try_from(node_idx)
                         {
-                            out.push(node_u32);
+                            with alloc = scratch { out.push(node_u32); }
                         }
                     });
                 }
@@ -2371,7 +2370,7 @@ mod tests {
                     assert!(cache.sync_reader().is_some());
                     let mut builder = NoFallbackLirBuilder { walk: &walk, bound_routines: empty_bound() };
                     let out = optimize_export_all_par_with_calls(
-                        &walk, &rows, |_| true, |_| false, |_| true, |_, _, calls| calls.clear(),
+                        &walk, &rows, |_| true, |_| false, |_| true, |_, _, calls, _| calls.clear(),
                         &mut builder, opts, shared, heap.alloc(), &runner, &cache,
                     ).expect("optimize LIR-only leaves");
                     assert!(cache.take_error().is_none());
@@ -2559,11 +2558,28 @@ mod tests {
                 cfg_shape_digest: shape_bar,
             },
         ];
+        // An unchanged store profile must remain a borrow all the way to ThinLTO.
+        {
+            let mut rooted = with alloc = alloc { crate::guarded::Scratch::new() };
+            let Ok(prepared) = prepare_export_pgo(
+                &lent,
+                shape,
+                Some(ResolvedBpg1::Original(bpg1_bytes.as_slice())),
+                &[],
+                &mut rooted,
+                alloc,
+                heap,
+            ) else {
+                panic!("prepare borrowed export pgo");
+            };
+            let unchanged = prepared.bpg1.as_ref().expect("borrowed BPG1").as_slice();
+            assert!(core::ptr::eq(unchanged, bpg1_bytes.as_slice()));
+        }
         let mut rooted = with alloc = alloc { crate::guarded::Scratch::new() };
         let Ok(prepared) = prepare_export_pgo(
             &lent,
             shape,
-            Some(bpg1_bytes),
+            Some(ResolvedBpg1::Encoded(bpg1_bytes)),
             &current_ids,
             &mut rooted,
             alloc,
@@ -2582,8 +2598,7 @@ mod tests {
         assert_eq!(resolved_table.body_weight(bar_exact), 250, "exact bar stays 100%");
 
         // Corrupt BPG1 must fail loudly.
-        let mut bad_bpg1 = Vec::new_in(alloc);
-        bad_bpg1.extend_from_slice(b"NOPE_CORRUPT");
+        let bad_bpg1 = ResolvedBpg1::Original(b"NOPE_CORRUPT");
         let Err(error) =
             prepare_export_pgo(&lent, shape, Some(bad_bpg1), &current_ids, &mut rooted, alloc, heap)
         else {

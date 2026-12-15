@@ -885,10 +885,9 @@ pub fn local_semi_err() -> u8 {
 #[test]
 fn call_site_ctx_hygiene_for_macro_generated_derive_attr_fn_like_and_body_calls() {
     use blaze_expand::{
-        HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads,
+        HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced,
         TokenOrigin, Transparency, lex,
     };
-    use blaze_own::AVec;
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
     const PROC_CRATE: &str = "#![no_core]
@@ -1042,21 +1041,19 @@ dep::make_body_macro_fn!();
             };
             let emit_with_host_ref = |src: &str, host_idx: u32, ref_transparency: Transparency| -> Result<Produced<'b>, HostError> {
                 let tokens = lex(src, blaze_expand::Edition::E2021, alloc).map_err(|_| refused)?;
-                let mut origins = AVec::new_in(alloc);
-                let mut host_seen = 0u32;
-                for i in 0..tokens.len() {
-                    if tokens.text_at(i) == "host" {
-                        host_seen += 1;
-                        if host_seen == 1 {
-                            origins.push(TokenOrigin::Input(host_idx));
+                let mut produced = crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent);
+                let mut host_seen = false;
+                for i in 0..produced.tokens.len() {
+                    if produced.tokens.text_at(i) == "host" {
+                        produced.origins[i] = if host_seen {
+                            TokenOrigin::Made(ref_transparency)
                         } else {
-                            origins.push(TokenOrigin::Made(ref_transparency));
-                        }
-                    } else {
-                        origins.push(TokenOrigin::Made(Transparency::Transparent));
+                            host_seen = true;
+                            TokenOrigin::Input(host_idx)
+                        };
                     }
                 }
-                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+                Ok(produced)
             };
             match (call.kind, def.proc_name()) {
                 (ProcKind::Derive, Some(name @ ("SnafuCallSite" | "SnafuDefSite" | "SnafuMixedSite"))) => {
@@ -1107,15 +1104,11 @@ dep::make_body_macro_fn!();
                 }
                 (ProcKind::FnLike, Some("body_read_call_site")) => {
                     let tokens = lex("host", blaze_expand::Edition::E2021, alloc).map_err(|_| refused)?;
-                    let mut origins = AVec::new_in(alloc);
-                    origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-                    Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+                    Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
                 }
                 (ProcKind::FnLike, Some("body_read_def_site")) => {
                     let tokens = lex("host", blaze_expand::Edition::E2021, alloc).map_err(|_| refused)?;
-                    let mut origins = AVec::new_in(alloc);
-                    origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Opaque)));
-                    Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+                    Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Opaque))
                 }
                 _ => Err(refused),
             }
@@ -1168,9 +1161,7 @@ dep::make_body_macro_fn!();
     let bump = blaze_own::testing::bump();
     let test_alloc = blaze_own::testing::heap().alloc();
     let crate_names: &'static [&'static str] = &["app", "dep", "procs"];
-    let mut keys_vec = blaze_own::Vec::new_in(bump);
-    keys_vec.extend(crates.iter().map(|c| c.key));
-    let keys: &'static [CrateItemKey] = keys_vec.into_bump_slice();
+    let keys: &'static [CrateItemKey] = bump.alloc_slice_copy(&crates.map(|c| c.key));
     static WORLD: ProcWorld = ProcWorld;
     let body_sources: &'static dyn blaze_ladder::front2::body_host::BodySources =
         bump.alloc_val(blaze_ladder::front2::body_host::Sourced(&WORLD));
@@ -1197,7 +1188,7 @@ dep::make_body_macro_fn!();
         ("body_call_neg_def", Asked::Free(fn_key("body_call_neg_def")), "OpaqueWithoutModule"),
     ];
 
-    let mut failed = blaze_own::Vec::new_in(test_alloc);
+    let mut failed = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), test_alloc);
     let sources = [SourceFile { path: "src/main.rs", text: APP }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     {
@@ -1208,7 +1199,7 @@ dep::make_body_macro_fn!();
         for &(name, f) in &positive_fns {
             let got = checked(&names, prepared, &mut front.keys, &front.index, &mut store, f);
             if got != "clean" {
-                failed.push(format!("{name} (names): {got}"));
+                with alloc = test_alloc { failed.push(format!("{name} (names): {got}")); }
             }
         }
         for &(name, f, expect) in &negative_fns {
@@ -1225,7 +1216,7 @@ dep::make_body_macro_fn!();
     for &(name, f) in &positive_fns {
         let got = checked(records, prepared, &mut front.keys, &front.index, &mut store, f);
         if got != "clean" {
-            failed.push(format!("{name} (records): {got}"));
+            with alloc = test_alloc { failed.push(format!("{name} (records): {got}")); }
         }
     }
     for &(name, f, expect) in &negative_fns {
@@ -1337,9 +1328,7 @@ varint_same_arm!(i32, bad_int32);
     }];
     let bump = blaze_own::testing::bump();
     let crate_names: &'static [&'static str] = &["varint_app"];
-    let mut keys_vec = blaze_own::Vec::new_in(bump);
-    keys_vec.extend(crates.iter().map(|c| c.key));
-    let keys: &'static [CrateItemKey] = keys_vec.into_bump_slice();
+    let keys: &'static [CrateItemKey] = bump.alloc_slice_copy(&crates.map(|c| c.key));
     let names = resolve_crates(&crates, Sysroot::default(), &VarintFiles, &Serial, bump)
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     assert!(names.notes(0).is_empty(), "varint_app scope notes must be empty: {:?}", names.notes(0));

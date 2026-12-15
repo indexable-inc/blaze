@@ -19,10 +19,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use blaze_ladder::Covariant;
 use blaze_launch::wire::run::{BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig};
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
-use blaze_own::{AString, AVec, Alloc, DropWith, Heap, LinearGuard, Vec as OwnVec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
 use blaze_sys::Timespec;
 use blaze_sys::fs_watch::{
     ChangedToken, DebounceOpts, FsWatcher, MAX_WATCHED_FDS, WatchDebouncer, WatchError,
@@ -122,7 +124,7 @@ struct PendingTxn {
 pub(crate) struct ParsedFnSnapshot {
     /// Item identity includes its enclosing module/trait/impl and duplicate disambiguator.
     pub(crate) key: [u8; 32],
-    pub(crate) name: std::string::String,
+    pub(crate) name: Covariant<'static, String>,
     pub(crate) sig_hash: FnSigHash,
     pub(crate) body_hash: [u8; 32],
 }
@@ -132,7 +134,7 @@ pub(crate) fn inspect_source_functions(
     path: &Path,
     src: &str,
     alloc: Alloc<'static>,
-) -> Result<AVec<'static, ParsedFnSnapshot>, HotReloadError> {
+) -> Result<Covariant<'static, Vec<ParsedFnSnapshot>>, HotReloadError> {
     let file = LinearGuard::new(
         blaze_zir::outline_auto_extensions(src, Edition::Edition2024, Bodies::Parsed, alloc)
             .map_err(|why| {
@@ -157,7 +159,7 @@ pub(crate) fn inspect_source_functions(
         });
     }
 
-    let mut out = OwnVec::new_in(alloc);
+    let mut out = Covariant::new(Vec::new(), alloc);
     for i in 0..file.item_count() {
         if file.item_kind[i] != ItemKind::Fn as u8 {
             continue;
@@ -166,12 +168,14 @@ pub(crate) fn inspect_source_functions(
         if name.is_empty() {
             continue;
         }
-        out.push(ParsedFnSnapshot {
-            key: view.item_identity_key(i).0,
-            name: name.to_owned(),
-            sig_hash: FnSigHash(view.item_sig_hash[i]),
-            body_hash: view.item_body_hash[i],
-        });
+        with alloc = alloc {
+            out.push(ParsedFnSnapshot {
+                key: view.item_identity_key(i).0,
+                name: Covariant::new(String::from_str(name), alloc),
+                sig_hash: FnSigHash(view.item_sig_hash[i]),
+                body_hash: view.item_body_hash[i],
+            });
+        }
     }
     Ok(out)
 }
@@ -192,7 +196,7 @@ pub(crate) struct LiveReloadSession {
     generation: u64,
     slot_state: HashMap<[u8; 32], LiveSlotMeta>,
     pending_txns: HashMap<u64, PendingTxn>,
-    source_snapshots: BTreeMap<PathBuf, AVec<'static, ParsedFnSnapshot>>,
+    source_snapshots: BTreeMap<PathBuf, Covariant<'static, Vec<ParsedFnSnapshot>>>,
     retry_paths: BTreeSet<PathBuf>,
     watch_lost: bool,
 }
@@ -309,10 +313,10 @@ impl LiveReloadSession {
                 }
                 self.watch_single_path(&file)?;
                 let alloc = self.heap.alloc();
-                if let Some(text) = read_source(&file, alloc)? {
+                if let Some(text) = read_source(&file)? {
                     self.index_source(&file, Some(text.as_str()))?;
                     let fns = inspect_source_functions(&file, text.as_str(), alloc)
-                        .unwrap_or_else(|_| OwnVec::new_in(alloc));
+                        .unwrap_or_else(|_| Covariant::new(Vec::new(), alloc));
                     self.source_snapshots.insert(file, fns);
                 }
             }
@@ -445,9 +449,7 @@ impl LiveReloadSession {
                     if let Ok(rd) = fs::read_dir(p) {
                         for entry in rd.flatten() {
                             let fp = entry.path();
-                            if fp.extension().and_then(|e| e.to_str()) == Some("rs")
-                                && !paths.contains(&fp)
-                            {
+                            if fp.extension().and_then(|e| e.to_str()) == Some("rs") {
                                 paths.push(fp);
                             }
                         }
@@ -510,7 +512,7 @@ impl LiveReloadSession {
     pub(crate) fn inspect_batch_changes(
         &mut self,
         batch: &ReloadBatch,
-    ) -> Result<AVec<'static, (PathBuf, AString<'static>, bool)>, HotReloadError> {
+    ) -> Result<Scratch<'static, (PathBuf, Covariant<'static, String>, bool)>, HotReloadError> {
         if batch.overflowed || self.watch_lost {
             self.watch_lost = true;
             #[cfg(test)]
@@ -521,7 +523,7 @@ impl LiveReloadSession {
                 what: "source watch events were lost",
             });
         }
-        let mut changed_fns = OwnVec::new_in(self.heap.alloc());
+        let mut changed_fns = with alloc = self.heap.alloc() { Scratch::new() };
         let mut first_error = None;
         let paths: BTreeSet<_> = self.retry_paths.iter().chain(&batch.paths).cloned().collect();
         let mut snapshots = std::vec::Vec::with_capacity(paths.len());
@@ -563,10 +565,10 @@ impl LiveReloadSession {
     fn inspect_changed_path(
         &mut self,
         path: &Path,
-        changed_fns: &mut AVec<'static, (PathBuf, AString<'static>, bool)>,
-    ) -> Result<Option<AVec<'static, ParsedFnSnapshot>>, HotReloadError> {
+        changed_fns: &mut Vec<(PathBuf, Covariant<'static, String>, bool)>,
+    ) -> Result<Option<Covariant<'static, Vec<ParsedFnSnapshot>>>, HotReloadError> {
         let alloc = self.heap.alloc();
-        let text = read_source(path, alloc)?;
+        let text = read_source(path)?;
         if text.is_some() {
             // Directory notifications can introduce a file without a dedicated
             // watch. Watch it before parsing so the next save can repair errors.
@@ -575,35 +577,36 @@ impl LiveReloadSession {
             self.watcher.unwatch(token);
             self.watched_paths.remove(&token);
         }
-        let text = text.as_ref().map(AString::as_str);
+        let text = text.as_deref();
         let current = text.map(|text| inspect_source_functions(path, text, alloc)).transpose()?;
         self.index_source(path, text)?;
         let prev = self.source_snapshots.get(path);
         let mut previous: HashMap<_, _> = prev.into_iter().flatten().map(|old| (old.key, old)).collect();
         for cur in current.iter().flatten() {
-            match previous.remove(&cur.key) {
+            let signature_changed = match previous.remove(&cur.key) {
                 Some(old) => match blaze_zir::fingerprint::classify_item_cutoff(
                     ItemSigHash(old.sig_hash.0),
                     ItemBodyHash(old.body_hash),
                     ItemSigHash(cur.sig_hash.0),
                     ItemBodyHash(cur.body_hash),
                 ) {
-                    ItemCutoff::Unchanged => {}
-                    ItemCutoff::BodyOnly => {
-                        changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), false));
-                    }
+                    ItemCutoff::Unchanged => continue,
+                    ItemCutoff::BodyOnly => false,
                     // Includes exported-body edits (`#[inline]`, `const fn`, generic fns) because
                     // live callers may have already inlined or monomorphized the old body.
-                    ItemCutoff::SignatureChanged | ItemCutoff::Added | ItemCutoff::Removed => {
-                        changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), true));
-                    }
+                    ItemCutoff::SignatureChanged | ItemCutoff::Added | ItemCutoff::Removed => true,
                 },
-                None => changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), false)),
+                None => false,
+            };
+            with alloc = alloc {
+                changed_fns.push((path.to_path_buf(), cur.name.clone(), signature_changed));
             }
         }
         for old in prev.into_iter().flatten().filter(|old| previous.contains_key(&old.key)) {
             // Removing a published function cannot be applied as a body-only patch.
-            changed_fns.push((path.to_path_buf(), AString::from_str_in(&old.name, alloc), true));
+            with alloc = alloc {
+                changed_fns.push((path.to_path_buf(), old.name.clone(), true));
+            }
         }
         Ok(current)
     }
@@ -748,9 +751,9 @@ impl LiveReloadSession {
     }
 }
 
-fn read_source<'a>(path: &Path, alloc: Alloc<'a>) -> Result<Option<AString<'a>>, HotReloadError> {
+fn read_source(path: &Path) -> Result<Option<std::string::String>, HotReloadError> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(AString::from_str_in(&text, alloc))),
+        Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(HotReloadError::Io { path: path.to_path_buf(), why: err.kind() }),
     }

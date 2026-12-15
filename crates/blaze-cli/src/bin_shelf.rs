@@ -11,7 +11,9 @@ use std::vec::Vec;
 
 use blaze_data::{Int, Map, Value};
 use blaze_own::Alloc;
+#[cfg(all(test, unix))]
 use blaze_own::cap::String as CapString;
+#[cfg(all(test, unix))]
 use crate::guarded::{Guarded, guard};
 use blaze_paths::home::names::{BINS, BIN, BINS_CURRENT, BINS_PREVIOUS, BINS_GENERATIONS, BINS_META};
 use blaze_paths::{BLAZE_BIN, LAUNCHER_BIN, FACT_SHIM_BIN};
@@ -753,7 +755,8 @@ fn gc_generations(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: 
 ///    and pins to that immutable CAS path so upgrading `blaze` never breaks older `--jit` binaries.
 /// 3. Falls back cleanly to the canonical absolute path (or `blaze_exe` unchanged if not on disk,
 ///    such as in simulated unit tests).
-pub(crate) fn resolve_canonical_blaze<'a>(
+#[cfg(all(test, unix))]
+fn resolve_canonical_blaze<'a>(
     blaze_exe: &str,
     home_root: crate::store::HomeRoot<'_>,
     alloc: Alloc<'a>,

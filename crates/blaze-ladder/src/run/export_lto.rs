@@ -2269,7 +2269,6 @@ mod tests {
         builder::{Param, Variadic},
         func::RefKind,
     };
-    use blaze_own::AVec;
     use blaze_tier::{CallClobbers, Os as TierOs};
     use crate::code_records::{InstanceNames, emit_code_record_for_machine_with_abi};
 
@@ -2294,8 +2293,9 @@ mod tests {
         c_names: &[&str],
         alloc: Alloc<'static>,
     ) -> BuiltLir<Alloc<'static>> {
-        let mut funcs: AVec<'static, BuiltCallee> = Vec::with_capacity_in(c_names.len(), alloc);
-        let mut c_text: AVec<'static, u8> = Vec::new_in(alloc);
+        // BuiltLir<A> shares A across the LIR function and all its movable reference tables.
+        let mut funcs = Vec::with_capacity_in(c_names.len(), alloc);
+        let mut c_text = Vec::new_in(alloc);
         for &name in c_names {
             let start = u32::try_from(c_text.len()).expect("c_text fits u32");
             let len = u32::try_from(name.len()).expect("c_name fits u32");

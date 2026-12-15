@@ -26,7 +26,8 @@
 
 use blaze_expand::{CfgAttrError, CfgPredicateError, Delim, TokenKind};
 use blaze_zir::body::{Cfg, CfgAnswer};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_surface::{AttrKind, Edition, ItemDetail, Range};
 
 /// What a foreign item of a block is.
@@ -133,7 +134,7 @@ fn slice(text: &str, r: Range) -> Result<&str, Refused> {
 /// (`link_name`, as the pinned library's `core::arch` writes it) stay in the declaration's
 /// text for its signature's lowering, which applies them under the same cfg
 /// (`blaze_zir::body::lower_signature`).
-pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<(&'t str, AVec<'a, Declared<'t>>), Refused> {
+pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<(&'t str, Covariant<'a, Vec<Declared<'t>>>), Refused> {
     let outline = blaze_zir::file_items::outline_item(block, edition, alloc);
     if !outline.errors().is_empty() {
         return Err(Refused::Syntax);
@@ -153,11 +154,11 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
     for a in outline.attrs(item) {
         if !a.inner && matches!(a.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
             if !attr_keeps(slice(block_text, a.range)?, a.kind, edition, cfg, alloc)? {
-                return Ok((abi, AVec::new_in(alloc)));
+                return Ok((abi, Covariant::new(Vec::new(), alloc)));
             }
         }
     }
-    let mut out = AVec::new_in(alloc);
+    let mut out = Covariant::new(Vec::new(), alloc);
     for (_, child) in outline.children(Some(at)) {
         // A form the reading refuses is refused only when the cfg keeps it ([cfg.attr.effect]:
         // a removed form is not there to refuse).
@@ -196,7 +197,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
         let safe = quals.split_whitespace().any(|w| w == "safe");
         let name = slice(text, name)?;
         let name = name.strip_prefix("r#").unwrap_or(name);
-        out.push(Declared { kind, name, text, at: child.range, safe, wasm_import });
+        with alloc = alloc { out.push(Declared { kind, name, text, at: child.range, safe, wasm_import }) };
     }
     Ok((abi, out))
 }

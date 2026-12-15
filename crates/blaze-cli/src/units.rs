@@ -21,6 +21,7 @@ use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 
 use crate::CliError;
+use crate::guarded::Scratch;
 use crate::sweep::{self, Rows, Stamps};
 use crate::work::{Did, Made, parts_out};
 
@@ -327,24 +328,24 @@ impl<'a> WorkspaceUnits<'a> {
     const MAGIC: [u8; 4] = *b"BWU1";
     const ROW: usize = 68;
 
-    fn pack<'b>(members: &[(Name, Made<'_>)], source: ContentId, alloc: Alloc<'b>) -> Result<blaze_own::AVec<'b, u8>, CliError> {
+    fn pack<'b>(members: &[(Name, Made<'_>)], source: ContentId) -> Result<Scratch<'b, u8>, CliError> using alloc: Alloc<'b> {
         let overflow = || CliError::Text { what: "the packed workspace units exceed the record's size limit" };
         let count = u32::try_from(members.len()).map_err(|_| overflow())?;
         let directory_end = Self::directory_end(count as usize).ok_or_else(overflow)?;
-        let mut order = Vec::with_capacity_in(members.len(), alloc);
-        order.extend(members.iter());
+        let mut order = Scratch::with_capacity(members.len());
+        order.extend_from_iter(members.iter());
         order.sort_unstable_by_key(|(name, _)| *name);
         if order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(CliError::Text { what: "the packed workspace units list a member manifest twice" });
         }
-        let mut bytes = Vec::with_capacity_in(directory_end, alloc);
+        let mut bytes = Scratch::with_capacity(directory_end);
         bytes.extend_from_slice(&Self::MAGIC);
         bytes.extend_from_slice(&count.to_le_bytes());
         bytes.resize(directory_end, 0);
-        let mut findings = Vec::new_in(alloc);
-        for (i, (name, made)) in order.into_iter().enumerate() {
+        let mut findings = Scratch::new();
+        for (i, (name, made)) in order.iter().copied().enumerate() {
             findings.clear();
-            findings.extend(made.findings.iter().map(|&(rule, start, end, at, to)| blaze_drive::Finding { rule, start, end, message: &made.messages[at..to] }));
+            findings.extend_from_iter(made.findings.iter().map(|&(rule, start, end, at, to)| blaze_drive::Finding { rule, start, end, message: &made.messages[at..to] }));
             let listed = blaze_drive::record::Listed { parts: &made.parts, paths: &[], findings: &findings };
             let record = blaze_drive::record::write_listed(*name, source, made.out, &made.reads, &listed, made.payload_bytes()?, alloc);
             bytes.extend_from_slice(&record);
@@ -2168,7 +2169,7 @@ pub(crate) fn copy_units<'f>(laid: &Laid<'_>, made: &Made<'_>, source: ContentId
         Ok(mut held) => {
             if made.name == laid.root.name {
                 let erased = blaze_own::Erased::new(frame);
-                let bytes = WorkspaceUnits::pack(&laid.members, source, erased.handle())?;
+                let bytes = with alloc = erased.handle() { WorkspaceUnits::pack(&laid.members, source) }?;
                 held.payload.extend_from_slice(&bytes);
             }
             Did::Done(held)
@@ -2216,7 +2217,7 @@ mod tests {
             member.out = parts_out(&member.parts);
             members.push((name, member));
         }
-        let bytes = WorkspaceUnits::pack(&members, source, alloc).expect("packed units");
+        let bytes = with alloc = alloc { WorkspaceUnits::pack(&members, source) }.expect("packed units");
         let packed = WorkspaceUnits::open(&bytes).expect("whole workspace units");
         assert_eq!(packed.len(), members.len());
         for (name, made) in members.iter() {
@@ -2231,7 +2232,7 @@ mod tests {
         }
         members[0].1.parts[0].locate = Locate::File { edition: 4 };
         members[0].1.out = parts_out(&members[0].1.parts);
-        let edited = WorkspaceUnits::pack(&members, source, alloc).expect("packed edit");
+        let edited = with alloc = alloc { WorkspaceUnits::pack(&members, source) }.expect("packed edit");
         let edited = WorkspaceUnits::open(&edited).expect("whole edited units");
         let unchanged = packed.index(members[1].0).expect("unchanged member");
         let changed = packed.index(members[0].0).expect("changed member");
@@ -2436,6 +2437,22 @@ mod tests {
         .expect("the fix is valid native-input metadata");
         assert_eq!(inputs.inputs.len(), 1);
         assert!(!inputs.inputs[0].grants.is_empty());
+    }
+
+    /// Keep paths alive after the simulated checkout and its frame have been dropped.
+    fn macro_file_dirs<'a>(
+        rows: &Rows<'_>,
+        alloc: Alloc<'a>,
+    ) -> impl core::ops::Deref<Target = blaze_own::cap::Vec<blaze_own::cap::String>> + use<'a> {
+        use blaze_own::cap::{String, Vec};
+
+        let mut dirs = blaze_own::LinearGuard::new(Vec::<String>::new(), move |dirs| dirs.drop_with_alloc_elems(alloc));
+        with alloc = alloc {
+            for leaf in rows.of(sweep::LeafKind::MacroFiles).filter(|leaf| !leaf.absent()) {
+                dirs.push(String::from_str(rows.path(leaf)));
+            }
+        }
+        dirs
     }
 
     /// The `Units` parts of the member whose manifest is at `path`.
@@ -2698,7 +2715,7 @@ mod tests {
             let manifest = format!("{dir}/Cargo.toml");
             let mut laid = lay_with_manifest(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, id, heap, frame, alloc, Some(&manifest)).expect("layout");
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
-            let packed = WorkspaceUnits::pack(&laid.members, source, alloc).expect("pack members");
+            let packed = with alloc = alloc { WorkspaceUnits::pack(&laid.members, source) }.expect("pack members");
             let members = WorkspaceUnits::open(&packed).expect("BWU1");
             let member_out = members.out(members.index(Name::manifest(format!("{dir}/app/Cargo.toml").as_bytes())).expect("app"));
             let lock = laid.lock.as_ref().expect("lock");
@@ -3203,8 +3220,8 @@ version = \"0.1.0\"
         assert_eq!(row.args, 2);
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut headline = blaze_own::AString::new_in(alloc);
-        let mut label = blaze_own::AString::new_in(alloc);
+        let mut headline = blaze_own::String::new_in(alloc);
+        let mut label = blaze_own::String::new_in(alloc);
         let name = say(Area::Cli, STD_NOT_BSTD, &["legacy", "2024"], &mut headline, &mut label).expect("wording renders with 2 args");
         assert_eq!(name, "std-not-bstd");
         assert!(headline.as_str().contains("`legacy`"), "headline: {}", headline.as_str());
@@ -3355,8 +3372,8 @@ version = \"0.1.0\"
             assert_eq!(row.args, 2);
 
             let alloc = blaze_own::testing::heap().alloc();
-            let mut headline = blaze_own::AString::new_in(alloc);
-            let mut label = blaze_own::AString::new_in(alloc);
+            let mut headline = blaze_own::String::new_in(alloc);
+            let mut label = blaze_own::String::new_in(alloc);
             let name = say(Area::Cli, rule, &["app", "serde"], &mut headline, &mut label).expect("wording renders with 2 args");
             assert_eq!(name, "external-crate-dep");
             assert!(headline.as_str().contains("`app`"), "headline: {}", headline.as_str());
@@ -3566,10 +3583,7 @@ version = \"0.29.0\"
             // Post-graph rows must NOT change `units_source` even if recomputed over `rows`.
             let units_source_after = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             assert_eq!(units_source, units_source_after, "POST_GRAPH_MACRO rows must stay excluded from units_source");
-            let mut macro_dirs = blaze_own::Vec::new_in(heap.alloc());
-            for leaf in rows.of(sweep::LeafKind::MacroFiles).filter(|leaf| !leaf.absent()) {
-                macro_dirs.push(blaze_own::AString::from_str_in(rows.path(leaf), heap.alloc()));
-            }
+            let macro_dirs = macro_file_dirs(&rows, heap.alloc());
             let place = crate::macros::Place { home_root: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
             let locked = blaze_proc_macro::module::LockedPackages::of(lock);
             let empty_git = Default::default();
@@ -3598,6 +3612,7 @@ version = \"0.29.0\"
             (units_source, (sqlx_digest, sqlx_part, sqlx_key), (rasn_digest, rasn_part, rasn_key), macro_dirs)
         };
         let (u_a, (sd_a, sp_a, sk_a), (rd_a, rp_a, rk_a), macro_dirs) = run_once("pub fn v1() {}", "pub fn rt_v1() {}");
+        let macro_dirs = macro_dirs.as_slice();
         let mut unique = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         for d in macro_dirs.iter() {
             unique.push(d.as_str());
@@ -3764,10 +3779,7 @@ unibind-test-support = { path = \"../unibind-test-support\" }
             let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid");
             assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
-            let mut macro_dirs = blaze_own::Vec::new_in(heap.alloc());
-            for leaf in rows.of(sweep::LeafKind::MacroFiles).filter(|leaf| !leaf.absent()) {
-                macro_dirs.push(blaze_own::AString::from_str_in(rows.path(leaf), heap.alloc()));
-            }
+            let macro_dirs = macro_file_dirs(&rows, heap.alloc());
             let lock = laid.lock.as_ref().expect("members lock").lock;
             let parts = laid.parts.as_ref().expect("parts");
             let place = crate::macros::Place { home_root: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
@@ -3803,6 +3815,7 @@ unibind-test-support = { path = \"../unibind-test-support\" }
             (source, macro_dirs, key)
         };
         let (src_a, macro_dirs, key_a) = run_once("pub fn s1() {}");
+        let macro_dirs = macro_dirs.as_slice();
         let mut unique = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         for d in macro_dirs.iter() {
             unique.push(d.as_str());

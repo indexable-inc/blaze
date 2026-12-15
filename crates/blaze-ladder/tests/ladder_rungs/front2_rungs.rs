@@ -124,7 +124,8 @@ fn every_x_rung_runs_right() {
         fs::write(&path, format!("FRONT2 X RUNGS: started, {} rungs, {secs} s each at most\n", all.len()))
             .expect("starting FRONT2_RUNGS_OUT");
     }
-    let mut wrong = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let a = blaze_own::testing::heap().alloc();
+    let mut wrong = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
     let mut counts = x::Counts::default();
     for rung in &all {
         let (word, rest) = run_child(rung, deadline);
@@ -132,7 +133,9 @@ fn every_x_rung_runs_right() {
         println!("{line}");
         append_out(&line);
         if word == "WRONG" {
-            wrong.push(line.clone());
+            with alloc = a {
+                wrong.push(line);
+            }
         }
         counts.add(&word);
     }

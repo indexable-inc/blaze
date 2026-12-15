@@ -24,7 +24,7 @@
 
 use blaze_expand::{DefAt, DefSite, Export, LocalInner, MacroDefinition, ProcKind};
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::body_macros::{Prepares, macro_lookup_error};
 use blaze_scope::names::Written;
 use blaze_scope::prepares::Kept;
@@ -96,9 +96,7 @@ pub fn body_blocks<'a>(krate: blaze_id::CrateItemKey, body: ItemKey, text: &str,
     if nested.end != blaze_zir::nested::NestedEnd::Whole {
         return None;
     }
-    let modules = blaze_scope::blocks::block_modules(krate, body, &nested, alloc);
-    let head_module = (!nested.head_calls.is_empty()).then(|| blaze_scope::blocks::head_call_module(krate, body));
-    let hand = super::scope_table::OwnedHandBlocks { modules, head_module, call_keys: AVec::new_in(alloc) };
+    let hand = super::scope_table::OwnedHandBlocks::library(krate, body, &nested, alloc);
     Some(body_blocks_from(krate, nested, hand, alloc))
 }
 
@@ -135,7 +133,7 @@ impl BlockModules for BodyBlocks<'_> {
     /// those that hold it, since a block inside another opens after it. `None` when no block
     /// holds the call.
     fn hand_module(&self, call: blaze_surface::Range) -> Option<ItemKey> {
-        self.nested.blocks.iter().zip(self.hand.modules.iter()).filter(|(b, m)| m.is_some() && b.open < call.start && call.end <= b.close).last().and_then(|(_, m)| *m)
+        self.nested.blocks.iter().zip(self.hand.as_ref().modules.iter()).filter(|(b, m)| m.is_some() && b.open < call.start && call.end <= b.close).last().and_then(|(_, m)| *m)
     }
 
     /// The module of the innermost block an expansion wrote that holds the body call at `call`
@@ -169,7 +167,7 @@ impl BlockModules for BodyBlocks<'_> {
             // are the writer's, read after this loop.
             while let Some(i) = b.filter(|i| *i != 0) {
                 if one.blocks.ordinals.get(i as usize).copied().flatten().is_some() {
-                    match one.modules.get(i as usize).copied().flatten() {
+                    match one.modules.as_slice().get(i as usize).copied().flatten() {
                         Some(module) => return Ok(Some(module)),
                         None if binds(nested, i) => return Err(UNFILED_BLOCK),
                         None => {}
@@ -535,7 +533,7 @@ mod tests {
             starts: &[0],
             calls: &const_calls,
         };
-        let head_mod = const_blocks.hand.head_module.expect("top-level const call must have a head module");
+        let head_mod = const_blocks.hand.as_ref().head_module.expect("top-level const call must have a head module");
         let call_key = key_of(krate, head_mod, "MacroCall", "", 0);
         assert_eq!(
             const_blocks.expansion_module(const_expansions, nth(const_text, "__d :: unit ! ( )", 0)),

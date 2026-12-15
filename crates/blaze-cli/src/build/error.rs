@@ -3,7 +3,7 @@
 use core::fmt;
 
 use blaze_export::ExportError;
-use blaze_own::{AString, Alloc, Box, SharedAlloc, String};
+use blaze_own::{Alloc, Box, SharedAlloc, String};
 use blaze_own::cap::String as CapString;
 use blaze_text::{Show, Writes as _};
 
@@ -136,7 +136,7 @@ pub enum ExportCliError {
     /// `blaze_export::export` refused the program.
     Export(ExportError),
     /// Decoding or validating a `mode=jit-exec` manifest failed.
-    JitManifest { shown: AString<'static> },
+    JitManifest { shown: ErrorText },
     /// Preparing or patching the JIT-on-call launcher executable failed.
     JitLauncher { shown: ErrorText },
     BundleRecord { symbol: [u8; 32], why: crate::run_parent::ParentError },
@@ -325,13 +325,8 @@ pub(super) fn owned_str(text: &str, alloc: Alloc<'static>) -> ErrorText {
     with alloc = alloc { ErrorText(guard(CapString::from_str(text), alloc)) }
 }
 
-pub(super) fn owned_fmt(args: fmt::Arguments<'_>, _frame: &Frame, alloc: Alloc<'static>) -> ErrorText {
+pub(crate) fn owned_fmt(args: fmt::Arguments<'_>, _frame: &Frame, alloc: Alloc<'static>) -> ErrorText {
     ErrorText::format(args, alloc)
-}
-
-pub(crate) fn owned_fmt_err(args: fmt::Arguments<'_>, frame: &Frame, alloc: Alloc<'static>) -> AString<'static> {
-    let formatted = bstd::mem::format_in!(frame, "{args}");
-    String::from_str_in(formatted.as_str(), alloc)
 }
 
 pub(super) fn box_err(error: ExportCliError, heap: &'static blaze_own::Heap) -> CliError {

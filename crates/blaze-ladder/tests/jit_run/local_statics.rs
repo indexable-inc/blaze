@@ -685,15 +685,16 @@ fn layout_size<T>() -> usize {
 #[test]
 fn enum_with_more_than_64_const_discriminants_builds_row() {
     use core::fmt::Write as _;
-    let mut items = blaze_own::String::new_in(alloc());
+    let a = alloc();
+    let mut items = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), a);
     for i in 1..=80 {
-        let _ = writeln!(items, "const C{i}: i32 = {i};");
+        writeln!(items, "const C{i}: i32 = {i};").expect("write enum source");
     }
-    items.push_str("#[repr(i32)]\nenum BigErrno {\n    Zero = 0,\n");
+    with alloc = a { items.push_str("#[repr(i32)]\nenum BigErrno {\n    Zero = 0,\n") };
     for i in 1..=80 {
-        let _ = writeln!(items, "    E{i} = C{i},");
+        writeln!(items, "    E{i} = C{i},").expect("write enum source");
     }
-    items.push_str("}\n#[inline(never)]\nfn pick(e: BigErrno) -> i32 {\n    match e {\n        BigErrno::E80 => 3,\n        _ => 4,\n    }\n}\n");
+    with alloc = a { items.push_str("}\n#[inline(never)]\nfn pick(e: BigErrno) -> i32 {\n    match e {\n        BigErrno::E80 => 3,\n        _ => 4,\n    }\n}\n") };
     walks_clean("big errno discriminants", &items, "pick(BigErrno::E80)");
 }
 
@@ -1111,22 +1112,23 @@ pub extern \"C-unwind\" fn main() -> i32 {
         .expect("store read")
         .expect("use_foreign_statics entry bytes");
     let entry = blaze_ladder::code_records::EntryView::read(bytes).expect("valid EntryView");
+    use blaze_code::record::Space;
     let mut saw_environ = false;
     let mut saw_pidfd_getpid = false;
     for i in 0..entry.record.targets() {
         let target = entry.record.target(i);
         match target.space {
-            blaze_code::record::Space::Outside => {
+            Space::Outside => {
                 if entry.record.name(target.symbol) == Some("environ") {
                     saw_environ = true;
                 }
             }
-            blaze_code::record::Space::WeakOutside => {
+            Space::WeakOutside => {
                 if entry.record.name(target.symbol) == Some("pidfd_getpid") {
                     saw_pidfd_getpid = true;
                 }
             }
-            _ => {}
+            Space::Func | Space::Static | Space::Vtable | Space::Tls => {}
         }
     }
     assert!(saw_environ, "expected body-local foreign static `environ` as Space::Outside");

@@ -937,7 +937,7 @@ impl<'n> Locals<'n> {
                     let mut b = None;
                     for _ in 0..=scopes {
                         let Some(here) = sc else { break };
-                        if let Some(hb) = table.hand_blocks.get(here as usize).copied().flatten() {
+                        if let Some(hb) = table.hand_blocks.as_slice().get(here as usize).copied().flatten() {
                             b = Some(hb);
                             break;
                         }
@@ -972,7 +972,7 @@ impl<'n> Locals<'n> {
         let mut blocks = Covariant::new(Vec::new(), alloc);
         if let Some(ms) = modules.as_ref() {
             for (b, block) in nested.blocks.iter().enumerate() {
-                if let (Some(true), Some(module)) = (known.get().0.get(b).copied(), ms.modules.get(b).copied().flatten()) {
+                if let (Some(true), Some(module)) = (known.get().0.get(b).copied(), ms.as_ref().modules.get(b).copied().flatten()) {
                     with alloc = alloc { blocks.push(BlockModule { open: block.open, close: block.close, module }); }
                 }
             }
@@ -1034,12 +1034,8 @@ impl<'n> Locals<'n> {
             return (None, None);
         }
         if let Some(body) = self.library_body(names, keys, item, owner, text) {
-            let modules = blaze_scope::blocks::block_modules(crate_key, body, nested, alloc);
-            let head_module = (!nested.head_calls.is_empty()).then(|| blaze_scope::blocks::head_call_module(crate_key, body));
-            return (
-                Some(super::scope_table::OwnedHandBlocks { modules, head_module, call_keys: blaze_own::AVec::new_in(alloc) }),
-                Some(body),
-            );
+            let hand = super::scope_table::OwnedHandBlocks::library(crate_key, body, nested, alloc);
+            return (Some(hand), Some(body));
         }
         let Some(ha) = self.head_anons.get().0.get(&owner).copied() else {
             return (None, None);
@@ -1073,7 +1069,7 @@ impl<'n> Locals<'n> {
                 .rev()
                 .find(|(_, b)| b.open < wrapped_offset && wrapped_end < b.close)
                 .and_then(|(idx, _)| exp_modules.get().0.get(idx).copied().flatten());
-            let mut mapped: blaze_own::AVec<'a, Option<LibKey>> = blaze_own::AVec::with_capacity_in(nested.blocks.len(), alloc);
+            let mut mapped: Covariant<'a, Vec<Option<LibKey>>> = Covariant::new(with alloc = alloc { Vec::with_capacity(nested.blocks.len()) }, alloc);
             let mut any = false;
             for blk in nested.blocks.iter() {
                 let module = if blk.open >= ha.prefix {
@@ -1085,9 +1081,9 @@ impl<'n> Locals<'n> {
                     enclosing_module
                 };
                 any |= module.is_some();
-                mapped.push(module);
+                with alloc = alloc { mapped.push(module) };
             }
-            let mut call_keys: blaze_own::AVec<'a, (u32, LibKey)> = blaze_own::AVec::new_in(alloc);
+            let mut call_keys: Covariant<'a, Vec<(u32, LibKey)>> = Covariant::new(Vec::new(), alloc);
             let lookup_exp_call = |start: u32| -> Option<LibKey> {
                 let rel = start.checked_sub(ha.prefix)?;
                 let owner_start = wrapped_offset.checked_add(super::anon::orig_offset(ha.edits, rel)?)?;
@@ -1101,15 +1097,15 @@ impl<'n> Locals<'n> {
             };
             for c in nested.calls.iter().chain(nested.head_calls.iter()) {
                 if let Some(ck) = lookup_exp_call(c.range.start).or_else(|| lookup_exp_call(c.path.start)) {
-                    call_keys.push((c.range.start, ck));
+                    with alloc = alloc { call_keys.push((c.range.start, ck)) };
                     if c.path.start != c.range.start {
-                        call_keys.push((c.path.start, ck));
+                        with alloc = alloc { call_keys.push((c.path.start, ck)) };
                     }
                 }
             }
             return if any || !call_keys.is_empty() {
                 (
-                    Some(super::scope_table::OwnedHandBlocks { modules: mapped, head_module: None, call_keys }),
+                    Some(super::scope_table::OwnedHandBlocks::Mapped { modules: mapped, call_keys }),
                     Some(ha.owner_item),
                 )
             } else {
@@ -1136,7 +1132,7 @@ impl<'n> Locals<'n> {
             .rev()
             .find(|(_, b)| b.open < ha.expr_offset && expr_end < b.close)
             .and_then(|(idx, _)| owner_modules.get(idx).copied().flatten());
-        let mut mapped: blaze_own::AVec<'a, Option<LibKey>> = blaze_own::AVec::with_capacity_in(nested.blocks.len(), alloc);
+        let mut mapped: Covariant<'a, Vec<Option<LibKey>>> = Covariant::new(with alloc = alloc { Vec::with_capacity(nested.blocks.len()) }, alloc);
         let mut any = false;
         for blk in nested.blocks.iter() {
             let module = if blk.open >= ha.prefix {
@@ -1148,12 +1144,12 @@ impl<'n> Locals<'n> {
                 enclosing_module
             };
             any |= module.is_some();
-            mapped.push(module);
+            with alloc = alloc { mapped.push(module) };
         }
         // Map direct macro calls inside the synthetic head constant back to their `blaze-scope`
         // `MacroCall` keys in `owner_nested` (covering both braced calls in `owner_nested.calls`
         // and unbraced calls in `owner_nested.head_calls`, preserving exact owner-item ordinals).
-        let mut call_keys: blaze_own::AVec<'a, (u32, LibKey)> = blaze_own::AVec::new_in(alloc);
+        let mut call_keys: Covariant<'a, Vec<(u32, LibKey)>> = Covariant::new(Vec::new(), alloc);
         let lookup_owner_call = |start: u32| -> Option<LibKey> {
             let rel = start.checked_sub(ha.prefix)?;
             let owner_start = ha.expr_offset.checked_add(super::anon::orig_offset(ha.edits, rel)?)?;
@@ -1167,15 +1163,15 @@ impl<'n> Locals<'n> {
         };
         for c in nested.calls.iter().chain(nested.head_calls.iter()) {
             if let Some(ck) = lookup_owner_call(c.range.start).or_else(|| lookup_owner_call(c.path.start)) {
-                call_keys.push((c.range.start, ck));
+                with alloc = alloc { call_keys.push((c.range.start, ck)) };
                 if c.path.start != c.range.start {
-                    call_keys.push((c.path.start, ck));
+                    with alloc = alloc { call_keys.push((c.path.start, ck)) };
                 }
             }
         }
         if any || !call_keys.is_empty() {
             (
-                Some(super::scope_table::OwnedHandBlocks { modules: mapped, head_module: None, call_keys }),
+                Some(super::scope_table::OwnedHandBlocks::Mapped { modules: mapped, call_keys }),
                 Some(ha.owner_item),
             )
         } else {

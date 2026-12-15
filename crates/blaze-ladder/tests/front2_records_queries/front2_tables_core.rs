@@ -327,7 +327,15 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
                 TableRead::Names(NameCell::Whole { .. }) => wholes += 1,
                 TableRead::Names(cell) if cell.crate_prefix() != own => other_crates += 1,
                 TableRead::Names(NameCell::Item { .. }) => items += 1,
-                _ => other += 1,
+                TableRead::Names(
+                    NameCell::Binding { .. } | NameCell::Module { .. } | NameCell::Root { .. } | NameCell::Variants { .. }
+                    | NameCell::Members { .. } | NameCell::Expansion { .. } | NameCell::MemberOf { .. } | NameCell::VariantOf { .. }
+                    | NameCell::Beginning { .. } | NameCell::Lang { .. } | NameCell::Incoherent { .. } | NameCell::InternalSymbols { .. }
+                    | NameCell::Links { .. } | NameCell::ImplRows { .. } | NameCell::Files { .. } | NameCell::Extensions { .. }
+                    | NameCell::CfgAtoms { .. } | NameCell::Exports { .. } | NameCell::Textual { .. }
+                )
+                | TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. }
+                | TableRead::Head { .. } | TableRead::Impls { .. } => other += 1,
             }
         }
         if krate == 0 || crate_names[krate] == "core" || wholes > 0 {

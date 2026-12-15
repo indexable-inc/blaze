@@ -25,7 +25,7 @@
 //! `test test_run::tests::unbuilt_bodies_keep_the_not_run_line_per_test ... ok`.
 
 use blaze_own::cap::VecDeque;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::{Guarded, Scratch, guard};
 use blaze_run::head::ReadDigest;
@@ -244,7 +244,8 @@ impl<'t> SimZygote<'t> {
             return;
         }
         let g = Alloc::global();
-        let mut effects: AVec<'_, PoolEffect> = Vec::new_in(g);
+        // Pool's public output parameter requires an allocator-bearing vector.
+        let mut effects = blaze_own::Vec::new_in(g);
         let Some(pool) = self.pool.as_mut() else { return };
         for _ in 0..1_000 {
             effects.clear();
@@ -308,9 +309,9 @@ impl<'t> SimZygote<'t> {
                 break;
             }
         }
-        let mut done: AVec<'_, Finished<'static>> = Vec::new_in(g);
+        let mut done = with alloc = g { Scratch::new() };
         while let Some(finished) = pool.next_finished() {
-            done.push(finished);
+            with alloc = g { done.push(finished); }
         }
         let idle = pool.idle();
         done.reverse();
@@ -451,8 +452,8 @@ impl Answers for SimAnswers {
         test: TestId,
         _entered: &[FnName],
         reads: &[ReadName],
-        digests: &mut AVec<'_, (ReadName, ReadDigest)>,
-    ) -> Result<(Address, AtAddress<'s>), RunError> {
+        digests: &mut blaze_own::cap::Vec<(ReadName, ReadDigest)>,
+    ) -> Result<(Address, AtAddress<'s>), RunError> using alloc: Alloc<'_> {
         for read in reads {
             digests.push((*read, ReadDigest([7; 32])));
         }
@@ -494,19 +495,16 @@ fn config(width: u32) -> LoopConfig<'static> {
 fn drive<Z: Zygotes>(runner: &mut Runner<'static, Z>, width: u32, n: usize) -> Result<Driven, Broke> {
     let g = Alloc::global();
     let record = tests_record(n);
-    let mut ids: AVec<'static, TestId> = Vec::new_in(g);
-    for i in 0..n {
-        ids.push(id(i));
-    }
-    let ids: &'static [TestId] = ids.leak_static();
+    let ids: [TestId; MOST_TESTS] = core::array::from_fn(id);
     let mut machine = TestLoop::new(config(width), g).map_err(harness)?;
-    let mut out: AVec<'_, Effect<'_>> = Vec::new_in(g);
+    let mut out = with alloc = g { Scratch::new() };
     machine.begin(&mut out).map_err(harness)?;
     machine.step(Event::Checked { errors: 0 }, Nanos(0), &mut out).map_err(harness)?;
     let mut driven = Driven { text: String::new(), status: None, stopped: None };
     let mut answers = SimAnswers;
+    let mut effects = with alloc = g { Scratch::new() };
     'request: for _ in 0..STEPS {
-        let mut effects = core::mem::replace(&mut out, Vec::new_in(g));
+        core::mem::swap(&mut effects, &mut out);
         effects.reverse();
         let mut open = false;
         while let Some(effect) = effects.pop() {
@@ -530,7 +528,7 @@ fn drive<Z: Zygotes>(runner: &mut Runner<'static, Z>, width: u32, n: usize) -> R
             return Ok(driven);
         }
         if open {
-            let event = Event::Opened { suite: SuiteId(0), tests: record, ids, head: None, postings: None };
+            let event = Event::Opened { suite: SuiteId(0), tests: record, ids: &ids[..n], head: None, postings: None };
             machine.step(event, runner.zygotes().now(), &mut out).map_err(harness)?;
             continue;
         }
@@ -679,7 +677,7 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
         now: Nanos,
         step: u8,
         answer_row_zero_on_drain: bool,
-        batch: AVec<'static, WaveItem>,
+        batch: Scratch<'static, WaveItem>,
         rows: [Option<TestId>; 2],
     }
 
@@ -702,7 +700,7 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
 
     impl Zygotes for TwoWave {
         fn start(&mut self, _suite: SuiteId, _width: u32) -> Result<Start, RunError> {
-            self.batch.push(WaveItem::Ready);
+            with alloc = Alloc::global() { self.batch.push(WaveItem::Ready); }
             Ok(Start::Running)
         }
         fn ask(&mut self, row: u32, test: TestId, _budget: Nanos) -> Result<(), RunError> {
@@ -710,8 +708,10 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
             Ok(())
         }
         fn end(&mut self) -> Result<(), RunError> {
-            self.batch.push(WaveItem::Closed);
-            self.batch.push(WaveItem::Exited(Status::Exited { code: 0 }));
+            with alloc = Alloc::global() {
+                self.batch.push(WaveItem::Closed);
+                self.batch.push(WaveItem::Exited(Status::Exited { code: 0 }));
+            }
             Ok(())
         }
         fn kill(&mut self) -> Result<(), RunError> {
@@ -727,7 +727,7 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
                     // Past BUDGET (1 s) + ANSWER_SLACK (1.4 s) = 2.4 s: row 1 arrives first.
                     self.now = Nanos(3_000_000_000);
                     if let Some(test) = self.rows[1] {
-                        self.batch.push(Self::finished(1, test));
+                        with alloc = Alloc::global() { self.batch.push(Self::finished(1, test)); }
                     }
                 }
                 1 => {
@@ -736,7 +736,7 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
                     if self.answer_row_zero_on_drain
                         && let Some(test) = self.rows[0]
                     {
-                        self.batch.push(Self::finished(0, test));
+                        with alloc = Alloc::global() { self.batch.push(Self::finished(0, test)); }
                     }
                 }
                 _ => {}
@@ -765,16 +765,16 @@ fn runner_drains_ready_completions_before_declaring_zygote_silent() {
         }
     }
 
-    let g = blaze_own::testing::heap().alloc();
+    let g = Alloc::global();
     // Ready completion drained before `watch`: both tests pass with zero `ZygoteSilent`.
-    let drained_zygote = TwoWave { now: Nanos(0), step: 0, answer_row_zero_on_drain: true, batch: Vec::new_in(g), rows: [None, None] };
+    let drained_zygote = TwoWave { now: Nanos(0), step: 0, answer_row_zero_on_drain: true, batch: with alloc = g { Scratch::new() }, rows: [None, None] };
     let mut runner = Runner::new(drained_zygote, &config(2).plan, Host::Macos, g);
     let driven = drive(&mut runner, 2, 2).expect("request completes");
     assert!(driven.stopped.is_none(), "expected drain before ZygoteSilent, got {:?}", driven.stopped);
     assert!(driven.text.contains("ran 2: 2 passed, 0 failed"), "{}", driven.text);
 
     // Control: genuinely silent row 0 still triggers `RunError::ZygoteSilent`.
-    let silent_zygote = TwoWave { now: Nanos(0), step: 0, answer_row_zero_on_drain: false, batch: Vec::new_in(g), rows: [None, None] };
+    let silent_zygote = TwoWave { now: Nanos(0), step: 0, answer_row_zero_on_drain: false, batch: with alloc = g { Scratch::new() }, rows: [None, None] };
     let mut runner = Runner::new(silent_zygote, &config(2).plan, Host::Macos, g);
     let driven = drive(&mut runner, 2, 2).expect("request stops cleanly");
     assert!(matches!(driven.stopped, Some(RunError::ZygoteSilent { row: 0, .. })), "expected ZygoteSilent for row 0, got {:?}", driven.stopped);

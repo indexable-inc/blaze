@@ -36,14 +36,19 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
+use blaze_hash::cap::Map;
+use blaze_ladder::{Covariant, format_covariant};
 use blaze_ladder::front2::borrows::{BorrowRefused, BorrowVerdict};
 use blaze_ladder::front2::keys::MemberKind;
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld, Refused};
 use blaze_ladder::front2::tables::cost::{Cost, Gauge, PARTS, Spent};
 use blaze_mem::Frame;
-use blaze_own::{ABTreeMap, AString, AVec, Alloc, Erased, format_in, format_into};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{ABTreeMap, Alloc, Erased, format_into};
 use blaze_scope::resolve::Names;
 use blaze_surface::ItemDetail;
+
+type Text = Covariant<'static, String>;
 
 /// Examples kept per form.
 const EXAMPLES: usize = 3;
@@ -116,7 +121,7 @@ pub struct Gate {
 
 /// The census's text and its gate.
 pub struct Report {
-    pub text: AString<'static>,
+    pub text: Text,
     pub gate: Gate,
 }
 
@@ -124,7 +129,7 @@ pub struct Report {
 /// the text its ranges are relative to (a free fn's item text, a member's own text).
 struct Entry<'n> {
     body: BodyRef<'n>,
-    path: AString<'static>,
+    path: Text,
     text: &'n str,
 }
 
@@ -144,18 +149,16 @@ impl Gauge for Clock {
 
 /// Counts by name, each with its first [`EXAMPLES`] examples; printed largest first.
 struct Groups {
-    by: ABTreeMap<'static, AString<'static>, (usize, AVec<'static, AString<'static>>)>,
-    a: Alloc<'static>,
+    by: Covariant<'static, Map<Text, (usize, Covariant<'static, Vec<Text>>)>>,
 }
 
 impl Groups {
     fn new_in(a: Alloc<'static>) -> Groups {
-        Groups { by: ABTreeMap::new_in(a), a }
+        Groups { by: Covariant::new(Map::new(), a) }
     }
 
-    fn file(&mut self, name: AString<'static>, example: impl FnOnce() -> AString<'static>) {
-        let a = self.a;
-        let slot = self.by.entry(name).or_insert_with(|| (0, AVec::new_in(a)));
+    fn file(&mut self, name: Text, example: impl FnOnce() -> Text) using alloc: Alloc<'static> {
+        let slot = self.by.entry(name).or_insert_with(|| (0, Covariant::new(Vec::new(), alloc)));
         slot.0 += 1;
         if slot.1.len() < EXAMPLES {
             slot.1.push(example());
@@ -167,10 +170,10 @@ impl Groups {
     }
 
     /// `{title} ({forms}), largest first:` then each name with its count and examples; ties by name.
-    fn print(&self, title: &str, out: &mut AString<'static>) {
-        let mut sorted: AVec<'static, (&AString<'static>, usize, &[AString<'static>])> = AVec::new_in(self.a);
+    fn print(&self, title: &str, out: &mut Text) using alloc: Alloc<'_> {
+        let mut sorted = Covariant::new(Vec::new(), alloc);
         for (name, (n, ex)) in self.by.iter() {
-            sorted.push((name, *n, ex.as_slice()));
+            sorted.push((name.as_str(), *n, ex.as_slice()));
         }
         sorted.sort_unstable_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(y.0)));
         format_into!(out, "{title} ({}), largest first:\n", sorted.len());
@@ -185,7 +188,7 @@ impl Groups {
 
 /// The text of `text` at the item-relative `lo..hi`, its first [`SNIPPET`] characters on one
 /// line; `?` when the range is not in the text.
-fn snippet(text: &str, lo: u32, hi: u32, out: &mut AString<'static>) {
+fn snippet(text: &str, lo: u32, hi: u32, out: &mut Text) using alloc: Alloc<'_> {
     let Some(s) = text.get(lo as usize..(hi as usize).min(text.len())) else {
         out.push('?');
         return;
@@ -196,7 +199,7 @@ fn snippet(text: &str, lo: u32, hi: u32, out: &mut AString<'static>) {
 }
 
 /// `words` on one line, its first `most` characters, ` ..` after them when cut.
-fn clipped(words: &str, most: usize, out: &mut AString<'static>) {
+fn clipped(words: &str, most: usize, out: &mut Text) using alloc: Alloc<'_> {
     for (i, c) in words.chars().enumerate() {
         if i == most {
             out.push_str(" ..");
@@ -214,25 +217,44 @@ fn first_word(debug: &str) -> &str {
 /// The form a refusal is counted under: the lowering's form by its name (as the census before
 /// this one named it), every other refusal by its variant, a call's or a fact's with what it
 /// lacked. The callee, the ADT and the range are in the example, not the name.
-fn form_name(r: &BorrowRefused, a: Alloc<'static>) -> AString<'static> {
-    let word = |debug: AString<'static>| format_in!(a, "{}", first_word(debug.as_str()));
+fn form_name(r: &BorrowRefused) -> Text using alloc: Alloc<'static> {
+    use blaze_borrow::lower::{Form, OneRuleWhy};
+
+    let class = |prefix: &str, value: &dyn core::fmt::Debug| {
+        let debug = format_covariant(alloc, format_args!("{value:?}"));
+        format_covariant(alloc, format_args!("{prefix}{}", first_word(debug.as_str())))
+    };
     match r {
-        BorrowRefused::Lower(x) => match x.form {
-            blaze_borrow::lower::Form::OneRule { why, .. } => match why {
-                blaze_borrow::lower::OneRuleWhy::Unselected { why: u, .. } => format_in!(a, "OneRule Unselected/{u:?}"),
-                blaze_borrow::lower::OneRuleWhy::Count { why: c, at, .. } => format_in!(a, "OneRule Count/{at:?}/{c:?}"),
-                blaze_borrow::lower::OneRuleWhy::Malformed { why: m, .. } => format_in!(a, "OneRule Malformed/{m:?}"),
-                blaze_borrow::lower::OneRuleWhy::Shape { why: s, .. } => format_in!(a, "OneRule Shape/{}", first_word(format_in!(a, "{s:?}").as_str())),
-                other => format_in!(a, "OneRule {}", word(format_in!(a, "{other:?}"))),
-            },
-            _ => word(format_in!(a, "{:?}", x.form)),
-        },
-        BorrowRefused::Stricter(x) => format_in!(a, "Stricter {}", word(format_in!(a, "{:?}", x.form))),
-        BorrowRefused::CallUnrelated { lacks, .. } => format_in!(a, "CallUnrelated {}", word(format_in!(a, "{lacks:?}"))),
-        BorrowRefused::RegionsUnread { why, .. } => format_in!(a, "RegionsUnread {}", word(format_in!(a, "{why:?}"))),
-        BorrowRefused::FactUnknown { fact, .. } => format_in!(a, "FactUnknown {fact}"),
-        BorrowRefused::AdtNotMade { why, .. } => format_in!(a, "AdtNotMade {}", word(format_in!(a, "{why:?}"))),
-        other => word(format_in!(a, "{other:?}")),
+        BorrowRefused::Lower(x) => {
+            let Form::OneRule { why, .. } = &x.form else {
+                return class("", &x.form);
+            };
+            match why {
+                OneRuleWhy::Unselected { why: u, .. } => format_covariant(alloc, format_args!("OneRule Unselected/{u:?}")),
+                OneRuleWhy::Count { why: c, at, .. } => format_covariant(alloc, format_args!("OneRule Count/{at:?}/{c:?}")),
+                OneRuleWhy::Malformed { why: m, .. } => format_covariant(alloc, format_args!("OneRule Malformed/{m:?}")),
+                OneRuleWhy::Shape { why: s, .. } => class("OneRule Shape/", s),
+                OneRuleWhy::HigherRanked { .. }
+                | OneRuleWhy::PositionsNotSlots { .. }
+                | OneRuleWhy::Wrapped
+                | OneRuleWhy::ProjectionClause { .. }
+                | OneRuleWhy::ClauseUnlaid { .. }
+                | OneRuleWhy::TieUnlaid { .. }
+                | OneRuleWhy::HeadUnmade { .. }
+                | OneRuleWhy::FactRefused(_) => class("OneRule ", why),
+            }
+        }
+        BorrowRefused::Stricter(x) => class("Stricter ", &x.form),
+        BorrowRefused::CallUnrelated { lacks, .. } => class("CallUnrelated ", lacks),
+        BorrowRefused::RegionsUnread { why, .. } => class("RegionsUnread ", why),
+        BorrowRefused::FactUnknown { fact, .. } => format_covariant(alloc, format_args!("FactUnknown {fact}")),
+        BorrowRefused::AdtNotMade { why, .. } => class("AdtNotMade ", why),
+        BorrowRefused::Untyped(_)
+        | BorrowRefused::FactUnread(_)
+        | BorrowRefused::TypeTable(_)
+        | BorrowRefused::Bound(_)
+        | BorrowRefused::NestedOutlives { .. }
+        | BorrowRefused::LinearUngathered { .. } => class("", r),
     }
 }
 
@@ -248,16 +270,16 @@ fn why_untyped(types: &BodyVerdict<'_>) -> &'static str {
 
 /// Every fn body of crate `krate` with a body text, in key order: free fns (a declaration
 /// ending in `;` has none), then, at each impl's or trait's key, its fn members.
-fn list<'n>(names: &'n Names<'n>, world: &ProjectWorld<'n>, krate: usize, a: Alloc<'static>) -> AVec<'static, Entry<'n>> {
+fn list<'n>(names: &'n Names<'n>, world: &ProjectWorld<'n>, krate: usize) -> Covariant<'static, Vec<Entry<'n>>> using alloc: Alloc<'static> {
     let resolver = world.front.resolver;
-    let mut items: AVec<'static, (blaze_id::ItemKey, ItemDetail)> = AVec::new_in(a);
+    let mut items = Covariant::new(Vec::new(), alloc);
     for (k, _, _) in names.items(krate) {
         if let Some(d) = resolver.detail(k) {
             items.push((k, d));
         }
     }
     items.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-    let mut members: AVec<'static, blaze_id::ItemKey> = AVec::new_in(a);
+    let mut members = Covariant::new(Vec::new(), alloc);
     for (k, d) in items.iter() {
         if matches!(d, ItemDetail::Impl | ItemDetail::Trait) {
             for m in names.members(*k).unwrap_or(&[]) {
@@ -266,30 +288,48 @@ fn list<'n>(names: &'n Names<'n>, world: &ProjectWorld<'n>, krate: usize, a: All
         }
     }
     members.sort_unstable();
-    let mut entries: AVec<'static, Entry<'n>> = AVec::new_in(a);
+    let mut entries = Covariant::new(Vec::new(), alloc);
     for &(k, d) in items.iter() {
         let Some(it) = names.item_text(k) else { continue };
         match d {
             ItemDetail::Fn { .. } if members.binary_search(&k).is_err() => {
                 if !it.text.trim_end().ends_with(';') {
                     let module = names.krate(krate).path_of(it.module).unwrap_or("?");
-                    entries.push(Entry { body: BodyRef::Free(k), path: format_in!(a, "{module}::{}", it.name.unwrap_or("?")), text: it.text });
+                    entries.push(Entry { body: BodyRef::Free(k), path: format_covariant(alloc, format_args!("{module}::{}", it.name.unwrap_or("?"))), text: it.text });
                 }
             }
             ItemDetail::Impl | ItemDetail::Trait => {
                 let is_trait = matches!(d, ItemDetail::Trait);
-                let mut head = AString::new_in(a);
+                let mut head = Covariant::new(String::new(), alloc);
                 match it.impl_header {
-                    Some(h) => head.extend(h.chars().take(60)),
+                    Some(h) => format_into!(&mut head, "{h:.60}"),
                     None => format_into!(&mut head, "trait {}", it.name.unwrap_or("?")),
                 }
                 for m in names.members(k).unwrap_or(&[]) {
                     let (ItemDetail::Fn { .. }, Some(name)) = (m.detail, m.name) else { continue };
                     let body = BodyRef::Member { container: k, is_trait, kind: MemberKind::Fn, name };
-                    entries.push(Entry { body, path: format_in!(a, "<{head}>::{name}"), text: m.text });
+                    entries.push(Entry { body, path: format_covariant(alloc, format_args!("<{head}>::{name}")), text: m.text });
                 }
             }
-            _ => {}
+            ItemDetail::Fn { .. }
+            | ItemDetail::Struct
+            | ItemDetail::Enum
+            | ItemDetail::Union
+            | ItemDetail::TraitAlias
+            | ItemDetail::Const { .. }
+            | ItemDetail::Static { .. }
+            | ItemDetail::TypeAlias
+            | ItemDetail::Mod { .. }
+            | ItemDetail::Use { .. }
+            | ItemDetail::ExternCrate { .. }
+            | ItemDetail::ExternBlock { .. }
+            | ItemDetail::MacroRules { .. }
+            | ItemDetail::MacroDef
+            | ItemDetail::MacroCall { .. }
+            | ItemDetail::Variant { .. }
+            | ItemDetail::Field { .. }
+            | ItemDetail::Error
+            | ItemDetail::Unhandled { .. } => {}
         }
     }
     entries.sort_unstable_by(|x, y| x.path.as_str().cmp(y.path.as_str()).then_with(|| x.text.cmp(y.text)));
@@ -300,11 +340,11 @@ fn list<'n>(names: &'n Names<'n>, world: &ProjectWorld<'n>, krate: usize, a: All
 struct Tally {
     no_body: usize,
     not_clean: Groups,
-    panics: AVec<'static, AString<'static>>,
+    panics: Covariant<'static, Vec<usize>>,
     whole: usize,
     accepted: usize,
     refused: Groups,
-    findings: AVec<'static, AString<'static>>,
+    findings: Covariant<'static, Vec<Text>>,
     finding_bodies: usize,
     kinds: ABTreeMap<'static, &'static str, usize>,
     /// The cost meter's parts over every body checked, and the borrows part over the clean ones.
@@ -312,13 +352,12 @@ struct Tally {
     checked: usize,
     borrows_ns: u64,
     /// (wall time of the body's check, its borrows part, its index in the listing), clean bodies.
-    slowest: AVec<'static, (Duration, u64, usize)>,
+    slowest: Covariant<'static, Vec<(Duration, u64, usize)>>,
 }
 
 impl Tally {
     /// One body's verdicts filed.
-    #[expect(clippy::too_many_arguments, reason = "one body's verdicts and its measurements")]
-    fn file(&mut self, e: &Entry<'_>, at: usize, types: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, took: Duration, spent: &Spent, a: Alloc<'static>) {
+    fn file(&mut self, e: &Entry<'_>, at: usize, types: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, took: Duration, spent: &Spent) using alloc: Alloc<'static> {
         if matches!(types.refused, Some(Refused::NoBody)) {
             self.no_body += 1;
             return;
@@ -326,12 +365,12 @@ impl Tally {
         self.checked += 1;
         self.spent.add(spent);
         if let Some(BorrowRefused::Untyped(_)) = borrows.refused {
-            self.not_clean.file(format_in!(a, "{}", why_untyped(types)), || {
-                let mut x = format_in!(a, "{}", e.path);
+            self.not_clean.file(format_covariant(alloc, format_args!("{}", why_untyped(types))), || {
+                let mut x = e.path.clone();
                 match (&types.refused, types.diagnostics.first(), types.gaps.first()) {
                     (Some(r), _, _) => {
                         x.push_str(": ");
-                        clipped(format_in!(a, "{r:?}").as_str(), DETAIL, &mut x);
+                        clipped(format_covariant(alloc, format_args!("{r:?}")).as_str(), DETAIL, &mut x);
                     }
                     (None, Some(d), _) => {
                         format_into!(&mut x, " at {}..{}: {} `", d.start, d.end, d.code);
@@ -340,7 +379,7 @@ impl Tally {
                     }
                     (None, None, Some(g)) => {
                         x.push_str(": ");
-                        clipped(format_in!(a, "{g:?}").as_str(), DETAIL, &mut x);
+                        clipped(format_covariant(alloc, format_args!("{g:?}")).as_str(), DETAIL, &mut x);
                     }
                     (None, None, None) => {}
                 }
@@ -352,8 +391,8 @@ impl Tally {
         self.borrows_ns += borrows_part;
         self.slowest.push((took, borrows_part, at));
         match &borrows.refused {
-            Some(r) => self.refused.file(form_name(r, a), || {
-                let mut x = format_in!(a, "{}", e.path);
+            Some(r) => self.refused.file(form_name(r), || {
+                let mut x = e.path.clone();
                 match r.range() {
                     Some((s, end)) => {
                         format_into!(&mut x, " at {s}..{end}: `");
@@ -366,7 +405,7 @@ impl Tally {
                     format_into!(&mut x, " in the closure or async block at {s}..{end}");
                 }
                 x.push_str("; ");
-                clipped(format_in!(a, "{r:?}").as_str(), DETAIL, &mut x);
+                clipped(format_covariant(alloc, format_args!("{r:?}")).as_str(), DETAIL, &mut x);
                 x
             }),
             None => {
@@ -381,7 +420,7 @@ impl Tally {
         }
         for d in borrows.findings.iter() {
             *self.kinds.entry(d.code).or_insert(0) += 1;
-            let mut x = format_in!(a, "{}: {} {}..{} `", e.path, d.code, d.start, d.end);
+            let mut x = format_covariant(alloc, format_args!("{}: {} {}..{} `", e.path, d.code, d.start, d.end));
             snippet(e.text, d.start, d.end, &mut x);
             format_into!(&mut x, "`: {}", d.text);
             self.findings.push(x);
@@ -391,27 +430,26 @@ impl Tally {
 
 /// The census of crate `krate` (named `cname`) over `world`, at most `cap` bodies: each checked
 /// by `world.check_borrows`, its verdicts made in a frame reset after it. `frame` is the test's
-/// (the cost meter is placed in it), `a` its handle; `start` when the test began.
-#[expect(clippy::too_many_arguments, reason = "the run's settings")]
-pub fn census<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, krate: usize, cname: &str, cap: usize, frame: &'static Frame, a: Alloc<'static>, start: Instant) -> Report {
-    let entries = list(names, world, krate, a);
+/// (the cost meter is placed in it), `alloc` its handle; `start` when the test began.
+pub fn census<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, krate: usize, cname: &str, cap: usize, frame: &'static Frame, start: Instant) -> Report using alloc: Alloc<'static> {
+    let entries = list(names, world, krate);
     let clock: &'static Clock = frame.alloc(Clock { base: Instant::now() });
     let cost: &'static Cost<'static> = frame.alloc(Cost::new(clock));
     world.set_cost(Some(cost));
     let mut t = Tally {
         no_body: 0,
-        not_clean: Groups::new_in(a),
-        panics: AVec::new_in(a),
+        not_clean: Groups::new_in(alloc),
+        panics: Covariant::new(Vec::new(), alloc),
         whole: 0,
         accepted: 0,
-        refused: Groups::new_in(a),
-        findings: AVec::new_in(a),
+        refused: Groups::new_in(alloc),
+        findings: Covariant::new(Vec::new(), alloc),
         finding_bodies: 0,
-        kinds: ABTreeMap::new_in(a),
+        kinds: ABTreeMap::new_in(alloc),
         spent: Spent::default(),
         checked: 0,
         borrows_ns: 0,
-        slowest: AVec::new_in(a),
+        slowest: Covariant::new(Vec::new(), alloc),
     };
     let mut body_frame = Frame::with_reserve(BODY_RESERVE, blaze_mem::tag::Tag::Infer).expect("the frame each body is checked in");
     let (mut taken, mut capped) = (0usize, false);
@@ -426,20 +464,20 @@ pub fn census<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, krate: usi
         taken += 1;
         {
             let erased = Erased::new(&body_frame);
-            let alloc = erased.handle();
+            let body_alloc = erased.handle();
             let before = cost.spent();
             let t0 = Instant::now();
-            let got = catch_unwind(AssertUnwindSafe(|| world.check_borrows(e.body, alloc)));
+            let got = catch_unwind(AssertUnwindSafe(|| world.check_borrows(e.body, body_alloc)));
             let took = t0.elapsed();
             let spent = cost.spent().since(&before);
             match got {
-                Ok((types, borrows)) => t.file(e, at, &types, &borrows, took, &spent, a),
+                Ok((types, borrows)) => t.file(e, at, &types, &borrows, took, &spent),
                 Err(_) => {
                     // A panic is no verdict: the body counts as refused (never as whole), named.
                     t.checked += 1;
                     t.spent.add(&spent);
-                    t.panics.push(format_in!(a, "{}", e.path));
-                    t.refused.file(format_in!(a, "Panic (the engine's check panicked)"), || format_in!(a, "{}", e.path));
+                    t.panics.push(at);
+                    t.refused.file(format_covariant(alloc, format_args!("Panic (the engine's check panicked)")), || e.path.clone());
                 }
             }
         }
@@ -451,7 +489,7 @@ pub fn census<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, krate: usi
 
     let refused = t.refused.total();
     let clean = t.whole + refused;
-    let mut out = AString::new_in(a);
+    let mut out = Covariant::new(String::new(), alloc);
     format_into!(
         &mut out,
         "{cname}: clean bodies {clean}; borrow-checked whole {}; refused {refused}; accepted {}; findings {} (in {} bodies)\n",
@@ -498,8 +536,8 @@ pub fn census<'n>(names: &'n Names<'n>, world: &mut ProjectWorld<'n>, krate: usi
     }
     if !t.panics.is_empty() {
         out.push_str("panicked bodies:\n");
-        for p in t.panics.iter() {
-            format_into!(&mut out, "  {p}\n");
+        for &at in t.panics.iter() {
+            format_into!(&mut out, "  {}\n", entries[at].path);
         }
     }
     let gate = Gate { bodies: clean, whole: t.whole, refused, findings: t.findings.len(), capped };

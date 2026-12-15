@@ -1248,11 +1248,13 @@ fn lint_text_in(
             blaze_lint::RootMarks::NONE.with_blaze_edition(edition.blaze.is_some())
         };
         let rules = rules.unwrap_or(&EDITION_RULES);
-        let mut did: blaze_own::AVec<'_, Result<crate::lints::SparseUnit<Global>, Why>> = blaze_own::AVec::with_capacity_in(asked.len(), alloc);
+        let mut did = with alloc = alloc {
+            blaze_ladder::Covariant::new(blaze_own::cap::Vec::with_capacity(asked.len()), alloc)
+        };
         crate::lints::lint_units_sparse::<crate::lints::Splitting, _>(cx, entries.as_slice(), &chain_of, text, path, subject, asked.as_slice(), rules, marks, alloc, Global, counts, &mut did)
             .map_err(|err| refused(err.as_str()))?;
         // 3. Each linted unit's findings, its item named for the profile and the tests.
-        for one in did {
+        for one in did.into_items() {
             let sparse = one?;
             let entry = sparse.unit.checked_sub(1).and_then(|at| entries.get(at).map(|item| (at, item)));
             relinted.push(entry.map(|(_, item)| blaze_own::String::from_str_in(crate::item_name::shown_name(item, text), Global)));

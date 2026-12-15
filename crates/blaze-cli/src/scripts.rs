@@ -54,7 +54,7 @@ use blaze_build_script::toolchain::Mode;
 use blaze_drive::{Input, Kind, Name, Task, Want};
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc, Erased};
+use blaze_own::{Alloc, Erased};
 use blaze_proc_macro::native_unit::{NativeSetting, placed};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
@@ -373,15 +373,17 @@ pub(crate) fn parts(keys: impl Iterator<Item = (ContentId, ContentId, RanAs)>, s
 
 /// The cfg `cfg` (a world row's, sorted, each once) as the atoms a script's environment is made
 /// from, in `alloc`, in the same order.
-pub(crate) fn side_atoms<'a>(cfg: &[(&str, Option<&str>)], alloc: Alloc<'a>) -> AVec<'a, CfgAtom<'a>> {
-    let mut atoms: AVec<'a, CfgAtom<'a>> = AVec::with_capacity_in(cfg.len(), alloc.clone());
-    for (name, value) in cfg.iter() {
-        atoms.push(match value {
-            Some(value) => CfgAtom::pair(name, value, alloc.clone()),
-            None => CfgAtom::flag(name, alloc.clone()),
-        });
+pub(crate) fn side_atoms<'a>(cfg: &[(&str, Option<&str>)], alloc: Alloc<'a>) -> crate::guarded::Scratch<'a, CfgAtom<'a>> {
+    with alloc = alloc {
+        let mut atoms = crate::guarded::Scratch::with_capacity(cfg.len());
+        for (name, value) in cfg.iter() {
+            atoms.push(match value {
+                Some(value) => CfgAtom::pair(name, value, alloc),
+                None => CfgAtom::flag(name, alloc),
+            });
+        }
+        atoms
     }
-    atoms
 }
 
 const fn mode_byte(mode: Mode) -> u8 {
@@ -2733,7 +2735,7 @@ fn rebase_read_subject<'a>(prefix: &str, subject: &str) -> Option<crate::guarded
 
 pub(crate) enum AdmitError<'a> {
     Unkept(crate::engine_script_reads::NoCell),
-    FactFailed(blaze_own::AString<'a>),
+    FactFailed(blaze_own::String<Alloc<'a>>),
 }
 
 #[cfg(test)]
@@ -2862,7 +2864,8 @@ pub(crate) fn outputs_record(name: Name, reads: &[(Name, ContentId)], ran_as: Ra
     let mut made = Record::new_in(name, Global);
     made.reads.extend_from_slice(reads);
     let heap = Erased::new(Global);
-    let mut payload: AVec<'_, u8> = AVec::new_in(heap.handle());
+    // The external encoder and heap.adopt share this buffer without copying.
+    let mut payload = blaze_own::Vec::new_in(heap.handle());
     payload.push(ran_as as u8);
     outputs.encode(&mut payload);
     made.out = ContentId::of(OUT_DOMAIN, &payload[1..]);
@@ -2879,6 +2882,8 @@ pub(crate) fn outputs_record(name: Name, reads: &[(Name, ContentId)], ran_as: Ra
 mod shared_command_probes_dst {
     use core::sync::atomic::{AtomicU32, Ordering};
 
+    use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
+    use blaze_ids::ContentId;
     use blaze_own::SharedAlloc;
     use blaze_proc_macro::probe_clang::CProbeSetting;
     use blaze_proc_macro::spawn_route::{FactPins, SpawnSetting};
@@ -2887,6 +2892,21 @@ mod shared_command_probes_dst {
     use bstd::io::{Io, Limits, SimWorld};
 
     use super::{FetchEnv, ProbeErrorKind, ProbeOncePlant, ProbeSetupError, SharedCommandProbes};
+
+    struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
+    impl ProbeAnswerer for MutableAnswerer {
+        fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::String<blaze_own::Alloc<'a>>> {
+            Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
+        }
+        fn answer<'a, 'b>(
+            &self,
+            _probe: &CanonicalProbe<'_, '_>,
+            _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+            alloc: blaze_own::Alloc<'a>,
+        ) -> Result<ProbeAnswer<'a>, blaze_own::String<blaze_own::Alloc<'a>>> {
+            Err(blaze_own::String::from_str_in("unused", alloc))
+        }
+    }
 
     fn sim_env<'a>(io: &Io) -> FetchEnv<'a> {
         FetchEnv {
@@ -2948,12 +2968,15 @@ mod shared_command_probes_dst {
 
         let c_inits = AtomicU32::new(0);
         let s_inits = AtomicU32::new(0);
-        let mut first_c_tag: Option<Option<blaze_own::AString<'_>>> = None;
-        let mut first_spawn_ok: Option<blaze_own::AString<'_>> = None;
-        let mut first_spawn_err: Option<blaze_own::AString<'_>> = None;
+        let mut first_c_tag = None;
+        let mut first_spawn_ok = None;
+        let mut first_spawn_err = None;
         let mut first_dep_hex: Option<crate::native_module_compile::Hex64> = None;
 
         let test_alloc = env.heap.alloc();
+        let snapshot = |text: &str| with alloc = test_alloc {
+            crate::guarded::guard(blaze_own::cap::String::from_str(text), test_alloc)
+        };
         let test_shared = env.heap.shared();
         let open_c = |_cx: &Cx| -> Option<CProbeSetting> {
             let n = c_inits.fetch_add(1, Ordering::SeqCst) + 1;
@@ -3000,20 +3023,18 @@ mod shared_command_probes_dst {
                     let got = probes
                         .c_probes_with(&cx, &open_c)
                         .map_err(|e| Broke::Oracle(bstd::mem::format_in!(cx.frame(), "c_probes_with failed: {e}").as_str().into()))?;
-                    let tag = match got {
+                    let tag: Option<&str> = match got.as_ref() {
                         None => None,
-                        Some(CProbeSetting::Unavailable(reason)) => Some(blaze_own::AString::from_str_in(reason.as_ref(), test_alloc)),
-                        Some(CProbeSetting::Ready(_)) => Some(blaze_own::AString::from_str_in("ready", test_alloc)),
+                        Some(CProbeSetting::Unavailable(reason)) => Some(reason.as_ref()),
+                        Some(CProbeSetting::Ready(_)) => Some("ready"),
                     };
-                    if let Some(prev) = &first_c_tag {
-                        if prev != &tag {
-                            return Err(Broke::Oracle(bstd::mem::format_in!(
-                                cx.frame(),
-                                "duplicate or divergent c_probes outcome: got {tag:?}, expected {prev:?}"
-                            ).as_str().into()));
-                        }
-                    } else {
-                        first_c_tag = Some(tag);
+                    let first = first_c_tag.get_or_insert_with(|| tag.map(snapshot));
+                    let prev = first.as_ref().map(|text| text.0.as_str());
+                    if prev != tag {
+                        return Err(Broke::Oracle(bstd::mem::format_in!(
+                            cx.frame(),
+                            "duplicate or divergent c_probes outcome: got {tag:?}, expected {prev:?}"
+                        ).as_str().into()));
                     }
                 }
                 ProbeOp::CallSpawnSetting => {
@@ -3025,19 +3046,13 @@ mod shared_command_probes_dst {
                                     "spawn_setting_with returned Ok under injected error".into(),
                                 ));
                             }
-                            let ver = blaze_own::AString::from_str_in(
-                                setting.pins.as_ref().map_or("", |p| p.clang_version_text.as_str()),
-                                test_alloc,
-                            );
-                            if let Some(prev) = &first_spawn_ok {
-                                if prev != &ver {
-                                    return Err(Broke::Oracle(bstd::mem::format_in!(
-                                        cx.frame(),
-                                        "duplicate or divergent spawn_setting: got {ver:?}, expected {prev:?}"
-                                    ).as_str().into()));
-                                }
-                            } else {
-                                first_spawn_ok = Some(ver);
+                            let ver = setting.pins.as_ref().map_or("", |p| p.clang_version_text.as_str());
+                            let prev = first_spawn_ok.get_or_insert_with(|| snapshot(ver)).0.as_str();
+                            if prev != ver {
+                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                    cx.frame(),
+                                    "duplicate or divergent spawn_setting: got {ver:?}, expected {prev:?}"
+                                ).as_str().into()));
                             }
                         }
                         Err(err) => {
@@ -3054,16 +3069,13 @@ mod shared_command_probes_dst {
                                     err.kind
                                 ).as_str().into()));
                             }
-                            let detail = blaze_own::AString::from_str_in(err.detail.as_str(), test_alloc);
-                            if let Some(prev) = &first_spawn_err {
-                                if prev != &detail {
-                                    return Err(Broke::Oracle(bstd::mem::format_in!(
-                                        cx.frame(),
-                                        "duplicate or divergent spawn error: got {detail:?}, expected {prev:?}"
-                                    ).as_str().into()));
-                                }
-                            } else {
-                                first_spawn_err = Some(detail);
+                            let detail = err.detail.as_str();
+                            let prev = first_spawn_err.get_or_insert_with(|| snapshot(detail)).0.as_str();
+                            if prev != detail {
+                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                    cx.frame(),
+                                    "duplicate or divergent spawn error: got {detail:?}, expected {prev:?}"
+                                ).as_str().into()));
                             }
                         }
                     }
@@ -3077,19 +3089,13 @@ mod shared_command_probes_dst {
                                     "spawn_setting_snapshot_with returned Ok under injected error".into(),
                                 ));
                             }
-                            let ver = blaze_own::AString::from_str_in(
-                                setting.pins.as_ref().map_or("", |p| p.clang_version_text.as_str()),
-                                test_alloc,
-                            );
-                            if let Some(prev) = &first_spawn_ok {
-                                if prev != &ver {
-                                    return Err(Broke::Oracle(bstd::mem::format_in!(
-                                        cx.frame(),
-                                        "duplicate or divergent spawn snapshot: got {ver:?}, expected {prev:?}"
-                                    ).as_str().into()));
-                                }
-                            } else {
-                                first_spawn_ok = Some(ver);
+                            let ver = setting.pins.as_ref().map_or("", |p| p.clang_version_text.as_str());
+                            let prev = first_spawn_ok.get_or_insert_with(|| snapshot(ver)).0.as_str();
+                            if prev != ver {
+                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                    cx.frame(),
+                                    "duplicate or divergent spawn snapshot: got {ver:?}, expected {prev:?}"
+                                ).as_str().into()));
                             }
                         }
                         Err(err) => {
@@ -3099,16 +3105,13 @@ mod shared_command_probes_dst {
                                     "unexpected spawn_setting_snapshot_with error: {err}"
                                 ).as_str().into()));
                             }
-                            let detail = blaze_own::AString::from_str_in(err.detail.as_str(), test_alloc);
-                            if let Some(prev) = &first_spawn_err {
-                                if prev != &detail {
-                                    return Err(Broke::Oracle(bstd::mem::format_in!(
-                                        cx.frame(),
-                                        "duplicate or divergent snapshot error: got {detail:?}, expected {prev:?}"
-                                    ).as_str().into()));
-                                }
-                            } else {
-                                first_spawn_err = Some(detail);
+                            let detail = err.detail.as_str();
+                            let prev = first_spawn_err.get_or_insert_with(|| snapshot(detail)).0.as_str();
+                            if prev != detail {
+                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                    cx.frame(),
+                                    "duplicate or divergent snapshot error: got {detail:?}, expected {prev:?}"
+                                ).as_str().into()));
                             }
                         }
                     }
@@ -3156,16 +3159,13 @@ mod shared_command_probes_dst {
                                     "unexpected dep identity spawn error: {err}"
                                 ).as_str().into()));
                             }
-                            let detail = blaze_own::AString::from_str_in(err.detail.as_str(), test_alloc);
-                            if let Some(prev) = &first_spawn_err {
-                                if prev != &detail {
-                                    return Err(Broke::Oracle(bstd::mem::format_in!(
-                                        cx.frame(),
-                                        "duplicate or divergent dep identity spawn error: got {detail:?}, expected {prev:?}"
-                                    ).as_str().into()));
-                                }
-                            } else {
-                                first_spawn_err = Some(detail);
+                            let detail = err.detail.as_str();
+                            let prev = first_spawn_err.get_or_insert_with(|| snapshot(detail)).0.as_str();
+                            if prev != detail {
+                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                    cx.frame(),
+                                    "duplicate or divergent dep identity spawn error: got {detail:?}, expected {prev:?}"
+                                ).as_str().into()));
                             }
                         }
                     }
@@ -3382,24 +3382,7 @@ mod shared_command_probes_dst {
 
     #[test]
     fn start_time_probes_reuse_check_time_snapshot_after_live_answerer_drift() {
-        use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
-        use blaze_ids::ContentId;
         use blaze_proc_macro::probe_clang::{CProbeStore, CScriptProbes, MemCProbeStore};
-
-        struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
-        impl ProbeAnswerer for MutableAnswerer {
-            fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
-                Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
-            }
-            fn answer<'a, 'b>(
-                &self,
-                _probe: &CanonicalProbe<'_, '_>,
-                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
-                alloc: blaze_own::Alloc<'a>,
-            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-                Err(blaze_own::AString::from_str_in("unused", alloc))
-            }
-        }
 
         let io = Io::simulated(SimWorld::new(72, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
@@ -3476,24 +3459,7 @@ mod shared_command_probes_dst {
 
     #[test]
     fn certificate_dep_probes_leaf_validates_populates_snapshot_and_invalidates_on_drift() {
-        use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
-        use blaze_ids::ContentId;
         use blaze_proc_macro::probe_clang::{CProbeStore, CScriptProbes, MemCProbeStore};
-
-        struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
-        impl ProbeAnswerer for MutableAnswerer {
-            fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
-                Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
-            }
-            fn answer<'a, 'b>(
-                &self,
-                _probe: &CanonicalProbe<'_, '_>,
-                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
-                alloc: blaze_own::Alloc<'a>,
-            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-                Err(blaze_own::AString::from_str_in("unused", alloc))
-            }
-        }
 
         let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
@@ -3656,26 +3622,9 @@ mod shared_command_probes_dst {
 
     #[test]
     fn pinned_standing_seeds_checked_probe_snapshot_from_leaf_or_stored_record() {
-        use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
         use blaze_drive::{Kind, Name, Tool};
         use blaze_engine::{Cause, Gen, Phase, Row, Stage, Tools, pages};
-        use blaze_ids::ContentId;
         use blaze_proc_macro::probe_clang::{CProbeStore, CScriptProbes, MemCProbeStore};
-
-        struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
-        impl ProbeAnswerer for MutableAnswerer {
-            fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
-                Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
-            }
-            fn answer<'a, 'b>(
-                &self,
-                _probe: &CanonicalProbe<'_, '_>,
-                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
-                alloc: blaze_own::Alloc<'a>,
-            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-                Err(blaze_own::AString::from_str_in("unused", alloc))
-            }
-        }
 
         let io = Io::simulated(SimWorld::new(74, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
@@ -3850,24 +3799,7 @@ mod shared_command_probes_dst {
 
     #[test]
     fn completed_check_probe_snapshot_overwrites_earlier_preflight_observation() {
-        use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
-        use blaze_ids::ContentId;
         use blaze_proc_macro::probe_clang::{CProbeStore, CScriptProbes, MemCProbeStore};
-
-        struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
-        impl ProbeAnswerer for MutableAnswerer {
-            fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
-                Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
-            }
-            fn answer<'a, 'b>(
-                &self,
-                _probe: &CanonicalProbe<'_, '_>,
-                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
-                alloc: blaze_own::Alloc<'a>,
-            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-                Err(blaze_own::AString::from_str_in("unused", alloc))
-            }
-        }
 
         let io = Io::simulated(SimWorld::new(75, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
@@ -3971,8 +3903,8 @@ mod shared_command_probes_dst {
                                 mid_err = Some(Broke::Oracle(bstd::mem::format_in!(
                                     &frame,
                                     "mid-write seqlock read returned {:?} while transitioning {:?} -> {:?}",
-                                    observed.map(|h| blaze_own::AString::from_str_in(h.as_str(), blaze_own::testing::heap().alloc())),
-                                    prev.map(|h| blaze_own::AString::from_str_in(h.as_str(), blaze_own::testing::heap().alloc())),
+                                    observed.as_ref().map(|h| h.as_str()),
+                                    prev.as_ref().map(|h| h.as_str()),
                                     next.as_str(),
                                 ).as_str().into()));
                             }
@@ -3994,8 +3926,8 @@ mod shared_command_probes_dst {
                         return Err(Broke::Oracle(bstd::mem::format_in!(
                             &frame,
                             "load() returned {:?}, expected {:?}",
-                            got.map(|h| blaze_own::AString::from_str_in(h.as_str(), blaze_own::testing::heap().alloc())),
-                            expected.map(|h| blaze_own::AString::from_str_in(h.as_str(), blaze_own::testing::heap().alloc())),
+                            got.as_ref().map(|h| h.as_str()),
+                            expected.as_ref().map(|h| h.as_str()),
                         ).as_str().into()));
                     }
                 }
@@ -4008,8 +3940,8 @@ mod shared_command_probes_dst {
                         return Err(Broke::Oracle(bstd::mem::format_in!(
                             &frame,
                             "quiescent try_load_once returned {:?}, expected {:?}",
-                            got.map(|h| blaze_own::AString::from_str_in(h.as_str(), blaze_own::testing::heap().alloc())),
-                            expected.map(|h| blaze_own::AString::from_str_in(h.as_str(), blaze_own::testing::heap().alloc())),
+                            got.as_ref().map(|h| h.as_str()),
+                            expected.as_ref().map(|h| h.as_str()),
                         ).as_str().into()));
                     }
                 }
@@ -4036,7 +3968,6 @@ mod shared_command_probes_dst {
     fn pinned_standing_propagates_missing_and_malformed_macro_module_records() {
         use blaze_drive::{Key, Kind, Name, Tool};
         use blaze_engine::{Cause, Gen, Phase, Row, Stage, Tools, pages};
-        use blaze_ids::ContentId;
 
         let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
@@ -4211,24 +4142,7 @@ mod shared_command_probes_dst {
 
     #[test]
     fn script_job_binds_deps_digest_to_planned_module_probe_tag_under_live_drift() {
-        use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
-        use blaze_ids::ContentId;
         use blaze_proc_macro::probe_clang::{CProbeStore, CScriptProbes, MemCProbeStore};
-
-        struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
-        impl ProbeAnswerer for MutableAnswerer {
-            fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
-                Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
-            }
-            fn answer<'a, 'b>(
-                &self,
-                _probe: &CanonicalProbe<'_, '_>,
-                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
-                alloc: blaze_own::Alloc<'a>,
-            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
-                Err(blaze_own::AString::from_str_in("unused", alloc))
-            }
-        }
 
         let io = Io::simulated(SimWorld::new(80, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");

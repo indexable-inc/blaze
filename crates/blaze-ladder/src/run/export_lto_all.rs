@@ -61,7 +61,7 @@ use blaze_lir::{
 };
 use blaze_own::blaze_int::{Int, idx as u32_idx};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, SharedAlloc, Vec, with_brand};
+use blaze_own::{Alloc, DropWith, SharedAlloc, Vec};
 use blaze_tier::record::{MAGIC as BZCODE10_MAGIC, RelocKind, read as read_bzcode10};
 use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet};
 use blaze_typeck::ItemKey;
@@ -266,8 +266,8 @@ pub fn extract_direct_calls(
     code_record_bytes: &[u8],
     arch: Arch,
     node_by_sym: &Map<[u8; 32], usize, FixedState, SharedAlloc<'static>>,
-    out: &mut AVec<'_, u32>,
-) {
+    out: &mut CapVec<u32>,
+) using alloc: Alloc<'_> {
     out.clear();
     let Ok(view) = read_bzcode10(code_record_bytes) else {
         return;
@@ -308,7 +308,7 @@ pub fn extract_direct_calls(
         }
     }
     out.sort_unstable();
-    out.dedup();
+    dedup_sorted(out);
 }
 
 /// Outcome of one optimized row returned by [`optimize_export_all_par_cached`].
@@ -346,7 +346,7 @@ pub struct ExportAllLtoOut<'a> {
     /// Any `Space::Tls` targets referenced by post-LTO records not yet in `Walk`.
     pub extra_walk_tls: Vec<ItemKey, SharedAlloc<'static>>,
     /// Hot module symbols ranked hottest-first for `blaze_export::Profile::hot`.
-    pub hot_symbols: AVec<'a, Symbol>,
+    pub hot_symbols: Covariant<'a, CapVec<Symbol>>,
     /// Deterministic BLAKE3 digest for `blaze_export::Profile::digest`.
     pub profile_digest: [u8; 32],
     /// Total eligible functions inspected across all crates.
@@ -962,20 +962,52 @@ impl NodeFlags {
     }
 }
 
-blaze_own::soa! {
-    unmanaged
-    /// Single-slab per-node table for whole-program export LTO (collapses per-node metadata,
-    /// bottom-up clobbers & escape masks, and 7 `NodeFlags` bits into one 7-column `UnmanagedSoa`).
-    #[derive(Clone, Copy)]
-    struct NodeRow, NodeTable, NodeRowRef {
-        symbol: Symbol => symbols / symbols_mut,
-        lir_key: Option<[u8; 32]> => lir_keys / lir_keys_mut,
-        clobbers: CallClobbers => clobbers / clobbers_mut,
-        escape_mask: u64 => escape_masks / escape_masks_mut,
-        scc: u32 => sccs / sccs_mut,
-        remaining_callers: u32 => remaining_callers / remaining_callers_mut,
-        flags: NodeFlags => flags / flags_mut,
+struct NodeRow {
+    symbol: Symbol,
+    lir_key: Option<[u8; 32]>,
+    clobbers: CallClobbers,
+    escape_mask: u64,
+    scc: u32,
+    remaining_callers: u32,
+    flags: NodeFlags,
+}
+
+/// Keep all seven columns in one slab. Only the coordinator owns the allocation.
+#[blaze::linear]
+struct NodeTable {
+    slab: blaze_own::cap::Soa<(Symbol, Option<[u8; 32]>, CallClobbers, u64, u32, u32, NodeFlags)>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for NodeTable {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.slab.drop_with(alloc);
     }
+}
+
+impl NodeTable {
+    fn with_capacity<'a>(n: usize) -> Covariant<'a, Self> using alloc: Alloc<'a> {
+        Covariant::new(Self { slab: blaze_own::cap::Soa::with_capacity(n) }, alloc)
+    }
+
+    fn push(&mut self, row: NodeRow) using alloc: Alloc<'_> {
+        self.slab.push((
+            row.symbol, row.lir_key, row.clobbers, row.escape_mask, row.scc, row.remaining_callers, row.flags,
+        ));
+    }
+
+    fn symbols(&self) -> &[Symbol] { self.slab.column::<0>() }
+    fn lir_keys(&self) -> &[Option<[u8; 32]>] { self.slab.column::<1>() }
+    fn clobbers(&self) -> &[CallClobbers] { self.slab.column::<2>() }
+    fn clobbers_mut(&mut self) -> &mut [CallClobbers] { self.slab.column_mut::<2>() }
+    fn escape_masks(&self) -> &[u64] { self.slab.column::<3>() }
+    fn escape_masks_mut(&mut self) -> &mut [u64] { self.slab.column_mut::<3>() }
+    fn sccs(&self) -> &[u32] { self.slab.column::<4>() }
+    fn sccs_mut(&mut self) -> &mut [u32] { self.slab.column_mut::<4>() }
+    fn remaining_callers(&self) -> &[u32] { self.slab.column::<5>() }
+    fn remaining_callers_mut(&mut self) -> &mut [u32] { self.slab.column_mut::<5>() }
+    fn flags(&self) -> &[NodeFlags] { self.slab.column::<6>() }
+    fn flags_mut(&mut self) -> &mut [NodeFlags] { self.slab.column_mut::<6>() }
 }
 
 /// Push-only sink recovering extra walk targets discovered during export LTO (Rule 3, Rule 91).
@@ -1219,7 +1251,7 @@ fn hash_lto_callees<T: Copy>(
 /// Computes deterministic bottom-up Merkle `lto_key`s for every SCC in `sccs` (Rule 21, Rule 25).
 #[expect(clippy::too_many_arguments, reason = "bottom-up Merkle key computation over SCC graph, node table, options, routines, and persisted PGO")]
 fn compute_scc_lto_keys<'a>(
-    nodes: &NodeTable<'_>,
+    nodes: &NodeTable,
     adj_offsets: &[u32],
     adj: &[u32],
     sccs: &blaze_lir::lto::SccOrder<Alloc<'a>>,
@@ -1230,7 +1262,7 @@ fn compute_scc_lto_keys<'a>(
     effective_hot_threshold: u64,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, CapVec<Option<[u8; 32]>>> {
-    let num_nodes = nodes.len();
+    let num_nodes = nodes.slab.len();
     let node_symbols = nodes.symbols();
     let node_lir_keys = nodes.lir_keys();
     let node_sccs = nodes.sccs();
@@ -3422,7 +3454,7 @@ fn rank_hot_symbols_from_heats<'a, 's>(
     call_edges: &[(Symbol, Symbol)],
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
-) -> AVec<'a, Symbol> {
+) -> Covariant<'a, CapVec<Symbol>> {
     let ranked = with alloc = scratch {
         let n = body_heats.len();
         let mut sym_index = guard(CapMap::with_capacity(n), alloc);
@@ -3509,11 +3541,13 @@ fn rank_hot_symbols_from_heats<'a, 's>(
         });
         ranked
     };
-    let mut hot_symbols: AVec<'a, Symbol> = Vec::with_capacity_in(ranked.0.len(), alloc);
-    for item in ranked.0.iter() {
-        hot_symbols.push(item.symbol);
+    with alloc = alloc {
+        let mut hot_symbols = Covariant::new(CapVec::with_capacity(ranked.0.len()), alloc);
+        for item in ranked.0.iter() {
+            hot_symbols.push(item.symbol);
+        }
+        hot_symbols
     }
-    hot_symbols
 }
 
 fn compute_streaming_profile_digest(
@@ -3985,10 +4019,10 @@ impl EmittedBatchItem {
     }
 }
 
-/// The foreign-static guard borrows C text that may move into the inline body.
-/// Release it immediately after machine emission, before collecting targets.
+/// Both guarded tables borrow C text that may move into the inline body.
+/// Release them immediately after machine emission, before collecting targets.
 struct LtoNames<'a, 't> {
-    funcs: AVec<'a, Callee<'t>>,
+    funcs: Covariant<'a, CapVec<Callee<'t>>>,
     c_statics: Guarded<'a, CapVec<crate::code_records::ForeignStatic<'t>>>,
     statics: &'t [ItemKey],
     vtables: &'t [Symbol],
@@ -4010,11 +4044,6 @@ impl<'a, 't> LtoNames<'a, 't> {
         let (funcs, c_statics) = session::reconstruct(text, funcs, c_statics, scratch)
             .map_err(|what| ParLtoErr::BadRef { symbol: symbol.0, what, ref_id: 0 })?;
         Ok(Self { funcs, c_statics, statics, vtables, tls })
-    }
-
-    fn release(self) {
-        let (foreign_statics, foreign_alloc) = LinearGuard::dismiss(self.c_statics);
-        foreign_statics.drop_with(foreign_alloc);
     }
 }
 
@@ -4044,8 +4073,8 @@ impl CompileSession {
         symbol: Symbol,
         view: blaze_lir::View<'v>,
         bound: Option<BoundRef<'d>>,
-        funcs: &mut AVec<'_, Callee<'_>>,
-    ) -> Result<(crate::front2::builtins_shim::Routines<'d>, blaze_lir::Verified<'v>), ParLtoErr> {
+        funcs: &mut CapVec<Callee<'_>>,
+    ) -> Result<(crate::front2::builtins_shim::Routines<'d>, blaze_lir::Verified<'v>), ParLtoErr> using alloc: Alloc<'_> {
         let routines = Self::bind_finished(&view, bound, funcs)
             .map_err(|error| ParLtoErr::Record { symbol: symbol.0, error })?;
         let verified = verify(view)
@@ -4096,7 +4125,7 @@ impl CompileSession {
         let (record_tmp, called_declared, clobbers, direct_isel) = Self::emit(
             verified, declarations, routines, traps, emit_profile, abi_opts, fn_alloc,
         ).map_err(|error| ParLtoErr::Record { symbol: symbol.0, error })?;
-        resolved.release();
+        drop(resolved);
         let record = Vec::from_slice_in(record_tmp.as_slice(), shared);
         let mut live_target_nodes = Vec::new_in(shared);
         let mut record_live = |symbol: Symbol| {
@@ -4226,9 +4255,9 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let mut resolved = LtoNames::reconstruct(
                 plan.symbol, &ib.c_text, &ib.funcs, &ib.c_statics, &ib.statics, &ib.vtables, &ib.tls, fn_alloc,
             )?;
-            let (routines, verified) = CompileSession::bind_lto(
-                plan.symbol, ib.func.view(), bound_routines, &mut resolved.funcs,
-            )?;
+            let (routines, verified) = with alloc = fn_alloc {
+                CompileSession::bind_lto(plan.symbol, ib.func.view(), bound_routines, &mut resolved.funcs)
+            }?;
             let view = verified.view();
             let mut decl_map = with alloc = fn_alloc {
                 guard(CapMap::<Symbol, (ItemKey, &[u8])>::with_capacity(ib.declared.len().max(8)), alloc)
@@ -4522,9 +4551,9 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     };
     let final_view = rewritten.as_ref().map_or(input, |func| func.view());
 
-    let (routines, verified) = CompileSession::bind_lto(
-        orig.symbol, final_view, bound_routines, &mut resolved.funcs,
-    )?;
+    let (routines, verified) = with alloc = fn_alloc {
+        CompileSession::bind_lto(orig.symbol, final_view, bound_routines, &mut resolved.funcs)
+    }?;
     let view = verified.view();
     let escape_mask = if orig.force_emitted {
         u64::MAX
@@ -4623,7 +4652,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             orig.node_idx, view, &funcs_owned, &vtable_data, node_by_sym_ref, Some(&mut push_ib_decl), shared,
         ).map_err(|error| ParLtoErr::Record { symbol: orig.symbol.0, error })?;
         ib_decls.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
-        resolved.release();
+        drop(resolved);
         let ib = InlineBody::new(
             view.to_func_in(shared), funcs_owned, statics, c_statics, vtables, vtable_data, tls, c_text, ib_decls,
         );
@@ -4675,7 +4704,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 }
                 let Some(id) = session::call_ref(&view, at) else { continue };
                 let Some(place) = session::func_place(&view, id) else { continue };
-                if let Some(&Callee::Symbol(csym)) = resolved.funcs.get(place)
+                if let Some(&Callee::Symbol(csym)) = resolved.funcs.as_slice().get(place)
                     && csym != orig.symbol
                     && let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
                     && (node_scc_slice.get(c_node).copied() == Some(my_scc)
@@ -4797,8 +4826,8 @@ struct RepEmitRecord {
     force_emitted: bool,
 }
 
-struct CachedHitSink<'w, 'wa, 'a, 'm, 'id> {
-    nodes: &'m mut NodeTable<'id>,
+struct CachedHitSink<'w, 'wa, 'a, 'm> {
+    nodes: &'m mut NodeTable,
     node_by_sym: &'m SymIndexMap,
     adj_offsets: &'m [u32],
     adj: &'m [u32],
@@ -4810,7 +4839,7 @@ struct CachedHitSink<'w, 'wa, 'a, 'm, 'id> {
     deferred_cached_nodes: &'m mut Vec<usize, SharedAlloc<'static>>,
 }
 
-fn mark_adj_live(nodes: &mut NodeTable<'_>, adj_offsets: &[u32], adj: &[u32], u: usize) {
+fn mark_adj_live(nodes: &mut NodeTable, adj_offsets: &[u32], adj: &[u32], u: usize) {
     let flags = nodes.flags_mut();
     for &callee in csr_row(adj_offsets, adj, u) {
         if let Some(slot) = flags.get_mut(u32_idx(callee)) {
@@ -4819,7 +4848,7 @@ fn mark_adj_live(nodes: &mut NodeTable<'_>, adj_offsets: &[u32], adj: &[u32], u:
     }
 }
 
-impl CachedHitSink<'_, '_, '_, '_, '_> {
+impl CachedHitSink<'_, '_, '_, '_> {
     fn record_member(&mut self, u: usize, row: usize, chosen_key: [u8; 32], member: CachedMember) {
         if let Some(slot) = self.nodes.clobbers_mut().get_mut(u) {
             *slot = member.clobbers;
@@ -4994,7 +5023,7 @@ fn prepare_missed_lir_sources<'a, B, R, C>(
     num_nodes: usize,
     walk_len: usize,
     eligible_rows: &[usize],
-    nodes: &NodeTable<'_>,
+    nodes: &NodeTable,
     in_memory_lir: Option<&InMemoryLirSlab>,
     sync_reader: Option<&dyn ExportLtoSyncReader>,
     cache: &C,
@@ -5237,7 +5266,7 @@ where
 
 fn propagate_live_deps(
     deps: &[usize],
-    nodes: &mut NodeTable<'_>,
+    nodes: &mut NodeTable,
     dedup_rep_of: &[Option<usize>],
     seen: &mut CapSet<usize>,
     worklist: &mut CapVec<usize>,
@@ -5263,10 +5292,10 @@ fn propagate_live_deps(
 }
 
 #[expect(clippy::too_many_arguments, reason = "Phase D transitive liveness, dead-strip skipping, and parallel surviving deferred emit")]
-fn finish_deferred_emit_phase<'w, 'wa, 'a, 'id, B, R, C>(
+fn finish_deferred_emit_phase<'w, 'wa, 'a, B, R, C>(
     num_nodes: usize,
     eligible_rows: &[usize],
-    nodes: &mut NodeTable<'id>,
+    nodes: &mut NodeTable,
     node_by_sym: &SymIndexMap,
     node_lto_keys: &[Option<[u8; 32]>],
     adj_offsets: &[u32],
@@ -5530,11 +5559,11 @@ where
 }
 
 #[expect(clippy::too_many_arguments, reason = "global upfront parallel + serial BLZOLT01 SCC cache-hit probe (zero wavefront barriers)")]
-fn probe_all_sccs_cache_hits<'w, 'wa, 'a, 'id, R, C>(
+fn probe_all_sccs_cache_hits<'w, 'wa, 'a, R, C>(
     sccs: &SccOrder<Alloc<'a>>,
     node_lto_keys: &[Option<[u8; 32]>],
     eligible_rows: &[usize],
-    nodes: &mut NodeTable<'id>,
+    nodes: &mut NodeTable,
     node_by_sym: &SymIndexMap,
     adj_offsets: &[u32],
     adj: &[u32],
@@ -5681,7 +5710,7 @@ where
         if let Some(slot) = scc_cached.0.get_mut(scc_idx) {
             *slot = true;
         }
-        let (_, _, _, _, node_sccs, remaining_callers, _) = hit_sink.nodes.columns_mut();
+        let (_, _, _, _, node_sccs, remaining_callers, _) = hit_sink.nodes.slab.columns_mut();
         for &node_u32 in comp {
             let u = u32_idx(node_u32);
             for &callee_u32 in csr_row(adj_offsets, adj, u) {
@@ -6021,7 +6050,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
     eligible_rows: &[usize],
     sccs: &SccOrder<Alloc<'a>>,
     scc_depths: Option<&[u32]>,
-    nodes: &mut NodeTable<'_>,
+    nodes: &mut NodeTable,
     adj_offsets: &[u32],
     adj: &[u32],
     sources: &[MissedLirSource],
@@ -6359,7 +6388,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
 fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     num_nodes: usize,
     eligible_rows: &[usize],
-    nodes: &mut NodeTable<'_>,
+    nodes: &mut NodeTable,
     node_lto_keys: &[Option<[u8; 32]>],
     dedup_plan: &PreEmitDedupPlan<'_>,
     rep_emit_records: &CapMap<usize, RepEmitRecord>,
@@ -6618,7 +6647,7 @@ struct SccBatch<'a> {
 impl<'a> SccBatch<'a> {
     fn prepare(
         inputs: &'a SccInputs<'a>,
-        nodes: &'a NodeTable<'_>,
+        nodes: &'a NodeTable,
         builder: &'a impl ExportLirBuilder,
         dedup_has_live_dup: &'a [bool],
         lir_sources: &'a [MissedLirSource],
@@ -7134,7 +7163,7 @@ enum EmitPhase {
 fn absorb_emitted<'w, 'wa, 'a>(
     item: EmittedBatchItem,
     phase: EmitPhase,
-    nodes: &mut NodeTable<'_>,
+    nodes: &mut NodeTable,
     optimized_bodies: &mut usize,
     total_inlined: &mut usize,
     pgo_log: &mut PgoLog<'a>,
@@ -7265,9 +7294,9 @@ fn absorb_emitted<'w, 'wa, 'a>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "deterministic ascending-SCC absorption of continuous Kahn DAG outputs and batched BLZOLT01 persistence")]
-fn absorb_dag_scc_outputs<'w, 'wa, 'a, 'id, C: ExportLtoCache>(
+fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
     dag_results: Vec<SccDagOutput, SharedAlloc<'static>>,
-    nodes: &mut NodeTable<'id>,
+    nodes: &mut NodeTable,
     adj_offsets: &[u32],
     adj: &[u32],
     frontier: &mut CapMap<[u8; 32], InlineBody>,
@@ -7480,7 +7509,7 @@ fn build_singleton_sccs<'a>(num_nodes: usize, alloc: Alloc<'a>) -> SccOrder<Allo
 /// inlineable direct callees — zero transitive Merkle cascade and zero global state!).
 #[expect(clippy::too_many_arguments, reason = "item-incremental ThinLTO key computation over node table, direct call edges, per-item summaries, options, routines, and PGO")]
 fn compute_thin_lto_keys<'a>(
-    nodes: &NodeTable<'_>,
+    nodes: &NodeTable,
     adj_offsets: &[u32],
     adj: &[u32],
     summaries: &[Option<ThinNodeSummary>],
@@ -7491,7 +7520,7 @@ fn compute_thin_lto_keys<'a>(
     effective_hot_threshold: u64,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, CapVec<Option<[u8; 32]>>> {
-    let num_nodes = nodes.len();
+    let num_nodes = nodes.slab.len();
     let node_symbols = nodes.symbols();
     let node_lir_keys = nodes.lir_keys();
     let node_flags = nodes.flags();
@@ -7611,7 +7640,7 @@ fn load_lirs_into_slab<'a, B, R, C>(
     num_nodes: usize,
     walk_len: usize,
     eligible_rows: &[usize],
-    nodes: &NodeTable<'_>,
+    nodes: &NodeTable,
     in_memory_lir: Option<&InMemoryLirSlab>,
     sync_reader: Option<&dyn ExportLtoSyncReader>,
     cache: &C,
@@ -7757,7 +7786,7 @@ impl<'a> SccCallers<'a> {
 fn mark_address_uses<'a>(
     walk: &Walk<'_>,
     eligible_rows: &[usize],
-    nodes: &mut NodeTable<'_>,
+    nodes: &mut NodeTable,
     adj_offsets: &[u32],
     adj: &[u32],
     alloc: Alloc<'a>,
@@ -7772,7 +7801,7 @@ fn mark_address_uses<'a>(
         guard(CapVec::<u32>::from_elem(u32::MAX, walk.len()), alloc)
     };
     {
-        let (_, _, _, _, node_sccs, _, node_flags) = nodes.columns_mut();
+        let (_, _, _, _, node_sccs, _, node_flags) = nodes.slab.columns_mut();
         for (u, &row) in eligible_rows.iter().enumerate() {
             let u_u32 = u.saturate::<u32>();
             if let Some(slot) = row_to_node.0.get_mut(row) {
@@ -7815,7 +7844,7 @@ fn mark_address_uses<'a>(
 }
 
 fn full_scc_callers<'a>(
-    nodes: &mut NodeTable<'_>,
+    nodes: &mut NodeTable,
     sccs: &SccOrder<Alloc<'a>>,
     adj_offsets: &[u32],
     adj: &[u32],
@@ -7833,7 +7862,7 @@ fn full_scc_callers<'a>(
         guard(CapVec::<u32>::from_elem(u32::MAX, num_sccs), alloc)
     };
     {
-        let (_, _, _, _, node_sccs, remaining_callers, _) = nodes.columns_mut();
+        let (_, _, _, _, node_sccs, remaining_callers, _) = nodes.slab.columns_mut();
         for scc_idx in 0..num_sccs {
             let scc_u32 = scc_idx.saturate::<u32>();
             for &node_u32 in sccs.component(scc_idx) {
@@ -7887,7 +7916,7 @@ fn probe_thin_summary(
 fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCache>(
     walk: &Walk<'_>,
     eligible_rows: &[usize],
-    nodes: &NodeTable<'_>,
+    nodes: &NodeTable,
     lir_builder: &mut B,
     opts: &ExportLtoOpts<'_>,
     producer_digest: Option<LtoProducerId>,
@@ -8032,7 +8061,7 @@ pub fn optimize_export_all_par_with_calls<'a, 'b, B, R, C>(
     is_workspace: impl Fn(usize) -> bool,
     is_toolchain: impl Fn(usize) -> bool,
     is_lir_only: impl Fn(usize) -> bool,
-    direct_calls_of: impl Fn(usize, &SymIndexMap, &mut AVec<'_, u32>) + Sync,
+    direct_calls_of: impl Fn(usize, &SymIndexMap, &mut CapVec<u32>, Alloc<'_>) + Sync,
     lir_builder: &mut B,
     opts: ExportLtoOpts<'b>,
     shared: SharedAlloc<'static>,
@@ -8060,7 +8089,7 @@ where
             extra_walk_instances: Vec::new_in(shared),
             extra_walk_statics: Vec::new_in(shared),
             extra_walk_tls: Vec::new_in(shared),
-            hot_symbols: Vec::new_in(alloc),
+            hot_symbols: Covariant::new(CapVec::new(), alloc),
             profile_digest: [0u8; 32],
             total_eligible: 0,
             optimized_bodies: 0,
@@ -8072,16 +8101,11 @@ where
         });
     }
 
-    with_brand(|brand| -> Result<ExportAllLtoOut<'a>, ExportLtoError> {
-    let balloc = BrandedAlloc::new(alloc, brand);
     let t_graph = cache.now_ns();
     // 1. Index eligible rows into ONE single-slab `NodeTable` SoA, extract zero-copy direct-call
     //    graph in parallel, run Tarjan SCCs, and partition SCCs into reverse-topological wavefront
     //    levels.
-    let mut nodes = LinearGuard::new(
-        NodeTable::with_capacity_in(&balloc, num_nodes),
-        move |t| t.free(&balloc),
-    );
+    let mut nodes = with alloc = alloc { NodeTable::with_capacity(num_nodes) };
     let mut node_by_sym: SymIndexMap =
         Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(num_nodes) });
 
@@ -8114,29 +8138,31 @@ where
             // compilation work. Preserve each nominal ABI and live row.
             flags.set(NodeFlags::EXTERNAL_REF | NodeFlags::LIVE_AFTER_INLINE);
         }
-        nodes.push(&balloc, NodeRow {
-            symbol: sym,
-            lir_key: cache.lir_key(row, opts.machine),
-            clobbers: CallClobbers::C_ABI_ARM64,
-            escape_mask: u64::MAX,
-            scc: 0,
-            remaining_callers: 0,
-            flags,
-        });
+        with alloc = alloc {
+            nodes.push(NodeRow {
+                symbol: sym,
+                lir_key: cache.lir_key(row, opts.machine),
+                clobbers: CallClobbers::C_ABI_ARM64,
+                escape_mask: u64::MAX,
+                scc: 0,
+                remaining_callers: 0,
+                flags,
+            });
+        }
     }
 
     let node_by_sym_ref = &node_by_sym;
     let direct_calls_ref = &direct_calls_of;
     let per_node_edges: Vec<Vec<u32, SharedAlloc<'static>>, SharedAlloc<'static>> = runner
         .par_map(num_nodes, shared, |u, scratch| {
-            let mut local: AVec<'_, u32> = Vec::new_in(scratch);
+            let mut local = guard(CapVec::new(), scratch);
             if let Some(&row) = eligible_rows.get(u) {
-                direct_calls_ref(row, node_by_sym_ref, &mut local);
-                local.sort_unstable();
-                local.dedup();
+                direct_calls_ref(row, node_by_sym_ref, &mut local.0, scratch);
+                local.0.sort_unstable();
+                dedup_sorted(&mut local.0);
             }
-            let mut out = Vec::with_capacity_in(local.len(), shared);
-            out.extend_from_slice(local.as_slice());
+            let mut out = Vec::with_capacity_in(local.0.len(), shared);
+            out.extend_from_slice(local.0.as_slice());
             out
         })
         .map_err(ExportLtoError::Optimize)?;
@@ -9064,7 +9090,6 @@ where
         rebuilt_sccs,
         times,
     })
-    })
 }
 
 /// Whole-program all-crate bottom-up content-addressed ThinLTO + host-ISA opt emission over
@@ -9095,7 +9120,7 @@ where
         is_workspace,
         is_toolchain,
         |_| false,
-        |row, node_by_sym, out| {
+        |row, node_by_sym, out, scratch| with alloc = scratch {
             if let Some(rec_bytes) = code_record_of(row) {
                 extract_direct_calls(rec_bytes, arch, node_by_sym, out);
             }
@@ -9353,7 +9378,8 @@ mod tests {
         }
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = seal(rec).expect("seal");
-        let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
+        // blaze_tier::record::encode writes to its stored-allocator byte buffer.
+        let mut bytes = crate::code_records::EncodedRecord::new_in(alloc);
         encode(&sealed, &mut bytes);
 
         let shared = blaze_own::testing::heap().shared();
@@ -9362,9 +9388,9 @@ mod tests {
         node_by_sym.insert(walk.symbol(r_call).0, 0);
         node_by_sym.insert(walk.symbol(r_tail).0, 1);
         node_by_sym.insert(walk.symbol(r_addr).0, 2);
-        let mut out: AVec<'_, u32> = Vec::new_in(alloc);
-        extract_direct_calls(bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out);
-        assert_eq!(out.as_slice(), &[0, 1], "must capture Call and br x16 TailCall, excluding FuncAddr");
+        let mut out = guard(CapVec::new(), alloc);
+        with alloc = alloc { extract_direct_calls(bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out.0); }
+        assert_eq!(out.0.as_slice(), &[0, 1], "must capture Call and br x16 TailCall, excluding FuncAddr");
     }
 
     #[test]
@@ -9386,13 +9412,8 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
-        with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
         let make_nodes = |lirs: [Option<[u8; 32]>; 3], ext: [bool; 3]| {
-            let mut tbl = LinearGuard::new(
-                NodeTable::with_capacity_in(&balloc, 3),
-                move |t| t.free(&balloc),
-            );
+            let mut tbl = with alloc = alloc { NodeTable::with_capacity(3) };
             for i in 0..3 {
                 let mut flags = NodeFlags::EMPTY;
                 if is_ws[i] {
@@ -9404,15 +9425,17 @@ mod tests {
                 if ext[i] {
                     flags.set(NodeFlags::EXTERNAL_REF);
                 }
-                tbl.push(&balloc, NodeRow {
-                    symbol: syms[i],
-                    lir_key: lirs[i],
-                    clobbers: CallClobbers::C_ABI_ARM64,
-                    escape_mask: u64::MAX,
-                    scc: node_scc[i],
-                    remaining_callers: 0,
-                    flags,
-                });
+                with alloc = alloc {
+                    tbl.push(NodeRow {
+                        symbol: syms[i],
+                        lir_key: lirs[i],
+                        clobbers: CallClobbers::C_ABI_ARM64,
+                        escape_mask: u64::MAX,
+                        scc: node_scc[i],
+                        remaining_callers: 0,
+                        flags,
+                    });
+                }
             }
             tbl
         };
@@ -9470,7 +9493,6 @@ mod tests {
         assert_ne!(k0.0[1], k_abi.0[1], "ABI external-ref flip must invalidate callee SCC");
         assert_ne!(k0.0[0], k_abi.0[0], "caller SCC must invalidate when callee ABI changes");
         assert_eq!(k0.0[2], k_abi.0[2], "unrelated SCC must stay cached on callee ABI flip");
-        });
     }
 
     struct CallChainBuilder<'a> {
@@ -9654,7 +9676,7 @@ mod tests {
             rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
             declare(&mut rec, &BasicDeclares).expect("declare");
             let sealed = seal(rec).expect("seal");
-            let mut tmp = Vec::new_in(alloc);
+            let mut tmp = crate::code_records::EncodedRecord::new_in(alloc);
             encode(&sealed, &mut tmp);
             let mut bytes = Vec::with_capacity_in(tmp.len(), shared);
             bytes.extend_from_slice(tmp.as_slice());
@@ -9921,7 +9943,7 @@ mod tests {
         opts.machine = arm64_machine();
         let mut builder = TwoBuilder { build_ws: &build_ws_lir, build_cold: &build_cold_lir };
 
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             if row == r_ws
                 && let Some(&idx) = node_by_sym.get(&sym_cold.0)
                 && let Ok(u) = u32::try_from(idx)
@@ -10078,9 +10100,11 @@ mod tests {
             let inner = tys.intern(PNode::Uint(width)).unwrap();
             let ptr = tys.intern(PNode::Ptr(Mutbl::Not, inner)).unwrap();
             let args = tys.intern_list(&[ptr]).unwrap();
-            let mut name = AVec::new_in(alloc);
-            crate::symbols::encode_instance(owner, args, tys.view(), alloc, &mut name).unwrap();
-            walk.root_from::<()>(root, (owner, &name), 8).unwrap()
+            let mut name = guard(CapVec::new(), alloc);
+            with alloc = alloc {
+                crate::symbols::encode_instance_into(owner, args, tys.view(), &mut name.0).unwrap();
+            }
+            walk.root_from::<()>(root, (owner, &name.0), 8).unwrap()
         });
         let identity = |_| {
             let mut b = Builder::<_, Full>::new_in(64, shared);
@@ -10099,7 +10123,7 @@ mod tests {
         };
         for opts in [ExportLtoOpts::for_export(isa), ExportLtoOpts::for_export_full(isa)] {
             let result = optimize_export_all_par_with_calls(
-                &walk, &rows, |_| true, |_| false, |_| true, |_, _, _| {},
+                &walk, &rows, |_| true, |_| false, |_| true, |_, _, _, _| {},
                 &mut builder, opts, shared, alloc, &SequentialLtoRunner, &NoExportLtoCache,
             ).unwrap();
             assert_eq!((result.nominal_instances, result.canonical_shapes, result.dedup_saved), (2, 1, 1));
@@ -10270,7 +10294,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, out| out.clear(),
+            |_, _, out, _| out.clear(),
             &mut b_seq,
             opts,
             shared,
@@ -10285,7 +10309,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, out| out.clear(),
+            |_, _, out, _| out.clear(),
             &mut b_rev,
             opts,
             shared,
@@ -10326,25 +10350,22 @@ mod tests {
                 node_scc[n as usize] = scc_idx as u32;
             }
         }
-        with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
-        let mut nodes = LinearGuard::new(
-            NodeTable::with_capacity_in(&balloc, 2),
-            move |t| t.free(&balloc),
-        );
+        let mut nodes = with alloc = alloc { NodeTable::with_capacity(2) };
         for i in 0..2 {
             let mut flags = NodeFlags::EMPTY;
             flags.set(NodeFlags::WORKSPACE);
             flags.set(NodeFlags::EXTERNAL_REF);
-            nodes.push(&balloc, NodeRow {
-                symbol: syms[i],
-                lir_key: Some([0xA0 + i as u8; 32]),
-                clobbers: CallClobbers::C_ABI_ARM64,
-                escape_mask: u64::MAX,
-                scc: node_scc[i],
-                remaining_callers: 0,
-                flags,
-            });
+            with alloc = alloc {
+                nodes.push(NodeRow {
+                    symbol: syms[i],
+                    lir_key: Some([0xA0 + i as u8; 32]),
+                    clobbers: CallClobbers::C_ABI_ARM64,
+                    escape_mask: u64::MAX,
+                    scc: node_scc[i],
+                    remaining_callers: 0,
+                    flags,
+                });
+            }
         }
         let prod = Some(LtoProducerId::for_tests(b"tier-policy-keys"));
         let mut opts_pgo_gated =
@@ -10424,7 +10445,6 @@ mod tests {
             bstd::test::assert_ne!(k_pgo_flag.0[idx], k_pgo_thresh.0[idx], "min_pgo_weight change must invalidate SCC key");
             bstd::test::assert_ne!(k_pgo_flag.0[idx], k_pgo_no_loops.0[idx], "promote_unprofiled_loops change must invalidate SCC key");
         }
-        });
     }
 
     #[test]
@@ -10688,7 +10708,7 @@ mod tests {
             }
         }
 
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             let target = if row == r_cold_tiny {
                 Some(sym_small)
             } else if row == r_hot || row == r_cold_med || row == r_loop {
@@ -10952,7 +10972,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, out| out.clear(),
+            |_, _, out, _| out.clear(),
             &mut builder_ok,
             opts,
             shared,
@@ -10975,7 +10995,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, out| out.clear(),
+            |_, _, out, _| out.clear(),
             &mut builder_miss,
             opts,
             shared,
@@ -11150,9 +11170,9 @@ mod tests {
         let mut x64_bytes = Vec::new_in(alloc);
         encode_bzcode10(&seal_x86_64(x64_e).expect("seal x64"), &mut x64_bytes);
 
-        let mut out = Vec::new_in(alloc);
-        extract_direct_calls(x64_bytes.as_slice(), Arch::X86_64, &node_by_sym, &mut out);
-        assert_eq!(out.as_slice(), &[1, 2, 3], "x86-64 direct calls & tail jmps found; FuncAddr excluded");
+        let mut out = guard(CapVec::new(), alloc);
+        with alloc = alloc { extract_direct_calls(x64_bytes.as_slice(), Arch::X86_64, &node_by_sym, &mut out.0); }
+        assert_eq!(out.0.as_slice(), &[1, 2, 3], "x86-64 direct calls & tail jmps found; FuncAddr excluded");
 
         // 2. ARM64 `bzcode10`: `Branch26` (`bl`) + `GotPage21`/`GotPageOff12` + `br x16` (tail) +
         //    `GotPage21`/`GotPageOff12` + `nop` (`FuncAddr`, must be ignored).
@@ -11183,8 +11203,8 @@ mod tests {
         let mut a64_bytes = Vec::new_in(alloc);
         encode_bzcode10(&seal(a64_e).expect("seal a64"), &mut a64_bytes);
 
-        extract_direct_calls(a64_bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out);
-        assert_eq!(out.as_slice(), &[1, 2], "ARM64 Branch26 & br x16 tail found; FuncAddr excluded");
+        with alloc = alloc { extract_direct_calls(a64_bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out.0); }
+        assert_eq!(out.0.as_slice(), &[1, 2], "ARM64 Branch26 & br x16 tail found; FuncAddr excluded");
     }
 
     #[test]
@@ -11244,7 +11264,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, calls| calls.clear(),
+            |_, _, calls, _| calls.clear(),
             &mut builder,
             opts,
             shared,
@@ -11470,7 +11490,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, calls| calls.clear(),
+            |_, _, calls, _| calls.clear(),
             &mut builder,
             opts,
             shared,
@@ -11531,7 +11551,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |row, node_by_sym, calls| {
+            |row, node_by_sym, calls, scratch| with alloc = scratch {
                 calls.clear();
                 // Only `extra_caller -> leaf_v2` is a direct `adj` call; `caller` uses FuncAddr.
                 if row == r_extra2
@@ -11569,18 +11589,13 @@ mod tests {
 
         // 2. Key completeness: `compute_scc_lto_keys` must move when `persisted_pgo` indirect
         //    call-site entries change.
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(alloc, brand);
-            let mut nodes = LinearGuard::new(
-                NodeTable::with_capacity_in(&balloc, 1),
-                move |t| t.free(&balloc),
-            );
+        {
+            let mut nodes = with alloc = alloc { NodeTable::with_capacity(1) };
             let sym_c = walk1.symbol(r_caller1);
             let mut f = NodeFlags::EMPTY;
             f.set(NodeFlags::WORKSPACE | NodeFlags::ROOT | NodeFlags::EXTERNAL_REF);
-            nodes.push(
-                &balloc,
-                NodeRow {
+            with alloc = alloc {
+                nodes.push(NodeRow {
                     symbol: sym_c,
                     lir_key: Some([0x10; 32]),
                     clobbers: CallClobbers::C_ABI_ARM64,
@@ -11588,8 +11603,8 @@ mod tests {
                     scc: 0,
                     remaining_callers: 0,
                     flags: f,
-                },
-            );
+                });
+            }
             let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
             let pgo_empty = PgoSiteTable::new_in(&[], &[], 1, shared);
             let ind = IndirectSiteEntry::monomorphic(BodyId(sym_c.0), 1, BodyId(sym_leaf.0), 100, 100);
@@ -11598,7 +11613,7 @@ mod tests {
             let k_no_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, prod_ind, &opts, None, Some(&pgo_empty), 0, alloc);
             let k_with_ind = compute_scc_lto_keys(&nodes, &[0, 0], &[], &sccs, prod_ind, &opts, None, Some(&pgo_ind), 0, alloc);
             assert_ne!(k_no_ind.0[0], k_with_ind.0[0], "persisted PGO indirect-site entries must move BLZOLT01 key (Rule 21)");
-        });
+        }
     }
 
     #[test]
@@ -11781,7 +11796,7 @@ mod tests {
         opts.machine = arm64_machine();
         opts.tier_policy = AotTierPolicy::OptAll;
 
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             out.clear();
             if row == r_main {
                 for sym in [sym_helper, sym_live] {
@@ -12120,7 +12135,7 @@ mod tests {
         opts.machine = arm64_machine();
         opts.tier_policy = AotTierPolicy::OptAll;
 
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             out.clear();
             let target = if row == r_good {
                 Some(sym_mid)
@@ -12240,7 +12255,7 @@ mod tests {
         const TOTAL: usize = 51;
         const HEAVY_ROW_IDX: usize = 37;
         let mut walk = Walk::new_in(alloc);
-        let mut rows: AVec<'_, usize> = Vec::with_capacity_in(TOTAL, alloc);
+        let mut rows = with alloc = alloc { guard(CapVec::with_capacity(TOTAL), alloc) };
         let mut slab = InMemoryLirSlab::with_rows_in(TOTAL, shared);
         for i in 0..TOTAL {
             let name = [
@@ -12253,7 +12268,7 @@ mod tests {
                 b'0' + u8::try_from(i % 10).unwrap(),
             ];
             let r = walk.root::<()>((ItemKey(10_000 + u128::try_from(i).unwrap()), &name), TOTAL).unwrap();
-            rows.push(r);
+            with alloc = alloc { rows.0.push(r); }
             let adds = if i == HEAVY_ROW_IDX { 48 } else { 1 };
             slab.insert(r, build_body(adds, i), Vec::new_in(shared));
         }
@@ -12356,11 +12371,11 @@ mod tests {
         let mut builder = UnusedBuilder("in-memory BuiltLir fast-path must never invoke ExportLirBuilder");
         let out = optimize_export_all_par_with_calls(
             &walk,
-            rows.as_slice(),
+            rows.0.as_slice(),
             |_| true,
             |_| false,
             |_| true,
-            |_, _, calls| calls.clear(),
+            |_, _, calls, _| calls.clear(),
             &mut builder,
             opts,
             shared,
@@ -12607,7 +12622,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |row, node_by_sym, calls| {
+            |row, node_by_sym, calls, scratch| with alloc = scratch {
                 calls.clear();
                 if row == r_caller_a
                     && let Some(&u) = node_by_sym.get(&sym_leaf_a.0)
@@ -12836,7 +12851,7 @@ mod tests {
             v
         };
 
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, calls: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, calls: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             calls.clear();
             let targets: &[Symbol] = if row == r_root {
                 &[sym_mid, sym_helper]
@@ -13089,7 +13104,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, c| c.clear(),
+            |_, _, c, _| c.clear(),
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
             opts1,
             shared,
@@ -13119,7 +13134,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_, _, c| c.clear(),
+            |_, _, c, _| c.clear(),
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
             opts2,
             shared,
@@ -13169,7 +13184,7 @@ mod tests {
             (row, item)
         });
         let leaf_sym = walk.symbol(hinted_leaf);
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             if row == cold_caller
                 && let Some(&node) = node_by_sym.get(&leaf_sym.0)
             {
@@ -13492,7 +13507,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |row, node_by_sym, out| {
+            |row, node_by_sym, out, scratch| with alloc = scratch {
                 out.clear();
                 let target = if row == r_ca {
                     Some(sym_la)
@@ -13563,7 +13578,7 @@ mod tests {
         let targets = edges.map(|(caller, leaf)| (caller, walk.symbol(leaf)));
         let keyed = optimize_export_all_par_with_calls(
             &walk, &rows[..4], |_| true, |_| false, |_| true,
-            |row, node_by_sym, out| {
+            |row, node_by_sym, out, scratch| with alloc = scratch {
                 for (caller, leaf) in targets {
                     if row == caller {
                         out.push(node_by_sym.get(&leaf.0).copied().expect("leaf node").saturate::<u32>());
@@ -13614,7 +13629,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |row, node_by_sym, out| {
+            |row, node_by_sym, out, scratch| with alloc = scratch {
                 out.clear();
                 let target = if row == d_call1 {
                     Some(sym_base)
@@ -13771,7 +13786,7 @@ mod tests {
             |_| true,
             |_| false,
             |_| true,
-            |_row, _node_by_sym, out| out.clear(),
+            |_row, _node_by_sym, out, _| out.clear(),
             &mut UnusedBuilder("all rows supplied via InMemoryLirSlab"),
             opts,
             shared,
@@ -13863,17 +13878,12 @@ mod tests {
         assert_ne!(lir_v1, lir_v2_version, "BLZLIR03 key must differ across compiler versions");
 
         // 2. Post-LTO `BLZOLT01` SCC keys are strictly disjoint even for the exact same LIR key.
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(alloc, brand);
-            let mut same_lir_nodes = LinearGuard::new(
-                NodeTable::with_capacity_in(&balloc, 1),
-                move |t| t.free(&balloc),
-            );
+        {
+            let mut same_lir_nodes = with alloc = alloc { NodeTable::with_capacity(1) };
             let mut f = NodeFlags::EMPTY;
             f.set(NodeFlags::WORKSPACE | NodeFlags::ROOT | NodeFlags::EXTERNAL_REF);
-            same_lir_nodes.push(
-                &balloc,
-                NodeRow {
+            with alloc = alloc {
+                same_lir_nodes.push(NodeRow {
                     symbol: sym,
                     lir_key: Some(lir_v1),
                     clobbers: CallClobbers::C_ABI_ARM64,
@@ -13881,8 +13891,8 @@ mod tests {
                     scc: 0,
                     remaining_callers: 0,
                     flags: f,
-                },
-            );
+                });
+            }
             let sccs = tarjan_sccs(1, &[0, 0], &[], alloc);
             let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa {
                 arch: blaze_emit::Arch::Arm64,
@@ -13921,7 +13931,7 @@ mod tests {
             assert!(put_strict(&mut store, k2_v, b"BLZOLT01-binary-v2-version-payload"));
             // Control: colliding under the SAME key with different bytes is caught immediately.
             assert!(!put_strict(&mut store, k1, b"BLZOLT01-conflicting-bytes"));
-        });
+        }
     }
 
     /// Rule 23 causal proof for `LtoMode::Thin` (default):
@@ -13988,7 +13998,7 @@ mod tests {
             }
         }
 
-        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
             out.clear();
             let target = match row {
                 0 => Some(sym_outer),

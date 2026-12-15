@@ -59,6 +59,7 @@ use blaze_id::CrateItemKey;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::Hasher;
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
+use blaze_ladder::Covariant;
 use blaze_ladder::body_ids::{BodyId, BodyIds, Read};
 use blaze_ladder::code_records::{Builder, MemoryStore, Settings, TierName};
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
@@ -67,7 +68,8 @@ use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Reco
 use blaze_ladder::run::OverflowChecks;
 use blaze_ladder::run::make_one::{Maker, NamesRecords, walk_records};
 use blaze_mem::Frame;
-use blaze_own::{AString, AVec, Alloc, Erased};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, Erased};
 use blaze_scope::expansion_origins::OriginsError;
 use blaze_scope::resolve::aligned;
 use blaze_scope::{items_record, names_record};
@@ -671,7 +673,7 @@ fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
     let [file] = c.files.as_slice() else { panic!("{} files (one wanted)", c.files.len()) };
     // Each call's made text and origins (tests/const_fn_pointers.rs `made_origins`: a text the
     // solve rewrote or could not place keeps no origins).
-    let mut made: AVec<'static, Made> = AVec::new_in(a);
+    let mut made = Covariant::new(CapVec::<Made>::new(), a);
     for (call, e) in c.expansions.iter() {
         let Some(m) = e.made else { continue };
         let origins: &'static [u8] = match &m.origins {
@@ -679,7 +681,9 @@ fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
             Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => &[],
             Err(err) => panic!("the origins of expansion {call:x}: {err:?}"),
         };
-        made.push((*call, frame.alloc_str(m.text), origins));
+        with alloc = a {
+            made.push((*call, frame.alloc_str(m.text), origins));
+        }
     }
     let expansions: &'static [Made] = frame.alloc_slice_copy(made.as_slice());
     let kept: &'static Kept = frame.alloc(Kept {
@@ -748,11 +752,13 @@ fn casts_to_inferred_targets_check_over_records() {
     let b = builder();
     let mut failed = 0usize;
     for row in ROWS {
-        let mut text = AString::new_in(a);
-        text.push_str(row.head);
-        text.push_str(row.impls);
-        text.push_str(row.items);
-        text.push_str(MAIN);
+        let mut text = Covariant::new(CapString::new(), a);
+        with alloc = a {
+            text.push_str(row.head);
+            text.push_str(row.impls);
+            text.push_str(row.items);
+            text.push_str(MAIN);
+        }
         let f = fixture(frame, a, text.as_str());
         let main = fn_named(reader(frame, a, &f).records, "main");
         let names = reader(frame, a, &f);
@@ -776,7 +782,7 @@ fn casts_to_inferred_targets_check_over_records() {
                 println!("cast infer {}: FAILED: the walk ({counts}) was not refused (wanted {code})", row.name);
             }
             (Err(e), Want::Refused(code)) => {
-                let mut said = AString::new_in(a);
+                let mut said = Covariant::new(CapString::new(), a);
                 write!(said, "{e}").expect("a refusal's text writes into the frame");
                 if said.as_str().contains(code) {
                     println!("cast infer {}: refused as wanted ({code})", row.name);

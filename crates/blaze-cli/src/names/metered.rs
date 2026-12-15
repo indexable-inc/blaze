@@ -17,7 +17,7 @@
 use core::cell::{Cell, RefCell};
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Erased};
+use blaze_own::{Alloc, Erased};
 use blaze_scope::task::{ExpandPart, Par, Scratch, Stage};
 use bstd::mem::Frame;
 
@@ -155,7 +155,7 @@ impl<'f> Metered<'f> {
 }
 
 impl Par for Metered<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
         for at in 0..n {
             out.push(f(at));
         }

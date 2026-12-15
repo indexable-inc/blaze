@@ -42,7 +42,9 @@ use blaze_engine::code_pool::relay::Reply;
 use blaze_ladder::code_records::Builder;
 use blaze_ladder::run::make_one::{MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{Roots, run_roots};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::Alloc;
+use blaze_own::cap::{Box, String, Vec};
 use blaze_run::plan::NotKept;
 use blaze_screen::Watch;
 #[cfg(unix)]
@@ -113,7 +115,7 @@ use crate::launcher_stub::{
 /// Cached copy of `blaze-launcher` + the unique file offset of its `EMBEDDED_STUB_SLOT`.
 /// Reused and patched in-place across test rows so creating self-describing stubs allocates once.
 struct LauncherTemplate<'a> {
-    bytes: AVec<'a, u8>,
+    bytes: blaze_own::Vec<u8, Alloc<'a>>,
     slot_offset: usize,
 }
 
@@ -154,20 +156,19 @@ impl BinPool<'_, '_, '_> {
 }
 
 /// Why binary launcher stubs could not be prepared before running tests.
-#[derive(Debug)]
 pub(crate) enum BinStubError {
-    Roots { package: AString<'static>, bin: AString<'static>, why: blaze_ladder::run::special::RootsError },
-    Parent { package: AString<'static>, bin: AString<'static>, why: ParentError },
-    Cache(blaze_own::ABox<'static, DriveError>),
+    Roots { package: Covariant<'static, String>, bin: Covariant<'static, String>, why: blaze_ladder::run::special::RootsError },
+    Parent { package: Covariant<'static, String>, bin: Covariant<'static, String>, why: ParentError },
+    Cache(Covariant<'static, Box<DriveError>>),
     Path(PathError),
     Fs(FsError),
     Home(bstd::fs::HomeError),
-    Socket { path: AString<'static>, errno: Errno },
-    Stub { path: AString<'static>, errno: Errno },
-    StubSlot { path: AString<'static>, why: &'static str },
-    MachoSignature { path: AString<'static>, why: &'static str },
-    PathInvalid { path: AString<'static> },
-    BootImage { package: AString<'static>, bin: AString<'static>, why: crate::boot_image::BootImageError },
+    Socket { path: Covariant<'static, String>, errno: Errno },
+    Stub { path: Covariant<'static, String>, errno: Errno },
+    StubSlot { path: Covariant<'static, String>, why: &'static str },
+    MachoSignature { path: Covariant<'static, String>, why: &'static str },
+    PathInvalid { path: Covariant<'static, String> },
+    BootImage { package: Covariant<'static, String>, bin: Covariant<'static, String>, why: crate::boot_image::BootImageError },
 }
 
 /// Typed host-side failure while serving code to a spawned workspace binary during `blaze test`.
@@ -176,8 +177,8 @@ pub(crate) struct BinServeError {
     /// Owning `(suite, row)` from the completed 12-byte handshake, or `None` if the failure
     /// occurred before a valid owner handshake completed.
     pub owner: Option<(u32, u32)>,
-    pub package: AString<'static>,
-    pub bin: AString<'static>,
+    pub package: Covariant<'static, String>,
+    pub bin: Covariant<'static, String>,
     pub why: BinServeWhy,
 }
 
@@ -192,7 +193,7 @@ pub(crate) enum BinServeWhy {
     /// this peer is refused at its handshake, and nothing is made for it again (no retry, rule 3).
     Unservable,
     /// Building, loading, or materializing a `BZEX01` warm-boot image failed (rule 3: no fallback).
-    BootImage(AString<'static>),
+    BootImage(Covariant<'static, String>),
 }
 
 impl BinServeWhy {
@@ -256,15 +257,20 @@ impl fmt::Display for BinServeError {
     }
 }
 
-fn owned_text(s: &str, alloc: Alloc<'static>) -> AString<'static> {
-    String::from_str_in(s, alloc)
+fn owned_text(s: &str, alloc: Alloc<'static>) -> Covariant<'static, String> {
+    with alloc = alloc { Covariant::new(String::from_str(s), alloc) }
 }
 
-fn owned_boot_err(why: crate::boot_image::BootImageError, alloc: Alloc<'static>) -> AString<'static> {
-    let mut s = String::new_in(alloc);
-    let _ = write!(s, "{why}");
+fn owned_boot_err(why: crate::boot_image::BootImageError, alloc: Alloc<'static>) -> Covariant<'static, String> {
+    let s = format_covariant(alloc, format_args!("{why}"));
     bstd::error::ignored(why, Ignore::BootImageReported);
     s
+}
+
+impl fmt::Debug for BinStubError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 impl fmt::Display for BinStubError {
@@ -276,7 +282,7 @@ impl fmt::Display for BinStubError {
             BinStubError::Parent { package, bin, why } => {
                 write!(f, "CARGO_BIN_EXE stub for `{package}/{bin}`: {why}")
             }
-            BinStubError::Cache(why) => write!(f, "CARGO_BIN_EXE stub verified cache: {why}"),
+            BinStubError::Cache(why) => write!(f, "CARGO_BIN_EXE stub verified cache: {}", &***why),
             BinStubError::Path(why) => write!(f, "CARGO_BIN_EXE stub path: {why}"),
             BinStubError::Fs(why) => write!(f, "CARGO_BIN_EXE stub folder/file: {why}"),
             BinStubError::Home(why) => write!(f, "CARGO_BIN_EXE stub folder: {why}"),
@@ -306,8 +312,8 @@ impl fmt::Display for BinStubError {
 /// and normal drops never leave stale directories or sockets behind.
 #[cfg(unix)]
 struct PrivateSocketDir {
-    dir: AString<'static>,
-    socket: AString<'static>,
+    dir: Covariant<'static, String>,
+    socket: Covariant<'static, String>,
     tables: Alloc<'static>,
 }
 
@@ -331,7 +337,7 @@ enum Ignore {
     /// or seeding on startup and is treated as a cache miss so a fresh slab is built.
     InvalidCachedBootImage,
     /// A `BootImageError` whose full formatted display message was captured into
-    /// `BinServeWhy::BootImage(AString)` for propagation to the caller.
+    /// `BinServeWhy::BootImage` for propagation to the caller.
     BootImageReported,
 }
 
@@ -368,9 +374,9 @@ fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Al
 /// read-only at `/target/debug/bin` separately from the socket directory).
 #[cfg_attr(not(unix), expect(dead_code, reason = "constructed only by Unix BinServer::prepare_row_stubs"))]
 pub(crate) struct PrivateBinsDir {
-    dir: AString<'static>,
-    pkg_dirs: AVec<'static, AString<'static>>,
-    files: AVec<'static, AString<'static>>,
+    dir: Covariant<'static, String>,
+    pkg_dirs: Scratch<'static, Covariant<'static, String>>,
+    files: Scratch<'static, Covariant<'static, String>>,
     tables: Alloc<'static>,
 }
 
@@ -398,8 +404,8 @@ impl Drop for PrivateBinsDir {
 /// ONE patched and Mach-O-signed `blaze-launcher` binary per workspace binary (`bin_id`).
 #[cfg(unix)]
 struct PrivateSharedStubsDir {
-    dir: AString<'static>,
-    files: AVec<'static, AString<'static>>,
+    dir: Covariant<'static, String>,
+    files: Scratch<'static, Covariant<'static, String>>,
     tables: Alloc<'static>,
 }
 
@@ -420,16 +426,18 @@ impl Drop for PrivateSharedStubsDir {
 struct SharedStubsPool<'a> {
     dir_guard: Option<PrivateSharedStubsDir>,
     dir_handle: Option<Dir<ReadWrite>>,
-    stubs: AVec<'a, Option<AString<'a>>>,
+    stubs: Scratch<'a, Option<Covariant<'a, String>>>,
     signed_count: usize,
 }
 
 #[cfg(unix)]
 impl<'a> SharedStubsPool<'a> {
     fn new(bin_count: usize, alloc: Alloc<'a>) -> Self {
-        let mut stubs = Vec::with_capacity_in(bin_count, alloc);
+        let mut stubs = with alloc = alloc { Scratch::with_capacity(bin_count) };
         for _ in 0..bin_count {
-            stubs.push(None);
+            with alloc = alloc {
+                stubs.push(None);
+            }
         }
         Self {
             dir_guard: None,
@@ -445,18 +453,18 @@ impl<'a> SharedStubsPool<'a> {
 /// automatically when the test row finishes.
 pub(crate) struct RowStubs<'f> {
     pub guard: PrivateBinsDir,
-    pub env_pairs: Vec<(&'f str, &'f str), &'f Frame>,
-    pub bin_map: Option<String<&'f Frame>>,
+    pub env_pairs: Scratch<'f, (&'f str, &'f str)>,
+    pub bin_map: Option<Covariant<'f, String>>,
     /// Materialized `BZEX01` warm-boot image paths referenced by this row's sidecars so macOS
     /// Seatbelt grants explicit read-only access to each image path.
-    pub boot_images: Vec<&'f str, &'f Frame>,
+    pub boot_images: Scratch<'f, &'f str>,
 }
 
 /// One materialized `BZEX01` warm-boot slab generation attached to a [`BinRuntime`].
 struct BinBootImage<'a> {
     generation: u32,
-    path: AString<'a>,
-    path_hex: AString<'a>,
+    path: Covariant<'a, String>,
+    path_hex: Covariant<'a, String>,
     rec_key: blaze_cas::Key,
     warm_count: usize,
 }
@@ -472,9 +480,9 @@ struct BinRuntime<'a, 'h, 'm> {
     package: &'a str,
     bin_name: &'a str,
     cache_id: blaze_ids::ContentId,
-    env_name: AString<'a>,
-    guest_path: AString<'a>,
-    entry_line: AString<'a>,
+    env_name: Covariant<'a, String>,
+    guest_path: Covariant<'a, String>,
+    entry_line: Covariant<'a, String>,
     roots: Roots<'static>,
     entry_sym: [u8; 32],
     native: Option<crate::engine_native::NativeSend<'a>>,
@@ -486,7 +494,7 @@ struct BinRuntime<'a, 'h, 'm> {
     codes: RefCell<HomeCodeStore<'m, bstd::io::LentDriver>>,
     boot_key: Option<crate::boot_image::ImageKey>,
     boot_geom: Option<crate::boot_image::Geometry>,
-    boot_images: RefCell<AVec<'a, BinBootImage<'a>>>,
+    boot_images: RefCell<Scratch<'a, BinBootImage<'a>>>,
     boot_root: RefCell<Option<BinBootRoot>>,
     boot_from_cas: bool,
     boot_rebuilds: Cell<usize>,
@@ -539,7 +547,7 @@ trait BinBackend<'a> {
         owner: Option<(u32, u32)>,
         image_gen: u32,
         keep: &mut Result<(), NotKept>,
-        keep_detail: &mut Option<AString<'static>>,
+        keep_detail: &mut Option<Covariant<'static, String>>,
         outbox: &mut WireOut<Alloc<'a>>,
         out_at: usize,
         max_outbox: usize,
@@ -558,8 +566,8 @@ trait BinBackend<'a> {
         out_at: usize,
         max_outbox: usize,
         keep: &mut Result<(), NotKept>,
-        keep_detail: &mut Option<AString<'static>>,
-        entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+        keep_detail: &mut Option<Covariant<'static, String>>,
+        entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
     ) -> Result<(usize, bool), BinServeError>;
 }
 
@@ -576,8 +584,8 @@ struct PeerConn<'a, S, T> {
     outbox: WireOut<Alloc<'a>>,
     out_at: usize,
     keep: Result<(), NotKept>,
-    keep_detail: Option<AString<'static>>,
-    entered_fns: AVec<'a, EnteredFn<'a>>,
+    keep_detail: Option<Covariant<'static, String>>,
+    entered_fns: Scratch<'a, EnteredFn<'a>>,
     eof: bool,
     dead: bool,
 }
@@ -586,8 +594,8 @@ struct OwnerEvidence<'a> {
     suite: u32,
     row: u32,
     keep: Result<(), NotKept>,
-    keep_detail: Option<AString<'static>>,
-    entered_fns: AVec<'a, EnteredFn<'a>>,
+    keep_detail: Option<Covariant<'static, String>>,
+    entered_fns: Scratch<'a, EnteredFn<'a>>,
 }
 
 /// Result of non-blockingly checking the binary server's listening socket before finalizing a
@@ -630,11 +638,14 @@ struct BinProtocol<'a, S, T> {
     max_conns: usize,
     max_inbox: usize,
     max_outbox: usize,
-    conns: AVec<'a, PeerConn<'a, S, T>>,
-    evidence: AVec<'a, OwnerEvidence<'a>>,
+    conns: Scratch<'a, PeerConn<'a, S, T>>,
+    /// Active and free relay slots together cover a dense prefix. Swap-removing a peer
+    /// changes its replacement's index, never the replacement's relay slot.
+    free_slots: Scratch<'a, usize>,
+    evidence: Scratch<'a, OwnerEvidence<'a>>,
     /// The binaries whose code could not be made ([`BinServeWhy::spoils_binary`]), each once:
     /// a later peer of one is refused at its handshake, never served again (no retry).
-    unservable: AVec<'a, usize>,
+    unservable: Covariant<'a, blaze_hash::cap::Set<usize>>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 }
@@ -652,9 +663,10 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             max_conns,
             max_inbox,
             max_outbox,
-            conns: Vec::new_in(alloc),
-            evidence: Vec::new_in(alloc),
-            unservable: Vec::new_in(alloc),
+            conns: with alloc = alloc { Scratch::new() },
+            free_slots: with alloc = alloc { Scratch::new() },
+            evidence: with alloc = alloc { Scratch::new() },
+            unservable: Covariant::new(blaze_hash::cap::Set::new(), alloc),
             tables,
             alloc,
         }
@@ -677,8 +689,8 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
     }
 
     fn mark_unservable(&mut self, bin_id: usize) {
-        if !self.unservable.contains(&bin_id) {
-            self.unservable.push(bin_id);
+        with alloc = self.alloc {
+            self.unservable.insert(bin_id);
         }
     }
 
@@ -694,30 +706,29 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
             drop(transport);
             return None;
         }
-        let Some(slot) = (0..self.max_conns).find(|&s| !self.conns.iter().any(|c| c.slot == s)) else {
-            drop(transport);
-            return None;
-        };
+        let slot = self.free_slots.pop().unwrap_or(self.conns.len());
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.conns.push(PeerConn {
-            id,
-            slot,
-            transport,
-            bin_id: None,
-            owner: None,
-            handshake: [0u8; HANDSHAKE_LEN],
-            handshake_len: 0,
-            session: None,
-            inbox: wire_out(self.alloc),
-            outbox: wire_out(self.alloc),
-            out_at: 0,
-            keep: Ok(()),
-            keep_detail: None,
-            entered_fns: Vec::new_in(self.alloc),
-            eof: false,
-            dead: false,
-        });
+        with alloc = self.alloc {
+            self.conns.push(PeerConn {
+                id,
+                slot,
+                transport,
+                bin_id: None,
+                owner: None,
+                handshake: [0u8; HANDSHAKE_LEN],
+                handshake_len: 0,
+                session: None,
+                inbox: wire_out(self.alloc),
+                outbox: wire_out(self.alloc),
+                out_at: 0,
+                keep: Ok(()),
+                keep_detail: None,
+                entered_fns: Scratch::new(),
+                eof: false,
+                dead: false,
+            });
+        }
         Some(id)
     }
 
@@ -846,8 +857,8 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     Ok(s) => s,
                     Err(err) => {
                         conn.dead = true;
-                        if err.why.spoils_binary() && !self.unservable.contains(&id) {
-                            self.unservable.push(id);
+                        if err.why.spoils_binary() {
+                            self.mark_unservable(id);
                         }
                         return Err(err);
                     }
@@ -937,8 +948,8 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     }
                     Err(err) => {
                         conn.dead = true;
-                        if err.why.spoils_binary() && !self.unservable.contains(&bin_id) {
-                            self.unservable.push(bin_id);
+                        if err.why.spoils_binary() {
+                            self.mark_unservable(bin_id);
                         }
                         return Err(err);
                     }
@@ -958,14 +969,19 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                 if let Some(session) = dead.session.as_mut() {
                     on_reap(dead.bin_id, session);
                 }
+                with alloc = self.alloc {
+                    self.free_slots.push(dead.slot);
+                }
                 if let Some((suite, row)) = dead.owner {
-                    self.evidence.push(OwnerEvidence {
-                        suite,
-                        row,
-                        keep: dead.keep,
-                        keep_detail: dead.keep_detail,
-                        entered_fns: dead.entered_fns,
-                    });
+                    with alloc = self.alloc {
+                        self.evidence.push(OwnerEvidence {
+                            suite,
+                            row,
+                            keep: dead.keep,
+                            keep_detail: dead.keep_detail,
+                            entered_fns: dead.entered_fns,
+                        });
+                    }
                 }
             } else {
                 i += 1;
@@ -995,9 +1011,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
         suite: u32,
         row: u32,
         listener: ListenerPoll,
-        entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+        entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
         keep: &mut Result<(), NotKept>,
-        keep_detail: &mut Option<AString<'static>>,
+        keep_detail: &mut Option<Covariant<'static, String>>,
     ) -> Result<(), BinServeError> {
         match listener {
             ListenerPoll::Err(errno) => {
@@ -1037,7 +1053,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     }
                 }
                 while let Some(entry) = conn.entered_fns.pop() {
-                    entered_fns.push(entry);
+                    with alloc = self.alloc {
+                        entered_fns.push(entry);
+                    }
                 }
             }
         }
@@ -1055,7 +1073,9 @@ impl<'a, S, T> BinProtocol<'a, S, T> {
                     }
                 }
                 while let Some(entry) = ev.entered_fns.pop() {
-                    entered_fns.push(entry);
+                    with alloc = self.alloc {
+                        entered_fns.push(entry);
+                    }
                 }
             } else {
                 i += 1;
@@ -1111,7 +1131,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
         owner: Option<(u32, u32)>,
         image_gen: u32,
         keep: &mut Result<(), NotKept>,
-        keep_detail: &mut Option<AString<'static>>,
+        keep_detail: &mut Option<Covariant<'static, String>>,
         outbox: &mut WireOut<Alloc<'a>>,
         out_at: usize,
         max_outbox: usize,
@@ -1145,8 +1165,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
             .native
             .is_some_and(|send| send.load_mode == crate::engine_native::NativeLoadMode::Eager);
         if eager_native {
-            let mut detail = String::new_in(self.tables);
-            let _ = write!(detail, "{}: eager native image", bin.bin_name);
+            let detail = format_covariant(self.tables, format_args!("{}: eager native image", bin.bin_name));
             *keep_detail = Some(detail);
         }
         let head = bin.roots.head();
@@ -1255,8 +1274,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
         out_at: usize,
         max_outbox: usize,
         keep: &mut Result<(), NotKept>,
-        keep_detail: &mut Option<AString<'static>>,
-        entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+        keep_detail: &mut Option<Covariant<'static, String>>,
+        entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
     ) -> Result<(usize, bool), BinServeError> {
         if session.parked.is_some() {
             return Ok((0, true));
@@ -1299,8 +1318,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
             && keep.is_err()
             && let Some(raw) = keep_detail.as_ref()
         {
-            let mut prefixed = String::new_in(self.tables);
-            let _ = write!(prefixed, "{}: {}", bin.bin_name, raw.as_str());
+            let prefixed = format_covariant(self.tables, format_args!("{}: {}", bin.bin_name, raw.as_str()));
             *keep_detail = Some(prefixed);
         }
         match served {
@@ -1390,23 +1408,23 @@ pub(crate) struct BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     fs: &'a bstd::fs::Fs,
     records_dir: Dir<ReadWrite>,
     sock_nonce: u64,
-    launcher_abs: AString<'a>,
-    store_dir: AString<'a>,
-    store_hex: AString<'a>,
+    launcher_abs: Covariant<'a, String>,
+    store_dir: Covariant<'a, String>,
+    store_hex: Covariant<'a, String>,
     cached_launcher: RefCell<Option<LauncherTemplate<'a>>>,
     shared_stubs: RefCell<SharedStubsPool<'a>>,
     sock_dir_guard: PrivateSocketDir,
     listener: blaze_sys::posix::io::OwnedFd,
-    bins: AVec<'a, BinRuntime<'a, 'h, 'm>>,
+    bins: Scratch<'a, BinRuntime<'a, 'h, 'm>>,
     pool: Option<BinPool<'p, 's, 'n>>,
     #[cfg(target_os = "macos")]
-    natives: AVec<'a, crate::engine_native::NativeSend<'a>>,
+    natives: Scratch<'a, crate::engine_native::NativeSend<'a>>,
     proto: BinProtocol<'a, RealSession<'a, 'p, 's, 'n>, blaze_sys::posix::io::OwnedFd>,
-    pollfds: AVec<'a, blaze_sys::posix::io::PollFd>,
+    pollfds: Scratch<'a, blaze_sys::posix::io::PollFd>,
     /// Failures [`BinServer::pump`] met that are one test's ([`BinServeError::is_tests`]), in the
     /// order met: each peer is already dead; the caller drains them ([`BinServer::not_served`])
     /// and gives each owner its NOT RUN while every other peer goes on being served.
-    not_served: AVec<'a, BinServeError>,
+    not_served: Covariant<'a, Vec<BinServeError>>,
     lent: &'m CommandLent,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
@@ -1456,7 +1474,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             .open_subpath(cx, fs, blaze_paths::home::EXTENTS, frame)
             .map_err(BinStubError::Home)?;
         let extents_path = home_root.format_subpath(blaze_paths::home::EXTENTS, frame);
-        let extent_dir = String::from_str_in(extents_path.as_str(), alloc);
+        let extent_dir = with alloc = alloc { Covariant::new(String::from_str(extents_path.as_str()), alloc) };
         let sock_dir_guard = create_private_socket_dir(sock_nonce, tables)?;
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
             BinStubError::Socket { path: owned_text(sock_dir_guard.socket.as_str(), tables), errno }
@@ -1468,8 +1486,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             other => other,
         })?;
 
-        let mut store_hex = String::with_capacity_in(store.len().saturating_mul(2), alloc);
-        blaze_hex::encode_append(store.as_bytes(), &mut store_hex);
+        let mut store_hex = with alloc = alloc { Covariant::new(String::with_capacity(store.len().saturating_mul(2)), alloc) };
+        let _ = write!(store_hex, "{}", blaze_hex::Hex(store.as_bytes()));
 
         let boot_geom = if cfg!(target_arch = "aarch64") {
             Some(crate::boot_image::Geometry::for_host().map_err(|why| BinStubError::BootImage {
@@ -1481,9 +1499,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             None
         };
 
-        let mut runtimes = Vec::with_capacity_in(bins.len(), alloc);
+        let mut runtimes = with alloc = alloc { Scratch::with_capacity(bins.len()) };
         #[cfg(target_os = "macos")]
-        let mut natives = Vec::new_in(alloc);
+        let mut natives = with alloc = alloc { Scratch::new() };
         let share_front = pool.is_some() || backing_heads.is_some();
 
         for (idx, bin) in bins.iter().enumerate() {
@@ -1516,7 +1534,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             let mut sc = SuiteCache::new(bin.names, bin.builder, typed, tables, make_watch, bin_front);
             let (closed_set, ws_set) = sc.verified_sets_mut();
             crate::test_cache::load_verified_by_id(lent, cache_id, certificate, closed_set, ws_set)
-                .map_err(|why| BinStubError::Cache(blaze_own::Box::new_in(why, tables)))?;
+                .map_err(|why| with alloc = tables {
+                    BinStubError::Cache(Covariant::new(Box::new(why), tables))
+                })?;
             let entry_sym = sc.root_test(&roots).map_err(|why| BinStubError::Parent {
                 package: owned_text(bin.package, tables),
                 bin: owned_text(bin.bin_name, tables),
@@ -1535,7 +1555,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         bin.native.map(|send| send.library.0),
                     )
                 });
-            let mut boot_images = Vec::new_in(alloc);
+            let mut boot_images = with alloc = alloc { Scratch::new() };
             let mut boot_root = None;
             let mut boot_from_cas = false;
             if let (Some(key), Some(geom)) = (boot_key, boot_geom) {
@@ -1551,7 +1571,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                     alloc,
                 ) {
                     Ok(Some((img, root))) => {
-                        boot_images.push(img);
+                        with alloc = alloc {
+                            boot_images.push(img);
+                        }
                         boot_root = Some(root);
                         boot_from_cas = true;
                     }
@@ -1570,40 +1592,38 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             if let Some(send) = bin.native
                 && !natives.iter().any(|existing: &crate::engine_native::NativeSend<'_>| existing.hex == send.hex)
             {
-                natives.push(send);
+                with alloc = alloc {
+                    natives.push(send);
+                }
             }
 
-            let mut env_name = String::new_in(alloc);
-            let _ = write!(env_name, "CARGO_BIN_EXE_{}", bin.bin_name);
-            let mut guest_path = String::new_in(alloc);
-            let _ = write!(
-                guest_path,
-                "{}{}/{}",
-                blaze_scope::crate_env::BIN_EXE_ROOT,
-                bin.package,
-                bin.bin_name
+            let env_name = format_covariant(alloc, format_args!("CARGO_BIN_EXE_{}", bin.bin_name));
+            let guest_path = format_covariant(
+                alloc,
+                format_args!("{}{}/{}", blaze_scope::crate_env::BIN_EXE_ROOT, bin.package, bin.bin_name),
             );
-            let mut entry_line = String::new_in(alloc);
-            let _ = write!(entry_line, "{}", head.line);
-            runtimes.push(BinRuntime {
-                package: bin.package,
-                bin_name: bin.bin_name,
-                cache_id,
-                env_name,
-                guest_path,
-                entry_line,
-                roots,
-                entry_sym,
-                native: bin.native,
-                suite_cache: RefCell::new(sc),
-                codes: RefCell::new(HomeCodeStore::new(lent)),
-                boot_key,
-                boot_geom,
-                boot_images: RefCell::new(boot_images),
-                boot_root: RefCell::new(boot_root),
-                boot_from_cas,
-                boot_rebuilds: Cell::new(0),
-            });
+            let entry_line = format_covariant(alloc, format_args!("{}", head.line));
+            with alloc = alloc {
+                runtimes.push(BinRuntime {
+                    package: bin.package,
+                    bin_name: bin.bin_name,
+                    cache_id,
+                    env_name,
+                    guest_path,
+                    entry_line,
+                    roots,
+                    entry_sym,
+                    native: bin.native,
+                    suite_cache: RefCell::new(sc),
+                    codes: RefCell::new(HomeCodeStore::new(lent)),
+                    boot_key,
+                    boot_geom,
+                    boot_images: RefCell::new(boot_images),
+                    boot_root: RefCell::new(boot_root),
+                    boot_from_cas,
+                    boot_rebuilds: Cell::new(0),
+                });
+            }
         }
 
         let bin_count = runtimes.len();
@@ -1611,7 +1631,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             fs,
             records_dir,
             sock_nonce,
-            launcher_abs: String::from_str_in(launcher, alloc),
+            launcher_abs: with alloc = alloc { Covariant::new(String::from_str(launcher), alloc) },
             store_dir: extent_dir,
             store_hex,
             cached_launcher: RefCell::new(None),
@@ -1623,8 +1643,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             #[cfg(target_os = "macos")]
             natives,
             proto: BinProtocol::new(MAX_CONNS, max_inbox(), MAX_OUTBOX, tables, alloc),
-            pollfds: Vec::new_in(alloc),
-            not_served: Vec::new_in(alloc),
+            pollfds: with alloc = alloc { Scratch::new() },
+            not_served: Covariant::new(Vec::new(), alloc),
             lent,
             tables,
             alloc,
@@ -1633,7 +1653,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
 
     /// The failures the pumps since the last call met that are one test's, each once, drained.
     pub(crate) fn not_served(&mut self) -> impl Iterator<Item = BinServeError> + '_ {
-        self.not_served.drain(..)
+        let empty = Covariant::new(Vec::new(), self.alloc);
+        core::mem::replace(&mut self.not_served, empty).into_items()
     }
 
     #[cfg(target_os = "linux")]
@@ -1735,16 +1756,17 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         suite: u32,
         row: u32,
         frame: &'f Frame,
+        row_alloc: Alloc<'f>,
     ) -> Result<Option<RowStubs<'f>>, BinStubError> {
         if !self.bins.iter().any(|b| b.package == package) {
             return Ok(None);
         }
         let rel_name = bstd::mem::format_in!(frame, "bzb-{:016x}-r{suite}-{row}", self.sock_nonce);
         let mut guard = create_private_bins_dir(rel_name.as_str(), self.tables)?;
-        let mut env_pairs: Vec<(&'f str, &'f str), &'f Frame> = Vec::new_in(frame);
-        let mut boot_images: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+        let mut env_pairs: Scratch<'f, (&'f str, &'f str)> = with alloc = row_alloc { Scratch::new() };
+        let mut boot_images: Scratch<'f, &'f str> = with alloc = row_alloc { Scratch::new() };
         #[cfg(not(target_os = "linux"))]
-        let mut bin_map = String::new_in(frame);
+        let mut bin_map = Covariant::new(String::new(), row_alloc);
         let mut cached_launcher = self.cached_launcher.borrow_mut();
         let mut shared_stubs = self.shared_stubs.borrow_mut();
 
@@ -1752,7 +1774,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             if bin.package != package {
                 continue;
             }
-            let mut base_config = String::new_in(self.alloc);
+            let mut base_config = Covariant::new(String::new(), self.alloc);
             let _ = writeln!(base_config, "mode=run");
             let _ = writeln!(base_config, "socket={}", self.sock_dir_guard.socket.as_str());
             let _ = writeln!(base_config, "bin={id}");
@@ -1781,7 +1803,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             if let Some((img_path, _, _, _)) = active_boot
                 && !boot_images.contains(&img_path)
             {
-                boot_images.push(img_path);
+                with alloc = row_alloc {
+                    boot_images.push(img_path);
+                }
             }
             let host_path = prepare_shared_row_stub_files(
                 cx,
@@ -1799,6 +1823,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 &mut shared_stubs,
                 &mut guard,
                 frame,
+                row_alloc,
                 self.tables,
                 self.alloc,
             )?;
@@ -1807,12 +1832,16 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             #[cfg(target_os = "linux")]
             {
                 let env_v = crate::work::held_str(bin.guest_path.as_str(), frame);
-                env_pairs.push((env_k, env_v));
+                with alloc = row_alloc {
+                    env_pairs.push((env_k, env_v));
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let env_v = crate::work::held_str(host_path.as_str(), frame);
-                env_pairs.push((env_k, env_v));
+                with alloc = row_alloc {
+                    env_pairs.push((env_k, env_v));
+                }
                 let _ = writeln!(bin_map, "{}\t{}", bin.guest_path.as_str(), host_path.as_str());
             }
             #[cfg(target_os = "linux")]
@@ -1848,8 +1877,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             return Ok(());
         }
         let head = bin.roots.head();
-        let mut img_buf = Vec::new_in(self.alloc);
-        let mut frontier_buf = Vec::new_in(self.alloc);
+        let mut img_buf = with alloc = self.alloc { Scratch::new() };
+        let mut frontier_buf = with alloc = self.alloc { Scratch::new() };
         let make_err = |why: crate::boot_image::BootImageError| BinServeError {
             owner: None,
             package: owned_text(bin.package, self.tables),
@@ -1874,20 +1903,21 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let file_name = core::str::from_utf8(&name_buf).map_err(|_| {
             make_err(crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })
         })?;
-        let mut path = String::new_in(self.alloc);
-        let _ = write!(path, "{}/{}", self.store_dir.as_str(), file_name);
-        let mut path_hex = String::with_capacity_in(path.len().saturating_mul(2), self.alloc);
-        blaze_hex::encode_append(path.as_bytes(), &mut path_hex);
+        let path = format_covariant(self.alloc, format_args!("{}/{}", self.store_dir.as_str(), file_name));
+        let mut path_hex = with alloc = self.alloc { Covariant::new(String::with_capacity(path.len().saturating_mul(2)), self.alloc) };
+        let _ = write!(path_hex, "{}", blaze_hex::Hex(path.as_bytes()));
 
         let mut imgs = bin.boot_images.borrow_mut();
         let generation = u32::try_from(imgs.len().saturating_add(1)).unwrap_or(u32::MAX);
-        imgs.push(BinBootImage {
-            generation,
-            path,
-            path_hex,
-            rec_key: rec,
-            warm_count: warm_len,
-        });
+        with alloc = self.alloc {
+            imgs.push(BinBootImage {
+                generation,
+                path,
+                path_hex,
+                rec_key: rec,
+                warm_count: warm_len,
+            });
+        }
         *bin.boot_root.borrow_mut() = Some(BinBootRoot {
             root_id: boot_key.root_id(),
             keys: keys.with_companion(fptr, frec),
@@ -1902,9 +1932,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         &mut self,
         suite: u32,
         row: u32,
-        entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+        entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
         keep: &mut Result<(), NotKept>,
-        keep_detail: &mut Option<AString<'static>>,
+        keep_detail: &mut Option<Covariant<'static, String>>,
     ) -> Result<(), BinServeError> {
         use blaze_sys::posix::io::{PollEvents, PollFd, poll};
 
@@ -2143,7 +2173,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                             self.proto.mark_unservable(bin_id);
                         }
                         if err.is_tests() {
-                            self.not_served.push(err);
+                            with alloc = self.alloc {
+                                self.not_served.push(err);
+                            }
                         } else if serve_err.is_none() {
                             *serve_err = Some(err);
                         }
@@ -2171,7 +2203,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 match self.proto.feed_bytes(idx, &[], &mut backend) {
                     Ok(_) => {}
                     Err(err) if err.is_tests() => {
-                        self.not_served.push(err);
+                        with alloc = self.alloc {
+                            self.not_served.push(err);
+                        }
                     }
                     Err(err) => {
                         if serve_err.is_none() {
@@ -2219,13 +2253,17 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             }
 
             self.pollfds.clear();
-            self.pollfds.push(PollFd::new(self.listener.fd(), PollEvents::IN));
+            with alloc = self.alloc {
+                self.pollfds.push(PollFd::new(self.listener.fd(), PollEvents::IN));
+            }
             for conn in self.proto.conns() {
                 let mut ev = PollEvents::IN;
                 if conn.out_at < conn.outbox.len() {
                     ev = ev.with(PollEvents::OUT);
                 }
-                self.pollfds.push(PollFd::new(conn.transport.fd(), ev));
+                with alloc = self.alloc {
+                    self.pollfds.push(PollFd::new(conn.transport.fd(), ev));
+                }
             }
             let ready = match poll(self.pollfds.as_mut_slice(), zero) {
                 Ok(n) => n,
@@ -2335,7 +2373,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                                     // One test's (its peer is dead): kept for its owner's NOT
                                     // RUN; every other peer goes on (rule 20).
                                     Err(err) if err.is_tests() => {
-                                        self.not_served.push(err);
+                                        with alloc = self.alloc {
+                                            self.not_served.push(err);
+                                        }
                                         burst_progress = true;
                                         break;
                                     }
@@ -2460,6 +2500,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         _suite: u32,
         _row: u32,
         _frame: &'f Frame,
+        _row_alloc: Alloc<'f>,
     ) -> Result<Option<RowStubs<'f>>, BinStubError> {
         match self.never {}
     }
@@ -2468,9 +2509,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         &mut self,
         _suite: u32,
         _row: u32,
-        _entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+        _entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
         _keep: &mut Result<(), NotKept>,
-        _keep_detail: &mut Option<AString<'static>>,
+        _keep_detail: &mut Option<Covariant<'static, String>>,
     ) -> Result<(), BinServeError> {
         match self.never {}
     }
@@ -2541,10 +2582,9 @@ fn load_cached_bin_boot_image<'a>(
     let name_buf = crate::boot_image::record_file_name(rec);
     let file_name = core::str::from_utf8(&name_buf)
         .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })?;
-    let mut path = String::new_in(alloc);
-    let _ = write!(path, "{}/{}", store.trim_end_matches('/'), file_name);
-    let mut path_hex = String::with_capacity_in(path.len().saturating_mul(2), alloc);
-    blaze_hex::encode_append(path.as_bytes(), &mut path_hex);
+    let path = format_covariant(alloc, format_args!("{}/{}", store.trim_end_matches('/'), file_name));
+    let mut path_hex = with alloc = alloc { Covariant::new(String::with_capacity(path.len().saturating_mul(2)), alloc) };
+    let _ = write!(path_hex, "{}", blaze_hex::Hex(path.as_bytes()));
     Ok(Some((
         BinBootImage {
             generation: 1,
@@ -2591,16 +2631,15 @@ fn flush_peer<S>(proto: &mut BinProtocol<'_, S, blaze_sys::posix::io::OwnedFd>, 
 
 #[cfg(unix)]
 fn create_private_bins_dir(rel_name: &str, tables: Alloc<'static>) -> Result<PrivateBinsDir, BinStubError> {
-    let mut dir = String::new_in(tables);
-    let _ = write!(dir, "/tmp/{rel_name}");
+    let dir = format_covariant(tables, format_args!("/tmp/{rel_name}"));
     with_cstr(dir.as_str(), tables, |cdir| {
         blaze_sys::posix::proc::make_dir_mode(blaze_sys::Path::new(cdir), 0o700)
             .map_err(|errno| BinStubError::Stub { path: owned_text(dir.as_str(), tables), errno })
     })?;
     let guard = PrivateBinsDir {
         dir,
-        pkg_dirs: Vec::new_in(tables),
-        files: Vec::new_in(tables),
+        pkg_dirs: with alloc = tables { Scratch::new() },
+        files: with alloc = tables { Scratch::new() },
         tables,
     };
     chmod_path(guard.dir.as_str(), 0o700, tables)?;
@@ -2609,10 +2648,8 @@ fn create_private_bins_dir(rel_name: &str, tables: Alloc<'static>) -> Result<Pri
 
 #[cfg(unix)]
 fn create_private_socket_dir(nonce: u64, tables: Alloc<'static>) -> Result<PrivateSocketDir, BinStubError> {
-    let mut dir = String::new_in(tables);
-    let _ = write!(dir, "/tmp/bzb-{nonce:016x}");
-    let mut socket = String::new_in(tables);
-    let _ = write!(socket, "{}/s", dir.as_str());
+    let dir = format_covariant(tables, format_args!("/tmp/bzb-{nonce:016x}"));
+    let socket = format_covariant(tables, format_args!("{}/s", dir.as_str()));
     with_cstr(dir.as_str(), tables, |cdir| {
         blaze_sys::posix::proc::make_dir_mode(blaze_sys::Path::new(cdir), 0o700)
             .map_err(|errno| BinStubError::Socket { path: owned_text(dir.as_str(), tables), errno })
@@ -2627,15 +2664,14 @@ fn create_private_socket_dir(nonce: u64, tables: Alloc<'static>) -> Result<Priva
 
 #[cfg(unix)]
 fn create_private_shared_stubs_dir(nonce: u64, tables: Alloc<'static>) -> Result<PrivateSharedStubsDir, BinStubError> {
-    let mut dir = String::new_in(tables);
-    let _ = write!(dir, "/tmp/bzb-{nonce:016x}-s");
+    let dir = format_covariant(tables, format_args!("/tmp/bzb-{nonce:016x}-s"));
     with_cstr(dir.as_str(), tables, |cdir| {
         blaze_sys::posix::proc::make_dir_mode(blaze_sys::Path::new(cdir), 0o700)
             .map_err(|errno| BinStubError::Stub { path: owned_text(dir.as_str(), tables), errno })
     })?;
     let guard = PrivateSharedStubsDir {
         dir,
-        files: Vec::new_in(tables),
+        files: with alloc = tables { Scratch::new() },
         tables,
     };
     chmod_path(guard.dir.as_str(), 0o700, tables)?;
@@ -2722,9 +2758,10 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     shared_stubs: &mut SharedStubsPool<'a>,
     guard: &mut PrivateBinsDir,
     frame: &'f Frame,
+    row_alloc: Alloc<'f>,
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
-) -> Result<String<&'f Frame>, BinStubError> {
+) -> Result<Covariant<'f, String>, BinStubError> {
     // 1. Lazily create + patch + Mach-O sign ONE shared binary for `bin_id` across all rows.
     let shared_path_existing = shared_stubs.stubs.get(bin_id).and_then(|opt| opt.as_ref()).is_some();
     if !shared_path_existing {
@@ -2740,9 +2777,10 @@ fn prepare_shared_row_stub_files<'a, 'f>(
         let shared_rel = Path::new(shared_name.as_str()).map_err(BinStubError::Path)?;
         let (shared_abs, dir_handle) = match (shared_stubs.dir_guard.as_mut(), shared_stubs.dir_handle.as_ref()) {
             (Some(sguard), Some(shandle)) => {
-                let mut abs = String::new_in(alloc);
-                let _ = write!(abs, "{}/{}", sguard.dir.as_str(), shared_name.as_str());
-                sguard.files.push(owned_text(abs.as_str(), tables));
+                let abs = format_covariant(alloc, format_args!("{}/{}", sguard.dir.as_str(), shared_name.as_str()));
+                with alloc = tables {
+                    sguard.files.push(owned_text(abs.as_str(), tables));
+                }
                 (abs, shandle)
             }
             _ => {
@@ -2772,7 +2810,7 @@ fn prepare_shared_row_stub_files<'a, 'f>(
         .stubs
         .get(bin_id)
         .and_then(|opt| opt.as_ref())
-        .map(AString::as_str)
+        .map(|path| path.as_str())
         .ok_or_else(|| BinStubError::StubSlot {
             path: owned_text(launcher_abs, tables),
             why: "shared stub missing after creation",
@@ -2780,19 +2818,24 @@ fn prepare_shared_row_stub_files<'a, 'f>(
 
     // 2. Create per-row `<package>` subdir, hardlink the single signed inode (0 copies, 0 signs),
     //    and write the tiny per-row `.blaze-program` sidecar.
-    let mut pkg_abs = String::new_in(tables);
-    let _ = write!(pkg_abs, "{}/{}", guard.dir.as_str(), package);
+    let pkg_abs = format_covariant(tables, format_args!("{}/{}", guard.dir.as_str(), package));
     ensure_dir_posix(pkg_abs.as_str(), tables)?;
     if !guard.pkg_dirs.iter().any(|p| p.as_str() == pkg_abs.as_str()) {
-        guard.pkg_dirs.push(pkg_abs);
+        with alloc = tables {
+            guard.pkg_dirs.push(pkg_abs);
+        }
     }
-    let host_path = bstd::mem::format_in!(frame, "{}/{}/{}", guard.dir.as_str(), package, bin_name);
-    guard.files.push(owned_text(host_path.as_str(), tables));
+    let host_path = format_covariant(row_alloc, format_args!("{}/{}/{}", guard.dir.as_str(), package, bin_name));
+    with alloc = tables {
+        guard.files.push(owned_text(host_path.as_str(), tables));
+    }
     link_path(shared_path, host_path.as_str(), tables)?;
 
     let sidecar_path = bstd::mem::format_in!(frame, "{}.blaze-program", host_path.as_str());
-    guard.files.push(owned_text(sidecar_path.as_str(), tables));
-    let mut sidecar = String::new_in(alloc);
+    with alloc = tables {
+        guard.files.push(owned_text(sidecar_path.as_str(), tables));
+    }
+    let mut sidecar = Covariant::new(String::new(), alloc);
     let _ = writeln!(sidecar, "owner={suite}:{row}");
     if let Some((image_hex, image_digest, image_gen)) = boot_image {
         let _ = writeln!(sidecar, "image_hex={image_hex}");
@@ -2865,7 +2908,7 @@ fn place_self_describing_stub<'a>(
 }
 
 #[cfg(unix)]
-fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, BinStubError> {
+fn read_file_posix<'a>(path: &str, tables: Alloc<'static>, alloc: Alloc<'a>) -> Result<blaze_own::Vec<u8, Alloc<'a>>, BinStubError> {
     read_file_bytes(path, alloc).map_err(|why| match why {
         ReadFileError::InvalidPath => BinStubError::PathInvalid { path: owned_text(path, tables) },
         ReadFileError::Os(errno) => BinStubError::Stub { path: owned_text(path, tables), errno },
@@ -2944,9 +2987,9 @@ mod dst_tests {
     struct SimBackend<'a> {
         bin_count: usize,
         /// Shared per-binary verified `(instance_key, content_key)` pairs persisted via `BZTV`.
-        verified: AVec<'a, Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>>,
+        verified: Scratch<'a, Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>>,
         /// Shared per-binary warm symbol count populated across concurrent peers.
-        warm_counts: AVec<'a, usize>,
+        warm_counts: Scratch<'a, usize>,
         /// Fault injection: trigger a typed `ParentError` on the next serve when set.
         inject_parent_err: bool,
         /// Fault injection: emit an oversized `Down::Bytes` frame past `max_outbox`.
@@ -2958,11 +3001,13 @@ mod dst_tests {
 
     impl<'a> SimBackend<'a> {
         fn new(bin_count: usize, bug: PlantedBug, tables: Alloc<'static>, alloc: Alloc<'a>) -> Self {
-            let mut verified = Vec::with_capacity_in(bin_count, alloc);
-            let mut warm_counts = Vec::with_capacity_in(bin_count, alloc);
+            let mut verified = with alloc = alloc { Scratch::with_capacity(bin_count) };
+            let mut warm_counts = with alloc = alloc { Scratch::with_capacity(bin_count) };
             for _ in 0..bin_count {
-                verified.push(Set::new(SetOpts { hasher: FixedState::default(), alloc: tables, capacity: None }));
-                warm_counts.push(0);
+                with alloc = alloc {
+                    verified.push(Set::new(SetOpts { hasher: FixedState::default(), alloc: tables, capacity: None }));
+                    warm_counts.push(0);
+                }
             }
             Self {
                 bin_count,
@@ -2999,7 +3044,7 @@ mod dst_tests {
             owner: Option<(u32, u32)>,
             _image_gen: u32,
             keep: &mut Result<(), NotKept>,
-            _keep_detail: &mut Option<AString<'static>>,
+            _keep_detail: &mut Option<Covariant<'static, String>>,
             outbox: &mut WireOut<Alloc<'a>>,
             _out_at: usize,
             _max_outbox: usize,
@@ -3025,8 +3070,8 @@ mod dst_tests {
             _out_at: usize,
             max_outbox: usize,
             keep: &mut Result<(), NotKept>,
-            _keep_detail: &mut Option<AString<'static>>,
-            entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+            _keep_detail: &mut Option<Covariant<'static, String>>,
+            entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
         ) -> Result<(usize, bool), BinServeError> {
             let Some((item, taken)) = split(inbox).map_err(|why| BinServeError {
                 owner,
@@ -3071,14 +3116,16 @@ mod dst_tests {
                     *keep = Err(NotKept::Foreign);
                 }
             } else if keep.is_ok() {
-                let mut name = Vec::new_in(self.alloc);
-                name.extend_from_slice(&sym_bytes[..4]);
-                entered_fns.push(EnteredFn {
-                    symbol: FnName(sym_bytes),
-                    code_key: sym_bytes,
-                    tabled: ItemKey(u128::from(sym_bytes[0])),
-                    name,
-                });
+                with alloc = self.alloc {
+                    let mut name = Scratch::new();
+                    name.extend_from_slice(&sym_bytes[..4]);
+                    entered_fns.push(EnteredFn {
+                        symbol: FnName(sym_bytes),
+                        code_key: sym_bytes,
+                        tabled: ItemKey(u128::from(sym_bytes[0])),
+                        name,
+                    });
+                }
             }
             if let Some(vset) = self.verified.get_mut(bin_id) {
                 let mut content = sym_bytes;
@@ -3092,8 +3139,10 @@ mod dst_tests {
                 self.inject_outbox_overflow = false;
                 // Push more than `max_outbox` bytes into `outbox` to verify `BinProtocol` catches it.
                 let over = max_outbox.saturating_add(128);
-                let mut big = Vec::with_capacity_in(over, self.alloc);
-                big.resize(over, 0xAB);
+                let mut big = with alloc = self.alloc { Scratch::with_capacity(over) };
+                with alloc = self.alloc {
+                    big.resize(over, 0xAB);
+                }
                 if self.bug != PlantedBug::IgnoreOutboxCap {
                     outbox.extend_from_slice(big.as_slice());
                 }
@@ -3117,26 +3166,26 @@ mod dst_tests {
         bin_id: usize,
         owner: Option<(u32, u32)>,
         /// Bytes queued from client -> server (split into arbitrary tiny chunks).
-        to_send: AVec<'a, u8>,
+        to_send: Scratch<'a, u8>,
         send_at: usize,
         /// Bytes received from server -> client.
-        received: AVec<'a, u8>,
+        received: Scratch<'a, u8>,
         /// Expected symbols already processed by the server (oracle truth).
         oracle_keep: Result<(), NotKept>,
-        oracle_entered: AVec<'a, [u8; 32]>,
+        oracle_entered: Scratch<'a, [u8; 32]>,
         /// Track whether handshake bytes have all been delivered.
         handshake_sent: bool,
         /// Track frame end offsets in `to_send` with each frame's symbol for exact oracle sync.
-        frame_ends: AVec<'a, (usize, [u8; 32])>,
+        frame_ends: Scratch<'a, (usize, [u8; 32])>,
         frame_idx: usize,
         closed: bool,
     }
 
-    fn encode_handshake(bin_id: u32, owner: Option<(u32, u32)>, out: &mut AVec<'_, u8>) {
+    fn encode_handshake(bin_id: u32, owner: Option<(u32, u32)>, out: &mut Vec<u8>) using alloc: Alloc<'_> {
         encode_handshake_with_image(bin_id, owner, 0, out);
     }
 
-    fn encode_handshake_with_image(bin_id: u32, owner: Option<(u32, u32)>, image_gen: u32, out: &mut AVec<'_, u8>) {
+    fn encode_handshake_with_image(bin_id: u32, owner: Option<(u32, u32)>, image_gen: u32, out: &mut Vec<u8>) using alloc: Alloc<'_> {
         out.extend_from_slice(&bin_id.to_le_bytes());
         let (s, r) = owner.unwrap_or((u32::MAX, u32::MAX));
         out.extend_from_slice(&s.to_le_bytes());
@@ -3155,15 +3204,17 @@ mod dst_tests {
         let mut proto: BinProtocol<'static, SimSession, ()> =
             BinProtocol::new(MAX_SIM_CONNS, MAX_SIM_INBOX, MAX_SIM_OUTBOX, alloc, alloc);
         let mut backend = SimBackend::new(BIN_COUNT, bug, alloc, alloc);
-        let mut peers: AVec<'static, SimPeer<'static>> = Vec::new_in(alloc);
+        let mut peers: Scratch<'static, SimPeer<'static>> = with alloc = alloc { Scratch::new() };
         // Simulated kernel accept queue on the listening socket (`same_uid` for each queued peer).
-        let mut listen_queue: AVec<'static, bool> = Vec::new_in(alloc);
+        let mut listen_queue: Scratch<'static, bool> = with alloc = alloc { Scratch::new() };
 
         // Oracle persisted BZTV set per binary (checked across simulated restarts).
-        let mut oracle_bztv: AVec<'static, Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>> =
-            Vec::with_capacity_in(BIN_COUNT, alloc);
+        let mut oracle_bztv: Scratch<'static, Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>> =
+            with alloc = alloc { Scratch::with_capacity(BIN_COUNT) };
         for _ in 0..BIN_COUNT {
-            oracle_bztv.push(Set::new(SetOpts { hasher: FixedState::default(), alloc, capacity: None }));
+            with alloc = alloc {
+                oracle_bztv.push(Set::new(SetOpts { hasher: FixedState::default(), alloc, capacity: None }));
+            }
         }
         let cert_today = Certificate::for_tests([0x42; 32]);
         let cert_stale = Certificate::for_tests([0x99; 32]);
@@ -3172,6 +3223,16 @@ mod dst_tests {
             // Invariant 1: active connection count never exceeds `max_conns`.
             if proto.conns().len() > MAX_SIM_CONNS {
                 return Err("live connection count exceeded max_conns");
+            }
+            // Slots may be reused in any order, but every slot in the issued prefix
+            // must occur exactly once across active peers and the free stack.
+            let issued = proto.conns().len() + proto.free_slots.len();
+            let mut seen = [false; MAX_SIM_CONNS];
+            for slot in proto.conns().iter().map(|c| c.slot).chain(proto.free_slots.iter().copied()) {
+                if slot >= issued || slot >= MAX_SIM_CONNS || seen[slot] {
+                    return Err("duplicate or out-of-range relay slot");
+                }
+                seen[slot] = true;
             }
             // Invariant 2: every live peer respects inbox and outbox caps.
             for conn in proto.conns() {
@@ -3188,7 +3249,9 @@ mod dst_tests {
                 // Client calls `connect()`: enters the simulated kernel listener accept queue.
                 if listen_queue.len() < 4 {
                     let same_uid = rng.range(8) != 0;
-                    listen_queue.push(same_uid);
+                    with alloc = alloc {
+                        listen_queue.push(same_uid);
+                    }
                 }
             } else if op < 26 && !listen_queue.is_empty() {
                 // Server calls `accept()` on the next peer queued on the listening socket.
@@ -3210,9 +3273,11 @@ mod dst_tests {
                 } else {
                     Some((u32::try_from(rng.range(2)).unwrap_or(0), u32::try_from(rng.range(4)).unwrap_or(0)))
                 };
-                let mut to_send = Vec::new_in(alloc);
-                encode_handshake(u32::try_from(bin_id).unwrap_or(0), owner, &mut to_send);
-                let mut frame_ends = Vec::new_in(alloc);
+                let mut to_send = with alloc = alloc { Scratch::new() };
+                with alloc = alloc {
+                    encode_handshake(u32::try_from(bin_id).unwrap_or(0), owner, &mut to_send);
+                }
+                let mut frame_ends = with alloc = alloc { Scratch::new() };
                 let frames = 1 + rng.range(4);
                 for f in 0..frames {
                     let mut sym = [0u8; 32];
@@ -3228,23 +3293,27 @@ mod dst_tests {
                     Up::Need { need: Needed::Symbol(Symbol(sym)), thread: blaze_launch::Thread(0) }
                         .encode(u64::try_from(f + 1).unwrap_or(1), &mut frame_buf)
                         .map_err(|_| "encode Up::Need failed")?;
-                    to_send.extend_from_slice(frame_buf.as_slice());
-                    frame_ends.push((to_send.len(), sym));
+                    with alloc = alloc {
+                        to_send.extend_from_slice(frame_buf.as_slice());
+                        frame_ends.push((to_send.len(), sym));
+                    }
                 }
-                peers.push(SimPeer {
-                    id,
-                    bin_id,
-                    owner,
-                    to_send,
-                    send_at: 0,
-                    received: Vec::new_in(alloc),
-                    oracle_keep: if bin_id == 1 { Err(NotKept::Foreign) } else { Ok(()) },
-                    oracle_entered: Vec::new_in(alloc),
-                    handshake_sent: false,
-                    frame_ends,
-                    frame_idx: 0,
-                    closed: false,
-                });
+                with alloc = alloc {
+                    peers.push(SimPeer {
+                        id,
+                        bin_id,
+                        owner,
+                        to_send,
+                        send_at: 0,
+                        received: Scratch::new(),
+                        oracle_keep: if bin_id == 1 { Err(NotKept::Foreign) } else { Ok(()) },
+                        oracle_entered: Scratch::new(),
+                        handshake_sent: false,
+                        frame_ends,
+                        frame_idx: 0,
+                        closed: false,
+                    });
+                }
             } else if op < 58 && !proto.conns().is_empty() {
                 // Feed a random tiny chunk (1..=7 bytes) from a live peer into `BinProtocol`.
                 let idx = rng.range(proto.conns().len());
@@ -3260,8 +3329,10 @@ mod dst_tests {
                 let want_outbox_over = !want_parent_err && rng.range(45) == 0 && peer.handshake_sent && peer.bin_id < BIN_COUNT;
                 let want_inbox_over = !want_parent_err && !want_outbox_over && rng.range(50) == 0 && peer.handshake_sent && peer.bin_id < BIN_COUNT;
                 if want_inbox_over {
-                    let mut junk = Vec::with_capacity_in(MAX_SIM_INBOX + 16, alloc);
-                    junk.resize(MAX_SIM_INBOX + 16, 0xFF);
+                    let mut junk = with alloc = alloc { Scratch::with_capacity(MAX_SIM_INBOX + 16) };
+                    with alloc = alloc {
+                        junk.resize(MAX_SIM_INBOX + 16, 0xFF);
+                    }
                     match proto.feed_bytes(idx, junk.as_slice(), &mut backend) {
                         Err(err) => {
                             if err.owner != peer.owner {
@@ -3319,7 +3390,9 @@ mod dst_tests {
                                         peer.oracle_keep = Err(NotKept::Foreign);
                                     }
                                 } else if peer.oracle_keep.is_ok() {
-                                    peer.oracle_entered.push(sym);
+                                    with alloc = alloc {
+                                        peer.oracle_entered.push(sym);
+                                    }
                                 }
                                 if let Some(oset) = oracle_bztv.get_mut(peer.bin_id) {
                                     let mut content = sym;
@@ -3343,7 +3416,9 @@ mod dst_tests {
                                         peer.oracle_keep = Err(NotKept::Foreign);
                                     }
                                 } else if peer.oracle_keep.is_ok() {
-                                    peer.oracle_entered.push(sym);
+                                    with alloc = alloc {
+                                        peer.oracle_entered.push(sym);
+                                    }
                                 }
                                 if let Some(oset) = oracle_bztv.get_mut(peer.bin_id) {
                                     let mut content = sym;
@@ -3370,7 +3445,9 @@ mod dst_tests {
                     if !pending.is_empty() {
                         let take = (1 + rng.range(32)).min(pending.len());
                         if let Some(slice) = pending.get(..take) {
-                            peer.received.extend_from_slice(slice);
+                            with alloc = alloc {
+                                peer.received.extend_from_slice(slice);
+                            }
                         }
                         proto.ack_out(idx, take);
                         if proto.conn(idx).is_some_and(|c| c.dead) {
@@ -3415,7 +3492,7 @@ mod dst_tests {
                     },
                     _ => interpret_listener_poll(poll_res, poll_found),
                 };
-                let mut drained_entered = Vec::new_in(alloc);
+                let mut drained_entered = with alloc = alloc { Scratch::new() };
                 let mut drained_keep: Result<(), NotKept> = Ok(());
 
                 let drain_res = if bug == PlantedBug::LiveConnStillKeepable {
@@ -3444,7 +3521,9 @@ mod dst_tests {
                                         drained_keep = Err(why);
                                     }
                                     while let Some(e) = conn.entered_fns.pop() {
-                                        drained_entered.push(e);
+                                        with alloc = alloc {
+                                            drained_entered.push(e);
+                                        }
                                     }
                                 }
                             }
@@ -3458,7 +3537,9 @@ mod dst_tests {
                                         drained_keep = Err(why);
                                     }
                                     while let Some(e) = ev.entered_fns.pop() {
-                                        drained_entered.push(e);
+                                        with alloc = alloc {
+                                            drained_entered.push(e);
+                                        }
                                     }
                                 } else {
                                     i += 1;
@@ -3489,7 +3570,9 @@ mod dst_tests {
                                         drained_keep = Err(why);
                                     }
                                     while let Some(e) = conn.entered_fns.pop() {
-                                        drained_entered.push(e);
+                                        with alloc = alloc {
+                                            drained_entered.push(e);
+                                        }
                                     }
                                 }
                             }
@@ -3503,7 +3586,9 @@ mod dst_tests {
                                         drained_keep = Err(why);
                                     }
                                     while let Some(e) = ev.entered_fns.pop() {
-                                        drained_entered.push(e);
+                                        with alloc = alloc {
+                                            drained_entered.push(e);
+                                        }
                                     }
                                 } else {
                                     i += 1;
@@ -3545,7 +3630,7 @@ mod dst_tests {
                 let has_unattributed = !listen_queue.is_empty()
                     || proto.conns().iter().any(|c| !c.dead && c.bin_id.is_none());
                 let mut expected_keep: Result<(), NotKept> = Ok(());
-                let mut expected_entered: AVec<'static, [u8; 32]> = Vec::new_in(alloc);
+                let mut expected_entered: Scratch<'static, [u8; 32]> = with alloc = alloc { Scratch::new() };
                 let mut idx = 0;
                 while idx < peers.len() {
                     let matches = peers
@@ -3561,7 +3646,9 @@ mod dst_tests {
                                 expected_keep = Err(why);
                             }
                             for sym in p.oracle_entered.iter() {
-                                expected_entered.push(*sym);
+                                with alloc = alloc {
+                                    expected_entered.push(*sym);
+                                }
                             }
                             continue;
                         } else if let Some(p) = peers.get_mut(idx) {
@@ -3583,9 +3670,11 @@ mod dst_tests {
                         return Err("purity verdict diverged from oracle");
                     }
                     if drained_keep.is_ok() {
-                        let mut got: AVec<'static, [u8; 32]> = Vec::new_in(alloc);
+                        let mut got: Scratch<'static, [u8; 32]> = with alloc = alloc { Scratch::new() };
                         for e in drained_entered.iter() {
-                            got.push(e.symbol.0);
+                            with alloc = alloc {
+                                got.push(e.symbol.0);
+                            }
                         }
                         got.sort_unstable();
                         expected_entered.sort_unstable();
@@ -3600,16 +3689,20 @@ mod dst_tests {
                 for bin_id in 0..BIN_COUNT {
                     let Some(vset) = backend.verified.get(bin_id) else { continue };
                     let Some(oset) = oracle_bztv.get(bin_id) else { continue };
-                    let mut pairs: AVec<'static, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                    let mut pairs: Scratch<'static, ([u8; 32], [u8; 32])> = with alloc = alloc { Scratch::new() };
                     for &pair in vset.iter() {
-                        pairs.push(pair);
+                        with alloc = alloc {
+                            pairs.push(pair);
+                        }
                     }
                     pairs.sort_unstable();
-                    pairs.dedup();
-                    let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+                    dedup_sorted(&mut pairs);
+                    let mut bytes: Scratch<'static, u8> = with alloc = alloc { Scratch::new() };
                     let today = *cert_today.bytes();
                     let stale = *cert_stale.bytes();
-                    encode_verified(today, today, pairs.as_slice(), &[], &mut bytes);
+                    with alloc = alloc {
+                        encode_verified(today, today, pairs.as_slice(), &[], &mut bytes);
+                    }
                     let mut reloaded_closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>> =
                         Set::new(SetOpts { hasher: FixedState::default(), alloc, capacity: None });
                     let mut reloaded_ws: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>> =
@@ -3636,7 +3729,8 @@ mod dst_tests {
                     if let Some(last) = bytes.last_mut() {
                         *last ^= 0xFF;
                     }
-                    bytes.truncate(bytes.len().saturating_sub(1));
+                    let truncated = bytes.len().saturating_sub(1);
+                    bytes.truncate(truncated);
                     let mut corrupt_closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>> =
                         Set::new(SetOpts { hasher: FixedState::default(), alloc, capacity: None });
                     let mut corrupt_ws: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>> =
@@ -3764,7 +3858,7 @@ mod dst_tests {
                 owner: Option<(u32, u32)>,
                 _: u32,
                 _: &mut Result<(), NotKept>,
-                _: &mut Option<AString<'static>>,
+                _: &mut Option<Covariant<'static, String>>,
                 _: &mut WireOut<Alloc<'a>>,
                 _: usize,
                 _: usize,
@@ -3788,8 +3882,8 @@ mod dst_tests {
                 _: usize,
                 _: usize,
                 _: &mut Result<(), NotKept>,
-                _: &mut Option<AString<'static>>,
-                _: &mut AVec<'a, EnteredFn<'a>>,
+                _: &mut Option<Covariant<'static, String>>,
+                _: &mut Scratch<'a, EnteredFn<'a>>,
             ) -> Result<(usize, bool), BinServeError> {
                 Ok((0, true))
             }
@@ -3798,16 +3892,20 @@ mod dst_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut proto: BinProtocol<'static, (), ()> = BinProtocol::new(4, 512, 2048, alloc, alloc);
         let mut backend = Refusing { made: 0, tables: alloc };
-        let mut causes = Vec::new_in(alloc);
+        let mut causes = with alloc = alloc { Scratch::new() };
         for row in 0..3u32 {
             let idx = proto.conns().len();
             proto.accept(true, ()).expect("a slot");
-            let mut hello = Vec::new_in(alloc);
-            encode_handshake(0, Some((0, row)), &mut hello);
+            let mut hello = with alloc = alloc { Scratch::new() };
+            with alloc = alloc {
+                encode_handshake(0, Some((0, row)), &mut hello);
+            }
             let err = proto.feed_bytes(idx, hello.as_slice(), &mut backend).expect_err("the binary's code is refused");
             assert!(err.is_tests(), "row {row}: one test's failure, not the suite's: {err}");
             assert_eq!(err.owner, Some((0, row)), "row {row}: the failure names its own test");
-            causes.push(err.why);
+            with alloc = alloc {
+                causes.push(err.why);
+            }
         }
         assert_eq!(backend.made, 1, "the binary is made once, never again for a later test");
         assert!(matches!(causes[0], BinServeWhy::Parent(_)), "the first test carries the whole cause");
@@ -3817,16 +3915,20 @@ mod dst_tests {
     #[test]
     fn stub_slot_find_and_patch_roundtrips_and_rejects_duplicates() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut fake = Vec::new_in(alloc);
-        fake.resize(STUB_SLOT_SIZE + 8192, 0u8);
+        let mut fake = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            fake.resize(STUB_SLOT_SIZE + 8192, 0u8);
+        }
         let off = 4096usize;
         fake[off..off + 16].copy_from_slice(STUB_SLOT_MAGIC);
         fake[off + 16..off + 32].copy_from_slice(STUB_SLOT_UNPATCHED);
         assert_eq!(find_stub_slot(fake.as_slice()), Ok(off));
 
         // Duplicate marker must fail closed.
-        let mut dup = Vec::new_in(alloc);
-        dup.resize(STUB_SLOT_SIZE * 2 + 8192, 0u8);
+        let mut dup = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            dup.resize(STUB_SLOT_SIZE * 2 + 8192, 0u8);
+        }
         dup[off..off + 16].copy_from_slice(STUB_SLOT_MAGIC);
         dup[off + 16..off + 32].copy_from_slice(STUB_SLOT_UNPATCHED);
         let off2 = off + STUB_SLOT_SIZE;
@@ -3857,7 +3959,7 @@ mod dst_tests {
         let slot_off: usize = 8 * 1024;
         let linkedit_off: usize = text_len;
         let sig_off: usize = linkedit_off;
-        let mut macho = Vec::new_in(alloc);
+        let mut macho = blaze_own::Vec::new_in(alloc);
         macho.resize(sig_off, 0u8);
 
         // Mach-O 64-bit header: magic, ncmds = 3, sizeofcmds = 72 + 72 + 16 = 160.
@@ -4026,7 +4128,7 @@ mod dst_tests {
                 owner: Option<(u32, u32)>,
                 _image_gen: u32,
                 _keep: &mut Result<(), NotKept>,
-                _keep_detail: &mut Option<AString<'static>>,
+                _keep_detail: &mut Option<Covariant<'static, String>>,
                 _outbox: &mut WireOut<Alloc<'a>>,
                 _out_at: usize,
                 _max_outbox: usize,
@@ -4052,8 +4154,8 @@ mod dst_tests {
                 _out_at: usize,
                 _max_outbox: usize,
                 _keep: &mut Result<(), NotKept>,
-                _keep_detail: &mut Option<AString<'static>>,
-                _entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+                _keep_detail: &mut Option<Covariant<'static, String>>,
+                _entered_fns: &mut Scratch<'a, EnteredFn<'a>>,
             ) -> Result<(usize, bool), BinServeError> {
                 if session.asked || inbox.is_empty() {
                     return Ok((0, true));
@@ -4077,7 +4179,33 @@ mod dst_tests {
         let mut proto: BinProtocol<'static, RelaySession, ()> =
             BinProtocol::new(SLOTS, 256, 256, alloc, alloc);
         let mut backend = RelayBackend { relay: &mut relay, now: 1, tables: alloc };
-        let mut inflight: AVec<'static, (blaze_engine::code_pool::Worker, u32)> = Vec::new_in(alloc);
+        let mut inflight: Scratch<'static, (blaze_engine::code_pool::Worker, u32)> = with alloc = alloc { Scratch::new() };
+
+        // Reap two pre-handshake peers out of the middle. A refused peer must leave
+        // both holes available, and the swapped survivor must keep its relay slot.
+        for _ in 0..SLOTS {
+            proto.accept(true, ()).expect("initial slot");
+        }
+        assert_eq!(proto.accept(true, ()), None);
+        let survivor = proto.conns()[3].id;
+        let survivor_slot = proto.conns()[3].slot;
+        proto.on_eof(1);
+        proto.on_eof(2);
+        proto.reap_dead();
+        assert_eq!(proto.accept(false, ()), None);
+        proto.accept(true, ()).expect("first reclaimed slot");
+        proto.accept(true, ()).expect("second reclaimed slot");
+        let mut occupied = [false; SLOTS];
+        for conn in proto.conns() {
+            assert!(!occupied[conn.slot], "relay slot assigned twice");
+            occupied[conn.slot] = true;
+        }
+        assert_eq!(occupied, [true; SLOTS]);
+        assert_eq!(proto.conns().iter().find(|c| c.id == survivor).map(|c| c.slot), Some(survivor_slot));
+        for i in 0..SLOTS {
+            proto.on_eof(i);
+        }
+        proto.reap_dead();
 
         for peer_num in 0..64u32 {
             // Fill up to SLOTS concurrent peers.
@@ -4087,14 +4215,18 @@ mod dst_tests {
                 // Peer disconnects before handshake completes: never opens or exits relay slot.
                 proto.on_eof(idx);
             } else {
-                let mut hs = Vec::new_in(alloc);
-                encode_handshake(0, Some((0, peer_num)), &mut hs);
-                hs.push((peer_num & 0xff) as u8);
+                let mut hs = with alloc = alloc { Scratch::new() };
+                with alloc = alloc {
+                    encode_handshake(0, Some((0, peer_num)), &mut hs);
+                    hs.push((peer_num & 0xff) as u8);
+                }
                 proto
                     .feed_bytes(idx, hs.as_slice(), &mut backend)
                     .expect("handshake + ask must succeed across reused slots");
                 while let Some((worker, _, tag)) = backend.relay.job() {
-                    inflight.push((worker, tag));
+                    with alloc = alloc {
+                        inflight.push((worker, tag));
+                    }
                 }
                 // Half the peers disconnect BEFORE their in-flight make completes.
                 if peer_num % 2 == 0 {
@@ -4119,7 +4251,9 @@ mod dst_tests {
                 bytes.extend_from_slice(&[tag as u8; 8]);
                 backend.relay.made(Time(backend.now), worker, bytes).expect("worker made");
                 while let Some((w, _, t)) = backend.relay.job() {
-                    inflight.push((w, t));
+                    with alloc = alloc {
+                        inflight.push((w, t));
+                    }
                 }
             }
 
@@ -4165,7 +4299,9 @@ mod dst_tests {
             bytes.extend_from_slice(&[tag as u8; 8]);
             backend.relay.made(Time(backend.now), worker, bytes).expect("final drain made");
             while let Some((w, _, t)) = backend.relay.job() {
-                inflight.push((w, t));
+                with alloc = alloc {
+                    inflight.push((w, t));
+                }
             }
         }
         assert_eq!(backend.relay.next_wait(), None, "zero leaked child slots or waits");
@@ -4179,16 +4315,18 @@ mod dst_tests {
         let conn = proto.conn_mut(0).expect("accepted peer");
         conn.owner = Some((2, 7));
         conn.keep = Err(NotKept::Foreign);
-        conn.keep_detail = Some(String::from_str_in("rg: pcre2_compile_8", alloc));
+        conn.keep_detail = Some(with alloc = alloc { Covariant::new(String::from_str("rg: pcre2_compile_8"), alloc) });
         conn.dead = true;
         proto.reap_dead_with(|_, _| {});
 
-        let mut entered = Vec::new_in(alloc);
+        let mut entered = with alloc = alloc { Scratch::new() };
         let mut keep = Ok(());
         let mut keep_detail = None;
-        proto.drain_owner_evidence(2, 7, ListenerPoll::Idle, &mut entered, &mut keep, &mut keep_detail);
+        proto
+            .drain_owner_evidence(2, 7, ListenerPoll::Idle, &mut entered, &mut keep, &mut keep_detail)
+            .expect("idle listener must drain evidence");
         assert_eq!(keep, Err(NotKept::Foreign));
-        assert_eq!(keep_detail.as_deref(), Some("rg: pcre2_compile_8"));
+        assert_eq!(keep_detail.as_ref().map(|detail| detail.as_str()), Some("rg: pcre2_compile_8"));
     }
 
     /// Proves Fix #2: `prepare_shared_row_stub_files` creates, patches, and Mach-O-signs ONE
@@ -4212,7 +4350,7 @@ mod dst_tests {
         let text_len: usize = 32 * 1024;
         let slot_off: usize = 8 * 1024;
         let sig_off: usize = text_len;
-        let mut macho = Vec::new_in(alloc);
+        let mut macho = blaze_own::Vec::new_in(alloc);
         macho.resize(sig_off, 0u8);
         macho[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
         macho[16..20].copy_from_slice(&3u32.to_le_bytes());
@@ -4248,13 +4386,14 @@ mod dst_tests {
         let tpl_dir_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-tpl");
         let mut tpl_guard = ok_stub(create_private_bins_dir(tpl_dir_name.as_str(), alloc), "tpl dir");
         let launcher_path = bstd::mem::format_in!(&frame, "{}/blaze-launcher", tpl_guard.dir.as_str());
-        tpl_guard.files.push(owned_text(launcher_path.as_str(), alloc));
+        with alloc = alloc {
+            tpl_guard.files.push(owned_text(launcher_path.as_str(), alloc));
+        }
         ok_stub(write_small_file_posix(launcher_path.as_str(), macho.as_slice(), 0o755, alloc), "write fake launcher");
 
         let base_config = b"mode=run\nsocket=/tmp/bzb-test/s\nbin=0\nstore_hex=2f746d70\nentry=c-main:11\n";
         let boot_path = "/tmp/fake-store/0123456789abcdef";
-        let mut boot_hex = String::new_in(alloc);
-        blaze_hex::encode_append(boot_path.as_bytes(), &mut boot_hex);
+        let boot_hex = format_covariant(alloc, format_args!("{}", blaze_hex::Hex(boot_path.as_bytes())));
         let boot_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         let mut cached_launcher: Option<LauncherTemplate<'static>> = None;
@@ -4284,6 +4423,7 @@ mod dst_tests {
                     &mut shared_stubs,
                     &mut row_guard,
                     &frame,
+                    alloc,
                     alloc,
                     alloc,
                 ),
@@ -4368,7 +4508,7 @@ mod dst_tests {
 
     struct WarmSlabBackend<'a, 'b> {
         img_bytes: &'b [u8],
-        seen_gens: AVec<'a, u32>,
+        seen_gens: Scratch<'a, u32>,
         tables: Alloc<'static>,
         alloc: Alloc<'a>,
     }
@@ -4420,12 +4560,14 @@ mod dst_tests {
             owner: Option<(u32, u32)>,
             image_gen: u32,
             keep: &mut Result<(), NotKept>,
-            _keep_detail: &mut Option<AString<'static>>,
+            _keep_detail: &mut Option<Covariant<'static, String>>,
             outbox: &mut WireOut<Alloc<'a>>,
             _out_at: usize,
             _max_outbox: usize,
         ) -> Result<Self::Session, BinServeError> {
-            self.seen_gens.push(image_gen);
+            with alloc = self.alloc {
+                self.seen_gens.push(image_gen);
+            }
             let mut needs = Needs::new(self.alloc);
             let mut child_sent = ChildSent::new(self.alloc);
             if image_gen == 0 {
@@ -4463,8 +4605,8 @@ mod dst_tests {
             _: usize,
             _: usize,
             _: &mut Result<(), NotKept>,
-            _: &mut Option<AString<'static>>,
-            _: &mut AVec<'a, EnteredFn<'a>>,
+            _: &mut Option<Covariant<'static, String>>,
+            _: &mut Scratch<'a, EnteredFn<'a>>,
         ) -> Result<(usize, bool), BinServeError> {
             Ok((0, true))
         }
@@ -4474,7 +4616,7 @@ mod dst_tests {
         alloc: Alloc<'a>,
         callee: [u8; 32],
         load_static: Option<[u8; 32]>,
-    ) -> AVec<'a, u8> {
+    ) -> impl core::ops::Deref<Target = [u8]> + 'a {
         use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
         use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
         let mut rec = Emitted::new_in(alloc);
@@ -4500,7 +4642,7 @@ mod dst_tests {
             rec.relocs.push(Reloc { at: 24, in_relro: false, kind: RelocKind::GotPageOff12, target: t_st, addend: 0 });
         }
         bstd::test::expect_ok(declare(&mut rec, &BasicDeclares));
-        let mut out = Vec::new_in(alloc);
+        let mut out = blaze_own::Vec::new_in(alloc);
         encode(&bstd::test::expect_ok(seal(rec)), &mut out);
         out
     }
@@ -4509,7 +4651,7 @@ mod dst_tests {
         match r {
             Ok(v) => v,
             Err(why) => {
-                let mut msg = String::new_in(blaze_own::testing::heap().alloc());
+                let mut msg = Covariant::new(String::new(), blaze_own::testing::heap().alloc());
                 let _ = core::fmt::write(&mut msg, format_args!("{why}"));
                 panic!("{what}: {msg}");
             }
@@ -4522,7 +4664,7 @@ mod dst_tests {
         cold_callee: [u8; 32],
         static_sym: [u8; 32],
         alloc: Alloc<'a>,
-    ) -> (blaze_ladder::run::special::StartHead, crate::boot_image::Geometry, AVec<'a, u8>) {
+    ) -> (blaze_ladder::run::special::StartHead, crate::boot_image::Geometry, Scratch<'a, u8>) {
         use blaze_code::datum::{Datum as CodeDatum, Place as DatumPlace};
         use blaze_code::record::Symbol as CodeSymbol;
         use blaze_ladder::run::special::{EntryForm, EntryLine, StartHead};
@@ -4533,15 +4675,15 @@ mod dst_tests {
         let warm_bytes = make_test_bin_fn(alloc, cold_callee, None);
         let mut d = CodeDatum::new_in(DatumPlace::ReadOnly, 3, alloc);
         d.bytes.extend_from_slice(&99u64.to_le_bytes());
-        let mut datum_bytes = Vec::new_in(alloc);
+        let mut datum_bytes = blaze_own::Vec::new_in(alloc);
         bstd::test::expect_ok(d.seal()).encode(&mut datum_bytes);
 
         let datums = [DatumInput { symbol: static_sym, bytes: datum_bytes.as_slice() }];
         let groups = [
             GroupInput {
                 symbol: entry_sym,
-                record_id: blaze_blake3::hash(entry_bytes.as_slice()),
-                code_bytes: entry_bytes.as_slice(),
+                record_id: blaze_blake3::hash(&entry_bytes),
+                code_bytes: &entry_bytes,
                 values: &[],
                 datums: &datums,
                 names_tls_desc: false,
@@ -4549,8 +4691,8 @@ mod dst_tests {
             },
             GroupInput {
                 symbol: warm_callee,
-                record_id: blaze_blake3::hash(warm_bytes.as_slice()),
-                code_bytes: warm_bytes.as_slice(),
+                record_id: blaze_blake3::hash(&warm_bytes),
+                code_bytes: &warm_bytes,
                 values: &[],
                 datums: &[],
                 names_tls_desc: false,
@@ -4562,7 +4704,7 @@ mod dst_tests {
             personality: None,
         };
         let geom = ok_boot(Geometry::for_page_size(16_384), "16K geom");
-        let mut img_bytes = Vec::new_in(alloc);
+        let mut img_bytes = with alloc = alloc { Scratch::new() };
         ok_boot(build_image(head, &groups, geom, false, alloc, &mut img_bytes), "build BZEX01");
         (head, geom, img_bytes)
     }
@@ -4605,8 +4747,10 @@ mod dst_tests {
         assert_ne!(k1, ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, Some([0x77; 32])), "native must change key");
 
         // 2. Verify 16-byte handshake layout (`[bin_id, suite, row, image_gen]`).
-        let mut hs = Vec::new_in(alloc);
-        encode_handshake_with_image(3, Some((7, 19)), 2, &mut hs);
+        let mut hs = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            encode_handshake_with_image(3, Some((7, 19)), 2, &mut hs);
+        }
         assert_eq!(hs.len(), HANDSHAKE_LEN);
         assert_eq!(u32::from_le_bytes([hs[0], hs[1], hs[2], hs[3]]), 3);
         assert_eq!(u32::from_le_bytes([hs[4], hs[5], hs[6], hs[7]]), 7);
@@ -4661,7 +4805,7 @@ mod dst_tests {
         assert_ne!(k1, ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, Some([0x77; 32])), "native must change key");
 
         // 2. Verify the `BZEX01` image layout.
-        let (slot_count, off0, off1, off2) = verify_test_bzex01_slots(img_bytes.as_slice());
+        let (slot_count, off0, off1, off2) = verify_test_bzex01_slots(&img_bytes);
         assert_eq!(slot_count, 3, "entry, warm_callee, and stubbed cold_callee");
         assert_ne!(off0, NONE_U32);
         assert_ne!(off1, NONE_U32);
@@ -4672,16 +4816,18 @@ mod dst_tests {
         let mut proto: BinProtocol<'static, WarmSession<'static>, ()> =
             BinProtocol::new(4, 512, 4096, alloc, alloc);
         let mut backend = WarmSlabBackend {
-            img_bytes: img_bytes.as_slice(),
-            seen_gens: Vec::new_in(alloc),
+            img_bytes: &img_bytes,
+            seen_gens: with alloc = alloc { Scratch::new() },
             tables: alloc,
             alloc,
         };
 
         // Cold peer (gen = 0): emits initial wire bytes and stays pure (`Ok(())`).
         proto.accept(true, ()).expect("accept cold");
-        let mut hs0 = Vec::new_in(alloc);
-        encode_handshake_with_image(0, Some((0, 0)), 0, &mut hs0);
+        let mut hs0 = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            encode_handshake_with_image(0, Some((0, 0)), 0, &mut hs0);
+        }
         proto.feed_bytes(0, hs0.as_slice(), &mut backend).expect("cold handshake");
         assert!(!proto.pending_out(0).is_empty(), "cold peer emits initial frames");
         assert!(proto.conn(0).expect("c0").keep.is_ok());
@@ -4689,8 +4835,10 @@ mod dst_tests {
         // Warm BZEX01 peer (gen = 1): ZERO wire bytes emitted at handshake, both warm functions
         // settled in `Needs`, cold callee declared (not settled), and `keep` marked `Untraced`.
         proto.accept(true, ()).expect("accept warm");
-        let mut hs1 = Vec::new_in(alloc);
-        encode_handshake_with_image(0, Some((0, 1)), 1, &mut hs1);
+        let mut hs1 = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            encode_handshake_with_image(0, Some((0, 1)), 1, &mut hs1);
+        }
         proto.feed_bytes(1, hs1.as_slice(), &mut backend).expect("warm handshake");
         assert!(proto.pending_out(1).is_empty(), "BZEX01 warm-boot handshake must emit 0 wire bytes");
         let c1 = proto.conn(1).expect("c1");
@@ -4703,8 +4851,10 @@ mod dst_tests {
 
         // Invalid generation (gen = 99): refused loudly with typed `BinServeWhy::Protocol` (Rule 3).
         proto.accept(true, ()).expect("accept bad gen");
-        let mut hs_bad = Vec::new_in(alloc);
-        encode_handshake_with_image(0, Some((0, 2)), 99, &mut hs_bad);
+        let mut hs_bad = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            encode_handshake_with_image(0, Some((0, 2)), 99, &mut hs_bad);
+        }
         let bad_err = proto.feed_bytes(2, hs_bad.as_slice(), &mut backend).expect_err("unknown gen must fail");
         assert!(matches!(bad_err.why, BinServeWhy::Protocol(_)), "unknown gen must fail with BinServeWhy::Protocol");
         assert_eq!(bad_err.owner, Some((0, 2)));

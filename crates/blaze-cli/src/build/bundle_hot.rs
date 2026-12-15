@@ -12,7 +12,7 @@ use blaze_ladder::body_ids::RowKind;
 use blaze_lir::pgo::{BodyWeight, PgoSiteTable, SiteEntry};
 use blaze_own::Alloc;
 #[cfg(test)]
-use blaze_own::{AVec, Vec};
+use crate::guarded::Scratch;
 use blaze_profile::heat::{ParetoConfig, ParetoHotSet, WeightedSymbol};
 
 use crate::pgo_store::PgoStoreError;
@@ -303,19 +303,22 @@ pub(crate) fn plan_hot_closure<'a>(
     root_indices: &[usize],
     policy: &HotBundlePolicy,
     alloc: Alloc<'a>,
-) -> (AVec<'a, usize>, HotBundleSummary) {
-    let mut visited = Vec::with_capacity_in(nodes.len(), alloc);
-    visited.resize(nodes.len(), false);
-    let mut queue = Vec::with_capacity_in(nodes.len(), alloc);
+) -> (Scratch<'a, usize>, HotBundleSummary) {
+    let mut visited = with alloc = alloc {
+        let mut visited = Scratch::with_capacity(nodes.len());
+        visited.resize(nodes.len(), false);
+        visited
+    };
+    let mut queue = with alloc = alloc { Scratch::with_capacity(nodes.len()) };
     for &root in root_indices {
         if root < nodes.len() && !visited[root] {
             visited[root] = true;
-            queue.push((root, 0u32));
+            with alloc = alloc { queue.push((root, 0u32)); }
         }
     }
 
     let mut head = 0usize;
-    let mut compiled = Vec::new_in(alloc);
+    let mut compiled = with alloc = alloc { Scratch::new() };
     let mut hot_selected = 0usize;
     let mut cold_skipped = 0usize;
     let mut pgo_hot_hits = 0usize;
@@ -336,7 +339,7 @@ pub(crate) fn plan_hot_closure<'a>(
             hot_selected,
         );
         match decision {
-            HotRowDecision::AdmitData => compiled.push(idx),
+            HotRowDecision::AdmitData => with alloc = alloc { compiled.push(idx) },
             HotRowDecision::CompileHot { reason, opt_tier } => {
                 hot_selected += 1;
                 if reason == HotReason::PgoHot {
@@ -346,7 +349,7 @@ pub(crate) fn plan_hot_closure<'a>(
                     OptTier::FastDev => fast_dev_bodies += 1,
                     OptTier::Balanced | OptTier::Release => balanced_bodies += 1,
                 }
-                compiled.push(idx);
+                with alloc = alloc { compiled.push(idx); }
             }
             HotRowDecision::SkipColdLazy => {
                 cold_skipped += 1;
@@ -356,7 +359,7 @@ pub(crate) fn plan_hot_closure<'a>(
         for &callee in node.callees {
             if callee < nodes.len() && !visited[callee] {
                 visited[callee] = true;
-                queue.push((callee, depth.saturating_add(1)));
+                with alloc = alloc { queue.push((callee, depth.saturating_add(1))); }
             }
         }
     }
@@ -383,7 +386,7 @@ mod tests {
     use super::{
         BodyWeight, BundleScope, FALLBACK_NO_BPG1_NOTICE, HotBundleConfig, HotBundlePolicy,
         HotReason, HotRowDecision, OptTier, PgoSiteTable, PgoStoreError, ReachNode, RowKind,
-        SiteEntry, Vec, effective_weights, plan_hot_closure,
+        Scratch, SiteEntry, effective_weights, plan_hot_closure,
     };
 
     fn sym(id: u32) -> [u8; 32] {
@@ -470,10 +473,11 @@ mod tests {
     #[test]
     fn profile_coverage_includes_all_observations_before_any_budget() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut bodies = Vec::new_in(alloc);
-        for id in 0..6_000 {
-            bodies.push(body(id, 1));
-        }
+        let bodies = with alloc = alloc {
+            let mut bodies = Scratch::with_capacity(6_000);
+            bodies.extend_from_iter((0..6_000).map(|id| body(id, 1)));
+            bodies
+        };
         let policy = profile(bodies.as_slice(), &[], HotBundleConfig::DEFAULT);
         assert_eq!(policy.hot_set.len(), 5_700);
         let capped = profile(

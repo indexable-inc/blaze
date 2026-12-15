@@ -36,7 +36,10 @@ use blaze_lir::interp::{
     CalleeProvider, EvalMem, EvalOutcome, EvalReport, InterpConfig, SimVal, UbKind, eval_with_config,
 };
 use blaze_lir::{Op, View};
-use blaze_own::{AVec, Alloc, Box as OwnBox, DropWith, LinearGuard, SharedAlloc};
+use blaze_ladder::Covariant;
+use blaze_own::cap::Box as CapBox;
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
+use crate::guarded::Scratch;
 use blaze_tier::record::RecordView;
 use bstd::env::Env;
 
@@ -367,7 +370,7 @@ type Instance = (blaze_typeck::ItemKey, blaze_own::Vec<u8, Shared>);
 /// The function index is the instance symbol's position in the bounded worklist.
 /// RefId stays local to each caller. Only the external place is relocated.
 pub(crate) struct StageBProgram<'a> {
-    functions: AVec<'a, blaze_lir::Func<Shared>>,
+    functions: Scratch<'a, blaze_lir::Func<Shared>>,
 }
 
 impl<'a> StageBProgram<'a> {
@@ -380,17 +383,17 @@ impl<'a> StageBProgram<'a> {
             -> Result<Option<(BuiltLir<Shared>, blaze_own::Vec<Instance, Shared>)>, crate::CliError>,
     ) -> Result<Option<Self>, crate::CliError> {
         facts.stage_b_air_complete = false;
-        let mut work = AVec::new_in(alloc);
+        let mut work = with alloc = alloc { Scratch::new() };
         let mut name = blaze_own::Vec::with_capacity_in(root.name.len(), shared);
         name.extend_from_slice(root.name);
-        work.push((root.tabled, name));
+        with alloc = alloc { work.push((root.tabled, name)); }
         let mut indices: ByHash<[u8; 32], usize, _> = ByHash::new_in(alloc);
         indices.insert(root.symbol.0, 0);
-        let mut program = Self { functions: AVec::new_in(alloc) };
+        let mut program = Self { functions: with alloc = alloc { Scratch::new() } };
         facts.functions = work.len();
         while program.functions.len() < work.len() {
             let (item, name) = &work[program.functions.len()];
-            let Some((mut body, declared)) = lower(*item, name.as_slice())? else {
+            let Some((mut body, mut declared)) = lower(*item, name.as_slice())? else {
                 return Ok(None);
             };
             let view = body.func.view();
@@ -440,16 +443,18 @@ impl<'a> StageBProgram<'a> {
                         let Some(&decl) = declarations.get(&symbol.0) else {
                             return Ok(None);
                         };
-                        let (key, bytes) = &declared[decl];
+                        // Later references use indices, so only the first takes the name.
+                        let (key, bytes) = &mut declared[decl];
+                        let name = core::mem::replace(bytes, blaze_own::Vec::new_in(shared));
                         let index = work.len();
-                        work.push((*key, bytes.clone()));
+                        with alloc = alloc { work.push((*key, name)); }
                         indices.insert(symbol.0, index);
                         index
                     }
                 };
                 reference.place = index as u32;
             }
-            program.functions.push(body.func);
+            with alloc = alloc { program.functions.push(body.func); }
         }
         facts.stage_b_air_complete = program.closed();
         Ok(facts.stage_b_air_complete.then_some(program))
@@ -753,7 +758,7 @@ pub(crate) enum DirtySlotPatchOutcome<'a> {
         patched_slots: usize,
         bytes_written: usize,
         skipped_clonefile: bool,
-        updated_slots: OwnBox<SlotTable<'a>, Alloc<'a>>,
+        updated_slots: Covariant<'a, CapBox<SlotTable<'a>>>,
     },
     /// Structural/ABI/capacity change requires a full link (never corrupts `image`).
     RequiresFullLink {
@@ -783,9 +788,9 @@ pub(crate) fn patch_dirty_code_records<'a>(
     }
 
     // Reject duplicate symbols BEFORE filtering unchanged records so duplicates cannot hide.
-    let mut seen_symbols = AVec::with_capacity_in(records.len(), alloc);
+    let mut seen_symbols = with alloc = alloc { Scratch::with_capacity(records.len()) };
     for &(symbol, _) in records {
-        seen_symbols.push(symbol);
+        with alloc = alloc { seen_symbols.push(symbol); }
     }
     seen_symbols.sort_unstable();
     if let Some(dup) = seen_symbols.windows(2).find(|w| w[0] == w[1]) {
@@ -796,7 +801,7 @@ pub(crate) fn patch_dirty_code_records<'a>(
     drop(seen_symbols);
 
     let has_meta = slots.has_full_meta();
-    let mut edits = AVec::with_capacity_in(records.len(), alloc);
+    let mut edits = with alloc = alloc { Scratch::with_capacity(records.len()) };
     for &(symbol, record) in records {
         let Some(slot_idx) = slots.slots().binary_search_by_key(&symbol, |s| s.symbol).ok() else {
             return Ok(DirtySlotPatchOutcome::RequiresFullLink {
@@ -820,7 +825,7 @@ pub(crate) fn patch_dirty_code_records<'a>(
                 },
             });
         }
-        edits.push(PatchEdit { symbol, record, abi_hash });
+        with alloc = alloc { edits.push(PatchEdit { symbol, record, abi_hash }); }
     }
 
     // Always validate baseline image length and Mach-O/ELF UUID even when `edits` is empty.
@@ -850,7 +855,7 @@ pub(crate) fn patch_dirty_code_records<'a>(
                 patched_slots,
                 bytes_written,
                 skipped_clonefile: true,
-                updated_slots: OwnBox::new_in(batch.updated_slots, alloc),
+                updated_slots: with alloc = alloc { Covariant::new(CapBox::new(batch.updated_slots), alloc) },
             })
         }
         IncrementalPatchResult::RequiresFullLink(reason) => {
@@ -1161,19 +1166,6 @@ mod tests {
         );
     }
 
-    fn make_a64_leaf_record<'a>(imm: u16, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        // `mov w0, #imm; ret` (8 bytes of AArch64 machine code, zero external relocs).
-        let mut emitted = TierEmitted::new_in(alloc);
-        let mov_w0 = 0x5280_0000u32 | (u32::from(imm) << 5);
-        let ret_ins = 0xD65F_03C0u32;
-        emitted.code.extend_from_slice(&mov_w0.to_le_bytes());
-        emitted.code.extend_from_slice(&ret_ins.to_le_bytes());
-        let sealed = seal_record(emitted).expect("seal AArch64 leaf record");
-        let mut out = AVec::new_in(alloc);
-        encode_record(&sealed, &mut out);
-        out
-    }
-
     /// Causal test for in-place dirty-slot `CodeRecord` patching over `BLZSLT01` `SlotTable`:
     /// 1-function edit patches ONLY that 1 dirty slot in place (`patched_slots == 1`,
     /// `skipped_clonefile == true`) and leaves an unchanged re-run as `AlreadyUpToDate`.
@@ -1183,9 +1175,22 @@ mod tests {
         let main_sym = Symbol::of_name("fast_run_patch_main");
         let helper_sym = Symbol::of_name("fast_run_patch_helper");
 
-        let main_rec_bytes = make_a64_leaf_record(0, alloc);
-        let helper_v1_bytes = make_a64_leaf_record(7, alloc);
-        let helper_v2_bytes = make_a64_leaf_record(99, alloc);
+        // The record encoder and image exporter require allocator-bearing output buffers.
+        let make_a64_leaf_record = |imm: u16| {
+            // `mov w0, #imm; ret` (8 bytes of AArch64 machine code, zero external relocs).
+            let mut emitted = TierEmitted::new_in(alloc);
+            let mov_w0 = 0x5280_0000u32 | (u32::from(imm) << 5);
+            let ret_ins = 0xD65F_03C0u32;
+            emitted.code.extend_from_slice(&mov_w0.to_le_bytes());
+            emitted.code.extend_from_slice(&ret_ins.to_le_bytes());
+            let sealed = seal_record(emitted).expect("seal AArch64 leaf record");
+            let mut out = blaze_own::Vec::new_in(alloc);
+            encode_record(&sealed, &mut out);
+            out
+        };
+        let main_rec_bytes = make_a64_leaf_record(0);
+        let helper_v1_bytes = make_a64_leaf_record(7);
+        let helper_v2_bytes = make_a64_leaf_record(99);
 
         let main_view = read_record(main_rec_bytes.as_slice()).expect("read main record");
         let helper_v1_view = read_record(helper_v1_bytes.as_slice()).expect("read helper v1 record");
@@ -1212,7 +1217,7 @@ mod tests {
             producer: None,
         };
 
-        let mut image = AVec::new_in(alloc);
+        let mut image = blaze_own::Vec::new_in(alloc);
         let (_, maybe_slots) =
             export_records_with_slots(&prog, Platform::MacosArm64, &mut image, alloc)
                 .expect("baseline Mach-O export with BLZSLT01 slots");

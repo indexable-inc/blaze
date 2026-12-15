@@ -1743,7 +1743,7 @@ impl print::RenderOutput for ListingOutput<'_, '_> {
         self.sources.observe(path, bytes)
     }
 
-    fn block<'a>(&self, cx: &Cx, key: impl FnOnce() -> ContentId, draw: impl FnOnce() -> Result<blaze_own::AString<'a>, CliError>) -> Result<(), CliError> {
+    fn block<T: AsRef<str>>(&self, cx: &Cx, key: impl FnOnce() -> ContentId, draw: impl FnOnce() -> Result<T, CliError>) -> Result<(), CliError> {
         print::RenderOutput::block(self.out, cx, key, draw)
     }
 }
@@ -2117,10 +2117,11 @@ impl print::RenderOutput for Capture<'_, '_, '_, '_> {
         self.sources.observe(path, bytes)
     }
 
-    fn block<'a>(&self, _cx: &Cx, key: impl FnOnce() -> ContentId, draw: impl FnOnce() -> Result<blaze_own::AString<'a>, CliError>) -> Result<(), CliError> {
+    fn block<T: AsRef<str>>(&self, _cx: &Cx, key: impl FnOnce() -> ContentId, draw: impl FnOnce() -> Result<T, CliError>) -> Result<(), CliError> {
         // Inside a file's section: drawn now, its bytes the section's (the file was read).
         if self.section.borrow().is_some() {
             let drawn = draw()?;
+            let drawn = drawn.as_ref();
             let mut section = self.section.borrow_mut();
             let Some(section) = section.as_mut() else { return Err(CliError::Text { what: "a file section closed while one of its drawings was made (engine_lines.rs `Capture`)" }) };
             if drawn.as_bytes().len() > MOST_RENDER_BYTES.saturating_sub(section.len()) {
@@ -2137,7 +2138,7 @@ impl print::RenderOutput for Capture<'_, '_, '_, '_> {
                 drawn.reused += 1;
                 Ok(())
             }
-            None => self.drawn.borrow_mut().append(key, draw()?.as_bytes()),
+            None => self.drawn.borrow_mut().append(key, draw()?.as_ref().as_bytes()),
         }
     }
 }

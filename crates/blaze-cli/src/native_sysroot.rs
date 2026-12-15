@@ -36,7 +36,7 @@ use blaze_ids::producer::Producers;
 use blaze_ladder::crates::{DirShelf, ShelfFile};
 use blaze_ladder::front2::source::LoadedExpansion;
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Alloc, Arc as OwnArc, Bump, Erased, Heap, SharedAlloc, Vec as OwnVec};
+use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, Heap, SharedAlloc, Vec as OwnVec};
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::crate_scope::{EXPORTS_DOMAIN, Kept, resolve_crate_verified_with};
 use blaze_scope::expansion_records::{
@@ -394,16 +394,21 @@ fn encode_expansions_v2_to_stage_names(
         let chunk_size = n_rec.div_ceil(par_workers).max(32);
         let scope = cx.scope();
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
-        let mut jobs = AVec::new_in(alloc);
-        for chunk in unique.as_slice().chunks(chunk_size) {
-            jobs.push(scope.may_overlap(
-                "native sysroot: compress expansion chunk",
-                256 << 10,
-                move |_| Ok::<_, core::convert::Infallible>(compress_one_chunk(chunk)),
-            ));
-        }
+        let mut jobs = with alloc = alloc {
+            let chunks = unique.as_slice().chunks(chunk_size);
+            let mut jobs = crate::guarded::Scratch::with_capacity(chunks.len());
+            for chunk in chunks {
+                jobs.push(scope.may_overlap(
+                    "native sysroot: compress expansion chunk",
+                    256 << 10,
+                    move |_| Ok::<_, core::convert::Infallible>(compress_one_chunk(chunk)),
+                ));
+            }
+            jobs
+        };
         let mut ok = true;
-        for job in jobs {
+        jobs.as_mut_slice().reverse();
+        while let Some(job) = jobs.pop() {
             match job.join(cx) {
                 Ok(Some(part)) => flat.extend(part),
                 _ => ok = false,
@@ -1734,7 +1739,7 @@ struct SysrootPar<'c> {
 }
 
 impl Par for SysrootPar<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut OwnVec<T, Alloc<'_>>) {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if par_workers <= 1 || n < 4 {
             out.reserve(n);
@@ -1797,7 +1802,7 @@ impl Par for SysrootPar<'_> {
         edition: blaze_surface::Edition,
         defaults: blaze_zir::Extensions,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>,
+        out: &mut OwnVec<blaze_zir::file_items::Outline<'a>, Alloc<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if files.len() < 2 || par_workers <= 1 {
@@ -2197,8 +2202,7 @@ fn resolve_one_sysroot_crate<'tc>(
         .map_err(|e| std::format!("items_record encode for host sysroot `{}`: {e:?}", tc.name))?;
     let items = Mapping::copy(&items_bytes);
 
-    let mut links_buf: AVec<'_, u8> = OwnVec::new_in(alloc);
-    blaze_ladder::native_links::scope_table(done.names, &mut links_buf, bump)
+    let links_buf = blaze_ladder::native_links::scope_table(done.names, bump)
         .map_err(|e| std::format!("link table encode for host sysroot `{}`: {e:?}", tc.name))?;
     let links = Mapping::copy(links_buf.as_slice());
 

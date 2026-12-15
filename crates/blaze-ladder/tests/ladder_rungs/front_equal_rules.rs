@@ -19,7 +19,9 @@ use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, RunError};
 use blaze_ladder::seam::FrontEnd;
 use blaze_mem::Frame;
+use blaze_ladder::Covariant;
 use blaze_own::Erased;
+use blaze_own::cap::Vec as CapVec;
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::graph::Sysroot;
 use blaze_scope::names_cells::{NameCell, Section};
@@ -360,7 +362,7 @@ impl<'a> Make<'a> for Kept<'_> {
                 }).expect("items record");
                 let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
                     blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),
-                    _ => None,
+                    blaze_scope::items_record::TextOf::File { .. } | blaze_scope::items_record::TextOf::Expansion { .. } => None,
                 };
                 return Ok(blaze_scope::names_cells::seen_by_record(&record, Some((&items_rec, &read)), &[], syms).expect("internal symbols cell").unwrap_or(ABSENT));
             }
@@ -374,7 +376,7 @@ impl<'a> Make<'a> for Kept<'_> {
                 }).expect("items record");
                 let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
                     blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),
-                    _ => None,
+                    blaze_scope::items_record::TextOf::File { .. } | blaze_scope::items_record::TextOf::Expansion { .. } => None,
                 };
                 return Ok(blaze_scope::names_cells::seen_by_record(&record, Some((&items_rec, &read)), &[], exports).expect("exports cell").unwrap_or(ABSENT));
             }
@@ -491,7 +493,7 @@ fn compare_binding(provider: &'static str, plant: bool) {
                 }).expect("items record");
                 let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
                     blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),
-                    _ => None,
+                    blaze_scope::items_record::TextOf::File { .. } | blaze_scope::items_record::TextOf::Expansion { .. } => None,
                 };
                 blaze_scope::names_cells::seen_by_record(&record, Some((&items_rec, &read)), &[], syms).expect("internal symbols").unwrap_or(ABSENT)
             };
@@ -1100,7 +1102,7 @@ mod inner {
         for c in crates {
             let exports = TableRead::Names(NameCell::Exports { krate: c.key.prefix() });
             assert!(lazy.export_binding_reads(entry).contains(&exports), "lazy main must record Exports read in {}", c.name);
-            assert!(filed.reads.scan_for(&exports).is_some(), "BodyCheck must retain Exports read of {}", c.name);
+            assert!(filed.reads.contains(&exports), "BodyCheck must retain Exports read of {}", c.name);
         }
         assert!(records.errors().is_empty(), "record reads: {:?}", records.errors());
     });
@@ -1786,8 +1788,10 @@ pub extern "C" fn __rust_enable_lse() {}
         let mut store = blaze_ladder::code_records::MemoryStore::new_in(a);
         let mut maker = blaze_ladder::run::make_one::Maker::new(names_rec, Some(main_key), &builder, a);
         let mut walk = blaze_ladder::body_ids::Walk::new_in(a);
-        let mut main_name = blaze_own::Vec::new_in(a);
-        blaze_ladder::symbols::encode_instance(main_key, List::EMPTY, ground.view(), a, &mut main_name).expect("encode main");
+        let mut main_name = blaze_ladder::body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), a);
+        with alloc = a {
+            blaze_ladder::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut main_name).expect("encode main");
+        }
         let main_row = walk.root::<RunError>((main_key, &main_name), 256).expect("root main");
         let init_row = walk.root_static::<RunError>(rust_lse_init_key, 256).expect("root RUST_LSE_INIT");
         walk.run((main_key, &main_name), &EveryItem, &mut store, &builder, &producer, &mut maker, &blaze_ladder::body_ids::EntryForm, 256)
@@ -1796,8 +1800,8 @@ pub extern "C" fn __rust_enable_lse() {}
 
         let main_sym = walk.symbol(main_row);
         let init_sym = walk.symbol(init_row);
-        let mut exported_fns: blaze_own::AVec<'_, blaze_export::RecordFunction<'_>> = blaze_own::Vec::new_in(a);
-        let mut exported_data: blaze_own::AVec<'_, blaze_export::Data<'_>> = blaze_own::Vec::new_in(a);
+        let mut exported_fns = Covariant::new(CapVec::<blaze_export::RecordFunction<'_>>::new(), a);
+        let mut exported_data = Covariant::new(CapVec::<blaze_export::Data<'_>>::new(), a);
         for r in 0..walk.len() {
             let key = walk.key(r).unwrap_or_else(|| panic!("row {r} missing code key"));
             let entry_bytes = blaze_ladder::code_records::entry_of(&store, key).expect("read store").expect("entry bytes");
@@ -1805,12 +1809,14 @@ pub extern "C" fn __rust_enable_lse() {}
             match walk.kind(r) {
                 blaze_ladder::body_ids::RowKind::Instance => {
                     let view = blaze_ladder::code_records::EntryView::read(entry_bytes).expect("entry view");
-                    exported_fns.push(blaze_export::RecordFunction { symbol: sym, record: view.record, tier: blaze_export::Tier::Fast });
+                    with alloc = a {
+                        exported_fns.push(blaze_export::RecordFunction { symbol: sym, record: view.record, tier: blaze_export::Tier::Fast });
+                    }
                 }
                 blaze_ladder::body_ids::RowKind::Static => {
                     let se = blaze_ladder::code_records::statics::StaticEntryView::read(entry_bytes).expect("static entry");
                     let dv = se.datum;
-                    let mut words: blaze_own::AVec<'_, blaze_export::DataWord> = blaze_own::Vec::new_in(a);
+                    let mut words = Covariant::new(CapVec::<blaze_export::DataWord>::new(), a);
                     for wi in 0..dv.words() {
                         let w = dv.word(wi);
                         let target = if w.target == u32::MAX {
@@ -1819,7 +1825,9 @@ pub extern "C" fn __rust_enable_lse() {}
                             let idx = usize::try_from(w.target).expect("target idx");
                             Some(dv.target(idx))
                         };
-                        words.push(blaze_export::DataWord { at: w.at, target, addend: w.addend });
+                        with alloc = a {
+                            words.push(blaze_export::DataWord { at: w.at, target, addend: w.addend });
+                        }
                     }
                     let place = match dv.place() {
                         blaze_code::datum::Place::ReadOnly => blaze_export::DataPlace::ReadOnly,
@@ -1828,14 +1836,16 @@ pub extern "C" fn __rust_enable_lse() {}
                     };
                     let align = u32::try_from(dv.align()).expect("datum align");
                     let words_slice = frame.alloc_slice_copy(words.as_slice());
-                    exported_data.push(blaze_export::Data {
-                        target: blaze_code::record::Target { space: blaze_code::record::Space::Static, symbol: sym },
-                        bytes: dv.bytes(),
-                        align,
-                        words: words_slice,
-                        outside: &[],
-                        place,
-                    });
+                    with alloc = a {
+                        exported_data.push(blaze_export::Data {
+                            target: blaze_code::record::Target { space: blaze_code::record::Space::Static, symbol: sym },
+                            bytes: dv.bytes(),
+                            align,
+                            words: words_slice,
+                            outside: &[],
+                            place,
+                        });
+                    }
                 }
                 blaze_ladder::body_ids::RowKind::ThreadLocal => panic!("unexpected thread local"),
             }
@@ -1857,8 +1867,18 @@ pub extern "C" fn __rust_enable_lse() {}
             symbol_names: &[],
             producer: None,
         };
-        let mut elf_bytes = blaze_own::Vec::new_in(a);
-        blaze_export::export_records(&program_in, blaze_export::Platform::LinuxArm64, &mut elf_bytes, a).expect("Linux AArch64 ELF export");
+        let mut elf_bytes = Covariant::new(CapVec::new(), a);
+        blaze_export::export_records_par_into_sink_with_slots(
+            &program_in,
+            &[],
+            blaze_export::Platform::LinuxArm64,
+            blaze_export::IncrementalLayoutConfig::COMPACT,
+            &mut blaze_export::VecImageSink::new(&mut elf_bytes, a),
+            a,
+            &blaze_export::SequentialExportRunner,
+        )
+        .expect("in-memory ELF sink is infallible")
+        .expect("Linux AArch64 ELF export");
         let elf_facts = blaze_export::check::elf(&elf_bytes).expect("exported Linux AArch64 ELF must validate");
         assert!(elf_facts.init_array.is_some_and(|(_, sz)| sz == 8), "DT_INIT_ARRAY must contain RUST_LSE_INIT (8 bytes): {:?}", elf_facts.init_array);
 

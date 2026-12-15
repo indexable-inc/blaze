@@ -22,7 +22,7 @@ use blaze_emit::{Isa, Os};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
 use blaze_ids::{ContentId, Hasher};
-use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, Read, Walk};
+use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, EntryBuffer, Read, Walk};
 use blaze_ladder::code_records::{Builder, CodeStore, EntryView, MemoryStore, Settings, TierName};
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::keys::checker_of;
@@ -936,7 +936,6 @@ fn jit_and_aot_deduplicate_unused_opaque_ptr_and_lir_invariant_layout_with_verif
     use blaze_ladder::run::make_one::BuiltCallee;
     use blaze_lir::func::{RefKind, SigId};
     use blaze_lir::{Block, Op, Ty};
-    use blaze_own::AVec;
     use blaze_tier::{Arch, Machine, Os as TierOs};
 
     const SRC: &str = r#"#![feature(no_core, lang_items, rustc_attrs)]
@@ -1059,7 +1058,7 @@ pub extern "C-unwind" fn main() -> u64 {
             grant: &Self::Grant,
             tabled: ItemKey,
             name: &[u8],
-            entry: &mut AVec<'_, u8>,
+            entry: &mut EntryBuffer<'_>,
         ) -> Result<(), Self::Error> {
             self.inner.make(grant, tabled, name, entry)?;
             if let Some(lir) = self.inner.take_captured_lir() {
@@ -1072,7 +1071,7 @@ pub extern "C-unwind" fn main() -> u64 {
             &mut self,
             grant: &Self::Grant,
             item: ItemKey,
-            entry: &mut AVec<'_, u8>,
+            entry: &mut EntryBuffer<'_>,
         ) -> Result<(), Self::Error> {
             self.inner.make_static(grant, item, entry)
         }
@@ -1081,7 +1080,7 @@ pub extern "C-unwind" fn main() -> u64 {
             &mut self,
             grant: &Self::Grant,
             item: ItemKey,
-            entry: &mut AVec<'_, u8>,
+            entry: &mut EntryBuffer<'_>,
         ) -> Result<(), Self::Error> {
             self.inner.make_thread_local(grant, item, entry)
         }
@@ -1260,7 +1259,7 @@ pub extern "C-unwind" fn main() -> u64 {
                     call_ret,
                     "LIR return Ty mismatch at main inst v{at} (lir_only={lir_only})"
                 ),
-                _ => {}
+                [_, _, ..] => {}
             }
             checked_calls += 1;
         }

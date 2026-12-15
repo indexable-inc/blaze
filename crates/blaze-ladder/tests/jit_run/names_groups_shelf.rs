@@ -15,14 +15,14 @@
 use std::time::Instant;
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
-use blaze_own::AVec;
 use blaze_scope::task::{Par, Serial};
 
 /// The serial solve, with every crate's groups asked for.
 struct Grouped;
 
 impl Par for Grouped {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The output buffer is supplied by blaze_scope::task::Par.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 

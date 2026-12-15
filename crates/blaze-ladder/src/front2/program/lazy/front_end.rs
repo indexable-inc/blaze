@@ -13,6 +13,7 @@
 
 use super::*;
 
+use crate::guarded::ExtendScratch;
 use crate::seam::FrontEnd;
 use crate::front2::tables::recorder::TableRead;
 use crate::front2::export_shim::{self, ExportRefused};
@@ -80,7 +81,8 @@ fn binding_reads<'n, S: NamesSource<'n>>(
     Ok(())
 }
 
-type ArgsToRow<'n> = Map<AVec<'n, tc::PNode>, usize, Alloc<'n>>;
+type InlineArgs<'n> = Covariant<'n, CapVec<tc::PNode>>;
+type ArgsToRow<'n> = Map<InlineArgs<'n>, usize, Alloc<'n>>;
 
 struct InlineForRows<'n> {
     by_item: Map<ItemKey, ArgsToRow<'n>, Alloc<'n>>,
@@ -113,19 +115,20 @@ impl<'n> InlineForRows<'n> {
         };
         let alloc = *self.by_item.allocator();
         let rows = self.by_item.entry(item).or_insert_with(|| Map::new_in(alloc));
-        rows.entry(AVec::from_slice_in(&key, alloc)).or_insert(row);
+        let stored = with alloc = alloc { Covariant::new(CapVec::from_slice(&key), alloc) };
+        rows.entry(stored).or_insert(row);
     }
 }
 
 /// Prefix encoding of the argument trees. Node shapes preserve list lengths and every scalar
 /// compared by `args_equal`, while child positions and record default tags are table-local.
-fn inline_for_arg_key<'a>(tys: PTys<'_>, args: &[PTy], alloc: Alloc<'a>) -> Option<AVec<'a, tc::PNode>> {
+fn inline_for_arg_key<'a>(tys: PTys<'_>, args: &[PTy], alloc: Alloc<'a>) -> Option<InlineArgs<'a>> {
     use crate::front2::inline_for::MAX_TY_WALK;
     if args.len() > MAX_TY_WALK {
         return None;
     }
-    let mut key = AVec::with_capacity_in(args.len(), alloc);
-    let mut pending = AVec::from_slice_in(args, alloc);
+    let mut key = with alloc = alloc { Covariant::new(CapVec::with_capacity(args.len()), alloc) };
+    let mut pending = with alloc = alloc { Covariant::new(CapVec::from_slice(args), alloc) };
     pending.reverse();
     while let Some(ty) = pending.pop() {
         let node = tys.node(ty).ok()?;
@@ -133,9 +136,9 @@ fn inline_for_arg_key<'a>(tys: PTys<'_>, args: &[PTy], alloc: Alloc<'a>) -> Opti
         if matches!(node, tc::PNode::OutRef(_) | tc::PNode::Future(..)) {
             return None;
         }
-        key.push(tc::node_shape(node));
+        with alloc = alloc { key.push(tc::node_shape(node)); }
         let start = pending.len();
-        tys.children_of(node, &mut pending).ok()?;
+        tys.children_of(node, &mut ExtendScratch(&mut pending, alloc)).ok()?;
         if key.len() + pending.len() > MAX_TY_WALK {
             return None;
         }
@@ -158,8 +161,8 @@ impl core::hash::Hash for CountedArgs<'_> {
 }
 
 #[cfg(test)]
-impl blaze_hash::Equivalent<AVec<'_, tc::PNode>> for CountedArgs<'_> {
-    fn equivalent(&self, key: &AVec<'_, tc::PNode>) -> bool {
+impl blaze_hash::Equivalent<InlineArgs<'_>> for CountedArgs<'_> {
+    fn equivalent(&self, key: &InlineArgs<'_>) -> bool {
         self.comparisons.set(self.comparisons.get() + 1);
         self.nodes == key.as_slice()
     }
@@ -199,7 +202,7 @@ fn inline_for_specialized_row_index_compares_only_hash_candidates() {
 /// (`Some(def)`) and external C misses (`None`) per declaration key so repeated queries are O(1),
 /// and keep the covering `NameCell::Exports` reads once for callers.
 pub(super) struct ExportBindings<'n> {
-    linked: Option<AVec<'n, usize>>,
+    linked: Option<Covariant<'n, CapVec<usize>>>,
     resolved: Covariant<'n, CapMap<ItemKey, Option<ItemKey>>>,
     callers: Covariant<'n, CapSet<ItemKey>>,
     reads: Covariant<'n, CapVec<TableRead>>,

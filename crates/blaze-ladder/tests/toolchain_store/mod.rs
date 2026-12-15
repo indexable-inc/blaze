@@ -47,8 +47,6 @@
 //! `ProjectWorld::from_records`), whether this call made or read the world, and how many
 //! toolchain source files the construction read (0 when it read the world).
 
-#![allow(dead_code, reason = "a shared test module: each test binary that includes it uses a part")]
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

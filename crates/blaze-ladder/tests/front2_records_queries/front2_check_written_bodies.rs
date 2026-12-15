@@ -217,9 +217,9 @@ fn every_written_body_is_checked_over_records() {
     let derived = |of: &str| -> &Seen {
         let found: Vec<&Seen> = seen
             .iter()
-            .filter(|s| match s.body {
-                BodyRef::Member { container, name: "eq", .. } => records.text_of(container).is_some_and(|it| it.text.contains(of)),
-                _ => false,
+            .filter(|s| {
+                let BodyRef::Member { container, name: "eq", .. } = s.body else { return false };
+                records.text_of(container).is_some_and(|it| it.text.contains(of))
             })
             .collect();
         assert_eq!(found.len(), 1, "exactly one derived `eq` of `{of}` is reached; got {}", found.len());

@@ -10,7 +10,7 @@ use bstd::path::Path;
 use bstd::term::Tty;
 
 use super::{
-    AString, Alloc, Args, CliError, CodeDbHttpResponse, CodeDbQueryRequest, CodeDbQueryTransport,
+    Alloc, Args, CapString, CliError, CodeDbHttpResponse, CodeDbQueryRequest, CodeDbQueryTransport,
     Cx, ExecOutputFormat, MAX_EXEC_EXPR_BYTES, QueryStdin, QueryTransportError, ResponseBytes,
     ResponseWireFormat, Status, classify_response_headers, command_with_transport_and_stdin,
     resolve_opt_in_code_db_auth,
@@ -106,7 +106,7 @@ impl CodeDbQueryTransport for RecordingTransport {
 struct RefusingStdin;
 
 impl QueryStdin for RefusingStdin {
-    fn read<'f>(&mut self, _alloc: Alloc<'f>) -> Result<AString<'f>, CliError> {
+    fn read(&mut self, _out: &mut CapString) -> Result<(), CliError> using alloc: Alloc<'_> {
         panic!("stdin must not be read for this invocation");
     }
 }
@@ -123,9 +123,10 @@ impl StaticStdin {
 }
 
 impl QueryStdin for StaticStdin {
-    fn read<'f>(&mut self, alloc: Alloc<'f>) -> Result<AString<'f>, CliError> {
+    fn read(&mut self, out: &mut CapString) -> Result<(), CliError> using alloc: Alloc<'_> {
         self.reads += 1;
-        Ok(AString::from_str_in(self.content, alloc))
+        out.push_str(self.content);
+        Ok(())
     }
 }
 

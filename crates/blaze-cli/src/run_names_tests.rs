@@ -3,7 +3,7 @@
 
 use blaze_drive::{Input, Key, Kind, Name};
 use blaze_ids::ContentId;
-use blaze_own::AVec;
+use bstd::mem::{Frame, Tag};
 
 use super::{Answered, FormError, MAGIC, RunNamesError, Stood, encode};
 
@@ -15,21 +15,15 @@ fn graph() -> Input {
     Input { name: Name::unit_graph(), at: Key(ContentId([7; 32])), out: ContentId([8; 32]) }
 }
 
-fn written(rows: &[(usize, Input)]) -> AVec<'static, u8> {
-    let heap = blaze_own::testing::heap();
-    let mut out = AVec::new_in(heap.alloc());
-    encode(graph(), rows, &mut out, heap.alloc()).expect("the rows encode");
-    out
-}
-
 /// A walk's rows, in reader order (not sorted), read back by index on a hit: each the row it
 /// was written with, under the name the caller gives; an index no row has is no row.
 #[test]
 fn the_rows_a_walk_writes_a_hit_reads_by_index() {
     let rows = [(5, input(5)), (0, input(0)), (12, input(12))];
-    let bytes = written(&rows);
+    let frame = Frame::new(Tag::Other).expect("frame");
+    let bytes = encode(graph(), &rows, &frame, blaze_own::testing::heap().alloc()).expect("the rows encode");
     assert_eq!(&bytes[..16], &MAGIC);
-    let stood = Stood::open(&bytes).expect("the record opens");
+    let stood = Stood::open(bytes).expect("the record opens");
     assert_eq!(stood.graph(), Some(graph()));
     for (at, row) in rows.iter() {
         assert_eq!(stood.crate_input(*at, row.name), Some(*row));
@@ -41,25 +35,25 @@ fn the_rows_a_walk_writes_a_hit_reads_by_index() {
 /// Bytes not of the form are refused whole, by what is wrong: never read as rows.
 #[test]
 fn a_record_not_of_the_form_is_refused() {
-    let bytes = written(&[(1, input(1)), (2, input(2))]);
+    let frame = Frame::new(Tag::Other).expect("frame");
+    let alloc = blaze_own::testing::heap().alloc();
+    let bytes = encode(graph(), &[(1, input(1)), (2, input(2))], &frame, alloc).expect("the rows encode");
     assert_eq!(Stood::open(&bytes[..10]).err(), Some(FormError::Short { len: 10 }));
-    let mut other = bytes.to_vec();
+    let other = frame.alloc_slice_copy(bytes);
     other[0] ^= 1;
-    assert_eq!(Stood::open(&other).err(), Some(FormError::Magic));
+    assert_eq!(Stood::open(other).err(), Some(FormError::Magic));
     let cut = &bytes[..bytes.len() - 1];
     assert!(matches!(Stood::open(cut), Err(FormError::Length { .. })));
     // The second row's index set below the first's.
-    let mut unsorted = bytes.to_vec();
+    let unsorted = frame.alloc_slice_copy(bytes);
     let second = super::HEAD + super::ROW;
     unsorted[second..second + 4].copy_from_slice(&0u32.to_le_bytes());
-    assert_eq!(Stood::open(&unsorted).err(), Some(FormError::Unsorted { row: 1 }));
+    assert_eq!(Stood::open(unsorted).err(), Some(FormError::Unsorted { row: 1 }));
     // One crate written twice is refused at the write.
-    let heap = blaze_own::testing::heap();
-    let mut out = AVec::new_in(heap.alloc());
-    match encode(graph(), &[(4, input(4)), (4, input(4))], &mut out, heap.alloc()) {
+    match encode(graph(), &[(4, input(4)), (4, input(4))], &frame, alloc) {
         Err(RunNamesError::Form(FormError::Unsorted { row: 1 })) => {}
         Err(other) => panic!("one crate written twice, refused otherwise: {other:?}"),
-        Ok(()) => panic!("one crate written twice was taken"),
+        Ok(_) => panic!("one crate written twice was taken"),
     }
 }
 
@@ -275,13 +269,13 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
 #[test]
 fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
     use blaze_manifest::lock::LockId;
-    use blaze_own::String as AString;
-    use blaze_unit_graph::{CfgAtom, ExtraUnit, Unit, UnitKind};
+    use blaze_unit_graph::{CfgAtom, ExtraUnit, Text, Unit, UnitKind};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let txt = |s: &str| AString::from_str_in(s, alloc);
+    // Unit and ExtraUnit own these values in the unit graph's allocator-backed field types.
+    let txt = |s: &str| Text::from_str_in(s, alloc);
     let mk_unit = |kind: UnitKind<'static>, for_host: bool, crate_name: &str, root: &str, has_test: bool| -> Unit<'static> {
-        let mut cfg = AVec::new_in(alloc);
+        let mut cfg = blaze_own::Vec::new_in(alloc);
         if has_test {
             cfg.push(CfgAtom::flag("test", alloc));
         }
@@ -295,9 +289,9 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
             edition: edition::PackageEdition::of_manifest("2024").expect("2024 edition"),
             crate_name: txt(crate_name),
             root: txt(root),
-            features: AVec::new_in(alloc),
+            features: blaze_own::Vec::new_in(alloc),
             cfg,
-            deps: AVec::new_in(alloc),
+            deps: blaze_own::Vec::new_in(alloc),
             build_script: None,
             links: None,
         }
@@ -314,7 +308,7 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
         mk_unit(UnitKind::Test { bin: Some(txt("app")) }, false, "app", "src/main.rs", true),
         // 4: IntegrationTest (tests/it.rs, test=true, test_or_bench=true)
         mk_unit(
-            UnitKind::IntegrationTest(ExtraUnit { name: txt("it"), harness: true, test: true, required_features: AVec::new_in(alloc) }),
+            UnitKind::IntegrationTest(ExtraUnit { name: txt("it"), harness: true, test: true, required_features: blaze_own::Vec::new_in(alloc) }),
             false,
             "it",
             "tests/it.rs",

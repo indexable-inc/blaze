@@ -18,7 +18,7 @@ use blaze_id::{CrateItemKey, ItemKey};
 use blaze_zir::body::{AttrMeta, ZirBody, head};
 use blaze_native::resolve::VERBATIM;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AVec, Alloc, Arena, Bump, Erased};
+use blaze_own::{Alloc, Arena, Bump, Erased};
 use blaze_scope::attr_values::{RowRefusal, RowValue, ValueRow, is_call, row};
 use blaze_scope::resolve::{At, CrateNames, ExpansionText};
 use blaze_surface::{CallShape, Edition, Item, ItemDetail, ItemIndex, Range};
@@ -47,16 +47,27 @@ pub struct LinkDecl<'a> { pub name: &'a str, pub kind: LinkKind, pub modifiers: 
 /// What [`crate_links`] gives.
 pub struct CrateLinks<'a> {
     /// Source order (file order, then item order; expansions after the files, by call key).
-    pub decls: AVec<'a, LinkDecl<'a>>,
+    pub decls: Covariant<'a, Vec<LinkDecl<'a>>>,
     /// `link_name` or identifier of every foreign fn/static, sorted, unique.
-    pub foreign: AVec<'a, &'a str>,
+    pub foreign: Covariant<'a, Vec<&'a str>>,
     /// Every export of the crate with the item it names, sorted by name; one export a name
     /// (a second is [`LinksError::TwoExports`], never merged).
-    pub exports: AVec<'a, CrateExport<'a>>,
+    pub exports: Covariant<'a, Vec<CrateExport<'a>>>,
     /// Every static placed in an initializer section (`#[link_section = ".init_array"]`,
     /// `".init_array.<prio>"`, or `"__DATA,__mod_init_func"`), sorted by
     /// `(priority.unwrap_or(u32::MAX), item)`.
-    pub inits: AVec<'a, CrateInit<'a>>,
+    pub inits: Covariant<'a, Vec<CrateInit<'a>>>,
+}
+
+impl<'a> CrateLinks<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            decls: Covariant::new(Vec::new(), alloc),
+            foreign: Covariant::new(Vec::new(), alloc),
+            exports: Covariant::new(Vec::new(), alloc),
+            inits: Covariant::new(Vec::new(), alloc),
+        }
+    }
 }
 
 /// One static of a crate placed in a loader initializer section (`#[link_section = ".init_array"]`,
@@ -654,7 +665,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             crate_key: None,
             body_of: None,
             whole: "",
-            out: CrateLinks { decls: AVec::new_in(alloc), foreign: AVec::new_in(alloc), exports: AVec::new_in(alloc), inits: AVec::new_in(alloc) },
+            out: CrateLinks::new(alloc),
         })
     }
 
@@ -810,7 +821,7 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// one import); exports are not: two of one name are refused, naming both items.
     fn finish(mut self) -> Result<CrateLinks<'a>, LinksError<'a>> {
         self.out.foreign.sort_unstable();
-        self.out.foreign.dedup();
+        crate::guarded::dedup_sorted(&mut self.out.foreign);
         self.out.exports.sort_unstable_by(|a, b| a.name.cmp(b.name).then(a.item.cmp(&b.item)));
         if let Some(pair) = self.out.exports.windows(2).find(|pair| pair[0].name == pair[1].name) {
             return Err(LinksError::TwoExports { krate: self.krate, first: pair[0], second: pair[1] });
@@ -821,7 +832,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                 .cmp(&b.priority.unwrap_or(u32::MAX))
                 .then_with(|| a.item.cmp(&b.item))
         });
-        self.out.inits.dedup_by(|later, kept| later.item == kept.item);
+        crate::guarded::dedup_sorted_by(&mut self.out.inits, |later, kept| later.item == kept.item);
         Ok(self.out)
     }
 
@@ -1016,7 +1027,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             Ok(false)
         })?;
         for decl in decls.iter() {
-            self.out.decls.try_push(*decl).map_err(|_| LinksError::Alloc)?;
+            with alloc = self.bump.alloc() { self.out.decls.try_push(*decl) }.map_err(|_| LinksError::Alloc)?;
         }
         Ok(off)
     }
@@ -1265,7 +1276,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         let Some(symbol) = symbol else {
             return Ok(true);
         };
-        self.out.foreign.try_push(symbol).map_err(|_| LinksError::Alloc)?;
+        with alloc = self.bump.alloc() { self.out.foreign.try_push(symbol) }.map_err(|_| LinksError::Alloc)?;
         Ok(false)
     }
 
@@ -1332,11 +1343,11 @@ impl<'a, 'c> Gather<'a, 'c> {
         if let Some(symbol) = outcome.1 {
             let Some(key) = key else { return Err(self.unkeyed(text, outline, at, KeyFor::Export)) };
             let ident = self.identifier(item, item_text, at)?;
-            self.out.exports.try_push(CrateExport { name: symbol, item: key, ident }).map_err(|_| LinksError::Alloc)?;
+            with alloc = self.bump.alloc() { self.out.exports.try_push(CrateExport { name: symbol, item: key, ident }) }.map_err(|_| LinksError::Alloc)?;
         }
         if let Some((section, priority)) = outcome.2 {
             let Some(key) = key else { return Err(self.unkeyed(text, outline, at, KeyFor::Init)) };
-            self.out.inits.try_push(CrateInit { section, item: key, priority }).map_err(|_| LinksError::Alloc)?;
+            with alloc = self.bump.alloc() { self.out.inits.try_push(CrateInit { section, item: key, priority }) }.map_err(|_| LinksError::Alloc)?;
         }
         Ok(false)
     }
@@ -1860,9 +1871,10 @@ pub fn own() {}
                     _ => return Err(refused),
                 };
                 let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-                let mut origins = AVec::new_in(alloc);
+                // The expansion host owns the buffers in blaze_expand::Produced.
+                let mut origins = blaze_own::Vec::with_capacity_in(tokens.tokens().len(), alloc);
                 origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: blaze_own::Vec::new_in(alloc), text: blaze_own::Vec::new_in(alloc) })
             }
         }
         static FILES: Runner = Runner;

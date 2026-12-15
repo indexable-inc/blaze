@@ -1,5 +1,8 @@
 //! Consolidated records, queries, tables, surveys, solver, and diagnostics integration tests.
 
+#[path = "../proc_macro_fixture/mod.rs"]
+mod proc_macro_fixture;
+
 mod front2_alloc_shim;
 mod front2_buckets_order;
 mod front2_by_origin;

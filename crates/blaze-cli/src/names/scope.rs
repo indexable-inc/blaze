@@ -498,7 +498,7 @@ impl Par for FilePar<'_> {
         self.oracle.plant()
     }
 
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if par_workers <= 1 || n < 2 {
             self.meter.map(n, f, out);
@@ -624,7 +624,7 @@ impl Par for FilePar<'_> {
         edition: blaze_surface::Edition,
         defaults: blaze_zir::Extensions,
         alloc: blaze_own::Alloc<'a>,
-        out: &mut blaze_own::AVec<'a, blaze_zir::file_items::Outline<'a>>,
+        out: &mut blaze_own::Vec<blaze_zir::file_items::Outline<'a>, blaze_own::Alloc<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if let Some(cache) = self.outlines {

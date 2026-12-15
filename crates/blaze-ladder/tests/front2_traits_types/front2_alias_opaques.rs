@@ -163,7 +163,12 @@ impl Fixture {
                     Some(ItemKind::TypeAlias) => Want::Head(lib),
                     Some(ItemKind::Function) => Want::Fn(lib),
                     Some(ItemKind::Trait) => Want::Members(lib),
-                    _ => return,
+                    Some(
+                        ItemKind::Enum | ItemKind::Union | ItemKind::Impl | ItemKind::Const | ItemKind::Static
+                        | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use | ItemKind::ExternCrate
+                        | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2 | ItemKind::TraitAlias
+                        | ItemKind::ExternBlock | ItemKind::MacroCall | ItemKind::Error | ItemKind::Unhandled,
+                    ) | None => return,
                 };
                 store.ensure(names, &mut front.keys, want).unwrap_or_else(|e| panic!("making {want:?}: {e}"));
                 let bytes = head::export(names, &front.keys, &mut store, want, Plant::None, alloc()).unwrap_or_else(|e| panic!("freezing {want:?}: {e}"));

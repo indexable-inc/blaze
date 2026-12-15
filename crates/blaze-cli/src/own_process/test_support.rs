@@ -35,7 +35,7 @@ impl Form for EmptyForm {
 
 pub(super) struct SimStart {
     symbol: [u8; 32],
-    roots: AVec<'static, (ItemKey, [u8; 20])>,
+    roots: Covariant<'static, CapVec<(ItemKey, [u8; 20])>>,
 }
 
 impl Start for SimStart {
@@ -82,13 +82,13 @@ pub(super) struct NoSerialMaker;
 impl Make for NoSerialMaker {
     type Error = LadderRunError;
     type Grant = crate::code_pool::PoolGrant<Runnable>;
-    fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+    fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut blaze_ladder::body_ids::EntryBuffer<'_>) -> Result<(), LadderRunError> {
         panic!("unexpected main-thread compilation")
     }
-    fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+    fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut blaze_ladder::body_ids::EntryBuffer<'_>) -> Result<(), LadderRunError> {
         panic!("unexpected main-thread static compilation")
     }
-    fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+    fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut blaze_ladder::body_ids::EntryBuffer<'_>) -> Result<(), LadderRunError> {
         panic!("unexpected main-thread TLS compilation")
     }
 }
@@ -98,7 +98,7 @@ pub(super) struct SimFront {
     roots: &'static [u128],
     ids: SimIds,
     form: &'static dyn Form,
-    pub(super) statics: fn(&[u8], &mut AVec<'_, WireSymbol>) -> Result<(), EntryError>,
+    pub(super) statics: fn(&[u8], &mut Covariant<'_, CapVec<WireSymbol>>) -> Result<(), EntryError>,
     pub(super) text_bytes: fn(ItemKey) -> Option<usize>,
 }
 
@@ -130,7 +130,7 @@ impl SimFront {
 }
 
 impl Publication for SimFront {
-    fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+    fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut Covariant<'_, CapVec<u8>>) -> Result<bool, ParentError> {
         Ok(false)
     }
 }
@@ -140,9 +140,10 @@ impl Front for SimFront {
     type Ids = SimIds;
     type Maker = NoSerialMaker;
     fn start(&mut self) -> Result<SimStart, ParentError> {
-        let mut roots = Vec::new_in(blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut roots = Covariant::new(CapVec::new(), alloc);
         for &item in self.roots {
-            roots.push((ItemKey(item), name_of(item)));
+            with alloc = alloc { roots.push((ItemKey(item), name_of(item))); }
         }
         Ok(SimStart { symbol: self.symbol, roots })
     }
@@ -150,7 +151,7 @@ impl Front for SimFront {
     fn maker(&mut self, _: &SimStart, _: &SimIds) -> Result<NoSerialMaker, ParentError> { Ok(NoSerialMaker) }
     fn form(&self) -> &dyn Form { self.form }
     fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> { Ok(entry) }
-    fn statics_named(&self, entry: &[u8], out: &mut AVec<'_, WireSymbol>) -> Result<(), EntryError> {
+    fn statics_named(&self, entry: &[u8], out: &mut Covariant<'_, CapVec<WireSymbol>>) -> Result<(), EntryError> {
         (self.statics)(entry, out)
     }
     fn each_vtable(&self, _: [u8; 32], _: &[u8], _: &mut dyn FnMut(WireSymbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
@@ -161,11 +162,11 @@ impl Front for SimFront {
 
 pub(super) struct SimIo<'a> {
     pub(super) signals: Scripted<'static>,
-    pub(super) inbox: AVec<'a, u8>,
+    pub(super) inbox: Vec<u8, Alloc<'a>>,
     pub(super) out: WireOut<Alloc<'a>>,
-    pub(super) startup: AVec<'a, (run_parent::PooledJob, u64)>,
-    pub(super) opt: AVec<'a, (CasKey, CasKey)>,
-    pub(super) lir: AVec<'a, CasKey>,
+    pub(super) startup: Covariant<'a, CapVec<(run_parent::PooledJob, u64)>>,
+    pub(super) opt: Covariant<'a, CapVec<(CasKey, CasKey)>>,
+    pub(super) lir: Covariant<'a, CapVec<CasKey>>,
     pub(super) bounds: Bounds,
 }
 
@@ -175,9 +176,9 @@ impl<'a> SimIo<'a> {
             signals: Scripted::new(&[]),
             inbox: Vec::new_in(alloc),
             out: wire_out(alloc),
-            startup: Vec::new_in(alloc),
-            opt: Vec::new_in(alloc),
-            lir: Vec::new_in(alloc),
+            startup: Covariant::new(CapVec::new(), alloc),
+            opt: Covariant::new(CapVec::new(), alloc),
+            lir: Covariant::new(CapVec::new(), alloc),
             bounds: Bounds {
                 tick: Duration::from_millis(20),
                 write: run_parent::WRITE_BOUND,
@@ -189,7 +190,7 @@ impl<'a> SimIo<'a> {
 }
 
 pub(super) fn finish_tier_up<'t>(
-    queue: &mut AVec<'_, (TierUpWorkerId, TierUpDispatch<'t>)>,
+    queue: &mut Covariant<'_, CapVec<(TierUpWorkerId, TierUpDispatch<'t>)>>,
     machine: ExportLtoMachine,
     arena: &ArenaLocal<'t>,
     lower: impl FnOnce([u8; 32]) -> Option<&'t [u8]>,
@@ -222,8 +223,8 @@ pub(super) struct SimPool<'a, 't> {
     machine: ExportLtoMachine,
     tier_local: ArenaLocal<'t>,
     leaf_blzlir: &'t [u8],
-    in_flight_compiles: AVec<'a, (JitWorkerId, run_parent::PooledJob, u8)>,
-    in_flight_tier_ups: AVec<'a, (TierUpWorkerId, TierUpDispatch<'t>)>,
+    in_flight_compiles: Covariant<'a, CapVec<(JitWorkerId, run_parent::PooledJob, u8)>>,
+    in_flight_tier_ups: Covariant<'a, CapVec<(TierUpWorkerId, TierUpDispatch<'t>)>>,
     pub(super) compile_counts: ByHash<[u8; 32], usize, Alloc<'a>>,
     pub(super) tier_up_dispatches: usize,
     pub(super) max_concurrent_compiles: usize,
@@ -328,8 +329,8 @@ impl<'a, 't> SimPool<'a, 't> {
             }),
             work, machine, tier_local, leaf_blzlir,
             shared: blaze_own::testing::heap().shared(),
-            in_flight_compiles: Vec::new_in(alloc),
-            in_flight_tier_ups: Vec::new_in(alloc),
+            in_flight_compiles: Covariant::new(CapVec::new(), alloc),
+            in_flight_tier_ups: Covariant::new(CapVec::new(), alloc),
             compile_counts: ByHash::new_in(alloc),
             tier_up_dispatches: 0,
             max_concurrent_compiles: 0,

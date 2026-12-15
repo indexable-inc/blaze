@@ -7,7 +7,8 @@ use blaze_build::compiled_world::{
     CheckedBodyRow, CompiledWorldBuf, CompiledWorldView, FnEmitView, WorldConstId,
     WorldFnId, WorldFormatError, WorldItemId, WorldOpaqueId,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_typeck::ItemKey;
 
 #[derive(Clone, Copy)]
@@ -28,7 +29,7 @@ macro_rules! read {
 
 pub struct WorldBridge<'w> {
     image: WorldImage<'w>,
-    fn_by_item: AVec<'static, u32>,
+    fn_by_item: Covariant<'static, Vec<u32>>,
 }
 
 // Checked edges exist before AIR. Take just their validated span and the two
@@ -49,7 +50,9 @@ macro_rules! edges {
 impl<'w> WorldBridge<'w> {
     fn new(image: &WorldImage<'w>, alloc: Alloc<'static>) -> Self {
         let (items, bodies) = read!(image, v => (v.outlines().len(), v.checked_bodies()));
-        let mut fn_by_item = AVec::from_elem_in(u32::MAX, items as usize, alloc);
+        let mut fn_by_item = with alloc = alloc {
+            Covariant::new(Vec::from_elem(u32::MAX, items as usize), alloc)
+        };
         for i in 0..bodies.len() {
             if let Some(row) = bodies.get(i) {
                 // CompiledWorldView validates fn_item against the outline count.
@@ -80,7 +83,7 @@ impl<'w> WorldBridge<'w> {
     }
 
     pub fn fn_id(&self, key: ItemKey) -> Option<WorldFnId> {
-        let id = *self.fn_by_item.get(self.lookup_item(key)?.0 as usize)?;
+        let id = *self.fn_by_item.as_slice().get(self.lookup_item(key)?.0 as usize)?;
         (id != u32::MAX).then_some(WorldFnId(id))
     }
 

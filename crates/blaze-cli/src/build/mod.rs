@@ -37,7 +37,7 @@ mod tests;
 
 pub use error::{ExportCliError, OutputPathIssue};
 pub(crate) use bundle_hot::BundleScope;
-pub(crate) use error::owned_fmt_err;
+pub(crate) use error::owned_fmt as owned_fmt_err;
 pub(crate) use walk_cache::build_program_shape;
 
 use core::fmt;
@@ -50,7 +50,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
 use blaze_ladder::run::special::run_roots;
-use blaze_own::{AVec, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Erased, SharedAlloc, String, Vec};
 use blaze_text::{PutDisplay as _, Writes as _, show_with};
 use bstd::Cx;
 use bstd::entry::Status;
@@ -81,7 +81,7 @@ use link::{
     write_export_outputs_slices_send,
 };
 pub(crate) use link::SLOTS_SIDECAR_SUFFIX;
-use lto::run_export_lto_phase;
+use lto::{ResolvedBpg1, run_export_lto_phase};
 use walk::{
     ExportWalkCounts, WalkInputs, WalkState, entry_of_roots, report_unbuilt_stubs,
     run_export_walk_phase, seed_export_walk_roots,
@@ -642,13 +642,13 @@ fn prefetch_export_startup(
 /// checkout-path-free `build_shape` key, optionally lattice-merging pre-read external `--pgo-profile`
 /// `.blzpgo` bytes, and roots both pointer and record in `dep_typed_program`.
 #[inline(never)]
-fn load_export_pgo<D: blaze_core::Driver>(
-    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+fn load_export_pgo<'m, D: blaze_core::Driver>(
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     build_shape: blaze_ids::ContentId,
     prefetched_ext_pgo: Option<&[u8]>,
     dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
-) -> Result<Option<AVec<'static, u8>>, CliError> {
+) -> Result<Option<ResolvedBpg1<'m, 'static>>, CliError> {
     let pgo_ptr_key = crate::pgo_store::pgo_ptr_key(build_shape);
     let existing = match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
         Ok(Some((pgo_rec_key, pgo_bytes))) => {
@@ -667,13 +667,9 @@ fn load_export_pgo<D: blaze_core::Driver>(
             heap.alloc(),
         )
         .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?;
-        return Ok(Some(merged));
+        return Ok(Some(ResolvedBpg1::Encoded(merged)));
     }
-    Ok(existing.map(|pgo_bytes| {
-        let mut copied = Vec::with_capacity_in(pgo_bytes.len(), heap.alloc());
-        copied.extend_from_slice(pgo_bytes);
-        copied
-    }))
+    Ok(existing.map(ResolvedBpg1::Original))
 }
 
 /// Runs Lane A (whole-program reachability walk + codegen) and, under
@@ -1189,7 +1185,7 @@ fn export_program_core<'f>(
             .update(&[u8::from(incremental_layout.enabled), lto_mode_byte])
             .update(&incremental_layout.min_slot_cap.to_le_bytes())
             .update(&incremental_layout.overflow_pool_bytes.to_le_bytes())
-            .opt_part(persisted_pgo.as_deref());
+            .opt_part(persisted_pgo.as_ref().map(ResolvedBpg1::as_slice));
         let frozen = frozen.finish().0;
         match replay.probe(&frozen) {
             ReplayVerdict::Hit(key, receipt) => {

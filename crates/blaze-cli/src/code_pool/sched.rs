@@ -1648,7 +1648,6 @@ impl MultiSuiteDriver {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::AVec;
     use blaze_own::testing::heap;
     use blaze_run::first_call::Symbol as RunSymbol;
     use blaze_run::jit_sched::{JitEffect, JitEvent, JitScheduler, JobClass, RunId, Waiter};
@@ -1674,7 +1673,7 @@ mod tests {
         actual.compile_workers = u32::try_from(compile).expect("worker count fits u32");
         actual.tier_up_workers = u32::try_from(opt).expect("worker count fits u32");
         let mut sched = JitScheduler::new(actual, alloc).expect("scheduler");
-        let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+        let mut effects = Vec::new_in(alloc);
         let run = RunId(0);
         for (id, proactive, priority) in [(1u8, true, 500), (2, true, 900), (3, false, 64), (4, false, 128)] {
             sched.step(
@@ -1776,7 +1775,7 @@ mod tests {
         let alloc = heap().alloc();
         let cfg = JitConfig::new(2, 1, Nanos(10_000_000_000));
         let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
-        let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+        let mut effects = Vec::new_in(alloc);
 
         // Speculative work may occupy at most 1 of 2 workers (1 reserved for Demand).
         sched
@@ -2025,7 +2024,7 @@ mod tests {
             //    `JitWorkerId(compile_want - 1)` and prove it completes cleanly with 0
             //    `CompileWorkerIdle` / `CompileWorkerMismatch` errors!
             let mut sched = JitScheduler::new(sched_cfg, alloc).expect("scheduler");
-            let mut effects: AVec<'_, JitEffect> = Vec::new_in(alloc);
+            let mut effects = Vec::new_in(alloc);
             let run = RunId(0);
             let sym = [0x42u8; 32];
             let waiter = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(3)), asked_at: Nanos(1) };

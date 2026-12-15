@@ -22,7 +22,7 @@ use blaze_fetch::pack::PackView;
 use blaze_ids::ContentId;
 use blaze_manifest::layout;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_unit_graph::{Ask, CfgAtom, NoResolver, OutsidePatch, Package, Records, Resolver, TargetDesc};
 use bstd::cx::Cx;
 use bstd::mem::Frame;
@@ -1129,7 +1129,7 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
 /// workspace's graph (tempo's 1,072 crates) is then bounded by the record, not by the frame, as
 /// `core`'s 76 MB scope payload met its 64 MiB frame (2026-11-16 23:11). Bytes made over any
 /// allocator but the heap's handle are refused (rule 3), never copied to the heap.
-fn hand_graph(record: &mut Made<'_>, bytes: AVec<'_, u8>) -> Result<(), CliError> {
+fn hand_graph(record: &mut Made<'_>, bytes: Vec<u8, Alloc<'_>>) -> Result<(), CliError> {
     let Ok(bytes) = bytes.into_global() else {
         return Err(CliError::Text { what: "the dependency graph's record was not made on the heap, so it cannot be handed whole to its task's record (graph.rs `hand_graph`)" });
     };

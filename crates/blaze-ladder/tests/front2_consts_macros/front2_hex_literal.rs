@@ -5,7 +5,7 @@
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_drive::{Kind, Name, Tool};
-use blaze_engine::{Answer, Buffer, Cause, CellId, Done, Edit, Engine, Everything, Phase, Planned, Plant, Stage, Stands, Tools};
+use blaze_engine::{Answer, Buffer, Cause, CellId, Done, Edit, Engine, Everything, Phase, Planned, Plant, SVec, Stage, Stands, Tools};
 use blaze_ladder::crates::{Toolchain, syntax_of};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records as Check};
@@ -556,8 +556,8 @@ fn caller_request<'engine>(
         }
         for task in engine.tasks() {
             let name = task.planned.name;
-            let mut defines = blaze_own::Vec::new_in(heap);
-            let mut reads = blaze_own::Vec::new_in(heap);
+            let mut defines = SVec::new_in(heap);
+            let mut reads = SVec::new_in(heap);
             let (out, findings) = if name == len.of {
                 defines.push((len.cell, definition.item_digest));
                 (definition.file_digest, 0)
@@ -672,11 +672,8 @@ fn fixture<'engine>(provider: Provider, dep: &str, case: Case, previous: Option<
             }
             let keys = recorder.keys().expect("complete reads for the caller alone");
             assert!(keys.contains(&metadata), "the caller must look up dep::len");
-            let key = keys.iter().find_map(|read| match *read {
-                TableRead::Text { key } if key == len => Some(key),
-                _ => None,
-            }).expect("the caller must read dep::len's definition to evaluate the array length");
-            (dependency_definition(records, dep_index, key).cell, result.diagnostics.len())
+            assert!(keys.contains(&text), "the caller must read dep::len's definition to evaluate the array length");
+            (dependency_definition(records, dep_index, len).cell, result.diagnostics.len())
         })
     });
     check(&mut world, provider, case, "records", keep_records.bump());

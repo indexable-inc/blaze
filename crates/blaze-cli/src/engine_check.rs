@@ -9855,7 +9855,7 @@ fn certificate_checked(
         from_last: true,
         unreadable: None,
         #[cfg(test)]
-        undefined_reads: (Vec::new_in(heap.alloc()), 0, 0),
+        undefined_reads: (with alloc = heap.alloc() { crate::guarded::Scratch::new() }, 0, 0),
         #[cfg(test)]
         heads: (0, 0, 0),
         #[cfg(test)]
@@ -14911,7 +14911,7 @@ pub(crate) mod stack_probe {
 }
 
 #[cfg(test)]
-type UndefinedReads = (blaze_own::AVec<'static, (Name, CellId)>, u32, u32);
+type UndefinedReads = (crate::guarded::Scratch<'static, (Name, CellId)>, u32, u32);
 
 /// The command tests inspect every read, including reads of standing tasks, and count every
 /// head row. Neither observation contributes to the command's findings, status or saved answer.
@@ -14921,7 +14921,7 @@ fn audit_answer(
     scratch: SharedAlloc<'_>,
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<(UndefinedReads, u32, u32), CliError> {
-    let mut undefined = (Vec::new_in(alloc), 0u32, 0u32);
+    let mut undefined = (with alloc = alloc { crate::guarded::Scratch::new() }, 0u32, 0u32);
     let mut heads = 0u32;
     let mut lint_rows = 0u32;
     let mut names = SVec::new_in(scratch);
@@ -14947,7 +14947,7 @@ fn audit_answer(
             } else {
                 undefined.1 = undefined.1.saturating_add(1);
                 if undefined.0.len() < 8 {
-                    undefined.0.push((name, id));
+                    with alloc = alloc { undefined.0.push((name, id)); }
                 }
             }
         }
@@ -15170,7 +15170,7 @@ fn resolve_causal_label<'a, 'r>(
                 krate.0.push_str(crate_from_path(p));
             }
             let head = name.kind == Kind::Signature;
-            let mut item = blaze_own::AString::new_in(alloc);
+            let mut item = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
             let named = if head { heads.task_label(name, &mut item) } else { bodies.task_label(name, &mut item) };
             if named && !item.is_empty() {
                 if let Some(p) = path && !item.as_str().starts_with(p) {
@@ -18382,8 +18382,11 @@ mod ready_notes_tests {
         let block_size = core::mem::size_of::<blaze_zir::nested::Block>();
         let count = (TASK_FRAME / block_size) + 4096;
         let erased = blaze_own::Erased::new(&frame);
-        let mut blocks: blaze_own::AVec<'_, blaze_zir::nested::Block> = blaze_own::AVec::new_in(erased.handle());
-        blocks.try_reserve(count).expect("outline frame must accept > 64 MiB of nested::Block");
+        let mut blocks: crate::guarded::Scratch<'_, blaze_zir::nested::Block> = with alloc = erased.handle() {
+            let mut blocks = crate::guarded::Scratch::new();
+            blocks.try_reserve(count).expect("outline frame must accept > 64 MiB of nested::Block");
+            blocks
+        };
         let zero = blaze_zir::nested::Block {
             parent: None,
             attrs: blaze_surface::Range::new(0, 0),
@@ -18392,7 +18395,7 @@ mod ready_notes_tests {
             close: 1,
         };
         for _ in 0..count {
-            blocks.push(zero);
+            with alloc = erased.handle() { blocks.push(zero); }
         }
         assert_eq!(blocks.len(), count);
         assert!(frame.peak() > TASK_FRAME, "peak {} must exceed 64 MiB TASK_FRAME {}", frame.peak(), TASK_FRAME);

@@ -18,10 +18,10 @@
 
 use std::alloc::Global;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::front2::program::Front2Program;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::names::Written;
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
@@ -149,9 +149,7 @@ impl SourceTexts<'static> for Texts {
         let input = call.input;
         let text = if input.tokens().iter().any(|t| input.text_of(t) == "CallKind") { "impl crate::Shown for CallKind {}" } else { "impl<'a> crate::Shown for Named<'a> {}" };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
     }
 }
 

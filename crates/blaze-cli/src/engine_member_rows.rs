@@ -70,14 +70,17 @@ use core::fmt;
 use blaze_drive::{Input, Key, Name, Tool};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
+use blaze_ladder::Covariant;
 use blaze_ladder::front2::project::BodyRef;
 use blaze_ladder::front2::project_records::{Listing, list_with};
 use blaze_ladder::front2::source::{NamesSource, Records};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_surface::ItemIndex;
 
 use crate::body_types::covered::{self, InBlocksError};
 use crate::engine_tasks::Outlined;
+use crate::guarded::Scratch;
 use crate::names::expansion_texts::ExpansionTexts;
 
 /// The form's version: in the key's hash and in the bytes.
@@ -191,29 +194,29 @@ pub(crate) struct MemberRow<'r, 'a> {
     /// Bodies a macro wrote that no entry covers.
     pub(crate) uncovered: u32,
     /// The first of them by label, at most [`MOST_UNCOVERED_NAMED`].
-    pub(crate) named: AVec<'a, &'r str>,
+    pub(crate) named: Covariant<'a, Vec<&'r str>>,
     /// Written bodies placed at a file entry, in `written_by`'s order.
-    pub(crate) written: AVec<'a, Written<'r>>,
+    pub(crate) written: Covariant<'a, Vec<Written<'r>>>,
     /// Bodies of blocks' modules, sorted by (owner, key); or why they could not be told apart.
-    pub(crate) blocks: Result<AVec<'a, Block<'r>>, InBlocksError>,
+    pub(crate) blocks: Result<Covariant<'a, Vec<Block<'r>>>, InBlocksError>,
     /// Pre-indexed `(block_or_expansion_key, item_key)` aliases for free fn/const/static items in
     /// block modules, sorted and deduplicated, so incremental body edits never scan all items and
     /// macro expansions in the crate.
-    pub(crate) block_locals: AVec<'a, (ItemKey, ItemKey)>,
+    pub(crate) block_locals: Covariant<'a, Vec<(ItemKey, ItemKey)>>,
 }
 
 /// Pre-indexed view of [`MemberRow::written`] sorted once per member by `(file, entry, orig)` so
 /// per-file slicing, per-entry lookup, and ancestor `taken_above` checks run in `O(log W)` while
 /// preserving exact `written_by` order within each `(file, entry)` (rule 25).
 pub(crate) struct WrittenIndex<'r, 'a> {
-    sorted: crate::guarded::Scratch<'a, (u32, u32, usize, Written<'r>)>,
+    sorted: Scratch<'a, (u32, u32, usize, Written<'r>)>,
 }
 
 impl<'r, 'a> WrittenIndex<'r, 'a> {
     /// Builds the sorted index over `written` in `O(W log W)`.
     pub(crate) fn build(written: &[Written<'r>], alloc: Alloc<'a>) -> Self {
         let mut sorted = with alloc = alloc {
-            let mut sorted = crate::guarded::Scratch::with_capacity(written.len());
+            let mut sorted = Scratch::with_capacity(written.len());
             sorted.extend_from_iter(written.iter().enumerate().map(|(orig, &w)| (w.top.0, w.top.1.0, orig, w)));
             sorted
         };
@@ -290,17 +293,17 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
             let listed = list_with(records, Listing::FnsAndInitializers, alloc);
             (covered::written_by(records, texts, &listed, alloc), covered::in_blocks(records, texts, &listed, alloc))
         }
-        None => (AVec::new_in(alloc), Ok(AVec::new_in(alloc))),
+        None => with alloc = alloc { (Scratch::new(), Ok(Scratch::new())) },
     };
     // The bodies a macro wrote that no entry covers: neither at a file entry nor in a block's
     // module (counted only when the blocks were told apart, as before).
     let mut uncovered = 0u32;
-    let mut named: AVec<'n, &'n str> = AVec::new_in(alloc);
+    let mut named = Covariant::new(Vec::new(), alloc);
     if let Ok(blocks) = blocks.as_ref()
         && written.iter().any(|w| w.top.is_err())
     {
         let mut block_keys = with alloc = alloc {
-            let mut keys = crate::guarded::Scratch::with_capacity(blocks.len());
+            let mut keys = Scratch::with_capacity(blocks.len());
             keys.extend_from_iter(blocks.iter().map(|one| one.key));
             keys
         };
@@ -310,22 +313,30 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
             if !key.is_some_and(|key| block_keys.binary_search(&key).is_ok()) {
                 uncovered = uncovered.saturating_add(1);
                 if named.len() < MOST_UNCOVERED_NAMED {
-                    named.push(kept_text(frame, format_args!("{}", covered::written_label(records, w))));
+                    with alloc = alloc { named.push(kept_text(frame, format_args!("{}", covered::written_label(records, w)))); }
                 }
             }
         }
     }
-    let mut placed: AVec<'n, Written<'n>> = AVec::with_capacity_in(written.len(), alloc);
-    for w in written.iter() {
-        let Ok(top) = w.top else { continue };
-        placed.push(Written { top, key: covered::body_key(records, w.listed.body), by: w.by, label: kept_text(frame, format_args!("{}", covered::written_label(records, w))) });
-    }
-    let blocks = blocks.map(|blocks| {
-        let mut out: AVec<'n, Block<'n>> = AVec::with_capacity_in(blocks.len(), alloc);
-        out.extend(blocks.iter().map(|b| Block { owner: b.owner, key: b.key, name: body_name(records, b.listed.body) }));
+    let placed = with alloc = alloc {
+        let mut placed = Covariant::new(Vec::with_capacity(written.len()), alloc);
+        for w in written.iter() {
+            let Ok(top) = w.top else { continue };
+            placed.push(Written {
+                top,
+                key: covered::body_key(records, w.listed.body),
+                by: w.by,
+                label: kept_text(frame, format_args!("{}", covered::written_label(records, w))),
+            });
+        }
+        placed
+    };
+    let blocks = blocks.map(|blocks| with alloc = alloc {
+        let mut out = Covariant::new(Vec::with_capacity(blocks.len()), alloc);
+        out.extend_from_iter(blocks.iter().map(|b| Block { owner: b.owner, key: b.key, name: body_name(records, b.listed.body) }));
         out
     });
-    let mut block_locals: AVec<'n, (ItemKey, ItemKey)> = AVec::new_in(alloc);
+    let mut block_locals = Covariant::new(Vec::new(), alloc);
     if let Some(items) = records.items_record(0) {
         // First collect all expansion-placed fn/const/static items. Only build `stop_blocks` and
         // run `walk_up` when at least one exists and `texts` is present, and read impl/trait
@@ -335,7 +346,7 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
                 && matches!(id.kind, blaze_surface::ItemKind::Function | blaze_surface::ItemKind::Const | blaze_surface::ItemKind::Static)
                 && let Some(blaze_scope::resolve::At::Expansion(exp)) = id.at
             {
-                block_locals.push((exp, id.key));
+                with alloc = alloc { block_locals.push((exp, id.key)); }
             }
         }
         if let Some(texts) = texts
@@ -343,7 +354,7 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
         {
             let krate = items.key();
             let mut stop_blocks = with alloc = alloc {
-                let mut keys = crate::guarded::Scratch::with_capacity(items.items());
+                let mut keys = Scratch::with_capacity(items.items());
                 for idx in 0..items.items() {
                     if let Ok(Some(id)) = items.identity_at(idx) {
                         keys.push(covered::block_key(krate, id.key));
@@ -367,65 +378,65 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
                 if !stop(exp)
                     && let Ok(covered::Up::Stopped(block)) = covered::walk_up(texts, exp, &mut |_, _| {}, &stop)
                 {
-                    block_locals.push((block, key));
+                    with alloc = alloc { block_locals.push((block, key)); }
                 }
             }
         }
         block_locals.sort_unstable();
-        block_locals.dedup();
+        crate::guarded::dedup_sorted(&mut block_locals);
     }
     MemberRow { uncovered, named, written: placed, blocks, block_locals }
 }
 
 /// `row`'s bytes appended to `into` (module doc, THE FORM).
-pub(crate) fn encode<A: core::alloc::Allocator>(row: &MemberRow<'_, '_>, into: &mut blaze_own::Vec<u8, A>) {
-    fn text<A: core::alloc::Allocator>(into: &mut blaze_own::Vec<u8, A>, text: &str) {
-        into.extend_from_slice(&count(text.len()));
-        into.extend_from_slice(text.as_bytes());
+pub(crate) fn encode(row: &MemberRow<'_, '_>, into: &mut impl FnMut(&[u8])) {
+    fn text(into: &mut impl FnMut(&[u8]), text: &str) {
+        into(&count(text.len()));
+        into(text.as_bytes());
     }
     fn count(n: usize) -> [u8; 4] {
         u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes()
     }
-    into.extend_from_slice(&MAGIC);
-    into.extend_from_slice(&VERSION.to_le_bytes());
-    into.extend_from_slice(&row.uncovered.to_le_bytes());
-    into.extend_from_slice(&count(row.named.len()));
+    into(&MAGIC);
+    into(&VERSION.to_le_bytes());
+    into(&row.uncovered.to_le_bytes());
+    into(&count(row.named.len()));
     for one in row.named.iter() {
         text(into, one);
     }
-    into.extend_from_slice(&count(row.written.len()));
+    into(&count(row.written.len()));
     for w in row.written.iter() {
-        into.extend_from_slice(&w.top.0.to_le_bytes());
-        into.extend_from_slice(&w.top.1.0.to_le_bytes());
+        into(&w.top.0.to_le_bytes());
+        into(&w.top.1.0.to_le_bytes());
         match w.key {
             Some(key) => {
-                into.push(1);
-                into.extend_from_slice(&key.0.0);
+                into(&[1]);
+                into(&key.0.0);
             }
-            None => into.push(0),
+            None => into(&[0]),
         }
         text(into, w.by);
         text(into, w.label);
     }
     match &row.blocks {
         Ok(blocks) => {
-            into.push(0);
-            into.extend_from_slice(&count(blocks.len()));
+            into(&[0]);
+            into(&count(blocks.len()));
             for b in blocks.iter() {
-                into.extend_from_slice(&b.owner.0.0);
-                into.extend_from_slice(&b.key.0.0);
+                into(&b.owner.0.0);
+                into(&b.key.0.0);
                 text(into, b.name);
             }
         }
         Err(why) => {
-            into.push(1);
-            into.push(why.code());
+            into(&[1]);
+            into(&[why.code()]);
         }
     }
-    into.extend_from_slice(&count(row.block_locals.len()));
+    into(&count(row.block_locals.len()));
     for &(exp, key) in row.block_locals.iter() {
-        into.extend_from_slice(&exp.0.0);
-        into.extend_from_slice(&key.0.0);
+        into(&exp.0.0);
+        into(&key.0.0);
     }
 }
 
@@ -533,13 +544,13 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
     if n > MOST_UNCOVERED_NAMED || u32::try_from(n).map_or(true, |n| n > uncovered) {
         return Err(RowRefused::Named { named: u32::try_from(n).unwrap_or(u32::MAX), uncovered });
     }
-    let mut named: AVec<'a, &'r str> = AVec::with_capacity_in(n, alloc);
+    let mut named = with alloc = alloc { Covariant::new(Vec::with_capacity(n), alloc) };
     for _ in 0..n {
-        named.push(c.text("named body")?);
+        with alloc = alloc { named.push(c.text("named body")?); }
     }
     // file 4, entry 4, tag 1, two texts' lengths 8.
     let n = c.count(17, "written bodies")?;
-    let mut written: AVec<'a, Written<'r>> = AVec::with_capacity_in(n, alloc);
+    let mut written = with alloc = alloc { Covariant::new(Vec::with_capacity(n), alloc) };
     for _ in 0..n {
         let file = c.read_u32("written body's file")?;
         let entry = c.read_u32("written body's entry")?;
@@ -551,19 +562,19 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
         };
         let by = c.text("written body's macro")?;
         let label = c.text("written body's label")?;
-        written.push(Written { top: (file, ItemIndex(entry)), key, by, label });
+        with alloc = alloc { written.push(Written { top: (file, ItemIndex(entry)), key, by, label }); }
     }
     let at = c.at;
     let blocks = match c.read_u8("blocks")? {
         0 => {
             // owner 32, key 32, a text's length 4.
             let n = c.count(68, "bodies of blocks")?;
-            let mut blocks: AVec<'a, Block<'r>> = AVec::with_capacity_in(n, alloc);
+            let mut blocks = with alloc = alloc { Covariant::new(Vec::with_capacity(n), alloc) };
             for _ in 0..n {
                 let owner = c.key("block body's owner")?;
                 let key = c.key("block body's key")?;
                 let name = c.text("block body's name")?;
-                blocks.push(Block { owner, key, name });
+                with alloc = alloc { blocks.push(Block { owner, key, name }); }
             }
             Ok(blocks)
         }
@@ -575,11 +586,11 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
         found => return Err(RowRefused::Tag { at, what: "blocks", found }),
     };
     let n = c.count(64, "block locals")?;
-    let mut block_locals: AVec<'a, (ItemKey, ItemKey)> = AVec::with_capacity_in(n, alloc);
+    let mut block_locals = with alloc = alloc { Covariant::new(Vec::with_capacity(n), alloc) };
     for _ in 0..n {
         let exp = c.key("block local's expansion")?;
         let key = c.key("block local's key")?;
-        block_locals.push((exp, key));
+        with alloc = alloc { block_locals.push((exp, key)); }
     }
     if c.at != bytes.len() {
         return Err(RowRefused::Trailing { at: c.at, left: bytes.len() - c.at });
@@ -625,24 +636,24 @@ mod tests {
 
     /// A row with every part: uncovered bodies named, written bodies with and without a key, and
     /// bodies of blocks.
-    fn full<'a>(alloc: Alloc<'a>) -> MemberRow<'static, 'a> {
-        let mut named = AVec::new_in(alloc);
+    fn full<'a>() -> MemberRow<'static, 'a> using alloc: Alloc<'a> {
+        let mut named = Covariant::new(Vec::new(), alloc);
         named.push("{the expansion of `m!`}::a");
         named.push("{the expansion of `m!`}::b");
-        let mut written = AVec::new_in(alloc);
+        let mut written = Covariant::new(Vec::new(), alloc);
         written.push(Written { top: (0, ItemIndex(3)), key: Some(key(1)), by: "m", label: "{the expansion of `m!`}::f" });
         written.push(Written { top: (1, ItemIndex(0)), key: None, by: "crate::n", label: "{the expansion of `crate::n!`}::clone" });
-        let mut blocks = AVec::new_in(alloc);
+        let mut blocks = Covariant::new(Vec::new(), alloc);
         blocks.push(Block { owner: key(1), key: key(2), name: "serialize" });
         blocks.push(Block { owner: key(4), key: key(3), name: "_" });
-        let mut block_locals = AVec::new_in(alloc);
+        let mut block_locals = Covariant::new(Vec::new(), alloc);
         block_locals.push((key(5), key(6)));
         MemberRow { uncovered: 3, named, written, blocks: Ok(blocks), block_locals }
     }
 
-    fn bytes_of<'a>(row: &MemberRow<'_, '_>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let mut out = AVec::new_in(alloc);
-        encode(row, &mut out);
+    fn bytes_of<'a>(row: &MemberRow<'_, '_>, alloc: Alloc<'a>) -> Scratch<'a, u8> {
+        let mut out = with alloc = alloc { Scratch::new() };
+        encode(row, &mut |chunk| with alloc = alloc { out.extend_from_slice(chunk) });
         out
     }
 
@@ -654,18 +665,24 @@ mod tests {
     fn a_row_with_every_part_round_trips_in_bytes() {
         let heap = blaze_own::testing::heap();
         let g = heap.alloc();
-        let row = full(g);
+        let row = with alloc = g { full() };
         let bytes = bytes_of(&row, g);
         let back = open(&bytes, g).expect("the row opens");
         assert_eq!(back, row, "the opened row is the row encoded");
         assert_eq!(&bytes_of(&back, g)[..], &bytes[..], "restore equals fresh in bytes");
         for why in InBlocksError::ALL {
-            let refused = MemberRow { uncovered: 0, named: AVec::new_in(g), written: AVec::new_in(g), blocks: Err(why), block_locals: AVec::new_in(g) };
+            let refused = MemberRow {
+                uncovered: 0,
+                named: Covariant::new(Vec::new(), g),
+                written: Covariant::new(Vec::new(), g),
+                blocks: Err(why),
+                block_locals: Covariant::new(Vec::new(), g),
+            };
             let bytes = bytes_of(&refused, g);
             assert_eq!(open(&bytes, g).expect("a refused row opens").blocks, Err(why), "the cause is kept");
         }
         // CONTROL.
-        let mut other = full(g);
+        let mut other = with alloc = g { full() };
         other.written[1].key = Some(key(9));
         assert_ne!(&bytes_of(&other, g)[..], &bytes[..], "a moved key is another row's bytes");
     }
@@ -677,27 +694,30 @@ mod tests {
     fn a_row_short_or_long_is_refused_at_open() {
         let heap = blaze_own::testing::heap();
         let g = heap.alloc();
-        let bytes = bytes_of(&full(g), g);
+        let row = with alloc = g { full() };
+        let bytes = bytes_of(&row, g);
         assert!(open(&bytes, g).is_ok(), "CONTROL: the whole row opens");
         for cut in 0..bytes.len() {
             assert!(open(&bytes[..cut], g).is_err(), "a row cut at byte {cut} of {} is refused", bytes.len());
         }
-        let mut long = AVec::new_in(g);
-        long.extend_from_slice(&bytes);
-        long.push(0);
+        let mut long = with alloc = g { Scratch::new() };
+        with alloc = g {
+            long.extend_from_slice(&bytes);
+            long.push(0);
+        }
         assert!(matches!(open(&long, g), Err(RowRefused::Trailing { left: 1, .. })), "a trailing byte is refused");
         // The written count (after magic, version, uncovered, named count and two named texts)
         // set past what the bytes hold.
-        let named_end = 8 + 4 + 4 + 4 + (4 + full(g).named[0].len()) + (4 + full(g).named[1].len());
-        let mut counted = AVec::new_in(g);
-        counted.extend_from_slice(&bytes);
+        let named_end = 8 + 4 + 4 + 4 + (4 + row.named[0].len()) + (4 + row.named[1].len());
+        let mut counted = with alloc = g { Scratch::new() };
+        with alloc = g { counted.extend_from_slice(&bytes); }
         counted[named_end..named_end + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(open(&counted, g), Err(RowRefused::Count { what: "written bodies", .. })), "a count past the bytes is refused before any list is reserved");
         // Another form on either side of today's, derived from the constant (never a literal: a
         // bump of `VERSION` must not make the planted form the current one).
         for found in [VERSION.wrapping_sub(1), VERSION.wrapping_add(1)] {
-            let mut version = AVec::new_in(g);
-            version.extend_from_slice(&bytes);
+            let mut version = with alloc = g { Scratch::new() };
+            with alloc = g { version.extend_from_slice(&bytes); }
             version[8..12].copy_from_slice(&found.to_le_bytes());
             assert_eq!(open(&version, g), Err(RowRefused::Version { found }), "another form ({found}, today's {VERSION}) is refused, never read");
         }
@@ -709,15 +729,17 @@ mod tests {
     fn previous_version_2_is_refused() {
         let heap = blaze_own::testing::heap();
         let g = heap.alloc();
-        let mut v2 = AVec::new_in(g);
-        v2.extend_from_slice(&MAGIC);
-        v2.extend_from_slice(&2u32.to_le_bytes());
-        v2.extend_from_slice(&0u32.to_le_bytes()); // uncovered
-        v2.extend_from_slice(&0u32.to_le_bytes()); // named
-        v2.extend_from_slice(&0u32.to_le_bytes()); // written
-        v2.extend_from_slice(&0u32.to_le_bytes()); // entries
-        v2.extend_from_slice(&0u32.to_le_bytes()); // owned
-        v2.extend_from_slice(&0u32.to_le_bytes()); // groups
+        let mut v2 = with alloc = g { Scratch::new() };
+        with alloc = g {
+            v2.extend_from_slice(&MAGIC);
+            v2.extend_from_slice(&2u32.to_le_bytes());
+            v2.extend_from_slice(&0u32.to_le_bytes()); // uncovered
+            v2.extend_from_slice(&0u32.to_le_bytes()); // named
+            v2.extend_from_slice(&0u32.to_le_bytes()); // written
+            v2.extend_from_slice(&0u32.to_le_bytes()); // entries
+            v2.extend_from_slice(&0u32.to_le_bytes()); // owned
+            v2.extend_from_slice(&0u32.to_le_bytes()); // groups
+        }
         assert_eq!(open(&v2, g), Err(RowRefused::Version { found: 2 }));
     }
 
@@ -775,26 +797,28 @@ mod tests {
     fn written_index_matches_brute_force_and_preserves_order() {
         let heap = blaze_own::testing::heap();
         let g = heap.alloc();
-        let mut written = AVec::new_in(g);
+        let mut written = Covariant::new(Vec::new(), g);
         // Intentionally unsorted by file and entry, with multiple bodies sharing `(2, 5)`.
-        written.push(Written { top: (2, ItemIndex(5)), key: Some(key(10)), by: "first_m", label: "lbl_first" });
-        written.push(Written { top: (0, ItemIndex(9)), key: Some(key(11)), by: "m0", label: "lbl_0_9" });
-        written.push(Written { top: (2, ItemIndex(5)), key: Some(key(12)), by: "second_m", label: "lbl_second" });
-        written.push(Written { top: (2, ItemIndex(1)), key: None, by: "m_none", label: "lbl_2_1" });
-        written.push(Written { top: (2, ItemIndex(5)), key: Some(key(13)), by: "third_m", label: "lbl_third" });
-        written.push(Written { top: (0, ItemIndex(2)), key: Some(key(14)), by: "m0_early", label: "lbl_0_2" });
+        with alloc = g {
+            written.push(Written { top: (2, ItemIndex(5)), key: Some(key(10)), by: "first_m", label: "lbl_first" });
+            written.push(Written { top: (0, ItemIndex(9)), key: Some(key(11)), by: "m0", label: "lbl_0_9" });
+            written.push(Written { top: (2, ItemIndex(5)), key: Some(key(12)), by: "second_m", label: "lbl_second" });
+            written.push(Written { top: (2, ItemIndex(1)), key: None, by: "m_none", label: "lbl_2_1" });
+            written.push(Written { top: (2, ItemIndex(5)), key: Some(key(13)), by: "third_m", label: "lbl_third" });
+            written.push(Written { top: (0, ItemIndex(2)), key: Some(key(14)), by: "m0_early", label: "lbl_0_2" });
+        }
         let row = MemberRow {
             uncovered: 0,
-            named: AVec::new_in(g),
+            named: Covariant::new(Vec::new(), g),
             written,
-            blocks: Ok(AVec::new_in(g)),
-            block_locals: AVec::new_in(g),
+            blocks: Ok(Covariant::new(Vec::new(), g)),
+            block_locals: Covariant::new(Vec::new(), g),
         };
         let idx = row.written_index(g);
         for file in 0..4u32 {
-            let brute_file: AVec<'_, Written<'_>> = {
-                let mut v = AVec::new_in(g);
-                v.extend(row.written_in(file).copied());
+            let brute_file: Scratch<'_, Written<'_>> = with alloc = g {
+                let mut v = Scratch::new();
+                v.extend_from_iter(row.written_in(file).copied());
                 v
             };
             let indexed_file = idx.for_file(file);
@@ -805,14 +829,14 @@ mod tests {
                 let indexed_by = indexed_entries.first().map(|e| e.3.by);
                 assert_eq!(indexed_by, brute_by, "first `by` mismatch at ({file}, {entry})");
 
-                let brute_all: AVec<'_, Written<'_>> = {
-                    let mut v = AVec::new_in(g);
-                    v.extend(brute_file.iter().filter(|w| w.top == top).copied());
+                let brute_all: Scratch<'_, Written<'_>> = with alloc = g {
+                    let mut v = Scratch::new();
+                    v.extend_from_iter(brute_file.iter().filter(|w| w.top == top).copied());
                     v
                 };
-                let indexed_all: AVec<'_, Written<'_>> = {
-                    let mut v = AVec::new_in(g);
-                    v.extend(indexed_entries.iter().map(|e| e.3));
+                let indexed_all: Scratch<'_, Written<'_>> = with alloc = g {
+                    let mut v = Scratch::new();
+                    v.extend_from_iter(indexed_entries.iter().map(|e| e.3));
                     v
                 };
                 assert_eq!(indexed_all.as_slice(), brute_all.as_slice(), "entries order/content mismatch at ({file}, {entry})");

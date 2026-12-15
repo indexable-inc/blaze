@@ -729,39 +729,41 @@ fn main() {}
 
     // Deep supertrait chain (> 64 states, e.g. 70 levels): traverses past 64 and resolves `'e`.
     use core::fmt::Write as _;
+    use blaze_ladder::Covariant;
+    use blaze_own::cap::String as CapString;
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
-    let mut deep = blaze_own::AString::new_in(alloc);
-    deep.push_str("trait S0<'a>: 'a {}\n");
+    let mut deep = Covariant::new(CapString::new(), alloc);
+    deep.write_str("trait S0<'a>: 'a {}\n").expect("supertrait root");
     for i in 1..=70 {
-        let _ = writeln!(deep, "trait S{i}<'a>: S{}<'a> {{}}", i - 1);
+        writeln!(deep, "trait S{i}<'a>: S{}<'a> {{}}", i - 1).expect("supertrait chain");
     }
-    deep.push_str("fn f_deep<'a, 'e>(_: &'a dyn S70<'e>) {}\nfn main() {}\n");
+    deep.write_str("fn f_deep<'a, 'e>(_: &'a dyn S70<'e>) {}\nfn main() {}\n").expect("deep fixture");
     let deep_got = heads(bump.alloc_str(deep.as_str()), &[Ask::Free("f_deep")]);
     assert_eq!(laid(&deep_got[0], "f_deep").col, [P0, P1, P1], "70-level supertrait chain derives `'e`");
 
     // 20-level binary lifetime fan-out (> 1,000,000 distinct `(trait, lifetime-args)` tuple states,
     // 22 traits total): O((V + E) * S) per-parameter propagation resolves `'e` instantaneously.
-    let mut wide = blaze_own::AString::new_in(alloc);
-    wide.push_str("trait Root<'r>: 'r {}\n");
+    let mut wide = Covariant::new(CapString::new(), alloc);
+    wide.write_str("trait Root<'r>: 'r {}\n").expect("fan-out root");
     let extras = |n: usize| {
-        let mut s = blaze_own::AString::new_in(alloc);
+        let mut s = Covariant::new(CapString::new(), alloc);
         for i in 0..n {
-            let _ = write!(s, ", 'x{i}");
+            write!(s, ", 'x{i}").expect("lifetime parameter");
         }
         s
     };
-    let _ = writeln!(wide, "trait D0<'r, 'a, 'b{}>: Root<'r> {{}}", extras(20));
+    writeln!(wide, "trait D0<'r, 'a, 'b{}>: Root<'r> {{}}", extras(20)).expect("fan-out base");
     for k in 1..=20 {
         let ex = extras(20 - k);
-        let _ = writeln!(
+        writeln!(
             wide,
             "trait D{k}<'r, 'a, 'b{ex}>: D{}<'r, 'a, 'b{ex}, 'a> + D{}<'r, 'a, 'b{ex}, 'b> {{}}",
             k - 1,
             k - 1,
-        );
+        ).expect("fan-out level");
     }
-    wide.push_str("fn f_wide<'r, 'e, 'a, 'b>(_: &'r dyn D20<'e, 'a, 'b>) {}\nfn main() {}\n");
+    wide.write_str("fn f_wide<'r, 'e, 'a, 'b>(_: &'r dyn D20<'e, 'a, 'b>) {}\nfn main() {}\n").expect("wide fixture");
     let wide_got = heads(bump.alloc_str(wide.as_str()), &[Ask::Free("f_wide")]);
     assert_eq!(laid(&wide_got[0], "f_wide").col, [P0, P1, P1, P2, Region::Param(3)], "20-level binary fan-out (>1M tuple states) derives `'e`");
     println!("front2_region_rules: rfc1156_default_trait_object_lifetime_columns: 21 heads verified");

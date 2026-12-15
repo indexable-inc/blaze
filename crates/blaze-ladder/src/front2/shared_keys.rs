@@ -49,7 +49,7 @@
 
 use blaze_expand::{Delim, TokenKind, cfg_predicate_at, lex};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::guarded::{Covariant, dedup_sorted};
 use blaze_scope::resolve::{At, Names};
@@ -129,10 +129,10 @@ fn close_of(tokens: &[blaze_expand::Token], open: usize) -> Option<usize> {
 /// The cfg atoms `text` (one item's, its attributes included) evaluates under `cfg`, sorted by
 /// atom, once each. A superset of what its lowering asks (a predicate inside a macro's
 /// definition is read too): a superset only recomputes more, never shares wrongly.
-pub fn cfg_reads<'a>(text: &str, edition: Edition, cfg: &[(&str, Option<&str>)], alloc: Alloc<'a>) -> Result<AVec<'a, CfgRead>, CfgReadError> {
+pub fn cfg_reads<'a>(text: &str, edition: Edition, cfg: &[(&str, Option<&str>)], alloc: Alloc<'a>) -> Result<Covariant<'a, Vec<CfgRead>>, CfgReadError> {
     let stream = lex(text, edition, alloc).map_err(|_| CfgReadError::Lex)?;
     let tokens = stream.tokens();
-    let mut out: AVec<'a, CfgRead> = AVec::new_in(alloc);
+    let mut out: Covariant<'a, Vec<CfgRead>> = Covariant::new(Vec::new(), alloc);
     let ident = |i: usize| match tokens.get(i).map(|t| t.kind) {
         Some(TokenKind::Ident { .. }) => Some(stream.text_of(&tokens[i])),
         _ => None,
@@ -170,7 +170,9 @@ pub fn cfg_reads<'a>(text: &str, edition: Edition, cfg: &[(&str, Option<&str>)],
         if let Some((start, end)) = range {
             let mut atom = |name: &str, value: Option<&str>| -> Result<bool, ()> {
                 let holds = cfg.iter().any(|&(n, v)| n == name && v == value);
-                out.push(CfgRead { atom: atom_digest(name, value), holds });
+                with alloc = alloc {
+                    out.push(CfgRead { atom: atom_digest(name, value), holds });
+                }
                 Ok(holds)
             };
             cfg_predicate_at(&stream, start..end, alloc, &mut atom).map_err(|_| malformed(start))?;
@@ -178,7 +180,7 @@ pub fn cfg_reads<'a>(text: &str, edition: Edition, cfg: &[(&str, Option<&str>)],
         i += 1;
     }
     out.sort_unstable();
-    out.dedup();
+    dedup_sorted(&mut out);
     Ok(out)
 }
 
@@ -285,18 +287,20 @@ pub fn shared_key<R: Relative>(base: &UnitBase<'_, R>, item: u128, text: &str) -
 /// check read with every key relative; each sorted, once each.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedReads<'a> {
-    pub cfg: AVec<'a, CfgRead>,
-    pub facts: AVec<'a, Read>,
+    pub cfg: Covariant<'a, Vec<CfgRead>>,
+    pub facts: Covariant<'a, Vec<Read>>,
 }
 
 /// `facts` (a body's read list, reads.rs) with each key made relative, beside `cfg`.
-pub fn relative_reads<'a, R: Relative>(base: &UnitBase<'_, R>, cfg: AVec<'a, CfgRead>, facts: &[Read], alloc: Alloc<'a>) -> SharedReads<'a> {
-    let mut out: AVec<'a, Read> = AVec::with_capacity_in(facts.len(), alloc);
+pub fn relative_reads<'a, R: Relative>(base: &UnitBase<'_, R>, cfg: Covariant<'a, Vec<CfgRead>>, facts: &[Read], alloc: Alloc<'a>) -> SharedReads<'a> {
+    let mut out: Covariant<'a, Vec<Read>> = with alloc = alloc { Covariant::new(Vec::with_capacity(facts.len()), alloc) };
     for r in facts {
-        out.push(Read { fact: Fact { kind: r.fact.kind, key: base.relative.relative(r.fact.key), detail: r.fact.detail }, answer: r.answer });
+        with alloc = alloc {
+            out.push(Read { fact: Fact { kind: r.fact.kind, key: base.relative.relative(r.fact.key), detail: r.fact.detail }, answer: r.answer });
+        }
     }
     out.sort_unstable();
-    out.dedup();
+    dedup_sorted(&mut out);
     SharedReads { cfg, facts: out }
 }
 
@@ -318,7 +322,7 @@ pub enum Look<'v, V> {
 fn moved<'v, V>(filed: &SharedReads<'_>, today: &SharedReads<'_>, replay: &mut impl FnMut(&Read) -> bool) -> Option<Look<'v, V>> {
     if filed.cfg != today.cfg {
         let at = filed.cfg.iter().zip(today.cfg.iter()).position(|(a, b)| a != b).unwrap_or(filed.cfg.len().min(today.cfg.len()));
-        let atom = filed.cfg.get(at).or(today.cfg.get(at)).map_or(0, |c| c.atom);
+        let atom = filed.cfg.as_slice().get(at).or(today.cfg.as_slice().get(at)).map_or(0, |c| c.atom);
         return Some(Look::CfgMoved { atom });
     }
     for r in filed.facts.iter() {

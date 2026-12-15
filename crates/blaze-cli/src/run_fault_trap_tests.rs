@@ -9,7 +9,7 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{Fault, Placed, Signal, Spot};
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Erased, Inline, Vec};
-use blaze_tier::record::{Emitted, encode, seal};
+use blaze_tier::record::{Emitted, Sealed, encode, seal};
 use blaze_typeck::ItemKey;
 
 use super::{Named, Places, SiteShown, report};
@@ -41,7 +41,7 @@ impl Places for World {
 
 /// The record: `nop`, then `brk #0xff02` at 4, 8 and 12; trap rows at 4 (a `match`, sited) and
 /// 8 (a `let`-`else`, no site); none at 12.
-fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
+fn trap_record(alloc: blaze_own::Alloc<'_>) -> Sealed<'_> {
     let mut record = Emitted::new_in(alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
     for word in [0xd503_201fu32, brk, brk, brk] {
@@ -49,10 +49,7 @@ fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
     }
     record.traps.push(TrapRow { at: 8, kind: TrapKind::LetElse, site: None, held: Held::Unknown, subject: None });
     record.traps.push(TrapRow { at: 4, kind: TrapKind::MatchNoArm, site: Some((OWNER, 7)), held: Held::Unknown, subject: None });
-    let sealed = seal(record).expect("the record seals");
-    let mut bytes = Vec::new_in(alloc);
-    encode(&sealed, &mut bytes);
-    bytes
+    seal(record).expect("the record seals")
 }
 
 fn said(offset: u64, placing: bool, bytes: &[u8]) -> std::string::String {
@@ -65,7 +62,8 @@ fn said(offset: u64, placing: bool, bytes: &[u8]) -> std::string::String {
 fn an_unreachable_is_said_by_the_construct_it_ends() {
     let inline = Inline::<4096>::new();
     let erased = Erased::new(&inline);
-    let bytes = record_bytes(erased.handle());
+    let mut bytes = Vec::new_in(erased.handle());
+    encode(&trap_record(erased.handle()), &mut bytes);
 
     let placed = said(4, true, &bytes);
     assert!(placed.contains("in fn `core::fmt::write`"), "{placed}");

@@ -28,7 +28,9 @@ use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_ladder::front2::tables::recorder::{Recorder, RecorderOpts};
 use blaze_ladder::front2::tables::task::{BodyFrame, BodyOut, Make, MakeRefused, SaidWhat, check_body};
 use blaze_ladder::front2::tables::view::{Tables, TablesOpts};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, SourceTexts, aligned, resolve_crates};
 use blaze_scope::task::Serial;
@@ -287,30 +289,31 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
     }
 }
 
-struct Kept {
-    names: AVec<'static, &'static [u8]>,
-    items: AVec<'static, &'static [u8]>,
-    files: AVec<'static, AVec<'static, (&'static str, &'static str)>>,
-    expansions: AVec<'static, AVec<'static, (ItemKey, (&'static str, Option<&'static [u8]>))>>,
-    keys: AVec<'static, CrateItemKey>,
-    crate_names: AVec<'static, &'static str>,
+#[derive(Clone, Copy)]
+struct CrateRecords {
+    names: &'static [u8],
+    items: &'static [u8],
+    files: &'static [(&'static str, &'static str)],
+    expansions: &'static [(ItemKey, (&'static str, Option<&'static [u8]>))],
 }
+
+struct Kept(&'static [CrateRecords]);
 
 impl Load<'static> for Kept {
     fn names(&self, krate: usize) -> Option<&'static [u8]> {
-        self.names.get(krate).copied()
+        Some(self.0.get(krate)?.names)
     }
 
     fn items(&self, krate: usize) -> Option<&'static [u8]> {
-        self.items.get(krate).copied()
+        Some(self.0.get(krate)?.items)
     }
 
     fn file(&self, krate: usize, path: blaze_scope::package_path::PackagePath<'_>) -> Option<&'static str> {
-        self.files.get(krate)?.iter().find(|(p, _)| *p == path.as_str()).map(|(_, t)| *t)
+        self.0.get(krate)?.files.iter().find(|(p, _)| *p == path.as_str()).map(|(_, t)| *t)
     }
 
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'static>> {
-        let &(_, (text, origins)) = self.expansions.get(krate)?.iter().find(|(k, _)| *k == call)?;
+        let &(_, (text, origins)) = self.0.get(krate)?.expansions.iter().find(|(k, _)| *k == call)?;
         let origins = origins.and_then(|b| blaze_scope::expansion_origins::split(b).ok());
         Some(LoadedExpansion { text, origins })
     }
@@ -328,37 +331,37 @@ fn build_records() -> (&'static Names<'static>, &'static Records<'static>) {
         resolve_crates(&crates, sysroot, &Texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}")),
     );
     let g = a();
-    let mut kept = Kept {
-        names: AVec::new_in(g),
-        items: AVec::new_in(g),
-        files: AVec::new_in(g),
-        expansions: AVec::new_in(g),
-        keys: AVec::new_in(g),
-        crate_names: AVec::new_in(g),
-    };
-    for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name)), bump));
-        kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name)), bump));
-        let mut files = AVec::new_in(g);
-        for f in c.files.iter() {
-            files.push((&*bump.alloc_str(f.package.as_str()), f.text));
-        }
-        kept.files.push(files);
-        let mut exps = AVec::new_in(g);
-        for (call, e) in c.expansions.iter() {
-            if let Some(m) = e.made {
-                let text: &'static str = bump.alloc_str(m.text);
-                let origins = m.origins.ok().map(|b| &*bump.alloc_slice_copy(b));
-                exps.push((*call, (text, origins)));
+    // Only borrowed record data goes in the bump. The scratch owners stay on the stack.
+    let mut kept = Covariant::new(Vec::new(), g);
+    let mut keys = Covariant::new(Vec::new(), g);
+    let mut crate_names = Covariant::new(Vec::new(), g);
+    with alloc = g {
+        for c in names.crates() {
+            let mut files = Covariant::new(Vec::new(), g);
+            for f in c.files.iter() {
+                files.push((&*bump.alloc_str(f.package.as_str()), f.text));
             }
+            let mut expansions = Covariant::new(Vec::new(), g);
+            for (call, e) in c.expansions.iter() {
+                if let Some(m) = e.made {
+                    let text: &'static str = bump.alloc_str(m.text);
+                    let origins = m.origins.ok().map(|b| &*bump.alloc_slice_copy(b));
+                    expansions.push((*call, (text, origins)));
+                }
+            }
+            kept.push(CrateRecords {
+                names: aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name)), bump),
+                items: aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name)), bump),
+                files: bump.alloc_slice_copy(&files),
+                expansions: bump.alloc_slice_copy(&expansions),
+            });
+            keys.push(c.key);
+            crate_names.push(c.name);
         }
-        kept.expansions.push(exps);
-        kept.keys.push(c.key);
-        kept.crate_names.push(c.name);
     }
-    let crate_names: &'static [&'static str] = bump.alloc_slice_copy(&kept.crate_names);
-    let keys: &'static [CrateItemKey] = bump.alloc_slice_copy(&kept.keys);
-    let kept: &'static Kept = bump.alloc_val(kept);
+    let crate_names: &'static [&'static str] = bump.alloc_slice_copy(&crate_names);
+    let keys: &'static [CrateItemKey] = bump.alloc_slice_copy(&keys);
+    let kept: &'static Kept = bump.alloc_val(Kept(bump.alloc_slice_copy(&kept)));
     let frame: &'static blaze_mem::Frame = bump.alloc_val(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame"));
     let log: &'static Log<'static> = bump.alloc_val(Log::new(crate_names, g));
     let records: &'static Records<'static> = bump.alloc_val(Records::new(keys, kept, log, frame, g));
@@ -369,7 +372,7 @@ struct NoEdit;
 
 impl<'a> Make<'a> for NoEdit {
     fn make(&self, want: &CellId, _made: &mut SVec<'a, Made<'a>>) -> Result<ContentId, MakeRefused> {
-        let text = blaze_own::format_in!(a(), "{want:?}");
+        let text = format_covariant(a(), format_args!("{want:?}"));
         Ok(ContentId::of("blaze-ladder local_inner cell", text.as_bytes()))
     }
 }
@@ -411,11 +414,13 @@ fn fn_key(names: &'static Names<'static>, records: &'static Records<'static>, na
     panic!("function `{name}` not found in app");
 }
 
-fn issues(out: &BodyOut<'_>) -> AVec<'static, AString<'static>> {
+fn issues(out: &BodyOut<'_>) -> Covariant<'static, Vec<Covariant<'static, String>>> {
     let g = a();
-    let mut rows = AVec::new_in(g);
-    for s in out.said.iter() {
-        rows.push(blaze_own::format_in!(g, "{:?}: {}", s.what, s.words.as_str()));
+    let mut rows = Covariant::new(Vec::new(), g);
+    with alloc = g {
+        for s in out.said.iter() {
+            rows.push(format_covariant(g, format_args!("{:?}: {}", s.what, s.words.as_str())));
+        }
     }
     rows
 }
@@ -501,12 +506,14 @@ fn local_inner_macros_token_hygiene_positives_and_negative_controls() {
             .unwrap_or_else(|e| panic!("neg2_stringify lower: {e:?}"));
         assert!(expand.findings().is_empty(), "neg2_stringify findings: {:?}", expand.findings());
         let view = lowered.view();
-        let mut lits = AVec::new_in(alloc);
+        let mut lits = Covariant::new(Vec::new(), alloc);
         for i in 0..u32::try_from(view.exprs.len()).expect("exprs fit u32") {
             let id = blaze_zir::body::ExprId(i);
             if matches!(view.expr(id), Ok(blaze_zir::body::Expr::Lit(blaze_zir::body::Lit::Str))) {
                 let r = view.expr_range(id).expect("expr range");
-                lits.push(view.text_at(r).expect("str lit text"));
+                with alloc = alloc {
+                    lits.push(view.text_at(r).expect("str lit text"));
+                }
             }
         }
         assert_eq!(lits.as_slice(), ["\"opts! (1)\""], "stringify! must yield \"opts! (1)\" (not $crate::opts!(1) or crate::opts!(1))");

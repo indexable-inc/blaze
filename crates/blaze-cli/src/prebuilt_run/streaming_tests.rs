@@ -216,12 +216,11 @@ fn bzex01_launches_before_cold_range_and_cancels_the_origin() {
 
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap.alloc(), brand);
-        let peers = LinearGuard::new(
-            collect_configured_peers(&[peer_url.as_str()], None, &alloc)
+        let peers = with alloc = heap.alloc() {
+            collect_configured_peers(&[peer_url.as_str()], None)
                 .map_err(|why| stream_error_to_cli(&why))
-                .expect("configure LAN peer"),
-            |peers| peers.free(&alloc),
-        );
+                .expect("configure LAN peer")
+        };
         let (_, report) = run_bzex01_streaming_package(
             &cx, &fs, "/", &profile, &lent, &url, None, host_target_triple(),
             peers.as_slice(), &mut transport, &alloc,

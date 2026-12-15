@@ -57,7 +57,6 @@ use super::*;
 use blaze_hash::{HashMap as Map, cap::{Map as CapMap, Set as CapSet}};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use crate::guarded::{Covariant, dedup_sorted};
-use blaze_own::AVec;
 
 use crate::front2::source::NamesSource;
 
@@ -667,7 +666,7 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
             return Ok(());
         }
         let mut consts_eval = SharedLazyConsts(self.consts);
-        let mut asked: AVec<'_, LibKey> = AVec::new_in(self.alloc);
+        let mut asked = Covariant::new(CapVec::new(), self.alloc);
         for _ in 0..=MOST_FREEZE_CONSTS {
             let c = match state.store.ensure(self.names, &mut state.keys, cell) {
                 Ok(()) => return Ok(()),
@@ -677,7 +676,7 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
             if asked.contains(&c) || asked.len() == MOST_FREEZE_CONSTS {
                 return Err(());
             }
-            asked.push(c);
+            with alloc = self.alloc { asked.push(c); }
             if self.names.seeded_text_of(c).is_some() && !state.store.made(Want::Fn(c))
                 && (state.keys.item(c).is_err() || state.store.ensure(self.names, &mut state.keys, Want::Fn(c)).is_err())
             {

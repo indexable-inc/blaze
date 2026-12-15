@@ -69,7 +69,7 @@ use blaze_native::layout::{self, LAYOUT_VERSION, Layout, LayoutError};
 use blaze_native::libraries::{self, Library, LibraryError, LibraryKind, Linked, Source};
 use blaze_native::resolve::{self, Input, InputKind, Origin, ResolveError, Wanted};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump};
 
 use crate::front2::links::{CrateLinks, LinkKind};
 use crate::guarded::{Covariant, dedup_sorted, guard};
@@ -184,11 +184,8 @@ pub(crate) fn native_key<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) ->
 /// The libraries the program's link line asks for, in link order, each once, by where its
 /// install name comes from: the caller reads each SDK stub ([`Source::Stub`]) and hands the
 /// libraries back resolved in [`NativeInputs::installs`] (whose own value is not read here).
-pub(crate) fn asked<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<AVec<'a, Asked<'a>>, NativeError<'a>> {
-    let line = link_line(inputs, alloc)?;
-    let mut libraries = AVec::new_in(alloc);
-    libraries.try_extend_from_slice(&line.libraries).map_err(|_| NativeError::Alloc)?;
-    Ok(libraries)
+pub(crate) fn asked<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<Covariant<'a, Vec<Asked<'a>>>, NativeError<'a>> {
+    Ok(link_line(inputs, alloc)?.libraries)
 }
 
 /// Each library asked, resolved: as it came (Linux's sonames) or from `installs` (an SDK
@@ -258,7 +255,8 @@ fn native_layout_parts<'a>(
 pub(crate) fn native_library<'a>(
     inputs: &NativeInputs<'_, 'a>,
     seed: FixedState,
-    out: &mut AVec<'_, u8>,
+    // Both blaze_export writers require the stored allocator on their output buffer.
+    out: &mut blaze_own::Vec<u8, Alloc<'_>>,
     bump: Bump<'a>,
 ) -> Result<NativeSummary, NativeError<'a>> {
     let alloc = bump.alloc();
@@ -656,12 +654,13 @@ mod tests {
     const ARCHIVE: &[u8] = b"!<arch>\n";
 
     /// A build script's outputs record: `printed` as its standard output, `files` left in OUT_DIR.
-    fn record<'a>(printed: &str, files: &[(&str, &[u8])], alloc: Alloc<'a>) -> AVec<'a, u8> {
+    // blaze_build_script::outputs::Outputs::encode writes into a stored-allocator vector.
+    fn record<'a>(printed: &str, files: &[(&str, &[u8])], alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
         let mut outputs = Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         for &(name, bytes) in files {
             outputs.add_file(name, bytes, FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         }
-        let mut bytes = AVec::new_in(alloc);
+        let mut bytes = blaze_own::Vec::new_in(alloc);
         outputs.encode(&mut bytes);
         bytes
     }
@@ -817,8 +816,9 @@ mod tests {
         let mut deferred = Outputs::read(printed.as_bytes(), OUT, OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         deferred.c_requests.push(CRequest { argv: blaze_own::String::from_str_in(first, alloc), state: 0 });
         deferred.c_requests.push(CRequest { argv: blaze_own::String::from_str_in("ar\0cqD\0/out/libring_core_0_17_14_.a\0/out/mem.o", alloc), state: 0 });
-        deferred.c_states.push(CState { entries: AVec::new_in(alloc) });
-        let mut bytes = AVec::new_in(alloc);
+        // CState::entries and Outputs::encode both use blaze_build_script's stored owners.
+        deferred.c_states.push(CState { entries: blaze_own::Vec::new_in(alloc) });
+        let mut bytes = blaze_own::Vec::new_in(alloc);
         deferred.encode(&mut bytes);
         let outputs = OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}"));
         let crates = [CrateNative { package: "ring@0.17.14", outputs: Some((ContentId([3; 32]), outputs)), links: &links }];
