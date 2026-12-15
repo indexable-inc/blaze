@@ -21,7 +21,7 @@ use crate::body_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, Low
 use crate::guarded::guard;
 use crate::instance::PtyMap;
 use crate::intrinsics::target::{self, Target};
-use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which};
+use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListAbi, Which};
 use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
 use crate::lower_lir::{
     BitFieldLayout, BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState,
@@ -1727,23 +1727,23 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let body = self.body.view();
         let missing = || StageBError::MissingConstantData { constant };
         let row = *body.consts.get(constant.index()).ok_or_else(missing)?;
-        if let ConstKind::StaticAddr(id) = row.kind
-            && body.refs.get(id.index()).ok_or_else(missing)?.flags
-                & ref_flags::IS_THREAD_LOCAL != 0
-        {
-            let item = *self.air_refs.get(id.index()).ok_or_else(missing)?;
-            let hash = crate::instance::hash_item_key(item);
-            let existing = self.thread_local_slots.find_by(&self.thread_locals, hash, |&key| key == item);
-            let place = u32::try_from(existing.unwrap_or(self.thread_locals.len())).map_err(|_| missing())?;
-            if existing.is_none() {
-                let new_idx = self.thread_locals.len();
-                self.thread_locals.push(item);
-                self.thread_local_slots.record_push(&self.thread_locals, new_idx, hash, |&key| {
-                    crate::instance::hash_item_key(key)
-                });
+        if let ConstKind::StaticAddr(id) = row.kind {
+            let flags = body.refs.get(id.index()).ok_or_else(missing)?.flags;
+            if flags & ref_flags::IS_THREAD_LOCAL != 0 {
+                let item = *self.air_refs.get(id.index()).ok_or_else(missing)?;
+                let hash = crate::instance::hash_item_key(item);
+                let existing = self.thread_local_slots.find_by(&self.thread_locals, hash, |&key| key == item);
+                let place = u32::try_from(existing.unwrap_or(self.thread_locals.len())).map_err(|_| missing())?;
+                if existing.is_none() {
+                    let new_idx = self.thread_locals.len();
+                    self.thread_locals.push(item);
+                    self.thread_local_slots.record_push(&self.thread_locals, new_idx, hash, |&key| {
+                        crate::instance::hash_item_key(key)
+                    });
+                }
+                let reference = builder.reference(RefKind::Tls, place);
+                return Ok(builder.tls_addr(reference));
             }
-            let reference = builder.reference(RefKind::Tls, place);
-            return Ok(builder.tls_addr(reference));
         }
         self.emit_const_address(builder, constant, row)
     }
@@ -1893,8 +1893,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         use blaze_lir::builder::{MemAttrs, Param, Variadic};
         let id = self.layout_id(ty)?;
         let layout = *self.layouts.get(id);
-        match intrinsics::va_list_kind(layout) {
-            Some(VaListKind::Ptr) => {
+        let abi = intrinsics::va_list_abi(layout).ok_or(StageBError::Layout { ty })?;
+        match abi.place_start() {
+            None => {
                 let sig = builder.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
                 let id = builder.intrinsic("blaze.va_start", sig);
                 let value = builder.target_intrinsic(id, &[]);
@@ -1905,14 +1906,13 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     Ok(Some(value))
                 }
             }
-            Some(VaListKind::Aapcs64) => {
+            Some(name) => {
                 let dest = dest.ok_or(StageBError::Layout { ty })?;
                 let sig = builder.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-                let id = builder.intrinsic("blaze.va_start_aapcs64", sig);
+                let id = builder.intrinsic(name, sig);
                 builder.target_intrinsic(id, &[dest]);
                 Ok(None)
             }
-            None => Err(StageBError::Layout { ty }),
         }
     }
 
@@ -2043,7 +2043,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         }
 
         let mut args = Vec::with_capacity_in(request.inputs.len(), scratch);
-        let mut va_list = VaListKind::Ptr;
+        let mut va_list = VaListAbi::Ptr;
         for (i, &(ty, value)) in request.inputs.iter().enumerate() {
             let layout = self.layout_id(ty)?;
             let layout = *self.layouts.get(layout);
@@ -2056,7 +2056,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     self.failure = Some(crate::shims::layout_error(error));
                     StageBError::Layout { ty }
                 })?;
-                va_list = intrinsics::va_list_kind(*self.layouts.get(id))
+                va_list = intrinsics::va_list_abi(*self.layouts.get(id))
                     .ok_or_else(|| refuse("an unsupported VaList layout"))?;
             }
             let arg = match value {

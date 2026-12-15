@@ -22,7 +22,7 @@
 //!      `umulhi`/`smulhi`, `umin`/`umax`/`smin`/`smax`, saturating arithmetic, overflow pairs,
 //!      LSE atomics (`swp`/`ldadd`/`ldset`/`ldeor`/`ldclr`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`) & fences,
 //!      and 16-byte `ldp`/`stp` inline `memcpy`/`memset`.
-//! 4. Fast AArch64 first tries misel's streaming sink. Unsupported input and encoding limits
+//! 4. Fast AArch64 and x86-64 first try their streaming sinks. Unsupported input and encoding limits
 //!    leave the full selector its original verified input. Every mid-end pass either changes the function, leaves
 //!    it unchanged (its own stats say so), or fails; a failure, and an output that does not
 //!    verify, stop the emit with [`crate::EmitError::Pass`] / [`crate::EmitError::PassBrokeVerify`]
@@ -37,7 +37,7 @@ pub mod abi;
 pub mod bolt;
 pub mod direct_isel;
 pub mod edge_csel;
-mod enc_x64;
+pub(crate) mod enc_x64;
 pub mod facile;
 mod layout;
 mod lir_helpers;
@@ -56,7 +56,7 @@ pub mod shrink_wrap;
 pub mod sme2;
 pub mod soft_fp_abi;
 pub mod stack_protect;
-mod x86_64;
+pub(crate) mod x86_64;
 
 pub use lir_helpers::ScratchOrder;
 pub use pgo::{
@@ -199,7 +199,7 @@ pub enum EmitProfile {
     /// scheduling, mach-egraph, superopt, DAG scheduling, cold splitting), uses `O(V + E)` RPO
     /// block layout (skipping Ext-TSP on both AArch64 and x86-64), skips pre-RA & post-RA `mopt`
     /// and `msched` (AArch64) and multi-instruction ISLE pattern fusion (x86-64).
-    /// AArch64 streams eligible C ABI bodies directly to machine code. Other AArch64
+    /// AArch64 and x86-64 stream eligible bodies directly to machine code. Other AArch64
     /// functions use single-pass bitmask linear-scan `mra_fast`.
     ///
     /// Preserves **100% identical runtime semantics**, AAPCS64 / SysV64 / Win64 / `InternalFast` /
@@ -230,7 +230,7 @@ pub enum EmitProfile {
 ///
 /// - [`OptTier::FastDev`]: `-O0`-equivalent fast dev codegen (`EmitProfile::Fast`). Skips all
 ///   expensive multi-pass optimizations (SROA, `aegraph` GVN, LICM, BCE, inlining, peephole
-///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc). Eligible AArch64 bodies stream
+///   `mopt`, `msched`, Ext-TSP layout, and coalescing regalloc). Eligible AArch64 and x86-64 bodies stream
 ///   directly into a record. Other AArch64 bodies use the fast machine-IR pipeline.
 /// - [`OptTier::Balanced`]: lean PGO-hot optimization (`EmitProfile::MidOpt`). Runs single-pass
 ///   `aegraph` + LICM + BCE + coalescing `mra` while skipping heavy release-only passes
@@ -327,7 +327,7 @@ pub struct OptTierEmissionStats {
     /// Number of LIR instructions covered by Lean-verified AArch64 ISel rules (`verified_isel.rs`).
     pub verified_isel_ops: u32,
     pub fast_mode: bool,
-    /// This invocation emitted directly from LIR without building an MFunc.
+    /// This invocation used the target's streaming selector.
     pub tpde_stream: bool,
 }
 
@@ -336,7 +336,7 @@ static TPDE_REFUSED: AtomicUsize = AtomicUsize::new(0);
 static TPDE_LIMIT: AtomicUsize = AtomicUsize::new(0);
 static TPDE_OPTIONS: AtomicUsize = AtomicUsize::new(0);
 
-/// Process-wide Fast AArch64 sink attempts. A body retried through another entry
+/// Process-wide Fast AArch64 and x86-64 sink attempts. A body retried through another entry
 /// point may have multiple attempts. Use `OptTierEmissionStats::tpde_stream` for
 /// the outcome of a specific tier emission.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -366,10 +366,10 @@ pub fn tpde_stream_stats() -> TpdeStreamStats {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallMode {
     /// JIT / in-process slot calls (`adrp x16; ldr x16; blr x16` via `GotPage21`/`GotPageOff12`)
-    /// supporting atomic live trampoline patching.
+    /// or x86-64 RIP-relative indirect calls via `GotPc32`, supporting atomic live patching.
     GotSlot,
     /// Release AOT export calls (`bl #0` via `RelocKind::Branch26`): 1 instruction, zero dead NOPs,
-    /// plus direct tail-call optimization (`b #0`).
+    /// plus direct tail-call optimization (`b #0`). On x86-64, direct calls use `Pc32`.
     DirectBl,
 }
 
@@ -525,7 +525,7 @@ pub fn emit_sota_sfi_a64<'a>(
     )
 }
 
-/// The Non-LLVM AArch64 Optimizing Tier (`TierName::Optimizer`). A function outside its
+/// The AArch64 and x86-64 optimizing tier (`TierName::Optimizer`). A function outside its
 /// selector's subset is refused by name ([`TierError`]); no other tier is tried.
 pub struct Optimizer {
     /// Compilation effort profile ([`EmitProfile::Fast`], [`EmitProfile::MidOpt`], or [`EmitProfile::Opt`]).
@@ -542,7 +542,7 @@ pub struct Optimizer {
 
 impl Optimizer {
     /// Fast cold-tier standalone configuration. Skips mid-end optimization and
-    /// streams eligible AArch64 bodies before constructing machine IR.
+    /// streams eligible AArch64 and x86-64 bodies directly to machine code.
     pub const fn fast() -> Self {
         Self {
             profile: EmitProfile::Fast,
@@ -619,9 +619,10 @@ impl Optimizer {
             if matches!(
                 view.op(inst),
                 Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
-            ) && let Ok(inst_u32) = u32::try_from(inst)
-            {
-                misel_call_clobs.push((inst_u32, call_clobbers(inst)));
+            ) {
+                if let Ok(inst_u32) = u32::try_from(inst) {
+                    misel_call_clobs.push((inst_u32, call_clobbers(inst)));
+                }
             }
         }
         let opts = misel::MIseOpts {
@@ -1323,14 +1324,12 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     };
     let ifc_changed = if st.view().blocks() >= 3 || st.plants(MidendPass::IfConvert) {
         let cur_view = st.view();
-        let o = if let Some((prof, body_key)) = bpg2
-            && !prof.body_branches(body_key).is_empty()
-        {
+        let o = if let Some((prof, body_key)) = bpg2.filter(|(prof, key)| !prof.body_branches(*key).is_empty()) {
             let mut taken_permille: blaze_own::Vec<u16, Alloc<'a>> =
                 blaze_own::Vec::with_capacity_in(cur_view.blocks(), alloc);
             for b in 0..cur_view.blocks() {
                 let permille = if let Some(entry) = prof.block_branch_policy(&cur_view, body_key, b)
-                    && entry.total() > 0
+                    .filter(|entry| entry.total() > 0)
                 {
                     if prof.should_if_convert_block(
                         &cur_view,
@@ -1455,23 +1454,29 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                         st.take(MidendPass::OptimizeGemmLoops, o.func)?;
                     }
                 }
-
+            }
+            let tbl = enable_tbl(machine, st.view());
+            if machine.arch == Arch::Arm64 || tbl {
                 let idiom_opts = SimdIdiomOpts {
-                    enable_tbl: true,
-                    enable_dotprod: (machine.features & Machine::DOTPROD) != 0,
-                    enable_sort_net: true,
-                    enable_crc32: (machine.features & Machine::CRC32) != 0,
+                    enable_tbl: tbl,
+                    enable_dotprod: machine.arch == Arch::Arm64 && machine.features & Machine::DOTPROD != 0,
+                    enable_sort_net: machine.arch == Arch::Arm64,
+                    enable_crc32: machine.arch == Arch::Arm64 && machine.features & Machine::CRC32 != 0,
                 };
                 let o = st.ran(MidendPass::LowerSimdIdioms, lower_simd_idioms(st.view(), idiom_opts, alloc))?;
-                if o.stats.tbl_loops > 0
+                let changed = o.stats.tbl_loops > 0
                     || o.stats.dotprod_loops > 0
                     || o.stats.crc32_loops > 0
-                    || o.stats.sort_swaps_canonicalized > 0
+                    || o.stats.sort_swaps_canonicalized > 0;
+                // LUT reductions can also introduce vector accumulators and dot products.
+                if changed && (st.plants(MidendPass::LowerSimdIdioms)
+                    || x64_accepts_vector_pass(&o.func.view(), machine))
                 {
                     did_simd_idiom = o.stats.tbl_loops > 0 || o.stats.dotprod_loops > 0 || o.stats.crc32_loops > 0;
                     st.take(MidendPass::LowerSimdIdioms, o.func)?;
                 }
-
+            }
+            if machine.arch == Arch::Arm64 {
                 st.counters.amac_runs = st.counters.amac_runs.saturating_add(1);
                 let o = st.ran(MidendPass::InterleaveAmacLoops, interleave_amac_loops(st.view(), AmacOpts::apple_silicon(), alloc))?;
                 if o.stats.nests_interleaved > 0 {
@@ -1961,9 +1966,7 @@ fn optimize_opt_midend_inner<'i, 'a>(
     // Stage 0b: Sound Heap-to-Stack Escape Promotion (`promote_heap_to_stack`) right BEFORE
     // SROA (`scalar_replace`), turning non-escaping fixed-size `__rust_alloc`/`malloc` buffers
     // into local stack slots so SROA scalarizes them completely into SSA registers!
-    if let Some(names) = names
-        && (0..st.view().len()).any(|i| st.view().op(i) == Op::Call)
-    {
+    if let Some(names) = names.filter(|_| (0..st.view().len()).any(|i| st.view().op(i) == Op::Call)) {
         let view = st.view();
         let o = st.ran(
             MidendPass::PromoteHeapToStack,
@@ -2165,6 +2168,25 @@ fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
         })
 }
 
+/// The LIR pass has one switch for both widths. Its only tbl64 index is
+/// an AND with constant 63. Exclude such functions before asking for LUTs.
+/// Machine has no separate SSSE3 bit and the x64 selector uses VPSHUFB.
+fn enable_tbl(machine: Machine, view: View<'_>) -> bool {
+    match machine.arch {
+        Arch::Arm64 => true,
+        Arch::Nvptx64 | Arch::Amdgpu => false,
+        Arch::X86_64 => machine.features & Machine::AVX2 != 0 && !(0..view.len()).any(|i| {
+            if view.op(i) != Op::And {
+                return false;
+            }
+            let at = crate::scalar::to_idx(view.data[i]);
+            view.extra[at..at + 2].iter().any(|&v| {
+                x86_64::extract_const_u64(&view, crate::scalar::to_idx(v)) == Some(63)
+            })
+        }),
+    }
+}
+
 /// A vector-producing pass may publish only forms the selector can take directly.
 fn x64_accepts_vector_pass(view: &View<'_>, machine: Machine) -> bool {
     machine.arch != Arch::X86_64 || !x64_lanes_needed(view, machine)
@@ -2245,6 +2267,38 @@ pub(crate) fn try_tpde_stream_a64<'a>(
     }
 }
 
+fn try_tpde_stream_x64<'a>(
+    func: Verified<'_>, names: &dyn Names, abi: OptRecordAbiOpts<'_>,
+    mode: CallMode, alloc: Alloc<'a>,
+) -> Result<Option<Emitted<'a>>, TierError> {
+    use crate::tpde_x64::TpdeX64Bail;
+    if abi.machine.arch != Arch::X86_64 || abi.is_hot {
+        return Ok(None);
+    }
+    if abi.machine.os == blaze_tier::Os::Device || abi.internal_fast
+        || !abi.internal_fast_callees.is_empty() || abi.preserve_all_cold
+        || abi.scratch_order.is_some() || !abi.callee_clobbers.is_empty()
+    {
+        TPDE_OPTIONS.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
+    }
+    match crate::tpde_x64::emit(func, names, abi.machine, mode, alloc) {
+        Ok(body) => {
+            TPDE_HITS.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(body))
+        }
+        Err(TpdeX64Bail::Error(error)) => Err(error),
+        Err(TpdeX64Bail::Limit) => {
+            TPDE_LIMIT.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+        Err(TpdeX64Bail::Abi | TpdeX64Bail::Unsupported(_)) => {
+            TPDE_REFUSED.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BackendMode {
     Stream,
@@ -2260,12 +2314,21 @@ impl Optimizer {
         machine: Machine,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, MidendCounters, BackendMode), TierError> {
-        if self.profile == EmitProfile::Fast
-            && let Some(emitted) = try_tpde_stream_a64(
-                func, names, OptRecordAbiOpts::for_machine_fast(machine), self.call_mode, alloc,
-            )?
-        {
-            return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
+        if self.profile == EmitProfile::Fast {
+            let abi = OptRecordAbiOpts::for_machine_fast(machine);
+            let streamed = match machine.arch {
+                Arch::X86_64 => try_tpde_stream_x64(func, names, abi, self.call_mode, alloc)?,
+                Arch::Arm64 => try_tpde_stream_a64(func, names, abi, self.call_mode, alloc)?,
+                Arch::Nvptx64 | Arch::Amdgpu => None,
+            };
+            if let Some(mut emitted) = streamed {
+                // Standalone x64 emission has no source table. Keep intrinsic
+                // arithmetic traps and discard unresolved Unreachable ordinals.
+                if machine.arch == Arch::X86_64 {
+                    apply_trap_sources(&mut emitted, &[], alloc);
+                }
+                return Ok((emitted, MidendCounters::default(), BackendMode::Stream));
+            }
         }
         let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
             let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)
@@ -2598,8 +2661,8 @@ pub struct OptRecordAbiOpts<'a> {
     ///   loop/vector/GEMM/AMAC/SLP/mach-egraph/superopt/DAG-sched/cold-split), Ext-TSP block
     ///   layout, pre/post-RA `mopt` + `msched`, and full coalescing `mra`.
     /// - `false` ([`EmitProfile::Fast`]): skips mid-end optimization, `mopt` and `msched`.
-    ///   Eligible AArch64 bodies stream directly to a record with conservative C ABI
-    ///   clobbers. Custom ABI and IPRA requests use the fast machine-IR pipeline.
+    ///   Eligible AArch64 and x86-64 bodies stream directly to a record with
+    ///   conservative ABI clobbers. Other bodies use the target's full selector.
     pub is_hot: bool,
     /// Optional interprocedural caller-avoidance register allocation order.
     pub scratch_order: Option<ScratchOrder>,
@@ -2793,9 +2856,10 @@ fn collect_misel_fast_calls<'a>(
         };
         if RefKind::from_word(r.kind) == Some(RefKind::Func)
             && internal_fast_callees.binary_search(&r.place).is_ok()
-            && let Ok(inst_u32) = u32::try_from(inst)
         {
-            out.push(inst_u32);
+            if let Ok(inst_u32) = u32::try_from(inst) {
+                out.push(inst_u32);
+            }
         }
     }
     out
@@ -3076,9 +3140,7 @@ fn try_emit_opt_a64_core<'a>(
         blaze_own::Vec::new_in(alloc);
     if !opts.callee_clobbers.is_empty() {
         for inst in 0..full_view.len() {
-            if let Some(clob) = lookup_clobbers(inst)
-                && let Ok(inst_u32) = u32::try_from(inst)
-            {
+            if let (Some(clob), Ok(inst_u32)) = (lookup_clobbers(inst), u32::try_from(inst)) {
                 misel_call_clobs.push((inst_u32, clob));
             }
         }
@@ -3270,6 +3332,24 @@ pub(crate) fn emit_opt_record_planted<'a>(
     emit_opt_record_planted_with_bpg2(func, names, routines, opts, profile, traps, plant, None, stack_protect::StackProtectorMode::None, alloc)
 }
 
+/// Streaming skips TrapColumns::bind. Validate against the original block
+/// terminators, including unreachable blocks omitted from the emitted RPO.
+fn finish_stream<'a>(
+    view: View<'_>, record: &mut Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>,
+) -> Result<u32, RecordEmitError> {
+    if !traps.is_empty() {
+        let count = (0..view.blocks()).filter(|&b| {
+            view.op(view.terminator(Block(crate::scalar::u32_or_max(b)))) == Op::Unreachable
+        }).count();
+        let count = u32::try_from(count)
+            .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" }))?;
+        TrapColumns::validate_sources(traps, count)?;
+    }
+    apply_trap_sources(record, traps, alloc);
+    u32::try_from(record.code.len())
+        .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal record emitter threading profile, plant, and optional BPG2 view")]
 fn emit_opt_record_planted_with_bpg2<'a>(
     func: Verified<'_>,
@@ -3292,6 +3372,22 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     let mut bound = TrapColumns::new(alloc);
     let mut origins = blaze_own::Vec::new_in(alloc);
     if machine.arch == Arch::X86_64 {
+        if profile == EmitProfile::Fast && plant == Plant::None && bpg2.is_none()
+            && stack_protector == stack_protect::StackProtectorMode::None
+        {
+            if let Some(mut record) = try_tpde_stream_x64(func, names, opts, CallMode::GotSlot, alloc)
+                .map_err(|error| selector_refused(Selector::X64, Some(func.view()), error))?
+            {
+                let insts = finish_stream(func.view(), &mut record, traps, alloc)?;
+                return Ok(OptRecordMade {
+                    insts,
+                    record,
+                    called: Called::NONE,
+                    clobbers: CallClobbers::C_ABI_X64,
+                    tier: RecordTier::Opt(SelectorChoice::X64),
+                });
+            }
+        }
         let func = bound.bind(func, traps, &mut origins, alloc)?;
         let is_naked = (func.view().head.attrs & FnAttrs::NAKED) != 0;
         let effective_profile = if is_naked || is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
@@ -3366,17 +3462,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         if let Some(mut record) = try_tpde_stream_a64(func, names, opts, CallMode::GotSlot, alloc)
             .map_err(|error| selector_refused(Selector::Misel, Some(func.view()), error))?
         {
-            // Streaming bypasses bind. Count the original sinks, including dead blocks
-            // that the selector never emits, before accepting source ordinals.
-            if !traps.is_empty() {
-                let count = func.view().ops.iter().filter(|&&op| op == Op::Unreachable.to_byte()).count();
-                let count = u32::try_from(count)
-                    .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" }))?;
-                TrapColumns::validate_sources(traps, count)?;
-            }
-            apply_trap_sources(&mut record, traps, alloc);
-            let insts = u32::try_from(record.code.len())
-                .map_err(|_| RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
+            let insts = finish_stream(func.view(), &mut record, traps, alloc)?;
             return Ok(OptRecordMade {
                 record,
                 insts,
@@ -3506,7 +3592,7 @@ pub fn portable_machine(isa: Isa) -> Machine {
         Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 })
             | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 | Machine::SHA2 } else { 0 }),
         Arch::X86_64 => Machine::X64_LEVEL,
-        _ => 0,
+        Arch::Nvptx64 | Arch::Amdgpu => 0,
     };
     let os = match isa.os {
         crate::Os::MacOs => blaze_tier::Os::MacOs,

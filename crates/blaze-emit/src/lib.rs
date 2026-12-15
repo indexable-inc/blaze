@@ -245,6 +245,7 @@ mod scalar;
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
 pub mod tpde_a64;
+mod tpde_x64;
 /// Declarative Lean-4-verified AArch64 ISel rule table (`BlazeSemantics.TransVal.verifiedIselRules`).
 pub mod verified_isel;
 #[cfg(test)]

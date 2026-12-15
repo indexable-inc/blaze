@@ -120,13 +120,20 @@ fn sib(scale_log2: u8, idx: XReg, base: XReg) -> u8 {
 
 /// Emits ModRM + optional SIB + displacement for `[base + disp]`.
 fn emit_mem_base_disp(buf: &mut impl ByteSink, reg: XReg, base: XReg, disp: i32) {
+    emit_mem_scaled_disp(buf, reg, base, disp, 1);
+}
+
+/// Only disp8 is scaled. An EVEX offset that is not a whole number of tuples
+/// must use disp32 even when its unscaled byte offset would fit in i8.
+#[inline]
+fn emit_mem_scaled_disp(buf: &mut impl ByteSink, reg: XReg, base: XReg, disp: i32, scale: i32) {
     let b_lo = base & 7;
     if disp == 0 && b_lo != 5 {
         buf.push(modrm(0, reg, base));
         if b_lo == 4 {
             buf.push(sib(0, 4, 4)); // RSP/R12 requires SIB
         }
-    } else if let Ok(d8) = i8::try_from(disp) {
+    } else if let (0, Ok(d8)) = (disp % scale, i8::try_from(disp / scale)) {
         buf.push(modrm(1, reg, base));
         if b_lo == 4 {
             buf.push(sib(0, 4, 4));
@@ -724,7 +731,8 @@ pub(crate) fn cvtts2si<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, w64: bo
     buf.extend_from_slice(&[0x0f, 0x2c, modrm(3, dst_gpr, src_xmm)]);
 }
 
-/// `cvtss2si`/`cvtsd2si dst_gpr, src_xmm` (round-to-nearest-even `f32`/`f64 -> i32`/`i64`).
+/// `cvtss2si`/`cvtsd2si dst_gpr, src_xmm` (round according to MXCSR).
+#[cfg(test)]
 pub(crate) fn cvts2si<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, w64: bool, dst_gpr: XReg, src_xmm: XReg) {
     buf.push(if double { 0xf2 } else { 0xf3 });
     emit_rex(buf, w64, dst_gpr, 0, src_xmm);
@@ -732,7 +740,7 @@ pub(crate) fn cvts2si<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, w64: boo
 }
 
 /// SSE4.1 `roundss`/`roundsd dst, src, imm8` (`0x08=nearest, 0x09=floor, 0x0a=ceil, 0x0b=trunc`).
-pub(crate) fn rounds<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, dst: XReg, src: XReg, imm8: u8) {
+pub(crate) fn rounds(buf: &mut impl ByteSink, double: bool, dst: XReg, src: XReg, imm8: u8) {
     buf.push(0x66);
     emit_rex(buf, false, dst, 0, src);
     buf.extend_from_slice(&[0x0f, 0x3a, if double { 0x0b } else { 0x0a }, modrm(3, dst, src), imm8]);
@@ -1361,13 +1369,13 @@ pub(crate) fn vpmaxud<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, dst: XReg,
 }
 
 /// AVX2 `vpmaddubsw xmm_dst, xmm_src1_u8, xmm_src2_i8` (`VEX.128.66.0F38.WIG 04 /r`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn vpmaddubsw_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src1: XReg, src2: XReg) {
     avx_vec_int_0f38(buf, false, 0x04, dst, src1, src2);
 }
 
 /// AVX2 `vpmaddwd xmm_dst, xmm_src1, xmm_src2` (`VEX.128.66.0F.WIG F5 /r`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn vpmaddwd_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src1: XReg, src2: XReg) {
     avx_vec_int_bin_w(buf, false, 0xf5, dst, src1, src2);
 }
@@ -1378,13 +1386,13 @@ pub(crate) fn vpmaddwd_ymm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src1: 
 }
 
 /// AVX2 `vpsignb xmm_dst, xmm_src1, xmm_src2` (`VEX.128.66.0F38.WIG 08 /r`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn vpsignb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src1: XReg, src2: XReg) {
     avx_vec_int_0f38(buf, false, 0x08, dst, src1, src2);
 }
 
 /// AVX2 `vpabsb xmm_dst, xmm_src` (`VEX.128.66.0F38.WIG 1C /r`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn vpabsb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
     emit_vex3(buf, false, dst, 0, src, 2, 0, false, 1);
     buf.extend_from_slice(&[0x1c, modrm(3, dst, src)]);
@@ -1441,41 +1449,14 @@ pub(crate) fn emit_evex512<A: Allocator>(
 pub(crate) fn avx512_vmovdqu64_load<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, base: XReg, disp: i32) {
     emit_evex512(buf, true, dst, 0, base, 1, 0, 2);
     buf.push(0x6f);
-    if disp == 0 && (base & 7) != 5 {
-        emit_mem_base_disp(buf, dst, base, 0);
-    } else if disp % 64 == 0
-        && let Ok(d8) = i8::try_from(disp / 64)
-    {
-        // Compressed EVEX disp8 * 64!
-        let d8 = d8.cast_unsigned();
-        if (base & 7) == 4 {
-            buf.extend_from_slice(&[modrm(1, dst, 4), 0x24, d8]);
-        } else {
-            buf.extend_from_slice(&[modrm(1, dst, base), d8]);
-        }
-    } else {
-        emit_mem_base_disp(buf, dst, base, disp);
-    }
+    emit_mem_scaled_disp(buf, dst, base, disp, 64);
 }
 
 /// AVX-512 `vmovdqu64 [base + disp], zmm` (`EVEX.512.F3.0F.W1 7F /r`, 64-byte store!).
 pub(crate) fn avx512_vmovdqu64_store<A: Allocator>(buf: &mut Vec<u8, A>, src: XReg, base: XReg, disp: i32) {
     emit_evex512(buf, true, src, 0, base, 1, 0, 2);
     buf.push(0x7f);
-    if disp == 0 && (base & 7) != 5 {
-        emit_mem_base_disp(buf, src, base, 0);
-    } else if disp % 64 == 0
-        && let Ok(d8) = i8::try_from(disp / 64)
-    {
-        let d8 = d8.cast_unsigned();
-        if (base & 7) == 4 {
-            buf.extend_from_slice(&[modrm(1, src, 4), 0x24, d8]);
-        } else {
-            buf.extend_from_slice(&[modrm(1, src, base), d8]);
-        }
-    } else {
-        emit_mem_base_disp(buf, src, base, disp);
-    }
+    emit_mem_scaled_disp(buf, src, base, disp, 64);
 }
 
 /// AVX-512 512-bit integer ALU (`vpaddq`: `W=1, opc=0xD4`; `vpaddd`: `W=0, opc=0xFE`;
@@ -1610,6 +1591,22 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn evex_disp8_requires_an_exact_multiple_of_the_tuple_size() {
+        let mut buf = Vec::new_in(test_alloc());
+        super::avx512_vmovdqu64_load(&mut buf, 0, RSP, 1);
+        assert_eq!(buf.as_slice(), &[0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x84, 0x24, 1, 0, 0, 0]);
+        buf.clear();
+        super::avx512_vmovdqu64_store(&mut buf, 0, RBP, -64);
+        assert_eq!(buf.as_slice(), &[0x62, 0xf1, 0xfe, 0x48, 0x7f, 0x45, 0xff]);
+        buf.clear();
+        super::avx512_vmovdqu64_load(&mut buf, 15, super::R12, -128 * 64);
+        assert_eq!(buf.as_slice(), &[0x62, 0x51, 0xfe, 0x48, 0x6f, 0x7c, 0x24, 0x80]);
+        buf.clear();
+        super::avx512_vmovdqu64_store(&mut buf, 8, super::R13, 128 * 64);
+        assert_eq!(buf.as_slice(), &[0x62, 0x51, 0xfe, 0x48, 0x7f, 0x85, 0, 0x20, 0, 0]);
     }
 
     #[test]
