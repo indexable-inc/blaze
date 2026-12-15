@@ -11,7 +11,7 @@ use blaze_zir::{Edition, ZirFile, detect_blaze_extensions, lower_file};
 
 use bstd::automaton::{TokenDfa, TokenDfaDims, TokenPattern, compile_token_dfa, token_dfa_dims};
 use crate::rules::tests::{Rows, message};
-use crate::dup::{CloneKind, HealthKind, HealthLimits, analyze_health, find_duplicates, fingerprint_file};
+use crate::dup::{CloneKind, FnFingerprint, HealthKind, HealthLimits, analyze_health, find_duplicates, fingerprint_file};
 use crate::pgo::{
     AdviceKind, EffectiveLevel, FnSpan, Heat, HotSite, JitObservation, JitTelemetryKind, PgoHints,
     PgoPolicy, rank_findings, suggest_from_jit, suggest_from_pgo,
@@ -2380,11 +2380,15 @@ fn dup_and_health_scanner() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
     let fps = fingerprint_file(0, src, 12, alloc);
-    assert!(fps.len() >= 2);
+    assert_eq!(fps.len(), 3);
+    assert_eq!((fps[0].token_count, fps[1].token_count, fps[2].token_count), (46, 46, 32));
+    assert_eq!(fps[0].exact_hash, fps[1].exact_hash);
+    assert_eq!(fps[0].minhash, fps[1].minhash);
     let dups = find_duplicates(&fps, alloc);
     assert_eq!(dups.len(), 1);
     assert_eq!(dups[0].kind, CloneKind::ExactClone);
     assert_eq!(dups[0].similarity_pct, 100);
+    assert_eq!((dups[0].first_range, dups[0].second_range), (fps[0].range, fps[1].range));
 
     let health = analyze_health(src, HealthLimits::DEFAULT);
     assert!(health.iter().any(|h| h.kind == HealthKind::DeepNesting));
@@ -2404,6 +2408,201 @@ fn dup_and_health_scanner() {
         kinds(Rule::ProcMacroDef, "#[proc_macro_derive(Foo)] pub fn foo(ts: TokenStream) -> TokenStream { ts }"),
         ["proc-macro-def"]
     );
+}
+
+#[test]
+fn reference_patterns_match_across_files_at_the_driver_threshold() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = "fn f(xs: &[u64], cap: u64) { let mut sum = 0; for &x in xs { sum = sum.wrapping_add(x.min(cap)); } }";
+    let renamed = "fn g(vals: &[u64], limit: u64) { let mut total = 0; for &v in vals { total = total.wrapping_add(v.min(limit)); } }";
+    let min = HealthLimits::DEFAULT.min_dup_tokens;
+    let a = fingerprint_file(1, src, min, alloc);
+    let b = fingerprint_file(2, renamed, min, alloc);
+    assert_eq!((a.len(), b.len()), (1, 1));
+    assert_eq!(a[0].exact_hash, b[0].exact_hash);
+    let pairs = find_duplicates(&[b[0], a[0]], alloc);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!((pairs[0].kind, pairs[0].first_file, pairs[0].second_file), (CloneKind::ExactClone, 1, 2));
+}
+
+#[test]
+fn scanners_handle_truncated_tokens_and_bodies() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for src in ["", ".", "::", "fn", "fn f(", "fn f();", "fn f() { x.", "fn f() { x::", "fn f() { fn"] {
+            assert!(fingerprint_file(0, src, 0, alloc).is_empty());
+            let findings = analyze_health(src, HealthLimits::DEFAULT);
+            assert!(findings.is_empty());
+            findings.free();
+        }
+        for src in ["fn f() {}", "fn f() { x. }", "fn f() { x:: }", "fn f() { x! }", "fn f() { fn }"] {
+            assert_eq!(fingerprint_file(0, src, 0, alloc).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn exact_clones_bill_later_files_after_binding_renames() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // The caller maps file IDs to crates. Files 1 and 2 share a crate, file 3 belongs to another.
+    let first = fingerprint_file(1, "fn r#type(a: u32, b: u32) { let v = a.wrapping_mul(31).wrapping_add(b); use_it(v); }", 1, alloc);
+    let same = fingerprint_file(2, "fn g(x: u32, y: u32) { let sum = x.wrapping_mul(31).wrapping_add(y); use_it(sum); }", 1, alloc);
+    let other = fingerprint_file(3, "fn h(m: u32, n: u32) { let z = m.wrapping_mul(31).wrapping_add(n); use_it(z); }", 1, alloc);
+    let pairs = find_duplicates(&[other[0], same[0], first[0]], alloc);
+    assert_eq!(pairs.len(), 2);
+    for (pair, later) in pairs.iter().zip([same[0], other[0]]) {
+        assert_eq!((pair.kind, pair.similarity_pct), (CloneKind::ExactClone, 100));
+        assert_eq!((pair.first_file, pair.first_range), (1, first[0].range));
+        assert_eq!((pair.second_file, pair.second_range), (later.file_id, later.range));
+    }
+}
+
+#[test]
+fn fingerprints_distinguish_values_names_and_operand_order() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Keep each body short enough that every 5-gram fits in the sample.
+    for (left, right) in [
+        ("31", "32"),
+        ("\"cat\"", "\"dog\""),
+        ("'a'", "'b'"),
+        ("b'a'", "b'b'"),
+        ("b\"cat\"", "b\"dog\""),
+        ("a.wrapping_mul(31)", "a.wrapping_sub(31)"),
+        ("a.left", "a.right"),
+        ("read(a)", "write(a)"),
+        ("foo::bar(a)", "baz::bar(a)"),
+        ("foo::bar(a)", "foo::qux(a)"),
+        ("foo!(a)", "bar!(a)"),
+        ("LIMIT", "OFFSET"),
+        ("a - b", "b - a"),
+    ] {
+        let src = fixture_text(format_args!(
+            "fn f(a: i32, b: i32) {{ let _ = {left}; }} fn g(a: i32, b: i32) {{ let _ = {right}; }}"
+        ));
+        let fps = fingerprint_file(0, &src, 1, alloc);
+        assert_eq!(fps.len(), 2);
+        assert_ne!(fps[0].exact_hash, fps[1].exact_hash, "{left} vs {right}");
+        assert_ne!(fps[0].minhash, fps[1].minhash, "{left} vs {right}");
+        assert!(find_duplicates(&fps, alloc).is_empty(), "{left} vs {right}");
+    }
+
+    let src = "fn sub(a: i32, b: i32) { a - b } fn diff(x: i32, y: i32) { x - y }";
+    let fps = fingerprint_file(0, src, 1, alloc);
+    let pairs = find_duplicates(&[fps[1], fps[0]], alloc);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].kind, CloneKind::ExactClone);
+    assert_eq!((pairs[0].first_range, pairs[0].second_range), (fps[0].range, fps[1].range));
+}
+
+#[test]
+fn bound_names_keep_their_spelling_outside_value_positions() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Swap the parameter names so accidental normalization gives both spellings the same ID.
+    for (left, right) in [
+        ("a.a", "b.b"),
+        ("a.a()", "b.b()"),
+        ("a(a)", "b(b)"),
+        ("a::item", "b::item"),
+        ("path::a", "path::b"),
+        ("a!()", "b!()"),
+    ] {
+        let src = fixture_text(format_args!(
+            "fn f(a: T, b: T) {{ let _ = {left}; }} fn g(b: T, a: T) {{ let _ = {right}; }}"
+        ));
+        let fps = fingerprint_file(0, &src, 1, alloc);
+        assert_ne!(fps[0].exact_hash, fps[1].exact_hash, "{left} vs {right}");
+        assert_ne!(fps[0].minhash, fps[1].minhash, "{left} vs {right}");
+    }
+}
+
+#[test]
+fn shadowing_initializer_uses_the_parameter_after_nested_types() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = concat!(
+        "fn f<T>(p: Pair<T, T>, cb: fn(T, T) -> T, a: usize) { let a = [a; 2][a]; consume(p, cb, a); }",
+        "fn g<T>(q: Pair<T, T>, op: fn(T, T) -> T, x: usize) { let y = [x; 2][x]; consume(q, op, y); }",
+    );
+    let fps = fingerprint_file(0, src, 1, alloc);
+    assert_eq!(fps.len(), 2);
+    assert_eq!(fps[0].exact_hash, fps[1].exact_hash);
+    assert_eq!(fps[0].minhash, fps[1].minhash);
+}
+
+#[test]
+fn near_clone_recall_when_the_first_window_changes_the_minimum() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Twelve tokens give exactly eight windows. Only the first contains the edited literal.
+    let left = fingerprint_file(1, "fn f() { 9 + 2 + 3 + 4 + 5 + 6; }", 12, alloc);
+    let right = fingerprint_file(2, "fn g() { 1 + 2 + 3 + 4 + 5 + 6; }", 12, alloc);
+    assert_eq!((left.len(), right.len()), (1, 1));
+    let (a, b) = (left[0], right[0]);
+    assert_eq!((a.token_count, b.token_count), (12, 12));
+    assert_eq!((a.shingle_count, b.shingle_count), (8, 8));
+    assert_ne!(a.exact_hash, b.exact_hash);
+    assert_ne!(a.minhash[0], b.minhash[0]);
+    assert_eq!(a.minhash[1], b.minhash[0]);
+    assert_eq!(a.minhash.iter().filter(|h| b.minhash.contains(*h)).count(), 7);
+    let pairs = find_duplicates(&[b, a], alloc);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!((pairs[0].kind, pairs[0].similarity_pct), (CloneKind::NearClone, 87));
+    assert_eq!((pairs[0].first_file, pairs[0].second_file), (1, 2));
+}
+
+#[test]
+fn near_clones_use_both_minima_and_emit_each_pair_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let first = FnFingerprint {
+        file_id: 1,
+        range: Span::new(20, 120),
+        name_span: Span::new(23, 24),
+        token_count: 40,
+        exact_hash: [1; 16],
+        minhash: [1, 2, 3, 4, 5, 6, 7, 8],
+        shingle_count: 8,
+    };
+    for minhash in [
+        [2, 3, 4, 5, 6, 7, 8, 9], // Only the second minimum of the first file is indexed by both.
+        [1, 2, 3, 4, 5, 6, 7, 9], // Both index entries match.
+    ] {
+        let too_short = FnFingerprint { file_id: 2, exact_hash: [2; 16], minhash, token_count: 31, ..first };
+        assert!(find_duplicates(&[first, too_short], alloc).is_empty());
+        for token_count in [32, 36, 40] {
+            let later = FnFingerprint { file_id: 2, exact_hash: [2; 16], minhash, token_count, ..first };
+            let pairs = find_duplicates(&[later, first], alloc);
+            assert_eq!(pairs.len(), 1);
+            assert_eq!((pairs[0].kind, pairs[0].similarity_pct), (CloneKind::NearClone, 87));
+            assert_eq!((pairs[0].first_file, pairs[0].second_file), (1, 2));
+            assert_eq!(pairs[0].wasted_tokens, token_count);
+            assert_eq!(&pairs[..], &find_duplicates(&[first, later], alloc)[..]);
+        }
+    }
+    let six = FnFingerprint { file_id: 2, exact_hash: [2; 16], minhash: [1, 2, 3, 4, 5, 6, 9, 10], ..first };
+    assert!(find_duplicates(&[first, six], alloc).is_empty());
+
+    // Force a tie on file, start and token count so only the range end decides billing.
+    let longer = FnFingerprint { range: Span::new(20, 121), exact_hash: [3; 16], ..first };
+    let pairs = find_duplicates(&[longer, first], alloc);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!((pairs[0].first_range, pairs[0].second_range), (first.range, longer.range));
+}
+
+#[test]
+fn health_distinguishes_closures_pointers_and_logical_or() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let src = concat!(
+            "const CALLBACK: fn() = || { if ready() { work(); } };",
+            "fn closures() { let f = || 1; run(|| 2, || 3); let a = [|| 4]; let g = { || 5 }; let r = &&a; }",
+            "tokens!({ true } else { false });",
+            "fn r#match(a: bool, b: bool) -> bool { a || b && a }",
+        );
+        let health = analyze_health(src, HealthLimits { max_branches: 1, ..HealthLimits::DEFAULT });
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].kind, HealthKind::HighComplexity);
+        assert_eq!(health[0].range.of(src), "fn r#match");
+        assert_eq!(health[0].metric, 2);
+        health.free();
+    }
 }
 
 #[test]

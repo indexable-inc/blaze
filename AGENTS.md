@@ -6,9 +6,9 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 
 ## Five Principles
 
-1. **Decide with expected value; plan as a task DAG and run maximally in parallel.** Fix root causes (types, language features, lints) over point patches. **Never act in waves — treat work as a continuous task DAG; every time a subagent finishes, immediately launch whatever it unblocked.** Decompose work into file-disjoint parallel tracks with explicit dependencies (never serialize independent work); gate slow runs (`> 2m`) and parallel work with `.orc` (`scripts --bin swarm`) instead of guessing; never retry a known-broken command; run fast inner checks (`< 30s`) before slow loops; overlap safe parallel and speculative work whenever it saves real time.
+1. **Decide by expected value.** Plan a task DAG with explicit dependencies and disjoint file ownership. Launch all ready work immediately, including work each subagent unblocks. Speculate when safe and faster. Gate parallel work and runs over 2m with the [testing skill’s `.orc` rules](.agents/skills/testing/SKILL.md). Run quick checks (`< 30s`) before slow loops. Never retry a known-broken command.
 2. **Design for physics and item granularity.** Write zero-cost, sans-IO cores close to the hardware and speed-of-light floor (overlap work instead of stacking barriers). Performance must be **partition-invariant**: cold builds scale with item work and critical-path depth (no crate- or file-level serial bottlenecks), and incremental work depends only on what changed and its dependents — never on crate, file, or store size.
-3. **Subtract first and prevent failure classes.** Zero backward compatibility — delete legacy scaffolding, wrappers, and dual paths in one whole-port. Keep one canonical home per concept. Whenever something fails, explain why and prevent the entire class via a type, proof, lint, or deterministic simulation test.
+3. **Subtract first.** Keep one canonical home per concept. Delete legacy scaffolding, wrappers, and dual paths in one whole-port with zero backward compatibility. Fix root causes. On failure, explain why and how you prevent the entire class with a type, language feature, proof, lint, or deterministic simulation test.
 4. **Own and dogfood the whole stack.** `blaze` builds, checks, tests, and smokes everything — no `cargo`, `rustc`, or Python. Prefer JIT-first workflows with zero silent stubs, real sandboxed execution, and dual interfaces over one typed core: optimize the core maximally for agents (even when out-of-distribution to human tools), and put human-friendly views only as a thin shell over that core without ever weakening agent power.
 5. **Check progress softly; kill only confirmed stalls.** Monitor long runs with non-killing wakeup checkpoints; kill only when a stall watchdog confirms zero progress (0% CPU / deadlocked stack sample) — never put a hard wall-clock `timeout` on an actively progressing build.
 
@@ -16,6 +16,10 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 
 - **Neon** owns profiling, bottleneck diagnosis, architecture, and planning.
 - **Codex `gpt-6.3-astra` (`medium`)** executes scoped code edits, refactors, and tests.
+- **One sans-IO compiler world** combines `blaze_build::compiled_world` and `blaze_ty::unified::InternPool`.
+- **One compilation session** uses `blaze_ladder::run::make_one::session::CompileSession` with `blaze-cli`’s `own_process` and `CodeShard::Toolchain` host-`std` shard. Never spawn separate drivers for `build.rs`, proc-macros, LTO, or bootstrap.
+- **One storage primitive** uses `BZEX01` zero-copy mmap extents in `blaze-ids`/`blaze-cas` and `BLPD` dirty-only commits in `blaze-cas`.
+- **Check `tools/homes.txt` before adding any crate, file, or helper.** Run `dups check`, `dups vocab-check`, and `dups jank` before PRs. `tools/gate.txt` enforces `homes all`, `dups vocab-check`, and `dups check`.
 - **No silent fallbacks or stubs:** fail loudly naming what broke and where; put any compile failure or unchecked item at the top of your reply.
 - **Primitives over compiler magic:** build features in `bstd` using existing language primitives (`comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, `#[blaze::linear]`) rather than compiler special cases; touch the compiler only to add or strengthen a general primitive that `bstd` cannot express.
 - **Protect the shared store:** never bypass a broken `~/.blaze/store` with a scratch `/tmp` home — stop and fix the store bug as P0.
@@ -27,12 +31,11 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 - **Teach cleanly.** Explain *why* simply and clear up misconceptions early; never mention or narrate your own communication rules.
 - **Ground status and ETAs in recent progress.** Put concrete progress fractions upfront (e.g. `5/130 crates`), state what finished over what time, list what remains (noting hard parts), and extrapolate plainly (you are bad at guessing duration); use a concise Mermaid task DAG when helpful for multi-track plans.
 - **Warm/cold timing markers:** use `🔅` for warm timings/runs and `🧊` for cold timings/runs (e.g. `🧊 4m 10s / 🔅 0.58 s`) — the sole emoji exception in otherwise emoji-free prose.
-- **On failure:** state why it broke and how we prevent the class for good.
 
 ## Code Review Red Lines
 
 - **Correctness & trust:** flag broken Rust semantics, unverified fetched bytes, incomplete or machine-local cache keys, and undocumented `unsafe`.
-- **No fallbacks or dead islands:** flag stubs, fallbacks, lossy error swallowing, wildcard IR drift, unit-tested islands with no live caller, and leftover scaffolding.
+- **No duplicates or dead islands.** Flag duplicate drivers, worlds, stores, and helpers. Reject stubs, fallbacks, lossy error swallowing, wildcard IR drift, unit-tested islands with no live caller, and leftover scaffolding.
 - **Durability, sandbox & secrets:** flag concurrent, durable, or deleting code without a crash/interleaving simulation test, user code outside the sandbox, or exposed secrets.
 
 ---
