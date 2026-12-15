@@ -60,21 +60,42 @@ fn narrow(value: i32) -> Result<u8, NarrowError> {
     u8::try_from(value).map_err(|cause| NarrowError { cause })
 }
 
+fn render_error(error: &dyn core::fmt::Display) -> String {
+    format!("{}", error)
+}
+
+trait Encode {
+    fn encode(self) -> [u8; 4];
+}
+
+impl Encode for [u8; 4] {
+    fn encode(mut self) -> [u8; 4] {
+        self[1] = 42;
+        self
+    }
+}
+
 fn check_narrow() {
     assert_eq!(narrow(255).ok(), Some(255));
     let high = narrow(256).err().unwrap();
     let low = narrow(-1).err().unwrap();
     assert_eq!(format!("{}", high.cause), "number too large to fit in target type");
     assert_eq!(format!("{}", low.cause), "number too small to fit in target type");
+    assert_eq!(render_error(&low.cause), "number too small to fit in target type");
     assert_eq!(format!("{:?}", low.cause), "TryFromIntError(NegOverflow)");
 }
 
 fn check_utf8_error(bytes: &[u8], expected: &str) {
     let cause = core::str::from_utf8(bytes).err().unwrap();
     assert_eq!(format!("{}", cause), expected);
+    assert_eq!(render_error(&cause), expected);
 }
 
 fn main() -> ExitCode {
+    let bytes = [1u8, 2, 3, 4];
+    let encoded = bytes.encode();
+    assert_eq!(encoded[1], 42);
+    assert_eq!(bytes[1], 2);
     check_narrow();
     check_utf8_error(&[97, 255], "invalid utf-8 sequence of 1 bytes from index 1");
     check_utf8_error(&[97, 226], "incomplete utf-8 byte sequence from index 1");
