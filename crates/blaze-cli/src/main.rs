@@ -35,6 +35,11 @@ mod compile_stats;
 mod item_name;
 pub(crate) use blaze_tool_rt::checkout;
 mod clean;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+mod daemon;
 mod data_include;
 mod auth_command;
 mod env_cmd;
@@ -142,7 +147,6 @@ mod journal_checkpoint;
 mod journal_ask;
 mod journal_helper;
 mod journal_wire;
-// Resident daemon removed; cold-process commands use the lightweight `journal-helper`.
 mod graph;
 mod graph_payload;
 mod doctest;
@@ -1559,7 +1563,8 @@ fn set_versioned_process_name() {
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn main() -> bstd::entry::Exit {
-    cli_main(|| bstd::entry::run_with_heap_at(bstd::entry::Os::process(), telemetry_level, run))
+    let os = bstd::entry::Os::process();
+    cli_main(|| bstd::entry::run_with_heap_at(os, telemetry_level, |cx, io, heap| run(os, cx, io, heap)))
 }
 
 // Darwin's Rust entry discards argc/argv and re-reads the host's command line from libSystem.
@@ -1568,9 +1573,12 @@ fn main() -> bstd::entry::Exit {
 #[expect(unsafe_code, reason = "the sole C entry receives the loader's program-lifetime argument vector")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
+    let os = bstd::entry::Os::process();
     let result = std::panic::catch_unwind(|| {
-        // SAFETY: both dyld and the JIT pass argc pointers to C strings kept until program exit.
-        cli_main(|| unsafe { bstd::entry::run_with_argv(bstd::entry::Os::process(), argc, argv, telemetry_level, run) })
+        cli_main(|| {
+            // SAFETY: both dyld and the JIT pass argc pointers to C strings kept until program exit.
+            unsafe { bstd::entry::run_with_argv(os, argc, argv, telemetry_level, |cx, io, heap| run(os, cx, io, heap)) }
+        })
     });
     match result {
         Ok(bstd::entry::Exit(Status(code))) => i32::from(code),
@@ -1700,15 +1708,28 @@ impl bstd::error::Why for Ignore {
 }
 
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
-fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
+fn run(_os: &'static bstd::entry::Os, cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     // ONE unified DRY `CommandInterrupt` installed at command entry across ALL `blaze` commands
     // (Rule 30). Restores all signal dispositions and closes its self-pipe on drop.
     let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    ))]
+    if !cx.is_simulated()
+        && let Some(status) = daemon::dispatch(_os, &io, heap, BLAZE_VERSION, run_command)?
+    {
+        return Ok(status);
+    }
+    let out = io.need_out()?;
+    let err = io.need_err()?;
+    run_command(cx, io, heap, (&out, &err))
+}
+
+fn run_command(cx: &Cx, io: Io, heap: bstd::mem::Heap, (out, err): (&Out, &Out)) -> Result<Status, Error> {
     let heap = heap.root();
     let clock = io.need_clock()?;
     let mut phases = Phases::new(clock.clone());
-    let out = io.need_out()?;
-    let err = io.need_err()?;
     let args = io.need_args()?;
     let fs = io.need_fs()?;
     let env = io.env();
@@ -1727,7 +1748,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     // (A `Ran` holding `RunError::Trapped` was matched here: no constructor ever made one, as
     // `Ran` is made only from `Program`, whose every constructor is a manifest refusal; a trap
     // in the program's own process is the run loop's words, run_loop.rs `LoopError`.)
-    match command(cx, &args, &fs, env.as_ref(), net.as_ref(), &host, clock, &mut rng, &out, &err, &mut phases, heap) {
+    match command(cx, &args, &fs, env.as_ref(), net.as_ref(), &host, clock, &mut rng, out, err, &mut phases, heap) {
         Err(error) if interrupted_by(&error).is_some() => {
             let by = interrupted_by(&error).unwrap_or(bstd::procs::By::Interrupt);
             if err.is_terminal() {
@@ -1738,12 +1759,12 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         }
         Err(error) if matches!(error, CliError::UsageText(_) | CliError::NoSuchCommand { .. }) => {
             let exit = if starts_a_program { Status(program::NOT_RUN) } else { Status::FAILED };
-            match try_write_cli_parse_error(cx, &args, env.as_ref(), &err) {
+            match try_write_cli_parse_error(cx, &args, env.as_ref(), err) {
                 Ok(true) => {
                     bstd::error::ignored(error, Ignore::SaidOnStderr);
                     Ok(exit)
                 }
-                Ok(false) if starts_a_program => match write_program_error(cx, &args, env.as_ref(), &err, &error) {
+                Ok(false) if starts_a_program => match write_program_error(cx, &args, env.as_ref(), err, &error) {
                     Ok(()) => {
                         bstd::error::ignored(error, Ignore::SaidOnStderr);
                         Ok(exit)
@@ -1765,7 +1786,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         // never 1, which a program's `main` returning `Err` also exits with (std's
         // `process.rs`, `Termination for Result`).
         Err(error) if starts_a_program || matches!(error, CliError::Ran { .. }) => {
-            let said = write_program_error(cx, &args, env.as_ref(), &err, &error);
+            let said = write_program_error(cx, &args, env.as_ref(), err, &error);
             match said {
                 // Said on stderr: the status is this error's answer.
                 Ok(()) => {
