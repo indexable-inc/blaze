@@ -41,6 +41,36 @@ use blaze_ids::{ContentId, Hasher};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Key(pub ContentId);
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Persisted by Ribbon and PtrHash. Change both format tags when this changes.
+/// The four independent products fold high bits down before combining lanes.
+/// An odd multiply alone preserves bit-63 flips, which cancel in pairwise sums.
+#[inline]
+fn index_words(key: &[u8; 32], seed: u64) -> [u64; 3] {
+    let lanes = key.as_chunks::<8>().0;
+    let lane = |bytes, multiplier, shift: u32| {
+        let x = u64::from_le_bytes(bytes);
+        let product = (x ^ (x >> 32)).wrapping_mul(multiplier);
+        product ^ (product >> shift)
+    };
+    let a = lane(lanes[0], 0xa076_1d64_78bd_642f, 29);
+    let b = lane(lanes[1], 0xe703_7ed1_a0b4_28db, 31);
+    let c = lane(lanes[2], 0x8ebc_6af0_9c88_c6e3, 27);
+    let d = lane(lanes[3], 0x5899_65cc_7537_4cc3, 33);
+    let next = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let last = next.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    [
+        splitmix64(a.wrapping_add(b.rotate_left(11)).rotate_left(17) ^ c.wrapping_add(d) ^ seed),
+        splitmix64(a.wrapping_add(c).rotate_left(31) ^ b.wrapping_add(d) ^ next),
+        splitmix64(a.wrapping_add(d).rotate_left(47) ^ b.wrapping_add(c.rotate_left(23)) ^ last),
+    ]
+}
+
 impl Key {
     /// The key of what `producer` makes from `inputs` (#1439): `schema` is the schema of the
     /// value made, `producer` the content ID of the code that made it (the code in its own

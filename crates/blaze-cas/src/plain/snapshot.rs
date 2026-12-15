@@ -265,14 +265,10 @@ impl Listed {
         sidecars: Option<&SidecarMapped>,
         plant: SnapshotPlant,
     ) -> Result<Option<(Entry, Proved<'_>)>, SnapshotError> {
-        // Resolve the sidecar accelerator ONCE and check the in-memory Ribbon filter BEFORE
-        // touching `self.backing`, so rejected segments in a 50+ GiB store are NEVER opened,
-        // NEVER `mmap`ed, NEVER hashed, and hitting segments NEVER run a second BLAKE3 Ribbon
-        // hash (Rule 16, Rule 74).
+        // Reject misses before opening or mapping the segment. Reuse the
+        // checked accelerator below so hits only evaluate Ribbon once.
         let accel = self.sidecar.as_ref().and_then(|sidecar| sidecar.accel(sidecars));
-        if let Some(accel) = &accel
-            && !accel.may_contain(&key.0.0)
-        {
+        if accel.as_ref().is_some_and(|index| !index.may_contain(&key.0.0)) {
             return Ok(None);
         }
         let (map, proof) = self.backing.get_or_map(&self.seg)?;
