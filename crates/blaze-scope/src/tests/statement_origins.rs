@@ -10,7 +10,8 @@
 //! text always had its call part.
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Erased};
+use crate::guarded::GuardedVec;
+use blaze_own::Erased;
 
 use super::entry::input;
 use crate::expansion_origins::OriginsView;
@@ -52,7 +53,7 @@ fn a_statement_calls_items_have_the_calls_origins() {
     let crates = [input("stmt", ROOT, &[])];
     let names = resolve_crates(&crates, Sysroot::default(), &One, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let krate = names.krate(0);
-    let mut made = AVec::new_in(g);
+    let mut made = GuardedVec::new_in(g);
     made.extend(krate.expansions.values().filter_map(|e| e.made));
     // The expansion whose text declares `needle`, its origins opened.
     let origins_of = |needle: &str, macro_name: &str| {

@@ -2,10 +2,11 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::guarded::GuardedVec;
 use crate::sync_shim::ReadLock;
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 /// Power of two so selection uses a single mask.
 pub(crate) const SHARDS: usize = 64;
@@ -33,12 +34,12 @@ struct ReadMapShard<'a, K, V> {
 
 /// 64-way cache-line-padded `ReadLock`-sharded lookup map allocated in `Alloc<'a>` (Rules 11, 12, 86).
 pub(crate) struct ShardedReadMap<'a, K, V> {
-    shards: AVec<'a, CachePadded<ReadMapShard<'a, K, V>>>,
+    shards: GuardedVec<'a, CachePadded<ReadMapShard<'a, K, V>>>,
 }
 
 impl<'a, K: Eq + core::hash::Hash, V> ShardedReadMap<'a, K, V> {
     pub(crate) fn new_in(lock_name: &'static str, alloc: Alloc<'a>) -> Self {
-        let mut shards = AVec::with_capacity_in(SHARDS, alloc);
+        let mut shards = GuardedVec::with_capacity_in(SHARDS, alloc);
         for _ in 0..SHARDS {
             shards.push(CachePadded::new(ReadMapShard {
                 map: ReadLock::new(lock_name, HashMap::new_in(alloc)),

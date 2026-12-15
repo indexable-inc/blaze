@@ -335,17 +335,19 @@ impl<'r> Records<'_, 'r> {
                 }
                 if let Ok(k) = self.by_symbol.binary_search_by_key(&target.symbol, |&i| {
                     self.members[idx(i)].symbol
-                }) && let Some(class) = class_of(self.by_symbol[k]) {
-                    return TargetNorm::FuncClass(class);
+                }) {
+                    if let Some(class) = class_of(self.by_symbol[k]) {
+                        return TargetNorm::FuncClass(class);
+                    }
                 }
             }
             Space::Static | Space::Vtable => {
-                if let Some(plan) = self.data_dedup
-                    && let Ok(k) = self.by_target.binary_search_by_key(&target, |&i| {
+                if let Some(plan) = self.data_dedup {
+                    if let Ok(k) = self.by_target.binary_search_by_key(&target, |&i| {
                         self.data[idx(i)].target
-                    })
-                {
-                    return TargetNorm::DataRep(plan.rep[idx(self.by_target[k])]);
+                    }) {
+                        return TargetNorm::DataRep(plan.rep[idx(self.by_target[k])]);
+                    }
                 }
             }
             Space::Outside | Space::WeakOutside => {
@@ -482,10 +484,10 @@ fn discover_param_groups(
                 if eligible(a.pos) && eligible(b.pos) {
                     let a_member = records.member(a.pos);
                     let b_member = records.member(b.pos);
-                    if same_structure(&a_member.record, &b_member.record)
-                        && let Some(slot) = records.differing_target(a_member, b_member, class_of)
-                    {
-                        add_group(a.pos, slot, 2);
+                    if same_structure(&a_member.record, &b_member.record) {
+                        if let Some(slot) = records.differing_target(a_member, b_member, class_of) {
+                            add_group(a.pos, slot, 2);
+                        }
                     }
                 }
                 continue;

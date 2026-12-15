@@ -74,7 +74,7 @@ pub use flat_pic::{ENTRY_STUB_LEN, FLAT_PIC_PAGE, FlatPicArch, FlatPicError, Fla
 pub use dwarf::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow};
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
-    export_records, export_records_dylib, export_records_dylib_par,
+    export_records, export_records_dylib, export_records_dylib_par, export_records_par_vec,
     export_records_dylib_par_with_sections, export_records_dylib_with_sections,
     export_records_macho_delta, export_records_par, export_records_par_into_sink_with_slots,
     export_records_par_into_sink_with_slots_and_link_mode, export_records_par_into_slices_with_slots,
@@ -83,7 +83,7 @@ pub use export::{
     export_records_par_with_debug_lines, export_records_with_debug_lines,
     export_records_par_with_slots, export_records_with_link_mode, export_records_with_sections,
     export_records_with_slots, export_records_with_padding, export_records_par_with_padding,
-    materialize_record_bytes, raw_record_digest, read_macho_uuid,
+    materialize_record_bytes, materialize_sealed_record, raw_record_digest, read_macho_uuid,
     read_producer, records_delta_inputs_digest, summarize_records_incremental, summarize_records_macho_delta,
 };
 pub use icf::{IcfStats, ParamMergeGroup};

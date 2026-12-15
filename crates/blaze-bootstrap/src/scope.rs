@@ -8,7 +8,8 @@ use blaze_expand::{
     PlaceOf, ProcCall, Produced, TokenStream,
 };
 use blaze_id::ItemKey;
-use blaze_own::{AString, AVec, Alloc, Bump};
+use blaze_own::{AString, Alloc, Bump};
+use crate::guarded::{Buffer, Text};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
@@ -24,7 +25,7 @@ use crate::error::{BootstrapError, fmt_msg};
 struct BlockSource<'a> {
     owner: ItemKey,
     text: &'a str,
-    copies: Option<AVec<'a, Copied>>,
+    copies: Option<Buffer<'a, Copied>>,
 }
 
 // The immutable member slice identifies its owner. Match text by slice
@@ -78,12 +79,16 @@ impl<'a> BodyLocations<'a> {
         let copies = expansion.made.and_then(|made| {
             let scratch = blaze_own::HeapArena::new();
             let nested = blaze_zir::nested::scan(text, scratch.alloc());
-            let mut copies: AVec<'_, Copied> = AVec::new_in(scratch.alloc());
+            let alloc = scratch.alloc();
+            let mut copies = blaze_own::LinearGuard::new(
+                blaze_own::cap::Vec::<Copied>::new(),
+                move |items| blaze_own::DropWith::drop_with(items, alloc),
+            );
             let rendered = blaze_scope::blocks::module_text(
-                text, &nested, &mut |copy| copies.push(copy), scratch.alloc(),
+                text, &nested, &mut |copy| with alloc = alloc { copies.push(copy) }, alloc,
             );
             if rendered.as_str() == made.text {
-                Some(AVec::from_slice_in(&copies, self.names.alloc()))
+                Some(Buffer::from_slice_in(copies.as_slice(), self.names.alloc()))
             } else {
                 None
             }
@@ -324,7 +329,7 @@ pub fn verify_workspace_scopes<'a>(
     let mut modules = 0usize;
     let mut items = 0usize;
     let mut err_count = 0usize;
-    let mut report = AString::new_in(alloc);
+    let mut report = Text::new_in(alloc);
 
     const MAX_REPORTED: usize = 32;
 
@@ -353,7 +358,7 @@ pub fn verify_workspace_scopes<'a>(
     if err_count > 0 {
         if err_count > MAX_REPORTED {
             writeln!(report, "  ... and {} more scope error(s)", err_count - MAX_REPORTED)
-                .expect("formatting into AString cannot fail");
+                .expect("formatting into Text cannot fail");
         }
         return Err(BootstrapError::ScopeErrors(report));
     }
@@ -368,7 +373,7 @@ pub fn verify_workspace_scopes<'a>(
 }
 
 fn format_scope_error(
-    out: &mut AString<'_>,
+    out: &mut Text<'_>,
     c: &CrateNames<'_>,
     module: ItemKey,
     error: &ScopeError<&str, blaze_surface::Path<'_, &str>>,
@@ -387,9 +392,9 @@ fn format_scope_error(
         Some(Site::Call(call)) => c.tables.calls.get(&call).map(|src| src.loc),
         None => None,
     };
-    write!(out, "  {}: ", c.name).expect("formatting into AString cannot fail");
+    write!(out, "  {}: ", c.name).expect("formatting into Text cannot fail");
     match loc.and_then(|l| c.line_of(l)) {
-        Some((file, line)) => write!(out, "{}:{line}", file.shown).expect("formatting into AString cannot fail"),
+        Some((file, line)) => write!(out, "{}:{line}", file.shown).expect("formatting into Text cannot fail"),
         None => out.push_str(c.path_of(module).unwrap_or("<root>")),
     }
     match error {
@@ -427,10 +432,10 @@ fn format_scope_error(
             }
         }
     }
-    .expect("formatting into AString cannot fail");
+    .expect("formatting into Text cannot fail");
 }
 
-fn write_path(out: &mut AString<'_>, kind: PathKind, segments: &[&str]) {
+fn write_path(out: &mut Text<'_>, kind: PathKind, segments: &[&str]) {
     match kind {
         PathKind::Plain => {}
         PathKind::Crate => out.push_str("crate::"),

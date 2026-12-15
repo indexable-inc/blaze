@@ -36,7 +36,7 @@ use blaze_surface::{
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
 use blaze_surface::tool_attrs::TOOLS;
 
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
 
 use super::Variant;
 use super::attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
@@ -255,7 +255,7 @@ impl fmt::Display for Target<'_> {
 /// other atom is false.
 #[derive(Clone, Debug)]
 pub struct Cfg<'s, 'a> {
-    atoms: AVec<'a, (&'s str, Option<&'s str>)>,
+    atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>,
     cfg_version: bool,
 }
 
@@ -270,10 +270,30 @@ const WEAK_LANG_ITEMS: [&str; 3] = ["panic_impl", "eh_personality", "eh_catch_ty
 
 const CFG_DOMAIN: &str = "blaze-scope cfg 2";
 
+// CLI callers bring their own scratch vector. Lowering uses the same walk with
+// capability-backed storage, preserving the caller's stack prefix in both cases.
+pub(crate) trait AttrStack<'t>: core::ops::DerefMut<Target = [&'t str]> {
+    fn push_attr(&mut self, attr: &'t str);
+    fn pop_attr(&mut self) -> Option<&'t str>;
+    fn rewind(&mut self, base: usize);
+}
+
+impl<'t> AttrStack<'t> for AVec<'_, &'t str> {
+    fn push_attr(&mut self, attr: &'t str) { self.push(attr) }
+    fn pop_attr(&mut self) -> Option<&'t str> { self.pop() }
+    fn rewind(&mut self, base: usize) { self.truncate(base) }
+}
+
+impl<'t> AttrStack<'t> for GuardedVec<'_, &'t str> {
+    fn push_attr(&mut self, attr: &'t str) { self.push(attr) }
+    fn pop_attr(&mut self) -> Option<&'t str> { self.pop() }
+    fn rewind(&mut self, base: usize) { self.truncate(base) }
+}
+
 impl<'s, 'a> Cfg<'s, 'a> {
     /// The configuration of `target` with `features` on.
     pub fn of(target: &Target<'s>, features: &[&'s str], alloc: Alloc<'a>) -> Cfg<'s, 'a> {
-        let mut atoms: AVec<'a, (&'s str, Option<&'s str>)> = AVec::new_in(alloc);
+        let mut atoms: GuardedVec<'a, (&'s str, Option<&'s str>)> = GuardedVec::new_in(alloc);
         let family = target.family;
         atoms.push((family, None));
         atoms.push(("target_thread_local", None));
@@ -324,7 +344,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
     /// The configuration that sets `atoms` and nothing else: blaze-unit-graph's `Unit::cfg`,
     /// each atom borrowed (`feature = ".."` and `debug_assertions` among them).
     pub fn from_atoms(atoms: &[(&'s str, Option<&'s str>)], alloc: Alloc<'a>) -> Cfg<'s, 'a> {
-        Cfg::from_owned(AVec::from_slice_in(atoms, alloc))
+        Cfg::from_owned(GuardedVec::from_slice_in(atoms, alloc))
     }
 
     /// The atoms it sets, sorted, each once: what [`Cfg::from_atoms`] makes it again from.
@@ -345,7 +365,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
     }
 
     /// The one constructor: `atoms` sorted and each kept once.
-    fn from_owned(mut atoms: AVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
+    fn from_owned(mut atoms: GuardedVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
         atoms.sort_unstable();
         atoms.dedup();
         Cfg { atoms, cfg_version: false }
@@ -511,12 +531,16 @@ impl<'s, 'a> Cfg<'s, 'a> {
     /// Reads one attribute's content (`cfg(..)`, `path = ".."`, `derive(..)`, ...) into
     /// `attrs`, a true `cfg_attr`'s attributes in its place, in order.
     pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut AVec<'_, &'t str>) {
+        self.attr_with_stack(attrs, content, stack);
+    }
+
+    pub(crate) fn attr_with_stack<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut impl AttrStack<'t>) {
         let base = stack.len();
         let mut next = Some(content);
         loop {
             let content = match next.take() {
                 Some(it) => it,
-                None if stack.len() > base => stack.pop().expect("the stack is longer than its base"),
+                None if stack.len() > base => stack.pop_attr().expect("the stack is longer than its base"),
                 None => break,
             };
             let content = skip_attr_trivia(content);
@@ -532,20 +556,20 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     CfgEval::Val(true) => {}
                     CfgEval::Val(false) => {
                         attrs.cfg_ok = false;
-                        stack.truncate(base);
+                        stack.rewind(base);
                         break;
                     }
                     CfgEval::UnstableCfgVersion => {
                         attrs.cfg_ok = false;
                         attrs.cfg_unread += 1;
                         attrs.cfg_version_gated = true;
-                        stack.truncate(base);
+                        stack.rewind(base);
                         break;
                     }
                     CfgEval::Unread => {
                         attrs.cfg_ok = false;
                         attrs.cfg_unread += 1;
-                        stack.truncate(base);
+                        stack.rewind(base);
                         break;
                     }
                 },
@@ -570,7 +594,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         for part in parts {
                             let part = part.trim();
                             if !part.is_empty() {
-                                stack.push(part);
+                                stack.push_attr(part);
                             }
                         }
                         stack[start..].reverse();
@@ -961,9 +985,8 @@ fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usiz
     while let Some(&b) = bytes.get(end) {
         if b == b'"' {
             let after = end + 1;
-            if let Some(tok_end) = after.checked_add(hashes)
-                && bytes.get(after..tok_end).is_some_and(|s| s.iter().all(|&x| x == b'#'))
-            {
+            let tok_end = after.checked_add(hashes)?;
+            if bytes.get(after..tok_end).is_some_and(|s| s.iter().all(|&x| x == b'#')) {
                 return Some((end, tok_end));
             }
         }
@@ -1080,14 +1103,14 @@ pub struct Attrs<'t, 'a> {
     /// `version(..)` was used in `cfg` / `cfg_attr` without `#![feature(cfg_version)]`.
     pub cfg_version_gated: bool,
     pub path: Option<&'t str>,
-    pub derives: AVec<'a, &'t str>,
+    pub derives: GuardedVec<'a, &'t str>,
     pub macro_export: bool,
     pub local_inner: bool,
     pub macro_use: bool,
     /// Bare `#[macro_use]` (without an allowlist): imports every exported macro.
     pub macro_use_all: bool,
     /// Names listed in `#[macro_use(name1, name2)]` attributes on this item.
-    pub macro_use_names: AVec<'a, &'t str>,
+    pub macro_use_names: GuardedVec<'a, &'t str>,
     pub lang: Option<&'t str>,
     /// `lang = <macro call>`, read by [`read_call`] where the edition is known.
     pub lang_call: Option<AttrCall<'t>>,
@@ -1095,7 +1118,7 @@ pub struct Attrs<'t, 'a> {
     pub path_call: Option<AttrCall<'t>>,
     /// `link_name = <macro call>` and `export_name = <macro call>`, by the attribute's name:
     /// expanded at the item's place once the crate's names are solved (crate::attr_values).
-    pub values: AVec<'a, (&'static str, AttrCall<'t>)>,
+    pub values: GuardedVec<'a, (&'static str, AttrCall<'t>)>,
     pub builtin: bool,
     pub builtin_name: Option<&'t str>,
     /// What is inside `#[rustc_builtin_macro(Name, attributes(..))]`'s `attributes(..)`, as
@@ -1115,28 +1138,28 @@ pub struct Attrs<'t, 'a> {
     pub immovable: bool,
     /// `#![recursion_limit = "N"]`: `Ok(limit)` when valid, `Err(content)` when malformed.
     pub recursion_limit: Option<Result<u32, &'t str>>,
-    pub tools: AVec<'a, &'t str>,
+    pub tools: GuardedVec<'a, &'t str>,
     /// `#![feature(a, b)]`'s names, as written (a crate root's: the crate root record's
     /// `features`, which a gate of the crate's code reads).
-    pub features: AVec<'a, &'t str>,
+    pub features: GuardedVec<'a, &'t str>,
     /// Attribute names that are neither built in nor a tool's, in written order: a one-segment
     /// name is an attribute macro (the item's taker) or, after a derive, a derive's helper,
     /// which `Lower::helper_checks` sends to the cells (names-attr-4); a path is always an
     /// attribute macro (a helper is one segment).
-    pub others: AVec<'a, &'t str>,
+    pub others: GuardedVec<'a, &'t str>,
     /// For each of `others`, how many of `derives` were written before it: a derive written
     /// after an attribute macro that takes the item is refused (attr-bang-kind-2).
-    pub derives_before: AVec<'a, usize>,
+    pub derives_before: GuardedVec<'a, usize>,
     /// The attributes the cells answer ([`cells_answer`]), as written, in order: sent by
     /// `Lower::attr_checks` when the item is kept.
-    pub checks: AVec<'a, &'t str>,
+    pub checks: GuardedVec<'a, &'t str>,
     /// The outermost attribute macro, as written (`bstd::main`): the item is its input, and
     /// declares nothing until the call expands. `Cfg::attr` sets the first of `takers`;
     /// `Lower::attrs` sets it again knowing the crate's tools.
     pub attr_macro: Option<&'t str>,
     /// Every attribute that takes the item unless its first segment is a tool the crate root
     /// registers, outermost first (names-attr-3).
-    pub takers: AVec<'a, &'t str>,
+    pub takers: GuardedVec<'a, &'t str>,
     /// `#[proc_macro]`, `#[proc_macro_attribute]` or `#[proc_macro_derive(Name, attributes(..))]`
     /// on a function: the macro it exports (the last one written, as rustc refuses two).
     pub proc_macro: Option<ProcAttr<'t>>,
@@ -1211,16 +1234,16 @@ impl<'a> Attrs<'_, 'a> {
             cfg_unread: 0,
             cfg_version_gated: false,
             path: None,
-            derives: AVec::new_in(alloc),
+            derives: GuardedVec::new_in(alloc),
             macro_export: false,
             local_inner: false,
             macro_use: false,
             macro_use_all: false,
-            macro_use_names: AVec::new_in(alloc),
+            macro_use_names: GuardedVec::new_in(alloc),
             lang: None,
             lang_call: None,
             path_call: None,
-            values: AVec::new_in(alloc),
+            values: GuardedVec::new_in(alloc),
             builtin: false,
             builtin_name: None,
             builtin_helpers: "",
@@ -1233,13 +1256,13 @@ impl<'a> Attrs<'_, 'a> {
             provide: false,
             immovable: false,
             recursion_limit: None,
-            tools: AVec::new_in(alloc),
-            features: AVec::new_in(alloc),
-            others: AVec::new_in(alloc),
-            derives_before: AVec::new_in(alloc),
-            checks: AVec::new_in(alloc),
+            tools: GuardedVec::new_in(alloc),
+            features: GuardedVec::new_in(alloc),
+            others: GuardedVec::new_in(alloc),
+            derives_before: GuardedVec::new_in(alloc),
+            checks: GuardedVec::new_in(alloc),
             attr_macro: None,
-            takers: AVec::new_in(alloc),
+            takers: GuardedVec::new_in(alloc),
             proc_macro: None,
         }
     }
@@ -1431,11 +1454,11 @@ pub fn string_value(content: &str) -> Option<&str> {
     let bytes = content.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
-            && let Some(next_i) = skip_attr_token_or_comment(bytes, i)
-        {
-            i = next_i;
-            continue;
+        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+            if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
+                i = next_i;
+                continue;
+            }
         }
         if let Some((body_start, hashes)) = raw_str_open(bytes, i) {
             let (body_end, _) = raw_str_close(bytes, body_start, hashes)?;
@@ -1525,12 +1548,12 @@ pub fn unraw(name: &str) -> &str {
 /// What `item`'s attributes say under `cfg` (`text` is its file's or expansion's).
 pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item, text: &'t str, alloc: Alloc<'a>) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = AVec::new_in(alloc);
+    let mut stack = GuardedVec::new_in(alloc);
     for attr in outline.attrs(item) {
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        cfg.attr(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack);
+        cfg.attr_with_stack(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack);
         if !attrs.cfg_ok {
             break;
         }
@@ -1546,12 +1569,12 @@ pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item,
 /// not the crate's. A module file whose `#![cfg]` is false is not walked at all.
 pub fn file_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &'t str, alloc: Alloc<'a>) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = AVec::new_in(alloc);
+    let mut stack = GuardedVec::new_in(alloc);
     for attr in outline.file_attrs() {
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        cfg.attr(&mut attrs, strip_attr(attr.range.of(text)), &mut stack);
+        cfg.attr_with_stack(&mut attrs, strip_attr(attr.range.of(text)), &mut stack);
         if !attrs.cfg_ok {
             break;
         }
@@ -1564,7 +1587,7 @@ pub fn file_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &'t st
 /// attributes so `#![cfg(version("..."))]` written before `#![feature(cfg_version)]` still sees
 /// the feature gate (matching rustc's crate-feature collection before cfg stripping).
 pub fn file_enables_feature(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &str, feature: &str, alloc: Alloc<'_>) -> bool {
-    let mut stack: AVec<'_, &str> = AVec::new_in(alloc);
+    let mut stack: GuardedVec<'_, &str> = GuardedVec::new_in(alloc);
     for attr in outline.file_attrs() {
         if attr.kind == AttrKind::Doc {
             continue;
@@ -1698,10 +1721,10 @@ impl<'t> Iterator for PLex<'t> {
     }
 }
 
-fn path_tokens<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<AVec<'a, PTok<'t>>> {
-    let mut out = AVec::new_in(alloc);
+fn path_tokens<'t, 'a>(text: &'t str) -> Option<Guarded<'a, Vec<PTok<'t>>>> using alloc: Alloc<'a> {
+    let mut out = guard(Vec::new(), alloc);
     for tok in (PLex { text, at: 0 }) {
-        out.push(tok.ok()?);
+        out.0.push(tok.ok()?);
     }
     Some(out)
 }
@@ -1756,14 +1779,12 @@ pub fn to_fn_macro_path_head(
     krate: CrateItemKey,
 ) -> (PathKind, usize) {
     let (kind, taken) = to_path_head(abs, segments, first_mark, krate);
-    if !abs
-        && segments.len() == 1
-        && kind == PathKind::Plain
-        && let Some(m) = first_mark
-        && m.local_inner
-        && m.transparency != blaze_expand::Transparency::Transparent
-    {
-        return (PathKind::DollarCrate(m.site.krate), 0);
+    if !abs && segments.len() == 1 && kind == PathKind::Plain {
+        if let Some(m) = first_mark {
+            if m.local_inner && m.transparency != blaze_expand::Transparency::Transparent {
+                return (PathKind::DollarCrate(m.site.krate), 0);
+            }
+        }
     }
     (kind, taken)
 }
@@ -1808,7 +1829,7 @@ fn parse_path_marked_with<'t, 'a>(
 ) -> Option<Path<'a, &'t str>> {
     let mut tokens = (PLex { text, at: 0 }).peekable();
     let mut abs = false;
-    let mut segments = AVec::new_in(scratch);
+    let mut segments = GuardedVec::new_in(scratch);
     if tokens.peek() == Some(&Ok(PTok::Colons)) {
         abs = true;
         tokens.next();
@@ -1847,10 +1868,11 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<AVec<'a, Us
         base: usize,
         abs: bool,
     }
-    let t = path_tokens(text, alloc)?;
+    let tokens = with alloc = alloc { path_tokens(text) }?;
+    let t = tokens.0.as_slice();
     let mut out = AVec::new_in(alloc);
-    let mut segments: AVec<'a, &'t str> = AVec::new_in(alloc);
-    let mut groups: AVec<'a, Group> = AVec::new_in(alloc);
+    let mut segments: GuardedVec<'a, &'t str> = GuardedVec::new_in(alloc);
+    let mut groups: GuardedVec<'a, Group> = GuardedVec::new_in(alloc);
     let mut at = 0;
     'tree: loop {
         // One tree starts at `at`, under the innermost group (or at the top).
@@ -1990,7 +2012,7 @@ pub struct Module<'t, 'a> {
     /// Its outer `#[macro_use]` or inner `#![macro_use]` (for an out-of-line module file).
     pub macro_use: bool,
     /// `krate::a::b`.
-    pub path: AString<'a>,
+    pub path: GuardedString<'a>,
 }
 
 /// What the walk could not follow.
@@ -2038,7 +2060,7 @@ pub struct Tree<'t, 'a> {
     pub notes: AVec<'a, WalkNote<'t, 'a>>,
     /// Files a `mod x;` may be that the crate does not have: a caller that reads them and walks
     /// again finds the modules they are.
-    pub missing: AVec<'a, AString<'a>>,
+    pub missing: GuardedVec<'a, AString<'a>>,
 }
 
 impl Walked for Tree<'_, '_> {
@@ -2076,7 +2098,7 @@ pub fn walk_rows<'t, 'a: 't>(
     text: &'t str,
     item: Option<ItemIndex>,
     edition: Edition,
-    out: &mut AVec<'a, WalkRow<'t>>,
+    out: &mut GuardedVec<'a, WalkRow<'t>>,
     bump: Bump<'a>,
 ) -> Option<(bool, bool, bool)> {
     let alloc = bump.alloc();
@@ -2168,10 +2190,6 @@ pub(crate) fn joined<'a>(dir: &str, parts: &[&str], alloc: Alloc<'a>) -> AString
     out
 }
 
-fn copied<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
-    AString::from_str_in(text, alloc)
-}
-
 /// The module tree of the crate `krate` (named `name`) whose root file is `root`, in the
 /// directory `root_dir`: each `mod` item that is on under `cfg`, inline or in its file.
 pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
@@ -2189,7 +2207,7 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
         modules: AVec::new_in(alloc),
         by_key: HashMap::new_in(alloc),
         notes: AVec::new_in(alloc),
-        missing: AVec::new_in(alloc),
+        missing: GuardedVec::new_in(alloc),
     };
     let root_attrs = file_attrs(cfg, files.outline(root), files.text(root), alloc);
     if root_attrs.cfg_version_gated {
@@ -2206,7 +2224,7 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
         path_dir: root_dir,
         no_implicit_prelude: root_attrs.no_implicit_prelude,
         macro_use: root_attrs.macro_use,
-        path: copied(name, alloc),
+        path: GuardedString::from_str_in(name, alloc),
     });
     // A false crate-level `#![cfg]` removes "all of the following crate contents" (the
     // Reference, cfg.attr.crate-level-attrs; [`file_attrs`]): the root is the one module,
@@ -2216,7 +2234,6 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
     while at < tree.modules.len() {
         let m = &tree.modules[at];
         let (file, item, key) = (m.file, m.item, m.key);
-        let (dir, path_dir, mpath) = (m.dir.clone_in(alloc), m.path_dir.clone_in(alloc), m.path.clone_in(alloc));
         let o = files.outline(file);
         let text = files.text(file);
         for (idx, child) in o.children(item) {
@@ -2244,7 +2261,11 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 break;
             }
             let ckey = key_of(krate, key, "mod", name, 0);
-            let mut cpath = mpath.clone_in(alloc);
+            // Reborrow for this child only. Inserting a module can move its parent.
+            let parent = &tree.modules[at];
+            let (dir, path_dir) = (&parent.dir, &parent.path_dir);
+            let mut cpath = GuardedString::with_capacity_in(parent.path.len() + 2 + name.len(), alloc);
+            cpath.push_str(parent.path.as_str());
             cpath.push_str("::");
             cpath.push_str(name);
             if inline {
@@ -2253,8 +2274,8 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 // folder, without the file's module name); without one, the directory is the
                 // module's own (`dir`) plus its name.
                 let d = match attrs.path {
-                    Some(p) => joined(&path_dir, &[p], alloc),
-                    None => joined(&dir, &[name], alloc),
+                    Some(p) => joined(path_dir, &[p], alloc),
+                    None => joined(dir, &[name], alloc),
                 };
                 tree.modules.push(Module {
                     key: ckey,
@@ -2271,22 +2292,22 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 continue;
             }
             let (target, cdir, cpdir) = if let Some(p) = attrs.path {
-                let target = joined(&path_dir, &[p], alloc);
+                let target = joined(path_dir, &[p], alloc);
                 let mut parent = target.clone_in(alloc);
                 pop_dir(&mut parent);
                 (target, parent.clone_in(alloc), parent)
             } else {
-                let mut bl_name = AString::new_in(alloc);
+                let mut bl_name = GuardedString::with_capacity_in(name.len() + 3, alloc);
                 bl_name.push_str(name);
                 bl_name.push_str(".bl");
-                let mut rs_name = AString::new_in(alloc);
+                let mut rs_name = GuardedString::with_capacity_in(name.len() + 3, alloc);
                 rs_name.push_str(name);
                 rs_name.push_str(".rs");
-                let a_bl = joined(&dir, &[&bl_name], alloc);
-                let a_rs = joined(&dir, &[&rs_name], alloc);
-                let b_bl = joined(&dir, &[name, "mod.bl"], alloc);
-                let b_rs = joined(&dir, &[name, "mod.rs"], alloc);
-                let sub = joined(&dir, &[name], alloc);
+                let a_bl = joined(dir, &[&bl_name], alloc);
+                let a_rs = joined(dir, &[&rs_name], alloc);
+                let b_bl = joined(dir, &[name, "mod.bl"], alloc);
+                let b_rs = joined(dir, &[name, "mod.rs"], alloc);
+                let sub = joined(dir, &[name], alloc);
                 let has_a_bl = files.find(&a_bl).is_some();
                 let has_a_rs = files.find(&a_rs).is_some();
                 let has_b_bl = files.find(&b_bl).is_some();
@@ -2793,7 +2814,7 @@ pub struct Member<'t> {
 #[derive(Clone, Debug)]
 pub struct PreludeImport<'t, 'a> {
     pub abs: bool,
-    pub segments: AVec<'a, &'t str>,
+    pub segments: GuardedVec<'a, &'t str>,
     pub loc: Loc,
 }
 
@@ -2861,39 +2882,39 @@ pub struct LowerNote<'t> {
 #[derive(Debug)]
 pub struct MacroUseImport<'t, 'a> {
     pub name: &'t str,
-    pub only: Option<AVec<'a, &'t str>>,
+    pub only: Option<GuardedVec<'a, &'t str>>,
 }
 
 /// One fragment lowered: a module's own text, or one call's expansion.
 #[derive(Debug)]
 pub struct Lowered<'t, 'a, 's> {
     pub decls: DeclsBuilder<'a, &'t str>,
-    pub macros: AVec<'s, (ItemKey, MacroSrc<'t>)>,
-    pub calls: AVec<'s, (ItemKey, CallSrc<'t>)>,
-    pub enums: AVec<'s, (ItemKey, AVec<'a, Variant<&'t str>>)>,
-    pub impls: AVec<'s, ImplSrc<'t>>,
-    pub langs: AVec<'s, LangSrc<'t>>,
+    pub macros: GuardedVec<'s, (ItemKey, MacroSrc<'t>)>,
+    pub calls: GuardedVec<'s, (ItemKey, CallSrc<'t>)>,
+    pub enums: GuardedVec<'s, (ItemKey, AVec<'a, Variant<&'t str>>)>,
+    pub impls: GuardedVec<'s, ImplSrc<'t>>,
+    pub langs: GuardedVec<'s, LangSrc<'t>>,
     /// Where each of `decls.uses` is written, by index.
     pub use_locs: AVec<'a, Loc>,
     pub prelude: Option<PreludeImport<'t, 'a>>,
     /// The crates of `#[macro_use] extern crate x;` items, by the name written and optional allowlist.
-    pub macro_use: AVec<'a, MacroUseImport<'t, 'a>>,
+    pub macro_use: GuardedVec<'a, MacroUseImport<'t, 'a>>,
     /// Each item's text (an impl's too).
-    pub texts: AVec<'s, ItemText<'t>>,
+    pub texts: GuardedVec<'s, ItemText<'t>>,
     /// The items and members whose body may write an impl in a block ([`BodySrc`]).
-    pub bodies: AVec<'s, BodySrc<'t>>,
+    pub bodies: GuardedVec<'s, BodySrc<'t>>,
     /// The `mod` items of a module a macro wrote (or of one inside it): modules the walk did
     /// not see, for the driver to make.
-    pub mods_made: AVec<'s, ModMade<'t>>,
+    pub mods_made: GuardedVec<'s, ModMade<'t>>,
     /// Each trait's and impl's members on under the cfg, in declaration order, by its key.
-    pub members: AVec<'s, (ItemKey, AVec<'a, Member<'t>>)>,
+    pub members: GuardedVec<'s, (ItemKey, AVec<'a, Member<'t>>)>,
     /// The tuple and unit structs: each is its own constructor's key.
-    pub ctors: AVec<'s, ItemKey>,
-    pub notes: AVec<'s, LowerNote<'t>>,
+    pub ctors: GuardedVec<'s, ItemKey>,
+    pub notes: GuardedVec<'s, LowerNote<'t>>,
     /// The `link_name`/`export_name` values written as macro calls, each at its item's place.
-    pub values: AVec<'s, crate::attr_values::ValueSite<'t>>,
+    pub values: GuardedVec<'s, crate::attr_values::ValueSite<'t>>,
     /// Root-level `#[proc_macro*]` functions lowered in this fragment (when `LowerCx::harness` is true).
-    pub proc_harness: AVec<'s, ProcHarnessEntry<'t>>,
+    pub proc_harness: GuardedVec<'s, ProcHarnessEntry<'t>>,
 }
 
 impl Lowered<'_, '_, '_> {
@@ -3089,28 +3110,28 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         alloc,
         scratch,
         bump,
-        stack: AVec::new_in(scratch),
+        stack: GuardedVec::new_in(scratch),
         seen: guard(Map::new(), scratch),
         checked: guard(Set::new(), scratch),
         checks_sent: 0,
         out: Lowered {
             decls: DeclsBuilder::new_in(alloc),
-            macros: AVec::new_in(out_alloc),
-            calls: AVec::new_in(out_alloc),
-            enums: AVec::new_in(out_alloc),
-            impls: AVec::new_in(out_alloc),
-            langs: AVec::new_in(out_alloc),
+            macros: GuardedVec::new_in(out_alloc),
+            calls: GuardedVec::new_in(out_alloc),
+            enums: GuardedVec::new_in(out_alloc),
+            impls: GuardedVec::new_in(out_alloc),
+            langs: GuardedVec::new_in(out_alloc),
             use_locs: AVec::new_in(alloc),
             prelude: None,
-            macro_use: AVec::new_in(alloc),
-            texts: AVec::new_in(out_alloc),
-            bodies: AVec::new_in(out_alloc),
-            mods_made: AVec::new_in(out_alloc),
-            members: AVec::new_in(out_alloc),
-            ctors: AVec::new_in(out_alloc),
-            notes: AVec::new_in(out_alloc),
-            values: AVec::new_in(out_alloc),
-            proc_harness: AVec::new_in(out_alloc),
+            macro_use: GuardedVec::new_in(alloc),
+            texts: GuardedVec::new_in(out_alloc),
+            bodies: GuardedVec::new_in(out_alloc),
+            mods_made: GuardedVec::new_in(out_alloc),
+            members: GuardedVec::new_in(out_alloc),
+            ctors: GuardedVec::new_in(out_alloc),
+            notes: GuardedVec::new_in(out_alloc),
+            values: GuardedVec::new_in(out_alloc),
+            proc_harness: GuardedVec::new_in(out_alloc),
         },
     };
     // The entries left to lower, each a run of siblings (`at..end`): an extern block's items
@@ -3201,7 +3222,7 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     scratch: Alloc<'s>,
     bump: Bump<'a>,
     /// `cfg_attr`'s attributes not yet read, for [`Cfg::attr`].
-    stack: AVec<'s, &'t str>,
+    stack: GuardedVec<'s, &'t str>,
     /// How many entries of each owner, kind and name this fragment has keyed: [`Lower::key`].
     seen: Guarded<'s, Map<(ItemKey, &'t str, &'t str), u32>>,
     /// The attribute checks sent, by path and textual span: [`Lower::attr_checks`].
@@ -3281,7 +3302,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             if attr.kind == AttrKind::Doc {
                 continue;
             }
-            self.cfg.attr(&mut attrs, strip_attr(item.text(self.text, attr.range)), &mut self.stack);
+            self.cfg.attr_with_stack(&mut attrs, strip_attr(item.text(self.text, attr.range)), &mut self.stack);
             if !attrs.cfg_ok {
                 break;
             }
@@ -3494,9 +3515,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // stopped every check that links core (front2 index.rs `LangTwice`) once those bodies'
         // blocks were written as modules.
         let foreign = item.parent.is_some_and(|p| matches!(self.outline.item(p).detail, ItemDetail::ExternBlock { .. }));
-        if let Some(lang) = attrs.lang
-            && !(foreign && WEAK_LANG_ITEMS.contains(&lang))
-        {
+        let declared_lang = attrs.lang.filter(|lang| !(foreign && WEAK_LANG_ITEMS.contains(lang)));
+        if let Some(lang) = declared_lang {
             let loc = self.loc(at);
             self.out.langs.push(LangSrc { name: lang, key, loc });
         } else if attrs.drop_with && matches!(item.detail, ItemDetail::Trait { .. }) {
@@ -3521,18 +3541,15 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     // The harness's list (D175): read from the text in both `ProcDecls` modes
                     // (both directly in `lib.rs` and from root-level macro expansions), as rustc's
                     // collector reads the root's `#[proc_macro*]` fns after expansion.
-                    if self.harness
-                        && item.parent.is_none()
-                        && matches!(item.detail, ItemDetail::Fn { .. })
-                        && let Some(proc) = attrs.proc_macro
-                        && let Some(written) = item.name.map(|r| item.text(text, r))
-                    {
-                        self.out.proc_harness.push(ProcHarnessEntry {
-                            kind: proc.kind,
-                            macro_name: proc.derive.unwrap_or(name),
-                            helpers: proc.helpers,
-                            fn_name: written,
-                        });
+                    if self.harness && item.parent.is_none() && matches!(item.detail, ItemDetail::Fn { .. }) {
+                        if let (Some(proc), Some(range)) = (attrs.proc_macro, item.name) {
+                            self.out.proc_harness.push(ProcHarnessEntry {
+                                kind: proc.kind,
+                                macro_name: proc.derive.unwrap_or(name),
+                                helpers: proc.helpers,
+                                fn_name: item.text(text, range),
+                            });
+                        }
                     }
                     self.declare(name, Namespace::Values, key, DefKind::Other, vis);
                 }
@@ -3639,7 +3656,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     match leaves.as_slice() {
                         [UseLeaf { abs, segments, form: UseForm::Glob }] => {
                             let loc = self.loc(at);
-                            self.out.prelude = Some(PreludeImport { abs: *abs, segments: segments.clone_in(self.alloc), loc });
+                            self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
                         }
                         _ => self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text),
                     }
@@ -3679,7 +3696,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                         MacroUse::All => self.out.macro_use.push(MacroUseImport { name: written, only: None }),
                         MacroUse::Only(names) => self.out.macro_use.push(MacroUseImport {
                             name: written,
-                            only: Some(AVec::from_slice_in(names, self.alloc)),
+                            only: Some(GuardedVec::from_slice_in(names, self.alloc)),
                         }),
                     }
                 }
@@ -3978,9 +3995,9 @@ pub fn first_line(text: &str) -> &str {
 #[derive(Clone, Debug)]
 pub struct RootPlan<'t, 'a> {
     /// Sorted by name.
-    pub extern_prelude: AVec<'a, (&'t str, ItemKey)>,
+    pub extern_prelude: GuardedVec<'a, (&'t str, ItemKey)>,
     /// Sorted by name.
-    pub deps: AVec<'a, Dep<&'t str>>,
+    pub deps: GuardedVec<'a, Dep<&'t str>>,
     /// The injected `#[macro_use] extern crate`'s root.
     pub macro_use: Option<ItemKey>,
     /// The standard prelude module, found; `Err` says why not.
@@ -4016,9 +4033,9 @@ pub struct RootInput<'r, 't, 'a> {
 #[derive(Clone, Debug)]
 pub enum RootNote<'t, 'a> {
     /// `#[prelude_import]` of a path that is not a path of modules from the root.
-    PreludeNotModules { at: Loc, segments: AVec<'a, &'t str> },
+    PreludeNotModules { at: Loc, segments: GuardedVec<'a, &'t str> },
     /// `#[prelude_import]` of `::path`: another crate's.
-    PreludeOfAnotherCrate { at: Loc, segments: AVec<'a, &'t str> },
+    PreludeOfAnotherCrate { at: Loc, segments: GuardedVec<'a, &'t str> },
     /// The graph names a standard prelude its crate does not have.
     StdPreludeNotFound { why: &'t str },
     /// No core or std crate in the graph.
@@ -4049,7 +4066,7 @@ impl fmt::Display for RootNote<'_, '_> {
 pub fn crate_root<'t, 'a>(
     input: &RootInput<'_, 't, '_>,
     plan: &RootPlan<'t, '_>,
-    notes: &mut AVec<'_, RootNote<'t, 'a>>,
+    notes: &mut GuardedVec<'_, RootNote<'t, 'a>>,
     alloc: Alloc<'a>,
 ) -> CrateRootBuilder<'a, &'t str> {
     let attrs = input.attrs;
@@ -4075,12 +4092,12 @@ pub fn crate_root<'t, 'a>(
             if found {
                 Some(tree.modules[at].key)
             } else {
-                notes.push(RootNote::PreludeNotModules { at: *loc, segments: AVec::from_slice_in(segments, alloc) });
+                notes.push(RootNote::PreludeNotModules { at: *loc, segments: GuardedVec::from_slice_in(segments, alloc) });
                 None
             }
         }
         Some(PreludeImport { abs: true, segments, loc }) => {
-            notes.push(RootNote::PreludeOfAnotherCrate { at: *loc, segments: AVec::from_slice_in(segments, alloc) });
+            notes.push(RootNote::PreludeOfAnotherCrate { at: *loc, segments: GuardedVec::from_slice_in(segments, alloc) });
             None
         }
         None => match plan.prelude {
@@ -4119,9 +4136,8 @@ pub fn crate_root<'t, 'a>(
     // The extern prelude: the root's non-macro `extern crate` items shadow the graph's
     // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
     // declarations win over later ones (including the injected `std`/`core` item appended last
-    // in 2015). Put root `extern crate` bindings ahead of `plan.extern_prelude` and sort stably
-    // by name only so `dedup_by_key` never depends on `ItemKey` order.
-    let mut externs: AVec<'a, (&'t str, ItemKey)> = AVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
+    // in 2015). Carry insertion order so an in-place sort needs no global scratch allocation.
+    let mut externs = GuardedVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
     for e in input.extern_crates {
         let target = match e.target {
             ExternTarget::SelfCrate => Some(root),
@@ -4133,7 +4149,7 @@ pub fn crate_root<'t, 'a>(
             _ => None,
         };
         match (target, bound) {
-            (Some(target), Some(name)) => externs.push((name, target)),
+            (Some(target), Some(name)) => externs.push((name, externs.len(), target)),
             (None, _) => {
                 if let ExternTarget::Dep(name) = e.target {
                     notes.push(RootNote::ExternCrateNotInGraph { name });
@@ -4142,10 +4158,12 @@ pub fn crate_root<'t, 'a>(
             _ => {}
         }
     }
-    externs.extend_from_slice(&plan.extern_prelude);
-    externs.sort_by(|a, b| a.0.cmp(b.0));
+    for &(name, target) in &plan.extern_prelude {
+        externs.push((name, externs.len(), target));
+    }
+    externs.sort_unstable_by_key(|&(name, order, _)| (name, order));
     externs.dedup_by_key(|it| it.0);
-    cr.extern_prelude.extend_from_slice(&externs);
+    cr.extern_prelude.extend(externs.iter().map(|&(name, _, target)| (name, target)));
     cr.deps.extend_from_slice(&plan.deps);
     // The `#[macro_use]` prelude: the injected crate's, then the root's `#[macro_use] extern
     // crate` items in order.
@@ -4185,8 +4203,8 @@ pub fn crate_root<'t, 'a>(
 /// The crate's tool namespaces: `TOOLS` (`blaze` among them) and the root's
 /// `#![register_tool(..)]`s (`root` is the root file's attributes), sorted, each once. What every
 /// module's lowering reads ([`LowerCx::tools`]) and the root record holds (the cells' tools).
-pub fn crate_tools<'t, 'a>(root: &Attrs<'t, '_>, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
-    let mut tools: AVec<'a, &'t str> = AVec::from_slice_in(&TOOLS, alloc);
+pub fn crate_tools<'t, 'a>(root: &Attrs<'t, '_>, alloc: Alloc<'a>) -> GuardedVec<'a, &'t str> {
+    let mut tools: GuardedVec<'a, &'t str> = GuardedVec::from_slice_in(&TOOLS, alloc);
     tools.extend_from_slice(&root.tools);
     tools.sort_unstable();
     tools.dedup();

@@ -15,11 +15,11 @@ use blaze_lir::{
     func::{BlockKind, Conv, RefKind, SlotKind},
     verify,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_tier::{
     Arch, Emitted, Machine, Names, Os, Outside, RoutinePlaces, Tier,
-    record::{encode, place, read, seal},
+    record::{encoded, place, read, seal},
 };
 
 use super::Optimizer;
@@ -462,8 +462,7 @@ fn x64_compare_keeps_native_bitmask_and_passes_scalar_mask_parameters() {
 /// Places an `Emitted` record into executable memory on this Apple Silicon host.
 fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     let sealed = seal(emitted).expect("emitted record must seal cleanly");
-    let mut bytes: AVec<'static, u8> = AVec::new_in(test_alloc());
-    encode(&sealed, &mut bytes);
+    let bytes = encoded(&sealed, test_alloc());
     let view = read(&bytes).expect("encoded record must read back");
     let code_bytes = view.code().len();
     let relro_len = view.relro().len();
@@ -1311,8 +1310,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     assert!(has_got && has_relro && has_call, "expected GOT, Relro, and Call relocs in Emitted");
     blaze_tier::record::declare(&mut emitted_copy, &blaze_tier::record::BasicDeclares).unwrap();
     let sealed_rec = blaze_tier::record::seal(emitted_copy).expect("Optimizer bzcode10 must seal without error");
-    let mut rec_bytes: AVec<'static, u8> = AVec::new_in(test_alloc());
-    blaze_tier::record::encode(&sealed_rec, &mut rec_bytes);
+    let rec_bytes = encoded(&sealed_rec, test_alloc());
     let rec_view = blaze_tier::record::read(&rec_bytes).expect("encoded bzcode10 must read back");
     rec_view.unwind().expect("Optimizer bzcode10 unwind info must validate cleanly");
 
@@ -1385,8 +1383,7 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     }
     let emitted_c = Optimizer::standalone().emit(v, &ExtCNames, MAC_ARM64, Alloc::global()).unwrap();
     let sealed_c = seal(emitted_c).expect("emitted bzcode08 record must seal cleanly");
-    let mut bytes_c: AVec<'static, u8> = AVec::new_in(test_alloc());
-    encode(&sealed_c, &mut bytes_c);
+    let bytes_c = encoded(&sealed_c, test_alloc());
     let view_c = read(&bytes_c).expect("encoded bzcode08 must read back");
     let mut done_c: Result<(), PlaceError> = Ok(());
     let align_c = (1usize << view_c.relro_align()).max(8);
@@ -1420,7 +1417,7 @@ pub(super) mod std_readiness_tests {
     use super::*;
     use blaze_code::record::{PositionField, PositionPart};
     use blaze_code::unwind::Action;
-    use blaze_tier::record::{BasicDeclares, declare, encode, read, seal};
+    use blaze_tier::record::{BasicDeclares, declare, encoded, read, seal};
     use blaze_lir::builder::{DataPosition, DataReloc, Facts};
     use blaze_lir::func::ParamKind;
 
@@ -1583,8 +1580,7 @@ pub(super) mod std_readiness_tests {
         }
         blaze_tier::record::declare(&mut emitted, &BoundDeclares).expect("declare");
         let sealed = seal(emitted).expect("seal");
-        let mut bytes: AVec<'static, u8> = AVec::new_in(test_alloc());
-        encode(&sealed, &mut bytes);
+        let bytes = encoded(&sealed, test_alloc());
         let view = read(&bytes).expect("read");
         let code_bytes = view.code().len();
         let relro_len = view.relro().len();
@@ -1867,8 +1863,7 @@ pub(super) mod std_readiness_tests {
         assert_eq!(rec.position_slots[0].site, 42);
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = seal(rec).expect("Optimizer bzcode10 with words+positions+TLS must seal cleanly");
-        let mut enc_bytes: AVec<'static, u8> = AVec::new_in(alloc);
-        encode(&sealed, &mut enc_bytes);
+        let enc_bytes = encoded(&sealed, alloc);
         let view = read(&enc_bytes).expect("encoded bzcode10 must read back");
         assert_eq!(view.words(), 1);
         assert_eq!(view.position_slots(), 1);
@@ -1928,8 +1923,7 @@ pub(super) mod std_readiness_tests {
         .expect("Optimizer must emit Invoke/Resume/Cleanup cleanly");
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = seal(rec).expect("Optimizer unwind bzcode10 must seal cleanly");
-        let mut bytes: AVec<'static, u8> = AVec::new_in(alloc);
-        encode(&sealed, &mut bytes);
+        let bytes = encoded(&sealed, alloc);
         let view = read(&bytes).expect("read back");
         assert_eq!(view.name(Symbol::of_name("_Unwind_Resume")), Some("_Unwind_Resume"));
         let rows = view.unwind().expect("Optimizer unwind rows must be well formed");
@@ -1981,8 +1975,7 @@ pub(super) mod std_readiness_tests {
         declare(&mut emitted, &BasicDeclares).expect("declare x64");
         let sealed = seal(emitted).expect("seal x64 bzcode10");
         assert!(sealed.is_x86_64(), "sealed x64 bzcode10 must set FLAG_X86_64");
-        let mut bytes: AVec<'static, u8> = AVec::new_in(alloc);
-        encode(&sealed, &mut bytes);
+        let bytes = encoded(&sealed, alloc);
         let view = read(&bytes).expect("read x64 bzcode10");
         assert!(view.is_x86_64());
         assert!(view.unwind().is_ok(), "x64 unwind table must validate");

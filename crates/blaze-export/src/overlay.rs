@@ -16,7 +16,7 @@ use blaze_code::a64::up;
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, LinearGuard, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 use blaze_tier::record::{FormError, RecordView, RelocKind, read as read_record};
 
 use crate::error::ExportError;
@@ -361,9 +361,7 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
         let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
         for _ in 0..entry_count {
             let symbol = Symbol(r.fixed::<32>()?);
-            if let Some(prev) = prev_sym
-                && symbol <= prev
-            {
+            if prev_sym.is_some_and(|prev| symbol <= prev) {
                 return Err(OverlayCodecError::UnsortedOrDuplicate { symbol });
             }
             prev_sym = Some(symbol);
@@ -417,8 +415,8 @@ pub fn encode_overlay<'a>(
     entries: &[OverlayEntryIn<'_>],
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, OverlayCodecError> {
-    let mut sorted = Vec::with_capacity_in(entries.len(), alloc);
-    sorted.extend_from_slice(entries);
+    let rows = with alloc = alloc { CapVec::from_slice(entries) };
+    let mut sorted = LinearGuard::new(rows, move |v| v.drop_with(alloc));
     sorted.sort_unstable_by_key(|e| e.symbol);
     if let Some(pair) = sorted.windows(2).find(|p| p[0].symbol == p[1].symbol) {
         return Err(OverlayCodecError::UnsortedOrDuplicate { symbol: pair[0].symbol });
@@ -443,7 +441,7 @@ pub fn encode_overlay<'a>(
             .ok_or(OverlayCodecError::TooLarge { what: "overlay byte length" })?;
     }
 
-    let mut out: AVec<'a, u8> = Vec::with_capacity_in(total, alloc);
+    let mut out = AVec::with_capacity_in(total, alloc);
     let platform_tag: u32 = match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
@@ -738,13 +736,22 @@ pub fn plan_overlay_application<'a>(
     overlay_exec_base: u64,
     alloc: Alloc<'a>,
 ) -> Result<OverlayPlan<'a>, OverlayApplyError> {
+    with alloc = alloc { plan_overlay(manifest, slots, image_base_addr, overlay_exec_base) }
+}
+
+fn plan_overlay<'a>(
+    manifest: &OverlayManifest<'_, '_>,
+    slots: &SlotTable<'_>,
+    image_base_addr: u64,
+    overlay_exec_base: u64,
+) -> Result<OverlayPlan<'a>, OverlayApplyError> using alloc: Alloc<'a> {
     let measure = measure_overlay_slab(manifest, slots)?;
     let x86 = manifest.platform.is_x86_64();
     let entries = manifest.entries();
     let view = slots.view();
 
     // Pass 1: assign deterministic offsets for each overlay entry inside the slab.
-    let mut entry_offsets = Vec::with_capacity_in(entries.len(), alloc);
+    let mut entry_offsets = LinearGuard::new(CapVec::with_capacity(entries.len()), move |v| v.drop_with(alloc));
     let mut cursor: u64 = 0;
     for entry in entries {
         let align = u64::from(entry.code_align).max(16);
@@ -763,7 +770,7 @@ pub fn plan_overlay_application<'a>(
     };
 
     // Pass 2: collect unique branch targets needing 64-bit veneers when out of direct branch reach.
-    let mut veneer_targets: AVec<'a, (u64, Symbol)> = Vec::new_in(alloc);
+    let mut veneer_targets = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     for (idx, entry) in entries.iter().enumerate() {
         let fn_addr = overlay_exec_base.wrapping_add(entry_offsets[idx]);
         for k in 0..entry.record.relocs() {
@@ -808,15 +815,8 @@ pub fn plan_overlay_application<'a>(
         }
     }
     veneer_targets.sort_unstable_by_key(|&(addr, _)| addr);
-    // Deduplicate veneer targets by runtime address.
-    let mut unique_targets: AVec<'a, (u64, Symbol)> = Vec::with_capacity_in(veneer_targets.len(), alloc);
-    for &(addr, sym) in veneer_targets.iter() {
-        if unique_targets.last().is_none_or(|&(prev, _)| prev != addr) {
-            unique_targets.push((addr, sym));
-        }
-    }
-
-    let veneer_count = unique_targets.len();
+    crate::layout::dedup_by(&mut veneer_targets, |a, b| a.0 == b.0);
+    let veneer_count = veneer_targets.len();
     let total_slab_u64 = code_end
         .checked_add(usize_to_u64(veneer_count).saturating_mul(OVERLAY_VENEER_LEN))
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay slab total" })?;
@@ -824,8 +824,8 @@ pub fn plan_overlay_application<'a>(
         .map_err(|cause| OverlayApplyError::Integer { what: "overlay slab total", cause })?;
     debug_assert!(total_slab_len <= measure.slab_len);
 
-    let mut placed_veneers: AVec<'a, PlacedVeneer> = Vec::with_capacity_in(veneer_count, alloc);
-    for (i, &(target_addr, symbol)) in unique_targets.iter().enumerate() {
+    let mut placed_veneers = LinearGuard::new(CapVec::with_capacity(veneer_count), move |v| v.drop_with(alloc));
+    for (i, &(target_addr, symbol)) in veneer_targets.iter().enumerate() {
         let off = code_end + usize_to_u64(i) * OVERLAY_VENEER_LEN;
         placed_veneers.push(PlacedVeneer {
             at: overlay_exec_base.wrapping_add(off),
@@ -833,12 +833,11 @@ pub fn plan_overlay_application<'a>(
             symbol,
         });
     }
-    placed_veneers.sort_unstable_by_key(|v| (v.target_addr, v.at));
+    // The unique input targets were already sorted by runtime address.
+    drop(veneer_targets);
 
     let mut buffers = OverlayPlanBuffers::guarded(total_slab_len, entries.len(), alloc);
-    with alloc = alloc {
-        buffers.0.code_bytes.resize(total_slab_len, 0);
-    }
+    buffers.0.code_bytes.resize(total_slab_len, 0);
     fill_traps(buffers.0.code_bytes.as_mut_slice(), x86);
 
     // Pass 3: emit and relocate every overlay function body.
@@ -883,16 +882,14 @@ pub fn plan_overlay_application<'a>(
         let slot = slots
             .slot_of(entry.symbol)
             .ok_or(OverlayApplyError::SymbolNotInBaseline { symbol: entry.symbol })?;
-        with alloc = alloc {
-            buffers.0.got_swaps.push(GotSwap {
-                symbol: entry.symbol,
-                got_vm_addr: image_base_addr.wrapping_add(slot.got_at),
-                expected_old_addr: image_base_addr.wrapping_add(slot.at),
-                new_exec_addr: exec_addr,
-                home_vm_addr: image_base_addr.wrapping_add(slot.home_at),
-                has_live_got_stub: slot.at != slot.home_at,
-            });
-        }
+        buffers.0.got_swaps.push(GotSwap {
+            symbol: entry.symbol,
+            got_vm_addr: image_base_addr.wrapping_add(slot.got_at),
+            expected_old_addr: image_base_addr.wrapping_add(slot.at),
+            new_exec_addr: exec_addr,
+            home_vm_addr: image_base_addr.wrapping_add(slot.home_at),
+            has_live_got_stub: slot.at != slot.home_at,
+        });
     }
 
     // Pass 4: emit 16-byte 64-bit absolute jump veneers into the slab tail.

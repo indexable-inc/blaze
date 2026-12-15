@@ -146,7 +146,10 @@ impl<'a, L: super::LoadItems<'a>> super::RecordItems<'a, L> {
         let text = self.whole(krate, at)?;
         let old = before.identity(key)?.ok_or(ItemsRecordError::NoPlace { key })?;
         let (Some(At::File(old_file)), At::File(file)) = (old.at, at) else {
-            if let (Some(At::Expansion(was)), At::Expansion(call)) = (old.at, at) && was == call {
+            if let (Some(At::Expansion(was)), At::Expansion(call)) = (old.at, at) {
+                if was != call {
+                    return Err(ItemsRecordError::NoPlace { key });
+                }
                 let saw = before.expansion(call).ok_or(ItemsRecordError::NoPlace { key })?.id;
                 let found = record.expansion(call).ok_or(ItemsRecordError::NoPlace { key })?.id;
                 if saw == found { return Ok(Some(ItemNow::Same(row))); }

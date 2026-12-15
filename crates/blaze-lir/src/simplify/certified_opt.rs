@@ -13,7 +13,7 @@ use core::fmt::Write as _;
 
 use blaze_cert::bv_lrat::{BvCounterexample, BvOpts};
 use blaze_cert::pcc::{VerifiedArtifact, serialize_envelope};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::{AString, AVec, Alloc, cap::Vec, format_in};
 
 use super::cert_validate::{BvTranslationVerdict, validate_pass_bv_lrat};
 use crate::{
@@ -90,7 +90,7 @@ fn build_lir_fn<'a>(
 }
 
 fn check_rewrite_rule<'a>(
-    name: &str,
+    name_owned: AString<'a>,
     is_planted_control: bool,
     params: &[Ty],
     ret: Ty,
@@ -99,7 +99,7 @@ fn check_rewrite_rule<'a>(
     build_before: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
     build_after: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
 ) -> RewriteRuleReport<'a> {
-    let name_owned = AString::from_str_in(name, alloc);
+    let name = name_owned.as_str();
     let before = match build_lir_fn(params, ret, alloc, build_before) {
         Ok(f) => f,
         Err(err) => {
@@ -266,12 +266,12 @@ fn push_width_rewrite_rules<'a>(
     w: &str,
     opts: BvOpts,
     alloc: Alloc<'a>,
-    reports: &mut AVec<'a, RewriteRuleReport<'a>>,
+    mut emit: impl FnMut(RewriteRuleReport<'a>),
 ) {
     // 1. add_zero: x + 0 -> x
     let name = format_in!(alloc, "add_zero_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -286,12 +286,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 2. sub_zero: x - 0 -> x
     let name = format_in!(alloc, "sub_zero_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -306,12 +306,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 3. sub_self: x - x -> 0
     let name = format_in!(alloc, "sub_self_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -326,12 +326,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[z]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 4. add_sub_cancel: (x + y) - y -> x
     let name = format_in!(alloc, "add_sub_cancel_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -346,12 +346,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 5. sub_add_cancel: (x - y) + y -> x
     let name = format_in!(alloc, "sub_add_cancel_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -366,12 +366,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 6. add_comm: x + y -> y + x
     let name = format_in!(alloc, "add_comm_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -386,12 +386,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[sum]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 7. neg_neg: -(-x) -> x
     let name = format_in!(alloc, "neg_neg_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -406,12 +406,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 8. sub_as_add_neg: x - y -> x + (-y)
     let name = format_in!(alloc, "sub_as_add_neg_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -427,12 +427,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[sum]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 9. mul_two_to_shl: x * 2 -> x << 1
     let name = format_in!(alloc, "mul_two_to_shl_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -449,12 +449,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[shifted]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 10. mul_two_to_add: x * 2 -> x + x
     let name = format_in!(alloc, "mul_two_to_add_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -470,12 +470,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[doubled]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 11. and_zero: x & 0 -> 0
     let name = format_in!(alloc, "and_zero_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -491,12 +491,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[z]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 12. and_self: x & x -> x
     let name = format_in!(alloc, "and_self_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -510,12 +510,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 13. or_zero: x | 0 -> x
     let name = format_in!(alloc, "or_zero_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -530,12 +530,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 14. or_self: x | x -> x
     let name = format_in!(alloc, "or_self_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -549,12 +549,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 15. xor_zero: x ^ 0 -> x
     let name = format_in!(alloc, "xor_zero_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -569,12 +569,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 16. xor_self: x ^ x -> 0
     let name = format_in!(alloc, "xor_self_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -589,12 +589,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[z]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 17. xor_cancel: (x ^ y) ^ y -> x
     let name = format_in!(alloc, "xor_cancel_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -609,12 +609,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 18. not_not: !(!x) -> x
     let name = format_in!(alloc, "not_not_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -629,12 +629,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 19. de_morgan_and: !(x & y) -> (!x) | (!y)
     let name = format_in!(alloc, "de_morgan_and_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -652,12 +652,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[res]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 20. bit_partition: (x & y) | (x & !y) -> x
     let name = format_in!(alloc, "bit_partition_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -674,12 +674,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 21. select_same: select(c, x, x) -> x
     let name = format_in!(alloc, "select_same_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[Ty::I1, ty],
         ty,
@@ -693,12 +693,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[1]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 22. umin_comm: umin(x, y) -> umin(y, x)
     let name = format_in!(alloc, "umin_comm_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty, ty],
         ty,
@@ -713,12 +713,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[res]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // 23. smax_self: smax(x, x) -> x
     let name = format_in!(alloc, "smax_self_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         false,
         &[ty],
         ty,
@@ -732,7 +732,7 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // -------------------------------------------------------------------------
     // Planted subtle 2's-complement miscompilation controls at width `w`
@@ -741,7 +741,7 @@ fn push_width_rewrite_rules<'a>(
     // Planted 1: (x + 1) >u x -> true (refuted at u<w>::MAX)
     let name = format_in!(alloc, "planted::add1_gt_true_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         true,
         &[ty],
         Ty::I1,
@@ -758,12 +758,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[t]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // Planted 2: (x * 2) /u 2 -> x (refuted when MSB of x is 1)
     let name = format_in!(alloc, "planted::mul2_div2_cancel_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         true,
         &[ty],
         ty,
@@ -779,12 +779,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // Planted 3: (x >>u 1) << 1 -> x (refuted when LSB of x is 1, i.e. odd x)
     let name = format_in!(alloc, "planted::shr1_shl1_cancel_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         true,
         &[ty],
         ty,
@@ -800,12 +800,12 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[p[0]]);
         },
     );
-    reports.push(r);
+    emit(r);
 
     // Planted 4: (-x) <s 0 -> x >s 0 (refuted at i<w>::MIN)
     let name = format_in!(alloc, "planted::neg_lt_zero_{w}");
     let r = check_rewrite_rule(
-        name.as_str(),
+        name,
         true,
         &[ty],
         Ty::I1,
@@ -823,7 +823,7 @@ fn push_width_rewrite_rules<'a>(
             b.ret(&[gt]);
         },
     );
-    reports.push(r);
+    emit(r);
 }
 
 /// Certifies all 23 width-polymorphic 2's-complement scalar integer rewrite rules PLUS 4 planted
@@ -832,12 +832,13 @@ fn push_width_rewrite_rules<'a>(
 pub fn verify_optimizer_rewrite_suite_for_width<'a>(
     ty: Ty,
     width_tag: &str,
-    alloc: Alloc<'a>,
-) -> AVec<'a, RewriteRuleReport<'a>> {
+) -> Vec<RewriteRuleReport<'a>> using alloc: Alloc<'a> {
     let opts = BvOpts::default_fast();
-    let mut reports: AVec<'a, RewriteRuleReport<'a>> = AVec::with_capacity_in(27, alloc);
-    push_width_rewrite_rules(ty, width_tag, opts, alloc, &mut reports);
-    reports
+    let mut reports = crate::guard_vec(Vec::with_capacity(27), alloc);
+    push_width_rewrite_rules(ty, width_tag, opts, alloc, |r| {
+        with alloc = alloc { reports.push(r) };
+    });
+    reports.into_inner()
 }
 
 /// Width-independent scalar rewrite certification suite: certifies all 23 width-polymorphic
@@ -851,12 +852,12 @@ pub fn verify_optimizer_rewrite_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, RewriteR
     let mut reports: AVec<'a, RewriteRuleReport<'a>> = AVec::with_capacity_in(109, alloc);
 
     for ty in SCALAR_INT_TYS {
-        push_width_rewrite_rules(ty, scalar_int_width_tag(ty), opts, alloc, &mut reports);
+        push_width_rewrite_rules(ty, scalar_int_width_tag(ty), opts, alloc, |r| reports.push(r));
     }
 
     // 3-operand exact 2's-complement associativity: (x + y) + z -> x + (y + z)
     let r = check_rewrite_rule(
-        "add_assoc_i8",
+        AString::from_str_in("add_assoc_i8", alloc),
         false,
         &[Ty::I8, Ty::I8, Ty::I8],
         Ty::I8,
@@ -950,7 +951,10 @@ mod tests {
         let alloc = erased.handle();
         for ty in SCALAR_INT_TYS {
             let width_tag = scalar_int_width_tag(ty);
-            let reports = verify_optimizer_rewrite_suite_for_width(ty, width_tag, alloc);
+            let reports = crate::guard_vec(
+                with alloc = alloc { verify_optimizer_rewrite_suite_for_width(ty, width_tag) },
+                alloc,
+            );
             assert_eq!(
                 reports.len(),
                 27,

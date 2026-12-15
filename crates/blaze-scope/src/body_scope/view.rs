@@ -14,10 +14,11 @@ use core::fmt;
 use blaze_format::FormatError;
 use blaze_id::ItemKey;
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{Binding, Namespace, ScopeView};
 
 use super::{BODY_SCOPE_VERSION, BodyScope, MAGIC};
+use crate::guarded::GuardedVec;
 
 /// Why bytes are not a `BodyScope` record, naming where (rule 19).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,13 +70,13 @@ pub struct BodyScopeView<'a> {
     /// (super::merged).
     pub impl_rows: ContentId,
     /// Each block's module and scope, by module key.
-    blocks: AVec<'a, (ItemKey, ScopeView<'a>)>,
+    blocks: GuardedVec<'a, (ItemKey, ScopeView<'a>)>,
     /// Each written block's ordinal ([`super::BlockRow::ordinal`]) and its index in `blocks`,
     /// sorted by ordinal: a block entered by the body's own numbering of its blocks
     /// ([`BodyScopeView::binding_at`]), never by a module key another strategy made.
-    ordinals: AVec<'a, (u32, u32)>,
-    pub impls: AVec<'a, ImplAt<'a>>,
-    pub outermost: AVec<'a, ItemKey>,
+    ordinals: GuardedVec<'a, (u32, u32)>,
+    pub impls: GuardedVec<'a, ImplAt<'a>>,
+    pub outermost: GuardedVec<'a, ItemKey>,
 }
 
 struct Cursor<'a> {
@@ -119,7 +120,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The view is covariant in its lifetime (slices, `&str`, `AVec` over `Alloc`, `ScopeView`):
+/// The view is covariant in its lifetime (slices, `&str`, `GuardedVec`, `ScopeView`):
 /// front2 hands `&'n BodyScopeView<'n>` out of a lifetime-free trait (locals.rs `BodyScopes`)
 /// and keeps `Locals<'n>` covariant. A field that breaks it fails to compile here.
 #[expect(dead_code, reason = "a compile-time proof of covariance, never called")]
@@ -142,8 +143,8 @@ impl<'a> BodyScopeView<'a> {
         let reads = ContentId(c.array::<32>()?);
         let impl_rows = ContentId(c.array::<32>()?);
         let n = c.count()?;
-        let mut blocks: AVec<'a, (ItemKey, ScopeView<'a>)> = AVec::new_in(alloc);
-        let mut ordinals: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
+        let mut blocks: GuardedVec<'a, (ItemKey, ScopeView<'a>)> = GuardedVec::new_in(alloc);
+        let mut ordinals = GuardedVec::new_in(alloc);
         for at in 0..n {
             let module = c.key()?;
             if blocks.last().is_some_and(|(last, _)| *last >= module) {
@@ -166,7 +167,7 @@ impl<'a> BodyScopeView<'a> {
             let scope = ScopeView::read(c.take(len)?).map_err(|error| BodyScopeReadError::Scope { module, error })?;
             blocks.push((module, scope));
         }
-        let mut impls: AVec<'a, ImplAt<'a>> = AVec::new_in(alloc);
+        let mut impls = GuardedVec::new_in(alloc);
         for _ in 0..c.count()? {
             let key = c.key()?;
             let module = c.key()?;
@@ -178,7 +179,7 @@ impl<'a> BodyScopeView<'a> {
             c.key()?;
             c.str()?;
         }
-        let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
+        let mut outermost = GuardedVec::new_in(alloc);
         for _ in 0..c.count()? {
             outermost.push(c.key()?);
         }

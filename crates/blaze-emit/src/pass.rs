@@ -73,9 +73,9 @@ const MOST_SLOT_ALIGN: u8 = 12;
 /// Keeps capability-owned scratch alive until its last use, including error paths.
 pub(super) fn scratch_vec<'a, T>(
     #[blaze::consumes] vec: cap::Vec<T>,
-) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>>
+) -> crate::ScratchVecGuard<'a, T>
 using alloc: Alloc<'a> {
-    LinearGuard::new(vec, move |vec| { with alloc = alloc { vec.free(); } })
+    crate::guard_scratch(vec, alloc)
 }
 /// The most alignment a data row may ask, as log2: a 4 KiB page, the most a code record's part
 /// may ask of its placement (blaze-code record.rs `MOST_PART_ALIGN`). A row is placed at a

@@ -36,7 +36,7 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
+use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
@@ -408,10 +408,10 @@ impl Laid<'_, '_> {
             Synthetic::OtherHeader { kind } => (!is_dylib && kind == "an executable").then_some(0),
             Synthetic::Section { segment, section, end } => {
                 if let (Ok(seg), Ok(sec)) = (core::str::from_utf8(segment), core::str::from_utf8(section)) {
-                    if let Ok(idx) = self.placed_sections.binary_search_by(|p| (p.segment, p.section).cmp(&(seg, sec)))
-                        && let Some(p) = self.placed_sections.get(idx)
-                    {
-                        return Some(if end { p.at + p.len } else { p.at });
+                    if let Ok(idx) = self.placed_sections.binary_search_by(|p| (p.segment, p.section).cmp(&(seg, sec))) {
+                        if let Some(p) = self.placed_sections.get(idx) {
+                            return Some(if end { p.at + p.len } else { p.at });
+                        }
                     }
                     if platform == Platform::MacosArm64 {
                         let builtin = match (seg, sec) {
@@ -715,11 +715,10 @@ impl Member<'_> {
                 RelocKind::GotPc32 => x64_is_got_branch(code, reloc.at),
                 RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
             };
-            if is_call
-                && let Some(t) = named(&r, reloc.target)
-                && t.space == Space::Func
-            {
-                f(t.symbol);
+            if is_call {
+                if let Some(t) = named(&r, reloc.target).filter(|t| t.space == Space::Func) {
+                    f(t.symbol);
+                }
             }
         }
     }
@@ -740,11 +739,10 @@ impl Member<'_> {
                 RelocKind::GotPc32 => !x64_is_got_branch(code, reloc.at),
                 RelocKind::Branch26 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
             };
-            if is_load
-                && let Some(t) = named(&r, reloc.target)
-                && t.space == Space::Func
-            {
-                f(t.symbol);
+            if is_load {
+                if let Some(t) = named(&r, reloc.target).filter(|t| t.space == Space::Func) {
+                    f(t.symbol);
+                }
             }
         }
     }
@@ -754,19 +752,16 @@ impl Member<'_> {
         let r = self.record;
         for w in 0..r.words() {
             let word = r.word(w);
-            if let Some(t) = named(&r, word.target)
-                && t.space == Space::Func
-            {
+            if let Some(t) = named(&r, word.target).filter(|t| t.space == Space::Func) {
                 f(t.symbol);
             }
         }
         for k in 0..r.relocs() {
             let reloc = r.reloc(k);
-            if reloc.kind == RelocKind::Abs64
-                && let Some(t) = named(&r, reloc.target)
-                && t.space == Space::Func
-            {
-                f(t.symbol);
+            if reloc.kind == RelocKind::Abs64 {
+                if let Some(t) = named(&r, reloc.target).filter(|t| t.space == Space::Func) {
+                    f(t.symbol);
+                }
             }
         }
     }
@@ -1021,14 +1016,13 @@ fn plan_datum_sections<'r>(
         }
         custom_entries.sort_unstable_by(|a, b| a.2.cmp(&b.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
         for pair in custom_entries.windows(2) {
-            if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
-                && a.2 == b.2
-                && (a.0, a.1) != (b.0, b.1)
-            {
-                return Err(ExportError::SectionBadDatum {
-                    symbol: a.2,
-                    why: "static is assigned to two different sections",
-                });
+            if let (Some(a), Some(b)) = (pair.first(), pair.get(1)) {
+                if a.2 == b.2 && (a.0, a.1) != (b.0, b.1) {
+                    return Err(ExportError::SectionBadDatum {
+                        symbol: a.2,
+                        why: "static is assigned to two different sections",
+                    });
+                }
             }
         }
         dedup_by(&mut custom_entries, |later, kept| later.2 == kept.2);
@@ -1095,9 +1089,7 @@ fn lay_out_const_and_data<'r>(
     // Gather all `Space::Tls` data in deterministic symbol order (already sorted in `by_target`).
     let mut tls_targets = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     for &d in by_target.iter() {
-        if let Some(datum) = usize::try_from(d).ok().and_then(|idx| data.get(idx))
-            && datum.target.space == Space::Tls
-        {
+        if let Some(datum) = usize::try_from(d).ok().and_then(|idx| data.get(idx)).filter(|datum| datum.target.space == Space::Tls) {
             tls_targets.push((datum.target.symbol, d));
         }
     }
@@ -1408,14 +1400,14 @@ fn lay_out_const_and_data<'r>(
         let Some(datum) = data.get(idx) else {
             continue;
         };
-        if datum.target.space != Space::Tls
-            && let DataPlace::Zeroed { len } = datum.place
-        {
-            zero_end = up(zero_end, u64::from(datum.align));
-            if let Some(slot) = data_home.get_mut(idx) {
-                *slot = zero_end;
+        if datum.target.space != Space::Tls {
+            if let DataPlace::Zeroed { len } = datum.place {
+                zero_end = up(zero_end, u64::from(datum.align));
+                if let Some(slot) = data_home.get_mut(idx) {
+                    *slot = zero_end;
+                }
+                zero_end += len;
             }
-            zero_end += len;
         }
     }
     let end = up(zero_end, page);
@@ -1649,11 +1641,12 @@ impl FastIndicesView<'_> {
         match t.space {
             Space::Func => Self::lookup_sym(self.sym_to_member, t.symbol).map(|i| home[i]),
             Space::Static | Space::Vtable => {
-                if t.space == Space::Static
-                    && let Some((sym, at)) = tls_desc
-                    && t.symbol == sym
-                {
-                    return Some(at);
+                if t.space == Space::Static {
+                    if let Some((sym, at)) = tls_desc {
+                        if t.symbol == sym {
+                            return Some(at);
+                        }
+                    }
                 }
                 Self::lookup_target(self.target_to_data, t).map(|d| data_home[d])
             }
@@ -1753,21 +1746,19 @@ impl<'r> ConstAndData<'r> {
         let additional_fixups = est_fixups.saturating_sub(fixups.len());
         fixups.reserve(additional_fixups);
         // Emit `__mod_init_func` rebase (macOS TLS startup initializer).
-        if let (Some(at), Some(init_sym)) = (tls_init_at, tls_init_fn)
-            && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
-        {
-            fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+        if let (Some(at), Some(init_sym)) = (tls_init_at, tls_init_fn) {
+            if let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym }) {
+                fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+            }
         }
         // Emit exporter-reserved bootstrap initializer rebase (strictly ahead of all user inits).
-        if let (Some(at), Some(init_sym)) = (bootstrap_init_at, bootstrap_init_fn)
-            && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
-        {
-            fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+        if let (Some(at), Some(init_sym)) = (bootstrap_init_at, bootstrap_init_fn) {
+            if let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym }) {
+                fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+            }
         }
         // Emit `DESC.vars` and each `VarRow.init` rebase.
-        if let Some((_, desc_at)) = tls_desc
-            && !tls_targets.is_empty()
-        {
+        if let Some((_, desc_at)) = tls_desc.filter(|_| !tls_targets.is_empty()) {
             let desc_vars_off = u64::try_from(DESC_VARS).unwrap_or(0);
             fixups.push(Fixup { at: desc_at + desc_vars_off, to: FixTo::Rebase { target: tls_rows_at } });
             let row_init_off = u64::try_from(ROW_INIT).unwrap_or(0);
@@ -1950,10 +1941,10 @@ pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64)
         if d.target.space == Space::Tls && tls_desc.is_none() {
             return Err(ExportError::NoTlsRuntime { target: d.target });
         }
-        if let Some(desc) = tls_desc
-            && d.target == (Target { space: Space::Static, symbol: desc })
-        {
-            return Err(ExportError::TwoData { target: d.target });
+        if let Some(desc) = tls_desc {
+            if d.target == (Target { space: Space::Static, symbol: desc }) {
+                return Err(ExportError::TwoData { target: d.target });
+            }
         }
         if !d.align.is_power_of_two() || u64::from(d.align) > page {
             return Err(ExportError::DataAlign { target: d.target, align: d.align });
@@ -2226,9 +2217,8 @@ fn heap_push(heap: &mut CapVec<MergeCand>, item: MergeCand) using alloc: Alloc<'
     heap.push(item);
     while i > 0 {
         let p = (i - 1) >> 1;
-        if let (Some(child), Some(parent)) = (heap.get(i).copied(), heap.get(p).copied())
-            && child.cmp_priority(&parent) == core::cmp::Ordering::Greater
-        {
+        if matches!((heap.get(i).copied(), heap.get(p).copied()),
+            (Some(child), Some(parent)) if child.cmp_priority(&parent) == core::cmp::Ordering::Greater) {
             heap.swap(i, p);
             i = p;
         } else {
@@ -2254,14 +2244,13 @@ fn heap_pop(heap: &mut CapVec<MergeCand>) -> Option<MergeCand> {
         let r = l + 1;
         let mut best = l;
         if r < len
-            && let (Some(rv), Some(lv)) = (heap.get(r).copied(), heap.get(l).copied())
-            && rv.cmp_priority(&lv) == core::cmp::Ordering::Greater
+            && matches!((heap.get(r).copied(), heap.get(l).copied()),
+            (Some(rv), Some(lv)) if rv.cmp_priority(&lv) == core::cmp::Ordering::Greater)
         {
             best = r;
         }
-        if let (Some(bv), Some(iv)) = (heap.get(best).copied(), heap.get(i).copied())
-            && bv.cmp_priority(&iv) == core::cmp::Ordering::Greater
-        {
+        if matches!((heap.get(best).copied(), heap.get(i).copied()),
+            (Some(bv), Some(iv)) if bv.cmp_priority(&iv) == core::cmp::Ordering::Greater) {
             heap.swap(i, best);
             i = best;
         } else {
@@ -2604,15 +2593,15 @@ fn pack_tier_ext_tsp(
         let start = at_usize(&inc_head, slot);
         let end = at_usize(&inc_head, slot.saturating_add(1));
         let len = end.saturating_sub(start);
-        if len > 1
-            && let Some(slice) = inc_edges.get_mut(start..end)
-        {
-            slice.sort_unstable_by(|a, b| {
-                b.weight
-                    .cmp(&a.weight)
-                    .then_with(|| a.other.cmp(&b.other))
-                    .then_with(|| b.outgoing.cmp(&a.outgoing))
-            });
+        if len > 1 {
+            if let Some(slice) = inc_edges.get_mut(start..end) {
+                slice.sort_unstable_by(|a, b| {
+                    b.weight
+                        .cmp(&a.weight)
+                        .then_with(|| a.other.cmp(&b.other))
+                        .then_with(|| b.outgoing.cmp(&a.outgoing))
+                });
+            }
         }
         inc_end.push(start.saturating_add(len.min(MAX_NODE_INCIDENT_EDGES)));
     }
@@ -2878,9 +2867,7 @@ fn bolt_order_members<R: ExportRunner>(
                 }
                 let mut raw_calls = 0usize;
                 m.for_each_direct_call(|target_sym| {
-                    if let Some(to_id) = FastIndicesView::lookup_sym(sym_table_slice, target_sym)
-                        && to_id != sym_id
-                    {
+                    if FastIndicesView::lookup_sym(sym_table_slice, target_sym).is_some_and(|to_id| to_id != sym_id) {
                         raw_calls = raw_calls.saturating_add(1);
                     }
                 });
@@ -2943,9 +2930,7 @@ fn bolt_order_members<R: ExportRunner>(
                     let mut filled = 0usize;
                     let mut site_ord = 0u32;
                     m.for_each_direct_call(|target_sym| {
-                        if let Some(to_id) = FastIndicesView::lookup_sym(sym_table_slice, target_sym)
-                            && to_id != sym_id
-                        {
+                        if let Some(to_id) = FastIndicesView::lookup_sym(sym_table_slice, target_sym).filter(|&to_id| to_id != sym_id) {
                             set_at(edge_slice, filled, RawCallEdge { to: to_u32(to_id), mult: 1, first_site: site_ord });
                             filled = filled.saturating_add(1);
                         }
@@ -2958,9 +2943,9 @@ fn bolt_order_members<R: ExportRunner>(
                             let Some(cur) = used.get(r).copied() else {
                                 break;
                             };
-                            let merged = if w > 0
-                                && let Some(prev) = used.get_mut(w - 1)
-                                && prev.to == cur.to
+                            let merged = if let Some(prev) = w.checked_sub(1)
+                                .and_then(|i| used.get_mut(i))
+                                .filter(|prev| prev.to == cur.to)
                             {
                                 prev.mult = prev.mult.saturating_add(cur.mult);
                                 true
@@ -3020,9 +3005,7 @@ fn bolt_order_members<R: ExportRunner>(
     let mut hot_rank: CapVec<u32> = CapVec::from_elem(u32::MAX, n);
     let mut profile_hot_nodes: CapVec<usize> = CapVec::with_capacity(hot.len().min(n));
     for (rank, &sym) in hot.iter().enumerate() {
-        if let Some(sym_id) = find_id(sym)
-            && at_u32(&hot_rank, sym_id) == u32::MAX
-        {
+        if let Some(sym_id) = find_id(sym).filter(|&sym_id| at_u32(&hot_rank, sym_id) == u32::MAX) {
             set_at(&mut hot_rank, sym_id, to_u32(rank));
             profile_hot_nodes.push(sym_id);
         }
@@ -3059,16 +3042,14 @@ fn bolt_order_members<R: ExportRunner>(
                 }
             }
             // Start records (`_start` on Linux, `LangStart` wrapper) pass `main` via code-site `Load`.
-            if (u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START))
-                && let Some(m) = members.get(to_idx(at_u32(by_symbol, u)))
-            {
-                m.for_each_code_func_load(|target_sym| {
-                    if let Some(v) = find_id(target_sym)
-                        && !has_flag(flags, v, MemberFlags::TRAP_STUB)
-                    {
-                        enqueue_direct(v, flags, &mut bfs_queue);
-                    }
-                });
+            if u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START) {
+                if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
+                    m.for_each_code_func_load(|target_sym| {
+                        if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::TRAP_STUB)) {
+                            enqueue_direct(v, flags, &mut bfs_queue);
+                        }
+                    });
+                }
             }
         }
     }
@@ -3081,13 +3062,14 @@ fn bolt_order_members<R: ExportRunner>(
         for &u in bfs_queue.iter() {
             if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
                 m.for_each_code_func_load(|target_sym| {
-                    if let Some(v) = find_id(target_sym)
-                        && !has_flag(flags, v, MemberFlags::DIRECT_REACH)
-                        && !has_flag(flags, v, MemberFlags::TRAP_STUB)
-                        && !has_flag(flags, v, MemberFlags::CODE_LOAD_REACH)
-                    {
-                        set_flag(flags, v, MemberFlags::CODE_LOAD_REACH);
-                        warm_q.push(v);
+                    if let Some(v) = find_id(target_sym) {
+                        if !has_flag(flags, v, MemberFlags::DIRECT_REACH)
+                            && !has_flag(flags, v, MemberFlags::TRAP_STUB)
+                            && !has_flag(flags, v, MemberFlags::CODE_LOAD_REACH)
+                        {
+                            set_flag(flags, v, MemberFlags::CODE_LOAD_REACH);
+                            warm_q.push(v);
+                        }
                     }
                 });
             }
@@ -3141,21 +3123,19 @@ fn bolt_order_members<R: ExportRunner>(
                 next_pre = next_pre.saturating_add(1);
                 // Push start-wrapper loads first (so direct calls pop ahead of them), then direct calls
                 // in reverse code order so the first callee in code pops first.
-                if (u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START))
-                    && let Some(m) = members.get(to_idx(at_u32(by_symbol, u)))
-                {
-                    let mut loaded: CapVec<usize> = CapVec::new();
-                    m.for_each_code_func_load(|target_sym| {
-                        if let Some(v) = find_id(target_sym)
-                            && at_u32(dfs_pre, v) == u32::MAX
-                        {
-                            loaded.push(v);
+                if u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START) {
+                    if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
+                        let mut loaded: CapVec<usize> = CapVec::new();
+                        m.for_each_code_func_load(|target_sym| {
+                            if let Some(v) = find_id(target_sym).filter(|&v| at_u32(dfs_pre, v) == u32::MAX) {
+                                loaded.push(v);
+                            }
+                        });
+                        for &v in loaded.iter().rev() {
+                            dfs_stack.push(v);
                         }
-                    });
-                    for &v in loaded.iter().rev() {
-                        dfs_stack.push(v);
+                        loaded.free();
                     }
-                    loaded.free();
                 }
                 let start = at_usize(&call_head, u);
                 let end = at_usize(&call_head, u.saturating_add(1));
@@ -3273,16 +3253,12 @@ fn bolt_order_members<R: ExportRunner>(
             }
             if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
                 m.for_each_code_func_load(|target_sym| {
-                    if let Some(v) = find_id(target_sym)
-                        && !has_flag(flags, v, MemberFlags::EMITTED)
-                    {
+                    if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
                         cold_roots.push(v);
                     }
                 });
                 m.for_each_relro_func_ref(|target_sym| {
-                    if let Some(v) = find_id(target_sym)
-                        && !has_flag(flags, v, MemberFlags::EMITTED)
-                    {
+                    if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
                         cold_roots.push(v);
                     }
                 });
@@ -3310,16 +3286,12 @@ fn bolt_order_members<R: ExportRunner>(
                 scratch_refs.clear();
                 if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
                     m.for_each_relro_func_ref(|target_sym| {
-                        if let Some(v) = find_id(target_sym)
-                            && !has_flag(flags, v, MemberFlags::EMITTED)
-                        {
+                        if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
                             scratch_refs.push(v);
                         }
                     });
                     m.for_each_code_func_load(|target_sym| {
-                        if let Some(v) = find_id(target_sym)
-                            && !has_flag(flags, v, MemberFlags::EMITTED)
-                        {
+                        if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
                             scratch_refs.push(v);
                         }
                     });
@@ -4471,11 +4443,11 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     runner.for_each_chunk_mut(aligned_sizes.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
-            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos)
-                && let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx)))
-            {
-                *slot = incremental.placement_bytes(m.record)
-                    .checked_next_multiple_of(CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
+            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos) {
+                if let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx))) {
+                    *slot = incremental.placement_bytes(m.record)
+                        .checked_next_multiple_of(CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
+                }
             }
         }
     });
@@ -4509,10 +4481,10 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     runner.for_each_chunk_mut(pos_home.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
-            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos)
-                && let Some(&off) = aligned_offsets_slice.get(pos)
-            {
-                *slot = plan.text_at + first_pad + off;
+            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos) {
+                if let Some(&off) = aligned_offsets_slice.get(pos) {
+                    *slot = plan.text_at + first_pad + off;
+                }
             }
         }
     });
@@ -4609,11 +4581,10 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             continue;
         };
         for w in datum.words {
-            if let Some(t) = w.target
-                && t.space.is_outside()
-                && let Some(&(_, name)) = datum.outside.iter().find(|&&(sym, _)| sym == t.symbol)
-            {
-                imports.push(Import { symbol: t.symbol, name, weak: t.space == Space::WeakOutside });
+            if let Some(t) = w.target.filter(|t| t.space.is_outside()) {
+                if let Some(&(_, name)) = datum.outside.iter().find(|&&(sym, _)| sym == t.symbol) {
+                    imports.push(Import { symbol: t.symbol, name, weak: t.space == Space::WeakOutside });
+                }
             }
         }
     }
@@ -4646,10 +4617,10 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 if !needs_stub {
                     continue;
                 }
-                if let Some(t) = named(&r, reloc.target)
-                    && t.space.is_outside()
-                    && let Some(index) = indices_view.import_of(t.symbol)
-                    && let Some(slot) = stub_at.get_mut(index)
+                if let Some(slot) = named(&r, reloc.target)
+                    .filter(|t| t.space.is_outside())
+                    .and_then(|t| indices_view.import_of(t.symbol))
+                    .and_then(|index| stub_at.get_mut(index))
                 {
                     *slot = 0;
                 }
@@ -4665,32 +4636,33 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 };
                 let r = m.record;
                 for w in 0..r.words() {
-                    if let Some(t) = named(&r, r.word(w).target)
-                        && t.space.is_outside()
-                        && let Some(index) = indices_view.import_of(t.symbol)
-                        && let Some(slot) = stub_at.get_mut(index)
+                    if let Some(slot) = named(&r, r.word(w).target)
+                        .filter(|t| t.space.is_outside())
+                        .and_then(|t| indices_view.import_of(t.symbol))
+                        .and_then(|index| stub_at.get_mut(index))
                     {
                         *slot = 0;
                     }
                 }
                 for k in 0..r.relocs() {
                     let reloc = r.reloc(k);
-                    if reloc.kind == RelocKind::Abs64
-                        && let Some(t) = named(&r, reloc.target)
-                        && t.space.is_outside()
-                        && let Some(index) = indices_view.import_of(t.symbol)
-                        && let Some(slot) = stub_at.get_mut(index)
-                    {
-                        *slot = 0;
+                    if reloc.kind == RelocKind::Abs64 {
+                        if let Some(slot) = named(&r, reloc.target)
+                            .filter(|t| t.space.is_outside())
+                            .and_then(|t| indices_view.import_of(t.symbol))
+                            .and_then(|index| stub_at.get_mut(index))
+                        {
+                            *slot = 0;
+                        }
                     }
                 }
             }
             for datum in data {
                 for word in datum.words {
-                    if let Some(t) = word.target
-                        && t.space.is_outside()
-                        && let Some(index) = indices_view.import_of(t.symbol)
-                        && let Some(slot) = stub_at.get_mut(index)
+                    if let Some(slot) = word.target
+                        .filter(|t| t.space.is_outside())
+                        .and_then(|t| indices_view.import_of(t.symbol))
+                        .and_then(|index| stub_at.get_mut(index))
                     {
                         *slot = 0;
                     }
@@ -5608,9 +5580,7 @@ fn slot_address_counts(placed: &[Placed]) -> CapVec<(u64, u32)> using alloc: All
     addresses.sort_unstable();
     let mut counts = CapVec::<(u64, u32)>::with_capacity(addresses.len());
     for &at in addresses.iter() {
-        if let Some(last) = counts.last_mut()
-            && last.0 == at
-        {
+        if let Some(last) = counts.last_mut().filter(|last| last.0 == at) {
             last.1 = last.1.saturating_add(1);
         } else {
             counts.push((at, 1));
@@ -5629,10 +5599,10 @@ fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &
     for fixup in laid.fixups.iter() {
         if let FixTo::Rebase { target } = fixup.to {
             let end = paired.partition_point(|(entry, _)| entry.at < target);
-            if let Some((entry, meta)) = end.checked_sub(1).and_then(|i| paired.get_mut(i))
-                && target < entry.at + entry.code_len
-            {
-                meta.has_interior_incoming = true;
+            if let Some((entry, meta)) = end.checked_sub(1).and_then(|i| paired.get_mut(i)) {
+                if target < entry.at + entry.code_len {
+                    meta.has_interior_incoming = true;
+                }
             }
         }
     }
@@ -5642,12 +5612,12 @@ fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &
         for i in 0..record.relocs() {
             let reloc = record.reloc(i);
             let entry_addend = if matches!(reloc.kind, RelocKind::Pc32 | RelocKind::GotPc32) { -4 } else { 0 };
-            if reloc.addend != entry_addend
-                && let Some(target) = named(&record, reloc.target)
-                && target.space == Space::Func
-                && let Ok(i) = paired.binary_search_by_key(&target.symbol, |(entry, _)| entry.symbol)
-            {
-                paired[i].1.has_interior_incoming = true;
+            if reloc.addend != entry_addend {
+                if let Some(target) = named(&record, reloc.target).filter(|target| target.space == Space::Func) {
+                    if let Ok(i) = paired.binary_search_by_key(&target.symbol, |(entry, _)| entry.symbol) {
+                        paired[i].1.has_interior_incoming = true;
+                    }
+                }
             }
         }
     }
@@ -5944,7 +5914,7 @@ impl<'a> SlotTable<'a> {
             .and_then(|n| n.checked_add(SLOT_TABLE_CHECKSUM_LEN))
             .ok_or(SlotTableCodecError::TooLarge { what: "total encoded length" })?;
 
-        let mut out: AVec<'b, u8> = Vec::with_capacity_in(total, alloc);
+        let mut out = AVec::with_capacity_in(total, alloc);
         let mut flags: u32 = if has_meta { SLOT_TABLE_FLAG_HAS_META } else { 0 };
         if self.incremental.incremental_padded {
             flags |= SLOT_TABLE_FLAG_INCREMENTAL_PADDED;
@@ -6225,9 +6195,7 @@ impl<'a> SlotTable<'a> {
         let mut prev_slot_sym: Option<Symbol> = None;
         for i in 0..slots_len {
             let symbol = r.symbol()?;
-            if let Some(prev) = prev_slot_sym
-                && symbol <= prev
-            {
+            if prev_slot_sym.is_some_and(|prev| symbol <= prev) {
                 return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "slots" });
             }
             prev_slot_sym = Some(symbol);
@@ -6348,9 +6316,7 @@ impl<'a> SlotTable<'a> {
         let mut prev_got: Option<Symbol> = None;
         for _ in 0..got_len {
             let symbol = r.symbol()?;
-            if let Some(prev) = prev_got
-                && symbol <= prev
-            {
+            if prev_got.is_some_and(|prev| symbol <= prev) {
                 return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "got_imports" });
             }
             prev_got = Some(symbol);
@@ -6368,9 +6334,7 @@ impl<'a> SlotTable<'a> {
             let space = decode_data_space(r.u8()?)?;
             let symbol = r.symbol()?;
             let target = Target { space, symbol };
-            if let Some(prev) = prev_target
-                && target <= prev
-            {
+            if prev_target.is_some_and(|prev| target <= prev) {
                 return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "data_homes" });
             }
             prev_target = Some(target);
@@ -6381,9 +6345,7 @@ impl<'a> SlotTable<'a> {
         let mut prev_tls: Option<Symbol> = None;
         for _ in 0..tls_len {
             let symbol = r.symbol()?;
-            if let Some(prev) = prev_tls
-                && symbol <= prev
-            {
+            if prev_tls.is_some_and(|prev| symbol <= prev) {
                 return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "tls_symbols" });
             }
             prev_tls = Some(symbol);
@@ -6728,10 +6690,10 @@ impl<'a> SlotTable<'a> {
     }
 
     pub(crate) fn mark_interior_incoming(&mut self, symbol: Symbol) {
-        if let Some(idx) = self.slot_index(symbol)
-            && let Some(meta) = self.rows.0.slot_meta.get_mut(idx)
-        {
-            meta.has_interior_incoming = true;
+        if let Some(idx) = self.slot_index(symbol) {
+            if let Some(meta) = self.rows.0.slot_meta.get_mut(idx) {
+                meta.has_interior_incoming = true;
+            }
         }
     }
 
@@ -7138,10 +7100,10 @@ impl<'a> DeltaPlan<'a> {
 
         patches.sort_unstable_by_key(|p| p.file_offset);
         for win in patches.as_slice().windows(2) {
-            if let [a, b] = win
-                && a.file_offset == b.file_offset
-            {
-                return Err(PatchSkipReason::RelocLayoutChanged);
+            if let [a, b] = win {
+                if a.file_offset == b.file_offset {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                }
             }
         }
 
@@ -7234,10 +7196,10 @@ impl<'a> DeltaPlan<'a> {
 
         patches.sort_unstable_by_key(|p| p.file_offset);
         for win in patches.as_slice().windows(2) {
-            if let [a, b] = win
-                && a.file_offset == b.file_offset
-            {
-                return Err(PatchSkipReason::RelocLayoutChanged);
+            if let [a, b] = win {
+                if a.file_offset == b.file_offset {
+                    return Err(PatchSkipReason::RelocLayoutChanged);
+                }
             }
         }
 
@@ -7572,9 +7534,9 @@ impl PatchedSlot {
 #[cfg(test)]
 mod bolt_tests {
     use blaze_code::record::{Space, Symbol, Target, Word};
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{Alloc, cap::Vec};
     use blaze_tier::record::{
-        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded,
         read as read_v2, seal,
     };
 
@@ -7618,27 +7580,26 @@ mod bolt_tests {
 
     /// Builds a distinct sealed `bzcode10` record with direct calls, code loads, relro function
     /// pointer words, optional noreturn `brk` trap epilogue, and `NOP` padding to `target_bytes`.
-    fn make_fn<'a>(
+    fn make_fn(
         tag: u16,
         calls: &[&str],
         loads: &[&str],
         relro_refs: &[&str],
         trap_stub: bool,
         target_bytes: usize,
-        alloc: Alloc<'a>,
-    ) -> AVec<'a, u8> {
+    ) -> Vec<u8> using alloc: Alloc<'_> {
         let mut r = Emitted::new_in(alloc);
-        let push_inst = |code: &mut AVec<'a, u8>, inst: u32| {
-            code.extend_from_slice(&inst.to_le_bytes());
+        let push_inst = |record: &mut Emitted<'_>, inst: u32| {
+            record.code.extend_from_slice(&inst.to_le_bytes());
         };
-        push_inst(&mut r.code, STP_FP_LR);
-        push_inst(&mut r.code, MOV_FP_SP);
-        push_inst(&mut r.code, mov_w0(tag));
+        push_inst(&mut r, STP_FP_LR);
+        push_inst(&mut r, MOV_FP_SP);
+        push_inst(&mut r, mov_w0(tag));
         for &callee in calls {
             let at = u32::try_from(r.code.len()).unwrap();
-            push_inst(&mut r.code, ADRP_X16);
-            push_inst(&mut r.code, LDR_X16);
-            push_inst(&mut r.code, BLR_X16);
+            push_inst(&mut r, ADRP_X16);
+            push_inst(&mut r, LDR_X16);
+            push_inst(&mut r, BLR_X16);
             let target = u32::try_from(r.targets.len()).unwrap();
             r.targets.push(func(callee));
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
@@ -7646,8 +7607,8 @@ mod bolt_tests {
         }
         for &loaded in loads {
             let at = u32::try_from(r.code.len()).unwrap();
-            push_inst(&mut r.code, ADRP_X0);
-            push_inst(&mut r.code, LDR_X0);
+            push_inst(&mut r, ADRP_X0);
+            push_inst(&mut r, LDR_X0);
             let target = u32::try_from(r.targets.len()).unwrap();
             r.targets.push(func(loaded));
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
@@ -7655,13 +7616,13 @@ mod bolt_tests {
         }
         let epilogue_bytes = if trap_stub { 4 } else { 8 };
         while r.code.len() + epilogue_bytes < target_bytes {
-            push_inst(&mut r.code, NOP);
+            push_inst(&mut r, NOP);
         }
         if trap_stub {
-            push_inst(&mut r.code, BRK_1);
+            push_inst(&mut r, BRK_1);
         } else {
-            push_inst(&mut r.code, LDP_FP_LR);
-            push_inst(&mut r.code, RET);
+            push_inst(&mut r, LDP_FP_LR);
+            push_inst(&mut r, RET);
         }
         if !relro_refs.is_empty() {
             r.relro.resize(relro_refs.len() * 8, 0);
@@ -7672,23 +7633,24 @@ mod bolt_tests {
             }
         }
         declare(&mut r, &TestDeclares).unwrap();
-        let mut out = Vec::new_in(alloc);
-        encode(&seal(r).unwrap(), &mut out);
-        out
+        encoded(&seal(r).unwrap(), alloc).into_vec()
     }
 
-    #[blaze::linear]
     struct SynthGraph<'a> {
-        names: super::CapVec<&'static str>,
-        records: super::CapVec<AVec<'a, u8>>,
+        names: Vec<&'static str>,
+        records: Vec<Vec<u8>>,
+        alloc: Alloc<'a>,
     }
 
-    impl SynthGraph<'_> {
-        #[blaze::consumes]
-        fn free(self) using alloc: Alloc<'_> {
-            let Self { names, records } = self;
-            names.free();
-            records.free();
+    impl Drop for SynthGraph<'_> {
+        fn drop(&mut self) {
+            with alloc = self.alloc {
+                while let Some(record) = self.records.pop() {
+                    record.free();
+                }
+                self.records.clear_and_free();
+                self.names.clear_and_free();
+            }
         }
     }
 
@@ -7703,12 +7665,13 @@ mod bolt_tests {
     ///   (16 KiB per cold chain, scattering naive DFS hot functions across 3 distinct 16 KB pages).
     /// - 4 relro/vtable-only cold functions (`cold_vtable_0..3`, 4_096 B each).
     fn synth_20_graph<'a>() -> SynthGraph<'a> using alloc: Alloc<'a> {
-        let mut names = super::CapVec::with_capacity(20);
-        let mut records = super::CapVec::with_capacity(20);
+        let mut graph = SynthGraph { names: Vec::new(), records: Vec::new(), alloc };
+        graph.names.reserve_exact(20);
+        graph.records.reserve_exact(20);
         let mut add = |name: &'static str, tag: u16, calls: &[&str], loads: &[&str], relro: &[&str], trap: bool, bytes: usize| {
             with alloc = alloc {
-                names.push(name);
-                records.push(make_fn(tag, calls, loads, relro, trap, bytes, alloc));
+                graph.names.push(name);
+                graph.records.push(make_fn(tag, calls, loads, relro, trap, bytes));
             }
         };
 
@@ -7742,8 +7705,8 @@ mod bolt_tests {
         add("cold_err_2", 19, &[], &[], &[], false, 8_192);
         add("hot_e", 20, &[], &[], &[], false, 1_536);
 
-        assert_eq!(names.len(), 20);
-        SynthGraph { names, records }
+        assert_eq!(graph.names.len(), 20);
+        graph
     }
 
     fn members_of<'r>(graph: &'r SynthGraph<'_>, perm: &[usize; 20]) -> [Member<'r>; 20] {
@@ -7782,22 +7745,19 @@ mod bolt_tests {
                     let word = r.word(w);
                     if word.target != super::OWN_CODE && word.target != super::OWN_RELRO {
                         let t = r.target(usize::try_from(word.target).unwrap());
-                        if t.space == Space::Func
-                            && let Some(j) = find(t.symbol)
-                            && !visited[j]
-                        {
-                            stack.push(j);
+                        if t.space == Space::Func {
+                            if let Some(j) = find(t.symbol).filter(|&j| !visited[j]) {
+                                stack.push(j);
+                            }
                         }
                     }
                 }
                 for k in (0..r.relocs()).rev() {
                     let reloc = r.reloc(k);
-                    if let Some(t) = super::named(&r, reloc.target)
-                        && t.space == Space::Func
-                        && let Some(j) = find(t.symbol)
-                        && !visited[j]
-                    {
-                        stack.push(j);
+                    if let Some(t) = super::named(&r, reloc.target).filter(|t| t.space == Space::Func) {
+                        if let Some(j) = find(t.symbol).filter(|&j| !visited[j]) {
+                            stack.push(j);
+                        }
                     }
                 }
             }
@@ -7872,7 +7832,6 @@ mod bolt_tests {
                 l2.free();
             }
         }
-        with alloc = alloc { graph.free(); }
     }
 
     #[test]
@@ -7935,7 +7894,6 @@ mod bolt_tests {
             );
             with alloc = alloc { laid.free(); }
         }
-        with alloc = alloc { graph.free(); }
     }
 
     #[test]
@@ -7984,6 +7942,5 @@ mod bolt_tests {
                 }
             }
         }
-        with alloc = alloc { graph.free(); }
     }
 }

@@ -19,7 +19,7 @@ use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
 use blaze_lir::verify::verify;
 use blaze_own::{Alloc, Vec};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, RelocKind, declare, encode, read, seal};
+use blaze_tier::record::{Declare, DeclaredKind, Declares, RelocKind, declare, encoded, read, seal};
 use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces, Tier as TierTrait};
 
 struct TestNames {
@@ -103,8 +103,7 @@ fn x86_64_lir_optimizer_to_elf64_export_end_to_end() {
             .expect("x86-64 Optimizer emit add_one");
         assert!(!emitted_add.code.is_empty(), "{mode}: add_one code must be non-empty");
         declare(&mut emitted_add, &TestDeclares).expect("declare add_one");
-        let mut add_bytes = Vec::new_in(alloc);
-        encode(&seal(emitted_add).expect("seal add_one"), &mut add_bytes);
+        let add_bytes = encoded(&seal(emitted_add).expect("seal add_one"), alloc);
 
         let mut emitted_main = tier
             .emit(verify(main_fn.view()).expect("verify main"), &names, linux_x64, alloc)
@@ -123,8 +122,7 @@ fn x86_64_lir_optimizer_to_elf64_export_end_to_end() {
             );
         }
         declare(&mut emitted_main, &TestDeclares).expect("declare main");
-        let mut main_bytes = Vec::new_in(alloc);
-        encode(&seal(emitted_main).expect("seal main"), &mut main_bytes);
+        let main_bytes = encoded(&seal(emitted_main).expect("seal main"), alloc);
 
         let funcs = [
             RecordFunction { symbol: main_sym, record: read(&main_bytes).expect("read main"), tier: ExportTier::Optimized },

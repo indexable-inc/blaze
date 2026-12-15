@@ -16,7 +16,8 @@
 //! `test tests::items_owners::a_member_finds_its_owner_in_one_search ... ok`.
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use crate::guarded::GuardedVec;
+use blaze_own::Alloc;
 use blaze_surface::ItemKind;
 
 use super::entry::{Texts, input};
@@ -58,8 +59,8 @@ impl LoadItems<'static> for Kept {
 
 /// Every named member of every trait and impl of `record`, from the owners' member lists:
 /// (member key, owner key, name), in owner then declaration order.
-fn listed(record: &ItemsRecord<'static>) -> AVec<'static, (ItemKey, ItemKey, &'static str)> {
-    let mut out = AVec::new_in(Alloc::global());
+fn listed(record: &ItemsRecord<'static>) -> GuardedVec<'static, (ItemKey, ItemKey, &'static str)> {
+    let mut out = GuardedVec::new_in(Alloc::global());
     for i in 0..record.items() {
         let row = record.item_at(i).unwrap_or_else(|e| panic!("item row {i}: {e:?}")).unwrap_or_else(|| panic!("no item row {i}"));
         if !matches!(row.kind, ItemKind::Trait | ItemKind::Impl) {
@@ -78,7 +79,7 @@ fn listed(record: &ItemsRecord<'static>) -> AVec<'static, (ItemKey, ItemKey, &'s
 
 /// `bytes` with the u32 at `at` set to `value`, aligned as a record is read.
 fn with_u32(bytes: &[u8], at: usize, value: u32) -> &'static [u8] {
-    let mut copy = AVec::from_slice_in(bytes, Alloc::global());
+    let mut copy = GuardedVec::from_slice_in(bytes, Alloc::global());
     copy[at..at + 4].copy_from_slice(&value.to_le_bytes());
     aligned(&copy, super::SyncFrame::leaked())
 }

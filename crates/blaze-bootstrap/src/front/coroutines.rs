@@ -5,7 +5,7 @@
 use blaze_build::{BuiltCoroutine, CoroutineOf, build_coroutine, coroutine_of};
 
 use super::{
-    AVec, Alloc, BodyBuildAdts, BootstrapError, BootstrapWorld, BuildError, Built, Codes,
+    Buffer, Alloc, BodyBuildAdts, BootstrapError, BootstrapWorld, BuildError, Built, Codes,
     FixedState, Instance, ItemKey, LangItem, LayoutMissing, Layouts, MAX_INSTANCE_RECURSION,
     Map, MapOpts, PTy, PTys, PortableTys, Subst, WorldLayoutFacts, fmt_msg, pre_evaluate_body_consts,
 };
@@ -14,12 +14,12 @@ use super::{
 pub(super) struct Request<'a> {
     owner: ItemKey,
     ordinal: u32,
-    args: AVec<'a, PTy>,
+    args: Buffer<'a, PTy>,
 }
 
 impl<'a> Request<'a> {
     pub(super) fn new(owner: ItemKey, ordinal: u32, args: &[PTy], alloc: Alloc<'a>) -> Self {
-        let mut owned = AVec::with_capacity_in(args.len(), alloc);
+        let mut owned = Buffer::with_capacity_in(args.len(), alloc);
         owned.extend_from_slice(args);
         Self { owner, ordinal, args: owned }
     }
@@ -62,7 +62,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
         codes: &mut Codes<Alloc<'n>>,
     ) -> Result<(), BootstrapError<'n>> {
         let alloc = self.alloc;
-        let mut stack = AVec::new_in(alloc);
+        let mut stack = Buffer::new_in(alloc);
         let mut arena = blaze_own::HeapArena::new();
         stack.push(root);
         while let Some(request) = stack.pop() {
@@ -90,24 +90,26 @@ impl<'n> BootstrapWorld<'_, 'n> {
             let result = build_coroutine(
                 &entry.body_view(), &entry.checked, ordinal, &mut subst, &adts, None, scratch,
             );
-            if result.is_err() && let Some(child) = adts.facts.pending.take() {
-                if child == request || stack.contains(&child) || stack.len() >= MAX_INSTANCE_RECURSION {
-                    return Err(BootstrapError::Build(fmt_msg(
-                        format_args!("recursive coroutine state at {:?} #{}", child.owner, child.ordinal), alloc,
-                    )));
+            if result.is_err() {
+                if let Some(child) = adts.facts.pending.take() {
+                    if child == request || stack.contains(&child) || stack.len() >= MAX_INSTANCE_RECURSION {
+                        return Err(BootstrapError::Build(fmt_msg(
+                            format_args!("recursive coroutine state at {:?} #{}", child.owner, child.ordinal), alloc,
+                        )));
+                    }
+                    stack.push(request);
+                    stack.push(child);
+                    continue;
                 }
-                stack.push(request);
-                stack.push(child);
-                continue;
             }
             if let Err(BuildError::OpaqueOwnerUnchecked { owner: other, .. }
-                | BuildError::CoroutineOwnerUnchecked { owner: other, .. }) = &result
-                && self.checked_bodies.get(other).is_none()
-                && self.fn_sigs.get(other).is_some_and(|sig| sig.has_body)
-            {
-                self.ensure_body_checked(*other, ground, layouts, codes)?;
-                stack.push(request);
-                continue;
+                | BuildError::CoroutineOwnerUnchecked { owner: other, .. }) = &result {
+                if self.checked_bodies.get(other).is_none()
+                    && self.fn_sigs.get(other).is_some_and(|sig| sig.has_body) {
+                    self.ensure_body_checked(*other, ground, layouts, codes)?;
+                    stack.push(request);
+                    continue;
+                }
             }
             let split = result.map_err(|err| {
                 let name = self.items.get(&owner).and_then(|i| i.name).unwrap_or("<anonymous>");

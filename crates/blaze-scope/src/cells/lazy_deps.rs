@@ -37,7 +37,8 @@ use core::cell::{Cell, RefCell};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, BVec, Bump};
+use crate::guarded::GuardedVec;
+use blaze_own::{AVec, Alloc, Arena, Bump};
 use blaze_surface::{Edition, ScopeBuilder, ScopeView};
 
 use super::edit::{MemberRefusal, Members, OneGroup, OneGroupRefusal, Solved};
@@ -138,7 +139,7 @@ struct Held<'a> {
     key: CrateItemKey,
     edition: Edition,
     proc_key: Option<CrateItemKey>,
-    solves: AVec<'a, &'a CrateNames<'a>>,
+    solves: GuardedVec<'a, &'a CrateNames<'a>>,
     scopes: HashMap<ItemKey, &'a ScopeBuilder<'a, &'a str>, Alloc<'a>>,
     /// The groups of the crate's [`Demanded`] whose scopes are in `scopes`.
     groups_held: usize,
@@ -157,10 +158,9 @@ impl<'a> Held<'a> {
     /// `tree` (a solve's `tree_record`) kept as the crate's record, its module keys read.
     fn take_tree(&mut self, tree: &'a [u8], bump: Bump<'a>) -> Result<(), NamesError<'a>> {
         let record = TreeRecord::read(tree, bump.alloc()).map_err(|error| NamesError::TreeRecord { krate: self.name, error })?;
-        let mut modules: BVec<'a, ItemKey> = BVec::with_capacity_in(record.modules.len(), bump);
-        modules.extend(record.modules.iter().map(|m| m.key));
+        let modules = Arena::of(bump).put_iter(record.modules.iter().map(|m| m.key));
         modules.sort_unstable();
-        self.modules = modules.into_bump_slice();
+        self.modules = modules;
         self.tree = Some(tree);
         Ok(())
     }
@@ -182,8 +182,8 @@ impl<'a> Held<'a> {
     }
 
     /// Of `modules`, those that are modules of the crate with no scope here yet.
-    fn unsolved(&self, modules: &[ItemKey], alloc: Alloc<'a>) -> AVec<'a, ItemKey> {
-        let mut out = AVec::new_in(alloc);
+    fn unsolved(&self, modules: &[ItemKey]) -> GuardedVec<'a, ItemKey> using alloc: Alloc<'a> {
+        let mut out = GuardedVec::new_in(alloc);
         out.extend(modules.iter().copied().filter(|&m| is_module_of(self.modules, &self.solves, m) && !self.scopes.contains_key(&m)));
         out
     }
@@ -198,7 +198,7 @@ struct Sink<'a> {
 impl WantSink for Sink<'_> {
     fn want(&self, krate: u32, module: Option<ItemKey>, walk: bool) {
         let mut w = self.wants.borrow_mut();
-        let e = w.entry(krate).or_insert_with(|| Want { krate: krate as usize, modules: AVec::new_in(self.alloc), walk: false });
+        let e = w.entry(krate).or_insert_with(|| Want { krate: krate as usize, modules: GuardedVec::new_in(self.alloc), walk: false });
         e.walk |= walk;
         if let Some(m) = module {
             e.modules.push(m);
@@ -210,7 +210,7 @@ impl WantSink for Sink<'_> {
 #[derive(Debug)]
 pub struct Want<'a> {
     pub krate: usize,
-    pub modules: AVec<'a, ItemKey>,
+    pub modules: GuardedVec<'a, ItemKey>,
     /// The crate is to be walked first.
     pub walk: bool,
 }
@@ -220,7 +220,7 @@ pub struct Want<'a> {
 pub enum Refused<'a> {
     Names(NamesError<'a>),
     /// It read what other crates (or this one, before its walk) do not hold yet: void.
-    Wanted(AVec<'a, Want<'a>>),
+    Wanted(GuardedVec<'a, Want<'a>>),
 }
 
 impl super::edit::MemberRefusalOf for Refused<'_> {
@@ -266,7 +266,7 @@ pub struct OnDemand<'a> {
     pub one_group_solves: AVec<'a, usize>,
     /// Each crate's module tree record as the driver ended with it (`None`: never walked):
     /// what a caller with a store keeps for the crate.
-    pub trees: AVec<'a, Option<&'a [u8]>>,
+    pub trees: GuardedVec<'a, Option<&'a [u8]>>,
     /// The solves of root crates, voided ones counted.
     pub root_solves: usize,
     /// What the request did, by crate ([`OnDemandCounts`]: printed as one line).
@@ -277,25 +277,25 @@ pub struct OnDemand<'a> {
 /// answer and with its refusal): every solve, every walk, every decode of a tree record.
 #[derive(Debug)]
 pub struct OnDemandCounts<'a> {
-    pub names: AVec<'a, &'a str>,
+    pub names: GuardedVec<'a, &'a str>,
     /// Walks of the whole tree (the first, and each one-group solve that walked again).
-    pub walks: AVec<'a, usize>,
+    pub walks: GuardedVec<'a, usize>,
     /// One-group solves asked, voided ones too.
-    pub one_group_solves: AVec<'a, usize>,
+    pub one_group_solves: GuardedVec<'a, usize>,
     /// Solves (one-group or the walk) voided because they read another crate not held yet:
     /// each is asked again after the wants are answered.
-    pub voided: AVec<'a, usize>,
+    pub voided: GuardedVec<'a, usize>,
     /// Decodes of the crate's module tree record (`TreeRecord::read`: the driver's own and
     /// each record-backed solve's), and the bytes they decoded.
-    pub tree_reads: AVec<'a, usize>,
-    pub tree_read_bytes: AVec<'a, usize>,
+    pub tree_reads: GuardedVec<'a, usize>,
+    pub tree_read_bytes: GuardedVec<'a, usize>,
 }
 
 impl<'a> OnDemandCounts<'a> {
-    fn new_in(names: AVec<'a, &'a str>, alloc: Alloc<'a>) -> OnDemandCounts<'a> {
+    fn new_in(names: GuardedVec<'a, &'a str>, alloc: Alloc<'a>) -> OnDemandCounts<'a> {
         let n = names.len();
         let zeros = || {
-            let mut v = AVec::with_capacity_in(n, alloc);
+            let mut v = GuardedVec::with_capacity_in(n, alloc);
             v.resize(n, 0usize);
             v
         };
@@ -360,7 +360,7 @@ struct Ctx<'c, 'a, S> {
     crates: &'c [CrateInput<'a>],
     graph: CrateGraph<'a, &'a str>,
     sources: &'c S,
-    held: AVec<'a, RefCell<Held<'a>>>,
+    held: GuardedVec<'a, RefCell<Held<'a>>>,
     roots: RefCell<AVec<'a, Option<&'a CrateNames<'a>>>>,
     by_prefix: HashMap<[u8; 8], usize, Alloc<'a>>,
     prepares: &'a Prepares<'a>,
@@ -372,7 +372,7 @@ struct Ctx<'c, 'a, S> {
 impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
     /// Crate `k` solved over what is held now (`members` alone when given), what it wanted
     /// (every crate drained), and whether it walked the tree again (counted in `walks`).
-    fn solve(&self, k: usize, members: Option<Members<'_>>) -> (Result<CrateNames<'a>, NamesError<'a>>, AVec<'a, Want<'a>>, bool) {
+    fn solve(&self, k: usize, members: Option<Members<'_>>) -> (Result<CrateNames<'a>, NamesError<'a>>, GuardedVec<'a, Want<'a>>, bool) {
         let again = Cell::new(0usize);
         let tree_reads = Cell::new((0usize, 0usize));
         let par = OnDemandPar { members, again: &again, tree_reads: &tree_reads };
@@ -381,7 +381,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
         let bump = self.bump;
         let sink: &'a Sink<'a> = bump.alloc_val(Sink { wants: RefCell::new(HashMap::new_in(alloc)), alloc });
         let roots = self.roots.borrow();
-        let mut slots: AVec<'a, Option<Dep<'a>>> = AVec::with_capacity_in(self.crates.len(), alloc);
+        let mut slots: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(self.crates.len(), alloc);
         for i in 0..self.crates.len() {
             slots.push(if i == k {
                 None
@@ -407,7 +407,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
             Some(input) => resolve_one::<S, OnDemandPar<'_>>(&self.graph, input, id, k, &built, self.sources, par, self.prepares, &kept, bump),
             None => Err(NamesError::NotResolved { krate: "" }),
         };
-        let mut wants: AVec<'a, Want<'a>> = AVec::new_in(alloc);
+        let mut wants: GuardedVec<'a, Want<'a>> = GuardedVec::new_in(alloc);
         let taken = core::mem::replace(&mut *sink.wants.borrow_mut(), HashMap::new_in(alloc));
         for (_, mut w) in taken {
             w.modules.sort_unstable();
@@ -441,7 +441,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
 
     /// The counts so far, taken (the driver stops after: a refusal carries them).
     fn take_counts(&self) -> OnDemandCounts<'a> {
-        let mut names: AVec<'a, &'a str> = AVec::with_capacity_in(self.crates.len(), self.alloc);
+        let mut names: GuardedVec<'a, &'a str> = GuardedVec::with_capacity_in(self.crates.len(), self.alloc);
         names.extend(self.crates.iter().map(|c| c.name));
         core::mem::replace(&mut *self.counts.borrow_mut(), OnDemandCounts::new_in(names, self.alloc))
     }
@@ -454,7 +454,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
             depth: usize,
             round: usize,
         }
-        let mut stack: AVec<'a, Frame<'a>> = AVec::new_in(self.alloc);
+        let mut stack: GuardedVec<'a, Frame<'a>> = GuardedVec::new_in(self.alloc);
         stack.push(Frame { want: None, depth, round: 0 });
         while let Some(top) = stack.last_mut() {
             let cur_want = top.want.as_ref().unwrap_or(want);
@@ -483,7 +483,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
                 self.take_tree(k, &mut h, c.tree_record).map_err(OnDemandError::Names)?;
                 h.solves.push(c);
             }
-            let modules = self.held[k].borrow().unsolved(&cur_want.modules, self.alloc);
+            let modules = with alloc = self.alloc { self.held[k].borrow().unsolved(&cur_want.modules) };
             if modules.is_empty() {
                 stack.pop();
                 continue;
@@ -561,11 +561,11 @@ fn demand_source(e: &DemandError<OneGroupRefusal<Refused<'_>>>) -> Option<ItemKe
 pub fn names_on_demand<'a, S: SourceTexts<'a>>(crates: &[CrateInput<'a>], sysroot: Sysroot, sources: &S, roots: &[usize], bump: Bump<'a>) -> Result<OnDemand<'a>, OnDemandError<'a>> {
     let alloc = bump.alloc();
     let graph = graph_of(crates, sysroot, alloc).map_err(OnDemandError::Graph)?;
-    let mut held = AVec::with_capacity_in(crates.len(), alloc);
+    let mut held = GuardedVec::with_capacity_in(crates.len(), alloc);
     let mut by_prefix = HashMap::new_in(alloc);
     let mut demanded = AVec::with_capacity_in(crates.len(), alloc);
     let mut none = AVec::with_capacity_in(crates.len(), alloc);
-    let mut names: AVec<'a, &'a str> = AVec::with_capacity_in(crates.len(), alloc);
+    let mut names: GuardedVec<'a, &'a str> = GuardedVec::with_capacity_in(crates.len(), alloc);
     for (k, c) in crates.iter().enumerate() {
         names.push(c.name);
         let proc_key = if c.implicit.proc_macro { sources.proc_macro_key(k) } else { None };
@@ -574,7 +574,7 @@ pub fn names_on_demand<'a, S: SourceTexts<'a>>(crates: &[CrateInput<'a>], sysroo
             key: c.key,
             edition: c.edition,
             proc_key,
-            solves: AVec::new_in(alloc),
+            solves: GuardedVec::new_in(alloc),
             scopes: HashMap::new_in(alloc),
             groups_held: 0,
             tree: None,
@@ -584,7 +584,7 @@ pub fn names_on_demand<'a, S: SourceTexts<'a>>(crates: &[CrateInput<'a>], sysroo
         demanded.push(Demanded::new(DemandedOpts { alloc }));
         none.push(None);
     }
-    let mut order: AVec<'a, usize> = AVec::new_in(alloc);
+    let mut order: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
     for wave in graph.waves() {
         order.extend(wave.iter().map(|id| id.index()).filter(|i| roots.contains(i)));
     }
@@ -609,7 +609,7 @@ pub fn names_on_demand<'a, S: SourceTexts<'a>>(crates: &[CrateInput<'a>], sysroo
             }
         }
     }
-    let mut trees = AVec::with_capacity_in(crates.len(), alloc);
+    let mut trees = GuardedVec::with_capacity_in(crates.len(), alloc);
     trees.extend(cx.held.iter().map(|h| h.borrow().tree));
     let counts = cx.counts.into_inner();
     let walks = AVec::from_slice_in(&counts.walks, alloc);

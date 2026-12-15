@@ -30,7 +30,7 @@
 //! (each an [`Unfollowed`] kind the core keeps).
 
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{
     Asker, BindingState, CellSeen, DECLARED_VIS, ImportsView, LinksView, Passed, RecordBytes, RowVis, Segments, SeenFrom,
     Table, TableRefused, TargetView, imports_part, links_part, mark_cell, merge,
@@ -40,6 +40,7 @@ use crate::cell_key::{CellKey, cell_key, textual_cut_key};
 use crate::cells::{CellError, Cells, TablesError};
 pub use crate::cells::{Agreed, AnswersDiffer, Answer, Asked, Disagreement};
 use crate::facts::ScopeFacts;
+use crate::guarded::GuardedVec;
 use crate::{Def, DefKind, Namespace, PathKind, Visibility};
 
 /// The `ModuleScope` kind's (and the outline's) part read: a cell's digest in a `ModuleLinks`
@@ -297,8 +298,8 @@ pub fn lookup<'b>(
     module: ItemKey,
     ns: Namespace,
     name: &str,
-    log: &mut AVec<'_, CellRead>,
-    stack: &mut AVec<'_, (ItemKey, CellKey)>,
+    log: &mut GuardedVec<'_, CellRead>,
+    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
 ) -> Result<Hop, LookupError> {
     Ok(lookup_name(tables, module, ns, cell_key(ns, name), log, stack)?.0)
 }
@@ -319,8 +320,8 @@ fn lookup_in<'b>(
     module: ItemKey,
     ns: Namespace,
     cell: CellKey,
-    log: &mut AVec<'_, CellRead>,
-    stack: &mut AVec<'_, (ItemKey, CellKey)>,
+    log: &mut GuardedVec<'_, CellRead>,
+    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
 ) -> Result<(Hop, Via), LookupError> {
     let Some(outline) = tables.table(module, Table::Outline) else {
         return Ok((Hop::Unfollowed(module, Unfollowed::Unheld), Via::Text));
@@ -389,7 +390,7 @@ fn lookup_in<'b>(
 
 /// The decided visibility of a definition whose row holds its `pub(in path)` as written: the
 /// module's `Imports` row of the cell with index [`DECLARED_VIS`], one cell read.
-fn declared_vis<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, cell: CellKey, log: &mut AVec<'_, CellRead>) -> Result<Option<Visibility>, LookupError> {
+fn declared_vis<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, cell: CellKey, log: &mut GuardedVec<'_, CellRead>) -> Result<Option<Visibility>, LookupError> {
     let Some(view) = tables.imports(module) else { return Ok(None) };
     let row = view.get(cell.0).map_err(|why| LookupError::Refused { module, why })?;
     log.push(CellRead { module, record: Record::Imports, cell, seen: view.part(cell.0) });
@@ -400,7 +401,7 @@ fn declared_vis<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, cell: CellKey,
 /// sequence's last definition of the name, else each ancestor's sequence cut at the `mod` line
 /// of the child the walk came up from (its mark row), every table read one cell, and one more
 /// (the cut row) where the name is defined on both sides of that line.
-pub fn lookup_textual<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, name: &str, log: &mut AVec<'_, CellRead>) -> Result<TextualHop, LookupError> {
+pub fn lookup_textual<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, name: &str, log: &mut GuardedVec<'_, CellRead>) -> Result<TextualHop, LookupError> {
     let cell = cell_key(Namespace::Macros, name);
     let chain = tables.chain(module).ok_or(LookupError::NoTable { module })?;
     for (i, &m) in chain.iter().enumerate() {
@@ -446,8 +447,8 @@ fn lookup_name<'b>(
     module: ItemKey,
     ns: Namespace,
     cell: CellKey,
-    log: &mut AVec<'_, CellRead>,
-    stack: &mut AVec<'_, (ItemKey, CellKey)>,
+    log: &mut GuardedVec<'_, CellRead>,
+    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
 ) -> Result<(Hop, Via), LookupError> {
     if stack.iter().any(|&(m, c)| m == module && c == cell) {
         return Ok((Hop::NotInTables, Via::Later));
@@ -468,8 +469,8 @@ fn follow<'b>(
     kind: PathKind,
     segments: Segments<'b>,
     ns: Namespace,
-    log: &mut AVec<'_, CellRead>,
-    stack: &mut AVec<'_, (ItemKey, CellKey)>,
+    log: &mut GuardedVec<'_, CellRead>,
+    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
 ) -> Result<Hop, LookupError> {
     let n = segments.len();
     if n == 0 {
@@ -525,8 +526,8 @@ fn walk<'b>(
     kind: PathKind,
     segments: Segments<'b>,
     upto: usize,
-    log: &mut AVec<'_, CellRead>,
-    stack: &mut AVec<'_, (ItemKey, CellKey)>,
+    log: &mut GuardedVec<'_, CellRead>,
+    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
 ) -> Result<Walk, LookupError> {
     let chain = tables.chain(from).ok_or(LookupError::NoTable { module: from })?;
     let asker = Asker { krate: tables.krate(), chain };

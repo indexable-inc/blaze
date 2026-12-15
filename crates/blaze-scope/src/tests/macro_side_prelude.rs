@@ -80,12 +80,12 @@ const EMPTY: &str = "#![no_core]
 
 /// Each crate's one file by its name: `core` and `dep` as above, every other crate empty.
 struct Texts<'c> {
-    roots: blaze_own::AVec<'c, (&'c str, &'static str)>,
+    roots: crate::guarded::GuardedVec<'c, (&'c str, &'static str)>,
 }
 
 impl<'c> Texts<'c> {
     fn of(crates: &'c UnitCrates<'_>, dep: &'static str) -> Texts<'c> {
-        let mut roots = blaze_own::AVec::with_capacity_in(crates.crates.len(), a());
+        let mut roots = crate::guarded::GuardedVec::with_capacity_in(crates.crates.len(), a());
         for c in crates.crates.iter() {
             let text = match c.name {
                 "core" => CORE,

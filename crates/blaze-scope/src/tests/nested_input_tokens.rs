@@ -15,7 +15,9 @@ use blaze_expand::{
     Spacing, TokenKind, TokenStream, call_key, expand, lex, lex_inside,
 };
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use crate::guarded::{GuardedString, GuardedVec};
+use blaze_own::Alloc;
+use core::fmt::Write;
 use blaze_surface::{ItemIndex, Namespace, PathKind};
 use blaze_zir::file_items::{Outline, outline, outline_tokens};
 
@@ -64,7 +66,7 @@ dep::a!();
 static DEEP: Texts = Texts(&[&[("/user/lib.rs", DEEP_USER)], &[("/dep/lib.rs", DEEP_DEP)]]);
 
 /// Where `name` written in the user crate's root resolves: the defining crate's index.
-fn declared_in(texts: &'static Texts, name: &'static str) -> Result<usize, AString<'static>> {
+fn declared_in(texts: &'static Texts, name: &'static str) -> Result<usize, GuardedString<'static>> {
     let crates = [input("user", "/user/lib.rs", &[("dep", 1)]), input("dep", "/dep/lib.rs", &[])];
     let names = resolved(&crates, texts);
     let segments = &[name];
@@ -72,7 +74,11 @@ fn declared_in(texts: &'static Texts, name: &'static str) -> Result<usize, AStri
     names
         .item_at(names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments }, alloc)
         .map(|at| at.krate)
-        .map_err(|e| format_in!(alloc, "{e:?}; notes {:?}", names.notes(0)))
+        .map_err(|e| {
+            let mut message = GuardedString::new_in(alloc);
+            write!(message, "{e:?}; notes {:?}", names.notes(0)).expect("format name lookup failure");
+            message
+        })
 }
 
 /// Rule: `b!`, called in `a!`'s expansion, takes `($crate::inner)` as `a!`'s tokens, the
@@ -132,7 +138,7 @@ fn site() -> CallSite {
 /// expansion rendered as `expand_decls` renders it, its tokens sealed with the call's key, and
 /// the nested call's input as [`ExpansionTokens::input`] cuts it (with that key and the
 /// text between the nested call's braces).
-fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, AString<'static>, AVec<'static, Option<u32>>) {
+fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, GuardedString<'static>, GuardedVec<'static, Option<u32>>) {
     let alloc = heap();
     let body = lex("() => { b!{ (Hidden) } };", Edition::E2021, alloc).expect("the body lexes");
     let at = DefAt { site: DefSite { krate: DEP_KEY, module: None }, edition: Edition::E2021, export: Export::Exported, local_inner: LocalInner::No, transparency: None };
@@ -143,8 +149,8 @@ fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, AString<
         Expanded::Expansion(expansion) => expansion,
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
-    let mut places: AVec<'static, (u32, u32, u32)> = AVec::new_in(alloc);
-    let mut words: AVec<'static, Option<u32>> = AVec::new_in(alloc);
+    let mut places: GuardedVec<'static, (u32, u32, u32)> = GuardedVec::new_in(alloc);
+    let mut words: GuardedVec<'static, Option<u32>> = GuardedVec::new_in(alloc);
     let text = render_with(
         &expansion.tokens,
         Some(USER_KEY),
@@ -163,7 +169,7 @@ fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, AString<
     let inside = &text[open + 1..close];
     let nested = tokens.input(inside, InputCut::Inside).expect("the nested input is a range of the expansion's tokens");
     let written = nested.written(alloc);
-    (nested.copy_in(alloc).expect("the range copies"), key, AString::from_str_in(inside, alloc), written)
+    (nested.copy_in(alloc).expect("the range copies"), key, GuardedString::from_str_in(inside, alloc), written)
 }
 
 /// Rule: a definition-site name (`Hidden`, written in `m!`'s body) passed through the nested
@@ -248,7 +254,7 @@ fn check_recorded_oracle(stream: &TokenStream<'_>, edition: Edition, expect_reco
         Some(USER_KEY),
         |_| Some(DEP_KEY),
         &mut |_, _, _, _| {},
-        Option::<&mut AVec<'_, Option<u32>>>::None,
+        Option::<&mut GuardedVec<'_, Option<u32>>>::None,
         Some(&mut rec),
         alloc,
     )
@@ -279,8 +285,8 @@ fn nested_input_indexes_follow_the_rendered_negative_literal_and_dollar_punctuat
     stream.punct('$', Spacing::Alone, root).unwrap();
     stream.literal(LitKind::Str, "crate", 0, root).unwrap();
     stream.close(Delim::Paren, root).unwrap();
-    let mut places = AVec::new_in(alloc);
-    let mut words = AVec::new_in(alloc);
+    let mut places = GuardedVec::new_in(alloc);
+    let mut words = GuardedVec::new_in(alloc);
     let text = render_with(
         &stream, Some(USER_KEY), |_| Some(DEP_KEY),
         &mut |at, start, end, krate| {

@@ -16,41 +16,80 @@ pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, all
     LinearGuard::new((value, alloc), release_fn)
 }
 
-pub(crate) struct GuardedVec<'a, T>(Guard<'a, Vec<T>>);
+/// A capability vector that retains its teardown context across ordinary return boundaries.
+/// The fixed teardown policy needs no per-vector function pointer.
+pub struct GuardedVec<'a, T>(Vec<T>, Alloc<'a>);
+
+const _: () = assert!(core::mem::size_of::<GuardedVec<'static, u8>>() <= 4 * core::mem::size_of::<usize>());
+
+impl<T> Drop for GuardedVec<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
 
 impl<'a, T> GuardedVec<'a, T> {
     #[inline]
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
-        Self(guard(Vec::new(), alloc))
+        Self(Vec::new(), alloc)
     }
 
     #[inline]
-    pub(crate) fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
+    pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
         let vec = with alloc = alloc { Vec::<T>::with_capacity(capacity) };
-        Self(guard(vec, alloc))
+        Self(vec, alloc)
     }
 
     #[inline]
     pub(crate) fn try_with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
         let vec = with alloc = alloc { Vec::<T>::try_with_capacity(capacity) }?;
-        Ok(Self(guard(vec, alloc)))
+        Ok(Self(vec, alloc))
     }
 
     #[inline]
     pub(crate) fn allocator(&self) -> Alloc<'a> {
-        self.0.1
+        self.1
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, value: T) {
-        let alloc = self.0.1;
-        with alloc = alloc { self.0.0.push(value) }
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.as_mut_slice()
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: T) {
+        with alloc = self.1 { self.0.push(value) }
     }
 
     #[inline]
     pub(crate) fn try_push(&mut self, value: T) -> Result<(), blaze_own::Refused<T>> {
-        let alloc = self.0.1;
-        with alloc = alloc { self.0.0.try_push(value) }
+        with alloc = self.1 { self.0.try_push(value) }
     }
 
     #[inline]
@@ -58,17 +97,15 @@ impl<'a, T> GuardedVec<'a, T> {
     where
         T: Clone,
     {
-        let alloc = self.0.1;
-        with alloc = alloc { self.0.0.extend_from_slice(values) }
+        with alloc = self.1 { self.0.extend_from_slice(values) }
     }
 
     #[inline]
-    pub(crate) fn resize(&mut self, len: usize, value: T)
+    pub fn resize(&mut self, len: usize, value: T)
     where
         T: Clone,
     {
-        let alloc = self.0.1;
-        with alloc = alloc { self.0.0.resize(len, value) }
+        with alloc = self.1 { self.0.resize(len, value) }
     }
 
     #[inline]
@@ -100,18 +137,19 @@ impl<'a, T> GuardedVec<'a, T> {
 }
 
 impl<T> Deref for GuardedVec<'_, T> {
-    type Target = Vec<T>;
+    // Borrow only the elements. A mutable vector borrow could detach storage from its allocator.
+    type Target = [T];
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0.0
+        self.as_slice()
     }
 }
 
 impl<T> DerefMut for GuardedVec<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0.0
+        self.as_mut_slice()
     }
 }
 

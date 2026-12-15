@@ -18,9 +18,11 @@ use core::cell::Cell;
 use blaze_expand::{ExpandCx, HostAsk, HostError, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Bump};
 use blaze_surface::{RefusedWhy, ScopeError};
 
+use crate::guarded::guard;
 use crate::resolve::Expansion;
 use crate::scope::Resolved;
 
@@ -128,10 +130,12 @@ pub(crate) fn write_refused<'a>(
     expansions: &HashMap<ItemKey, Expansion<'a>, Alloc<'a>>,
     alloc: Alloc<'a>,
 ) {
-    let mut refused: AVec<'a, (ItemKey, Refused<'a>)> = AVec::new_in(alloc);
-    refused.extend(expansions.iter().filter_map(|(call, e)| e.refused().map(|r| (*call, r))));
-    refused.sort_unstable_by_key(|(call, _)| *call);
-    for (call, r) in refused.iter() {
+    let mut refused = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        refused.0.extend_from_iter(expansions.iter().filter_map(|(call, e)| e.refused().map(|r| (*call, r))));
+    }
+    refused.0.sort_unstable_by_key(|(call, _)| *call);
+    for (call, r) in refused.0.iter() {
         let Some(module) = r.module else { continue };
         if let Some(scope) = done.get_mut(&module) {
             scope.scope.errors.push(ScopeError::Refused { call: *call, name: r.name, why: r.why });

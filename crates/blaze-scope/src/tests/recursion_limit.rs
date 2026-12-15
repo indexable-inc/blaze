@@ -373,7 +373,7 @@ fn lowering_depth_propagates_u32_past_u16_max() {
         modules: blaze_own::AVec::new_in(alloc),
         by_key: blaze_hash::HashMap::new_in(alloc),
         notes: blaze_own::AVec::new_in(alloc),
-        missing: blaze_own::AVec::new_in(alloc),
+        missing: crate::guarded::GuardedVec::new_in(alloc),
     };
     let cx = LowerCx {
         krate,

@@ -22,9 +22,9 @@ use blaze_lir::{
     builder::{DataPosition, DataReloc, MemAttrs, Param, Variadic},
     func::{Conv, DataId, RefKind},
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
-use blaze_tier::record::{BasicDeclares, RelocKind, Sealed, declare, encode as encode_bzcode10, read as read_record, seal};
+use blaze_tier::record::{BasicDeclares, RelocKind, Sealed, declare, encoded, read as read_record, seal};
 
 use crate::{
     BULK_INLINE_MOST, EmitError, Isa, Named, Names, Outside, RecordEmitError,
@@ -104,10 +104,8 @@ fn sealed_of(func: View<'_>, names: &dyn Names, isa: Isa) -> Result<(Sealed<'sta
     Ok((sealed, insts))
 }
 
-fn encode(sealed: &Sealed<'static>) -> AVec<'static, u8> {
-    let mut out = AVec::new_in(blaze_own::testing::heap().alloc());
-    encode_bzcode10(sealed, &mut out);
-    out
+fn encode(sealed: &Sealed<'static>) -> blaze_tier::record::RecordBytes<'static> {
+    encoded(sealed, blaze_own::testing::heap().alloc())
 }
 
 fn inst(code: &[u8], at: usize) -> u32 {
@@ -367,7 +365,7 @@ mod runs {
     use blaze_code::record::{Space, Symbol, Target};
     use blaze_launch_rt::exec::Executable;
     use blaze_lir::{Op, Ty, View, func::RefKind};
-    use blaze_tier::record::{BasicDeclares, declare, encode as encode_bzcode10, place, read as read_record, seal};
+    use blaze_tier::record::{BasicDeclares, declare, encoded, place, read as read_record, seal};
 
     use super::{ByPlace, encode, sealed_of, symbol};
     use crate::{
@@ -504,7 +502,7 @@ mod runs {
 
     #[test]
     fn weak_c_static_emits_weak_outside_target() {
-        use blaze_own::{AVec, Alloc};
+        use blaze_own::Alloc;
         use crate::{Named, Names, Outside, emit_record};
 
         struct MixedC;
@@ -534,8 +532,7 @@ mod runs {
         };
         declare(&mut rec, &BasicDeclares).expect("declare");
         let Ok(sealed) = seal(rec) else { panic!("record must seal") };
-        let mut bytes: AVec<'_, u8> = blaze_own::Vec::new_in(alloc);
-        encode_bzcode10(&sealed, &mut bytes);
+        let bytes = encoded(&sealed, alloc);
         let Ok(view) = read_record(&bytes) else { panic!("record must decode") };
         let weak_sym = Symbol::of_name("weak_sym");
         let strong_sym = Symbol::of_name("strong_sym");

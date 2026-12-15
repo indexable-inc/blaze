@@ -23,35 +23,27 @@ use blaze_own::{ABTreeMap, AVec, Alloc};
 use blaze_surface::{AnonImport, Binding, GlobEdge, Path, ScopeBuilder, ScopeEntry, ScopeError, Site, TextualDef, TextualMark, Unresolved, UseSite};
 
 use super::{CellPlant, Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, Slot, ns_at};
+use crate::guarded::GuardedVec;
 use crate::{AmbiguityKind, BindingState, Def, DefKind, Namespace, Origin};
-
-/// One module's bindings and glob edges as the cell core decided them.
-pub(crate) struct Written<'a, N> {
-    pub(crate) bindings: AVec<'a, ScopeEntry<N>>,
-    pub(crate) globs: AVec<'a, GlobEdge>,
-    /// The named imports and globs of the module the core holds as outside what it follows
-    /// (`Outcome::Outside`) or left undecided: with one, the lists above are not the answer.
-    pub(crate) unknown: u32,
-}
 
 /// What the writer's walk needs of every fragment, made once per crate after the run.
 pub(crate) struct WriteIndex<'a, N> {
     /// Each fragment's imports, in the order its declarations list them (a `UseSite`'s index).
-    uses: AVec<'a, AVec<'a, ItemId>>,
+    uses: GuardedVec<'a, GuardedVec<'a, ItemId>>,
     /// The call each fragment is the expansion of (`None`: a module's own text).
-    call: AVec<'a, Option<ItemKey>>,
+    call: GuardedVec<'a, Option<ItemKey>>,
     /// Each fragment's explicit entries (no `#[macro_export]`): the non-glob bindings a later
     /// import of the same name is a `Duplicate` of.
-    explicit: AVec<'a, AVec<'a, (Namespace, N, Def)>>,
+    explicit: GuardedVec<'a, GuardedVec<'a, (Namespace, N, Def)>>,
     /// Sparse diagnostic rows, preserving the order within each source list.
     diagnostics: HashMap<ModId, ModuleDiagnostics<'a, N>, Alloc<'a>>,
-    r8: HashMap<FragId, AVec<'a, usize>, Alloc<'a>>,
+    r8: HashMap<FragId, GuardedVec<'a, usize>, Alloc<'a>>,
 }
 
 struct ModuleDiagnostics<'a, N> {
-    bad_extern: AVec<'a, N>,
-    bad_vis: AVec<'a, usize>,
-    vis_paths: AVec<'a, (Namespace, N)>,
+    bad_extern: GuardedVec<'a, N>,
+    bad_vis: GuardedVec<'a, usize>,
+    vis_paths: GuardedVec<'a, (Namespace, N)>,
 }
 
 impl<'a, N: crate::Name> Cells<'a, N> {
@@ -67,16 +59,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         origin == Origin::MacroExport && (self.frags[frag as usize].depth > 0 || self.frags[frag as usize].module >= self.walked)
     }
 
-    /// The bindings and glob edges of `module` after the run; `None` for a key that is no
-    /// module of this crate.
-    pub(crate) fn written<'o>(&self, module: ItemKey, alloc: Alloc<'o>) -> Option<Written<'o, N>> {
-        let &m = self.by_key.get(&module)?;
+    /// Write directly into a fresh surface builder. Return the module and count of unknown named
+    /// imports and globs, or `None` for a missing, foreign or unread module.
+    pub(super) fn written(&self, out: &mut ScopeBuilder<'_, N>) -> Option<(ModId, u32)> {
+        let &m = self.by_key.get(&out.module)?;
         let md = &self.modules[m as usize];
         if md.foreign || md.unread {
             return None;
         }
         let mut unknown = 0u32;
-        let mut bindings: AVec<'o, ScopeEntry<N>> = AVec::with_capacity_in(md.explicit.len() + md.named.len(), alloc);
+        let bindings = &mut out.bindings;
+        bindings.reserve_exact(md.explicit.len() + md.named.len());
         for (&(ns, name), &(def, vis, origin, frag)) in md.explicit.iter() {
             if self.published_later(origin, frag) {
                 continue;
@@ -113,15 +106,15 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             for ns in NAMESPACES {
                 // An item or `mod` of the name stands; the import beside it is the old core's
                 // `Duplicate` error, not a binding.
-                if let Some(binding) = bound[ns_at(ns)]
-                    && !md.explicit.contains_key(&(ns, name))
-                {
+                let Some(binding) = bound[ns_at(ns)] else { continue };
+                if !md.explicit.contains_key(&(ns, name)) {
                     bindings.push(ScopeEntry { ns, name, binding });
                 }
             }
         }
         bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
-        let mut globs: AVec<'o, GlobEdge> = AVec::with_capacity_in(md.edges.len(), alloc);
+        let globs = &mut out.globs;
+        globs.reserve_exact(md.edges.len());
         let mut by_source: HashMap<ItemKey, usize, Alloc<'_>> = HashMap::with_capacity_in(md.edges.len(), self.alloc);
         for &j in md.glob_items.iter() {
             let it = &self.items[j as usize];
@@ -145,21 +138,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         globs.sort_unstable_by_key(|e| e.source.key);
-        Some(Written { bindings, globs, unknown })
+        Some((m, unknown))
     }
 
     /// The writer's index over the fragments read so far (made after the run, once).
     pub(crate) fn write_index(&self, alloc: Alloc<'a>) -> WriteIndex<'a, N> {
         let n = self.frags.len();
         let mut ix = WriteIndex {
-            uses: AVec::with_capacity_in(n, alloc),
-            call: AVec::with_capacity_in(n, alloc),
-            explicit: AVec::with_capacity_in(n, alloc),
+            uses: GuardedVec::with_capacity_in(n, alloc),
+            call: GuardedVec::with_capacity_in(n, alloc),
+            explicit: GuardedVec::with_capacity_in(n, alloc),
             diagnostics: HashMap::new_in(alloc),
             r8: HashMap::new_in(alloc),
         };
         let empty = || -> ModuleDiagnostics<'a, N> {
-            ModuleDiagnostics { bad_extern: AVec::new_in(alloc), bad_vis: AVec::new_in(alloc), vis_paths: AVec::new_in(alloc) }
+            ModuleDiagnostics { bad_extern: GuardedVec::new_in(alloc), bad_vis: GuardedVec::new_in(alloc), vis_paths: GuardedVec::new_in(alloc) }
         };
         for &(key, name) in self.bad_extern.iter() {
             ix.diagnostics.entry(self.by_key[&key]).or_insert_with(empty).bad_extern.push(name);
@@ -171,12 +164,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             ix.diagnostics.entry(m).or_insert_with(empty).vis_paths.push((ns, name));
         }
         for (i, &(f, _)) in self.r8.iter().enumerate() {
-            ix.r8.entry(f).or_insert_with(|| AVec::new_in(alloc)).push(i);
+            ix.r8.entry(f).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
         }
         for _ in 0..n {
-            ix.uses.push(AVec::new_in(alloc));
+            ix.uses.push(GuardedVec::new_in(alloc));
             ix.call.push(None);
-            ix.explicit.push(AVec::new_in(alloc));
+            ix.explicit.push(GuardedVec::new_in(alloc));
         }
         for (i, it) in self.items.iter().enumerate() {
             match (it.call, it.expansion) {
@@ -200,18 +193,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// calls the core left outside what it follows or undecided (with one, the scope is not
     /// the answer); `None` for a key that is no module of this crate.
     pub(crate) fn scope<'o>(&self, ix: &WriteIndex<'_, N>, module: ItemKey, alloc: Alloc<'o>) -> Option<(ScopeBuilder<'o, N>, u32)> {
-        let w = self.written(module, alloc)?;
-        let &m = self.by_key.get(&module)?;
         let mut out = ScopeBuilder::new_in(module, alloc);
-        out.bindings = w.bindings;
-        out.globs = w.globs;
-        let mut unknown = w.unknown;
+        let (m, mut unknown) = self.written(&mut out)?;
         // The non-glob bindings met so far in tree order: a second target is `Duplicate`.
         let mut seen: ABTreeMap<'_, (Namespace, N), Def> = ABTreeMap::new_in(self.alloc);
-        let mut bind = |ns: Namespace, name: N, def: Def, errors: &mut AVec<'o, ScopeError<N, Path<'o, N>>>| {
+        let mut bind = |ns: Namespace, name: N, def: Def, scope: &mut ScopeBuilder<'o, N>| {
             let first = *seen.entry((ns, name)).or_insert(def);
             if first != def {
-                errors.push(ScopeError::Duplicate { ns, name, first, second: def });
+                scope.errors.push(ScopeError::Duplicate { ns, name, first, second: def });
             }
         };
         let path = |i: ItemId| {
@@ -222,17 +211,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             for &name in rows.bad_extern.iter() {
                 out.errors.push(ScopeError::ExternCrate { name });
             }
-            self.vis_errors(m, &rows.bad_vis, &rows.vis_paths, &ix.call, alloc, &mut out.errors);
+            with alloc = alloc { self.vis_errors(m, &rows.bad_vis, &rows.vis_paths, &ix.call, &mut out) }
         }
         // The walk: (fragment, next slot, next import, the module's own fragment or a
         // `#[macro_use]` child's carried out). Slots and imports merge by text position.
-        let mut stack: AVec<'_, (FragId, usize, usize, bool)> = AVec::new_in(self.alloc);
-        // The fragment each `macro_exports` entry was written in (the plant's order only).
-        let mut export_frags: AVec<'_, FragId> = AVec::new_in(self.alloc);
+        let mut stack: GuardedVec<'_, (FragId, usize, usize, bool)> = GuardedVec::new_in(self.alloc);
+        // Only the expansion-order test needs scratch. Keep text order within a fragment.
+        let mut by_frag = GuardedVec::new_in(self.alloc);
         let text = self.modules[m as usize].text;
         stack.push((text, 0, 0, true));
         for &(ns, name, def) in ix.explicit[text as usize].iter() {
-            bind(ns, name, def, &mut out.errors);
+            bind(ns, name, def, &mut out);
         }
         while let Some(&(f, si, ui, own)) = stack.last() {
             let frag = &self.frags[f as usize];
@@ -278,20 +267,18 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         for ns in NAMESPACES {
                             let Some((def, vis)) = b[ns_at(ns)] else { continue };
                             if let Some(name) = it.binds {
-                                bind(ns, name, def, &mut out.errors);
+                                bind(ns, name, def, &mut out);
                             }
-                            if vis != it.vis
-                                && self.plant != CellPlant::NoWiderReexport
-                                && let Some(name) = leaf
-                            {
-                                out.errors.push(ScopeError::WiderReexport { site, ns, name, def });
+                            if vis != it.vis && self.plant != CellPlant::NoWiderReexport {
+                                if let Some(name) = leaf {
+                                    out.errors.push(ScopeError::WiderReexport { site, ns, name, def });
+                                }
                             }
                         }
-                        if it.binds.is_none()
-                            && let Some((def, _)) = b[ns_at(Namespace::Types)]
-                            && def.kind == DefKind::Trait
-                        {
-                            out.traits.push(AnonImport { site, def, vis: it.vis });
+                        if it.binds.is_none() {
+                            if let Some((def, _)) = b[ns_at(Namespace::Types)].filter(|(def, _)| def.kind == DefKind::Trait) {
+                                out.traits.push(AnonImport { site, def, vis: it.vis });
+                            }
                         }
                     }
                     // `written` counted the named imports and globs; an `as _` import here.
@@ -314,8 +301,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     let d = TextualDef { name, def: def.key, expansion: self.depth_u16(f), shapes };
                     out.textual.push(d);
                     if own && export && d.expansion > 0 {
-                        out.macro_exports.push(d);
-                        export_frags.push(f);
+                        if self.plant == CellPlant::ExportsByExpansionTime {
+                            by_frag.push((f, by_frag.len(), d));
+                        } else {
+                            out.macro_exports.push(d);
+                        }
                     }
                 }
                 Slot::Mod(child, macro_use) => {
@@ -367,7 +357,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         stack.push((e, 0, 0, own));
                         if own {
                             for &(ns, name, def) in ix.explicit[e as usize].iter() {
-                                bind(ns, name, def, &mut out.errors);
+                                bind(ns, name, def, &mut out);
                             }
                             // R8: a root `extern crate .. as n;` this expansion wrote beside a
                             // dependency's `n`, at the call that wrote it.
@@ -387,14 +377,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // function of the text alone (rule 25). Fragment ids are given as expansions are read,
         // so the plant's order by fragment is the order the work happened to finish in.
         if self.plant == CellPlant::ExportsByExpansionTime {
-            let mut by_frag: AVec<'o, (FragId, TextualDef<N>)> = AVec::with_capacity_in(export_frags.len(), alloc);
-            for (k, &f) in export_frags.iter().enumerate() {
-                by_frag.push((f, out.macro_exports[k]));
-            }
-            by_frag.sort_by_key(|&(f, _)| f);
-            for (k, &(_, d)) in by_frag.iter().enumerate() {
-                out.macro_exports[k] = d;
-            }
+            by_frag.sort_unstable_by_key(|&(f, order, _)| (f, order));
+            out.macro_exports.extend(by_frag.iter().map(|&(_, _, d)| d));
         }
         Some((out, unknown))
     }
@@ -420,10 +404,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         for &j in md.glob_items.iter() {
-            if let Some(it) = usize::try_from(j).ok().and_then(|i| self.items.get(i))
-                && !md.edges.contains_key(&it.index)
-                && !matches!(it.outcome, Some(Outcome::Failed(_)))
-            {
+            let Some(it) = usize::try_from(j).ok().and_then(|i| self.items.get(i)) else { continue };
+            if !md.edges.contains_key(&it.index) && !matches!(it.outcome, Some(Outcome::Failed(_))) {
                 return match it.outcome {
                     Some(Outcome::Outside) => "glob_outside",
                     None => "glob_none",
@@ -431,7 +413,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 };
             }
         }
-        let mut stack: AVec<'_, (FragId, usize, usize, bool)> = AVec::new_in(self.alloc);
+        let mut stack: GuardedVec<'_, (FragId, usize, usize, bool)> = GuardedVec::new_in(self.alloc);
         stack.push((md.text, 0, 0, true));
         while let Some(&(f, si, ui, own)) = stack.last() {
             let Some(fi) = usize::try_from(f).ok() else { stack.pop(); continue };
@@ -447,11 +429,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let top = stack.len().saturating_sub(1);
             if take_use {
                 if let Some(slot) = stack.get_mut(top) { slot.2 += 1; }
-                if let Some(i) = next_use
-                    && let Some(it) = usize::try_from(i).ok().and_then(|k| self.items.get(k))
-                    && it.binds.is_none()
-                    && !it.glob
-                {
+                let Some(i) = next_use else { continue };
+                let Some(it) = usize::try_from(i).ok().and_then(|k| self.items.get(k)) else { continue };
+                if it.binds.is_none() && !it.glob {
                     match it.outcome {
                         Some(Outcome::Outside) => return "anon_outside",
                         None => return "anon_none",

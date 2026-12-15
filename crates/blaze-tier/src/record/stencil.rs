@@ -15,7 +15,7 @@ use core::fmt;
 
 use blaze_code::record::{OWN_CODE, OWN_RELRO, PositionPart, Target};
 use blaze_ids::Hasher;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 
 use super::form::{FormError, RecordView, kind_byte};
 use super::{Reloc, RelocKind};
@@ -57,12 +57,23 @@ pub struct RelocSlot {
 
 /// Position- and symbol-independent machine-code template extracted from a `bzcode10` record.
 #[derive(PartialEq, Eq, Debug)]
-pub struct FunctionStencil<'a> {
-    pub code: AVec<'a, u8>,
-    pub relro: AVec<'a, u8>,
-    pub relocs: AVec<'a, RelocSlot>,
-    pub relro_words: AVec<'a, RelocSlot>,
+#[blaze::linear]
+pub struct FunctionStencil {
+    pub code: cap::Vec<u8>,
+    pub relro: cap::Vec<u8>,
+    pub relocs: cap::Vec<RelocSlot>,
+    pub relro_words: cap::Vec<RelocSlot>,
     pub is_x86_64: bool,
+}
+
+impl<'a> DropWith<Alloc<'a>> for FunctionStencil {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.relro_words.drop_with(alloc);
+        self.relocs.drop_with(alloc);
+        self.relro.drop_with(alloc);
+        self.code.drop_with(alloc);
+    }
 }
 
 #[inline]
@@ -76,14 +87,7 @@ fn usize_to_u64(n: usize) -> u64 {
     u64::from_le_bytes(out)
 }
 
-#[inline]
-fn usize_to_u16_capped(n: usize) -> u16 {
-    let capped = n.min(usize::from(LOCAL_OWN_RELRO - 1));
-    let bytes = capped.to_le_bytes();
-    u16::from_le_bytes([bytes[0], bytes[1]])
-}
-
-impl FunctionStencil<'_> {
+impl FunctionStencil {
     /// Computes the canonical [`StencilDigest`] of this stencil, guaranteed equal to
     /// [`stencil_digest`] on the originating [`RecordView`].
     pub fn digest(&self) -> StencilDigest {
@@ -105,16 +109,32 @@ impl FunctionStencil<'_> {
 
 /// One concrete external target binding for a [`FunctionStencil`] local target slot.
 #[derive(PartialEq, Eq, Debug)]
-pub struct RelocParam<'a> {
+#[blaze::linear]
+pub struct RelocParam {
     pub target: Target,
     /// C symbol name when `target.space` is `Space::Outside` or `Space::WeakOutside`.
-    pub name: Option<AString<'a>>,
+    pub name: Option<cap::String>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for RelocParam {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+    }
 }
 
 /// Dense table of concrete external target bindings indexed by [`RelocSlot::local_target_idx`].
 #[derive(PartialEq, Eq, Debug)]
-pub struct RelocParams<'a> {
-    pub targets: AVec<'a, RelocParam<'a>>,
+#[blaze::linear]
+pub struct RelocParams {
+    pub targets: cap::Vec<RelocParam>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for RelocParams {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.targets.drop_with_alloc_elems(alloc);
+    }
 }
 
 #[inline]
@@ -142,26 +162,50 @@ fn hash_word_slot(h: &mut Hasher, offset: u32, local_target_idx: u16, addend: i6
     h.update(&addend.to_le_bytes());
 }
 
+/// A stencil or binding table with its own teardown capability. Only teardown takes the value.
+pub struct StencilGuard<'a, T: DropWith<Alloc<'a>>>(Option<T>, Alloc<'a>);
+
+impl<'a, T: DropWith<Alloc<'a>>> core::ops::Deref for StencilGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("live stencil guard")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for StencilGuard<'a, T> {
+    fn drop(&mut self) {
+        blaze_own::take_option(&mut self.0).drop_with(self.1);
+    }
+}
+
 /// Extracts the canonical [`FunctionStencil`] and concrete [`RelocParams`] from `view` into `alloc`.
 ///
 /// External target indices are renumbered densely (`0, 1, 2, ...`) in canonical first-appearance
 /// order across `view.relocs()` followed by `view.words()`, stripping concrete symbol IDs, C names,
-/// and source positions from the stencil.
+/// and source positions from the stencil. The two guards own their buffers independently.
 pub fn extract_stencil<'a>(
     view: RecordView<'_>,
-    alloc: Alloc<'a>,
-) -> Result<(FunctionStencil<'a>, RelocParams<'a>), FormError> {
-    let mut code: AVec<'a, u8> = Vec::with_capacity_in(view.code().len(), alloc);
-    code.extend_from_slice(view.code());
-    let mut relro: AVec<'a, u8> = Vec::with_capacity_in(view.relro().len(), alloc);
-    relro.extend_from_slice(view.relro());
-
+) -> Result<(StencilGuard<'a, FunctionStencil>, StencilGuard<'a, RelocParams>), FormError> using alloc: Alloc<'a> {
+    let mut stencil_guard = StencilGuard(Some(FunctionStencil {
+        code: cap::Vec::new(),
+        relro: cap::Vec::new(),
+        relocs: cap::Vec::new(),
+        relro_words: cap::Vec::new(),
+        is_x86_64: view.is_x86_64(),
+    }), alloc);
+    let stencil = stencil_guard.0.as_mut().expect("new stencil guard");
+    stencil.code.reserve_exact(view.code().len());
+    stencil.code.extend_from_slice(view.code());
+    stencil.relro.reserve_exact(view.relro().len());
+    stencil.relro.extend_from_slice(view.relro());
     let n_relocs = view.relocs();
     let n_words = view.words();
-    let mut relocs: AVec<'a, RelocSlot> = Vec::with_capacity_in(n_relocs, alloc);
-    let mut relro_words: AVec<'a, RelocSlot> = Vec::with_capacity_in(n_words, alloc);
-    let mut remap: AVec<'_, u16> = Vec::from_elem_in(LOCAL_OWN_CODE, view.targets(), alloc);
-    let mut targets: AVec<'a, RelocParam<'a>> = Vec::new_in(alloc);
+    stencil.relocs.reserve_exact(n_relocs);
+    stencil.relro_words.reserve_exact(n_words);
+    let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, view.targets()), move |v| v.drop_with(alloc));
+    let mut params_guard = StencilGuard(Some(RelocParams { targets: cap::Vec::new() }), alloc);
+    let params = params_guard.0.as_mut().expect("new binding guard");
 
     let mut intern_target = |at: u32, raw_target: u32| -> Result<u16, FormError> {
         match raw_target {
@@ -177,7 +221,7 @@ pub fn extract_stencil<'a>(
                 if existing != LOCAL_OWN_CODE {
                     return Ok(existing);
                 }
-                let next = targets.len();
+                let next = params.targets.len();
                 if next >= usize::from(LOCAL_OWN_RELRO) {
                     return Err(FormError::TooLarge { what: "stencil local target table" });
                 }
@@ -187,12 +231,13 @@ pub fn extract_stencil<'a>(
                     *slot = local_idx;
                 }
                 let target = view.target(idx);
-                let name = view.name(target.symbol).map(|s| {
-                    let mut owned = String::with_capacity_in(s.len(), alloc);
-                    owned.push_str(s);
-                    owned
-                });
-                targets.push(RelocParam { target, name });
+                // Grow before taking ownership of the name so a failed reserve cannot strand it.
+                params.targets.reserve(1);
+                let name = match view.name(target.symbol) {
+                    Some(s) => Some(cap::String::from_str(s)),
+                    None => None,
+                };
+                params.targets.push(RelocParam { target, name });
                 Ok(local_idx)
             }
         }
@@ -201,12 +246,12 @@ pub fn extract_stencil<'a>(
     for i in 0..n_relocs {
         let r = view.reloc(i);
         let local_target_idx = intern_target(r.at, r.target)?;
-        relocs.push(RelocSlot { offset: r.at, kind: r.kind, local_target_idx, addend: r.addend });
+        stencil.relocs.push(RelocSlot { offset: r.at, kind: r.kind, local_target_idx, addend: r.addend });
     }
     for i in 0..n_words {
         let w = view.word(i);
         let local_target_idx = intern_target(w.at, w.target)?;
-        relro_words.push(RelocSlot {
+        stencil.relro_words.push(RelocSlot {
             offset: w.at,
             kind: RelocKind::Abs64,
             local_target_idx,
@@ -214,96 +259,48 @@ pub fn extract_stencil<'a>(
         });
     }
 
-    Ok((
-        FunctionStencil { code, relro, relocs, relro_words, is_x86_64: view.is_x86_64() },
-        RelocParams { targets },
-    ))
+    Ok((stencil_guard, params_guard))
 }
 
 #[inline]
-fn stream_raw_target(view: &RecordView<'_>, pos: usize) -> u32 {
-    let n_relocs = view.relocs();
-    if pos < n_relocs {
-        view.reloc(pos).target
-    } else {
-        view.word(pos - n_relocs).target
-    }
-}
-
-fn normalize_stream_target(
-    view: &RecordView<'_>,
-    seen: &mut [u32; 512],
-    seen_len: &mut usize,
-    pos: usize,
-    raw: u32,
-) -> u16 {
+fn normalize_stream_target(remap: &mut [u16], next: &mut u16, raw: u32) -> u16 {
     match raw {
         OWN_CODE => LOCAL_OWN_CODE,
         OWN_RELRO => LOCAL_OWN_RELRO,
         target => {
-            if let Some(prefix) = seen.get(..*seen_len) {
-                for (i, &prev) in prefix.iter().enumerate() {
-                    if prev == target {
-                        return usize_to_u16_capped(i);
-                    }
-                }
+            let index = usize::try_from(target).expect("read validated the target index");
+            let slot = &mut remap[index];
+            if *slot == LOCAL_OWN_CODE {
+                *slot = *next;
+                *next = (*next + 1).min(LOCAL_OWN_RELRO - 1);
             }
-            if *seen_len < seen.len() {
-                let idx = *seen_len;
-                if let Some(slot) = seen.get_mut(idx) {
-                    *slot = target;
-                    *seen_len = idx + 1;
-                }
-                return usize_to_u16_capped(idx);
-            }
-            // Rare fallback for functions calling > 512 distinct external targets: compute the
-            // exact first-appearance ordinal without heap allocation.
-            let mut first_pos = pos;
-            for k in 0..pos {
-                if stream_raw_target(view, k) == target {
-                    first_pos = k;
-                    break;
-                }
-            }
-            let mut extra = 0usize;
-            for k in 0..first_pos {
-                let t = stream_raw_target(view, k);
-                if t == OWN_CODE || t == OWN_RELRO || seen.contains(&t) {
-                    continue;
-                }
-                let mut earlier = false;
-                for m in 0..k {
-                    if stream_raw_target(view, m) == t {
-                        earlier = true;
-                        break;
-                    }
-                }
-                if !earlier {
-                    extra = extra.saturating_add(1);
-                }
-            }
-            let ordinal = seen.len().saturating_add(extra).min(usize::from(LOCAL_OWN_RELRO - 1));
-            usize_to_u16_capped(ordinal)
+            *slot
         }
     }
 }
 
-/// Computes the canonical [`StencilDigest`] of `view` directly with zero heap allocation.
-///
-/// Hashes `.text`, `.relro`, `is_x86_64`, and first-appearance-normalized local relocation /
-/// relro-word slots, stripping concrete external symbol IDs, C names, and source positions.
-pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest {
+/// Compute the canonical digest in one pass. The same 2 KiB stack budget covers 1024 targets.
+/// Larger records use two bytes of scratch per target instead of rescanning earlier relocations.
+pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest using alloc: Alloc<'_> {
+    let targets = view.targets();
+    if targets <= 1024 {
+        let mut remap = [LOCAL_OWN_CODE; 1024];
+        return digest_with_remap(view, &mut remap[..targets]);
+    }
+    let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, targets), move |v| v.drop_with(alloc));
+    digest_with_remap(view, remap.as_mut_slice())
+}
+
+fn digest_with_remap(view: RecordView<'_>, remap: &mut [u16]) -> StencilDigest {
     let mut h = Hasher::new(STENCIL_DIGEST_DOMAIN);
     hash_stencil_header(&mut h, view.is_x86_64(), view.code(), view.relro());
-
-    let mut seen = [0u32; 512];
-    let mut seen_len = 0usize;
+    let mut next = 0u16;
 
     let n_relocs = view.relocs();
     h.update(&usize_to_u64(n_relocs).to_le_bytes());
     for i in 0..n_relocs {
         let r = view.reloc(i);
-        let local_target_idx = normalize_stream_target(&view, &mut seen, &mut seen_len, i, r.target);
+        let local_target_idx = normalize_stream_target(remap, &mut next, r.target);
         hash_reloc_slot(&mut h, RelocSlot { offset: r.at, kind: r.kind, local_target_idx, addend: r.addend });
     }
 
@@ -311,8 +308,7 @@ pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest {
     h.update(&usize_to_u64(n_words).to_le_bytes());
     for i in 0..n_words {
         let w = view.word(i);
-        let local_target_idx =
-            normalize_stream_target(&view, &mut seen, &mut seen_len, n_relocs + i, w.target);
+        let local_target_idx = normalize_stream_target(remap, &mut next, w.target);
         hash_word_slot(&mut h, w.at, local_target_idx, w.addend);
     }
 
@@ -361,10 +357,9 @@ mod tests {
     use blaze_code::record::{
         PositionField, PositionPart, PositionRow, Space, Symbol, Target,
     };
-    use blaze_own::{AVec, Alloc, Vec};
 
     use super::*;
-    use crate::record::{BasicDeclares, Emitted, Position, OUTERMOST, declare, encode, read, seal};
+    use crate::record::{BasicDeclares, Emitted, Position, OUTERMOST, declare, encoded, read, seal};
 
     const ADRP_X16: u32 = 0x9000_0010;
     const LDR_X16: u32 = 0xF940_0210;
@@ -380,7 +375,7 @@ mod tests {
         second_func: &str,
         span_hi: u32,
         alloc: Alloc<'a>,
-    ) -> AVec<'a, u8> {
+    ) -> crate::record::RecordBytes<'a> {
         let mut e = Emitted::new_in(alloc);
         for &w in insts {
             e.code.extend_from_slice(&w.to_le_bytes());
@@ -394,9 +389,49 @@ mod tests {
         e.positions.push(Position { at: 0, frame: OUTERMOST, span_lo: 0, span_hi });
         declare(&mut e, &BasicDeclares).unwrap();
         let sealed = seal(e).unwrap();
-        let mut out = Vec::new_in(alloc);
-        encode(&sealed, &mut out);
-        out
+        encoded(&sealed, alloc)
+    }
+
+    #[test]
+    fn stencil_buffers_and_owned_names_are_released() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let alloc = erased.handle();
+        let code = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
+        let record = build_record_calling(&code, "outside", "helper", 10, alloc);
+        let view = read(&record).unwrap();
+        let (stencil, params) = with alloc = alloc { extract_stencil(view).unwrap() };
+        drop(record);
+        assert_eq!(params.targets[0].name.as_deref(), Some("outside"));
+        drop(params);
+        drop(stencil);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn large_stencil_digest_reuses_first_indices_and_releases_scratch() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            for i in 0..1026u32 {
+                let mut symbol = [0u8; 32];
+                symbol[..4].copy_from_slice(&i.min(1024).to_le_bytes());
+                let target = e.target(Target { space: Space::Func, symbol: Symbol(symbol) });
+                e.code.extend_from_slice(&BL.to_le_bytes());
+                e.relocs.push(Reloc { at: i * 4, in_relro: false, kind: RelocKind::Branch26, target, addend: 0 });
+            }
+            declare(&mut e, &BasicDeclares).unwrap();
+            let bytes = encoded(&seal(e).unwrap(), alloc);
+            let view = read(&bytes).unwrap();
+            assert_eq!(view.targets(), 1025);
+            let (stencil, params) = extract_stencil(view).unwrap();
+            assert_eq!(params.targets.len(), 1025);
+            assert_eq!(stencil.relocs[1025].local_target_idx, 1024);
+            assert_eq!(stencil_digest(view), stencil.digest());
+        };
+        counting.assert_empty();
     }
 
     #[test]
@@ -413,20 +448,20 @@ mod tests {
         let view_b = read(&rec_b).unwrap();
         let view_diff = read(&rec_diff).unwrap();
 
-        let digest_a = stencil_digest(view_a);
-        let digest_b = stencil_digest(view_b);
-        let digest_diff = stencil_digest(view_diff);
+        let digest_a = with alloc = alloc { stencil_digest(view_a) };
+        let digest_b = with alloc = alloc { stencil_digest(view_b) };
+        let digest_diff = with alloc = alloc { stencil_digest(view_diff) };
 
         assert_eq!(digest_a, digest_b, "identical code with distinct callees must share StencilDigest");
         assert_ne!(digest_a, digest_diff, "different machine code must produce distinct StencilDigest");
 
-        let (stencil_a, params_a) = extract_stencil(view_a, alloc).unwrap();
-        let (stencil_b, params_b) = extract_stencil(view_b, alloc).unwrap();
+        let (stencil_a, params_a) = with alloc = alloc { extract_stencil(view_a).unwrap() };
+        let (stencil_b, params_b) = with alloc = alloc { extract_stencil(view_b).unwrap() };
 
-        assert_eq!(stencil_a, stencil_b, "extracted FunctionStencils must be byte-for-byte identical");
+        assert_eq!(*stencil_a, *stencil_b, "extracted FunctionStencils must be byte-for-byte identical");
         assert_eq!(stencil_a.digest(), digest_a, "FunctionStencil::digest must match stencil_digest");
         assert_eq!(stencil_b.digest(), digest_b);
-        assert_ne!(params_a, params_b, "RelocParams must keep distinct concrete bindings");
+        assert_ne!(*params_a, *params_b, "RelocParams must keep distinct concrete bindings");
 
         assert_eq!(params_a.targets.len(), 2);
         assert_eq!(params_b.targets.len(), 2);
@@ -478,8 +513,7 @@ mod tests {
             field: PositionField::Line,
         });
         let sealed = seal(e).unwrap();
-        let mut pos_bytes = Vec::new_in(alloc);
-        encode(&sealed, &mut pos_bytes);
+        let pos_bytes = encoded(&sealed, alloc);
         let pos_view = read(&pos_bytes).unwrap();
         assert!(!is_clean_zero_cow_text(pos_view));
     }

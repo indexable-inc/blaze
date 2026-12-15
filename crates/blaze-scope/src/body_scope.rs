@@ -39,7 +39,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Arena, Bump};
 use blaze_surface::{BuildError, ExternTarget, Namespace, Rename, ScopeBuilder};
 
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 use crate::prepares::Prepares;
 use crate::resolve::{At, BodyDeps, BodyReads, BodySolveError, BodySolved, CrateInput, CrateNames, HeldBody, ReadTree, SourceTexts, solve_held_body_scratch};
 use crate::surface::BlockScopes;
@@ -399,7 +399,7 @@ fn finish_body<'a>(
     };
     let ordinals = ordinals.0.as_slice();
 
-    let scopes = core::mem::replace(&mut solved.scopes, AVec::new_in(alloc));
+    let scopes = core::mem::replace(&mut solved.scopes, GuardedVec::new_in(alloc));
     let mut blocks: AVec<'a, BlockRow<'a>> = AVec::with_capacity_in(scopes.len(), alloc);
     let mut locals: AVec<'a, LocalHead<'a>> = AVec::new_in(alloc);
     for (module, scope) in scopes {
@@ -461,11 +461,12 @@ fn finish_body<'a>(
     let outermost = core::mem::replace(&mut solved.outermost, AVec::new_in(alloc));
     let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, solved };
     // File through the body's own blocks before digesting.
-    let rows = match host {
-        BodyHost::Memory(c, _) => merged::body_rows(c, &scope, alloc),
-        BodyHost::Records(records, _) => merged::body_rows_from_records(records, &scope, alloc),
+    scope.impl_rows = match host {
+        BodyHost::Memory(c, _) => merged::body_rows(c, &scope, alloc)
+            .map(|rows| merged::impl_rows_digest(&scope, &rows)),
+        BodyHost::Records(records, _) => merged::body_rows_from_records(records, &scope, alloc)
+            .map(|rows| merged::impl_rows_digest(&scope, &rows)),
     }.map_err(|error| BodyScopeRefusal::Rows { body: at, error })?;
-    scope.impl_rows = merged::impl_rows_digest(&scope, &rows);
     Ok(scope)
 }
 

@@ -1,5 +1,6 @@
 //! Only immutable source texts and heap-backed outlines cross the thread boundary.
 
+use blaze_bootstrap::guarded::Buffer;
 use blaze_export::ExportRunner;
 use blaze_own::{AVec, Alloc, Heap};
 use blaze_scope::resolve::{NamesError, SharedOutline};
@@ -32,7 +33,7 @@ impl Par for BootstrapPar<'_> {
             return Serial.outline_files(krate, files, edition, defaults, alloc, out);
         }
         let heap = self.heap.shared();
-        let mut slots = AVec::with_capacity_in(files.len(), self.heap.alloc());
+        let mut slots = Buffer::with_capacity_in(files.len(), self.heap.alloc());
         for _ in files {
             slots.push(None);
         }

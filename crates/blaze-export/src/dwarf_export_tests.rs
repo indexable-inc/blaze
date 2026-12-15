@@ -1,7 +1,7 @@
 use blaze_code::record::Symbol;
 use blaze_mem::{Frame, Tag};
 use blaze_own::{AVec, Alloc};
-use blaze_tier::record::{Emitted, encode, read, seal, seal_x86_64};
+use blaze_tier::record::{Emitted, RecordBytes, encoded, read, seal, seal_x86_64};
 
 use super::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow, decode_debug_line};
 use crate::bytes::{get16, get32, get64};
@@ -9,13 +9,11 @@ use crate::check;
 use crate::{Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records,
     export_records_par_with_debug_lines, export_records_with_debug_lines, SequentialExportRunner};
 
-fn record<'a>(code: &[u8], platform: Platform, alloc: Alloc<'a>) -> AVec<'a, u8> {
+fn record<'a>(code: &[u8], platform: Platform, alloc: Alloc<'a>) -> RecordBytes<'a> {
     let mut emitted = Emitted::new_in(alloc);
     emitted.code.extend_from_slice(code);
     let sealed = if platform.is_x86_64() { seal_x86_64(emitted) } else { seal(emitted) }.unwrap();
-    let mut bytes = AVec::new_in(alloc);
-    encode(&sealed, &mut bytes);
-    bytes
+    encoded(&sealed, alloc)
 }
 
 fn code_address(image: &[u8], code: &[u8], platform: Platform) -> u64 {
@@ -34,10 +32,10 @@ fn code_address(image: &[u8], code: &[u8], platform: Platform) -> u64 {
     let entsize = usize::from(get16(image, 54));
     for i in 0..usize::from(get16(image, 56)) {
         let at = phoff + entsize * i;
-        if get32(image, at) == 1 && get32(image, at + 4) & 1 != 0
-            && let Some(address) = find(get64(image, at + 8), get64(image, at + 32), get64(image, at + 16))
-        {
-            return address;
+        if get32(image, at) == 1 && get32(image, at + 4) & 1 != 0 {
+            if let Some(address) = find(get64(image, at + 8), get64(image, at + 32), get64(image, at + 16)) {
+                return address;
+            }
         }
     }
     panic!("test function was absent from executable ELF loads");

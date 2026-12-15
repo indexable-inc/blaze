@@ -473,7 +473,7 @@ impl ScopeFacts for World {
         }
     }
 
-    fn derive_helpers(&self, derive: ItemKey, out: &mut blaze_own::AVec<'_, N>) -> Result<(), SurfaceError> {
+    fn derive_helpers(&self, derive: ItemKey, out: &mut crate::guarded::GuardedVec<'_, N>) -> Result<(), SurfaceError> {
         out.extend(self.helpers.get(&derive).into_iter().flatten().copied());
         Ok(())
     }

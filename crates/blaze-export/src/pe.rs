@@ -2143,11 +2143,10 @@ pub fn plan_for() -> Plan {
 /// Supports explicit `"dll!symbol"` syntax; otherwise maps standard Win32/NT/Winsock/BCrypt/UCRT
 /// API families deterministically to their canonical Windows system DLL (`kernel32.dll` default).
 fn classify_windows_import(raw: &str) -> (&str, &str) {
-    if let Some((dll, sym)) = raw.split_once('!')
-        && !dll.is_empty()
-        && !sym.is_empty()
-    {
-        return (dll, sym);
+    if let Some((dll, sym)) = raw.split_once('!') {
+        if !dll.is_empty() && !sym.is_empty() {
+            return (dll, sym);
+        }
     }
     if raw.starts_with("Nt") || raw.starts_with("Zw") || raw.starts_with("Rtl") || raw.starts_with("Ldr") {
         return ("ntdll.dll", raw);
@@ -3607,11 +3606,11 @@ mod tests {
     #[test]
     fn export_records_windows_x86_64_and_arm64_end_to_end() {
         use blaze_code::record::{Space, Symbol, Target};
-        use blaze_own::AVec;
-        use blaze_tier::record::{Emitted, encode, read, seal, seal_x86_64};
+        use blaze_tier::record::{Emitted, encoded, read, seal, seal_x86_64};
 
         use crate::input::{Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier};
-        use crate::{export_records, export_records_dylib};
+        use crate::export::{export_records_dylib_inner, export_records_par_vec};
+        use crate::{ElfLinkMode, SequentialExportRunner};
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -3626,15 +3625,13 @@ mod tests {
         let mut x64_e = Emitted::new_in(alloc);
         x64_e.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]);
         let x64_sealed = ok(seal_x86_64(x64_e), "seal x64 main");
-        let mut x64_rec_bytes = AVec::new_in(alloc);
-        encode(&x64_sealed, &mut x64_rec_bytes);
+        let x64_rec_bytes = encoded(&x64_sealed, alloc);
 
         let mut a64_e = Emitted::new_in(alloc);
         a64_e.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
         a64_e.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
         let a64_sealed = ok(seal(a64_e), "seal a64 main");
-        let mut a64_rec_bytes = AVec::new_in(alloc);
-        encode(&a64_sealed, &mut a64_rec_bytes);
+        let a64_rec_bytes = encoded(&a64_sealed, alloc);
 
         let ro_words = [DataWord {
             at: 0,
@@ -3697,10 +3694,17 @@ mod tests {
                 producer: None,
             };
 
-            let mut exe1 = AVec::new_in(alloc);
-            let mut exe2 = AVec::new_in(alloc);
-            let sum1 = ok(export_records(&prog, platform, &mut exe1, alloc), "export windows exe #1");
-            let sum2 = ok(export_records(&prog, platform, &mut exe2, alloc), "export windows exe #2");
+            let mut exe1 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut exe2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let write_exe = |out: &mut Vec<u8>| {
+                with alloc = alloc {
+                    export_records_par_vec(
+                        &prog, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &SequentialExportRunner,
+                    )
+                }
+            };
+            let (sum1, _, _) = ok(write_exe(&mut exe1), "export windows exe #1");
+            let (sum2, _, _) = ok(write_exe(&mut exe2), "export windows exe #2");
             assert!(sum1 == sum2);
             assert!(exe1.as_slice() == exe2.as_slice());
             assert!(sum1.platform == platform);
@@ -3714,12 +3718,12 @@ mod tests {
             assert!(facts.unwind_count >= 2); // main + _start
             assert!(facts.reloc_dir64_count == 2); // ro_ptr + rw_ptr
 
-            // Verify PE32+ DLL export via `export_records_dylib`.
-            let mut dll = AVec::new_in(alloc);
-            let dll_sum = ok(
-                export_records_dylib(&prog, platform, &[("blaze_entry", main_sym)], "win_smoke.dll", &mut dll, alloc),
-                "export windows dll",
-            );
+            let mut dll = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let (dll_sum, _) = with alloc = alloc {
+                ok(export_records_dylib_inner(
+                    &prog, &[], platform, &[("blaze_entry", main_sym)], "win_smoke.dll", &mut dll, &SequentialExportRunner,
+                ), "export windows dll")
+            };
             assert!(dll_sum.platform == platform);
             let dll_facts = ok(verify_pe32plus(dll.as_slice()), "verify windows dll");
             assert!(dll_facts.arch == expected_arch);

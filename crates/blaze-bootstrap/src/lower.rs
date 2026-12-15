@@ -17,7 +17,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::{FnAttrs, Inline};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_scope::names::Written;
 use blaze_scope::resolve::Names;
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
@@ -34,6 +34,8 @@ use blaze_zir::body::form::{
 use blaze_zir::body::machine::sig;
 use blaze_zir::body::mark_site::{SiteRefused, TextMark, site_of};
 use blaze_zir::body::view::{BodyRange, ZirBodyView, head};
+
+use crate::guarded::{Buffer, Text};
 
 /// Metadata indexed for every top-level or member item discovered in `blaze-scope::resolve::Names`.
 #[derive(Clone, Copy)]
@@ -83,7 +85,7 @@ pub(crate) fn free_function_starts<'a>(
     if lex.errors().next().is_some() {
         return starts;
     }
-    let mut delimiters = AVec::new_in(alloc);
+    let mut delimiters = Buffer::new_in(alloc);
     let mut boundary = true;
     for i in 0..lex.len() {
         // The lexer gives doc attributes their own non-trivia token kinds.
@@ -91,10 +93,10 @@ pub(crate) fn free_function_starts<'a>(
             continue;
         }
         let token = lex.text(i);
-        if boundary && delimiters.is_empty() && token == "fn"
-            && let Ok(start) = u32::try_from(lex.text_start(i))
-        {
-            assert!(starts.insert(start, ()).is_none());
+        if boundary && delimiters.is_empty() && token == "fn" {
+            if let Ok(start) = u32::try_from(lex.text_start(i)) {
+                assert!(starts.insert(start, ()).is_none());
+            }
         }
         if token == "(" {
             delimiters.push(")");
@@ -232,7 +234,7 @@ pub enum ConstContext {
 /// Bounds can be grouped by subject because projection lookup only consumes
 /// one parameter at a time. Keep the source order within each group.
 struct ParamBounds<'a> {
-    traits: AVec<'a, (ItemKey, List)>,
+    traits: Buffer<'a, (ItemKey, List)>,
     preliminary: usize,
 }
 
@@ -241,9 +243,9 @@ struct ParamBounds<'a> {
 /// Lifetimes are omitted from portable parameter indices (matching `blaze-typeck`'s erased-region
 /// `Param(i)` / `ConstParam(i)` convention).
 pub struct ParamScope<'a> {
-    entries: AVec<'a, ParamEntry>,
+    entries: Buffer<'a, ParamEntry>,
     by_name: Map<Name, usize, FixedState, Alloc<'a>>,
-    bounds: AVec<'a, ParamBounds<'a>>,
+    bounds: Buffer<'a, ParamBounds<'a>>,
     pub parent_count: u32,
     pub own_count: u32,
     pub declared_count: u32,
@@ -255,24 +257,24 @@ pub struct ParamScope<'a> {
     /// Inside an impl the trait's arguments are not the impl's generic parameters.
     pub self_impl: Option<(ItemKey, List)>,
     pub body_owner: Option<ItemKey>,
-    pub body_modules: AVec<'a, ScopeItemKey>,
+    pub body_modules: Buffer<'a, ScopeItemKey>,
     pub signature_owner: Option<ItemKey>,
     pub pending_expr: Option<(ItemKey, BodyRange, Option<ScopeId>, ConstContext)>,
     pub pending_bound: Option<ItemKey>,
     /// Set only while walking the output. Nested `impl Trait` occurrences
     /// share the defining function and are numbered in source preorder.
     pub return_owner: Option<ItemKey>,
-    pub return_bounds: AVec<'a, (ItemKey, AVec<'a, PClause>)>,
+    pub return_bounds: Buffer<'a, (ItemKey, Buffer<'a, PClause>)>,
     /// Const generic parameter types `(index, ty)` sorted by `index`.
-    pub const_params: AVec<'a, (u32, PTy)>,
+    pub const_params: Buffer<'a, (u32, PTy)>,
 }
 
 impl<'a> ParamScope<'a> {
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
-            entries: AVec::new_in(alloc),
+            entries: Buffer::new_in(alloc),
             by_name: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            bounds: AVec::new_in(alloc),
+            bounds: Buffer::new_in(alloc),
             parent_count: 0,
             own_count: 0,
             declared_count: 0,
@@ -280,13 +282,13 @@ impl<'a> ParamScope<'a> {
             self_trait: None,
             self_impl: None,
             body_owner: None,
-            body_modules: AVec::new_in(alloc),
+            body_modules: Buffer::new_in(alloc),
             signature_owner: None,
             pending_expr: None,
             pending_bound: None,
             return_owner: None,
-            return_bounds: AVec::new_in(alloc),
-            const_params: AVec::new_in(alloc),
+            return_bounds: Buffer::new_in(alloc),
+            const_params: Buffer::new_in(alloc),
         }
     }
 
@@ -300,7 +302,7 @@ impl<'a> ParamScope<'a> {
         child.bounds.reserve(parent.bounds.len());
         for group in parent.bounds.iter() {
             child.bounds.push(ParamBounds {
-                traits: AVec::from_slice_in(&group.traits, alloc),
+                traits: Buffer::from_slice_in(&group.traits, alloc),
                 preliminary: 0,
             });
         }
@@ -314,8 +316,8 @@ impl<'a> ParamScope<'a> {
 
     pub(crate) fn identity_param(&self, index: u32) -> PNode {
         // Anonymous impl Trait parameters can leave gaps in declaration order.
-        if let Ok(i) = self.entries.binary_search_by_key(&index, |entry| entry.index)
-            && self.entries[i].is_const
+        if self.entries.binary_search_by_key(&index, |entry| entry.index)
+            .is_ok_and(|i| self.entries[i].is_const)
         {
             PNode::ConstParam(index)
         } else {
@@ -375,7 +377,7 @@ impl<'a> ParamScope<'a> {
         if pos >= self.bounds.len() {
             let alloc = *self.bounds.allocator();
             self.bounds.resize_with(pos + 1, || ParamBounds {
-                traits: AVec::new_in(alloc),
+                traits: Buffer::new_in(alloc),
                 preliminary: 0,
             });
         }
@@ -513,8 +515,8 @@ pub fn lower_generic_defaults<'n>(
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
-) -> Result<AVec<'n, Option<PTy>>, Refused> {
-    let mut defaults = AVec::new_in(alloc);
+) -> Result<Buffer<'n, Option<PTy>>, Refused> {
+    let mut defaults = Buffer::new_in(alloc);
     let Ok(rows) = view.rows(view.list(head::GENERICS)) else {
         return Ok(defaults);
     };
@@ -559,7 +561,7 @@ pub fn lower_predicates<'n>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out_clauses: &mut AVec<'n, PClause>,
+    out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     // A trait alias adds only the bounds as written.
@@ -568,7 +570,7 @@ pub fn lower_predicates<'n>(
     } else {
         ctx.lang_item(LangItem::Sized)
     };
-    let mut where_sizes = AVec::new_in(alloc);
+    let mut where_sizes = Buffer::new_in(alloc);
 
     // 1. Collect `?Sized` relaxations from `where` clauses first so implicit `Sized` is accurate.
     if let Ok(where_rows) = view.rows(view.list(head::WHERE)) {
@@ -687,7 +689,7 @@ pub fn lower_supertraits<'n>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out_clauses: &mut AVec<'n, PClause>,
+    out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     let bounds = view.list(head::BOUNDS);
@@ -699,7 +701,7 @@ fn identity_args<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<List, Refused> {
-    let mut args = AVec::with_capacity_in(scope.total_count() as usize, alloc);
+    let mut args = Buffer::with_capacity_in(scope.total_count() as usize, alloc);
     for i in 0..scope.total_count() {
         args.push(tys.intern(scope.identity_param(i))?);
     }
@@ -721,7 +723,7 @@ fn reserve_return_opaque<'n>(
     let key = item_key_from_content_id(hash.finish());
     let args = identity_args(scope, tys, alloc)?;
     let opaque = tys.intern(PNode::Opaque(key, args))?;
-    scope.return_bounds.push((key, AVec::new_in(alloc)));
+    scope.return_bounds.push((key, Buffer::new_in(alloc)));
     Ok((slot, opaque))
 }
 
@@ -773,10 +775,10 @@ pub(crate) fn lower_assoc_bounds<'n>(
     item: ItemKey,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
-) -> Result<AVec<'n, PClause>, Refused> {
+) -> Result<Buffer<'n, PClause>, Refused> {
     let args = identity_args(scope, tys, alloc)?;
     let projection = tys.intern(PNode::Alias { trait_, name, args })?;
-    let mut clauses = AVec::new_in(alloc);
+    let mut clauses = Buffer::new_in(alloc);
     let bounds = view.list(head::BOUNDS);
     lower_bound_list(view, projection, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
     let sizing = written_size(view, bounds, module, ctx, alloc);
@@ -825,23 +827,21 @@ fn written_size<'n>(
     };
     let mut sizing = Sizing::Default;
     for &node in rows {
-        if let Ok(Bound::Trait { ty, mods, .. }) = Bound::decode(node)
-            && let Ok(TypeRef::Path(pid)) = view.ty(ty)
-            && let Some((tr_key, _)) = resolve_trait_path_key(view, pid, None, module, ctx, alloc)
+        let Ok(Bound::Trait { ty, mods, .. }) = Bound::decode(node) else { continue };
+        let Ok(TypeRef::Path(pid)) = view.ty(ty) else { continue };
+        let Some((tr_key, _)) = resolve_trait_path_key(view, pid, None, module, ctx, alloc) else { continue };
+        if mods.negative {
+            continue;
+        }
+        if mods.maybe {
+            if ctx.lang_item(LangItem::Sized) == Some(tr_key) {
+                sizing = Sizing::Relaxed;
+            }
+        } else if ctx.lang_item(LangItem::Sized) == Some(tr_key)
+            || ctx.lang_item(LangItem::PointeeSized) == Some(tr_key)
+            || ctx.lang_item(LangItem::MetaSized) == Some(tr_key)
         {
-            if mods.negative {
-                continue;
-            }
-            if mods.maybe {
-                if ctx.lang_item(LangItem::Sized) == Some(tr_key) {
-                    sizing = Sizing::Relaxed;
-                }
-            } else if ctx.lang_item(LangItem::Sized) == Some(tr_key)
-                || ctx.lang_item(LangItem::PointeeSized) == Some(tr_key)
-                || ctx.lang_item(LangItem::MetaSized) == Some(tr_key)
-            {
-                return Sizing::Explicit;
-            }
+            return Sizing::Explicit;
         }
     }
     sizing
@@ -857,7 +857,7 @@ pub fn lower_bound_list<'n>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out_clauses: &mut AVec<'n, PClause>,
+    out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     let Ok(rows) = view.rows(bounds) else {
@@ -889,7 +889,7 @@ fn lower_for_fields_bounds<'n>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out_clauses: &mut AVec<'n, PClause>,
+    out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     let Ok(rows) = view.rows(bounds) else {
@@ -908,7 +908,7 @@ fn lower_for_fields_bounds<'n>(
         let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc) else {
             continue;
         };
-        let mut after_self = AVec::new_in(alloc);
+        let mut after_self = Buffer::new_in(alloc);
         collect_positional_generic_args(
             view,
             last_seg.args,
@@ -937,18 +937,18 @@ fn lower_trait_bound_path<'n>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out_clauses: &mut AVec<'n, PClause>,
+    out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc) else {
         return Ok(());
     };
-    let mut full_args = AVec::new_in(alloc);
+    let mut full_args = Buffer::new_in(alloc);
     full_args.push(subject);
 
     if last_seg.parenthesized {
         // `Fn(A, B) -> C` sugar: trait arg 1 is tuple `(A, B)`, associated `Output = C`.
-        let mut inputs = AVec::new_in(alloc);
+        let mut inputs = Buffer::new_in(alloc);
         if let Ok(arg_rows) = view.rows(last_seg.args) {
             for &an in arg_rows {
                 if let Ok(GenericArg::Type(t)) = GenericArg::decode(an) {
@@ -1091,15 +1091,15 @@ type TraversalMemo<'a, V> = Option<Map<(ItemKey, List, u32), V, FixedState, Allo
 fn emit_trait_bound(
     scope: &mut ParamScope<'_>,
     tys: &PortableTys<'_>,
-    out: &mut AVec<'_, PClause>,
+    out: &mut Buffer<'_, PClause>,
     trait_: ItemKey,
     args: List,
 ) -> Result<(), Refused> {
     out.push(PClause::Trait { trait_, args });
-    if let Some(&subject) = tys.view().list(args)?.first()
-        && let PNode::Param(index) = tys.view().node(subject)?
-    {
-        scope.push_trait_bound(index, trait_, args);
+    if let Some(&subject) = tys.view().list(args)?.first() {
+        if let PNode::Param(index) = tys.view().node(subject)? {
+            scope.push_trait_bound(index, trait_, args);
+        }
     }
     Ok(())
 }
@@ -1112,7 +1112,7 @@ fn push_bound<'n>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out: &mut AVec<'n, PClause>,
+    out: &mut Buffer<'n, PClause>,
     range: blaze_surface::Range,
 ) -> Result<(), Refused> {
     if ctx.trait_alias(trait_).is_none() {
@@ -1129,7 +1129,7 @@ fn expand_bound<'n, 's>(
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
     tys: &mut PortableTys<'_>,
-    out: &mut AVec<'n, PClause>,
+    out: &mut Buffer<'n, PClause>,
     alloc: Alloc<'s>,
     range: blaze_surface::Range,
     depth: u32,
@@ -1161,14 +1161,14 @@ fn expand_bound<'n, 's>(
         *memo = Some(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }));
     }
     let start = out.len();
-    let actual = AVec::from_slice_in(tys.view().list(args)?, alloc);
+    let actual = Buffer::from_slice_in(tys.view().list(args)?, alloc);
     for &clause in clauses {
         let ty = |tys: &mut PortableTys<'_>, t: PTy| match src {
             Some(src) => tys.copy_from(src, t, Some(&actual)),
             None => tys.subst(t, &actual),
         };
         let list = |tys: &mut PortableTys<'_>, l: List| -> Result<List, Refused> {
-            let mut copied = AVec::with_capacity_in(l.len as usize, alloc);
+            let mut copied = Buffer::with_capacity_in(l.len as usize, alloc);
             match src {
                 Some(src) => copied.extend_from_slice(src.list(l)?),
                 None => copied.extend_from_slice(tys.view().list(l)?),
@@ -1245,9 +1245,9 @@ fn search_supers<'n, 's>(
     if supers.len() > 1 && memo.is_none() {
         *memo = Some(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }));
     }
-    let actual = AVec::from_slice_in(tys.view().list(args)?, alloc);
+    let actual = Buffer::from_slice_in(tys.view().list(args)?, alloc);
     let mut candidate = None;
-    let mut applied = AVec::new_in(alloc);
+    let mut applied = Buffer::new_in(alloc);
     for parent in supers {
         applied.clear();
         applied.push(actual[0]);
@@ -1293,7 +1293,7 @@ fn append_gat_args<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<List, Refused> {
-    let mut all = AVec::new_in(alloc);
+    let mut all = Buffer::new_in(alloc);
     all.extend_from_slice(tys.view().list(base)?);
     collect_positional_generic_args(
         view, gat_args, declaration, offset, block, module, ctx, scope, None, tys, &mut all, alloc,
@@ -1312,17 +1312,16 @@ pub fn resolve_trait_path_key<'n>(
 ) -> Option<(ItemKey, Segment)> {
     let pr = view.path(pid).ok()?;
     let seg_nodes = view.segments(pr).ok()?;
-    let mut seg_texts = AVec::with_capacity_in(seg_nodes.len(), alloc);
+    let mut seg_texts = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     let mut last_seg = None;
     for &sn in seg_nodes {
         let Ok(seg) = Segment::decode(sn) else {
             continue;
         };
-        if seg.kind == SegKind::Ident
-            && let Some(nidx) = seg.name
-            && let Ok(text) = view.name_text(nidx) && text != "$crate"
-        {
-            seg_texts.push(text);
+        if seg.kind == SegKind::Ident {
+            if let Some(text) = seg.name.and_then(|idx| view.name_text(idx).ok()).filter(|s| *s != "$crate") {
+                seg_texts.push(text);
+            }
         }
         last_seg = Some(seg);
     }
@@ -1350,9 +1349,9 @@ pub fn collect_positional_generic_args<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
-    mut impl_trait_clauses: Option<&mut AVec<'n, PClause>>,
+    mut impl_trait_clauses: Option<&mut Buffer<'n, PClause>>,
     tys: &mut PortableTys<'_>,
-    out: &mut AVec<'n, PTy>,
+    out: &mut Buffer<'n, PTy>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     if let Ok(arg_rows) = view.rows(args) {
@@ -1363,12 +1362,13 @@ pub fn collect_positional_generic_args<'n>(
             let expected = declaration.and_then(|item| ctx.const_param_ty(item, index));
             match GenericArg::decode(an)? {
                 GenericArg::Type(t) => {
-                    if let Some(ty) = expected
-                        && matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
-                        && let TypeRef::Path(pid) = view.ty(t)?
-                    {
-                        out.push(lower_path_type(view, pid, module, ctx, scope, None, tys, alloc, true)?);
-                        continue;
+                    if expected.is_some_and(|ty| {
+                        matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
+                    }) {
+                        if let TypeRef::Path(pid) = view.ty(t)? {
+                            out.push(lower_path_type(view, pid, module, ctx, scope, None, tys, alloc, true)?);
+                            continue;
+                        }
                     }
                     out.push(lower_type_ref(view, t, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc)?);
                 }
@@ -1415,9 +1415,7 @@ fn lower_const_argument<'n>(
     let local = scope.body_owner.zip(block)
         .and_then(|(owner, id)| ctx.local_value(owner, id, Name::of(blaze_scope::task::unraw(inner))));
     if local.is_none() {
-        if let Some(entry) = scope.lookup(Name::of(inner))
-            && entry.is_const
-        {
+        if let Some(entry) = scope.lookup(Name::of(inner)).filter(|entry| entry.is_const) {
             let source = entry.const_ty.or_else(|| scope.body_owner.and_then(|owner| ctx.const_param_ty(owner, entry.index)));
             if source.is_some_and(|t| t != expected) {
                 return Err(Refused::Form { what: "const parameter type mismatch", range: view.site(range)? });
@@ -1430,12 +1428,16 @@ fn lower_const_argument<'n>(
         // A head may need a literal before bodies can be evaluated. Preserve
         // explicit suffixes and leave mismatches and overflow to the checker.
         if let Some((bits, suffix)) = integer_literal(inner) {
-            if suffix.is_none_or(|prim| pnode_of_prim(prim) == node)
-                && let Some(krate) = ctx.names().crate_of(module)
-                && let Some(ptr) = ctx.names().krate(krate).cfg.atoms().iter()
-                    .find(|(name, _)| *name == "target_pointer_width")
-                    .and_then(|(_, value)| value.and_then(|v| v.parse::<u8>().ok()))
-            {
+            let ptr = if suffix.is_none_or(|prim| pnode_of_prim(prim) == node) {
+                ctx.names().crate_of(module).and_then(|krate| {
+                    ctx.names().krate(krate).cfg.atoms().iter()
+                        .find(|(name, _)| *name == "target_pointer_width")
+                        .and_then(|(_, value)| value.and_then(|v| v.parse::<u8>().ok()))
+                })
+            } else {
+                None
+            };
+            if let Some(ptr) = ptr {
                 let width = match node {
                     PNode::Int(i) => Some(i.bit_width(ptr) - 1),
                     PNode::Uint(u) => Some(u.bit_width(ptr)),
@@ -1481,9 +1483,7 @@ fn lower_usize_expr<'n>(
         // a generic parameter. Check it before either fast path below.
         if parse_int_literal(name).is_none() {
             block = view.type_scope(array)?;
-            if let Some(id) = block
-                && let Some(key) = ctx.local_value(owner, id, Name::of(blaze_scope::task::unraw(name)))
-            {
+            if let Some(key) = block.and_then(|id| ctx.local_value(owner, id, Name::of(blaze_scope::task::unraw(name)))) {
                 if !matches!(ctx.items()[&key].detail, ItemDetail::Const { .. }) {
                     return Err(Refused::Form { what: "array length names a non-constant item", range: view.site(range)? });
                 }
@@ -1513,7 +1513,7 @@ fn deferred_const<'n>(
 ) -> Result<PTy, Refused> {
     let range = view.const_range(c)?;
     if let Some(owner) = scope.signature_owner.or(scope.body_owner)
-        && (scope.body_owner.is_some() || !range.in_expansion())
+        .filter(|_| scope.body_owner.is_some() || !range.in_expansion())
     {
         // Signature and body ZIR number their constants independently.
         let key = anon_const_key(owner, if scope.body_owner.is_some() { 13 } else { 9 }, c.0);
@@ -1565,15 +1565,13 @@ fn lower_const_expr_arg<'n>(
     if let Some(value) = literal_array_length(trimmed, module, ctx, alloc) {
         return Ok(tys.usize_value(value)?);
     }
-    if trimmed.ends_with(')')
-        && let Some(bytes) = integer_size_bound(trimmed, module, ctx, scope, tys.view(), alloc)
-    {
-        return Ok(tys.usize_value(u64::from(bytes))?);
+    if trimmed.ends_with(')') {
+        if let Some(bytes) = integer_size_bound(trimmed, module, ctx, scope, tys.view(), alloc) {
+            return Ok(tys.usize_value(u64::from(bytes))?);
+        }
     }
     // Check lexical const generic parameters in scope (`const N: usize`).
-    if let Some(entry) = scope.lookup(Name::of(trimmed))
-        && entry.is_const
-    {
+    if let Some(entry) = scope.lookup(Name::of(trimmed)).filter(|entry| entry.is_const) {
         return Ok(tys.intern(PNode::ConstParam(entry.index))?);
     }
     if let Some(key) = const_path(view, range, trimmed, module, ctx, alloc)? {
@@ -1596,7 +1594,7 @@ pub(crate) fn const_path<'n>(
     alloc: Alloc<'n>,
 ) -> Result<Option<ItemKey>, Refused> {
     let source = view.text_at(range)?;
-    let mut segs = AVec::new_in(alloc);
+    let mut segs = Buffer::new_in(alloc);
     if trimmed.starts_with("::") {
         segs.push("{{root}}");
     }
@@ -1614,11 +1612,13 @@ pub(crate) fn const_path<'n>(
             .ok_or(Refused::Form { what: "const path outside its argument", range: at })?;
         let mut mark = view.marks_in(range, alloc)?.iter()
             .find(|(start, _)| *start == offset).map(|&(_, mark)| mark);
-        if mark.is_none() && !range.in_expansion() && let Some(marks) = ctx.text_marks() {
-            mark = marks.mark_of(trimmed).map_err(|_| Refused::Form {
-                what: "const path outside its expansion",
-                range: at,
-            })?;
+        if mark.is_none() && !range.in_expansion() {
+            if let Some(marks) = ctx.text_marks() {
+                mark = marks.mark_of(trimmed).map_err(|_| Refused::Form {
+                    what: "const path outside its expansion",
+                    range: at,
+                })?;
+            }
         }
         let Some((site, kind)) = path_site(ctx.names(), module, mark, segs[0], prefix) else {
             return Err(Refused::Form {
@@ -1627,10 +1627,10 @@ pub(crate) fn const_path<'n>(
             });
         };
         let written = Written { kind, segments: &segs[prefix..] };
-        if let Ok(resolved) = ctx.path(None, site, Namespace::Values, written, alloc)
-            && resolved.consumed == written.segments.len()
-        {
-            return Ok(Some(to_tc_key(resolved.def.key)));
+        if let Ok(resolved) = ctx.path(None, site, Namespace::Values, written, alloc) {
+            if resolved.consumed == written.segments.len() {
+                return Ok(Some(to_tc_key(resolved.def.key)));
+            }
         }
     }
     Ok(None)
@@ -1804,7 +1804,7 @@ pub fn lower_type_ref<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
-    mut impl_trait_clauses: Option<&mut AVec<'n, PClause>>,
+    mut impl_trait_clauses: Option<&mut Buffer<'n, PClause>>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<PTy, Refused> {
@@ -1834,7 +1834,7 @@ pub fn lower_type_ref<'n>(
         }
         TypeRef::Tuple(list) => {
             let ids = view.ids(list)?;
-            let mut elems = AVec::with_capacity_in(ids.len(), alloc);
+            let mut elems = Buffer::with_capacity_in(ids.len(), alloc);
             for &id in ids {
                 elems.push(lower_type_ref(
                     view,
@@ -1857,12 +1857,10 @@ pub fn lower_type_ref<'n>(
             PNode::Array(elem_ty, len_ty)
         }
         TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, .. } => {
-            let mut list = AVec::new_in(alloc);
+            let mut list = Buffer::new_in(alloc);
             if let Ok(prows) = view.rows(params) {
                 for &pnode in prows {
-                    if let Ok(p) = Param::decode(pnode)
-                        && let Some(pt) = p.ty
-                    {
+                    if let Some(pt) = Param::decode(pnode).ok().and_then(|p| p.ty) {
                         list.push(lower_type_ref(view, pt, module, ctx, scope, None, tys, alloc)?);
                     }
                 }
@@ -1908,7 +1906,7 @@ pub fn lower_type_ref<'n>(
                 });
             };
             let (slot, opaque) = reserve_return_opaque(owner, scope, tys, alloc)?;
-            let mut clauses = AVec::new_in(alloc);
+            let mut clauses = Buffer::new_in(alloc);
             lower_bound_list(view, opaque, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
             let sizing = written_size(view, bounds, module, ctx, alloc);
             if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
@@ -1930,7 +1928,7 @@ pub fn lower_type_ref<'n>(
         TypeRef::Pat { base, pat } => {
             let base_ty = lower_type_ref(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
             let range = view.site(view.type_range(tid)?)?;
-            let mut written = AString::from_str_in(view.text_at(view.type_range(base)?)?, alloc);
+            let mut written = Text::from_str_in(view.text_at(view.type_range(base)?)?, alloc);
             written.push_str(" is ");
             match pat {
                 form::TyPat::NotNull => written.push_str("!null"),
@@ -1950,7 +1948,7 @@ pub fn lower_type_ref<'n>(
                 .and_then(|(_, value)| value.and_then(|v| v.parse::<u32>().ok()))
                 .ok_or(Refused::Form { what: "missing pattern type target pointer width", range })?;
             return pattern_type(tys, base_ty, &pattern, width, range, &mut |path| {
-                let mut segments = AVec::new_in(alloc);
+                let mut segments = Buffer::new_in(alloc);
                 for part in path.split("::") {
                     segments.push(part.trim());
                 }
@@ -2053,7 +2051,7 @@ fn lower_dyn_type<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<PTy, Refused> {
-    let mut preds = AVec::new_in(alloc);
+    let mut preds = Buffer::new_in(alloc);
     let mut has_principal = false;
     if let Ok(rows) = view.rows(bounds) {
         for &node in rows {
@@ -2076,9 +2074,9 @@ fn lower_dyn_type<'n>(
             }
             if !has_principal {
                 has_principal = true;
-                let mut after_self = AVec::new_in(alloc);
+                let mut after_self = Buffer::new_in(alloc);
                 if last_seg.parenthesized {
-                    let mut inputs = AVec::new_in(alloc);
+                    let mut inputs = Buffer::new_in(alloc);
                     if let Ok(arg_rows) = view.rows(last_seg.args) {
                         for &an in arg_rows {
                             if let Ok(GenericArg::Type(t)) = GenericArg::decode(an) {
@@ -2170,7 +2168,7 @@ fn lower_path_type<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
-    mut impl_trait_clauses: Option<&mut AVec<'n, PClause>>,
+    mut impl_trait_clauses: Option<&mut Buffer<'n, PClause>>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
     expects_usize: bool,
@@ -2191,17 +2189,19 @@ fn lower_path_type<'n>(
             return Ok(tys.intern(PNode::Error)?);
         };
         let self_ty = lower_type_ref(view, anchor_ty_id, module, ctx, scope, None, tys, alloc)?;
-        if let Some(tr_ty_id) = first_seg.trait_
-            && seg_nodes.len() >= 2
-            && let Ok(TypeRef::Path(tr_pid)) = view.ty(tr_ty_id)
-            && let Some((trait_, tr_seg)) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc)
-        {
+        let Some(tr_ty_id) = first_seg.trait_.filter(|_| seg_nodes.len() >= 2) else {
+            return Ok(self_ty);
+        };
+        let Ok(TypeRef::Path(tr_pid)) = view.ty(tr_ty_id) else {
+            return Ok(self_ty);
+        };
+        if let Some((trait_, tr_seg)) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc) {
             let assoc_seg = Segment::decode(seg_nodes[1])?;
             let assoc_name = assoc_seg
                 .name
                 .and_then(|n| view.name_text(n).ok())
                 .map_or(Name::of(""), Name::of);
-            let mut all_args = AVec::new_in(alloc);
+            let mut all_args = Buffer::new_in(alloc);
             all_args.push(self_ty);
             collect_positional_generic_args(
                 view,
@@ -2251,7 +2251,7 @@ fn lower_path_type<'n>(
                 .name
                 .and_then(|n| view.name_text(n).ok())
                 .map_or(Name::of(""), Name::of);
-            let mut all_args = AVec::new_in(alloc);
+            let mut all_args = Buffer::new_in(alloc);
             // Inside a trait, `Self` is `Param(0)` and trait's own params are `Param(1..n)`.
             if let Some((_, rest)) = scope.self_impl {
                 all_args.push(self_ty);
@@ -2289,38 +2289,35 @@ fn lower_path_type<'n>(
     }
 
     // Collect plain segment names and decoded segments.
-    let mut seg_texts = AVec::with_capacity_in(seg_nodes.len(), alloc);
-    let mut decoded_segs = AVec::with_capacity_in(seg_nodes.len(), alloc);
+    let mut seg_texts = Buffer::with_capacity_in(seg_nodes.len(), alloc);
+    let mut decoded_segs = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     for &sn in seg_nodes {
         let Ok(seg) = Segment::decode(sn) else {
             continue;
         };
-        if seg.kind == SegKind::Ident
-            && let Some(name_idx) = seg.name
-            && let Ok(text) = view.name_text(name_idx) && text != "$crate"
-        {
-            seg_texts.push(text);
+        if seg.kind == SegKind::Ident {
+            if let Some(text) = seg.name.and_then(|idx| view.name_text(idx).ok()).filter(|s| *s != "$crate") {
+                seg_texts.push(text);
+            }
         }
         decoded_segs.push(seg);
     }
 
     // A block type hides the parameter both as a bare type and as a path head.
-    let head_param = if !pr.absolute && first_seg.kind == SegKind::Ident
-        && let Some(&head) = seg_texts.first()
-        && let Some(entry) = scope.lookup(Name::of(head))
-        && (entry.is_const || !scope.body_owner.zip(pr.scope)
-            .is_some_and(|(owner, block)| ctx.block_shadows_type(owner, block, head)))
-    {
-        Some(entry)
+    let head_param = if !pr.absolute && first_seg.kind == SegKind::Ident {
+        seg_texts.first().and_then(|&head| {
+            scope.lookup(Name::of(head)).filter(|entry| {
+                entry.is_const || !scope.body_owner.zip(pr.scope)
+                    .is_some_and(|(owner, block)| ctx.block_shadows_type(owner, block, head))
+            })
+        })
     } else {
         None
     };
 
     // Resolve T::Assoc through the parameter's bounds before module lookup.
-    if !pr.absolute && decoded_segs.len() == 2 && seg_texts.len() == 2
-        && let Some(param) = head_param
-        && !param.is_const
-    {
+    let associated = decoded_segs.len() == 2 && seg_texts.len() == 2;
+    if let Some(param) = head_param.filter(|p| associated && !p.is_const) {
         let name = Name::of(seg_texts[1]);
         let mut candidate = None;
         let bounds = scope.bounds.get(param.index as usize).map_or(&[][..], |group| group.traits.as_slice());
@@ -2337,7 +2334,7 @@ fn lower_path_type<'n>(
             }
         }
         if let Some((trait_, args)) = candidate {
-            let mut all_args = AVec::new_in(alloc);
+            let mut all_args = Buffer::new_in(alloc);
             all_args.extend_from_slice(tys.view().list(args)?);
             collect_positional_generic_args(
                 view, decoded_segs[1].args, ctx.assoc_type(trait_, name), 0, pr.scope,
@@ -2380,17 +2377,19 @@ fn lower_path_type<'n>(
         // names only a value, recover its const kind before checking arguments.
         // Body turbofish arguments arrive individually, without the outer
         // declaration. signature_usize checks the resolved constant's type.
-        if !pr.absolute && seg_texts.len() == 1 && first_seg.kind == SegKind::Ident
-            && let Ok(value) = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
-            && let Some(def) = value.whole(1)
-            && let Some(bits) = signature_usize(ctx, to_tc_key(def.key), alloc,
-                if expects_usize || scope.body_owner.is_some() {
+        if !pr.absolute && seg_texts.len() == 1 && first_seg.kind == SegKind::Ident {
+            let def = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
+                .ok().and_then(|value| value.whole(1));
+            if let Some(def) = def {
+                let pending = if expects_usize || scope.body_owner.is_some() {
                     Some(&mut scope.pending_bound)
                 } else {
                     None
-                })
-        {
-            return Ok(tys.usize_value(bits)?);
+                };
+                if let Some(bits) = signature_usize(ctx, to_tc_key(def.key), alloc, pending) {
+                    return Ok(tys.usize_value(bits)?);
+                }
+            }
         }
         return Ok(tys.intern(PNode::Error)?);
     };
@@ -2402,7 +2401,7 @@ fn lower_path_type<'n>(
     let tc_key = to_tc_key(def.key);
 
     let last_seg = decoded_segs.last().copied().unwrap_or(first_seg);
-    let mut lowered_args = AVec::new_in(alloc);
+    let mut lowered_args = Buffer::new_in(alloc);
     collect_positional_generic_args(
         view,
         last_seg.args,
@@ -2431,9 +2430,9 @@ fn lower_path_type<'n>(
     }
 
     // Expand type aliases eagerly when already lowered.
-    if let Some(info) = ctx.items().get(&tc_key)
-        && info.detail == ItemDetail::TypeAlias
-        && let Some((alias_generics, alias_ty, alias_tys_opt)) = ctx.type_alias_body(tc_key)
+    if let Some((alias_generics, alias_ty, alias_tys_opt)) = ctx.items().get(&tc_key)
+        .filter(|info| info.detail == ItemDetail::TypeAlias)
+        .and_then(|_| ctx.type_alias_body(tc_key))
     {
         let subst_slice = if lowered_args.len() == alias_generics as usize {
             Some(lowered_args.as_slice())
@@ -2523,10 +2522,12 @@ fn type_path_site(
         }
     };
     let mut mark = view.mark_of_path(pid).ok()?;
-    if mark.is_none() && let Some(marks) = ctx.text_marks() {
-        let range = view.path_range(pid).ok()?;
-        if !range.in_expansion() {
-            mark = marks.mark_of(view.text_at(range).ok()?).ok()?;
+    if mark.is_none() {
+        if let Some(marks) = ctx.text_marks() {
+            let range = view.path_range(pid).ok()?;
+            if !range.in_expansion() {
+                mark = marks.mark_of(view.text_at(range).ok()?).ok()?;
+            }
         }
     }
     path_site(ctx.names(), module, mark, first, supers)
@@ -2540,12 +2541,12 @@ pub fn lower_fn_params<'n>(
     ctx: &dyn LowerContext<'n>,
     pin: Option<ItemKey>,
     scope: &mut ParamScope<'n>,
-    predicates: &mut AVec<'n, PClause>,
+    predicates: &mut Buffer<'n, PClause>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
-) -> Result<(AVec<'n, PTy>, AVec<'n, UsingParam>, bool, Receiver), Refused> {
-    let mut inputs = AVec::new_in(alloc);
-    let mut using_params = AVec::new_in(alloc);
+) -> Result<(Buffer<'n, PTy>, Buffer<'n, UsingParam>, bool, Receiver), Refused> {
+    let mut inputs = Buffer::new_in(alloc);
+    let mut using_params = Buffer::new_in(alloc);
     let mut self_param = false;
     let mut receiver = Receiver::Absent;
 
@@ -2731,12 +2732,10 @@ pub fn parse_trait_flags(view: &ZirBodyView<'_>, flags: u32) -> TraitFlags {
 
 /// Keep the full checker ABI identity even when the backend cannot emit it.
 pub(crate) fn abi_literal(token: &str, alloc: Alloc<'_>) -> Option<Abi> {
-    if let Some(name) = strip_plain_string_quotes(token)
-        && !name.contains('\\')
-    {
+    if let Some(name) = strip_plain_string_quotes(token).filter(|name| !name.contains('\\')) {
         return Abi::of_name(name);
     }
-    let mut name = AString::new_in(alloc);
+    let mut name = Text::new_in(alloc);
     if !blaze_expand::decode_str_literal(token, |ch| name.push(ch)) {
         return None;
     }
@@ -2880,9 +2879,7 @@ pub fn parse_adt_attrs(view: &ZirBodyView<'_>, is_enum: bool) -> (ReprAttrs, Val
                     for part in inner.split(',') {
                         let p = part.trim();
                         if let Some(n_str) = p.strip_prefix("align(").and_then(|s| s.strip_suffix(')')) {
-                            if let Some(n) = parse_int_literal(n_str)
-                                && n.is_power_of_two()
-                            {
+                            if let Some(n) = parse_int_literal(n_str).filter(|n| n.is_power_of_two()) {
                                 let lg = u8::try_from(n.trailing_zeros()).unwrap_or(0);
                                 repr.align = Some(lg);
                                 attrs = attrs.with_repr_align_log2(Some(lg));
@@ -2890,9 +2887,7 @@ pub fn parse_adt_attrs(view: &ZirBodyView<'_>, is_enum: bool) -> (ReprAttrs, Val
                         } else if let Some(n_str) =
                             p.strip_prefix("packed(").and_then(|s| s.strip_suffix(')'))
                         {
-                            if let Some(n) = parse_int_literal(n_str)
-                                && n.is_power_of_two()
-                            {
+                            if let Some(n) = parse_int_literal(n_str).filter(|n| n.is_power_of_two()) {
                                 let lg = u8::try_from(n.trailing_zeros()).unwrap_or(0);
                                 repr.packed = Some(lg);
                                 attrs = attrs.with_repr_packed_log2(Some(lg));
@@ -3090,7 +3085,7 @@ pub(crate) fn parse_float_bits(raw: &str, ty: PNode, scratch: Alloc<'_>) -> Opti
         | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
         | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => return None,
     };
-    let mut digits = AString::new_in(scratch);
+    let mut digits = Text::new_in(scratch);
     let cleaned = if num.contains('_') {
         for ch in num.chars() {
             if ch != '_' {
@@ -3106,12 +3101,13 @@ pub(crate) fn parse_float_bits(raw: &str, ty: PNode, scratch: Alloc<'_>) -> Opti
     if !single && cleaned.len() < 128 {
         return Some(u128::from(cleaned.parse::<f64>().ok()?.to_bits()));
     }
-    Some(u128::from(decimal_bits(cleaned.as_bytes(), single, scratch)?))
+    let bits = with alloc = scratch { decimal_bits(cleaned.as_bytes(), single) }?;
+    Some(u128::from(bits))
 }
 
 /// Digits are least significant first. The value is the integer they spell
 /// times 10^(point - len). Halving is multiplication by five and a point shift.
-fn scale_decimal(digits: &mut AVec<'_, u8>, point: &mut i64, halve: bool) {
+fn scale_decimal(digits: &mut cap::Vec<u8>, point: &mut i64, halve: bool) using alloc: Alloc<'_> {
     let factor = if halve { 5u8 } else { 2u8 };
     if halve {
         *point -= 1;
@@ -3128,11 +3124,11 @@ fn scale_decimal(digits: &mut AVec<'_, u8>, point: &mut i64, halve: bool) {
     }
 }
 
-fn decimal_bits(text: &[u8], single: bool, scratch: Alloc<'_>) -> Option<u64> {
+fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_> {
     let (fraction, max_exp) = if single { (23u32, 127i32) } else { (52u32, 1023i32) };
     let min_exp = 1 - max_exp;
     let infinity = ((max_exp * 2 + 1) as u64) << fraction;
-    let mut digits: AVec<'_, u8> = AVec::new_in(scratch);
+    let mut digits = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut point = 0i64;
     let mut dot = false;
     let mut saw_digit = false;
@@ -3248,7 +3244,7 @@ fn checked_float_width_rounds_once() {
     assert_eq!(parse_float_bits("1.000000059604644775390625", narrow, a), Some(0x3f800000));
     assert_eq!(parse_float_bits("1.000000059604644775390626", narrow, a), Some(0x3f800001));
     assert_eq!(parse_float_bits("16777219.0", narrow, a), Some(0x4b800002));
-    let mut above = AString::from_str_in("1.000000059604644775390625", a);
+    let mut above = Text::from_str_in("1.000000059604644775390625", a);
     for _ in 0..800 {
         above.push('0');
     }
@@ -3257,7 +3253,7 @@ fn checked_float_width_rounds_once() {
     assert_eq!(parse_float_bits("1e-45_f32", narrow, a), Some(1));
     assert_eq!(parse_float_bits("1e-46", narrow, a), Some(0));
     assert_eq!(parse_float_bits("3.5e38", narrow, a), Some(0x7f800000));
-    let mut long = AString::from_str_in("5", a);
+    let mut long = Text::from_str_in("5", a);
     for _ in 0..130 {
         long.push('0');
     }

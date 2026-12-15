@@ -10,7 +10,7 @@ use blaze_emit::opt::emit_opt_record_with_profile;
 use blaze_emit::{EmitProfile, RoutinePlaces};
 use blaze_export::{
     CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
-    ElfLinkMode, SlotPadding, Tier, TlsRuntime, export_records_par, export_records_par_with_padding,
+    ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime, export_records_par_vec,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
@@ -18,18 +18,20 @@ use blaze_lir::body::{Bodies, BodyId};
 use blaze_lir::func::{FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{GuidedInlined, ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided};
 use blaze_lir::{Verified, View, verify_in};
-use blaze_own::{AVec, Alloc, Heap, HeapArena};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView, declare, encode, read};
+use blaze_own::{Alloc, DropWith, Heap, HeapArena, LinearGuard, cap};
+use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView, declare, encoded, read};
 use blaze_tier::{Named, Names, Outside};
 use blaze_typeck::ItemKey;
 
 use crate::error::{BootstrapError, fmt_msg};
 use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS};
+use crate::guarded::Buffer;
 use crate::target::TargetSpec;
 
 /// Linked native executable bytes and summary metadata.
 pub struct LinkedBinary<'a> {
-    pub bytes: AVec<'a, u8>,
+    /// Retain the exporter's output allocation through the final executable write.
+    pub bytes: Buffer<'a, u8>,
     pub exported: Exported,
     pub function_count: usize,
 }
@@ -37,12 +39,12 @@ pub struct LinkedBinary<'a> {
 /// Built once per interned file before emission, then read by all lanes.
 struct IndexedSource<'a> {
     text: &'a str,
-    starts: AVec<'a, usize>,
+    starts: Buffer<'a, usize>,
 }
 
 impl<'a> IndexedSource<'a> {
     fn new(text: &'a str, alloc: Alloc<'a>) -> Self {
-        let mut starts = AVec::new_in(alloc);
+        let mut starts = Buffer::new_in(alloc);
         starts.push(0);
         for (i, byte) in text.bytes().enumerate() {
             if byte == b'\n' {
@@ -164,7 +166,7 @@ struct BootstrapDeclares<'p, 'a> {
     shapes: ShapeDeduper<'static, Alloc<'p>>,
     view: &'p CompiledWorldView<'p, ()>,
     program: &'p EmitData<'a>,
-    files: AVec<'p, Result<IndexedSource<'p>, SiteGap>>,
+    files: Buffer<'p, Result<IndexedSource<'p>, SiteGap>>,
     descriptor: Symbol,
     getter: Symbol,
     items: Map<Symbol, Definition, FixedState, Alloc<'p>>,
@@ -199,20 +201,22 @@ impl BootstrapDeclares<'_, '_> {
 
     /// Finish the escape scan before interning even the first body. A later
     /// function, a promoted constant or a vtable can expose an earlier address.
-    fn plan_shapes(&mut self, target: TargetSpec, alloc: Alloc<'_>) -> Option<()> {
+    fn plan_shapes(&mut self, target: TargetSpec) -> Option<()> using alloc: Alloc<'_> {
         let abi = match target {
             TargetSpec::MacosArm64 => TargetAbi::AppleArm64,
             TargetSpec::LinuxArm64 => TargetAbi::Aapcs64,
             TargetSpec::LinuxX86_64 => TargetAbi::SysV64,
         };
-        let mut taken = AVec::new_in(alloc);
-        taken.resize(self.program.functions.len(), false);
-        for data in &self.program.statics {
-            for word in &data.words {
-                if let Some(t) = word.target && t.space == Space::Func {
-                    let Definition::Function(id) = self.items.get(&t.symbol)? else { return None };
-                    *taken.get_mut(id.0 as usize)? = true;
-                }
+        let mut taken = LinearGuard::new(
+            cap::Vec::from_elem(false, self.program.functions.len()),
+            move |v| v.drop_with(alloc),
+        );
+        for data in self.program.statics.iter() {
+            for word in data.words.iter() {
+                let Some(t) = word.target else { continue };
+                if t.space != Space::Func { continue; }
+                let Definition::Function(id) = self.items.get(&t.symbol)? else { return None };
+                *taken.get_mut(id.0 as usize)? = true;
             }
         }
         for (i, f) in self.program.functions.iter().enumerate() {
@@ -220,10 +224,10 @@ impl BootstrapDeclares<'_, '_> {
             let deps = self.view.fn_emit_view(WorldFnId(i as u32))?.air_deps;
             let mut mark = |reference: RefId| {
                 let rec = body.refs.get(reference.index())?;
-                if rec.kind == RefKind::Func as u32
-                    && let Binding::Local(id) = resolve_place(f.foreign, deps, rec.place)?
-                {
-                    *taken.get_mut(id.0 as usize)? = true;
+                if rec.kind == RefKind::Func as u32 {
+                    if let Binding::Local(id) = resolve_place(f.foreign, deps, rec.place)? {
+                        *taken.get_mut(id.0 as usize)? = true;
+                    }
                 }
                 Some(())
             };
@@ -242,8 +246,13 @@ impl BootstrapDeclares<'_, '_> {
             }
         }
         let functions = &self.program.functions;
-        let mut files = AVec::new_in(alloc);
-        files.resize_with(self.files.len(), || None);
+        let mut files = LinearGuard::new(
+            cap::Vec::with_capacity(self.files.len()),
+            move |v| v.drop_with(alloc),
+        );
+        for _ in 0..self.files.len() {
+            files.push(None);
+        }
         for (i, &escaped) in taken.iter().enumerate() {
             let f = &functions[i];
             if escaped {
@@ -257,7 +266,7 @@ impl BootstrapDeclares<'_, '_> {
             } else {
                 self.shapes.push_pointer_outline(
                     abi, f.func.verified(),
-                    || Self::pointer_declaration(self.view, &self.files, i, &mut files, alloc)
+                    || Self::pointer_declaration(self.view, &self.files, i, files.as_mut_slice(), alloc)
                         .ok_or(Refusal::UnknownBody),
                     |first| {
                         let other = &functions[first];
@@ -293,7 +302,7 @@ fn only_private_direct_calls_share_a_pointer_instance() {
         item_key: 1, parent_item: u32::MAX, span_len: source.len() as u32,
         ..OutlineRow::default()
     }).unwrap();
-    let mut functions = AVec::new_in(alloc);
+    let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
     // Other identities escape via static/vtable (4, 5), export (6), entry (7)
@@ -330,32 +339,32 @@ fn only_private_direct_calls_share_a_pointer_instance() {
         let air = AirRow { fn_id: i, ..AirRow::default() };
         world.push_air(air, &[], if i == 3 { &deps } else { &[] }).unwrap();
     }
-    let mut statics = AVec::new_in(alloc);
+    let mut statics = Buffer::new_in(alloc);
     for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
         let symbol = Symbol([index as u8 + 5; 32]);
         let item = ItemKey(index as u128);
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
         statics.push(CompiledStatic {
-            space, item, symbol, bytes: AVec::from_slice_in(&[0; 8], alloc), align: 8,
-            mutable: false, words: AVec::from_slice_in(&[word], alloc), outside: AVec::new_in(alloc),
+            space, item, symbol, bytes: Buffer::from_slice_in(&[0; 8], alloc), align: 8,
+            mutable: false, words: Buffer::from_slice_in(&[word], alloc), outside: Buffer::new_in(alloc),
         });
         assert!(items.insert(symbol, Definition::Data(space, item.0)).is_none());
     }
     let view = world.view().unwrap();
     let program = EmitData {
         entry_symbol: functions[7].symbol, entry_kind: EntryKind::RustMain, functions,
-        statics, files: AVec::new_in(alloc),
+        statics, files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
     };
-    let mut files = AVec::new_in(alloc);
+    let mut files = Buffer::new_in(alloc);
     files.push(Ok(IndexedSource::new(source, alloc)));
     let mut runtime = BootstrapDeclares {
         shapes: ShapeDeduper::new_in(alloc), view: &view, program: &program, files, items,
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
-    runtime.plan_shapes(TargetSpec::LinuxX86_64, alloc).unwrap();
+    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxX86_64).unwrap(); }
     assert_eq!(runtime.canonical(0), 0);
     assert_eq!(runtime.canonical(1), 1);
     assert_eq!(runtime.canonical(2), 1);
@@ -551,17 +560,16 @@ fn tls_record<'a>(
     runtime: &BootstrapDeclares<'_, '_>,
     target: TargetSpec,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, BootstrapError<'a>> {
+) -> Result<Buffer<'a, u8>, BootstrapError<'a>> {
     let names = BootstrapNames { refs: References::Tls(imports), imports: &[], runtime };
     let sealed = emit_record(func, &names, Tier::Optimized, &[], display_name, target, alloc, alloc)?;
-    let mut bytes = AVec::new_in(alloc);
-    encode(&sealed, &mut bytes);
-    Ok(bytes)
+    let bytes = encoded(&sealed, alloc);
+    Ok(Buffer::from_cap(bytes.into_vec(), alloc))
 }
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 
-type Encoded<'a> = Result<(AVec<'a, u8>, Tier), BootstrapError<'a>>;
+type Encoded<'a> = Result<(Buffer<'a, u8>, Tier), BootstrapError<'a>>;
 
 /// One exclusive lane in a batch. The host joins every lane before returning.
 /// The shared declarations and all original bodies stay frozen for the batch.
@@ -573,7 +581,7 @@ pub struct EmitWorker<'p, 'a> {
     start: usize,
     end: usize,
     stride: usize,
-    records: AVec<'a, Option<Encoded<'a>>>,
+    records: Buffer<'a, Option<Encoded<'a>>>,
 }
 
 impl EmitWorker<'_, '_> {
@@ -640,7 +648,7 @@ fn check_midopt_wrapper(open: bool) {
     world.push_outline(OutlineRow {
         item_key: 1, parent_item: u32::MAX, ..OutlineRow::default()
     }).unwrap();
-    let mut functions = AVec::new_in(alloc);
+    let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     // Caller -> wrapper -> check_language_ub. In the open case a foreign
     // routine occupies place zero, which in the caller names the wrapper.
@@ -687,16 +695,16 @@ fn check_midopt_wrapper(open: bool) {
     let view = world.view().unwrap();
     let program = EmitData {
         entry_symbol: functions[0].symbol, entry_kind: EntryKind::RustMain, functions,
-        statics: AVec::new_in(alloc), files: AVec::new_in(alloc),
+        statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
     };
     let mut runtime = BootstrapDeclares {
         shapes: ShapeDeduper::new_in(alloc),
-        view: &view, program: &program, files: AVec::new_in(alloc), items,
+        view: &view, program: &program, files: Buffer::new_in(alloc), items,
         descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
     };
-    runtime.plan_shapes(TargetSpec::LinuxArm64, alloc).unwrap();
+    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxArm64).unwrap(); }
     let caller = &program.functions[0];
     let row = view.fn_emit_view(WorldFnId(0)).unwrap();
     assert_eq!(emission_tier(row.air.stage_flags, caller.func.view().head.attrs), Tier::Optimized);
@@ -763,28 +771,16 @@ fn emit_one<'a>(
         original
     };
     let sealed = emit_record(verified, &names, tier, compiled.traps, display_name, target, scratch, alloc)?;
-    let mut record_bytes = AVec::new_in(scratch);
-    encode(&sealed, &mut record_bytes);
-    // The standalone linker needs concrete `Location` fields. Resolve only after
-    // sealing has checked the offsets and proved no slot overlaps a relocation.
-    if !sealed.record().position_slots.is_empty() {
-        let mut placed = AVec::new_in(scratch);
-        let result = blaze_export::materialize_record_bytes(
-            record_bytes.as_slice(),
-            |item, site| source_position(view, &runtime.files, item, site),
-            &mut placed,
-            scratch,
-        ).map_err(|err| {
-            BootstrapError::Record(fmt_msg(
-                format_args!("caller positions in `{display_name}`: {err:?}"),
-                alloc,
-            ))
-        })?;
-        if let blaze_export::MaterializedRecord::Encoded = result {
-            record_bytes = placed;
-        }
-    }
-    Ok((AVec::from_slice_in(record_bytes.as_slice(), alloc), tier))
+    // Resolve positions in the sealed storage before encoding. Sealing has
+    // already proved that no slot overlaps a relocation.
+    let sealed = blaze_export::materialize_sealed_record(sealed, |item, site| {
+        source_position(view, &runtime.files, item, site)
+    }).map_err(|err| BootstrapError::Record(fmt_msg(
+        format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
+    )))?;
+    let record_bytes = encoded(&sealed, scratch);
+    // Scratch resets after each function. Keep a single exact-sized allocation on the heap.
+    Ok((Buffer::from_slice_in(record_bytes.as_slice(), alloc), tier))
 }
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
@@ -804,9 +800,9 @@ pub fn emit_and_link<'a, R: ExportRunner>(
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
-    let mut encoded_records: AVec<'a, (AVec<'a, u8>, Tier)> = AVec::with_capacity_in(fn_count, alloc);
-    let mut symbol_names: AVec<'a, (Symbol, &str)> = AVec::with_capacity_in(fn_count, alloc);
-    let mut exports: AVec<'a, CExport<'_>> = AVec::new_in(alloc);
+    let mut encoded_records: Buffer<'a, (Buffer<'a, u8>, Tier)> = Buffer::with_capacity_in(fn_count, alloc);
+    let mut symbol_names: Buffer<'a, (Symbol, &str)> = Buffer::with_capacity_in(fn_count, alloc);
+    let mut exports: Buffer<'a, CExport<'_>> = Buffer::new_in(alloc);
 
     if view.air_bodies().len() as usize != program.functions.len() {
         return Err(BootstrapError::Emit(fmt_msg(format_args!(
@@ -814,7 +810,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         ), alloc)));
     }
     let declarations = HeapArena::new();
-    let mut files = AVec::with_capacity_in(program.files.len(), declarations.alloc());
+    let mut files = Buffer::with_capacity_in(program.files.len(), declarations.alloc());
     for &source in program.files.iter() {
         files.push(source.map(|text| IndexedSource::new(text, declarations.alloc())));
     }
@@ -859,7 +855,8 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }
     }
 
-    runtime.plan_shapes(target, declarations.alloc()).ok_or_else(|| BootstrapError::Emit(
+    let planned = with alloc = declarations.alloc() { runtime.plan_shapes(target) };
+    planned.ok_or_else(|| BootstrapError::Emit(
         fmt_msg(format_args!("invalid function reference during address escape analysis"), alloc),
     ))?;
     let stats = runtime.shapes.stats();
@@ -878,7 +875,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     while base < program.functions.len() {
         let end = (base + EMIT_PROGRESS_INTERVAL).min(program.functions.len());
         let stride = jobs.max(1).min(end - base);
-        let mut workers: AVec<'_, EmitWorker<'_, 'a>> = AVec::with_capacity_in(stride, heap.alloc());
+        let mut workers: Buffer<'_, EmitWorker<'_, 'a>> = Buffer::with_capacity_in(stride, heap.alloc());
         for lane in 0..stride {
             let start = base + lane;
             let count = 1 + (end - 1 - start) / stride;
@@ -889,7 +886,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                 start,
                 end,
                 stride,
-                records: AVec::with_capacity_in(count, heap.alloc()),
+                records: Buffer::with_capacity_in(count, heap.alloc()),
             });
         }
         run(workers.as_mut_slice());
@@ -946,14 +943,14 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     if trace {
         progress("blaze-bootstrap: phase=validate-records\n")?;
     }
-    let mut record_fns: AVec<'_, RecordFunction<'_>> = AVec::with_capacity_in(fn_count, alloc);
+    let mut record_fns: Buffer<'_, RecordFunction<'_>> = Buffer::with_capacity_in(fn_count, alloc);
     // Bound scratch space for decoded views. Workers borrow only the encoded
     // bytes and return errors unformatted so the first record wins in order.
     let mut first = 0;
     while first < fn_count {
         let end = (first + EMIT_PROGRESS_INTERVAL).min(fn_count);
-        let mut checks: AVec<'_, (&[u8], Option<Result<RecordView<'_>, FormError>>)> =
-            AVec::with_capacity_in(end - first, heap.alloc());
+        let mut checks: Buffer<'_, (&[u8], Option<Result<RecordView<'_>, FormError>>)> =
+            Buffer::with_capacity_in(end - first, heap.alloc());
         for idx in first..end {
             checks.push((encoded_records[idx].0.as_slice(), None));
         }
@@ -977,7 +974,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         first = end;
     }
 
-    let mut data_entries: AVec<'_, Data<'_>> = AVec::with_capacity_in(program.statics.len(), alloc);
+    let mut data_entries: Buffer<'_, Data<'_>> = Buffer::with_capacity_in(program.statics.len(), alloc);
     for st in program.statics.iter() {
         let place = if st.mutable { DataPlace::Writable } else { DataPlace::ReadOnly };
         data_entries.push(Data {
@@ -1012,28 +1009,31 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         producer: Some("blaze-bootstrap 0.0.0"),
     };
 
-    let mut out_bytes = AVec::new_in(alloc);
+    let mut out_bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
     if trace {
         progress("blaze-bootstrap: phase=link\n")?;
     }
     // Compact ICF pins C exports only. An escaped local must keep its own
     // address even when the final machine code happens to match another body.
-    let exported = if stats.address_taken == 0 {
-        export_records_par(&program_in, target.platform(), &mut out_bytes, alloc, runner)
-            .map(|(image, _)| image)
-    } else {
-        export_records_par_with_padding(
-            &program_in, target.platform(), ElfLinkMode::DynamicGlibc, SlotPadding::None,
-            &mut out_bytes, alloc, runner,
-        ).map(|(image, _, _)| image)
+    let slots = (stats.address_taken != 0)
+        .then_some(IncrementalLayoutConfig::padded_fixed(SlotPadding::None));
+    let (exported, _, captured) = with alloc = alloc {
+        export_records_par_vec(
+            &program_in, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
+            &mut out_bytes, slots, runner,
+        )
     }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
+    if stats.address_taken != 0 && captured.is_none() {
+        return Err(BootstrapError::Export(fmt_msg(format_args!("missing link slot table"), alloc)));
+    }
+    drop(captured);
 
     target
         .verify_image(out_bytes.as_slice())
         .map_err(|err| BootstrapError::Check(fmt_msg(format_args!("{err}"), alloc)))?;
 
     Ok(LinkedBinary {
-        bytes: out_bytes,
+        bytes: Buffer::from_cap(LinearGuard::dismiss(out_bytes), alloc),
         exported,
         function_count: fn_count,
     })

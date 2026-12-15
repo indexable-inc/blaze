@@ -136,8 +136,10 @@ impl LoadItems<'static> for Loaded {
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _: blaze_id::ContentId, edition: blaze_surface::Edition, blaze: Option<edition::BlazeEdition>, alloc: blaze_own::Bump<'static>) -> Result<Option<CurrentFile<'static>>, ItemsRecordError> {
         let Some(file) = self.names.get(krate).and_then(|names| names.files.get(index as usize)) else { return Ok(None) };
         assert_eq!(file.package, path);
-        if let Some((k, p, text)) = self.changed && k == krate && p == file.path {
-            return CurrentFile::from_text_with_edition(index, text, edition, blaze, alloc).map(Some);
+        if let Some((k, p, text)) = self.changed {
+            if k == krate && p == file.path {
+                return CurrentFile::from_text_with_edition(index, text, edition, blaze, alloc).map(Some);
+            }
         }
         CurrentFile::from_outline(index, file.text, &file.outline, alloc).map(Some)
     }

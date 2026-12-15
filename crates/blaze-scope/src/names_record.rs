@@ -336,17 +336,13 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             let start = u32_of(chain_keys, "names chains")?;
             emitted.0.push(slice);
             for len in 1..=slice.len() {
-                if let Some(sub) = slice.get(..len)
-                    && let Some(slot) = chain_places.0.get_mut(sub)
-                {
+                if let Some(slot) = chain_places.0.get_mut(&slice[..len]) {
                     slot.get_or_insert(start);
                 }
             }
             for off in 1..slice.len() {
                 let sub_start = u32_of(chain_keys + off, "names chains")?;
-                if let Some(sub) = slice.get(off..)
-                    && let Some(slot) = chain_places.0.get_mut(sub)
-                {
+                if let Some(slot) = chain_places.0.get_mut(&slice[off..]) {
                     slot.get_or_insert(sub_start);
                 }
             }
@@ -772,12 +768,10 @@ impl<'m> Verified<'m> {
         match self.mode {
             CheckMode::Lazy([]) if self.head.modules > 0 => {
                 let count = self.head.modules.div_ceil(64);
-                let mut words = blaze_own::Vec::with_capacity_in(count, bump);
-                words.resize_with(count, || AtomicU64::new(0));
-                let slice: &'m [AtomicU64] = words.into_bump_slice();
+                let slice: &'m [AtomicU64] = Arena::of(bump).put_iter((0..count).map(|_| AtomicU64::new(0)));
                 Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(slice) }
             }
-            _ => self,
+            CheckMode::Full | CheckMode::Lazy(_) => self,
         }
     }
 
@@ -920,13 +914,13 @@ impl<'m> NamesRecord<'m> {
 
     /// Every module of the crate by key, in key order: what the cell table
     /// ([`crate::names_cells::table`]) writes a row of each for.
-    pub fn modules(&self) -> impl ExactSizeIterator<Item = ItemKey> + use<'m> {
+    pub fn modules(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'm {
         let (bytes, count) = (self.bytes, self.head.modules);
         (0..count).map(move |i| key_at(bytes, HEADER + i * ROW))
     }
 
     /// Every enum of the crate by key, in key order.
-    pub fn enums(&self) -> impl ExactSizeIterator<Item = ItemKey> + use<'m> {
+    pub fn enums(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'm {
         let (bytes, at, count) = (self.bytes, self.head.enums_at, self.head.enums);
         (0..count).map(move |i| key_at(bytes, at + i * ENUM_ROW))
     }
@@ -1146,7 +1140,7 @@ impl<'m> Variants<'m> {
     }
 
     /// Every variant, in declaration order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = Variant<&'m str>> + use<'m> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Variant<&'m str>> + 'm {
         let all = *self;
         (0..all.count).map(move |i| all.at(i))
     }

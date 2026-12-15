@@ -2,53 +2,53 @@
 
 use core::fmt;
 
-use blaze_own::AString;
+use crate::guarded::Text;
 
 /// Stage-1 bootstrap failure naming the exact phase and underlying diagnostic.
 #[derive(Debug)]
 pub enum BootstrapError<'a> {
     /// Invalid or missing CLI argument.
-    Cli(AString<'a>),
+    Cli(Text<'a>),
     /// Unsupported or unknown target triple.
-    Target(AString<'a>),
+    Target(Text<'a>),
     /// Workspace manifest layout error (`blaze-manifest::layout`).
-    Layout(AString<'a>),
+    Layout(Text<'a>),
     /// `Cargo.lock` parsing or missing-lockfile error (`blaze-manifest::lock`).
-    Lock(AString<'a>),
+    Lock(Text<'a>),
     /// Unit graph resolution error (`blaze-unit-graph`).
-    UnitGraph(AString<'a>),
+    UnitGraph(Text<'a>),
     /// One or more locked packages lacked offline source packs.
-    MissingManifests(AString<'a>),
+    MissingManifests(Text<'a>),
     /// Dependency cycle detected during topological unit sorting.
-    Cycle(AString<'a>),
+    Cycle(Text<'a>),
     /// Requested `-p`/`--bin` target was missing or ambiguous.
-    NoBinary(AString<'a>),
+    NoBinary(Text<'a>),
     /// Sysroot toolchain shelf or manifest error (`blaze-toolchain`).
-    Toolchain(AString<'a>),
+    Toolchain(Text<'a>),
     /// Crate graph assembly error (`blaze-scope::units`).
-    Units(AString<'a>),
+    Units(Text<'a>),
     /// Name resolution engine error (`blaze-scope::resolve`).
-    Scope(AString<'a>),
+    Scope(Text<'a>),
     /// Unresolved imports, macros, or extern crates in workspace units.
-    ScopeErrors(AString<'a>),
+    ScopeErrors(Text<'a>),
     /// Front-end item indexing, signature lowering, or body lowering error.
-    Front(AString<'a>),
+    Front(Text<'a>),
     /// Per-body type checker error or type diagnostics (`blaze-typeck`).
-    Typeck(AString<'a>),
+    Typeck(Text<'a>),
     /// Checked body -> AIR -> LIR lowering error (`blaze-build`).
-    Build(AString<'a>),
+    Build(Text<'a>),
     /// Compiled-world column construction or validation failed.
     World(blaze_build::compiled_world::WorldFormatError),
     /// Native machine-code emission error (`blaze-emit`).
-    Emit(AString<'a>),
+    Emit(Text<'a>),
     /// `bzcode10` record declaration, sealing, or read-back error (`blaze-tier`).
-    Record(AString<'a>),
+    Record(Text<'a>),
     /// Standalone executable linking error (`blaze-export`).
-    Export(AString<'a>),
+    Export(Text<'a>),
     /// Post-link Mach-O/ELF structural verification error (`blaze-export::check`).
-    Check(AString<'a>),
+    Check(Text<'a>),
     /// Host filesystem or process IO error (from the thin OS driver).
-    Io(AString<'a>),
+    Io(Text<'a>),
 }
 
 impl fmt::Display for BootstrapError<'_> {
@@ -81,9 +81,9 @@ impl fmt::Display for BootstrapError<'_> {
 
 impl core::error::Error for BootstrapError<'_> {}
 
-/// Formats an arbitrary `core::fmt::Arguments` into a caller-allocated `AString`.
-pub fn fmt_msg<'a>(args: fmt::Arguments<'_>, alloc: blaze_own::Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    fmt::Write::write_fmt(&mut out, args).expect("formatting into AString cannot fail");
+/// Formats an arbitrary `core::fmt::Arguments` into a caller-allocated `Text`.
+pub fn fmt_msg<'a>(args: fmt::Arguments<'_>, alloc: blaze_own::Alloc<'a>) -> Text<'a> {
+    let mut out = Text::new_in(alloc);
+    fmt::Write::write_fmt(&mut out, args).expect("formatting into Text cannot fail");
     out
 }

@@ -52,12 +52,14 @@ use core::sync::atomic::AtomicU64;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc, Arena, Bump};
+use blaze_own::cap::Vec;
 use blaze_surface::{
     Binding, BuildError, CallShape, Edition, GlobEdge, Globs, Namespace, ProcKind, RecordBytes, ScopeBuilder, ScopeEntry, ScopeError, ScopeView, TextualDef,
 };
 
 use crate::crate_scope::RecordRead;
 use crate::facts::Name;
+use crate::guarded::{GuardedVec, dedup_sorted, guard};
 use crate::names::{VariantHit, variant_in};
 use crate::names_record::{VARIANT_ROW_WIDTH, Variants, VerifiedModules, find_row, key_at, le32, verify_module};
 use crate::resolve::ResolveOpts;
@@ -178,8 +180,8 @@ pub(crate) fn encode_modules<'b, P: Par>(
     par: &P,
     opts: &ResolveOpts<'b>,
     alloc: Alloc<'b>,
-) -> Result<AVec<'b, Halves<'b>>, BuildError> {
-    let mut out = AVec::with_capacity_in(inputs.len(), alloc);
+) -> Result<GuardedVec<'b, Halves<'b>>, BuildError> {
+    let mut out = GuardedVec::with_capacity_in(inputs.len(), alloc);
     if let Some(shared) = parallel_encoding(opts, inputs.len()) {
         // Capture only the frozen input slice, par and the shared capability. write_into reads
         // the builders' slices without using their backing allocators. The coordinator alone
@@ -265,7 +267,7 @@ fn put(strings: &mut RecordBytes<'_>, s: &str) -> Result<(u32, u32), BuildError>
 
 /// Computes the canonical 128-bit export Bloom mask for `module`'s encoded `ModuleScope` bytes,
 /// copying into `scratch` if `scope` is not 16-byte aligned.
-fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut AVec<'_, u128>) -> u128 {
+fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut Vec<u128>) -> u128 using alloc: Alloc<'_> {
     let view = if scope.as_ptr().align_offset(ALIGN) == 0 {
         ScopeView::read(scope)
     } else {
@@ -284,8 +286,8 @@ fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut AVec<'_, u128
 }
 
 /// The indices `0..n` in increasing order of `key`; two equal keys are [`BuildError::Twice`].
-fn order<'b>(n: usize, key: impl Fn(usize) -> ItemKey, table: &'static str, alloc: Alloc<'b>) -> Result<AVec<'b, usize>, BuildError> {
-    let mut order = AVec::from_iter_in(0..n, alloc);
+fn order<'b>(n: usize, key: impl Fn(usize) -> ItemKey, table: &'static str) -> Result<GuardedVec<'b, usize>, BuildError> using alloc: Alloc<'b> {
+    let mut order = GuardedVec::from_iter_in(0..n, alloc);
     order.sort_unstable_by_key(|&i| key(i));
     if let Some(w) = order.windows(2).find(|w| key(w[0]) == key(w[1])) {
         return Err(BuildError::Twice { table, key: key(w[1]).0 });
@@ -295,35 +297,38 @@ fn order<'b>(n: usize, key: impl Fn(usize) -> ItemKey, table: &'static str, allo
 
 /// The record of `parts`, its working buffers and its bytes in `alloc`.
 pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
-    let mut scratch = AVec::new_in(alloc);
-    assemble(parts, |i| {
-        let m = &parts.modules[i];
-        scope_export_bloom(m.key, m.scope, &mut scratch)
-    }, Some(&[]), alloc)
+    let mut scratch = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        assemble(parts, |i| {
+            let m = &parts.modules[i];
+            scope_export_bloom(m.key, m.scope, &mut scratch.0)
+        }, Some(&[]))
+    }
 }
 
 /// Each mask belongs to the module at the same input index, before any reordering.
 /// Only an inner record has no declaration section payload (`None` versus `Some(&[])`).
 pub(crate) fn write_with_blooms<'b>(parts: &Parts<'_>, blooms: &[u128], declarations: Option<&[u8]>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
     assert_eq!(parts.modules.len(), blooms.len());
-    assemble(parts, |i| blooms[i], declarations, alloc)
+    with alloc = alloc { assemble(parts, |i| blooms[i], declarations) }
 }
 
-fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declarations: Option<&[u8]>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declarations: Option<&[u8]>) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
     let inner = declarations.is_none();
     let declarations = declarations.unwrap_or(&[]);
-    let mut reaches = AVec::from_slice_in(parts.reaches, alloc);
-    reaches.sort_unstable();
-    reaches.dedup();
+    let mut reaches = guard(Vec::from_slice(parts.reaches), alloc);
+    reaches.0.sort_unstable();
+    dedup_sorted(&mut reaches.0);
+    let reaches = reaches.0.as_slice();
     let modules = parts.modules;
     let permutation = if modules.windows(2).all(|w| w[0].key < w[1].key) {
         None
     } else {
-        Some(order(modules.len(), |i| modules[i].key, "CrateScope modules", alloc)?)
+        Some(order(modules.len(), |i| modules[i].key, "CrateScope modules")?)
     };
     let module_at = |i: usize| permutation.as_ref().map_or(i, |p| p[i]);
-    let enums = order(parts.enums.len(), |i| parts.enums[i].0, "CrateScope enums", alloc)?;
-    let macros = order(parts.macros.len(), |i| parts.macros[i].0, "CrateScope macros", alloc)?;
+    let enums = order(parts.enums.len(), |i| parts.enums[i].0, "CrateScope enums")?;
+    let macros = order(parts.macros.len(), |i| parts.macros[i].0, "CrateScope macros")?;
 
     let mut strings = RecordBytes::new_in(alloc);
     let name = put(&mut strings, parts.name)?;
@@ -1200,19 +1205,19 @@ impl<'a> DepRecord<'a> {
     }
 
     /// Every module the record holds, by key, in the stored (key) order.
-    pub fn modules(&self) -> impl ExactSizeIterator<Item = ItemKey> + use<'a> {
+    pub fn modules(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'a {
         let (bytes, (count, at)) = (self.bytes, self.head.sections[MODULES]);
         (0..count).map(move |i| key_at(bytes, at + i * MODULE_ROW))
     }
 
     /// Every enum the record holds, by owner, in the stored (key) order.
-    pub fn enums(&self) -> impl ExactSizeIterator<Item = ItemKey> + use<'a> {
+    pub fn enums(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'a {
         let (bytes, (count, at)) = (self.bytes, self.head.sections[ENUMS]);
         (0..count).map(move |i| key_at(bytes, at + i * ENUM_ROW))
     }
 
     /// Every macro the record holds, by definition, in the stored (key) order.
-    pub fn macros(&self) -> impl ExactSizeIterator<Item = ItemKey> + use<'a> {
+    pub fn macros(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'a {
         let (bytes, (count, at)) = (self.bytes, self.head.sections[MACROS]);
         (0..count).map(move |i| key_at(bytes, at + i * MACRO_ROW))
     }
@@ -1315,7 +1320,7 @@ impl<'a> VariantsOf<'a> {
     }
 
     /// Every variant, in declaration order.
-    pub fn iter(self) -> impl ExactSizeIterator<Item = Variant<&'a str>> + use<'a> {
+    pub fn iter(self) -> impl ExactSizeIterator<Item = Variant<&'a str>> + 'a {
         let all = self;
         (0..all.len()).map(move |i| match all {
             VariantsOf::Slice(v) => v[i],
@@ -1360,7 +1365,7 @@ impl<'a> Reaches<'a> {
     }
 
     /// Every key, in the held order.
-    pub fn iter(self) -> impl ExactSizeIterator<Item = CrateItemKey> + use<'a> {
+    pub fn iter(self) -> impl ExactSizeIterator<Item = CrateItemKey> + 'a {
         let all = self;
         (0..all.len()).map(move |i| match all {
             Reaches::Keys(k) => k[i],
@@ -1388,8 +1393,9 @@ mod bzcs_v12_export_bloom_tests {
         let mut scope = ScopeBuilder::new_in(root, alloc);
         let check = |scope: Builder<'_>, expected: u128| {
             let record = encoded(root, scope, scope.write(alloc).expect("encode scope"));
-            let mut scratch = AVec::new_in(alloc);
-            assert_eq!(record.bloom, scope_export_bloom(root, &record.bytes, &mut scratch));
+            let mut scratch = guard(Vec::new(), alloc);
+            let actual = with alloc = alloc { scope_export_bloom(root, &record.bytes, &mut scratch.0) };
+            assert_eq!(record.bloom, actual);
             assert_eq!(record.bloom, expected);
         };
         scope.globs.push(GlobEdge { source: Def::module(key("sub")), vis: Visibility::Restricted(root), expansion: 0 });
@@ -1421,7 +1427,7 @@ mod bzcs_v12_export_bloom_tests {
 
             let mut sb_root = ScopeBuilder::new_in(root, alloc);
             let count = tape.index(8, "n_bindings");
-            let mut exported: AVec<'_, (Namespace, &str)> = AVec::new_in(alloc);
+            let mut exported = GuardedVec::new_in(alloc);
             for i in 0..count {
                 let ns = NSS[tape.index(NSS.len(), "ns")];
                 let name = NAMES[tape.index(NAMES.len(), "name")];

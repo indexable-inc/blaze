@@ -47,6 +47,8 @@
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
+use crate::guarded::{GuardedVec, guard};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 
 use super::decide::{Seen, digest};
@@ -115,12 +117,12 @@ pub struct NameGroup<'a> {
     /// Sorted, each once.
     pub reads: AVec<'a, GroupRead>,
     /// Each member's own-text digest, in member order ([`GroupShape::own`]).
-    pub own: AVec<'a, ContentId>,
+    pub own: GuardedVec<'a, ContentId>,
     /// The engine's `Done::defines`: sorted `(cell, digest)`.
     pub defines: AVec<'a, ([u8; 16], ContentId)>,
     /// The engine's `Done::reads`: sorted `(table, cell, digest)`; the table is the `of` the
     /// engine names by the module's (or the call's) task.
-    pub cells_read: AVec<'a, (ItemKey, [u8; 16], ContentId)>,
+    pub cells_read: GuardedVec<'a, (ItemKey, [u8; 16], ContentId)>,
     pub bytes: AVec<'a, u8>,
     /// The record's identity: the digest of `bytes`.
     pub id: ContentId,
@@ -129,15 +131,15 @@ pub struct NameGroup<'a> {
 /// A group as the solve found it: its members and its reads outside it, both sorted.
 #[derive(Clone, Debug)]
 pub struct GroupShape<'a> {
-    pub members: AVec<'a, ItemKey>,
-    pub reads: AVec<'a, GroupRead>,
+    pub members: GuardedVec<'a, ItemKey>,
+    pub reads: GuardedVec<'a, GroupRead>,
     /// The members' grown macro calls, by key, sorted: each one's expansion is a read
     /// ([`GroupRead::Expansion`]), filled by [`write_groups`].
-    pub calls: AVec<'a, ItemKey>,
+    pub calls: GuardedVec<'a, ItemKey>,
     /// Each member's own text, in member order: the digest of its own fragment's
     /// `ModuleDecls` record (a child `mod` by its line alone), what the solve read of its text.
     /// From text before the work: the key's other half.
-    pub own: AVec<'a, ContentId>,
+    pub own: GuardedVec<'a, ContentId>,
     /// The cells the group decides, in the engine's `Done::defines` form, a function of the
     /// group ALONE (never of which readers asked it what: rules 25, 26): for each member, every
     /// binding its own text makes (each name it declares or imports by name, in each namespace
@@ -145,7 +147,7 @@ pub struct GroupShape<'a> {
     /// imports' sources and visibilities) and ONE textual cell ([`textual_cell`]), each with its
     /// digest; sorted. Every cell a group's `cells_read` names in this crate is one of these or
     /// absent, so an edit's moved cells are found from the records alone (edit.rs).
-    pub defines: AVec<'a, ([u8; 16], ContentId)>,
+    pub defines: GuardedVec<'a, ([u8; 16], ContentId)>,
 }
 
 /// The digest a read of a cell with nothing there saw (the engine's `key::ABSENT`).
@@ -207,20 +209,28 @@ pub fn write_groups<'a, N: crate::Name>(
 ) -> Result<AVec<'a, NameGroup<'a>>, GroupsError> {
     let mut out: AVec<'a, NameGroup<'a>> = AVec::with_capacity_in(shapes.len(), alloc);
     for shape in shapes.iter() {
-        let mut reads = shape.reads.clone_in(alloc);
+        let mut reads = AVec::from_slice_in(&shape.reads, alloc);
         reads.extend(shape.calls.iter().map(|&call| GroupRead::Expansion {
             call,
             seen: made(call).map_or(GroupSeen::Absent, |text| GroupSeen::Digest(ContentId::of(EXPANSION_DOMAIN, text.as_bytes()))),
         }));
         reads.sort_unstable();
-        let mut cells_read: AVec<'a, (ItemKey, [u8; 16], ContentId)> = AVec::with_capacity_in(reads.len(), alloc);
+        let mut cells_read: GuardedVec<'a, (ItemKey, [u8; 16], ContentId)> = GuardedVec::with_capacity_in(reads.len(), alloc);
         for r in reads.iter() {
             cells_read.push(r.engine().map_err(|module| GroupsError::Speculated { module })?);
         }
         cells_read.sort_unstable();
         let bytes = record(&shape.members, &shape.own, &reads, done, alloc)?;
         let id = ContentId::of(GROUP_DOMAIN, &bytes);
-        out.push(NameGroup { members: shape.members.clone_in(alloc), reads, own: shape.own.clone_in(alloc), defines: shape.defines.clone_in(alloc), cells_read, bytes, id });
+        out.push(NameGroup {
+            members: AVec::from_slice_in(&shape.members, alloc),
+            reads,
+            own: GuardedVec::from_slice_in(&shape.own, alloc),
+            defines: AVec::from_slice_in(&shape.defines, alloc),
+            cells_read,
+            bytes,
+            id,
+        });
     }
     Ok(out)
 }
@@ -381,7 +391,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if !made(first, self) {
             return false;
         }
-        let mut stack: AVec<'a, CellId> = AVec::new_in(self.alloc);
+        let mut stack: GuardedVec<'a, CellId> = GuardedVec::new_in(self.alloc);
         stack.push(first);
         // What a made cell's rule reads is not the asker's read (the asker reads the cell; the
         // lookup through it is [`Cells::read_through`]'s): the log is held off meanwhile.
@@ -428,7 +438,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if let super::Answered::Record(d) = module.answered {
             return d;
         }
-        let mut rows: AVec<'_, [u8; 65]> = AVec::with_capacity_in(module.edges.len(), self.alloc);
+        let mut rows: GuardedVec<'_, [u8; 65]> = GuardedVec::with_capacity_in(module.edges.len(), self.alloc);
         for &(src, vis) in module.edges.values() {
             let mut r = [0u8; 65];
             r[..32].copy_from_slice(&self.modules[src as usize].key.0.0);
@@ -453,7 +463,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
         }
-        let mut b: AVec<'_, u8> = AVec::with_capacity_in(rows.len() * 65 + 2, self.alloc);
+        let mut b: GuardedVec<'_, u8> = GuardedVec::with_capacity_in(rows.len() * 65 + 2, self.alloc);
         b.push(u8::from(unknown));
         b.push(u8::from(unknown_enum));
         for r in rows.iter() {
@@ -466,13 +476,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// the binding cell of the name where the lookup is; when that is absent, the module's globs
     /// cell and the same lookup in each glob's source, each module once (bounded by the module
     /// count). A dependency's cell, an enum's and an unread module's are their decided value.
-    fn read_through(&mut self, c: CellId, rows: &mut AVec<'a, (ModId, GroupRead)>, cells_before: usize) -> Result<(), Node> {
+    fn read_through(&mut self, c: CellId, reader: ModId, rows: &mut GuardedVec<'a, (ModId, GroupRead)>, cells_before: usize) -> Result<(), Node> {
         let Cell { module: first, ns, name, layer, .. } = self.cells[c as usize];
         let alloc = self.alloc;
         let cell = cell_key(ns, name.as_ref());
         let mut walked: blaze_own::ABTreeSet<'a, ModId> = blaze_own::ABTreeSet::new_in(alloc);
         // Each entry: a module whose `Full` cell of the name is looked up, or (`true`) its globs.
-        let mut todo: AVec<'a, (ModId, bool)> = AVec::new_in(alloc);
+        let mut todo: GuardedVec<'a, (ModId, bool)> = GuardedVec::new_in(alloc);
         todo.push((first, layer == Layer::Globs));
         while let Some((t, globs)) = todo.pop() {
             let key = self.modules[t as usize].key;
@@ -490,16 +500,22 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     match self.settled_own(t, ns, name, cells_before)? {
                         Some(v) => group_seen(Some(v)),
                         None => {
-                            rows.push((t, GroupRead::Binding { table: key, name: cell, seen: GroupSeen::Absent }));
+                            if t != reader {
+                                rows.push((t, GroupRead::Binding { table: key, name: cell, seen: GroupSeen::Absent }));
+                            }
                             todo.push((t, true));
                             continue;
                         }
                     }
                 };
-                rows.push((t, GroupRead::Binding { table: key, name: cell, seen }));
+                if t != reader {
+                    rows.push((t, GroupRead::Binding { table: key, name: cell, seen }));
+                }
                 continue;
             }
-            rows.push((t, GroupRead::Globs { table: key, seen: self.globs_digest(t) }));
+            if t != reader {
+                rows.push((t, GroupRead::Globs { table: key, seen: self.globs_digest(t) }));
+            }
             let module = &self.modules[t as usize];
             todo.extend(module.edges.values().map(|&(src, _)| (src, false)));
         }
@@ -527,21 +543,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 /// Each module's reads: the binding and globs cells its lookups went through
 /// ([`Cells::read_through`]), with the module each is of, and the modules whose text was walked.
 struct Reads<'a> {
-    rows: AVec<'a, (ModId, GroupRead)>,
-    texts: AVec<'a, ModId>,
+    rows: GuardedVec<'a, (ModId, GroupRead)>,
+    texts: GuardedVec<'a, ModId>,
     /// The cells it defines by its own text: each binding, by its engine key, with its digest.
-    binds: AVec<'a, ([u8; 16], ContentId)>,
+    binds: GuardedVec<'a, ([u8; 16], ContentId)>,
 }
 
 impl<'a, N: crate::Name> Cells<'a, N> {
     /// The groups of this solved crate: one per strongly connected component of the written
     /// modules' (`done`'s keys) reads, with each group's reads outside it. Leaves every decided
     /// value as it was. The records are written from the crate's final scopes ([`write_groups`]).
-    pub(crate) fn groups<'o>(&mut self, written: &dyn Fn(ItemKey) -> bool, own: &dyn Fn(ItemKey) -> Result<ContentId, GroupsError>, out: Alloc<'o>) -> Result<AVec<'o, GroupShape<'o>>, GroupsError> {
+    pub(crate) fn groups<'o>(&mut self, written: &dyn Fn(ItemKey) -> bool, own: &dyn Fn(ItemKey) -> Result<ContentId, GroupsError>, out: Alloc<'o>) -> Result<GuardedVec<'o, GroupShape<'o>>, GroupsError> {
         // The walk's scratch is the core's own allocator; the shapes are in `out`.
         let alloc = self.alloc;
         // The written modules, by key: the graph's nodes.
-        let mut local: AVec<'a, ModId> = AVec::new_in(alloc);
+        let mut local: GuardedVec<'a, ModId> = GuardedVec::new_in(alloc);
         for (m, module) in self.modules.iter().enumerate() {
             if written(module.key) {
                 local.push(m as ModId);
@@ -555,9 +571,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // Each module's items, taken before any re-run makes a cell. A module's reads are its
         // items' and its own bindings' alone: a cell some other module asked of it is that
         // reader's read (through it), never its own, so no record holds who asked what.
-        let mut items_of: AVec<'a, AVec<'a, ItemId>> = AVec::new_in(alloc);
+        let mut items_of: GuardedVec<'a, GuardedVec<'a, ItemId>> = GuardedVec::new_in(alloc);
         for _ in 0..local.len() {
-            items_of.push(AVec::new_in(alloc));
+            items_of.push(GuardedVec::new_in(alloc));
         }
         for (j, item) in self.items.iter().enumerate() {
             if let (Some(&i), Some(_)) = (at.get(&item.module), item.outcome) {
@@ -566,22 +582,22 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         // Each module's direct reads.
         let cells_before = self.cells.len();
-        let mut reads: AVec<'a, Reads<'a>> = AVec::with_capacity_in(local.len(), alloc);
+        let mut reads: GuardedVec<'a, Reads<'a>> = GuardedVec::with_capacity_in(local.len(), alloc);
         for (i, &m) in local.iter().enumerate() {
             let module_key = self.modules[m as usize].key;
-            self.decide_log = Some(AVec::new_in(alloc));
-            self.textual_log = Some(AVec::new_in(alloc));
-            self.textual_rec_log = Some(AVec::new_in(alloc));
+            self.decide_log = Some(GuardedVec::new_in(alloc));
+            self.textual_log = Some(GuardedVec::new_in(alloc));
+            self.textual_rec_log = Some(GuardedVec::new_in(alloc));
             // Each binding its own text makes: every name it declares, and every name a named
             // import binds, in each namespace (what it binds there, or nothing).
-            let mut names: AVec<'a, (Namespace, N)> = AVec::new_in(alloc);
+            let mut names: GuardedVec<'a, (Namespace, N)> = GuardedVec::new_in(alloc);
             names.extend(self.modules[m as usize].explicit.keys().copied());
             for name in self.modules[m as usize].named.keys() {
                 names.extend(NAMESPACES.iter().map(|&ns| (ns, *name)));
             }
             names.sort_unstable();
             names.dedup();
-            let mut binds: AVec<'a, ([u8; 16], ContentId)> = AVec::with_capacity_in(names.len(), alloc);
+            let mut binds: GuardedVec<'a, ([u8; 16], ContentId)> = GuardedVec::with_capacity_in(names.len(), alloc);
             for &(ns, name) in names.iter() {
                 match self.settled_own(m, ns, name, cells_before) {
                     Ok(Some(v)) => {
@@ -614,11 +630,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                 }
             }
-            let mut cells = self.decide_log.take().unwrap_or_else(|| AVec::new_in(alloc));
+            let mut cells = self.decide_log.take().unwrap_or_else(|| GuardedVec::new_in(alloc));
             cells.sort_unstable();
             cells.dedup();
-            let frags = self.textual_log.take().unwrap_or_else(|| AVec::new_in(alloc));
-            let mut texts: AVec<'a, ModId> = AVec::with_capacity_in(frags.len(), alloc);
+            let frags = self.textual_log.take().unwrap_or_else(|| GuardedVec::new_in(alloc));
+            let mut texts: GuardedVec<'a, ModId> = GuardedVec::with_capacity_in(frags.len(), alloc);
             texts.extend(frags.iter().map(|&f| self.frags[f as usize].module).filter(|&t| t != m));
             // The modules outside a one-group solve's members whose sequence a walk read from
             // their records: the same cells the walk over their texts reads.
@@ -632,28 +648,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             texts.dedup();
             // Each cell read, as the binding and globs cells its lookup went through (its own
             // module's too: a lookup in itself through its globs reads their sources).
-            let mut rows: AVec<'a, (ModId, GroupRead)> = AVec::new_in(alloc);
+            let mut rows: GuardedVec<'a, (ModId, GroupRead)> = GuardedVec::new_in(alloc);
             for &c in cells.iter() {
-                if let Err(on) = self.read_through(c, &mut rows, cells_before) {
+                if let Err(on) = self.read_through(c, m, &mut rows, cells_before) {
                     return Err(GroupsError::Waited { module: module_key, reader: self.node_at(Node::Cell(c), cells_before), on: self.node_at(on, cells_before) });
                 }
             }
-            rows.retain(|(t, _)| *t != m);
             rows.sort_unstable();
             rows.dedup();
             reads.push(Reads { rows, texts, binds });
         }
         // The graph: a module reads another written module's cell or text.
-        let mut edges: AVec<'a, AVec<'a, u32>> = AVec::with_capacity_in(local.len(), alloc);
+        let mut edges: GuardedVec<'a, GuardedVec<'a, u32>> = GuardedVec::with_capacity_in(local.len(), alloc);
         for r in reads.iter() {
-            let mut out: AVec<'a, u32> = AVec::new_in(alloc);
+            let mut out: GuardedVec<'a, u32> = GuardedVec::new_in(alloc);
             out.extend(r.rows.iter().filter_map(|(t, _)| at.get(t).copied()));
             out.extend(r.texts.iter().filter_map(|t| at.get(t).copied()));
             out.sort_unstable();
             out.dedup();
             edges.push(out);
         }
-        let components = strong_components(&edges, alloc);
+        let components = with alloc = alloc { strong_components(&edges) };
         // Each expansion's fragment by its call's key: what a textual digest names it by.
         let mut expansion_of: HashMap<FragId, ItemKey, Alloc<'a>> = HashMap::new_in(alloc);
         for it in self.items.iter() {
@@ -662,9 +677,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         // Each module's fragments (one scan), and each local module's component.
-        let mut frags_of: AVec<'a, AVec<'a, FragId>> = AVec::with_capacity_in(self.modules.len(), alloc);
+        let mut frags_of: GuardedVec<'a, GuardedVec<'a, FragId>> = GuardedVec::with_capacity_in(self.modules.len(), alloc);
         for _ in 0..self.modules.len() {
-            frags_of.push(AVec::new_in(alloc));
+            frags_of.push(GuardedVec::new_in(alloc));
         }
         for (f, frag) in self.frags.iter().enumerate() {
             frags_of[frag.module as usize].push(f as FragId);
@@ -675,7 +690,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for (&t, r) in self.recorded_textual.iter() {
             textual.insert(t, r.digest);
         }
-        let mut comp_of: AVec<'a, u32> = AVec::with_capacity_in(local.len(), alloc);
+        let mut comp_of: GuardedVec<'a, u32> = GuardedVec::with_capacity_in(local.len(), alloc);
         comp_of.resize(local.len(), 0);
         for (ci, members) in components.iter().enumerate() {
             for &i in members.iter() {
@@ -683,13 +698,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         }
         // Each component's record.
-        let mut groups: AVec<'o, GroupShape<'o>> = AVec::with_capacity_in(components.len(), out);
+        let mut groups: GuardedVec<'o, GroupShape<'o>> = GuardedVec::with_capacity_in(components.len(), out);
         for (ci, members) in components.iter().enumerate() {
-            let mut keys: AVec<'o, ItemKey> = AVec::with_capacity_in(members.len(), out);
+            let mut keys: GuardedVec<'o, ItemKey> = GuardedVec::with_capacity_in(members.len(), out);
             keys.extend(members.iter().map(|&i| self.modules[local[i as usize] as usize].key));
             keys.sort_unstable();
             let inside = |m: ModId| at.get(&m).is_some_and(|&i| comp_of[i as usize] == ci as u32);
-            let mut rows: AVec<'o, GroupRead> = AVec::new_in(out);
+            let mut rows: GuardedVec<'o, GroupRead> = GuardedVec::new_in(out);
             for &i in members.iter() {
                 let r = &reads[i as usize];
                 rows.extend(r.rows.iter().filter(|(t, _)| !inside(*t)).map(|(_, row)| *row));
@@ -703,8 +718,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             rows.sort_unstable();
             rows.dedup();
             // The members' calls and defined cells, from their own lists (never a crate scan).
-            let mut calls: AVec<'o, ItemKey> = AVec::new_in(out);
-            let mut defines: AVec<'o, ([u8; 16], ContentId)> = AVec::new_in(out);
+            let mut calls: GuardedVec<'o, ItemKey> = GuardedVec::new_in(out);
+            let mut defines: GuardedVec<'o, ([u8; 16], ContentId)> = GuardedVec::new_in(out);
             for &i in members.iter() {
                 let key = self.modules[local[i as usize] as usize].key;
                 for &j in items_of[i as usize].iter() {
@@ -723,13 +738,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             calls.sort_unstable();
             calls.dedup();
             defines.sort_unstable();
-            let mut by_key: AVec<'o, (ItemKey, ContentId)> = AVec::with_capacity_in(keys.len(), out);
+            let mut by_key: GuardedVec<'o, (ItemKey, ContentId)> = GuardedVec::with_capacity_in(keys.len(), out);
             for &i in members.iter() {
                 let key = self.modules[local[i as usize] as usize].key;
                 by_key.push((key, own(key)?));
             }
             by_key.sort_unstable();
-            let mut owns: AVec<'o, ContentId> = AVec::with_capacity_in(keys.len(), out);
+            let mut owns: GuardedVec<'o, ContentId> = GuardedVec::with_capacity_in(keys.len(), out);
             owns.extend(by_key.iter().map(|(_, o)| *o));
             groups.push(GroupShape { members: keys, reads: rows, calls, own: owns, defines });
         }
@@ -743,12 +758,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// from its record alone, whose digest covers its own children ([`Cells::textual_digest`]).
     /// Each fragment belongs to one module or one call, so each is met once (the module tree
     /// and its calls bound the walk: rule 18).
-    fn flattened_into(&self, m: ModId, out: &mut AVec<'a, ModId>) {
+    fn flattened_into(&self, m: ModId, out: &mut GuardedVec<'a, ModId>) {
         let text = self.modules[m as usize].text;
         if text == FragId::MAX {
             return;
         }
-        let mut todo: AVec<'a, FragId> = AVec::new_in(self.alloc);
+        let mut todo: GuardedVec<'a, FragId> = GuardedVec::new_in(self.alloc);
         todo.push(text);
         while let Some(f) = todo.pop() {
             for &(_, slot) in self.frags[f as usize].slots.iter() {
@@ -785,18 +800,18 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// reader of `m`'s sequence with the children's flattened in (write.rs, `textual_recorded`),
     /// so the cell moves when what it answers moves (rule 21). The recursion follows the module
     /// tree down, so it ends.
-    fn textual_digest(&self, m: ModId, frags_of: &[AVec<'a, FragId>], expansion_of: &HashMap<FragId, ItemKey, Alloc<'a>>, memo: &mut HashMap<ModId, ContentId, Alloc<'a>>) -> ContentId {
+    fn textual_digest(&self, m: ModId, frags_of: &[GuardedVec<'a, FragId>], expansion_of: &HashMap<FragId, ItemKey, Alloc<'a>>, memo: &mut HashMap<ModId, ContentId, Alloc<'a>>) -> ContentId {
         if let Some(&d) = memo.get(&m) {
             return d;
         }
         struct Frame<'a> {
             cur: ModId,
-            frags: AVec<'a, (Option<ItemKey>, FragId)>,
+            frags: GuardedVec<'a, (Option<ItemKey>, FragId)>,
             ready: bool,
         }
-        let mut stack: AVec<'a, Frame<'a>> = AVec::new_in(self.alloc);
+        let mut stack: GuardedVec<'a, Frame<'a>> = GuardedVec::new_in(self.alloc);
         let of = &frags_of[m as usize];
-        let mut root_frags: AVec<'a, (Option<ItemKey>, FragId)> = AVec::with_capacity_in(of.len(), self.alloc);
+        let mut root_frags: GuardedVec<'a, (Option<ItemKey>, FragId)> = GuardedVec::with_capacity_in(of.len(), self.alloc);
         // An expansion's fragment by its call's key; the module's text first.
         root_frags.extend(of.iter().map(|&f| (expansion_of.get(&f).copied(), f)));
         root_frags.sort_unstable_by_key(|(call, _)| *call);
@@ -806,13 +821,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 continue;
             }
             if !frame.ready {
-                let mut children: AVec<'a, ModId> = AVec::new_in(self.alloc);
+                let mut children: GuardedVec<'a, ModId> = GuardedVec::new_in(self.alloc);
                 for &(_, f) in frame.frags.iter() {
                     if let Some(frag) = usize::try_from(f).ok().and_then(|i| self.frags.get(i)) {
                         for &(_, slot) in frag.slots.iter() {
-                            if let Slot::Mod(child, true) = slot
-                                && let Some(c) = usize::try_from(child).ok().and_then(|i| self.modules.get(i))
-                                && !c.foreign
+                            let Slot::Mod(child, true) = slot else { continue };
+                            let Some(c) = usize::try_from(child).ok().and_then(|i| self.modules.get(i)) else { continue };
+                            if !c.foreign
                                 && !c.unread
                                 && c.text != FragId::MAX
                                 && child != frame.cur
@@ -827,7 +842,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     stack.push(Frame { cur: frame.cur, frags: frame.frags, ready: true });
                     for &child in children.iter().rev() {
                         if let Some(of) = usize::try_from(child).ok().and_then(|i| frags_of.get(i)) {
-                            let mut cf: AVec<'a, (Option<ItemKey>, FragId)> = AVec::with_capacity_in(of.len(), self.alloc);
+                            let mut cf: GuardedVec<'a, (Option<ItemKey>, FragId)> = GuardedVec::with_capacity_in(of.len(), self.alloc);
                             cf.extend(of.iter().map(|&f| (expansion_of.get(&f).copied(), f)));
                             cf.sort_unstable_by_key(|(call, _)| *call);
                             stack.push(Frame { cur: child, frags: cf, ready: false });
@@ -836,7 +851,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     continue;
                 }
             }
-            let mut b: AVec<'_, u8> = AVec::new_in(self.alloc);
+            let mut b: GuardedVec<'_, u8> = GuardedVec::new_in(self.alloc);
             for &(call, f) in frame.frags.iter() {
                 b.push(0xFF);
                 if let Some(k) = call {
@@ -944,52 +959,55 @@ fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[Gr
 
 /// The strongly connected components of `edges` (node `i` reads each of `edges[i]`), each
 /// sorted, by an iterative Tarjan walk from each node in order: a function of the graph alone.
-fn strong_components<'a>(edges: &[AVec<'a, u32>], alloc: Alloc<'a>) -> AVec<'a, AVec<'a, u32>> {
+fn strong_components<'a>(edges: &[GuardedVec<'a, u32>]) -> GuardedVec<'a, GuardedVec<'a, u32>> using alloc: Alloc<'a> {
     const UNSEEN: u32 = u32::MAX;
     let n = edges.len();
-    let mut index: AVec<'a, u32> = AVec::new_in(alloc);
-    index.resize(n, UNSEEN);
-    let mut low: AVec<'a, u32> = AVec::new_in(alloc);
-    low.resize(n, 0);
-    let mut on: AVec<'a, bool> = AVec::new_in(alloc);
-    on.resize(n, false);
-    let mut stack: AVec<'a, u32> = AVec::new_in(alloc);
+    let mut index = guard(Vec::<u32>::new(), alloc);
+    index.0.resize(n, UNSEEN);
+    let index = index.0.as_mut_slice();
+    let mut low = guard(Vec::<u32>::new(), alloc);
+    low.0.resize(n, 0);
+    let low = low.0.as_mut_slice();
+    let mut on = guard(Vec::<bool>::new(), alloc);
+    on.0.resize(n, false);
+    let on = on.0.as_mut_slice();
+    let mut stack = guard(Vec::<u32>::new(), alloc);
     // The walk: (node, next edge to look at).
-    let mut walk: AVec<'a, (u32, usize)> = AVec::new_in(alloc);
-    let mut out: AVec<'a, AVec<'a, u32>> = AVec::new_in(alloc);
+    let mut walk = guard(Vec::<(u32, usize)>::new(), alloc);
+    let mut out: GuardedVec<'a, GuardedVec<'a, u32>> = GuardedVec::new_in(alloc);
     let mut next = 0u32;
     for root in 0..n as u32 {
         if index[root as usize] != UNSEEN {
             continue;
         }
-        walk.push((root, 0));
+        walk.0.push((root, 0));
         index[root as usize] = next;
         low[root as usize] = next;
         next += 1;
-        stack.push(root);
+        stack.0.push(root);
         on[root as usize] = true;
-        while let Some(&mut (v, ref mut e)) = walk.last_mut() {
+        while let Some(&mut (v, ref mut e)) = walk.0.as_mut_slice().last_mut() {
             if let Some(&w) = edges[v as usize].get(*e) {
                 *e += 1;
                 if index[w as usize] == UNSEEN {
                     index[w as usize] = next;
                     low[w as usize] = next;
                     next += 1;
-                    stack.push(w);
+                    stack.0.push(w);
                     on[w as usize] = true;
-                    walk.push((w, 0));
+                    walk.0.push((w, 0));
                 } else if on[w as usize] {
                     low[v as usize] = low[v as usize].min(index[w as usize]);
                 }
                 continue;
             }
-            walk.pop();
-            if let Some(&(u, _)) = walk.last() {
+            walk.0.pop();
+            if let Some(&(u, _)) = walk.0.as_slice().last() {
                 low[u as usize] = low[u as usize].min(low[v as usize]);
             }
             if low[v as usize] == index[v as usize] {
-                let mut component: AVec<'a, u32> = AVec::new_in(alloc);
-                while let Some(w) = stack.pop() {
+                let mut component: GuardedVec<'a, u32> = GuardedVec::new_in(alloc);
+                while let Some(w) = stack.0.pop() {
                     on[w as usize] = false;
                     component.push(w);
                     if w == v {

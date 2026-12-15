@@ -30,6 +30,7 @@ use blaze_expand::kept::{KeptError, KeptSet, SetEntry, SetSource, write_set};
 use blaze_id::ContentId;
 use blaze_ids::producer::{Expander, ProducerId};
 use blaze_own::{AVec, Alloc, Arena, Bump};
+use crate::guarded::GuardedVec;
 
 /// One of this solve's expansions: found in the earlier set (its index there), or made now
 /// (its entry's bytes, [`blaze_expand::kept::write_entry`]'s).
@@ -68,10 +69,10 @@ pub(crate) fn encode<'a>(
     scratch: Arena<'_>,
     home: Bump<'a>,
 ) -> KeptPar<'a> {
-    if let Some(key) = key
-        && asked_fits
-        && expansion.reads.askable().is_ok()
-    {
+    if let Some(key) = key {
+        if !asked_fits || expansion.reads.askable().is_err() {
+            return KeptPar::Unkept { moved };
+        }
         let sources = SourceIndexes::of(def, call, scratch.alloc());
         if let Ok(entry) = blaze_expand::kept::write_entry(scratch, asked, expansion, &sources.maps()) {
             return KeptPar::Made { key, entry_bytes: home.alloc_slice_copy(&entry), moved };
@@ -109,7 +110,7 @@ pub struct KeptExpansions<'k, 'a> {
     /// finds is `kept_key(expander, call)`. `None` exactly when nothing is kept.
     expander: Option<ProducerId<Expander>>,
     earlier: Option<KeptSet<'k>>,
-    now: Lock<AVec<'a, (CallKey, Now<'a>)>>,
+    now: Lock<GuardedVec<'a, (CallKey, Now<'a>)>>,
     found: AtomicUsize,
     made: AtomicUsize,
     moved: AtomicUsize,
@@ -125,7 +126,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
             keeps: false,
             expander: None,
             earlier: None,
-            now: Lock::new("names.kept_expansions.now", AVec::new_in(alloc)),
+            now: Lock::new("names.kept_expansions.now", GuardedVec::new_in(alloc)),
             found: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
             moved: AtomicUsize::new(0),
@@ -276,7 +277,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     /// expansions under one key with different bytes are refused ([`KeptError::TwoValues`]).
     pub fn record<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, KeptError> {
         let list = self.now.lock();
-        let mut entries: AVec<'b, (CallKey, SetSource<'_>)> = AVec::with_capacity_in(list.len(), alloc);
+        let mut entries: GuardedVec<'b, (CallKey, SetSource<'_>)> = GuardedVec::with_capacity_in(list.len(), alloc);
         for &(key, now) in list.iter() {
             let source = match (now, self.earlier) {
                 (Now::Made(bytes), _) => SetSource::Entry(bytes),

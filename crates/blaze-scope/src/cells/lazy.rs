@@ -30,6 +30,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
+use crate::guarded::GuardedVec;
 use blaze_own::{AVec, Alloc};
 
 use super::edit::{GroupRecords, GroupRef, GroupSolver, MemberRefusal, MemberRefusalOf};
@@ -132,12 +133,12 @@ where
     S: GroupSolver<'a>,
 {
     // Each frame: a member set, sorted; each pushed because the frame below read it.
-    let mut frames: AVec<'_, AVec<'_, ItemKey>> = AVec::new_in(alloc);
+    let mut frames: GuardedVec<'_, GuardedVec<'_, ItemKey>> = GuardedVec::new_in(alloc);
     for &first in asked {
         if into.holds(first) {
             continue;
         }
-        let mut f = AVec::new_in(alloc);
+        let mut f = GuardedVec::new_in(alloc);
         f.push(first);
         frames.push(f);
         while let Some(top) = frames.last() {
@@ -166,10 +167,11 @@ where
                     match frames.iter().position(|f| f.binary_search(&x).is_ok()) {
                         // A cycle of reads: the frames from `x`'s up are one member set.
                         Some(at) => {
-                            let mut merged = AVec::new_in(alloc);
-                            for f in frames.drain(at..) {
-                                merged.extend(f.iter().copied());
+                            let mut merged = GuardedVec::new_in(alloc);
+                            for f in &frames[at..] {
+                                merged.extend_from_slice(f);
                             }
+                            frames.truncate(at);
                             merged.sort_unstable();
                             merged.dedup();
                             frames.push(merged);
@@ -178,7 +180,7 @@ where
                             if frames.len() >= MOST_DEPTH {
                                 return Err(DemandError::Depth { module: x, most: MOST_DEPTH });
                             }
-                            let mut f = AVec::new_in(alloc);
+                            let mut f = GuardedVec::new_in(alloc);
                             f.push(x);
                             frames.push(f);
                         }

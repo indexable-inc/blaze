@@ -7,7 +7,8 @@
 
 use blaze_id::ItemKey;
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Erased};
+use crate::guarded::GuardedVec;
+use blaze_own::Erased;
 use blaze_surface::{Namespace, ThroughScratch};
 
 use super::names_cells::{BEFORE, Side, family};
@@ -32,7 +33,7 @@ fn a_walk_reuses_one_scratch() {
     let g = erased.handle();
     let before = Side::solve(&BEFORE);
     let world = RecordNames::new(&before.keys, Borrowed(&before.bytes), g);
-    let mut modules: AVec<'_, ItemKey> = AVec::new_in(g);
+    let mut modules: GuardedVec<'_, ItemKey> = GuardedVec::new_in(g);
     for krate in 0..before.keys.len() {
         modules.extend(before.record(krate).modules());
     }

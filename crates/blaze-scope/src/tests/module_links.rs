@@ -7,7 +7,8 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use crate::guarded::GuardedVec;
+use blaze_own::Alloc;
 use blaze_surface::{CellSeen, ImportsView, LinksView, Table};
 
 use super::{N, V, World};
@@ -126,8 +127,8 @@ fn a_glob_is_a_link_not_a_copy() {
 fn a_lookup_through_a_glob_reads_one_cell_of_each() {
     let (w, root, a) = globbing_world(10);
     let h = held(&w, root);
-    let mut log: AVec<'_, CellRead> = AVec::new_in(heap());
-    let mut stack: AVec<'_, (ItemKey, crate::cell_key::CellKey)> = AVec::new_in(heap());
+    let mut log: GuardedVec<'_, CellRead> = GuardedVec::new_in(heap());
+    let mut stack: GuardedVec<'_, (ItemKey, crate::cell_key::CellKey)> = GuardedVec::new_in(heap());
     let hop = lookup(&At(&h), a, Namespace::Values, "only_in_root", &mut log, &mut stack).expect("the walk ends");
     assert!(matches!(hop, Hop::Found(..)), "{hop:?}");
     assert_eq!(log.len(), 2, "{:?}", &log[..]);
@@ -159,15 +160,15 @@ fn a_reexported_name_is_written_once() {
         }
         assert_eq!(times, 1, "`{n}` is written {times} times across the crate's names records");
     }
-    let mut log: AVec<'_, CellRead> = AVec::new_in(heap());
-    let mut stack: AVec<'_, (ItemKey, crate::cell_key::CellKey)> = AVec::new_in(heap());
+    let mut log: GuardedVec<'_, CellRead> = GuardedVec::new_in(heap());
+    let mut stack: GuardedVec<'_, (ItemKey, crate::cell_key::CellKey)> = GuardedVec::new_in(heap());
     let hop = lookup(&At(&h), root, Namespace::Values, names[7], &mut log, &mut stack).expect("the walk ends");
     assert!(matches!(hop, Hop::Found(..)), "{hop:?}");
 }
 
 fn ask(h: &Held, module: ItemKey, ns: Namespace, name: &str) -> (Hop, Vec<CellRead>) {
-    let mut log: AVec<'_, CellRead> = AVec::new_in(heap());
-    let mut stack: AVec<'_, (ItemKey, crate::cell_key::CellKey)> = AVec::new_in(heap());
+    let mut log: GuardedVec<'_, CellRead> = GuardedVec::new_in(heap());
+    let mut stack: GuardedVec<'_, (ItemKey, crate::cell_key::CellKey)> = GuardedVec::new_in(heap());
     let hop = lookup(&At(h), module, ns, name, &mut log, &mut stack).expect("the walk ends");
     (hop, log.iter().copied().collect())
 }
@@ -220,7 +221,7 @@ fn a_textual_macro_reaches_children_after_its_line() {
     let child = w.module(root, "child", V::Priv);
     w.rules(root, "after");
     let h = held(&w, root);
-    let mut log: AVec<'_, CellRead> = AVec::new_in(heap());
+    let mut log: GuardedVec<'_, CellRead> = GuardedVec::new_in(heap());
     let hop = lookup_textual(&At(&h), child, "before", &mut log).expect("the walk ends");
     assert!(matches!(hop, TextualHop::Found(d, 0) if d.key == before), "{hop:?}");
     assert!(log.iter().all(|r| r.record == Record::Links(Table::Textual)), "{:?}", &log[..]);
@@ -243,7 +244,7 @@ fn a_textual_macro_redefined_after_a_mod_line_is_cut() {
     let child = w.module(root, "child", V::Priv);
     let after = w.rules(root, "mx");
     let h = held(&w, root);
-    let mut log: AVec<'_, CellRead> = AVec::new_in(heap());
+    let mut log: GuardedVec<'_, CellRead> = GuardedVec::new_in(heap());
     let hop = lookup_textual(&At(&h), child, "mx", &mut log).expect("the walk ends");
     assert!(matches!(hop, TextualHop::Found(d, 0) if d.key == before), "{hop:?}");
     assert_eq!(log.last().map(|r| r.cell), Some(crate::cell_key::textual_cut_key(child, "mx")), "{:?}", &log[..]);

@@ -15,6 +15,7 @@
 //! target's CPU architecture").
 
 use blaze_manifest::lock::{Lock, LockId};
+use crate::guarded::GuardedVec;
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{Namespace, PathKind};
 use blaze_toolchain::record::{CrateIn, TargetIn, UnitIn};
@@ -115,10 +116,7 @@ pub(super) fn toolchain(macro_side: bool) -> AVec<'static, u8> {
     let host = TargetIn { triple: HOST, units: &units, cfg: &host_cfg };
     let wasm = TargetIn { triple: MACRO, units: &units, cfg: &wasm_cfg };
     let targets: &[TargetIn<'_>] = if macro_side { &[host, wasm] } else { &[host] };
-    let bytes = blaze_toolchain::record::write(&crates, targets, a()).expect("a toolchain record");
-    let mut out = AVec::with_capacity_in(bytes.len(), a());
-    out.extend_from_slice(&bytes);
-    out
+    blaze_toolchain::record::write(&crates, targets, a()).expect("a toolchain record")
 }
 
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
@@ -161,12 +159,12 @@ pub(super) fn graph() -> UnitGraph<'static> {
 
 /// Each crate's one file, at the root the list gave it: by its name.
 pub(super) struct Texts<'c> {
-    roots: AVec<'c, (&'c str, &'static str)>,
+    roots: GuardedVec<'c, (&'c str, &'static str)>,
 }
 
 impl<'c> Texts<'c> {
     pub(super) fn of(crates: &'c UnitCrates<'_>) -> Texts<'c> {
-        let mut roots = AVec::with_capacity_in(crates.crates.len(), a());
+        let mut roots = GuardedVec::with_capacity_in(crates.crates.len(), a());
         for c in crates.crates.iter() {
             let text = match c.name {
                 "dep" => DEP,

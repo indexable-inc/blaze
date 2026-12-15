@@ -444,10 +444,8 @@ fn resolve_direct(
         } else {
             import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(import.name.as_bytes())
         };
-        if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle))
-            && let Some(&(_, at)) = image.exports.get(i)
-        {
-            direct.push((u32_of_usize(k, "a program import row")?, at + shift));
+        if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle)) {
+            direct.push((u32_of_usize(k, "a program import row")?, image.exports[i].1 + shift));
         }
     }
     Ok(LinearGuard::dismiss(direct))
@@ -645,10 +643,7 @@ pub fn merge_elf<'i>(
         }
     }
     let fixup_vaddr = |at: u64| -> u64 {
-        if let Some(dest) = native_inits_dest
-            && at >= inits_reg.at
-            && at < inits_end
-        {
+        if let Some(dest) = native_inits_dest.filter(|_| (inits_reg.at..inits_end).contains(&at)) {
             dest + (at - inits_reg.at)
         } else {
             at + shift
@@ -762,7 +757,7 @@ mod tests {
     use blaze_native::image::{EhPointer, FixTo, Fixup, Frame, Image, Import, Placed, Region};
     use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
     use blaze_native::unwind::Row;
-    use blaze_own::{AVec, Alloc, LinearGuard, Vec as LegacyVec, cap::Vec};
+    use blaze_own::{AVec, Alloc, LinearGuard, cap::Vec};
 
     use super::{MergeError, merge};
     use crate::eh_out::{Outside, eh_sections_with};
@@ -811,7 +806,7 @@ mod tests {
     /// 0xC020), one init at 0xC038, imports `_puts` and `_weak_hook` (+8).
     fn image(word_pointer: bool) -> Image<'static> {
         let a = alloc();
-        let mut regions: AVec<'static, Placed> = LegacyVec::new_in(a);
+        // These buffers move directly into blaze_native::image::Image.
         let rows: [(Region, u64, u64, u8); 12] = [
             (Region::Text, 0x4000, 8, 2),
             (Region::Const, 0x4008, 0, 0),
@@ -826,56 +821,50 @@ mod tests {
             (Region::ThreadZero, 0xC040, 0, 0),
             (Region::Zero, 0xC040, 16, 3),
         ];
+        let mut regions = AVec::with_capacity_in(rows.len(), a);
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut bytes: AVec<'static, u8> = LegacyVec::new_in(a);
-        bytes.resize((0xC040 - START) as usize, 0);
+        let mut bytes = AVec::from_elem_in(0, (0xC040 - START) as usize, a);
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
         put32(&mut bytes, 0x4010, 20); // the FDE's length
         put32(&mut bytes, 0x4018, (0x4004i64 - 0x4018) as i32 as u32); // pc_begin, as lay wrote it
-        let mut fixups: AVec<'static, Fixup> = LegacyVec::new_in(a);
-        fixups.push(Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } });
         let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
-        fixups.push(Fixup { at: 0xC020, to: first });
-        fixups.push(Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } });
-        fixups.push(Fixup { at: 0xC038, to: FixTo::rebase(0x4004) });
-        let mut imports: AVec<'static, Import<'static>> = LegacyVec::new_in(a);
-        imports.push(Import { name: b"_puts", weak: false });
-        imports.push(Import { name: b"_weak_hook", weak: true });
-        let mut exports: AVec<'static, (&'static [u8], u64)> = LegacyVec::new_in(a);
-        exports.push((b"___blaze_native_v1", 0xC000));
-        exports.push((b"_c_entry", 0x4000));
-        let mut words: AVec<'static, &'static [u8]> = LegacyVec::new_in(a);
-        words.push(b"_rust_six");
-        let mut libraries: AVec<'static, Linked<'static>> = LegacyVec::new_in(a);
+        let mut libraries = AVec::with_capacity_in(2, a);
         libraries.push(mac_dylib("c", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n"));
         libraries.push(mac_dylib("c++", b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libc++.1.dylib'\n...\n"));
-        let mut unwind: AVec<'static, Row> = LegacyVec::new_in(a);
-        unwind.push(Row { start: 0x4000, length: 4, encoding: 0x0400_0000, personality: Some(0x8000), lsda: Some(0x4008) });
-        unwind.push(Row { start: 0x4004, length: 4, encoding: 0x0300_0000 | 8, personality: None, lsda: None });
-        let mut frames: AVec<'static, Frame> = LegacyVec::new_in(a);
-        frames.push(Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 });
-        let mut eh_pointers: AVec<'static, EhPointer> = LegacyVec::new_in(a);
-        eh_pointers.push(EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 });
         Image {
             platform: NativePlatform::MacosArm64,
             regions,
             bytes,
             file_start: START,
             end: 0xC050,
-            fixups,
-            tls: LegacyVec::new_in(a),
-            imports,
-            exports,
-            words,
+            fixups: AVec::from_slice_in(&[
+                Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } },
+                Fixup { at: 0xC020, to: first },
+                Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } },
+                Fixup { at: 0xC038, to: FixTo::rebase(0x4004) },
+            ], a),
+            tls: AVec::new_in(a),
+            imports: AVec::from_slice_in(&[
+                Import { name: b"_puts", weak: false },
+                Import { name: b"_weak_hook", weak: true },
+            ], a),
+            exports: AVec::from_slice_in(&[
+                (b"___blaze_native_v1".as_slice(), 0xC000),
+                (b"_c_entry".as_slice(), 0x4000),
+            ], a),
+            words: AVec::from_slice_in(&[b"_rust_six".as_slice()], a),
             inits: 1,
             descriptor_at: 0xC000,
             libraries,
-            unwind,
-            frames,
-            eh_pointers,
+            unwind: AVec::from_slice_in(&[
+                Row { start: 0x4000, length: 4, encoding: 0x0400_0000, personality: Some(0x8000), lsda: Some(0x4008) },
+                Row { start: 0x4004, length: 4, encoding: 0x0300_0000 | 8, personality: None, lsda: None },
+            ], a),
+            frames: AVec::from_slice_in(&[Frame { at: 0x4010, len: 24, start: 0x4004, range: 4 }], a),
+            eh_pointers: AVec::from_slice_in(&[EhPointer { at: 0x4018, width: 4, to: 0x4004, minus: 0x4018 }], a),
         }
     }
 

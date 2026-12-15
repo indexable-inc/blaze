@@ -24,12 +24,12 @@ use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::producer::{Expander, ProducerId};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, BVec, Bump};
+use blaze_own::{AVec, Alloc, Bump};
 use blaze_surface::{BindingState, BuildError, Def, DefKind, Edition, GlobEdge, Namespace, RecordBytes, ScopeBuilder, Unresolved, Visibility};
 
 use crate::asked::{Asked, Question, ReadListError, Stale};
 use crate::graph::{CrateGraph, CrateId, GraphCrate, GraphDep, Sysroot};
-use crate::guarded::guard;
+use crate::guarded::{GuardedVec, guard};
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, NamesError, ResolveOpts, SourceTexts, resolve_one_with};
 use crate::scope_record::{DepRecord, Encoded, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
@@ -170,8 +170,8 @@ pub(crate) fn hand<'a>(form: Form, bytes: &'a [u8], alloc: Bump<'a>) -> Result<D
 }
 
 /// Each of `deps` as [`hand`] reads it, in order.
-fn handed<'a>(form: Form, deps: &[&'a [u8]], alloc: Bump<'a>) -> Result<AVec<'a, Dep<'a>>, CrateScopeError<'a>> {
-    let mut out = AVec::with_capacity_in(deps.len(), alloc.alloc());
+fn handed<'a>(form: Form, deps: &[&'a [u8]], alloc: Bump<'a>) -> Result<GuardedVec<'a, Dep<'a>>, CrateScopeError<'a>> {
+    let mut out = GuardedVec::with_capacity_in(deps.len(), alloc.alloc());
     for (at, bytes) in deps.iter().enumerate() {
         out.push(hand(form, bytes, alloc).map_err(|error| CrateScopeError::Record { at, error })?);
     }
@@ -188,10 +188,10 @@ pub struct DepScope<'a> {
     pub edition: Edition,
     pub proc_key: Option<CrateItemKey>,
     /// Every other crate its scopes name an item of, near or far, sorted.
-    pub reaches: AVec<'a, CrateItemKey>,
+    pub reaches: GuardedVec<'a, CrateItemKey>,
     pub scopes: HashMap<ItemKey, ScopeBuilder<'a, &'a str>, Alloc<'a>>,
-    pub chains: HashMap<ItemKey, AVec<'a, ItemKey>, Alloc<'a>>,
-    pub enums: HashMap<ItemKey, AVec<'a, Variant<&'a str>>, Alloc<'a>>,
+    pub chains: HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>,
+    pub enums: HashMap<ItemKey, GuardedVec<'a, Variant<&'a str>>, Alloc<'a>>,
     pub macros: HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>,
     pub macro_effects: HashMap<ItemKey, blaze_zir::nested::MacroEffect, Alloc<'a>>,
     /// An error crate's record ([`error_record`]): the crate failed (its build script, its own
@@ -266,19 +266,19 @@ pub struct CrateScope<'a> {
     /// The inner record: the rest, the crate's own.
     pub inner: RecordBytes<'a>,
     /// Each question the solve asked of another crate's records ([`crate::asked`]).
-    pub(crate) asked: AVec<'a, Question<'a>>,
+    pub(crate) asked: GuardedVec<'a, Question<'a>>,
 }
 
 impl CrateScope<'_> {
     /// Summarizes every question this solve asked of dependency records into per-`(crate_prefix,
     /// module)` [`crate::asked::DepModuleRead`] entries with 128-bit Bloom masks.
-    pub fn dep_module_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepModuleRead> {
+    pub fn dep_module_reads<'b>(&self, alloc: Alloc<'b>) -> GuardedVec<'b, crate::asked::DepModuleRead> {
         crate::asked::summarize_dep_reads(&self.asked, alloc)
     }
 
     /// Summarizes every question this solve asked of dependency records into exact per-symbol,
     /// per-module, per-macro, and crate-facts [`crate::asked::DepExportRead`] entries.
-    pub fn dep_export_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepExportRead> {
+    pub fn dep_export_reads<'b>(&self, alloc: Alloc<'b>) -> GuardedVec<'b, crate::asked::DepExportRead> {
         crate::asked::summarize_export_reads(&self.asked, alloc)
     }
 
@@ -306,8 +306,8 @@ impl CrateScope<'_> {
 /// in place before any record is checked, so a caller asks for them all before its first call
 /// (reach lists are closed, near or far, so one round asks for every one).
 pub fn unmet_reaches<'a>(deps: &[&[u8]], alloc: Alloc<'a>) -> Result<AVec<'a, CrateItemKey>, CrateScopeError<'a>> {
-    let mut heads = AVec::with_capacity_in(deps.len(), alloc);
-    let mut held = AVec::with_capacity_in(deps.len(), alloc);
+    let mut heads = GuardedVec::with_capacity_in(deps.len(), alloc);
+    let mut held = GuardedVec::with_capacity_in(deps.len(), alloc);
     for (at, bytes) in deps.iter().enumerate() {
         let (krate, keys) = crate::scope_record::peek_reaches(bytes).map_err(|error| CrateScopeError::Record { at, error })?;
         heads.push(keys);
@@ -333,7 +333,7 @@ pub fn unmet_reaches<'a>(deps: &[&[u8]], alloc: Alloc<'a>) -> Result<AVec<'a, Cr
 /// ([`Form::Heap`]) the in-place reads are tested equal against. Every entry reads in place.
 pub fn read_record<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<DepScope<'a>, RecordRead> {
     let record = DepRecord::open(Verified::check(bytes)?);
-    let mut reaches = AVec::with_capacity_in(record.reaches().len(), alloc);
+    let mut reaches = GuardedVec::with_capacity_in(record.reaches().len(), alloc);
     reaches.extend(record.reaches().iter());
     let mut scopes = HashMap::new_in(alloc);
     let mut chains = HashMap::new_in(alloc);
@@ -342,13 +342,13 @@ pub fn read_record<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<DepScope<'a>
             scopes.insert(module, ScopeBuilder::from(&scope.view(), alloc));
         }
         if let Some(chain) = record.chain(module) {
-            chains.insert(module, AVec::from_slice_in(chain, alloc));
+            chains.insert(module, GuardedVec::from_slice_in(chain, alloc));
         }
     }
     let mut enums = HashMap::new_in(alloc);
     for owner in record.enums() {
         if let Some(variants) = record.variants(owner) {
-            enums.insert(owner, AVec::from_iter_in(variants.iter(), alloc));
+            enums.insert(owner, GuardedVec::from_iter_in(variants.iter(), alloc));
         }
     }
     let mut macros = HashMap::new_in(alloc);
@@ -448,7 +448,7 @@ struct Outside<'b> {
     /// Visible definition sites and their ancestors. Only these lift privacy.
     def_site: HashSet<ItemKey, Alloc<'b>>,
     /// Modules with restricted rows, indexed by the site that can unlock them.
-    waiting: HashMap<ItemKey, AVec<'b, ItemKey>, Alloc<'b>>,
+    waiting: HashMap<ItemKey, GuardedVec<'b, ItemKey>, Alloc<'b>>,
 }
 
 impl<'b> Outside<'b> {
@@ -462,7 +462,7 @@ impl<'b> Outside<'b> {
             return true;
         }
         let alloc = *self.waiting.allocator();
-        let pending = self.waiting.entry(site).or_insert_with(|| AVec::new_in(alloc));
+        let pending = self.waiting.entry(site).or_insert_with(|| GuardedVec::new_in(alloc));
         if pending.last() != Some(&module) {
             pending.push(module);
         }
@@ -552,26 +552,25 @@ fn public_targets<'a, 'b>(
     names: &CrateNames<'a>,
     built: &Built<'_, 'a>,
     scratch: &mut blaze_surface::ThroughScratch<'_>,
-    alloc: Alloc<'b>,
-) -> (HashSet<ItemKey, Alloc<'b>>, AVec<'b, ItemKey>) {
+) -> (HashSet<ItemKey, Alloc<'b>>, GuardedVec<'b, ItemKey>) using alloc: Alloc<'b> {
     let mut public = HashSet::new_in(alloc);
-    let mut traits = AVec::new_in(alloc);
-    let mut modules = AVec::new_in(alloc);
-    let mut sources = AVec::new_in(alloc);
+    let mut traits = GuardedVec::new_in(alloc);
+    let mut modules = guard(Vec::new(), alloc);
+    let mut sources = guard(Vec::new(), alloc);
     let mut seen = HashSet::new_in(alloc);
     public.insert(names.root);
-    modules.push(names.root);
-    while let Some(module) = modules.pop() {
+    modules.0.push(names.root);
+    while let Some(module) = modules.0.pop() {
         seen.clear();
-        sources.push(module);
-        while let Some(source) = sources.pop() {
+        sources.0.push(module);
+        while let Some(source) = sources.0.pop() {
             if !seen.insert(source) {
                 continue;
             }
             let Some(done) = names.done.get(&source) else { continue };
             for edge in done.scope.globs.iter() {
                 if edge.vis == Visibility::Public && edge.source.kind == DefKind::Module {
-                    sources.push(edge.source.key);
+                    sources.0.push(edge.source.key);
                 }
             }
             for t in done.scope.traits.iter() {
@@ -598,7 +597,7 @@ fn public_targets<'a, 'b>(
                 }
                 public.insert(def.key);
                 match def.kind {
-                    DefKind::Module => modules.push(def.key),
+                    DefKind::Module => modules.0.push(def.key),
                     DefKind::Trait => traits.push(def.key),
                     DefKind::Macro(_) | DefKind::Enum | DefKind::Other => {}
                 }
@@ -645,23 +644,23 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
     let write_inner = opts.write_inner;
     let own = names.key.prefix();
     let mut outside = Outside { def_site: HashSet::new_in(alloc), waiting: HashMap::new_in(alloc) };
-    let mut sites = AVec::new_in(alloc);
+    let mut sites = guard(Vec::new(), alloc);
     let mut variants = HashMap::new_in(alloc);
     let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
     let mut split = guard(Map::new(), alloc);
     let mut named = HashSet::new_in(alloc);
-    let (public, traits) = public_targets(names, built, &mut scratch, alloc);
-    let mut targets = AVec::new_in(alloc);
+    let (public, traits) = public_targets(names, built, &mut scratch);
+    let mut targets = guard(Vec::new(), alloc);
     let mut work = guard(Vec::new(), alloc);
     work.0.push(names.root);
     loop {
         let Some(m) = work.0.pop() else {
-            if sites.is_empty() {
+            if sites.0.is_empty() {
                 break;
             }
             // Only a reachable Macro 2.0 definition can extend privacy. Close over
             // its ancestors, including any further macros visible at that site.
-            for &site in sites.iter() {
+            for &site in sites.0.iter() {
                 if outside.def_site.insert(site) {
                     work.0.push(site);
                     if let Some(pending) = outside.waiting.remove(&site) {
@@ -673,7 +672,7 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
                     }
                 }
             }
-            sites.clear();
+            sites.0.clear();
             continue;
         };
         if split.0.contains_key(&m) {
@@ -683,12 +682,12 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
         let src = &done.scope;
         let mut exports = ScopeBuilder::new_in(m, alloc);
         let mut inner = if write_inner { Some(ScopeBuilder::new_in(m, alloc)) } else { None };
-        targets.clear();
+        targets.0.clear();
         // Filter once, in source order. Shadow checks must ask exactly the same prefix of
         // visible dependencies for each private binding, including every negative answer.
         for &g in src.globs.iter() {
             if outside.sees(m, names.root, g.vis) {
-                targets.push(g.source);
+                targets.0.push(g.source);
                 exports.globs.push(g);
             } else if let Some(inner) = inner.as_mut() {
                 inner.globs.push(g);
@@ -700,7 +699,7 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
                 entry.binding.vis = Visibility::Public;
             }
             if outside.sees(m, names.root, entry.binding.vis) {
-                targets.push(entry.binding.def);
+                targets.0.push(entry.binding.def);
                 exports.bindings.push(entry);
             } else if may_shadow(names, built, &exports.globs, &mut variants, &mut scratch, entry.ns, entry.name) {
                 exports.bindings.push(entry);
@@ -710,7 +709,7 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
         }
         for &t in src.traits.iter() {
             if outside.sees(m, names.root, t.vis) {
-                targets.push(t.def);
+                targets.0.push(t.def);
                 exports.traits.push(t);
             } else if let Some(inner) = inner.as_mut() {
                 inner.traits.push(t);
@@ -734,7 +733,7 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
         }
         // A private shadow stops lookup. It does not make its target module,
         // enum variants, macro body or impls reachable.
-        for def in targets.iter() {
+        for def in targets.0.iter() {
             let key = def.key;
             if key.crate_prefix() != own {
                 continue;
@@ -742,14 +741,14 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
             if matches!(def.kind, DefKind::Macro(_)) && !public.contains(&key) && outside.def_site.is_empty() {
                 continue;
             }
-            if named.insert(key) && matches!(def.kind, DefKind::Macro(_))
-                && let Some(mac) = names.tables.macros.get(&key)
-                && matches!(mac.body, MacroBody::Macro2 { .. })
-                && !outside.def_site.contains(&mac.module)
-            {
-                sites.push(mac.module);
-                if let Some(chain) = names.chains.get(&mac.module) {
-                    sites.extend_from_slice(chain);
+            if named.insert(key) && matches!(def.kind, DefKind::Macro(_)) {
+                if let Some(mac) = names.tables.macros.get(&key) {
+                    if matches!(mac.body, MacroBody::Macro2 { .. }) && !outside.def_site.contains(&mac.module) {
+                        sites.0.push(mac.module);
+                        if let Some(chain) = names.chains.get(&mac.module) {
+                            sites.0.extend_from_slice(chain);
+                        }
+                    }
                 }
             }
             if def.kind == DefKind::Module && !split.0.contains_key(&key) {
@@ -760,26 +759,26 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
     }
     let mut exported = PartTables::new(alloc);
     let mut private = PartTables::new(alloc);
-    let declarations = crate::public_api::project(names, built, &public, &traits, |key| exported.reach.add(key, own, built), alloc)?;
+    let declarations = crate::public_api::project(names, built, &public, &traits, |key| exported.reach.add(key, own, built))?;
     let mut modules = if write_inner {
-        AVec::from_iter_in(names.done.keys().copied(), alloc)
+        GuardedVec::from_iter_in(names.done.keys().copied(), alloc)
     } else {
-        AVec::from_iter_in(split.0.keys().copied(), alloc)
+        GuardedVec::from_iter_in(split.0.keys().copied(), alloc)
     };
     modules.sort_unstable();
-    let mut inputs = AVec::with_capacity_in(modules.len(), alloc);
+    let mut inputs = guard(Vec::with_capacity(modules.len()), alloc);
     for &m in modules.iter() {
         if let Some((exports, inner)) = split.0.get(&m) {
             exported.reach.add_scope(exports, own, built);
             if let Some(scope) = inner {
                 private.reach.add_scope(scope, own, built);
             }
-            inputs.push((m, Some(exports), inner.as_ref()));
+            inputs.0.push((m, Some(exports), inner.as_ref()));
         } else {
             // Only the full walk includes unvisited modules, wholly in the inner record.
             let scope = &names.done.get(&m).expect("module from names.done").scope;
             private.reach.add_scope(scope, own, built);
-            inputs.push((m, None, Some(scope)));
+            inputs.0.push((m, None, Some(scope)));
         }
     }
     for (&key, &mac) in names.tables.macros.iter() {
@@ -802,14 +801,14 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
             private.enums.push((key, rows.as_slice()));
         }
     }
-    let encoded = crate::scope_record::encode_modules(&inputs, par, opts, alloc)?;
+    let encoded = crate::scope_record::encode_modules(&inputs.0, par, opts, alloc)?;
     let write = |tables: &PartTables<'_, '_>, rows: Option<&[u8]>| {
         // A deep private call chain can cache a conservative effect at the
         // recursion limit. Never let that cache influence the exports record.
-        let mut keys = AVec::from_iter_in(tables.macros.iter().map(|&(key, _)| key), alloc);
+        let mut keys = GuardedVec::from_iter_in(tables.macros.iter().map(|&(key, _)| key), alloc);
         let effects = crate::macro_effect::effects_for(names, Some(built), &mut keys, alloc);
         let scopes = encoded.iter().map(|(outer, inner)| if rows.is_some() { outer.as_ref() } else { inner.as_ref() });
-        write_part(names, &modules, scopes, tables, &effects, rows, alloc)
+        write_part(names, &modules, scopes, tables, &effects, rows)
     };
     let exports = write(&exported, Some(&declarations))?;
     let inner = if write_inner { write(&private, None)? } else { RecordBytes::new_in(alloc) };
@@ -820,19 +819,20 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
 /// expansion if that crate is also named directly. The writer sorts and deduplicates the union.
 struct ReachList<'b> {
     expanded: HashSet<CrateItemKey, Alloc<'b>>,
-    keys: AVec<'b, CrateItemKey>,
+    keys: GuardedVec<'b, CrateItemKey>,
 }
 
 impl<'b> ReachList<'b> {
     fn new(alloc: Alloc<'b>) -> Self {
-        Self { expanded: HashSet::new_in(alloc), keys: AVec::new_in(alloc) }
+        Self { expanded: HashSet::new_in(alloc), keys: GuardedVec::new_in(alloc) }
     }
 
     fn add(&mut self, key: ItemKey, own: [u8; 8], built: &Built<'_, '_>) {
-        if key.0.0[..8] != own
-            && let Some(dep) = built.of(key)
-            && self.expanded.insert(dep.key())
-        {
+        if key.0.0[..8] == own {
+            return;
+        }
+        let Some(dep) = built.of(key) else { return };
+        if self.expanded.insert(dep.key()) {
             self.keys.push(dep.key());
             self.keys.extend(dep.reaches().iter());
         }
@@ -877,13 +877,13 @@ fn clone_scope_error_in<'b, N: Copy>(
 /// Side tables partitioned once for the two records.
 struct PartTables<'a, 'b> {
     reach: ReachList<'b>,
-    enums: AVec<'b, (ItemKey, &'a [Variant<&'a str>])>,
-    macros: AVec<'b, (ItemKey, MacroSrc<'a>)>,
+    enums: GuardedVec<'b, (ItemKey, &'a [Variant<&'a str>])>,
+    macros: GuardedVec<'b, (ItemKey, MacroSrc<'a>)>,
 }
 
 impl<'a, 'b> PartTables<'a, 'b> {
     fn new(alloc: Alloc<'b>) -> Self {
-        Self { reach: ReachList::new(alloc), enums: AVec::new_in(alloc), macros: AVec::new_in(alloc) }
+        Self { reach: ReachList::new(alloc), enums: GuardedVec::new_in(alloc), macros: GuardedVec::new_in(alloc) }
     }
 }
 
@@ -894,14 +894,13 @@ fn write_part<'b, 's, 'e: 's>(
     tables: &PartTables<'_, '_>,
     macro_effects: &[(ItemKey, blaze_zir::nested::MacroEffect)],
     declarations: Option<&[u8]>,
-    alloc: Alloc<'b>,
-) -> Result<RecordBytes<'b>, BuildError> {
-    let mut rows = AVec::with_capacity_in(modules.len(), alloc);
-    let mut blooms = AVec::with_capacity_in(modules.len(), alloc);
+) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
+    let mut rows = guard(Vec::with_capacity(modules.len()), alloc);
+    let mut blooms = guard(Vec::with_capacity(modules.len()), alloc);
     for (m, scope) in modules.iter().zip(scopes) {
         let Some(encoded) = scope else { continue };
-        blooms.push(encoded.bloom);
-        rows.push(Module { key: *m, scope: &encoded.bytes, chain: names.chains.get(m).map(|c| c.as_slice()) });
+        blooms.0.push(encoded.bloom);
+        rows.0.push(Module { key: *m, scope: &encoded.bytes, chain: names.chains.get(m).map(|c| c.as_slice()) });
     }
     let parts = Parts {
         key: names.key,
@@ -911,12 +910,12 @@ fn write_part<'b, 's, 'e: 's>(
         errored: false,
         name: names.name,
         reaches: &tables.reach.keys,
-        modules: &rows,
+        modules: &rows.0,
         enums: &tables.enums,
         macros: &tables.macros,
         macro_effects: Some(macro_effects),
     };
-    crate::scope_record::write_with_blooms(&parts, &blooms, declarations, alloc)
+    crate::scope_record::write_with_blooms(&parts, &blooms.0, declarations, alloc)
 }
 
 /// One crate's names against its dependencies' `CrateScope` records, and its own record.
@@ -1120,13 +1119,13 @@ pub fn resolve_kept<'a, S: SourceTexts<'a>, P: Par>(
 struct Queue<'a> {
     /// By crate index: its exports record once written, checked (or, for the control form,
     /// decoded) once for the whole call and handed to every reader as it is.
-    records: AVec<'a, Option<Dep<'a>>>,
+    records: GuardedVec<'a, Option<Dep<'a>>>,
     /// By crate index: its exports record's digest ([`EXPORTS_DOMAIN`]) once written.
-    digests: AVec<'a, Option<ContentId>>,
-    out: AVec<'a, Option<Solved<'a>>>,
+    digests: GuardedVec<'a, Option<ContentId>>,
+    out: GuardedVec<'a, Option<Solved<'a>>>,
     /// By crate index: how many of the crates it waits on are not done.
-    blocked: AVec<'a, u32>,
-    ready: AVec<'a, usize>,
+    blocked: GuardedVec<'a, u32>,
+    ready: GuardedVec<'a, usize>,
     in_flight: usize,
     left: usize,
     needs: usize,
@@ -1196,7 +1195,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     let alloc = bump.alloc();
     let graph = crate::resolve::graph_of(crates, sysroot, alloc).map_err(|e| (0, CrateScopeError::Names(e)))?;
     let n = crates.len();
-    let mut pos: AVec<'a, usize> = AVec::from_iter_in(crates.iter().map(|_| usize::MAX), alloc);
+    let mut pos: GuardedVec<'a, usize> = GuardedVec::from_iter_in(crates.iter().map(|_| usize::MAX), alloc);
     for (p, id) in graph.order().iter().enumerate() {
         pos[id.index()] = p;
     }
@@ -1208,16 +1207,16 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     // What each crate waits on: its direct dependencies and the sysroot crates before it in
     // the graph's order (the serial walk's "finished before it"); every edge runs forward in
     // that order, so the queue cannot stall on a cycle.
-    let waits_on = |at: usize, out: &mut AVec<'a, usize>| {
+    let waits_on = |at: usize, out: &mut GuardedVec<'a, usize>| {
         out.clear();
         out.extend(crates[at].deps.iter().map(|&(_, d)| d));
         out.extend(sysroot.all().into_iter().flatten().map(CrateId::index).filter(|&s| s != at && pos[s] < pos[at]));
         out.sort_unstable();
         out.dedup();
     };
-    let mut dependents: AVec<'a, AVec<'a, usize>> = AVec::from_iter_in(crates.iter().map(|_| AVec::new_in(alloc)), alloc);
-    let mut blocked: AVec<'a, u32> = AVec::from_iter_in(crates.iter().map(|_| 0), alloc);
-    let mut on = AVec::new_in(alloc);
+    let mut dependents: GuardedVec<'a, GuardedVec<'a, usize>> = GuardedVec::from_iter_in(crates.iter().map(|_| GuardedVec::new_in(alloc)), alloc);
+    let mut blocked: GuardedVec<'a, u32> = GuardedVec::from_iter_in(crates.iter().map(|_| 0), alloc);
+    let mut on = GuardedVec::new_in(alloc);
     for at in 0..n {
         waits_on(at, &mut on);
         blocked[at] = on.len() as u32;
@@ -1225,11 +1224,11 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
             dependents[d].push(at);
         }
     }
-    let ready_now: AVec<'a, usize> = AVec::from_iter_in((0..n).filter(|&at| blocked[at] == 0), alloc);
+    let ready_now: GuardedVec<'a, usize> = GuardedVec::from_iter_in((0..n).filter(|&at| blocked[at] == 0), alloc);
     let queue = Lock::new("names.ready_queue", Queue {
-        records: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
-        digests: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
-        out: AVec::from_iter_in(crates.iter().map(|_| None), alloc),
+        records: GuardedVec::from_iter_in(crates.iter().map(|_| None), alloc),
+        digests: GuardedVec::from_iter_in(crates.iter().map(|_| None), alloc),
+        out: GuardedVec::from_iter_in(crates.iter().map(|_| None), alloc),
         blocked,
         ready: ready_now,
         in_flight: 0,
@@ -1272,19 +1271,17 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
             let input = &crates[at];
             // Local order: the direct dependencies, then the sysroot crates before it, then
             // each crate a `Need` names.
-            let mut local: AVec<'a, usize> = AVec::new_in(alloc);
-            let place = |global: usize, local: &mut AVec<'a, usize>| match local.iter().position(|g| *g == global) {
+            let mut local: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
+            let place = |global: usize, local: &mut GuardedVec<'a, usize>| match local.iter().position(|g| *g == global) {
                 Some(p) => p,
                 None => {
                     local.push(global);
                     local.len() - 1
                 }
             };
-            let mut own_deps = BVec::with_capacity_in(input.deps.len(), bump);
-            for &(name, index) in input.deps {
-                own_deps.push((name, place(index, &mut local)));
-            }
-            let own_deps: &'a [(&'a str, usize)] = own_deps.into_bump_slice();
+            let own_deps: &'a [(&'a str, usize)] = blaze_own::Arena::of(bump).put_iter(
+                input.deps.iter().map(|&(name, index)| (name, place(index, &mut local))),
+            );
             let mut mapped = [None; 5];
             for (slot, s) in mapped.iter_mut().zip(sysroot.all()) {
                 *slot = s.filter(|s| s.index() != at && pos[s.index()] < pos[at]).map(|s| place(s.index(), &mut local));
@@ -1329,7 +1326,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                 };
                 let deps = {
                     let q = locked(&queue);
-                    let mut deps = AVec::with_capacity_in(local.len(), alloc);
+                    let mut deps = GuardedVec::with_capacity_in(local.len(), alloc);
                     let mut missing = None;
                     for g in local.iter() {
                         match q.records[*g] {
@@ -1394,7 +1391,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                 // Its read list: each crate whose exports record it was handed (all written),
                 // and each question it asked of them.
                 if let Some(k) = kept {
-                    let mut handed = AVec::with_capacity_in(local.len(), alloc);
+                    let mut handed = GuardedVec::with_capacity_in(local.len(), alloc);
                     {
                         let q = locked(&queue);
                         handed.extend(local.iter().filter_map(|&g| q.digests[g].map(|d| (crates[g].key, d))));
@@ -1462,13 +1459,13 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     }
     #[cfg(not(feature = "parallel"))]
     worker(0);
-    let q = queue.into_inner();
+    let mut q = queue.into_inner();
     if let Some((_, at, e)) = q.failed {
         return Err((at, e));
     }
     let mut all = AVec::with_capacity_in(n, alloc);
-    for (at, c) in q.out.into_iter().enumerate() {
-        all.push(c.ok_or((at, CrateScopeError::Names(NamesError::NotResolved { krate: crates[at].name })))?);
+    for (at, c) in q.out.iter_mut().enumerate() {
+        all.push(c.take().ok_or((at, CrateScopeError::Names(NamesError::NotResolved { krate: crates[at].name })))?);
     }
     Ok((all, q.needs))
 }
@@ -1521,7 +1518,7 @@ pub fn resolve_crate_verified_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     alloc: Bump<'a>,
 ) -> Result<CrateScope<'a>, CrateScopeError<'a>> {
     let a = alloc.alloc();
-    let mut handed = AVec::with_capacity_in(deps.len(), a);
+    let mut handed = GuardedVec::with_capacity_in(deps.len(), a);
     for proof in deps {
         handed.push(Dep::InPlace(alloc.alloc_val(DepRecord::open(*proof))));
     }
@@ -1574,7 +1571,7 @@ fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         };
         let Records { exports, inner } = match (mode, written) {
             (crate::task::Scratch::Reset, Some(res)) => res,
-            _ => write_records_opt(&names, built, leak_private, par, &opts, alloc),
+            (crate::task::Scratch::Kept, _) | (crate::task::Scratch::Reset, None) => write_records_opt(&names, built, leak_private, par, &opts, alloc),
         }
         .map_err(|error| CrateScopeError::Write { krate: input.name, error })?;
         Ok((names, exports, inner))
@@ -1811,11 +1808,11 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
     let solve = |names: CrateNames<'a>, built: &Built<'_, 'a>| -> Result<_, CrateScopeError<'a>> {
         let c = leak(names);
         let body_deps = crate::resolve::BodyDeps::of_built(built, alloc);
-        let mut scopes: AVec<'a, BodyScope<'a>> = AVec::with_capacity_in(c.bodies.len(), alloc);
-        let mut refused: AVec<'a, BodyScopeRefusal<'a>> = AVec::new_in(alloc);
+        let mut scopes: GuardedVec<'a, BodyScope<'a>> = GuardedVec::with_capacity_in(c.bodies.len(), alloc);
+        let mut refused: GuardedVec<'a, BodyScopeRefusal<'a>> = GuardedVec::new_in(alloc);
         // The block modules (as `Modules` keys them) of each refused body: its impls are
         // missing from the `Bodies` table because of the refusal (the verdict says how many).
-        let mut refused_blocks: AVec<'a, ItemKey> = AVec::new_in(alloc);
+        let mut refused_blocks: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         // The crate's tree record read once for every held body (rule 74, D189's floor).
         let tree = crate::resolve::ReadTree::of(c, bump).map_err(|error| CrateScopeError::Names(NamesError::TreeRecord { krate: input.name, error }))?;
         // Each body's work (its cells over its chain and the modules it reads, cells/mod.rs
@@ -1880,11 +1877,11 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
     opts: ResolveOpts<'a>,
     bump: Bump<'a>,
     then: impl FnOnce(CrateNames<'a>, &Built<'_, 'a>) -> Result<R, CrateScopeError<'a>>,
-) -> Result<(R, AVec<'a, Question<'a>>), CrateScopeError<'a>> {
+) -> Result<(R, GuardedVec<'a, Question<'a>>), CrateScopeError<'a>> {
     let alloc = bump.alloc();
-    let mut slots: AVec<'a, Option<Dep<'a>>> = AVec::with_capacity_in(deps.len() + 1, alloc);
+    let mut slots: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(deps.len() + 1, alloc);
     let mut by_prefix = HashMap::new_in(alloc);
-    let mut graph_crates = AVec::with_capacity_in(deps.len() + 1, alloc);
+    let mut graph_crates = GuardedVec::with_capacity_in(deps.len() + 1, alloc);
     for (at, &d) in deps.iter().enumerate() {
         by_prefix.insert(d.key().prefix(), at);
         slots.push(Some(d));
@@ -1892,9 +1889,9 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
             name: d.name(),
             edition: d.edition(),
             implicit: input.implicit,
-            features: AVec::new_in(alloc),
-            cfg: AVec::new_in(alloc),
-            deps: AVec::new_in(alloc),
+            features: GuardedVec::new_in(alloc),
+            cfg: GuardedVec::new_in(alloc),
+            deps: GuardedVec::new_in(alloc),
         });
     }
     let mut need = AVec::new_in(alloc);
@@ -1906,7 +1903,7 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
         need.dedup();
         return Err(CrateScopeError::Need(need));
     }
-    let mut own_deps = AVec::with_capacity_in(input.deps.len(), alloc);
+    let mut own_deps = GuardedVec::with_capacity_in(input.deps.len(), alloc);
     for &(name, index) in input.deps {
         let krate = u32::try_from(index)
             .ok()
@@ -1918,8 +1915,8 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
         name: input.name,
         edition: input.edition,
         implicit: input.implicit,
-        features: AVec::from_slice_in(input.features, alloc),
-        cfg: AVec::from_slice_in(input.cfg, alloc),
+        features: GuardedVec::from_slice_in(input.features, alloc),
+        cfg: GuardedVec::from_slice_in(input.cfg, alloc),
         deps: own_deps,
     });
     slots.push(None);

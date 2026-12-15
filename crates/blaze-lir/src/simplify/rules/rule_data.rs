@@ -2038,26 +2038,10 @@ mod tests {
     use crate::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
     use crate::func::{BlockKind, Conv};
     use crate::{IntCond, Op, Ty};
-    use blaze_own::cap::String;
     use blaze_own::testing::heap;
-    use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_sim::{Broken, Config, Tape};
 
     use super::super::{RuleFuel, apply_rules_owned as apply_rules};
-
-    struct CapStrWriter<'a, F: FnOnce(String)> {
-        buf: LinearGuard<String, F>,
-        alloc: Alloc<'a>,
-    }
-
-    impl<F: FnOnce(String)> fmt::Write for CapStrWriter<'_, F> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            with alloc = self.alloc {
-                self.buf.push_str(s);
-            }
-            Ok(())
-        }
-    }
 
     #[derive(Clone, Copy, Debug)]
     struct DataRuleMismatch(&'static str);
@@ -2079,12 +2063,9 @@ mod tests {
                 rule.name
             );
         }
-        let mut writer = CapStrWriter {
-            buf: LinearGuard::new(with alloc = alloc { String::new() }, move |s| s.drop_with(alloc)),
-            alloc,
-        };
+        let mut writer = crate::simplify::cap_str_writer(alloc, 0);
         format_table(&SHIPPED_RULES, &mut writer).expect("format_table");
-        let reparsed = parse_rules(writer.buf.as_str(), AdmissionPolicy::ZeroTcbLeanDefault)
+        let reparsed = parse_rules(writer.as_str(), AdmissionPolicy::ZeroTcbLeanDefault)
             .expect("round-trip parse_rules");
         assert_eq!(reparsed.len(), SHIPPED_RULES.len());
         for (a, b) in SHIPPED_RULES.as_slice().iter().zip(reparsed.as_slice()) {

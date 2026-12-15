@@ -11,7 +11,8 @@ use core::cell::RefCell;
 
 use blaze_id::{ContentId, ItemKey};
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Erased};
+use crate::guarded::GuardedVec;
+use blaze_own::Erased;
 use blaze_surface::Namespace;
 
 use super::names_cells::{BEFORE, Side, family};
@@ -33,7 +34,7 @@ impl<'a> LoadNames<'a> for Borrowed<'_> {
 /// read keyed by [`cell_key`] at once (the old `LoggedScope::get`).
 struct Twin<'l, 'a> {
     log: &'l Log<'a>,
-    direct: RefCell<AVec<'a, NameCell>>,
+    direct: RefCell<GuardedVec<'a, NameCell>>,
 }
 
 impl CellSink for Twin<'_, '_> {
@@ -59,11 +60,11 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
     let world = RecordNames::new(&before.keys, Borrowed(&before.bytes), g);
     // ONE log over every walk: the repeats a task's many paths make through few scopes.
     let log = Log::new(g);
-    let twin = Twin { log: &log, direct: RefCell::new(AVec::new_in(g)) };
+    let twin = Twin { log: &log, direct: RefCell::new(GuardedVec::new_in(g)) };
     let logged = Logged { world: &world, log: &twin };
     let mut walks = 0u64;
     for krate in 0..before.keys.len() {
-        let mut modules: AVec<'_, ItemKey> = AVec::new_in(g);
+        let mut modules: GuardedVec<'_, ItemKey> = GuardedVec::new_in(g);
         modules.extend(before.record(krate).modules());
         for module in modules.iter().copied() {
             for (kind, segments) in family() {
@@ -89,7 +90,7 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
     assert_eq!(derived, distinct, "a key derived per lookup, not per distinct read");
 
     // Byte-equal: the log's cells are the per-lookup cells, each once, under the same keys.
-    let mut want: AVec<'_, ([u8; 16], NameCell)> = AVec::new_in(g);
+    let mut want: GuardedVec<'_, ([u8; 16], NameCell)> = GuardedVec::new_in(g);
     want.extend(direct.iter().map(|c| (c.key(), *c)));
     want.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let got = log.cells(g);

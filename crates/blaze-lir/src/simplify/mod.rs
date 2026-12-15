@@ -14,6 +14,41 @@ use core::fmt;
 
 use crate::{BuildError, VerifyError};
 
+#[cfg(any(test, feature = "cert"))]
+use blaze_own::{Alloc, DropWith, cap, replace_linear};
+
+/// Bridge the explicit allocator to the capability-free `fmt::Write` trait.
+#[cfg(any(test, feature = "cert"))]
+struct CapStrWriter<'a>(cap::String, Alloc<'a>);
+
+#[cfg(any(test, feature = "cert"))]
+impl CapStrWriter<'_> {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[cfg(any(test, feature = "cert"))]
+impl fmt::Write for CapStrWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        with alloc = self.1 { self.0.push_str(s) };
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "cert"))]
+impl Drop for CapStrWriter<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, cap::String::new()).drop_with(self.1);
+    }
+}
+
+#[cfg(any(test, feature = "cert"))]
+fn cap_str_writer<'a>(alloc: Alloc<'a>, capacity: usize) -> CapStrWriter<'a> {
+    let buf = with alloc = alloc { cap::String::with_capacity(capacity) };
+    CapStrWriter(buf, alloc)
+}
+
 pub mod aegraph;
 pub mod alias;
 pub mod amac;

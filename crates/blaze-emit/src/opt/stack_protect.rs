@@ -1,7 +1,7 @@
 //! Stack-guard policy and target instruction sequences.
 
 use blaze_lir::{Op, View, func::SlotKind};
-use blaze_own::AVec;
+use blaze_own::{AVec, Alloc, cap::Vec};
 
 use super::enc_x64 as x64;
 use crate::{Arch, enc};
@@ -107,17 +107,14 @@ pub(super) fn stack_protector_policy(view: &View<'_>, mode: StackProtectorMode) 
                 let mut operand = 0;
                 view.each_value(inst, |value| {
                     let producer = value as usize;
-                    if view.op(producer) == Op::SlotAddr
-                        && let Some(slot) = view.slots.get(view.operands(producer).slot().index())
-                        && slot.kind != SlotKind::WorkgroupShared as u8
-                    {
-                        max_slot_bytes = max_slot_bytes.max(slot.size);
-                        let direct_access = match op {
-                            Op::Load | Op::AtomicLoad => operand == 0,
-                            Op::Store | Op::AtomicStore => operand == 1,
-                            _ => false,
-                        };
-                        address_taken |= !direct_access;
+                    if view.op(producer) == Op::SlotAddr {
+                        let slot = view.slots.get(view.operands(producer).slot().index());
+                        if let Some(slot) = slot.filter(|s| s.kind != SlotKind::WorkgroupShared as u8) {
+                            max_slot_bytes = max_slot_bytes.max(slot.size);
+                            let direct_access = (operand == 0 && matches!(op, Op::Load | Op::AtomicLoad))
+                                || (operand == 1 && matches!(op, Op::Store | Op::AtomicStore));
+                            address_taken |= !direct_access;
+                        }
                     }
                     operand += 1;
                 });
@@ -152,7 +149,7 @@ pub struct CanaryReloc {
 const X17: enc::Reg = 17;
 const X16: enc::Reg = enc::X16;
 
-fn a64_load_guard(code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, CanaryReloc>, source: CanarySource) -> Option<()> {
+fn a64_load_guard(code: &mut Vec<u32>, relocs: &mut Vec<CanaryReloc>, source: CanarySource) -> Option<()> using alloc: Alloc<'_> {
     match source {
         CanarySource::Aarch64TpidrEl0 { offset } => {
             code.push(0xd53b_d050); // mrs x16, tpidr_el0
@@ -170,7 +167,7 @@ fn a64_load_guard(code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, CanaryReloc>, 
     Some(())
 }
 
-fn a64_access(code: &mut AVec<'_, u32>, load: bool, reg: enc::Reg, base: enc::Reg, scratch: enc::Reg, offset: u32) {
+fn a64_access(code: &mut Vec<u32>, load: bool, reg: enc::Reg, base: enc::Reg, scratch: enc::Reg, offset: u32) using alloc: Alloc<'_> {
     if offset.is_multiple_of(8) && offset / 8 < 4096 {
         code.push(if load {
             enc::ldr(enc::Size::X, reg, base, offset / 8)
@@ -197,8 +194,8 @@ fn a64_access(code: &mut AVec<'_, u32>, load: bool, reg: enc::Reg, base: enc::Re
 }
 
 pub fn emit_aarch64_prologue_canary(
-    code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, CanaryReloc>, source: CanarySource, guard_offset: u32,
-) -> Option<()> {
+    code: &mut Vec<u32>, relocs: &mut Vec<CanaryReloc>, source: CanarySource, guard_offset: u32,
+) -> Option<()> using alloc: Alloc<'_> {
     a64_load_guard(code, relocs, source)?;
     a64_access(code, false, X16, enc::SP, X17, guard_offset);
     Some(())
@@ -207,8 +204,8 @@ pub fn emit_aarch64_prologue_canary(
 /// Returns the index of the unconditional branch to patch once the cold block
 /// is placed. The short conditional branch skips that branch on a matching guard.
 pub fn emit_aarch64_epilogue_check(
-    code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, CanaryReloc>, source: CanarySource, guard_offset: u32,
-) -> Option<usize> {
+    code: &mut Vec<u32>, relocs: &mut Vec<CanaryReloc>, source: CanarySource, guard_offset: u32,
+) -> Option<usize> using alloc: Alloc<'_> {
     a64_load_guard(code, relocs, source)?;
     a64_access(code, true, X17, enc::SP, X17, guard_offset);
     code.push(enc::eor(X16, X16, X17));
@@ -218,7 +215,7 @@ pub fn emit_aarch64_epilogue_check(
     Some(branch)
 }
 
-pub fn emit_aarch64_fail_block(code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, CanaryReloc>) {
+pub fn emit_aarch64_fail_block(code: &mut Vec<u32>, relocs: &mut Vec<CanaryReloc>) using alloc: Alloc<'_> {
     relocs.push(CanaryReloc { byte_offset: code.len() * 4, kind: CanaryRelocKind::Call, symbol: STACK_CHK_FAIL });
     code.push(enc::bl(0));
     code.push(enc::brk(0xfffe));
@@ -227,8 +224,8 @@ pub fn emit_aarch64_fail_block(code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, C
 /// Close the cold block for a machine-code stream whose caller owns the
 /// prologue, stack layout, exits, and relocation translation.
 pub fn finish_aarch64_canary_branches(
-    code: &mut AVec<'_, u32>, relocs: &mut AVec<'_, CanaryReloc>, branches: &[usize],
-) -> Option<()> {
+    code: &mut Vec<u32>, relocs: &mut Vec<CanaryReloc>, branches: &[usize],
+) -> Option<()> using alloc: Alloc<'_> {
     if branches.is_empty() {
         return Some(());
     }
@@ -272,7 +269,7 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{BlockKind, Conv, RefKind},
     };
-    use blaze_own::Alloc;
+    use crate::pass::scratch_vec;
     use blaze_tier::{Machine, Named, Names, Os, Outside, RelocKind, RoutinePlaces};
 
     fn alloc() -> Alloc<'static> {
@@ -342,9 +339,12 @@ mod tests {
 
     #[test]
     fn aarch64_tls_and_got_encodings() {
-        let alloc = alloc();
-        let mut words = AVec::new_in(alloc);
-        let mut relocs = AVec::new_in(alloc);
+        with alloc = alloc() { check_aarch64_encodings() }
+    }
+
+    fn check_aarch64_encodings() using alloc: Alloc<'_> {
+        let mut words = scratch_vec(Vec::new());
+        let mut relocs = scratch_vec(Vec::new());
         let tls = CanarySource::Aarch64TpidrEl0 { offset: 0x28 };
         emit_aarch64_prologue_canary(&mut words, &mut relocs, tls, 40).unwrap();
         assert_eq!(words.as_slice(), &[0xd53b_d050, 0xf940_1610, 0xf900_17f0]);

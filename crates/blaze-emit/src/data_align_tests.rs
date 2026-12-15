@@ -20,9 +20,9 @@
 use blaze_code::place::{At, Words};
 use blaze_code::record::{Symbol, Target};
 use blaze_lir::{Flags, Ty, builder::DataReloc};
-use blaze_own::{AVec, Alloc, Erased, Inline, Vec};
+use blaze_own::{Alloc, Erased, Inline};
 use blaze_own::cap::Vec as CapVec;
-use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, place, read, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, declare, encoded, place, read, seal};
 
 use crate::{
     EmitError, Named, Names, Outside, RoutinePlaces, emit_record,
@@ -86,7 +86,9 @@ fn an_align_64_row_runs_on_64() {
 
 /// `func` in the record form, sealed and encoded, with `code_align` overwritten by `force`
 /// when given (the control).
-fn record_bytes<'a>(func: blaze_lir::View<'_>, force: Option<u8>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+fn record_bytes<'a>(
+    func: blaze_lir::View<'_>, force: Option<u8>, alloc: Alloc<'a>,
+) -> blaze_tier::record::RecordBytes<'a> {
     let (mut record, _): (Emitted<'a>, _) =
         emit_record(blaze_lir::verify(func).expect("the test's function is LIR"), &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap_or_else(|e| panic!("the record emits: {e:?}"));
     if let Some(align) = force {
@@ -94,9 +96,7 @@ fn record_bytes<'a>(func: blaze_lir::View<'_>, force: Option<u8>, alloc: Alloc<'
     }
     declare(&mut record, &BasicDeclares).unwrap_or_else(|e| panic!("the record declares: {e}"));
     let sealed = seal(record).unwrap_or_else(|e| panic!("the record seals: {e}"));
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out
+    encoded(&sealed, alloc)
 }
 
 /// The offset of `ROW` in `code`, which holds it once.

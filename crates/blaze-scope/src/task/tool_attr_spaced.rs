@@ -22,15 +22,15 @@
 //! the first assertion fails with "the spaced tool attribute became an attribute macro: Some(\"rustfmt :: skip\")".
 
 use super::{Attrs, Cfg};
-use blaze_own::AVec;
+use crate::guarded::GuardedVec;
 
 /// The attributes `contents` give under an empty configuration.
 fn attrs_of<'t>(contents: &[&'t str], alloc: blaze_own::Alloc<'t>) -> Attrs<'t, 't> {
     let cfg = Cfg::from_atoms(&[], alloc);
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = AVec::new_in(alloc);
+    let mut stack = GuardedVec::new_in(alloc);
     for &c in contents {
-        cfg.attr(&mut attrs, c, &mut stack);
+        cfg.attr_with_stack(&mut attrs, c, &mut stack);
     }
     attrs
 }

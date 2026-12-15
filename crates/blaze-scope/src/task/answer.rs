@@ -3,13 +3,15 @@
 #![blaze::sans_io]
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_surface::{
     BindingState, Def, DefKind, Globs, Namespace, Origin, Visibility,
     globs_digest, textual_digest,
 };
 
 use crate::facts::Name;
+use crate::guarded::{GuardedVec, guard};
 use crate::read::{NameAnswer, Read};
 use crate::scope_record::ScopeOf;
 
@@ -29,7 +31,7 @@ pub enum Held<'h, N> {
     /// record's, read in place (crate::scope_record).
     Scope { scope: ScopeOf<'h, N>, krate: CrateItemKey, chain: Option<&'h [ItemKey]> },
     /// An enum's variants.
-    Variants { variants: AVec<'h, Variant<N>>, krate: CrateItemKey },
+    Variants { variants: GuardedVec<'h, Variant<N>>, krate: CrateItemKey },
     /// A module whose resolution failed, read as empty.
     Failed { krate: CrateItemKey, chain: Option<&'h [ItemKey]> },
     /// A key of no crate the records know, read as empty.
@@ -71,12 +73,12 @@ pub fn answer<N: Name, R: Records<N>>(
     let own = match records.held(read.module()) {
         Held::Scope { scope, krate, chain } => match read {
             Read::Name { ns, name, .. } => Own::Name(NameAnswer::from(scope.get(ns, name))),
-            Read::Globs { module } => globs(scope.globs(), krate, chain, module, alloc),
-            _ => Own::Digest(textual_digest(scope.textual(), alloc)),
+            Read::Globs { module } => with alloc = alloc { globs(scope.globs(), krate, chain, module) },
+            Read::TextualEntry { .. } | Read::TextualOut { .. } => Own::Digest(textual_digest(scope.textual(), alloc)),
         },
         Held::Variants { variants, krate } => match read {
             Read::Name { ns, name, .. } => Own::Name(variant_answer(&variants, ns, name)),
-            _ => empty(read, krate, None, alloc),
+            Read::Globs { .. } | Read::TextualEntry { .. } | Read::TextualOut { .. } => empty(read, krate, None, alloc),
         },
         Held::Failed { krate, chain } => empty(read, krate, chain, alloc),
         Held::Unknown => empty(read, here, None, alloc),
@@ -87,15 +89,16 @@ pub fn answer<N: Name, R: Records<N>>(
 fn empty<N: Name>(read: Read<N>, krate: CrateItemKey, chain: Option<&[ItemKey]>, alloc: Alloc<'_>) -> Own {
     match read {
         Read::Name { .. } => Own::Name(NameAnswer::Absent),
-        Read::Globs { module } => globs(Globs::of(&[]), krate, chain, module, alloc),
-        _ => Own::Digest(textual_digest::<N>(&[], alloc)),
+        Read::Globs { module } => with alloc = alloc { globs(Globs::of(&[]), krate, chain, module) },
+        Read::TextualEntry { .. } | Read::TextualOut { .. } => Own::Digest(textual_digest::<N>(&[], alloc)),
     }
 }
 
 /// A `Globs` answer's digest covers the edges, crate and chain to the crate root.
-fn globs(edges: Globs<'_>, krate: CrateItemKey, chain: Option<&[ItemKey]>, module: ItemKey, alloc: Alloc<'_>) -> Own {
-    let edges = AVec::from_iter_in(edges.iter(), alloc);
-    Own::Digest(globs_digest(&edges, krate, chain.unwrap_or(&[module]), alloc))
+fn globs(edges: Globs<'_>, krate: CrateItemKey, chain: Option<&[ItemKey]>, module: ItemKey) -> Own using alloc: Alloc<'_> {
+    let mut edges_buf = guard(Vec::new(), alloc);
+    edges_buf.0.extend_from_iter(edges.iter());
+    Own::Digest(globs_digest(&edges_buf.0, krate, chain.unwrap_or(&[module]), alloc))
 }
 
 /// A `Name` read of an enum: its variant of the name (a record variant has no value).

@@ -477,11 +477,11 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         slots.push(entry?);
     }
     LinearGuard::dismiss(encoded).free();
-    if plant::on(Plant::CorruptRelocAddend)
-        && let Some((_, word)) = slots.iter_mut().find(|(_, word)| *word >> 63 == 0)
-    {
-        let target_mask = (1 << 36) - 1;
-        *word = (*word & !target_mask) | (word.wrapping_add(8) & target_mask);
+    if plant::on(Plant::CorruptRelocAddend) {
+        if let Some((_, word)) = slots.iter_mut().find(|(_, word)| *word >> 63 == 0) {
+            let target_mask = (1 << 36) - 1;
+            *word = (*word & !target_mask) | (word.wrapping_add(8) & target_mask);
+        }
     }
 
     let mut blob = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
@@ -695,11 +695,12 @@ fn any_undef_symbol(
     mut pred: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     for &k in kept {
-        if let Ok(idx) = usize::try_from(k)
-            && let Some(imp) = laid.imports.get(idx)
-            && pred(strip_macho_sym_prefix(imp.name.as_bytes()))
-        {
-            return true;
+        if let Ok(idx) = usize::try_from(k) {
+            if let Some(imp) = laid.imports.get(idx) {
+                if pred(strip_macho_sym_prefix(imp.name.as_bytes())) {
+                    return true;
+                }
+            }
         }
     }
     #[cfg(feature = "native")]
@@ -1861,8 +1862,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
 
         let t_sign = runner.now_ns();
         out.sign(code_limit_usize, identifier, text_size, !is_dylib, runner)?;
-        if late && let Some(&(at, value)) = slots.last() {
-            out.copy(file_of(at), &value.to_le_bytes(), runner)?;
+        if late {
+            if let Some(&(at, value)) = slots.last() {
+                out.copy(file_of(at), &value.to_le_bytes(), runner)?;
+            }
         }
         times.sign_ns = runner.now_ns().saturating_sub(t_sign);
         times.aot_full_relink_count = 1;
@@ -2224,12 +2227,12 @@ fn patch_macho_in_place(
             hasher.update(seed);
             hasher.update(payload);
             let digest = hasher.finish().0;
-            if let Some(uuid_slot) = existing_image.get_mut(uoff..uend)
-                && let Some(first16) = digest.get(..16)
-            {
-                uuid_slot.copy_from_slice(first16);
-                observe(PatchEvent::Written { offset: uoff, len: 16 });
-                mark_dirty_pages(uoff, 16, parsed.page_bytes, &mut dirty_pages);
+            if let Some(uuid_slot) = existing_image.get_mut(uoff..uend) {
+                if let Some(first16) = digest.get(..16) {
+                    uuid_slot.copy_from_slice(first16);
+                    observe(PatchEvent::Written { offset: uoff, len: 16 });
+                    mark_dirty_pages(uoff, 16, parsed.page_bytes, &mut dirty_pages);
+                }
             }
         }
     }
@@ -2265,7 +2268,7 @@ mod par_tests {
     use blaze_code::record::{Space, Target};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
     use blaze_tier::record::{
-        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded,
         read as read_v2, seal,
     };
     use crate::input::{
@@ -2273,7 +2276,7 @@ mod par_tests {
     };
     use crate::tests::ThreadExportRunner;
     use blaze_own::FixedString;
-    use crate::{check, export_records_par};
+    use crate::{ElfLinkMode, check, export::export_records_par_vec};
 
     struct MachoTestDeclares;
     impl Declares for MachoTestDeclares {
@@ -2300,9 +2303,7 @@ mod par_tests {
     }
 
     fn encode_test_record(record: Emitted<'_>) -> CapVec<u8> using alloc: Alloc<'_> {
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        encode(&seal(record).unwrap(), &mut bytes);
-        CapVec::from_slice(bytes.as_slice())
+        encoded(&seal(record).unwrap(), alloc).into_vec()
     }
 
     fn test_name(args: core::fmt::Arguments<'_>) -> FixedString<64> {
@@ -2440,16 +2441,18 @@ mod par_tests {
             producer: None,
         };
 
-        let mut seq_out = blaze_own::Vec::new_in(alloc);
-        let (seq_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut seq_out, alloc, &SequentialExportRunner)
-            .expect("sequential Mach-O export");
+        let mut seq_out = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        let (seq_exp, _, _) = export_records_par_vec(
+            &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut seq_out, None, &SequentialExportRunner,
+        ).expect("sequential Mach-O export");
         check::macho(&seq_out).expect("sequential Mach-O validates");
 
         for workers in [2usize, 4, 8] {
-            let mut par_out = blaze_own::Vec::new_in(alloc);
+            let mut par_out = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
             let runner = ThreadExportRunner::new_forced(workers);
-            let (par_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut par_out, alloc, &runner)
-                .expect("parallel Mach-O export");
+            let (par_exp, _, _) = export_records_par_vec(
+                &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut par_out, None, &runner,
+            ).expect("parallel Mach-O export");
             assert_eq!(par_exp, seq_exp, "Mach-O Exported metadata mismatch at {workers} workers");
             assert_eq!(
                 par_out.as_slice(),

@@ -19,6 +19,7 @@ use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc, Bump};
 
 use super::{BodyScope, BodyScopeRefusal};
+use crate::guarded::GuardedVec;
 use crate::items_record::buckets::{Filing, KEY, OwnNames};
 use crate::items_record::{ItemsRecordError, impl_filing};
 use crate::resolve::CrateNames;
@@ -53,12 +54,12 @@ pub fn modules_impl_table<'o>(c: &CrateNames<'_>, alloc: Alloc<'o>) -> Result<AV
 #[derive(Debug)]
 pub struct ModulesSide<'o> {
     /// The impl table under `Modules` ([`modules_impl_table`]), sorted by impl key.
-    pub rows: AVec<'o, ImplRow>,
+    pub rows: GuardedVec<'o, ImplRow>,
     /// Each module a row is written in, with its chain (itself first, the root last), sorted
     /// by module: what tells a row written under a refused body's block.
-    chains: AVec<'o, (ItemKey, AVec<'o, ItemKey>)>,
+    chains: GuardedVec<'o, (ItemKey, GuardedVec<'o, ItemKey>)>,
     /// Each impl's header, sorted by impl key ([`ImplHeaders`]).
-    headers: AVec<'o, (ItemKey, &'o str)>,
+    headers: GuardedVec<'o, (ItemKey, &'o str)>,
 }
 
 impl<'o> ModulesSide<'o> {
@@ -67,20 +68,19 @@ impl<'o> ModulesSide<'o> {
     pub fn of(c: &CrateNames<'_>, scratch: Alloc<'_>, out: Bump<'o>) -> Result<ModulesSide<'o>, ItemsRecordError> {
         let out_alloc = out.alloc();
         let made = modules_impl_table(c, scratch)?;
-        let mut rows: AVec<'o, ImplRow> = AVec::with_capacity_in(made.len(), out_alloc);
-        rows.extend_from_slice(&made);
-        let mut modules: AVec<'o, ItemKey> = AVec::from_iter_in(rows.iter().map(|r| r.module), out_alloc);
+        let rows = GuardedVec::from_slice_in(&made, out_alloc);
+        let mut modules = GuardedVec::from_iter_in(rows.iter().map(|r| r.module), scratch);
         modules.sort_unstable();
         modules.dedup();
-        let mut chains: AVec<'o, (ItemKey, AVec<'o, ItemKey>)> = AVec::with_capacity_in(modules.len(), out_alloc);
+        let mut chains = GuardedVec::with_capacity_in(modules.len(), out_alloc);
         for &m in modules.iter() {
-            let mut chain: AVec<'o, ItemKey> = AVec::new_in(out_alloc);
+            let mut chain = GuardedVec::new_in(out_alloc);
             if let Some(held) = c.chains.get(&m) {
                 chain.extend_from_slice(held);
             }
             chains.push((m, chain));
         }
-        let mut headers: AVec<'o, (ItemKey, &'o str)> = AVec::with_capacity_in(c.tables.impls.len(), out_alloc);
+        let mut headers = GuardedVec::with_capacity_in(c.tables.impls.len(), out_alloc);
         for i in c.tables.impls.iter() {
             let kept: &'o str = out.alloc_str(i.header);
             headers.push((i.key, kept));
@@ -205,13 +205,13 @@ pub fn written_in_a_body(c: &CrateNames<'_>, row: &ImplRow) -> bool {
 /// self type as written, rule 19), never its key's bytes.
 #[derive(Debug)]
 pub struct ImplHeaders<'a> {
-    rows: AVec<'a, (ItemKey, &'a str)>,
+    rows: GuardedVec<'a, (ItemKey, &'a str)>,
 }
 
 impl<'a> ImplHeaders<'a> {
     /// The headers of the impls of `c` and of every body record of `bodies`.
     pub fn of(c: &CrateNames<'a>, bodies: &[BodyScope<'a>], alloc: Alloc<'a>) -> ImplHeaders<'a> {
-        let mut rows: AVec<'a, (ItemKey, &'a str)> = AVec::with_capacity_in(c.tables.impls.len(), alloc);
+        let mut rows = GuardedVec::with_capacity_in(c.tables.impls.len(), alloc);
         rows.extend(c.tables.impls.iter().map(|i| (i.key, i.header)));
         for b in bodies {
             rows.extend(b.impls.iter().map(|i| (i.key, i.header)));
@@ -318,7 +318,7 @@ pub struct BlockScopesVerdict<'a> {
     /// share is its chain and what it reads, not its crate's modules.
     pub modules_made: usize,
     /// Each held body `body_scope` refused, named.
-    pub refused: AVec<'a, BodyScopeRefusal<'a>>,
+    pub refused: GuardedVec<'a, BodyScopeRefusal<'a>>,
     pub modules_rows: usize,
     pub bodies_rows: usize,
     pub diff: ImplDiff<'a>,

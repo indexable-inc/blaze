@@ -41,22 +41,22 @@ pub fn u64(out: &mut Vec<u8>, value: u64) using alloc: Alloc<'_> {
 }
 
 pub fn uleb(out: &mut Vec<u8>, value: u64) using alloc: Alloc<'_> {
-    if let Ok(byte) = u8::try_from(value)
-        && byte < 0x80
-    {
-        out.push(byte);
-        return;
+    if let Ok(byte) = u8::try_from(value) {
+        if byte < 0x80 {
+            out.push(byte);
+            return;
+        }
     }
     let (bytes, len) = blaze_leb128::encode_u64(value);
     out.extend_from_slice(&bytes[..len]);
 }
 
 pub fn sleb(out: &mut Vec<u8>, value: i64) using alloc: Alloc<'_> {
-    if let Ok(byte) = i8::try_from(value)
-        && (-64..64).contains(&byte)
-    {
-        out.push(byte.cast_unsigned() & 0x7f);
-        return;
+    if let Ok(byte) = i8::try_from(value) {
+        if (-64..64).contains(&byte) {
+            out.push(byte.cast_unsigned() & 0x7f);
+            return;
+        }
     }
     let (bytes, len) = blaze_leb128::encode_i64(value);
     out.extend_from_slice(&bytes[..len]);

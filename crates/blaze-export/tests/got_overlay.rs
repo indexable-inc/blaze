@@ -18,9 +18,9 @@ use blaze_export::{
     measure_overlay_slab, plan_overlay_application, plan_records_par_activate_got_stubs,
     plan_records_par_incremental_patch_checked,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls, plants};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal, seal_x86_64};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read, seal, seal_x86_64};
 
 const PLATFORMS: [Platform; 3] = [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64];
 
@@ -47,15 +47,13 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn encode_rec(platform: Platform, mut rec: Emitted<'static>) -> AVec<'static, u8> {
+fn encode_rec(platform: Platform, mut rec: Emitted<'static>) -> RecordBytes<'static> {
     declare(&mut rec, &BasicDeclares).unwrap();
     let sealed = if platform.is_x86_64() { seal_x86_64(rec) } else { seal(rec) }.unwrap();
-    let mut bytes = AVec::new_in(alloc());
-    encode(&sealed, &mut bytes);
-    bytes
+    encoded(&sealed, alloc())
 }
 
-fn make_tail_call(platform: Platform, target: Symbol, value: u8, nops: usize) -> AVec<'static, u8> {
+fn make_tail_call(platform: Platform, target: Symbol, value: u8, nops: usize) -> RecordBytes<'static> {
     let mut rec = Emitted::new_in(alloc());
     let (at, kind, addend) = if platform.is_x86_64() {
         for _ in 0..nops {
@@ -82,7 +80,7 @@ fn make_tail_call(platform: Platform, target: Symbol, value: u8, nops: usize) ->
     encode_rec(platform, rec)
 }
 
-fn make_leaf(platform: Platform, add: u8) -> AVec<'static, u8> {
+fn make_leaf(platform: Platform, add: u8) -> RecordBytes<'static> {
     let mut rec = Emitted::new_in(alloc());
     if platform.is_x86_64() {
         rec.code.extend_from_slice(&[0x83, 0xC0, add, 0xC3]); // add eax, imm8; ret

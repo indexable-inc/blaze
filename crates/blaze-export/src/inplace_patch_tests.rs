@@ -2,8 +2,8 @@
 
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_code::a64::branch_target;
-use blaze_own::{AVec, Alloc, cap::Vec as CapVec};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal, seal_x86_64};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read, seal, seal_x86_64};
 
 use crate::{
     ElfLinkMode, Entry, IncrementalLayoutConfig, Panic, PatchCommitState, PatchEdit, PatchSpan, Platform, RecordFunction,
@@ -23,20 +23,26 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+fn snapshot(bytes: &[u8]) -> LinearGuard<CapVec<u8>, fn(CapVec<u8>)> {
+    fn release(#[blaze::consumes] bytes: CapVec<u8>) {
+        bytes.drop_with(alloc());
+    }
+    let copy = with alloc = alloc() { CapVec::from_slice(bytes) };
+    LinearGuard::new(copy, release)
+}
+
 fn symbols() -> [Symbol; 3] {
     ["main", "middle", "leaf"].map(Symbol::of_name)
 }
 
-fn finish(platform: Platform, mut body: Emitted<'static>) -> Bytes {
+fn finish(platform: Platform, mut body: Emitted<'static>) -> RecordBytes<'static> {
     declare(&mut body, &BasicDeclares).unwrap();
     let sealed = if platform.is_x86_64() { seal_x86_64(body) } else { seal(body) }.unwrap();
-    let mut bytes = Bytes::new_in(alloc());
-    encode(&sealed, &mut bytes);
-    bytes
+    encoded(&sealed, alloc())
 }
 
 // The final four bytes of each tail call are the relocated field on either ISA.
-fn function(platform: Platform, nops: usize, callee: Option<Symbol>) -> Bytes {
+fn function(platform: Platform, nops: usize, callee: Option<Symbol>) -> RecordBytes<'static> {
     let mut body = Emitted::new_in(alloc());
     let x86 = platform.is_x86_64();
     for _ in 0..nops {
@@ -278,7 +284,7 @@ fn same_page_edits_share_one_hash_and_update_sparse_metadata() {
         end = offset + u64::try_from(bytes.len()).unwrap();
     }
     // The first two writes fit but the final hash does not. Neither edit may leak through.
-    let mut truncated = Bytes::from_slice_in(&image[..at as usize + 31], alloc());
+    let mut truncated = snapshot(&image[..at as usize + 31]);
     assert!(matches!(ops.apply_to_slice(&mut truncated), Err(RelinkRequired::InvalidPatchOp)));
     assert_eq!(truncated.as_slice(), &image[..truncated.len()]);
     ops.apply_to_slice(&mut image).unwrap();
@@ -379,7 +385,7 @@ fn elf_relocates_at_original_pc_and_preserves_every_byte_outside_the_slot() {
         for mode in [DYNAMIC, ElfLinkMode::StaticPie] {
             let (mut image, mut table) = link(platform, mode, SMALL);
             verify_elf(platform, mode, &image);
-            let original = Bytes::from_slice_in(&image, alloc());
+            let original = snapshot(&image);
             for nops in [0, 10] {
                 let dir = SlotDirectory::new(&table).unwrap();
                 assert!(dir.code_signature(&image).unwrap().is_none());
@@ -556,31 +562,31 @@ fn stale_last_slot_or_signature_rejects_all_writes_before_apply() {
         let edits = [edit(main, &replacement), edit(middle, &replacement)];
         let ops = plan_inplace_patch(&image, &dir, &edits, alloc()).unwrap();
         let last = dir.lookup(main).unwrap().file_offset.max(dir.lookup(middle).unwrap().file_offset);
-        let assert_atomic = |mut changed: Bytes, reason: RelinkRequired| {
-            let before = Bytes::from_slice_in(&changed, alloc());
-            assert_eq!(ops.apply_to_slice(&mut changed), Err(reason));
-            assert_eq!(changed.as_slice(), before.as_slice());
+        let assert_atomic = |changed: &mut [u8], reason: RelinkRequired| {
+            let before = snapshot(changed);
+            assert_eq!(ops.apply_to_slice(changed), Err(reason));
+            assert_eq!(changed, before.as_slice());
         };
         let corrupt = |at: u64| {
-            let mut changed = Bytes::from_slice_in(&image, alloc());
+            let mut changed = snapshot(&image);
             changed[usize::try_from(at).unwrap()] ^= 1;
             changed
         };
-        assert_atomic(corrupt(last), RelinkRequired::ImageMismatch);
+        assert_atomic(&mut corrupt(last), RelinkRequired::ImageMismatch);
         if let Some(sig) = dir.code_signature(&image).unwrap() {
-            assert_atomic(corrupt(0), RelinkRequired::PatchRefused(crate::DeltaRefusal::MachoPatchRefused(
+            assert_atomic(&mut corrupt(0), RelinkRequired::PatchRefused(crate::DeltaRefusal::MachoPatchRefused(
                 crate::PatchSkipReason::HeaderOrLoadCommandMismatch,
             )));
-            assert_atomic(corrupt(sig.signature_offset), RelinkRequired::InvalidCodeSignature);
+            assert_atomic(&mut corrupt(sig.signature_offset), RelinkRequired::InvalidCodeSignature);
             let hash = sig.hash_table_offset + (last >> sig.page_shift) * u64::from(sig.hash_size);
-            assert_atomic(corrupt(hash), RelinkRequired::ImageMismatch);
+            assert_atomic(&mut corrupt(hash), RelinkRequired::ImageMismatch);
             // A competing patch can leave the page validly signed but stale.
             let other = function(platform, 3, None);
             let rival = plan_inplace_patch(&image, &dir, &[edit(middle, &other)], alloc()).unwrap();
-            let mut changed = Bytes::from_slice_in(&image, alloc());
+            let mut changed = snapshot(&image);
             rival.apply_to_slice(&mut changed).unwrap();
             check::macho(&changed).unwrap();
-            assert_atomic(changed, RelinkRequired::ImageMismatch);
+            assert_atomic(&mut changed, RelinkRequired::ImageMismatch);
         }
     }
 }

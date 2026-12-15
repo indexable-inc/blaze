@@ -28,7 +28,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{Alloc, cap::String};
 
 use crate::guarded::GuardedVec;
 
@@ -222,10 +222,10 @@ impl<'a, 's> RecordTy<'a, 's> {
     fn canonicalize(mut fields: GuardedVec<'a, RecordField<'s>>) -> Result<Self, RecordError<'s>> {
         fields.sort_unstable_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         for pair in fields.windows(2) {
-            if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
-                && a.name == b.name
-            {
-                return Err(RecordError::DuplicateField { name: a.name });
+            if let [a, b] = pair {
+                if a.name == b.name {
+                    return Err(RecordError::DuplicateField { name: a.name });
+                }
             }
         }
         Ok(Self { fields })
@@ -269,9 +269,9 @@ impl<'a, 's> RecordTy<'a, 's> {
 
     /// Produces the canonical `FIELDS` const string matching `core::record::Record<FIELDS, T>`,
     /// e.g. `"depth,name,open"`.
-    pub fn canonical_fields_str<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
+    pub fn canonical_fields_str(&self) -> String using alloc: Alloc<'_> {
         let cap: usize = self.fields.iter().map(|f| f.name.len() + 1).sum();
-        let mut out = AString::with_capacity_in(cap, alloc);
+        let mut out = String::with_capacity(cap);
         for (i, field) in self.fields.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -405,8 +405,8 @@ impl<'a, 's> RecordTy<'a, 's> {
         &self,
         target: &RecordTy<'_, 's>,
         alloc: Alloc<'b>,
-    ) -> Result<AVec<'b, usize>, RecordError<'s>> {
-        let mut out = AVec::with_capacity_in(target.fields.len(), alloc);
+    ) -> Result<GuardedVec<'b, usize>, RecordError<'s>> {
+        let mut out = GuardedVec::with_capacity_in(target.fields.len(), alloc);
         let (mut i, mut j) = (0usize, 0usize);
         while j < target.fields.len() {
             let Some(tf) = target.fields.get(j) else {
@@ -446,7 +446,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         written: &[(&'s str, Ty)],
         base: &RecordTy<'_, 's>,
         alloc: Alloc<'b>,
-    ) -> Result<AVec<'b, usize>, RecordError<'s>> {
+    ) -> Result<GuardedVec<'b, usize>, RecordError<'s>> {
         // O(N + M) sorted merge over canonical field lists, preserving error precedence
         // (`UpdateBaseMismatch` / `FieldTypeMismatch` on `self` fields before `UnknownField` on `base`).
         let mut first_extra: Option<&'s str> = None;
@@ -484,7 +484,7 @@ impl<'a, 's> RecordTy<'a, 's> {
 
         let mut seen = GuardedVec::with_capacity_in(self.fields.len(), alloc);
         seen.resize(self.fields.len(), false);
-        let mut indices = AVec::with_capacity_in(written.len(), alloc);
+        let mut indices = GuardedVec::with_capacity_in(written.len(), alloc);
         for &(name, ty) in written {
             let Some(idx) = self.field_index(name) else {
                 return Err(RecordError::UnknownField { field: name });
@@ -495,14 +495,14 @@ impl<'a, 's> RecordTy<'a, 's> {
                 }
                 *slot = true;
             }
-            if let Some(expected_field) = self.fields.get(idx)
-                && expected_field.key != ty
-            {
-                return Err(RecordError::FieldTypeMismatch {
-                    field: name,
-                    expected: expected_field.key,
-                    found: ty,
-                });
+            if let Some(expected_field) = self.fields.get(idx) {
+                if expected_field.key != ty {
+                    return Err(RecordError::FieldTypeMismatch {
+                        field: name,
+                        expected: expected_field.key,
+                        found: ty,
+                    });
+                }
             }
             indices.push(idx);
         }
@@ -516,10 +516,10 @@ impl<'a, 's> RecordTy<'a, 's> {
         bound_fields: &[&'s str],
         has_rest: bool,
         alloc: Alloc<'b>,
-    ) -> Result<AVec<'b, usize>, RecordError<'s>> {
+    ) -> Result<GuardedVec<'b, usize>, RecordError<'s>> {
         let mut seen = GuardedVec::with_capacity_in(self.fields.len(), alloc);
         seen.resize(self.fields.len(), false);
-        let mut indices = AVec::with_capacity_in(bound_fields.len(), alloc);
+        let mut indices = GuardedVec::with_capacity_in(bound_fields.len(), alloc);
         for &name in bound_fields {
             let Some(idx) = self.field_index(name) else {
                 return Err(RecordError::UnknownField { field: name });
@@ -569,7 +569,7 @@ impl<'a, 's> RecordTy<'a, 's> {
         // Sort by descending alignment, tie-breaking by canonical field index (deterministic).
         order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-        let mut offsets = AVec::with_capacity_in(n, alloc);
+        let mut offsets = GuardedVec::with_capacity_in(n, alloc);
         offsets.resize(n, 0u32);
         let mut cursor = 0u32;
         let mut max_align = 1u32;
@@ -597,7 +597,7 @@ impl<'a, 's> RecordTy<'a, 's> {
 #[derive(Debug)]
 pub struct RecordLayout<'a> {
     /// Byte offset of canonical field `i` (`offsets[field_index]`).
-    pub offsets: AVec<'a, u32>,
+    pub offsets: GuardedVec<'a, u32>,
     /// Total padded size in bytes.
     pub size: u32,
     /// Struct alignment in bytes (at least 1).
@@ -667,12 +667,12 @@ pub enum EvalStep<'s> {
 #[derive(Debug)]
 pub struct ResolvedCall<'a, 's> {
     /// Value source for each canonical sorted tuple slot `0..N`.
-    pub slots: AVec<'a, SlotSource>,
+    pub slots: GuardedVec<'a, SlotSource>,
     /// Exact evaluation order (written args in source order, then omitted defaults in decl order).
-    pub eval_order: AVec<'a, EvalStep<'s>>,
+    pub eval_order: GuardedVec<'a, EvalStep<'s>>,
     /// Field names whose callee defaults were actually omitted by this caller — exact input keys
     /// for incremental `record_param_default(callee, param, field)` invalidation.
-    pub used_defaults: AVec<'a, &'s str>,
+    pub used_defaults: GuardedVec<'a, &'s str>,
 }
 
 impl<'a, 's> RecordParamSig<'a, 's> {
@@ -788,7 +788,7 @@ impl<'a, 's> RecordParamSig<'a, 's> {
         let mut assigned: GuardedVec<'b, Option<usize>> = GuardedVec::with_capacity_in(n, alloc);
         assigned.resize(n, None);
 
-        let mut eval_order = AVec::with_capacity_in(n, alloc);
+        let mut eval_order = GuardedVec::with_capacity_in(n, alloc);
 
         // 1. Validate written arguments in source order.
         for (arg_index, arg) in args.iter().enumerate() {
@@ -799,14 +799,14 @@ impl<'a, 's> RecordParamSig<'a, 's> {
                 if slot.is_some() {
                     return Err(RecordError::DuplicateField { name: arg.name });
                 }
-                if let Some(expected_field) = self.ty.fields().get(canon_index)
-                    && expected_field.key != arg.ty
-                {
-                    return Err(RecordError::FieldTypeMismatch {
-                        field: arg.name,
-                        expected: expected_field.key,
-                        found: arg.ty,
-                    });
+                if let Some(expected_field) = self.ty.fields().get(canon_index) {
+                    if expected_field.key != arg.ty {
+                        return Err(RecordError::FieldTypeMismatch {
+                            field: arg.name,
+                            expected: expected_field.key,
+                            found: arg.ty,
+                        });
+                    }
                 }
                 *slot = Some(arg_index);
             }
@@ -814,8 +814,8 @@ impl<'a, 's> RecordParamSig<'a, 's> {
         }
 
         // 2. Fill omitted fields in callee declaration order (`records.md`).
-        let mut used_defaults = AVec::new_in(alloc);
-        let mut slots = AVec::with_capacity_in(n, alloc);
+        let mut used_defaults = GuardedVec::new_in(alloc);
+        let mut slots = GuardedVec::with_capacity_in(n, alloc);
         // Temporary sentinel slots; every index `0..n` is filled below before returning.
         slots.resize(n, SlotSource::ExplicitArg(0));
 
@@ -852,6 +852,7 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
+    use crate::guarded::guard;
     use crate::ids::{IntTy, UintTy};
 
     fn make_const(cx: &mut TyCx<'_>, ty: Ty, val: u128) -> Const {
@@ -881,8 +882,10 @@ mod tests {
         .expect("valid reordered record");
 
         assert!(r1.same_structure(&r2));
-        assert_eq!(r1.canonical_fields_str(a).as_str(), "depth,name,open");
-        assert_eq!(r2.canonical_fields_str(a).as_str(), "depth,name,open");
+        let fields1 = guard(with alloc = a { r1.canonical_fields_str() }, a);
+        let fields2 = guard(with alloc = a { r2.canonical_fields_str() }, a);
+        assert_eq!(fields1.0.as_str(), "depth,name,open");
+        assert_eq!(fields2.0.as_str(), "depth,name,open");
         assert_eq!(r1.field_index("depth"), Some(0));
         assert_eq!(r1.field_index("name"), Some(1));
         assert_eq!(r1.field_index("open"), Some(2));
@@ -1081,7 +1084,8 @@ mod tests {
             .expect("base");
         let extra = RecordTy::from_fields(&mut cx, &[("open", Ty::BOOL)], a).expect("extra");
         let extended = base.extend(&extra, a).expect("disjoint extend");
-        assert_eq!(extended.canonical_fields_str(a).as_str(), "depth,name,open");
+        let fields = guard(with alloc = a { extended.canonical_fields_str() }, a);
+        assert_eq!(fields.0.as_str(), "depth,name,open");
 
         // Override replaces depth type and adds score.
         let ov = RecordTy::from_fields(&mut cx, &[("depth", i64_ty), ("score", u32_ty)], a)

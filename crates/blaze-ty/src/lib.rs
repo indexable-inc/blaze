@@ -85,6 +85,7 @@ pub use blaze_id::ItemKey;
 pub use cx::{Outlives, Snapshot, TyCx};
 pub use error::{FoldError, TypeError};
 pub use flags::{Flags, markers};
+pub use guarded::GuardedVec;
 pub use infer::{VarId, VarSnapshot, Vars};
 pub use lit_union::{
     LiteralAtom, LiteralAtomKind, LiteralUnionError, LiteralUnionLayout, LiteralUnionSet,

@@ -18,10 +18,11 @@
 use core::fmt;
 
 use blaze_hash::HashMap;
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 
 use crate::crate_scope::Dep;
 use crate::expansions::KeptExpansions;
+use crate::guarded::GuardedVec;
 use crate::graph::{CrateId, Sysroot};
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, Names, NamesError, SourceTexts, graph_of, resolve_one};
@@ -80,8 +81,8 @@ pub struct Apart<'a> {
     stand_in: CrateInput<'a>,
     sysroot: Sysroot,
     /// By crate index; `None` at `apart` only.
-    finished: AVec<'a, Option<Dep<'a>>>,
-    whole: AVec<'a, Option<&'a CrateNames<'a>>>,
+    finished: GuardedVec<'a, Option<Dep<'a>>>,
+    whole: GuardedVec<'a, Option<&'a CrateNames<'a>>>,
     by_prefix: HashMap<[u8; 8], usize, Alloc<'a>>,
     prepares: &'a Prepares<'a>,
     alloc: Bump<'a>,
@@ -115,9 +116,9 @@ impl<'a> Apart<'a> {
             }
         }
         let graph = graph_of(crates, sysroot, alloc)?;
-        let mut finished: AVec<'a, Option<Dep<'a>>> = AVec::with_capacity_in(crates.len(), alloc);
+        let mut finished: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(crates.len(), alloc);
         finished.extend(crates.iter().map(|_| None));
-        let mut whole: AVec<'a, Option<&'a CrateNames<'a>>> = AVec::with_capacity_in(crates.len(), alloc);
+        let mut whole: GuardedVec<'a, Option<&'a CrateNames<'a>>> = GuardedVec::with_capacity_in(crates.len(), alloc);
         whole.extend(crates.iter().map(|_| None));
         let mut by_prefix = HashMap::new_in(alloc);
         let prepares = Prepares::new_in(bump);
@@ -195,7 +196,7 @@ impl<'a> Apart<'a> {
             resolve_one::<S, P>(&graph, &input, id, self.apart, &built, sources, par, self.prepares, &KeptExpansions::none(alloc), self.alloc)?
         };
         let done: &'a CrateNames<'a> = self.alloc.alloc_val(done);
-        let mut all: AVec<'a, &'a CrateNames<'a>> = AVec::with_capacity_in(crates.len(), alloc);
+        let mut all = GuardedVec::with_capacity_in(crates.len(), alloc);
         for (at, c) in self.whole.iter().enumerate() {
             match c {
                 _ if at == self.apart => all.push(done),

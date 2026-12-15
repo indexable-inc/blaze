@@ -84,10 +84,10 @@ pub fn fetched_seen<'d>(source: &blaze_manifest::lock::LockSource<'_>, dir: &'d 
     }
 }
 use blaze_own::cap::Vec;
-use blaze_own::{AString, AVec, Alloc, BString, Bump};
+use blaze_own::{AString, Alloc, BString, Bump};
 use blaze_unit_graph::{PackageMetaVars, UnitGraph, UnitKind};
 
-use crate::guarded::{dedup_sorted, guard};
+use crate::guarded::{GuardedString, GuardedVec, dedup_sorted, guard};
 use crate::units::{Origin, UnitCrates};
 
 /// Every name cargo sets for every crate it compiles (the cargo book's list for crates), sorted:
@@ -126,8 +126,8 @@ pub const CARGO_ALWAYS: &[&str] = &[
 /// name holds no `/` (the cargo book, "The `name` field": alphanumerics, `-` and `_`), nor
 /// does a binary's, so one (package, binary) is one path. The run side serves a launcher stub
 /// there (docs/plan/design/test.md piece 17); this is the one place the path is spelled.
-pub fn bin_exe<'b>(package: &str, name: &str, alloc: Alloc<'b>) -> AString<'b> {
-    let mut out = AString::with_capacity_in(BIN_EXE_ROOT.len() + package.len() + 1 + name.len(), alloc);
+pub fn bin_exe<'b>(package: &str, name: &str, alloc: Alloc<'b>) -> GuardedString<'b> {
+    let mut out = GuardedString::with_capacity_in(BIN_EXE_ROOT.len() + package.len() + 1 + name.len(), alloc);
     out.push_str(BIN_EXE_ROOT);
     out.push_str(package);
     out.push_str("/");
@@ -214,30 +214,30 @@ pub struct EnvFacts<'p> {
 /// A crate's environment: see the module's doc.
 pub struct CrateEnv<'a> {
     /// Each variable with its value, sorted by name, each name once.
-    vars: AVec<'a, (AString<'a>, AString<'a>)>,
+    vars: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
     /// The names cargo sets for this crate whose values are not known, sorted.
-    unknown: AVec<'a, &'static str>,
+    unknown: GuardedVec<'a, &'static str>,
     /// An integration test or a bench ([`EnvFacts::test_or_bench`]).
     test_or_bench: bool,
     /// Its package's binaries, as [`BinNames`] joins them ([`EnvFacts::bin_exes`]).
-    bin_exes: AString<'a>,
+    bin_exes: GuardedString<'a>,
     /// The root the crate sees (D96).
     seen: SeenRoot<'a>,
     /// The package's name and version as the lock gives them (never a build script's
     /// `rustc-env` pair): what `file!()` names a dependency by. `None`: a toolchain crate.
-    package: Option<(AString<'a>, AString<'a>)>,
+    package: Option<(GuardedString<'a>, GuardedString<'a>)>,
     /// The folder its files are read under, with its trailing `/` (the caller's path space).
-    read_folder: AString<'a>,
+    read_folder: GuardedString<'a>,
     #[cfg(feature = "build-script")]
     script: Option<OutputsRef<'a>>,
     /// The facts it was made from that its variables do not give back on their own
     /// ([`CrateEnv::facts`]): the crate's name, a binary's name, whether it has a build script.
-    crate_name: AString<'a>,
-    bin: Option<AString<'a>>,
+    crate_name: GuardedString<'a>,
+    bin: Option<GuardedString<'a>>,
     build_script: bool,
     /// The metadata it was made from, in [`PackageMetaVars::NAMES`]' order (a script's
     /// `rustc-env` pair may shadow one in `vars`, so it is kept apart for [`CrateEnv::facts`]).
-    meta: Option<[AString<'a>; 8]>,
+    meta: Option<[GuardedString<'a>; 8]>,
 }
 
 /// A variable cargo sets for the crate whose value this build does not know: a read of it is
@@ -294,71 +294,74 @@ fn version_parts(version: &str) -> Option<[&str; 4]> {
 impl<'a> CrateEnv<'a> {
     /// The environment of a crate with these facts.
     pub fn of(facts: EnvFacts<'a>, alloc: Alloc<'a>) -> Result<CrateEnv<'a>, CrateEnvError<'a>> {
+        with alloc = alloc {
+            Self::build(facts)
+        }
+    }
+
+    fn build(facts: EnvFacts<'a>) -> Result<CrateEnv<'a>, CrateEnvError<'a>> using alloc: Alloc<'a> {
         // (name, value, the order it was given in): a later pair of one name wins.
-        let mut given: AVec<'a, (AString<'a>, AString<'a>, u32)> = AVec::new_in(alloc);
-        let put = |given: &mut AVec<'a, (AString<'a>, AString<'a>, u32)>, name: &str, value: &str| {
+        let mut given = guard(Vec::new(), alloc);
+        let put_owned = |given: &mut Vec<Given<'a>>, name: GuardedString<'a>, value: GuardedString<'a>| {
             let order = given.len() as u32;
-            given.push((AString::from_str_in(name, alloc), AString::from_str_in(value, alloc), order));
+            given.push((name, value, order));
         };
-        let mut read_folder = AString::from_str_in(facts.read_folder.trim_end_matches('/'), alloc);
+        let text = |s: &str| GuardedString::from_str_in(s, alloc);
+        let put = |given: &mut Vec<Given<'a>>, name: &str, value: &str| put_owned(given, text(name), text(value));
+        let folder = facts.read_folder.trim_end_matches('/');
+        let mut read_folder = GuardedString::with_capacity_in(folder.len() + 1, alloc);
+        read_folder.push_str(folder);
         read_folder.push_str("/");
-        let mut dir = AString::new_in(alloc);
-        // An arena string takes any length: writing cannot fail.
-        let _ = fmt::write(&mut Into(&mut dir), format_args!("{}", facts.seen));
-        let mut manifest = AString::from_str_in(dir.as_str(), alloc);
+        let mut dir = GuardedString::new_in(alloc);
+        fmt::write(&mut dir, format_args!("{}", facts.seen)).expect("formatting the manifest directory");
+        let mut manifest = GuardedString::with_capacity_in(dir.len() + "/Cargo.toml".len(), alloc);
+        manifest.push_str(dir.as_str());
         manifest.push_str("/Cargo.toml");
-        put(&mut given, "CARGO_CRATE_NAME", facts.crate_name);
-        put(&mut given, "CARGO_MANIFEST_DIR", dir.as_str());
-        put(&mut given, "CARGO_MANIFEST_PATH", manifest.as_str());
+        put(&mut given.0, "CARGO_CRATE_NAME", facts.crate_name);
+        put_owned(&mut given.0, text("CARGO_MANIFEST_DIR"), dir);
+        put_owned(&mut given.0, text("CARGO_MANIFEST_PATH"), manifest);
         if let Some((name, version)) = facts.package {
             let [major, minor, patch, pre] = version_parts(version).ok_or(CrateEnvError::Version { krate: facts.crate_name, version })?;
-            put(&mut given, "CARGO_PKG_NAME", name);
-            put(&mut given, "CARGO_PKG_VERSION", version);
-            put(&mut given, "CARGO_PKG_VERSION_MAJOR", major);
-            put(&mut given, "CARGO_PKG_VERSION_MINOR", minor);
-            put(&mut given, "CARGO_PKG_VERSION_PATCH", patch);
-            put(&mut given, "CARGO_PKG_VERSION_PRE", pre);
+            put(&mut given.0, "CARGO_PKG_NAME", name);
+            put(&mut given.0, "CARGO_PKG_VERSION", version);
+            put(&mut given.0, "CARGO_PKG_VERSION_MAJOR", major);
+            put(&mut given.0, "CARGO_PKG_VERSION_MINOR", minor);
+            put(&mut given.0, "CARGO_PKG_VERSION_PATCH", patch);
+            put(&mut given.0, "CARGO_PKG_VERSION_PRE", pre);
             if let Some(meta) = facts.meta {
                 for (name, value) in meta.pairs() {
-                    put(&mut given, name, value);
+                    put(&mut given.0, name, value);
                 }
             }
         }
         if let SeenRoot::Member { .. } = facts.seen {
-            put(&mut given, "CARGO_PRIMARY_PACKAGE", "1");
+            put(&mut given.0, "CARGO_PRIMARY_PACKAGE", "1");
         }
         if let Some(bin) = facts.bin {
-            put(&mut given, "CARGO_BIN_NAME", bin);
+            put(&mut given.0, "CARGO_BIN_NAME", bin);
         }
         // A toolchain crate (no package) has no test or bench of a package to be given these.
         if let (true, Some((package, _))) = (facts.test_or_bench, facts.package) {
-            put(&mut given, "CARGO_TARGET_TMPDIR", TARGET_TMPDIR);
+            put(&mut given.0, "CARGO_TARGET_TMPDIR", TARGET_TMPDIR);
             for name in facts.bin_exes.names() {
-                let mut var = AString::with_capacity_in("CARGO_BIN_EXE_".len() + name.len(), alloc);
+                let mut var = GuardedString::with_capacity_in("CARGO_BIN_EXE_".len() + name.len(), alloc);
                 var.push_str("CARGO_BIN_EXE_");
                 var.push_str(name);
-                put(&mut given, var.as_str(), bin_exe(package, name, alloc).as_str());
+                put_owned(&mut given.0, var, bin_exe(package, name, alloc));
             }
         }
         #[cfg(feature = "build-script")]
         if let Some(script) = facts.script {
-            put(&mut given, "OUT_DIR", script.out_dir());
+            put(&mut given.0, "OUT_DIR", script.out_dir());
             for (name, value) in script.env() {
-                put(&mut given, name, value);
+                put(&mut given.0, name, value);
             }
         }
-        given.sort_unstable_by(cmp_given_env);
-        let mut vars: AVec<'a, (AString<'a>, AString<'a>)> = AVec::with_capacity_in(given.len(), alloc);
-        for (name, value, _) in given {
-            match vars.last_mut() {
-                Some(last) if last.0.as_str() == name.as_str() => last.1 = value,
-                _ => vars.push((name, value)),
-            }
-        }
-        let has = |vars: &AVec<'a, (AString<'a>, AString<'a>)>, name: &str| vars.binary_search_by(|v| v.0.as_str().cmp(name)).is_ok();
-        let mut unknown: AVec<'a, &'static str> = AVec::new_in(alloc);
+        let vars = collect_vars(&mut given.0);
+        let has = |name: &str| vars.binary_search_by(|v| v.0.as_str().cmp(name)).is_ok();
+        let mut unknown: GuardedVec<'a, &'static str> = GuardedVec::new_in(alloc);
         for &name in CARGO_ALWAYS {
-            if !has(&vars, name) {
+            if !has(name) {
                 unknown.push(name);
             }
         }
@@ -369,25 +372,25 @@ impl<'a> CrateEnv<'a> {
         if facts.build_script && !has_script {
             unknown.push("OUT_DIR");
         }
-        if facts.test_or_bench && !has(&vars, "CARGO_TARGET_TMPDIR") {
+        if facts.test_or_bench && !has("CARGO_TARGET_TMPDIR") {
             unknown.push("CARGO_TARGET_TMPDIR");
         }
         unknown.sort_unstable();
         unknown.dedup();
-        let package = facts.package.map(|(name, version)| (AString::from_str_in(name, alloc), AString::from_str_in(version, alloc)));
-        let meta = facts.package.and(facts.meta).map(|meta| meta.values().map(|value| AString::from_str_in(value, alloc)));
+        let package = facts.package.map(|(name, version)| (GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(version, alloc)));
+        let meta = facts.package.and(facts.meta).map(|meta| meta.values().map(|value| GuardedString::from_str_in(value, alloc)));
         Ok(CrateEnv {
             vars,
             unknown,
             test_or_bench: facts.test_or_bench,
-            bin_exes: AString::from_str_in(facts.bin_exes.joined(), alloc),
+            bin_exes: GuardedString::from_str_in(facts.bin_exes.joined(), alloc),
             seen: facts.seen,
             package,
             read_folder,
             #[cfg(feature = "build-script")]
             script: facts.script,
-            crate_name: AString::from_str_in(facts.crate_name, alloc),
-            bin: facts.bin.map(|bin| AString::from_str_in(bin, alloc)),
+            crate_name: GuardedString::from_str_in(facts.crate_name, alloc),
+            bin: facts.bin.map(|bin| GuardedString::from_str_in(bin, alloc)),
             build_script: facts.build_script,
             meta,
         })
@@ -399,8 +402,8 @@ impl<'a> CrateEnv<'a> {
     }
 
     /// The kept metadata copied into `alloc`.
-    fn meta_in<'b>(&self, alloc: Alloc<'b>) -> Option<[AString<'b>; 8]> {
-        self.meta.as_ref().map(|values| values.each_ref().map(|value| AString::from_str_in(value.as_str(), alloc)))
+    fn meta_in<'b>(&self, alloc: Alloc<'b>) -> Option<[GuardedString<'b>; 8]> {
+        self.meta.as_ref().map(|values| values.each_ref().map(|value| GuardedString::from_str_in(value.as_str(), alloc)))
     }
 
     /// The facts this environment was made from: [`CrateEnv::of`] of them makes it again, equal
@@ -432,10 +435,10 @@ impl<'a> CrateEnv<'a> {
     /// whose copy lives inside the lender's borrow, attaches it again.
     pub fn clone_in<'b>(&self, alloc: Bump<'b>) -> Result<CrateEnv<'b>, EnvCopyError> {
         let a = alloc.alloc();
-        let text = |s: &str| AString::from_str_in(s, a);
-        let mut vars: AVec<'b, (AString<'b>, AString<'b>)> = AVec::with_capacity_in(self.vars.len(), a);
+        let text = |s: &str| GuardedString::from_str_in(s, a);
+        let mut vars: GuardedVec<'b, (GuardedString<'b>, GuardedString<'b>)> = GuardedVec::with_capacity_in(self.vars.len(), a);
         vars.extend(self.vars.iter().map(|(n, v)| (text(n.as_str()), text(v.as_str()))));
-        let mut unknown: AVec<'b, &'static str> = AVec::with_capacity_in(self.unknown.len(), a);
+        let mut unknown: GuardedVec<'b, &'static str> = GuardedVec::with_capacity_in(self.unknown.len(), a);
         unknown.extend(self.unknown.iter().copied());
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
@@ -473,34 +476,34 @@ impl<'a> CrateEnv<'a> {
     /// Copied whole into `alloc`, borrowing nothing of `self`.
     #[cfg(feature = "build-script")]
     pub fn joined<'b>(&self, script: OutputsRef<'b>, alloc: Bump<'b>) -> CrateEnv<'b> {
-        let a = alloc.alloc();
-        let text = |s: &str| AString::from_str_in(s, a);
+        let bump = alloc;
+        with alloc = bump.alloc() {
+            self.join_script(script, bump)
+        }
+    }
+
+    #[cfg(feature = "build-script")]
+    fn join_script<'b>(&self, script: OutputsRef<'b>, bump: Bump<'b>) -> CrateEnv<'b> using alloc: Alloc<'b> {
+        let text = |s: &str| GuardedString::from_str_in(s, alloc);
         // (name, value, the order it was given in): cargo's pairs first, then the script's.
-        let mut given: AVec<'b, (AString<'b>, AString<'b>, u32)> = AVec::with_capacity_in(self.vars.len() + 1, a);
+        let mut given = guard(Vec::with_capacity(self.vars.len() + 1), alloc);
         for (name, value) in self.vars.iter() {
-            let order = given.len() as u32;
-            given.push((text(name.as_str()), text(value.as_str()), order));
+            let order = given.0.len() as u32;
+            given.0.push((text(name.as_str()), text(value.as_str()), order));
         }
-        let order = given.len() as u32;
-        given.push((text("OUT_DIR"), text(script.out_dir()), order));
+        let order = given.0.len() as u32;
+        given.0.push((text("OUT_DIR"), text(script.out_dir()), order));
         for (name, value) in script.env() {
-            let order = given.len() as u32;
-            given.push((text(name), text(value), order));
+            let order = given.0.len() as u32;
+            given.0.push((text(name), text(value), order));
         }
-        given.sort_unstable_by(cmp_given_env);
-        let mut vars: AVec<'b, (AString<'b>, AString<'b>)> = AVec::with_capacity_in(given.len(), a);
-        for (name, value, _) in given {
-            match vars.last_mut() {
-                Some(last) if last.0.as_str() == name.as_str() => last.1 = value,
-                _ => vars.push((name, value)),
-            }
-        }
-        let mut unknown: AVec<'b, &'static str> = AVec::with_capacity_in(self.unknown.len(), a);
+        let vars = collect_vars(&mut given.0);
+        let mut unknown: GuardedVec<'b, &'static str> = GuardedVec::with_capacity_in(self.unknown.len(), alloc);
         unknown.extend(self.unknown.iter().copied().filter(|name| *name != "OUT_DIR"));
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
-            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
-            SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: bump.alloc_str(dir) },
+            SeenRoot::Member { dir } => SeenRoot::Member { dir: bump.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
         CrateEnv {
@@ -515,7 +518,7 @@ impl<'a> CrateEnv<'a> {
             crate_name: text(self.crate_name.as_str()),
             bin: self.bin.as_ref().map(|bin| text(bin.as_str())),
             build_script: self.build_script,
-            meta: self.meta_in(a),
+            meta: self.meta_in(alloc),
         }
     }
 
@@ -554,7 +557,7 @@ impl<'a> CrateEnv<'a> {
         let (name, version) = self.package.as_ref()?;
         let mut out = AString::new_in(alloc);
         // An arena string takes any length: writing cannot fail.
-        let _ = self.seen.write_shown((name.as_str(), version.as_str()), path, &mut Into(&mut out));
+        let _ = self.seen.write_shown((name.as_str(), version.as_str()), path, &mut out);
         Some(out)
     }
 
@@ -701,6 +704,7 @@ fn package_bins_in<'a>(
     }
     names.0.sort_unstable();
     dedup_sorted(&mut names.0);
+    // Freeze the result into the caller's arena without copying its bytes.
     let mut joined = BString::new_in(bump);
     for &name in names.0.iter() {
         if name.is_empty() || name.contains('\n') {
@@ -716,18 +720,23 @@ fn package_bins_in<'a>(
     Ok(BinNames(joined.into_bump_str()))
 }
 
-/// `fmt::Write` into an arena string.
-struct Into<'s, 'a>(&'s mut AString<'a>);
+type Given<'a> = (GuardedString<'a>, GuardedString<'a>, u32);
 
-impl fmt::Write for Into<'_, '_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0.push_str(s);
-        Ok(())
+fn collect_vars<'a>(given: &mut Vec<Given<'a>>) -> GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>
+using alloc: Alloc<'a> {
+    // Pop in ascending (name, order) order, moving each string out of the scratch table.
+    given.sort_unstable_by(|a, b| b.0.as_str().cmp(a.0.as_str()).then(b.2.cmp(&a.2)));
+    let mut vars: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)> = GuardedVec::with_capacity_in(given.len(), alloc);
+    while let Some((name, value, _)) = given.pop() {
+        if let Some(last) = vars.last_mut() {
+            if last.0.as_str() == name.as_str() {
+                last.1 = value;
+                continue;
+            }
+        }
+        vars.push((name, value));
     }
-}
-
-fn cmp_given_env(a: &(AString<'_>, AString<'_>, u32), b: &(AString<'_>, AString<'_>, u32)) -> core::cmp::Ordering {
-    a.0.as_str().cmp(b.0.as_str()).then(a.2.cmp(&b.2))
+    vars
 }
 
 #[cfg(test)]
@@ -887,7 +896,7 @@ mod tests {
         assert_eq!(joined.get("VERSION"), Ok(Some("7")));
         assert_eq!(joined.get("CARGO_PKG_NAME"), Ok(Some("renamed")), "the script's pair is given after cargo's");
         let whole = CrateEnv::of(EnvFacts { build_script: true, script: Some(record), ..facts("1.0.0") }, alloc).expect("a SemVer version");
-        assert_eq!(joined.vars().collect::<std::vec::Vec<_>>(), whole.vars().collect::<std::vec::Vec<_>>(), "the join differs from `of` with the record");
+        assert!(joined.vars().eq(whole.vars()), "the join differs from `of` with the record");
         assert!(joined.script().is_some());
     }
 
@@ -899,7 +908,7 @@ mod tests {
         let bump = erased.bump();
         let alloc = bump.alloc();
         let copy = {
-            let dir = std::string::String::from("crates/node");
+            let dir = super::GuardedString::from_str_in("crates/node", Alloc::global());
             let facts = EnvFacts { seen: SeenRoot::member(dir.as_str()).expect("a plain dir"), test_or_bench: true, bin_exes: BinNames::new("node").expect("one name"), ..facts("1.2.0") };
             let env = CrateEnv::of(facts, alloc).expect("a SemVer version");
             env.clone_in(bump).expect("no script record to open")

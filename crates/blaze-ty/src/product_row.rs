@@ -18,7 +18,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 
@@ -138,11 +138,11 @@ pub struct RowSide<'a, K, T> {
 /// Planned result of matching two canonical sorted rows in O(N + M) time.
 pub struct RowUnifyPlan<'a, K, T> {
     /// Slots present on both sides whose value types must unify element-wise.
-    pub matched: AVec<'a, (K, T, T)>,
+    pub matched: GuardedVec<'a, (K, T, T)>,
     /// Slots present only in `lhs` (to be absorbed by `rhs`'s open tail).
-    pub lhs_only: AVec<'a, (K, T)>,
+    pub lhs_only: GuardedVec<'a, (K, T)>,
     /// Slots present only in `rhs` (to be absorbed by `lhs`'s open tail).
-    pub rhs_only: AVec<'a, (K, T)>,
+    pub rhs_only: GuardedVec<'a, (K, T)>,
 }
 
 /// Typed failure produced by [`plan_row_unify`].
@@ -169,16 +169,16 @@ pub fn plan_row_unify<'a, K: Ord + Copy, T: Copy>(
     rhs: RowSide<'_, K, T>,
     alloc: Alloc<'a>,
 ) -> Result<RowUnifyPlan<'a, K, T>, RowPlanError<K>> {
-    let mut matched = AVec::with_capacity_in(lhs.slots.len().min(rhs.slots.len()), alloc);
+    let mut matched = GuardedVec::with_capacity_in(lhs.slots.len().min(rhs.slots.len()), alloc);
     let mut lhs_only = if rhs.open {
-        AVec::with_capacity_in(lhs.slots.len(), alloc)
+        GuardedVec::with_capacity_in(lhs.slots.len(), alloc)
     } else {
-        AVec::new_in(alloc)
+        GuardedVec::new_in(alloc)
     };
     let mut rhs_only = if lhs.open {
-        AVec::with_capacity_in(rhs.slots.len(), alloc)
+        GuardedVec::with_capacity_in(rhs.slots.len(), alloc)
     } else {
-        AVec::new_in(alloc)
+        GuardedVec::new_in(alloc)
     };
 
     let (mut i, mut j) = (0usize, 0usize);
@@ -252,7 +252,7 @@ pub struct OpenRowBindings<'a, 's> {
 #[derive(Debug)]
 pub struct ProductLayout<'a> {
     /// Byte offset per canonical slot index.
-    pub offsets: AVec<'a, u32>,
+    pub offsets: GuardedVec<'a, u32>,
     /// Total padded size in bytes.
     pub size: u32,
     /// Alignment in bytes (at least 1).
@@ -308,10 +308,10 @@ impl<'a, 's> ProductRow<'a, 's> {
         }
         slots.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         for w in slots.windows(2) {
-            if let [a, b] = w
-                && a.key == b.key
-            {
-                return Err(ProductRowError::DuplicateSlot { key: a.key });
+            if let [a, b] = w {
+                if a.key == b.key {
+                    return Err(ProductRowError::DuplicateSlot { key: a.key });
+                }
             }
         }
 
@@ -429,10 +429,10 @@ impl<'a, 's> ProductRow<'a, 's> {
         match self.slots.binary_search_by(|s| s.key.cmp(&key)) {
             Ok(_) => Err(ProductRowError::DuplicateSlot { key }),
             Err(pos) => {
-                if let Some(row) = self.tail
-                    && self.lacks.binary_search(&key).is_err()
-                {
-                    return Err(ProductRowError::MissingLacksBound { row, slot: key });
+                if let Some(row) = self.tail {
+                    if self.lacks.binary_search(&key).is_err() {
+                        return Err(ProductRowError::MissingLacksBound { row, slot: key });
+                    }
                 }
                 let mut slots = GuardedVec::with_capacity_in(self.slots.len() + 1, alloc);
                 if let Some(before) = self.slots.get(..pos) {
@@ -616,7 +616,7 @@ impl<'a, 's> ProductRow<'a, 's> {
         }
         order.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-        let mut offsets = AVec::with_capacity_in(n, alloc);
+        let mut offsets = GuardedVec::with_capacity_in(n, alloc);
         offsets.resize(n, 0u32);
         let mut cursor = 0u32;
         let mut max_align = 1u32;

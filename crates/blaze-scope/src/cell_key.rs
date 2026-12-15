@@ -17,8 +17,10 @@ use core::hash::Hasher as _;
 use blaze_hash::{FixedHasher, FixedState, Map, MapOpts};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Domain, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::Namespace;
+
+use crate::guarded::GuardedVec;
 
 /// The BLAKE3 domain of a cell key; its text names the schema, so a change of the recipe is a
 /// new domain and old reads simply miss.
@@ -82,9 +84,9 @@ struct BindingRow {
 pub struct BindingKeys<'a> {
     /// Fingerprint -> the first row of that fingerprint.
     heads: Map<u64, u32, FixedState, Alloc<'a>>,
-    rows: AVec<'a, BindingRow>,
+    rows: GuardedVec<'a, BindingRow>,
     /// Every distinct read's name, one after another.
-    names: AVec<'a, u8>,
+    names: GuardedVec<'a, u8>,
     /// How many keys were derived ([`cell_key`] calls): one per distinct read.
     derived: u64,
     /// How many reads were asked, repeats too.
@@ -96,8 +98,8 @@ impl<'a> BindingKeys<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> BindingKeys<'a> {
         BindingKeys {
             heads: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
-            rows: AVec::new_in(alloc),
-            names: AVec::new_in(alloc),
+            rows: GuardedVec::new_in(alloc),
+            names: GuardedVec::new_in(alloc),
             derived: 0,
             asked: 0,
         }

@@ -8,9 +8,9 @@ use core::fmt::Write as _;
 
 use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_own::{AVec, Alloc, DropWith, FixedString, Vec, cap::{String as CapString, Vec as CapVec}, replace_linear};
+use blaze_own::{AVec, Alloc, DropWith, FixedString, LinearGuard, Vec, cap::{String as CapString, Vec as CapVec}, replace_linear};
 use blaze_tier::record::{
-    Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode,
+    Declare, DeclaredKind, Declares, Emitted, RecordBytes, RecordView, Reloc, RelocKind, declare, encoded,
     read as read_record, seal,
 };
 
@@ -130,9 +130,7 @@ fn make_delta_fn(
     r.code.extend_from_slice(&RET.to_le_bytes());
     r.unwind_frame = Some(frame);
     declare(&mut r, &TestDeclares).unwrap();
-    let mut out = Vec::new_in(alloc);
-    encode(&seal(r).unwrap(), &mut out);
-    CapVec::from_slice(&out)
+    encoded(&seal(r).unwrap(), alloc).into_vec()
 }
 
 #[cfg(feature = "native")]
@@ -249,7 +247,7 @@ fn push_outside(r: &mut Emitted<'_>, name: &str, weak: bool) -> u32 {
 }
 
 /// A sealed, encoded `bzcode10` record of `code` with GOT sites `(at, target)` and calls of C names.
-fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> AVec<'static, u8> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> RecordBytes<'static> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut r = Emitted::new_in(alloc);
     for &inst in code {
@@ -267,13 +265,11 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> AVec<'
         r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
     }
     declare(&mut r, &TestDeclares).unwrap();
-    let mut out = Vec::new_in(alloc);
-    encode(&seal(r).unwrap(), &mut out);
-    out
+    encoded(&seal(r).unwrap(), alloc)
 }
 
 /// `main`: calls `second`, then `exit` with what it returned. `second`: returns 42.
-pub(super) fn tiny() -> (AVec<'static, u8>, AVec<'static, u8>) {
+pub(super) fn tiny() -> (RecordBytes<'static>, RecordBytes<'static>) {
     let main = rec(
         &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
         &[(8, func("second"))],
@@ -557,9 +553,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
             }
             r.words.push(blaze_code::record::Word { at: 0, target: 2, addend: 5 });
             declare(&mut r, &TestDeclares).unwrap();
-            let mut out = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut out);
-            out
+            encoded(&seal(r).unwrap(), alloc)
         };
         let ender_bytes = rec(&[RET], &[], &[]);
         let shared_bytes = 99u64.to_le_bytes();
@@ -1380,14 +1374,18 @@ fn macho_emits_local_n_sect_function_symbols() {
         };
         let indirect_off = usize::try_from(dysym[12]).unwrap();
         let indirect_n = usize::try_from(dysym[13]).unwrap();
-        let mut indirect = Vec::with_capacity_in(indirect_n, blaze_own::testing::heap().alloc());
-        for k in 0..indirect_n {
-            indirect.push(u32_at(indirect_off + 4 * k));
-        }
-        let mut entries = Vec::with_capacity_in(nsyms, blaze_own::testing::heap().alloc());
-        for i in 0..nsyms {
-            entries.push(nlist(i));
-        }
+        let alloc = blaze_own::testing::heap().alloc();
+        let (indirect, entries) = with alloc = alloc {
+            let mut indirect = LinearGuard::new(CapVec::with_capacity(indirect_n), move |v| v.drop_with(alloc));
+            for k in 0..indirect_n {
+                indirect.push(u32_at(indirect_off + 4 * k));
+            }
+            let mut entries = LinearGuard::new(CapVec::with_capacity(nsyms), move |v| v.drop_with(alloc));
+            for i in 0..nsyms {
+                entries.push(nlist(i));
+            }
+            (indirect, entries)
+        };
         (symoff, nsyms, stroff, strsize, dysym, entries, indirect)
     };
 
@@ -1481,7 +1479,7 @@ fn macho_emits_local_n_sect_function_symbols() {
 fn extern_weak_elf_macho_and_strong_overrides_weak() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
-        let make_load_rec = |strong: &[&str], weak: &[&str]| -> AVec<'static, u8> {
+        let make_load_rec = |strong: &[&str], weak: &[&str]| -> RecordBytes<'static> {
             let mut r = Emitted::new_in(alloc);
             let mut at = 0u32;
             for &name in strong {
@@ -1504,10 +1502,8 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
             }
             r.code.extend_from_slice(&RET.to_le_bytes());
             declare(&mut r, &TestDeclares).unwrap();
-            let mut out = Vec::new_in(alloc);
             let Ok(sealed) = seal(r) else { panic!("record must seal") };
-            encode(&sealed, &mut out);
-            out
+            encoded(&sealed, alloc)
         };
 
         // Case 1: fn A references `weak_only` (weak) + `shared` (weak);
@@ -1749,9 +1745,7 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
                 r.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::GotPageOff12, target: strong_idx, addend: 0 });
             }
             declare(&mut r, &TestDeclares).unwrap();
-            let mut out = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut out);
-            out
+            encoded(&seal(r).unwrap(), alloc)
         };
 
         let only_weak_used = make_rec(false);
@@ -2003,10 +1997,8 @@ fn make_synthetic_export_records(
         r.code.extend_from_slice(&LDP.to_le_bytes());
         r.code.extend_from_slice(&RET.to_le_bytes());
         declare(&mut r, &TestDeclares).unwrap();
-        let mut encoded = Vec::new_in(alloc);
         let sealed = seal(r).expect("synthetic record seals");
-        encode(&sealed, &mut encoded);
-        records.push((syms[i], CapVec::from_slice(encoded.as_slice())));
+        records.push((syms[i], encoded(&sealed, alloc).into_vec()));
         name.clear();
         write!(&mut name, "bench::m{}::fn_{i}", i % 32).unwrap();
         names.push((syms[i], CapString::from_str(name.as_str())));
@@ -2322,9 +2314,7 @@ fn make_synthetic_x86_64_records(
         r.code.extend_from_slice(&[0x5D, 0xC3]); // pop rbp; ret
         declare(&mut r, &TestDeclares).unwrap();
         let sealed = blaze_tier::record::seal_x86_64(r).expect("synthetic x86-64 record seals");
-        let mut encoded = Vec::new_in(alloc);
-        encode(&sealed, &mut encoded);
-        records.push((syms[i], CapVec::from_slice(encoded.as_slice())));
+        records.push((syms[i], encoded(&sealed, alloc).into_vec()));
         scratch.clear();
         write!(&mut scratch, "x64::m{}::fn_{i}", i % 32).unwrap();
         names.push((syms[i], CapString::from_str(scratch.as_str())));
@@ -2337,8 +2327,9 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
     let alloc = blaze_own::testing::heap().alloc();
     let mut baseline = None;
     for (workers, shuffled) in [(1, false), (4, false), (8, false), (1, true), (4, true), (8, true)] {
-        let mut functions = AVec::new_in(alloc);
-        functions.extend_from_slice(program.functions);
+        let mut functions = with alloc = alloc {
+            LinearGuard::new(CapVec::from_slice(program.functions), move |v| v.drop_with(alloc))
+        };
         if shuffled {
             functions.reverse();
             let shift = functions.len() / 3;
@@ -2346,17 +2337,14 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
         }
         let input = RecordsProgramIn { functions: &functions, ..*program };
         let runner = ThreadExportRunner::new_forced(workers);
-        let mut sink_bytes = CapVec::new();
+        let mut image = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let (exported, times, slots) = crate::export_records_par_into_sink_with_slots(
             &input, &[], platform, crate::IncrementalLayoutConfig::PADDED,
-            &mut crate::VecImageSink::new(&mut sink_bytes, alloc), alloc, &runner,
+            &mut crate::VecImageSink::new(&mut image, alloc), alloc, &runner,
         ).expect("vector sink").expect("padded export");
-        let mut image = AVec::new_in(alloc);
-        image.extend_from_slice(sink_bytes.as_slice());
-        with alloc = alloc { sink_bytes.free(); }
         let slots = slots.expect("padded slot table");
         let encoded = slots.encode(alloc).expect("encode BLZSLT01");
-        let mut slice_bytes = CapVec::new();
+        let mut slice_bytes = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let (slice_exported, slice_times, slice_slots) = crate::export_records_par_into_slices_with_slots(
             &input, &[], platform, crate::IncrementalLayoutConfig::PADDED,
             &mut crate::MemSliceSink::new(&mut slice_bytes, alloc), alloc, &runner,
@@ -2366,7 +2354,7 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
         assert_eq!(slice_exported, exported);
         assert_eq!(slice_bytes.as_slice(), image.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
         assert_eq!(slice_encoded, encoded, "{platform:?}, {workers} workers, shuffled={shuffled}");
-        with alloc = alloc { slice_bytes.free(); }
+        drop(slice_bytes);
         assert_eq!(&encoded[..8], b"BLZSLT01");
         assert_eq!(&encoded[8..12], &5u32.to_le_bytes());
         assert!(times.aot_parallel_mmap_atoms > 0);
@@ -2378,11 +2366,12 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
             Platform::LinuxX86_64 => { check::elf_x86_64(&image).unwrap(); }
             Platform::WindowsX86_64 | Platform::WindowsArm64 => { crate::pe::verify_pe32plus(&image).unwrap(); }
         }
-        if let Some((base_image, base_slots)) = &baseline {
-            assert_eq!(&image, base_image, "{platform:?}, {workers} workers, shuffled={shuffled}");
-            assert_eq!(&encoded, base_slots, "{platform:?}, {workers} workers, shuffled={shuffled}");
-        } else {
-            baseline = Some((image, encoded));
+        match &baseline {
+            None => baseline = Some((image, encoded)),
+            Some((base_image, base_slots)) => {
+                assert_eq!(image.as_slice(), base_image.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
+                assert_eq!(&encoded, base_slots, "{platform:?}, {workers} workers, shuffled={shuffled}");
+            }
         }
     }
 }
@@ -2397,11 +2386,11 @@ fn padded_sink_and_slots_are_deterministic_across_workers_and_input_orders() {
             } else {
                 make_synthetic_export_records(128, 16)
             };
-            let mut functions = AVec::new_in(alloc);
+            let mut functions = LinearGuard::new(CapVec::with_capacity(records.len()), move |v| v.drop_with(alloc));
             for (symbol, bytes) in records.iter() {
                 functions.push(RecordFunction { symbol: *symbol, record: read_v2(bytes), tier: Tier::Optimized });
             }
-            let mut symbol_names = AVec::new_in(alloc);
+            let mut symbol_names = LinearGuard::new(CapVec::with_capacity(names.len()), move |v| v.drop_with(alloc));
             for (symbol, name) in names.iter() {
                 symbol_names.push((*symbol, name.as_str()));
             }
@@ -3357,14 +3346,18 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     ));
 
     // 2. Bad magic -> BadMagic.
-    let mut bad_magic = Vec::with_capacity_in(encoded.len(), alloc);
-    bad_magic.extend_from_slice(encoded.as_slice());
+    let append = |bytes: &[u8], tail: &[u8]| with alloc = alloc {
+        let mut buf = LinearGuard::new(CapVec::with_capacity(bytes.len() + tail.len()), move |v| v.drop_with(alloc));
+        buf.extend_from_slice(bytes);
+        buf.extend_from_slice(tail);
+        buf
+    };
+    let mut bad_magic = append(&encoded, &[]);
     bad_magic[0] = b'X';
     assert_eq!(SlotTable::decode(bad_magic.as_slice(), alloc), Err(SlotTableCodecError::BadMagic));
 
     // 3. Single flipped payload byte -> ChecksumMismatch.
-    let mut flipped = Vec::with_capacity_in(encoded.len(), alloc);
-    flipped.extend_from_slice(encoded.as_slice());
+    let mut flipped = append(&encoded, &[]);
     flipped[20] ^= 0x01;
     assert_eq!(SlotTable::decode(flipped.as_slice(), alloc), Err(SlotTableCodecError::ChecksumMismatch));
 
@@ -3373,26 +3366,19 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     assert!(SlotTable::decode(truncated_mid, alloc).is_err());
 
     // 5. Trailing byte appended without checksum update -> ChecksumMismatch.
-    let mut trailing_raw = Vec::with_capacity_in(encoded.len() + 1, alloc);
-    trailing_raw.extend_from_slice(encoded.as_slice());
-    trailing_raw.push(0xAA);
+    let trailing_raw = append(&encoded, &[0xAA]);
     assert_eq!(SlotTable::decode(trailing_raw.as_slice(), alloc), Err(SlotTableCodecError::ChecksumMismatch));
 
     // Helper to resign a mutated BLZSLT01 payload so structural checks (version, flags, trailing) are tested.
-    let resign = |payload: &[u8]| -> AVec<'static, u8> {
-        let mut buf = Vec::with_capacity_in(payload.len() + 32, alloc);
-        buf.extend_from_slice(payload);
+    let resign = |payload: &[u8]| {
         let sum = blaze_ids::Hasher::new("blaze-export slot table blzslt01").update(payload).finish().0;
-        buf.extend_from_slice(&sum);
-        buf
+        append(payload, &sum)
     };
 
     let base_payload = &encoded[..encoded.len() - 32];
 
     // 6. Trailing bytes with valid checksum -> TrailingBytes.
-    let mut payload_extra = Vec::with_capacity_in(base_payload.len() + 4, alloc);
-    payload_extra.extend_from_slice(base_payload);
-    payload_extra.extend_from_slice(&[1, 2, 3, 4]);
+    let payload_extra = append(base_payload, &[1, 2, 3, 4]);
     let resigned_extra = resign(payload_extra.as_slice());
     assert_eq!(
         SlotTable::decode(resigned_extra.as_slice(), alloc),
@@ -3400,8 +3386,7 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     );
 
     // 7. Unsupported version -> UnsupportedVersion.
-    let mut payload_ver = Vec::with_capacity_in(base_payload.len(), alloc);
-    payload_ver.extend_from_slice(base_payload);
+    let mut payload_ver = append(base_payload, &[]);
     payload_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
     let resigned_ver = resign(payload_ver.as_slice());
     assert_eq!(
@@ -3410,8 +3395,7 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     );
 
     // 8. Unknown header flag bits -> InvalidFlags.
-    let mut payload_flags = Vec::with_capacity_in(base_payload.len(), alloc);
-    payload_flags.extend_from_slice(base_payload);
+    let mut payload_flags = append(base_payload, &[]);
     payload_flags[12..16].copy_from_slice(&0x80u32.to_le_bytes());
     let resigned_flags = resign(payload_flags.as_slice());
     assert_eq!(
@@ -3420,9 +3404,7 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
     );
 
     // 9. Truncated table bytes with valid checksum -> Truncated.
-    let mut payload_short = Vec::with_capacity_in(base_payload.len(), alloc);
-    payload_short.extend_from_slice(&base_payload[..base_payload.len() - 8]);
-    let resigned_short = resign(payload_short.as_slice());
+    let resigned_short = resign(&base_payload[..base_payload.len() - 8]);
     assert!(matches!(
         SlotTable::decode(resigned_short.as_slice(), alloc),
         Err(SlotTableCodecError::Truncated { .. })
@@ -4568,9 +4550,7 @@ fn cdsort_beats_single_edge_c3_and_enforces_chain_len_bound() {
             r.code.extend_from_slice(&RET.to_le_bytes());
             assert_eq!(r.code.len(), target_bytes, "synthetic function byte size must equal target_bytes");
             declare(&mut r, &TestDeclares).unwrap();
-            let mut out = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut out);
-            CapVec::from_slice(&out)
+            encoded(&seal(r).unwrap(), alloc).into_vec()
         };
 
         // Pre-upgrade naive single-edge C³ reference baseline: sorts individual directed edges by
@@ -4926,9 +4906,7 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
             r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
             r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
             declare(&mut r, &TestDeclares).unwrap();
-            let mut out = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut out);
-            out
+            encoded(&seal(r).unwrap(), alloc)
         };
 
         // 2. `spacer`: 132 MiB of `NOP`s ending in `RET`, forcing `> 128 MiB` separation.
@@ -4945,9 +4923,7 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
             }
             let ret_at = SPACER_BYTES - 4;
             r.code[ret_at..SPACER_BYTES].copy_from_slice(&RET.to_le_bytes());
-            let mut out = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut out);
-            out
+            encoded(&seal(r).unwrap(), alloc)
         };
 
         // 3. `far_callee`: `b caller` at +4 (backward `> 128 MiB` branch).
@@ -4959,9 +4935,7 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
             let target_idx = r.target(func("caller"));
             r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::Branch26, target: target_idx, addend: 0 });
             declare(&mut r, &TestDeclares).unwrap();
-            let mut out = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut out);
-            out
+            encoded(&seal(r).unwrap(), alloc)
         };
 
         let members = [
@@ -5103,9 +5077,8 @@ fn run_exported_binary(tag: &str, bin_bytes: &[u8], args: &[&str], verify_static
     }
     if verify_static_pie_readelf {
         // Cross-check with system `readelf -l -d` when installed on PATH.
-        if let Ok(readelf) = std::process::Command::new("readelf").args(["-l", "-d"]).arg(&path).output()
-            && readelf.status.success()
-        {
+        let output = std::process::Command::new("readelf").args(["-l", "-d"]).arg(&path).output();
+        if let Some(readelf) = output.ok().filter(|result| result.status.success()) {
             let text = core::str::from_utf8(&readelf.stdout).unwrap_or("");
             assert!(!text.contains("INTERP"), "readelf -l must report ZERO PT_INTERP:\n{text}");
             assert!(!text.contains("(NEEDED)"), "readelf -d must report ZERO DT_NEEDED:\n{text}");
@@ -5318,7 +5291,7 @@ fn elf_static_pie_aarch64_zero_relocs_rust_main_live() {
 #[test]
 fn elf_static_pie_x86_64_structural_and_encoding_verified() {
     let alloc = blaze_own::testing::heap().alloc();
-    let make_x64_rec = |code: &[u8], relocs: &[(u32, RelocKind, Target, i64)]| -> AVec<'static, u8> {
+    let make_x64_rec = |code: &[u8], relocs: &[(u32, RelocKind, Target, i64)]| -> RecordBytes<'static> {
         let mut r = Emitted::new_in(alloc);
         r.code.extend_from_slice(code);
         for &(at, kind, target, addend) in relocs {
@@ -5333,9 +5306,7 @@ fn elf_static_pie_x86_64_structural_and_encoding_verified() {
             Ok(s) => s,
             Err(err) => panic!("seal x64 test record: {err}"),
         };
-        let mut out = Vec::new_in(alloc);
-        encode(&sealed, &mut out);
-        out
+        encoded(&sealed, alloc)
     };
 
     let data_val_target = Target { space: Space::Static, symbol: sym("X64_DATA_VAL") };
@@ -5459,9 +5430,7 @@ fn elf_static_pie_refusals_and_checker_controls() {
             Ok(s) => s,
             Err(err) => panic!("seal x64 exit caller: {err}"),
         };
-        let mut buf = Vec::new_in(alloc);
-        encode(&sealed, &mut buf);
-        buf
+        encoded(&sealed, alloc)
     };
     let x64_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&x64_main), tier: Tier::Fast }];
     let x64_prog = program(&x64_fs, &[], None);

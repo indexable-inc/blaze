@@ -498,8 +498,10 @@ fn slot_tag_history(view: View<'_>, alloc: Alloc<'_>) -> Vec<SlotTagHistory> {
                 history.last_write = Some((block, inst));
             }
             view.each_value(inst, |v| {
-                if address != Some(Value(v)) && let Some(slot) = direct_slot(view, Value(v)) {
-                    slots[slot as usize].escapes = true;
+                if address != Some(Value(v)) {
+                    if let Some(slot) = direct_slot(view, Value(v)) {
+                        slots[slot as usize].escapes = true;
+                    }
                 }
             });
         }
@@ -1098,11 +1100,11 @@ impl ColoredBranchLayer {
             }
             *fuel -= cost;
             for &fact in facts {
-                if let ColoredFact::SlotTagConst { slot, offset, const_val, width: fact_width } = fact
-                    && slot == tag.slot && offset == tag.offset && fact_width == width
-                {
-                    result = Some(const_val);
-                    return true;
+                if let ColoredFact::SlotTagConst { slot, offset, const_val, width: fact_width } = fact {
+                    if slot == tag.slot && offset == tag.offset && fact_width == width {
+                        result = Some(const_val);
+                        return true;
+                    }
                 }
             }
             false
@@ -3478,11 +3480,11 @@ fn build_and_extract_block_dp<'a>(
 
     Ok(Some(BlockDpPlan {
         block_start_inst: range.start,
-        inst_to_class: LinearGuard::dismiss(inst_to_class),
-        classes: LinearGuard::dismiss(classes),
-        in_dp_component: LinearGuard::dismiss(in_dp_component),
-        selected: LinearGuard::dismiss(selected),
-        chosen_alt: LinearGuard::dismiss(chosen_alt),
+        inst_to_class: inst_to_class.into_inner(),
+        classes: classes.into_inner(),
+        in_dp_component: in_dp_component.into_inner(),
+        selected: selected.into_inner(),
+        chosen_alt: chosen_alt.into_inner(),
     }))
 }
 
@@ -3762,14 +3764,14 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 // Constant folding & tag-phi load promotion run before pattern rewrites.
                 match op {
                     Op::Load if slot_fuel != 0 => {
-                        if let Some(tag) = slot_tag_load(view, inst, slots.as_slice())
-                            && let Some(value) = colored.slot_const_in_color::<P>(
+                        if let Some(tag) = slot_tag_load(view, inst, slots.as_slice()) {
+                            if let Some(value) = colored.slot_const_in_color::<P>(
                                 cfg, b_u32, tag, width, &mut slot_fuel,
-                            )
-                        {
-                            chosen = RewritePlan::ConstInt(value);
-                            used_color = true;
-                            stats.tagphi_promoted += 1;
+                            ) {
+                                chosen = RewritePlan::ConstInt(value);
+                                used_color = true;
+                                stats.tagphi_promoted += 1;
+                            }
                         }
                     }
                     Op::Add
@@ -4021,12 +4023,14 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                     Op::PtrAdd if !loop_params.is_empty() => {
                         let ptr = o.value();
                         let step = o.value();
-                        if loop_params.contains(&ptr.index())
-                            && let Some((bits, width)) = const_int(&view, step.index())
-                            && let Ok(delta) = i32::try_from(sign_extend(bits, width))
-                            && delta != 0
-                        {
-                            bumps[ptr.index() - loop_params.start] = Some((Value(inst as u32), delta));
+                        if loop_params.contains(&ptr.index()) {
+                            if let Some((bits, width)) = const_int(&view, step.index()) {
+                                if let Ok(delta) = i32::try_from(sign_extend(bits, width)) {
+                                    if delta != 0 {
+                                        bumps[ptr.index() - loop_params.start] = Some((Value(inst as u32), delta));
+                                    }
+                                }
+                            }
                         }
                     }
                     Op::Load | Op::Store if !loop_params.is_empty() => {
@@ -4035,11 +4039,12 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                         }
                         let ptr = o.value();
                         let offset = o.offset();
-                        if loop_params.contains(&ptr.index())
-                            && let Some((base, delta)) = bumps[ptr.index() - loop_params.start]
-                            && let Some(offset) = offset.checked_sub(delta)
-                        {
-                            chosen = RewritePlan::RebasedMem { base, offset };
+                        if loop_params.contains(&ptr.index()) {
+                            if let Some((base, delta)) = bumps[ptr.index() - loop_params.start] {
+                                if let Some(offset) = offset.checked_sub(delta) {
+                                    chosen = RewritePlan::RebasedMem { base, offset };
+                                }
+                            }
                         }
                     }
                     Op::Memcmp if cpu && slicecmp_count < 8 => {

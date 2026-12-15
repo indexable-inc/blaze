@@ -40,6 +40,8 @@
 use blaze_id::{ContentId, ItemKey};
 use blaze_ids::{Domain, Hasher};
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use crate::guarded::{GuardedVec, guard};
 
 use crate::expansion_origins::{OriginsError, OriginsView};
 use crate::resolve::CrateNames;
@@ -74,11 +76,28 @@ fn zigzag_dec(v: u32) -> u32 {
     (v >> 1) ^ (0u32.wrapping_sub(v & 1))
 }
 
+// Match blaze_leb128's one-byte and wide-store paths for the capability buffer.
+#[inline]
+fn append_delta(out: &mut Vec<u8>, value: u32) using alloc: Alloc<'_> {
+    if value < 128 {
+        out.push(value as u8);
+        return;
+    }
+    let (bytes, len) = blaze_leb128::encode_u64(u64::from(value));
+    let start = out.len();
+    if out.capacity() - start >= 8 {
+        out.extend_from_slice(&bytes[..8]);
+        out.truncate(start + len);
+    } else {
+        out.extend_from_slice(&bytes[..len]);
+    }
+}
+
 /// Losslessly transforms an `OriginColumn` (`[head | marks | 20 B rows]`) into `[head | marks |
 /// 5 transposed delta+zigzag+varint streams]` (`d_start`, `len`, `tag`, `d_value`, `d_mark`) so
 /// monotonic token positions and constant mark runs crush 10–15× under zstd. Returns `false` if
 /// `column` is empty or does not have standard `OriginColumn` geometry (falls back to `FLAG_ZSTD`).
-fn try_encode_col_delta(column: &[u8], out: &mut AVec<'_, u8>) -> bool {
+fn try_encode_col_delta(column: &[u8], out: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
     if column.len() < COL_HEAD {
         return false;
     }
@@ -111,14 +130,14 @@ fn try_encode_col_delta(column: &[u8], out: &mut AVec<'_, u8>) -> bool {
     for chunk in rows.chunks_exact(COL_ROW) {
         let start = u32_at(chunk, 0);
         let end = u32_at(chunk, 4);
-        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(start.wrapping_sub(prev_end))));
+        append_delta(out, zigzag_enc(start.wrapping_sub(prev_end)));
         prev_end = end;
     }
     // Stream 2: len = end - start (zigzag varint).
     for chunk in rows.chunks_exact(COL_ROW) {
         let start = u32_at(chunk, 0);
         let end = u32_at(chunk, 4);
-        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(end.wrapping_sub(start))));
+        append_delta(out, zigzag_enc(end.wrapping_sub(start)));
     }
     // Stream 3: tag (1 byte per token).
     for chunk in rows.chunks_exact(COL_ROW) {
@@ -128,14 +147,14 @@ fn try_encode_col_delta(column: &[u8], out: &mut AVec<'_, u8>) -> bool {
     let mut prev_val = 0u32;
     for chunk in rows.chunks_exact(COL_ROW) {
         let val = u32_at(chunk, 12);
-        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(val.wrapping_sub(prev_val))));
+        append_delta(out, zigzag_enc(val.wrapping_sub(prev_val)));
         prev_val = val;
     }
     // Stream 5: d_mark = mark - prev_mark (zigzag varint).
     let mut prev_mark = blaze_expand::origin_column::NO_MARK;
     for chunk in rows.chunks_exact(COL_ROW) {
         let mark = u32_at(chunk, 16);
-        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(mark.wrapping_sub(prev_mark))));
+        append_delta(out, zigzag_enc(mark.wrapping_sub(prev_mark)));
         prev_mark = mark;
     }
     true
@@ -326,15 +345,41 @@ pub struct ExpansionRecord<'s> {
     pub column: &'s [u8],
 }
 
+// Stored records leave through Split. Scratch records never leave the allocator scope.
+trait RecordBuffer: core::ops::Deref<Target = [u8]> {
+    fn append_parts(&mut self, size: usize, parts: &[&[u8]]) using alloc: Alloc<'_>;
+}
+
+impl RecordBuffer for Vec<u8> {
+    #[inline]
+    fn append_parts(&mut self, size: usize, parts: &[&[u8]]) using alloc: Alloc<'_> {
+        self.reserve(size);
+        for part in parts {
+            self.extend_from_slice(part);
+        }
+    }
+}
+
+impl RecordBuffer for AVec<'_, u8> {
+    #[inline]
+    fn append_parts(&mut self, size: usize, parts: &[&[u8]]) using alloc: Alloc<'_> {
+        self.reserve(size);
+        for part in parts {
+            self.extend_from_slice(part);
+        }
+    }
+}
+
 impl<'s> ExpansionRecord<'s> {
     /// Writes the raw (uncompressed, `FLAG_RAW`) record of `text` with `column` to `out`.
-    pub fn write_raw(text: &str, column: &[u8], out: &mut AVec<'_, u8>) -> Result<(), ExpansionRecordsError> {
+    pub fn write_raw(text: &str, column: &[u8], out: &mut Vec<u8>) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
+        Self::write_raw_to(text, column, out)
+    }
+
+    fn write_raw_to(text: &str, column: &[u8], out: &mut impl RecordBuffer) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let head = head_with_flags(text, column, FLAG_RAW)?;
-        out.reserve(RECORD_HEAD + pad4(text.len()) + column.len());
-        out.extend_from_slice(&head);
-        out.extend_from_slice(text.as_bytes());
-        out.extend_from_slice(&ZEROS[..pad4(text.len()) - text.len()]);
-        out.extend_from_slice(column);
+        let padded = pad4(text.len());
+        out.append_parts(RECORD_HEAD + padded + column.len(), &[&head, text.as_bytes(), &ZEROS[..padded - text.len()], column]);
         Ok(())
     }
 
@@ -344,10 +389,10 @@ impl<'s> ExpansionRecord<'s> {
         text: &str,
         column: &[u8],
         encoder: &mut blaze_zstd::ZstdEncoder<Alloc<'a>>,
-        raw_buf: &mut AVec<'a, u8>,
+        raw_buf: &mut Vec<u8>,
         comp_buf: &mut AVec<'a, u8>,
-        out: &mut AVec<'a, u8>,
-    ) -> Result<(), ExpansionRecordsError> {
+        out: &mut impl RecordBuffer,
+    ) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let pad = pad4(text.len()) - text.len();
         let raw_len = text.len() + pad + column.len();
         if raw_len >= COMPRESS_MIN {
@@ -368,23 +413,19 @@ impl<'s> ExpansionRecord<'s> {
             if comp_buf.len() < raw_len {
                 let flag = if col_transformed { FLAG_ZSTD_COL } else { FLAG_ZSTD };
                 let head = head_with_flags(text, column, flag)?;
-                out.reserve(RECORD_HEAD + comp_buf.len());
-                out.extend_from_slice(&head);
-                out.extend_from_slice(comp_buf.as_slice());
+                out.append_parts(RECORD_HEAD + comp_buf.len(), &[&head, comp_buf.as_slice()]);
                 return Ok(());
             }
-            return Self::write_raw(text, column, out);
         }
-        Self::write_raw(text, column, out)
+        Self::write_raw_to(text, column, out)
     }
 
     /// The record of `text` with `column`, appended to `out` (zstd-compressed when smaller).
-    pub fn write<'a>(text: &str, column: &[u8], out: &mut AVec<'a, u8>) -> Result<(), ExpansionRecordsError> {
-        let alloc = *out.allocator();
+    pub fn write(text: &str, column: &[u8], out: &mut Vec<u8>) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let mut encoder = blaze_zstd::ZstdEncoder::try_new_in(alloc).map_err(ExpansionRecordsError::Zstd)?;
-        let mut raw_buf = AVec::new_in(alloc);
+        let mut raw_buf = guard(Vec::new(), alloc);
         let mut comp_buf = AVec::new_in(alloc);
-        Self::write_with_encoder(text, column, &mut encoder, &mut raw_buf, &mut comp_buf, out)
+        Self::write_with_encoder(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, out)
     }
 
     /// Opens an expansion record from `bytes`: zero-copy when stored raw (`FLAG_RAW`), or
@@ -487,9 +528,9 @@ struct Call<'n> {
 /// a pure `Sync` slice of `(text, column)` pairs so callers may fan out zstd+BLAKE3 compression
 /// across worker threads without touching `CrateNames` or any non-`Sync` allocator.
 pub struct Prepared<'n, 'a> {
-    calls: AVec<'a, Call<'n>>,
-    unique: AVec<'a, (&'n str, &'n [u8])>,
-    call_to_unique: AVec<'a, u32>,
+    calls: GuardedVec<'a, Call<'n>>,
+    unique: GuardedVec<'a, (&'n str, &'n [u8])>,
+    call_to_unique: GuardedVec<'a, u32>,
 }
 
 impl<'n, 'a> Prepared<'n, 'a> {
@@ -508,7 +549,7 @@ impl<'n, 'a> Prepared<'n, 'a> {
         // Deterministic record-key order (sorted by stored ContentId, rule 25).
         let mut order: AVec<'a, usize> = AVec::from_iter_in(0..n_rec, alloc);
         order.sort_unstable_by_key(|&u| stored_keys.get(u).copied().unwrap_or_default());
-        let mut rank: AVec<'_, u32> = AVec::new_in(alloc);
+        let mut rank: GuardedVec<'_, u32> = GuardedVec::new_in(alloc);
         rank.resize(n_rec, 0);
         for (sorted_idx, &u) in order.iter().enumerate() {
             if let Some(slot) = rank.get_mut(u) {
@@ -550,15 +591,14 @@ impl<'n, 'a> Prepared<'n, 'a> {
 
 /// Compresses one `(text, column)` pair into `out` using a caller-reused `ZstdEncoder` and
 /// returns its [`record_key`]. Safe to run concurrently across chunks of [`Prepared::unique`].
-pub fn compress_one<'a>(
+fn compress_one<'a>(
     text: &str,
     column: &[u8],
     encoder: &mut blaze_zstd::ZstdEncoder<Alloc<'a>>,
-    raw_buf: &mut AVec<'a, u8>,
+    raw_buf: &mut Vec<u8>,
     comp_buf: &mut AVec<'a, u8>,
-    out: &mut AVec<'a, u8>,
-) -> Result<ContentId, ExpansionRecordsError> {
-    out.clear();
+    out: &mut impl RecordBuffer,
+) -> Result<ContentId, ExpansionRecordsError> using alloc: Alloc<'_> {
     ExpansionRecord::write_with_encoder(text, column, encoder, raw_buf, comp_buf, out)?;
     Ok(record_key(out))
 }
@@ -571,14 +611,17 @@ pub fn compress_chunk<A: core::alloc::Allocator + Copy>(
     out_alloc: A,
 ) -> Result<blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A>, ExpansionRecordsError> {
     let mut encoder = blaze_zstd::ZstdEncoder::try_new_in(scratch).map_err(ExpansionRecordsError::Zstd)?;
-    let mut raw_buf: AVec<'_, u8> = AVec::new_in(scratch);
+    let mut raw_buf = guard(Vec::new(), scratch);
     let mut comp_buf: AVec<'_, u8> = AVec::new_in(scratch);
-    let mut tmp_out: AVec<'_, u8> = AVec::new_in(scratch);
+    let mut tmp_out = guard(Vec::new(), scratch);
     let mut out = blaze_own::Vec::with_capacity_in(chunk.len(), out_alloc);
     for &(text, column) in chunk {
-        let key = compress_one(text, column, &mut encoder, &mut raw_buf, &mut comp_buf, &mut tmp_out)?;
-        let mut owned = blaze_own::Vec::with_capacity_in(tmp_out.len(), out_alloc);
-        owned.extend_from_slice(&tmp_out);
+        tmp_out.0.clear();
+        let key = with alloc = scratch {
+            compress_one(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, &mut tmp_out.0)
+        }?;
+        let mut owned = blaze_own::Vec::with_capacity_in(tmp_out.0.len(), out_alloc);
+        owned.extend_from_slice(&tmp_out.0);
         out.push((key, owned));
     }
     Ok(out)
@@ -592,7 +635,7 @@ pub(crate) fn stored_parts<'s>(call: ItemKey, origins: Result<&'s [u8], OriginsE
 /// Collects and deduplicates `names`' expansions on canonical uncompressed content before
 /// compression so callers can compress [`Prepared::unique`] sequentially or in parallel.
 pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Prepared<'n, 'a>, ExpansionRecordsError> {
-    let mut calls: AVec<'a, Call<'n>> = AVec::new_in(alloc);
+    let mut calls: GuardedVec<'a, Call<'n>> = GuardedVec::new_in(alloc);
     for (call, expansion) in names.expansions.iter() {
         let Some(made) = expansion.made else { continue };
         let (call_part, column) = stored_parts(*call, made.origins)?;
@@ -603,20 +646,18 @@ pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Pr
     calls.sort_unstable_by_key(|c| c.call);
     let _ = fits(calls.len(), "a crate's macro calls")?;
 
-    let mut by_key: AVec<'_, (ContentId, usize)> = AVec::with_capacity_in(calls.len(), alloc);
+    let mut by_key: GuardedVec<'_, (ContentId, usize)> = GuardedVec::with_capacity_in(calls.len(), alloc);
     by_key.extend(calls.iter().enumerate().map(|(i, c)| (c.key, i)));
     by_key.sort_unstable();
 
-    let mut unique: AVec<'a, (&'n str, &'n [u8])> = AVec::new_in(alloc);
-    let mut call_to_unique: AVec<'a, u32> = AVec::new_in(alloc);
+    let mut unique: GuardedVec<'a, (&'n str, &'n [u8])> = GuardedVec::new_in(alloc);
+    let mut call_to_unique: GuardedVec<'a, u32> = GuardedVec::new_in(alloc);
     call_to_unique.resize(calls.len(), 0);
     let mut last: Option<(ContentId, usize, u32)> = None;
     for &(dedup_key, i) in by_key.iter() {
         let Some(ci) = calls.get(i) else { continue };
         if let Some((_, first, uid)) = last.filter(|(held, _, _)| *held == dedup_key) {
-            if let Some(a) = calls.get(first)
-                && (a.text != ci.text || a.column != ci.column)
-            {
+            if let Some(a) = calls.get(first).filter(|a| a.text != ci.text || a.column != ci.column) {
                 return Err(ExpansionRecordsError::TwoValues { key: dedup_key, first: a.call, second: ci.call });
             }
             if let Some(slot) = call_to_unique.get_mut(i) {
@@ -644,14 +685,16 @@ pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Pr
 pub fn write<'a>(names: &CrateNames<'_>, alloc: Alloc<'a>) -> Result<Split<'a>, ExpansionRecordsError> {
     let prepared = prepare(names, alloc)?;
     let n_rec = prepared.unique.len();
-    let mut stored_keys: AVec<'_, ContentId> = AVec::with_capacity_in(n_rec, alloc);
-    let mut raw_records: AVec<'_, AVec<'a, u8>> = AVec::with_capacity_in(n_rec, alloc);
+    let mut stored_keys: GuardedVec<'_, ContentId> = GuardedVec::with_capacity_in(n_rec, alloc);
+    let mut raw_records: GuardedVec<'_, AVec<'a, u8>> = GuardedVec::with_capacity_in(n_rec, alloc);
     let mut encoder = blaze_zstd::ZstdEncoder::try_new_in(alloc).map_err(ExpansionRecordsError::Zstd)?;
-    let mut raw_buf: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut raw_buf = guard(Vec::new(), alloc);
     let mut comp_buf: AVec<'_, u8> = AVec::new_in(alloc);
     for &(text, column) in prepared.unique.iter() {
         let mut bytes = AVec::new_in(alloc);
-        let key = compress_one(text, column, &mut encoder, &mut raw_buf, &mut comp_buf, &mut bytes)?;
+        let key = with alloc = alloc {
+            compress_one(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, &mut bytes)
+        }?;
         stored_keys.push(key);
         raw_records.push(bytes);
     }
@@ -681,7 +724,7 @@ const SHORT_RECORD: usize = blaze_ids::b3::CHUNK_LEN;
 /// bytes, not by its updates), so each key is the one `key_of` gives
 /// (`batched_keys_are_key_of`).
 fn fill_keys(calls: &mut [Call<'_>], alloc: Alloc<'_>) -> Result<(), ExpansionRecordsError> {
-    let mut scratch: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut scratch = guard(Vec::new(), alloc);
     let mut members = [0usize; KEY_BATCH];
     // Where each waiting record ends in `scratch`; the first starts at 0.
     let mut ends = [0usize; KEY_BATCH + 1];
@@ -692,17 +735,17 @@ fn fill_keys(calls: &mut [Call<'_>], alloc: Alloc<'_>) -> Result<(), ExpansionRe
             calls[at].key = key_of(text, column)?;
             continue;
         }
-        ExpansionRecord::write_raw(text, column, &mut scratch)?;
+        with alloc = alloc { ExpansionRecord::write_raw(text, column, &mut scratch.0) }?;
         members[count] = at;
         count += 1;
-        ends[count] = scratch.len();
+        ends[count] = scratch.0.len();
         if count == KEY_BATCH {
-            hash_keys(calls, &members[..count], &ends[..=count], &scratch);
-            scratch.clear();
+            hash_keys(calls, &members[..count], &ends[..=count], &scratch.0);
+            scratch.0.clear();
             count = 0;
         }
     }
-    hash_keys(calls, &members[..count], &ends[..=count], &scratch);
+    hash_keys(calls, &members[..count], &ends[..=count], &scratch.0);
     Ok(())
 }
 
@@ -877,8 +920,6 @@ impl<'s> Directory<'s> {
 
 #[cfg(test)]
 mod tests {
-    use std::{string::String, vec::Vec};
-
     use blaze_sim::{Config, Tape};
 
     use super::*;
@@ -892,18 +933,33 @@ mod tests {
     }
 
     /// Up to 200 drawn texts (ASCII) and columns.
-    fn drawn(tape: &Tape) -> Vec<(String, Vec<u8>)> {
+    fn drawn<'a>(tape: &Tape, alloc: Alloc<'a>) -> GuardedVec<'a, (GuardedVec<'a, u8>, GuardedVec<'a, u8>)> {
         let count = tape.index(if cfg!(miri) { 20 } else { 201 }, "calls");
-        (0..count)
-            .map(|_| {
-                let mut text = std::vec![0u8; length(tape, "text")];
-                tape.fill(&mut text, "text bytes");
-                let text: Vec<u8> = text.iter().map(|b| b'a' + b % 26).collect();
-                let mut column = std::vec![0u8; length(tape, "column") % 600];
-                tape.fill(&mut column, "column bytes");
-                (String::from_utf8(text).expect("ASCII"), column)
-            })
-            .collect()
+        let mut data = GuardedVec::with_capacity_in(count, alloc);
+        for _ in 0..count {
+            let mut text = GuardedVec::new_in(alloc);
+            text.resize(length(tape, "text"), 0u8);
+            tape.fill(&mut text, "text bytes");
+            for b in text.iter_mut() {
+                *b = b'a' + *b % 26;
+            }
+            let mut column = GuardedVec::new_in(alloc);
+            column.resize(length(tape, "column") % 600, 0u8);
+            tape.fill(&mut column, "column bytes");
+            data.push((text, column));
+        }
+        data
+    }
+
+    fn test_calls<'a>(data: &'a [(GuardedVec<'_, u8>, GuardedVec<'_, u8>)], alloc: Alloc<'a>) -> GuardedVec<'a, Call<'a>> {
+        let mut calls = GuardedVec::with_capacity_in(data.len(), alloc);
+        for (at, (bytes, column)) in data.iter().enumerate() {
+            let mut call = [0u8; 32];
+            call[..8].copy_from_slice(&u64::try_from(at).expect("a count fits u64").to_le_bytes());
+            let text = core::str::from_utf8(bytes).expect("ASCII");
+            calls.push(Call { call: ItemKey(ContentId(call)), text, call_part: &[], column, key: ContentId::default() });
+        }
+        calls
     }
 
     /// Every key [`fill_keys`] sets, side by side or alone, is [`key_of`] of the call's text and
@@ -912,26 +968,18 @@ mod tests {
     fn batched_keys_are_key_of() {
         blaze_sim::check(Config::cases(if cfg!(miri) { 4 } else { 128 }), |tape| {
             let alloc = blaze_own::testing::heap().alloc();
-            let datas = drawn(tape);
-            let mut calls: Vec<Call<'_>> = datas
-                .iter()
-                .enumerate()
-                .map(|(at, (text, column))| {
-                    let mut call = [0u8; 32];
-                    call[..8].copy_from_slice(&u64::try_from(at).expect("a count fits u64").to_le_bytes());
-                    Call { call: ItemKey(ContentId(call)), text, call_part: &[], column, key: ContentId::default() }
-                })
-                .collect();
+            let data = drawn(tape, alloc);
+            let mut calls = test_calls(&data, alloc);
             fill_keys(&mut calls, alloc).expect("drawn records fit a u32");
             for (at, call) in calls.iter().enumerate() {
                 let alone = key_of(call.text, call.column).expect("drawn records fit a u32");
-                let mut raw = AVec::new_in(alloc);
-                ExpansionRecord::write_raw(call.text, call.column, &mut raw).expect("drawn records fit a u32");
+                let mut raw = guard(Vec::new(), alloc);
+                with alloc = alloc { ExpansionRecord::write_raw(call.text, call.column, &mut raw.0) }.expect("drawn records fit a u32");
                 assert_eq!(call.key, alone, "call {at}: {} B of text, {} B of column", call.text.len(), call.column.len());
-                assert_eq!(call.key, ContentId::of_domain(&DEDUP, &raw), "call {at}: the raw record's dedup digest");
-                let mut encoded = AVec::new_in(alloc);
-                ExpansionRecord::write(call.text, call.column, &mut encoded).expect("drawn records fit a u32");
-                let reopened = ExpansionRecord::open_in(&encoded, blaze_own::testing::bump()).expect("encoded record round-trips");
+                assert_eq!(call.key, ContentId::of_domain(&DEDUP, &raw.0), "call {at}: the raw record's dedup digest");
+                let mut encoded = guard(Vec::new(), alloc);
+                with alloc = alloc { ExpansionRecord::write(call.text, call.column, &mut encoded.0) }.expect("drawn records fit a u32");
+                let reopened = ExpansionRecord::open_in(&encoded.0, blaze_own::testing::bump()).expect("encoded record round-trips");
                 assert_eq!(reopened.text, call.text, "call {at}: round-trip text");
                 assert_eq!(reopened.column, call.column, "call {at}: round-trip column");
             }
@@ -944,7 +992,7 @@ mod tests {
     /// up to 16 chunks: all three keys equal.
     #[test]
     fn keys_across_chunk_edges_are_key_of() {
-        let mut shapes: Vec<(usize, usize)> = Vec::new();
+        let mut shapes = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         for chunks in [1usize, 2, 3, 4, 8, 16] {
             for delta in -5i64..=5 {
                 for column in [0usize, 1, 3, 70, 600] {
@@ -962,36 +1010,24 @@ mod tests {
         }
         blaze_sim::check(Config::cases(if cfg!(miri) { 2 } else { 16 }), |tape| {
             let alloc = blaze_own::testing::heap().alloc();
-            let mut order = shapes.clone();
-            if cfg!(miri) {
-                order.retain(|&(text, column)| RECORD_HEAD + text + column <= 3 * 1024);
-            }
+            let mut order = GuardedVec::with_capacity_in(shapes.len(), alloc);
+            order.extend(shapes.iter().copied().filter(|&(text, column)| !cfg!(miri) || RECORD_HEAD + text + column <= 3 * 1024));
             tape.shuffle(&mut order, "order");
-            let datas: Vec<(String, Vec<u8>)> = order
-                .iter()
-                .map(|&(text, column)| {
-                    let text: String = (0..text).map(|at| char::from(b'a' + u8::try_from(at % 26).expect("small"))).collect();
-                    let column: Vec<u8> = (0..column).map(|at| u8::try_from(at % 251).expect("small")).collect();
-                    (text, column)
-                })
-                .collect();
-            let mut calls: Vec<Call<'_>> = datas
-                .iter()
-                .enumerate()
-                .map(|(at, (text, column))| {
-                    let mut call = [0u8; 32];
-                    call[..8].copy_from_slice(&u64::try_from(at).expect("a count fits u64").to_le_bytes());
-                    Call { call: ItemKey(ContentId(call)), text, call_part: &[], column, key: ContentId::default() }
-                })
-                .collect();
+            let mut data = GuardedVec::with_capacity_in(order.len(), alloc);
+            for &(text, column) in order.iter() {
+                let bytes = GuardedVec::from_iter_in((0..text).map(|at| b'a' + u8::try_from(at % 26).expect("small")), alloc);
+                let column = GuardedVec::from_iter_in((0..column).map(|at| u8::try_from(at % 251).expect("small")), alloc);
+                data.push((bytes, column));
+            }
+            let mut calls = test_calls(&data, alloc);
             fill_keys(&mut calls, alloc).expect("records fit a u32");
             for call in &calls {
                 let alone = key_of(call.text, call.column).expect("records fit a u32");
-                let mut bytes = AVec::new_in(alloc);
-                ExpansionRecord::write_raw(call.text, call.column, &mut bytes).expect("records fit a u32");
-                let what = std::format!("{} B record, {} B of text, {} B of column", bytes.len(), call.text.len(), call.column.len());
-                assert_eq!(call.key, alone, "{what}: batched against key_of");
-                assert_eq!(alone, ContentId::of_domain(&DEDUP, &bytes), "{what}: key_of against the raw record's one-shot digest");
+                let mut bytes = guard(Vec::new(), alloc);
+                with alloc = alloc { ExpansionRecord::write_raw(call.text, call.column, &mut bytes.0) }.expect("records fit a u32");
+                let sizes = (bytes.0.len(), call.text.len(), call.column.len());
+                assert_eq!(call.key, alone, "record, text, column {sizes:?}: batched against key_of");
+                assert_eq!(alone, ContentId::of_domain(&DEDUP, &bytes.0), "record, text, column {sizes:?}: key_of against the raw record's one-shot digest");
             }
         });
     }

@@ -31,9 +31,12 @@
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::Lock;
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
 use blaze_unit_graph::{StdIs, Text, UnitGraph, UnitId, UnitKind, implicit};
+
+use crate::guarded::{Guarded, guard};
 
 use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_edition, toolchain_kind_name, toolchain_unit_hasher, unit_key};
 
@@ -94,19 +97,19 @@ pub(super) fn add_macro_side<'a>(
     build_scripts: &mut usize,
     refused: &mut AVec<'a, RefusedCrate<'a>>,
     built_for_macro: &mut AVec<'a, usize>,
-    alloc: Alloc<'a>,
-) -> Result<(), UnitsError<'a>> {
+) -> Result<(), UnitsError<'a>> using alloc: Alloc<'a> {
     let units = &graph.units;
-    let mut macros: AVec<'a, usize> = AVec::new_in(alloc);
+    let mut macros = guard(Vec::new(), alloc);
     for (at, u) in units.iter().enumerate() {
         if at_of[at] != usize::MAX && super::macro_crate::is_macro_crate(units, at) && members.iter().any(|m| m.id() == u.package) {
-            macros.push(at);
+            macros.0.push(at);
         }
     }
+    let macros = macros.0.as_slice();
     if macros.is_empty() {
         return Ok(());
     }
-    let Some((side, target_cfg)) = side_toolchain(view, crates, alloc)? else {
+    let Some((side, cfg_base)) = side_toolchain(view, crates)? else {
         for &at in macros.iter() {
             refused.push(RefusedCrate {
                 krate: at_of[at],
@@ -118,38 +121,38 @@ pub(super) fn add_macro_side<'a>(
 
     // The members' proc macros' dependency closure, by a work list; a proc macro reached is
     // kept and not followed.
-    let mut reached: AVec<'a, bool> = AVec::new_in(alloc);
-    reached.resize(units.len(), false);
-    let mut todo: AVec<'a, usize> = AVec::new_in(alloc);
+    let cfg_base = cfg_base.0.as_slice();
+    let mut reached = guard(Vec::from_elem(false, units.len()), alloc);
+    let mut todo = guard(Vec::new(), alloc);
     for &at in macros.iter() {
-        todo.extend(units[at].deps.iter().map(|d| d.unit.index()));
+        todo.0.extend_from_iter(units[at].deps.iter().map(|d| d.unit.index()));
     }
-    while let Some(at) = todo.pop() {
-        if reached[at] {
+    while let Some(at) = todo.0.pop() {
+        if reached.0[at] {
             continue;
         }
-        reached[at] = true;
+        reached.0[at] = true;
         if units[at].kind != UnitKind::ProcMacro {
-            todo.extend(units[at].deps.iter().map(|d| d.unit.index()));
+            todo.0.extend_from_iter(units[at].deps.iter().map(|d| d.unit.index()));
         }
     }
-    let mut side_at: AVec<'a, usize> = AVec::new_in(alloc);
-    side_at.resize(units.len(), usize::MAX);
+    let mut side_at = guard(Vec::from_elem(usize::MAX, units.len()), alloc);
     let mut next = crates.len();
     for (at, u) in units.iter().enumerate() {
-        if reached[at] && matches!(u.kind, UnitKind::Lib | UnitKind::ProcMacro) {
-            side_at[at] = next;
+        if reached.0[at] && matches!(u.kind, UnitKind::Lib | UnitKind::ProcMacro) {
+            side_at.0[at] = next;
             next += 1;
         }
     }
 
+    let side_at = side_at.0.as_slice();
     for (at, u) in units.iter().enumerate() {
         if side_at[at] == usize::MAX {
             continue;
         }
         let name = u.crate_name.as_str();
         let base = numbered("/package/", u.package.0, alloc);
-        let root = joined_root(&base, u.root.as_str(), alloc).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
+        let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
         let implicit = implicit(u.edition, &u.kind);
         let mut deps = AVec::new_in(alloc);
         // A dependency's proc macro stays depless: its records come from the module store.
@@ -172,9 +175,8 @@ pub(super) fn add_macro_side<'a>(
         add_side_externs(&mut deps, side, implicit.std);
         let mut features = AVec::with_capacity_in(u.features.len(), alloc);
         features.extend(u.features.iter().map(|f| f.as_str()));
-        let mut cfg = AVec::with_capacity_in(target_cfg.len() + PROFILE.len() + features.len() + 1, alloc);
-        cfg.extend(target_cfg.iter().copied());
-        cfg.extend(PROFILE.iter().copied());
+        let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
+        cfg.extend_from_slice(cfg_base);
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         if u.kind == UnitKind::ProcMacro {
             cfg.push(("proc_macro", None));
@@ -185,7 +187,7 @@ pub(super) fn add_macro_side<'a>(
         crates.push(UnitCrate {
             name,
             origin: Origin::Unit(UnitId(at as u32)),
-            key: side_key(unit_key(u, lock.package(u.package).source_text.as_str(), alloc)),
+            key: side_key(unit_key(u, lock.package(u.package).source_text.as_str())),
             edition: edition_of(u.edition.syntax),
             implicit,
             root,
@@ -209,11 +211,9 @@ pub(super) fn add_macro_side<'a>(
         let u = &units[at];
         let flag = |name: &str| u.cfg.iter().any(|a| a.name.as_str() == name && a.value.is_none());
         let own = &crates[at_of[at]];
-        // The proc macro's own cfg controls which tokens its expansion contains. Keep the
-        // workspace profile here, so a dev macro evaluates `#[cfg(debug_assertions)]` as cargo does.
-        let mut cfg = AVec::with_capacity_in(target_cfg.len() + PROFILE.len() + own.features.len() + 2, alloc);
-        cfg.extend(target_cfg.iter().copied());
-        cfg.extend(PROFILE.iter().copied());
+        // The shared base already includes the workspace profile for `#[cfg(debug_assertions)]`.
+        let mut cfg = AVec::with_capacity_in(cfg_base.len() + own.features.len() + 2, alloc);
+        cfg.extend_from_slice(cfg_base);
         cfg.extend(own.features.iter().map(|f| ("feature", Some(*f))));
         for name in ["proc_macro", "test"] {
             if flag(name) {
@@ -254,10 +254,10 @@ fn add_side_externs<'a>(deps: &mut AVec<'a, (&'a str, usize)>, side: SideSysroot
         StdIs::Bstd(_) => None,
     };
     for (name, krate) in [("core", Some(side.core)), ("alloc", Some(side.alloc)), ("std", std), ("proc_macro", Some(side.proc_macro))] {
-        if let Some(krate) = krate
-            && !deps.iter().any(|(it, _)| *it == name)
-        {
-            deps.push((name, krate));
+        if let Some(krate) = krate {
+            if !deps.iter().any(|(it, _)| *it == name) {
+                deps.push((name, krate));
+            }
         }
     }
 }
@@ -275,14 +275,14 @@ fn add_side_externs<'a>(deps: &mut AVec<'a, (&'a str, usize)>, side: SideSysroot
 fn side_toolchain<'a>(
     view: ToolchainView<'a>,
     out: &mut AVec<'a, UnitCrate<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<Option<(SideSysroot, AVec<'a, (&'a str, Option<&'a str>)>)>, UnitsError<'a>> {
+) -> Result<Option<(SideSysroot, Guarded<'a, Vec<(&'a str, Option<&'a str>)>>)>, UnitsError<'a>> using alloc: Alloc<'a> {
     let (Some(rows), Some(target_cfg)) = (view.units(MACRO_TARGET), view.cfg(MACRO_TARGET)) else { return Ok(None) };
-    let mut cfg_base: AVec<'a, (&'a str, Option<&'a str>)> = AVec::new_in(alloc);
-    cfg_base.extend(target_cfg);
-    cfg_base.extend(PROFILE.iter().copied());
-    let mut all: AVec<'a, UnitRow<'a>> = AVec::new_in(alloc);
-    all.extend(rows);
+    let mut cfg_base = guard(Vec::new(), alloc);
+    cfg_base.0.extend_from_iter(target_cfg);
+    cfg_base.0.extend_from_slice(PROFILE);
+    let mut all = guard(Vec::new(), alloc);
+    all.0.extend_from_iter(rows);
+    let all = all.0.as_slice();
     // core, alloc, std, proc_macro: the first target-side library unit of each role.
     let mut found = [None; 4];
     for (at, row) in all.iter().enumerate() {
@@ -300,30 +300,29 @@ fn side_toolchain<'a>(
     }
     let [Some(core), Some(alloc_unit), Some(std), Some(proc_macro)] = found else { return Ok(None) };
 
-    let mut keep: AVec<'a, bool> = AVec::new_in(alloc);
-    keep.resize(all.len(), false);
-    let mut todo: AVec<'a, usize> = AVec::new_in(alloc);
-    todo.extend([core, alloc_unit, std, proc_macro]);
-    while let Some(u) = todo.pop() {
-        if keep[u] {
+    let mut keep = guard(Vec::from_elem(false, all.len()), alloc);
+    let mut todo = guard(Vec::new(), alloc);
+    todo.0.extend_from_iter([core, alloc_unit, std, proc_macro]);
+    while let Some(u) = todo.0.pop() {
+        if keep.0[u] {
             continue;
         }
-        keep[u] = true;
+        keep.0[u] = true;
         if all[u].kind != ToolchainKind::ProcMacro {
-            todo.extend(all[u].deps().map(|(_, d)| d as usize));
+            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| d as usize));
         }
     }
     let kept = |row: &UnitRow<'_>| row.kind == ToolchainKind::ProcMacro || (row.kind == ToolchainKind::Lib && !row.for_host);
     let first = out.len();
-    let mut at_of: AVec<'a, usize> = AVec::new_in(alloc);
-    at_of.resize(all.len(), usize::MAX);
+    let mut at_of = guard(Vec::from_elem(usize::MAX, all.len()), alloc);
     let mut n = 0;
     for (u, row) in all.iter().enumerate() {
-        if keep[u] && kept(row) {
-            at_of[u] = first + n;
+        if keep.0[u] && kept(row) {
+            at_of.0[u] = first + n;
             n += 1;
         }
     }
+    let at_of = at_of.0.as_slice();
     for (u, row) in all.iter().enumerate() {
         if at_of[u] == usize::MAX {
             continue;
@@ -359,8 +358,8 @@ fn side_toolchain<'a>(
         }
         let mut features = AVec::new_in(alloc);
         features.extend(row.features());
-        let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len(), alloc);
-        cfg.extend(cfg_base.iter().copied());
+        let mut cfg = AVec::with_capacity_in(cfg_base.0.len() + features.len(), alloc);
+        cfg.extend(cfg_base.0.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
         out.push(UnitCrate {

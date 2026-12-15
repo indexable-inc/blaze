@@ -1,6 +1,7 @@
 //! The public surface at the actual boundary between two independent crate solves.
 
-use blaze_own::{AVec, Bump};
+use crate::guarded::GuardedVec;
+use blaze_own::Bump;
 use blaze_surface::{ImplFlags, ItemKind, Namespace, ScopeError, Visibility};
 
 use super::{SyncFrame, entry::input};
@@ -234,7 +235,7 @@ fn a_corrupt_member_name_is_rejected_before_iteration() {
     let frame = SyncFrame::new();
     let bump = frame.bump();
     let proof = export(SOURCE, bump);
-    let mut bytes = AVec::from_slice_in(proof.bytes(), bump.alloc());
+    let mut bytes = GuardedVec::from_slice_in(proof.bytes(), bump.alloc());
     let at = bytes.windows("visible".len()).position(|s| s == b"visible").expect("public member");
     bytes[at] = 0xff;
     assert!(PublicApiSlice::read(aligned(&bytes, bump)).is_err());

@@ -12,7 +12,8 @@
 use blaze_expand::origin_column::{InputShape, Mapped, TextOrigin, input_places, map_range};
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc, Vec};
+use crate::guarded::GuardedVec;
+use blaze_own::{AVec, Alloc};
 use blaze_surface::{CallRole, Edition};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -92,14 +93,14 @@ fn a_kept_item_with_a_doc_comment_and_a_lifetime_keeps_a_column_that_reads() {
     assert!(made.text.starts_with("/// The kind"), "the kept text starts at the doc comment: {:?}", made.text);
     // One row a distinct place, the first token's, in order.
     let places = input_places(made.text, InputShape::Whole, Edition::E2021, alloc).expect("the kept text lexes");
-    let mut want: AVec<'_, (u32, u32, TextOrigin)> = Vec::new_in(alloc);
+    let mut want: GuardedVec<'_, (u32, u32, TextOrigin)> = GuardedVec::new_in(alloc);
     for (i, &(start, end)) in places.iter().enumerate() {
         if want.last().is_none_or(|w| (w.0, w.1) != (start, end)) {
             want.push((start, end, TextOrigin::Input(i as u32)));
         }
     }
     assert!(want.len() < places.len(), "the text has tokens sharing a place: {} places", places.len());
-    let mut rows: AVec<'_, (u32, u32, TextOrigin)> = Vec::with_capacity_in(view.column.len(), alloc);
+    let mut rows: GuardedVec<'_, (u32, u32, TextOrigin)> = GuardedVec::with_capacity_in(view.column.len(), alloc);
     for i in 0..view.column.len() {
         let r = view.column.row(i);
         rows.push((r.start, r.end, r.origin));

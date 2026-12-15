@@ -15,9 +15,10 @@
 use core::fmt;
 
 use blaze_expand::{Delim, TokenKind, TokenStream};
-use blaze_own::{AVec, Alloc, BVec, Bump};
+use blaze_own::{Alloc, BVec, Bump};
 
 use crate::expansion_origins::offset_in;
+use crate::guarded::GuardedVec;
 
 /// An expansion's tokens as the calls written in its text read them: the stream sealed with
 /// the call's key, where the renderer placed each token, and each token's first word in the
@@ -246,8 +247,8 @@ impl<'t> InputTokens<'t> {
     /// input's first word) of its first word: the origin column's input indexes
     /// ([`blaze_expand::origin_column::InputIndex::Aligned`]). An invisible delimiter, which
     /// writes nothing, is `None`.
-    pub fn written<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, Option<u32>> {
-        let mut out = AVec::new_in(alloc);
+    pub fn written<'b>(&self, alloc: Alloc<'b>) -> GuardedVec<'b, Option<u32>> {
+        let mut out = GuardedVec::with_capacity_in(self.end.saturating_sub(self.start) as usize, alloc);
         for token in self.start..self.end {
             out.push(self.of.word(token).and_then(|w| w.checked_sub(self.base)));
         }

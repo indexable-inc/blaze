@@ -41,10 +41,12 @@
 //! a function of the impl table and the names: any worker writes equal bytes.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{AVec, Alloc};
+use blaze_own::cap::{Soa, Vec};
+use crate::guarded::{GuardedVec, guard};
 use blaze_surface::{CrateRootBuilder, DefKind, ItemKind, Namespace, PathKind, RecordBytes, ScopeBuilder};
 
-use super::cols::{BucketCol, BucketColsBuf, OptId, OptInt, encode_opt_id, encode_opt_u64, id_col_bound, int_col_bound, patch_dir, read_dir};
+use super::cols::{BucketCol, OptId, OptInt, encode_opt_id, encode_opt_u64, id_col_bound, int_col_bound, patch_dir, read_dir};
 use super::{ALIGN, BARE, HAS_TRAIT, ItemsRecord, ItemsRecordError, SelfHead, T_IMPLS, le32, pad, path_and_bare, put32, u32_of};
 use crate::builtin::is_builtin_type;
 use crate::names::{self, PathError, Resolved, Unheld, VariantHit, Why, World, Written, variant_in};
@@ -531,18 +533,20 @@ pub(super) fn encoded_len_bound(filed: usize, unfiled: usize) -> usize {
 
 /// Appends the two tables for `filings` (impl row `i`'s filing at index `i`, the impl table's
 /// order) to `out`, a record whose header is written, and sets their counts and offsets.
-pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing], alloc: Alloc<'_>) -> Result<(), ItemsRecordError> {
+pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<(), ItemsRecordError> using alloc: Alloc<'_> {
     let filed_count = filings.iter().filter(|f| matches!(f, Filing::At(_))).count();
     let unfiled_count = filings.len().saturating_sub(filed_count);
-    let mut filed: AVec<'_, (BucketKey, u32)> = AVec::with_capacity_in(filed_count, alloc);
-    let mut not: AVec<'_, (u32, NotFiled)> = AVec::with_capacity_in(unfiled_count, alloc);
+    let mut filed = guard(Vec::with_capacity(filed_count), alloc);
+    let mut not = guard(Vec::with_capacity(unfiled_count), alloc);
     for (row, filing) in filings.iter().enumerate() {
         let row = u32_of(row, "a crate's impls")?;
         match *filing {
-            Filing::At(key) => filed.push((key, row)),
-            Filing::Not(why) => not.push((row, why)),
+            Filing::At(key) => filed.0.push((key, row)),
+            Filing::Not(why) => not.0.push((row, why)),
         }
     }
+    let filed = filed.0.as_mut_slice();
+    let not = not.0.as_slice();
     // By key, then by impl row: the impl table is sorted, so the order is the record's own.
     filed.sort_unstable_by(|a, b| (a.0.bytes, a.1).cmp(&(b.0.bytes, b.1)));
     fn set(out: &mut RecordBytes<'_>, field: usize, value: u32) {
@@ -556,30 +560,24 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing], alloc: Alloc
         for _ in 0..4 {
             put32(out, 0);
         }
-        with_brand(|brand| -> Result<(), ItemsRecordError> {
-            let balloc = BrandedAlloc::new(alloc, brand);
-            let mut buf = LinearGuard::new(
-                BucketColsBuf::with_capacity_in(&balloc, filed.len()),
-                move |b| b.free(&balloc),
-            );
-            for (key, row) in filed.iter() {
-                let kind = u64::from(key.bytes[0]);
-                let head_code = u64::from(key.bytes[33]);
-                let arity = u64::from(u16::from_be_bytes([key.bytes[34], key.bytes[35]]));
-                let mut trait_key = [0u8; 32];
-                trait_key.copy_from_slice(&key.bytes[1..33]);
-                let mut head_key = [0u8; 32];
-                head_key.copy_from_slice(&key.bytes[36..68]);
-                buf.push(&balloc, BucketCol { meta: kind | (head_code << 8) | (arity << 16), trait_key, head_key, impl_row: u64::from(*row) });
-            }
-            let mut scratch = AVec::with_capacity_in(id_col_bound(filed.len()), alloc);
-            let l0 = encode_opt_u64(buf.metas(), 0, "the bucket table's meta", alloc, &mut scratch, out)?;
-            let l1 = encode_opt_id(buf.trait_keys(), "the bucket table's trait keys", alloc, &mut scratch, out)?;
-            let l2 = encode_opt_id(buf.head_keys(), "the bucket table's head keys", alloc, &mut scratch, out)?;
-            let l3 = encode_opt_u64(buf.impl_rows(), 0, "the bucket table's impl rows", alloc, &mut scratch, out)?;
-            patch_dir(out, dir_at, [l0, l1, l2, l3]);
-            Ok(())
-        })?;
+        let mut buf = guard(Soa::<BucketCol>::with_capacity(filed.len()), alloc);
+        for (key, row) in filed.iter() {
+            let kind = u64::from(key.bytes[0]);
+            let head_code = u64::from(key.bytes[33]);
+            let arity = u64::from(u16::from_be_bytes([key.bytes[34], key.bytes[35]]));
+            let mut trait_key = [0u8; 32];
+            trait_key.copy_from_slice(&key.bytes[1..33]);
+            let mut head_key = [0u8; 32];
+            head_key.copy_from_slice(&key.bytes[36..68]);
+            buf.0.push((kind | (head_code << 8) | (arity << 16), trait_key, head_key, u64::from(*row)));
+        }
+        let (metas, trait_keys, head_keys, impl_rows) = buf.0.columns();
+        let mut scratch = AVec::with_capacity_in(id_col_bound(filed.len()), alloc);
+        let l0 = encode_opt_u64(metas, 0, "the bucket table's meta", alloc, &mut scratch, out)?;
+        let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", alloc, &mut scratch, out)?;
+        let l2 = encode_opt_id(head_keys, "the bucket table's head keys", alloc, &mut scratch, out)?;
+        let l3 = encode_opt_u64(impl_rows, 0, "the bucket table's impl rows", alloc, &mut scratch, out)?;
+        patch_dir(out, dir_at, [l0, l1, l2, l3]);
     }
     set(out, F_BUCKETS_COUNT, u32_of(filed.len(), "the bucket table's rows")?);
     set(out, F_BUCKETS_AT, at);
@@ -674,7 +672,7 @@ impl<'a> ItemsRecord<'a> {
     /// bucket of the crate leaves it equal: what a body's read list holds for (crate, bucket).
     pub fn bucket_digest(&self, key: &BucketKey, alloc: Alloc<'_>) -> Result<ContentId, ItemsRecordError> {
         let want = key.bytes();
-        let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
+        let mut bytes: GuardedVec<'_, u8> = GuardedVec::new_in(alloc);
         bytes.extend_from_slice(want);
         for at in self.bucket(key)? {
             let row = self.buckets.row_bytes(at);
@@ -703,7 +701,7 @@ impl<'a> ItemsRecord<'a> {
     /// The digest of the unfiled list (each impl's key and why): part of every question the
     /// crate is asked, so a body's read list holds it beside each bucket of the crate.
     pub fn unfiled_digest(&self, alloc: Alloc<'_>) -> Result<ContentId, ItemsRecordError> {
-        let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
+        let mut bytes: GuardedVec<'_, u8> = GuardedVec::new_in(alloc);
         let mut i = 0;
         while let Some((it, why)) = self.unfiled_at(i)? {
             bytes.extend_from_slice(&it.key.0.0);
@@ -728,7 +726,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.bump().alloc();
 
-        let mut filings: AVec<'_, Filing> = AVec::with_capacity_in(FILED + UNFILED, alloc);
+        let mut filings: GuardedVec<'_, Filing> = GuardedVec::with_capacity_in(FILED + UNFILED, alloc);
         for i in 0..FILED {
             let tr = ItemKey(ContentId::of("distinct bucket trait", &i.to_le_bytes()));
             let ty = ItemKey(ContentId::of("distinct bucket head", &i.to_le_bytes()));
@@ -744,7 +742,7 @@ mod tests {
         out.resize(base_len, 0);
         let out_ptr = out.as_ptr();
         let out_cap = out.capacity();
-        append(&mut out, &filings, alloc).expect("append buckets");
+        with alloc = alloc { append(&mut out, &filings) }.expect("append buckets");
         assert_eq!(out.as_ptr(), out_ptr, "out must not reallocate for distinct bucket keys");
         assert_eq!(out.capacity(), out_cap, "out capacity must stay unchanged");
         assert!(out.len() <= base_len + bound, "encoded bytes must fit within encoded_len_bound");

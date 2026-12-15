@@ -17,11 +17,12 @@
 //! of one name each namespace's row is the import that binds it there (`Cells::row_import`).
 
 use blaze_id::ItemKey;
-use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
 use blaze_surface::{BuildError, DECLARED_VIS, ImportsBuilder, LinksBuilder, ScopeBuilder, Table, TextualDef};
 
 use super::{Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, ns_at};
 use crate::cell_key::{cell_key, textual_cut_key};
+use crate::guarded::GuardedVec;
 use crate::{Def, DefKind, Namespace, Origin, PathKind};
 
 /// One module's tables as builders, its names borrowed from the cell core or its written
@@ -42,14 +43,14 @@ pub(crate) struct Tables<'n, 'o> {
 /// it, at its place in the sequence), a mark row a `mod` child, and a cut row
 /// ([`textual_cut_key`]) for each child and each name defined both before and after the child's
 /// `mod` line: the last definition before it, which the child sees.
-fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<'_, N>, alloc: Alloc<'o>) -> Option<LinksBuilder<'n, 'o>> {
+fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<'_, N>) -> Option<LinksBuilder<'n, 'o>> using alloc: Alloc<'o> {
     if scope.textual.is_empty() {
         return None;
     }
     // Each name's places in the sequence, in order.
-    let mut places: ABTreeMap<'o, [u8; 16], AVec<'o, usize>> = ABTreeMap::new_in(alloc);
+    let mut places: ABTreeMap<'o, [u8; 16], GuardedVec<'o, usize>> = ABTreeMap::new_in(alloc);
     for (i, t) in scope.textual.iter().enumerate() {
-        places.entry(cell_key(Namespace::Macros, t.name.as_ref()).0).or_insert_with(|| AVec::new_in(alloc)).push(i);
+        places.entry(cell_key(Namespace::Macros, t.name.as_ref()).0).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
     }
     let def_of = |t: &TextualDef<N>| Def { key: t.def, kind: DefKind::Macro(t.shapes) };
     let mut b = LinksBuilder::new_in(scope.module, Table::Textual, alloc);
@@ -160,16 +161,16 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         visit: &mut dyn FnMut(Tables<'_, 'o>) -> Result<(), BuildError>,
     ) -> Result<(), TablesError> {
         let ix = self.write_index(self.alloc);
-        let mut anon: AVec<'o, AVec<'o, ItemId>> = AVec::with_capacity_in(self.modules.len(), alloc);
+        let mut anon: GuardedVec<'o, GuardedVec<'o, ItemId>> = GuardedVec::with_capacity_in(self.modules.len(), alloc);
         for _ in 0..self.modules.len() {
-            anon.push(AVec::new_in(alloc));
+            anon.push(GuardedVec::new_in(alloc));
         }
         for (j, it) in self.items.iter().enumerate() {
             if it.call.is_none() && !it.glob && it.binds.is_none() {
                 anon[it.module as usize].push(j as ItemId);
             }
         }
-        let mut ordered: AVec<'o, (ItemKey, ModId)> = AVec::with_capacity_in(self.by_key.len(), alloc);
+        let mut ordered: GuardedVec<'o, (ItemKey, ModId)> = GuardedVec::with_capacity_in(self.by_key.len(), alloc);
         for (&key, &m) in self.by_key.iter() {
             ordered.push((key, m));
         }
@@ -181,7 +182,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             let t = self.module_tables(m, &anon[m as usize], alloc).map_err(|error| TablesError { module: key, error })?;
             let scope = self.scope(&ix, key, alloc);
-            let textual = scope.as_ref().and_then(|(s, _)| textual_table(s, alloc));
+            let textual = scope.as_ref().and_then(|(s, _)| with alloc = alloc { textual_table(s) });
             let Tables { module, outline, made, imports, exported, .. } = t;
             visit(Tables { module, outline, made, imports, textual, exported }).map_err(|error| TablesError { module: key, error })?;
         }
@@ -204,11 +205,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let depth = self.depth_u16(frag);
             // A `#[macro_export]` of the crate is a binding of the root for other crates, at any
             // depth and from any module (one table a crate, D116 point 6).
-            if origin == Origin::MacroExport
-                && let Some(table) = exported.as_mut()
-            {
-                table.def(cell, ns, name, def, vis, origin, depth);
-                continue;
+            if origin == Origin::MacroExport {
+                if let Some(table) = exported.as_mut() {
+                    table.def(cell, ns, name, def, vis, origin, depth);
+                    continue;
+                }
             }
             let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new_in(md.key, Table::Made, alloc)) };
             // A `pub(in path)` read through the cells (it left the module chain) is written as its
@@ -277,9 +278,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let it = &self.items[j as usize];
             match it.outcome {
                 Some(Outcome::Named(b)) => {
-                    if let Some((def, _)) = b[ns_at(Namespace::Types)]
-                        && def.kind == DefKind::Trait
-                    {
+                    if let Some((def, _)) = b[ns_at(Namespace::Types)].filter(|(def, _)| def.kind == DefKind::Trait) {
                         imports.trait_in_scope(def.key);
                     }
                 }

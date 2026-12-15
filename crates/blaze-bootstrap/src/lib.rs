@@ -29,6 +29,7 @@ pub mod consteval;
 pub mod error;
 pub mod front;
 pub mod graph;
+pub mod guarded;
 pub mod lower;
 pub mod scope;
 pub mod target;

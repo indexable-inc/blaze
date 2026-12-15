@@ -21,8 +21,8 @@ use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, PositionField, Pos
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{DataPosition, DataReloc, MemAttrs};
 use blaze_lir::{Flags, Ty};
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_tier::record::{encode, place_resolved, read, seal};
+use blaze_own::Alloc;
+use blaze_tier::record::{encoded, place_resolved, read, seal};
 use blaze_tier::{Emitted, TierName};
 
 use super::{Nameless, POLL_PAGE_ROOM, PollOnly, TierFn, carve_poll_page, emit_fast, host_arm64};
@@ -83,11 +83,9 @@ fn returns_position(field: blaze_lir::PositionField, has_address: bool) -> blaze
 }
 
 /// `e` sealed and encoded.
-fn sealed(e: Emitted<'static>, tier: TierName) -> AVec<'static, u8> {
+fn sealed(e: Emitted<'static>, tier: TierName) -> blaze_tier::record::RecordBytes<'static> {
     let sealed = seal(e).unwrap_or_else(|error| panic!("the {} tier's record does not seal: {error}", tier.as_str()));
-    let mut bytes: AVec<'static, u8> = Vec::new_in(Alloc::global());
-    encode(&sealed, &mut bytes);
-    bytes
+    encoded(&sealed, Alloc::global())
 }
 
 /// `record` placed by the one new placer with `values` as its slots' numbers: its code and its

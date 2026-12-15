@@ -97,9 +97,9 @@ fn a_saturated_255_hash_doc_comment_renders_as_lexable_string() {
     let alloc = stream.allocator();
     let mut rendered_lit = blaze_own::AString::new_in(alloc);
     blaze_expand::write_token(&stream, &tokens[4], &mut rendered_lit);
-    let mut decoded = blaze_own::AString::new_in(alloc);
+    let mut decoded = crate::guarded::GuardedString::new_in(alloc);
     assert!(blaze_expand::decode_str_literal(rendered_lit.as_str(), |ch| decoded.push(ch)), "rendered literal decodes");
-    let mut want = blaze_own::AString::new_in(alloc);
+    let mut want = crate::guarded::GuardedString::new_in(alloc);
     want.push_str(" \"");
     for _ in 0..255 {
         want.push('#');

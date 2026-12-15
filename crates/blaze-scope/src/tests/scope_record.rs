@@ -26,7 +26,8 @@ use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::testing::Counting;
-use blaze_own::{AVec, Alloc, Erased};
+use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, Erased};
 use blaze_surface::{
     Binding, BindingState, BuildError, CallShape, Def, DefKind, Edition, GlobEdge, Namespace, Origin, ProcKind,
     ScopeBuilder, ScopeEntry, Visibility,
@@ -121,10 +122,10 @@ fn crate_key(i: usize) -> CrateItemKey {
     CrateItemKey(key("crate", i).0)
 }
 
-/// `n` distinct names, `prefix` then `i` in base 26, in one buffer of `g`.
-fn names(prefix: &str, n: usize, g: Alloc<'static>) -> &'static [&'static str] {
-    let mut buf: AVec<'static, u8> = AVec::new_in(g);
-    let mut ends: AVec<'static, usize> = AVec::with_capacity_in(n, g);
+/// `n` distinct names, `prefix` then `i` in base 26, borrowing one byte buffer.
+fn names<'a>(prefix: &str, n: usize, buf: &'a mut GuardedVec<'_, u8>, g: Alloc<'a>) -> GuardedVec<'a, &'a str> {
+    let mut ends = GuardedVec::with_capacity_in(n, g);
+    let mut start = buf.len();
     for i in 0..n {
         buf.extend_from_slice(prefix.as_bytes());
         let mut x = i;
@@ -137,14 +138,12 @@ fn names(prefix: &str, n: usize, g: Alloc<'static>) -> &'static [&'static str] {
         }
         ends.push(buf.len());
     }
-    let buf: &'static [u8] = buf.leak_static();
-    let mut out = AVec::with_capacity_in(n, g);
-    let mut start = 0;
+    let mut out = GuardedVec::with_capacity_in(n, g);
     for &end in ends.iter() {
         out.push(core::str::from_utf8(&buf[start..end]).unwrap_or_else(|e| panic!("a generated name is not UTF-8: {e}")));
         start = end;
     }
-    out.leak_static()
+    out
 }
 
 fn binding(def: ItemKey, i: usize) -> Binding {
@@ -158,14 +157,13 @@ fn binding(def: ItemKey, i: usize) -> Binding {
 }
 
 /// A module's exports scope: `entries` (sorted here) and `globs` (sorted here), written in `g`.
-fn scope_bytes(module: ItemKey, entries: &[(Namespace, &'static str, Binding)], globs: &[GlobEdge], g: Alloc<'static>) -> &'static [u8] {
-    let mut s: ScopeBuilder<'static, &'static str> = ScopeBuilder::new_in(module, g);
+fn scope_bytes(module: ItemKey, entries: &[(Namespace, &str, Binding)], globs: &[GlobEdge], g: Alloc<'static>) -> blaze_surface::RecordBytes<'static> {
+    let mut s: ScopeBuilder<'_, &str> = ScopeBuilder::new_in(module, g);
     s.bindings.extend(entries.iter().map(|&(ns, name, binding)| ScopeEntry { ns, name, binding }));
     s.bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
     s.globs.extend_from_slice(globs);
     s.globs.sort_unstable();
-    let bytes = s.write(g).unwrap_or_else(|e| panic!("a generated scope did not write: {e}"));
-    bytes.leak()
+    s.write(g).unwrap_or_else(|e| panic!("a generated scope did not write: {e}"))
 }
 
 fn record_of(parts: &Parts<'_>, g: blaze_own::Bump<'static>) -> &'static [u8] {
@@ -184,7 +182,8 @@ fn generated(bump: blaze_own::Bump<'static>) -> Vec<(&'static str, &'static [u8]
     let root = key("root", 0);
 
     // Many names: one module, 1,000 in each namespace, one name of two-byte UTF-8.
-    let many = names("n", 1000, g);
+    let mut name_bytes = GuardedVec::new_in(g);
+    let many = names("n", 1000, &mut name_bytes, g);
     let mut entries = Vec::new();
     for (i, n) in many.iter().enumerate() {
         for (j, ns) in [Namespace::Types, Namespace::Values, Namespace::Macros].into_iter().enumerate() {
@@ -192,7 +191,8 @@ fn generated(bump: blaze_own::Bump<'static>) -> Vec<(&'static str, &'static [u8]
         }
     }
     entries.push((Namespace::Types, "é_ü", binding(key("def", 99_999), 0)));
-    let modules = [Module { key: root, scope: scope_bytes(root, &entries, &[], g), chain: Some(&[]) }];
+    let scope = scope_bytes(root, &entries, &[], g);
+    let modules = [Module { key: root, scope: &scope, chain: Some(&[]) }];
     out.push(("many names", record_of(&Parts { modules: &modules, ..base("many", root) }, bump)));
 
     // A long chain: 200 modules nested, each with one binding and a glob of its parent.
@@ -201,12 +201,17 @@ fn generated(bump: blaze_own::Bump<'static>) -> Vec<(&'static str, &'static [u8]
     for i in 0..keys.len() {
         chains.push((0..=i).rev().map(|j| keys[j]).collect());
     }
-    let mut modules = Vec::new();
+    let mut scopes = GuardedVec::with_capacity_in(keys.len(), g);
     for (i, k) in keys.iter().enumerate() {
         let globs: Vec<GlobEdge> = (i > 0).then(|| GlobEdge { source: Def::module(keys[i - 1]), vis: Visibility::Public, expansion: 0 }).into_iter().collect();
         let scope = scope_bytes(*k, &[(Namespace::Types, "x", binding(key("x", i), i))], &globs, g);
-        modules.push(Module { key: *k, scope, chain: (i % 7 != 3).then_some(chains[i].as_slice()) });
+        scopes.push(scope);
     }
+    let modules = GuardedVec::from_iter_in(scopes.iter().enumerate().map(|(i, scope)| Module {
+        key: keys[i],
+        scope,
+        chain: (i % 7 != 3).then_some(chains[i].as_slice()),
+    }), g);
     out.push(("long chain", record_of(&Parts { modules: &modules, ..base("chain", keys[0]) }, bump)));
 
     // Many globs: one module with 400, and three names.
@@ -214,12 +219,14 @@ fn generated(bump: blaze_own::Bump<'static>) -> Vec<(&'static str, &'static [u8]
         .map(|i| GlobEdge { source: Def::module(key("source", i)), vis: if i % 2 == 0 { Visibility::Public } else { Visibility::Crate(crate_key(1)) }, expansion: (i % 4) as u16 })
         .collect();
     let entries = [("a", 0), ("b", 1), ("c", 2)].map(|(n, i)| (Namespace::Values, n, binding(key("g", i), i)));
-    let modules = [Module { key: root, scope: scope_bytes(root, &entries, &globs, g), chain: None }];
+    let scope = scope_bytes(root, &entries, &globs, g);
+    let modules = [Module { key: root, scope: &scope, chain: None }];
     out.push(("many globs", record_of(&Parts { modules: &modules, ..base("globs", root) }, bump)));
 
     // Many macros: 600, every body, every flag, empty and long texts.
-    let texts = names("text_", 600, g);
-    let mut macros: Vec<(ItemKey, MacroSrc<'static>)> = Vec::new();
+    let mut text_bytes = GuardedVec::new_in(g);
+    let texts = names("text_", 600, &mut text_bytes, g);
+    let mut macros: Vec<(ItemKey, MacroSrc<'_>)> = Vec::new();
     for i in 0..600 {
         let t = texts[i];
         let body = match i % 9 {
@@ -236,19 +243,22 @@ fn generated(bump: blaze_own::Bump<'static>) -> Vec<(&'static str, &'static [u8]
         let dollar_crate = if i % 5 == 0 { Some(crate_key(10 + (i % 7))) } else { None };
         macros.push((key("macro", i), MacroSrc { name: texts[(i * 7) % 600], body, module: key("module", i % 5), export: i % 2 == 0, local_inner: i % 3 == 0, dollar_crate }));
     }
-    let modules = [Module { key: root, scope: scope_bytes(root, &[], &[], g), chain: Some(&[]) }];
+    let scope = scope_bytes(root, &[], &[], g);
+    let modules = [Module { key: root, scope: &scope, chain: Some(&[]) }];
     out.push(("many macros", record_of(&Parts { modules: &modules, macros: &macros, ..base("macros", root) }, bump)));
 
     // Many enums: 300, of 0 to 8 variants, record ones among them.
-    let vnames = names("V", 9, g);
-    let variants: Vec<Vec<Variant<&'static str>>> =
+    let mut variant_bytes = GuardedVec::new_in(g);
+    let vnames = names("V", 9, &mut variant_bytes, g);
+    let variants: Vec<Vec<Variant<&str>>> =
         (0..300).map(|e| (0..e % 9).map(|v| Variant { name: vnames[v], key: key("variant", 9 * e + v), record: (e + v) % 2 == 1 }).collect()).collect();
     let enums: Vec<(ItemKey, &[Variant<&str>])> = variants.iter().enumerate().map(|(e, v)| (key("enum", e), v.as_slice())).collect();
     out.push(("many enums", record_of(&Parts { enums: &enums, ..base("enums", root) }, bump)));
 
     // Many reaches, a proc key, another edition.
     let reaches: Vec<CrateItemKey> = (0..500).map(|i| crate_key(100 + i)).collect();
-    let modules = [Module { key: root, scope: scope_bytes(root, &[], &[], g), chain: Some(&[]) }];
+    let scope = scope_bytes(root, &[], &[], g);
+    let modules = [Module { key: root, scope: &scope, chain: Some(&[]) }];
     out.push((
         "many reaches",
         record_of(&Parts { reaches: &reaches, modules: &modules, proc_key: Some(crate_key(9)), edition: Edition::E2024, ..base("reaches", root) }, bump),
@@ -366,10 +376,13 @@ fn equal_parts_write_equal_bytes_in_any_order() {
     let root = key("root", 0);
     let ks: Vec<ItemKey> = (0..20).map(|i| key("m", i)).collect();
     let chain: Vec<ItemKey> = ks.iter().rev().copied().collect();
+    let scopes = GuardedVec::from_iter_in(ks.iter().enumerate().map(|(i, k)| {
+        scope_bytes(*k, &[(Namespace::Values, "v", binding(key("v", i), i))], &[], g)
+    }), g);
     let modules: Vec<Module<'_>> = ks
         .iter()
         .enumerate()
-        .map(|(i, k)| Module { key: *k, scope: scope_bytes(*k, &[(Namespace::Values, "v", binding(key("v", i), i))], &[], g), chain: (i % 2 == 0).then_some(&chain[..]) })
+        .map(|(i, k)| Module { key: *k, scope: &scopes[i], chain: (i % 2 == 0).then_some(&chain[..]) })
         .collect();
     let vs = [Variant { name: "A", key: key("a", 0), record: false }, Variant { name: "B", key: key("b", 0), record: true }];
     let enums: Vec<(ItemKey, &[Variant<&str>])> = (0..10).map(|i| (key("e", i), &vs[..i % 3])).collect();

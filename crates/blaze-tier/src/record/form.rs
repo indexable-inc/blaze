@@ -76,7 +76,7 @@ use blaze_code::record::{
 };
 use blaze_code::unwind::{Action, Frame, INST, Row, Unwind, UnwindError, from_raw_rows};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec, cap};
 
 use super::declared::{self, Declared, DeclaredKind, DeclaredRow};
 use super::{Emitted, InlineFrame, Live, LoopHeader, OUTERMOST, Place, Poll, Position, Reloc, RelocKind};
@@ -494,16 +494,22 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
         }
     }
     // The targets by value through an index list; equal targets become one; every index renumbered.
-    let mut order: AVec<'a, u32> = Vec::with_capacity_in(e.targets.len(), alloc);
-    for i in 0..e.targets.len() {
-        order.push(u32::try_from(i).expect("target index fits in u32"));
-    }
+    let mut order = with alloc = alloc {
+        let mut indices = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
+        for i in 0..e.targets.len() {
+            indices.push(u32::try_from(i).expect("target index fits in u32"));
+        }
+        indices
+    };
     order.sort_unstable_by(|&a, &b| {
         let a = usize::try_from(a).expect("target index fits in usize");
         let b = usize::try_from(b).expect("target index fits in usize");
         e.targets[a].cmp(&e.targets[b])
     });
-    let mut renumber: AVec<'a, u32> = Vec::from_elem_in(0, e.targets.len(), alloc);
+    let mut renumber = LinearGuard::new(
+        with alloc = alloc { cap::Vec::from_elem(0u32, e.targets.len()) },
+        move |v| v.drop_with(alloc),
+    );
     let mut sorted: AVec<'a, Target> = Vec::with_capacity_in(e.targets.len(), alloc);
     for &old in order.iter() {
         let old = usize::try_from(old).expect("target index fits in usize");
@@ -573,7 +579,7 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
     }
     drop(names);
     // The declared rows by symbol, equal rows merged, their names after the C names.
-    declared::seal_rows(&mut e, &text, alloc)?;
+    declared::seal_rows(&mut e, &text)?;
     drop(text);
     let unwind_word = match e.unwind_frame {
         Some(frame) => frame.word().map_err(FormError::Unwind)?,
@@ -586,8 +592,78 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
 /// `s`'s bytes, appended to `out` (the module's documentation says the layout). Equal sealed
 /// records write equal bytes.
 pub fn encode(s: &Sealed<'_>, out: &mut AVec<'_, u8>) {
+    write_record(s, out);
+}
+
+/// Owned encoding. Only the allocator, independent of the input record, must stay live.
+pub struct RecordBytes<'a>(cap::Vec<u8>, Alloc<'a>);
+
+impl RecordBytes<'_> {
+    /// Transfer the buffer to an owner that will release it with the original allocator.
+    pub fn into_vec(mut self) -> cap::Vec<u8> {
+        blaze_own::replace_linear(&mut self.0, cap::Vec::new())
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+impl core::ops::Deref for RecordBytes<'_> {
+    type Target = cap::Vec<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for RecordBytes<'_> {
+    fn drop(&mut self) {
+        with alloc = self.1 { self.0.clear_and_free(); }
+    }
+}
+
+/// Encode directly into a fresh buffer whose guard releases it through the same allocator.
+pub fn encoded<'a>(s: &Sealed<'_>, alloc: Alloc<'a>) -> RecordBytes<'a> {
+    let mut out = RecordBytes(cap::Vec::new(), alloc);
+    write_record(s, &mut out);
+    out
+}
+
+/// The digest covers only the bytes appended by this call.
+pub(super) trait RecordSink {
+    fn as_slice(&self) -> &[u8];
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn push(&mut self, byte: u8);
+}
+
+impl RecordSink for AVec<'_, u8> {
+    fn as_slice(&self) -> &[u8] {
+        Vec::as_slice(self)
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+}
+
+impl RecordSink for RecordBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with alloc = self.1 { self.0.extend_from_slice(bytes) }
+    }
+    fn push(&mut self, byte: u8) {
+        with alloc = self.1 { self.0.push(byte) }
+    }
+}
+
+fn write_record(s: &Sealed<'_>, out: &mut impl RecordSink) {
     let r = &s.record;
-    let start = out.len();
+    let start = out.as_slice().len();
     out.extend_from_slice(&MAGIC);
     put32(out, r.frame);
     put32(out, s.unwind_word);
@@ -718,7 +794,7 @@ pub fn encode(s: &Sealed<'_>, out: &mut AVec<'_, u8>) {
     }
     out.extend_from_slice(&r.text);
     pad8(out, start);
-    let sum = digest(&out[start..]);
+    let sum = digest(&out.as_slice()[start..]);
     out.extend_from_slice(&sum);
 }
 
@@ -730,7 +806,7 @@ fn subjects_of(traps: &[TrapRow]) -> usize {
 /// A trap row (32): `at: u32`, kind `u8`, held tag `u8` (0 unknown, 1 a register, 2 a stack
 /// slot), held register `u8`, 0 `u8`, `site: u32` ([`NO_SITE`] for none), held stack offset
 /// `u32`, `item: u128` (0 for none).
-fn put_trap(out: &mut AVec<'_, u8>, t: &TrapRow) {
+fn put_trap(out: &mut impl RecordSink, t: &TrapRow) {
     let (tag, reg, offset) = match t.held {
         Held::Unknown => (0u8, 0u8, 0u32),
         Held::Reg(reg) => (1, reg, 0),
@@ -860,12 +936,12 @@ fn form_number(head: &[u8]) -> Option<u8> {
     }
 }
 
-fn put32(out: &mut AVec<'_, u8>, v: u32) {
+fn put32(out: &mut impl RecordSink, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn pad8(out: &mut AVec<'_, u8>, start: usize) {
-    while (out.len() - start) % 8 != 0 {
+fn pad8(out: &mut impl RecordSink, start: usize) {
+    while (out.as_slice().len() - start) % 8 != 0 {
         out.push(0);
     }
 }
@@ -1754,10 +1830,10 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         {
             return Err(FormError::RelocPart { at: x.at, kind: x.kind });
         }
-        if let RelocKind::PageOff12 { scale } = x.kind
-            && scale > 4
-        {
-            return Err(FormError::RelocScale { at: x.at, scale });
+        if let RelocKind::PageOff12 { scale } = x.kind {
+            if scale > 4 {
+                return Err(FormError::RelocScale { at: x.at, scale });
+            }
         }
         let align = match x.kind {
             RelocKind::Abs64 => 8,
@@ -2002,15 +2078,15 @@ fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> 
         if let Some((_, NO_SITE)) = t.site {
             return Err(FormError::TrapSite { at: t.at });
         }
-        if let Held::Reg(reg) = t.held
-            && reg > MOST_HELD_REG
-        {
-            return Err(FormError::HeldReg { at: t.at, reg });
+        if let Held::Reg(reg) = t.held {
+            if reg > MOST_HELD_REG {
+                return Err(FormError::HeldReg { at: t.at, reg });
+            }
         }
-        if let Some(subject) = &t.subject
-            && !subject_tail_is_zero(subject)
-        {
-            return Err(FormError::SubjectRest { at: t.at });
+        if let Some(subject) = &t.subject {
+            if !subject_tail_is_zero(subject) {
+                return Err(FormError::SubjectRest { at: t.at });
+            }
         }
     }
     Ok(())

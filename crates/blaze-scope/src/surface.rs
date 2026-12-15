@@ -35,12 +35,13 @@
 use core::cell::RefCell;
 
 use blaze_zir::body_paths::{InputMark, UseBinding, WrittenPath, call_path, input_mark, item_name, macro_rules_parts, use_bindings};
-use blaze_zir::nested::{MacroEffect, Nested, NestedCall, NestedKind, scan};
+use blaze_zir::nested::{Block, MacroEffect, Nested, NestedCall, NestedKind, scan};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{Namespace, PathKind, Range};
 
+use crate::guarded::GuardedVec;
 use crate::macro_effect::{EffectNames, Effects, builtin_effect};
 use crate::task::{MacroBody, MacroSrc};
 
@@ -367,12 +368,12 @@ struct At {
 }
 
 /// The blocks from `block` out to the frame's outermost, `block` first.
-fn chain<'n, 't>(nested: &'n Nested<'t>, block: u32) -> impl Iterator<Item = u32> + use<'n, 't> {
+fn chain(blocks: &[Block], block: u32) -> impl Iterator<Item = u32> + '_ {
     let mut next = Some(block);
     core::iter::from_fn(move || {
         let b = next?;
         // A block's parent is written before it (rule 18: at most one step per block).
-        next = nested.blocks.get(b as usize).and_then(|blk| blk.parent).filter(|&p| p < b);
+        next = blocks.get(b as usize).and_then(|blk| blk.parent).filter(|&p| p < b);
         Some(b)
     })
 }
@@ -412,15 +413,13 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             next_item: usize,
             calls_done: bool,
         }
-        let mut owned: AVec<'o, OwnedFrame<'a, 'o>> = AVec::new_in(self.alloc);
+        let mut owned = GuardedVec::new_in(self.alloc);
         owned.push(OwnedFrame { text, nested, offset: 0, outer: (0, 0), next_item: 0, calls_done: false });
         loop {
             let Some(here) = owned.len().checked_sub(1) else {
                 return None;
             };
-            if let Some(top) = owned.last_mut()
-                && !top.calls_done
-            {
+            if let Some(top) = owned.last_mut().filter(|top| !top.calls_done) {
                 top.calls_done = true;
                 let mut views: blaze_own::FixedVec<Frame<'a, '_, 'o>, MAX_FRAMES> = blaze_own::FixedVec::new();
                 for f in owned.iter() {
@@ -532,18 +531,20 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             return self.def_effect(self.names.macro_in(self.module, path.kind, segments));
         }
         let single = segments.len() == 1;
-        if single && let Some((key, rules)) = self.textual(frames, at, first) {
-            let Some(rules) = rules else { return MacroEffect::ANY };
-            let root = self.root;
-            let scratch = self.alloc;
-            return self.effects.of_local(self.names, key, root, rules, scratch);
+        if single {
+            if let Some((key, rules)) = self.textual(frames, at, first) {
+                let Some(rules) = rules else { return MacroEffect::ANY };
+                let root = self.root;
+                let scratch = self.alloc;
+                return self.effects.of_local(self.names, key, root, rules, scratch);
+            }
         }
         // Path-based: each block around the call, innermost first, through the frames.
         let mut found: Option<MacroEffect> = None;
         let mut point = Some(at);
         while let Some(p) = point {
             let Some(&f) = frames.get(p.frame) else { break };
-            for b in chain(f.nested, p.block) {
+            for b in chain(&f.nested.blocks, p.block) {
                 match self.block_binding(frames, p.frame, b, path, single, depth) {
                     Binding::None => {}
                     Binding::Some(effect) => {
@@ -592,7 +593,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         while let Some(p) = point {
             let Some(&f) = frames.get(p.frame) else { break };
             let mut best: Option<(u32, Option<&'a str>)> = None;
-            for b in chain(f.nested, p.block) {
+            for b in chain(&f.nested.blocks, p.block) {
                 for item in f.nested.items.iter().filter(|i| i.block == b && i.kind == NestedKind::MacroRules && i.range.end <= p.pos) {
                     // A `macro_rules!` whose name is not read may be this one: its rules are
                     // `None`, "anything", never skipped (rule 3).
@@ -620,7 +621,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
     fn block_binding(&mut self, frames: &[Frame<'a, '_, '_>], fi: usize, b: u32, path: WrittenPath<'a>, single: bool, depth: u32) -> Binding {
         let Some(&f) = frames.get(fi) else { return Binding::None };
         let first = path.segments()[0];
-        let mut globs: AVec<'_, (WrittenPath<'a>, u32)> = AVec::new_in(self.alloc);
+        let mut globs = GuardedVec::new_in(self.alloc);
         let mut named: Option<(WrittenPath<'a>, u32)> = None;
         for item in f.nested.items.iter().filter(|i| i.block == b) {
             let Some(own) = item_text(f.text, item.range) else { return Binding::Some(MacroEffect::ANY) };
@@ -682,7 +683,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         let mut point = Some((fi, b));
         while let Some((i, blk)) = point {
             let Some(&f) = frames.get(i) else { break };
-            for c in chain(f.nested, blk) {
+            for c in chain(&f.nested.blocks, blk) {
                 for item in f.nested.items.iter().filter(|it| it.block == c) {
                     let Some(own) = item_text(f.text, item.range) else { return true };
                     let hit = match item.kind {
