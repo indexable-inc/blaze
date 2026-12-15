@@ -119,6 +119,7 @@ pub struct CheckedBodyEntry<'a> {
     pub tc_body: TypeckBody<'a>,
     pub checked: Checked<'a>,
     pub lits: OwnedLits<'a>,
+    pub(crate) const_recipe: Option<crate::front::BodyConstRecipe<'a>>,
     /// Precomputed `blaze-build` closure facts `(kind, sig, env)` per closure ordinal in
     /// `capture_tys`, built via `blaze_build::layout::closure_facts`.
     pub build_closures: AVec<'a, (FnTrait, PTy, PTy)>,
@@ -136,9 +137,19 @@ impl<'a> CheckedBodyEntry<'a> {
         checked: Checked<'a>,
         generics: u32,
         alloc: Alloc<'a>,
+        scratch: Alloc<'_>,
     ) -> Result<Self, BuildError> {
         let hash = ContentId::of("blaze-bootstrap body text 1", text.as_bytes());
-        let lits = OwnedLits::from_body(&zir, &tc_body, alloc)?;
+        // Count and extract in one pass. Only the exact column lengths and spelling
+        // bytes survive in the body arena, including for sparse literal tables.
+        let rows = OwnedLits::from_body(&zir, &tc_body, scratch)?;
+        let lits = OwnedLits {
+            text: AString::from_str_in(rows.text.as_str(), alloc),
+            expr_ids: AVec::from_slice_in(&rows.expr_ids, alloc),
+            expr_ranges: AVec::from_slice_in(&rows.expr_ranges, alloc),
+            pat_ids: AVec::from_slice_in(&rows.pat_ids, alloc),
+            pat_ranges: AVec::from_slice_in(&rows.pat_ranges, alloc),
+        };
 
         let closure_count = checked.closures.len();
         let mut build_closures = AVec::with_capacity_in(closure_count, alloc);
@@ -171,6 +182,7 @@ impl<'a> CheckedBodyEntry<'a> {
             tc_body,
             checked,
             lits,
+            const_recipe: None,
             build_closures,
             coroutines,
             capture_tys,

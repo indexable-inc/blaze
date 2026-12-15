@@ -7,7 +7,7 @@
 //! 2. [`target`]: target triple -> `TargetDesc` + `blaze_tier::Machine` + `blaze_export::Platform`.
 //! 3. [`graph`]: sans-IO `blaze-manifest` + `blaze-unit-graph` + deterministic Kahn topological
 //!    order and `--print-closure` formatting.
-//! 4. [`scope`]: offline `blaze-scope::resolve::resolve_crates` (`Serial`) + scope verification.
+//! 4. [`scope`]: offline `blaze-scope::resolve::resolve_crates` with parallel file outlining + scope verification.
 //! 5. [`lower`], [`buckets`], [`consteval`], [`front`]: offline `BootstrapWorld` over `Names`
 //!    with full trait impl buckets (`blaze-impls`), trait definitions, inherent impls, generic
 //!    bounds & associated-type normalization (`blaze-solve`/`blaze-typeck`), compile-time

@@ -7,10 +7,9 @@ use blaze_build::{PositionGap, SiteGap};
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
 use blaze_emit::opt::emit_opt_record_with_profile;
 use blaze_emit::{EmitProfile, RoutinePlaces};
-use blaze_expand::PlaceOf;
 use blaze_export::{
-    CExport, Data, DataPlace, Entry, Exported, Panic, RecordFunction, RecordsProgramIn, Tier,
-    TlsRuntime, export_records,
+    CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
+    Tier, TlsRuntime, export_records_par,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
@@ -19,7 +18,7 @@ use blaze_lir::func::{FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{TRIVIAL, inline_trivial};
 use blaze_lir::{Verified, View, verify_in};
 use blaze_own::{AVec, Alloc, Heap, HeapArena};
-use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, read};
+use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView, declare, encode, read};
 use blaze_tier::{Named, Names, Outside};
 use blaze_typeck::ItemKey;
 
@@ -34,26 +33,66 @@ pub struct LinkedBinary<'a> {
     pub function_count: usize,
 }
 
+/// Built once per interned file before emission, then read by all lanes.
+struct IndexedSource<'a> {
+    text: &'a str,
+    starts: AVec<'a, usize>,
+}
+
+impl<'a> IndexedSource<'a> {
+    fn new(text: &'a str, alloc: Alloc<'a>) -> Self {
+        let mut starts = AVec::new_in(alloc);
+        starts.push(0);
+        for (i, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        Self { text, starts }
+    }
+
+    fn position(&self, at: usize) -> Option<(u32, u32)> {
+        let line = self.starts.partition_point(|&start| start <= at);
+        let prefix = self.text.get(self.starts[line - 1]..at)?;
+        Some((u32::try_from(line).ok()?, u32::try_from(prefix.chars().count() + 1).ok()?))
+    }
+}
+
 fn source_position(
     view: &CompiledWorldView<'_, ()>,
-    files: &[Result<&str, SiteGap>],
+    files: &[Result<IndexedSource<'_>, SiteGap>],
     key: u128,
     site: u32,
 ) -> Result<(u32, u32), SiteGap> {
     let item = ItemKey(key);
     let id = view.lookup_item(item).ok_or(SiteGap::NoRow { item })?;
     let row = view.outline(id).ok_or(SiteGap::NoRow { item })?;
-    let source = files.get(row.file_id as usize).copied().ok_or(SiteGap::NoAnchor { item })?;
-    let text = source?;
+    let source = match files.get(row.file_id as usize).ok_or(SiteGap::NoAnchor { item })? {
+        Ok(source) => source,
+        Err(gap) => return Err(*gap),
+    };
     let past = SiteGap::Placement { item, gap: PositionGap::PastText };
     // A bad relative offset can still land in valid text in the next item.
     if site > row.span_len {
         return Err(past);
     }
     let at = row.span_start.checked_add(site).ok_or(past)? as usize;
-    let line = PlaceOf::Line.counted(text, at).ok_or(past)?;
-    let column = PlaceOf::Column.counted(text, at).ok_or(past)?;
-    Ok((line, column))
+    source.position(at).ok_or(past)
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_positions_match_counted_at_every_byte() {
+    use blaze_expand::PlaceOf;
+
+    let arena = HeapArena::new();
+    for text in ["", "\n\n", "a\r\nβ\t🦀e\u{301}\n", "last"] {
+        let source = IndexedSource::new(text, arena.alloc());
+        for at in 0..=text.len() + 1 {
+            let expected = PlaceOf::Line.counted(text, at).zip(PlaceOf::Column.counted(text, at));
+            assert_eq!(source.position(at), expected);
+        }
+    }
 }
 
 /// AIR omits imports. The insertion point counts exactly the foreign places before this one.
@@ -105,10 +144,11 @@ fn mixed_places_preserve_local_order_and_caller_sites() {
     assert_eq!(emission_tier(view.fn_emit_view(WorldFnId(1)).unwrap().air.stage_flags, 0), Tier::Fast);
     assert_eq!(emission_tier(0, FnAttrs::NAKED), Tier::Fast);
     assert_eq!(emission_tier(0, 0), Tier::Optimized);
-    assert_eq!(source_position(&view, &[Ok("a\nbcd")], 22, 1), Ok((2, 2)));
+    let files = [Ok(IndexedSource::new("a\nbcd next", arena.alloc()))];
+    assert_eq!(source_position(&view, &files, 22, 1), Ok((2, 2)));
     let gap = SiteGap::NoAnchor { item: ItemKey(22) };
     assert_eq!(source_position(&view, &[Err(gap)], 22, 1), Err(gap));
-    assert_eq!(source_position(&view, &[Ok("a\nbcd next")], 22, 4), Err(SiteGap::Placement {
+    assert_eq!(source_position(&view, &files, 22, 4), Err(SiteGap::Placement {
         item: ItemKey(22), gap: PositionGap::PastText,
     }));
 }
@@ -122,6 +162,7 @@ enum Definition {
 struct BootstrapDeclares<'p, 'a> {
     view: &'p CompiledWorldView<'p, ()>,
     program: &'p EmitData<'a>,
+    files: AVec<'p, Result<IndexedSource<'p>, SiteGap>>,
     descriptor: Symbol,
     getter: Symbol,
     items: Map<Symbol, Definition, FixedState, Alloc<'p>>,
@@ -320,7 +361,7 @@ fn emit_one<'a>(
     let view = runtime.view;
     let program = runtime.program;
     let compiled = &program.functions[i];
-    let display_name = compiled.display_name.as_str();
+    let display_name = compiled.display_name;
     let row = view.fn_emit_view(WorldFnId(i as u32)).ok_or_else(|| BootstrapError::Emit(fmt_msg(
         format_args!("missing compiled function {i} for `{display_name}`"), alloc,
     )))?;
@@ -357,7 +398,7 @@ fn emit_one<'a>(
         let mut placed = AVec::new_in(scratch);
         let result = blaze_export::materialize_record_bytes(
             record_bytes.as_slice(),
-            |item, site| source_position(view, &program.files, item, site),
+            |item, site| source_position(view, &runtime.files, item, site),
             &mut placed,
             scratch,
         ).map_err(|err| {
@@ -375,7 +416,7 @@ fn emit_one<'a>(
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
 /// Mach-O/ELF executable via `blaze-export`, and structurally verifies the resulting image.
-pub fn emit_and_link<'a>(
+pub fn emit_and_link<'a, R: ExportRunner>(
     view: &CompiledWorldView<'_, ()>,
     program: &EmitData<'a>,
     bin_name: &str,
@@ -386,6 +427,7 @@ pub fn emit_and_link<'a>(
     heap: &'a Heap,
     jobs: usize,
     run: fn(&mut [EmitWorker<'_, 'a>]),
+    runner: &R,
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
@@ -399,9 +441,14 @@ pub fn emit_and_link<'a>(
         ), alloc)));
     }
     let declarations = HeapArena::new();
+    let mut files = AVec::with_capacity_in(program.files.len(), declarations.alloc());
+    for &source in program.files.iter() {
+        files.push(source.map(|text| IndexedSource::new(text, declarations.alloc())));
+    }
     let mut runtime = BootstrapDeclares {
         view,
         program,
+        files,
         descriptor: Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"descriptor").0),
         getter: Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"getter").0),
         items: Map::new(MapOpts {
@@ -415,17 +462,17 @@ pub fn emit_and_link<'a>(
     for (i, f) in program.functions.iter().enumerate() {
         let id = WorldFnId(i as u32);
         let air = view.air_body(id).ok_or_else(|| BootstrapError::Emit(fmt_msg(
-            format_args!("missing AIR row for `{}`", f.display_name.as_str()), alloc,
+            format_args!("missing AIR row for `{}`", f.display_name), alloc,
         )))?;
         let has_traps = !f.traps.is_empty();
         if (air.stage_flags & HAS_TRAPS != 0) != has_traps {
             return Err(BootstrapError::Emit(fmt_msg(
-                format_args!("AIR trap flag disagrees with LIR for `{}`", f.display_name.as_str()), alloc,
+                format_args!("AIR trap flag disagrees with LIR for `{}`", f.display_name), alloc,
             )));
         }
         if runtime.items.insert(f.symbol, Definition::Function(id)).is_some() {
             return Err(BootstrapError::Emit(fmt_msg(
-                format_args!("duplicate function symbol for `{}`", f.display_name.as_str()), alloc,
+                format_args!("duplicate function symbol for `{}`", f.display_name), alloc,
             )));
         }
     }
@@ -468,7 +515,7 @@ pub fn emit_and_link<'a>(
             let result = lane.records[offset / stride].take().expect("missing emitted record");
             encoded_records.push(result?);
             let compiled = &program.functions[i];
-            symbol_names.push((compiled.symbol, compiled.display_name.as_str()));
+            symbol_names.push((compiled.symbol, compiled.display_name));
             if let Some(cname) = compiled.export_c_name {
                 exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
             }
@@ -508,14 +555,34 @@ pub fn emit_and_link<'a>(
         progress("blaze-bootstrap: phase=validate-records\n")?;
     }
     let mut record_fns: AVec<'_, RecordFunction<'_>> = AVec::with_capacity_in(fn_count, alloc);
-    for (idx, (bytes, tier)) in encoded_records.iter().enumerate() {
-        let view = read(bytes.as_slice()).map_err(|err| {
-            BootstrapError::Record(fmt_msg(
-                format_args!("read-back verification failed for record {idx}: {err}"),
-                alloc,
-            ))
-        })?;
-        record_fns.push(RecordFunction { symbol: symbol_names[idx].0, record: view, tier: *tier });
+    // Bound scratch space for decoded views. Workers borrow only the encoded
+    // bytes and return errors unformatted so the first record wins in order.
+    let mut first = 0;
+    while first < fn_count {
+        let end = (first + EMIT_PROGRESS_INTERVAL).min(fn_count);
+        let mut checks: AVec<'_, (&[u8], Option<Result<RecordView<'_>, FormError>>)> =
+            AVec::with_capacity_in(end - first, heap.alloc());
+        for idx in first..end {
+            checks.push((encoded_records[idx].0.as_slice(), None));
+        }
+        runner.for_each_chunk_mut(checks.as_mut_slice(), 1, |_, chunk| {
+            for slot in chunk.iter_mut() {
+                slot.1 = Some(read(slot.0));
+            }
+        });
+        for (offset, slot) in checks.iter_mut().enumerate() {
+            let idx = first + offset;
+            let record = slot.1.take().expect("missing record validation").map_err(|err| {
+                BootstrapError::Record(fmt_msg(
+                    format_args!("read-back verification failed for record {idx}: {err}"),
+                    alloc,
+                ))
+            })?;
+            record_fns.push(RecordFunction {
+                symbol: symbol_names[idx].0, record, tier: encoded_records[idx].1,
+            });
+        }
+        first = end;
     }
 
     let mut data_entries: AVec<'_, Data<'_>> = AVec::with_capacity_in(program.statics.len(), alloc);
@@ -557,7 +624,7 @@ pub fn emit_and_link<'a>(
     if trace {
         progress("blaze-bootstrap: phase=link\n")?;
     }
-    let exported = export_records(&program_in, target.platform(), &mut out_bytes, alloc)
+    let (exported, _) = export_records_par(&program_in, target.platform(), &mut out_bytes, alloc, runner)
         .map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
 
     target
