@@ -99,11 +99,11 @@ impl ContentId {
         h.finish()
     }
 
-    /// `inputs.iter().map(|it| ContentId::of(domain, it))`, many inputs a SIMD lane each.
+    /// `inputs.iter().map(|it| ContentId::of(domain, it))`, many inputs a lane each.
     ///
     /// An input of at most one BLAKE3 chunk (1 KiB) is hashed as one chunk: its blocks
     /// before the last are compressed beside inputs with the same block count (16 at once
-    /// on AVX-512, 8 on AVX2, 4 on NEON). Last blocks may have different lengths.
+    /// on AVX-512, 8 on AVX2, 4 on AArch64). Last blocks may have different lengths.
     /// Longer inputs batch whole chunks and pairs of child chaining values.
     ///
     /// The IDs are in a vector of `alloc`, and the call's scratch in `alloc` too, freed before
@@ -566,7 +566,7 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
             });
         }
         Sharded {
-            slots: core::array::from_fn(|_| Once::new()),
+            slots: [const { Once::new() }; CHUNKS],
             next: AtomicU64::new(0),
             shards: made.into_boxed_slice(),
             mask: count - 1,

@@ -111,26 +111,52 @@ fn many_is_one_at_a_time() {
 /// The lane compression at `N` lanes, each lane its own inputs, equal to the scalar one lane by
 /// lane.
 fn twin_at<const N: usize>(tape: &Tape) {
-    let words = |tape: &Tape, name: &'static str| -> u32 { tape.range(0..1 << 32, name) as u32 };
-    let cvs: [[u32; 8]; N] = std::array::from_fn(|_| std::array::from_fn(|_| words(tape, "cv")));
-    let blocks: [[u32; 16]; N] =
-        std::array::from_fn(|_| std::array::from_fn(|_| words(tape, "block")));
-    let counters: [u64; N] = std::array::from_fn(|_| tape.range(0..u64::MAX, "counter"));
-    let lens: [u32; N] = std::array::from_fn(|_| tape.range(0..65, "block length") as u32);
-    let flags: [u32; N] = std::array::from_fn(|_| tape.range(0..128, "flags") as u32);
+    let mut cvs = [[0; 8]; N];
+    let mut blocks = [[0; 16]; N];
+    let mut cv_columns = [[0; N]; 8];
+    let mut block_columns = [[0; N]; 16];
+    for lane in 0..N {
+        for word in 0..8 {
+            cvs[lane][word] = tape.range(0..1 << 32, "cv") as u32;
+            cv_columns[word][lane] = cvs[lane][word];
+        }
+    }
+    for lane in 0..N {
+        for word in 0..16 {
+            blocks[lane][word] = tape.range(0..1 << 32, "block") as u32;
+            block_columns[word][lane] = blocks[lane][word];
+        }
+    }
+    let mut counters = [0; N];
+    let mut lens = [0; N];
+    let mut flags = [0; N];
+    let mut low = [0; N];
+    let mut high = [0; N];
+    for (lane, counter) in counters.iter_mut().enumerate() {
+        *counter = tape.range(0..u64::MAX, "counter");
+        low[lane] = *counter as u32;
+        high[lane] = (*counter >> 32) as u32;
+    }
+    for len in &mut lens {
+        *len = tape.range(0..65, "block length") as u32;
+    }
+    for flag in &mut flags {
+        *flag = tape.range(0..128, "flags") as u32;
+    }
     let got = lanes::compress_each(
-        &std::array::from_fn(|word| std::array::from_fn(|lane| cvs[lane][word])),
-        &std::array::from_fn(|word| std::array::from_fn(|lane| blocks[lane][word])),
-        counters.map(|counter| counter as u32),
-        counters.map(|counter| (counter >> 32) as u32),
+        &cv_columns,
+        &block_columns,
+        low,
+        high,
         lens,
         flags,
     );
     for lane in 0..N {
         let want =
             blaze_blake3::compress(&cvs[lane], &blocks[lane], counters[lane], lens[lane], flags[lane]);
-        let got: [u32; 8] = std::array::from_fn(|word| got[word][lane]);
-        assert_eq!(got[..], want[..8], "lane {lane} of {N}");
+        for word in 0..8 {
+            assert_eq!(got[word][lane], want[word], "lane {lane} of {N}, word {word}");
+        }
     }
 }
 

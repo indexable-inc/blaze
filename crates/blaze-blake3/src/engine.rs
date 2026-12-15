@@ -7,8 +7,8 @@
 //! one byte, one shot and streamed in drawn pieces, in every mode.
 //!
 //! The entries that take no engine (`hash`, `Hasher::new`, `hash_many`, ...) run
-//! [`Engine::detected`]: the defaults below on this CPU, unchanged from before the seam
-//! existed. On aarch64 that is a constant; on x86-64 it reads [`crate::cpu`]'s process-wide
+//! [`Engine::detected`]: the defaults below on this CPU.
+//! On aarch64 that is a constant; on x86-64 it reads [`crate::cpu`]'s process-wide
 //! cache of CPUID, the one ambient read left in the crate (D170 moves it to blaze-sys, which
 //! will make the value once and hand it in).
 
@@ -19,7 +19,8 @@ pub enum Single {
     /// The sixteen state words in sixteen general registers, each half-round's four G
     /// functions side by side on the core's integer units (`crate::compress`). The default.
     Scalar,
-    /// The state as four rows of four `u32` lanes (`core::simd::u32x4`): a round is the column
+    /// On AArch64 this requests the scalar kernel, as vector wrappers can remain calls.
+    /// Elsewhere, the state as four rows of four `u32` lanes (`core::simd::u32x4`): a round is the column
     /// step on whole rows, the diagonal turned into columns by rotating rows 1 to 3 by one, two
     /// and three lanes, the diagonal step, and the turn undone (`crate::rows`). What the
     /// official crate runs on SSE4.1 and AVX-512; on NEON it has no such form.
@@ -33,13 +34,13 @@ pub enum Single {
 pub enum Degree {
     /// One at a time, by [`Single`]: no lanes.
     One,
-    /// Two lanes: half a NEON or SSE register a word.
+    /// Two lanes, half an SSE register per word on x86-64.
     Two,
-    /// Four lanes: one NEON or SSE register a word.
+    /// Four lanes, scalar on AArch64 or one SSE register per word.
     Four,
-    /// Eight lanes: one AVX2 register a word, or two NEON registers interleaved.
+    /// Eight lanes, one AVX2 register per word.
     Eight,
-    /// Sixteen lanes: one AVX-512 register a word, or four NEON registers.
+    /// Sixteen lanes, one AVX-512 register per word.
     Sixteen,
 }
 
@@ -64,7 +65,7 @@ impl Degree {
 /// root of four chunks). Wider batches always run in lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pair {
-    /// Two `core::simd` lanes: half a NEON or SSE register a word. The default on x86-64
+    /// Two independent lanes, scalar on AArch64. The default on x86-64
     /// ([`Isa::default_pair`]).
     Lanes,
     /// Two scalar compressions in general registers, step for step (`crate::pair`): eight
@@ -87,7 +88,7 @@ pub struct Isa {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum IsaKind {
-    /// The target's baseline: NEON on aarch64, SSE2 on x86-64.
+    /// The target's baseline, using scalar compression on AArch64 and SSE2 on x86-64.
     Baseline,
     /// x86-64's AVX2: the lanes compiled inside `#[target_feature(enable = "avx2")]` functions.
     #[cfg(target_arch = "x86_64")]
@@ -149,7 +150,7 @@ impl Isa {
         match self.kind {
             IsaKind::Baseline => {
                 if cfg!(target_arch = "aarch64") {
-                    "neon"
+                    "scalar"
                 } else if cfg!(target_arch = "x86_64") {
                     "sse2"
                 } else {
@@ -163,21 +164,13 @@ impl Isa {
         }
     }
 
-    /// The degree the crate's entries run with these instructions: 16 lanes on AVX-512F, else
-    /// 8 (one AVX2 register a word, two NEON or SSE2 ones). On the owner's M5 Max a block a lane
-    /// took 25.1 ns at 4 lanes, 16.0 at 8 and 14.3 at 16 (blaze-int-1112-notes/nightly-probes/
-    /// blake3_lanes.rs); `examples/cost.rs` prints MB/s by degree so the default per CPU is a
-    /// measured choice, and it stays this until that table says otherwise.
-    ///
-    /// That table on the owner's M5 Max, 2026-11-20 22:13 (machine at load 14; notes
-    /// rounds/wave-1119/t34/blake3-cost.txt), MB/s at 8 against 16 lanes on NEON: 3306 and 3314
-    /// at 8 KiB, 3482 and 3755 at 64 KiB, 3470 and 3638 at 16 MiB, and equal below 8 KiB: so
-    /// NEON runs 16. SSE2 has no such table yet and stays at 8.
+    /// Batch four scalar lanes on AArch64. The vector paths use eight lanes on
+    /// AVX2 and SSE2 and sixteen on AVX-512F.
     pub const fn default_degree(self) -> Degree {
         match self.kind {
             IsaKind::Baseline => {
                 if cfg!(target_arch = "aarch64") {
-                    Degree::Sixteen
+                    Degree::Four
                 } else {
                     Degree::Eight
                 }
@@ -189,10 +182,7 @@ impl Isa {
         }
     }
 
-    /// How the crate's entries run a batch two wide with these instructions. The same table:
-    /// a 2 KiB input (two chunks) ran at 1138 MB/s in two NEON lanes and 1602 interleaved in
-    /// general registers (the official crate: 1329), with every other size within 2%: so NEON
-    /// interleaves. The x86-64 forms have no such table yet and stay in lanes.
+    /// AArch64 handles pairs in scalar registers. Other targets prefer vectors.
     pub const fn default_pair(self) -> Pair {
         match self.kind {
             IsaKind::Baseline => {

@@ -11,7 +11,7 @@
 //!   the `hw.optional.avx512f` sysctl.
 //! - aarch64: CRC32 is mandatory from Armv8.1, and every Apple core has it; on Linux the
 //!   kernel's `AT_HWCAP` says (`getauxval`, libc's, which every Linux program links). SHA2 and
-//!   SHA3 (with SHA512) are the same way, for `examples/cost.rs`'s probe of the CPU's own SHA.
+//!   SHA3 (with SHA512) are the same way, using their own feature bits.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 

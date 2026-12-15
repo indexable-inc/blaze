@@ -3,8 +3,7 @@
 //! entry gives it, in the caller's order and slots, at every length boundary (empty, one byte,
 //! 63, 64, 65 bytes, 1,023, 1,024, 1,025, several chunks), in batches of all-equal lengths and
 //! of all-different ones, whatever the batcher's capacity (so whatever its flush points). The
-//! lane path these run is the crate's one dispatch (on aarch64 the `core::simd` body compiled
-//! to NEON; under Miri the same body interpreted, the portable path).
+//! lane path uses scalar compression on AArch64 and portable SIMD on other targets.
 //!
 //! Expected, from `lanecheck.sh blaze-blake3 test '"--test many"'`:
 //! `test many_is_one_shot_at_every_boundary ... ok`,

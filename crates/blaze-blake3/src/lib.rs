@@ -9,15 +9,11 @@
 //!
 //! How it is fast without assembly of its own:
 //!
-//! - An input of two chunks or more, one shot or streamed, is hashed as the largest
-//!   power-of-two subtrees that fit, straight from the caller's bytes (`src/tree.rs`): a subtree's
-//!   whole chunks side by side, a SIMD lane each ([`lanes::compress`], safe `core::simd` code),
-//!   then each level's parents side by side, up to the two children of the subtree's top node,
-//!   which waits on a lazily merged stack because it may be the root. So 2 KiB takes two lanes,
-//!   4 KiB four, 8 KiB eight, and no chunk of a whole-chunk input is hashed alone.
-//! - Many independent short inputs go side by side through [`hash_many`] (and
-//!   [`keyed_hash_many`], [`derive_key_many`]), an input a lane, each lane taking the next input
-//!   the step after its last block.
+//! - Large inputs are split into power-of-two subtrees. Each level is reduced to two
+//!   children so the final compression can carry ROOT. On AArch64 the batches use the
+//!   scalar kernel, avoiding vector wrappers that survive bootstrap inlining.
+//! - Independent short inputs share a batch in [`hash_many`], [`keyed_hash_many`] and
+//!   [`derive_key_many`]. Each lane takes a new input when its last block finishes.
 //! - A lone block (an input of at most a chunk, a partial last chunk, a lone parent, the root)
 //!   is compressed where it lies by [`compress`], with no hasher and no copy.
 //!
@@ -61,11 +57,63 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![deny(unsafe_code)]
 
+// Expand the schedule before LIR inlining. A round's eight Gs and their
+// message indices stay constant even when the caller exhausts its growth budget.
+macro_rules! blake3_round {
+    ($mix:ident, $r:expr) => {{
+        const T: [usize; 16] = crate::MESSAGE[$r];
+        $mix!(0, 4, 8, 12, T[0], T[1]);
+        $mix!(1, 5, 9, 13, T[2], T[3]);
+        $mix!(2, 6, 10, 14, T[4], T[5]);
+        $mix!(3, 7, 11, 15, T[6], T[7]);
+        $mix!(0, 5, 10, 15, T[8], T[9]);
+        $mix!(1, 6, 11, 12, T[10], T[11]);
+        $mix!(2, 7, 8, 13, T[12], T[13]);
+        $mix!(3, 4, 9, 14, T[14], T[15]);
+    }};
+}
+
+macro_rules! seven_rounds {
+    ($mix:ident) => {
+        blake3_round!($mix, 0);
+        blake3_round!($mix, 1);
+        blake3_round!($mix, 2);
+        blake3_round!($mix, 3);
+        blake3_round!($mix, 4);
+        blake3_round!($mix, 5);
+        blake3_round!($mix, 6);
+    };
+}
+
+macro_rules! scalar_g {
+    ($s:expr, $a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+        $s[$a] = $s[$a].wrapping_add($s[$b]).wrapping_add($x);
+        $s[$d] = ($s[$d] ^ $s[$a]).rotate_right(16);
+        $s[$c] = $s[$c].wrapping_add($s[$d]);
+        $s[$b] = ($s[$b] ^ $s[$c]).rotate_right(12);
+        $s[$a] = $s[$a].wrapping_add($s[$b]).wrapping_add($y);
+        $s[$d] = ($s[$d] ^ $s[$a]).rotate_right(8);
+        $s[$c] = $s[$c].wrapping_add($s[$d]);
+        $s[$b] = ($s[$b] ^ $s[$c]).rotate_right(7);
+    };
+}
+
+// Use the original high half for both the chaining value and XOF output.
+macro_rules! feed_forward {
+    ($v:expr) => {
+        [
+            $v[0] ^ $v[8], $v[1] ^ $v[9], $v[2] ^ $v[10], $v[3] ^ $v[11],
+            $v[4] ^ $v[12], $v[5] ^ $v[13], $v[6] ^ $v[14], $v[7] ^ $v[15],
+        ]
+    };
+}
+
 pub mod cpu;
 pub mod engine;
 pub mod lanes;
 mod many;
 mod pair;
+#[cfg(not(target_arch = "aarch64"))]
 mod rows;
 mod tree;
 
@@ -159,7 +207,7 @@ pub fn digest_on(engine: Engine, mode: Mode, input: &[u8]) -> [u8; OUT_LEN] {
 }
 
 /// [`hash`] of each of `inputs`, into the same place of `out`: inputs of at most a chunk side
-/// by side, one a SIMD lane (see [`many`]); a longer one by [`hash`] where it comes.
+/// by side, one per lane (see [`many`]); a longer one by [`hash`] where it comes.
 pub fn hash_many(inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
     many(&IV, 0, inputs, out);
 }
@@ -206,12 +254,12 @@ fn one_shot(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LEN
         return one_chunk(e, key, flags, input);
     }
     let [left, right] = tree::subtree_to_parent(e, key, flags, input, 0);
-    first_32(&parent_output(&left, &right, key, flags, e).root_block(0))
+    parent_output(&left, &right, key, flags, e).root_hash()
 }
 
 /// The root of an input of at most a chunk: its blocks compressed where they lie, the last one
 /// read by [`lanes::padded_words`], with no buffer and no copy. For an input of at most a block
-/// that is one compression, its words read by overlapping loads, and the 32 bytes written.
+/// that is one compression, with a zero-padded tail and 32 bytes of output.
 fn one_chunk(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LEN] {
     let mut cv = *key;
     let mut start = CHUNK_START;
@@ -230,56 +278,38 @@ fn one_chunk(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LE
 }
 
 /// Eight words as their 32 little-endian bytes.
-fn bytes_of(words: &[u32; 8]) -> [u8; OUT_LEN] {
-    let mut out = [0; OUT_LEN];
-    for (bytes, word) in out.chunks_exact_mut(4).zip(words) {
-        bytes.copy_from_slice(&word.to_le_bytes());
+#[inline(always)]
+pub fn bytes_of(words: &[u32; 8]) -> [u8; OUT_LEN] {
+    let mut out = [0u8; OUT_LEN];
+    let (chunks, _) = out.as_chunks_mut::<4>();
+    for (chunk, word) in chunks.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
     }
     out
 }
 
-/// `bytes`' eight little-endian words.
-fn words_of(bytes: &[u8; OUT_LEN]) -> [u32; 8] {
-    core::array::from_fn(|word| {
-        u32::from_le_bytes([
-            bytes[4 * word],
-            bytes[4 * word + 1],
-            bytes[4 * word + 2],
-            bytes[4 * word + 3],
-        ])
-    })
-}
-
-fn first_32(block: &[u8; BLOCK_LEN]) -> [u8; OUT_LEN] {
-    core::array::from_fn(|byte| block[byte])
-}
-
-pub(crate) fn first_8(words: &[u32; 16]) -> [u32; 8] {
-    core::array::from_fn(|word| words[word])
-}
-
+/// Decode a digest or key as eight little-endian words.
 #[inline(always)]
-fn g(state: &mut [u32; 16], [a, b, c, d]: [usize; 4], x: u32, y: u32) {
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(x);
-    state[d] = (state[d] ^ state[a]).rotate_right(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(12);
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(y);
-    state[d] = (state[d] ^ state[a]).rotate_right(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(7);
+pub fn words_of(bytes: &[u8; OUT_LEN]) -> [u32; 8] {
+    let mut words = [0u32; 8];
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (word, chunk) in words.iter_mut().zip(chunks) {
+        *word = u32::from_le_bytes(*chunk);
+    }
+    words
 }
 
+/// The same initial chaining value in every lane.
 #[inline(always)]
-fn round(state: &mut [u32; 16], m: &[u32; 16], t: &[usize; 16]) {
-    g(state, [0, 4, 8, 12], m[t[0]], m[t[1]]);
-    g(state, [1, 5, 9, 13], m[t[2]], m[t[3]]);
-    g(state, [2, 6, 10, 14], m[t[4]], m[t[5]]);
-    g(state, [3, 7, 11, 15], m[t[6]], m[t[7]]);
-    g(state, [0, 5, 10, 15], m[t[8]], m[t[9]]);
-    g(state, [1, 6, 11, 12], m[t[10]], m[t[11]]);
-    g(state, [2, 7, 8, 13], m[t[12]], m[t[13]]);
-    g(state, [3, 4, 9, 14], m[t[14]], m[t[15]]);
+pub fn broadcast<const N: usize>(key: &[u32; 8]) -> [[u32; N]; 8] {
+    [
+        [key[0]; N], [key[1]; N], [key[2]; N], [key[3]; N],
+        [key[4]; N], [key[5]; N], [key[6]; N], [key[7]; N],
+    ]
+}
+
+pub(crate) fn first_8(w: &[u32; 16]) -> [u32; 8] {
+    [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]
 }
 
 /// BLAKE3's compression function, all sixteen words of its output: the first eight are the
@@ -292,29 +322,6 @@ pub fn compress(
     block_len: u32,
     flags: u32,
 ) -> [u32; 16] {
-    let mut state = rounds(cv, block, counter, block_len, flags);
-    for word in 0..8 {
-        state[word] ^= state[word + 8];
-        state[word + 8] ^= cv[word];
-    }
-    state
-}
-
-/// [`compress`]'s next chaining value written over `cv`, the block read from its bytes: what a
-/// chunk's blocks before its last take, as the official crate's `compress_in_place`. Through
-/// `compress`, a block's words went to a stack array and all sixteen output words came back
-/// through memory for eight to be read. The twin is the first eight words of [`compress`] of
-/// [`lanes::block_words`] (`tests::in_place_is_the_first_eight_words`).
-pub(crate) fn compress_in_place(cv: &mut [u32; 8], block: &[u8; BLOCK_LEN], counter: u64, block_len: u32, flags: u32) {
-    let state = rounds(cv, &lanes::block_words(block), counter, block_len, flags);
-    for word in 0..8 {
-        cv[word] = state[word] ^ state[word + 8];
-    }
-}
-
-/// [`compress`]'s state after its seven rounds, before the feed-forward.
-#[inline(always)]
-fn rounds(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
     let mut state = [
         cv[0],
         cv[1],
@@ -334,18 +341,24 @@ fn rounds(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags:
         block_len,
         flags,
     ];
-    // Seven rounds written out, each reading the block where `MESSAGE` says: every index a
-    // constant, the state in registers, no round moving the message (49.4 ns a compression on
-    // the owner's M5 Max, from 63.6 ns with the message permuted by a map each round:
-    // blaze-int-1112-notes/nightly-probes/blake3_compress.rs).
-    round(&mut state, block, &MESSAGE[0]);
-    round(&mut state, block, &MESSAGE[1]);
-    round(&mut state, block, &MESSAGE[2]);
-    round(&mut state, block, &MESSAGE[3]);
-    round(&mut state, block, &MESSAGE[4]);
-    round(&mut state, block, &MESSAGE[5]);
-    round(&mut state, block, &MESSAGE[6]);
-    state
+    macro_rules! scalar_mix {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            scalar_g!(state, $a, $b, $c, $d, block[$x], block[$y]);
+        };
+    }
+    seven_rounds!(scalar_mix);
+    let low = feed_forward!(state);
+    [
+        low[0], low[1], low[2], low[3], low[4], low[5], low[6], low[7],
+        state[8] ^ cv[0], state[9] ^ cv[1], state[10] ^ cv[2], state[11] ^ cv[3],
+        state[12] ^ cv[4], state[13] ^ cv[5], state[14] ^ cv[6], state[15] ^ cv[7],
+    ]
+}
+
+/// Write the next chaining value back to the chunk, discarding the XOF half.
+#[inline(always)]
+pub(crate) fn compress_in_place(cv: &mut [u32; 8], block: &[u8; BLOCK_LEN], counter: u64, block_len: u32, flags: u32) {
+    *cv = first_8(&compress(cv, &lanes::block_words(block), counter, block_len, flags));
 }
 
 /// [`compress`] by `engine`'s [`Single`] form on its [`Isa`]: every form gives the same sixteen
@@ -371,7 +384,11 @@ pub(crate) fn single(e: Engine, cv: &[u32; 8], block: &[u32; 16], counter: u64, 
             {
                 x86::rows(e.isa, cv, block, counter, block_len, flags)
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            {
+                compress(cv, block, counter, block_len, flags)
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 rows::compress(cv, block, counter, block_len, flags)
             }
@@ -407,12 +424,21 @@ impl Output {
         first_8(&single(self.engine, &self.input_cv, &self.block, self.counter, self.block_len, self.flags))
     }
 
+    fn root_words(&self, at: u64) -> [u32; 16] {
+        single(self.engine, &self.input_cv, &self.block, at, self.block_len, self.flags | ROOT)
+    }
+
+    fn root_hash(&self) -> [u8; OUT_LEN] {
+        bytes_of(&first_8(&self.root_words(0)))
+    }
+
     /// Output block `at` of the root: bytes `64 * at..64 * (at + 1)` of the extended output.
     fn root_block(&self, at: u64) -> [u8; BLOCK_LEN] {
-        let words = single(self.engine, &self.input_cv, &self.block, at, self.block_len, self.flags | ROOT);
-        let mut out = [0; BLOCK_LEN];
-        for (bytes, word) in out.chunks_exact_mut(4).zip(words) {
-            bytes.copy_from_slice(&word.to_le_bytes());
+        let words = self.root_words(at);
+        let mut out = [0u8; BLOCK_LEN];
+        let (chunks, _) = out.as_chunks_mut::<4>();
+        for (chunk, word) in chunks.iter_mut().zip(&words) {
+            *chunk = word.to_le_bytes();
         }
         out
     }
@@ -500,8 +526,11 @@ impl ChunkState {
         if self.block_len > 0 {
             let held = usize::from(self.block_len);
             let take = BLOCK_LEN - held;
-            self.block[held..].copy_from_slice(&input[..take]);
-            input = &input[take..];
+            let (head, rest) = input.split_at(take);
+            for (dst, src) in self.block.iter_mut().skip(held).zip(head) {
+                *dst = *src;
+            }
+            input = rest;
             // `append` refused, so more than `take` bytes came: the held block is not the last.
             let block = self.block;
             self.compress_block(e, &block);
@@ -514,7 +543,9 @@ impl ChunkState {
             input = after;
         }
         self.block = [0; BLOCK_LEN];
-        self.block[..input.len()].copy_from_slice(input);
+        for (dst, src) in self.block.iter_mut().zip(input) {
+            *dst = *src;
+        }
         // At most `BLOCK_LEN` (64) bytes are left: the length fits a `u8`.
         self.block_len = input.len().narrow_or_stop::<u8>();
     }
@@ -602,8 +633,9 @@ impl Hasher {
         // chunk is finalized differently (as the root when it is the only one).
         if self.chunk.len() > 0 {
             let take = (CHUNK_LEN - self.chunk.len()).min(input.len());
-            self.chunk.update(e, &input[..take]);
-            input = &input[take..];
+            let (head, rest) = input.split_at(take);
+            self.chunk.update(e, head);
+            input = rest;
             if input.is_empty() {
                 return self;
             }
@@ -625,17 +657,21 @@ impl Hasher {
             }
             let chunks = (subtree / CHUNK_LEN).widen_to::<u64>();
             if subtree <= CHUNK_LEN {
-                let (chunk, _) = input.split_first_chunk::<CHUNK_LEN>().expect("more than a chunk is left");
+                let Some((chunk, rest)) = input.split_first_chunk::<CHUNK_LEN>() else {
+                    panic!("missing whole BLAKE3 chunk");
+                };
+                input = rest;
                 self.push_cv(tree::chunk_cv(e, &self.key, self.flags, chunk, counter), counter);
             } else {
-                let [left, right] = tree::subtree_to_parent(e, &self.key, self.flags, &input[..subtree], counter);
+                let (head, rest) = input.split_at(subtree);
+                let [left, right] = tree::subtree_to_parent(e, &self.key, self.flags, head, counter);
+                input = rest;
                 // Pushed one at a time, so the right one is never merged before what follows
                 // it is known: it may be a child of the root.
                 self.push_cv(left, counter);
                 self.push_cv(right, counter + chunks / 2);
             }
             self.chunk = ChunkState::new(&self.key, counter + chunks, self.flags);
-            input = &input[subtree..];
         }
         self.chunk.update(e, input);
         self
@@ -690,7 +726,7 @@ impl Hasher {
             assert!(depth >= 2, "blaze_blake3::Hasher: an empty chunk over one subtree (a bug in `update`)");
             (parent_output(&self.stack[depth - 2], &self.stack[depth - 1], &self.key, self.flags, e), depth - 2)
         };
-        for cv in self.stack[..left].iter().rev() {
+        for cv in self.stack.iter().take(left).rev() {
             output = parent_output(cv, &output.chaining_value(), &self.key, self.flags, e);
         }
         output
@@ -698,7 +734,7 @@ impl Hasher {
 
     /// The hash of what was fed so far.
     pub fn finalize(&self) -> [u8; OUT_LEN] {
-        first_32(&self.root().root_block(0))
+        self.root().root_hash()
     }
 
     /// The extended output of what was fed so far, read from its start.
@@ -901,7 +937,7 @@ impl SubtreeHasher {
     /// Compresses this subtree's top node WITH the `ROOT` flag (valid when `start_chunk == 0` and
     /// this subtree covers the entire message).
     pub fn finalize_root(&self) -> [u8; OUT_LEN] {
-        first_32(&self.root().root_block(0))
+        self.root().root_hash()
     }
 }
 
@@ -956,22 +992,24 @@ pub fn finalize_subtrees_with(
     full_cvs: &[[u32; 8]],
     tail_cv: Option<[u32; 8]>,
 ) -> [u8; OUT_LEN] {
+    assert!(stripe_chunks.is_power_of_two(), "BLAKE3 stripes must cover a power of two chunks");
     let mut hasher = Hasher::with_key(engine, *key, flags);
     if full_cvs.is_empty() && tail_cv.is_none() {
-        return first_32(&hasher.root().root_block(0));
+        return hasher.root().root_hash();
     }
-    let step = if stripe_chunks.is_power_of_two() { stripe_chunks } else { 1 };
+    assert!(
+        full_cvs.len() >= 2 || (full_cvs.len() == 1 && tail_cv.is_some()),
+        "a lone BLAKE3 chaining value cannot be finalized as a root",
+    );
+    // push_cv uses only the population count. Multiplying a stripe index
+    // by its power-of-two width adds only trailing zeros.
     for (idx, &cv) in full_cvs.iter().enumerate() {
-        hasher.push_cv(cv, idx.widen_to::<u64>().wrapping_mul(step));
+        hasher.push_cv(cv, idx.widen_to::<u64>());
     }
     if let Some(tail) = tail_cv {
-        hasher.push_cv(tail, full_cvs.len().widen_to::<u64>().wrapping_mul(step));
+        hasher.push_cv(tail, full_cvs.len().widen_to::<u64>());
     }
-    if hasher.stack_len < 2 {
-        let lone = hasher.stack.first().copied().unwrap_or(*key);
-        return bytes_of(&lone);
-    }
-    first_32(&hasher.root().root_block(0))
+    hasher.root().root_hash()
 }
 
 /// The extended output of a [`Hasher`]: any number of bytes, read from any position.
@@ -990,7 +1028,9 @@ impl OutputReader {
             let offset = (self.position % BLOCK_LEN.widen_to::<u64>()).narrow_or_stop::<usize>();
             let take = (BLOCK_LEN - offset).min(out.len());
             let (head, rest) = core::mem::take(&mut out).split_at_mut(take);
-            head.copy_from_slice(&block[offset..offset + take]);
+            for (dst, src) in head.iter_mut().zip(block.iter().skip(offset)) {
+                *dst = *src;
+            }
             out = rest;
             self.position += take.widen_to::<u64>();
         }
@@ -1041,9 +1081,6 @@ fn many_lanes<const L: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&
     }
 }
 
-/// No input in a lane of [`many_of`].
-const IDLE: usize = usize::MAX;
-
 /// [`many`] at `N` lanes. Each lane hashes one input of at most a chunk, a block a step, and
 /// takes the next input the step after its last block, so lanes of unequal inputs never wait
 /// for each other and no input is sorted or grouped: a tape of mixed lengths costs its blocks
@@ -1054,34 +1091,31 @@ const IDLE: usize = usize::MAX;
 #[inline(always)]
 fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8]], out: &mut [[u8; OUT_LEN]]) {
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
-    let mut cv: [[u32; N]; 8] = key.map(|word| [word; N]);
-    // Each lane's input (its place in `inputs`, or `IDLE`), the bytes of it not yet compressed,
-    // and `CHUNK_START` until its first block is.
-    let mut owner = [IDLE; N];
+    let mut cv: [[u32; N]; 8] = broadcast(key);
+    // Each occupied lane owns its output slot until the final compression.
+    let mut slots: [Option<&mut [u8; OUT_LEN]>; N] = [const { None }; N];
     let mut rest: [&[u8]; N] = [&[]; N];
-    let mut start = [0; N];
-    let mut next = 0;
+    let mut start = [0u32; N];
+    let mut pending = inputs.iter().zip(out.iter_mut());
     loop {
         let mut live = false;
-        for lane in 0..N {
-            if owner[lane] == IDLE {
-                while let Some(input) = inputs.get(next)
-                    && input.len() > CHUNK_LEN
-                {
-                    out[next] = one_shot(e, key, flags, input);
-                    next += 1;
-                }
-                if let Some(input) = inputs.get(next) {
-                    owner[lane] = next;
+        for (lane, slot) in slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                while let Some((&input, dest)) = pending.next() {
+                    if input.len() > CHUNK_LEN {
+                        *dest = one_shot(e, key, flags, input);
+                        continue;
+                    }
+                    *slot = Some(dest);
                     rest[lane] = input;
                     start[lane] = CHUNK_START;
-                    next += 1;
-                    for (word, value) in key.iter().enumerate() {
-                        cv[word][lane] = *value;
+                    for (column, &value) in cv.iter_mut().zip(key) {
+                        column[lane] = value;
                     }
+                    break;
                 }
             }
-            live |= owner[lane] != IDLE;
+            live |= slot.is_some();
         }
         if !live {
             return;
@@ -1104,7 +1138,7 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
                 // At most `BLOCK_LEN` (64) bytes: the length fits a `u32`.
                 block_len[lane] = rest[lane].len().narrow_or_stop::<u32>();
                 lane_flags[lane] = flags | start[lane] | CHUNK_END | ROOT;
-                last[lane] = owner[lane] != IDLE;
+                last[lane] = true;
             }
             start[lane] = 0;
         }
@@ -1116,10 +1150,13 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
             block_len,
             lane_flags,
         );
-        for lane in 0..N {
-            if last[lane] {
-                out[owner[lane]] = bytes_of(&core::array::from_fn(|word| cv[word][lane]));
-                owner[lane] = IDLE;
+        for (lane, slot) in slots.iter_mut().enumerate() {
+            if last[lane] && let Some(dest) = slot.take() {
+                let mut digest = [0u32; 8];
+                for (word, column) in digest.iter_mut().zip(&cv) {
+                    *word = column[lane];
+                }
+                *dest = bytes_of(&digest);
             }
         }
     }
@@ -1242,8 +1279,6 @@ mod x86 {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
     use blaze_sim::{Config, Tape, check};
 
     use super::{
@@ -1286,6 +1321,19 @@ mod tests {
             at += take;
             step += 1;
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "a lone BLAKE3 chaining value")]
+    fn a_non_root_digest_cannot_be_promoted_to_root() {
+        let cv = SubtreeHasher::new_subtree(0).update(b"abc").finalize_non_root();
+        finalize_subtrees(1, &[cv], None);
+    }
+
+    #[test]
+    #[should_panic(expected = "power of two")]
+    fn invalid_stripe_width_is_rejected() {
+        finalize_subtrees(3, &[[0; 8]; 2], None);
     }
 
     fn parallel_hash_pattern_plain(len: usize, stripe_chunks: u64, splits: &[usize]) -> [u8; 32] {
@@ -1414,7 +1462,10 @@ mod tests {
     fn subtree_hasher_matches_derive_key_and_keyed_modes() {
         let domain = "blaze plain store segment 1";
         let ctx_key = context_key(domain);
-        let mac_key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(7));
+        let mut mac_key = [0; 32];
+        for (i, byte) in mac_key.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(13).wrapping_add(7);
+        }
         let splits = [17usize, 64, 511, 1024, 2049, 8193];
 
         for &len in &[0usize, 1, 1024, 1025, 65_536, 131_072, 196_609, 300_000] {
@@ -1510,7 +1561,10 @@ mod tests {
     #[test]
     fn in_place_is_the_first_eight_words() {
         check(Config::cases(2_000), |tape: &Tape| {
-            let cv: [u32; 8] = core::array::from_fn(|_| tape.next_u32("cv"));
+            let mut cv = [0; 8];
+            for word in &mut cv {
+                *word = tape.next_u32("cv");
+            }
             let mut block = [0; BLOCK_LEN];
             tape.fill(&mut block, "block");
             let counter = tape.next_u64("counter");

@@ -1,5 +1,4 @@
-//! Two compressions side by side in general registers, step for step: each line of G done for
-//! the first then the second, so the core has eight independent chains a half-round where one
+//! Two compressions in general registers, alternating Gs between the two states, so the core has eight independent chains a half-round where one
 //! compression has four. [`crate::Pair::Interleaved`]'s form of a batch two wide (two chunks,
 //! two parents), against two lanes of `core::simd` ([`crate::Pair::Lanes`]): two lanes fill half
 //! a NEON register and pay two instructions a rotation by 12 or 7 (`shl`, `usra`), where a
@@ -10,58 +9,11 @@
 
 use blaze_int::Int;
 
-use crate::{IV, MESSAGE};
+use crate::IV;
 
 /// Two independent compressions' state, `[pair][word]`.
 type States = [[u32; 16]; 2];
 
-#[inline(always)]
-fn g(s: &mut States, [a, b, c, d]: [usize; 4], x: [u32; 2], y: [u32; 2]) {
-    for p in 0..2 {
-        s[p][a] = s[p][a].wrapping_add(s[p][b]).wrapping_add(x[p]);
-    }
-    for p in 0..2 {
-        s[p][d] = (s[p][d] ^ s[p][a]).rotate_right(16);
-    }
-    for p in 0..2 {
-        s[p][c] = s[p][c].wrapping_add(s[p][d]);
-    }
-    for p in 0..2 {
-        s[p][b] = (s[p][b] ^ s[p][c]).rotate_right(12);
-    }
-    for p in 0..2 {
-        s[p][a] = s[p][a].wrapping_add(s[p][b]).wrapping_add(y[p]);
-    }
-    for p in 0..2 {
-        s[p][d] = (s[p][d] ^ s[p][a]).rotate_right(8);
-    }
-    for p in 0..2 {
-        s[p][c] = s[p][c].wrapping_add(s[p][d]);
-    }
-    for p in 0..2 {
-        s[p][b] = (s[p][b] ^ s[p][c]).rotate_right(7);
-    }
-}
-
-/// One round of both, the message words read where `t` says (written out seven times by the
-/// caller, every index a constant, as [`crate::compress`]).
-#[inline(always)]
-fn round(s: &mut States, m: [&[u32; 16]; 2], t: &[usize; 16]) {
-    let w = |at: usize| [m[0][t[at]], m[1][t[at]]];
-    g(s, [0, 4, 8, 12], w(0), w(1));
-    g(s, [1, 5, 9, 13], w(2), w(3));
-    g(s, [2, 6, 10, 14], w(4), w(5));
-    g(s, [3, 7, 11, 15], w(6), w(7));
-    g(s, [0, 5, 10, 15], w(8), w(9));
-    g(s, [1, 6, 11, 12], w(10), w(11));
-    g(s, [2, 7, 8, 13], w(12), w(13));
-    g(s, [3, 4, 9, 14], w(14), w(15));
-}
-
-/// The next chaining values of two blocks compressed side by side, each its own chaining value,
-/// message and counter, both of one block length and one `flags`: what [`crate::compress`]
-/// gives in its first eight words, for each. Never the root (its last eight words are not
-/// made).
 #[inline(always)]
 pub(crate) fn compress(
     cv: [&[u32; 8]; 2],
@@ -92,20 +44,18 @@ pub(crate) fn compress(
         ]
     };
     let mut s: States = [state(0), state(1)];
-    round(&mut s, message, &MESSAGE[0]);
-    round(&mut s, message, &MESSAGE[1]);
-    round(&mut s, message, &MESSAGE[2]);
-    round(&mut s, message, &MESSAGE[3]);
-    round(&mut s, message, &MESSAGE[4]);
-    round(&mut s, message, &MESSAGE[5]);
-    round(&mut s, message, &MESSAGE[6]);
-    [0, 1].map(|p| core::array::from_fn(|word| s[p][word] ^ s[p][word + 8]))
+    macro_rules! pair_mix {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
+            scalar_g!(s[0], $a, $b, $c, $d, message[0][$x], message[0][$y]);
+            scalar_g!(s[1], $a, $b, $c, $d, message[1][$x], message[1][$y]);
+        };
+    }
+    seven_rounds!(pair_mix);
+    [feed_forward!(s[0]), feed_forward!(s[1])]
 }
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
     use blaze_sim::{Config, Tape, check};
 
     use crate::{CHUNK_END, CHUNK_START, KEYED_HASH, PARENT, first_8};
@@ -115,7 +65,13 @@ mod tests {
     #[test]
     fn each_side_is_the_scalar_compression() {
         check(Config::cases(2_000), |tape: &Tape| {
-            let words = |label: &'static str| -> [u32; 16] { core::array::from_fn(|_| tape.next_u32(label)) };
+            let words = |label: &'static str| -> [u32; 16] {
+                let mut row = [0; 16];
+                for word in &mut row {
+                    *word = tape.next_u32(label);
+                }
+                row
+            };
             let cv: [[u32; 8]; 2] = [first_8(&words("cv")), first_8(&words("cv"))];
             let message = [words("message"), words("message")];
             let near_edge = || -> u64 {

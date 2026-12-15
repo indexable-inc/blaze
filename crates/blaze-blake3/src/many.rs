@@ -4,22 +4,15 @@
 //!
 //! Both run the crate's one side-by-side path, [`crate::many`] (what [`crate::hash_many`],
 //! [`crate::keyed_hash_many`] and [`crate::derive_key_many`] run): an input of at most a chunk
-//! is one SIMD lane, compressed a block a step, each lane with its own chunk state (the BLAKE3
+//! occupies one lane, compressed a block a step, each lane with its own chunk state (the BLAKE3
 //! paper, section 2.4 "Chunk state" and 2.5 "Root node": counter 0, `CHUNK_START` on its first
 //! block, `CHUNK_END | ROOT` on its last, the last block's length and zero padding); a lane
 //! takes the next input the step after its last block, so inputs of different block counts
 //! never wait for each other and nothing is sorted or grouped by length first. An input longer
 //! than a chunk is hashed one shot where it comes (the hasher's tree path), unchanged here.
 //!
-//! Which vector code runs is the crate's existing dispatch, not a new one: the lane compression
-//! is [`crate::lanes::compress_each`], one `core::simd` body. On aarch64 it compiles at the
-//! baseline to NEON (NEON is baseline there: no run-time detection), 8 lanes as two 128-bit
-//! registers a word; on x86-64 to AVX-512F at 16 lanes or AVX2 at 8 where the CPU has them,
-//! else SSE2. The same body is the portable path everywhere else and under Miri (`core::simd`
-//! has no unsafe in this crate, which denies `unsafe_code`). No hand-written NEON intrinsics
-//! are added beside it: they would be a second body of one compression (AGENTS.md rule 30) and
-//! the first unsafe in the crate, for what the compiler already emits from the `core::simd`
-//! one.
+//! [`crate::lanes::compress_each`] uses scalar compression on AArch64. On x86-64
+//! the engine selects AVX-512F, AVX2 or baseline SSE2.
 //!
 //! No allocation: a batch's scratch is fixed-size arrays on the stack; no recursion.
 
@@ -157,12 +150,16 @@ impl<'a, const N: usize> Many<'a, N> {
             return;
         }
         let mut digests = [[0u8; OUT_LEN]; N];
-        many(&self.key, self.flags, &self.inputs[..len], &mut digests[..len]);
-        for (slot, digest) in self.slots[..len].iter_mut().zip(&digests[..len]) {
-            let slot = slot.take().expect("a slot for each pushed input (`Many::push` sets both)");
-            *slot = *digest;
+        let (inputs, _) = self.inputs.split_at_mut(len);
+        let (batch, _) = digests.split_at_mut(len);
+        many(&self.key, self.flags, inputs, batch);
+        for (slot, digest) in self.slots.iter_mut().zip(batch.iter()) {
+            let Some(dest) = slot.take() else {
+                panic!("missing BLAKE3 output slot for a pushed input");
+            };
+            *dest = *digest;
         }
-        self.inputs[..len].fill(&[]);
+        inputs.fill(&[]);
         self.len = 0;
     }
 }
