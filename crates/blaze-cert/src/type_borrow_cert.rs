@@ -31,7 +31,8 @@
 use core::fmt;
 
 use blaze_int::Int;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 /// Canonical 6-byte magic header for Blaze Type & Borrow Certificates.
 pub const TYPE_BORROW_CERT_MAGIC: [u8; 6] = *b"BZTC01";
@@ -308,21 +309,49 @@ pub enum CertStep {
 }
 
 /// Compact, content-addressed Proof-Carrying Type & Borrow Certificate (`BZTC01`).
-#[derive(Debug)]
-pub struct TypeBorrowCert<'a> {
+#[blaze::linear]
+pub struct TypeBorrowCert {
     pub magic: [u8; 6],
     pub version: u16,
-    pub function_name: AString<'a>,
+    pub function_name: String,
     /// BLAKE3 digest of the compiled function's IR/body this certificate binds to.
     pub body_blake3: [u8; 32],
-    pub regions: AVec<'a, RegionDecl>,
-    pub locals: AVec<'a, LocalDecl>,
-    pub steps: AVec<'a, CertStep>,
-    pub alias_edges: AVec<'a, AliasEdge>,
+    pub regions: Vec<RegionDecl>,
+    pub locals: Vec<LocalDecl>,
+    pub steps: Vec<CertStep>,
+    pub alias_edges: Vec<AliasEdge>,
     pub blake3_digest: [u8; 32],
 }
 
-impl<'a> TypeBorrowCert<'a> {
+impl fmt::Debug for TypeBorrowCert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypeBorrowCert")
+            .field("magic", &self.magic)
+            .field("version", &self.version)
+            .field("function_name", &self.function_name.as_str())
+            .field("body_blake3", &self.body_blake3)
+            .field("regions", &self.regions)
+            .field("locals", &self.locals)
+            .field("steps", &self.steps)
+            .field("alias_edges", &self.alias_edges)
+            .field("blake3_digest", &self.blake3_digest)
+            .finish()
+    }
+}
+
+impl DropWith<Alloc<'_>> for TypeBorrowCert {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        // Pair teardown guards the remaining fields if a release unwinds.
+        (
+            self.function_name,
+            ((self.regions, self.locals), (self.steps, self.alias_edges)),
+        )
+            .drop_with(alloc);
+    }
+}
+
+impl TypeBorrowCert {
     /// Construct and seal a canonical `BZTC01` certificate with its exact BLAKE3 digest.
     pub fn seal(
         function_name: &str,
@@ -330,18 +359,9 @@ impl<'a> TypeBorrowCert<'a> {
         locals: &[LocalDecl],
         steps: &[CertStep],
         alias_edges: &[AliasEdge],
-        alloc: Alloc<'a>,
-    ) -> Self {
+    ) -> Self using alloc: Alloc<'_> {
         let body_blake3 = blaze_blake3::hash(function_name.as_bytes());
-        Self::seal_for_body(
-            function_name,
-            body_blake3,
-            regions,
-            locals,
-            steps,
-            alias_edges,
-            alloc,
-        )
+        Self::seal_for_body(function_name, body_blake3, regions, locals, steps, alias_edges)
     }
 
     /// Construct and seal a canonical `BZTC01` certificate bound to an explicit compiled function
@@ -353,25 +373,27 @@ impl<'a> TypeBorrowCert<'a> {
         locals: &[LocalDecl],
         steps: &[CertStep],
         alias_edges: &[AliasEdge],
-        alloc: Alloc<'a>,
-    ) -> Self {
-        let r_vec = AVec::from_slice_in(regions, alloc);
-        let l_vec = AVec::from_slice_in(locals, alloc);
-        let s_vec = AVec::from_slice_in(steps, alloc);
-        let e_vec = AVec::from_slice_in(alias_edges, alloc);
-        let mut cert = Self {
-            magic: TYPE_BORROW_CERT_MAGIC,
-            version: TYPE_BORROW_CERT_VERSION,
-            function_name: AString::from_str_in(function_name, alloc),
-            body_blake3,
-            regions: r_vec,
-            locals: l_vec,
-            steps: s_vec,
-            alias_edges: e_vec,
-            blake3_digest: [0u8; 32],
-        };
+    ) -> Self using alloc: Alloc<'_> {
+        let mut cert = LinearGuard::new(
+            Self {
+                magic: TYPE_BORROW_CERT_MAGIC,
+                version: TYPE_BORROW_CERT_VERSION,
+                function_name: String::from_str(function_name),
+                body_blake3,
+                regions: Vec::new(),
+                locals: Vec::new(),
+                steps: Vec::new(),
+                alias_edges: Vec::new(),
+                blake3_digest: [0u8; 32],
+            },
+            |cert| cert.drop_with(alloc),
+        );
+        cert.regions.extend_from_slice(regions);
+        cert.locals.extend_from_slice(locals);
+        cert.steps.extend_from_slice(steps);
+        cert.alias_edges.extend_from_slice(alias_edges);
         cert.blake3_digest = compute_type_borrow_cert_digest(&cert);
-        cert
+        LinearGuard::dismiss(cert)
     }
 }
 
@@ -593,7 +615,7 @@ impl fmt::Display for CertViolation {
 
 /// Compute the canonical 32-byte BLAKE3 digest covering every field of `cert` (except
 /// `cert.blake3_digest` itself).
-pub fn compute_type_borrow_cert_digest(cert: &TypeBorrowCert<'_>) -> [u8; 32] {
+pub fn compute_type_borrow_cert_digest(cert: &TypeBorrowCert) -> [u8; 32] {
     let mut h = blaze_blake3::Hasher::new();
     h.update(DIGEST_DOMAIN);
     h.update(&cert.magic);
@@ -767,7 +789,7 @@ fn region_outlives(regions: &[RegionDecl], outer: RegionId, inner: RegionId) -> 
 ///
 /// Returns a non-forgeable [`CertProofToken`] on success, or a typed [`CertViolation`] pinpointing
 /// the exact violated invariant and step.
-pub fn verify_type_borrow_cert(cert: &TypeBorrowCert<'_>) -> Result<CertProofToken, CertViolation> {
+pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, CertViolation> {
     if cert.magic != TYPE_BORROW_CERT_MAGIC {
         return Err(CertViolation::BadMagic { found: cert.magic });
     }
@@ -1349,8 +1371,18 @@ fn find_conflicting_loan(
 mod tests {
     use super::*;
 
-    fn test_alloc() -> Alloc<'static> {
-        blaze_own::testing::heap().alloc()
+    fn sealed_cert(
+        function_name: &str,
+        regions: &[RegionDecl],
+        locals: &[LocalDecl],
+        steps: &[CertStep],
+        alias_edges: &[AliasEdge],
+    ) -> impl core::ops::DerefMut<Target = TypeBorrowCert> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cert = with alloc = alloc {
+            TypeBorrowCert::seal(function_name, regions, locals, steps, alias_edges)
+        };
+        LinearGuard::new(cert, move |cert| cert.drop_with(alloc))
     }
 
     /// Standard two-level region fixture:
@@ -1367,7 +1399,6 @@ mod tests {
 
     #[test]
     fn valid_disjoint_field_view_mut_borrows_and_clean_drop_pass() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let ty_struct = TypeId(1);
         let ty_ref_a = TypeId(2);
@@ -1440,13 +1471,12 @@ mod tests {
             mask_b,
         }];
 
-        let cert = TypeBorrowCert::seal(
+        let cert = sealed_cert(
             "demo::disjoint_field_views",
             &regions,
             &locals,
             &steps,
             &edges,
-            alloc,
         );
         let token = verify_type_borrow_cert(&cert)
             .expect("disjoint &mut field views + clean linear drop must verify");
@@ -1458,7 +1488,6 @@ mod tests {
 
     #[test]
     fn planted_bug_use_after_move_and_double_move_rejected() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let ty_owned = TypeId(10);
         let locals = [LocalDecl {
@@ -1478,8 +1507,7 @@ mod tests {
                 field_mask: FieldViewMask::ALL,
             },
         ];
-        let uam_cert =
-            TypeBorrowCert::seal("bug::use_after_move", &regions, &locals, &uam_steps, &[], alloc);
+        let uam_cert = sealed_cert("bug::use_after_move", &regions, &locals, &uam_steps, &[]);
         assert_eq!(
             verify_type_borrow_cert(&uam_cert),
             Err(CertViolation::UseAfterMove { step: 1, local: LocalId(0) })
@@ -1490,8 +1518,7 @@ mod tests {
             CertStep::Move { local: LocalId(0), expected_ty: ty_owned },
             CertStep::Move { local: LocalId(0), expected_ty: ty_owned },
         ];
-        let dm_cert =
-            TypeBorrowCert::seal("bug::double_move", &regions, &locals, &dm_steps, &[], alloc);
+        let dm_cert = sealed_cert("bug::double_move", &regions, &locals, &dm_steps, &[]);
         assert_eq!(
             verify_type_borrow_cert(&dm_cert),
             Err(CertViolation::DoubleMove { step: 1, local: LocalId(0) })
@@ -1500,7 +1527,6 @@ mod tests {
 
     #[test]
     fn planted_bug_double_free_and_drop_of_borrowed_or_moved_local_rejected() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let ty_owned = TypeId(20);
         let ty_ref = TypeId(21);
@@ -1526,8 +1552,7 @@ mod tests {
             CertStep::Drop { local: LocalId(0), expected_ty: ty_owned },
             CertStep::Drop { local: LocalId(0), expected_ty: ty_owned },
         ];
-        let df_cert =
-            TypeBorrowCert::seal("bug::double_free", &regions, &locals, &df_steps, &[], alloc);
+        let df_cert = sealed_cert("bug::double_free", &regions, &locals, &df_steps, &[]);
         assert_eq!(
             verify_type_borrow_cert(&df_cert),
             Err(CertViolation::DoubleFree { step: 1, local: LocalId(0) })
@@ -1538,8 +1563,7 @@ mod tests {
             CertStep::Move { local: LocalId(0), expected_ty: ty_owned },
             CertStep::Drop { local: LocalId(0), expected_ty: ty_owned },
         ];
-        let dam_cert =
-            TypeBorrowCert::seal("bug::drop_after_move", &regions, &locals, &dam_steps, &[], alloc);
+        let dam_cert = sealed_cert("bug::drop_after_move", &regions, &locals, &dam_steps, &[]);
         assert_eq!(
             verify_type_borrow_cert(&dam_cert),
             Err(CertViolation::DropAfterMove { step: 1, local: LocalId(0) })
@@ -1558,13 +1582,12 @@ mod tests {
             },
             CertStep::Drop { local: LocalId(0), expected_ty: ty_owned },
         ];
-        let dwb_cert = TypeBorrowCert::seal(
+        let dwb_cert = sealed_cert(
             "bug::drop_while_borrowed",
             &regions,
             &locals,
             &dwb_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&dwb_cert),
@@ -1578,7 +1601,6 @@ mod tests {
 
     #[test]
     fn planted_bug_overlapping_mut_and_shared_borrows_rejected() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let ty_struct = TypeId(30);
         let ty_ref = TypeId(31);
@@ -1629,13 +1651,12 @@ mod tests {
                 ref_ty: ty_ref,
             },
         ];
-        let mut_mut_cert = TypeBorrowCert::seal(
+        let mut_mut_cert = sealed_cert(
             "bug::overlapping_mut_mut",
             &regions,
             &locals,
             &mut_mut_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&mut_mut_cert),
@@ -1669,13 +1690,12 @@ mod tests {
                 ref_ty: ty_ref,
             },
         ];
-        let shr_mut_cert = TypeBorrowCert::seal(
+        let shr_mut_cert = sealed_cert(
             "bug::overlapping_shared_mut",
             &regions,
             &locals,
             &shr_mut_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&shr_mut_cert),
@@ -1691,7 +1711,6 @@ mod tests {
 
     #[test]
     fn planted_bug_reference_escaping_lexical_region_or_stack_frame_rejected() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let ty_val = TypeId(40);
         let ty_ref = TypeId(41);
@@ -1729,13 +1748,12 @@ mod tests {
                 expected_ty: ty_ref,
             },
         ];
-        let return_stack_cert = TypeBorrowCert::seal(
+        let return_stack_cert = sealed_cert(
             "bug::return_stack_ref",
             &regions,
             &stack_locals,
             &return_stack_ref_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&return_stack_cert),
@@ -1773,13 +1791,12 @@ mod tests {
             loan_region: RegionId(2),
             ref_ty: ty_ref,
         }];
-        let inner_escape_cert = TypeBorrowCert::seal(
+        let inner_escape_cert = sealed_cert(
             "bug::escape_inner_region",
             &regions,
             &inner_escape_locals,
             &inner_escape_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&inner_escape_cert),
@@ -1820,13 +1837,12 @@ mod tests {
             },
             CertStep::EndRegion { region: RegionId(2) },
         ];
-        let dangling_exit_cert = TypeBorrowCert::seal(
+        let dangling_exit_cert = sealed_cert(
             "bug::dangling_loan_at_region_exit",
             &regions,
             &dangling_exit_locals,
             &dangling_exit_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&dangling_exit_cert),
@@ -1840,7 +1856,6 @@ mod tests {
 
     #[test]
     fn planted_bug_type_mismatch_and_tampered_digest_rejected() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let locals = [LocalDecl {
             id: LocalId(0),
@@ -1856,13 +1871,12 @@ mod tests {
             expected_ty: TypeId(999),
             rule: TypingRule::CopyRead,
         }];
-        let bad_ty_cert = TypeBorrowCert::seal(
+        let bad_ty_cert = sealed_cert(
             "bug::type_mismatch",
             &regions,
             &locals,
             &bad_ty_steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&bad_ty_cert),
@@ -1880,13 +1894,12 @@ mod tests {
             expected_ty: TypeId(100),
             rule: TypingRule::CopyRead,
         }];
-        let mut tampered_cert = TypeBorrowCert::seal(
+        let mut tampered_cert = sealed_cert(
             "bug::tampered_digest",
             &regions,
             &locals,
             &good_steps,
             &[],
-            alloc,
         );
         tampered_cert.blake3_digest[0] ^= 0x01;
         assert_eq!(verify_type_borrow_cert(&tampered_cert), Err(CertViolation::DigestMismatch));
@@ -1894,7 +1907,6 @@ mod tests {
 
     #[test]
     fn planted_bug_use_of_expired_reference_after_end_loan_rejected() {
-        let alloc = test_alloc();
         let regions = standard_regions();
         let ty_val = TypeId(50);
         let ty_ref = TypeId(51);
@@ -1934,13 +1946,12 @@ mod tests {
                 field_mask: FieldViewMask::ALL,
             },
         ];
-        let cert = TypeBorrowCert::seal(
+        let cert = sealed_cert(
             "bug::use_of_expired_ref",
             &regions,
             &locals,
             &steps,
             &[],
-            alloc,
         );
         assert_eq!(
             verify_type_borrow_cert(&cert),

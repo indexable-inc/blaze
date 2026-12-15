@@ -413,7 +413,7 @@ fn build_constant_disjoint_problem<'a>(
 /// `crates/blaze-flow/src/loans.rs::constant_disjoint` are sound:
 /// `well_formed(p1, len) && well_formed(p2, len) && constant_disjoint(p1, p2)
 ///  -> !(in_proj(p1, len, cell) && in_proj(p2, len, cell))`.
-pub fn prove_constant_disjoint_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport<'a> {
+pub fn prove_constant_disjoint_soundness<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "flow_soundness::constant_disjoint_soundness";
     let bv = build_constant_disjoint_problem(false, alloc);
     seal_and_audit_bv_proof(
@@ -423,7 +423,6 @@ pub fn prove_constant_disjoint_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessR
         b"crates/blaze-flow/src/loans.rs::constant_disjoint(all_5_arms)",
         &bv,
         "all 5 arms of blaze-flow loans::constant_disjoint are sound over concrete u16 memory cells",
-        alloc,
     )
 }
 
@@ -436,7 +435,7 @@ pub fn prove_constant_disjoint_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessR
 /// and accessed projections `p_acc in {Whole, Index(i), ConstantIndex, Subslice}` that:
 /// `(exists cell < len: in_proj(p_moved, len, cell) && in_proj(p_acc, len, cell))
 ///  -> overlap_for_moves(p_moved, p_acc) == true`.
-pub fn prove_move_overlap_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport<'a> {
+pub fn prove_move_overlap_soundness<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "flow_soundness::move_overlap_soundness";
 
     let mut b = BvBuilder::new_in(alloc);
@@ -498,7 +497,6 @@ pub fn prove_move_overlap_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport
         b"crates/blaze-flow/src/moves.rs::maybe_uninit+loans::overlap",
         &b,
         "moves::maybe_uninit overlap check never misses a concrete cell collision across Whole/ConstantIndex/Subslice/Index",
-        alloc,
     )
 }
 
@@ -529,7 +527,7 @@ const NESTED_ACT_BORROW_MUT: u64 = 3;
 ///    initialized — nested-index UAF is mathematically impossible).
 /// 2. `(moves_accepts && loans_accepts) -> (cell_init_after == 1 && cell_mut_after == 0)`
 ///    (target cell is both initialized and free of aliasing `&mut` borrows).
-pub fn prove_nested_index_eval_order_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport<'a> {
+pub fn prove_nested_index_eval_order_soundness<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "flow_soundness::nested_index_eval_order_soundness";
 
     let mut b = BvBuilder::new_in(alloc);
@@ -660,7 +658,6 @@ pub fn prove_nested_index_eval_order_soundness<'a>(alloc: Alloc<'a>) -> FlowSoun
         b"crates/blaze-flow/src/moves.rs::maybe_uninit+loans.rs::overlap(step4_post_inner_block)",
         &b,
         "4-step nested-index evaluation trace &mut arr[idx1][{act; idx2}] guarantees initialized, unaliased target cell",
-        alloc,
     )
 }
 
@@ -983,12 +980,11 @@ impl TransitionSystem for TwoPhaseBorrowMachine {
 /// Coinductively proves across all unbounded traces that `blaze-flow`'s two-phase borrow rules
 /// (`Reserved -> Activated -> Released`) guarantee zero aliasing-mutation UB and full `&mut`
 /// exclusivity upon activation, while permitting reads and shared borrows during reservation.
-pub fn prove_two_phase_borrow_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport<'a> {
+pub fn prove_two_phase_borrow_soundness<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     let sys = TwoPhaseBorrowMachine { allow_write_while_reserved: false };
     prove_invariant(
         &sys,
         FlowSoundnessKind::TwoPhaseBorrowSoundness,
-        alloc,
         |init, step, audited| format_in!(
             alloc,
             "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
@@ -1008,7 +1004,7 @@ pub fn prove_two_phase_borrow_soundness<'a>(alloc: Alloc<'a>) -> FlowSoundnessRe
 /// check on `ConstantIndex(offset, min_len, from_end=false)` moved out vs `Index(i)` borrowed.
 /// MUST be refuted by the CDCL+LRAT solver with an exact concrete Dave Plummer UAF witness
 /// (`len >= 1`, `cell == offset == i < len`, uninitialized cell accepted because `is_prefix == false`).
-pub fn verify_planted_moves_prefix_only_uaf<'a>(alloc: Alloc<'a>) -> FlowSoundnessReport<'a> {
+pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "flow_soundness::planted::moves_prefix_only_dave_plummer_uaf";
 
     let mut b = BvBuilder::new_in(alloc);
@@ -1061,7 +1057,7 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>(alloc: Alloc<'a>) -> FlowSoundne
 
     match prove_bv(&b, BvOpts::default_fast(), alloc) {
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let len_v = lookup_bv(&ce, "len");
             let cell_v = lookup_bv(&ce, "cell");
             let off_v = lookup_bv(&ce, "offset");
@@ -1093,7 +1089,6 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>(alloc: Alloc<'a>) -> FlowSoundne
                         ce_str.as_str()
                     ),
                     Some(ce_str),
-                    alloc,
                 ),
             }
         }
@@ -1105,7 +1100,6 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>(alloc: Alloc<'a>) -> FlowSoundne
                 "SOUNDNESS ERROR: legacy is_prefix-only moves check was erroneously proved"
             ),
             None,
-            alloc,
         ),
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
@@ -1115,14 +1109,12 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>(alloc: Alloc<'a>) -> FlowSoundne
                 "planted moves_prefix_only control exceeded budget ({conflicts} conflicts)"
             ),
             None,
-            alloc,
         ),
         BvVerdict::Refused { reason } => failed_report(
             NAME,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
             reason,
             None,
-            alloc,
         ),
     }
 }
@@ -1132,16 +1124,14 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>(alloc: Alloc<'a>) -> FlowSoundne
 /// (`offset >= to` weakened to `offset >= to.saturating_sub(1)`).
 /// MUST be immediately refuted with a concrete colliding `(len, cell, offset, to)` where
 /// `cell == offset == to - 1 < len`.
-pub fn verify_planted_constant_disjoint_off_by_one<'a>(
-    alloc: Alloc<'a>,
-) -> FlowSoundnessReport<'a> {
+pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "flow_soundness::planted::constant_disjoint_off_by_one";
 
     let bv = build_constant_disjoint_problem(true, alloc);
 
     match prove_bv(&bv, BvOpts::default_fast(), alloc) {
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let len_v = lookup_bv(&ce, "len");
             let cell_v = lookup_bv(&ce, "cell");
             let p1_sub = lookup_bool(&ce, "p1_is_sub");
@@ -1209,7 +1199,6 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>(
                         ce_str.as_str()
                     ),
                     Some(ce_str),
-                    alloc,
                 ),
             }
         }
@@ -1221,7 +1210,6 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>(
                 "SOUNDNESS ERROR: planted Arm-3 off-by-one constant_disjoint bug was erroneously proved"
             ),
             None,
-            alloc,
         ),
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
@@ -1231,14 +1219,12 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>(
                 "planted constant_disjoint off-by-one control exceeded budget ({conflicts} conflicts)"
             ),
             None,
-            alloc,
         ),
         BvVerdict::Refused { reason } => failed_report(
             NAME,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
             reason,
             None,
-            alloc,
         ),
     }
 }
@@ -1247,15 +1233,13 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>(
 /// Allows a mutating write through a `Reserved` two-phase borrow alongside an active shared borrow.
 /// MUST return `CoindVerdict::StepViolated` exhibiting `phase == Reserved`, `shared_count >= 1`,
 /// `ev::op == WriteThroughTwoPhase`, and `next::ub_flag == 1`.
-pub fn verify_planted_two_phase_write_while_reserved<'a>(
-    alloc: Alloc<'a>,
-) -> FlowSoundnessReport<'a> {
+pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessReport<'a> using alloc: Alloc<'a> {
     let sys = TwoPhaseBorrowMachine { allow_write_while_reserved: true };
     let name = sys.name();
 
     match prove_coinductive_invariant(&sys, BvOpts::default_fast(), alloc) {
         CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let phase_v = lookup_bv(&ce, "phase");
             let shared_v = lookup_bv(&ce, "shared_count");
             let op_v = lookup_bv(&ce, "ev::op");
@@ -1286,7 +1270,6 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>(
                         ce_str.as_str()
                     ),
                     Some(ce_str),
-                    alloc,
                 ),
             }
         }
@@ -1298,7 +1281,6 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>(
                 "planted two-phase control expected CoindVerdict::StepViolated, got {other:?}"
             ),
             None,
-            alloc,
         ),
     }
 }
@@ -1312,13 +1294,15 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>(
 /// soundness-regression controls (each refuted with a concrete counterexample).
 pub fn verify_flow_soundness_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, FlowSoundnessReport<'a>> {
     let mut reports = AVec::with_capacity_in(7, alloc);
-    reports.push(prove_constant_disjoint_soundness(alloc));
-    reports.push(prove_move_overlap_soundness(alloc));
-    reports.push(prove_nested_index_eval_order_soundness(alloc));
-    reports.push(prove_two_phase_borrow_soundness(alloc));
-    reports.push(verify_planted_moves_prefix_only_uaf(alloc));
-    reports.push(verify_planted_constant_disjoint_off_by_one(alloc));
-    reports.push(verify_planted_two_phase_write_while_reserved(alloc));
+    with alloc = alloc {
+        reports.push(prove_constant_disjoint_soundness());
+        reports.push(prove_move_overlap_soundness());
+        reports.push(prove_nested_index_eval_order_soundness());
+        reports.push(prove_two_phase_borrow_soundness());
+        reports.push(verify_planted_moves_prefix_only_uaf());
+        reports.push(verify_planted_constant_disjoint_off_by_one());
+        reports.push(verify_planted_two_phase_write_while_reserved());
+    }
     reports
 }
 

@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_int::{Int, idx};
 use blaze_own::cap::Vec;
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::{AString, AVec, Alloc};
 
 use crate::opt_gate::splitmix64;
 use crate::bv_lrat::count32;
@@ -1052,10 +1052,16 @@ fn requires_hold(func: &CicFn<'_>, args: &[EvalVal]) -> bool {
     true
 }
 
-fn clone_inputs<'a>(args: &[EvalVal], alloc: Alloc<'a>) -> AVec<'a, EvalVal> {
-    let mut out = AVec::with_capacity_in(args.len(), alloc);
-    out.extend_from_slice(args);
-    out
+impl<'a> Counterexample<'a> {
+    fn new(args: &[EvalVal], output: EvalVal, reason: fmt::Arguments<'_>) -> Self
+    using alloc: Alloc<'a>
+    {
+        Self {
+            inputs: AVec::from_slice_in(args, alloc),
+            output,
+            reason: blaze_own::text::format(alloc, reason),
+        }
+    }
 }
 
 /// Falsifier-first check on a single [`CicFn`].
@@ -1068,66 +1074,51 @@ pub fn falsify_fn<'a>(
     func: &CicFn<'a>,
     samples: u32,
     seed: u64,
-    alloc: Alloc<'a>,
-) -> Option<Counterexample<'a>> {
-    with alloc = alloc {
-        let literals = harvest_literals(&[func]);
-        let visit = |args: &[EvalVal]| {
-            if !requires_hold(func, args) {
-                return None;
-            }
-            let out = eval_fn(func, args);
-            if func.is_theorem {
-                if out != EvalVal::Bool(true) {
-                    let reason = format_in!(
-                        alloc,
+) -> Option<Counterexample<'a>> using alloc: Alloc<'a> {
+    let literals = harvest_literals(&[func]);
+    let visit = |args: &[EvalVal]| {
+        if !requires_hold(func, args) {
+            return None;
+        }
+        let out = eval_fn(func, args);
+        if func.is_theorem {
+            if out != EvalVal::Bool(true) {
+                return Some(with alloc = alloc {
+                    Counterexample::new(args, out, format_args!(
                         "theorem `{}` evaluated to {} (expected true)",
                         func.name.as_str(),
                         out
-                    );
-                    return Some(Counterexample {
-                        inputs: clone_inputs(args, alloc),
-                        output: out,
-                        reason,
-                    });
-                }
-            } else {
-                if matches!(out, EvalVal::Trap | EvalVal::Ub) {
-                    let reason = format_in!(
-                        alloc,
+                    ))
+                });
+            }
+        } else {
+            if matches!(out, EvalVal::Trap | EvalVal::Ub) {
+                return Some(with alloc = alloc {
+                    Counterexample::new(args, out, format_args!(
                         "function `{}` evaluated to {} while preconditions held",
                         func.name.as_str(),
                         out
-                    );
-                    return Some(Counterexample {
-                        inputs: clone_inputs(args, alloc),
-                        output: out,
-                        reason,
-                    });
-                }
-                for (i, &ens) in func.ensures.as_slice().iter().enumerate() {
-                    let ok = eval_expr(func, ens, args, Some(out));
-                    if ok != EvalVal::Bool(true) {
-                        let reason = format_in!(
-                            alloc,
+                    ))
+                });
+            }
+            for (i, &ens) in func.ensures.as_slice().iter().enumerate() {
+                let ok = eval_expr(func, ens, args, Some(out));
+                if ok != EvalVal::Bool(true) {
+                    return Some(with alloc = alloc {
+                        Counterexample::new(args, out, format_args!(
                             "function `{}` violated ensures[{}] (got {}, result = {})",
                             func.name.as_str(),
                             i,
                             ok,
                             out
-                        );
-                        return Some(Counterexample {
-                            inputs: clone_inputs(args, alloc),
-                            output: out,
-                            reason,
-                        });
-                    }
+                        ))
+                    });
                 }
             }
-            None
-        };
-        visit_test_inputs(func.params.as_slice(), literals.0.as_slice(), samples, seed, visit)
-    }
+        }
+        None
+    };
+    visit_test_inputs(func.params.as_slice(), literals.0.as_slice(), samples, seed, visit)
 }
 
 /// Falsifier-first check on refinement `after` refines `before` (`Outcome.Refines (after args) (before args)`).
@@ -1139,51 +1130,43 @@ pub fn falsify_refinement<'a>(
     after: &CicFn<'a>,
     samples: u32,
     seed: u64,
-    alloc: Alloc<'a>,
-) -> Option<Counterexample<'a>> {
+) -> Option<Counterexample<'a>> using alloc: Alloc<'a> {
     if before.params.len() != after.params.len() {
-        return Some(Counterexample {
-            inputs: AVec::new_in(alloc),
-            output: EvalVal::Trap,
-            reason: format_in!(
-                alloc,
+        return Some(Counterexample::new(
+            &[],
+            EvalVal::Trap,
+            format_args!(
                 "arity mismatch: before has {} params, after has {}",
                 before.params.len(),
                 after.params.len()
             ),
-        });
+        ));
     }
-    with alloc = alloc {
-        let literals = harvest_literals(&[before, after]);
-        let visit = |args: &[EvalVal]| {
-            if !requires_hold(before, args) {
-                return None;
-            }
-            let b_val = eval_fn(before, args);
-            if b_val == EvalVal::Ub {
-                // Any outcome refines UB.
-                return None;
-            }
-            let a_val = eval_fn(after, args);
-            if a_val != b_val {
-                let reason = format_in!(
-                    alloc,
+    let literals = harvest_literals(&[before, after]);
+    let visit = |args: &[EvalVal]| {
+        if !requires_hold(before, args) {
+            return None;
+        }
+        let b_val = eval_fn(before, args);
+        if b_val == EvalVal::Ub {
+            // Any outcome refines UB.
+            return None;
+        }
+        let a_val = eval_fn(after, args);
+        if a_val != b_val {
+            return Some(with alloc = alloc {
+                Counterexample::new(args, a_val, format_args!(
                     "refinement `{}` -> `{}` failed: before = {}, after = {}",
                     before.name.as_str(),
                     after.name.as_str(),
                     b_val,
                     a_val
-                );
-                return Some(Counterexample {
-                    inputs: clone_inputs(args, alloc),
-                    output: a_val,
-                    reason,
-                });
-            }
-            None
-        };
-        visit_test_inputs(before.params.as_slice(), literals.0.as_slice(), samples, seed, visit)
-    }
+                ))
+            });
+        }
+        None
+    };
+    visit_test_inputs(before.params.as_slice(), literals.0.as_slice(), samples, seed, visit)
 }
 
 /// Verify that at least one concrete input satisfies all `requires` clauses of `func`.
@@ -1195,22 +1178,19 @@ pub fn check_vacuity<'a>(
     func: &CicFn<'a>,
     samples: u32,
     seed: u64,
-    alloc: Alloc<'a>,
-) -> bool {
+) -> bool using alloc: Alloc<'a> {
     if func.requires.is_empty() {
         return true;
     }
-    with alloc = alloc {
-        let literals = harvest_literals(&[func]);
-        visit_test_inputs(
-            func.params.as_slice(),
-            literals.0.as_slice(),
-            samples.max(256),
-            seed,
-            |args| requires_hold(func, args).then_some(()),
-        )
-        .is_some()
-    }
+    let literals = harvest_literals(&[func]);
+    visit_test_inputs(
+        func.params.as_slice(),
+        literals.0.as_slice(),
+        samples.max(256),
+        seed,
+        |args| requires_hold(func, args).then_some(()),
+    )
+    .is_some()
 }
 
 // =================================================================================================
@@ -2021,7 +2001,7 @@ mod tests {
         f.set_body(gt);
         f.set_theorem(true);
 
-        let ce = falsify_fn(&f, 128, 0, a).expect("x > x must be falsified");
+        let ce = with alloc = a { falsify_fn(&f, 128, 0) }.expect("x > x must be falsified");
         assert_eq!(ce.output, EvalVal::Bool(false));
         assert_eq!(ce.inputs.len(), 1);
     }
@@ -2040,7 +2020,8 @@ mod tests {
         f.add_requires(both);
         f.set_body(px);
 
-        assert!(!check_vacuity(&f, 256, 0, a), "x > 10 && x < 5 must be flagged vacuous");
+        let satisfiable = with alloc = a { check_vacuity(&f, 256, 0) };
+        assert!(!satisfiable, "x > 10 && x < 5 must be flagged vacuous");
     }
 
     #[test]
@@ -2075,7 +2056,9 @@ mod tests {
         let z = after_zero.push_expr(CicExpr::UintLit(0));
         after_zero.set_body(z);
 
-        assert!(falsify_refinement(&before_ub, &after_zero, 128, 0, a).is_none());
-        assert!(falsify_refinement(&after_zero, &before_ub, 128, 0, a).is_some());
+        with alloc = a {
+            assert!(falsify_refinement(&before_ub, &after_zero, 128, 0).is_none());
+            assert!(falsify_refinement(&after_zero, &before_ub, 128, 0).is_some());
+        }
     }
 }

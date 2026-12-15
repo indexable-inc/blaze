@@ -34,7 +34,7 @@
 
 use blaze_int::len32;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, Vec};
 use blaze_solve::assembly::{Clause, EnvId, Goal, Rule, Source};
 use blaze_solve::error::{SolveError, Stop};
 use blaze_solve::eval::Solver;
@@ -205,12 +205,15 @@ impl<'a> Emitter<'a> {
         mode: TypingMode,
         env: EnvId,
         root: Pred,
-        out: &mut Vec<u8, Alloc<'_>>,
-    ) -> Result<(), NotCertifiable> {
-        let snap = tys.snapshot();
+        out: &mut CapVec<u8>,
+    ) -> Result<(), NotCertifiable> using alloc: Alloc<'_> {
         let mut steps = [0u64; 8];
-        let r = self.run(solver, tys, facts, mode, env, root, out, &mut steps);
-        tys.rollback_to(snap);
+        let r = {
+            let snap = tys.snapshot();
+            // Restore the caller's bindings even if a fact query or output allocation unwinds.
+            let mut arena = LinearGuard::new(tys, |arena| arena.rollback_to(snap));
+            self.run(solver, &mut **arena, facts, mode, env, root, out, &mut steps)
+        };
         match &r {
             Ok(()) => {
                 self.count.goals += 1;
@@ -231,9 +234,9 @@ impl<'a> Emitter<'a> {
         mode: TypingMode,
         env: EnvId,
         root: Pred,
-        out: &mut Vec<u8, Alloc<'_>>,
+        out: &mut CapVec<u8>,
         steps: &mut [u64; 8],
-    ) -> Result<(), NotCertifiable> {
+    ) -> Result<(), NotCertifiable> using alloc: Alloc<'_> {
         self.frames.0.clear();
         self.args.0.clear();
         self.kids.0.clear();
@@ -275,7 +278,7 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             // Every nested step is written: this row.
-            self.frames.0.pop();
+            let top = self.frames.0.pop().expect("the current emission frame is still on the stack");
             let args = &self.args.0[top.args_lo..top.args_hi];
             let by = match top.rule {
                 RowRule::Impl(impl_) => By::Impl { impl_, args },

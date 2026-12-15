@@ -36,7 +36,7 @@ use crate::cic_ir::{
     lower_fn_to_outcome_cic, lower_fn_to_prop_cic, lower_params, lower_ty_to_cic,
 };
 use crate::cic_prelude::Prelude;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, format_scratch, guard};
 use crate::lean_auto::{AutoOutcome, FailureReason, auto_prove_portfolio};
 use crate::lean_kernel::{
     DEFAULT_ALLOWED_AXIOMS, Decl, DeclKind, Expr, ExprId, KernelEnv, KernelError, Literal, NameId,
@@ -114,7 +114,7 @@ pub enum ParamFactKind {
 /// Verify a [`CicFn`] theorem or `requires`/`ensures` contract inside `KernelEnv`.
 pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> ProveVerdict<'a> {
     // 1. Vacuity control (before spending proof fuel).
-    if opts.check_vacuity && !check_vacuity(func, opts.falsify_samples, opts.seed, alloc) {
+    if opts.check_vacuity && !(with alloc = alloc { check_vacuity(func, opts.falsify_samples, opts.seed) }) {
         return ProveVerdict::Vacuous {
             reason: format_in!(
                 alloc,
@@ -126,7 +126,8 @@ pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> Prov
     }
 
     // 2. Falsify-first gate.
-    if let Some(ce) = falsify_fn(func, opts.falsify_samples, opts.seed, alloc) {
+    let counterexample = with alloc = alloc { falsify_fn(func, opts.falsify_samples, opts.seed) };
+    if let Some(ce) = counterexample {
         return ProveVerdict::Refuted(ce);
     }
 
@@ -150,13 +151,15 @@ pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> Prov
         }
     };
 
-    let ident = with alloc = alloc { sanitize_ident(func.name.as_str()) };
-    let thm_str = format_in!(alloc, "Blaze.Cert.{}", ident.0.as_str());
-    let thm_name = env.intern_name(thm_str.as_str());
+    let thm_name = with alloc = alloc {
+        let ident = sanitize_ident(func.name.as_str());
+        let name = format_scratch(alloc, format_args!("Blaze.Cert.{}", ident.0.as_str()));
+        env.intern_name(name.0.as_str())
+    };
 
     match prove_goal_in_env(&mut env, &prelude, goal_ty, opts) {
         InternalProve::Proved { proof, steps, fuel_used } => {
-            finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts, alloc)
+            finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
         InternalProve::Open(remaining) => ProveVerdict::Open {
             remaining_goals: format_in!(alloc, "{remaining}"),
@@ -189,7 +192,7 @@ pub fn prove_refinement<'a>(
     // 1. Vacuity check if `before` has preconditions.
     if opts.check_vacuity
         && !before.requires.is_empty()
-        && !check_vacuity(before, opts.falsify_samples, opts.seed, alloc)
+        && !(with alloc = alloc { check_vacuity(before, opts.falsify_samples, opts.seed) })
     {
         return ProveVerdict::Vacuous {
             reason: format_in!(
@@ -201,7 +204,8 @@ pub fn prove_refinement<'a>(
     }
 
     // 2. Falsify-first gate.
-    if let Some(ce) = falsify_refinement(before, after, opts.falsify_samples, opts.seed, alloc) {
+    let counterexample = with alloc = alloc { falsify_refinement(before, after, opts.falsify_samples, opts.seed) };
+    if let Some(ce) = counterexample {
         return ProveVerdict::Refuted(ce);
     }
 
@@ -301,9 +305,11 @@ pub fn prove_refinement<'a>(
         goal_ty = env.mk_forall(ty, abs);
     }
 
-    let ident = with alloc = alloc { sanitize_ident(name) };
-    let thm_str = format_in!(alloc, "Blaze.Refines.{}", ident.0.as_str());
-    let thm_name = env.intern_name(thm_str.as_str());
+    let thm_name = with alloc = alloc {
+        let ident = sanitize_ident(name);
+        let name = format_scratch(alloc, format_args!("Blaze.Refines.{}", ident.0.as_str()));
+        env.intern_name(name.0.as_str())
+    };
 
     // Fast path: direct algebraic/bitwise/conditional normalization proof for Refinement!
     if let Some((proof, steps, fuel_used)) = try_prove_refinement_direct(
@@ -321,7 +327,7 @@ pub fn prove_refinement<'a>(
     ) {
         if verify_term_matches(&mut env, proof, goal_ty) {
             return finalize_verified_theorem(
-                &mut env, thm_name, goal_ty, proof, steps, fuel_used, opts, alloc,
+                &mut env, thm_name, goal_ty, proof, steps, fuel_used, opts,
             );
         }
     }
@@ -329,7 +335,7 @@ pub fn prove_refinement<'a>(
     // General path: unified CIC goal prover + `lean_auto::auto_prove_portfolio`.
     match prove_goal_in_env(&mut env, &prelude, goal_ty, opts) {
         InternalProve::Proved { proof, steps, fuel_used } => {
-            finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts, alloc)
+            finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
         InternalProve::Open(remaining) => ProveVerdict::Open {
             remaining_goals: format_in!(alloc, "{remaining}"),
@@ -360,7 +366,7 @@ pub fn prove_param_refinement<'a>(
     }
 
     // 1. Vacuity check.
-    if opts.check_vacuity && !check_vacuity(func, opts.falsify_samples, opts.seed, alloc) {
+    if opts.check_vacuity && !(with alloc = alloc { check_vacuity(func, opts.falsify_samples, opts.seed) }) {
         return ProveVerdict::Vacuous {
             reason: format_in!(
                 alloc,
@@ -371,8 +377,11 @@ pub fn prove_param_refinement<'a>(
     }
 
     // 2. Falsify-first via synthetic theorem expressing `kind` on `Param(param_idx)`.
-    let synth = build_param_fact_check_fn(func, param_idx, kind, alloc);
-    if let Some(ce) = falsify_fn(&synth, opts.falsify_samples, opts.seed, alloc) {
+    let counterexample = with alloc = alloc {
+        let synth = build_param_fact_check_fn(func, param_idx, kind);
+        falsify_fn(&synth, opts.falsify_samples, opts.seed)
+    };
+    if let Some(ce) = counterexample {
         return ProveVerdict::Refuted(ce);
     }
 
@@ -440,22 +449,24 @@ pub fn prove_param_refinement<'a>(
         goal_ty = env.mk_forall(ty, abs);
     }
 
-    let suffix = match kind {
-        ParamFactKind::NonZero => format_in!(alloc, "p{}_non_zero", param_idx),
-        ParamFactKind::InRange { lo, hi } => format_in!(alloc, "p{}_in_range_{}_{}", param_idx, lo, hi),
+    let thm_name = with alloc = alloc {
+        let ident = sanitize_ident(func.name.as_str());
+        let base = ident.0.as_str();
+        let name = match kind {
+            ParamFactKind::NonZero => {
+                format_scratch(alloc, format_args!("Blaze.Param.{base}.p{param_idx}_non_zero"))
+            }
+            ParamFactKind::InRange { lo, hi } => format_scratch(
+                alloc,
+                format_args!("Blaze.Param.{base}.p{param_idx}_in_range_{lo}_{hi}"),
+            ),
+        };
+        env.intern_name(name.0.as_str())
     };
-    let ident = with alloc = alloc { sanitize_ident(func.name.as_str()) };
-    let thm_str = format_in!(
-        alloc,
-        "Blaze.Param.{}.{}",
-        ident.0.as_str(),
-        suffix.as_str()
-    );
-    let thm_name = env.intern_name(thm_str.as_str());
 
     match prove_goal_in_env(&mut env, &prelude, goal_ty, opts) {
         InternalProve::Proved { proof, steps, fuel_used } => {
-            finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts, alloc)
+            finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
         InternalProve::Open(remaining) => ProveVerdict::Open {
             remaining_goals: format_in!(alloc, "{remaining}"),
@@ -468,8 +479,7 @@ fn build_param_fact_check_fn<'a>(
     func: &CicFn<'a>,
     param_idx: u32,
     kind: ParamFactKind,
-    alloc: Alloc<'a>,
-) -> CicFn<'a> {
+) -> CicFn<'a> using alloc: Alloc<'a> {
     let mut synth = CicFn::new_in(func.name.as_str(), crate::cic_ir::CicTy::Bool, alloc);
     for p in func.params.as_slice() {
         synth.add_param(p.name, p.ty);
@@ -569,11 +579,11 @@ pub(crate) fn finalize_verified_theorem<'a>(
     proof_steps: u32,
     fuel_used: u32,
     opts: ProveOpts,
-    alloc: Alloc<'a>,
 ) -> ProveVerdict<'a> {
+    let alloc = env.alloc();
     if let Err(e) = env.check_decl(Decl::Def {
         name: thm_name,
-        level_params: AVec::new_in(alloc),
+        level_params: &[],
         ty: goal_ty,
         value: proof,
         is_theorem: true,
@@ -596,11 +606,6 @@ pub(crate) fn finalize_verified_theorem<'a>(
         }
     };
 
-    let mut axioms = AVec::with_capacity_in(vt.used_axioms.len(), alloc);
-    for &ax in vt.used_axioms.as_slice() {
-        axioms.push(AString::from_str_in(env.name_str(ax), alloc));
-    }
-
     let export_text = match env.export_theorem_cert(thm_name) {
         Ok(txt) => txt,
         Err(e) => {
@@ -610,7 +615,7 @@ pub(crate) fn finalize_verified_theorem<'a>(
         }
     };
 
-    let thm_str = AString::from_str_in(env.name_str(thm_name), alloc);
+    let thm_str = env.name_str(thm_name);
     let mut round_trip_verified = false;
     if opts.round_trip_export {
         let mut fresh = KernelEnv::new_in(alloc);
@@ -619,16 +624,16 @@ pub(crate) fn finalize_verified_theorem<'a>(
                 reason: format_in!(
                     alloc,
                     "fresh-kernel .export load failed for `{}`: {e}",
-                    thm_str.as_str()
+                    thm_str
                 ),
             };
         }
-        let Some(fresh_name) = fresh.lookup_name(thm_str.as_str()) else {
+        let Some(fresh_name) = fresh.lookup_name(thm_str) else {
             return ProveVerdict::Refused {
                 reason: format_in!(
                     alloc,
                     "fresh-kernel .export did not define theorem `{}`",
-                    thm_str.as_str()
+                    thm_str
                 ),
             };
         };
@@ -637,17 +642,21 @@ pub(crate) fn finalize_verified_theorem<'a>(
                 reason: format_in!(
                     alloc,
                     "fresh-kernel .export verification failed for `{}`: {e}",
-                    thm_str.as_str()
+                    thm_str
                 ),
             };
         }
         round_trip_verified = true;
     }
 
-    let fingerprint = compute_cert_fingerprint(thm_str.as_str(), export_text.as_str());
+    let fingerprint = compute_cert_fingerprint(thm_str, export_text.as_str());
+    let mut axioms = AVec::with_capacity_in(vt.used_axioms.0.len(), alloc);
+    for &ax in vt.used_axioms.0.as_slice() {
+        axioms.push(AString::from_str_in(env.name_str(ax), alloc));
+    }
 
     ProveVerdict::Proved(ProofCertificate {
-        theorem_name: thm_str,
+        theorem_name: AString::from_str_in(thm_str, alloc),
         export_text,
         axioms,
         proof_steps,
@@ -1670,8 +1679,7 @@ fn try_bool_case_split<'a>(
 // =================================================================================================
 
 fn find_recursor_for(env: &KernelEnv<'_>, ind_target: NameId) -> Option<NameId> {
-    let names = env.decl_names();
-    for &n in names.as_slice() {
+    for n in env.decl_names() {
         if let Some(DeclKind::Recursor { ind_name, .. }) = env.decl_kind(n)
             && ind_name == ind_target
         {

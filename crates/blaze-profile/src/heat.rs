@@ -4,7 +4,8 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    AThinArcSlice, Alloc, BrandedAlloc, DropWith, FixedVec, LinearGuard, UnmanagedVec, with_brand,
+    AThinArcSlice, Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard,
+    cap::CompactVec, with_brand,
 };
 
 #[cfg(test)]
@@ -125,13 +126,14 @@ fn split_bit(a: &[u8; 40], b: &[u8; 40]) -> u16 {
 #[blaze::linear]
 pub struct WeightedPatriciaTree<'id> {
     root: Option<u32>,
-    branches: UnmanagedVec<'id, Branch>,
-    leaves: UnmanagedVec<'id, WeightedSymbol>,
+    _brand: Brand<'id>,
+    branches: CompactVec<Branch>,
+    leaves: CompactVec<WeightedSymbol>,
 }
 
 impl<'id> WeightedPatriciaTree<'id> {
-    const fn new() -> Self {
-        Self { root: None, branches: UnmanagedVec::new(), leaves: UnmanagedVec::new() }
+    const fn new(brand: Brand<'id>) -> Self {
+        Self { root: None, _brand: brand, branches: CompactVec::new(), leaves: CompactVec::new() }
     }
 
     /// Ignore zeros. Positive symbols must be strictly increasing in byte
@@ -141,7 +143,8 @@ impl<'id> WeightedPatriciaTree<'id> {
         weights: impl IntoIterator<Item = WeightedSymbol>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, HeatError> {
-        let mut tree = LinearGuard::new(Self::new(), |tree| tree.free(alloc));
+        let erased = Erased::new(alloc.alloc());
+        let mut tree = LinearGuard::new(Self::new(alloc.brand()), |tree| tree.free(alloc));
         let mut previous = None;
         for item in weights {
             if item.weight == 0 {
@@ -151,7 +154,7 @@ impl<'id> WeightedPatriciaTree<'id> {
                 return Err(HeatError::NonCanonicalSymbols);
             }
             previous = Some(item.symbol);
-            tree.insert_unique(alloc, item)?;
+            with alloc = erased.handle() { tree.insert_unique(item)?; }
         }
         Ok(LinearGuard::dismiss(tree))
     }
@@ -173,27 +176,23 @@ impl<'id> WeightedPatriciaTree<'id> {
     }
 
     // Only called with distinct positive symbols by the canonical stream builder.
-    fn insert_unique<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        item: WeightedSymbol,
-    ) -> Result<(), HeatError> {
+    fn insert_unique(&mut self, item: WeightedSymbol) -> Result<(), HeatError> using alloc: Alloc<'_> {
         if item.weight == 0 {
             return Ok(());
         }
-        let offset = self.leaves.len_idx();
+        let offset = u32::try_from(self.leaves.len()).map_err(|_| HeatError::TooManySymbols)?;
         if offset >= LEAF {
             return Err(HeatError::TooManySymbols);
         }
         let fresh = LEAF | offset;
-        self.leaves.try_reserve(alloc, 1).map_err(|_| HeatError::Allocation)?;
+        self.leaves.try_reserve(1).map_err(|_| HeatError::Allocation)?;
         let Some(root) = self.root else {
-            self.leaves.push(alloc, item);
+            self.leaves.push(item);
             self.root = Some(fresh);
             return Ok(());
         };
         // Reserve both slabs before changing any counts, links or lengths.
-        self.branches.try_reserve(alloc, 1).map_err(|_| HeatError::Allocation)?;
+        self.branches.try_reserve(1).map_err(|_| HeatError::Allocation)?;
         let key = item.rank();
         let mut node = root;
         while let Some(b) = self.branch(node) {
@@ -218,9 +217,9 @@ impl<'id> WeightedPatriciaTree<'id> {
         let (weight, count) = self.totals(node);
         let mut children = [node; 2];
         children[direction(&key, bit)] = fresh;
-        let link = self.branches.len_idx();
-        self.leaves.push(alloc, item);
-        self.branches.push(alloc, Branch {
+        let link = u32::try_from(self.branches.len()).expect("fewer branches than leaves");
+        self.leaves.push(item);
+        self.branches.push(Branch {
             bit,
             children,
             subtree_weight: weight + u128::from(item.weight),
@@ -335,8 +334,9 @@ impl<'id> WeightedPatriciaTree<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.branches.free(alloc);
-        self.leaves.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.branches.drop_with(erased.handle());
+        self.leaves.drop_with(erased.handle());
     }
 }
 

@@ -16,9 +16,9 @@ use blaze_int::Int;
 use blaze_kit::Dict;
 use blaze_own::{AVec, Alloc};
 
-use super::ints::{IntPolicy, IntView, encode_ints};
+use super::ints::{IntPolicy, IntView, write_ints};
 use super::plant::{self, Plant};
-use super::{EncError, len32, put, read8, read32};
+use super::{EncError, len32, read8, read32};
 
 const KIND_IDS: u8 = 3;
 
@@ -30,18 +30,20 @@ pub fn encode_ids<const W: usize>(rows: &[[u8; W]], alloc: Alloc<'_>, out: &mut 
     for &row in rows {
         dict.try_push(row).map_err(|refused| EncError::Alloc(refused.why))?;
     }
-    put(out, &[KIND_IDS, width])?;
-    put(out, &len32(dict.distinct(), "an id column's table")?.to_le_bytes())?;
+    out.try_extend_from_slice(&[KIND_IDS, width])?;
+    out.try_extend_from_slice(&len32(dict.distinct(), "an id column's table")?.to_le_bytes())?;
     out.try_reserve(W * dict.distinct())?;
     for id in dict.values() {
-        put(out, id)?;
+        out.try_extend_from_slice(id)?;
     }
-    let mut codes = blaze_own::Vec::try_with_capacity_in(rows.len(), alloc)?;
-    for (row, &code) in dict.codes().iter().enumerate() {
-        let code = u64::from(code);
-        codes.push(if plant::on(Plant::DictCodePlusOne) && row > 0 { code + 1 } else { code });
+    with alloc = alloc {
+        let mut codes = super::scratch(rows.len())?;
+        for (row, &code) in dict.codes().iter().enumerate() {
+            let code = u64::from(code);
+            codes.push(if plant::on(Plant::DictCodePlusOne) && row > 0 { code + 1 } else { code });
+        }
+        write_ints(&codes, IntPolicy::CONSTANT, out)?;
     }
-    encode_ints(&codes, IntPolicy::CONSTANT, alloc, out)?;
     Ok(out.len() - start)
 }
 

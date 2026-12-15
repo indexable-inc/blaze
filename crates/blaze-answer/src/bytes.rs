@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Vec, cap};
 
 pub(crate) fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -48,7 +48,7 @@ pub(crate) fn packed_bytes(count: usize, width: u32) -> usize {
 
 /// Appends `values`, each minus `base`, `width` bits apiece, low bits first: exactly
 /// [`packed_bytes`] bytes. Every value is at least `base` and below `base + 2^width`.
-pub(crate) fn pack<A: Allocator>(out: &mut Vec<u8, A>, values: impl Iterator<Item = u32>, base: u32, width: u32) {
+pub(crate) fn pack(out: &mut cap::Vec<u8>, values: impl Iterator<Item = u32>, base: u32, width: u32) using alloc: Alloc<'_> {
     if width == 0 {
         return;
     }

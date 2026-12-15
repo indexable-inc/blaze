@@ -289,7 +289,7 @@ fn cloud_metadata_ips_and_secret_env_blocking() {
 fn per_crate_isolation_and_attenuated_dep_grants() {
     run_leak_checked(|alloc| {
         let root_policy = ok(CapabilityPolicy::workspace_dev_default("/work/proj", alloc));
-        let mut table = match CrateCapabilityTable::new(CrateId::ROOT, "main", root_policy) {
+        let table = match CrateCapabilityTable::new(CrateId::ROOT, "main", root_policy) {
             Ok(t) => t,
             Err((p, _)) => {
                 p.free(alloc);
@@ -297,12 +297,15 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
             }
         };
 
+        let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
+            b.free(alloc);
+        });
         let serde_id = CrateId(1);
         let helper_id = CrateId(2);
         let unregistered_id = CrateId(99);
 
         // Register `serde_json` as default pure dependency (ZERO capabilities).
-        ok(table.register_pure_dependency(serde_id, "serde_json", alloc));
+        ok(broker.table_mut().register_pure_dependency(serde_id, "serde_json", alloc));
 
         // Try granting `helper_id` wider capabilities (`/` + network + proc) — table MUST
         // attenuate it down to `root_policy` (`/work/proj` only, zero net, zero proc)!
@@ -311,11 +314,7 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
         ok(overbroad.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
-        ok(table.grant_crate_attenuated(helper_id, "helper", &overbroad, alloc));
-
-        let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
-            b.free(alloc);
-        });
+        ok(broker.table_mut().grant_crate_attenuated(helper_id, "helper", &overbroad, alloc));
 
         // `main` allowed inside `/work/proj` and `TERM`.
         let grant = ok(broker.check_fs(CrateId::ROOT, FsAccess::Read, "/work/proj/Cargo.toml"));
@@ -441,7 +440,7 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
 fn actionable_zero_fmt_denial_formatter() {
     run_leak_checked(|alloc| {
         let root_policy = CapabilityPolicy::remote_run_default();
-        let mut table = match CrateCapabilityTable::new(CrateId::ROOT, "app", root_policy) {
+        let table = match CrateCapabilityTable::new(CrateId::ROOT, "app", root_policy) {
             Ok(t) => t,
             Err((p, _)) => {
                 p.free(alloc);
@@ -449,10 +448,10 @@ fn actionable_zero_fmt_denial_formatter() {
             }
         };
         let dep = CrateId(7);
-        ok(table.register_pure_dependency(dep, "serde_json", alloc));
         let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
             b.free(alloc);
         });
+        ok(broker.table_mut().register_pure_dependency(dep, "serde_json", alloc));
 
         let denied_fs = must_err(broker.check_fs(dep, FsAccess::Read, "/etc/hosts"));
         let mut buf = FixedString::<512>::new();
@@ -522,21 +521,26 @@ fn seatbelt_sbpl_and_linux_landlock_synthesis() {
             .unwrap();
         assert!(allow_pos < deny_pos);
 
+        // Different destinations share one Landlock port rule.
+        ok(policy.allow_net(
+            NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::single(443)),
+            alloc,
+        ));
         let plan =
             LinearGuard::new(ok(synthesize_linux_landlock(&policy, alloc)), |p| p.free(alloc));
         assert!(plan.abi_version == LANDLOCK_ABI_VERSION);
         assert!(plan.handled_access_fs != 0);
         assert!(plan.handled_access_net != 0);
-        assert!(plan.path_rules.len() == 1);
-        assert!(plan.path_rules.as_slice()[0].path.as_str() == "/work/app");
-        assert!((plan.path_rules.as_slice()[0].access_rights & LANDLOCK_ACCESS_FS_READ_FILE) != 0);
-        assert!((plan.path_rules.as_slice()[0].access_rights & LANDLOCK_ACCESS_FS_WRITE_FILE) != 0);
-        assert!(plan.net_port_rules.len() == 1);
-        assert!(plan.net_port_rules.as_slice()[0].port == 443);
-        assert!(plan.net_port_rules.as_slice()[0].access_rights == LANDLOCK_ACCESS_NET_CONNECT_TCP);
+        assert!(plan.path_rules().len() == 1);
+        assert!(plan.path_rules()[0].path.as_str() == "/work/app");
+        assert!((plan.path_rules()[0].access_rights & LANDLOCK_ACCESS_FS_READ_FILE) != 0);
+        assert!((plan.path_rules()[0].access_rights & LANDLOCK_ACCESS_FS_WRITE_FILE) != 0);
+        assert!(plan.net_port_rules().len() == 1);
+        assert!(plan.net_port_rules()[0].port == 443);
+        assert!(plan.net_port_rules()[0].access_rights == LANDLOCK_ACCESS_NET_CONNECT_TCP);
         assert!(plan.requires_mount_ns_masking);
         assert!(plan.requires_seccomp_metadata_filter);
-        assert!(plan.strict_deny_paths.len() == 2);
+        assert!(plan.strict_deny_paths().len() == 2);
 
         let mut plan_text = FixedString::<1024>::new();
         write_landlock_plan(&plan, &mut plan_text);
@@ -651,7 +655,9 @@ fn draw_policy<'id, A: core::alloc::Allocator>(
     tape: &Tape,
     alloc: &BrandedAlloc<'id, A>,
 ) -> CapabilityPolicy<'id> {
-    let mut p = CapabilityPolicy::pure_dependency();
+    let mut p = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'id>| {
+        p.free(alloc);
+    });
     p.allow_all = tape.coin("allow_all");
     p.enforce_builtin_denies = !tape.coin("disable_builtin_denies");
     p.allow_stdio = tape.coin("allow_stdio");
@@ -713,7 +719,7 @@ fn draw_policy<'id, A: core::alloc::Allocator>(
         ok(p.deny_proc(ok(ProcRule::new(exe)), alloc));
     }
 
-    p
+    LinearGuard::dismiss(p)
 }
 
 fn check_monotone_attenuation_case(tape: &Tape, plant: CapPlant) -> Result<(), Broke> {

@@ -11,7 +11,7 @@
 
 use core::simd::{Simd, ToBytes, num::SimdUint};
 
-use blaze_int::Int;
+use blaze_int::{Cast, Int};
 
 use super::plant::{self, Plant};
 use super::EncError;
@@ -97,13 +97,18 @@ pub fn pack<A: core::alloc::Allocator>(
 ) -> Result<(), EncError> {
     let bytes = packed_len(n, w);
     out.try_reserve(bytes)?;
-    if w == 0 {
-        return Ok(());
-    }
     let start = out.len();
     // Reserved above: this does not allocate.
     out.resize(start + bytes, 0);
-    let dst = &mut out[start..];
+    pack_into(n, w, &mut out[start..], value);
+    Ok(())
+}
+
+/// Packs directly into the reserved region of either kind of output buffer.
+pub(super) fn pack_into(n: usize, w: u8, dst: &mut [u8], value: impl Fn(usize) -> u64) {
+    if w == 0 {
+        return;
+    }
     let keep = if plant::on(Plant::PackDropsTopBit) && w > 1 { mask(w - 1) } else { mask(w) };
     let (mut acc, mut held, mut at) = (0u128, 0u32, 0usize);
     for j in 0..n {
@@ -120,7 +125,6 @@ pub fn pack<A: core::alloc::Allocator>(
     }
     let rest = blaze_int::idx(held.div_ceil(8));
     dst[at..at + rest].copy_from_slice(&acc.truncate_to::<u64>().to_le_bytes()[..rest]);
-    Ok(())
 }
 
 /// Fills `out` with the first `out.len()` values of width `w` at the start of `data`, one
@@ -155,7 +159,6 @@ struct Kernel {
 
 const NO_KERNEL: Kernel = Kernel { narrow: false, load: [0; 4], shuffle: [[0; 16]; 4], shift: [0; GROUP] };
 
-#[allow(blaze::as_cast, reason = "a `const fn` table: byte offsets below 16 and shifts below 8, which fit their types")]
 const fn kernel(w: usize) -> Kernel {
     let mut k = NO_KERNEL;
     if w == 0 || w > 56 {
@@ -171,11 +174,11 @@ const fn kernel(w: usize) -> Kernel {
         while lane < lanes {
             let v = p * lanes + lane;
             let bit = v * w;
-            k.shift[v] = (bit & 7) as u64;
+            k.shift[v] = Cast::<usize, u64>::widen(bit & 7);
             let mut t = 0;
             while t < bytes {
                 // Below 16: the furthest is (3 * 25 + 7) / 8 + 3 = 13, or (56 + 7) / 8 + 7 = 14.
-                k.shuffle[p][lane * bytes + t] = ((bit >> 3) - start + t) as u8;
+                k.shuffle[p][lane * bytes + t] = Cast::<usize, u8>::narrow_or_stop((bit >> 3) - start + t);
                 t += 1;
             }
             lane += 1;

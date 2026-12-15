@@ -309,22 +309,6 @@ impl<'a> Answer<'a> {
     pub fn current_owed_cells(&self) -> &SMap<'a, CellId, Gen> {
         self.work.as_ref().map_or(&self.owed_cells, |work| &work.owed_cells)
     }
-
-    pub fn print_rows_in<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (Name, u32)>, LastError> {
-        let mut rows = Vec::with_capacity_in(self.with_findings.len(), alloc);
-        for &name in self.with_findings.iter() {
-            let count = match self.work.as_ref().and_then(|work| work.rows.get(&name)) {
-                Some(slot) => slot.as_ref().map(|row| row.findings),
-                None => match self.stored {
-                    Some(stored) => stored.finding(name),
-                    None => self.rows.get(&name).map(|row| row.findings),
-                },
-            };
-            let count = count.ok_or(LastError::FindingRow { task: name })?;
-            rows.push((name, count));
-        }
-        Ok(rows)
-    }
 }
 
 enum ReadsInner<'r> {
@@ -946,7 +930,19 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (Name, u32)>, LastError> {
-        self.print_rows_in(alloc)
+        let mut rows = Vec::with_capacity_in(self.with_findings.len(), alloc);
+        for &name in self.with_findings.iter() {
+            let count = match self.work.as_ref().and_then(|work| work.rows.get(&name)) {
+                Some(slot) => slot.as_ref().map(|row| row.findings),
+                None => match self.stored {
+                    Some(stored) => stored.finding(name),
+                    None => self.rows.get(&name).map(|row| row.findings),
+                },
+            };
+            let count = count.ok_or(LastError::FindingRow { task: name })?;
+            rows.push((name, count));
+        }
+        Ok(rows)
     }
 
     fn touched(&self) -> Touched {

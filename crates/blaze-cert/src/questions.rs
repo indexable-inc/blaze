@@ -10,7 +10,7 @@
 
 use blaze_int::idx;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_solve::error::Stop;
 use blaze_solve::facts::{Ask, Facts, Question, Read};
 
@@ -59,42 +59,39 @@ impl core::fmt::Debug for Questions<'_> {
 impl<'a> Questions<'a> {
     /// The questions of a solve whose response `checked` certifies: the solve's reads minus the
     /// impl headers and ADTs the check read itself.
-    pub fn from_solve(solve_reads: &[Read], checked: &Checked<'_, '_>, alloc: Alloc<'a>) -> Result<Questions<'a>, StandError> {
-        with alloc = alloc {
-            let mut made = guard(CapVec::new(), alloc);
-            for r in checked.reads() {
-                if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
-                    made.0.push(r.question);
-                }
+    pub fn from_solve(solve_reads: &[Read], checked: &Checked<'_, '_>) -> Result<Questions<'a>, StandError>
+    using alloc: Alloc<'a>
+    {
+        let mut made = guard(CapVec::new(), alloc);
+        for r in checked.reads() {
+            if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
+                made.0.push(r.question);
             }
-            made.0.sort_unstable();
-            let mut reads = guard(CapVec::new(), alloc);
-            reads.0.extend_from_iter(
-                solve_reads.iter().copied().filter(|r| made.0.binary_search(&r.question).is_err()),
-            );
-            reads.0.sort_unstable();
-            let mut kept = 0;
-            for i in 0..reads.0.len() {
-                let read = reads.0[i];
-                if kept == 0 || reads.0[kept - 1] != read {
-                    reads.0[kept] = read;
-                    kept += 1;
-                }
-            }
-            reads.0.truncate(kept);
-            Self::check_sorted(reads.0.as_slice())?;
-            Ok(Self { reads })
         }
+        made.0.sort_unstable();
+        Self::from_reads(
+            solve_reads.iter().copied().filter(|r| made.0.binary_search(&r.question).is_err()),
+        )
     }
 
     /// The list from recorded reads as they are (a fetched certificate's list, a test's).
-    pub fn from_reads(mut reads: Vec<Read, Alloc<'a>>) -> Result<Questions<'a>, StandError> {
-        reads.sort_unstable();
-        reads.dedup();
-        Self::check_sorted(reads.as_slice())?;
-        with alloc = *reads.allocator() {
-            Ok(Self { reads: guard(CapVec::from_slice(reads.as_slice()), alloc) })
+    pub fn from_reads(recorded: impl IntoIterator<Item = Read>) -> Result<Questions<'a>, StandError>
+    using alloc: Alloc<'a>
+    {
+        let mut reads = guard(CapVec::new(), alloc);
+        reads.0.extend_from_iter(recorded);
+        reads.0.sort_unstable();
+        let mut kept = 0;
+        for i in 0..reads.0.len() {
+            let read = reads.0[i];
+            if kept == 0 || reads.0[kept - 1] != read {
+                reads.0[kept] = read;
+                kept += 1;
+            }
         }
+        reads.0.truncate(kept);
+        Self::check_sorted(reads.0.as_slice())?;
+        Ok(Self { reads })
     }
 
     fn check_sorted(reads: &[Read]) -> Result<(), StandError> {

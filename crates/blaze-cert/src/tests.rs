@@ -28,7 +28,7 @@ use blaze_solve::witness::{Emit, NoDerivation};
 
 use crate::check::{CheckError, Checker};
 use crate::derivation::{Builder, Builtin, By, FormatError, StepId, View};
-use crate::guarded::guard;
+use crate::guarded::{Guarded, guard};
 use crate::questions::Questions;
 use crate::{Today, today};
 
@@ -151,7 +151,7 @@ pub(crate) fn imp(label: &str) -> Def {
 }
 
 /// A derivation's bytes from `rows` (goal index, by, nested rows) and back-edges closed after.
-pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u32, u32)]) -> StdVec<u8> {
+pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u32, u32)]) -> Guarded<'static, CapVec<u8>> {
     let alloc = alloc();
     let mut b = Builder::new_in(alloc);
     for (g, row) in rows {
@@ -179,9 +179,11 @@ pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u
     for &(s, t) in closes {
         b.close_cycle(StepId(s), StepId(t)).unwrap_or_else(|e| panic!("{e}"));
     }
-    let mut out: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
-    b.finish(&mut out).unwrap_or_else(|e| panic!("{e}"));
-    out.iter().copied().collect()
+    let mut out = guard(CapVec::new(), alloc);
+    with alloc = alloc {
+        b.finish(&mut out.0).unwrap_or_else(|e| panic!("{e}"));
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -252,7 +254,7 @@ fn chain_checks_and_costs_a_line() {
     assert_eq!(a, Answer::Yes);
     let st: Stats = solver.stats();
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0, 2]), &[]);
-    let cost = fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    let cost = fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(cost.rows, 4);
     assert_eq!(cost.headers, 3, "one header per impl step");
     println!(
@@ -261,7 +263,7 @@ fn chain_checks_and_costs_a_line() {
         cost.headers,
         cost.nodes_compared,
         cost.words_decoded,
-        b.len(),
+        b.0.len(),
         st.frames,
         st.candidates,
         st.impl_candidates
@@ -275,14 +277,14 @@ fn chain_bytes_are_deterministic() {
     // A second arena whose handles differ: a term made first shifts every later one.
     fx2.uint(UintTy::U128);
     let rows = chain_rows(&[UintTy::U32], &[0, 2]);
-    assert_eq!(bytes(&mut fx1, &rows, &[]), bytes(&mut fx2, &rows, &[]));
+    assert_eq!(bytes(&mut fx1, &rows, &[]).0, bytes(&mut fx2, &rows, &[]).0);
 }
 
 #[test]
 fn control_wrong_impl_argument() {
     let mut fx = fixture(CHAIN, "");
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U8], &[0, 2]), &[]);
-    assert_eq!(fx.check(&b), Err(CheckError::HeaderMismatch { step: StepId(3), impl_: imp("ia") }));
+    assert_eq!(fx.check(&b.0), Err(CheckError::HeaderMismatch { step: StepId(3), impl_: imp("ia") }));
 }
 
 #[test]
@@ -290,34 +292,35 @@ fn control_nested_for_wrong_clause() {
     let mut fx = fixture(CHAIN, "");
     // `T: Sized` comes first in `ia`'s clauses; row 2 proves `u32: B`.
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[2, 0]), &[]);
-    assert_eq!(fx.check(&b), Err(CheckError::NestedMismatch { step: StepId(3), clause: 0 }));
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(3), clause: 0 }));
 }
 
 #[test]
 fn control_missing_nested_step() {
     let mut fx = fixture(CHAIN, "");
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0]), &[]);
-    assert_eq!(fx.check(&b), Err(CheckError::NestedCount { step: StepId(3), want: 2, have: 1 }));
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(3), want: 2, have: 1 }));
 }
 
 #[test]
 fn truncated_and_flipped_bytes_never_panic() {
     let mut fx = fixture(CHAIN, "");
     let b = bytes(&mut fx, &chain_rows(&[UintTy::U32], &[0, 2]), &[]);
-    for n in 0..b.len() {
-        assert!(View::read(&b[..n]).is_err(), "a prefix of {n} of {} bytes read as a derivation", b.len());
+    for n in 0..b.0.len() {
+        assert!(View::read(&b.0[..n]).is_err(), "a prefix of {n} of {} bytes read as a derivation", b.0.len());
     }
     assert!(matches!(View::read(&[]), Err(FormatError::Short { have: 0 })));
     // Every byte flipped: a format error, a refusal or (a flip the check cannot see, as in a
     // reserved bit of a def key it then finds missing) a check result; never a panic.
-    for i in 0..b.len() {
-        let mut m = b.clone();
-        m[i] ^= 0xff;
-        if let Ok(view) = View::read(&m) {
+    let mut m = b;
+    for i in 0..m.0.len() {
+        m.0[i] ^= 0xff;
+        if let Ok(view) = View::read(&m.0) {
             let mut tys = TestTys::new();
             let mut checker = Checker::new_in(alloc());
             let _ = checker.check(view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env));
         }
+        m.0[i] ^= 0xff;
     }
 }
 
@@ -335,7 +338,7 @@ fn env_clause_checks() {
     fx.all_yes();
     let i = fx.env_index("Foo");
     let b = bytes(&mut fx, &[(0, by(K::Env(i), &[], &[]))], &[]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -343,7 +346,7 @@ fn control_env_clause_not_the_goal() {
     let mut fx = fixture(ENV, "");
     let i = fx.env_index("Sized");
     let b = bytes(&mut fx, &[(0, by(K::Env(i), &[], &[]))], &[]);
-    assert_eq!(fx.check(&b), Err(CheckError::EnvMismatch { step: StepId(0), index: i }));
+    assert_eq!(fx.check(&b.0), Err(CheckError::EnvMismatch { step: StepId(0), index: i }));
 }
 
 #[test]
@@ -361,7 +364,7 @@ goal Box<Node>: Send => yes
     // 0 the back-edge to 2, 1 `Box<Node>: Send` by its field, 2 `Node: Send` by its field.
     let rows = [(0, Row::Back), (1, by(K::Auto, &[], &[0])), (0, by(K::Auto, &[], &[1]))];
     let b = bytes(&mut fx, &rows, &[(0, 2)]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -377,7 +380,7 @@ goal u32: Ind => no
     );
     let rows = [(0, Row::Back), (0, by(K::Impl("loop"), &[], &[0]))];
     let b = bytes(&mut fx, &rows, &[(0, 1)]);
-    assert_eq!(fx.check(&b), Err(CheckError::InductiveCycle { step: StepId(0) }));
+    assert_eq!(fx.check(&b.0), Err(CheckError::InductiveCycle { step: StepId(0) }));
 }
 
 #[test]
@@ -396,7 +399,7 @@ goal u32: Sized => yes
     fx.all_yes();
     let rows = [(1, by(SIZED, &[], &[])), (0, by(K::Normalize("ig"), &[UintTy::U32], &[0]))];
     let b = bytes(&mut fx, &rows, &[]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -415,7 +418,7 @@ goal K: Clone => yes
     fx.all_yes();
     let rows = [(1, by(K::Impl("kc"), &[], &[])), (0, by(K::Builtin(Builtin::CopyClone), &[], &[0, 0]))];
     let b = bytes(&mut fx, &rows, &[]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
 
     // Sized through a tuple's last element and a struct's last field.
     let mut fx = fixture(
@@ -431,7 +434,7 @@ goal u32: Sized => yes
     fx.all_yes();
     let rows = [(2, by(SIZED, &[], &[])), (1, by(SIZED, &[], &[0])), (0, by(SIZED, &[], &[1]))];
     let b = bytes(&mut fx, &rows, &[]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -453,13 +456,13 @@ goal dyn Debug: Debug => yes
         .find(|&i| matches!(fx.tys.kind(fx.tys.list_get(preds, i)), TyKind::ExAuto(d) if d == def_of("trait", "Send")))
         .unwrap_or_else(|| panic!("no + Send"));
     let b = bytes(&mut fx, &[(0, by(K::Object(send), &[], &[]))], &[]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
     let b = bytes(&mut fx, &[(1, by(K::Object(0), &[], &[]))], &[]);
-    fx.check(&b).unwrap_or_else(|e| panic!("{e}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
     // The principal is not the auto trait's bound.
     if send != 0 {
         let b = bytes(&mut fx, &[(0, by(K::Object(0), &[], &[]))], &[]);
-        assert_eq!(fx.check(&b), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
+        assert_eq!(fx.check(&b.0), Err(CheckError::ObjectBound { step: StepId(0), index: 0 }));
     }
 }
 
@@ -473,43 +476,51 @@ goal W<u32>: Q => yes
 ";
 
 /// The root's certificate in world `Q`: its bytes and its questions.
-fn q_certificate() -> (StdVec<u8>, StdVec<Read>) {
+fn q_certificate() -> (Guarded<'static, CapVec<u8>>, Questions<'static>) {
     let mut fx = fixture(Q, "");
     let (a, solve_reads) = fx.solve(0);
     assert_eq!(a, Answer::Yes);
     let b = bytes(&mut fx, &[(0, by(K::Impl("q1"), &[], &[]))], &[]);
-    let view = View::read(&b).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
     let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
-    let qs = Questions::from_solve(&solve_reads, &checked, alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let qs = with alloc = alloc() {
+        Questions::from_solve(&solve_reads, &checked).unwrap_or_else(|e| panic!("{e}"))
+    };
     assert!(!qs.reads().is_empty(), "a solve rests on at least its impl bucket");
     assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")), "the questions stand in the world they were read in");
-    let reads = qs.reads().to_vec();
-    (b, reads)
+    (b, qs)
 }
 
-fn questions(reads: &[Read]) -> Questions<'static> {
-    let mut v: Vec<Read, Alloc<'static>> = Vec::new_in(alloc());
-    v.extend_from_slice(reads);
-    Questions::from_reads(v).unwrap_or_else(|e| panic!("{e}"))
+#[test]
+fn recorded_questions_collapse_duplicates_and_reject_conflicts() {
+    let question = blaze_solve::facts::Question::IsLocal(Def(0));
+    let read = Read { question, digest: 1 };
+    with alloc = alloc() {
+        let qs = Questions::from_reads([read, read]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(qs.reads(), &[read]);
+        let conflict = Read { question, digest: 2 };
+        assert!(matches!(
+            Questions::from_reads([conflict, read]),
+            Err(crate::StandError::Conflict { question: q, a: 1, b: 2 }) if q == question
+        ));
+    }
 }
 
 #[test]
 fn an_impl_that_could_match_moves_a_question() {
-    let (_, reads) = q_certificate();
+    let (_, qs) = q_certificate();
     let fx = fixture(Q, "impl@q2<T: R> Q for W<T>");
-    let qs = questions(&reads);
     assert!(!qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")));
 }
 
 #[test]
 fn an_unrelated_impl_moves_none_and_still_checks() {
-    let (b, reads) = q_certificate();
+    let (b, qs) = q_certificate();
     let mut fx = fixture(Q, "impl@r1 R for u8");
-    let qs = questions(&reads);
     assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")));
     // In a fresh arena, by the rule a consumer applies.
-    let view = View::read(&b).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
     let mut checker = Checker::new_in(alloc());
     let mut tys = TestTys::new();
     let t = today(&mut checker, &qs, view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e:?}"));

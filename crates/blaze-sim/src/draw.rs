@@ -14,7 +14,7 @@ use core::ops::RangeInclusive;
 // std's map: what `Tape::btree_map` hands the test (the crate's `implicit_allocator` note).
 use std::collections::BTreeMap;
 
-use blaze_own::{AString, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 
 #[cfg(feature = "edge-first")]
 use crate::edge_text;
@@ -290,7 +290,7 @@ impl Tape {
         label: &'static str,
     ) -> String {
         let mut out = String::new();
-        self.text_from_into(alphabet, sizes, label, Leak::None, &mut out);
+        self.text_from_into(alphabet, sizes, label, Leak::None, &mut |c| out.push(c));
         out
     }
 
@@ -300,36 +300,31 @@ impl Tape {
     /// draw in four a shape of `NAME_SHAPES` the sizes allow: `.`, `..`, a leading or trailing
     /// space or dot, `/`, `\` or a NUL inside, a name of 255 or of 256 UTF-8 bytes; always
     /// `sizes` characters.
-    pub fn name<'a>(
+    pub fn name(
         &self,
         sizes: RangeInclusive<usize>,
         label: &'static str,
-        alloc: Alloc<'a>,
-    ) -> AString<'a> {
-        let mut out = AString::new_in(alloc);
+    ) -> cap::String using alloc: Alloc<'_> {
+        let mut out = LinearGuard::new(cap::String::new(), |v| v.drop_with(alloc));
         #[cfg(feature = "edge-first")]
         {
-            if edge_text::name(self, &sizes, label, &mut out).is_some() {
-                return out;
+            if edge_text::name(self, &sizes, label, &mut |c| out.push(c)).is_some() {
+                return LinearGuard::dismiss(out);
             }
         }
-        self.text_from_into(NAME_ALPHABET, sizes, label, Leak::None, &mut out);
-        out
+        self.text_from_into(NAME_ALPHABET, sizes, label, Leak::None, &mut |c| out.push(c));
+        LinearGuard::dismiss(out)
     }
 
-    /// `text_from`'s draw, written to `out`, with `leak` (`Leak::None` but in the control of
-    /// src/edge_text/tests.rs). Panics on an empty alphabet, naming the label.
-    #[cfg_attr(
-        not(feature = "edge-first"),
-        expect(unused_variables, reason = "only the edge shapes read `leak`")
-    )]
+    /// `text_from`'s draw, written to `out`. Only the edge-first control plants an alphabet leak.
+    /// Panics on an empty alphabet, naming the label.
     pub(crate) fn text_from_into(
         &self,
         alphabet: &str,
         sizes: RangeInclusive<usize>,
         label: &'static str,
-        leak: Leak,
-        out: &mut impl Extend<char>,
+        _leak: Leak,
+        out: &mut impl FnMut(char),
     ) {
         let count = alphabet.chars().count();
         assert!(
@@ -338,14 +333,14 @@ impl Tape {
         );
         #[cfg(feature = "edge-first")]
         {
-            if edge_text::text_from(self, alphabet, count, &sizes, label, out, leak).is_some() {
+            if edge_text::text_from(self, alphabet, count, &sizes, label, out, _leak).is_some() {
                 return;
             }
         }
         // As in `text`: `vec` decides the length and the spans; the characters go straight in.
         let _drawn: Vec<()> = self.vec(sizes, label, |tape| {
             let at = tape.index(count, label);
-            out.extend([alphabet.chars().nth(at).expect("`index` is below the alphabet's length")]);
+            out(alphabet.chars().nth(at).expect("`index` is below the alphabet's length"));
         });
     }
 

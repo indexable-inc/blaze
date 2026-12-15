@@ -1,45 +1,63 @@
-//! The arena containers' values (frame_types.rs) against the values of the forms they replace:
+//! Capability and arena containers' values against the values of the forms they replace:
 //! each test builds the same contents both ways, in one arena, and compares the two values.
 
-use blaze_own::{FrameBox, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, String, Vec, testing};
+use blaze_own::{
+    DropWith, FrameBox, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, LinearGuard, String, Vec, cap, testing,
+};
 
 use crate::{Map, ToValue, Value};
 
 #[test]
-fn a_frame_vec_writes_what_a_vec_writes() {
+fn a_cap_vec_writes_what_a_vec_writes() {
     testing::with_arena(|arena| {
         let alloc = arena.alloc();
         let items: [u32; 4] = [3, 0, u32::MAX, 7];
         let mut old = Vec::new_in(alloc);
         old.extend_from_slice(&items);
-        let new = FrameVec::from_slice_in(&arena, &items);
-        assert_eq!(new.to_value(alloc), old.to_value(alloc));
-        let empty: FrameVec<'_, u32> = FrameVec::new();
-        assert_eq!(empty.to_value(alloc), Vec::<u32, _>::new_in(alloc).to_value(alloc));
+        let new = LinearGuard::new(
+            with alloc = alloc { cap::Vec::from_slice(&items) },
+            |v: cap::Vec<u32>| v.drop_with(alloc),
+        );
+        let frame = FrameVec::from_slice_in(&arena, &items);
+        let expected = old.to_value(alloc);
+        assert_eq!(ToValue::to_value(&frame, alloc), expected);
+        assert_eq!(ToValue::to_value(&*new, alloc), expected);
+        let empty = LinearGuard::new(cap::CompactVec::new(), |v: cap::CompactVec<u32>| v.drop_with(alloc));
+        assert_eq!(ToValue::to_value(&*empty, alloc), Vec::<u32, _>::new_in(alloc).to_value(alloc));
     });
 }
 
 #[test]
-fn a_frame_string_writes_what_a_string_writes() {
+fn a_cap_string_writes_what_a_string_writes() {
     testing::with_arena(|arena| {
         let alloc = arena.alloc();
         for text in ["", "a", "naïve \u{1f525} text"] {
             let old = String::from_str_in(text, alloc);
-            let new = FrameString::from_str_in(&arena, text);
-            assert_eq!(new.to_value(alloc), old.to_value(alloc), "{text:?}");
+            let new = LinearGuard::new(
+                with alloc = alloc { cap::String::from_str(text) },
+                |s: cap::String| s.drop_with(alloc),
+            );
+            let frame = FrameString::from_str_in(&arena, text);
+            let expected = old.to_value(alloc);
+            assert_eq!(ToValue::to_value(&frame, alloc), expected, "{text:?}");
+            assert_eq!(ToValue::to_value(&*new, alloc), expected, "{text:?}");
         }
     });
 }
 
 #[test]
-fn a_frame_box_writes_what_its_value_writes() {
+fn a_box_writes_what_its_value_writes() {
     testing::with_arena(|arena| {
         let alloc = arena.alloc();
         let old = String::from_str_in("boxed", alloc);
         let new = FrameBox::new_in(&arena, String::from_str_in("boxed", alloc));
         assert_eq!(new.to_value(alloc), (&old).to_value(alloc));
-        let list = FrameBox::new_in(&arena, FrameVec::from_slice_in(&arena, &[1i64, -2]));
-        assert_eq!(list.to_value(alloc), [1i64, -2].to_value(alloc));
+        let mut list = LinearGuard::new(
+            with alloc = alloc { cap::Box::new(cap::Vec::new()) },
+            |b: cap::Box<cap::Vec<i64>>| b.drop_with_alloc_inner(alloc),
+        );
+        with alloc = alloc { list.extend_from_slice(&[1i64, -2]) };
+        assert_eq!(ToValue::to_value(&*list, alloc), [1i64, -2].to_value(alloc));
     });
 }
 
@@ -75,9 +93,16 @@ fn a_frame_sorted_map_writes_a_map_in_key_order() {
         assert_eq!(new, old);
         let (Value::Map(new), Value::Map(old)) = (&new, &old) else { panic!("both are maps") };
         assert!(new.iter().map(|(key, _)| key).eq(old.iter().map(|(key, _)| key)), "the same insertion order");
-        let mut keyed = FrameSortedMap::new();
-        keyed.insert(&arena, FrameString::from_str_in(&arena, "k"), true);
-        assert_eq!(keyed.to_value(alloc), {
+        let key = LinearGuard::new(
+            with alloc = alloc { cap::String::from_str("k") },
+            |s: cap::String| s.drop_with(alloc),
+        );
+        let value = {
+            let mut keyed = FrameSortedMap::new();
+            keyed.insert(&arena, key.as_str(), true);
+            keyed.to_value(alloc)
+        };
+        assert_eq!(value, {
             let mut map = Map::new_in(alloc);
             map.insert(String::from_str_in("k", alloc), Value::Bool(true));
             Value::Map(map)

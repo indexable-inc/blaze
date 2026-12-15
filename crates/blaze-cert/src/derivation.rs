@@ -150,14 +150,8 @@ impl<'d> Words<'d> {
     }
 
     /// Appends every word to `out` (the decoder takes `&[u32]`; the bytes need not be aligned).
-    pub fn copy_into(&self, out: &mut Vec<u32, Alloc<'_>>) {
-        for word in self.iter() {
-            out.push(word);
-        }
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    pub fn copy_into(&self, out: &mut CapVec<u32>) using alloc: Alloc<'_> {
+        out.extend_from_iter(self.bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
     }
 }
 
@@ -421,7 +415,7 @@ impl<'a> Builder<'a> {
 
     /// Writes the certificate's bytes to `out` (cleared first): the same steps give the same
     /// bytes on every machine (rule 25).
-    pub fn finish(&self, out: &mut Vec<u8, Alloc<'_>>) -> Result<(), BuildError> {
+    pub fn finish(&self, out: &mut CapVec<u8>) -> Result<(), BuildError> using alloc: Alloc<'_> {
         if let Some(e) = self.spent {
             return Err(e);
         }

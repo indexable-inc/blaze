@@ -11,8 +11,6 @@
 //! `env.verify_theorem(thm, &[])`) and round-trips cleanly through
 //! [`KernelEnv::export_env`] / [`KernelEnv::load_export`].
 
-use blaze_own::{AVec, Alloc};
-
 use crate::lean_kernel::{Decl, ExprId, KernelEnv, KernelError, LevelId, NameId, RecRule};
 
 /// Handles to every declaration registered by [`Prelude::install`].
@@ -505,10 +503,6 @@ fn arrow3(
     arrow2(env, a, b, cd)
 }
 
-pub(crate) fn avec<'a, T: Copy>(alloc: Alloc<'a>, items: &[T]) -> AVec<'a, T> {
-    AVec::from_slice_in(items, alloc)
-}
-
 pub(crate) fn check_def<'a>(
     env: &mut KernelEnv<'a>,
     name: NameId,
@@ -517,10 +511,9 @@ pub(crate) fn check_def<'a>(
     value: ExprId,
     is_theorem: bool,
 ) -> Result<(), KernelError> {
-    let alloc = env.alloc();
     env.check_decl(Decl::Def {
         name,
-        level_params: avec(alloc, level_params),
+        level_params,
         ty,
         value,
         is_theorem,
@@ -611,7 +604,6 @@ impl CoreLogic {
 }
 
 fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelError> {
-    let alloc = env.alloc();
     let u_name = env.intern_name("u");
     let v_name = env.intern_name("v");
     let u_lvl = env.mk_level_param(u_name);
@@ -627,10 +619,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     let true_c = env.mk_const(prop_true, &[]);
     env.check_decl(Decl::Inductive {
         name: prop_true,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: prop,
-        ctors: avec(alloc, &[true_intro]),
+        ctors: &[true_intro],
     })?;
     env.check_decl(Decl::Ctor {
         name: true_intro,
@@ -638,7 +630,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         ctor_idx: 0,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: true_c,
     })?;
 
@@ -648,10 +640,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     let false_c = env.mk_const(prop_false, &[]);
     env.check_decl(Decl::Inductive {
         name: prop_false,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: prop,
-        ctors: avec(alloc, &[]),
+        ctors: &[],
     })?;
     let false_rec_ty = {
         let m_ty = env.mk_arrow(false_c, sort_u)?;
@@ -667,9 +659,9 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         num_indices: 0,
         num_motives: 1,
         num_minors: 0,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: false_rec_ty,
-        rules: avec(alloc, &[]),
+        rules: &[],
     })?;
 
     // --- Not : Prop → Prop := λ P => P → False ---
@@ -693,10 +685,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
 
     env.check_decl(Decl::Inductive {
         name: prop_and,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 2,
         ty: prop_prop_prop,
-        ctors: avec(alloc, &[and_intro]),
+        ctors: &[and_intro],
     })?;
     let and_intro_ty = {
         let a = fresh(env, prop);
@@ -712,7 +704,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         ctor_idx: 0,
         num_params: 2,
         num_fields: 2,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: and_intro_ty,
     })?;
     let and_intro_c = env.mk_const(and_intro, &[]);
@@ -745,9 +737,9 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         num_indices: 0,
         num_motives: 1,
         num_minors: 1,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: and_rec_ty,
-        rules: avec(alloc, &[RecRule { ctor_name: and_intro, nfields: 2, rhs: and_rec_rhs }]),
+        rules: &[RecRule { ctor_name: and_intro, nfields: 2, rhs: and_rec_rhs }],
     })?;
     {
         let a = fresh(env, prop);
@@ -773,10 +765,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     let or_c = env.mk_const(prop_or, &[]);
     env.check_decl(Decl::Inductive {
         name: prop_or,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 2,
         ty: prop_prop_prop,
-        ctors: avec(alloc, &[or_inl, or_inr]),
+        ctors: &[or_inl, or_inr],
     })?;
     {
         let a = fresh(env, prop);
@@ -790,7 +782,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
             ctor_idx: 0,
             num_params: 2,
             num_fields: 1,
-            level_params: avec(alloc, &[]),
+            level_params: &[],
             ty: inl_ty,
         })?;
         let hb = fresh(env, b.expr);
@@ -801,7 +793,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
             ctor_idx: 1,
             num_params: 2,
             num_fields: 1,
-            level_params: avec(alloc, &[]),
+            level_params: &[],
             ty: inr_ty,
         })?;
     }
@@ -843,15 +835,12 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         num_indices: 0,
         num_motives: 1,
         num_minors: 2,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: or_rec_ty,
-        rules: avec(
-            alloc,
-            &[
-                RecRule { ctor_name: or_inl, nfields: 1, rhs: or_inl_rhs },
-                RecRule { ctor_name: or_inr, nfields: 1, rhs: or_inr_rhs },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: or_inl, nfields: 1, rhs: or_inl_rhs },
+            RecRule { ctor_name: or_inr, nfields: 1, rhs: or_inr_rhs },
+        ],
     })?;
 
     // --- Iff, Iff.intro, Iff.mp, Iff.mpr ---
@@ -862,10 +851,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     let iff_c = env.mk_const(prop_iff, &[]);
     env.check_decl(Decl::Inductive {
         name: prop_iff,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 2,
         ty: prop_prop_prop,
-        ctors: avec(alloc, &[iff_intro]),
+        ctors: &[iff_intro],
     })?;
     {
         let a = fresh(env, prop);
@@ -882,7 +871,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
             ctor_idx: 0,
             num_params: 2,
             num_fields: 2,
-            level_params: avec(alloc, &[]),
+            level_params: &[],
             ty: intro_ty,
         })?;
 
@@ -910,10 +899,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     };
     env.check_decl(Decl::Inductive {
         name: eq,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         num_params: 2,
         ty: eq_ty,
-        ctors: avec(alloc, &[eq_refl]),
+        ctors: &[eq_refl],
     })?;
     let eq_u = env.mk_const(eq, &[u_lvl]);
     let eq_refl_ty = {
@@ -928,7 +917,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         ctor_idx: 0,
         num_params: 2,
         num_fields: 0,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: eq_refl_ty,
     })?;
     let eq_refl_u = env.mk_const(eq_refl, &[u_lvl]);
@@ -958,9 +947,9 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         num_indices: 1,
         num_motives: 1,
         num_minors: 1,
-        level_params: avec(alloc, &[v_name, u_name]),
+        level_params: &[v_name, u_name],
         ty: eq_rec_ty,
-        rules: avec(alloc, &[RecRule { ctor_name: eq_refl, nfields: 0, rhs: eq_rec_rhs }]),
+        rules: &[RecRule { ctor_name: eq_refl, nfields: 0, rhs: eq_rec_rhs }],
     })?;
 
     // --- Eq.symm.{u} : ∀ (α : Sort u) (a b : α), Eq α a b → Eq α b a ---
@@ -1110,7 +1099,6 @@ fn prove_bool_eq<'a>(
 }
 
 fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDecls, KernelError> {
-    let alloc = env.alloc();
     let u_name = env.intern_name("u");
     let u_lvl = env.mk_level_param(u_name);
     let zero_lvl = env.level_zero();
@@ -1128,10 +1116,10 @@ fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDe
 
     env.check_decl(Decl::Inductive {
         name: ty_bool,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: type0,
-        ctors: avec(alloc, &[bool_false, bool_true]),
+        ctors: &[bool_false, bool_true],
     })?;
     env.check_decl(Decl::Ctor {
         name: bool_false,
@@ -1139,7 +1127,7 @@ fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDe
         ctor_idx: 0,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: bool_c,
     })?;
     env.check_decl(Decl::Ctor {
@@ -1148,7 +1136,7 @@ fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDe
         ctor_idx: 1,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: bool_c,
     })?;
 
@@ -1173,15 +1161,12 @@ fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDe
         num_indices: 0,
         num_motives: 1,
         num_minors: 2,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: bool_rec_ty,
-        rules: avec(
-            alloc,
-            &[
-                RecRule { ctor_name: bool_false, nfields: 0, rhs: bf_rhs },
-                RecRule { ctor_name: bool_true, nfields: 0, rhs: bt_rhs },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: bool_false, nfields: 0, rhs: bf_rhs },
+            RecRule { ctor_name: bool_true, nfields: 0, rhs: bt_rhs },
+        ],
     })?;
 
     let bool_rec_1 = env.mk_const(bool_rec, &[one_lvl]);
@@ -1378,7 +1363,6 @@ fn install_nat<'a>(
     logic: &CoreLogic,
     bools: &BoolDecls,
 ) -> Result<NatDecls, KernelError> {
-    let alloc = env.alloc();
     let u_name = env.intern_name("u");
     let u_lvl = env.mk_level_param(u_name);
     let zero_lvl = env.level_zero();
@@ -1404,10 +1388,10 @@ fn install_nat<'a>(
 
     env.check_decl(Decl::Inductive {
         name: ty_nat,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: type0,
-        ctors: avec(alloc, &[nat_zero, nat_succ]),
+        ctors: &[nat_zero, nat_succ],
     })?;
     env.check_decl(Decl::Ctor {
         name: nat_zero,
@@ -1415,7 +1399,7 @@ fn install_nat<'a>(
         ctor_idx: 0,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: nat_c,
     })?;
     let nat_to_nat = env.mk_arrow(nat_c, nat_c)?;
@@ -1425,7 +1409,7 @@ fn install_nat<'a>(
         ctor_idx: 1,
         num_params: 0,
         num_fields: 1,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: nat_to_nat,
     })?;
 
@@ -1462,15 +1446,12 @@ fn install_nat<'a>(
         num_indices: 0,
         num_motives: 1,
         num_minors: 2,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: nat_rec_ty,
-        rules: avec(
-            alloc,
-            &[
-                RecRule { ctor_name: nat_zero, nfields: 0, rhs: z_rhs },
-                RecRule { ctor_name: nat_succ, nfields: 1, rhs: s_rhs },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: nat_zero, nfields: 0, rhs: z_rhs },
+            RecRule { ctor_name: nat_succ, nfields: 1, rhs: s_rhs },
+        ],
     })?;
 
     let nat_rec_1 = env.mk_const(nat_rec, &[one_lvl]);
@@ -3771,7 +3752,6 @@ fn install_outcome<'a>(
     logic: &CoreLogic,
     words: &WordDecls,
 ) -> Result<OutcomeDecls, KernelError> {
-    let alloc = env.alloc();
     let u_name = env.intern_name("u");
     let u_lvl = env.mk_level_param(u_name);
     let zero_lvl = env.level_zero();
@@ -3800,10 +3780,10 @@ fn install_outcome<'a>(
 
     env.check_decl(Decl::Inductive {
         name: ty_outcome,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: type0,
-        ctors: avec(alloc, &[outcome_ok, outcome_trap, outcome_ub, outcome_diverge]),
+        ctors: &[outcome_ok, outcome_trap, outcome_ub, outcome_diverge],
     })?;
     let ok_ty = env.mk_arrow(word_c, outcome_c)?;
     env.check_decl(Decl::Ctor {
@@ -3812,7 +3792,7 @@ fn install_outcome<'a>(
         ctor_idx: 0,
         num_params: 0,
         num_fields: 1,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: ok_ty,
     })?;
     env.check_decl(Decl::Ctor {
@@ -3821,7 +3801,7 @@ fn install_outcome<'a>(
         ctor_idx: 1,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: outcome_c,
     })?;
     env.check_decl(Decl::Ctor {
@@ -3830,7 +3810,7 @@ fn install_outcome<'a>(
         ctor_idx: 2,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: outcome_c,
     })?;
     env.check_decl(Decl::Ctor {
@@ -3839,7 +3819,7 @@ fn install_outcome<'a>(
         ctor_idx: 3,
         num_params: 0,
         num_fields: 0,
-        level_params: avec(alloc, &[]),
+        level_params: &[],
         ty: outcome_c,
     })?;
 
@@ -3876,17 +3856,14 @@ fn install_outcome<'a>(
         num_indices: 0,
         num_motives: 1,
         num_minors: 4,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: rec_ty,
-        rules: avec(
-            alloc,
-            &[
-                RecRule { ctor_name: outcome_ok, nfields: 1, rhs: r_ok },
-                RecRule { ctor_name: outcome_trap, nfields: 0, rhs: r_trap },
-                RecRule { ctor_name: outcome_ub, nfields: 0, rhs: r_ub },
-                RecRule { ctor_name: outcome_diverge, nfields: 0, rhs: r_div },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: outcome_ok, nfields: 1, rhs: r_ok },
+            RecRule { ctor_name: outcome_trap, nfields: 0, rhs: r_trap },
+            RecRule { ctor_name: outcome_ub, nfields: 0, rhs: r_ub },
+            RecRule { ctor_name: outcome_diverge, nfields: 0, rhs: r_div },
+        ],
     })?;
 
     let o_rec_1 = env.mk_const(outcome_rec, &[one_lvl]);
@@ -4153,7 +4130,6 @@ fn install_list_and_machine<'a>(
     env: &mut KernelEnv<'a>,
     logic: &CoreLogic,
 ) -> Result<ListMachineDecls, KernelError> {
-    let alloc = env.alloc();
     let u_name = env.intern_name("u");
     let v_name = env.intern_name("v");
     let u_lvl = env.mk_level_param(u_name);
@@ -4180,10 +4156,10 @@ fn install_list_and_machine<'a>(
 
     env.check_decl(Decl::Inductive {
         name: ty_list,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         num_params: 1,
         ty: list_ty,
-        ctors: avec(alloc, &[list_nil, list_cons]),
+        ctors: &[list_nil, list_cons],
     })?;
 
     let list_u = env.mk_const(ty_list, &[u_lvl]);
@@ -4198,7 +4174,7 @@ fn install_list_and_machine<'a>(
         ctor_idx: 0,
         num_params: 1,
         num_fields: 0,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: nil_ty,
     })?;
 
@@ -4215,7 +4191,7 @@ fn install_list_and_machine<'a>(
         ctor_idx: 1,
         num_params: 1,
         num_fields: 2,
-        level_params: avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: cons_ty,
     })?;
 
@@ -4261,15 +4237,12 @@ fn install_list_and_machine<'a>(
         num_indices: 0,
         num_motives: 1,
         num_minors: 2,
-        level_params: avec(alloc, &[v_name, u_name]),
+        level_params: &[v_name, u_name],
         ty: list_rec_ty,
-        rules: avec(
-            alloc,
-            &[
-                RecRule { ctor_name: list_nil, nfields: 0, rhs: nil_rhs },
-                RecRule { ctor_name: list_cons, nfields: 2, rhs: cons_rhs },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: list_nil, nfields: 0, rhs: nil_rhs },
+            RecRule { ctor_name: list_cons, nfields: 2, rhs: cons_rhs },
+        ],
     })?;
 
     // --- Machine.run : ∀ (S E : Type 0) (step : S → E → S) (s0 : S) (evs : List.{0} E), S ---
@@ -4512,7 +4485,7 @@ mod tests {
                 .verify_theorem(thm, &[])
                 .expect("every prelude theorem must verify with zero axioms");
             assert!(
-                report.used_axioms.is_empty(),
+                report.used_axioms.0.is_empty(),
                 "theorem {} unexpectedly used axioms",
                 env.name_str(thm),
             );
@@ -4576,11 +4549,11 @@ mod tests {
 
         let exported = env.export_env().expect("export_env must succeed");
         let exported_again = env.export_env().expect("second export_env must succeed");
-        assert_eq!(exported.as_str(), exported_again.as_str());
+        assert_eq!(exported.0.as_str(), exported_again.0.as_str());
 
         let mut fresh = KernelEnv::new_in(alloc());
         fresh
-            .load_export(exported.as_str())
+            .load_export(exported.0.as_str())
             .expect("fresh KernelEnv must accept exported prelude");
 
         for thm in prelude.all_theorems() {
@@ -4591,7 +4564,7 @@ mod tests {
             let report = fresh
                 .verify_theorem(fresh_id, &[])
                 .unwrap_or_else(|e| panic!("re-verification of {name} failed: {e:?}"));
-            assert!(report.used_axioms.is_empty());
+            assert!(report.used_axioms.0.is_empty());
         }
 
         // Also test standalone self-contained theorem certificate round-trip for
@@ -4609,7 +4582,7 @@ mod tests {
             let report = cert_env
                 .verify_theorem(fresh_id, &DEFAULT_ALLOWED_AXIOMS)
                 .expect("verify_theorem on standalone cert must succeed");
-            assert!(report.used_axioms.is_empty());
+            assert!(report.used_axioms.0.is_empty());
         }
     }
 }

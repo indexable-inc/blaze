@@ -159,7 +159,8 @@ use blaze_drive::key::{self, ABSENT, Key, Name, Tool};
 use blaze_hash::hash_map::Entry;
 use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
@@ -980,8 +981,8 @@ impl<'a> Answer<'a> {
     /// The rows with findings the scope runs, by name; a row outside it keeps its findings
     /// unprinted (invariant 6). A row whose facts cannot be read fails the whole list (its
     /// findings would otherwise go unprinted with nothing said).
-    pub fn prints<'p, S: Scope>(&self, scope: &S, alloc: Alloc<'p>) -> Result<AVec<'p, (Name, u32)>, LastError> {
-        let mut out = Vec::new_in(alloc);
+    pub fn prints<S: Scope>(&self, scope: &S) -> Result<CapVec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
+        let mut out = LinearGuard::new(CapVec::new(), |v: CapVec<(Name, u32)>| v.drop_with(alloc));
         for name in self.with_findings.iter() {
             if let Some(row) = self.row_facts(*name)?
                 && (row.inline || scope.runs(&row.planned(*name)))
@@ -989,7 +990,7 @@ impl<'a> Answer<'a> {
                 out.push((*name, row.findings));
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 

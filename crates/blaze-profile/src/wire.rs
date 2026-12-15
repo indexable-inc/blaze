@@ -14,7 +14,7 @@ use blaze_ids::extent::{
     EXTENT_ENTRY_LEN, ExtentManifestMode,
     MANIFEST_HEADER_LEN, ManifestHeader, ManifestRole, UnifiedExtentManifest,
 };
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, cap::{CompactVec, Vec}};
 
 use crate::ProfileStore;
 use crate::dedup::{
@@ -47,7 +47,9 @@ const MIN_PIN_WIRE_BYTES: usize = 4 + 1 + 4 + 1 + 32;
 /// Owned serialized `BZEX01` wire image paired with its BLAKE3 root digest.
 #[blaze::linear]
 pub struct EncodedProfile<'id> {
-    pub bytes: UnmanagedVec<'id, u8>,
+    _brand: Brand<'id>,
+    // The contract and payload slab each fit u32, but their concatenation may exceed it.
+    bytes: Vec<u8>,
     pub root_digest: ProfileDigest,
 }
 
@@ -60,7 +62,7 @@ impl<'id> EncodedProfile<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.bytes.free(alloc);
+        self.bytes.drop_with(Erased::new(alloc.alloc()).handle());
     }
 }
 
@@ -95,34 +97,22 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for DecodedProfil
 }
 
 #[inline]
-fn push_u32<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    out: &mut UnmanagedVec<'id, u8>,
-    v: u32,
-) -> Result<(), ProfileError> {
-    out.try_extend_from_slice(alloc, &v.to_le_bytes())?;
+fn push_u32(out: &mut Vec<u8>, v: u32) -> Result<(), ProfileError> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(&v.to_le_bytes())?;
     Ok(())
 }
 
 #[inline]
-fn push_u64<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    out: &mut UnmanagedVec<'id, u8>,
-    v: u64,
-) -> Result<(), ProfileError> {
-    out.try_extend_from_slice(alloc, &v.to_le_bytes())?;
+fn push_u64(out: &mut Vec<u8>, v: u64) -> Result<(), ProfileError> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(&v.to_le_bytes())?;
     Ok(())
 }
 
 #[inline]
-fn push_len_prefixed_bytes<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    out: &mut UnmanagedVec<'id, u8>,
-    bytes: &[u8],
-) -> Result<(), ProfileError> {
+fn push_len_prefixed_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ProfileError> using alloc: Alloc<'_> {
     let len = u32::try_from(bytes.len()).map_err(|_| ProfileError::WireLimitExceeded)?;
-    push_u32(alloc, out, len)?;
-    out.try_extend_from_slice(alloc, bytes)?;
+    push_u32(out, len)?;
+    out.try_extend_from_slice(bytes)?;
     Ok(())
 }
 
@@ -131,10 +121,19 @@ fn push_len_prefixed_bytes<'id, A: Allocator>(
 /// Enforces the exact same limits and referential integrity invariants as [`decode_profile`] so
 /// every emitted image is guaranteed to round-trip cleanly.
 pub fn encode_profile<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
+    brand: &BrandedAlloc<'id, A>,
     registry: &SharedCodeRegistry<'id>,
     log: &GenerationLog<'id>,
 ) -> Result<EncodedProfile<'id>, ProfileError> {
+    let erased = Erased::new(brand.alloc());
+    with alloc = erased.handle() { encode(brand.brand(), registry, log) }
+}
+
+fn encode<'id>(
+    brand: Brand<'id>,
+    registry: &SharedCodeRegistry<'id>,
+    log: &GenerationLog<'id>,
+) -> Result<EncodedProfile<'id>, ProfileError> using alloc: Alloc<'_> {
     // Enforce encode/decode parity limits and referential integrity up front.
     if registry.live_page_count() > MAX_WIRE_PAGES
         || registry.app_count() > MAX_WIRE_APPS
@@ -174,6 +173,7 @@ pub fn encode_profile<'id, A: Allocator>(
             .ok_or(ProfileError::WireLimitExceeded)?;
     }
     for manifest in registry.installed_apps() {
+        let manifest = manifest.view();
         if manifest.code_records.len() > MAX_WIRE_REFS_PER_APP {
             return Err(ProfileError::WireLimitExceeded);
         }
@@ -216,9 +216,9 @@ pub fn encode_profile<'id, A: Allocator>(
     }
     for pin in log.directory_pins() {
         let pin_bytes = 4usize
-            .checked_add(pin.dir.len())
+            .checked_add(pin.dir().len())
             .and_then(|v| v.checked_add(4))
-            .and_then(|v| v.checked_add(pin.command_name.len()))
+            .and_then(|v| v.checked_add(pin.command_name().len()))
             .and_then(|v| v.checked_add(32))
             .ok_or(ProfileError::WireLimitExceeded)?;
         expected_body_len = expected_body_len
@@ -235,19 +235,19 @@ pub fn encode_profile<'id, A: Allocator>(
         .ok_or(ProfileError::WireLimitExceeded)?;
 
     let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_wire_len)?,
-        |v| v.free(alloc),
+        Vec::try_with_capacity(total_wire_len)?,
+        |v| v.drop_with(alloc),
     );
 
-    out.try_resize(alloc, MANIFEST_HEADER_LEN, 0u8)?;
+    out.try_resize(MANIFEST_HEADER_LEN, 0u8)?;
 
     // Section 1: Deduplicated live CodeRecord pages sorted strictly ascending by CodeRecordHash.
     let mut sorted_pages = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, registry.live_page_count())?,
-        |v| v.free(alloc),
+        CompactVec::try_with_capacity(registry.live_page_count())?,
+        |v| v.drop_with(alloc),
     );
     for (page_id, record_hash, _) in registry.live_pages_iter() {
-        sorted_pages.try_push(alloc, (record_hash, page_id))?;
+        sorted_pages.try_push((record_hash, page_id))?;
     }
     sorted_pages.as_mut_slice().sort_unstable_by_key(|&(h, _)| h);
 
@@ -257,71 +257,67 @@ pub fn encode_profile<'id, A: Allocator>(
         };
         let identity = page.identity();
         let context = identity.context;
-        out.try_extend_from_slice(alloc, page.record_hash().as_bytes())?;
-        out.try_extend_from_slice(alloc, identity.def_hash.as_bytes())?;
-        push_len_prefixed_bytes(alloc, &mut out, identity.mono_args)?;
-        push_len_prefixed_bytes(alloc, &mut out, identity.target_chip.as_bytes())?;
-        push_u32(alloc, &mut out, context.abi_version)?;
-        out.try_extend_from_slice(alloc, &context.cpu_features)?;
-        out.try_extend_from_slice(alloc, &context.layout_digest)?;
-        push_u32(alloc, &mut out, context.producer_semantics)?;
-        out.try_extend_from_slice(alloc, &context.opt_assumptions)?;
+        out.try_extend_from_slice(page.record_hash().as_bytes())?;
+        out.try_extend_from_slice(identity.def_hash.as_bytes())?;
+        push_len_prefixed_bytes(&mut out, identity.mono_args)?;
+        push_len_prefixed_bytes(&mut out, identity.target_chip.as_bytes())?;
+        push_u32(&mut out, context.abi_version)?;
+        out.try_extend_from_slice(&context.cpu_features)?;
+        out.try_extend_from_slice(&context.layout_digest)?;
+        push_u32(&mut out, context.producer_semantics)?;
+        out.try_extend_from_slice(&context.opt_assumptions)?;
     }
 
     // Section 2: Installed AppManifests sorted strictly ascending by AppHash.
     let mut sorted_apps = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, registry.app_count())?,
-        |v| v.free(alloc),
+        CompactVec::try_with_capacity(registry.app_count())?,
+        |v| v.drop_with(alloc),
     );
     for manifest in registry.installed_apps() {
-        if manifest.code_records.len() > MAX_WIRE_REFS_PER_APP {
-            return Err(ProfileError::WireLimitExceeded);
-        }
-        sorted_apps.try_push(alloc, manifest.root_hash)?;
+        sorted_apps.try_push(manifest.root_hash)?;
     }
     sorted_apps.as_mut_slice().sort_unstable();
 
     let app_count =
         u32::try_from(sorted_apps.len()).map_err(|_| ProfileError::WireLimitExceeded)?;
-    push_u32(alloc, &mut out, app_count)?;
+    push_u32(&mut out, app_count)?;
     for &app_hash in sorted_apps.as_slice() {
         let Some(manifest) = registry.resolve_app(&app_hash) else {
             return Err(ProfileError::AppNotFound { app_hash });
         };
-        out.try_extend_from_slice(alloc, manifest.root_hash.as_bytes())?;
-        push_len_prefixed_bytes(alloc, &mut out, manifest.app_name.as_bytes())?;
-        push_len_prefixed_bytes(alloc, &mut out, manifest.target_triple.as_bytes())?;
+        out.try_extend_from_slice(manifest.root_hash.as_bytes())?;
+        push_len_prefixed_bytes(&mut out, manifest.app_name.as_bytes())?;
+        push_len_prefixed_bytes(&mut out, manifest.target_triple.as_bytes())?;
         let ref_count = u32::try_from(manifest.code_records.len())
             .map_err(|_| ProfileError::WireLimitExceeded)?;
-        push_u32(alloc, &mut out, ref_count)?;
+        push_u32(&mut out, ref_count)?;
         for rec in manifest.code_records {
-            out.try_extend_from_slice(alloc, rec.record_hash.as_bytes())?;
+            out.try_extend_from_slice(rec.record_hash.as_bytes())?;
         }
     }
 
     // Section 3: GenerationLog (generations are already strictly ascending by GenerationId).
-    push_u64(alloc, &mut out, log.next_generation_id())?;
+    push_u64(&mut out, log.next_generation_id())?;
     push_u64(
-        alloc,
         &mut out,
         log.active_generation_id().map_or(0u64, GenerationId::raw),
     )?;
     let gen_count =
         u32::try_from(log.generation_count()).map_err(|_| ProfileError::WireLimitExceeded)?;
-    push_u32(alloc, &mut out, gen_count)?;
+    push_u32(&mut out, gen_count)?;
     for g in log.generations() {
-        push_u64(alloc, &mut out, g.id.raw())?;
-        push_u64(alloc, &mut out, g.parent.map_or(0u64, GenerationId::raw))?;
-        out.try_push(alloc, u8::from(g.pinned))?;
-        out.try_extend_from_slice(alloc, g.root_hash.as_bytes())?;
+        push_u64(&mut out, g.id.raw())?;
+        push_u64(&mut out, g.parent.map_or(0u64, GenerationId::raw))?;
+        out.try_push(u8::from(g.pinned))?;
+        out.try_extend_from_slice(g.root_hash.as_bytes())?;
         let count_offset = out.len();
         let mut count = 0u32;
-        push_u32(alloc, &mut out, count)?;
+        push_u32(&mut out, count)?;
         for (name, value) in log.changes(g) {
-            push_len_prefixed_bytes(alloc, &mut out, name.as_bytes())?;
-            out.try_push(alloc, u8::from(value.is_some()))?;
+            push_len_prefixed_bytes(&mut out, name.as_bytes())?;
+            out.try_push(u8::from(value.is_some()))?;
             if let Some(app_hash) = value {
-                out.try_extend_from_slice(alloc, app_hash.as_bytes())?;
+                out.try_extend_from_slice(app_hash.as_bytes())?;
             }
             // At most the sum of the two bounded generation sizes.
             count += 1;
@@ -332,11 +328,11 @@ pub fn encode_profile<'id, A: Allocator>(
     // Section 4: Per-directory pins (already strictly sorted by (dir, command_name)).
     let pin_count = u32::try_from(log.directory_pins().len())
         .map_err(|_| ProfileError::WireLimitExceeded)?;
-    push_u32(alloc, &mut out, pin_count)?;
+    push_u32(&mut out, pin_count)?;
     for pin in log.directory_pins() {
-        push_len_prefixed_bytes(alloc, &mut out, pin.dir.as_bytes())?;
-        push_len_prefixed_bytes(alloc, &mut out, pin.command_name.as_bytes())?;
-        out.try_extend_from_slice(alloc, pin.app_hash.as_bytes())?;
+        push_len_prefixed_bytes(&mut out, pin.dir().as_bytes())?;
+        push_len_prefixed_bytes(&mut out, pin.command_name().as_bytes())?;
+        out.try_extend_from_slice(pin.app_hash.as_bytes())?;
     }
 
     let table_start = out.len();
@@ -345,7 +341,7 @@ pub fn encode_profile<'id, A: Allocator>(
         let kind = payload_kind(page.identity().target_chip);
         let len = u64::try_from(page.bytes().len()).map_err(|_| ProfileError::WireLimitExceeded)?;
         let entry = page_entry(kind, page.payload_digest(), len);
-        out.try_extend_from_slice(alloc, &entry.encode())?;
+        out.try_extend_from_slice(&entry.encode())?;
     }
     let header = UnifiedExtentManifest::encode(
         ExtentManifestMode::ProfileGraph,
@@ -357,9 +353,9 @@ pub fn encode_profile<'id, A: Allocator>(
     out.as_mut_slice()[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
     for &(_, page_id) in sorted_pages.as_slice() {
         let page = registry.read_verified_page(page_id).ok_or(ProfileError::WireTruncated)?;
-        out.try_extend_from_slice(alloc, page.bytes())?;
+        out.try_extend_from_slice(page.bytes())?;
     }
-    Ok(EncodedProfile { bytes: LinearGuard::dismiss(out), root_digest })
+    Ok(EncodedProfile { _brand: brand, bytes: LinearGuard::dismiss(out), root_digest })
 }
 
 /// Bounds-checked cursor over untrusted wire bytes.
@@ -451,9 +447,17 @@ impl<'a> Cursor<'a> {
 /// generation digests, dangling app or record references, orphan pages, cyclic/forward parent
 /// links, invalid identifiers, noncanonical section ordering, or path traversal in directory pins.
 pub fn decode_profile<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
+    brand: &BrandedAlloc<'id, A>,
     wire: &[u8],
 ) -> Result<DecodedProfile<'id>, ProfileError> {
+    let erased = Erased::new(brand.alloc());
+    with alloc = erased.handle() { decode(brand, wire) }
+}
+
+fn decode<'id, A: Allocator>(
+    brand: &BrandedAlloc<'id, A>,
+    wire: &[u8],
+) -> Result<DecodedProfile<'id>, ProfileError> using alloc: Alloc<'_> {
     // Bound the work before hashing a potentially hostile contract and table.
     let header = ManifestHeader::parse(wire).map_err(ProfileError::WireManifest)?;
     if header.mode != ExtentManifestMode::ProfileGraph || header.role != ManifestRole::Profile {
@@ -481,8 +485,8 @@ pub fn decode_profile<'id, A: Allocator>(
     if expected < payloads.remaining() {
         return Err(ProfileError::WireTrailingBytes { remaining: payloads.remaining() - expected });
     }
-    let mut registry = LinearGuard::new(SharedCodeRegistry::new(), |r| r.free(alloc));
-    let mut log = LinearGuard::new(GenerationLog::new(), |l| l.free(alloc));
+    let mut registry = LinearGuard::new(SharedCodeRegistry::new(), |r| r.free(brand));
+    let mut log = LinearGuard::new(GenerationLog::new(), |l| l.free(brand));
 
     // Section 1: Deduplicated CodeRecord pages (strictly ascending by CodeRecordHash).
     let mut prev_page_hash: Option<CodeRecordHash> = None;
@@ -515,7 +519,7 @@ pub fn decode_profile<'id, A: Allocator>(
         let len = usize::try_from(entry.extent.len).map_err(|_| ProfileError::WireLimitExceeded)?;
         let payload = payloads.read_exact(len)?;
         let _ = registry.insert_verified_wire_page(
-            alloc,
+            brand,
             record_hash,
             payload_digest,
             CodeRecordIdentity { def_hash, mono_args, target_chip, context },
@@ -551,8 +555,8 @@ pub fn decode_profile<'id, A: Allocator>(
         }
         cur.check_count_fits(ref_count, MIN_REF_WIRE_BYTES)?;
         let mut refs = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, ref_count)?,
-            |v| v.free(alloc),
+            CompactVec::try_with_capacity(ref_count)?,
+            |v| v.drop_with(alloc),
         );
         for _ in 0..ref_count {
             let record_hash = CodeRecordHash::from_bytes(cur.read_hash32()?);
@@ -560,7 +564,6 @@ pub fn decode_profile<'id, A: Allocator>(
                 .ok_or(ProfileError::WireMissingReferencedRecord { record_hash })?;
             let kind = payload_kind(page.identity().target_chip);
             refs.try_push(
-                alloc,
                 CodeRecordRef {
                     kind,
                     record_hash,
@@ -571,11 +574,11 @@ pub fn decode_profile<'id, A: Allocator>(
             )?;
         }
         registry.insert_verified_wire_manifest(
-            alloc,
+            brand,
             root_hash,
             app_name,
             target_triple,
-            refs.as_slice(),
+            LinearGuard::dismiss(refs),
         )?;
     }
 
@@ -606,8 +609,8 @@ pub fn decode_profile<'id, A: Allocator>(
         cur.check_count_fits(change_count, MIN_CHANGE_WIRE_BYTES)?;
 
         let mut changes = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, change_count)?,
-            |v| v.free(alloc),
+            CompactVec::try_with_capacity(change_count)?,
+            |v| v.drop_with(alloc),
         );
         for _ in 0..change_count {
             let cmd = cur.read_str(MAX_NAME_LEN)?;
@@ -620,11 +623,11 @@ pub fn decode_profile<'id, A: Allocator>(
             } else {
                 None
             };
-            changes.try_push(alloc, (cmd, value))?;
+            changes.try_push((cmd, value))?;
         }
 
         log.push_verified_wire_generation(
-            alloc,
+            brand,
             id,
             parent,
             pinned,
@@ -649,7 +652,7 @@ pub fn decode_profile<'id, A: Allocator>(
         if !registry.contains_app(&app_hash) {
             return Err(ProfileError::AppNotFound { app_hash });
         }
-        log.push_verified_wire_dir_pin(alloc, dir, cmd, app_hash)?;
+        log.push_verified_wire_dir_pin(brand.brand(), dir, cmd, app_hash)?;
     }
 
     if cur.remaining() != 0 {

@@ -48,9 +48,9 @@
 //! - Strings that share nothing (hashes, random keys): the saving is only the 4-byte end down
 //!   to 1 or 2 length bytes; FSST or a dictionary may do better where bytes repeat inside.
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, cap::Vec};
 
-use super::{EncError, len32, patch32, put, read8, read32};
+use super::{EncError, Output, len32, patch32, read8, read32};
 
 /// Strings a bucket: the most entries `get` reads.
 pub const BUCKET: usize = 16;
@@ -103,9 +103,9 @@ fn lcp(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// `v` as minimal LEB128 (blaze-leb128, the one home).
-fn put_varint(out: &mut AVec<'_, u8>, v: u32) -> Result<(), EncError> {
+fn put_varint(out: &mut Vec<u8>, v: u32) -> Result<(), EncError> using alloc: Alloc<'_> {
     let (bytes, n) = blaze_leb128::encode_u64(u64::from(v));
-    put(out, &bytes[..n])
+    out.put(&bytes[..n])
 }
 
 /// The LEB128 length at `*at`, before `end`: minimal, at most 5 bytes, a `u32`; else the
@@ -140,7 +140,7 @@ fn varint_at(data: &[u8], at: &mut usize) -> usize {
 /// Appends `strs`, sorted by bytes and each once, as a front-coded column; refuses the first
 /// string out of order by its index. Two passes over `strs`, no scratch: the bucket starts are
 /// reserved and patched as the buckets are written. The column's bytes.
-pub fn encode_front(strs: &[&[u8]], out: &mut AVec<'_, u8>) -> Result<usize, FrontError> {
+pub fn encode_front(strs: &[&[u8]], out: &mut Vec<u8>) -> Result<usize, FrontError> using alloc: Alloc<'_> {
     let n = strs.len();
     let count = len32(n, "a front-coded column")?;
     let mut longest = 0usize;
@@ -157,14 +157,14 @@ pub fn encode_front(strs: &[&[u8]], out: &mut AVec<'_, u8>) -> Result<usize, Fro
     }
     let buckets = n.div_ceil(BUCKET);
     let start = out.len();
-    put(out, &[KIND_FRONT])?;
-    put(out, &count.to_le_bytes())?;
-    put(out, &len32(longest, "a front-coded string")?.to_le_bytes())?;
+    out.put(&[KIND_FRONT])?;
+    out.put(&count.to_le_bytes())?;
+    out.put(&len32(longest, "a front-coded string")?.to_le_bytes())?;
     let data_len_at = out.len();
-    put(out, &[0; 4])?;
+    out.put(&[0; 4])?;
     let starts_at = out.len();
     for _ in 0..buckets {
-        put(out, &[0; 4])?;
+        out.put(&[0; 4])?;
     }
     let data_at = out.len();
     for (i, s) in strs.iter().enumerate() {
@@ -173,12 +173,12 @@ pub fn encode_front(strs: &[&[u8]], out: &mut AVec<'_, u8>) -> Result<usize, Fro
             let at = len32(out.len() - data_at, "a front-coded column's buckets")?;
             patch32(out, starts_at + 4 * (i / BUCKET), at);
             put_varint(out, len32(s.len(), "a front-coded string")?)?;
-            put(out, s)?;
+            out.put(s)?;
         } else {
             let shared = lcp(strs[i - 1], s);
             put_varint(out, len32(shared, "a shared prefix")?)?;
             put_varint(out, len32(s.len() - shared, "a front-coded string")?)?;
-            put(out, &s[shared..])?;
+            out.put(&s[shared..])?;
         }
     }
     let data_len = len32(out.len() - data_at, "a front-coded column's buckets")?;
@@ -454,20 +454,16 @@ mod tests {
 
     use std::{format, println, string::String, vec, vec::Vec};
 
-    use blaze_own::{AVec, Alloc};
     use blaze_sim::{Config, Tape};
 
     use super::{BUCKET, FrontError, FrontView, HEADER, encode_front};
     use crate::enc::EncError;
-    use crate::enc::strs::{StrPolicy, StrScheme, encode_strs};
+    use crate::enc::strs::{StrPolicy, StrScheme, write_strs};
+    use crate::enc::tests::{Bytes, buffer, global};
 
-    fn global() -> Alloc<'static> {
-        blaze_own::testing::heap().alloc()
-    }
-
-    fn column(strs: &[&[u8]]) -> AVec<'static, u8> {
-        let mut out = AVec::new_in(global());
-        encode_front(strs, &mut out).expect("a sorted set is written");
+    fn column(strs: &[&[u8]]) -> Bytes {
+        let mut out = buffer();
+        with alloc = global() { encode_front(strs, &mut out) }.expect("a sorted set is written");
         out
     }
 
@@ -534,15 +530,15 @@ mod tests {
     /// and across a bucket's end, naming it and whether it repeats.
     #[test]
     fn the_writer_refuses_an_unsorted_or_repeated_string_by_index() {
-        let mut out = AVec::new_in(global());
+        let mut out = buffer();
         let unsorted: [&[u8]; 2] = [b"b", b"a"];
-        assert_eq!(encode_front(&unsorted, &mut out), Err(FrontError::NotIncreasing { index: 1, duplicate: false }));
+        assert_eq!(with alloc = global() { encode_front(&unsorted, &mut out) }, Err(FrontError::NotIncreasing { index: 1, duplicate: false }));
         let repeated: [&[u8]; 3] = [b"a", b"b", b"b"];
-        assert_eq!(encode_front(&repeated, &mut out), Err(FrontError::NotIncreasing { index: 2, duplicate: true }));
+        assert_eq!(with alloc = global() { encode_front(&repeated, &mut out) }, Err(FrontError::NotIncreasing { index: 2, duplicate: true }));
         let owned: Vec<Vec<u8>> = (0..=BUCKET).map(|i| vec![b'a' + u8::try_from(i).unwrap_or(0)]).collect();
         let mut across: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         across.swap(BUCKET - 1, BUCKET);
-        assert_eq!(encode_front(&across, &mut out), Err(FrontError::NotIncreasing { index: BUCKET, duplicate: false }));
+        assert_eq!(with alloc = global() { encode_front(&across, &mut out) }, Err(FrontError::NotIncreasing { index: BUCKET, duplicate: false }));
     }
 
     /// The empty set and a one-string set: 13 and 13 + 4 + 1 + len bytes; `find` before, at
@@ -642,11 +638,13 @@ mod tests {
         owned.dedup();
         let strs: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
         let front = column(&strs);
-        let mut plain = AVec::new_in(global());
-        encode_strs(&strs, StrPolicy { only: Some(StrScheme::Plain), ..StrPolicy::RECORD }, global(), &mut plain)
-            .expect("the plain column is written");
-        let mut best = AVec::new_in(global());
-        let choice = encode_strs(&strs, StrPolicy::RECORD, global(), &mut best).expect("the chooser's column is written");
+        let mut plain = buffer();
+        let mut best = buffer();
+        let choice = with alloc = global() {
+            write_strs(&strs, StrPolicy { only: Some(StrScheme::Plain), ..StrPolicy::RECORD }, &mut *plain)
+                .expect("the plain column is written");
+            write_strs(&strs, StrPolicy::RECORD, &mut *best).expect("the chooser's column is written")
+        };
         println!(
             "path corpus: {} strings, plain {} bytes, front {} ({}% of plain), best strs column {} ({})",
             strs.len(),

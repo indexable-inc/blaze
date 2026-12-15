@@ -514,6 +514,8 @@ mod tests {
 
     use core::time::Duration;
 
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+
     use super::*;
     use crate::wait::Monotonic;
 
@@ -571,6 +573,22 @@ mod tests {
         println!("channel: split frame joined, deadline kept the half, torn named, hangup named");
     }
 
+    const BATCH_BODY: u32 = 64 * 1024;
+    const BATCH_MESSAGE: usize = PREFIX + BATCH_BODY as usize;
+
+    fn message_batch<'a>(count: u8, first: u8) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a>
+    using alloc: Alloc<'a>
+    {
+        let capacity = usize::from(count) * BATCH_MESSAGE;
+        let mut bytes = LinearGuard::new(cap::Vec::<u8>::with_capacity(capacity), move |v| v.drop_with(alloc));
+        for idx in 0..count {
+            bytes.extend_from_slice(&BATCH_BODY.to_be_bytes());
+            let end = bytes.len() + BATCH_BODY as usize;
+            bytes.resize(end, idx.wrapping_add(first));
+        }
+        bytes
+    }
+
     /// Verifies that sending a large multi-message payload (512 KiB) while the peer simultaneously
     /// writes back 256 KiB across a real Unix stream socket pair never deadlocks when driven with
     /// incremental `send_some` + `wait_ready` + `recv_message`, even with both ends shrunk to
@@ -595,30 +613,25 @@ mod tests {
 
         // Build a 512 KiB parent->child batch of length-prefixed frames (8 x 64 KiB) and a
         // 256 KiB child->parent batch (4 x 64 KiB).
-        let mut parent_out: blaze_own::AVec<'_, u8> = blaze_own::AVec::new_in(alloc);
-        for idx in 0u8..8 {
-            let body_len = 64u32 * 1024;
-            parent_out.extend_from_slice(&body_len.to_be_bytes());
-            parent_out.resize(parent_out.len() + body_len as usize, idx.wrapping_add(1));
-        }
+        let parent_out = with alloc = alloc { message_batch(8, 1) };
         let expected_parent_len = parent_out.len();
         assert_eq!(whole_messages(&parent_out), expected_parent_len);
 
-        let mut child_out: blaze_own::AVec<'_, u8> = blaze_own::AVec::new_in(alloc);
-        for idx in 0u8..4 {
-            let body_len = 64u32 * 1024;
-            child_out.extend_from_slice(&body_len.to_be_bytes());
-            child_out.resize(child_out.len() + body_len as usize, idx.wrapping_add(0xA0));
-        }
+        let child_out = with alloc = alloc { message_batch(4, 0xA0) };
         let expected_child_len = child_out.len();
 
         let deadline = Deadline::after(clock.now(), Duration::from_secs(10));
         let mut parent_sent = 0usize;
         let mut child_sent = 0usize;
-        let mut parent_inbox: blaze_own::AVec<'_, u8> = blaze_own::AVec::new_in(alloc);
-        let mut child_inbox: blaze_own::AVec<'_, u8> = blaze_own::AVec::new_in(alloc);
-        let mut parent_got: blaze_own::AVec<'_, u8> = blaze_own::AVec::with_capacity_in(expected_child_len, alloc);
-        let mut child_got: blaze_own::AVec<'_, u8> = blaze_own::AVec::with_capacity_in(expected_parent_len, alloc);
+        // recv_message can reserve a full read while one message lacks just its last byte.
+        // Size both inboxes once so interleaved growth cannot exhaust the 2 MiB frame.
+        let mut parent_inbox = blaze_own::Vec::with_capacity_in(BATCH_MESSAGE + READ_MOST, alloc);
+        let mut child_inbox = blaze_own::Vec::with_capacity_in(BATCH_MESSAGE + READ_MOST, alloc);
+        let received = |len| with alloc = alloc {
+            LinearGuard::new(cap::Vec::<u8>::with_capacity(len), move |v| v.drop_with(alloc))
+        };
+        let mut parent_got = received(expected_child_len);
+        let mut child_got = received(expected_parent_len);
         let mut saw_backpressure = false;
 
         while parent_sent < expected_parent_len
@@ -654,7 +667,7 @@ mod tests {
             if parent_got.len() < expected_child_len {
                 match parent.recv_message(&mut parent_inbox, 128 * 1024, Deadline::PASSED, &clock).expect("parent recv") {
                     Message::Whole { len } => {
-                        parent_got.extend_from_slice(&parent_inbox[..len]);
+                        with alloc = alloc { parent_got.extend_from_slice(&parent_inbox[..len]) };
                         parent_inbox.drain(..len);
                     }
                     Message::Deadline => {}
@@ -664,7 +677,7 @@ mod tests {
             if child_got.len() < expected_parent_len {
                 match child.recv_message(&mut child_inbox, 128 * 1024, Deadline::PASSED, &clock).expect("child recv") {
                     Message::Whole { len } => {
-                        child_got.extend_from_slice(&child_inbox[..len]);
+                        with alloc = alloc { child_got.extend_from_slice(&child_inbox[..len]) };
                         child_inbox.drain(..len);
                     }
                     Message::Deadline => {}

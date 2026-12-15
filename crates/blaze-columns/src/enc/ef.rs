@@ -86,10 +86,10 @@
 use core::fmt;
 
 use blaze_int::{Int, idx};
-use blaze_own::{AVec, AllocFailure};
+use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::bits::{self, PAD};
-use super::{EncError, len32, patch32, put};
+use super::{EncError, len32, patch32};
 
 /// The form number, the column's first byte.
 const KIND_SORTED_IDS: u8 = 4;
@@ -307,10 +307,10 @@ fn samples<E>(
 }
 
 /// Appends `ids`, strictly increasing and each below `universe`, as a sorted id list in
-/// `out`'s allocator; refused with nothing written past what a refusal names. The bytes
+/// the supplied allocation context; refused with nothing written past what a refusal names. The bytes
 /// written. Equal ids and universe give equal bytes. A caller with an iterator collects it
 /// into a slice first: the low bits are packed by index.
-pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut AVec<'_, u8>) -> Result<usize, BuildError> {
+pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut Vec<u8>) -> Result<usize, BuildError> using alloc: Alloc<'_> {
     let n = ids.len();
     if n > MOST_IDS {
         return Err(BuildError::Enc(EncError::TooLong { what: "a sorted id list", len: n }));
@@ -339,11 +339,11 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut AVec<'_, u8>) -> 
     let layout = Layout::of(n, w, upper_bits).ok_or_else(too_long)?;
     let start = out.len();
     out.try_reserve(layout.total)?;
-    put(out, &[KIND_SORTED_IDS, w])?;
-    put(out, &len32(n, "a sorted id list")?.to_le_bytes())?;
-    put(out, &universe.to_le_bytes())?;
-    put(out, &len32(upper_bits, "a sorted id list's upper bits")?.to_le_bytes())?;
-    // Reserved above: neither `resize` allocates.
+    out.extend_from_slice(&[KIND_SORTED_IDS, w]);
+    out.extend_from_slice(&len32(n, "a sorted id list")?.to_le_bytes());
+    out.extend_from_slice(&universe.to_le_bytes());
+    out.extend_from_slice(&len32(upper_bits, "a sorted id list's upper bits")?.to_le_bytes());
+    // The complete layout was reserved before writing the header.
     let upper_at = out.len();
     out.resize(upper_at + layout.upper_bytes + 4 * (layout.one_hints + layout.zero_hints), 0);
     let (upper, hints) = out[upper_at..].split_at_mut(layout.upper_bytes);
@@ -361,8 +361,10 @@ pub fn encode_sorted_ids(ids: &[u64], universe: u64, out: &mut AVec<'_, u8>) -> 
             })?;
         }
     }
-    bits::pack(n, w, out, |j| ids[j] & bits::mask(w))?;
-    put(out, &[0; PAD])?;
+    let low_at = out.len();
+    out.resize(low_at + bits::packed_len(n, w), 0);
+    bits::pack_into(n, w, &mut out[low_at..], |j| ids[j] & bits::mask(w));
+    out.extend_from_slice(&[0; PAD]);
     debug_assert_eq!(out.len() - start, layout.total, "a sorted id list's layout and its bytes disagree");
     Ok(out.len() - start)
 }
@@ -729,7 +731,7 @@ mod tests {
     use std::{format, string::String};
 
     use blaze_int::Int;
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{DropWith, LinearGuard};
     use blaze_sim::{Broke, Config, Tape};
 
     use super::super::EncError;
@@ -740,9 +742,12 @@ mod tests {
         Broke::Oracle(why)
     }
 
-    fn encode<'a>(ids: &[u64], universe: u64, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, Broke> {
-        let mut out = Vec::new_in(alloc);
-        encode_sorted_ids(ids, universe, &mut out).map_err(|e| oracle(format!("encode of {} ids refused: {e}", ids.len())))?;
+    fn encode<'a>(
+        ids: &[u64], universe: u64, alloc: Alloc<'a>,
+    ) -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + use<'a>>, Broke> {
+        let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+        with alloc = alloc { encode_sorted_ids(ids, universe, &mut out) }
+            .map_err(|e| oracle(format!("encode of {} ids refused: {e}", ids.len())))?;
         Ok(out)
     }
 
@@ -890,17 +895,17 @@ mod tests {
     #[test]
     fn the_builder_refuses_an_id_by_name() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut out = Vec::new_in(alloc);
+        let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
         assert_eq!(
-            encode_sorted_ids(&[3, 3], 10, &mut out),
+            with alloc = alloc { encode_sorted_ids(&[3, 3], 10, &mut out) },
             Err(BuildError::NotIncreasing { index: 1, previous: 3, id: 3 })
         );
         assert_eq!(
-            encode_sorted_ids(&[5, 4], 10, &mut out),
+            with alloc = alloc { encode_sorted_ids(&[5, 4], 10, &mut out) },
             Err(BuildError::NotIncreasing { index: 1, previous: 5, id: 4 })
         );
-        assert_eq!(encode_sorted_ids(&[0, 10], 10, &mut out), Err(BuildError::NotBelow { index: 1, id: 10, universe: 10 }));
-        assert_eq!(encode_sorted_ids(&[0], 0, &mut out), Err(BuildError::NotBelow { index: 0, id: 0, universe: 0 }));
+        assert_eq!(with alloc = alloc { encode_sorted_ids(&[0, 10], 10, &mut out) }, Err(BuildError::NotBelow { index: 1, id: 10, universe: 10 }));
+        assert_eq!(with alloc = alloc { encode_sorted_ids(&[0], 0, &mut out) }, Err(BuildError::NotBelow { index: 0, id: 0, universe: 0 }));
         assert!(out.is_empty(), "a refused list wrote {} bytes", out.len());
     }
 
@@ -932,7 +937,7 @@ mod tests {
         assert_eq!(with(&|b| b[1] ^= 1), WIDTH);
         // 1,001 ids in the header: the same width, another length.
         assert_eq!(with(&|b| b[2] = b[2].wrapping_add(1)), LENGTH);
-        assert_eq!(with(&|b| drop(b.pop())), LENGTH);
+        assert_eq!(with(&|b| { let _ = b.pop(); }), LENGTH);
         assert_eq!(with(&|b| b.push(0)), LENGTH);
         assert_eq!(with(&|b| *b.last_mut().unwrap_or_else(|| panic!("empty")) = 1), PADDING);
         // Id 0's one is bit 0 of the upper bits.

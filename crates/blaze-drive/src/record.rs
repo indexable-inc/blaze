@@ -15,6 +15,8 @@
 
 use blaze_id::ContentId;
 use blaze_own::{AVec, Alloc};
+#[cfg(test)]
+use blaze_own::{DropWith, LinearGuard, cap::Vec};
 
 use crate::cells::{CELL_BYTES, Cell, CellRead, read_cell, write_cell};
 use crate::condition::Var;
@@ -116,7 +118,7 @@ pub fn write_plain<'a>(
     payload: &[u8],
     alloc: Alloc<'a>,
 ) -> AVec<'a, u8> {
-    write_whole(&Whole { name, source, out, reads, cells: &[], parts: &[], paths: &[], findings: &[], payload, split: None }, alloc)
+    write_whole(&Whole { name, source, out, reads, cells: &[], parts: &[], paths: &[], findings: &[], payload, split: None }, payload.len(), alloc)
 }
 
 /// What a record lists besides its reads and payload: its parts, the path of each file part,
@@ -143,7 +145,7 @@ pub fn write_listed<'a>(
     alloc: Alloc<'a>,
 ) -> AVec<'a, u8> {
     let Listed { parts, paths, findings } = *listed;
-    write_whole(&Whole { name, source, out, reads, cells: &[], parts, paths, findings, payload, split: None }, alloc)
+    write_whole(&Whole { name, source, out, reads, cells: &[], parts, paths, findings, payload, split: None }, payload.len(), alloc)
 }
 
 /// The head of [`write_listed`]'s record for a payload of `payload_len` bytes: every byte before
@@ -152,7 +154,7 @@ pub fn write_listed<'a>(
 pub fn write_listed_head<'a>(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], listed: &Listed<'_>, payload_len: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let Listed { parts, paths, findings } = *listed;
     let whole = Whole { name, source, out, reads, cells: &[], parts, paths, findings, payload: &[], split: None };
-    write_head(&whole, payload_len, 0, alloc).finish()
+    write_whole(&whole, payload_len, alloc)
 }
 
 /// The head of [`write_plain`]'s record for a payload of `payload_len` bytes: every byte before
@@ -162,31 +164,26 @@ pub fn write_listed_head<'a>(name: Name, source: ContentId, out: ContentId, read
 /// engine_store.rs); read back by [`open`], or by [`open_parts`] over the two.
 pub fn write_plain_head<'a>(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], payload_len: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let whole = Whole { name, source, out, reads, cells: &[], parts: &[], paths: &[], findings: &[], payload: &[], split: None };
-    write_head(&whole, payload_len, 0, alloc).finish()
+    write_whole(&whole, payload_len, alloc)
 }
 
-pub(crate) fn write_whole<'a>(whole: &Whole<'_>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut w = write_head(whole, whole.payload.len(), whole.payload.len(), alloc);
-    w.raw(whole.payload);
-    w.finish()
-}
-
-/// Every byte of `whole`'s record before its payload (of `payload_len` bytes; `whole.payload`
-/// is not read), reserving `trailing_payload` extra bytes when the caller will append the payload.
-fn write_head<'a>(whole: &Whole<'_>, payload_len: usize, trailing_payload: usize, alloc: Alloc<'a>) -> Writer<'a> {
+/// The public result buffer is also the writer's destination. For a split record,
+/// `payload_len` describes the separately supplied bytes and `whole.payload` is empty.
+fn write_whole<'a>(whole: &Whole<'_>, payload_len: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let mut head_len = 130usize
-        .saturating_add(whole.reads.len().saturating_mul(65))
-        .saturating_add(whole.cells.len().saturating_mul(84))
-        .saturating_add(whole.parts.len().saturating_mul(70));
+        .saturating_add(whole.reads.len().saturating_mul(READ_BYTES))
+        .saturating_add(whole.cells.len().saturating_mul(CELL_READ_BYTES))
+        .saturating_add(whole.parts.len().saturating_mul(PART_BYTES));
     for path in whole.paths {
-        head_len = head_len.saturating_add(38usize.saturating_add(path.path.len()));
+        head_len = head_len.saturating_add(PATH_LEAST.saturating_add(path.path.len()));
     }
     for finding in whole.findings {
-        head_len = head_len.saturating_add(14usize.saturating_add(finding.message.len()));
+        head_len = head_len.saturating_add(FINDING_LEAST.saturating_add(finding.message.len()));
     }
     let aligned_head = head_len.saturating_add(PAYLOAD_ALIGN - 1) & !(PAYLOAD_ALIGN - 1);
-    let cap = aligned_head.saturating_add(trailing_payload);
-    let mut w = Writer::with_capacity_in(MAGIC, cap, alloc);
+    let cap = aligned_head.saturating_add(whole.payload.len());
+    let mut bytes = AVec::with_capacity_in(cap, alloc);
+    let mut w = Writer::new(MAGIC, |chunk| bytes.extend_from_slice(chunk));
     w.u8(WHOLE);
     w.name(whole.name);
     w.id(&whole.source);
@@ -239,7 +236,8 @@ fn write_head<'a>(whole: &Whole<'_>, payload_len: usize, trailing_payload: usize
     }
     w.count(payload_len);
     w.pad_to(PAYLOAD_ALIGN);
-    w
+    w.raw(whole.payload);
+    bytes
 }
 
 /// Where a payload starts: a multiple of this from the record's first byte, so a blaze-format
@@ -247,11 +245,13 @@ fn write_head<'a>(whole: &Whole<'_>, payload_len: usize, trailing_payload: usize
 /// The store hands every record in such a buffer (drive.md, "The system side").
 pub const PAYLOAD_ALIGN: usize = 16;
 
-pub(crate) fn write_shape<'a>(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead], alloc: Alloc<'a>) -> AVec<'a, u8> {
+#[cfg(test)]
+fn write_shape(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead]) -> Vec<u8> using alloc: Alloc<'_> {
     let cap = 46usize
-        .saturating_add(reads.len().saturating_mul(33))
-        .saturating_add(cells.len().saturating_mul(52));
-    let mut w = Writer::with_capacity_in(MAGIC, cap, alloc);
+        .saturating_add(reads.len().saturating_mul(NAME_BYTES))
+        .saturating_add(cells.len().saturating_mul(SHAPE_CELL_BYTES));
+    let mut bytes = LinearGuard::new(Vec::with_capacity(cap), |v: Vec<u8>| v.drop_with(alloc));
+    let mut w = Writer::new(MAGIC, |chunk| with alloc = alloc { bytes.extend_from_slice(chunk) });
     w.u8(SHAPE);
     w.name(name);
     w.count(reads.len());
@@ -263,7 +263,7 @@ pub(crate) fn write_shape<'a>(name: Name, reads: &[(Name, ContentId)], cells: &[
         w.name(read.name);
         write_cell(&mut w, read.cell);
     }
-    w.finish()
+    LinearGuard::dismiss(bytes)
 }
 
 /// A stored record, checked.
@@ -512,6 +512,23 @@ impl<'a> Iterator for Findings<'a> {
 mod head_tests {
     use super::*;
 
+    #[test]
+    fn shape_retains_read_names_and_cell_keys() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let name = Name::units();
+        let reads = [(name, ContentId([3; 32]))];
+        let cell = Cell([5; CELL_BYTES]);
+        let cells = [CellRead::new(name, cell, crate::cells::Seen::Absent)];
+        let bytes = LinearGuard::new(
+            with alloc = alloc { write_shape(name, &reads, &cells) },
+            |v: Vec<u8>| v.drop_with(alloc),
+        );
+        let Stored::Shape(shape) = open(bytes.as_slice()).expect("open shape") else { panic!("expected shape") };
+        assert_eq!(shape.name, name);
+        assert!(shape.names().eq([name]));
+        assert!(shape.cells().eq([(name, cell)]));
+    }
+
     /// [`write_plain_head`] and the payload are [`write_plain`]'s bytes, for payloads of each
     /// length around the alignment; [`open_parts`] over the two reads what [`open`] reads of the
     /// whole. CONTROL: a payload of another length than the head says is refused.
@@ -519,18 +536,16 @@ mod head_tests {
     fn a_plain_record_is_its_head_then_its_payload() {
         let heap = blaze_own::testing::heap();
         let reads = [(Name::units(), ContentId([3; 32]))];
+        let bytes: [u8; 101] = core::array::from_fn(|at| at as u8);
         for len in [0usize, 1, 15, 16, 17, 100] {
-            let payload: std::vec::Vec<u8> = (0..len).map(|at| at as u8).collect();
-            let whole = write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, &payload, heap.alloc());
+            let payload = &bytes[..len];
+            let whole = write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, payload, heap.alloc());
             let head = write_plain_head(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, len, heap.alloc());
-            let mut joined = head.to_vec();
-            joined.extend_from_slice(&payload);
-            assert_eq!(&whole[..], &joined[..], "a payload of {len} bytes: head then payload is the record");
-            let (Ok(Stored::Whole(a)), Ok(Stored::Whole(b))) = (open(&whole), open_parts(&head, &payload)) else { panic!("both open as whole records ({len} bytes)") };
+            assert_eq!(whole.split_at(head.len()), (head.as_slice(), payload), "a payload of {len} bytes: head then payload is the record");
+            let (Ok(Stored::Whole(a)), Ok(Stored::Whole(b))) = (open(&whole), open_parts(&head, payload)) else { panic!("both open as whole records ({len} bytes)") };
             assert_eq!((a.name, a.out, a.payload), (b.name, b.out, b.payload), "{len} bytes");
-            assert_eq!(a.reads().collect::<std::vec::Vec<_>>(), b.reads().collect::<std::vec::Vec<_>>());
-            let longer = [payload.as_slice(), &[9]].concat();
-            assert!(open_parts(&head, &longer).is_err(), "control: a payload one byte longer than the head says is refused");
+            assert!(a.reads().eq(b.reads()));
+            assert!(open_parts(&head, &bytes[..=len]).is_err(), "control: a payload one byte longer than the head says is refused");
         }
     }
 }

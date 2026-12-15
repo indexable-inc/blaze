@@ -10,11 +10,14 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec};
-use blaze_text::{Put, Show, Writes};
+use blaze_own::{
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard,
+    cap::{BTreeSet, CompactVec},
+};
+use blaze_text::{Put, Writes};
 
 use crate::policy::{
-    CapError, CapabilityPolicy, FixedPath, FsAccess, HostPattern, NetKind, push_unique,
+    CapError, CapabilityPolicy, FixedPath, FsAccess, HostPattern, MAX_POLICY_RULES_PER_SECTION, NetKind,
 };
 
 /// Linux Landlock ABI version targeted (v4 adds TCP bind/connect network rules).
@@ -250,14 +253,14 @@ fn write_sbpl_escaped<P: Put + ?Sized>(text: &str, out: &mut P) {
 }
 
 /// One Linux Landlock `LANDLOCK_RULE_PATH_BENEATH` rule.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LandlockPathRule {
     pub path: FixedPath,
     pub access_rights: u64,
 }
 
 /// One Linux Landlock `LANDLOCK_RULE_NET_PORT` rule (ABI v4).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LandlockNetPortRule {
     pub port: u16,
     pub access_rights: u64,
@@ -274,20 +277,38 @@ pub struct LandlockPlan<'id> {
     pub abi_version: u32,
     pub handled_access_fs: u64,
     pub handled_access_net: u64,
-    pub path_rules: UnmanagedVec<'id, LandlockPathRule>,
-    pub net_port_rules: UnmanagedVec<'id, LandlockNetPortRule>,
-    pub strict_deny_paths: UnmanagedVec<'id, FixedPath>,
+    // Keep the vectors behind the brand so callers cannot exchange storage across allocators.
+    _brand: Brand<'id>,
+    path_rules: CompactVec<LandlockPathRule>,
+    net_port_rules: CompactVec<LandlockNetPortRule>,
+    strict_deny_paths: CompactVec<FixedPath>,
     pub requires_mount_ns_masking: bool,
     pub requires_seccomp_metadata_filter: bool,
 }
 
 impl<'id> LandlockPlan<'id> {
+    /// Allowed filesystem paths in policy order, including executable paths.
+    pub fn path_rules(&self) -> &[LandlockPathRule] {
+        self.path_rules.as_slice()
+    }
+
+    /// Allowed single-port network rules in policy order.
+    pub fn net_port_rules(&self) -> &[LandlockNetPortRule] {
+        self.net_port_rules.as_slice()
+    }
+
+    /// Paths requiring masking in addition to Landlock.
+    pub fn strict_deny_paths(&self) -> &[FixedPath] {
+        self.strict_deny_paths.as_slice()
+    }
+
     /// Frees all rule vectors in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.path_rules.free(alloc);
-        self.net_port_rules.free(alloc);
-        self.strict_deny_paths.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.path_rules.drop_with(erased.handle());
+        self.net_port_rules.drop_with(erased.handle());
+        self.strict_deny_paths.drop_with(erased.handle());
     }
 }
 
@@ -302,76 +323,82 @@ pub fn synthesize_linux_landlock<'id, A: Allocator>(
     policy: &CapabilityPolicy<'id>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<LandlockPlan<'id>, CapError> {
-    let mut plan = LandlockPlan {
+    let plan = LandlockPlan {
         abi_version: LANDLOCK_ABI_VERSION,
         handled_access_fs: if policy.allow_all { 0 } else { LANDLOCK_HANDLED_FS_ALL },
         handled_access_net: if policy.allow_all { 0 } else { LANDLOCK_HANDLED_NET_ALL },
-        path_rules: UnmanagedVec::new(),
-        net_port_rules: UnmanagedVec::new(),
-        strict_deny_paths: UnmanagedVec::new(),
+        _brand: alloc.brand(),
+        path_rules: CompactVec::new(),
+        net_port_rules: CompactVec::new(),
+        strict_deny_paths: CompactVec::new(),
         requires_mount_ns_masking: policy.enforce_builtin_denies || !policy.fs_deny.is_empty(),
         requires_seccomp_metadata_filter: policy.enforce_builtin_denies
             || !policy.net_deny.is_empty(),
     };
+    let mut plan = LinearGuard::new(plan, |p: LandlockPlan<'id>| p.free(alloc));
 
-    let res = (|| -> Result<(), CapError> {
+    let erased = Erased::new(alloc.alloc());
+    with alloc = erased.handle() {
         if !policy.allow_all {
-            for rule in policy.fs_allow.as_slice() {
-                let rights = match rule.access {
+            let paths = policy.fs_allow.as_slice().iter().map(|rule| {
+                let access_rights = match rule.access {
                     FsAccess::Read => LANDLOCK_READ_MASK,
                     FsAccess::Write => LANDLOCK_WRITE_MASK,
                     FsAccess::ReadWrite => LANDLOCK_READ_MASK | LANDLOCK_WRITE_MASK,
                 };
-                push_unique(
-                    &mut plan.path_rules,
-                    LandlockPathRule { path: rule.canonical_prefix, access_rights: rights },
-                    alloc,
-                )?;
-            }
-            for rule in policy.proc_allow.as_slice() {
-                if let Ok(path) = FixedPath::from_canonical(rule.executable.as_str()) {
-                    push_unique(
-                        &mut plan.path_rules,
-                        LandlockPathRule { path, access_rights: LANDLOCK_ACCESS_FS_EXECUTE },
-                        alloc,
-                    )?;
+                Ok(LandlockPathRule { path: rule.canonical_prefix, access_rights })
+            });
+            // Bare executable names have no canonical path for Landlock.
+            let executables = policy.proc_allow.as_slice().iter()
+                .filter(|rule| rule.executable.as_str().starts_with('/'))
+                .map(|rule| {
+                    let path = FixedPath::from_canonical(rule.executable.as_str())?;
+                    Ok(LandlockPathRule { path, access_rights: LANDLOCK_ACCESS_FS_EXECUTE })
+                });
+            collect_rules(&mut plan.path_rules, paths.chain(executables))?;
+
+            // Wider ranges are enforced by the companion seccomp/netfilter step.
+            let ports = policy.net_allow.as_slice().iter().filter_map(|rule| {
+                if rule.port.start != rule.port.end {
+                    return None;
                 }
-            }
-            // Emit exact port rules for single-port net rules (bounded ranges expand only if
-            // single-port; wider port ranges are enforced by the companion seccomp/netfilter step).
-            for rule in policy.net_allow.as_slice() {
-                if rule.port.start == rule.port.end {
-                    let rights = match rule.kind {
-                        NetKind::Connect => LANDLOCK_ACCESS_NET_CONNECT_TCP,
-                        NetKind::Listen => LANDLOCK_ACCESS_NET_BIND_TCP,
-                    };
-                    push_unique(
-                        &mut plan.net_port_rules,
-                        LandlockNetPortRule { port: rule.port.start, access_rights: rights },
-                        alloc,
-                    )?;
-                }
-            }
+                let access_rights = match rule.kind {
+                    NetKind::Connect => LANDLOCK_ACCESS_NET_CONNECT_TCP,
+                    NetKind::Listen => LANDLOCK_ACCESS_NET_BIND_TCP,
+                };
+                Some(Ok(LandlockNetPortRule { port: rule.port.start, access_rights }))
+            });
+            collect_rules(&mut plan.net_port_rules, ports)?;
         }
 
-        if policy.enforce_builtin_denies {
-            if let Ok(shadow) = FixedPath::from_canonical("/etc/shadow") {
-                push_unique(&mut plan.strict_deny_paths, shadow, alloc)?;
-            }
-        }
-        for deny in policy.fs_deny.as_slice() {
-            push_unique(&mut plan.strict_deny_paths, deny.canonical_prefix, alloc)?;
-        }
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => Ok(plan),
-        Err(e) => {
-            plan.free(alloc);
-            Err(e)
-        }
+        let shadow = if policy.enforce_builtin_denies {
+            Some(FixedPath::from_canonical("/etc/shadow")?)
+        } else {
+            None
+        };
+        let denies = policy.fs_deny.as_slice().iter().map(|deny| deny.canonical_prefix);
+        collect_rules(&mut plan.strict_deny_paths, shadow.into_iter().chain(denies).map(Ok))?;
     }
+    Ok(LinearGuard::dismiss(plan))
+}
+
+// Preserve first occurrence order even when several host patterns map to one port.
+fn collect_rules<T: Copy + Ord>(
+    out: &mut CompactVec<T>,
+    rules: impl Iterator<Item = Result<T, CapError>>,
+) -> Result<(), CapError> using alloc: Alloc<'_> {
+    let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<T>| s.drop_with(alloc));
+    for rule in rules {
+        let rule = rule?;
+        if out.len() >= MAX_POLICY_RULES_PER_SECTION && !seen.contains(&rule) {
+            return Err(CapError::RuleLimitExceeded);
+        }
+        if !seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))? {
+            continue;
+        }
+        out.try_push(rule).map_err(|r| CapError::Alloc(r.why))?;
+    }
+    Ok(())
 }
 
 /// Formats a [`LandlockPlan`] in deterministic human/audit text without `core::fmt`.
@@ -384,7 +411,7 @@ pub fn write_landlock_plan<P: Put + ?Sized>(plan: &LandlockPlan<'_>, out: &mut P
         .str(" handled_net=0x")
         .hex(plan.handled_access_net)
         .byte(b'\n');
-    for r in plan.path_rules.as_slice() {
+    for r in plan.path_rules() {
         let _ = out
             .str("  allow path=")
             .show(&r.path)
@@ -392,7 +419,7 @@ pub fn write_landlock_plan<P: Put + ?Sized>(plan: &LandlockPlan<'_>, out: &mut P
             .hex(r.access_rights)
             .byte(b'\n');
     }
-    for r in plan.net_port_rules.as_slice() {
+    for r in plan.net_port_rules() {
         let _ = out
             .str("  allow tcp_port=")
             .int(r.port)
@@ -400,7 +427,7 @@ pub fn write_landlock_plan<P: Put + ?Sized>(plan: &LandlockPlan<'_>, out: &mut P
             .hex(r.access_rights)
             .byte(b'\n');
     }
-    for d in plan.strict_deny_paths.as_slice() {
+    for d in plan.strict_deny_paths() {
         let _ = out.str("  mask_deny path=").show(d).byte(b'\n');
     }
 }

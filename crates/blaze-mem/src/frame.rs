@@ -409,9 +409,8 @@ impl Frame {
         Who { name: self.name, at: self.opened_at, parent: self.parent }
     }
 
-    /// The frame as an arena, for blaze-own's arena containers (`FrameVec`, `FrameString`,
-    /// `FrameMap`, `Arena::put`): what they hold lives while the frame is borrowed, and a reset
-    /// (which takes `&mut self`) cannot happen meanwhile.
+    /// The frame as an arena. Its allocation handle supplies `using alloc`, and values
+    /// placed with `Arena::put` borrow the frame, preventing a reset during that borrow.
     #[inline]
     pub fn arena(&self) -> Arena<'_> {
         Arena::of_frame(self)
@@ -3005,14 +3004,18 @@ mod tests {
     /// from that allocator, and its handle says who it is.
     #[test]
     fn a_frame_shared_bump_and_local_give_working_arenas() {
+        use blaze_own::{DropWith, LinearGuard, cap};
+
         let frame = Frame::new(Tag::Other).expect("a frame");
         let arena = frame.arena();
-        let mut v = blaze_own::FrameVec::<u64>::new();
-        for n in 0..64 {
-            v.push(&arena, n);
-        }
-        assert!(v.iter().copied().eq(0..64), "what was pushed, in order");
-        assert!(frame.used() >= 64 * 8, "the arena allocates from the frame");
+        with alloc = arena.alloc() {
+            let mut v = LinearGuard::new(cap::Vec::<u64>::new(), |v| v.drop_with(arena));
+            for n in 0..64 {
+                v.push(n);
+            }
+            assert!(v.iter().copied().eq(0..64), "what was pushed, in order");
+            assert!(frame.used() >= 64 * 8, "the arena allocates from the frame");
+        };
         let text = arena.put_str("in the frame");
         assert_eq!(&*text, "in the frame");
         let who = Describe::who(&arena.alloc()).expect("a frame's handle says who it is");
@@ -3020,10 +3023,13 @@ mod tests {
         assert_eq!(who.at, Frame::who(&frame).at, "where it was made");
 
         let shared = crate::SharedBump::new(1 << 20, Tag::Other).expect("a shared bump");
-        let mut s = blaze_own::FrameString::new();
-        s.push_str(&shared.arena(), "shared");
-        assert_eq!(s.as_str(), "shared");
-        assert!(Describe::who(&shared.arena().alloc()).is_some(), "and says who it is");
+        let shared_arena = shared.arena();
+        with alloc = shared_arena.alloc() {
+            let mut s = LinearGuard::new(cap::String::new(), |s| s.drop_with(shared_arena));
+            s.push_str("shared");
+            assert_eq!(s.as_str(), "shared");
+        };
+        assert!(Describe::who(&shared_arena.alloc()).is_some(), "and says who it is");
 
         let pool = crate::Arena::new(Tag::Other);
         let local = pool.local();

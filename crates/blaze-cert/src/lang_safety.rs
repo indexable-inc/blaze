@@ -20,7 +20,7 @@ use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
 };
 use crate::cic_prelude::{
-    Prelude, avec as cic_avec, check_def as cic_check_def, fresh as cic_fresh, lam as cic_lam,
+    Prelude, check_def as cic_check_def, fresh as cic_fresh, lam as cic_lam,
     lams as cic_lams, pi as cic_pi, pis as cic_pis,
 };
 use crate::coind_cegis::TransitionSystem;
@@ -374,12 +374,11 @@ impl TransitionSystem for BorrowRegionMachine {
 
 /// Coinductively prove Blaze's ownership, XOR-mutability, zero-UAF, zero-double-free, and
 /// frame-lifetime non-dangling invariant over all unbounded traces.
-pub fn prove_memory_and_borrow_safety<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn prove_memory_and_borrow_safety<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let machine = BorrowRegionMachine { allow_shared_while_mut: false };
     prove_invariant(
         &machine,
         LangPropertyKind::MemoryAndBorrowSafety,
-        alloc,
         |init, step, _| format_in!(
             alloc,
             "coinductively proved XOR mutability, zero UAF/double-free, and frame-region non-dangling (init {} LRAT steps, step {} LRAT steps)",
@@ -392,12 +391,11 @@ pub fn prove_memory_and_borrow_safety<'a>(alloc: Alloc<'a>) -> LangPropertyRepor
 
 /// Control 1: dropping the `mut_active == 0` exclusivity guard from `BorrowShared` MUST be
 /// caught as `CoindVerdict::StepViolated` with an exact aliasing counterexample.
-pub fn verify_planted_mut_aliasing_control<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn verify_planted_mut_aliasing_control<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let broken = BorrowRegionMachine { allow_shared_while_mut: true };
     expect_step_violation(
         &broken,
         LangPropertyKind::PlantedSoundnessControl,
-        alloc,
         "planted &mut + & aliasing hole refuted at consecution step",
         "expected StepViolated for planted mut aliasing hole",
     )
@@ -568,12 +566,11 @@ impl TransitionSystem for LinearResourceMachine {
 }
 
 /// Coinductively prove `#[blaze::linear]` zero-leak and exact-once consumption safety.
-pub fn prove_linear_resource_safety<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn prove_linear_resource_safety<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let machine = LinearResourceMachine { allow_leak_on_scope_exit: false };
     prove_invariant(
         &machine,
         LangPropertyKind::LinearResourceSafety,
-        alloc,
         |init, step, _| format_in!(
             alloc,
             "coinductively proved #[blaze::linear] zero-leak and exact-once consumption (init {} LRAT steps, step {} LRAT steps)",
@@ -586,12 +583,11 @@ pub fn prove_linear_resource_safety<'a>(alloc: Alloc<'a>) -> LangPropertyReport<
 
 /// Control 2: removing the `state != Live` guard on `ScopeExit` MUST be refuted as
 /// `CoindVerdict::StepViolated` (catches linear resource leak on early return).
-pub fn verify_planted_linear_leak_control<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn verify_planted_linear_leak_control<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let broken = LinearResourceMachine { allow_leak_on_scope_exit: true };
     expect_step_violation(
         &broken,
         LangPropertyKind::PlantedSoundnessControl,
-        alloc,
         "planted linear-resource early-return leak refuted at consecution step",
         "expected StepViolated for planted linear leak hole",
     )
@@ -613,7 +609,7 @@ fn eff_sub(b: &mut BvBuilder<'_>, lhs: BvId, rhs: BvId) -> PredId {
 
 /// Universally prove all 8-bit effect row lattice laws (reflexivity, antisymmetry, transitivity,
 /// join LUB) plus `#[blaze::pure]` and `#![blaze::sans_io]` capability confinement.
-pub fn prove_effect_and_capability_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn prove_effect_and_capability_soundness<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let name = "lang_safety::effect_and_capability_soundness";
     let mut b = BvBuilder::new_in(alloc);
 
@@ -712,18 +708,16 @@ pub fn prove_effect_and_capability_soundness<'a>(alloc: Alloc<'a>) -> LangProper
                     LangPropertyKind::EffectAndCapabilitySoundness,
                     format_in!(alloc, "effect lattice PCC audit failed: {}", err.as_str()),
                     None,
-                    alloc,
                 ),
             }
         }
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             failed_report(
                 name,
                 LangPropertyKind::EffectAndCapabilitySoundness,
                 format_in!(alloc, "effect lattice law refuted: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             )
         }
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
@@ -731,14 +725,12 @@ pub fn prove_effect_and_capability_soundness<'a>(alloc: Alloc<'a>) -> LangProper
             LangPropertyKind::EffectAndCapabilitySoundness,
             format_in!(alloc, "effect lattice proof exceeded budget ({conflicts} conflicts)"),
             None,
-            alloc,
         ),
         BvVerdict::Refused { reason } => failed_report(
             name,
             LangPropertyKind::EffectAndCapabilitySoundness,
             reason,
             None,
-            alloc,
         ),
     }
 }
@@ -828,10 +820,10 @@ fn build_core_blaze_cic_env<'a>(
 
     env.check_decl(Decl::Inductive {
         name: core_ty,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: type0,
-        ctors: cic_avec(alloc, &[ty_nat, ty_bool]),
+        ctors: &[ty_nat, ty_bool],
     })?;
     env.check_decl(Decl::Ctor {
         name: ty_nat,
@@ -839,7 +831,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 0,
         num_params: 0,
         num_fields: 0,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: ty_c,
     })?;
     env.check_decl(Decl::Ctor {
@@ -848,7 +840,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 1,
         num_params: 0,
         num_fields: 0,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: ty_c,
     })?;
 
@@ -873,15 +865,12 @@ fn build_core_blaze_cic_env<'a>(
         num_indices: 0,
         num_motives: 1,
         num_minors: 2,
-        level_params: cic_avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: core_ty_rec_ty,
-        rules: cic_avec(
-            alloc,
-            &[
-                RecRule { ctor_name: ty_nat, nfields: 0, rhs: r_ty_nat },
-                RecRule { ctor_name: ty_bool, nfields: 0, rhs: r_ty_bool },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: ty_nat, nfields: 0, rhs: r_ty_nat },
+            RecRule { ctor_name: ty_bool, nfields: 0, rhs: r_ty_bool },
+        ],
     })?;
 
     let ty_rec_0 = env.mk_const(core_ty_rec, &[zero_lvl]);
@@ -931,10 +920,10 @@ fn build_core_blaze_cic_env<'a>(
 
     env.check_decl(Decl::Inductive {
         name: core_expr,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         num_params: 0,
         ty: type0,
-        ctors: cic_avec(alloc, &[c_val_nat, c_val_bool, c_inc, c_is_zero, c_not_b]),
+        ctors: &[c_val_nat, c_val_bool, c_inc, c_is_zero, c_not_b],
     })?;
     let nat_to_expr = env.mk_arrow(nat_c, expr_c)?;
     let bool_to_expr = env.mk_arrow(bool_c, expr_c)?;
@@ -946,7 +935,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 0,
         num_params: 0,
         num_fields: 1,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: nat_to_expr,
     })?;
     env.check_decl(Decl::Ctor {
@@ -955,7 +944,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 1,
         num_params: 0,
         num_fields: 1,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: bool_to_expr,
     })?;
     env.check_decl(Decl::Ctor {
@@ -964,7 +953,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 2,
         num_params: 0,
         num_fields: 1,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: expr_to_expr,
     })?;
     env.check_decl(Decl::Ctor {
@@ -973,7 +962,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 3,
         num_params: 0,
         num_fields: 1,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: expr_to_expr,
     })?;
     env.check_decl(Decl::Ctor {
@@ -982,7 +971,7 @@ fn build_core_blaze_cic_env<'a>(
         ctor_idx: 4,
         num_params: 0,
         num_fields: 1,
-        level_params: cic_avec(alloc, &[]),
+        level_params: &[],
         ty: expr_to_expr,
     })?;
 
@@ -1069,18 +1058,15 @@ fn build_core_blaze_cic_env<'a>(
         num_indices: 0,
         num_motives: 1,
         num_minors: 5,
-        level_params: cic_avec(alloc, &[u_name]),
+        level_params: &[u_name],
         ty: expr_rec_ty,
-        rules: cic_avec(
-            alloc,
-            &[
-                RecRule { ctor_name: c_val_nat, nfields: 1, rhs: r_vn },
-                RecRule { ctor_name: c_val_bool, nfields: 1, rhs: r_vb },
-                RecRule { ctor_name: c_inc, nfields: 1, rhs: r_inc },
-                RecRule { ctor_name: c_is_zero, nfields: 1, rhs: r_iz },
-                RecRule { ctor_name: c_not_b, nfields: 1, rhs: r_nb },
-            ],
-        ),
+        rules: &[
+            RecRule { ctor_name: c_val_nat, nfields: 1, rhs: r_vn },
+            RecRule { ctor_name: c_val_bool, nfields: 1, rhs: r_vb },
+            RecRule { ctor_name: c_inc, nfields: 1, rhs: r_inc },
+            RecRule { ctor_name: c_is_zero, nfields: 1, rhs: r_iz },
+            RecRule { ctor_name: c_not_b, nfields: 1, rhs: r_nb },
+        ],
     })?;
 
     let expr_rec_0 = env.mk_const(core_expr_rec, &[zero_lvl]);
@@ -1989,7 +1975,7 @@ fn build_core_blaze_cic_env<'a>(
 /// Constructively prove Core-Blaze Type Preservation (`CoreBlaze.preservation`) and Progress
 /// (`CoreBlaze.progress`) inside [`KernelEnv`] with **zero axioms**, export the self-contained
 /// Lean 4 `.export` certificate, and audit it through `BLAZE-PCC-V1`.
-pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn prove_core_blaze_type_soundness_cic<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let name = "lang_safety::core_blaze_type_soundness";
     let (mut env, handles) = match build_core_blaze_cic_env(alloc) {
         Ok(res) => res,
@@ -1999,7 +1985,6 @@ pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangProperty
                 LangPropertyKind::CoreTypeSoundness,
                 format_in!(alloc, "Core-Blaze CIC kernel construction failed: {err}"),
                 None,
-                alloc,
             );
         }
     };
@@ -2011,7 +1996,6 @@ pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangProperty
             LangPropertyKind::CoreTypeSoundness,
             format_in!(alloc, "CoreBlaze.preservation zero-axiom check failed: {err}"),
             None,
-            alloc,
         );
     }
     if let Err(err) = env.verify_theorem(handles.progress, &[]) {
@@ -2020,7 +2004,6 @@ pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangProperty
             LangPropertyKind::CoreTypeSoundness,
             format_in!(alloc, "CoreBlaze.progress zero-axiom check failed: {err}"),
             None,
-            alloc,
         );
     }
     if let Err(err) = env.verify_theorem(handles.type_soundness, &[]) {
@@ -2029,7 +2012,6 @@ pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangProperty
             LangPropertyKind::CoreTypeSoundness,
             format_in!(alloc, "CoreBlaze.type_soundness zero-axiom check failed: {err}"),
             None,
-            alloc,
         );
     }
 
@@ -2041,7 +2023,6 @@ pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangProperty
                 LangPropertyKind::CoreTypeSoundness,
                 format_in!(alloc, "CoreBlaze .export serialization failed: {err}"),
                 None,
-                alloc,
             );
         }
     };
@@ -2080,7 +2061,6 @@ pub fn prove_core_blaze_type_soundness_cic<'a>(alloc: Alloc<'a>) -> LangProperty
             LangPropertyKind::CoreTypeSoundness,
             format_in!(alloc, "CoreBlaze PCC envelope audit failed: {}", err.as_str()),
             None,
-            alloc,
         ),
     }
 }
@@ -2118,7 +2098,7 @@ fn build_ct_eq_mask(b: &mut BvBuilder<'_>, x: BvId, y: BvId) -> (BvId, PredId) {
 
 /// Self-composition 2-safety proof of constant-time `ct_select` and `ct_eq_mask` non-interference
 /// plus exact 32-bit functional correctness.
-pub fn prove_constant_time_non_interference<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn prove_constant_time_non_interference<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let name = "lang_safety::constant_time_non_interference";
     let mut b = BvBuilder::new_in(alloc);
 
@@ -2192,18 +2172,16 @@ pub fn prove_constant_time_non_interference<'a>(alloc: Alloc<'a>) -> LangPropert
                     LangPropertyKind::ConstantTimeNonInterference,
                     format_in!(alloc, "constant-time PCC audit failed: {}", err.as_str()),
                     None,
-                    alloc,
                 ),
             }
         }
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             failed_report(
                 name,
                 LangPropertyKind::ConstantTimeNonInterference,
                 format_in!(alloc, "constant-time proof refuted: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             )
         }
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
@@ -2211,21 +2189,19 @@ pub fn prove_constant_time_non_interference<'a>(alloc: Alloc<'a>) -> LangPropert
             LangPropertyKind::ConstantTimeNonInterference,
             format_in!(alloc, "constant-time proof exceeded budget ({conflicts} conflicts)"),
             None,
-            alloc,
         ),
         BvVerdict::Refused { reason } => failed_report(
             name,
             LangPropertyKind::ConstantTimeNonInterference,
             reason,
             None,
-            alloc,
         ),
     }
 }
 
 /// Control 3: a secret-dependent branch `obs = (secret < 10)` MUST be refuted by self-composition
 /// with an exact diverging pair `(secret_1, secret_2)`.
-pub fn verify_planted_secret_timing_control<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn verify_planted_secret_timing_control<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let name = "planted::secret_timing_leak";
     let mut b = BvBuilder::new_in(alloc);
     let s1 = b.add_bv_var("secret_1", 32);
@@ -2238,7 +2214,7 @@ pub fn verify_planted_secret_timing_control<'a>(alloc: Alloc<'a>) -> LangPropert
 
     match prove_bv(&b, BvOpts::default_fast(), alloc) {
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let summary = format_in!(
                 alloc,
                 "planted secret-dependent branch timing leak refuted via 2-safety ({})",
@@ -2259,7 +2235,6 @@ pub fn verify_planted_secret_timing_control<'a>(alloc: Alloc<'a>) -> LangPropert
             LangPropertyKind::PlantedSoundnessControl,
             format_in!(alloc, "expected Refuted for planted secret timing leak, got {other:?}"),
             None,
-            alloc,
         ),
     }
 }
@@ -2282,7 +2257,7 @@ fn build_pure_query(b: &mut BvBuilder<'_>, body: BvId, dep_sig: BvId, cfg: BvId)
 ///    `VerifiedArtifact`).
 /// 2. Omitting `cfg` from `K_bad = (body, dep_sig)` is refuted with an exact colliding pair
 ///    producing `TwoValues`.
-pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
+pub fn prove_incremental_key_soundness<'a>() -> LangPropertyReport<'a> using alloc: Alloc<'a> {
     let name = "lang_safety::incremental_key_soundness";
 
     // Part A: Complete key determinism.
@@ -2308,13 +2283,12 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
     let cert = match prove_bv(&b_ok, BvOpts::default_fast(), alloc) {
         BvVerdict::Proved(c) => c,
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             return failed_report(
                 name,
                 LangPropertyKind::IncrementalKeySoundness,
                 format_in!(alloc, "complete incremental key determinism refuted: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             );
         }
         BvVerdict::BudgetExceeded { conflicts } => {
@@ -2323,7 +2297,6 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
                 LangPropertyKind::IncrementalKeySoundness,
                 format_in!(alloc, "complete key proof exceeded budget ({conflicts} conflicts)"),
                 None,
-                alloc,
             );
         }
         BvVerdict::Refused { reason } => {
@@ -2332,7 +2305,6 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
                 LangPropertyKind::IncrementalKeySoundness,
                 reason,
                 None,
-                alloc,
             );
         }
     };
@@ -2355,7 +2327,6 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
                 LangPropertyKind::IncrementalKeySoundness,
                 format_in!(alloc, "incremental key PCC audit failed: {}", err.as_str()),
                 None,
-                alloc,
             );
         }
     };
@@ -2382,7 +2353,7 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
 
     match prove_bv(&b_bad, BvOpts::default_fast(), alloc) {
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let summary = format_in!(
                 alloc,
                 "proved complete-key determinism ({} LRAT steps) and refuted missing-cfg key with TwoValues collision ({})",
@@ -2404,7 +2375,6 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
             LangPropertyKind::IncrementalKeySoundness,
             format_in!(alloc, "expected missing-cfg key to be refuted with TwoValues, got {other:?}"),
             None,
-            alloc,
         ),
     }
 }
@@ -2417,15 +2387,17 @@ pub fn prove_incremental_key_soundness<'a>(alloc: Alloc<'a>) -> LangPropertyRepo
 /// controls, returning a structured [`LangPropertyReport`] for each item.
 pub fn verify_language_safety_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, LangPropertyReport<'a>> {
     let mut reports = AVec::with_capacity_in(9, alloc);
-    reports.push(prove_memory_and_borrow_safety(alloc));
-    reports.push(prove_linear_resource_safety(alloc));
-    reports.push(prove_effect_and_capability_soundness(alloc));
-    reports.push(prove_core_blaze_type_soundness_cic(alloc));
-    reports.push(prove_constant_time_non_interference(alloc));
-    reports.push(prove_incremental_key_soundness(alloc));
-    reports.push(verify_planted_mut_aliasing_control(alloc));
-    reports.push(verify_planted_linear_leak_control(alloc));
-    reports.push(verify_planted_secret_timing_control(alloc));
+    with alloc = alloc {
+        reports.push(prove_memory_and_borrow_safety());
+        reports.push(prove_linear_resource_safety());
+        reports.push(prove_effect_and_capability_soundness());
+        reports.push(prove_core_blaze_type_soundness_cic());
+        reports.push(prove_constant_time_non_interference());
+        reports.push(prove_incremental_key_soundness());
+        reports.push(verify_planted_mut_aliasing_control());
+        reports.push(verify_planted_linear_leak_control());
+        reports.push(verify_planted_secret_timing_control());
+    }
     reports
 }
 
@@ -2502,17 +2474,17 @@ mod tests {
         let v_pres = env
             .verify_theorem(handles.preservation, &[])
             .expect("CoreBlaze.preservation must check with 0 axioms");
-        assert!(v_pres.used_axioms.is_empty());
+        assert!(v_pres.used_axioms.0.is_empty());
 
         let v_prog = env
             .verify_theorem(handles.progress, &[])
             .expect("CoreBlaze.progress must check with 0 axioms");
-        assert!(v_prog.used_axioms.is_empty());
+        assert!(v_prog.used_axioms.0.is_empty());
 
         let v_sound = env
             .verify_theorem(handles.type_soundness, &[])
             .expect("CoreBlaze.type_soundness must check with 0 axioms");
-        assert!(v_sound.used_axioms.is_empty());
+        assert!(v_sound.used_axioms.0.is_empty());
 
         // Round-trip the self-contained `.export` certificate into a fresh zero-trust KernelEnv.
         let export = env
@@ -2537,16 +2509,16 @@ mod tests {
         let fp = fresh_env
             .verify_theorem(pres_id, &[])
             .expect("fresh KernelEnv must verify CoreBlaze.preservation with 0 axioms");
-        assert!(fp.used_axioms.is_empty());
+        assert!(fp.used_axioms.0.is_empty());
 
         let fg = fresh_env
             .verify_theorem(prog_id, &[])
             .expect("fresh KernelEnv must verify CoreBlaze.progress with 0 axioms");
-        assert!(fg.used_axioms.is_empty());
+        assert!(fg.used_axioms.0.is_empty());
 
         let fs = fresh_env
             .verify_theorem(sound_id, &[])
             .expect("fresh KernelEnv must verify CoreBlaze.type_soundness with 0 axioms");
-        assert!(fs.used_axioms.is_empty());
+        assert!(fs.used_axioms.0.is_empty());
     }
 }

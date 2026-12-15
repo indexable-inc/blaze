@@ -42,18 +42,29 @@ fn cert_cnf_lrat<'a>(cert: &'a LratCert<'_>) -> (&'a str, &'a str) {
     (cert.cnf_text.as_str(), cert.lrat_text.as_str())
 }
 
+struct InvalidWidth<'a> {
+    system: &'a str,
+    role: &'a str,
+    field: &'a str,
+    width: u8,
+}
+
+impl fmt::Display for InvalidWidth<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { system, role, field, width } = self;
+        write!(f, "coind `{system}` {role} field `{field}` has invalid bit-width {width} (must be 1..=64)")
+    }
+}
+
 fn validate_widths<'a>(
-    sys_name: &str,
-    role: &str,
-    fields: &[(&str, u8)],
-    alloc: Alloc<'a>,
-) -> Result<(), AString<'a>> {
-    for &(field_name, width) in fields {
-        if width == 0 || width > 64 {
-            return Err(format_in!(
-                alloc,
-                "coind `{sys_name}` {role} field `{field_name}` has invalid bit-width {width} (must be 1..=64)"
-            ));
+    system: &'a str,
+    schemas: &[(&'a str, &'a [(&'a str, u8)])],
+) -> Result<(), InvalidWidth<'a>> {
+    for &(role, fields) in schemas {
+        for &(field, width) in fields {
+            if width == 0 || width > 64 {
+                return Err(InvalidWidth { system, role, field, width });
+            }
         }
     }
     Ok(())
@@ -159,31 +170,21 @@ fn extract_ce_param_values<'a>(
 // Part A: Coinductive Transition-System Verifier
 // ============================================================================
 
-/// Metadata snapshot describing a reactive transition system's state and event schema.
+/// Borrowed view of a reactive transition system's state and event schema.
 #[derive(Debug)]
 pub struct CoindMachine<'a> {
-    pub name: AString<'a>,
-    pub state_vars: AVec<'a, (AString<'a>, u8)>,
-    pub event_vars: AVec<'a, (AString<'a>, u8)>,
+    pub name: &'a str,
+    pub state_vars: &'a [(&'a str, u8)],
+    pub event_vars: &'a [(&'a str, u8)],
 }
 
 impl<'a> CoindMachine<'a> {
     /// Capture the named state/event schema of any [`TransitionSystem`].
-    pub fn from_system<S: TransitionSystem>(sys: &S, alloc: Alloc<'a>) -> Self {
-        let sw = sys.state_widths();
-        let ew = sys.event_widths();
-        let mut state_vars = AVec::with_capacity_in(sw.len(), alloc);
-        for &(field, width) in sw {
-            state_vars.push((AString::from_str_in(field, alloc), width));
-        }
-        let mut event_vars = AVec::with_capacity_in(ew.len(), alloc);
-        for &(field, width) in ew {
-            event_vars.push((AString::from_str_in(field, alloc), width));
-        }
+    pub fn from_system<S: TransitionSystem>(sys: &'a S) -> Self {
         Self {
-            name: AString::from_str_in(sys.name(), alloc),
-            state_vars,
-            event_vars,
+            name: sys.name(),
+            state_vars: sys.state_widths(),
+            event_vars: sys.event_widths(),
         }
     }
 }
@@ -301,11 +302,11 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
             reason: format_in!(alloc, "coind `{sys_name}` has no state variables"),
         };
     }
-    if let Err(reason) = validate_widths(sys_name, "state", state_widths, alloc) {
-        return CoindVerdict::Refused { reason };
-    }
-    if let Err(reason) = validate_widths(sys_name, "event", event_widths, alloc) {
-        return CoindVerdict::Refused { reason };
+    if let Err(reason) = validate_widths(
+        sys_name,
+        &[("state", state_widths), ("event", event_widths)],
+    ) {
+        return CoindVerdict::Refused { reason: format_in!(alloc, "{reason}") };
     }
 
     // Phase 1: Initiation (`Init(s) => Inv(s)`).
@@ -409,14 +410,11 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
             ),
         };
     }
-    if let Err(reason) = validate_widths(ref_name, "impl_state", impl_widths, alloc) {
-        return CoindVerdict::Refused { reason };
-    }
-    if let Err(reason) = validate_widths(ref_name, "spec_state", spec_widths, alloc) {
-        return CoindVerdict::Refused { reason };
-    }
-    if let Err(reason) = validate_widths(ref_name, "event", event_widths, alloc) {
-        return CoindVerdict::Refused { reason };
+    if let Err(reason) = validate_widths(
+        ref_name,
+        &[("impl_state", impl_widths), ("spec_state", spec_widths), ("event", event_widths)],
+    ) {
+        return CoindVerdict::Refused { reason: format_in!(alloc, "{reason}") };
     }
 
     // Phase 1: Initial relation (`Init_impl(s_i) && Init_spec(s_s) => Rel(s_i, s_s)`).
@@ -754,11 +752,11 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
             reason: format_in!(alloc, "k-induction `{sys_name}` has no state variables"),
         };
     }
-    if let Err(reason) = validate_widths(sys_name, "state", state_widths, alloc) {
-        return KIndVerdict::Refused { reason };
-    }
-    if let Err(reason) = validate_widths(sys_name, "event", event_widths, alloc) {
-        return KIndVerdict::Refused { reason };
+    if let Err(reason) = validate_widths(
+        sys_name,
+        &[("state", state_widths), ("event", event_widths)],
+    ) {
+        return KIndVerdict::Refused { reason: format_in!(alloc, "{reason}") };
     }
 
     let mut base_certs = AVec::with_capacity_in(idx(max_k), alloc);
@@ -1031,11 +1029,11 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
             reason: format_in!(alloc, "liveness `{sys_name}` has no state variables"),
         };
     }
-    if let Err(reason) = validate_widths(sys_name, "state", state_widths, alloc) {
-        return LivenessVerdict::Refused { reason };
-    }
-    if let Err(reason) = validate_widths(sys_name, "event", event_widths, alloc) {
-        return LivenessVerdict::Refused { reason };
+    if let Err(reason) = validate_widths(
+        sys_name,
+        &[("state", state_widths), ("event", event_widths)],
+    ) {
+        return LivenessVerdict::Refused { reason: format_in!(alloc, "{reason}") };
     }
 
     let mut b = BvBuilder::new_in(alloc);
@@ -1210,7 +1208,7 @@ pub enum SynthExpr {
 /// Synthesized bitvector program stored as a topologically ordered flat node pool.
 #[derive(Debug)]
 pub struct SynthProgram<'a> {
-    pub nodes: AVec<'a, SynthExpr>,
+    pub nodes: Guarded<'a, Vec<SynthExpr>>,
     pub root: u32,
     pub width: u8,
 }
@@ -1361,20 +1359,17 @@ fn write_node_rust(
 impl<'a> SynthProgram<'a> {
     /// Evaluate the synthesized program on concrete parameter values `env`.
     pub fn eval(&self, env: &[u64]) -> u64 {
-        eval_node_rec(self.nodes.as_slice(), self.root, self.width, env)
+        eval_node_rec(self.nodes.0.as_slice(), self.root, self.width, env)
     }
 
     /// Lower the synthesized program into `b` over `param_ids`.
     pub fn lower_to_bv(&self, b: &mut BvBuilder<'_>, param_ids: &[BvId]) -> BvId {
-        lower_node_rec(self.nodes.as_slice(), self.root, self.width, b, param_ids)
+        lower_node_rec(self.nodes.0.as_slice(), self.root, self.width, b, param_ids)
     }
 
     /// Render the synthesized program as clean, idiomatic Rust source.
-    pub fn format_rust<'b>(&self, param_names: &[&str], alloc: Alloc<'b>) -> AString<'b> {
-        let mut out = AString::new_in(alloc);
-        write_node_rust(&mut out, self.nodes.as_slice(), self.root, param_names)
-            .expect("formatting into an owned string is infallible");
-        out
+    pub fn format_rust(&self, param_names: &[&str], out: &mut impl Write) -> fmt::Result {
+        write_node_rust(out, self.nodes.0.as_slice(), self.root, param_names)
     }
 }
 
@@ -1440,8 +1435,8 @@ fn remap_children(
     expr: SynthExpr,
     pool: &[SynthExpr],
     remap: &mut [u32],
-    out: &mut AVec<'_, SynthExpr>,
-) -> SynthExpr {
+    out: &mut Vec<SynthExpr>,
+) -> SynthExpr using alloc: Alloc<'_> {
     match expr {
         SynthExpr::Var(i) => SynthExpr::Var(i),
         SynthExpr::Const(v) => SynthExpr::Const(v),
@@ -1464,12 +1459,12 @@ fn remap_children(
     }
 }
 
-fn copy_reachable_node<'a>(
+fn copy_reachable_node(
     pool: &[SynthExpr],
     node_id: u32,
     remap: &mut [u32],
-    out: &mut AVec<'a, SynthExpr>,
-) -> u32 {
+    out: &mut Vec<SynthExpr>,
+) -> u32 using alloc: Alloc<'_> {
     let pos = idx(node_id);
     if remap[pos] != u32::MAX {
         return remap[pos];
@@ -1485,16 +1480,12 @@ fn extract_minimal_program<'a>(
     pool: &[SynthExpr],
     candidate: SynthExpr,
     width: u8,
-    alloc: Alloc<'a>,
-) -> SynthProgram<'a> {
-    let mut remap_storage = with alloc = alloc {
-        guard(Vec::from_elem(u32::MAX, pool.len()), alloc)
-    };
-    let remap = &mut remap_storage.0;
-    let mut nodes = AVec::new_in(alloc);
-    let root_expr = remap_children(candidate, pool, remap.as_mut_slice(), &mut nodes);
-    let root = len32(nodes.len()).unwrap_or(u32::MAX);
-    nodes.push(root_expr);
+) -> SynthProgram<'a> using alloc: Alloc<'a> {
+    let mut remap = guard(Vec::from_elem(u32::MAX, pool.len()), alloc);
+    let mut nodes = guard(Vec::new(), alloc);
+    let root_expr = remap_children(candidate, pool, remap.0.as_mut_slice(), &mut nodes.0);
+    let root = len32(nodes.0.len()).unwrap_or(u32::MAX);
+    nodes.0.push(root_expr);
     SynthProgram { nodes, root, width }
 }
 
@@ -1805,7 +1796,10 @@ fn test_and_maybe_store<'a>(
         scratch_outs.as_slice(),
         eval_env,
     ) {
-        return Some(extract_minimal_program(pool.nodes.0.as_slice(), expr, width, alloc));
+        let program = with alloc = alloc {
+            extract_minimal_program(pool.nodes.0.as_slice(), expr, width)
+        };
+        return Some(program);
     }
     *pruned = pruned.saturating_add(1);
     if store_in_pool {
@@ -2067,7 +2061,9 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
 
         match prove_bv(&verify_b, opts.bv_opts, alloc) {
             BvVerdict::Proved(cert) => {
-                let rust_source = program.format_rust(param_names.0.as_slice(), alloc);
+                let mut rust_source = AString::new_in(alloc);
+                program.format_rust(param_names.0.as_slice(), &mut rust_source)
+                    .expect("formatting into an owned string is infallible");
                 let spec_desc =
                     format_scratch(alloc, format_args!("cegis_spec:{spec_name}:u{out_width}"));
                 let manifest = EffectManifest::pure_total();
@@ -2589,53 +2585,47 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
     /// Verifies that the return type and all parameters are fixed-width integers (`1..=64` bits),
     /// that at least one `ensures` clause exists, and that every `requires` and `ensures`
     /// predicate lowers cleanly into [`BvBuilder`].
-    pub fn try_from_cic(spec_fn: &'f CicFn<'s>, alloc: Alloc<'a>) -> Result<Self, AString<'a>> {
+    pub fn try_from_cic(spec_fn: &'f CicFn<'s>) -> Result<Self, Guarded<'a, String>>
+    using alloc: Alloc<'a>
+    {
         let Some(out_width) = spec_fn.ret_ty.bit_width() else {
-            return Err(format_in!(
-                alloc,
+            return Err(format_scratch(alloc, format_args!(
                 "dynamic cegis `{}` requires fixed-width integer return type, got {:?}",
                 spec_fn.name.as_str(),
                 spec_fn.ret_ty
-            ));
+            )));
         };
         if out_width == 0 || out_width > 64 {
-            return Err(format_in!(
-                alloc,
+            return Err(format_scratch(alloc, format_args!(
                 "dynamic cegis `{}` return bit-width {out_width} out of range 1..=64",
                 spec_fn.name.as_str()
-            ));
+            )));
         }
         if spec_fn.ensures.is_empty() {
-            return Err(format_in!(
-                alloc,
+            return Err(format_scratch(alloc, format_args!(
                 "dynamic cegis `{}` requires at least one `ensures` postcondition",
                 spec_fn.name.as_str()
-            ));
+            )));
         }
 
-        let raw_params = with alloc = alloc { Vec::with_capacity(spec_fn.params.len()) };
-        let mut params = guard(raw_params, alloc);
+        let mut params = guard(Vec::with_capacity(spec_fn.params.len()), alloc);
         for param in spec_fn.params.as_slice() {
             let Some(w) = param.ty.bit_width() else {
-                return Err(format_in!(
-                    alloc,
+                return Err(format_scratch(alloc, format_args!(
                     "dynamic cegis `{}` parameter `{}` must be fixed-width integer, got {:?}",
                     spec_fn.name.as_str(),
                     param.name,
                     param.ty
-                ));
+                )));
             };
             if w == 0 || w > 64 {
-                return Err(format_in!(
-                    alloc,
+                return Err(format_scratch(alloc, format_args!(
                     "dynamic cegis `{}` parameter `{}` bit-width {w} out of range 1..=64",
                     spec_fn.name.as_str(),
                     param.name
-                ));
+                )));
             }
-            with alloc = alloc {
-                params.0.push((param.name, w));
-            }
+            params.0.push((param.name, w));
         }
 
         // Trial-lower every `requires` and `ensures` clause once so `SynthSpec` lowering is
@@ -2647,12 +2637,11 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
             if lower_cic_pred(spec_fn, req_id, &mut trial_b, trial_params.0.as_slice(), None, 0)
                 .is_none()
             {
-                return Err(format_in!(
-                    alloc,
+                return Err(format_scratch(alloc, format_args!(
                     "dynamic cegis `{}` could not lower `requires` expr {:?}",
                     spec_fn.name.as_str(),
                     req_id
-                ));
+                )));
             }
         }
         for &ens_id in spec_fn.ensures.as_slice() {
@@ -2666,12 +2655,11 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
             )
             .is_none()
             {
-                return Err(format_in!(
-                    alloc,
+                return Err(format_scratch(alloc, format_args!(
                     "dynamic cegis `{}` could not lower `ensures` expr {:?}",
                     spec_fn.name.as_str(),
                     ens_id
-                ));
+                )));
             }
         }
 
@@ -2735,7 +2723,8 @@ pub fn synthesize_cic_spec<'a>(
     opts: CegisOpts,
     alloc: Alloc<'a>,
 ) -> SynthVerdict<'a> {
-    let Ok(dyn_spec) = DynamicBvSpec::try_from_cic(spec_fn, alloc) else {
+    let checked = with alloc = alloc { DynamicBvSpec::try_from_cic(spec_fn) };
+    let Ok(dyn_spec) = checked else {
         return SynthVerdict::NotFound { candidates_checked: 0, cegis_rounds: 0 };
     };
     synthesize_verified_impl(&dyn_spec, opts, alloc)
@@ -2826,8 +2815,8 @@ mod tests {
         let alloc = test_alloc();
         let opts = BvOpts::default_fast();
 
-        let ring_meta = CoindMachine::from_system(&RingBufferMachine, alloc);
-        assert_eq!(ring_meta.name.as_str(), "coind::ring_buffer");
+        let ring_meta = CoindMachine::from_system(&RingBufferMachine);
+        assert_eq!(ring_meta.name, "coind::ring_buffer");
         assert_eq!(ring_meta.state_vars.len(), 3);
         assert_eq!(ring_meta.event_vars.len(), 1);
 

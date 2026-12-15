@@ -379,7 +379,7 @@ impl<'a> Checker<'a> {
     ) -> Result<Option<Pred>, CheckError> {
         self.words.0.clear();
         with alloc = self.alloc {
-            self.words.0.extend_from_iter(words.iter());
+            words.copy_into(&mut self.words.0);
         }
         cost.words_decoded += self.words.0.len().widen_to::<u64>();
         self.decode.run(tys, &self.words.0).map_err(|error| CheckError::Goal { step, error })

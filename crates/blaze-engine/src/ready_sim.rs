@@ -649,8 +649,8 @@ fn histories(tape: &Tape, planted: Planted) -> Result<(), Broken<ReadyBroken>> {
         // The findings each driver prints for the scope (engine.rs invariant 6).
         let prints_broke =
             |driver: &str, e: LastError| Broken::Oracle(ReadyBroken::Phase { request: serial, text: format!("the {driver} driver's prints did not read: {e}") });
-        let here: StdVec<(Name, u32)> = ready.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("ready", e))?.iter().copied().collect();
-        let there: StdVec<(Name, u32)> = phase.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("phase", e))?.iter().copied().collect();
+        let here = sim::scope_prints(&ready.answer, &scope).map_err(|e| prints_broke("ready", e))?;
+        let there = sim::scope_prints(&phase.answer, &scope).map_err(|e| prints_broke("phase", e))?;
         holds(here == there, || ReadyBroken::Phase { request: serial, text: format!("the ready driver prints {here:?}, the phase driver {there:?}") })?;
         phase_answer = Some(phase.answer);
         ready_answer = Some(ready.answer);

@@ -11,7 +11,7 @@ use ::alloc::vec::Vec as StdVec;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, Vec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{
@@ -26,6 +26,15 @@ pub(crate) const TOOL: Tool = Tool(ContentId([7; 32]));
 
 pub(crate) fn alloc() -> SharedAlloc<'static> {
     blaze_own::testing::heap().shared()
+}
+
+pub(crate) fn scope_prints(answer: &Answer<'_>, scope: &impl Scope) -> Result<StdVec<(Name, u32)>, crate::LastError> {
+    let heap = alloc().local();
+    let rows = LinearGuard::new(
+        with alloc = heap { answer.prints(scope)? },
+        |v: blaze_own::cap::Vec<(Name, u32)>| v.drop_with(heap),
+    );
+    Ok(rows.as_slice().to_vec())
 }
 
 pub(crate) fn oracle(holds: bool, why: impl FnOnce() -> String) -> Result<(), Broke> {
@@ -684,8 +693,8 @@ impl History {
         }
         // Prints: the scope's findings alone (invariant 6).
         let prints_broke = |which: &str, e: crate::LastError| Broke::Oracle(format!("request {serial}: the {which} answer's prints did not read: {e}"));
-        let here_prints: StdVec<(Name, u32)> = ours.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("kept", e))?.iter().copied().collect();
-        let there_prints: StdVec<(Name, u32)> = fresh.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("fresh", e))?.iter().copied().collect();
+        let here_prints = scope_prints(&ours.answer, &scope).map_err(|e| prints_broke("kept", e))?;
+        let there_prints = scope_prints(&fresh.answer, &scope).map_err(|e| prints_broke("fresh", e))?;
         oracle(here_prints == there_prints, || format!("request {serial}: prints {here_prints:?}, fresh {there_prints:?}"))?;
         // Entries equal results, and what was entered is the floor: a task the scope runs whose
         // key moved, that had no row, or a cell of whose read moved since its row.

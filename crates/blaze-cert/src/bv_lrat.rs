@@ -16,7 +16,7 @@ use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc, format_in};
 
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, format_scratch, guard};
 
 // =================================================================================================
 // Public Bitvector IR & Builder API
@@ -477,67 +477,78 @@ const MAX_LRAT_ID_GAP: u32 = 1_048_576;
 pub fn verify_lrat_text<'a>(
     cnf_text: &str,
     lrat_text: &str,
-    alloc: Alloc<'a>,
-) -> Result<u32, AString<'a>> {
-    with alloc = alloc {
-        let mut num_vars: Option<u32> = None;
-        let mut declared_clauses: u32 = 0;
-        let mut lit_pool: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
-        let mut clauses: Guarded<'a, Vec<Option<(u32, u32)>>> = guard(Vec::new(), alloc);
-        clauses.0.push(None); // 1-indexed ClauseIds
-        let mut cur_start: u32 = 0;
-        let mut in_clause = false;
+) -> Result<u32, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
+    let mut num_vars: Option<u32> = None;
+    let mut declared_clauses: u32 = 0;
+    let mut lit_pool: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
+    let mut clauses: Guarded<'a, Vec<Option<(u32, u32)>>> = guard(Vec::new(), alloc);
+    clauses.0.push(None); // 1-indexed ClauseIds
+    let mut cur_start: u32 = 0;
+    let mut in_clause = false;
 
-        for raw_line in cnf_text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('c') {
-                continue;
-            }
-            if line.starts_with('p') {
-                if num_vars.is_some() {
-                    return Err(format_in!(alloc, "duplicate DIMACS header"));
-                }
-                let (nv, nc) = parse_dimacs_header(line, alloc)?;
-                if nv > i32::MAX.cast_unsigned() {
-                    return Err(format_in!(alloc, "CNF num_vars {nv} exceeds i32::MAX"));
-                }
-                num_vars = Some(nv);
-                declared_clauses = nc;
-                clauses.0.reserve(idx(nc));
-                continue;
-            }
-            let Some(nv) = num_vars else {
-                return Err(format_in!(alloc, "CNF literals appeared before `p cnf` header"));
-            };
-            for tok in line.split_ascii_whitespace() {
-                let lit = parse_i32_tok(Some(tok), alloc)?;
-                if lit == 0 {
-                    let end = count32(lit_pool.0.len());
-                    clauses.0.push(Some((cur_start, end - cur_start)));
-                    cur_start = end;
-                    in_clause = false;
-                } else {
-                    let var = lit.unsigned_abs();
-                    if var == 0 || var > nv {
-                        return Err(format_in!(alloc, "CNF literal {lit} out of range 1..={nv}"));
-                    }
-                    lit_pool.0.push(lit);
-                    in_clause = true;
-                }
-            }
+    for raw_line in cnf_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
         }
-        if in_clause {
-            return Err(format_in!(alloc, "unterminated clause at end of CNF"));
+        if line.starts_with('p') {
+            if num_vars.is_some() {
+                return Err(format_scratch(alloc, format_args!("duplicate DIMACS header")));
+            }
+            let (nv, nc) = parse_dimacs_header(line)?;
+            if nv > i32::MAX.cast_unsigned() {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("CNF num_vars {nv} exceeds i32::MAX"),
+                ));
+            }
+            num_vars = Some(nv);
+            declared_clauses = nc;
+            clauses.0.reserve(idx(nc));
+            continue;
         }
         let Some(nv) = num_vars else {
-            return Err(format_in!(alloc, "missing `p cnf` header"));
+            return Err(format_scratch(
+                alloc,
+                format_args!("CNF literals appeared before `p cnf` header"),
+            ));
         };
-        let parsed_clauses = count32(clauses.0.len()) - 1;
-        if parsed_clauses != declared_clauses {
-            return Err(format_in!(alloc, "CNF declared {declared_clauses} clauses, found {parsed_clauses}"));
+        for tok in line.split_ascii_whitespace() {
+            let lit = parse_i32_tok(Some(tok))?;
+            if lit == 0 {
+                let end = count32(lit_pool.0.len());
+                clauses.0.push(Some((cur_start, end - cur_start)));
+                cur_start = end;
+                in_clause = false;
+            } else {
+                let var = lit.unsigned_abs();
+                if var == 0 || var > nv {
+                    return Err(format_scratch(
+                        alloc,
+                        format_args!("CNF literal {lit} out of range 1..={nv}"),
+                    ));
+                }
+                lit_pool.0.push(lit);
+                in_clause = true;
+            }
         }
-        verify_lrat_unsat(nv, parsed_clauses, lit_pool, clauses, lrat_text, alloc)
     }
+    if in_clause {
+        return Err(format_scratch(alloc, format_args!("unterminated clause at end of CNF")));
+    }
+    let Some(nv) = num_vars else {
+        return Err(format_scratch(alloc, format_args!("missing `p cnf` header")));
+    };
+    let parsed_clauses = count32(clauses.0.len()) - 1;
+    if parsed_clauses != declared_clauses {
+        return Err(format_scratch(
+            alloc,
+            format_args!("CNF declared {declared_clauses} clauses, found {parsed_clauses}"),
+        ));
+    }
+    verify_lrat_unsat(nv, parsed_clauses, lit_pool, clauses, lrat_text)
 }
 
 fn verify_lrat_unsat<'a>(
@@ -546,162 +557,197 @@ fn verify_lrat_unsat<'a>(
     mut lit_pool: Guarded<'a, Vec<i32>>,
     mut clauses: Guarded<'a, Vec<Option<(u32, u32)>>>,
     lrat_text: &str,
-    alloc: Alloc<'a>,
-) -> Result<u32, AString<'a>> {
-    with alloc = alloc {
-        let mut vals: Guarded<'a, Vec<i8>> = guard(Vec::from_elem(0i8, idx(num_vars) + 1), alloc);
-        let mut trail: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
-        let mut step_lits: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
-        let mut step_hints: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
-        let mut max_id = num_orig_clauses;
-        let mut steps_verified: u32 = 0;
-        let mut derived_empty = false;
+) -> Result<u32, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
+    let mut vals: Guarded<'a, Vec<i8>> = guard(Vec::from_elem(0i8, idx(num_vars) + 1), alloc);
+    let mut trail: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
+    let mut step_lits: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
+    let mut step_hints: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
+    let mut max_id = num_orig_clauses;
+    let mut steps_verified: u32 = 0;
+    let mut derived_empty = false;
 
-        for raw_line in lrat_text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('c') {
-                continue;
-            }
-            let mut it = line.split_ascii_whitespace();
-            let id = parse_u32_tok(it.next(), alloc)?;
-            if id == 0 {
-                return Err(format_in!(alloc, "LRAT step ID must be positive"));
-            }
-            let Some(second) = it.next() else {
-                return Err(format_in!(alloc, "truncated LRAT line for step {id}"));
-            };
-            if second == "d" {
-                let mut saw_zero = false;
-                for tok in it.by_ref() {
-                    let del_id = parse_u32_tok(Some(tok), alloc)?;
-                    if del_id == 0 {
-                        saw_zero = true;
-                        break;
-                    }
-                    if idx(del_id) >= clauses.0.len() || clauses.0[idx(del_id)].is_none() {
-                        return Err(format_in!(alloc, "LRAT delete {id}: inactive clause {del_id}"));
-                    }
-                    clauses.0[idx(del_id)] = None;
-                }
-                if !saw_zero || it.next().is_some() {
-                    return Err(format_in!(alloc, "LRAT delete {id}: malformed terminator"));
-                }
-                continue;
-            }
-
-            if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
-                return Err(format_in!(alloc, "LRAT clause ID {id} invalid (max {max_id})"));
-            }
-
-            step_lits.0.clear();
-            step_hints.0.clear();
-            let mut saw_clause_zero = false;
-            for tok in core::iter::once(second).chain(it.by_ref()) {
-                let lit = parse_i32_tok(Some(tok), alloc)?;
-                if lit == 0 {
-                    saw_clause_zero = true;
-                    break;
-                }
-                let var = lit.unsigned_abs();
-                if var == 0 || var > num_vars {
-                    return Err(format_in!(alloc, "LRAT literal {lit} out of range"));
-                }
-                step_lits.0.push(lit);
-            }
-            if !saw_clause_zero {
-                return Err(format_in!(alloc, "LRAT step {id} missing clause terminator 0"));
-            }
-
-            let mut saw_hint_zero = false;
+    for raw_line in lrat_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
+        }
+        let mut it = line.split_ascii_whitespace();
+        let id = parse_u32_tok(it.next())?;
+        if id == 0 {
+            return Err(format_scratch(alloc, format_args!("LRAT step ID must be positive")));
+        }
+        let Some(second) = it.next() else {
+            return Err(format_scratch(alloc, format_args!("truncated LRAT line for step {id}")));
+        };
+        if second == "d" {
+            let mut saw_zero = false;
             for tok in it.by_ref() {
-                let h = parse_i32_tok(Some(tok), alloc)?;
-                if h == 0 {
-                    saw_hint_zero = true;
+                let del_id = parse_u32_tok(Some(tok))?;
+                if del_id == 0 {
+                    saw_zero = true;
                     break;
                 }
-                if h < 0 {
-                    return Err(format_in!(alloc, "LRAT step {id}: RAT hint {h} unsupported"));
+                if idx(del_id) >= clauses.0.len() || clauses.0[idx(del_id)].is_none() {
+                    return Err(format_scratch(
+                        alloc,
+                        format_args!("LRAT delete {id}: inactive clause {del_id}"),
+                    ));
                 }
-                step_hints.0.push(h.cast_unsigned());
+                clauses.0[idx(del_id)] = None;
             }
-            if !saw_hint_zero || it.next().is_some() {
-                return Err(format_in!(alloc, "LRAT step {id}: malformed hint list"));
+            if !saw_zero || it.next().is_some() {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("LRAT delete {id}: malformed terminator"),
+                ));
             }
+            continue;
+        }
 
-            // RUP check: assume every literal in `step_lits` is FALSE and verify conflict via hints.
-            trail.0.clear();
-            for &lit in step_lits.0.as_slice() {
-                let v = tcb_lit_val(&vals.0, lit);
+        if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
+            return Err(format_scratch(
+                alloc,
+                format_args!("LRAT clause ID {id} invalid (max {max_id})"),
+            ));
+        }
+
+        step_lits.0.clear();
+        step_hints.0.clear();
+        let mut saw_clause_zero = false;
+        for tok in core::iter::once(second).chain(it.by_ref()) {
+            let lit = parse_i32_tok(Some(tok))?;
+            if lit == 0 {
+                saw_clause_zero = true;
+                break;
+            }
+            let var = lit.unsigned_abs();
+            if var == 0 || var > num_vars {
+                return Err(format_scratch(alloc, format_args!("LRAT literal {lit} out of range")));
+            }
+            step_lits.0.push(lit);
+        }
+        if !saw_clause_zero {
+            return Err(format_scratch(
+                alloc,
+                format_args!("LRAT step {id} missing clause terminator 0"),
+            ));
+        }
+
+        let mut saw_hint_zero = false;
+        for tok in it.by_ref() {
+            let h = parse_i32_tok(Some(tok))?;
+            if h == 0 {
+                saw_hint_zero = true;
+                break;
+            }
+            if h < 0 {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("LRAT step {id}: RAT hint {h} unsupported"),
+                ));
+            }
+            step_hints.0.push(h.cast_unsigned());
+        }
+        if !saw_hint_zero || it.next().is_some() {
+            return Err(format_scratch(alloc, format_args!("LRAT step {id}: malformed hint list")));
+        }
+
+        // RUP check: assume every literal in `step_lits` is FALSE and verify conflict via hints.
+        trail.0.clear();
+        for &lit in step_lits.0.as_slice() {
+            let v = tcb_lit_val(&vals.0, lit);
+            if v == 1 {
+                tcb_undo(&mut vals.0, &mut trail.0);
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("LRAT step {id}: tautological literal pair"),
+                ));
+            }
+            if v == 0 {
+                tcb_assign(&mut vals.0, &mut trail.0, -lit);
+            }
+        }
+
+        let mut conflict = false;
+        for &hint_id in step_hints.0.as_slice() {
+            if conflict {
+                tcb_undo(&mut vals.0, &mut trail.0);
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("LRAT step {id}: extra hint after conflict"),
+                ));
+            }
+            let Some((start, len)) =
+                (if idx(hint_id) < clauses.0.len() { clauses.0[idx(hint_id)] } else { None })
+            else {
+                tcb_undo(&mut vals.0, &mut trail.0);
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("LRAT step {id}: missing hint clause {hint_id}"),
+                ));
+            };
+            let mut unit_lit: i32 = 0;
+            let mut unassigned: u32 = 0;
+            for &hlit in &lit_pool.0.as_slice()[idx(start)..idx(start + len)] {
+                let v = tcb_lit_val(&vals.0, hlit);
                 if v == 1 {
                     tcb_undo(&mut vals.0, &mut trail.0);
-                    return Err(format_in!(alloc, "LRAT step {id}: tautological literal pair"));
+                    return Err(format_scratch(
+                        alloc,
+                        format_args!("LRAT step {id}: satisfied hint {hint_id}"),
+                    ));
                 }
                 if v == 0 {
-                    tcb_assign(&mut vals.0, &mut trail.0, -lit);
-                }
-            }
-
-            let mut conflict = false;
-            for &hint_id in step_hints.0.as_slice() {
-                if conflict {
-                    tcb_undo(&mut vals.0, &mut trail.0);
-                    return Err(format_in!(alloc, "LRAT step {id}: extra hint after conflict"));
-                }
-                let Some((start, len)) =
-                    (if idx(hint_id) < clauses.0.len() { clauses.0[idx(hint_id)] } else { None })
-                else {
-                    tcb_undo(&mut vals.0, &mut trail.0);
-                    return Err(format_in!(alloc, "LRAT step {id}: missing hint clause {hint_id}"));
-                };
-                let mut unit_lit: i32 = 0;
-                let mut unassigned: u32 = 0;
-                for &hlit in &lit_pool.0.as_slice()[idx(start)..idx(start + len)] {
-                    let v = tcb_lit_val(&vals.0, hlit);
-                    if v == 1 {
+                    if unassigned == 0 {
+                        unit_lit = hlit;
+                        unassigned = 1;
+                    } else if hlit != unit_lit {
                         tcb_undo(&mut vals.0, &mut trail.0);
-                        return Err(format_in!(alloc, "LRAT step {id}: satisfied hint {hint_id}"));
-                    }
-                    if v == 0 {
-                        if unassigned == 0 {
-                            unit_lit = hlit;
-                            unassigned = 1;
-                        } else if hlit != unit_lit {
-                            tcb_undo(&mut vals.0, &mut trail.0);
-                            return Err(format_in!(alloc, "LRAT step {id}: non-unit hint {hint_id}"));
-                        }
+                        return Err(format_scratch(
+                            alloc,
+                            format_args!("LRAT step {id}: non-unit hint {hint_id}"),
+                        ));
                     }
                 }
-                if unassigned == 0 {
-                    conflict = true;
-                } else {
-                    tcb_assign(&mut vals.0, &mut trail.0, unit_lit);
-                }
             }
-            tcb_undo(&mut vals.0, &mut trail.0);
-            if !conflict {
-                return Err(format_in!(alloc, "LRAT step {id}: RUP did not reach conflict"));
-            }
-
-            while clauses.0.len() <= idx(id) {
-                clauses.0.push(None);
-            }
-            let start = count32(lit_pool.0.len());
-            for &lit in step_lits.0.as_slice() {
-                lit_pool.0.push(lit);
-            }
-            clauses.0[idx(id)] = Some((start, count32(step_lits.0.len())));
-            max_id = id;
-            steps_verified += 1;
-            if step_lits.0.is_empty() {
-                derived_empty = true;
+            if unassigned == 0 {
+                conflict = true;
+            } else {
+                tcb_assign(&mut vals.0, &mut trail.0, unit_lit);
             }
         }
-
-        if !derived_empty {
-            return Err(format_in!(alloc, "LRAT proof did not derive the empty clause"));
+        tcb_undo(&mut vals.0, &mut trail.0);
+        if !conflict {
+            return Err(format_scratch(
+                alloc,
+                format_args!("LRAT step {id}: RUP did not reach conflict"),
+            ));
         }
-        Ok(steps_verified)
+
+        while clauses.0.len() <= idx(id) {
+            clauses.0.push(None);
+        }
+        let start = count32(lit_pool.0.len());
+        for &lit in step_lits.0.as_slice() {
+            lit_pool.0.push(lit);
+        }
+        clauses.0[idx(id)] = Some((start, count32(step_lits.0.len())));
+        max_id = id;
+        steps_verified += 1;
+        if step_lits.0.is_empty() {
+            derived_empty = true;
+        }
     }
+
+    if !derived_empty {
+        return Err(format_scratch(
+            alloc,
+            format_args!("LRAT proof did not derive the empty clause"),
+        ));
+    }
+    Ok(steps_verified)
 }
 
 #[inline]
@@ -725,28 +771,34 @@ fn tcb_undo(vals: &mut [i8], trail: &mut Vec<u32>) {
     trail.clear();
 }
 
-fn parse_dimacs_header<'a>(line: &str, alloc: Alloc<'a>) -> Result<(u32, u32), AString<'a>> {
+fn parse_dimacs_header<'a>(line: &str) -> Result<(u32, u32), Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
     let mut it = line.split_ascii_whitespace();
     let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
     if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
-        return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
+        return Err(format_scratch(alloc, format_args!("malformed DIMACS header: {line}")));
     }
-    let nv = parse_u32_tok(v_tok, alloc)?;
-    let nc = parse_u32_tok(c_tok, alloc)?;
+    let nv = parse_u32_tok(v_tok)?;
+    let nc = parse_u32_tok(c_tok)?;
     Ok((nv, nc))
 }
 
-fn parse_u32_tok<'a>(tok: Option<&str>, alloc: Alloc<'a>) -> Result<u32, AString<'a>> {
+fn parse_u32_tok<'a>(tok: Option<&str>) -> Result<u32, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
     match tok {
-        Some(s) => s.parse::<u32>().map_err(|_| format_in!(alloc, "invalid u32 `{s}`")),
-        None => Err(format_in!(alloc, "unexpected end of line expecting u32")),
+        Some(s) => s.parse::<u32>().map_err(|_| format_scratch(alloc, format_args!("invalid u32 `{s}`"))),
+        None => Err(format_scratch(alloc, format_args!("unexpected end of line expecting u32"))),
     }
 }
 
-fn parse_i32_tok<'a>(tok: Option<&str>, alloc: Alloc<'a>) -> Result<i32, AString<'a>> {
+fn parse_i32_tok<'a>(tok: Option<&str>) -> Result<i32, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
     match tok {
-        Some(s) => s.parse::<i32>().map_err(|_| format_in!(alloc, "invalid i32 `{s}`")),
-        None => Err(format_in!(alloc, "unexpected end of line expecting i32")),
+        Some(s) => s.parse::<i32>().map_err(|_| format_scratch(alloc, format_args!("invalid i32 `{s}`"))),
+        None => Err(format_scratch(alloc, format_args!("unexpected end of line expecting i32"))),
     }
 }
 
@@ -768,18 +820,20 @@ struct ParsedLratStep {
 }
 
 /// Parses `num_orig_clauses` from a DIMACS CNF header (`p cnf <num_vars> <num_clauses>`).
-fn parse_dimacs_clause_count<'a>(cnf_text: &str, alloc: Alloc<'a>) -> Result<u32, AString<'a>> {
+fn parse_dimacs_clause_count<'a>(cnf_text: &str) -> Result<u32, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
     for raw_line in cnf_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('c') {
             continue;
         }
         if line.starts_with('p') {
-            return parse_dimacs_header(line, alloc).map(|(_, clauses)| clauses);
+            return parse_dimacs_header(line).map(|(_, clauses)| clauses);
         }
-        return Err(format_in!(alloc, "CNF literals appeared before `p cnf` header"));
+        return Err(format_scratch(alloc, format_args!("CNF literals appeared before `p cnf` header")));
     }
-    Err(format_in!(alloc, "missing `p cnf` header"))
+    Err(format_scratch(alloc, format_args!("missing `p cnf` header")))
 }
 
 /// Untrusted OOPSLA '25 (`bv_decide`-style) backward-mark LRAT proof trimmer.
@@ -792,218 +846,222 @@ fn parse_dimacs_clause_count<'a>(cnf_text: &str, alloc: Alloc<'a>) -> Result<u32
 ///
 /// Completely outside the TCB: the unmodified [`verify_lrat_text`] checker validates the trimmed
 /// proof identically with zero TCB expansion.
+/// The caller must discard any emitted prefix if trimming fails.
 pub fn trim_lrat_proof<'a>(
     num_orig_clauses: u32,
     lrat_text: &str,
-    alloc: Alloc<'a>,
-) -> Result<(AString<'a>, LratTrimStats), AString<'a>> {
-    with alloc = alloc {
-        let mut lit_pool: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
-        let mut hint_pool: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
-        let mut steps: Guarded<'a, Vec<ParsedLratStep>> = guard(Vec::new(), alloc);
-        let mut max_id = num_orig_clauses;
-        let mut first_empty_step: Option<usize> = None;
+    mut push: impl FnMut(char),
+) -> Result<LratTrimStats, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
+    let mut lit_pool: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
+    let mut hint_pool: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
+    let mut steps: Guarded<'a, Vec<ParsedLratStep>> = guard(Vec::new(), alloc);
+    let mut max_id = num_orig_clauses;
+    let mut first_empty_step: Option<usize> = None;
 
-        for raw_line in lrat_text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('c') {
-                continue;
-            }
-            let mut it = line.split_ascii_whitespace();
-            let id = parse_u32_tok(it.next(), alloc)?;
-            if id == 0 {
-                return Err(format_in!(alloc, "trim_lrat_proof: LRAT step ID must be positive"));
-            }
-            let Some(second) = it.next() else {
-                return Err(format_in!(alloc, "trim_lrat_proof: truncated LRAT line for step {id}"));
-            };
-            if second == "d" {
-                let mut saw_zero = false;
-                for tok in it.by_ref() {
-                    let del_id = parse_u32_tok(Some(tok), alloc)?;
-                    if del_id == 0 {
-                        saw_zero = true;
-                        break;
-                    }
-                }
-                if !saw_zero || it.next().is_some() {
-                    return Err(format_in!(
-                        alloc,
-                        "trim_lrat_proof: LRAT delete {id}: malformed terminator"
-                    ));
-                }
-                continue;
-            }
-
-            if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
-                return Err(format_in!(
-                    alloc,
-                    "trim_lrat_proof: LRAT clause ID {id} invalid (max {max_id})"
-                ));
-            }
-
-            let lit_start = count32(lit_pool.0.len());
-            let mut saw_clause_zero = false;
-            for tok in core::iter::once(second).chain(it.by_ref()) {
-                let lit = parse_i32_tok(Some(tok), alloc)?;
-                if lit == 0 {
-                    saw_clause_zero = true;
-                    break;
-                }
-                lit_pool.0.push(lit);
-            }
-            if !saw_clause_zero {
-                return Err(format_in!(
-                    alloc,
-                    "trim_lrat_proof: LRAT step {id} missing clause terminator 0"
-                ));
-            }
-            let lit_len = count32(lit_pool.0.len()) - lit_start;
-
-            let hint_start = count32(hint_pool.0.len());
-            let mut saw_hint_zero = false;
-            for tok in it.by_ref() {
-                let h = parse_i32_tok(Some(tok), alloc)?;
-                if h == 0 {
-                    saw_hint_zero = true;
-                    break;
-                }
-                if h < 0 {
-                    return Err(format_in!(
-                        alloc,
-                        "trim_lrat_proof: LRAT step {id}: RAT hint {h} unsupported"
-                    ));
-                }
-                hint_pool.0.push(h.cast_unsigned());
-            }
-            if !saw_hint_zero || it.next().is_some() {
-                return Err(format_in!(
-                    alloc,
-                    "trim_lrat_proof: LRAT step {id}: malformed hint list"
-                ));
-            }
-            let hint_len = count32(hint_pool.0.len()) - hint_start;
-
-            let step_idx = steps.0.len();
-            steps.0.push(ParsedLratStep { orig_id: id, lit_start, lit_len, hint_start, hint_len });
-            max_id = id;
-            if lit_len == 0 && first_empty_step.is_none() {
-                first_empty_step = Some(step_idx);
-            }
+    for raw_line in lrat_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
         }
-
-        let original_steps = count32(steps.0.len());
-        let Some(empty_idx) = first_empty_step else {
-            return Err(format_in!(
+        let mut it = line.split_ascii_whitespace();
+        let id = parse_u32_tok(it.next())?;
+        if id == 0 {
+            return Err(format_scratch(
                 alloc,
-                "trim_lrat_proof: LRAT proof did not derive the empty clause"
+                format_args!("trim_lrat_proof: LRAT step ID must be positive"),
+            ));
+        }
+        let Some(second) = it.next() else {
+            return Err(format_scratch(
+                alloc,
+                format_args!("trim_lrat_proof: truncated LRAT line for step {id}"),
             ));
         };
-
-        // Backward-mark reachable derived clauses starting from the first empty-clause derivation.
-        let mut used: Guarded<'a, Vec<bool>> = guard(Vec::from_elem(false, empty_idx + 1), alloc);
-        let mut work: Guarded<'a, Vec<usize>> = guard(Vec::new(), alloc);
-        if let Some(slot) = used.0.get_mut(empty_idx) {
-            *slot = true;
-        }
-        work.0.push(empty_idx);
-
-        while let Some(si) = work.0.pop() {
-            let Some(&step) = steps.0.get(si) else {
-                return Err(AString::from_str_in("trim_lrat_proof: step index out of bounds", alloc));
-            };
-            let h_start = idx(step.hint_start);
-            let h_end = h_start + idx(step.hint_len);
-            let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
-                return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
-            };
-            let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
-            for &h in hints {
-                if h <= num_orig_clauses {
-                    continue;
-                }
-                let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
-                    return Err(format_in!(
-                        alloc,
-                        "trim_lrat_proof: step {} references missing or non-preceding hint clause {h}",
-                        step.orig_id
-                    ));
-                };
-                if let Some(slot) = used.0.get_mut(dep_idx)
-                    && !*slot
-                {
-                    *slot = true;
-                    work.0.push(dep_idx);
+        if second == "d" {
+            let mut saw_zero = false;
+            for tok in it.by_ref() {
+                let del_id = parse_u32_tok(Some(tok))?;
+                if del_id == 0 {
+                    saw_zero = true;
+                    break;
                 }
             }
-        }
-
-        // Assign dense sequential clause IDs starting at `num_orig_clauses + 1`.
-        let mut new_ids: Guarded<'a, Vec<u32>> = guard(Vec::from_elem(0u32, empty_idx + 1), alloc);
-        let mut next_id = num_orig_clauses;
-        let mut trimmed_steps: u32 = 0;
-        for (&is_used, id_slot) in used.0.iter().zip(new_ids.0.iter_mut()) {
-            if is_used {
-                let Some(assigned) = next_id.checked_add(1) else {
-                    return Err(format_in!(alloc, "trim_lrat_proof: LRAT clause ID overflow"));
-                };
-                next_id = assigned;
-                *id_slot = assigned;
-                trimmed_steps += 1;
+            if !saw_zero || it.next().is_some() {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("trim_lrat_proof: LRAT delete {id}: malformed terminator"),
+                ));
             }
+            continue;
         }
 
-        let mut out = AString::with_capacity_in(lrat_text.len(), alloc);
-        for (si, ((&is_used, &new_id), &step)) in
-            used.0.iter().zip(new_ids.0.iter()).zip(steps.0.iter()).enumerate()
-        {
-            if !is_used {
+        if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
+            return Err(format_scratch(
+                alloc,
+                format_args!("trim_lrat_proof: LRAT clause ID {id} invalid (max {max_id})"),
+            ));
+        }
+
+        let lit_start = count32(lit_pool.0.len());
+        let mut saw_clause_zero = false;
+        for tok in core::iter::once(second).chain(it.by_ref()) {
+            let lit = parse_i32_tok(Some(tok))?;
+            if lit == 0 {
+                saw_clause_zero = true;
+                break;
+            }
+            lit_pool.0.push(lit);
+        }
+        if !saw_clause_zero {
+            return Err(format_scratch(
+                alloc,
+                format_args!("trim_lrat_proof: LRAT step {id} missing clause terminator 0"),
+            ));
+        }
+        let lit_len = count32(lit_pool.0.len()) - lit_start;
+
+        let hint_start = count32(hint_pool.0.len());
+        let mut saw_hint_zero = false;
+        for tok in it.by_ref() {
+            let h = parse_i32_tok(Some(tok))?;
+            if h == 0 {
+                saw_hint_zero = true;
+                break;
+            }
+            if h < 0 {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("trim_lrat_proof: LRAT step {id}: RAT hint {h} unsupported"),
+                ));
+            }
+            hint_pool.0.push(h.cast_unsigned());
+        }
+        if !saw_hint_zero || it.next().is_some() {
+            return Err(format_scratch(
+                alloc,
+                format_args!("trim_lrat_proof: LRAT step {id}: malformed hint list"),
+            ));
+        }
+        let hint_len = count32(hint_pool.0.len()) - hint_start;
+
+        let step_idx = steps.0.len();
+        steps.0.push(ParsedLratStep { orig_id: id, lit_start, lit_len, hint_start, hint_len });
+        max_id = id;
+        if lit_len == 0 && first_empty_step.is_none() {
+            first_empty_step = Some(step_idx);
+        }
+    }
+
+    let original_steps = count32(steps.0.len());
+    let Some(empty_idx) = first_empty_step else {
+        return Err(format_scratch(
+            alloc,
+            format_args!("trim_lrat_proof: LRAT proof did not derive the empty clause"),
+        ));
+    };
+
+    // Backward-mark reachable derived clauses starting from the first empty-clause derivation.
+    let mut used: Guarded<'a, Vec<bool>> = guard(Vec::from_elem(false, empty_idx + 1), alloc);
+    let mut work: Guarded<'a, Vec<usize>> = guard(Vec::new(), alloc);
+    if let Some(slot) = used.0.get_mut(empty_idx) {
+        *slot = true;
+    }
+    work.0.push(empty_idx);
+
+    while let Some(si) = work.0.pop() {
+        let Some(&step) = steps.0.get(si) else {
+            return Err(guard(String::from_str("trim_lrat_proof: step index out of bounds"), alloc));
+        };
+        let h_start = idx(step.hint_start);
+        let h_end = h_start + idx(step.hint_len);
+        let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
+            return Err(guard(String::from_str("trim_lrat_proof: hint slice out of bounds"), alloc));
+        };
+        let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
+        for &h in hints {
+            if h <= num_orig_clauses {
                 continue;
             }
-            push_u32(|ch| out.push(ch), new_id);
-            out.push(' ');
-            let l_start = idx(step.lit_start);
-            let l_end = l_start + idx(step.lit_len);
-            let Some(lits) = lit_pool.0.as_slice().get(l_start..l_end) else {
-                return Err(AString::from_str_in("trim_lrat_proof: literal slice out of bounds", alloc));
+            let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("trim_lrat_proof: step {} references missing or non-preceding hint clause {h}", step.orig_id),
+                ));
             };
-            for &lit in lits {
-                push_i32(|ch| out.push(ch), lit);
-                out.push(' ');
+            if let Some(slot) = used.0.get_mut(dep_idx)
+                && !*slot
+            {
+                *slot = true;
+                work.0.push(dep_idx);
             }
-            out.push_str("0 ");
-            let h_start = idx(step.hint_start);
-            let h_end = h_start + idx(step.hint_len);
-            let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
-                return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
-            };
-            let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
-            for &h in hints {
-                let mapped = if h <= num_orig_clauses {
-                    h
-                } else {
-                    let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
-                        return Err(AString::from_str_in(
-                            "trim_lrat_proof: marked derived hint must precede step",
-                            alloc,
-                        ));
-                    };
-                    let Some(&mapped_id) = new_ids.0.get(dep_idx) else {
-                        return Err(AString::from_str_in(
-                            "trim_lrat_proof: mapped hint index out of bounds",
-                            alloc,
-                        ));
-                    };
-                    mapped_id
-                };
-                push_u32(|ch| out.push(ch), mapped);
-                out.push(' ');
-            }
-            out.push_str("0\n");
         }
-
-        Ok((out, LratTrimStats { original_steps, trimmed_steps }))
     }
+
+    // Assign dense sequential clause IDs starting at `num_orig_clauses + 1`.
+    let mut new_ids: Guarded<'a, Vec<u32>> = guard(Vec::from_elem(0u32, empty_idx + 1), alloc);
+    let mut next_id = num_orig_clauses;
+    let mut trimmed_steps: u32 = 0;
+    for (&is_used, id_slot) in used.0.iter().zip(new_ids.0.iter_mut()) {
+        if is_used {
+            let Some(assigned) = next_id.checked_add(1) else {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("trim_lrat_proof: LRAT clause ID overflow"),
+                ));
+            };
+            next_id = assigned;
+            *id_slot = assigned;
+            trimmed_steps += 1;
+        }
+    }
+
+    for (si, ((&is_used, &new_id), &step)) in
+        used.0.iter().zip(new_ids.0.iter()).zip(steps.0.iter()).enumerate()
+    {
+        if !is_used {
+            continue;
+        }
+        push_u32(&mut push, new_id);
+        push(' ');
+        let l_start = idx(step.lit_start);
+        let l_end = l_start + idx(step.lit_len);
+        let Some(lits) = lit_pool.0.as_slice().get(l_start..l_end) else {
+            return Err(guard(String::from_str("trim_lrat_proof: literal slice out of bounds"), alloc));
+        };
+        for &lit in lits {
+            push_i32(&mut push, lit);
+            push(' ');
+        }
+        push('0');
+        push(' ');
+        let h_start = idx(step.hint_start);
+        let h_end = h_start + idx(step.hint_len);
+        let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
+            return Err(guard(String::from_str("trim_lrat_proof: hint slice out of bounds"), alloc));
+        };
+        let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
+        for &h in hints {
+            let mapped = if h <= num_orig_clauses {
+                h
+            } else {
+                let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                    return Err(guard(String::from_str("trim_lrat_proof: marked derived hint must precede step"), alloc));
+                };
+                let Some(&mapped_id) = new_ids.0.get(dep_idx) else {
+                    return Err(guard(String::from_str("trim_lrat_proof: mapped hint index out of bounds"), alloc));
+                };
+                mapped_id
+            };
+            push_u32(&mut push, mapped);
+            push(' ');
+        }
+        push('0');
+        push('\n');
+    }
+
+    Ok(LratTrimStats { original_steps, trimmed_steps })
 }
 
 /// Convenience wrapper around [`trim_lrat_proof`] that reads `num_orig_clauses` directly from
@@ -1011,10 +1069,12 @@ pub fn trim_lrat_proof<'a>(
 pub fn trim_lrat_for_cnf<'a>(
     cnf_text: &str,
     lrat_text: &str,
-    alloc: Alloc<'a>,
-) -> Result<(AString<'a>, LratTrimStats), AString<'a>> {
-    let num_orig_clauses = parse_dimacs_clause_count(cnf_text, alloc)?;
-    trim_lrat_proof(num_orig_clauses, lrat_text, alloc)
+    push: impl FnMut(char),
+) -> Result<LratTrimStats, Guarded<'a, String>>
+using alloc: Alloc<'a>
+{
+    let num_orig_clauses = parse_dimacs_clause_count(cnf_text)?;
+    trim_lrat_proof(num_orig_clauses, lrat_text, push)
 }
 
 // =================================================================================================
@@ -2060,23 +2120,24 @@ impl<'a> BitBlaster<'a> {
         res
     }
 
-    fn format_dimacs(&self) -> AString<'a> {
+    fn write_dimacs(&self, mut push: impl FnMut(char)) {
         let num_clauses = count32(self.clause_spans.0.len());
-        let mut out = AString::with_capacity_in(self.clause_lits.0.len() * 6 + 32, self.alloc);
-        out.push_str("p cnf ");
-        push_u32(|ch| out.push(ch), self.num_vars);
-        out.push(' ');
-        push_u32(|ch| out.push(ch), num_clauses);
-        out.push('\n');
+        for ch in "p cnf ".chars() {
+            push(ch);
+        }
+        push_u32(&mut push, self.num_vars);
+        push(' ');
+        push_u32(&mut push, num_clauses);
+        push('\n');
         for &(start, len) in self.clause_spans.0.as_slice() {
             let slice = &self.clause_lits.0.as_slice()[idx(start)..idx(start + len)];
             for &lit in slice {
-                push_i32(|ch| out.push(ch), lit.to_dimacs());
-                out.push(' ');
+                push_i32(&mut push, lit.to_dimacs());
+                push(' ');
             }
-            out.push_str("0\n");
+            push('0');
+            push('\n');
         }
-        out
     }
 }
 
@@ -2202,7 +2263,7 @@ impl<'a> VarHeap<'a> {
 
 enum SolveOutcome<'a> {
     Sat(Guarded<'a, Vec<bool>>),
-    Unsat { lrat_text: Guarded<'a, String>, num_proof_steps: u32, conflicts: u32 },
+    Unsat { lrat_text: Guarded<'a, String>, conflicts: u32 },
     BudgetExceeded { conflicts: u32 },
 }
 
@@ -2236,7 +2297,6 @@ struct CdclSolver<'a> {
     // LRAT output state
     next_lrat_id: u32,
     lrat_text: Guarded<'a, String>,
-    num_proof_steps: u32,
     conflicts: u32,
     init_conflict: Option<u32>,
 }
@@ -2282,7 +2342,6 @@ impl<'a> CdclSolver<'a> {
                 elim_work: guard(Vec::new(), alloc),
                 next_lrat_id: count32(orig_spans.len()) + 1,
                 lrat_text: guard(String::with_capacity(4096), alloc),
-                num_proof_steps: 0,
                 conflicts: 0,
                 init_conflict: None,
             };
@@ -2571,7 +2630,6 @@ impl<'a> CdclSolver<'a> {
             let conf_lrat = self.clauses.0[idx(c_conf)].lrat_id;
             push_u32(|ch| self.lrat_text.0.push(ch), conf_lrat);
             self.lrat_text.0.push_str(" 0\n");
-            self.num_proof_steps += 1;
 
             for &lit in learned {
                 self.kept_mark.0[idx(lit.var())] = false;
@@ -2696,7 +2754,6 @@ impl<'a> CdclSolver<'a> {
                 let _ = self.emit_lrat_step(&[], conf, &[]);
                 return SolveOutcome::Unsat {
                     lrat_text: self.lrat_text,
-                    num_proof_steps: self.num_proof_steps,
                     conflicts: 0,
                 };
             }
@@ -2711,7 +2768,6 @@ impl<'a> CdclSolver<'a> {
                         let _ = self.emit_lrat_step(&[], conf, &[]);
                         return SolveOutcome::Unsat {
                             lrat_text: self.lrat_text,
-                            num_proof_steps: self.num_proof_steps,
                             conflicts: self.conflicts,
                         };
                     }
@@ -2793,30 +2849,33 @@ fn luby(mut i: u32) -> u32 {
 // Public Driver: `prove_bv`
 // =================================================================================================
 
-fn validate_builder<'a>(b: &BvBuilder<'_>, alloc: Alloc<'a>) -> Result<PredId, AString<'a>> {
+fn validate_builder<E>(
+    b: &BvBuilder<'_>,
+    report: impl Fn(core::fmt::Arguments<'_>) -> E,
+) -> Result<PredId, E> {
     let goal = match b.goal {
         Some(g) => g,
-        None => return Err(format_in!(alloc, "no goal set on BvBuilder")),
+        None => return Err(report(format_args!("no goal set on BvBuilder"))),
     };
     for (i, &w) in b.bv_var_widths.0.as_slice().iter().enumerate() {
         if w == 0 || w > 64 {
-            return Err(format_in!(alloc, "bitvector var {i} has invalid width {w} (must be 1..=64)"));
+            return Err(report(format_args!("bitvector var {i} has invalid width {w} (must be 1..=64)")));
         }
     }
     for (i, &term) in b.terms.0.as_slice().iter().enumerate() {
         let w = b.term_width(BvId(count32(i)));
         if w == 0 || w > 64 {
-            return Err(format_in!(alloc, "term {i} has invalid width {w} (must be 1..=64)"));
+            return Err(report(format_args!("term {i} has invalid width {w} (must be 1..=64)")));
         }
         match term {
             BvTerm::BinOp { lhs, rhs, width, .. } => {
                 if b.term_width(lhs) != width || b.term_width(rhs) != width {
-                    return Err(format_in!(alloc, "term {i} has mismatched binary operand widths"));
+                    return Err(report(format_args!("term {i} has mismatched binary operand widths")));
                 }
             }
             BvTerm::Ite { then_v, else_v, width, .. } => {
                 if b.term_width(then_v) != width || b.term_width(else_v) != width {
-                    return Err(format_in!(alloc, "term {i} has mismatched ite branch widths"));
+                    return Err(report(format_args!("term {i} has mismatched ite branch widths")));
                 }
             }
             BvTerm::Var { .. }
@@ -2831,7 +2890,7 @@ fn validate_builder<'a>(b: &BvBuilder<'_>, alloc: Alloc<'a>) -> Result<PredId, A
         if let BvPred::Cmp { lhs, rhs, .. } = pred
             && b.term_width(lhs) != b.term_width(rhs)
         {
-            return Err(format_in!(alloc, "pred {i} compares mismatched bitvector widths"));
+            return Err(report(format_args!("pred {i} compares mismatched bitvector widths")));
         }
     }
     Ok(goal)
@@ -2839,7 +2898,7 @@ fn validate_builder<'a>(b: &BvBuilder<'_>, alloc: Alloc<'a>) -> Result<PredId, A
 
 pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerdict<'a> {
     with alloc = alloc {
-        let goal = match validate_builder(b, alloc) {
+        let goal = match validate_builder(b, |args| blaze_own::text::format(alloc, args)) {
             Ok(g) => g,
             Err(reason) => return BvVerdict::Refused { reason },
         };
@@ -2864,7 +2923,6 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
 
         let num_vars = blaster.num_vars;
         let num_orig_clauses = count32(blaster.clause_spans.0.len());
-        let cnf_text = blaster.format_dimacs();
 
         let solver = CdclSolver::new_in(
             num_vars,
@@ -2874,28 +2932,34 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
         );
 
         match solver.solve(opts.max_conflicts) {
-            SolveOutcome::Unsat { lrat_text: raw_lrat_text, num_proof_steps: _raw_steps, conflicts } => {
-                let (lrat_text, trim_stats) =
-                    match trim_lrat_proof(num_orig_clauses, raw_lrat_text.0.as_str(), alloc) {
-                        Ok(trimmed) => trimmed,
-                        Err(err) => {
-                            return BvVerdict::Refused {
-                                reason: format_in!(
-                                    alloc,
-                                    "internal error: backward-mark lrat-trim failed on emitted proof: {err}"
-                                ),
-                            };
-                        }
-                    };
+            SolveOutcome::Unsat { lrat_text: raw_lrat_text, conflicts } => {
+                let raw = raw_lrat_text.0.as_str();
+                let mut lrat_text = AString::with_capacity_in(raw.len(), alloc);
+                let trim_stats = match trim_lrat_proof(num_orig_clauses, raw, |ch| lrat_text.push(ch)) {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        return BvVerdict::Refused {
+                            reason: format_in!(
+                                alloc,
+                                "internal error: backward-mark lrat-trim failed on emitted proof: {}",
+                                err.0.as_str()
+                            ),
+                        };
+                    }
+                };
+                // Emit directly into the certificate only when a proof is available.
+                let mut cnf_text = AString::with_capacity_in(blaster.clause_lits.0.len() * 6 + 32, alloc);
+                blaster.write_dimacs(|ch| cnf_text.push(ch));
                 let num_proof_steps = trim_stats.trimmed_steps;
                 let fresh_verified = if opts.verify_fresh {
-                    match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str(), alloc) {
+                    match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str()) {
                         Ok(_) => true,
                         Err(err) => {
                             return BvVerdict::Refused {
                                 reason: format_in!(
                                     alloc,
-                                    "internal error: trimmed LRAT proof failed independent TCB check: {err}"
+                                    "internal error: trimmed LRAT proof failed independent TCB check: {}",
+                                    err.0.as_str()
                                 ),
                             };
                         }
@@ -2993,6 +3057,9 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
 #[cfg(test)]
 mod tests {
     use blaze_own::Alloc;
+    use blaze_own::cap::String;
+
+    use crate::guarded::guard;
 
     use super::{
         BvBinOp, BvBuilder, BvCmp, BvOpts, BvUnOp, BvVerdict, prove_bv, trim_lrat_for_cnf,
@@ -3001,6 +3068,26 @@ mod tests {
 
     fn alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn watch_lists_are_released_on_each_allocation_failure() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use super::{CdclSolver, Lit, SolveOutcome};
+
+        // The unit clause forces propagation to move a watch while its old list is detached.
+        let lits = [Lit::pos(0), Lit::pos(1), Lit::pos(2), Lit::neg(0)];
+        let events = blaze_own::testing::every_failure(&alloc(), |fail| {
+            let erased = blaze_own::Erased::new(fail);
+            catch_unwind(AssertUnwindSafe(|| {
+                let solver = CdclSolver::new_in(3, &lits, &[(0, 3), (3, 1)], erased.handle());
+                assert!(matches!(solver.solve(16), SolveOutcome::Sat(_)));
+            }))
+        })
+        .expect("all solver allocations must be released");
+        assert!(events > 0);
     }
 
     #[test]
@@ -3018,7 +3105,9 @@ mod tests {
 6 -1 0 3 4 0
 7 0 5 6 0
 ";
-        let steps = verify_lrat_text(cnf, valid_lrat, a).expect("valid LRAT proof must pass");
+        let verify = |proof: &str| with alloc = a { verify_lrat_text(cnf, proof) };
+        let steps = verify(valid_lrat)
+            .unwrap_or_else(|err| panic!("valid LRAT proof must pass: {}", err.0.as_str()));
         assert_eq!(steps, 3);
 
         // Tamper 1: flip a hint ID to a deleted clause.
@@ -3028,7 +3117,7 @@ mod tests {
 6 -1 0 3 4 0
 7 0 1 6 0
 ";
-        assert!(verify_lrat_text(cnf, bad_deleted_hint, a).is_err());
+        assert!(verify(bad_deleted_hint).is_err());
 
         // Tamper 2: drop a required hint.
         let dropped_hint = "\
@@ -3036,7 +3125,7 @@ mod tests {
 6 -1 0 3 4 0
 7 0 5 6 0
 ";
-        assert!(verify_lrat_text(cnf, dropped_hint, a).is_err());
+        assert!(verify(dropped_hint).is_err());
 
         // Tamper 3: corrupt a literal in a derived clause.
         let bad_lit = "\
@@ -3044,21 +3133,21 @@ mod tests {
 6 -1 0 3 4 0
 7 0 5 6 0
 ";
-        assert!(verify_lrat_text(cnf, bad_lit, a).is_err());
+        assert!(verify(bad_lit).is_err());
 
         // Tamper 4: omit final empty clause.
         let no_empty = "\
 5 1 0 1 2 0
 6 -1 0 3 4 0
 ";
-        assert!(verify_lrat_text(cnf, no_empty, a).is_err());
+        assert!(verify(no_empty).is_err());
 
         // Tamper 5: tautological clause attempt.
         let tautology = "\
 5 1 -1 0 1 0
 6 0 5 0
 ";
-        assert!(verify_lrat_text(cnf, tautology, a).is_err());
+        assert!(verify(tautology).is_err());
     }
 
     #[test]
@@ -3313,42 +3402,49 @@ mod tests {
 10 0 6 9 0
 11 0 6 9 0
 ";
-        let orig_checked =
-            verify_lrat_text(cnf, redundant_lrat, a).expect("untrimmed proof must pass TCB");
-        assert_eq!(orig_checked, 7);
+        with alloc = a {
+            let orig_checked = verify_lrat_text(cnf, redundant_lrat)
+                .unwrap_or_else(|err| panic!("untrimmed proof must pass TCB: {}", err.0.as_str()));
+            assert_eq!(orig_checked, 7);
 
-        let (trimmed, stats) =
-            trim_lrat_proof(4, redundant_lrat, a).expect("lrat-trim must succeed");
-        assert_eq!(stats.original_steps, 7);
-        assert_eq!(stats.trimmed_steps, 3);
-        assert!(
-            stats.trimmed_steps < stats.original_steps,
-            "trimmed steps ({}) must be strictly fewer than original ({})",
-            stats.trimmed_steps,
-            stats.original_steps
-        );
-        assert!(
-            trimmed.len() < redundant_lrat.len(),
-            "trimmed LRAT bytes ({}) must shrink below untrimmed ({})",
-            trimmed.len(),
-            redundant_lrat.len()
-        );
+            let mut trimmed = guard(String::new(), a);
+            let stats = trim_lrat_proof(4, redundant_lrat, |ch| trimmed.0.push(ch))
+                .unwrap_or_else(|err| panic!("lrat-trim must succeed: {}", err.0.as_str()));
+            assert_eq!(stats.original_steps, 7);
+            assert_eq!(stats.trimmed_steps, 3);
+            assert!(
+                stats.trimmed_steps < stats.original_steps,
+                "trimmed steps ({}) must be strictly fewer than original ({})",
+                stats.trimmed_steps,
+                stats.original_steps
+            );
+            assert!(
+                trimmed.0.len() < redundant_lrat.len(),
+                "trimmed LRAT bytes ({}) must shrink below untrimmed ({})",
+                trimmed.0.len(),
+                redundant_lrat.len()
+            );
 
-        let trimmed_checked = verify_lrat_text(cnf, trimmed.as_str(), a)
-            .expect("trimmed proof must pass unmodified zero-TCB LRAT checker");
-        assert_eq!(trimmed_checked, stats.trimmed_steps);
+            let trimmed_checked = verify_lrat_text(cnf, trimmed.0.as_str())
+                .unwrap_or_else(|err| {
+                    panic!("trimmed proof must pass unmodified zero-TCB LRAT checker: {}", err.0.as_str())
+                });
+            assert_eq!(trimmed_checked, stats.trimmed_steps);
 
-        // `trim_lrat_for_cnf` must agree and be idempotent on an already-trimmed proof.
-        let (trimmed_via_cnf, cnf_stats) =
-            trim_lrat_for_cnf(cnf, redundant_lrat, a).expect("trim_lrat_for_cnf must succeed");
-        assert_eq!(cnf_stats, stats);
-        assert_eq!(trimmed_via_cnf.as_str(), trimmed.as_str());
+            // `trim_lrat_for_cnf` must agree and be idempotent on an already-trimmed proof.
+            let mut trimmed_via_cnf = guard(String::new(), a);
+            let cnf_stats = trim_lrat_for_cnf(cnf, redundant_lrat, |ch| trimmed_via_cnf.0.push(ch))
+                .unwrap_or_else(|err| panic!("trim_lrat_for_cnf must succeed: {}", err.0.as_str()));
+            assert_eq!(cnf_stats, stats);
+            assert_eq!(trimmed_via_cnf.0.as_str(), trimmed.0.as_str());
 
-        let (retrimmed, retrim_stats) =
-            trim_lrat_proof(4, trimmed.as_str(), a).expect("re-trimming must be idempotent");
-        assert_eq!(retrim_stats.original_steps, 3);
-        assert_eq!(retrim_stats.trimmed_steps, 3);
-        assert_eq!(retrimmed.as_str(), trimmed.as_str());
+            let mut retrimmed = guard(String::new(), a);
+            let retrim_stats = trim_lrat_proof(4, trimmed.0.as_str(), |ch| retrimmed.0.push(ch))
+                .unwrap_or_else(|err| panic!("re-trimming must be idempotent: {}", err.0.as_str()));
+            assert_eq!(retrim_stats.original_steps, 3);
+            assert_eq!(retrim_stats.trimmed_steps, 3);
+            assert_eq!(retrimmed.0.as_str(), trimmed.0.as_str());
+        }
     }
 
     #[test]
@@ -3369,9 +3465,12 @@ mod tests {
                 assert!(cert.trim_stats.trimmed_steps >= 1);
                 assert_eq!(cert.num_proof_steps, cert.trim_stats.trimmed_steps);
                 assert!(cert.trim_stats.trimmed_steps <= cert.trim_stats.original_steps);
-                let checked =
-                    verify_lrat_text(cert.cnf_text.as_str(), cert.lrat_text.as_str(), a)
-                        .expect("trimmed prove_bv LRAT must pass unmodified TCB checker");
+                let checked = with alloc = a {
+                    verify_lrat_text(cert.cnf_text.as_str(), cert.lrat_text.as_str())
+                }
+                .unwrap_or_else(|err| {
+                    panic!("trimmed prove_bv LRAT must pass unmodified TCB checker: {}", err.0.as_str())
+                });
                 assert_eq!(checked, cert.trim_stats.trimmed_steps);
             }
             other => panic!("expected 16-bit (x + y) - y == x proved, got {other:?}"),
