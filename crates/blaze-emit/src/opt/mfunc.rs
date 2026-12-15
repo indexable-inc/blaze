@@ -957,6 +957,25 @@ pub enum MOp {
     },
 }
 
+// These are IDs, not instruction or block records.
+const _: () = {
+    assert!(core::mem::size_of::<MInst>() == 4);
+    assert!(core::mem::size_of::<MBlock>() == 4);
+    assert!(core::mem::size_of::<VReg>() == 4);
+    assert!(core::mem::size_of::<MInstFlags>() == 2);
+};
+
+// mblaze uses a separate tag and payload layout for data-carrying enums.
+// In Rust, four MRegs plus the opcode and width round up to five words.
+#[cfg(not(mblaze))]
+const _: () = {
+    assert!(core::mem::size_of::<PReg>() == 2);
+    assert!(core::mem::size_of::<MReg>() == 8);
+    assert!(core::mem::size_of::<Option<MReg>>() == 8);
+    assert!(core::mem::size_of::<AddrMode>() == 20);
+    assert!(core::mem::size_of::<MOp>() <= 40);
+};
+
 /// The size class is independent of fallthrough. Even B.cond AL/NV has the
 /// relaxable encoding, although it is an unconditional terminator.
 enum EncodingSize {
@@ -1466,7 +1485,9 @@ impl<'a> MFunc<'a> {
     /// Allocates a new virtual register of `class`.
     #[inline]
     pub fn alloc_vreg(&mut self, class: VRegClass) -> VReg {
-        let id = u32_of(self.vreg_class.len()).unwrap_or(u32::MAX);
+        let id = u32_of(self.vreg_class.len())
+            .filter(|&id| id != u32::MAX)
+            .expect("MFunc virtual register IDs exhausted");
         self.vreg_class.push(class);
         VReg(id)
     }
@@ -1474,7 +1495,9 @@ impl<'a> MFunc<'a> {
     /// Allocates a new basic block with empty range `(0, 0)` and alignment preference `align16`.
     #[inline]
     pub fn new_block(&mut self, align16: bool) -> MBlock {
-        let id = u32_of(self.block_insts.len()).unwrap_or(u32::MAX);
+        let id = u32_of(self.block_insts.len())
+            .filter(|&id| id != u32::MAX)
+            .expect("MFunc block IDs exhausted");
         self.block_insts.push((0, 0));
         self.block_align16.push(align16);
         MBlock(id)
@@ -1483,7 +1506,7 @@ impl<'a> MFunc<'a> {
     /// Marks the start of `block` at the current instruction cursor and appends it to `block_order`.
     #[inline]
     pub fn begin_block(&mut self, block: MBlock) {
-        let cur = u32_of(self.ops.len()).unwrap_or(u32::MAX);
+        let cur = u32_of(self.ops.len()).expect("MFunc block start exceeds u32");
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
             *slot = (cur, cur);
         }
@@ -1493,7 +1516,7 @@ impl<'a> MFunc<'a> {
     /// Closes `block` at the current instruction cursor.
     #[inline]
     pub fn end_block(&mut self, block: MBlock) {
-        let cur = u32_of(self.ops.len()).unwrap_or(u32::MAX);
+        let cur = u32_of(self.ops.len()).expect("MFunc block end exceeds u32");
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
             slot.1 = cur;
         }
@@ -1502,7 +1525,9 @@ impl<'a> MFunc<'a> {
     /// Appends one machine instruction to all SoA columns in lockstep.
     #[inline]
     pub fn push_inst(&mut self, op: MOp, flags: MInstFlags) -> MInst {
-        let idx = u32_of(self.ops.len()).unwrap_or(u32::MAX);
+        let idx = u32_of(self.ops.len())
+            .filter(|&idx| idx != u32::MAX)
+            .expect("MFunc instruction IDs exhausted");
         self.ops.push(op);
         self.flags.push(flags);
         self.vflag_def.push(NO_VFLAG);
@@ -1534,16 +1559,19 @@ impl<'a> MFunc<'a> {
             return;
         };
         let next = *head;
-        let idx = u32_of(self.notes.len()).unwrap_or(u32::MAX);
+        let idx = u32_of(self.notes.len())
+            .filter(|&idx| idx != NO_NOTE)
+            .expect("MFunc note IDs exhausted");
         self.notes.push(MNote { kind, next });
         *head = idx;
     }
 
     /// Appends a [`MOp::ParallelCopy`] instruction with `pairs` copied into `copy_pairs`.
     pub fn push_parallel_copy(&mut self, pairs: &[(MReg, MReg)], flags: MInstFlags) -> MInst {
-        let start = u32_of(self.copy_pairs.len()).unwrap_or(u32::MAX);
-        let len = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
-        for &pair in pairs.iter().take(usize::from(len)) {
+        let start = u32_of(self.copy_pairs.len()).expect("MFunc copy offset exceeds u32");
+        let len = u16::try_from(pairs.len()).expect("MFunc parallel copy exceeds u16 pairs");
+        start.checked_add(u32::from(len)).expect("MFunc copy range exceeds u32");
+        for &pair in pairs {
             self.copy_pairs.push(pair);
         }
         self.push_inst(MOp::ParallelCopy { start, len }, flags)

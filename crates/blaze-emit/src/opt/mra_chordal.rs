@@ -74,10 +74,20 @@ fn reg_hw(loc: AllocLoc) -> Option<u8> {
     }
 }
 
-#[derive(Clone, Copy)]
+// A range owns one link in each sweep list. Bucket parity selects the link,
+// so the vertex need only be stored once and both lists retain insertion order.
 struct Event {
-    vertex: usize,
-    next: usize,
+    vertex: u32,
+    next_start: u32,
+    next_end: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Event>() == 12);
+
+// u32::MAX terminates a list, including on hosts with 64-bit slice indices.
+#[inline]
+fn list_index(i: usize) -> Result<u32, MRaError> {
+    u32::try_from(i).ok().filter(|&id| id != u32::MAX).ok_or(MRaError::FunctionTooLarge)
 }
 
 struct Active {
@@ -111,20 +121,21 @@ impl Active {
 }
 
 fn sweep(
-    heads: &[usize],
+    heads: &[u32],
     events: &[Event],
     mut start: impl FnMut(&mut Active, usize) -> Result<(), MRaError>,
 ) -> Result<(), MRaError> {
     let mut active = Active { vertices: [NONE; ACTIVE_CAPACITY], len: 0 };
     for (bucket, &head) in heads.iter().enumerate() {
         let mut next = head;
-        while let Some(event) = events.get(next) {
+        while let Some(event) = events.get(to_idx(next)) {
             if bucket.is_multiple_of(2) {
-                active.remove(event.vertex);
+                active.remove(to_idx(event.vertex));
+                next = event.next_end;
             } else {
-                start(&mut active, event.vertex)?;
+                start(&mut active, to_idx(event.vertex))?;
+                next = event.next_start;
             }
-            next = event.next;
         }
     }
     Ok(())
@@ -186,7 +197,7 @@ fn pressure_witness(masks: &[u32]) -> u32 {
 }
 
 pub(super) fn spill(meta: VRegMeta, slot: &mut AllocLoc, spills: &mut SpillSlots) -> Result<(), MRaError> {
-    *slot = if meta.is_remat {
+    *slot = if meta.has(VRegMeta::REMAT) {
         AllocLoc::Remat { def_inst: meta.def_inst }
     } else {
         let size = meta.spill_mem_size();
@@ -197,8 +208,8 @@ pub(super) fn spill(meta: VRegMeta, slot: &mut AllocLoc, spills: &mut SpillSlots
 
 fn spill_priority(meta: VRegMeta) -> (bool, bool, u64, Reverse<u32>) {
     (
-        !meta.is_remat,
-        meta.used_in_hot || (!meta.is_remat && meta.def_in_hot),
+        !meta.has(VRegMeta::REMAT),
+        meta.has(VRegMeta::USED_IN_HOT) || (!meta.has(VRegMeta::REMAT) && meta.has(VRegMeta::DEF_IN_HOT)),
         meta.spill_density(),
         Reverse(meta.last_end),
     )
@@ -278,99 +289,105 @@ fn fill_csr<T: Copy>(
 
 #[derive(Clone, Copy)]
 struct Link {
-    prev: usize,
-    next: usize,
+    prev: u32,
+    next: u32,
 }
 
-const UNLINKED: Link = Link { prev: NONE, next: NONE };
+const UNLINKED: Link = Link { prev: u32::MAX, next: u32::MAX };
 
 #[derive(Clone, Copy)]
 struct Vertex {
     link: Link,
-    class: usize,
+    class: u32,
 }
 
 #[derive(Clone, Copy)]
 struct Class {
     link: Link,
-    head: usize,
-    split_at: usize,
-    split: usize,
+    head: u32,
+    split_by: u32,
 }
 
-const EMPTY_CLASS: Class = Class { link: UNLINKED, head: NONE, split_at: NONE, split: NONE };
+const EMPTY_CLASS: Class = Class { link: UNLINKED, head: u32::MAX, split_by: u32::MAX };
+
+const _: () = {
+    assert!(core::mem::size_of::<Link>() == 8);
+    assert!(core::mem::size_of::<Vertex>() == 12);
+    assert!(core::mem::size_of::<Class>() == 16);
+};
 
 struct Partition<'a> {
     vertices: &'a mut [Vertex],
     classes: &'a mut [Class],
-    first: usize,
-    free: usize,
+    first: u32,
+    free: u32,
 }
 
 impl Partition<'_> {
-    fn remove(&mut self, vertex: usize, entry: Vertex) {
+    fn remove(&mut self, vertex: u32, entry: Vertex) {
         let Link { prev, next } = entry.link;
-        if let Some(p) = self.vertices.get_mut(prev) {
+        if let Some(p) = self.vertices.get_mut(to_idx(prev)) {
             p.link.next = next;
-        } else if let Some(class) = self.classes.get_mut(entry.class) {
+        } else if let Some(class) = self.classes.get_mut(to_idx(entry.class)) {
             class.head = next;
         }
-        if let Some(n) = self.vertices.get_mut(next) {
+        if let Some(n) = self.vertices.get_mut(to_idx(next)) {
             n.link.prev = prev;
         }
-        let Some(&class) = self.classes.get(entry.class) else { return };
-        if class.head == NONE {
+        let Some(&class) = self.classes.get(to_idx(entry.class)) else { return };
+        if class.head == u32::MAX {
             let Link { prev, next } = class.link;
-            if let Some(p) = self.classes.get_mut(prev) {
+            if let Some(p) = self.classes.get_mut(to_idx(prev)) {
                 p.link.next = next;
             } else {
                 self.first = next;
             }
-            if let Some(n) = self.classes.get_mut(next) {
+            if let Some(n) = self.classes.get_mut(to_idx(next)) {
                 n.link.prev = prev;
             }
-            slice_set(self.classes, entry.class, Class {
-                link: Link { prev: NONE, next: self.free },
+            slice_set(self.classes, to_idx(entry.class), Class {
+                link: Link { prev: u32::MAX, next: self.free },
                 ..EMPTY_CLASS
             });
             self.free = entry.class;
         }
-        slice_set(self.vertices, vertex, Vertex { link: UNLINKED, class: NONE });
+        slice_set(self.vertices, to_idx(vertex), Vertex { link: UNLINKED, class: u32::MAX });
     }
 
-    fn refine(&mut self, vertex: usize, step: usize) {
-        let Some(&entry) = self.vertices.get(vertex) else { return };
-        let Some(&class) = self.classes.get(entry.class) else { return };
-        let split = if class.split_at == step {
-            class.split
+    fn refine(&mut self, vertex: u32, pivot: u32) {
+        let Some(&entry) = self.vertices.get(to_idx(vertex)) else { return };
+        let Some(&class) = self.classes.get(to_idx(entry.class)) else { return };
+        // The split is inserted immediately before the source. CSR rows are
+        // unique, so none of its moved vertices can move again for this pivot.
+        let split = if class.split_by == pivot {
+            class.link.prev
         } else {
             let split = self.free;
-            let Some(free) = self.classes.get_mut(split) else { return };
+            let Some(free) = self.classes.get_mut(to_idx(split)) else { return };
             self.free = free.link.next;
             *free = Class {
                 link: Link { prev: class.link.prev, next: entry.class },
                 ..EMPTY_CLASS
             };
-            if let Some(prev) = self.classes.get_mut(class.link.prev) {
+            if let Some(prev) = self.classes.get_mut(to_idx(class.link.prev)) {
                 prev.link.next = split;
             } else {
                 self.first = split;
             }
-            if let Some(old) = self.classes.get_mut(entry.class) {
+            if let Some(old) = self.classes.get_mut(to_idx(entry.class)) {
                 old.link.prev = split;
-                old.split_at = step;
-                old.split = split;
+                old.split_by = pivot;
             }
             split
         };
         self.remove(vertex, entry);
-        if let Some(dst) = self.classes.get_mut(split) {
+        if let Some(dst) = self.classes.get_mut(to_idx(split)) {
             let next = dst.head;
             dst.head = vertex;
-            if let Some(n) = self.vertices.get_mut(next) {
+            if let Some(n) = self.vertices.get_mut(to_idx(next)) {
                 n.link.prev = vertex;
             }
-            slice_set(self.vertices, vertex, Vertex { link: Link { prev: NONE, next }, class: split });
+            slice_set(self.vertices, to_idx(vertex), Vertex { link: Link { prev: u32::MAX, next }, class: split });
         }
     }
 }
@@ -379,34 +396,45 @@ impl Partition<'_> {
 /// the source class remembers the split destination for the rest of that step.
 fn lex_bfs(
     graph: &Csr<'_, ()>, vertices: &[usize], order: &mut Vec<usize>, pos: &mut [usize],
-) using alloc: Alloc<'_> {
-    let mut links = scratch_vec(Vec::from_elem(Vertex { link: UNLINKED, class: NONE }, pos.len()));
-    let mut classes = scratch_vec(Vec::from_elem(EMPTY_CLASS, vertices.len() + 1));
-    for (i, class) in classes.iter_mut().enumerate().skip(1) {
-        class.link.next = if i < vertices.len() { i + 1 } else { NONE };
+) -> Result<(), MRaError> using alloc: Alloc<'_> {
+    // The sentinel must miss both slices. Removing the pivot before refining
+    // leaves at most n - 1 nonempty classes, so n slots include a spare even
+    // when all u32::MAX usable vertex IDs are present.
+    if vertices.len() > pos.len() || pos.len() > to_idx(u32::MAX) {
+        return Err(MRaError::FunctionTooLarge);
     }
-    let mut next = NONE;
+    let mut links = scratch_vec(Vec::from_elem(Vertex { link: UNLINKED, class: u32::MAX }, pos.len()));
+    let mut classes = scratch_vec(Vec::from_elem(EMPTY_CLASS, vertices.len()));
+    let mut free = u32::MAX;
+    for (i, class) in classes.iter_mut().enumerate().skip(1).rev() {
+        class.link.next = free;
+        free = list_index(i)?;
+    }
+    let mut next = u32::MAX;
     for &v in vertices.iter().rev() {
-        if let Some(entry) = links.get_mut(next) {
-            entry.link.prev = v;
+        let id = list_index(v)?;
+        if let Some(entry) = links.get_mut(to_idx(next)) {
+            entry.link.prev = id;
         }
-        slice_set(&mut links, v, Vertex { link: Link { prev: NONE, next }, class: 0 });
-        next = v;
+        slice_set(&mut links, v, Vertex { link: Link { prev: u32::MAX, next }, class: 0 });
+        next = id;
     }
     slice_set(&mut classes, 0, Class { head: next, ..EMPTY_CLASS });
-    let mut partition = Partition { vertices: &mut links, classes: &mut classes, first: 0, free: 1 };
-    while let Some(class) = partition.classes.get(partition.first)
-        && let Some(&entry) = partition.vertices.get(class.head)
+    let mut partition = Partition { vertices: &mut links, classes: &mut classes, first: 0, free };
+    while let Some(class) = partition.classes.get(to_idx(partition.first))
+        && let Some(&entry) = partition.vertices.get(to_idx(class.head))
     {
-        let v = class.head;
+        let pivot = class.head;
+        let v = to_idx(pivot);
         let step = order.len();
-        partition.remove(v, entry);
+        partition.remove(pivot, entry);
         order.push(v);
         slice_set(pos, v, step);
         for &(u, ()) in graph.row(v) {
-            partition.refine(u, step);
+            partition.refine(list_index(u)?, pivot);
         }
     }
+    Ok(())
 }
 
 /// Rose–Tarjan–Lueker test on the reverse of the LexBFS order. Bucket vertices
@@ -459,7 +487,7 @@ fn verify_peo_chordal(
 }
 
 fn cap_pressure(
-    heads: &[usize],
+    heads: &[u32],
     events: &[Event],
     bank: &Bank<'_>,
     meta: &[VRegMeta],
@@ -492,7 +520,7 @@ fn cap_pressure(
 }
 
 fn interference<const PLANT_SKIP_CONFLICT_EDGE: bool>(
-    heads: &[usize], events: &[Event], loc: &[AllocLoc], out: &mut Vec<Edge<()>>, planted_any: &mut bool,
+    heads: &[u32], events: &[Event], loc: &[AllocLoc], out: &mut Vec<Edge<()>>, planted_any: &mut bool,
 ) -> Result<(), MRaError> using alloc: Alloc<'_> {
     let mut planted = None;
     sweep(heads, events, |active, v| {
@@ -686,7 +714,7 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     stats: &mut MRaStats,
     planted: &mut bool,
 ) -> Result<(), MRaError> using alloc: Alloc<'_> {
-    let eligible = |m: &VRegMeta| m.bank == kind && m.range_len != 0 && !m.is_cold_split;
+    let eligible = |m: &VRegMeta| m.bank == kind && m.range_len != 0 && !m.has(VRegMeta::COLD_SPLIT);
     if !meta.iter().any(eligible) {
         return Ok(());
     }
@@ -703,9 +731,10 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     {
         let buckets = points.checked_mul(2).and_then(|n| n.checked_add(1))
             .ok_or(MRaError::FunctionTooLarge)?;
-        let mut heads = scratch_vec(Vec::from_elem(NONE, buckets));
+        let mut heads = scratch_vec(Vec::from_elem(u32::MAX, buckets));
         let mut events = scratch_vec(Vec::new());
         for (v, &m) in meta.iter().enumerate().rev().filter(|(_, m)| eligible(m)) {
+            let vertex = list_index(v)?;
             for &(lo, hi) in meta_ranges(ranges, m) {
                 // Phase 3 stores inclusive endpoints. Convert [lo, hi] to [lo, hi + 1),
                 // including a dead definition's single half-instruction point.
@@ -715,12 +744,10 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 }
                 let start = to_idx(lo) * 2 + 1;
                 let end = (last + 1) * 2;
-                for bucket in [start, end] {
-                    let head = heads.get_mut(bucket).ok_or(MRaError::FunctionTooLarge)?;
-                    let at = events.len();
-                    events.push(Event { vertex: v, next: *head });
-                    *head = at;
-                }
+                let at = list_index(events.len())?;
+                let next_start = core::mem::replace(heads.get_mut(start).ok_or(MRaError::FunctionTooLarge)?, at);
+                let next_end = core::mem::replace(heads.get_mut(end).ok_or(MRaError::FunctionTooLarge)?, at);
+                events.push(Event { vertex, next_start, next_end });
             }
         }
         cap_pressure(&heads, &events, &bank, meta, loc, spills, &mut stats.chordal)?;
@@ -781,7 +808,7 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
         return color(&vertices, &graph, &copies, &bank, meta, loc, spills, stats);
     }
     let mut order = scratch_vec(Vec::with_capacity(vertices.len()));
-    lex_bfs(&graph, &vertices, &mut order, &mut pos);
+    lex_bfs(&graph, &vertices, &mut order, &mut pos)?;
     if order.len() != vertices.len() {
         return Err(MRaError::FunctionTooLarge);
     }
@@ -851,7 +878,7 @@ mod tests {
                 vertices.push(v);
             }
             let mut order = scratch_vec(Vec::with_capacity(n));
-            lex_bfs(&graph, &vertices, &mut order, &mut pos);
+            lex_bfs(&graph, &vertices, &mut order, &mut pos).expect("small graph");
             assert_eq!(order.len(), n);
             assert_eq!(verify_peo_chordal(&graph, &order, &pos), want);
             if let Some(width) = want {
@@ -868,6 +895,33 @@ mod tests {
                 assert_eq!(to_idx(used.count_ones()), width);
             }
         }
+    }
+
+    #[test]
+    fn sweep_uses_independent_start_and_end_chains() {
+        // [0, 0], [0, 1], [1, 1], [2, 2]. Ends precede starts at each point.
+        let nil = u32::MAX;
+        let heads = [nil, 0, 0, 2, 1, 3, 3];
+        let events = [
+            super::Event { vertex: 0, next_start: 1, next_end: nil },
+            super::Event { vertex: 1, next_start: nil, next_end: 2 },
+            super::Event { vertex: 2, next_start: nil, next_end: nil },
+            super::Event { vertex: 3, next_start: nil, next_end: nil },
+        ];
+        let mut seen = 0;
+        super::sweep(&heads, &events, |active, v| {
+            assert_eq!(v, seen);
+            if v == 2 {
+                assert_eq!(active.vertices(), &[1]);
+            } else if v == 3 {
+                assert!(active.vertices().is_empty());
+            }
+            seen += 1;
+            active.insert(v)
+        }).expect("four short ranges");
+        assert_eq!(seen, 4);
+        assert_eq!(super::list_index(to_idx(nil - 1)), Ok(nil - 1));
+        assert_eq!(super::list_index(to_idx(nil)), Err(super::MRaError::FunctionTooLarge));
     }
 
     #[test]

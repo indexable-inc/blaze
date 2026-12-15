@@ -522,33 +522,51 @@ struct RangeNode {
     next: u32,
 }
 
+const _: () = assert!(core::mem::size_of::<RangeNode>() == 12);
+
 #[derive(Clone, Copy)]
 pub(super) struct VRegMeta {
-    pub(super) bank: RegBank,
-    class: VRegClass,
-    def_count: u32,
-    use_count: u32,
+    weight: u64,
+    pub(super) forbidden_phys: RegSet,
+    pub(super) fixed_hint_weight: u64,
+    pub(super) fixed_hint2_weight: u64,
     pub(super) def_inst: u32,
     def_lin: u32,
     def_block: u32,
-    weight: u64,
-    live_len: u64,
-    pub(super) used_in_hot: bool,
-    pub(super) def_in_hot: bool,
-    used_in_non_cold: bool,
-    pub(super) is_remat: bool,
-    pub(super) is_cold_split: bool,
     pub(super) last_end: u32,
     range_start_idx: u32,
     pub(super) range_len: u32,
-    pub(super) forbidden_phys: RegSet,
+    pub(super) bank: RegBank,
+    class: VRegClass,
+    // Saturating counts distinguish zero, one and multiple occurrences only.
+    def_count: u8,
+    use_count: u8,
+    // Only the capped length penalty enters spill density.
+    length_penalty: u8,
+    flags: u8,
     pub(super) fixed_hint_reg: u8,
-    pub(super) fixed_hint_weight: u64,
     pub(super) fixed_hint2_reg: u8,
-    pub(super) fixed_hint2_weight: u64,
 }
 
+#[cfg(not(mblaze))]
+const _: () = {
+    assert!(core::mem::size_of::<AllocLoc>() == 8);
+    assert!(core::mem::size_of::<VRegMeta>() == 64);
+    assert!(core::mem::size_of::<VRegRaRow>() == 88);
+};
+
 impl VRegMeta {
+    pub(super) const USED_IN_HOT: u8 = 1 << 0;
+    pub(super) const DEF_IN_HOT: u8 = 1 << 1;
+    const USED_IN_NON_COLD: u8 = 1 << 2;
+    pub(super) const REMAT: u8 = 1 << 3;
+    pub(super) const COLD_SPLIT: u8 = 1 << 4;
+
+    #[inline]
+    pub(super) fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
     fn new(class: VRegClass) -> Self {
         let bank = if class.is_fp_or_vec() { RegBank::Fp } else { RegBank::Gpr };
         Self {
@@ -560,12 +578,8 @@ impl VRegMeta {
             def_lin: NONE_U32,
             def_block: NONE_U32,
             weight: 0,
-            live_len: 1,
-            used_in_hot: false,
-            def_in_hot: false,
-            used_in_non_cold: false,
-            is_remat: false,
-            is_cold_split: false,
+            length_penalty: 0,
+            flags: 0,
             last_end: 0,
             range_start_idx: 0,
             range_len: 0,
@@ -664,7 +678,7 @@ impl VRegMeta {
     /// short high-density inner-loop temporaries.
     #[inline]
     pub(super) fn spill_density(self) -> u64 {
-        let denom = (self.live_len / 8).min(48).saturating_add(16);
+        let denom = u64::from(self.length_penalty) + 16;
         let numer = self.weight.saturating_mul(1024);
         (numer / denom).max(1)
     }
@@ -1955,6 +1969,7 @@ impl<'a> RewriteOut<'a> {
     #[inline]
     fn push(&mut self, op: MOp, flags: MInstFlags, vdef: u32, vuse: u32, note: u32) -> usize {
         let idx = self.ops.len();
+        assert!(idx < to_idx(NONE_U32), "MFunc instruction IDs exhausted during register allocation");
         self.writes.record(&op);
         self.ops.push(op);
         self.flags.push(flags);
@@ -1975,7 +1990,9 @@ impl<'a> RewriteOut<'a> {
                 break;
             };
             let next_head = slice_at(&self.note_idx, new_idx, NO_NOTE);
-            let new_note_idx = u32_of(self.notes.len()).unwrap_or(NO_NOTE);
+            let new_note_idx = u32_of(self.notes.len())
+                .filter(|&idx| idx != NO_NOTE)
+                .expect("MFunc note IDs exhausted during rematerialization");
             self.notes.push(MNote { kind: note.kind, next: next_head });
             slice_set(&mut self.note_idx, new_idx, new_note_idx);
             cur = note.next;
@@ -2252,8 +2269,8 @@ fn parallel_copy_pairs(
     len: u16,
     inst: MInst,
 ) -> Result<&[(MReg, MReg)], MRaError> {
-    let start = to_idx(start);
-    pairs.get(start..start.saturating_add(usize::from(len)))
+    let end = start.checked_add(u32::from(len)).ok_or(MRaError::InvalidParallelCopy { inst })?;
+    pairs.get(to_idx(start)..to_idx(end))
         .ok_or(MRaError::InvalidParallelCopy { inst })
 }
 
@@ -3037,6 +3054,8 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
 
     let n_blocks = func.block_insts.len();
     let n_vregs = func.vreg_class.len();
+    // Reserve NONE_U32 for list ends before allocating the per-vreg columns.
+    u32_of(n_vregs).ok_or(MRaError::FunctionTooLarge)?;
 
     let call_clobbers_bound = BoundCallClobbers::bind(func, opts.call_clobbers, alloc)?;
 
@@ -3445,7 +3464,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                         meta.def_block = blk.0;
                         meta.weight = meta.weight.saturating_add(eff_w);
                         if raw_w >= HOT_BLOCK_WEIGHT_MIN {
-                            meta.def_in_hot = true;
+                            meta.flags |= VRegMeta::DEF_IN_HOT;
                         }
                     }
                 }
@@ -3462,10 +3481,10 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                         meta.use_count = meta.use_count.saturating_add(1);
                         meta.weight = meta.weight.saturating_add(eff_w);
                         if raw_w >= HOT_BLOCK_WEIGHT_MIN {
-                            meta.used_in_hot = true;
+                            meta.flags |= VRegMeta::USED_IN_HOT;
                         }
                         if raw_w > COLD_EXIT_WEIGHT_MAX {
-                            meta.used_in_non_cold = true;
+                            meta.flags |= VRegMeta::USED_IN_NON_COLD;
                         }
                     }
                 }
@@ -3542,8 +3561,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let call_tree = call_mask_tree(&call_sites, alloc);
 
     // Compact `vreg_range_heads` merged with pass-through `live_out` spans into contiguous CSR
-    // `vreg_ranges`, and populate `last_end`/`live_len`/`forbidden_phys`, `is_remat`,
-    // and `is_cold_split`.
+    // `vreg_ranges`, and populate endpoints, spill penalties, interference and allocation flags.
     let mut vreg_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(
         vreg_range_nodes.len().saturating_add(sparse_liveness.pass_through_ranges.len()),
         alloc,
@@ -3628,7 +3646,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             live_len = live_len.saturating_add(u64::from(re.saturating_sub(rs)).saturating_add(1));
         }
         meta.last_end = last_e;
-        meta.live_len = live_len.max(1);
+        meta.length_penalty = u8::try_from((live_len / 8).min(48)).expect("spill penalty capped at 48");
 
         // 1. Exact physical-register interference (only check touched regs in `v`'s bank).
         let mut forbid = RegSet::EMPTY;
@@ -3679,11 +3697,11 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     v,
                     meta.def_lin,
                     last_e,
-                    meta.used_in_hot,
+                    meta.has(VRegMeta::USED_IN_HOT),
                     &sp_mod_lins,
                 )
             {
-                meta.is_remat = true;
+                meta.flags |= VRegMeta::REMAT;
             }
         }
     }
@@ -3700,8 +3718,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             if meta.range_len == 0
                 || meta.def_count != 1
                 || meta.use_count == 0
-                || meta.used_in_hot
-                || meta.used_in_non_cold
+                || meta.has(VRegMeta::USED_IN_HOT | VRegMeta::USED_IN_NON_COLD)
                 || meta.def_block == NONE_U32
             {
                 continue;
@@ -3717,7 +3734,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             let crosses_hot_block =
                 slice_at(&sparse_liveness.vreg_crosses_hot, to_idx(g_u32), false);
             if crosses_hot_block {
-                meta.is_cold_split = true;
+                meta.flags |= VRegMeta::COLD_SPLIT;
                 stats.vregs_cold_split = stats.vregs_cold_split.saturating_add(1);
                 if let Some(slot) = alloc_loc.get_mut(vi) {
                     super::mra_chordal::spill(*meta, slot, &mut spills)?;

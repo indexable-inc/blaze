@@ -97,6 +97,37 @@ const OSR_MAX_LIVE: usize = 128;
 /// Sentinel `u32` meaning "none / unset".
 const NONE_U32: u32 = u32::MAX;
 
+// Wide and floating constants already live in the LIR data/extra columns.
+// Decode them only when a consumer actually needs their bits.
+#[inline]
+pub(super) fn extract_const_i128(view: &View<'_>, inst: usize) -> Option<(u64, u64)> {
+    if ty_at(view, inst) != Ty::I128 {
+        return None;
+    }
+    let op = view.op(inst);
+    if op == Op::Iconst {
+        let signed = view.operands(inst).imm().cast_signed();
+        Some((i64::from(signed).cast_unsigned(), if signed < 0 { u64::MAX } else { 0 }))
+    } else if op == Op::IconstWide {
+        let words = view.operands(inst).constant();
+        Some((iconst_word_pair(words, 0), iconst_word_pair(words, 2)))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn view_fconst_bits(view: &View<'_>, inst: usize) -> Option<u64> {
+    let op = view.op(inst);
+    if op == Op::Fconst {
+        Some(u64::from(view.operands(inst).imm()))
+    } else if op == Op::FconstWide {
+        Some(iconst_word_pair(view.operands(inst).constant(), 0))
+    } else {
+        None
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Zero-`as` numeric helpers
 // -----------------------------------------------------------------------------
@@ -3916,18 +3947,19 @@ blaze_own::soa! {
 
 blaze_own::soa! {
     unmanaged
-    /// Per-LIR-instruction lowering values, wide constants, pairs, and metadata.
+    /// The result type distinguishes i128 halves from overflow/cmpxchg value and flag.
+    /// Only calls use a return offset and only Unreachable uses a trap ordinal.
     #[derive(Clone, Copy)]
     struct InstLowerRow, InstLowerSoa, InstLowerRef {
-        const_i128: Option<(u64, u64)> => const_i128s / const_i128s_mut,
-        const_fp_bits: Option<u64> => const_fp_bits / const_fp_bits_mut,
         val_vreg: u32 => val_vregs / val_vregs_mut,
-        i128_pair: (u32, u32) => i128_pairs / i128_pairs_mut,
-        ovf_pair: (u32, u32) => ovf_pairs / ovf_pairs_mut,
-        call_ret_off: u32 => call_ret_offs / call_ret_offs_mut,
-        unreach_ord: u32 => unreach_ords / unreach_ords_mut,
+        result_pair: (u32, u32) => result_pairs / result_pairs_mut,
+        site_index: u32 => site_indices / site_indices_mut,
     }
 }
+
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<SelPattern>() == 16);
+const _: () = assert!(core::mem::size_of::<InstLowerRow>() == 16);
 
 blaze_own::soa! {
     unmanaged
@@ -7110,9 +7142,9 @@ struct Selector<'a, 'v, 's, 'id> {
     block_sel: &'s mut BlockSelSoa<'id>,
     /// Per LIR instruction: owning block, <=64-bit const, use count, packed flags, and pattern.
     inst_sel: &'s mut InstSelSoa<'id>,
-    /// Per LIR instruction: wide/fp consts, assigned SSA `VReg`s/pairs, call ret offsets, unreach ord.
+    /// Per LIR instruction: assigned SSA registers and call/trap metadata.
     inst_lower: &'s mut InstLowerSoa<'id>,
-    /// Flat SSA `VReg` ids for multi-return call/invoke results (indexed by `call_ret_off[inst] + field`).
+    /// Flat SSA `VReg` ids for multi-return call/invoke results (indexed by `site_index[inst] + field`).
     call_ret_vregs: Vec<u32, Alloc<'a>>,
     /// Per LIR stack slot: byte offset from `SP` (final before `mra`).
     slot_off: Vec<u32, Alloc<'a>>,
@@ -7292,7 +7324,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let wide = int_bits(ty) == 64;
             return MReg::V(self.materialize_int_const(c, wide));
         }
-        if let Some(bits) = self.inst_lower.const_fp_bits().get(idx).copied().flatten() {
+        if let Some(bits) = view_fconst_bits(self.view, idx) {
             return MReg::V(self.materialize_fp_const(bits, ty == Ty::F64));
         }
         if self.view.op(idx) == Op::Uninit {
@@ -7470,7 +7502,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// `Op::Project` and `lower_overflow` always share the exact same SSA `VReg`s regardless of
     /// Ext-TSP `layout.order`.
     fn get_or_alloc_ovf_pair(&mut self, ovf_inst: usize) -> (u32, u32) {
-        if let Some(&(v0, v1)) = self.inst_lower.ovf_pairs().get(ovf_inst)
+        if let Some(&(v0, v1)) = self.inst_lower.result_pairs().get(ovf_inst)
             && v0 != NONE_U32
             && v1 != NONE_U32
         {
@@ -7501,7 +7533,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let val_cls = vreg_class_for_ty(op_ty).unwrap_or(VRegClass::Gpr64);
         let val_v = self.mfunc.alloc_vreg(val_cls);
         let flag_v = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-        if let Some(slot) = self.inst_lower.ovf_pairs_mut().get_mut(ovf_inst) {
+        if let Some(slot) = self.inst_lower.result_pairs_mut().get_mut(ovf_inst) {
             *slot = (val_v.0, flag_v.0);
         }
         (val_v.0, flag_v.0)
@@ -7523,17 +7555,19 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         if members.len() < 2 || field >= members.len() {
             return None;
         }
-        let existing = self.inst_lower.call_ret_offs().get(call_inst).copied().unwrap_or(NONE_U32);
+        let existing = self.inst_lower.site_indices().get(call_inst).copied().unwrap_or(NONE_U32);
         let base = if existing != NONE_U32 {
             existing
         } else {
+            // Reserve NONE_U32 and reject the whole range before allocating any registers.
             let start = u32_of(self.call_ret_vregs.len())?;
+            start.checked_add(u32_of(members.len())?)?;
             for &m_raw in members {
                 let cls = vreg_class_for_ty(Ty(m_raw)).unwrap_or(VRegClass::Gpr64);
                 let v = self.mfunc.alloc_vreg(cls);
                 self.call_ret_vregs.push(v.0);
             }
-            if let Some(slot) = self.inst_lower.call_ret_offs_mut().get_mut(call_inst) {
+            if let Some(slot) = self.inst_lower.site_indices_mut().get_mut(call_inst) {
                 *slot = start;
             }
             start
@@ -7881,12 +7915,12 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
     /// Allocates a `(lo, hi)` `Gpr64` SSA `VReg` pair for `Ty::I128` instruction `inst`.
     fn alloc_i128_pair(&mut self, inst: usize) -> (VReg, VReg) {
-        let cur = at(self.inst_lower.i128_pairs(), inst, (NONE_U32, NONE_U32));
+        let cur = at(self.inst_lower.result_pairs(), inst, (NONE_U32, NONE_U32));
         if cur.0 != NONE_U32 {
             return (VReg(cur.0), VReg(cur.1));
         }
         let (lo, hi) = alloc_word_pair(&mut self.mfunc);
-        set(self.inst_lower.i128_pairs_mut(), inst, (lo.0, hi.0));
+        set(self.inst_lower.result_pairs_mut(), inst, (lo.0, hi.0));
         (lo, hi)
     }
 
@@ -7894,13 +7928,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// been forward-preallocated by a non-RPO block and both halves are `Gpr64` `VReg`s, or
     /// emitting 64-bit `Mov`s into `alloc_i128_pair(inst)` otherwise.
     fn bind_i128_pair(&mut self, inst: usize, lo: MReg, hi: MReg) {
-        let existing = at(self.inst_lower.i128_pairs(), inst, (NONE_U32, NONE_U32));
+        let existing = at(self.inst_lower.result_pairs(), inst, (NONE_U32, NONE_U32));
         if existing.0 == NONE_U32
             && let (MReg::V(lv), MReg::V(hv)) = (lo, hi)
             && self.mfunc.vreg_class.get(to_idx(lv.0)).copied() == Some(VRegClass::Gpr64)
             && self.mfunc.vreg_class.get(to_idx(hv.0)).copied() == Some(VRegClass::Gpr64)
         {
-            set(self.inst_lower.i128_pairs_mut(), inst, (lv.0, hv.0));
+            set(self.inst_lower.result_pairs_mut(), inst, (lv.0, hv.0));
             return;
         }
         let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
@@ -7922,7 +7956,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// pre-allocating `i128_pair[idx]` when Ext-TSP lowers a dominated block before its dominator.
     fn get_i128_pair(&mut self, val: Value, allow_xzr: bool) -> (MReg, MReg) {
         let idx = val.index();
-        if let Some((lo_c, hi_c)) = self.inst_lower.const_i128s().get(idx).copied().flatten() {
+        if let Some((lo_c, hi_c)) = extract_const_i128(self.view, idx) {
             let lo = if allow_xzr && lo_c == 0 {
                 MReg::XZR
             } else {
@@ -7957,7 +7991,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let ar = self.get_i128_pair(a, true);
         let b = b_opt.unwrap_or(a);
         let const_k = if self.view.ty(b) == Ty::I128 {
-            self.inst_lower.const_i128s().get(b.index()).copied().flatten().map(|(lo, _)| lo & 127)
+            extract_const_i128(self.view, b.index()).map(|(lo, _)| lo & 127)
         } else {
             self.inst_sel.const_u64s().get(b.index()).copied().flatten().map(|v| v & 127)
         };
@@ -8120,7 +8154,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 continue;
             }
             if ty_at(self.view, param_inst) == Ty::I128 {
-                let (dst_lo, dst_hi) = at(self.inst_lower.i128_pairs(), param_inst, (NONE_U32, NONE_U32));
+                let (dst_lo, dst_hi) = at(self.inst_lower.result_pairs(), param_inst, (NONE_U32, NONE_U32));
                 if dst_lo == NONE_U32 {
                     continue;
                 }
@@ -9294,7 +9328,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         true,
                     ),
                     SplatKind::Float { .. } => (
-                        self.inst_lower.const_fp_bits().get(a.index()).copied().flatten() == Some(0),
+                        view_fconst_bits(self.view, a.index()) == Some(0),
                         false,
                     ),
                     SplatKind::Identity128 => {
@@ -9719,7 +9753,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             Op::Unreachable => {
                 let imm = u16_of(BRK_UNREACHABLE).unwrap_or(0xff02);
                 let trap_idx = u32_of(self.trap_kinds.len()).unwrap_or(u32::MAX);
-                let ord = self.inst_lower.unreach_ords().get(inst).copied().filter(|&o| o != NONE_U32);
+                let ord = self.inst_lower.site_indices().get(inst).copied().filter(|&o| o != NONE_U32);
                 let mut held = Held::Unknown;
                 if ord.is_some()
                     && let Some(&blk_idx) = self.inst_sel.inst_blocks().get(inst)
@@ -12248,13 +12282,9 @@ fn select_mfunc_ssa<'a>(
         InstLowerSoa::from_elem_in(
             &balloc,
             InstLowerRow {
-                const_i128: None,
-                const_fp_bits: None,
                 val_vreg: NONE_U32,
-                i128_pair: (NONE_U32, NONE_U32),
-                ovf_pair: (NONE_U32, NONE_U32),
-                call_ret_off: NONE_U32,
-                unreach_ord: NONE_U32,
+                result_pair: (NONE_U32, NONE_U32),
+                site_index: NONE_U32,
             },
             n_insts,
         ),
@@ -12262,7 +12292,7 @@ fn select_mfunc_ssa<'a>(
     );
     {
         let (inst_block, const_u64, _, flags, _pattern) = inst_sel.columns_mut();
-        let (const_i128, const_fp_bits, _, _, _, _, unreach_ord) = inst_lower.columns_mut();
+        let unreach_ord = inst_lower.site_indices_mut();
         for b in 0..n_blocks {
             let b_u32 = u32_of(b).unwrap_or(0);
             for inst in view.block(Block(b_u32)) {
@@ -12273,39 +12303,25 @@ fn select_mfunc_ssa<'a>(
         for inst in 0..n_insts {
             let op = view.op(inst);
             let ty = ty_at(view, inst);
-            let mut o = view.operands(inst);
             if op == Op::Unreachable {
-                set(unreach_ord, inst, next_unreach);
-                next_unreach = next_unreach.saturating_add(1);
+                let ord = next_unreach;
+                next_unreach = ord.checked_add(1).ok_or_else(|| refuse(Some(inst), "too many trap ordinals"))?;
+                set(unreach_ord, inst, ord);
                 continue;
             }
             if op == Op::Iconst {
-                let raw = o.imm();
-                if ty == Ty::I128 {
-                    let signed = raw.cast_signed();
-                    let lo = i64::from(signed).cast_unsigned();
-                    let hi = if signed < 0 { u64::MAX } else { 0 };
-                    set(const_i128, inst, Some((lo, hi)));
-                } else {
+                if ty != Ty::I128 {
+                    let raw = view.operands(inst).imm();
                     set(const_u64, inst, Some(scalar_iconst_bits(raw, int_bits(ty))));
                 }
             } else if op == Op::IconstWide {
-                let words = o.constant();
-                let lo = iconst_word_pair(words, 0);
-                if ty == Ty::I128 {
-                    set(const_i128, inst, Some((lo, iconst_word_pair(words, 2))));
-                } else {
-                    set(const_u64, inst, Some(lo));
+                if ty != Ty::I128 {
+                    let words = view.operands(inst).constant();
+                    set(const_u64, inst, Some(iconst_word_pair(words, 0)));
                 }
             } else if op == Op::Null {
                 set(const_u64, inst, Some(0));
-            } else if op == Op::Fconst {
-                set(const_fp_bits, inst, Some(u64::from(o.imm())));
-            } else if op == Op::FconstWide {
-                let words = o.constant();
-                let bits = u64::from(words[0]) | (u64::from(words[1]) << 32);
-                set(const_fp_bits, inst, Some(bits));
-            } else if op != Op::Uninit {
+            } else if !matches!(op, Op::Fconst | Op::FconstWide | Op::Uninit) {
                 continue;
             }
             set_flag(flags, inst, SelInstFlags::SKIP);
@@ -12385,12 +12401,10 @@ fn select_mfunc_ssa<'a>(
     // OSR-live instruction (or leave its transitive children skipped).
     if !osr_headers.is_empty() {
         let (_, const_u64, use_count, _, _) = inst_sel.columns_mut();
-        let const_fp = inst_lower.const_fp_bits();
         for inst in 0..n_insts {
             if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
                 && at(const_u64, inst, None).is_none()
-                && at(const_fp, inst, None).is_none()
-                && view.op(inst) != Op::Uninit
+                && !matches!(view.op(inst), Op::Fconst | Op::FconstWide | Op::Uninit)
             {
                 sat_inc_u32(use_count, inst, 1);
             }
@@ -12665,7 +12679,7 @@ fn select_mfunc_ssa<'a>(
                     continue;
                 }
                 if ty == Ty::I128 {
-                    let (lo_id, hi_id) = at(sel.inst_lower.i128_pairs(), p_inst, (NONE_U32, NONE_U32));
+                    let (lo_id, hi_id) = at(sel.inst_lower.result_pairs(), p_inst, (NONE_U32, NONE_U32));
                     let dst_lo = VReg(lo_id);
                     let dst_hi = VReg(hi_id);
                     match loc {
@@ -12818,27 +12832,22 @@ fn select_mfunc_ssa<'a>(
         sel.cur_blk = sp.split_blk;
         sel.live_cmp = None;
         let os = to_idx(sp.osr_store_start);
-        let oe = os.saturating_add(usize::from(sp.osr_store_len)).min(sel.deferred_osr_stores.len());
+        let oe = os.checked_add(usize::from(sp.osr_store_len))
+            .filter(|&end| end <= sel.deferred_osr_stores.len())
+            .ok_or_else(|| refuse(None, "invalid deferred OSR store range"))?;
         for k in os..oe {
-            if let Some(&st) = sel.deferred_osr_stores.get(k) {
-                sel.emit_store_osr_cell(st.cell_off, st.src, st.ty);
-            }
+            let st = sel.deferred_osr_stores[k];
+            sel.emit_store_osr_cell(st.cell_off, st.src, st.ty);
         }
-        let ps = to_idx(sp.copy_start);
-        let pe = ps.saturating_add(usize::from(sp.copy_len)).min(sel.deferred_pairs.len());
-        if ps < pe {
-            let start = u32_of(sel.mfunc.copy_pairs.len()).unwrap_or(u32::MAX);
-            // `ParallelCopy`'s length is a u16: more pairs on one edge are refused, never cut.
-            let len = u16::try_from(pe - ps).map_err(|_| TierError::TooLarge {
-                tier: TIER,
-                what: "misel: one edge's parallel copy (past 65535 pairs)",
-            })?;
-            for k in ps..ps + usize::from(len) {
-                if let Some(&pair) = sel.deferred_pairs.get(k) {
-                    sel.mfunc.copy_pairs.push(pair);
-                }
-            }
-            sel.mfunc.push_inst(MOp::ParallelCopy { start, len }, MInstFlags::NONE);
+        if sp.copy_len != 0 {
+            let ps = to_idx(sp.copy_start);
+            let pairs = ps.checked_add(usize::from(sp.copy_len))
+                .and_then(|end| sel.deferred_pairs.get(ps..end))
+                .ok_or_else(|| refuse(None, "invalid deferred parallel copy range"))?;
+            u32_of(sel.mfunc.copy_pairs.len())
+                .and_then(|start| start.checked_add(u32::from(sp.copy_len)))
+                .ok_or(TierError::TooLarge { tier: TIER, what: "misel: parallel copy table exceeds u32" })?;
+            sel.mfunc.push_parallel_copy(pairs, MInstFlags::NONE);
         }
         if sp.emit_osr_poll {
             sel.emit_osr_poll()?;

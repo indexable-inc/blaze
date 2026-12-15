@@ -1260,7 +1260,10 @@ impl<'a> LirTablesView<'a> {
 }
 
 /// The hot bytes per instruction: an op, flags, a type and one word. bottom.md section 13's budget.
-const _: () = assert!(size_of::<u8>() + size_of::<u8>() + size_of::<u16>() + size_of::<u32>() == 8);
+const _: () = assert!(size_of::<crate::Op>() == 1);
+const _: () = assert!(size_of::<Value>() == 4);
+const _: () = assert!(size_of::<Block>() == 4);
+const _: () = assert!(size_of::<crate::Op>() + size_of::<crate::Flags>() + size_of::<Ty>() + size_of::<u32>() == 8);
 const _: () = assert!(size_of::<SigRec>() == 12);
 const _: () = assert!(size_of::<ParamRec>() == 8);
 const _: () = assert!(size_of::<MemAttrsRec>() == 8);

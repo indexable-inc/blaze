@@ -535,8 +535,8 @@ struct SlotMemFixup {
 struct DeferredSplit {
     split_blk: MBlock,
     target: MBlock,
-    pairs_start: u32,
-    pairs_len: u32,
+    // Splits are emitted in queue order. The previous end is this split's start.
+    pairs_end: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -1115,17 +1115,22 @@ impl<'a> DirectFastIselSink<'a> {
                 out_pairs.push((MReg::V(lo), src));
             }
         }
+        // An i128 edge argument takes two pairs in a single parallel copy.
+        if u16::try_from(out_pairs.len()).is_err() {
+            self.fail(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer,
+                what: "direct isel edge copy exceeds u16 pairs",
+            }));
+            return false;
+        }
         true
     }
 
     fn queue_edge_split(&mut self, target: MBlock, pairs: &[(MReg, MReg)]) -> MBlock {
         let split_blk = self.mfunc.new_block(false);
-        let pairs_start = u32_of(self.deferred_split_pairs.len()).unwrap_or(u32::MAX);
-        for &p in pairs {
-            self.deferred_split_pairs.push(p);
-        }
-        let pairs_len = u32_of(pairs.len()).unwrap_or(0);
-        self.deferred_splits.push(DeferredSplit { split_blk, target, pairs_start, pairs_len });
+        self.deferred_split_pairs.extend_from_slice(pairs);
+        let pairs_end = self.deferred_split_pairs.len();
+        self.deferred_splits.push(DeferredSplit { split_blk, target, pairs_end });
         split_blk
     }
 
@@ -1924,17 +1929,20 @@ impl<'a> DirectFastIselSink<'a> {
         (i64::from(self.max_outgoing_args) + i64::from(self.slot_rel_offs[slot.index()])).wrapping_add(disp)
     }
 
-    fn emit_deferred_blocks(&mut self) {
+    fn emit_deferred_blocks(&mut self) -> Result<(), DirectIselError> {
+        self.mfunc.copy_pairs.len().checked_add(self.deferred_split_pairs.len())
+            .and_then(u32_of)
+            .ok_or(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer,
+                what: "direct isel parallel copy table exceeds u32",
+            }))?;
+        let mut start = 0;
         for i in 0..self.deferred_splits.len() {
             let split = self.deferred_splits[i];
             self.mfunc.begin_block(split.split_blk);
-            let s = to_idx(split.pairs_start);
-            let e = s + to_idx(split.pairs_len);
-            if let Some(pairs) = self.deferred_split_pairs.get(s..e)
-                && !pairs.is_empty()
-            {
-                self.mfunc.push_parallel_copy(pairs, MInstFlags::NONE);
-            }
+            let pairs = &self.deferred_split_pairs[start..split.pairs_end];
+            self.mfunc.push_parallel_copy(pairs, MInstFlags::NONE);
+            start = split.pairs_end;
             self.mfunc.push_inst(MOp::B { target: split.target }, MInstFlags::TERMINATOR);
             self.mfunc.end_block(split.split_blk);
         }
@@ -1956,6 +1964,7 @@ impl<'a> DirectFastIselSink<'a> {
             );
             self.mfunc.end_block(blk);
         }
+        Ok(())
     }
 
     /// Prunes unreachable blocks from `mfunc.block_order` (e.g. orphaned dead blocks) before RA.
@@ -4157,7 +4166,7 @@ impl<'a> DirectFastIselSink<'a> {
 
         // 1. Finalize blocks, color disjoint/dead local stack slots, and resolve deferred address
         //    recipes with both the colored slot layout and the outgoing argument area known.
-        self.emit_deferred_blocks();
+        self.emit_deferred_blocks()?;
         self.prune_unreachable_mblocks();
         self.pack_slots_colored()?;
         let slot_fixups_patched = self.resolve_deferred_defs();

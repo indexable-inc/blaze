@@ -959,18 +959,20 @@ fn flags_consumers_satisfy(
 #[derive(Clone, Copy)]
 struct GlobalImmEntry {
     imm: u64,
-    wide: bool,
-    cost: u32,
     count: u32,
+    wide: bool,
+    cost: u8,
     in_loop: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<GlobalImmEntry>() == 16);
 
 impl GlobalImmEntry {
     const EMPTY: Self = Self { imm: 0, wide: false, cost: 0, count: 0, in_loop: false };
 
     fn score(self) -> u32 {
         if self.count >= 2 || (self.in_loop && self.cost >= 3) {
-            self.count.saturating_mul(self.cost)
+            self.count.saturating_mul(u32::from(self.cost))
         } else {
             0
         }
@@ -1074,7 +1076,8 @@ fn cse_global_multi_inst_mov_imm<'a>(
             let Some((_, imm, wide)) = global_imm_candidate(func, i, &def_counts, &use_counts) else {
                 continue;
             };
-            let cost = mov_imm_inst_cost(imm, wide);
+            // One logical immediate or at most four 16-bit move-wide chunks.
+            let cost = u8::try_from(mov_imm_inst_cost(imm, wide)).expect("AArch64 MovImm cost exceeds u8");
             if cost < 2 {
                 continue;
             }
@@ -1114,7 +1117,8 @@ fn cse_global_multi_inst_mov_imm<'a>(
         set(&mut table, chosen, GlobalImmEntry::EMPTY);
         n_selected += 1;
     }
-    if n_selected == 0 || u32_of(func.ops.len().saturating_add(n_selected)).is_none() {
+    // Each hoist consumes both an instruction ID and a new virtual register.
+    if n_selected == 0 || func.ops.len().max(func.vreg_class.len()) > to_idx(u32::MAX) - n_selected {
         return;
     }
 
@@ -1186,11 +1190,7 @@ fn cse_global_multi_inst_mov_imm<'a>(
     // across all five lockstep SoA columns and update every block range in `func.block_insts`.
     let old_len = func.ops.len();
     for _ in 0..n_selected {
-        func.ops.push(MOp::Nop);
-        func.flags.push(MInstFlags::NONE);
-        func.vflag_def.push(NO_VFLAG);
-        func.vflag_use.push(NO_VFLAG);
-        func.note_idx.push(NO_NOTE);
+        func.push_inst(MOp::Nop, MInstFlags::NONE);
     }
     for idx in (insert_pos..old_len).rev() {
         copy_inst_slot(func, idx + n_selected, idx);
@@ -4372,24 +4372,26 @@ struct TailMergeCand {
     blk: MBlock,
     ord_pos: u32,
     target: MBlock,
-    prefix: [MOp; MAX_TAIL_MERGE_OPS],
     prefix_len: u8,
     is_ft_to_target: bool,
     has_ft_pred: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<TailMergeCand>() == 16);
+
 #[inline]
-fn tail_merge_prefix_eq(a: &TailMergeCand, b: &TailMergeCand) -> bool {
+fn tail_merge_prefix_eq(func: &MFunc<'_>, a: &TailMergeCand, b: &TailMergeCand) -> bool {
     if a.prefix_len != b.prefix_len || a.target != b.target {
         return false;
     }
-    let len = usize::from(a.prefix_len).min(MAX_TAIL_MERGE_OPS);
-    for k in 0..len {
-        if at(&a.prefix, k, MOp::Nop) != at(&b.prefix, k, MOp::Nop) {
-            return false;
-        }
-    }
-    true
+    // Candidate blocks stay immutable until all redirects have been chosen.
+    // Skip holes before truncating so an explicit final B matches fallthrough.
+    let len = usize::from(a.prefix_len);
+    let prefix = |blk| {
+        let (start, end) = block_range(func, blk);
+        func.ops[start..end].iter().filter(|op| !matches!(op, MOp::Nop)).take(len)
+    };
+    prefix(a.blk).eq(prefix(b.blk))
 }
 
 #[inline]
@@ -4447,7 +4449,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
         let has_ft_pred = !block_ends_with_uncond_term(func, prev_blk);
         let (start, end) = block_range(func, blk);
 
-        let mut ops = [MOp::Nop; MAX_TAIL_MERGE_OPS];
+        let mut last_op = MOp::Nop;
         let mut count: usize = 0;
         let mut ends_in_control = false;
         let mut eligible = true;
@@ -4473,16 +4475,14 @@ fn mopt_branch_tail_merge_post_ra<'a>(
                 break;
             }
             ends_in_control = is_control_or_call(&op);
-            set(&mut ops, count, op);
+            last_op = op;
             count += 1;
         }
         if !eligible || count == 0 {
             continue;
         }
 
-        let last_op = at(&ops, count - 1, MOp::Nop);
         let (target, prefix_len, is_ft_to_target) = if let MOp::B { target } = last_op {
-            set(&mut ops, count - 1, MOp::Nop);
             (target, count - 1, false)
         } else if !ends_in_control && count <= MAX_TAIL_MERGE_PREFIX_OPS {
             let next_id = at(next_in_order, to_idx(blk.0), u32::MAX);
@@ -4507,7 +4507,6 @@ fn mopt_branch_tail_merge_post_ra<'a>(
             blk,
             ord_pos: ord_pos_u,
             target,
-            prefix: ops,
             prefix_len: prefix_len_u8,
             is_ft_to_target,
             has_ft_pred,
@@ -4573,7 +4572,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
                 let Some(&cand_b) = cands.get(ci_b) else {
                     continue;
                 };
-                if tail_merge_prefix_eq(&cand_a, &cand_b) {
+                if tail_merge_prefix_eq(func, &cand_a, &cand_b) {
                     set(&mut visited, b, true);
                     set(&mut group, group_len, ci_b);
                     group_len += 1;

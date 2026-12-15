@@ -37,6 +37,7 @@ use super::enc_x64::{
 };
 use super::layout::{compute_block_layout, compute_block_layout_with_pgo, compute_fast_block_layout};
 use super::lir_helpers::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
+use super::misel::extract_const_i128;
 use super::stack_protect::{self, LINUX_X86_64_CANARY_OFFSET, StackProtectorMode};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls_x64};
 
@@ -718,29 +719,6 @@ fn extract_const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
         let lo = u64::from(at_u32(view.extra, at));
         let hi = if ty.const_words() >= 2 { u64::from(at_u32(view.extra, at + 1)) } else { 0 };
         Some((lo | (hi << 32)) & mask)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn extract_const_i128(view: &View<'_>, inst: usize) -> Option<(u64, u64)> {
-    let ty = ty_at(view.tys, inst);
-    if !is_i128_ty(ty) {
-        return None;
-    }
-    let op = view.op(inst);
-    if op == Op::Iconst {
-        let v = i128::from(at_u32(view.data, inst).cast_signed()).cast_unsigned();
-        let b = v.to_le_bytes();
-        let lo = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let hi = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-        Some((lo, hi))
-    } else if op == Op::IconstWide {
-        let at = to_idx(at_u32(view.data, inst));
-        let lo = u64::from(at_u32(view.extra, at)) | (u64::from(at_u32(view.extra, at + 1)) << 32);
-        let hi = u64::from(at_u32(view.extra, at + 2)) | (u64::from(at_u32(view.extra, at + 3)) << 32);
-        Some((lo, hi))
     } else {
         None
     }
@@ -5401,7 +5379,11 @@ fn emit_x64_i128_inst<'a>(
             ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
         }
         Op::Iconst | Op::IconstWide => {
-            let (lo, hi) = extract_const_i128(&view, inst).unwrap_or((0, 0));
+            let (lo, hi) = extract_const_i128(&view, inst).ok_or(TierError::Refused {
+                tier: TIER,
+                inst: Some(u32_of(inst)),
+                what: "invalid x86-64 i128 constant",
+            })?;
             if let X64Loc::GprPair(d_lo, d_hi) = dst_loc {
                 x64::mov_imm64(&mut code, d_lo, lo);
                 x64::mov_imm64(&mut code, d_hi, hi);
