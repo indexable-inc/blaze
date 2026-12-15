@@ -126,6 +126,7 @@ typedef enum MbTokKind {
 
 typedef struct MbToken {
     MbTokKind kind;
+    bool is_vec_list; /* Opening bracket synthesized by vec![a, b, ...]. */
     MbSpan span;
     MbStr text;
     uint64_t int_val;

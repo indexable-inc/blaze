@@ -329,13 +329,10 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
         return NULL;
     }
     out = (MbPat *)mb_arena_alloc(arena, sizeof(MbPat), 8u);
-    *out = *pat;
+    memcpy(out, pat, offsetof(MbPat, resolved_enum_idx));
     out->resolved_enum_idx = -1;
     out->resolved_variant_idx = -1;
     out->resolved_struct_idx = -1;
-    out->resolved_bind_tys = NULL;
-    out->resolved_ident_ty = NULL;
-    out->resolved_pat_ty = NULL;
 
     if (pat->inner != NULL) {
         out->inner = mb_clone_pat_subst(arena, pat->inner, s);
@@ -375,6 +372,8 @@ MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s) 
     out = (MbStmt *)mb_arena_alloc(arena, sizeof(MbStmt), 8u);
     *out = *st;
     out->resolved_ty = NULL;
+    out->resolved_drop_with = NULL;
+    out->resolved_c_name = mb_str_empty();
     if (st->pat != NULL) {
         out->pat = mb_clone_pat_subst(arena, st->pat, s);
     }
@@ -396,6 +395,17 @@ MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s) 
     return out;
 }
 
+static MbUsingParam *clone_usings(MbArena *arena, const MbUsingParam *params,
+                                  size_t count, const MbSubst *s) {
+    MbUsingParam *out = mb_arena_alloc_array(arena, count, sizeof(*out), 8u);
+    for (size_t i = 0u; i < count; ++i) {
+        out[i] = params[i];
+        out[i].resolved_c_name = mb_str_empty();
+        out[i].ty = mb_clone_type_subst(arena, params[i].ty, s);
+    }
+    return out;
+}
+
 MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     MbExpr *out;
     size_t i;
@@ -403,26 +413,18 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         return NULL;
     }
     out = (MbExpr *)mb_arena_alloc(arena, sizeof(MbExpr), 8u);
-    *out = *e;
-    out->resolved_ty = NULL;
-    out->resolved_ident_c_name = mb_str_empty();
+    /* Only copy syntax. The zeroed resolver suffix owns specialization-specific
+     * plans, including hidden arguments, closure captures and local aliases. */
+    memcpy(out, e, offsetof(MbExpr, resolved_ty));
     out->resolved_fn_idx = -1;
+    out->resolved_alt_fn_idx = -1;
     out->resolved_struct_idx = -1;
     out->resolved_enum_idx = -1;
     out->resolved_variant_idx = -1;
     out->resolved_closure_id = -1;
     out->resolved_closure_call_id = -1;
     out->resolved_try_ret_enum_idx = -1;
-    out->resolved_dyn_method = NULL;
-    out->format_children = NULL;
     out->resolved_const_item_idx = -1;
-    out->resolved_using_args = NULL;
-    out->resolved_using_arg_count = 0u;
-    out->closure_cap_names = NULL;
-    out->closure_cap_count = 0u;
-    out->for_elem_ty = NULL;
-    out->rt_method = MB_RT_NONE;
-    out->rt_extra_ty = NULL;
 
     if (s != NULL && e->kind == MB_EXPR_IDENT) {
         const MbType *rep = subst_lookup(s, e->name);
@@ -524,11 +526,13 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         out->closure_params = (MbParam *)mb_arena_alloc_array(arena, e->closure_param_count, sizeof(MbParam), 8u);
         for (i = 0u; i < e->closure_param_count; i += 1u) {
             out->closure_params[i] = e->closure_params[i];
+            out->closure_params[i].resolved_drop_with = NULL;
             if (e->closure_params[i].ty != NULL) {
                 out->closure_params[i].ty = mb_clone_type_subst(arena, e->closure_params[i].ty, s);
             }
         }
     }
+    out->closure_usings = clone_usings(arena, e->closure_usings, e->closure_using_count, s);
     if (e->closure_ret_ty != NULL) {
         out->closure_ret_ty = mb_clone_type_subst(arena, e->closure_ret_ty, s);
     }
@@ -546,6 +550,10 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
     out = (MbItem *)mb_arena_alloc(arena, sizeof(MbItem), 8u);
     *out = *it;
     out->drop_needed = false;
+    out->drop_method = NULL;
+    out->resolved_self_drop_with = NULL;
+    out->has_resolved_const_int = false;
+    out->resolved_const_cval = NULL;
     if (preserve_generics && it->generic_count > 0u) {
         out->generics = (MbGenericParam *)mb_arena_alloc_array(arena, it->generic_count, sizeof(MbGenericParam), 8u);
         out->generic_count = it->generic_count;
@@ -613,6 +621,7 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
             MbVariantDecl *dst = &out->variants[i];
             size_t k;
             *dst = *src;
+            dst->discriminant = mb_clone_expr_subst(arena, src->discriminant, s);
             if (src->tuple_count > 0u) {
                 dst->tuple_tys = (MbType **)mb_arena_alloc_array(arena, src->tuple_count, sizeof(MbType *), 8u);
                 for (k = 0u; k < src->tuple_count; k += 1u) {
@@ -624,6 +633,7 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
                 for (k = 0u; k < src->field_count; k += 1u) {
                     dst->fields[k] = src->fields[k];
                     dst->fields[k].ty = mb_clone_type_subst(arena, src->fields[k].ty, s);
+                    dst->fields[k].default_expr = mb_clone_expr_subst(arena, src->fields[k].default_expr, s);
                 }
             }
         }
@@ -632,16 +642,11 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
         out->params = (MbParam *)mb_arena_alloc_array(arena, it->param_count, sizeof(MbParam), 8u);
         for (i = 0u; i < it->param_count; i += 1u) {
             out->params[i] = it->params[i];
+            out->params[i].resolved_drop_with = NULL;
             out->params[i].ty = mb_clone_type_subst(arena, it->params[i].ty, s);
         }
     }
-    if (it->using_count > 0u) {
-        out->usings = (MbUsingParam *)mb_arena_alloc_array(arena, it->using_count, sizeof(MbUsingParam), 8u);
-        for (i = 0u; i < it->using_count; i += 1u) {
-            out->usings[i] = it->usings[i];
-            out->usings[i].ty = mb_clone_type_subst(arena, it->usings[i].ty, s);
-        }
-    }
+    out->usings = clone_usings(arena, it->usings, it->using_count, s);
     if (it->ret_ty != NULL) {
         out->ret_ty = mb_clone_type_subst(arena, it->ret_ty, s);
     }
@@ -655,6 +660,19 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
         out->impl_target_ty = mb_clone_type_subst(arena, it->impl_target_ty, s);
     }
     if (it->trait_ty != NULL) { out->trait_ty = mb_clone_type_subst(arena, it->trait_ty, s); }
+    /* Block-local impls and traits keep their own method generic binders. */
+    if (it->method_count > 0u) {
+        out->methods = mb_arena_alloc_array(arena, it->method_count, sizeof(*out->methods), 8u);
+        for (i = 0u; i < it->method_count; ++i) {
+            out->methods[i] = mb_clone_item_subst_impl(arena, it->methods[i], s, true);
+        }
+    }
+    if (it->mod_item_count > 0u) {
+        out->mod_items = mb_arena_alloc_array(arena, it->mod_item_count, sizeof(*out->mod_items), 8u);
+        for (i = 0u; i < it->mod_item_count; ++i) {
+            out->mod_items[i] = mb_clone_item_subst_impl(arena, it->mod_items[i], s, true);
+        }
+    }
     if (it->assoc_type_count > 0u) {
         out->assoc_types = (MbAssocType *)mb_arena_alloc_array(arena, it->assoc_type_count, sizeof(MbAssocType), 8u);
         for (i = 0u; i < it->assoc_type_count; i += 1u) {

@@ -237,6 +237,7 @@ struct MbPat {
     int32_t resolved_struct_idx;
     MbType **resolved_bind_tys;
     MbType *resolved_ident_ty;
+    struct MbDropWith *resolved_drop_with;
     MbType *resolved_pat_ty;
     MbStr resolved_c_name;
 };
@@ -263,16 +264,31 @@ typedef struct MbMatchArm {
     MbSpan span;
 } MbMatchArm;
 
+typedef struct MbUsingParam {
+    MbStr name;
+    MbStr resolved_c_name;
+    MbType *ty;
+    MbSpan span;
+    bool is_mut;
+} MbUsingParam;
+
 typedef struct MbUsingArg {
     MbStr var_name;
     bool take_addr;
+    int32_t provide_fn_idx; /* -1 for a direct binding, otherwise Provide::provide */
 } MbUsingArg;
+
+typedef struct MbDropWith {
+    int32_t fn_idx;
+    MbUsingArg provider;
+} MbDropWith;
 
 typedef struct MbParam {
     MbStr name;
     bool is_mut;
     MbType *ty; /* nullable for closure params */
     MbSpan span;
+    MbDropWith *resolved_drop_with; /* Contextual teardown selected in this function. */
 } MbParam;
 
 typedef enum MbRtMethodKind {
@@ -730,6 +746,7 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_REVERSE,
     MB_RT_FLOAT_IS_NAN,
     MB_RT_VEC_NEW,
+    MB_RT_VEC_LIST,
     MB_RT_VEC_REPEAT,
     MB_RT_VEC_DRAIN,
     MB_RT_DERIVE_CMP,
@@ -991,6 +1008,7 @@ struct MbExpr {
     MbExpr **elems;
     size_t elem_count;
     bool is_array_repeat;
+    bool is_vec_list;
     uint64_t repeat_count;
     MbExpr *repeat_count_expr; /* non-NULL when repeat count is a const/path expr `[x; N]` */
 
@@ -1011,6 +1029,9 @@ struct MbExpr {
     MbPat *for_pat;
     MbParam *closure_params;
     size_t closure_param_count;
+    MbUsingParam *closure_usings;
+    size_t closure_using_count;
+    bool closure_explicit_empty_using;
     MbType *closure_ret_ty;
     bool closure_is_move;
 
@@ -1020,6 +1041,7 @@ struct MbExpr {
     int32_t resolved_fn_idx;
     int32_t resolved_alt_fn_idx;
     struct MbExpr *element_clone_plan;
+    MbExpr *container_init; /* Constructor call for a collection macro expansion. */
     struct MbExpr **format_children; /* Derived Debug fields in declaration order. */
     int32_t resolved_struct_idx;
     int32_t resolved_enum_idx;
@@ -1030,7 +1052,6 @@ struct MbExpr {
     const struct MbItem *resolved_dyn_method;
     int32_t resolved_const_item_idx;
     void *resolved_const_cval; /* MbConstVal* evaluated via const_eval.c for const init subexprs */
-    uint32_t auto_deref_fn_idx_plus1; /* 0=none; fi+1 when trait_solver resolved via Deref::deref */
     bool pre_resolved;
     bool is_auto_deref;
     bool is_prim_const;
@@ -1072,6 +1093,7 @@ struct MbExpr {
     } rt_indices;
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
+    MbDropWith *resolved_drop_with; /* Explicit drop or discarded assignment RHS. */
     MbStr *closure_cap_names;
     MbStr *closure_cap_c_names;
     bool *closure_cap_by_ptr;
@@ -1102,6 +1124,7 @@ struct MbStmt {
     /* Populated by resolve.c */
     MbType *resolved_ty;
     MbStr resolved_c_name;
+    MbDropWith *resolved_drop_with; /* Contextual teardown selected at the binding. */
 };
 
 typedef enum MbSelfKind {
@@ -1110,13 +1133,6 @@ typedef enum MbSelfKind {
     MB_SELF_REF,
     MB_SELF_REF_MUT
 } MbSelfKind;
-
-typedef struct MbUsingParam {
-    MbStr name;
-    MbStr resolved_c_name;
-    MbType *ty;
-    MbSpan span;
-} MbUsingParam;
 
 typedef struct MbUseEntry {
     MbStr *segs;
@@ -1169,6 +1185,11 @@ struct MbItem {
     bool derives_debug;
     bool derives_clone; /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
     bool derives_ord;
+    bool is_linear;     /* #[blaze::linear] */
+    bool is_consumes;   /* #[blaze::consumes] discharges ownership of self. */
+    MbDropWith *resolved_self_drop_with;
+    bool is_provide;    /* #[blaze::provide] on a trait */
+    bool is_drop_with;  /* #[blaze::drop_with] on a trait */
     MbStr debug_name;   /* Source name for a derived Debug impl. */
     bool format_as_field; /* Synthetic numeric wrapper forwards formatting to its sole field. */
     MbStr name;         /* local name (or mangled name once concrete) */
@@ -1182,6 +1203,7 @@ struct MbItem {
     MbType **inst_type_args;
     size_t inst_type_arg_count;
     MbStr inst_struct_name; /* Unmangled declaration name, excluding generic arguments. */
+    bool is_prelude_instance;
 
     /* Struct / Union */
     int32_t field_default_mod_id;
@@ -1226,6 +1248,7 @@ struct MbItem {
     size_t param_count;
     MbUsingParam *usings;
     size_t using_count;
+    bool explicit_empty_using; /* An explicit `using {}` suppresses inherited capabilities. */
     MbType *ret_ty;
     MbExpr *body; /* Only evaluable bodies have an expression. */
     const MbErasedBody *comptime_erased;

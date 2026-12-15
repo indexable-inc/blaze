@@ -133,6 +133,10 @@ int main(int argc, char **argv) {
         "tests/77_capture_storage.rs",
         "tests/78_tuple_borrow.rs",
         "tests/79_empty_array_param.rs",
+        "tests/80_using_scopes.rs",
+        "tests/81_using_cap_containers.rs",
+        "tests/82_using_dispatch.rs",
+        "tests/83_using_provide_drop.rs",
         "tests/61_comptime_erased.rs"
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {

@@ -4092,6 +4092,7 @@ typedef struct MbDropLocalEntry {
     char *drop_fn;
     char *alloc_expr;
     MbLocalState state;
+    bool initially_live;
     size_t scope_idx;
     bool has_drop_flag;
     bool flag_emitted;
@@ -4206,10 +4207,10 @@ static void emit_single_drop_call(const MbDropLocalEntry *loc, uint32_t indent, 
         mb_dm_buf_puts(out, ");\n");
     } else if (loc->glue_kind == MB_DROP_WITH_ALLOC) {
         mb_dm_buf_puts(out, loc->drop_fn);
-        mb_dm_buf_puts(out, "(&");
+        mb_dm_buf_puts(out, "(");
         mb_dm_buf_puts(out, loc->c_name);
         mb_dm_buf_puts(out, ", ");
-        mb_dm_buf_puts(out, loc->alloc_expr != NULL ? loc->alloc_expr : "NULL");
+        mb_dm_buf_puts(out, loc->alloc_expr);
         mb_dm_buf_puts(out, ");\n");
     }
 }
@@ -4277,6 +4278,10 @@ bool mb_drop_enter_scope(MbDropScope *ds, const MbDropScopeDesc *desc) {
     }
     drop_clear_err(ds);
     if (ds->scope_depth >= ds->scope_cap) {
+        if (ds->scope_cap > SIZE_MAX / sizeof(MbScopeFrame) / 2u) {
+            drop_set_err(ds, MB_DROP_ERR_OOM, "too many drop scopes");
+            return false;
+        }
         size_t ncap = ds->scope_cap == 0u ? 16u : ds->scope_cap * 2u;
         MbScopeFrame *arr = (MbScopeFrame *)realloc(ds->scopes, ncap * sizeof(MbScopeFrame));
         if (arr == NULL) {
@@ -4294,6 +4299,15 @@ bool mb_drop_enter_scope(MbDropScope *ds, const MbDropScopeDesc *desc) {
     f->continue_label_c = heap_strdup(desc->continue_label_c);
     f->break_result_var = heap_strdup(desc->break_result_var);
     f->break_result_ty = heap_strdup(desc->break_result_ty);
+    if ((desc->label != NULL && f->label == NULL) ||
+        (desc->break_label_c != NULL && f->break_label_c == NULL) ||
+        (desc->continue_label_c != NULL && f->continue_label_c == NULL) ||
+        (desc->break_result_var != NULL && f->break_result_var == NULL) ||
+        (desc->break_result_ty != NULL && f->break_result_ty == NULL)) {
+        free_scope_frame(f);
+        drop_set_err(ds, MB_DROP_ERR_OOM, "out of memory copying scope descriptor");
+        return false;
+    }
     ds->scope_depth += 1u;
     return true;
 }
@@ -4375,7 +4389,36 @@ MbLocalId mb_drop_declare_local(MbDropScope *ds, const MbDropLocalDesc *desc, Mb
         return MB_LOCAL_ID_NONE;
     }
     drop_clear_err(ds);
+    const char *c_name = desc->c_name != NULL ? desc->c_name : desc->name;
+    if (c_name == NULL || c_name[0] == '\0' ||
+        (desc->glue_kind != MB_DROP_NONE && desc->glue_kind != MB_DROP_FN &&
+         desc->glue_kind != MB_DROP_WITH_ALLOC) ||
+        (desc->glue_kind != MB_DROP_NONE &&
+         (desc->drop_fn == NULL || desc->drop_fn[0] == '\0')) ||
+        (desc->glue_kind == MB_DROP_WITH_ALLOC &&
+         (desc->alloc_expr == NULL || desc->alloc_expr[0] == '\0'))) {
+        drop_set_err(ds, MB_DROP_ERR_INVALID_LOCAL, "invalid local, drop function or DropWith context");
+        return MB_LOCAL_ID_NONE;
+    }
 
+    /* Reserve both arrays before publishing an id or emitting a flag. */
+    f = &ds->scopes[ds->scope_depth - 1u];
+    if (ds->local_count >= MB_LOCAL_ID_NONE ||
+        (ds->local_count >= ds->local_cap && ds->local_cap > SIZE_MAX / sizeof(*ds->locals) / 2u) ||
+        (f->local_count >= f->local_cap && f->local_cap > SIZE_MAX / sizeof(*f->locals) / 2u)) {
+        drop_set_err(ds, MB_DROP_ERR_OOM, "too many drop locals");
+        return MB_LOCAL_ID_NONE;
+    }
+    if (f->local_count >= f->local_cap) {
+        size_t ncap = f->local_cap == 0u ? 16u : f->local_cap * 2u;
+        MbLocalId *arr = (MbLocalId *)realloc(f->locals, ncap * sizeof(MbLocalId));
+        if (arr == NULL) {
+            drop_set_err(ds, MB_DROP_ERR_OOM, "out of memory registering scope local");
+            return MB_LOCAL_ID_NONE;
+        }
+        f->locals = arr;
+        f->local_cap = ncap;
+    }
     if (ds->local_count >= ds->local_cap) {
         size_t ncap = ds->local_cap == 0u ? 32u : ds->local_cap * 2u;
         MbDropLocalEntry *arr = (MbDropLocalEntry *)realloc(
@@ -4393,12 +4436,25 @@ MbLocalId mb_drop_declare_local(MbDropScope *ds, const MbDropLocalDesc *desc, Mb
     memset(loc, 0, sizeof(*loc));
     loc->id = id;
     loc->name = heap_strdup(desc->name != NULL ? desc->name : desc->c_name);
-    loc->c_name = heap_strdup(desc->c_name != NULL ? desc->c_name : desc->name);
+    loc->c_name = heap_strdup(c_name);
     loc->c_type = heap_strdup(desc->c_type);
     loc->glue_kind = desc->glue_kind;
     loc->drop_fn = heap_strdup(desc->drop_fn);
     loc->alloc_expr = heap_strdup(desc->alloc_expr);
+    if (loc->name == NULL || loc->c_name == NULL ||
+        (desc->c_type != NULL && loc->c_type == NULL) ||
+        (desc->drop_fn != NULL && loc->drop_fn == NULL) ||
+        (desc->alloc_expr != NULL && loc->alloc_expr == NULL)) {
+        free(loc->name);
+        free(loc->c_name);
+        free(loc->c_type);
+        free(loc->drop_fn);
+        free(loc->alloc_expr);
+        drop_set_err(ds, MB_DROP_ERR_OOM, "out of memory copying drop descriptor");
+        return MB_LOCAL_ID_NONE;
+    }
     loc->state = desc->initial_state;
+    loc->initially_live = desc->initial_state == MB_LOCAL_LIVE;
     loc->scope_idx = ds->scope_depth - 1u;
     loc->lives_across_continue = desc->lives_across_continue;
 
@@ -4421,18 +4477,6 @@ MbLocalId mb_drop_declare_local(MbDropScope *ds, const MbDropLocalDesc *desc, Mb
     }
 
     ds->local_count += 1u;
-
-    f = &ds->scopes[ds->scope_depth - 1u];
-    if (f->local_count >= f->local_cap) {
-        size_t ncap = f->local_cap == 0u ? 16u : f->local_cap * 2u;
-        MbLocalId *arr = (MbLocalId *)realloc(f->locals, ncap * sizeof(MbLocalId));
-        if (arr == NULL) {
-            drop_set_err(ds, MB_DROP_ERR_OOM, "out of memory registering scope local");
-            return MB_LOCAL_ID_NONE;
-        }
-        f->locals = arr;
-        f->local_cap = ncap;
-    }
     f->locals[f->local_count++] = id;
     return id;
 }
@@ -4478,7 +4522,7 @@ bool mb_drop_emit_flag_decls(const MbDropScope *ds, MbDmBuf *out) {
             mb_dm_buf_put_indent(out, ds->indent);
             mb_dm_buf_puts(out, "bool __drop_flag_");
             mb_dm_buf_put_u64(out, (uint64_t)loc->drop_flag_id);
-            mb_dm_buf_puts(out, " = false;\n");
+            mb_dm_buf_puts(out, loc->initially_live ? " = true;\n" : " = false;\n");
             mb_dm_buf_put_indent(out, ds->indent);
             mb_dm_buf_puts(out, "(void)__drop_flag_");
             mb_dm_buf_put_u64(out, (uint64_t)loc->drop_flag_id);
@@ -4570,7 +4614,11 @@ bool mb_drop_emit_assign(MbDropScope *ds, MbLocalId id, const char *rhs_expr, Mb
     }
 
     /* Live or MaybeLive: evaluate RHS into temp FIRST, then drop old value, then store */
-    if (loc->c_type != NULL && loc->c_type[0] != '\0') {
+    if (loc->c_type == NULL || loc->c_type[0] == '\0') {
+        drop_set_err(ds, MB_DROP_ERR_INVALID_LOCAL, "live reassignment requires the local's C type");
+        return false;
+    }
+    {
         uint32_t tid = ds->next_tmp_id++;
         mb_dm_buf_put_indent(out, ds->indent);
         mb_dm_buf_puts(out, loc->c_type);
@@ -4587,13 +4635,6 @@ bool mb_drop_emit_assign(MbDropScope *ds, MbLocalId id, const char *rhs_expr, Mb
         mb_dm_buf_puts(out, " = __mb_asgn_");
         mb_dm_buf_put_u64(out, (uint64_t)tid);
         mb_dm_buf_puts(out, ";\n");
-    } else {
-        emit_drop_for_local(loc, ds->indent, out);
-        mb_dm_buf_put_indent(out, ds->indent);
-        mb_dm_buf_puts(out, loc->c_name);
-        mb_dm_buf_puts(out, " = (");
-        mb_dm_buf_puts(out, rhs_expr);
-        mb_dm_buf_puts(out, ");\n");
     }
 
     if (loc->has_drop_flag) {
@@ -4679,6 +4720,11 @@ size_t mb_drop_merge(MbDropScope *ds, const MbDropSnapshot *branch_a,
     size_t i, limit;
     size_t promoted = 0u;
     if (ds == NULL || branch_a == NULL || branch_b == NULL) {
+        return 0u;
+    }
+    /* A terminating arm cannot affect liveness on the path after the join. */
+    if (branch_a->top_terminated || branch_b->top_terminated) {
+        mb_drop_restore(ds, branch_a->top_terminated ? branch_b : branch_a);
         return 0u;
     }
     limit = ds->local_count;

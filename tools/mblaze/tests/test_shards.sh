@@ -30,6 +30,16 @@ reject() {
     test -s "$work/error"
 }
 
+reject_using() {
+    cat > "$src"
+    reject --emit-shards "$first" --shards 4
+    if ! awk -v expected="$1" 'index($0, expected) { found = 1 } END { exit !found }' "$work/error"; then
+        printf 'expected diagnostic containing %s\n' "$1" >&2
+        cat "$work/error" >&2
+        exit 1
+    fi
+}
+
 compiler() {
     if test -f "$cc"; then "$cc" "$@"; else $cc "$@"; fi
 }
@@ -52,6 +62,85 @@ reject --emit-shards "$first" --shards -1
 reject --emit-shards "$first" --shards 1 --shards 2
 reject --emit-shards "$first" --check
 reject --emit-shards
+reject_using "entry point 'main' cannot require a 'using' capability" <<'EOF'
+fn main() using alloc: u32 {}
+EOF
+reject_using "duplicate capability parameter name" <<'EOF'
+fn read() -> u32 using alloc: u32, alloc: u32 { alloc }
+fn main() {}
+EOF
+reject_using 'variadic functions cannot have hidden `using` parameters' <<'EOF'
+unsafe extern "C" {
+    fn write_args(n: u32, ...) using alloc: u32;
+}
+fn main() {}
+EOF
+reject_using "ambiguous 'using' capability" <<'EOF'
+fn read() -> u32 using value: u32 { value }
+fn main() { with (a = 1u32, b = 2u32) { read(); } }
+EOF
+reject_using "missing required 'using' capability" <<'EOF'
+fn needs_chars() using text: &[char; 1] {}
+fn main() { let using text = [65u8]; needs_chars(); }
+EOF
+reject_using "aliased mutable 'using' capability" <<'EOF'
+fn update() using first: &mut u32, second: &mut u32 { *first += *second; }
+fn main() { let using mut shared = 1u32; update(); }
+EOF
+reject_using "aliased mutable 'using' capability" <<'EOF'
+fn update() using first: &mut [u32], second: &mut [u32] {}
+fn relay() using shared: &mut [u32] { update(); }
+fn main() { let mut a = [1u32]; let using shared: &mut [u32] = &mut a; relay(); }
+EOF
+reject_using "using parameters do not match trait method" <<'EOF'
+trait Read { fn read(&self) -> u32 using alloc: u32; }
+struct Reader { value: u32 }
+impl Read for Reader { fn read(&self) -> u32 { self.value } }
+fn main() { let x = Reader { value: 2u32 }; assert_eq!(x.read(), 2u32); }
+EOF
+reject_using "incompatible capability method signature" <<'EOF'
+trait Score { fn pair(&self) -> [u32; 2] using n: u32; }
+struct S { x: u32 }
+impl Score for S { fn pair(&self) -> u32 using n: u32 { n } }
+fn use_dyn(s: &dyn Score) {}
+fn main() { let s = S { x: 1u32 }; use_dyn(&s); }
+EOF
+reject_using "missing required 'using' capability" <<'EOF'
+struct Alloc { id: u32 }
+fn read() -> u32 using alloc: Alloc { alloc.id }
+fn main() {
+    with alloc = (Alloc { id: 1u32 }) { assert_eq!(read(), 1u32); }
+    read();
+}
+EOF
+reject_using "missing required 'using' capability" <<'EOF'
+fn read() -> u32 using alloc: u32 { alloc }
+fn main() {
+    let using alloc = 1u32;
+    let pure = || using {} { read() };
+    pure();
+}
+EOF
+reject_using "function pointer must include trailing using parameters of" <<'EOF'
+fn read() -> u32 using alloc: u32 { alloc }
+fn main() {
+    let using alloc = 1u32;
+    let wrong: fn() -> u32 = read;
+    wrong();
+}
+EOF
+reject_using "function pointer signature does not match" <<'EOF'
+fn read(x: char) -> u32 using alloc: u32 { alloc }
+fn main() { let wrong: fn(u8, u32) -> u32 = read; }
+EOF
+reject_using "function pointer signature does not match" <<'EOF'
+fn read() -> u8 using alloc: u8 { alloc }
+fn main() { let wrong: fn(u8) -> char = read; }
+EOF
+reject_using "closure signature does not match function pointer" <<'EOF'
+fn main() { let wrong: fn(u8) -> u32 = |x: char| 7u32; }
+EOF
+fixture 1
 "$mb" "$src" -o "$work/out.c"
 "$mb" "$src" > "$work/stdout.c"
 cmp "$work/out.c" "$work/stdout.c"
@@ -112,11 +201,24 @@ done
 
 # Exercise strings, vtable thunks, closures, split helpers and array initializers.
 for src in tests/01_hello.rs tests/12_rung1_assoc_dyn_impl_trait.rs \
-           tests/33_emit_c99_str_pattern_split.rs tests/51_wave_n1_const_init_emit.rs; do
+           tests/33_emit_c99_str_pattern_split.rs tests/51_wave_n1_const_init_emit.rs \
+           tests/80_using_scopes.rs tests/81_using_cap_containers.rs \
+           tests/82_using_dispatch.rs tests/83_using_provide_drop.rs; do
     "$mb" "$src" -o "$work/out.c"
     compiler -std=c99 -I runtime "$work/out.c" -lm -o "$work/single"
     "$work/single" > "$work/expected"
     "$mb" "$src" --emit-shards "$second" --shards 4
+    # Repeat capability emission, comparing only live files after the clamp tests.
+    case "$src" in
+        tests/8[0-3]_using_*)
+            "$mb" "$src" --emit-shards "$first" --shards 4
+            cmp "$first/shards.list" "$second/shards.list"
+            cmp "$first/shared.h" "$second/shared.h"
+            while IFS= read -r file; do
+                cmp "$first/$file" "$second/$file"
+            done < "$second/shards.list"
+            ;;
+    esac
     compile "$second" > "$work/actual"
     cmp "$work/expected" "$work/actual"
 done

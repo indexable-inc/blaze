@@ -102,6 +102,11 @@ test-workspace-c99:
 test-engines:
 	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/trait_solver.c tests/test_trait_solver.c -o "$(OUT)_test_ts" && "$(abspath $(OUT))_test_ts"
 	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/const_eval.c tests/test_const_eval.c -o "$(OUT)_test_ce" && "$(abspath $(OUT))_test_ce"
+	@set -eu; dir=$$(mktemp -d "$(abspath $(dir $(OUT)))/mblaze-engines.XXXXXX"); \
+	    trap 'rm -r "$$dir"' EXIT; \
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/mono.c tests/test_mono.c -o "$$dir/mono"; \
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/drop_match.c tests/test_drop_match.c -o "$$dir/drop_match"; \
+	    (cd "$$dir"; ./mono; ./drop_match)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
 	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt"
 

@@ -1522,6 +1522,7 @@ static bool expand_builtin_macro(
     MbArena *arena,
     const char *filename,
     MbStr name,
+    bool explicit_prelude,
     MbSpan span,
     const MbToken *args,
     size_t arg_len,
@@ -1725,6 +1726,12 @@ static bool expand_builtin_macro(
     if (mb_str_eq_cstr(name, "vec")) {
         *handled_out = true;
         if (arg_len == 0u) {
+            if (explicit_prelude) {
+                tv_push(out, make_syn_tok(MB_TOK_IDENT, "alloc", span));
+                tv_push(out, make_syn_tok(MB_TOK_COLONCOLON, "::", span));
+                tv_push(out, make_syn_tok(MB_TOK_IDENT, "vec", span));
+                tv_push(out, make_syn_tok(MB_TOK_COLONCOLON, "::", span));
+            }
             tv_push(out, make_syn_tok(MB_TOK_IDENT, "Vec", span));
             tv_push(out, make_syn_tok(MB_TOK_COLONCOLON, "::", span));
             tv_push(out, make_syn_tok(MB_TOK_IDENT, "new", span));
@@ -1740,7 +1747,8 @@ static bool expand_builtin_macro(
                 split += 1u;
             }
             if (split < arg_len) {
-                tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_vec_repeat", span));
+                tv_push(out, make_syn_tok(MB_TOK_IDENT,
+                    explicit_prelude ? "__mb_std_vec_repeat" : "__mb_vec_repeat", span));
                 tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
                 if (!expand_tokens_rec(arena, filename, args, split, env, out, depth + 1u, err_out)) {
                     return false;
@@ -1753,7 +1761,9 @@ static bool expand_builtin_macro(
                 tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
                 return true;
             }
-            tv_push(out, make_syn_tok(MB_TOK_LBRACKET, "[", span));
+            MbToken open = make_syn_tok(MB_TOK_LBRACKET, "[", span);
+            open.is_vec_list = !explicit_prelude;
+            tv_push(out, open);
             if (!expand_tokens_rec(arena, filename, args, arg_len, env, out, depth + 1u, err_out)) {
                 return false;
             }
@@ -1770,7 +1780,7 @@ static bool expand_builtin_macro(
     /* Share the format_args! parser and render its pieces into an owned String. */
     if (mb_str_eq_cstr(name, "format")) {
         *handled_out = true;
-        tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_format", span));
+        tv_push(out, make_syn_tok(MB_TOK_IDENT, explicit_prelude ? "__mb_std_format" : "__mb_format", span));
         tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
         if (!expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out, false)) {
             return false;
@@ -2213,7 +2223,12 @@ static bool expand_tokens_rec(
                     /* Try built-in macro */
                     {
                         bool handled = false;
-                        if (!expand_builtin_macro(arena, filename, mname, toks[i].span,
+                        /* Preserve an explicit standard macro path even when a
+                         * local capability container shadows Vec or String. */
+                        bool explicit_prelude = first_seg < last_ident &&
+                            (mb_str_eq_cstr(toks[first_seg].text, "std") ||
+                             mb_str_eq_cstr(toks[first_seg].text, "alloc"));
+                        if (!expand_builtin_macro(arena, filename, mname, explicit_prelude, toks[i].span,
                                                   toks + open_idx + 1u, close_idx - (open_idx + 1u),
                                                   env, out, depth, err_out, &handled)) {
                             return false;

@@ -356,6 +356,30 @@ static const Stage0Case CASES[] = {
         "tests/59_wave_p5_top8_crates.rs",
         "",
         0
+    },
+    {
+        "80_using_scopes",
+        "tests/80_using_scopes.rs",
+        "",
+        0
+    },
+    {
+        "81_using_cap_containers",
+        "tests/81_using_cap_containers.rs",
+        "",
+        0
+    },
+    {
+        "82_using_dispatch",
+        "tests/82_using_dispatch.rs",
+        "",
+        0
+    },
+    {
+        "83_using_provide_drop",
+        "tests/83_using_provide_drop.rs",
+        "",
+        0
     }
 };
 

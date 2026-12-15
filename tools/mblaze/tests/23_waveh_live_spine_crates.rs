@@ -1,18 +1,51 @@
-// Wave H live execution test: exercises unmodified full `blaze-own` (55 files, 56.6K LOC,
-// 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, `blaze-leb128`, and
+// Wave H live execution test: exercises unmodified full `blaze-own`,
+// `blaze-hex`, `blaze-base64`, `blaze-zstd`, `blaze-leb128`, and
 // `blaze-blake3` compiled directly to strict ISO C99 under ASan + UBSan!
 
 use blaze_base64::{STANDARD, URL_SAFE_NO_PAD};
 use blaze_blake3::hash as blake3_hash;
 use blaze_hex::{encode_into, encode_u32, nibble};
 use blaze_leb128::{decode_i64, decode_u64, put_i64, put_u64};
+use blaze_own::{Alloc, Erased, Inline};
+use blaze_own::cap::{Box, String, Vec};
 use blaze_own::os_str::HostPath;
 use blaze_own::pow2_table::Pow2Array;
 use blaze_own::xxhash::xxh64;
 use blaze_zstd::frame_content_size;
 
+fn message() -> Vec<u8> using alloc: Alloc<'_> {
+    let mut bytes = Vec::<u8>::with_capacity(4);
+    bytes.push(7);
+    bytes.extend_from_slice(&[8u8, 9u8]);
+    bytes
+}
+
+fn containers() -> u64 using alloc: Alloc<'_> {
+    let bytes = message();
+    let mut copy = bytes.clone_in();
+    bytes.free();
+    let last = copy.pop().unwrap();
+    assert_eq!(copy.len(), 2usize);
+    copy.free();
+    let mut text = String::with_capacity(8);
+    text.push_str("cap");
+    text.push_str("s");
+    assert!(text.as_str() == "caps");
+    text.free();
+    let boxed = Box::new(last as u64);
+    boxed.into_inner()
+}
+
 fn main() {
-    // 1. Real unmodified `blaze-own` (55 files, 56.6K LOC, 205 `using` clauses):
+    // 1. Real unmodified `blaze-own`. The handle cannot outlive the erased allocator.
+    let mut inline = Inline::<1024>::new();
+    {
+        let erased = Erased::new(&inline);
+        let last = with alloc = erased.handle() { containers() };
+        assert_eq!(last, 9u64);
+    }
+    inline.reset();
+    assert_eq!(inline.used(), 0usize);
     let h_empty = xxh64(b"", 0);
     assert!(h_empty == 0xef46db3751d8e999u64);
     let hp = HostPath::from_text("/Volumes/Projects/blaze/src/lib.rs");
