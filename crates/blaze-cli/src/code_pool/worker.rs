@@ -1221,6 +1221,7 @@ fn compile_cached_tier_up<'t>(
     machine: ExportLtoMachine,
     scratch: &mut Frame,
     out: &blaze_mem::ArenaLocal<'t>,
+    is_stopped: &dyn Fn() -> bool,
 ) -> TierUpOutcome<'t> {
     let CachedLirWork { slot, symbol, base_key, blzlir_bytes } = job;
     if let Some(cache) = cache {
@@ -1228,11 +1229,12 @@ fn compile_cached_tier_up<'t>(
     }
     let opt = crate::work::unwinding(|| {
         compile_blzlir_to_opt_with_cache_in(
-            CodeSymbol(symbol), blzlir_bytes, cache, machine, scratch, out,
+            CodeSymbol(symbol), blzlir_bytes, cache, machine, scratch, out, is_stopped,
         )
     });
     let (compiled, inlined_callees) = match opt {
         Ok(Some(c)) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
+        Ok(None) if is_stopped() => return cancelled_tier_up(worker, (slot, symbol, base_key)),
         Ok(None) => {
             cx.event("code_pool: cached Tier-1 optimization declined");
             (None, &[][..])
@@ -1753,7 +1755,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
             TierUpWork::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
                 let mut reply = compile_cached_tier_up(
                     worker, wcx, CachedLirWork { slot, symbol, base_key, blzlir_bytes },
-                    blzlir_cache, machine, lir_scratch_frame, out_local,
+                    blzlir_cache, machine, lir_scratch_frame, out_local, &is_stopped,
                 );
                 reply.cancelled |= reply.compiled.is_none() && is_stopped();
                 if !inbox.complete(wcx, reply) {
@@ -1864,8 +1866,10 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             machine,
                             lir_scratch_frame,
                             out_local,
+                            &is_stopped,
                         ) {
                             Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
+                            None if is_stopped() => return (None, built_lir, &[][..], true),
                             None => {
                                 wcx.event("code_pool: Tier-1 optimization declined");
                                 (None, &[][..])
@@ -2038,17 +2042,22 @@ pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
     let mut inbox = WorkerInbox::new(
         inbox, done_ch, wake, |job| (job.slot, job.symbol, job.base_key), &reject,
     );
+    let is_stopped = || {
+        wcx.cancelled()
+            || bstd::procs::CancelToken::active().is_cancelled()
+            || stop.load(Ordering::Acquire)
+    };
+    // A worker first scheduled by join must retire queued tickets through
+    // WorkerInbox::drop without reserving scratch for a cancelled compile.
+    if is_stopped() {
+        return Ok(());
+    }
     let out_local = tier_arena.local();
     let Ok(mut lir_scratch_frame) =
         Frame::with_reserve(TIER1_LIR_SCRATCH_RESERVE, bstd::mem::Tag::Other)
     else {
         wcx.event("code_pool: cached LIR scratch allocation failed");
         return Ok(());
-    };
-    let is_stopped = || {
-        wcx.cancelled()
-            || bstd::procs::CancelToken::active().is_cancelled()
-            || stop.load(Ordering::Acquire)
     };
     loop {
         if is_stopped() {
@@ -2062,7 +2071,7 @@ pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
             return Ok(());
         }
         let mut reply = compile_cached_tier_up(
-            worker, wcx, job, blzlir_cache, machine, &mut lir_scratch_frame, &out_local,
+            worker, wcx, job, blzlir_cache, machine, &mut lir_scratch_frame, &out_local, &is_stopped,
         );
         reply.cancelled |= reply.compiled.is_none() && is_stopped();
         if !inbox.complete(wcx, reply) {
