@@ -5,9 +5,9 @@
 //!
 //! 1. **Zero-fork in-process Stage-B execution (`FastRunGate`):**
 //!    Pure or sandboxed 1-shot dev scripts and small binaries (no C FFI, no `#[link]` native
-//!    libraries, no custom `#[global_allocator]`, verified Stage-B AIR complete, and a bounded
+//!    libraries, no custom `#[global_allocator]`, verified LIR complete, and a bounded
 //!    reachable instruction count) execute directly in-process via
-//!    [`blaze_emit::stage_b::interp::eval_stage_b_with_config`], skipping native codegen, `clonefile`,
+//!    [`blaze_lir::interp::eval_with_config`], skipping native codegen, `clonefile`,
 //!    `execve`, and child JIT warmup.
 //!    If `OutOfFuel` or an unsupported Stage-B operation is encountered, execution hands off
 //!    deterministically to the native launcher with **zero committed host side effects** and
@@ -23,18 +23,18 @@
 
 use core::fmt;
 
-use blaze_emit::stage_b::interp::{
-    EvalMem, EvalOutcome, EvalReport, InterpConfig, SimVal, UbKind, eval_stage_b_with_config,
-};
-use blaze_emit::stage_b::{CalleeInfo, CalleeProvider};
 use blaze_code::record::Symbol;
 use blaze_export::{
     DeltaRefusal, ExportError, IncrementalPatchResult, PatchCommitState, PatchEdit,
     SequentialExportRunner, SlotTable, apply_patch_batch_to_slice, compute_record_abi_hash,
     plan_records_par_incremental_patch_checked, raw_record_digest,
 };
+use blaze_hash::ByHash;
 use blaze_ladder::run::make_one::{BuiltCallee, BuiltLir};
-use blaze_lir::func::{FnAttrs, RefId, RefKind, SigId};
+use blaze_lir::func::{RefId, RefKind, SigId};
+use blaze_lir::interp::{
+    CalleeProvider, EvalMem, EvalOutcome, EvalReport, InterpConfig, SimVal, UbKind, eval_with_config,
+};
 use blaze_lir::{Op, View};
 use blaze_own::{AVec, Alloc, Box as OwnBox, DropWith, LinearGuard, SharedAlloc};
 use blaze_tier::record::RecordView;
@@ -159,7 +159,7 @@ pub(crate) struct FastRunProgramFacts {
     pub(crate) has_link_native_libs: bool,
     /// True if the program defines a custom `#[global_allocator]`.
     pub(crate) has_custom_global_allocator: bool,
-    /// True iff entry + reachable callees are verified Stage-B AIR functions ready for `blaze_emit::stage_b::interp`.
+    /// True iff entry + reachable callees are verified LIR functions ready for `blaze_lir::interp`.
     pub(crate) stage_b_air_complete: bool,
     /// True if `--live` / `--hot` long-lived hot-reload mode is active.
     pub(crate) live_hot_reload: bool,
@@ -201,7 +201,7 @@ impl fmt::Display for InprocIneligibleReason {
                 write!(f, "program installs a custom #[global_allocator]")
             }
             InprocIneligibleReason::StageBAirIncomplete => {
-                write!(f, "program does not have a complete verified Stage-B AIR entry closure")
+                write!(f, "program does not have a complete verified LIR entry closure")
             }
             InprocIneligibleReason::UnhandledHostIo => {
                 write!(f, "program requests host I/O grants outside deterministic in-proc sandbox")
@@ -221,7 +221,7 @@ pub(crate) enum FastRunEligibility {
 }
 
 /// Sound classifier determining whether a 1-shot run may execute directly in-process on
-/// `blaze_emit::stage_b::interp` without native codegen, `clonefile`, or `execve`.
+/// `blaze_lir::interp` without native codegen, `clonefile`, or `execve`.
 pub(crate) fn is_pure_or_sandboxed_inproc_eligible(
     facts: &FastRunProgramFacts,
     policy: &FastRunPolicy,
@@ -338,7 +338,7 @@ impl fmt::Display for FastRunError {
 /// Explicit causal counters recorded by [`FastRunGate`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct FastRunMetrics {
-    /// Runs completed directly in-process via `blaze_emit::stage_b::interp` (`clonefile` & `execve` skipped).
+    /// Runs completed directly in-process via `blaze_lir::interp` (`clonefile` & `execve` skipped).
     pub(crate) inproc_hits: u64,
     /// Runs deterministically routed to the native launcher (ineligible, `OutOfFuel`, or unsupported op).
     pub(crate) native_handoffs: u64,
@@ -354,7 +354,7 @@ pub(crate) struct FastRunMetrics {
     pub(crate) last_handoff_reason: Option<NativeHandoffReason>,
 }
 
-/// Verified Stage-B AIR entry closure ready for zero-fork in-process execution.
+/// Verified LIR entry closure ready for zero-fork in-process execution.
 pub(crate) struct StageBEntry<'a, C: CalleeProvider> {
     pub(crate) view: View<'a>,
     pub(crate) args: &'a [SimVal],
@@ -383,11 +383,13 @@ impl<'a> StageBProgram<'a> {
         let mut work = AVec::new_in(alloc);
         let mut name = blaze_own::Vec::with_capacity_in(root.name.len(), shared);
         name.extend_from_slice(root.name);
-        work.push((root.symbol, root.tabled, name));
+        work.push((root.tabled, name));
+        let mut indices: ByHash<[u8; 32], usize, _> = ByHash::new_in(alloc);
+        indices.insert(root.symbol.0, 0);
         let mut program = Self { functions: AVec::new_in(alloc) };
         facts.functions = work.len();
         while program.functions.len() < work.len() {
-            let (_, item, name) = &work[program.functions.len()];
+            let (item, name) = &work[program.functions.len()];
             let Some((mut body, declared)) = lower(*item, name.as_slice())? else {
                 return Ok(None);
             };
@@ -411,9 +413,15 @@ impl<'a> StageBProgram<'a> {
                 || !view.data_relocs.is_empty()
                 || view.slots.len() > 64
                 || view.slots.iter().fold(0usize, |n, s| n.saturating_add(s.size as usize)) > MAX_FRAME_BYTES
-                || !blaze_emit::stage_b::interp::supports_stage_b_body(view)
+                || !blaze_lir::interp::supports_body(view)
             {
                 return Ok(None);
+            }
+            // Hash each declared name once, even when many references share the same callee.
+            let mut declarations: ByHash<[u8; 32], usize, _> = ByHash::new_in(alloc);
+            for (index, (_, bytes)) in declared.iter().enumerate() {
+                let symbol = blaze_ladder::symbols::fn_symbol_of_name(bytes.as_slice());
+                declarations.entry(symbol.0).or_insert(index);
             }
             for reference in body.func.refs.iter_mut() {
                 if reference.kind != RefKind::Func as u32 {
@@ -422,20 +430,21 @@ impl<'a> StageBProgram<'a> {
                 let Some(&BuiltCallee::Symbol(symbol)) = body.funcs.get(reference.place as usize) else {
                     return Ok(None);
                 };
-                let index = match work.iter().position(|row| row.0 == symbol) {
+                let index = match indices.get(&symbol.0).copied() {
                     Some(index) => index,
                     None => {
                         facts.functions += 1;
                         if facts.functions > MAX_FUNCTIONS {
                             return Ok(None);
                         }
-                        let Some((key, bytes)) = declared.iter().find(|(_, bytes)| {
-                            blaze_ladder::symbols::fn_symbol_of_name(bytes.as_slice()) == symbol
-                        }) else {
+                        let Some(&decl) = declarations.get(&symbol.0) else {
                             return Ok(None);
                         };
-                        work.push((symbol, *key, bytes.clone()));
-                        work.len() - 1
+                        let (key, bytes) = &declared[decl];
+                        let index = work.len();
+                        work.push((*key, bytes.clone()));
+                        indices.insert(symbol.0, index);
+                        index
                     }
                 };
                 reference.place = index as u32;
@@ -455,7 +464,7 @@ impl<'a> StageBProgram<'a> {
                 let Some(target) = self.lookup_callee_from(view, args.reference()) else {
                     return false;
                 };
-                view.sig(args.sig()) == target.view.sig(SigId(target.view.head.sig))
+                view.sig(args.sig()) == target.sig(SigId(target.head.sig))
             })
         })
     }
@@ -474,21 +483,13 @@ impl<'a> StageBProgram<'a> {
 }
 
 impl CalleeProvider for StageBProgram<'_> {
-    fn lookup_callee(&self, id: RefId) -> Option<CalleeInfo<'_>> {
-        self.lookup_callee_from(self.functions.first()?.view(), id)
-    }
-
-    fn lookup_callee_from(&self, caller: View<'_>, id: RefId) -> Option<CalleeInfo<'_>> {
+    fn lookup_callee_from(&self, caller: View<'_>, id: RefId) -> Option<View<'_>> {
         let reference = caller.refs.get(id.index())?;
         if reference.kind != RefKind::Func as u32 {
             return None;
         }
         let view = self.functions.get(reference.place as usize)?.view();
-        Some(CalleeInfo { name: "", is_cold: view.head.attrs & FnAttrs::COLD != 0, is_panic: false, view })
-    }
-
-    fn models_rust_allocators(&self) -> bool {
-        false
+        Some(view)
     }
 }
 
@@ -550,7 +551,7 @@ impl FastRunGate {
     }
 
     /// Evaluates eligibility and, when eligible with a verified `StageBEntry`, executes the entry
-    /// directly via `blaze_emit::stage_b::interp::eval_stage_b_with_config`.
+    /// directly via `blaze_lir::interp::eval_with_config`.
     pub(crate) fn run_or_handoff<C: CalleeProvider>(
         &mut self,
         facts: &FastRunProgramFacts,
@@ -587,7 +588,7 @@ impl FastRunGate {
         self.execute_stage_b_inproc(stage_b, alloc)
     }
 
-    /// Runs a verified Stage-B entry function directly on `blaze_emit::stage_b::interp` under `self.policy`.
+    /// Runs a verified Stage-B entry function directly on `blaze_lir::interp` under `self.policy`.
     pub(crate) fn execute_stage_b_inproc<C: CalleeProvider>(
         &mut self,
         entry: &StageBEntry<'_, C>,
@@ -600,7 +601,7 @@ impl FastRunGate {
             strict_overflow_traps: false,
             check_slice_aliasing: true,
         };
-        let report = eval_stage_b_with_config(
+        let report = eval_with_config(
             entry.view,
             entry.args,
             &mut mem,
@@ -875,7 +876,7 @@ pub(crate) fn try_patch_dirty_code_records<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_emit::stage_b::NoCallees;
+    use blaze_lir::interp::NoCallees;
     use blaze_export::{
         Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TierEmitted,
         encode_record, export_records_with_slots, read_record, seal_record,

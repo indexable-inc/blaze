@@ -1,29 +1,294 @@
-//! Strictly bounded linear-time Acyclic E-Graph algebraic simplifier + bit-exact known-bits,
-//! integer interval, and SCEV loop-trip bounds-check elimination (`bce_hoist` / `bce_eliminated`).
-//!
-//! Compile-time complexity is strictly bounded to O(N) by deterministic per-instruction and
-//! total e-node/rewrite fuel caps (`EgraphBceFuel`). All analysis tables are stored in
-//! zero-stored-allocator `blaze_own::cap::Soa` / `blaze_own::cap::Vec` with `using alloc`.
+//! Verified integer rewrites with edge-scoped facts and bounded shared-DAG extraction.
+//! General value numbering and reassociation belong to the canonical aegraph.
 #![blaze::sans_io]
 
-use blaze_lir::cfg::CfgAnalysis;
-use blaze_lir::func::{Conv, DataRec, DataRelocRec, RefKind, RefRec, SigId, SlotKind};
-use blaze_lir::op::{Target, Values};
-use blaze_lir::{Block, BlockKind, Flags, Func, IntCond, Op, Ty, Value, View, verify_in};
-use blaze_own::cap::{Soa, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use core::fmt;
+
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 
 use super::{
-    FixupSite, FuncWriter, NONE_U32, StageBOptError, const_int_of, eval_icmp, guard_vec,
-    invert_icmp, sign_extend, swap_icmp, width_mask,
+    aegraph::{emit_int_const, is_commutative},
+    dce::{EdgeEdit, NONE as NONE_U32, copy_remapped_impl, push_inst_at},
+    decode::const_int,
+    value_info::{ValueInfo, eval_icmp_facts},
 };
+use crate::{
+    Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, Value, VerifyError, View, guard_vec, verify_in,
+    arith::{self, binary, compare as eval_icmp, mask as width_mask, sext as sign_extend},
+    cfg::CfgAnalysis,
+    func::{Conv, DataRec, DataRelocRec, RefKind, RefRec, SigId, SlotKind},
+    op::{Target, Values},
+};
+use self::rule_data::RuleMatchEnv;
+
+mod rule_data;
+mod verified_rules;
+#[cfg(test)]
+mod tests;
+
+/// Typed error returned if a rewrite pass produces unverifiable IR or exceeds a structural bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleError {
+    Verify { pass: &'static str, error: VerifyError },
+    Malformed { pass: &'static str, detail: &'static str },
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Verify { pass, error } => {
+                write!(f, "Rewrite pass `{pass}` broke LIR verification: {error}")
+            }
+            Self::Malformed { pass, detail } => {
+                write!(f, "Rewrite pass `{pass}` encountered malformed IR: {detail}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for RuleError {}
+
+/// Shared low-level columnar writer for LIR rewrite `Func<Alloc<'a>>` passes.
+///
+/// Supports deferred block-target patching and exact `Iconst`/`IconstWide` encoding so every
+/// pass produces canonical, `verify_in`-valid LIR without duplicating column logic.
+struct FuncWriter<'a> {
+    func: Func<Alloc<'a>>,
+}
+
+impl<'a> FuncWriter<'a> {
+    fn from_tables(view: View<'_>, alloc: Alloc<'a>) -> Self {
+        let func = view.tables()
+            .with_ops(&[], &[], &[], &[], &[], &[], &[], &[], &[])
+            .to_func_in(alloc);
+        Self { func }
+    }
+
+    #[inline]
+    fn ptr_bits(&self) -> u32 {
+        self.func.head.ptr_bits
+    }
+
+    /// Starts a new basic block in layout order and returns its `Block` index.
+    #[inline]
+    fn begin_block(&mut self, kind: BlockKind) -> Block {
+        let idx = self.func.block_starts.len() as u32;
+        self.func.block_starts.push(self.func.ops.len() as u32);
+        self.func.block_kinds.push(kind.to_byte());
+        Block(idx)
+    }
+
+    #[inline]
+    fn push_raw(
+        &mut self,
+        op: Op,
+        flags: Flags,
+        ty: Ty,
+        data: u32,
+        attrs: u32,
+        loc: u32,
+    ) -> Value {
+        Value(push_inst_at(&mut self.func, op, flags, ty, data, attrs, loc))
+    }
+
+    #[inline]
+    fn param(&mut self, ty: Ty, loc: u32) -> Value {
+        self.push_raw(Op::Param, Flags::NONE, ty, 0, 0, loc)
+    }
+
+    /// Emits a canonical `Op::Iconst` or `Op::IconstWide` obeying `verify.rs` width rules.
+    fn iconst(&mut self, ty: Ty, value: u128, loc: u32) -> Value {
+        Value(emit_int_const(&mut self.func, ty, value, loc))
+    }
+
+    #[inline]
+    fn unary(&mut self, op: Op, flags: Flags, ty: Ty, a: Value, loc: u32) -> Value {
+        self.push_raw(op, flags, ty, a.0, 0, loc)
+    }
+
+    #[inline]
+    fn binary(
+        &mut self,
+        op: Op,
+        flags: Flags,
+        ty: Ty,
+        a: Value,
+        b: Value,
+        loc: u32,
+    ) -> Value {
+        let start = self.func.extra.len() as u32;
+        self.func.extra.push(a.0);
+        self.func.extra.push(b.0);
+        self.push_raw(op, flags, ty, start, 0, loc)
+    }
+
+    #[inline]
+    fn icmp(&mut self, cond: IntCond, a: Value, b: Value, loc: u32) -> Value {
+        let a_ty = Ty(self.func.tys[a.index()]);
+        let res_ty = a_ty.with_elem(Scalar::I1);
+        let start = self.func.extra.len() as u32;
+        self.func.extra.push(cond.word());
+        self.func.extra.push(a.0);
+        self.func.extra.push(b.0);
+        self.push_raw(Op::Icmp, Flags::NONE, res_ty, start, 0, loc)
+    }
+
+    #[inline]
+    fn ptr_add(&mut self, flags: Flags, ptr: Value, offset: Value, loc: u32) -> Value {
+        let ty = Ty(self.func.tys[ptr.index()]);
+        self.binary(Op::PtrAdd, flags, ty, ptr, offset, loc)
+    }
+
+    #[inline]
+    fn load(
+        &mut self,
+        ty: Ty,
+        flags: Flags,
+        ptr: Value,
+        offset: i32,
+        attrs: u32,
+        loc: u32,
+    ) -> Value {
+        let start = self.func.extra.len() as u32;
+        self.func.extra.push(ptr.0);
+        self.func.extra.push(offset as u32);
+        self.push_raw(Op::Load, flags, ty, start, attrs, loc)
+    }
+
+    #[inline]
+    fn store(
+        &mut self,
+        flags: Flags,
+        val: Value,
+        ptr: Value,
+        offset: i32,
+        attrs: u32,
+        loc: u32,
+    ) -> Value {
+        let start = self.func.extra.len() as u32;
+        self.func.extra.push(val.0);
+        self.func.extra.push(ptr.0);
+        self.func.extra.push(offset as u32);
+        self.push_raw(Op::Store, flags, Ty::NONE, start, attrs, loc)
+    }
+
+    /// Emits `Op::Jump` and returns the index in `func.extra` of the target block word.
+    fn jump(&mut self, target: Block, args: &[Value], loc: u32) -> usize {
+        let start = self.func.extra.len();
+        self.func.extra.push(target.0);
+        self.func.extra.push(args.len() as u32);
+        for &arg in args {
+            self.func.extra.push(arg.0);
+        }
+        self.push_raw(Op::Jump, Flags::NONE, Ty::NONE, start as u32, 0, loc);
+        start
+    }
+
+    /// Emits `Op::Br` and returns `(then_block_extra_idx, else_block_extra_idx)`.
+    fn br(
+        &mut self,
+        flags: Flags,
+        cond: Value,
+        then_target: Block,
+        then_args: &[Value],
+        else_target: Block,
+        else_args: &[Value],
+        loc: u32,
+    ) -> (usize, usize) {
+        let start = self.func.extra.len();
+        self.func.extra.push(cond.0);
+        let then_at = self.func.extra.len();
+        self.func.extra.push(then_target.0);
+        self.func.extra.push(then_args.len() as u32);
+        for &arg in then_args {
+            self.func.extra.push(arg.0);
+        }
+        let else_at = self.func.extra.len();
+        self.func.extra.push(else_target.0);
+        self.func.extra.push(else_args.len() as u32);
+        for &arg in else_args {
+            self.func.extra.push(arg.0);
+        }
+        self.push_raw(Op::Br, flags, Ty::NONE, start as u32, 0, loc);
+        (then_at, else_at)
+    }
+
+    fn ret(&mut self, vals: &[Value], loc: u32) {
+        let start = self.func.extra.len() as u32;
+        self.func.extra.push(vals.len() as u32);
+        for &v in vals {
+            self.func.extra.push(v.0);
+        }
+        self.push_raw(Op::Return, Flags::NONE, Ty::NONE, start, 0, loc);
+    }
+
+    fn copy_inst_remapped(
+        &mut self,
+        src: View<'_>,
+        inst: usize,
+        mut map_val: impl FnMut(u32) -> u32,
+        mut map_block: impl FnMut(u32) -> u32,
+        mut on_val_fixup: impl FnMut(FixupSite, u32),
+        mut on_block_fixup: impl FnMut(FixupSite, u32),
+    ) -> Value {
+        let site = |extra, pos| if extra { FixupSite::Extra(pos) } else { FixupSite::Data(pos) };
+        match copy_remapped_impl::<_, core::convert::Infallible>(
+            &src,
+            inst,
+            &mut self.func,
+            |old, extra, pos| {
+                let mapped = map_val(old);
+                if mapped == NONE_U32 {
+                    on_val_fixup(site(extra, pos), old);
+                }
+                Ok(mapped)
+            },
+            |old, extra, pos| {
+                let mapped = map_block(old);
+                if mapped == NONE_U32 {
+                    on_block_fixup(site(extra, pos), old);
+                }
+                Ok(mapped)
+            },
+            EdgeEdit::Keep,
+        ) {
+            Ok(value) => Value(value),
+            Err(never) => match never {},
+        }
+    }
+
+    #[inline]
+    fn patch(&mut self, site: FixupSite, value: u32) {
+        match site {
+            FixupSite::Data(idx) => self.func.data[idx] = value,
+            FixupSite::Extra(idx) => self.func.extra[idx] = value,
+        }
+    }
+
+    fn finish_verified(
+        self,
+        pass: &'static str,
+    ) -> Result<Func<Alloc<'a>>, RuleError> {
+        verify_in(self.func.view(), *self.func.allocator())
+            .map_err(|error| RuleError::Verify { pass, error })?;
+        Ok(self.func)
+    }
+}
+
+/// Patch location for forward-referenced SSA values or blocks during layout-order rewriting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixupSite {
+    Data(usize),
+    Extra(usize),
+}
 
 // Operations outside the transfer, folding and control-flow cases of this pass.
 // Name each one so a new opcode requires a decision here.
 macro_rules! other_egraph_ops {
     () => {
         Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
-         | Op::Uninit | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+         | Op::Uninit | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
          | Op::UsubSat | Op::SsubSat | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
          | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
          | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
@@ -45,48 +310,40 @@ macro_rules! other_egraph_ops {
     };
 }
 
-/// Deterministic O(N) fuel bounds for [`optimize_egraph_and_bce`].
+/// Deterministic O(N) fuel bounds for [`apply_rules`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EgraphBceFuel {
-    /// Maximum extra e-nodes synthesized per input instruction.
-    pub max_enodes_per_inst: u32,
-    /// Hard ceiling on total e-nodes allocated for one function.
-    pub max_total_enodes: u32,
+pub struct RuleFuel {
+    /// Hard ceiling on relational facts retained for one function.
+    max_facts: u32,
     /// Hard ceiling on total rewrites applied in one pass.
-    pub max_rewrites: u32,
-    /// Maximum monotone dataflow rounds for known-bits + interval propagation.
-    pub max_dataflow_rounds: u32,
+    max_rewrites: u32,
 }
 
-impl Default for EgraphBceFuel {
+impl Default for RuleFuel {
     fn default() -> Self {
         Self {
-            max_enodes_per_inst: 4,
-            max_total_enodes: 16_384,
+            max_facts: 2_048,
             max_rewrites: 8_192,
-            max_dataflow_rounds: 4,
         }
     }
 }
 
-impl EgraphBceFuel {
+impl RuleFuel {
     pub const fn aggressive() -> Self {
         Self {
-            max_enodes_per_inst: 6,
-            max_total_enodes: 32_768,
+            max_facts: 4_096,
             max_rewrites: 16_384,
-            max_dataflow_rounds: 6,
         }
     }
 }
 
 /// Maximum treewidth solved by exact bottom-up Statewalk DP before falling back to
 /// bounded DAG-aware greedy extraction (bag size `<= 7`, `<= 128` bitmask states per bag).
-pub const MAX_EXTRACTION_TREEWIDTH: usize = 6;
+const MAX_EXTRACTION_TREEWIDTH: usize = 6;
 
-/// Telemetry counters returned by [`optimize_egraph_and_bce`].
+/// Rewrite counters used by the equivalence tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EgraphBceStats {
+struct RuleStats {
     pub egraph_rewrites_applied: u32,
     /// Number of rewrites applied directly by the Lean-4-verified rule table (`verified_rules.rs`).
     pub verified_rules_applied: u32,
@@ -107,15 +364,16 @@ pub struct EgraphBceStats {
     pub switch_lut_emitted: u32,
 }
 
-/// Output of [`optimize_egraph_and_bce`].
-pub struct EgraphBceOutput<'a> {
+/// Output of [`apply_rules`].
+#[cfg(test)]
+struct RuleOutput<'a> {
     pub func: Func<Alloc<'a>>,
-    pub stats: EgraphBceStats,
+    pub stats: RuleStats,
     pub changed: bool,
 }
 
 /// Zero-cost strategy trait for DST planted-bug controls (Rule 78).
-pub(crate) trait EgraphBcePlantPolicy {
+trait RulePlantPolicy {
     /// When `true` (test-only control), intentionally mis-proves `a <= b` as `a < b`.
     #[cfg(test)]
     const PLANT_UNSOUND_BCE: bool;
@@ -127,9 +385,9 @@ pub(crate) trait EgraphBcePlantPolicy {
 
 /// Production policy: zero planted bugs.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NoBcePlant;
+struct NoBcePlant;
 
-impl EgraphBcePlantPolicy for NoBcePlant {
+impl RulePlantPolicy for NoBcePlant {
     #[cfg(test)]
     const PLANT_UNSOUND_BCE: bool = false;
     #[cfg(test)]
@@ -139,10 +397,10 @@ impl EgraphBcePlantPolicy for NoBcePlant {
 /// Test-only planted-bug control: mis-proves `i <= len` as `i < len`.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct UnsoundBcePlant;
+struct UnsoundBcePlant;
 
 #[cfg(test)]
-impl EgraphBcePlantPolicy for UnsoundBcePlant {
+impl RulePlantPolicy for UnsoundBcePlant {
     const PLANT_UNSOUND_BCE: bool = true;
     const PLANT_LEAK_COLOR_ACROSS_BRANCHES: bool = false;
 }
@@ -150,666 +408,12 @@ impl EgraphBcePlantPolicy for UnsoundBcePlant {
 /// Test-only planted-bug control: leaks colored branch facts across sibling branches (`then` -> `else`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LeakColorAcrossBranches;
+struct LeakColorAcrossBranches;
 
 #[cfg(test)]
-impl EgraphBcePlantPolicy for LeakColorAcrossBranches {
+impl RulePlantPolicy for LeakColorAcrossBranches {
     const PLANT_UNSOUND_BCE: bool = false;
     const PLANT_LEAK_COLOR_ACROSS_BRANCHES: bool = true;
-}
-
-// ---------------------------------------------------------------------------
-// Bit-exact Known-Bits + Integer Interval Lattice
-// ---------------------------------------------------------------------------
-
-/// Per-value abstract domain combining bit-exact known bits (`zeros`/`ones`) with
-/// unsigned `[umin, umax]` and signed `[smin, smax]` intervals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ValueFacts {
-    /// Bit `k == 1` => bit `k` is provably `0`.
-    zeros: u128,
-    /// Bit `k == 1` => bit `k` is provably `1`.
-    ones: u128,
-    umin: u128,
-    umax: u128,
-    smin: i128,
-    smax: i128,
-}
-
-impl ValueFacts {
-    fn top(width: u32) -> Self {
-        let mask = width_mask(width);
-        let (smin, smax) = signed_bounds(width);
-        Self { zeros: !mask, ones: 0, umin: 0, umax: mask, smin, smax }
-    }
-
-    fn constant(val: u128, width: u32) -> Self {
-        let mask = width_mask(width);
-        let v = val & mask;
-        let s = sign_extend(v, width);
-        Self { zeros: (!v) | !mask, ones: v, umin: v, umax: v, smin: s, smax: s }
-    }
-
-    /// Reconciles known bits and unsigned/signed intervals to tighten both sides.
-    fn tighten(mut self, width: u32) -> Self {
-        let mask = width_mask(width);
-        // Any bit outside `width` is always 0.
-        self.zeros |= !mask;
-        self.ones &= mask;
-        // Maintain soundness invariant: no bit can be both 0 and 1.
-        if (self.zeros & self.ones) != 0 {
-            return Self::top(width);
-        }
-        // Known-bits imply unsigned bounds [ones, !zeros & mask].
-        let kb_min = self.ones;
-        let kb_max = (!self.zeros) & mask;
-        if self.umin < kb_min {
-            self.umin = kb_min;
-        }
-        if self.umax > kb_max {
-            self.umax = kb_max;
-        }
-        if self.umin > self.umax {
-            return Self::top(width);
-        }
-        // Leading zero bits implied by umax.
-        if width > 0 && self.umax < mask {
-            let lead = leading_zeros_in_width(self.umax, width);
-            if lead > 0 {
-                let high_mask = mask & !width_mask(width - lead);
-                self.zeros |= high_mask;
-            }
-        }
-        // Exact single-value interval yields exact known bits.
-        if self.umin == self.umax {
-            return Self::constant(self.umin, width);
-        }
-        // If sign bit is known 0, signed and unsigned intervals coincide.
-        if width > 0 {
-            let sign_bit = 1u128 << (width - 1);
-            if (self.zeros & sign_bit) != 0 {
-                let lo = self.umin as i128;
-                let hi = self.umax as i128;
-                if self.smin < lo {
-                    self.smin = lo;
-                }
-                if self.smax > hi {
-                    self.smax = hi;
-                }
-            }
-            if self.smin >= 0 && self.smax >= self.smin {
-                self.zeros |= sign_bit;
-                let lo = self.smin as u128;
-                let hi = self.smax as u128;
-                if self.umin < lo {
-                    self.umin = lo;
-                }
-                if self.umax > hi {
-                    self.umax = hi;
-                }
-            }
-        }
-        if self.smin > self.smax || self.umin > self.umax || (self.zeros & self.ones) != 0 {
-            return Self::top(width);
-        }
-        self
-    }
-
-    fn join(self, other: Self, width: u32) -> Self {
-        Self {
-            zeros: self.zeros & other.zeros,
-            ones: self.ones & other.ones,
-            umin: self.umin.min(other.umin),
-            umax: self.umax.max(other.umax),
-            smin: self.smin.min(other.smin),
-            smax: self.smax.max(other.smax),
-        }
-        .tighten(width)
-    }
-
-    /// Soundly intersects two abstract domains for branch-color refinement.
-    /// Returns `None` if the intersection is empty (unreachable / contradictory path).
-    fn meet(self, other: Self, width: u32) -> Option<Self> {
-        let mask = width_mask(width);
-        let zeros = self.zeros | other.zeros | !mask;
-        let ones = (self.ones | other.ones) & mask;
-        if (zeros & ones) != 0 {
-            return None;
-        }
-        let mut umin = self.umin.max(other.umin).max(ones);
-        let mut umax = self.umax.min(other.umax).min((!zeros) & mask);
-        if umin > umax {
-            return None;
-        }
-        let mut smin = self.smin.max(other.smin);
-        let mut smax = self.smax.min(other.smax);
-        if smin > smax {
-            return None;
-        }
-        let mut out = Self { zeros, ones, umin, umax, smin, smax };
-        if width > 0 {
-            let sign_bit = 1u128 << (width - 1);
-            if (out.zeros & sign_bit) != 0 {
-                smin = smin.max(umin as i128);
-                smax = smax.min(umax as i128);
-            }
-            if (out.ones & sign_bit) != 0 {
-                smax = smax.min(-1);
-                umin = umin.max(sign_bit);
-            }
-            if smin >= 0 {
-                out.zeros |= sign_bit;
-                umin = umin.max(smin as u128);
-                umax = umax.min(smax as u128);
-            }
-            if smax < 0 {
-                out.ones |= sign_bit;
-                umin = umin.max(sign_bit);
-            }
-        }
-        if (out.zeros & out.ones) != 0 || umin > umax || smin > smax {
-            return None;
-        }
-        out.umin = umin;
-        out.umax = umax;
-        out.smin = smin;
-        out.smax = smax;
-        if umin == umax {
-            let exact = Self::constant(umin, width);
-            if (exact.zeros & out.ones) != 0 || (exact.ones & out.zeros) != 0 {
-                return None;
-            }
-            if exact.smin < smin || exact.smax > smax {
-                return None;
-            }
-            return Some(exact);
-        }
-        if width > 0 && umax < mask {
-            let lead = leading_zeros_in_width(umax, width);
-            if lead > 0 {
-                let high_mask = mask & !width_mask(width - lead);
-                out.zeros |= high_mask;
-            }
-        }
-        if (out.zeros & out.ones) != 0 {
-            return None;
-        }
-        Some(out)
-    }
-
-    fn as_const(self) -> Option<u128> {
-        if self.umin == self.umax { Some(self.umin) } else { None }
-    }
-}
-
-/// Refines `base` for `x` given a branch guard `cond(x, c)` at `width` bits.
-fn refine_facts_from_icmp_const(
-    base: ValueFacts,
-    cond: IntCond,
-    c: u128,
-    width: u32,
-) -> Option<ValueFacts> {
-    let mask = width_mask(width);
-    let vc = c & mask;
-    let sc = sign_extend(vc, width);
-    let (smin_b, smax_b) = signed_bounds(width);
-    let mut delta = ValueFacts::top(width);
-    match cond {
-        IntCond::Eq => return base.meet(ValueFacts::constant(vc, width), width),
-        IntCond::Ne => {
-            if vc == 0 {
-                delta.umin = 1;
-            } else if vc == mask {
-                delta.umax = mask - 1;
-            }
-            if sc == smin_b {
-                delta.smin = smin_b.saturating_add(1);
-            } else if sc == smax_b {
-                delta.smax = smax_b.saturating_sub(1);
-            }
-        }
-        IntCond::Ult => {
-            if vc == 0 {
-                return None;
-            }
-            delta.umax = vc - 1;
-        }
-        IntCond::Ule => {
-            delta.umax = vc;
-        }
-        IntCond::Ugt => {
-            if vc == mask {
-                return None;
-            }
-            delta.umin = vc + 1;
-        }
-        IntCond::Uge => {
-            delta.umin = vc;
-        }
-        IntCond::Slt => {
-            if sc == smin_b {
-                return None;
-            }
-            delta.smax = sc - 1;
-        }
-        IntCond::Sle => {
-            delta.smax = sc;
-        }
-        IntCond::Sgt => {
-            if sc == smax_b {
-                return None;
-            }
-            delta.smin = sc + 1;
-        }
-        IntCond::Sge => {
-            delta.smin = sc;
-        }
-    }
-    base.meet(delta, width)
-}
-
-#[inline]
-fn signed_bounds(width: u32) -> (i128, i128) {
-    match width {
-        0 => (0, 0),
-        1..=127 => {
-            let half = 1i128 << (width - 1);
-            (-half, half - 1)
-        }
-        128.. => (i128::MIN, i128::MAX),
-    }
-}
-
-#[inline]
-fn leading_zeros_in_width(val: u128, width: u32) -> u32 {
-    if width == 0 {
-        return 0;
-    }
-    let masked = val & width_mask(width);
-    if masked == 0 {
-        return width;
-    }
-    let lz = masked.leading_zeros();
-    let skip = 128 - width;
-    lz.saturating_sub(skip)
-}
-
-/// Evaluates `cond(a, b)` purely from known-bits & intervals, returning `Some(true/false)`
-/// only when provably invariant across every concrete value in both domains.
-fn prove_icmp_from_facts(cond: IntCond, a: ValueFacts, b: ValueFacts) -> Option<bool> {
-    if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const()) {
-        // Constants: width does not affect unsigned/signed compare once normalized in ValueFacts.
-        return Some(match cond {
-            IntCond::Eq => ca == cb,
-            IntCond::Ne => ca != cb,
-            IntCond::Ult => ca < cb,
-            IntCond::Ule => ca <= cb,
-            IntCond::Ugt => ca > cb,
-            IntCond::Uge => ca >= cb,
-            IntCond::Slt => a.smin < b.smin,
-            IntCond::Sle => a.smin <= b.smin,
-            IntCond::Sgt => a.smin > b.smin,
-            IntCond::Sge => a.smin >= b.smin,
-        });
-    }
-    match cond {
-        IntCond::Eq => {
-            // Known-bits conflict or disjoint intervals => definitely not equal.
-            if (a.ones & b.zeros) != 0
-                || (a.zeros & b.ones) != 0
-                || a.umax < b.umin
-                || b.umax < a.umin
-                || a.smax < b.smin
-                || b.smax < a.smin
-            {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        IntCond::Ne => prove_icmp_from_facts(IntCond::Eq, a, b).map(|v| !v),
-        IntCond::Ult => {
-            if a.umax < b.umin {
-                Some(true)
-            } else if a.umin >= b.umax {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        IntCond::Ule => {
-            if a.umax <= b.umin {
-                Some(true)
-            } else if a.umin > b.umax {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        IntCond::Ugt => prove_icmp_from_facts(IntCond::Ult, b, a),
-        IntCond::Uge => prove_icmp_from_facts(IntCond::Ule, b, a),
-        IntCond::Slt => {
-            if a.smax < b.smin {
-                Some(true)
-            } else if a.smin >= b.smax {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        IntCond::Sle => {
-            if a.smax <= b.smin {
-                Some(true)
-            } else if a.smin > b.smax {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        IntCond::Sgt => prove_icmp_from_facts(IntCond::Slt, b, a),
-        IntCond::Sge => prove_icmp_from_facts(IntCond::Sle, b, a),
-    }
-}
-
-fn transfer_op(view: View<'_>, inst: usize, facts: &Soa<(u128, u128, u128, u128, i128, i128)>) -> ValueFacts {
-    let ty = view.ty(Value(inst as u32));
-    if !ty.is_scalar() || !ty.is_int() {
-        return ValueFacts::top(64);
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let mask = width_mask(width);
-    let get = |v: Value| -> ValueFacts {
-        let idx = v.index();
-        let (zs, os, umins, umaxs, smins, smaxs) = facts.columns();
-        ValueFacts {
-            zeros: zs[idx],
-            ones: os[idx],
-            umin: umins[idx],
-            umax: umaxs[idx],
-            smin: smins[idx],
-            smax: smaxs[idx],
-        }
-    };
-
-    if let Some((c, w)) = const_int_of(view, inst) {
-        return ValueFacts::constant(c, w);
-    }
-
-    let op = view.op(inst);
-    let mut o = view.operands(inst);
-    match op {
-        Op::And => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let zeros = a.zeros | b.zeros;
-            let ones = a.ones & b.ones;
-            let umax = a.umax.min(b.umax).min((!zeros) & mask);
-            ValueFacts {
-                zeros,
-                ones,
-                umin: ones,
-                umax,
-                smin: signed_bounds(width).0,
-                smax: signed_bounds(width).1,
-            }
-            .tighten(width)
-        }
-        Op::Or => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let zeros = a.zeros & b.zeros;
-            let ones = a.ones | b.ones;
-            let umin = a.umin.max(b.umin).max(ones);
-            let umax = (!zeros) & mask;
-            ValueFacts {
-                zeros,
-                ones,
-                umin,
-                umax,
-                smin: signed_bounds(width).0,
-                smax: signed_bounds(width).1,
-            }
-            .tighten(width)
-        }
-        Op::Xor => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let zeros = (a.zeros & b.zeros) | (a.ones & b.ones);
-            let ones = (a.zeros & b.ones) | (a.ones & b.zeros);
-            ValueFacts {
-                zeros,
-                ones,
-                umin: ones,
-                umax: (!zeros) & mask,
-                smin: signed_bounds(width).0,
-                smax: signed_bounds(width).1,
-            }
-            .tighten(width)
-        }
-        Op::Not => {
-            let a = get(o.value());
-            let zeros = a.ones | !mask;
-            let ones = a.zeros & mask;
-            ValueFacts {
-                zeros,
-                ones,
-                umin: ones,
-                umax: (!zeros) & mask,
-                smin: signed_bounds(width).0,
-                smax: signed_bounds(width).1,
-            }
-            .tighten(width)
-        }
-        Op::Add => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let (umin, umax) = match a.umax.checked_add(b.umax) {
-                Some(hi) if hi <= mask => (a.umin + b.umin, hi),
-                Some(_) | None => (0, mask),
-            };
-            let (smin_b, smax_b) = signed_bounds(width);
-            let (smin, smax) = match (a.smin.checked_add(b.smin), a.smax.checked_add(b.smax)) {
-                (Some(lo), Some(hi)) if lo >= smin_b && hi <= smax_b => (lo, hi),
-                (Some(_), Some(_)) | (None, _) | (Some(_), None) => (smin_b, smax_b),
-            };
-            // Low-bit zero propagation through carry-free trailing zeros.
-            let tz = a.zeros.trailing_ones().min(b.zeros.trailing_ones()).min(width);
-            let low_zeros = width_mask(tz);
-            ValueFacts { zeros: low_zeros | !mask, ones: 0, umin, umax, smin, smax }.tighten(width)
-        }
-        Op::Sub => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let (umin, umax) = if a.umin >= b.umax {
-                (a.umin - b.umax, a.umax - b.umin)
-            } else {
-                (0, mask)
-            };
-            let (smin_b, smax_b) = signed_bounds(width);
-            let (smin, smax) = match (a.smin.checked_sub(b.smax), a.smax.checked_sub(b.smin)) {
-                (Some(lo), Some(hi)) if lo >= smin_b && hi <= smax_b => (lo, hi),
-                (Some(_), Some(_)) | (None, _) | (Some(_), None) => (smin_b, smax_b),
-            };
-            ValueFacts { zeros: !mask, ones: 0, umin, umax, smin, smax }.tighten(width)
-        }
-        Op::Mul => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let (umin, umax) = match a.umax.checked_mul(b.umax) {
-                Some(hi) if hi <= mask => (a.umin * b.umin, hi),
-                Some(_) | None => (0, mask),
-            };
-            let tz = a.zeros.trailing_ones().saturating_add(b.zeros.trailing_ones()).min(width);
-            let low_zeros = width_mask(tz);
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts { zeros: low_zeros | !mask, ones: 0, umin, umax, smin: smin_b, smax: smax_b }
-                .tighten(width)
-        }
-        Op::Shl => {
-            let a = get(o.value());
-            let b = get(o.value());
-            if let Some(sh_raw) = b.as_const() {
-                let sh = (sh_raw as u32) & (width - 1);
-                if sh == 0 {
-                    return a;
-                }
-                let zeros = (a.zeros.checked_shl(sh).unwrap_or(0) | width_mask(sh)) | !mask;
-                let ones = (a.ones.checked_shl(sh).unwrap_or(0)) & mask;
-                let (umin, umax) = if sh < width && (a.umax >> (width - sh)) == 0 {
-                    (a.umin << sh, a.umax << sh)
-                } else {
-                    (ones, (!zeros) & mask)
-                };
-                let (smin_b, smax_b) = signed_bounds(width);
-                ValueFacts { zeros, ones, umin, umax, smin: smin_b, smax: smax_b }.tighten(width)
-            } else {
-                ValueFacts::top(width)
-            }
-        }
-        Op::Lshr => {
-            let a = get(o.value());
-            let b = get(o.value());
-            if let Some(sh_raw) = b.as_const() {
-                let sh = (sh_raw as u32) & (width - 1);
-                let high_zeros = if sh == 0 { 0 } else { mask & !width_mask(width - sh) };
-                let zeros = (a.zeros >> sh) | high_zeros | !mask;
-                let ones = (a.ones >> sh) & mask;
-                let (smin_b, smax_b) = signed_bounds(width);
-                ValueFacts {
-                    zeros,
-                    ones,
-                    umin: a.umin >> sh,
-                    umax: a.umax >> sh,
-                    smin: smin_b,
-                    smax: smax_b,
-                }
-                .tighten(width)
-            } else {
-                ValueFacts::top(width)
-            }
-        }
-        Op::Urem => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let umax = if b.umax > 0 { a.umax.min(b.umax - 1) } else { mask };
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts { zeros: !mask, ones: 0, umin: 0, umax, smin: smin_b, smax: smax_b }
-                .tighten(width)
-        }
-        Op::Udiv => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let umin = if b.umax > 0 { a.umin / b.umax } else { 0 };
-            let umax = if b.umin > 0 { a.umax / b.umin } else { a.umax };
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts { zeros: !mask, ones: 0, umin, umax, smin: smin_b, smax: smax_b }
-                .tighten(width)
-        }
-        Op::Umin => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts {
-                zeros: !mask,
-                ones: 0,
-                umin: a.umin.min(b.umin),
-                umax: a.umax.min(b.umax),
-                smin: smin_b,
-                smax: smax_b,
-            }
-            .tighten(width)
-        }
-        Op::Umax => {
-            let a = get(o.value());
-            let b = get(o.value());
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts {
-                zeros: !mask,
-                ones: 0,
-                umin: a.umin.max(b.umin),
-                umax: a.umax.max(b.umax),
-                smin: smin_b,
-                smax: smax_b,
-            }
-            .tighten(width)
-        }
-        Op::Smin => {
-            let a = get(o.value());
-            let b = get(o.value());
-            ValueFacts {
-                zeros: !mask,
-                ones: 0,
-                umin: 0,
-                umax: mask,
-                smin: a.smin.min(b.smin),
-                smax: a.smax.min(b.smax),
-            }
-            .tighten(width)
-        }
-        Op::Smax => {
-            let a = get(o.value());
-            let b = get(o.value());
-            ValueFacts {
-                zeros: !mask,
-                ones: 0,
-                umin: 0,
-                umax: mask,
-                smin: a.smin.max(b.smin),
-                smax: a.smax.max(b.smax),
-            }
-            .tighten(width)
-        }
-        Op::Zext => {
-            let src_v = o.value();
-            let src_w = view.ty(src_v).bits(view.head.ptr_bits);
-            let a = get(src_v);
-            let high_zeros = mask & !width_mask(src_w);
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts {
-                zeros: a.zeros | high_zeros | !mask,
-                ones: a.ones & width_mask(src_w),
-                umin: a.umin,
-                umax: a.umax,
-                smin: smin_b,
-                smax: smax_b,
-            }
-            .tighten(width)
-        }
-        Op::Trunc => {
-            let a = get(o.value());
-            let zeros = (a.zeros & mask) | !mask;
-            let ones = a.ones & mask;
-            let (umin, umax) = if a.umax <= mask { (a.umin, a.umax) } else { (ones, (!zeros) & mask) };
-            let (smin_b, smax_b) = signed_bounds(width);
-            ValueFacts { zeros, ones, umin, umax, smin: smin_b, smax: smax_b }.tighten(width)
-        }
-        Op::Select => {
-            let cond = get(o.value());
-            let a = get(o.value());
-            let b = get(o.value());
-            match cond.as_const() {
-                Some(1) => a,
-                Some(0) => b,
-                Some(2..) | None => a.join(b, width),
-            }
-        }
-        Op::Icmp => {
-            let cond = o.int_cond();
-            let a_v = o.value();
-            let b_v = o.value();
-            if view.ty(a_v).is_int() {
-                let a = get(a_v);
-                let b = get(b_v);
-                if let Some(res) = prove_icmp_from_facts(cond, a, b) {
-                    return ValueFacts::constant(u128::from(res), 1);
-                }
-            }
-            ValueFacts::top(1)
-        }
-        other_egraph_ops!() | Op::Neg | Op::Sdiv | Op::Srem | Op::Ashr | Op::Sext | Op::SlotLive
-         | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress | Op::StackPointer | Op::Jump
-         | Op::Br | Op::Switch | Op::Return | Op::AsmBr => ValueFacts::top(width),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +484,7 @@ fn slot_tag_history(view: View<'_>, alloc: Alloc<'_>) -> Vec<SlotTagHistory> {
                     stack_observable = true;
                     None
                 }
-                other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+                other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
                  | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
                  | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext
                  | Op::Sext | Op::Trunc | Op::Jump | Op::Br | Op::Switch | Op::Return => None,
@@ -994,7 +598,7 @@ fn slot_tag_write(view: View<'_>, inst: usize, tag: SlotTag) -> Option<Option<Va
             let tag_end = tag_start + i64::from(tag.ty.bits(view.head.ptr_bits).div_ceil(8));
             (start < tag_end && tag_start < end).then_some(None)
         }
-        other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
+        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
          | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Umin
          | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
          | Op::Load | Op::Asm | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
@@ -1010,7 +614,7 @@ fn promote_enum_slot_tags<'a>(
     cfg: &CfgAnalysis<Alloc<'_>>,
     limit: u32,
     alloc: Alloc<'a>,
-) -> Result<Option<(Func<Alloc<'a>>, u32)>, StageBOptError> {
+) -> Result<Option<(Func<Alloc<'a>>, u32)>, RuleError> {
     if limit == 0 || view.slots.is_empty() || !view.ops.contains(&Op::Load.to_byte()) {
         return Ok(None);
     }
@@ -1188,9 +792,8 @@ fn promote_enum_slot_tags<'a>(
                 continue;
             }
             let value = writer.copy_inst_remapped(
-                view, inst, None,
+                view, inst,
                 |v| values[v as usize], |b| blocks[b as usize],
-                |s| s, |r| r, |s| s, |a| a,
                 |site, v| with alloc = alloc { val_fixups.push((site, v)); },
                 |site, b| with alloc = alloc { blk_fixups.push((site, b)); },
             );
@@ -1203,7 +806,7 @@ fn promote_enum_slot_tags<'a>(
     for &(site, b) in blk_fixups.as_slice() {
         writer.patch(site, blocks[b as usize]);
     }
-    Ok(Some((writer.finish_verified("egraph_bce_tagphi")?, promoted)))
+    Ok(Some((writer.finish_verified("rules_tagphi")?, promoted)))
 }
 
 /// A path-scoped fact attached to one block color (strictly valid in `color` and all blocks
@@ -1215,8 +818,6 @@ enum ColoredFact {
     SlotTagConst { slot: u32, offset: i32, const_val: u128, width: u32 },
     /// Path-local variable equality `a == b` (color-scoped e-class union).
     EqVar { a: u32, b: u32 },
-    /// Path-local tightened known-bits & integer interval (e.g. `x < 8`, `(x & mask) == c`).
-    RangeRefine { val: u32, refined: ValueFacts, width: u32 },
     /// Path-local relational guard `cond(lhs, rhs)` (e.g. `i < len`).
     Rel { cond: IntCond, lhs: u32, rhs: u32 },
 }
@@ -1235,6 +836,7 @@ struct ColoredBranchLayer {
 }
 
 impl ColoredBranchLayer {
+    #[blaze::consumes]
     fn drop_with_alloc(self, alloc: Alloc<'_>) {
         self.facts.drop_with(alloc);
         self.block_start.drop_with(alloc);
@@ -1252,13 +854,15 @@ impl ColoredBranchLayer {
     /// Visits every color scope active at `at_block` (walking up the dominator tree).
     /// Returns early as soon as `f` returns `true`.
     #[inline]
-    fn for_each_active_color<P: EgraphBcePlantPolicy>(
+    fn for_each_active_color<P: RulePlantPolicy>(
         &self,
         cfg: &CfgAnalysis<Alloc<'_>>,
         at_block: u32,
         mut f: impl FnMut(u32) -> bool,
     ) {
-        let max_steps = self.color_parent.len();
+        // Bound each query even in a chain of single-successor blocks. Older
+        // facts outside the window are unavailable for this proof.
+        let max_steps = self.color_parent.len().min(64);
         let mut cur = at_block;
         for _ in 0..max_steps {
             if (cur as usize) >= self.color_parent.len() {
@@ -1271,7 +875,7 @@ impl ColoredBranchLayer {
             #[cfg(test)]
             if P::PLANT_LEAK_COLOR_ACROSS_BRANCHES && parent != NONE_U32 {
                 // Planted-bug control: erroneously visit sibling branch colors sharing `parent`!
-                for &sib in cfg.dom_children(parent) {
+                for &sib in cfg.dom_children(parent).iter().take(64) {
                     if sib != cur && (sib as usize) < self.color_parent.len() && f(sib) {
                         return;
                     }
@@ -1291,7 +895,6 @@ impl ColoredBranchLayer {
     fn build(
         view: View<'_>,
         cfg: &CfgAnalysis<Alloc<'_>>,
-        facts_table: &Soa<(u128, u128, u128, u128, i128, i128)>,
         slots: &[SlotTagHistory],
         fact_cap: usize,
         alloc: Alloc<'_>,
@@ -1304,7 +907,8 @@ impl ColoredBranchLayer {
             }
         }
 
-        let mut raw = guard_vec(with alloc = alloc { Vec::<(u32, ColoredFact)>::new() }, alloc);
+        let mut raw = guard_vec(Vec::<(u32, ColoredFact)>::new(), alloc);
+        let mut target_hits = guard_vec(Vec::<u8>::new(), alloc);
         let push_raw = |raw: &mut Vec<(u32, ColoredFact)>, blk: u32, fact: ColoredFact| {
             if raw.len() < fact_cap && (blk as usize) < n_blocks {
                 with alloc = alloc {
@@ -1315,19 +919,6 @@ impl ColoredBranchLayer {
         let push_slot = |raw: &mut Vec<(u32, ColoredFact)>, source, target, value, constant| {
             if let Some(fact) = branch_slot_fact(view, cfg, slots, source, value, constant) {
                 push_raw(raw, target, fact);
-            }
-        };
-
-        let (zs, os, umins, umaxs, smins, smaxs) = facts_table.columns();
-        let read_base = |v: u32| -> ValueFacts {
-            let i = v as usize;
-            ValueFacts {
-                zeros: zs[i],
-                ones: os[i],
-                umin: umins[i],
-                umax: umaxs[i],
-                smin: smins[i],
-                smax: smaxs[i],
             }
         };
 
@@ -1367,10 +958,10 @@ impl ColoredBranchLayer {
                     }
                     let width = lhs_ty.bits(view.head.ptr_bits);
                     let wmask = width_mask(width);
-                    let cl = const_int_of(view, lhs as usize).map(|(v, _)| v & wmask);
-                    let cr = const_int_of(view, rhs as usize).map(|(v, _)| v & wmask);
+                    let cl = const_int(&view, lhs as usize).map(|(v, _)| v & wmask);
+                    let cr = const_int(&view, rhs as usize).map(|(v, _)| v & wmask);
 
-                    for (target, eff_cond) in [(then_b, c), (else_b, invert_icmp(c))] {
+                    for (target, eff_cond) in [(then_b, c), (else_b, IntCond::invert(c))] {
                         if (target as usize) >= n_blocks || cfg.preds(target).len() != 1 {
                             continue;
                         }
@@ -1380,7 +971,7 @@ impl ColoredBranchLayer {
                             ColoredFact::Rel { cond: eff_cond, lhs, rhs },
                         );
 
-                        // Extract equality, constant, bitmask `(x & m) == k`, and interval facts.
+                        // Extract equality, constant and slot facts.
                         if eff_cond == IntCond::Eq {
                             if let Some(cv) = cr {
                                 push_slot(&mut raw, b_u32, target, Value(lhs), cv);
@@ -1395,42 +986,6 @@ impl ColoredBranchLayer {
                                         target,
                                         ColoredFact::EqConst { val: lhs, const_val: cv, width },
                                     );
-                                    // Bit-exact mask guard: `(x & m) == cv`.
-                                    if view.op(lhs as usize) == Op::And {
-                                        let mut ao = view.operands(lhs as usize);
-                                        let a0 = ao.value().0;
-                                        let a1 = ao.value().0;
-                                        let (masked_x, m_opt) =
-                                            if let Some((mc, _)) = const_int_of(view, a1 as usize) {
-                                                (a0, Some(mc & wmask))
-                                            } else if let Some((mc, _)) =
-                                                const_int_of(view, a0 as usize)
-                                            {
-                                                (a1, Some(mc & wmask))
-                                            } else {
-                                                (a0, None)
-                                            };
-                                        if let Some(m) = m_opt {
-                                            if (cv & !m) == 0 {
-                                                let mut bit_delta = ValueFacts::top(width);
-                                                bit_delta.ones = m & cv;
-                                                bit_delta.zeros = (m & !cv) | !wmask;
-                                                if let Some(ref_f) =
-                                                    read_base(masked_x).meet(bit_delta, width)
-                                                {
-                                                    push_raw(
-                                                        &mut raw,
-                                                        target,
-                                                        ColoredFact::RangeRefine {
-                                                            val: masked_x,
-                                                            refined: ref_f,
-                                                            width,
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                             } else if let Some(cv) = cl {
                                 push_raw(
@@ -1440,44 +995,6 @@ impl ColoredBranchLayer {
                                 );
                             } else if lhs != rhs {
                                 push_raw(&mut raw, target, ColoredFact::EqVar { a: lhs, b: rhs });
-                            }
-                        } else if let Some(cv) = cr {
-                            if cl.is_none() {
-                                if let Some(ref_f) =
-                                    refine_facts_from_icmp_const(read_base(lhs), eff_cond, cv, width)
-                                {
-                                    push_raw(
-                                        &mut raw,
-                                        target,
-                                        ColoredFact::RangeRefine { val: lhs, refined: ref_f, width },
-                                    );
-                                }
-                            }
-                        } else if let Some(cv) = cl {
-                            if let Some(ref_f) = refine_facts_from_icmp_const(
-                                read_base(rhs),
-                                swap_icmp(eff_cond),
-                                cv,
-                                width,
-                            ) {
-                                push_raw(
-                                    &mut raw,
-                                    target,
-                                    ColoredFact::RangeRefine { val: rhs, refined: ref_f, width },
-                                );
-                            }
-                        } else {
-                            // Two variables: propagate known interval endpoints across the guard.
-                            let fb = read_base(rhs);
-                            let fa = read_base(lhs);
-                            if matches!(eff_cond, IntCond::Ult | IntCond::Ule) && fb.umax < wmask {
-                                if let Some(refined) = refine_facts_from_icmp_const(fa, eff_cond, fb.umax, width) {
-                                    push_raw(
-                                        &mut raw,
-                                        target,
-                                        ColoredFact::RangeRefine { val: lhs, refined, width },
-                                    );
-                                }
                             }
                         }
                     }
@@ -1493,46 +1010,23 @@ impl ColoredBranchLayer {
                     let wmask = width_mask(width);
                     let default_blk = o.target().block.0;
 
-                    // Count target multiplicities so only arms with a unique constant case value
-                    // receive `scrutinee == case_val`.
-                    let mut target_hits =
-                        guard_vec(with alloc = alloc { Vec::<(u32, u32)>::new() }, alloc);
-                    let mut o_count = view.operands(term);
-                    let sc = o_count.value();
-                    let _ = o_count.target();
-                    for (_, to) in o_count.cases(sc) {
-                        let tb = to.block.0;
-                        let mut found = false;
-                        for pair in target_hits.as_mut_slice() {
-                            if pair.0 == tb {
-                                pair.1 = pair.1.saturating_add(1);
-                                found = true;
-                                break;
-                            }
-                        }
-                        if !found && target_hits.len() < 64 {
-                            with alloc = alloc {
-                                target_hits.push((tb, 1));
-                            }
-                        }
+                    // A sole-predecessor target belongs to only one reachable
+                    // switch, so retain counts across switches without clearing.
+                    if target_hits.is_empty() {
+                        with alloc = alloc { target_hits.resize(n_blocks, 0); }
+                    }
+                    let cases = o.cases(scrutinee);
+                    for (_, to) in cases {
+                        let hits = &mut target_hits[to.block.index()];
+                        *hits = hits.saturating_add(1);
                     }
 
-                    for (words, to) in o.cases(scrutinee) {
+                    for (words, to) in cases {
                         let tb = to.block.0;
-                        if (tb as usize) >= n_blocks
-                            || tb == default_blk
+                        if tb == default_blk
                             || cfg.preds(tb).len() != 1
+                            || target_hits[to.block.index()] != 1
                         {
-                            continue;
-                        }
-                        let mut unique = false;
-                        for &(hb, cnt) in target_hits.as_slice() {
-                            if hb == tb {
-                                unique = cnt == 1;
-                                break;
-                            }
-                        }
-                        if !unique {
                             continue;
                         }
                         let case_val = words
@@ -1548,7 +1042,7 @@ impl ColoredBranchLayer {
                         );
                     }
                 }
-                other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+                other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
                  | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
                  | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext
                  | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm
@@ -1586,7 +1080,7 @@ impl ColoredBranchLayer {
         Self { facts, block_start, color_parent }
     }
 
-    fn slot_const_in_color<P: EgraphBcePlantPolicy>(
+    fn slot_const_in_color<P: RulePlantPolicy>(
         &self,
         cfg: &CfgAnalysis<Alloc<'_>>,
         block: u32,
@@ -1618,7 +1112,7 @@ impl ColoredBranchLayer {
 
     /// Checks whether `a` and `b` are provably equal inside `at_block`'s color scope
     /// (zero-alloc bounded BFS over active `ColoredFact::EqVar` equalities).
-    fn vars_equal_in_color<P: EgraphBcePlantPolicy>(
+    fn vars_equal_in_color<P: RulePlantPolicy>(
         &self,
         cfg: &CfgAnalysis<Alloc<'_>>,
         at_block: u32,
@@ -1676,7 +1170,7 @@ impl ColoredBranchLayer {
 
     /// Returns a constant value for `v` provable strictly inside `at_block`'s color scope
     /// (direct `EqConst` or via 1-hop `EqVar` equality).
-    fn const_in_color<P: EgraphBcePlantPolicy>(
+    fn const_in_color<P: RulePlantPolicy>(
         &self,
         cfg: &CfgAnalysis<Alloc<'_>>,
         at_block: u32,
@@ -1713,69 +1207,15 @@ impl ColoredBranchLayer {
         via_eq
     }
 
-    /// Refines `base` for `v` by intersecting all active `EqConst` and `RangeRefine` facts along
-    /// `at_block`'s dominator chain. Returns `(refined_facts, refined_by_color)`.
-    fn facts_in_color<P: EgraphBcePlantPolicy>(
-        &self,
-        cfg: &CfgAnalysis<Alloc<'_>>,
-        at_block: u32,
-        v: u32,
-        base: ValueFacts,
-        width: u32,
-    ) -> (ValueFacts, bool) {
-        let mut cur = base;
-        let mut changed = false;
-        self.for_each_active_color::<P>(cfg, at_block, |col| {
-            for &fact in self.facts_for_color(col) {
-                match fact {
-                    ColoredFact::EqConst { val, const_val, width: fw }
-                        if fw == width
-                            && (val == v || self.vars_equal_in_color::<P>(cfg, at_block, v, val)) =>
-                    {
-                        if let Some(next) = cur.meet(ValueFacts::constant(const_val, width), width)
-                        {
-                            if next != cur {
-                                cur = next;
-                                changed = true;
-                            }
-                        }
-                    }
-                    ColoredFact::RangeRefine { val, refined, width: fw }
-                        if fw == width
-                            && (val == v || self.vars_equal_in_color::<P>(cfg, at_block, v, val)) =>
-                    {
-                        if let Some(next) = cur.meet(refined, width) {
-                            if next != cur {
-                                cur = next;
-                                changed = true;
-                            }
-                        }
-                    }
-                    ColoredFact::EqConst { .. } | ColoredFact::RangeRefine { .. }
-                    | ColoredFact::SlotTagConst { .. } | ColoredFact::EqVar { .. } | ColoredFact::Rel { .. } => {}
-                }
-            }
-            false
-        });
-        (cur, changed)
-    }
-
     /// Attempts to prove `cond(lhs, rhs)` strictly inside `at_block`'s color scope using
-    /// color-scoped equalities, known-bits/interval refinements, and branch-guard relations.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "bounded dominator-scoped colored proof query"
-    )]
-    fn prove_icmp_in_color<P: EgraphBcePlantPolicy>(
+    /// color-scoped equalities and branch-guard relations.
+    fn prove_icmp_in_color<P: RulePlantPolicy>(
         &self,
         cfg: &CfgAnalysis<Alloc<'_>>,
         at_block: u32,
         cond: IntCond,
         lhs: u32,
         rhs: u32,
-        base_a: ValueFacts,
-        base_b: ValueFacts,
-        width: u32,
         rel_fuel: &mut usize,
     ) -> Option<bool> {
         // 1. Colored variable equivalence: `a == b` in this color scope.
@@ -1784,15 +1224,6 @@ impl ColoredBranchLayer {
                 cond,
                 IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
             ));
-        }
-
-        // 2. Colored known-bits & interval refinement.
-        let (ca, used_a) = self.facts_in_color::<P>(cfg, at_block, lhs, base_a, width);
-        let (cb, used_b) = self.facts_in_color::<P>(cfg, at_block, rhs, base_b, width);
-        if used_a || used_b {
-            if let Some(res) = prove_icmp_from_facts(cond, ca, cb) {
-                return Some(res);
-            }
         }
 
         // 3. Dominator-scoped relational branch guards (with colored `EqVar` transfer).
@@ -1840,7 +1271,7 @@ impl ColoredBranchLayer {
 }
 
 /// Checks whether a relational fact `(f_lhs f_cond f_rhs)` directly implies `query_cond(q_lhs, q_rhs)`.
-fn rel_implies<P: EgraphBcePlantPolicy>(
+fn rel_implies<P: RulePlantPolicy>(
     f_cond: IntCond,
     f_lhs: u32,
     f_rhs: u32,
@@ -1852,7 +1283,7 @@ fn rel_implies<P: EgraphBcePlantPolicy>(
     let (fc, fl, fr) = if f_lhs == q_lhs && f_rhs == q_rhs {
         (f_cond, f_lhs, f_rhs)
     } else if f_lhs == q_rhs && f_rhs == q_lhs {
-        (swap_icmp(f_cond), f_rhs, f_lhs)
+        (IntCond::swap(f_cond), f_rhs, f_lhs)
     } else {
         return None;
     };
@@ -1860,7 +1291,7 @@ fn rel_implies<P: EgraphBcePlantPolicy>(
     if fc == q_cond {
         return Some(true);
     }
-    if invert_icmp(fc) == q_cond {
+    if IntCond::invert(fc) == q_cond {
         return Some(false);
     }
     #[cfg(test)]
@@ -1895,24 +1326,6 @@ fn rel_implies<P: EgraphBcePlantPolicy>(
     }
 }
 
-/// Checks if a block is a trap/panic/unreachable sink (bounds-check failure target).
-fn is_trap_or_panic_block(view: View<'_>, block: u32) -> bool {
-    let range = view.block(Block(block));
-    if range.is_empty() {
-        return false;
-    }
-    let term = range.end - 1;
-    if matches!(view.op(term), Op::Trap | Op::Unreachable) {
-        return true;
-    }
-    for inst in range.start..range.end {
-        if view.op(inst) == Op::Call && view.flags(inst).contains(Flags::COLD) {
-            return true;
-        }
-    }
-    false
-}
-
 #[inline]
 fn push_rel_fact(out: &mut Vec<RelFact>, fact: RelFact, fact_cap: usize, alloc: Alloc<'_>) {
     if out.len() < fact_cap {
@@ -1925,15 +1338,15 @@ fn push_rel_fact(out: &mut Vec<RelFact>, fact: RelFact, fact_cap: usize, alloc: 
 /// Collects dominating relational facts from `Op::Assume` and countable SCEV induction-variable
 /// loops (`iv = 0..limit`, `iv += step`), consulting `colored` for transitive `bce_hoist`
 /// (`limit <= len => iv < len`), bounded by `fact_cap`.
-fn collect_relational_facts<P: EgraphBcePlantPolicy>(
+fn collect_relational_facts<P: RulePlantPolicy>(
     view: View<'_>,
     cfg: &CfgAnalysis<Alloc<'_>>,
-    facts_table: &Soa<(u128, u128, u128, u128, i128, i128)>,
+    facts_table: &ValueInfo<'_>,
     colored: &ColoredBranchLayer,
     fact_cap: usize,
     alloc: Alloc<'_>,
 ) -> Vec<RelFact> {
-    let mut out = with alloc = alloc { Vec::new() };
+    let mut out = Vec::new();
 
     for &b_u32 in &cfg.rpo {
         if out.len() >= fact_cap {
@@ -1973,13 +1386,12 @@ fn collect_relational_facts<P: EgraphBcePlantPolicy>(
 
     // 2. Harvest SCEV loop-trip induction variable bounds (`iv in 0..limit`) and transitive
     //    `limit <= len => iv < len` (`bce_hoist`) over both `Op::Assume` and dominating branch colors.
-    let loops = cfg.loops(alloc);
     let mut scan_budget = fact_cap.saturating_mul(4);
     for &h in &cfg.rpo {
         if out.len() >= fact_cap || scan_budget == 0 {
             break;
         }
-        if !loops.is_header(h) {
+        if !cfg.preds(h).iter().any(|&p| cfg.dominates(h, p)) {
             continue;
         }
         let h_term = view.terminator(Block(h));
@@ -2008,14 +1420,13 @@ fn collect_relational_facts<P: EgraphBcePlantPolicy>(
         {
             (then_b, cond)
         } else if matches!(cond, IntCond::Uge | IntCond::Sge) && cfg.preds(else_b).len() == 1 {
-            (else_b, invert_icmp(cond))
+            (else_b, IntCond::invert(cond))
         } else {
             continue;
         };
 
-        let (_, _, _, _, smins, _) = facts_table.columns();
-        let iv_nonneg = smins[lhs as usize] >= 0;
-        let lim_nonneg = smins[rhs as usize] >= 0;
+        let iv_nonneg = facts_table.base_fact(lhs as usize).srange.lo >= 0;
+        let lim_nonneg = facts_table.base_fact(rhs as usize).srange.lo >= 0;
         if eff_cond == IntCond::Slt && iv_nonneg && lim_nonneg {
             push_rel_fact(
                 &mut out,
@@ -2102,7 +1513,7 @@ fn collect_relational_facts<P: EgraphBcePlantPolicy>(
         }
 
         // Transitive BCE hoist from colored branch guards dominating `h`.
-        let mut hoisted = guard_vec(with alloc = alloc { Vec::<(IntCond, u32)>::new() }, alloc);
+        let mut hoisted = guard_vec(Vec::<(IntCond, u32)>::new(), alloc);
         colored.for_each_active_color::<P>(cfg, h, |col| {
             for &fact in colored.facts_for_color(col) {
                 if scan_budget == 0 {
@@ -2148,9 +1559,9 @@ fn collect_relational_facts<P: EgraphBcePlantPolicy>(
     clippy::too_many_arguments,
     reason = "bounded relational + colored branch + known-bits proof query"
 )]
-fn prove_icmp_at<P: EgraphBcePlantPolicy>(
+fn prove_icmp_at<P: RulePlantPolicy>(
     cfg: &CfgAnalysis<Alloc<'_>>,
-    facts_table: &Soa<(u128, u128, u128, u128, i128, i128)>,
+    facts_table: &ValueInfo<'_>,
     rel_facts: &[RelFact],
     colored: &ColoredBranchLayer,
     rel_fuel: &mut usize,
@@ -2170,24 +1581,9 @@ fn prove_icmp_at<P: EgraphBcePlantPolicy>(
             false,
         ));
     }
-    let (zs, os, umins, umaxs, smins, smaxs) = facts_table.columns();
-    let fa = ValueFacts {
-        zeros: zs[lhs as usize],
-        ones: os[lhs as usize],
-        umin: umins[lhs as usize],
-        umax: umaxs[lhs as usize],
-        smin: smins[lhs as usize],
-        smax: smaxs[lhs as usize],
-    };
-    let fb = ValueFacts {
-        zeros: zs[rhs as usize],
-        ones: os[rhs as usize],
-        umin: umins[rhs as usize],
-        umax: umaxs[rhs as usize],
-        smin: smins[rhs as usize],
-        smax: smaxs[rhs as usize],
-    };
-    if let Some(res) = prove_icmp_from_facts(cond, fa, fb) {
+    let fa = facts_table.base_fact(lhs as usize);
+    let fb = facts_table.base_fact(rhs as usize);
+    if let Some(res) = eval_icmp_facts(cond, width, fa, fb) {
         return Some((res, false));
     }
     for f in rel_facts {
@@ -2207,15 +1603,15 @@ fn prove_icmp_at<P: EgraphBcePlantPolicy>(
         }
     }
     if let Some(res) = colored.prove_icmp_in_color::<P>(
-        cfg, at_block, cond, lhs, rhs, fa, fb, width, rel_fuel,
-    ) {
+        cfg, at_block, cond, lhs, rhs, rel_fuel,
+    ).or_else(|| facts_table.eval_icmp(Block(at_block), cond, lhs as usize, rhs as usize)) {
         return Some((res, true));
     }
     None
 }
 
 // ---------------------------------------------------------------------------
-// Bounded Acyclic E-Graph (AEGraph) Algebraic Simplifier
+// Verified rewrite planning
 // ---------------------------------------------------------------------------
 
 /// Simplified rewrite action chosen for one original instruction.
@@ -2236,7 +1632,30 @@ enum RewritePlan {
     SliceCmp { nonzero: bool, constant_len: Option<u128> },
     SwitchLut(u8),
     /// Replace with a general zero-TCB verified declarative `DataRule` RHS DAG (`rule_data.rs`).
-    DataRule(crate::stage_b::rule_data::MatchedRhs),
+    DataRule(rule_data::MatchedRhs),
+}
+
+impl RewritePlan {
+    /// Visit operands of the replacement. A nested match can expose a value that
+    /// the original instruction used only indirectly, so it must survive extraction.
+    fn each_value(&self, view: View<'_>, inst: usize, mut f: impl FnMut(u32)) {
+        match *self {
+            Self::Keep | Self::SliceCmp { .. } | Self::SwitchLut(_) => view.each_value(inst, f),
+            Self::Alias(v) | Self::BinaryWithConst { lhs: v, .. } => f(v),
+            Self::ConstInt(_) => {}
+            Self::Binary { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            Self::RebasedMem { base, .. } => {
+                f(base.0);
+                if view.op(inst) == Op::Store {
+                    f(view.operands(inst).value().0);
+                }
+            }
+            Self::DataRule(rhs) => rhs.each_value(f),
+        }
+    }
 }
 
 fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
@@ -2246,7 +1665,7 @@ fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
         }
         let mut o = view.operands(value.index());
         o.value();
-        const_int_of(view, o.value().index()).is_some_and(|(c, _)| c == 1)
+        const_int(&view, o.value().index()).is_some_and(|(c, _)| c == 1)
     };
     adjusts_by_one(a, Op::PtrAdd) && adjusts_by_one(b, Op::PtrAdd) && adjusts_by_one(len, Op::Sub)
 }
@@ -2347,7 +1766,7 @@ fn lut_outcome_values(
         1 => {
             let value = args.get(0);
             let ty = view.ty(value);
-            let (integer, width) = const_int_of(view, value.index())?;
+            let (integer, width) = const_int(&view, value.index())?;
             if !matches!(width, 8 | 16 | 32 | 64) {
                 return None;
             }
@@ -2360,7 +1779,7 @@ fn lut_outcome_values(
                 return None;
             }
             let reference = view.operands(ptr.index()).reference().0;
-            let (integer, width) = const_int_of(view, len.index())?;
+            let (integer, width) = const_int(&view, len.index())?;
             if width != view.head.ptr_bits || view.refs.get(reference as usize).is_none() {
                 return None;
             }
@@ -2390,7 +1809,7 @@ fn lut_arm(view: View<'_>, edge: Target<'_>) -> Option<(LutOutcome, LutEntry)> {
             lut_outcome_values(view, Some(target.block), target.args)
         }
         Op::Return => lut_outcome_values(view, None, operands.values()),
-        other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
+        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem
          | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Umin
          | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
          | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress
@@ -2441,7 +1860,7 @@ fn dense_switch_lut(view: View<'_>, inst: usize, live_out: &[bool]) -> Option<De
     let fill = if count == span {
         first
     } else {
-        let (other, fill) = lut_arm(view, default)?;
+        let (other, fill) = arm(default)?;
         if other != outcome {
             return None;
         }
@@ -2452,7 +1871,7 @@ fn dense_switch_lut(view: View<'_>, inst: usize, live_out: &[bool]) -> Option<De
 
 fn emit_lut_data(
     view: View<'_>,
-    cases: blaze_lir::op::Cases<'_>,
+    cases: crate::op::Cases<'_>,
     lut: DenseSwitch,
     writer: &mut FuncWriter<'_>,
 ) -> (u32, u32, u32) {
@@ -2502,12 +1921,12 @@ fn lower_dense_switch_luts(
     inst: usize,
     lut: DenseSwitch,
     writer: &mut FuncWriter<'_>,
-    map_value: impl Fn(Value) -> Value,
+    map_value: impl Fn(Value) -> Result<Value, RuleError>,
     block_map: &[u32],
     blk_fixups: &mut Vec<(FixupSite, u32)>,
     kind: BlockKind,
-) {
-    let alloc = writer.alloc();
+) -> Result<(), RuleError> {
+    let alloc = *writer.func.allocator();
     let mut o = view.operands(inst);
     let scrutinee = o.value();
     let default = o.target();
@@ -2517,7 +1936,7 @@ fn lower_dense_switch_luts(
     let bits = ty.bits(view.head.ptr_bits);
     let ptr_ty = Ty::int(view.head.ptr_bits).expect("verified pointer width");
     let min = writer.iconst(ty, lut.min, loc);
-    let idx = writer.binary(Op::Sub, Flags::NONE, ty, map_value(scrutinee), min, loc);
+    let idx = writer.binary(Op::Sub, Flags::NONE, ty, map_value(scrutinee)?, min, loc);
     let table = Block(writer.func.block_starts.len() as u32);
     if u128::from(lut.span) > width_mask(bits) {
         // The entire scrutinee domain is in the table, so its span needs no encoding.
@@ -2529,7 +1948,10 @@ fn lower_dense_switch_luts(
             with alloc = alloc { Vec::with_capacity(default.args.len()) },
             alloc,
         );
-        with alloc = alloc { args.extend_from_iter(default.args.iter().map(&map_value)); }
+        for arg in default.args.iter() {
+            let value = map_value(arg)?;
+            with alloc = alloc { args.push(value); }
+        }
         let mapped = block_map[default.block.index()];
         let (_, site) = writer.br(
             Flags::NONE, in_bounds, table, &[], Block(mapped), args.as_slice(), loc,
@@ -2570,19 +1992,22 @@ fn lower_dense_switch_luts(
     } else {
         writer.ret(values, loc);
     }
+    Ok(())
 }
 
-struct EgraphRuleEnv<'v, 'a, P: EgraphBcePlantPolicy> {
+struct EgraphRuleEnv<'v, 'a, 'id, P: RulePlantPolicy> {
     view: View<'v>,
     cfg: &'v CfgAnalysis<Alloc<'a>>,
-    facts: &'v Soa<(u128, u128, u128, u128, i128, i128)>,
+    facts: &'v ValueInfo<'id>,
+    rel_facts: &'v [RelFact],
+    inst: usize,
     colored: &'v ColoredBranchLayer,
     plans: &'v [RewritePlan],
     block: u32,
     _plant: core::marker::PhantomData<P>,
 }
 
-impl<P: EgraphBcePlantPolicy> crate::stage_b::rule_data::RuleMatchEnv for EgraphRuleEnv<'_, '_, P> {
+impl<P: RulePlantPolicy> rule_data::RuleMatchEnv for EgraphRuleEnv<'_, '_, '_, P> {
     fn resolve_alias(&self, v: u32) -> u32 {
         resolve_alias(v, self.plans)
     }
@@ -2609,48 +2034,16 @@ impl<P: EgraphBcePlantPolicy> crate::stage_b::rule_data::RuleMatchEnv for Egraph
 
     fn is_nonzero(&self, v: u32) -> (bool, bool) {
         let rv = resolve_alias(v, self.plans) as usize;
-        let (zs, os, umins, umaxs, smins, smaxs) = self.facts.columns();
-        if umins[rv] >= 1 || os[rv] != 0 {
-            return (true, false);
-        }
-        let ty = self.view.ty(Value(rv as u32));
-        if !ty.is_scalar() || !ty.is_int() {
-            return (false, false);
-        }
-        let w = ty.bits(self.view.head.ptr_bits);
-        let base = ValueFacts {
-            zeros: zs[rv],
-            ones: os[rv],
-            umin: umins[rv],
-            umax: umaxs[rv],
-            smin: smins[rv],
-            smax: smaxs[rv],
-        };
-        let (cf, used) = self.colored.facts_in_color::<P>(self.cfg, self.block, rv as u32, base, w);
-        (cf.umin >= 1 || cf.ones != 0, used)
+        let known = self.facts.base_fact(rv).is_nonzero();
+        let local = !known && self.facts.is_nonzero(Block(self.block), rv);
+        (known || local, local)
     }
 
     fn is_nonnegative(&self, v: u32) -> (bool, bool) {
         let rv = resolve_alias(v, self.plans) as usize;
-        let (zs, os, umins, umaxs, smins, smaxs) = self.facts.columns();
-        if smins[rv] >= 0 {
-            return (true, false);
-        }
-        let ty = self.view.ty(Value(rv as u32));
-        if !ty.is_scalar() || !ty.is_int() {
-            return (false, false);
-        }
-        let w = ty.bits(self.view.head.ptr_bits);
-        let base = ValueFacts {
-            zeros: zs[rv],
-            ones: os[rv],
-            umin: umins[rv],
-            umax: umaxs[rv],
-            smin: smins[rv],
-            smax: smaxs[rv],
-        };
-        let (cf, used) = self.colored.facts_in_color::<P>(self.cfg, self.block, rv as u32, base, w);
-        (cf.smin >= 0, used)
+        let known = self.facts.base_fact(rv).srange.lo >= 0;
+        let local = !known && self.facts.fact_at(Block(self.block), rv).srange.lo >= 0;
+        (known || local, local)
     }
 
     fn inspect_binconst(&self, v: u32) -> Option<(Op, u32, u128)> {
@@ -2664,44 +2057,7 @@ impl<P: EgraphBcePlantPolicy> crate::stage_b::rule_data::RuleMatchEnv for Egraph
     }
 }
 
-struct EgraphVerifiedEnv<'v, 'a, P: EgraphBcePlantPolicy> {
-    view: View<'v>,
-    cfg: &'v CfgAnalysis<Alloc<'a>>,
-    colored: &'v ColoredBranchLayer,
-    rel_facts: &'v [RelFact],
-    plans: &'v [RewritePlan],
-    block: u32,
-    inst: usize,
-    _plant: core::marker::PhantomData<P>,
-}
-
-impl<P: EgraphBcePlantPolicy> crate::stage_b::verified_rules::VerifiedRuleEnv
-    for EgraphVerifiedEnv<'_, '_, P>
-{
-    fn resolve_alias(&self, v: u32) -> u32 {
-        resolve_alias(v, self.plans)
-    }
-
-    fn resolve_const(&self, v: u32) -> (Option<(u128, u32)>, bool) {
-        if let Some(base) = resolve_const(self.view, v, self.plans) {
-            (Some(base), false)
-        } else if let Some(col_c) = self.colored.const_in_color::<P>(self.cfg, self.block, v) {
-            (Some(col_c), true)
-        } else {
-            (None, false)
-        }
-    }
-
-    fn vars_equal(&self, a: u32, b: u32) -> (bool, bool) {
-        if a == b {
-            (true, false)
-        } else if self.colored.vars_equal_in_color::<P>(self.cfg, self.block, a, b) {
-            (true, true)
-        } else {
-            (false, false)
-        }
-    }
-
+impl<P: RulePlantPolicy> verified_rules::VerifiedRuleEnv for EgraphRuleEnv<'_, '_, '_, P> {
     fn match_binary_const(&self, v: u32, expected_op: Op) -> Option<(u32, u128)> {
         match_binary_const(self.view, v, expected_op, self.plans)
     }
@@ -2731,195 +2087,6 @@ impl<P: EgraphBcePlantPolicy> crate::stage_b::verified_rules::VerifiedRuleEnv
     }
 }
 
-/// Deterministic fixed-seed hash for Acyclic E-Graph hashconsing (Rule 25).
-#[inline]
-fn hash_enode(op: u8, ty: u16, a: u32, b: u32, c: u32) -> u64 {
-    let mut h = 0x9e37_79b9_7f4a_7c15u64;
-    h ^= u64::from(op) | (u64::from(ty) << 8) | (u64::from(a) << 24);
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= (h >> 30) ^ u64::from(b) ^ (u64::from(c) << 32);
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
-}
-
-/// Bounded linear-time Acyclic E-Graph table stored in `blaze_own::cap::Soa`.
-struct BoundedAeGraph {
-    /// Columns: `(op_byte, ty_raw, lhs_inst, rhs_inst, third_inst, rep_inst)`.
-    nodes: Soa<(u8, u16, u32, u32, u32, u32)>,
-    /// Open-addressed hashcons table storing `node_idx + 1` (`0` = empty).
-    buckets: Vec<u32>,
-    mask: usize,
-    max_nodes: usize,
-}
-
-impl BoundedAeGraph {
-    fn new(max_nodes: usize, alloc: Alloc<'_>) -> Self {
-        let cap_pow2 = (max_nodes.saturating_mul(2).max(64)).next_power_of_two();
-        with alloc = alloc {
-            Self {
-                nodes: Soa::with_capacity(max_nodes.min(1024)),
-                buckets: Vec::from_elem(0u32, cap_pow2),
-                mask: cap_pow2 - 1,
-                max_nodes,
-            }
-        }
-    }
-
-    fn drop_with_alloc(self, alloc: Alloc<'_>) {
-        self.nodes.drop_with(alloc);
-        self.buckets.drop_with(alloc);
-    }
-
-    /// Inserts or looks up a pure expression node, returning an existing dominating SSA
-    /// representative if hashcons hits (GVN / CSE), or recording `inst` as canonical.
-    fn intern(
-        &mut self,
-        op: Op,
-        ty: Ty,
-        a: u32,
-        b: u32,
-        c: u32,
-        inst: u32,
-        cfg: &CfgAnalysis<Alloc<'_>>,
-        block_of: &[u32],
-        alloc: Alloc<'_>,
-    ) -> Option<u32> {
-        let (na, nb) = if is_commutative(op) && a > b { (b, a) } else { (a, b) };
-        let op_b = op.to_byte();
-        let ty_w = ty.0;
-        let mut slot = (hash_enode(op_b, ty_w, na, nb, c) as usize) & self.mask;
-        let mut empty_slot: Option<usize> = None;
-        let (ops, tys, lhs, rhs, third, reps) = self.nodes.columns();
-        for _ in 0..8 {
-            let entry = self.buckets[slot];
-            if entry == 0 {
-                empty_slot = Some(slot);
-                break;
-            }
-            let idx = (entry - 1) as usize;
-            if ops[idx] == op_b
-                && tys[idx] == ty_w
-                && lhs[idx] == na
-                && rhs[idx] == nb
-                && third[idx] == c
-            {
-                let rep = reps[idx];
-                let rep_b = block_of[rep as usize];
-                let inst_b = block_of[inst as usize];
-                let rep_doms = if rep_b == inst_b {
-                    rep < inst
-                } else {
-                    cfg.dominates(rep_b, inst_b)
-                };
-                if rep_doms {
-                    return Some(rep);
-                }
-            }
-            slot = (slot + 1) & self.mask;
-        }
-        let Some(insert_slot) = empty_slot else {
-            return None;
-        };
-        if self.nodes.len() >= self.max_nodes {
-            return None;
-        }
-        let node_idx = self.nodes.len() as u32;
-        with alloc = alloc {
-            self.nodes.push((op_b, ty_w, na, nb, c, inst));
-        }
-        self.buckets[insert_slot] = node_idx + 1;
-        None
-    }
-}
-
-#[inline]
-const fn is_commutative(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-    )
-}
-
-#[inline]
-const fn is_pure_egraph_op(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::Neg
-            | Op::Not
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Select
-    )
-}
-
-/// Evaluates a non-trapping scalar binary integer op at `width` bits.
-fn fold_binary_int(op: Op, a: u128, b: u128, width: u32) -> Option<u128> {
-    let m = width_mask(width);
-    let ua = a & m;
-    let ub = b & m;
-    let sa = sign_extend(ua, width);
-    let sb = sign_extend(ub, width);
-    let res = match op {
-        Op::Add => ua.wrapping_add(ub),
-        Op::Sub => ua.wrapping_sub(ub),
-        Op::Mul => ua.wrapping_mul(ub),
-        Op::And => ua & ub,
-        Op::Or => ua | ub,
-        Op::Xor => ua ^ ub,
-        Op::Shl => ua.wrapping_shl((ub as u32) & (width - 1)),
-        Op::Lshr => ua.wrapping_shr((ub as u32) & (width - 1)),
-        Op::Ashr => (sa.wrapping_shr((ub as u32) & (width - 1))) as u128,
-        Op::Udiv => {
-            if ub == 0 {
-                return None;
-            }
-            ua / ub
-        }
-        Op::Urem => {
-            if ub == 0 {
-                return None;
-            }
-            ua % ub
-        }
-        Op::Sdiv => {
-            let (smin, _) = signed_bounds(width);
-            if sb == 0 || (sa == smin && sb == -1) {
-                return None;
-            }
-            (sa / sb) as u128
-        }
-        Op::Srem => {
-            let (smin, _) = signed_bounds(width);
-            if sb == 0 || (sa == smin && sb == -1) {
-                return None;
-            }
-            (sa % sb) as u128
-        }
-        Op::Umin => ua.min(ub),
-        Op::Umax => ua.max(ub),
-        Op::Smin => sa.min(sb) as u128,
-        Op::Smax => sa.max(sb) as u128,
-        other_egraph_ops!() | Op::Neg | Op::Not | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
-         | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress
-         | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::AsmBr => return None,
-    };
-    Some(res & m)
-}
-
 /// Resolves an operand through existing `Alias` chains in `plans`.
 fn resolve_alias(mut v: u32, plans: &[RewritePlan]) -> u32 {
     for _ in 0..8 {
@@ -2939,7 +2106,7 @@ fn resolve_const(view: View<'_>, v: u32, plans: &[RewritePlan]) -> Option<(u128,
             return Some((c, ty.bits(view.head.ptr_bits)));
         }
     }
-    const_int_of(view, rv as usize)
+    const_int(&view, rv as usize)
 }
 
 /// Extracts `(inner_var, const_operand)` if `inst` is a `BinaryWithConst` or `op(x, const)`.
@@ -2982,6 +2149,8 @@ const MAX_BAG_STATES: usize = 1 << MAX_BAG_SIZE;
 const MAX_SEP_STATES: usize = 1 << MAX_EXTRACTION_TREEWIDTH;
 const MAX_COMP_CLASSES: usize = 48;
 const MAX_BLOCK_CLASSES: usize = 128;
+const _: () = assert!(MAX_COMP_CLASSES <= u64::BITS as usize);
+const _: () = assert!(MAX_BLOCK_CLASSES <= u128::BITS as usize);
 const MAX_ALTS_PER_CLASS: usize = 4;
 const INF_COST: u32 = u32::MAX / 4;
 const NONE_U16: u16 = u16::MAX;
@@ -3085,7 +2254,7 @@ const fn op_dag_cost(op: Op) -> u32 {
     match op {
         Op::Mul => 3,
         Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => 12,
-        other_egraph_ops!() | Op::Add | Op::Sub | Op::Neg | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl
+        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Neg | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl
          | Op::Lshr | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select
          | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm
          | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::AsmBr => 2,
@@ -3146,6 +2315,7 @@ struct BlockDpPlan {
 }
 
 impl BlockDpPlan {
+    #[blaze::consumes]
     fn drop_with_alloc(self, alloc: Alloc<'_>) {
         self.inst_to_class.drop_with(alloc);
         self.classes.drop_with(alloc);
@@ -3247,49 +2417,71 @@ fn solve_component_tree_greedy(
     classes: &[DpEClass],
     comp: &[u16],
     global_to_local: &[u8; MAX_BLOCK_CLASSES],
-) -> ([bool; MAX_COMP_CLASSES], [u8; MAX_COMP_CLASSES], u32) {
+) -> Result<([bool; MAX_COMP_CLASSES], [u8; MAX_COMP_CLASSES], u32), RuleError> {
     let n = comp.len();
-    let mut tree_cost = [INF_COST; MAX_COMP_CLASSES];
+    // A 48-deep binary DAG can expand to 2^48 - 1 tree occurrences.
+    let mut tree_cost = [u64::MAX; MAX_COMP_CLASSES];
     let mut chosen_alt = [0u8; MAX_COMP_CLASSES];
 
-    // Relax local tree costs over the acyclic DAG (at most `n` passes, converges in 1-3 passes).
-    for _ in 0..n {
-        let mut changed = false;
-        for li in 0..n {
-            let cls = &classes[comp[li] as usize];
-            let mut best_c = INF_COST;
-            let mut best_a = 0u8;
-            for ai in 0..cls.alt_count as usize {
-                let alt = cls.alts[ai];
-                let mut c = alt.node_cost();
-                let (c0, c1) = alt.child_classes();
-                let mut ok = true;
-                for ch in [c0, c1].into_iter().flatten() {
-                    let lch = global_to_local[ch as usize];
-                    if lch == NONE_U8 {
-                        ok = false;
-                        break;
-                    }
-                    let cc = tree_cost[lch as usize];
-                    if cc >= INF_COST {
-                        ok = false;
-                        break;
-                    }
-                    c = c.saturating_add(cc);
+    // Wait for every distinct child, then charge each occurrence in the tree.
+    // The first alternative wins ties, independent of the order of ready nodes.
+    let mut parents = [0u64; MAX_COMP_CLASSES];
+    let mut pending = [0u64; MAX_COMP_CLASSES];
+    let mut ready = 0u64;
+    for (li, &id) in comp.iter().enumerate() {
+        let cls = &classes[id as usize];
+        for alt in &cls.alts[..cls.alt_count as usize] {
+            let (a, b) = alt.child_classes();
+            for ch in [a, b].into_iter().flatten() {
+                let child = global_to_local[ch as usize] as usize;
+                if child >= n {
+                    return Err(RuleError::Malformed {
+                        pass: "rules",
+                        detail: "extraction edge outside its component",
+                    });
                 }
-                if ok && c < best_c {
-                    best_c = c;
-                    best_a = ai as u8;
-                }
-            }
-            if best_c != tree_cost[li] || best_a != chosen_alt[li] {
-                tree_cost[li] = best_c;
-                chosen_alt[li] = best_a;
-                changed = true;
+                pending[li] |= 1u64 << child;
+                parents[child] |= 1u64 << li;
             }
         }
-        if !changed {
-            break;
+        if pending[li] == 0 {
+            ready |= 1u64 << li;
+        }
+    }
+    for _ in 0..n {
+        if ready == 0 {
+            return Err(RuleError::Malformed {
+                pass: "rules",
+                detail: "cycle in extraction alternatives",
+            });
+        }
+        let li = ready.trailing_zeros() as usize;
+        ready &= ready - 1;
+        let cls = &classes[comp[li] as usize];
+        for ai in 0..cls.alt_count as usize {
+            let alt = cls.alts[ai];
+            let mut cost = u64::from(alt.node_cost());
+            let (a, b) = alt.child_classes();
+            for ch in [a, b].into_iter().flatten() {
+                let child = global_to_local[ch as usize] as usize;
+                cost = cost.checked_add(tree_cost[child]).ok_or(RuleError::Malformed {
+                    pass: "rules",
+                    detail: "extraction tree cost overflow",
+                })?;
+            }
+            if cost < tree_cost[li] {
+                tree_cost[li] = cost;
+                chosen_alt[li] = ai as u8;
+            }
+        }
+        let mut users = parents[li];
+        while users != 0 {
+            let parent = users.trailing_zeros() as usize;
+            users &= users - 1;
+            pending[parent] &= !(1u64 << li);
+            if pending[parent] == 0 {
+                ready |= 1u64 << parent;
+            }
         }
     }
 
@@ -3324,10 +2516,14 @@ fn solve_component_tree_greedy(
     for li in 0..n {
         if selected[li] {
             let cls = &classes[comp[li] as usize];
-            dag_cost = dag_cost.saturating_add(cls.alts[chosen_alt[li] as usize].node_cost());
+            dag_cost = dag_cost.checked_add(cls.alts[chosen_alt[li] as usize].node_cost())
+                .ok_or(RuleError::Malformed {
+                    pass: "rules",
+                    detail: "extraction DAG cost overflow",
+                })?;
         }
     }
-    (selected, chosen_alt, dag_cost)
+    Ok((selected, chosen_alt, dag_cost))
 }
 
 /// Exact Bottom-Up Treewidth / Statewalk DP DAG extractor for bounded-treewidth (`<= 6`)
@@ -3379,34 +2575,25 @@ fn solve_component_treewidth_dp(
     }
 
     // 2. Min-Degree elimination with hard width cap `MAX_EXTRACTION_TREEWIDTH` (`6`).
-    let mut work_adj = adj;
-    let mut alive_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    // Keep only eligible degrees. Removing a vertex or filling its clique
+    // affects only its neighbors. Low bits break ties by original local ID.
+    let mut by_degree = [0u64; MAX_BAG_SIZE];
+    for (v, &edges) in adj[..n].iter().enumerate() {
+        let degree = edges.count_ones() as usize;
+        if degree <= MAX_EXTRACTION_TREEWIDTH {
+            by_degree[degree] |= 1u64 << v;
+        }
+    }
     let mut bag_verts = [[0u8; MAX_BAG_SIZE]; MAX_COMP_CLASSES];
     let mut bag_len = [0u8; MAX_COMP_CLASSES];
     let mut bag_mask = [0u64; MAX_COMP_CLASSES];
     let mut elim_step = [NONE_U8; MAX_COMP_CLASSES];
 
     for step in 0..n {
-        let mut best_v = NONE_U8;
-        let mut best_deg = usize::MAX;
-        let mut scan = alive_mask;
-        while scan != 0 {
-            let v = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            let deg = (work_adj[v] & alive_mask).count_ones() as usize;
-            if deg < best_deg {
-                best_deg = deg;
-                best_v = v as u8;
-                if deg == 0 {
-                    break;
-                }
-            }
-        }
-        if best_v == NONE_U8 || best_deg > MAX_EXTRACTION_TREEWIDTH {
-            return None;
-        }
-        let v = best_v as usize;
-        let nbrs = work_adj[v] & alive_mask;
+        let bucket = by_degree.iter_mut().find(|bits| **bits != 0)?;
+        let v = bucket.trailing_zeros() as usize;
+        *bucket &= *bucket - 1;
+        let nbrs = adj[v];
         elim_step[v] = step as u8;
         bag_verts[step][0] = v as u8;
         let mut len = 1usize;
@@ -3425,13 +2612,21 @@ fn solve_component_treewidth_dp(
         while fill != 0 {
             let u = fill.trailing_zeros() as usize;
             fill &= fill - 1;
-            work_adj[u] |= nbrs & !(1u64 << u);
+            let old_degree = adj[u].count_ones() as usize;
+            if old_degree <= MAX_EXTRACTION_TREEWIDTH {
+                by_degree[old_degree] &= !(1u64 << u);
+            }
+            adj[u] = (adj[u] | nbrs) & !((1u64 << v) | (1u64 << u));
+            let degree = adj[u].count_ones() as usize;
+            if degree <= MAX_EXTRACTION_TREEWIDTH {
+                by_degree[degree] |= 1u64 << u;
+            }
         }
-        alive_mask &= !(1u64 << v);
     }
 
     // 3. Connect elimination tree: parent of `step` is the earliest later-eliminated vertex in `B_step \ {v}`.
     let mut parent_bag = [NONE_U8; MAX_COMP_CLASSES];
+    let mut child_bags = [0u64; MAX_COMP_CLASSES];
     for step in 0..n {
         let len = bag_len[step] as usize;
         let mut earliest = NONE_U8;
@@ -3443,6 +2638,9 @@ fn solve_component_treewidth_dp(
             }
         }
         parent_bag[step] = earliest;
+        if earliest != NONE_U8 {
+            child_bags[earliest as usize] |= 1u64 << step;
+        }
     }
 
     // 4. Assign unique `owner_bag[li]` containing `{li} U all_children(li)`.
@@ -3554,11 +2752,11 @@ fn solve_component_treewidth_dp(
             }
         }
 
-        // Merge every child bag `ch` whose `parent_bag[ch] == step`.
-        for ch in 0..step {
-            if parent_bag[ch] as usize != step {
-                continue;
-            }
+        // Child bits preserve ascending elimination order.
+        let mut children = child_bags[step];
+        while children != 0 {
+            let ch = children.trailing_zeros() as usize;
+            children &= children - 1;
             let ch_len = bag_len[ch] as usize;
             let sep_len = ch_len.saturating_sub(1);
             let sep_states = 1usize << sep_len;
@@ -3702,17 +2900,17 @@ fn build_and_extract_block_dp<'a>(
     b_u32: u32,
     plans: &[RewritePlan],
     used_outside_block: &[bool],
-    stats: &mut EgraphBceStats,
+    stats: &mut RuleStats,
     alloc: Alloc<'a>,
-) -> Option<BlockDpPlan> {
+) -> Result<Option<BlockDpPlan>, RuleError> {
     let range = view.block(Block(b_u32));
     let b_len = range.len();
     if b_len < 2 {
-        return None;
+        return Ok(None);
     }
 
-    let mut inst_to_class = with alloc = alloc { Vec::from_elem(NONE_U16, b_len) };
-    let mut classes = with alloc = alloc { Vec::<DpEClass>::new() };
+    let mut inst_to_class = guard_vec(with alloc = alloc { Vec::from_elem(NONE_U16, b_len) }, alloc);
+    let mut classes = guard_vec(Vec::<DpEClass>::new(), alloc);
 
     let resolve_opnd = |old_v: u32, inst_to_class: &[u16]| -> DpOperand {
         let rv = resolve_alias(old_v, plans);
@@ -4105,9 +3303,7 @@ fn build_and_extract_block_dp<'a>(
 
     let n_classes = classes.len();
     if n_classes == 0 {
-        inst_to_class.drop_with(alloc);
-        classes.drop_with(alloc);
-        return None;
+        return Ok(None);
     }
 
     // 2. Mark roots (values escaping the block or feeding effectful / non-egraph instructions).
@@ -4119,7 +3315,7 @@ fn build_and_extract_block_dp<'a>(
         }
         if my_c == NONE_U16 {
             // Effectful/terminator/non-egraph consumer pins its pure operands as roots!
-            view.each_value(inst, |old_v| {
+            plans[inst].each_value(view, inst, |old_v| {
                 let rv = resolve_alias(old_v, plans);
                 if range.contains(&(rv as usize)) {
                     let oc = inst_to_class[rv as usize - range.start];
@@ -4133,6 +3329,7 @@ fn build_and_extract_block_dp<'a>(
 
     // 3. Find e-classes reachable from roots, then partition into undirected connected components.
     let mut reachable_cls = [false; MAX_BLOCK_CLASSES];
+    let mut incoming = [0u128; MAX_BLOCK_CLASSES];
     let mut rstack = [0u16; MAX_BLOCK_CLASSES];
     let mut rsp = 0usize;
     for c in 0..n_classes {
@@ -4148,6 +3345,7 @@ fn build_and_extract_block_dp<'a>(
         for ai in 0..classes[cur].alt_count as usize {
             let (c0, c1) = classes[cur].alts[ai].child_classes();
             for ch in [c0, c1].into_iter().flatten() {
+                incoming[ch as usize] |= 1u128 << cur;
                 if !reachable_cls[ch as usize] {
                     reachable_cls[ch as usize] = true;
                     rstack[rsp] = ch;
@@ -4157,9 +3355,9 @@ fn build_and_extract_block_dp<'a>(
         }
     }
 
-    let mut in_dp_component = with alloc = alloc { Vec::from_elem(false, n_classes) };
-    let mut selected = with alloc = alloc { Vec::from_elem(false, n_classes) };
-    let mut chosen_alt = with alloc = alloc { Vec::from_elem(0u8, n_classes) };
+    let mut in_dp_component = guard_vec(with alloc = alloc { Vec::from_elem(false, n_classes) }, alloc);
+    let mut selected = guard_vec(with alloc = alloc { Vec::from_elem(false, n_classes) }, alloc);
+    let mut chosen_alt = guard_vec(with alloc = alloc { Vec::from_elem(0u8, n_classes) }, alloc);
     let mut comp_visited = [false; MAX_BLOCK_CLASSES];
     let mut any_dp_active = false;
 
@@ -4192,20 +3390,13 @@ fn build_and_extract_block_dp<'a>(
                     }
                 }
             }
-            // Incoming edges from other reachable classes.
-            for other in 0..n_classes {
-                if !reachable_cls[other] || comp_visited[other] {
-                    continue;
-                }
-                let mut touches = false;
-                for ai in 0..classes[other].alt_count as usize {
-                    let (c0, c1) = classes[other].alts[ai].child_classes();
-                    if c0 == Some(cur as u16) || c1 == Some(cur as u16) {
-                        touches = true;
-                        break;
-                    }
-                }
-                if touches {
+            // The traversal above indexed only reachable parents. Low bits
+            // preserve the same incoming order as ascending class IDs.
+            let mut users = incoming[cur];
+            while users != 0 {
+                let other = users.trailing_zeros() as usize;
+                users &= users - 1;
+                if !comp_visited[other] {
                     comp_visited[other] = true;
                     comp[comp_len] = other as u16;
                     comp_len += 1;
@@ -4228,7 +3419,7 @@ fn build_and_extract_block_dp<'a>(
             global_to_local[comp[li] as usize] = li as u8;
         }
         let (greedy_sel, greedy_alt, greedy_dag_cost) =
-            solve_component_tree_greedy(classes.as_slice(), &comp[..comp_len], &global_to_local);
+            solve_component_tree_greedy(classes.as_slice(), &comp[..comp_len], &global_to_local)?;
 
         match solve_component_treewidth_dp(
             classes.as_slice(),
@@ -4273,12 +3464,7 @@ fn build_and_extract_block_dp<'a>(
     }
 
     if !any_dp_active {
-        inst_to_class.drop_with(alloc);
-        classes.drop_with(alloc);
-        in_dp_component.drop_with(alloc);
-        selected.drop_with(alloc);
-        chosen_alt.drop_with(alloc);
-        return None;
+        return Ok(None);
     }
 
     // Any pure e-class unreachable from roots is dead inside this block; mark it skipped so no
@@ -4290,14 +3476,14 @@ fn build_and_extract_block_dp<'a>(
         }
     }
 
-    Some(BlockDpPlan {
+    Ok(Some(BlockDpPlan {
         block_start_inst: range.start,
-        inst_to_class,
-        classes,
-        in_dp_component,
-        selected,
-        chosen_alt,
-    })
+        inst_to_class: LinearGuard::dismiss(inst_to_class),
+        classes: LinearGuard::dismiss(classes),
+        in_dp_component: LinearGuard::dismiss(in_dp_component),
+        selected: LinearGuard::dismiss(selected),
+        chosen_alt: LinearGuard::dismiss(chosen_alt),
+    }))
 }
 
 /// Lazily emits `root_cid` (and any un-emitted child e-classes in topological post-order) into
@@ -4401,37 +3587,47 @@ fn emit_dp_class(
     dp_emitted[root_cid as usize]
 }
 
-/// Runs the bounded Acyclic E-Graph algebraic simplifier + colored branch-fact BCE +
-/// exact Treewidth / Statewalk DP DAG extraction pass (production policy: zero planted bugs).
-pub fn optimize_egraph_and_bce<'a>(
+/// Apply verified rewrites and extract shared expressions under a bounded cost model.
+/// An unchanged function stays borrowed by the caller.
+pub fn apply_rules<'a>(
     view: View<'_>,
-    fuel: EgraphBceFuel,
+    fuel: RuleFuel,
     alloc: Alloc<'a>,
-) -> Result<EgraphBceOutput<'a>, StageBOptError> {
-    optimize_egraph_and_bce_with_policy::<NoBcePlant>(view, fuel, alloc)
+) -> Result<Option<Func<Alloc<'a>>>, RuleError> {
+    egraph_changes::<NoBcePlant>(view, fuel, alloc).map(|(replacement, _)| replacement)
+}
+
+#[cfg(test)]
+fn apply_rules_owned<'a>(
+    view: View<'_>,
+    fuel: RuleFuel,
+    alloc: Alloc<'a>,
+) -> Result<RuleOutput<'a>, RuleError> {
+    apply_rules_with_policy::<NoBcePlant>(view, fuel, alloc)
 }
 
 /// Parameterized entry point allowing DST planted-bug controls (`NoBcePlant` vs `UnsoundBcePlant`).
-pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
+#[cfg(test)]
+fn apply_rules_with_policy<'a, P: RulePlantPolicy>(
     view: View<'_>,
-    fuel: EgraphBceFuel,
+    fuel: RuleFuel,
     alloc: Alloc<'a>,
-) -> Result<EgraphBceOutput<'a>, StageBOptError> {
+) -> Result<RuleOutput<'a>, RuleError> {
     let (output, stats) = egraph_changes::<P>(view, fuel, alloc)?;
-    Ok(EgraphBceOutput {
+    Ok(RuleOutput {
         changed: output.is_some(),
         func: output.unwrap_or_else(|| view.to_func_in(alloc)),
         stats,
     })
 }
 
-pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
+fn egraph_changes<'a, P: RulePlantPolicy>(
     view: View<'_>,
-    fuel: EgraphBceFuel,
+    fuel: RuleFuel,
     alloc: Alloc<'a>,
-) -> super::PassResult<'a, EgraphBceStats> {
-    verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
-        pass: "egraph_bce_entry",
+) -> Result<(Option<Func<Alloc<'a>>>, RuleStats), RuleError> {
+    verify_in(view, alloc).map_err(|error| RuleError::Verify {
+        pass: "rules_entry",
         error,
     })?;
 
@@ -4446,10 +3642,27 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
     let view = promoted.as_ref().map_or(view, |(func, _)| func.view());
     let promoted_cfg = promoted.as_ref().map(|_| CfgAnalysis::build(&view, alloc));
     let cfg = promoted_cfg.as_ref().unwrap_or(&initial_cfg);
+    let (replacement, stats) = with_brand(|brand| {
+        let branded = BrandedAlloc::new(alloc, brand);
+        let facts = LinearGuard::new(ValueInfo::analyze(view, &branded), |f| f.free(&branded));
+        rewrite_with_facts::<P>(view, cfg, &facts, cpu, tagphi_promoted, fuel, alloc)
+    })?;
+    Ok((replacement.or_else(|| promoted.map(|(func, _)| func)), stats))
+}
+
+fn rewrite_with_facts<'a, P: RulePlantPolicy>(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'a>>,
+    facts: &ValueInfo<'_>,
+    cpu: bool,
+    tagphi_promoted: u32,
+    fuel: RuleFuel,
+    alloc: Alloc<'a>,
+) -> Result<(Option<Func<Alloc<'a>>>, RuleStats), RuleError> {
     let n_insts = view.len();
     let n_blocks = view.blocks();
     if n_insts == 0 || n_blocks == 0 {
-        return Ok((None, EgraphBceStats::default()));
+        return Ok((None, RuleStats::default()));
     }
 
     let mut block_of = guard_vec(with alloc = alloc { Vec::from_elem(0u32, n_insts) }, alloc);
@@ -4460,220 +3673,19 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
         }
     }
 
-    // 1. Monotone Known-Bits + Unsigned/Signed Interval Dataflow in SoA storage (O(rounds * N)).
-    let mut facts_soa = LinearGuard::new(
-        with alloc = alloc {
-            Soa::<(u128, u128, u128, u128, i128, i128)>::with_capacity(n_insts)
-        },
-        move |s| s.drop_with(alloc),
-    );
-    for inst in 0..n_insts {
-        let ty = view.ty(Value(inst as u32));
-        let w = if ty.is_scalar() && ty.is_int() { ty.bits(view.head.ptr_bits) } else { 64 };
-        let top = ValueFacts::top(w);
-        with alloc = alloc {
-            facts_soa.push((top.zeros, top.ones, top.umin, top.umax, top.smin, top.smax));
-        }
-    }
-
-    // Track incoming edge arguments for block parameters so loop IVs get sound init/step facts.
-    for _round in 0..fuel.max_dataflow_rounds.max(1) {
-        let mut changed = false;
-        for &b_u32 in &cfg.rpo {
-            let range = view.block(Block(b_u32));
-            for inst in range.start..range.end {
-                let ty = view.ty(Value(inst as u32));
-                if !ty.is_scalar() || !ty.is_int() {
-                    continue;
-                }
-                let op = view.op(inst);
-                if op == Op::Param {
-                    continue;
-                }
-                let next = transfer_op(view, inst, &facts_soa);
-                let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns_mut();
-                if zs[inst] != next.zeros
-                    || os[inst] != next.ones
-                    || umins[inst] != next.umin
-                    || umaxs[inst] != next.umax
-                    || smins[inst] != next.smin
-                    || smaxs[inst] != next.smax
-                {
-                    zs[inst] = next.zeros;
-                    os[inst] = next.ones;
-                    umins[inst] = next.umin;
-                    umaxs[inst] = next.umax;
-                    smins[inst] = next.smin;
-                    smaxs[inst] = next.smax;
-                    changed = true;
-                }
-            }
-        }
-        // Join incoming edge arguments into non-entry block parameters (sound widening on backedges).
-        for &b_u32 in &cfg.rpo {
-            if b_u32 == 0 {
-                continue;
-            }
-            let p_range = view.params(Block(b_u32));
-            if p_range.is_empty() {
-                continue;
-            }
-            for p_idx in 0..p_range.len() {
-                let p_inst = p_range.start + p_idx;
-                let ty = view.ty(Value(p_inst as u32));
-                if !ty.is_scalar() || !ty.is_int() {
-                    continue;
-                }
-                let w = ty.bits(view.head.ptr_bits);
-                let mut acc: Option<ValueFacts> = None;
-                let mut all_valid = true;
-                for &pred in cfg.preds(b_u32) {
-                    let term = view.terminator(Block(pred));
-                    let mut found_edge = false;
-                    let mut edge_arg: Option<u32> = None;
-                    match view.op(term) {
-                        Op::Jump => {
-                            let mut o = view.operands(term);
-                            let t = o.target();
-                            if t.block.0 == b_u32 && p_idx < t.args.len() {
-                                found_edge = true;
-                                edge_arg = Some(t.args.get(p_idx).0);
-                            }
-                        }
-                        Op::Br => {
-                            let mut o = view.operands(term);
-                            let _ = o.value();
-                            let t1 = o.target();
-                            let t2 = o.target();
-                            if t1.block.0 == b_u32 && p_idx < t1.args.len() {
-                                found_edge = true;
-                                edge_arg = Some(t1.args.get(p_idx).0);
-                            }
-                            if t2.block.0 == b_u32 && p_idx < t2.args.len() {
-                                found_edge = true;
-                                let v = t2.args.get(p_idx);
-                                let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns();
-                                let fv = ValueFacts {
-                                    zeros: zs[v.index()],
-                                    ones: os[v.index()],
-                                    umin: umins[v.index()],
-                                    umax: umaxs[v.index()],
-                                    smin: smins[v.index()],
-                                    smax: smaxs[v.index()],
-                                };
-                                acc = Some(match acc {
-                                    None => fv,
-                                    Some(cur) => cur.join(fv, w),
-                                });
-                            }
-                        }
-                        other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-                         | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-                         | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select
-                         | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load
-                         | Op::Store | Op::Asm | Op::FrameAddress | Op::StackPointer | Op::Switch
-                         | Op::Return | Op::AsmBr => {
-                            all_valid = false;
-                        }
-                    }
-                    if !found_edge {
-                        all_valid = false;
-                        break;
-                    }
-                    if let Some(arg) = edge_arg {
-                        let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns();
-                        let mut fv = ValueFacts {
-                            zeros: zs[arg as usize],
-                            ones: os[arg as usize],
-                            umin: umins[arg as usize],
-                            umax: umaxs[arg as usize],
-                            smin: smins[arg as usize],
-                            smax: smaxs[arg as usize],
-                        };
-                        // Preserve non-negativity across a loop backedge ONLY when the increment
-                        // carries `Flags::NSW` (promising no signed wraparound) with positive step.
-                        if cfg.dominates(b_u32, pred)
-                            && view.op(arg as usize) == Op::Add
-                            && view.flags(arg as usize).contains(Flags::NSW)
-                        {
-                            let mut ao = view.operands(arg as usize);
-                            let a0 = ao.value().0;
-                            let a1 = ao.value().0;
-                            let step_c = if a0 == p_inst as u32 {
-                                const_int_of(view, a1 as usize).map(|(c, cw)| sign_extend(c, cw))
-                            } else if a1 == p_inst as u32 {
-                                const_int_of(view, a0 as usize).map(|(c, cw)| sign_extend(c, cw))
-                            } else {
-                                None
-                            };
-                            if let Some(step) = step_c {
-                                if step > 0 && acc.is_some_and(|a| a.smin >= 0) {
-                                    let (_, smax_b) = signed_bounds(w);
-                                    fv = ValueFacts {
-                                        zeros: !width_mask(w),
-                                        ones: 0,
-                                        umin: acc.map_or(0, |a| a.umin),
-                                        umax: width_mask(w),
-                                        smin: acc.map_or(0, |a| a.smin),
-                                        smax: smax_b,
-                                    }
-                                    .tighten(w);
-                                }
-                            }
-                        }
-                        acc = Some(match acc {
-                            None => fv,
-                            Some(cur) => cur.join(fv, w),
-                        });
-                    }
-                }
-                if all_valid {
-                    if let Some(joined) = acc {
-                        let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns_mut();
-                        if zs[p_inst] != joined.zeros
-                            || os[p_inst] != joined.ones
-                            || umins[p_inst] != joined.umin
-                            || umaxs[p_inst] != joined.umax
-                            || smins[p_inst] != joined.smin
-                            || smaxs[p_inst] != joined.smax
-                        {
-                            zs[p_inst] = joined.zeros;
-                            os[p_inst] = joined.ones;
-                            umins[p_inst] = joined.umin;
-                            umaxs[p_inst] = joined.umax;
-                            smins[p_inst] = joined.smin;
-                            smaxs[p_inst] = joined.smax;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // 2. Build Dominator-Scoped Colored Branch-Fact Layer + Relational/SCEV loop-trip bounds.
-    let fact_cap = (n_blocks.saturating_mul(6)).min(fuel.max_total_enodes as usize).min(4096);
+    // Layer only equalities, slot tags and relational guards over canonical ValueInfo.
+    let fact_cap = (n_blocks.saturating_mul(6)).min(fuel.max_facts as usize);
     let slots = guard_vec(slot_tag_history(view, alloc), alloc);
     let colored = LinearGuard::new(
-        ColoredBranchLayer::build(view, cfg, &facts_soa, slots.as_slice(), fact_cap, alloc),
+        ColoredBranchLayer::build(view, cfg, slots.as_slice(), fact_cap, alloc),
         move |layer| layer.drop_with_alloc(alloc),
     );
     let rel_facts = guard_vec(
-        collect_relational_facts::<P>(view, cfg, &facts_soa, &colored, fact_cap, alloc),
+        collect_relational_facts::<P>(view, cfg, facts, &colored, fact_cap, alloc),
         alloc,
     );
     let mut rel_fuel = (fuel.max_rewrites as usize).saturating_mul(16).max(256);
 
-    // 3. Single RPO dominator-order Bounded Acyclic E-Graph rewrite + Colored BCE pass (strictly O(N)).
-    let max_nodes = (n_insts.saturating_mul(fuel.max_enodes_per_inst as usize))
-        .min(fuel.max_total_enodes as usize);
-    let mut egraph = LinearGuard::new(
-        BoundedAeGraph::new(max_nodes, alloc),
-        move |eg| eg.drop_with_alloc(alloc),
-    );
     let mut plans = guard_vec(
         with alloc = alloc { Vec::from_elem(RewritePlan::Keep, n_insts) },
         alloc,
@@ -4684,7 +3696,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
         alloc,
     );
 
-    let mut stats = EgraphBceStats { tagphi_promoted, ..EgraphBceStats::default() };
+    let mut stats = RuleStats { tagphi_promoted, ..RuleStats::default() };
     let mut rewrites_left = fuel.max_rewrites - tagphi_promoted;
     let mut slot_fuel = (fuel.max_rewrites as usize).saturating_mul(16);
     let mut bumps = guard_vec(
@@ -4735,15 +3747,16 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                 let wmask = width_mask(width);
                 let mut o = view.operands(inst);
 
-                // Resolve a constant either globally or strictly within `b_u32`'s branch color.
-                let resolve_c = |v: u32, plans: &[RewritePlan]| -> (Option<(u128, u32)>, bool) {
-                    if let Some(base) = resolve_const(view, v, plans) {
-                        (Some(base), false)
-                    } else if let Some(col_c) = colored.const_in_color::<P>(cfg, b_u32, v) {
-                        (Some(col_c), true)
-                    } else {
-                        (None, false)
-                    }
+                let env = EgraphRuleEnv::<P> {
+                    view,
+                    cfg,
+                    facts,
+                    colored: &colored,
+                    rel_facts: rel_facts.as_slice(),
+                    plans: &plans,
+                    block: b_u32,
+                    inst,
+                    _plant: core::marker::PhantomData,
                 };
 
                 // Constant folding & tag-phi load promotion run before pattern rewrites.
@@ -4775,44 +3788,33 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     | Op::Umin
                     | Op::Umax
                     | Op::Smin
+                    | Op::Rotl
+                    | Op::Rotr
                     | Op::Smax => {
                         let a = resolve_alias(o.value().0, &plans);
                         let b = resolve_alias(o.value().0, &plans);
-                        let (ca_opt, ca_col) = resolve_c(a, &plans);
-                        let (cb_opt, cb_col) = resolve_c(b, &plans);
+                        let (ca_opt, ca_col) = env.resolve_const(a);
+                        let (cb_opt, cb_col) = env.resolve_const(b);
                         if let (Some((va, _)), Some((vb, _))) = (ca_opt, cb_opt) {
-                            if let Some(folded) = fold_binary_int(op, va, vb, width) {
+                            if let Ok(folded) = binary(op, va, vb, width) {
                                 chosen = RewritePlan::ConstInt(folded);
                                 used_color = ca_col || cb_col;
                             }
                         }
                     }
-                    Op::Neg => {
+                    Op::Neg | Op::Not => {
                         let a = resolve_alias(o.value().0, &plans);
-                        let (ca_opt, ca_col) = resolve_c(a, &plans);
-                        if let Some((va, _)) = ca_opt {
-                            chosen = RewritePlan::ConstInt(va.wrapping_neg() & wmask);
-                            used_color = ca_col;
-                        }
-                    }
-                    Op::Not => {
-                        let a = resolve_alias(o.value().0, &plans);
-                        let (ca_opt, ca_col) = resolve_c(a, &plans);
-                        if let Some((va, _)) = ca_opt {
-                            chosen = RewritePlan::ConstInt((!va) & wmask);
-                            used_color = ca_col;
+                        let (ca, col) = env.resolve_const(a);
+                        if let Some((va, _)) = ca {
+                            chosen = RewritePlan::ConstInt(arith::unary(op, va, width));
+                            used_color = col;
                         }
                     }
                     Op::Zext | Op::Sext | Op::Trunc => {
                         let a = resolve_alias(o.value().0, &plans);
-                        let (ca_opt, ca_col) = resolve_c(a, &plans);
+                        let (ca_opt, ca_col) = env.resolve_const(a);
                         if let Some((va, src_w)) = ca_opt {
-                            let val = if op == Op::Sext {
-                                (sign_extend(va, src_w) as u128) & wmask
-                            } else {
-                                va & wmask
-                            };
-                            chosen = RewritePlan::ConstInt(val);
+                            chosen = RewritePlan::ConstInt(arith::convert(op, va, src_w, width));
                             used_color = ca_col;
                         } else if op == Op::Trunc
                             && matches!(view.op(a as usize), Op::Zext | Op::Sext)
@@ -4831,8 +3833,8 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                         let a_ty = view.ty(Value(a));
                         if a_ty.is_scalar() && a_ty.is_int() {
                             let cmp_w = a_ty.bits(view.head.ptr_bits);
-                            let (ca_opt, ca_col) = resolve_c(a, &plans);
-                            let (cb_opt, cb_col) = resolve_c(b, &plans);
+                            let (ca_opt, ca_col) = env.resolve_const(a);
+                            let (cb_opt, cb_col) = env.resolve_const(b);
                             if let (Some((va, _)), Some((vb, _))) = (ca_opt, cb_opt) {
                                 chosen = RewritePlan::ConstInt(u128::from(eval_icmp(
                                     cond, va, vb, cmp_w,
@@ -4848,32 +3850,22 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
 
                 // Unified Lean-4-verified rewrite table (30 rules from `BlazeSemantics.RewriteVerify.verifiedRules`).
                 if chosen == RewritePlan::Keep {
-                    let verified_env = EgraphVerifiedEnv::<P> {
-                        view,
-                        cfg,
-                        colored: &colored,
-                        rel_facts: rel_facts.as_slice(),
-                        plans: &plans,
-                        block: b_u32,
-                        inst,
-                        _plant: core::marker::PhantomData,
-                    };
                     if let Some(hit) =
-                        crate::stage_b::verified_rules::apply_verified_rules(view, inst, &verified_env)
+                        verified_rules::apply_verified_rules(view, inst, &env)
                     {
                         chosen = match hit.action {
-                            crate::stage_b::verified_rules::VerifiedRewriteAction::Alias(v) => {
+                            verified_rules::VerifiedRewriteAction::Alias(v) => {
                                 RewritePlan::Alias(v)
                             }
-                            crate::stage_b::verified_rules::VerifiedRewriteAction::ConstInt(c) => {
+                            verified_rules::VerifiedRewriteAction::ConstInt(c) => {
                                 RewritePlan::ConstInt(c)
                             }
-                            crate::stage_b::verified_rules::VerifiedRewriteAction::BinaryWithConst {
+                            verified_rules::VerifiedRewriteAction::BinaryWithConst {
                                 op,
                                 lhs,
                                 rhs_const,
                             } => RewritePlan::BinaryWithConst { op, lhs, rhs_const },
-                            crate::stage_b::verified_rules::VerifiedRewriteAction::Binary {
+                            verified_rules::VerifiedRewriteAction::Binary {
                                 op,
                                 lhs,
                                 rhs,
@@ -4885,7 +3877,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     }
                 }
 
-                // Remaining non-duplicate identities, known-bits masks, Icmp prover, and GVN.
+                // Remaining non-duplicate identities, known-bits masks, and Icmp prover.
                 if chosen == RewritePlan::Keep {
                     let mut o = view.operands(inst);
                     match op {
@@ -4908,8 +3900,8 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                         | Op::Smax => {
                             let a = resolve_alias(o.value().0, &plans);
                             let b = resolve_alias(o.value().0, &plans);
-                            let (ca_opt, ca_col) = resolve_c(a, &plans);
-                            let (cb_opt, cb_col) = resolve_c(b, &plans);
+                            let (ca_opt, ca_col) = env.resolve_const(a);
+                            let (cb_opt, cb_col) = env.resolve_const(b);
                             let ca = ca_opt.map(|(c, _)| c);
                             let cb = cb_opt.map(|(c, _)| c);
 
@@ -4939,32 +3931,17 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                                     used_color = rconst_col;
                                 }
                                 (Op::And, Some(m)) => {
-                                    let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns();
-                                    if ((zs[lhs as usize] | m) & wmask) == wmask {
+                                    let global = facts.base_fact(lhs as usize).bits.zeros;
+                                    let known = (global | m) & wmask == wmask;
+                                    if known || (facts.known_bits(Block(b_u32), lhs as usize).zeros | m) & wmask == wmask {
                                         chosen = RewritePlan::Alias(lhs);
-                                        used_color = rconst_col;
-                                    } else {
-                                        let base_f = ValueFacts {
-                                            zeros: zs[lhs as usize],
-                                            ones: os[lhs as usize],
-                                            umin: umins[lhs as usize],
-                                            umax: umaxs[lhs as usize],
-                                            smin: smins[lhs as usize],
-                                            smax: smaxs[lhs as usize],
-                                        };
-                                        let (cf, c_used) = colored.facts_in_color::<P>(
-                                            cfg, b_u32, lhs, base_f, width,
-                                        );
-                                        if c_used && ((cf.zeros | m) & wmask) == wmask {
-                                            chosen = RewritePlan::Alias(lhs);
-                                            used_color = true;
-                                        }
+                                        used_color = rconst_col || !known;
                                     }
                                 }
                                 (Op::And, None)
                                 | (Op::Or | Op::Shl | Op::Lshr | Op::Ashr, None | Some(1..))
                                 | (Op::Udiv | Op::Urem, None | Some(0 | 2..))
-                                | (other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Sdiv
+                                | (other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Sdiv
                                     | Op::Srem | Op::Xor | Op::Not | Op::Umin | Op::Umax | Op::Smin | Op::Smax
                                     | Op::Icmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive
                                     | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress
@@ -4984,137 +3961,6 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                                     }
                                 }
                             }
-
-                            // Constant reassociations outside the 30-rule Lean table.
-                            if chosen == RewritePlan::Keep {
-                                if let Some(c2) = rconst {
-                                    match op {
-                                        Op::Sub => {
-                                            if let Some((x, c1)) =
-                                                match_binary_const(view, lhs, Op::Add, &plans)
-                                            {
-                                                let diff = c1.wrapping_sub(c2) & wmask;
-                                                chosen = if diff == 0 {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::Add,
-                                                        lhs: x,
-                                                        rhs_const: diff,
-                                                    }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Mul => {
-                                            if let Some((x, c1)) =
-                                                match_binary_const(view, lhs, Op::Mul, &plans)
-                                            {
-                                                let prod = c1.wrapping_mul(c2) & wmask;
-                                                chosen = if prod == 0 {
-                                                    RewritePlan::ConstInt(0)
-                                                } else if prod == 1 {
-                                                    RewritePlan::Alias(x)
-                                                } else if prod.is_power_of_two()
-                                                    && prod.trailing_zeros() < width
-                                                {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::Shl,
-                                                        lhs: x,
-                                                        rhs_const: u128::from(
-                                                            prod.trailing_zeros(),
-                                                        ),
-                                                    }
-                                                } else {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::Mul,
-                                                        lhs: x,
-                                                        rhs_const: prod,
-                                                    }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::And => {
-                                            if let Some((x, c1)) =
-                                                match_binary_const(view, lhs, Op::And, &plans)
-                                            {
-                                                let m = (c1 & c2) & wmask;
-                                                chosen = if m == 0 {
-                                                    RewritePlan::ConstInt(0)
-                                                } else if m == wmask {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::And,
-                                                        lhs: x,
-                                                        rhs_const: m,
-                                                    }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Or => {
-                                            if let Some((x, c1)) =
-                                                match_binary_const(view, lhs, Op::Or, &plans)
-                                            {
-                                                let m = (c1 | c2) & wmask;
-                                                chosen = if m == wmask {
-                                                    RewritePlan::ConstInt(wmask)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::Or,
-                                                        lhs: x,
-                                                        rhs_const: m,
-                                                    }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Xor => {
-                                            if let Some((x, c1)) =
-                                                match_binary_const(view, lhs, Op::Xor, &plans)
-                                            {
-                                                let m = (c1 ^ c2) & wmask;
-                                                chosen = if m == 0 {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::Xor,
-                                                        lhs: x,
-                                                        rhs_const: m,
-                                                    }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        other_egraph_ops!() | Op::Add | Op::Neg | Op::Udiv | Op::Sdiv
-                                         | Op::Urem | Op::Srem | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
-                                         | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp
-                                         | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive
-                                         | Op::SlotDead | Op::Load | Op::Store | Op::Asm | Op::FrameAddress
-                                         | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
-                                         | Op::AsmBr => {}
-                                    }
-                                }
-                            }
-
-                            // Hashcons / GVN lookup in bounded AEGraph.
-                            if chosen == RewritePlan::Keep && is_pure_egraph_op(op) {
-                                if let Some(rep) = egraph.intern(
-                                    op,
-                                    ty,
-                                    a,
-                                    b,
-                                    NONE_U32,
-                                    inst as u32,
-                                    cfg,
-                                    &block_of,
-                                    alloc,
-                                ) {
-                                    chosen = RewritePlan::Alias(rep);
-                                }
-                            }
                         }
                         Op::Icmp => {
                             let cond = o.int_cond();
@@ -5125,7 +3971,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                                 let cmp_w = a_ty.bits(view.head.ptr_bits);
                                 if let Some((res, col_hit)) = prove_icmp_at::<P>(
                                     cfg,
-                                    &facts_soa,
+                                    facts,
                                     &rel_facts,
                                     &colored,
                                     &mut rel_fuel,
@@ -5141,37 +3987,28 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                                 }
                             }
                         }
-                        other_egraph_ops!() | Op::Neg | Op::Not | Op::Select | Op::Zext | Op::Sext
+                        other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Neg | Op::Not | Op::Select | Op::Zext | Op::Sext
                          | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Asm
                          | Op::FrameAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch
                          | Op::Return | Op::AsmBr => {}
                     }
                 }
 
-                // Declarative zero-TCB verified DataRules (`crates/blaze-emit/src/stage_b/rules.blzrules`).
+                // Declarative zero-TCB verified DataRules (`crates/blaze-lir/src/simplify/rules/rules.blzrules`).
                 if chosen == RewritePlan::Keep {
-                    let env = EgraphRuleEnv::<P> {
-                        view,
-                        cfg,
-                        facts: &facts_soa,
-                        colored: &colored,
-                        plans: &plans,
-                        block: b_u32,
-                        _plant: core::marker::PhantomData,
-                    };
-                    if let Some(hit) = crate::stage_b::rule_data::match_first_rule(
-                        &crate::stage_b::rule_data::SHIPPED_RULES,
+                    if let Some(hit) = rule_data::match_first_rule(
+                        &rule_data::SHIPPED_RULES,
                         view,
                         inst,
                         &env,
                     ) {
                         chosen = match hit.outcome {
-                            crate::stage_b::rule_data::DataRuleMatch::Alias(v) => RewritePlan::Alias(v),
-                            crate::stage_b::rule_data::DataRuleMatch::ConstInt(c) => RewritePlan::ConstInt(c),
-                            crate::stage_b::rule_data::DataRuleMatch::BinaryWithConst { op, lhs, rhs_const } => {
+                            rule_data::DataRuleMatch::Alias(v) => RewritePlan::Alias(v),
+                            rule_data::DataRuleMatch::ConstInt(c) => RewritePlan::ConstInt(c),
+                            rule_data::DataRuleMatch::BinaryWithConst { op, lhs, rhs_const } => {
                                 RewritePlan::BinaryWithConst { op, lhs, rhs_const }
                             }
-                            crate::stage_b::rule_data::DataRuleMatch::Emit(rhs) => RewritePlan::DataRule(rhs),
+                            rule_data::DataRuleMatch::Emit(rhs) => RewritePlan::DataRule(rhs),
                         };
                         used_color |= hit.used_color;
                     }
@@ -5185,7 +4022,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                         let ptr = o.value();
                         let step = o.value();
                         if loop_params.contains(&ptr.index())
-                            && let Some((bits, width)) = const_int_of(view, step.index())
+                            && let Some((bits, width)) = const_int(&view, step.index())
                             && let Ok(delta) = i32::try_from(sign_extend(bits, width))
                             && delta != 0
                         {
@@ -5207,18 +4044,9 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     }
                     Op::Memcmp if cpu && slicecmp_count < 8 => {
                         let (a, b, len) = (o.value(), o.value(), o.value());
-                        let constant_len = const_int_of(view, len.index()).map(|(c, _)| c);
+                        let constant_len = const_int(&view, len.index()).map(|(c, _)| c);
                         if !constant_len.is_some_and(|c| c <= 16) && !slicecmp_tail(view, a, b, len) {
-                            let width = view.ty(len).bits(view.head.ptr_bits);
-                            let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns();
-                            let i = len.index();
-                            let base = ValueFacts {
-                                zeros: zs[i], ones: os[i], umin: umins[i], umax: umaxs[i],
-                                smin: smins[i], smax: smaxs[i],
-                            };
-                            let nonzero = base.umin >= 1
-                                || colored.facts_in_color::<P>(cfg, b_u32, len.0, base, width)
-                                    .0.umin >= 1;
+                            let nonzero = facts.is_nonzero(Block(b_u32), len.index());
                             chosen = RewritePlan::SliceCmp { nonzero, constant_len };
                             slicecmp_count += 1;
                         }
@@ -5230,7 +4058,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                             lut_count += 1;
                         }
                     }
-                    other_egraph_ops!() | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+                    other_egraph_ops!() | Op::Rotl | Op::Rotr | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
                      | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
                      | Op::Ashr | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::Icmp | Op::Select
                      | Op::Zext | Op::Sext | Op::Trunc | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store
@@ -5274,7 +4102,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                         if a_ty.is_scalar() && a_ty.is_int() {
                             prove_icmp_at::<P>(
                                 cfg,
-                                &facts_soa,
+                                facts,
                                 &rel_facts,
                                 &colored,
                                 &mut rel_fuel,
@@ -5296,14 +4124,14 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
 
             if let Some((dir, col_hit)) = proven {
                 let live_idx = if dir { 0u32 } else { 1u32 };
-                let dead_block = if dir { else_b } else { then_b };
                 br_fold[b_u32 as usize] = live_idx;
                 rewrites_left = rewrites_left.saturating_sub(1);
                 if col_hit {
                     stats.colored_branch_facts_used =
                         stats.colored_branch_facts_used.saturating_add(1);
                 }
-                if is_trap_or_panic_block(view, dead_block) || then_b != else_b {
+                // Equal targets keep the same successor, even when it traps.
+                if then_b != else_b {
                     stats.bce_checks_eliminated = stats.bce_checks_eliminated.saturating_add(1);
                 }
             }
@@ -5353,7 +4181,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
         }
         let range = view.block(Block(b_u32));
         for inst in range.start..range.end {
-            view.each_value(inst, |old_v| {
+            plans[inst].each_value(view, inst, |old_v| {
                 let rv = resolve_alias(old_v, &plans);
                 if block_of[rv as usize] != b_u32 {
                     used_outside_block[rv as usize] = true;
@@ -5388,7 +4216,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
             used_outside_block.as_slice(),
             &mut stats,
             alloc,
-        ) {
+        )? {
             if let Some(old) = blaze_own::replace_linear(&mut dp_plans[b_u32 as usize], Some(dp_plan)) {
                 old.drop_with_alloc(alloc);
             }
@@ -5397,10 +4225,10 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
     }
 
     if rewrites_left == fuel.max_rewrites - tagphi_promoted && !any_dp_rewrite {
-        return Ok((promoted.map(|(func, _)| func), stats));
+        return Ok((None, stats));
     }
 
-    // 6. Rebuild verified Stage B `Func` in layout order over reachable blocks with fixups.
+    // 6. Rebuild verified `Func` in layout order over reachable blocks with fixups.
     let mut writer = FuncWriter::from_tables(view, alloc);
     let mut block_map = guard_vec(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_blocks) },
@@ -5498,7 +4326,18 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
 
             let ty = view.ty(Value(inst as u32));
             let loc = view.locs[inst];
-            let map_value = |v: Value| Value(val_map[resolve_alias(v.0, &plans) as usize]);
+            // In RPO a dominating operand must already exist. These expansions
+            // inspect its type immediately, before deferred fixups can run.
+            let map_value = |v: Value| {
+                let mapped = val_map[resolve_alias(v.0, &plans) as usize];
+                if mapped == NONE_U32 {
+                    return Err(RuleError::Malformed {
+                        pass: "rules",
+                        detail: "missing dominating operand during expansion",
+                    });
+                }
+                Ok(Value(mapped))
+            };
             match plans[inst] {
                 RewritePlan::Alias(target) => {
                     let rt = resolve_alias(target, &plans);
@@ -5548,13 +4387,13 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     val_map[inst] = v.0;
                 }
                 RewritePlan::RebasedMem { base, offset } => {
-                    let ptr = map_value(base);
+                    let ptr = map_value(base)?;
                     let flags = view.flags(inst);
                     let attrs = view.attrs[inst];
                     let v = if view.op(inst) == Op::Load {
                         writer.load(ty, flags, ptr, offset, attrs, loc)
                     } else {
-                        let value = map_value(view.operands(inst).value());
+                        let value = map_value(view.operands(inst).value())?;
                         writer.store(flags, value, ptr, offset, attrs, loc)
                     };
                     val_map[inst] = v.0;
@@ -5565,7 +4404,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     let mut o = view.operands(inst);
                     let (a, b, len) = (o.value(), o.value(), o.value());
                     let value = lower_slicecmp_fast_guards(
-                        &mut writer, map_value(a), map_value(b), map_value(len),
+                        &mut writer, map_value(a)?, map_value(b)?, map_value(len)?,
                         view.ty(len), constant_len, nonzero, continuation_kind, loc,
                     );
                     val_map[inst] = value.0;
@@ -5575,7 +4414,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     lower_dense_switch_luts(
                         view, inst, luts[index as usize].expect("planned switch LUT"), &mut writer,
                         map_value, block_map.as_slice(), &mut blk_fixups, continuation_kind,
-                    );
+                    )?;
                     stats.switch_lut_emitted += 1;
                 }
                 RewritePlan::DataRule(rhs) => {
@@ -5584,7 +4423,7 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                             val_fixups.push((site, old_v));
                         }
                     };
-                    val_map[inst] = crate::stage_b::rule_data::emit_matched_rhs(
+                    val_map[inst] = rule_data::emit_matched_rhs(
                         rhs,
                         ty,
                         loc,
@@ -5598,16 +4437,11 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
                     let v = writer.copy_inst_remapped(
                         view,
                         inst,
-                        None,
                         |old_v| {
                             let rv = resolve_alias(old_v, &plans);
                             val_map[rv as usize]
                         },
                         |old_b| block_map[old_b as usize],
-                        |s| s,
-                        |r| r,
-                        |s| s,
-                        |a| a,
                         |site, old_v| {
                             let rv = resolve_alias(old_v, &plans);
                             with alloc = alloc {
@@ -5629,8 +4463,8 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
     for &(site, old_v) in val_fixups.as_slice() {
         let mapped = val_map[old_v as usize];
         if mapped == NONE_U32 {
-            return Err(StageBOptError::Malformed {
-                pass: "egraph_bce",
+            return Err(RuleError::Malformed {
+                pass: "rules",
                 detail: "unresolved forward value after rewrite",
             });
         }
@@ -5639,14 +4473,14 @@ pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
     for &(site, old_b) in blk_fixups.as_slice() {
         let mapped = block_map[old_b as usize];
         if mapped == NONE_U32 {
-            return Err(StageBOptError::Malformed {
-                pass: "egraph_bce",
+            return Err(RuleError::Malformed {
+                pass: "rules",
                 detail: "unresolved forward block after rewrite",
             });
         }
         writer.patch(site, mapped);
     }
 
-    let func = writer.finish_verified("egraph_bce")?;
+    let func = writer.finish_verified("rules")?;
     Ok((Some(func), stats))
 }

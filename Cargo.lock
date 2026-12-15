@@ -757,7 +757,6 @@ dependencies = [
  "blaze-blake3",
  "blaze-code",
  "blaze-emit",
- "blaze-ids",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",

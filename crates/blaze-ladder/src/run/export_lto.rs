@@ -17,7 +17,6 @@ use blaze_hash::{FixedState, Map};
 use blaze_hex::Hex;
 use blaze_lir::{
     Block, BlockKind, Field, Flags, Layout, Op, Ty, VerifyError,
-    body::BodyId,
     func::{Conv, FnAttrs, Inline, ParamKind, RefId, RefKind, SigId, SigRec},
     inline::InlinePolicy,
     op::{Word, walk},
@@ -241,8 +240,6 @@ pub struct ExportLtoOpts<'b> {
     /// Optional persisted `BPG1` PGO binary record merged with static cold-start estimates
     /// via exponential decay before LTO inlining and hot-function layout ranking.
     pub pgo_bytes: Option<&'b [u8]>,
-    /// Sorted body identities whose persisted profile weights the PGO guard admitted for Stage B.
-    pub stage_b_admitted: &'b [BodyId],
     /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
     /// `EmitProfile::Opt` per body (default: [`AotTierPolicy::pgo_gated_default`]).
     pub tier_policy: AotTierPolicy,
@@ -273,7 +270,6 @@ impl ExportLtoOpts<'static> {
                 allow_loops: true,
             },
             pgo_bytes: None,
-            stage_b_admitted: &[],
             tier_policy: AotTierPolicy::pgo_gated_default(),
             in_memory_lir: None,
         }
@@ -297,8 +293,8 @@ pub enum ExportLtoError {
     PgoRecord(PgoRecordError),
     /// `blaze_lir::lto::lto_optimize_module` refused the module.
     Optimize(SimplifyError),
-    /// Stage B optimization refused the pre-LTO body.
-    StageB { symbol: [u8; 32], error: blaze_emit::stage_b::StageBOptError },
+    /// The verified LIR rewrite pass refused the post-inlining body.
+    Rewrite { symbol: [u8; 32], error: blaze_lir::simplify::rules::RuleError },
     /// A post-LTO function failed LIR verification.
     Verify { symbol: [u8; 32], error: VerifyError },
     /// An `ImportedRef` pointed to a body not present in the LTO module.
@@ -346,8 +342,8 @@ impl fmt::Display for ExportLtoError {
             ExportLtoError::Optimize(error) => {
                 write!(f, "export LTO: module inlining failed: {error} (export_lto.rs)")
             }
-            ExportLtoError::StageB { symbol, error } => {
-                write!(f, "export LTO: Stage B optimization failed for {}: {error}", Hex(symbol))
+            ExportLtoError::Rewrite { symbol, error } => {
+                write!(f, "export LTO: LIR rewrite failed for {}: {error}", Hex(symbol))
             }
             ExportLtoError::Verify { symbol, error } => {
                 write!(f, "export LTO: post-LTO LIR failed verify for {}: {error} (export_lto.rs)", Hex(symbol))
@@ -851,6 +847,7 @@ fn trap_kind_from_byte(byte: u8) -> Option<TrapKind> {
 /// `Send`-safe subset of [`ExportLtoError`] returned out of parallel worker closures (which never
 /// invoke `Maker::build_lir_in` and thus never produce `RunError`).
 enum ParLtoErr {
+    Rewrite { symbol: [u8; 32], error: blaze_lir::simplify::rules::RuleError },
     Verify { symbol: [u8; 32], error: VerifyError },
     UnresolvedImport { symbol: [u8; 32], source: [u8; 32] },
     ImportCycle { symbol: [u8; 32] },
@@ -862,6 +859,7 @@ enum ParLtoErr {
 impl From<ParLtoErr> for ExportLtoError {
     fn from(e: ParLtoErr) -> Self {
         match e {
+            ParLtoErr::Rewrite { symbol, error } => ExportLtoError::Rewrite { symbol, error },
             ParLtoErr::Verify { symbol, error } => ExportLtoError::Verify { symbol, error },
             ParLtoErr::UnresolvedImport { symbol, source } => ExportLtoError::UnresolvedImport { symbol, source },
             ParLtoErr::ImportCycle { symbol } => ExportLtoError::ImportCycle { symbol },

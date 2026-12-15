@@ -1,6 +1,6 @@
 ---
 status: current
-summary: V3 Optimizer (`opt`) AArch64 compiler architecture — destination-passing lowering (walk.rs), unified MemorySSA (memssa.rs), pure-SSA typed SoA Machine IR (MFunc/misel/mopt/msched/mra/mencode/mfmt replacing deleted 9,523-line u32-disassembling mach_a64.rs), whole-program Zero-ABI (InternalFast 15-GPR/16-FP args + ColdPreserveAll + bottom-up Tarjan SCC IPRA), PGO branch-entropy if-conversion, and local Mach-O N_SECT function symbols.
+summary: V3 Optimizer (`opt`) AArch64 compiler architecture — destination-passing lowering (lower_lir.rs), unified MemorySSA (memssa.rs), pure-SSA typed SoA Machine IR (MFunc/misel/mopt/msched/mra/mencode/mfmt replacing deleted 9,523-line u32-disassembling mach_a64.rs), whole-program Zero-ABI (InternalFast 15-GPR/16-FP args + ColdPreserveAll + bottom-up Tarjan SCC IPRA), PGO branch-entropy if-conversion, and local Mach-O N_SECT function symbols.
 date: 2026-11-26
 ---
 # V3 Optimizer (`opt`) AArch64 Compiler Architecture
@@ -9,9 +9,9 @@ date: 2026-11-26
 
 All four V3 architectural pillars are built, wired end-to-end, and verified on Apple Silicon (`aarch64-apple-darwin`) and `blaze-zstd`, replacing legacy u32-disassembling `mach_a64.rs` (`-9,523` lines deleted) and duplicated memory optimization passes (`-2,314` lines deleted):
 
-1. **Guaranteed RVO Destination-Passing Lowering (`crates/blaze-build/src/air_stage_b.rs`)**:
-   - Fresh uninitialized `Stmt::Let` bindings (`Pat::Bind { by_ref: false }`, `!let_owns_parts`, `Repr::Agg` with `size > 0`, exact `expr_repr == local_repr`) pass the local's slot directly into `[c; N]` (`Repeat`) and `Copy`/no-drop aggregate constructors, eliminating `temp -> local` `Op::Memcpy` and stack-frame bloat at the source.
-   - Soundness invariant: never passes an existing local for `Assign` (`x = [x[0]; 64]`) or for drop-bearing partial aggregate initializers that could panic mid-construction.
+1. **Destination-passing lowering (`crates/blaze-build/src/lower_lir.rs`)**
+   - `repeat` and `aggregate` write directly to the AIR assignment destination. Uniform-byte array repeats use `Op::Memset`.
+   - `capture_value` snapshots address-represented operands before writing the destination so overlapping assignments preserve the original values.
 
 2. **Unified MemorySSA (`crates/blaze-lir/src/simplify/memssa.rs`)**:
    - Single canonical home for alias partitioning (proven non-escaping `Op::Slot` byte intervals `[lo, hi)` + disjoint-base Rust alias proofs vs Escaped/Heap `MemVersion` chain + loop-header `MemPhi` barriers), store-to-load forwarding (exact interval + uniform-byte `Memset` constant folding), Dead-Store Elimination, dead-temp bulk-copy elision + slot compaction, and `DataAddr`/noalias Memory LICM hoisting.

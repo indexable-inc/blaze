@@ -2,7 +2,7 @@
 
 use core::alloc::Allocator;
 
-use crate::lower_stage_b::{CoroutinePlan, DoMachineAbi};
+use crate::lower_lir::{CoroutinePlan, DoMachineAbi};
 use blaze_typeck::typed_body::{
     AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, Callee, Local, LocalDecl, LocalKind,
     Operand, Place, PlaceId, PortableTy, Proj, Range, Span, Statement, StmtKind, Unwind, Value,
@@ -12,7 +12,7 @@ use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
 use blaze_typeck::{BodyView, Checked, FnSig, Mutbl, PNode, PTy};
 
 use crate::air_lower::{ContractAssumeMode, DirectAirLowering, LowerEntry, lower_checked_direct};
-use crate::air_stage_b::build_pre_split_machine;
+use crate::air_layout::build_pre_split_machine;
 use crate::layout::{LayoutCx, Layouts};
 use crate::vtable::{PolyWitnessBound, Shape};
 use crate::{Abi, Adts, AirCoroutine, BuildError, Instance, Subst};
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(lowered.callees[0], crate::CalleeTarget::WitnessSlot { table: 0, slot: 0 });
         assert_eq!(lowered.facts.root_places[2], Some(PlaceId(2)));
         let mut reference_ground = subst.ground.fork_in(alloc).unwrap();
-        let stage = crate::air_stage_b::DirectStage::verify(&mut lowered, None, alloc, alloc).unwrap();
+        let stage = crate::air_layout::DirectStage::verify(&mut lowered, None, alloc, alloc).unwrap();
         assert!(matches!(stage.body.view().callees[0],
             Callee::WitnessMethod { method: 0, witness: Operand::Copy(PlaceId(2)) }));
         let direct = stage.build(&mut subst, &adts, None, None, None, alloc, alloc).unwrap();

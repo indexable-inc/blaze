@@ -13,7 +13,8 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
-    decode::IntMode::ZeroIndex,
+    counted::{CfgInfo, read_header_edge},
+    decode::{IntMode::ZeroIndex, disjoint_field},
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
@@ -23,7 +24,7 @@ use super::{
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    Block, BlockKind, Flags, Func, Op, Ty, View,
     func::MemAttrsRec,
 };
 
@@ -48,10 +49,11 @@ pub struct SoaOutput<A: Allocator> {
     pub stats: SoaStats,
 }
 
-/// A counted natural loop with unit-step induction variable `iv_inst`.
-struct CountedLoop<A: Allocator> {
+/// A natural loop with a zero-based unit-step induction variable.
+struct CountedLoop {
     iv_inst: u32,
-    blocks: Vec<u32, A>,
+    header: u32,
+    latch: u32,
 }
 
 enum IvFrame {
@@ -72,6 +74,11 @@ fn decompose_iv_int<A: Allocator + Copy>(
     start_depth: u32,
     alloc: A,
 ) -> Option<(u64, i64)> {
+    // PtrAdd sign-extends its operand. Rebuilding a narrow IV or constant
+    // as an unsigned i64 would change negative displacements.
+    if Ty(*view.tys.get(to_idx(val))?) != Ty::I64 {
+        return None;
+    }
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let mut frames = blaze_own::LinearGuard::new(
@@ -100,51 +107,41 @@ fn decompose_iv_int<A: Allocator + Copy>(
                     with alloc = wave_alloc { vals.push((0, ci)) };
                     continue;
                 }
-                match view.op(vi) {
-                    Op::Zext | Op::Sext => {
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: at(view.data, vi), depth: depth + 1 }) };
-                    }
-                    Op::Mul => {
-                        let idx = to_idx(at(view.data, vi));
-                        let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        with alloc = wave_alloc { frames.push(IvFrame::CombineMul) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
-                    }
-                    Op::Shl => {
-                        let idx = to_idx(at(view.data, vi));
-                        let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        let shift = ZeroIndex.const_u64(view, to_idx(r))?;
-                        if shift >= 63 {
-                            return None;
-                        }
-                        with alloc = wave_alloc { frames.push(IvFrame::CombineShl(1u64 << shift)) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
-                    }
-                    Op::Add => {
-                        let idx = to_idx(at(view.data, vi));
-                        let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        with alloc = wave_alloc { frames.push(IvFrame::CombineAdd) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
-                    }
-                    Op::Sub => {
-                        let idx = to_idx(at(view.data, vi));
-                        let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        with alloc = wave_alloc { frames.push(IvFrame::CombineSub) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
-                    }
-                    Op::Or => {
-                        // Canonicalized disjoint-bit add: `Or(iv * 2^k, field_off)` where `0 <= field_off < 2^k`.
-                        let idx = to_idx(at(view.data, vi));
-                        let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        with alloc = wave_alloc { frames.push(IvFrame::CombineOr) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
-                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
-                    }
-                    _ => return None,
+                // Column addresses are rebuilt from a zero-extended IV in i64.
+                // Extending a narrow calculation could hide a wrap or sign change.
+                if Ty(at(view.tys, vi)) != Ty::I64 {
+                    return None;
                 }
+                let op = view.op(vi);
+                if op == Op::Zext && at(view.data, vi) == iv_inst {
+                    with alloc = wave_alloc { vals.push((1, 0)) };
+                    continue;
+                }
+                let combine = if op == Op::Mul {
+                    IvFrame::CombineMul
+                } else if op == Op::Add {
+                    IvFrame::CombineAdd
+                } else if op == Op::Sub {
+                    IvFrame::CombineSub
+                } else if op == Op::Or {
+                    IvFrame::CombineOr
+                } else if op == Op::Shl {
+                    let idx = to_idx(at(view.data, vi));
+                    let shift = ZeroIndex.const_u64(view, to_idx(at(view.extra, idx + 1)))?;
+                    if shift >= 63 {
+                        return None;
+                    }
+                    IvFrame::CombineShl(1u64 << shift)
+                } else {
+                    return None;
+                };
+                let idx = to_idx(at(view.data, vi));
+                let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
+                with alloc = wave_alloc { frames.push(combine) };
+                if op != Op::Shl {
+                    with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
+                }
+                with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
             }
             IvFrame::CombineMul => {
                 let (sr, cr) = vals.pop()?;
@@ -179,13 +176,17 @@ fn decompose_iv_int<A: Allocator + Copy>(
             IvFrame::CombineOr => {
                 let (sr, cr) = vals.pop()?;
                 let (sl, cl) = vals.pop()?;
-                if sl > 0 && sl.is_power_of_two() && cl == 0 && sr == 0 && cr >= 0 && cr.cast_unsigned() < sl {
-                    with alloc = wave_alloc { vals.push((sl, cr)) };
-                } else if sr > 0 && sr.is_power_of_two() && cr == 0 && sl == 0 && cl >= 0 && cl.cast_unsigned() < sr {
-                    with alloc = wave_alloc { vals.push((sr, cl)) };
+                let (stride, offset, field) = if sr == 0 {
+                    (sl, cl, cr)
+                } else if sl == 0 {
+                    (sr, cr, cl)
                 } else {
                     return None;
+                };
+                if field < 0 || !disjoint_field(stride, offset.cast_unsigned(), field.cast_unsigned()) {
+                    return None;
                 }
+                with alloc = wave_alloc { vals.push((stride, offset.checked_add(field)?)) };
             }
         }
     }
@@ -193,186 +194,115 @@ fn decompose_iv_int<A: Allocator + Copy>(
     vals.pop()
 }
 
-/// Finds all counted natural loops in `view` with a unit-step (`+1`) induction variable.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+    use crate::{
+        IntCond,
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
+        func::{Conv, SlotKind},
+    };
+
+    #[test]
+    fn column_stride_must_not_unwrap_a_wrapped_index() {
+        for (start, columns) in [(0u128, 1), (1u128 << 60, 0)] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let slot = b.slot(32, 3, SlotKind::Named);
+            let [entry, body, exit] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let base = b.slot_addr(slot);
+            let init = b.iconst(Ty::I64, start);
+            let bound = b.iconst(Ty::I64, start + 1);
+            let one = b.iconst(Ty::I64, 1);
+            let four = b.iconst(Ty::I64, 4);
+            let eight = b.iconst(Ty::I64, 8);
+            b.jump((body, &[init]));
+            b.begin(body);
+            let i = b.param(Ty::I64);
+            // Both initial offsets are 8, but (1 << 60) * 8 is not 0.
+            let row = b.binary(Op::Shl, Flags::NONE, i, four);
+            let off = b.binary(Op::Or, Flags::NONE, row, eight);
+            let p = b.ptr_add(Flags::NONE, base, off);
+            b.store(Flags::NONE, one, p, 0, MemAttrs::aligned(3));
+            let value = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+            let next = b.binary(Op::Add, Flags::NONE, i, one);
+            let again = b.icmp(IntCond::Ult, next, bound);
+            b.br(Flags::NONE, again, (body, &[next]), (exit, &[]));
+            b.begin(exit);
+            b.ret(&[value]);
+            let func = b.finish_checked().unwrap();
+            let result = rewrite_local_aos_to_soa(func.view(), TestHeap).unwrap();
+            assert_eq!(result.stats.columns_created, columns);
+        }
+    }
+
+    #[test]
+    fn or_checks_both_the_stride_and_existing_offset() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let i = b.param(Ty::I64);
+        let stride = b.iconst(Ty::I64, 24);
+        let two = b.iconst(Ty::I64, 2);
+        let four = b.iconst(Ty::I64, 4);
+        let eight = b.iconst(Ty::I64, 8);
+        let scaled = b.binary(Op::Mul, Flags::NONE, i, stride);
+        let base = b.binary(Op::Add, Flags::NONE, scaled, two);
+        let good = b.binary(Op::Or, Flags::NONE, four, base);
+        let repeated = b.binary(Op::Or, Flags::NONE, base, two);
+        let overlap = b.binary(Op::Or, Flags::NONE, base, eight);
+        b.ret(&[good]);
+        let func = b.finish_checked().unwrap();
+        let index = |v| decompose_iv_int(&func.view(), v, i.0, 0, TestHeap);
+        assert_eq!(index(good.0), Some((24, 6)));
+        assert_eq!(index(repeated.0), None);
+        assert_eq!(index(overlap.0), None);
+    }
+}
+
+/// Require a unique latch and entry edge, including their argument lists.
 fn find_counted_loops<A: Allocator + Copy>(
     view: &View<'_>,
-    inst_block: &[u32],
-    alloc: &A,
-) -> Vec<CountedLoop<A>, A> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
-    let blocks = view.blocks();
-    let mut loops: Vec<CountedLoop<A>, A> = Vec::new_in(*alloc);
-    if blocks < 2 {
-        return loops;
-    }
-
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(*alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        let term = view.terminator(Block(b_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.as_slice().last() != Some(&b_u32)
-                {
-                    p.push(b_u32);
-                }
-            }
-        });
-    }
-
-    let mut in_loop = filled(blocks, false, alloc);
-    for h in 1..blocks {
-        let header = to_u32(h);
-        if view.block_kind(Block(header)) != BlockKind::Normal {
+    cfg: &CfgInfo<A>,
+    alloc: A,
+) -> Vec<CountedLoop, A> {
+    let mut loops = Vec::new_in(alloc);
+    let mut latches = Vec::new_in(alloc);
+    for &header in &cfg.graph.rpo {
+        if header == 0 || view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let mut latches = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
-        let mut pre_count = 0u32;
-        for &p in preds.get(h).map(Vec::as_slice).unwrap_or(&[]) {
-            if p >= header {
-                with alloc = wave_alloc { latches.push(p) };
-            } else {
-                pre_count += 1;
-            }
-        }
-        if latches.len() != 1 || pre_count != 1 {
+        let params = view.params(Block(header));
+        if params.is_empty() {
             continue;
         }
-        let latch = latches[0];
-        let h_params = view.params(Block(header));
-        if h_params.is_empty() {
-            continue;
-        }
-
-        // Collect all blocks in this natural loop via backward walk from `latch` stopping at `header`.
-        let mut loop_blocks: Vec<u32, A> = Vec::new_in(*alloc);
-        let mut work = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
-        set_at(&mut in_loop, h, true);
-        loop_blocks.push(header);
-        if latch != header {
-            set_at(&mut in_loop, to_idx(latch), true);
-            loop_blocks.push(latch);
-            with alloc = wave_alloc { work.push(latch) };
-        }
-        let mut malformed = false;
-        while let Some(cur) = work.pop() {
-            for &p in preds.get(to_idx(cur)).map(Vec::as_slice).unwrap_or(&[]) {
-                if p < header {
-                    malformed = true;
-                    break;
-                }
-                if !at(&in_loop, to_idx(p)) {
-                    set_at(&mut in_loop, to_idx(p), true);
-                    loop_blocks.push(p);
-                    with alloc = wave_alloc { work.push(p) };
-                }
+        let Some(pre) = cfg.loop_entries(header, &mut latches) else { continue };
+        let &[latch] = latches.as_slice() else { continue };
+        let Some((initial, _)) = read_header_edge(view, pre, header, params.len(), alloc) else { continue };
+        let Some((back, _)) = read_header_edge(view, latch, header, params.len(), alloc) else { continue };
+        for (pos, param) in params.enumerate() {
+            let ty = Ty(view.tys[param]);
+            if (ty != Ty::I64 && ty != Ty::I32) || ZeroIndex.const_u64(view, to_idx(initial[pos])) != Some(0) {
+                continue;
             }
-            if malformed {
+            let next = to_idx(back[pos]);
+            if view.op(next) != Op::Add {
+                continue;
+            }
+            let mut operands = view.operands(next);
+            let (a, b) = (operands.value().0, operands.value().0);
+            let iv_inst = to_u32(param);
+            if (a == iv_inst && ZeroIndex.const_u64(view, to_idx(b)) == Some(1))
+                || (b == iv_inst && ZeroIndex.const_u64(view, to_idx(a)) == Some(1))
+            {
+                loops.push(CountedLoop { iv_inst, header, latch });
                 break;
             }
-        }
-
-        // Find the backedge argument list passed from `latch` to `header`.
-        let latch_term = view.terminator(Block(latch));
-        let mut back_args_start: Option<usize> = None;
-        each(view, latch_term, |item| {
-            if let Item::Edge(edge) = item
-                && edge.block == header
-                && let Some((start, argc)) = edge.args
-                && argc == h_params.len()
-            {
-                back_args_start = Some(start);
-            }
-        });
-
-        let mut found_iv: Option<u32> = None;
-        if !malformed
-            && let Some(b_start) = back_args_start
-        {
-            // Find a header parameter `iv` incremented by 1 (`iv_next = Add(iv, 1)`) and
-            // tested against a loop-invariant bound in a loop exit `Br`.
-            for pos in 0..h_params.len() {
-                let p_idx = h_params.start + pos;
-                let p_inst = to_u32(p_idx);
-                let p_ty = Ty(at(view.tys, p_idx));
-                if p_ty != Ty::I64 && p_ty != Ty::I32 {
-                    continue;
-                }
-                let back_v = at(view.extra, b_start + pos);
-                let bi = to_idx(back_v);
-                if view.op(bi) != Op::Add || !at(&in_loop, to_idx(at(inst_block, bi))) {
-                    continue;
-                }
-                let aat = to_idx(at(view.data, bi));
-                let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
-                let step1 = (al == p_inst && ZeroIndex.const_u64(view, to_idx(ar)) == Some(1))
-                    || (ar == p_inst && ZeroIndex.const_u64(view, to_idx(al)) == Some(1));
-                if !step1 {
-                    continue;
-                }
-                // Check that either `header` or `latch` branches on an `Icmp` comparing `p_inst`
-                // or `back_v` with a loop-invariant bound.
-                let check_br_exit = |blk: u32| -> bool {
-                    let t = view.terminator(Block(blk));
-                    if view.op(t) != Op::Br {
-                        return false;
-                    }
-                    let cond = to_idx(at(view.extra, to_idx(at(view.data, t))));
-                    if view.op(cond) != Op::Icmp {
-                        return false;
-                    }
-                    let cat = to_idx(at(view.data, cond));
-                    let Some(cc) = IntCond::from_word(at(view.extra, cat)) else {
-                        return false;
-                    };
-                    if !matches!(
-                        cc,
-                        IntCond::Ult
-                            | IntCond::Ule
-                            | IntCond::Slt
-                            | IntCond::Sle
-                            | IntCond::Ne
-                            | IntCond::Eq
-                            | IntCond::Ugt
-                            | IntCond::Uge
-                            | IntCond::Sgt
-                            | IntCond::Sge
-                    ) {
-                        return false;
-                    }
-                    let (cl, cr) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
-                    let lhs_iv = cl == p_inst || cl == back_v;
-                    let rhs_iv = cr == p_inst || cr == back_v;
-                    (lhs_iv && !at(&in_loop, to_idx(at(inst_block, to_idx(cr)))))
-                        || (rhs_iv && !at(&in_loop, to_idx(at(inst_block, to_idx(cl)))))
-                };
-                if check_br_exit(header) || check_br_exit(latch) {
-                    found_iv = Some(p_inst);
-                    break;
-                }
-            }
-        }
-
-        // Clear `in_loop` marks before next header.
-        for &lb in &loop_blocks {
-            set_at(&mut in_loop, to_idx(lb), false);
-        }
-
-        if let Some(iv_inst) = found_iv {
-            loop_blocks.sort_unstable();
-            loops.push(CountedLoop { iv_inst, blocks: loop_blocks });
         }
     }
     loops
@@ -394,22 +324,18 @@ fn push_bin_emit<A: Allocator>(
     push_inst_at(func, op, flags, ty, idx, 0, loc)
 }
 
-/// Computes a safe `mem_attrs` index for a contiguous column load of element size `field_size`:
-/// never promises stricter alignment than `field_size` (for example, when an offset-0 AoS load had
-/// 64-byte struct alignment, the split `i64` column is aligned to at most 8 bytes).
+/// Cap access alignment at the actual column alignment, which accounts
+/// for both the new element stride and the slot's alignment.
 fn column_mem_attr<A: Allocator>(
     view: &View<'_>,
     orig_attr: u32,
-    field_size: u32,
+    max_align: u8,
     func: &mut Func<A>,
 ) -> u32 {
     let Some(row) = orig_attr.checked_sub(1) else {
         return 0;
     };
-    let Some(&rec) = view.mem_attrs.get(to_idx(row)) else {
-        return 0;
-    };
-    let max_align = u8::try_from(field_size.trailing_zeros().min(63)).unwrap_or(63);
+    let rec = view.mem_attrs[to_idx(row)];
     if rec.align <= max_align {
         return orig_attr;
     }
@@ -504,24 +430,16 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         return Ok(SoaOutput { func: view.to_func_in(alloc), stats: SoaStats::default() });
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-    }
-
-    let loops = find_counted_loops(&view, &inst_block, &alloc);
-    if loops.is_empty() {
-        return Ok(SoaOutput { func: view.to_func_in(alloc), stats: SoaStats::default() });
-    }
+    // Bound whole-function scans and candidate comparisons by input work.
+    // Exhaustion leaves the current candidate untouched, never partly split.
+    let mut scans_left = 16usize;
+    let mut match_work = len.saturating_mul(64);
 
     let mut cur = view.to_func_in(alloc);
     let mut total = SoaStats::default();
     let slot_count = view.slots.len();
 
-    for slot_idx in 0..slot_count {
+    'slots: for slot_idx in 0..slot_count {
         let v = cur.view();
         let Some(&slot_rec) = v.slots.get(slot_idx) else {
             continue;
@@ -531,21 +449,19 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             continue;
         }
         let slot_size = u64::from(slot_rec.size);
-        if slot_size < 32 {
+        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(i32::MAX.cast_unsigned())) {
             continue;
         }
         let slot_id = to_u32(slot_idx);
         let v_len = v.len();
 
-        // Recompute block map & loops on `v` when prior slots were rewritten.
-        let mut v_inst_block = filled(v_len, 0u32, &alloc);
-        for b in 0..v.blocks() {
-            let b_u32 = to_u32(b);
-            for inst in v.block(Block(b_u32)) {
-                set_at(&mut v_inst_block, inst, b_u32);
-            }
+        let Some(remaining) = scans_left.checked_sub(1) else { break };
+        scans_left = remaining;
+        let cfg = CfgInfo::build(&v, alloc);
+        if !cfg.graph.dom_settled {
+            break;
         }
-        let v_loops = find_counted_loops(&v, &v_inst_block, &alloc);
+        let v_loops = find_counted_loops(&v, &cfg, alloc);
         if v_loops.is_empty() {
             break;
         }
@@ -554,26 +470,25 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         // semantics never drift, and seed all `Op::SlotAddr(slot_id)` instructions.
         let mut derived = filled(v_len, false, &alloc);
         let mut has_slot_addr = false;
-        let mut has_lifetime = false;
         for inst in 0..v_len {
-            match v.op(inst) {
-                Op::SlotAddr if at(v.data, inst) == slot_id => {
-                    set_at(&mut derived, inst, true);
-                    has_slot_addr = true;
-                }
-                Op::SlotLive | Op::SlotDead if at(v.data, inst) == slot_id => {
-                    has_lifetime = true;
-                    break;
-                }
-                _ => {}
+            if v.data[inst] != slot_id {
+                continue;
+            }
+            let op = v.op(inst);
+            if matches!(op, Op::SlotLive | Op::SlotDead) {
+                continue 'slots;
+            }
+            if op == Op::SlotAddr {
+                derived[inst] = true;
+                has_slot_addr = true;
             }
         }
-        if !has_slot_addr || has_lifetime {
+        if !has_slot_addr {
             continue;
         }
 
         // Fixed-point propagation of `Op::PtrAdd` derived from `slot_id`.
-        for _ in 0..=v_len {
+        for round in 0..=MAX_ADDR_DEPTH {
             let mut changed = false;
             for inst in 0..v_len {
                 if v.op(inst) == Op::PtrAdd && !at(&derived, inst) {
@@ -586,6 +501,9 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             }
             if !changed {
                 break;
+            }
+            if round == MAX_ADDR_DEPTH {
+                continue 'slots;
             }
         }
 
@@ -673,10 +591,16 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 break;
             };
 
-            let blk = at(&v_inst_block, inst);
+            let blk = cfg.inst_block[inst];
             let mut matched: Option<(u32, u64, u32)> = None;
             for lp in v_loops.iter().rev() {
-                if lp.blocks.binary_search(&blk).is_err() {
+                let Some(remaining) = match_work.checked_sub(1) else { break 'slots };
+                match_work = remaining;
+                // A skipped access could first execute after iv * stride
+                // wrapped to a valid slot offset. Starting at zero and
+                // accessing on every backedge forces an out-of-slot access
+                // at slot_size / stride before any such wrap.
+                if !cfg.dominates(lp.header, blk) || !cfg.dominates(blk, lp.latch) {
                     continue;
                 }
                 let Some((scale, total_off)) =
@@ -718,6 +642,8 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             let mut fidx_found: Option<usize> = None;
             let f_end = off_u32.saturating_add(f_size);
             for (fi, f) in fields.iter_mut().enumerate() {
+                let Some(remaining) = match_work.checked_sub(1) else { break 'slots };
+                match_work = remaining;
                 let g_end = f.offset.saturating_add(f.size);
                 if f.offset == off_u32 && f.size == f_size && f.ty == access_ty {
                     if !is_store {
@@ -793,8 +719,8 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 sizes_ok = false;
                 break;
             };
-            let align_log2 = u8::try_from(f.size.trailing_zeros().min(u32::from(slot_rec.align)))
-                .unwrap_or(0);
+            let align_log2 = u8::try_from(f.size.trailing_zeros()).expect("u32 has at most 32 trailing zeros")
+                .min(slot_rec.align);
             with alloc = wave_alloc { col_sizes.push((col_bytes, align_log2)) };
         }
         if !sizes_ok {
@@ -928,7 +854,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     loc,
                     &mut fixups,
                 );
-                let mem_attr = column_mem_attr(&v, at(v.attrs, inst), field.size, &mut func);
+                let mem_attr = column_mem_attr(&v, v.attrs[inst], col_sizes[to_idx(col_idx)].1, &mut func);
                 if acc.is_store {
                     let old_val = at(v.extra, to_idx(at(v.data, inst)));
                     let st_at = to_u32(func.extra.len());

@@ -53,6 +53,16 @@
 
 extern crate alloc;
 
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+/// Release scratch columns on every exit, including failed verification.
+fn guard_vec<'a, T>(
+    #[blaze::consumes] v: blaze_own::cap::Vec<T>,
+    alloc: Alloc<'a>,
+) -> LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + use<'a, T>> {
+    LinearGuard::new(v, move |v| v.drop_with(alloc))
+}
+
 /// A test's expected returned values in the test heap: `vals![a, b]` is `[a, b]` as the
 /// `Vec<Val, TestHeap>` an `Outcome::Returned` of a run in `TestHeap` holds.
 #[cfg(test)]
@@ -95,6 +105,8 @@ pub mod random;
 /// The trivial inliner (D98's first point): small loop-free bodies and `#[inline(always)]`
 /// spliced in front of the fast tier.
 pub mod inline;
+/// In-process execution of verified LIR with isolated memory and explicit fuel.
+pub mod interp;
 /// Legalize (INTRINSICS.md 3.2, 3.5): vectors to scalars, `f16` widened, `f128` to
 /// compiler_builtins calls, in front of the Reference and Fast tiers only.
 pub mod legalize;

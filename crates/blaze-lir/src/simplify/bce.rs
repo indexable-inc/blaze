@@ -19,7 +19,7 @@ use core::alloc::Allocator;
 use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
-    decode::{BoolMode, const_int},
+    decode::{BoolMode, const_int, disjoint_or_const},
     SimplifyError,
     dce::{NONE, coalesce_cfg, copy_remapped_checked, dead, each, filled, Item},
     value_info::{ValFact, ValueInfo, eval_icmp_facts, scalar_int_width, width_mask},
@@ -181,10 +181,13 @@ pub(super) fn eval_const_range(f_cond: IntCond, f_c: u128, q_cond: IntCond, q_c:
     }
 }
 
-/// Decomposes `val` into `(base, +const_k)` for `Op::Add(base, const_k)` (or `(val, 0)`).
+/// Decompose addition or a proven carry-free OR into `(base, +const_k)`.
 #[inline]
 fn decompose_add_const(view: &View<'_>, val: u32) -> (u32, u128) {
     let vi = to_idx(val);
+    if vi < view.len() && let Some((base, field)) = disjoint_or_const(view, vi) {
+        return (base, u128::from(field));
+    }
     if vi < view.len() && view.op(vi) == Op::Add {
         let at = to_idx(at_u32(view.data, vi));
         if let (Some(&l), Some(&r)) = (view.extra.get(at), view.extra.get(at + 1)) {
@@ -918,70 +921,40 @@ fn eval_fact_extra<A: Allocator>(
     //    - `i <= n.saturating_sub(k)` with `n >= k` => `i + j < n` for `j < k` and `i + k <= n`.
     let try_affine_ult = |lhs: u32, rhs: u32, cond: IntCond| -> Option<bool> {
         let (base_i, add_j) = decompose_add_const(view, lhs);
-        let check_n_ge_k = |k: u128| -> bool {
-            facts.iter().copied().chain(extra).any(|nf| {
-                if nf.a == rhs {
-                    const_int(view, to_idx(nf.b))
-                        .and_then(|(nc, nw)| eval_const_range(nf.cond, nc, IntCond::Uge, k, nw))
-                        == Some(true)
-                } else if nf.b == rhs {
-                    const_int(view, to_idx(nf.a))
-                        .and_then(|(nc, nw)| {
-                            eval_const_range(nf.cond.swap(), nc, IntCond::Uge, k, nw)
-                        })
-                        == Some(true)
-                } else {
-                    false
-                }
-            })
-        };
+        // Among bounds that answer this query, only the weakest n >= k
+        // needs proving. Scan the facts once for it, never once per candidate.
+        let mut required: Option<(u128, bool)> = None;
         for f in facts.iter().copied().chain(extra) {
             let (strict, fi, flim) = match f.cond {
                 IntCond::Ult => (true, f.a, f.b),
                 IntCond::Ugt => (true, f.b, f.a),
                 IntCond::Ule => (false, f.a, f.b),
                 IntCond::Uge => (false, f.b, f.a),
-                _ => continue,
+                IntCond::Eq | IntCond::Ne | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => continue,
             };
             if fi != base_i {
                 continue;
             }
-            if let Some((fn_val, sub_k)) = decompose_usub_sat_const(view, flim) {
-                if fn_val != rhs || add_j > sub_k {
-                    continue;
-                }
-                if strict {
-                    // `base_i < n.saturating_sub(k)` unconditionally implies `n > k`, so
-                    // `base_i + add_j < n` for every `0 <= add_j <= k`.
-                    if let Some(res) = implies(IntCond::Ult, cond) {
-                        return Some(res);
-                    }
-                } else if check_n_ge_k(sub_k) {
-                    let proven = if add_j < sub_k { IntCond::Ult } else { IntCond::Ule };
-                    if let Some(res) = implies(proven, cond) {
-                        return Some(res);
-                    }
-                }
-                continue;
-            }
-            if !strict {
-                continue;
-            }
-            let Some((fn_val, sub_k)) = decompose_sub_const(view, flim) else {
+            let saturated = decompose_usub_sat_const(view, flim);
+            let Some((fn_val, sub_k)) = saturated.or_else(|| decompose_sub_const(view, flim)) else {
                 continue;
             };
-            if fn_val != rhs || add_j > sub_k {
+            if fn_val != rhs || add_j > sub_k || (!strict && saturated.is_none()) {
                 continue;
             }
-            // Verify `n >= sub_k` is also proven in `facts` so `n - sub_k` cannot underflow!
-            if check_n_ge_k(sub_k) {
-                // Proven: `lhs < rhs` (`Ult`).
-                if let Some(res) = implies(IntCond::Ult, cond) {
-                    return Some(res);
-                }
+            let proven = if strict || add_j < sub_k { IntCond::Ult } else { IntCond::Ule };
+            let Some(result) = implies(proven, cond) else { continue };
+            if strict && saturated.is_some() {
+                // A strict bound by a saturating difference implies n > k.
+                return Some(result);
+            }
+            if required.is_none_or(|(k, _)| sub_k < k) {
+                required = Some((sub_k, result));
             }
         }
-        None
+        let (k, result) = required?;
+        let width = scalar_int_width(Ty(*view.tys.get(to_idx(rhs))?), view.head.ptr_bits);
+        is_proven_uge_const(view, facts, extra, rhs, k, width).then_some(result)
     };
     if let Some(res) = try_affine_ult(q_a, q_b, q_cond) {
         return Some(res);
@@ -2851,6 +2824,49 @@ mod tests {
         func::{BlockKind, Conv},
         vectorize::auto_vectorize_loops,
     };
+
+    #[test]
+    fn affine_or_requires_a_carry_free_field() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let i = b.param(Ty::I64);
+        let n = b.param(Ty::I64);
+        let three = b.iconst(Ty::I64, 3);
+        let four = b.iconst(Ty::I64, 4);
+        let twelve = b.iconst(Ty::I64, 12);
+        let scaled = b.binary(Op::Mul, Flags::NONE, twelve, i);
+        let field = b.binary(Op::Or, Flags::NONE, three, scaled);
+        let overlap = b.binary(Op::Or, Flags::NONE, scaled, four);
+        let masked = b.binary(Op::And, Flags::NONE, i, twelve);
+        let packed = b.binary(Op::Or, Flags::NONE, masked, three);
+        let unknown = b.binary(Op::Or, Flags::NONE, i, three);
+        let limit12 = b.binary(Op::Sub, Flags::NONE, n, twelve);
+        let limit4 = b.binary(Op::Sub, Flags::NONE, n, four);
+        b.ret(&[field]);
+        let func = b.finish_checked().unwrap();
+        let view = func.view();
+        assert_eq!(decompose_add_const(&view, field.0), (scaled.0, 3));
+        assert_eq!(decompose_add_const(&view, overlap.0), (overlap.0, 0));
+        assert_eq!(decompose_add_const(&view, packed.0), (masked.0, 3));
+        assert_eq!(decompose_add_const(&view, unknown.0), (unknown.0, 0));
+
+        let dom = CfgAnalysis::build(&view, TestHeap);
+        let blocks = filled(view.len(), 0u32, &TestHeap);
+        let cfg = CfgInfo { cfg: &dom, inst_block: &blocks };
+        let facts = [
+            RelFact { cond: IntCond::Ult, a: scaled.0, b: limit12.0 },
+            RelFact { cond: IntCond::Ult, a: scaled.0, b: limit4.0 },
+            RelFact { cond: IntCond::Uge, a: n.0, b: four.0 },
+        ];
+        // Without n >= 4 both limits could have wrapped. With it, only
+        // the second candidate is guaranteed to be a usable bound.
+        assert_eq!(eval_fact(&view, &cfg, &facts[..2], IntCond::Ult, field.0, n.0), None);
+        assert_eq!(eval_fact(&view, &cfg, &facts, IntCond::Ult, field.0, n.0), Some(true));
+        assert_eq!(eval_fact(&view, &cfg, &facts, IntCond::Ult, overlap.0, n.0), None);
+    }
 
     #[test]
     fn bce_eliminates_rust_slice_bounds_check_and_unlocks_simd_auto_vectorization() {

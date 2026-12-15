@@ -2530,7 +2530,7 @@ fn build_eligible_witness_trampoline<'f, P: FrontEnd, T: Typing<P>>(
     match attempt {
         Err(RunError::Build {
             error: BuildError::UnsupportedSig { .. }
-                | BuildError::AirStageB(blaze_build::lower_stage_b::StageBError::Witness { .. }),
+                | BuildError::AirStageB(blaze_build::lower_lir::StageBError::Witness { .. }),
             ..
         }) => Ok(None),
         Err(RunError::Front2(Front2Refusal::Asked {

@@ -64,7 +64,7 @@ mod synth;
 mod verify;
 
 const SCRIPT: &str = "superopt";
-const DEFAULT_RULES_PATH: &str = "crates/blaze-emit/src/stage_b/rules.blzrules";
+const DEFAULT_RULES_PATH: &str = "crates/blaze-lir/src/simplify/rules/rules.blzrules";
 const DEFAULT_LEAN_PATH: &str = "lean/BlazeLir/BlazeAirRules.lean";
 const DEFAULT_FUEL: u64 = 2_000;
 const DEFAULT_SEED: u64 = 0xB1A2_E000_0000_0042;
@@ -453,12 +453,9 @@ fn run_closed_loop<C: cost::CostModel>(
 }
 
 fn load_existing_rules(path: &Path) -> Result<Vec<ir::RuleEntry>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("read rules {}: {e}", path.display()))?;
-    ir::parse_blzrules(&src)
+    ir::parse_blzrules(&src).map_err(|e| format!("parse rules {}: {e}", path.display()))
 }
 
 fn cmd_verify_table(args: &Args) -> Result<(), String> {
@@ -494,7 +491,7 @@ fn cmd_verify_table(args: &Args) -> Result<(), String> {
         }
     }
 
-    let lean_checked = if args.lean_path.exists() {
+    let lean_checked = if rules.iter().any(|rule| matches!(&rule.proof, ir::ProofTag::LeanVerified { .. })) {
         let lean_src = std::fs::read_to_string(&args.lean_path)
             .map_err(|e| format!("read lean file {}: {e}", args.lean_path.display()))?;
         admit::verify_lean_theorems_present(&rules, &lean_src)
@@ -650,7 +647,7 @@ fn run_selftest() -> Result<(), String> {
     }
 
     // 3. E-Graph redundancy pruner test: `((x + #0) + #1) => (x + (@add #0 #1))` is ALREADY in
-    //    Blaze's built-in egraph_bce rules, whereas `(x | y) ^ (x & y) => x ^ y` is novel!
+    //    Blaze's built-in LIR rules, whereas `(x | y) ^ (x & y) => x ^ y` is novel!
     let built_in_dup_lhs = ir::parse_pat_expr("(add (add ?0 #0) #1)")?;
     let built_in_dup_rhs = ir::parse_pat_expr("(add ?0 (@add #0 #1))")?;
     if !admit::is_redundant_under_egraph(&built_in_dup_lhs, &built_in_dup_rhs, &[]) {
@@ -830,12 +827,31 @@ mod tests {
     }
 
     #[test]
+    fn rule_table_rejects_non_operation_roots() {
+        for lhs in ["?0", "#0", "0", "-1", "(@ctz #0)"] {
+            let src = format!("version 1\nrule bad | {lhs} => 0 | cond=none | delta=1 | hits=1 | proof=exhaustive:8\n");
+            let err = ir::parse_blzrules(&src).expect_err("non-operation root");
+            assert_eq!(err, "line 2: LHS must be rooted at an operation");
+        }
+    }
+
+    #[test]
+    fn folded_ctz_counts_only_the_operand_width() {
+        for width in [8, 16, 32, 64, 128] {
+            assert_eq!(ir::ConstFoldOp::Ctz.eval(0, 0, width), u128::from(width));
+        }
+        assert_eq!(ir::ConstFoldOp::Ctz.eval(1 << 12, 0, 8), 8);
+    }
+
+    #[test]
     fn shipped_rules_blzrules_all_verify_and_match_lean_leaf() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let rules_path = root.join(DEFAULT_RULES_PATH);
         let lean_path = root.join(DEFAULT_LEAN_PATH);
         let rules = load_existing_rules(&rules_path).expect("load shipped rules.blzrules");
         assert_eq!(rules.len(), 24);
+        let shipped = std::fs::read_to_string(&rules_path).expect("read shipped rules.blzrules");
+        assert_eq!(ir::format_blzrules(&rules), shipped.replace("\r\n", "\n"));
         let lean_src = std::fs::read_to_string(&lean_path).expect("read BlazeAirRules.lean");
         let checked = admit::verify_lean_theorems_present(&rules, &lean_src)
             .expect("all shipped rules must have matching Lean theorems");

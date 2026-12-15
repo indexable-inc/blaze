@@ -300,9 +300,9 @@ impl MiniEGraph {
         }
     }
 
-    /// Applies Blaze's built-in `egraph_bce.rs` algebraic rules (so we never duplicate built-ins
+    /// Applies Blaze's built-in LIR algebraic rules (so we never duplicate built-ins
     /// in `rules.blzrules`!).
-    fn apply_builtin_egraph_bce_rules(&mut self) -> bool {
+    fn apply_builtin_lir_rules(&mut self) -> bool {
         let mut changed = false;
         let n_classes = self.classes.len();
         let mut unions: Vec<(u32, u32)> = Vec::new();
@@ -376,7 +376,7 @@ impl MiniEGraph {
                             }
                         }
                         // Associative constant reassociation `(x op c1) op c2 -> x op (c1 op c2)`
-                        // (built-in in `egraph_bce.rs` lines 3888-3990).
+                        // (built-in in `blaze_lir::simplify::aegraph`).
                         if matches!(op, SliceOp::Add | SliceOp::Mul | SliceOp::And | SliceOp::Or | SliceOp::Xor) {
                             let c2_slot = self.classes[b as usize].iter().find_map(|n| match *n {
                                 ENode::ConstSlot(s) => Some(s),
@@ -430,7 +430,7 @@ impl MiniEGraph {
 }
 
 /// Returns `true` if `candidate_rhs` is ALREADY derivable from `candidate_lhs` inside Blaze's
-/// E-Graph (built-in `egraph_bce` rules + all `existing_rules`), so the rule can be pruned!
+/// E-Graph (built-in LIR rules + all `existing_rules`), so the rule can be pruned!
 pub(crate) fn is_redundant_under_egraph(
     candidate_lhs: &PatExpr,
     candidate_rhs: &PatExpr,
@@ -448,7 +448,7 @@ pub(crate) fn is_redundant_under_egraph(
     }
 
     for _round in 0..EGRAPH_PRUNE_ROUNDS {
-        let mut changed = eg.apply_builtin_egraph_bce_rules();
+        let mut changed = eg.apply_builtin_lir_rules();
         let n_classes = eg.classes.len();
         let mut pending: Vec<(u32, u32)> = Vec::new();
 
@@ -594,7 +594,7 @@ fn render_lean_obligations_module(
     out.push_str("Isolated bitvector proof leaf aligned with `lean/BlazeLir/BlazeAirRules.lean`.\n");
     out.push_str("Once `lake build` verifies each `bv_decide` (or LLM-proved `∀ w, BitVec w`) theorem,\n");
     out.push_str("promote the rule's proof tag to `proof=lean:BlazeLir.BlazeAirRules.<name>` in\n");
-    out.push_str("`crates/blaze-emit/src/stage_b/rules.blzrules` (zero SMT TCB).\n");
+    out.push_str("`crates/blaze-lir/src/simplify/rules/rules.blzrules` (zero SMT TCB).\n");
     out.push_str("-/\n\n");
     let _ = writeln!(out, "set_option maxHeartbeats {max_heartbeats}\n");
     out.push_str("namespace BlazeLir.BlazeAirRules.Candidates\n\n");
@@ -752,14 +752,24 @@ pub(crate) fn verify_lean_theorems_present(
     rules: &[RuleEntry],
     lean_source: &str,
 ) -> Result<usize, Vec<String>> {
+    // Index the public declarations once. A private helper such as
+    // `add_sub_cancel_eq` must never satisfy a reference to `add_sub_cancel`.
+    let theorems: BTreeSet<&str> = lean_source
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "namespace BlazeLir.BlazeAirRules")
+        .take_while(|line| *line != "end BlazeLir.BlazeAirRules")
+        .filter_map(|line| line.strip_prefix("theorem "))
+        .filter_map(|decl| decl.split_whitespace().next())
+        .map(|name| name.trim_end_matches(':'))
+        .collect();
     let mut missing = Vec::new();
     let mut checked = 0usize;
     for rule in rules {
         if let ProofTag::LeanVerified { theorem } = &rule.proof {
             checked += 1;
-            let short = theorem.rsplit('.').next().unwrap_or(theorem.as_str());
-            let needle = format!("theorem {short}");
-            if !lean_source.contains(&needle) {
+            let short = theorem.strip_prefix("BlazeLir.BlazeAirRules.");
+            if !short.is_some_and(|name| theorems.contains(name)) {
                 missing.push(format!("rule `{}` references missing Lean theorem `{theorem}`", rule.name));
             }
         }

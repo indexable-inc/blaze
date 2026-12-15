@@ -9,13 +9,13 @@
 //! - Strong normalization theorem: [`STRONG_NORMALIZATION_THEOREM`]
 //! - Compositionality theorem: [`COMPOSITIONALITY_THEOREM`]
 //!
-//! Wired directly into [`crate::stage_b::egraph_bce`] via [`apply_verified_rules`], replacing
+//! Wired directly into [`crate::simplify::rules`] via [`apply_verified_rules`], replacing
 //! hand-coded duplicate peephole patterns with one Lean-certified table.
 #![blaze::sans_io]
 
-use blaze_lir::{Flags, IntCond, Op, Value, View};
+use crate::{Flags, IntCond, Op, Value, View};
 
-use crate::stage_b::width_mask;
+use super::width_mask;
 
 /// Master Lean 4 soundness theorem covering every rule in [`VERIFIED_AIR_REWRITE_RULES`].
 const MASTER_SOUNDNESS_THEOREM: &str = "BlazeSemantics.RewriteVerify.verifiedRules_all_sound";
@@ -365,20 +365,6 @@ impl VerifiedRuleId {
 /// Compile-time invariant check enforcing 1-to-1 parity between `VERIFIED_AIR_REWRITE_RULES`,
 /// `verified_rules.blzrules`, and `BlazeSemantics.RewriteVerify.verifiedRules`.
 const _: () = {
-    const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
     const fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
         if haystack.len() < prefix.len() {
             return false;
@@ -414,7 +400,8 @@ const _: () = {
     assert!(starts_with(STRONG_NORMALIZATION_THEOREM.as_bytes(), b"BlazeSemantics.RewriteVerify."));
     assert!(starts_with(COMPOSITIONALITY_THEOREM.as_bytes(), b"BlazeSemantics.RewriteVerify."));
 
-    // Verify all names are unique and every entry carries Lean theorem provenance.
+    // A collision-free hash for this generated table. Fail closed on new collisions.
+    let mut seen = [false; 1024];
     let mut i = 0;
     while i < VERIFIED_AIR_REWRITE_RULES.len() {
         let r = &VERIFIED_AIR_REWRITE_RULES[i];
@@ -423,11 +410,14 @@ const _: () = {
         assert!(!r.precond.is_empty() && r.cost_delta > 0);
         assert!(starts_with(r.lean_proof.as_bytes(), b"BlazeSemantics.RewriteVerify.rule_"));
         assert!(ends_with(r.lean_proof.as_bytes(), b"_sound"));
-        let mut j = i + 1;
-        while j < VERIFIED_AIR_REWRITE_RULES.len() {
-            assert!(!bytes_eq(r.name.as_bytes(), VERIFIED_AIR_REWRITE_RULES[j].name.as_bytes()));
+        let mut slot = 0usize;
+        let mut j = 0;
+        while j < r.name.len() {
+            slot = (slot * 31 + r.name.as_bytes()[j] as usize) % seen.len();
             j += 1;
         }
+        assert!(!seen[slot], "duplicate verified rule name or name hash collision");
+        seen[slot] = true;
         i += 1;
     }
 
@@ -451,28 +441,20 @@ const _: () = {
             let after_prefix = line.split_at(5).1;
             assert!(starts_with(after_prefix, name_bytes));
             assert!(after_prefix.len() > name_bytes.len() && after_prefix[name_bytes.len()] == b' ');
+            assert!(ends_with(line, VERIFIED_AIR_REWRITE_RULES[rule_idx].lean_proof.as_bytes()));
             rule_idx += 1;
         }
     }
     assert!(rule_idx == VerifiedRuleId::COUNT);
 };
 
-/// Read-only environment supplied by `stage_b::egraph_bce` so [`apply_verified_rules`] performs
+/// Read-only environment supplied by `simplify::rules` so [`apply_verified_rules`] performs
 /// zero heap allocations and stays decoupled from pass-local arrays.
-pub(super) trait VerifiedRuleEnv {
-    /// Resolves `v` through any planned SSA alias chain.
-    fn resolve_alias(&self, v: u32) -> u32;
-    /// Resolves `v` to a known `(constant_bits, bit_width)` and whether branch colors were used.
-    fn resolve_const(&self, v: u32) -> (Option<(u128, u32)>, bool);
-    /// Checks whether `a` and `b` are provably equal (identical SSA IDs or equal in branch color).
-    fn vars_equal(&self, a: u32, b: u32) -> (bool, bool);
+pub(super) trait VerifiedRuleEnv: super::rule_data::RuleMatchEnv {
     /// Extracts `(inner_lhs, const_rhs)` if `v` is (or is planned as) `expected_op(x, c)`.
     fn match_binary_const(&self, v: u32, expected_op: Op) -> Option<(u32, u128)>;
     /// Checks whether a dominating `Op::Assume(icmp(Ult, lhs, rhs))` holds at the current site.
-    fn is_assumed_ult(&self, lhs: u32, rhs: u32) -> (bool, bool) {
-        let _ = (lhs, rhs);
-        (false, false)
-    }
+    fn is_assumed_ult(&self, lhs: u32, rhs: u32) -> (bool, bool);
 }
 
 /// Rewrite action produced by [`apply_verified_rules`] with zero heap allocation.
@@ -496,16 +478,6 @@ pub(super) struct VerifiedRewriteHit {
     pub(super) used_color: bool,
 }
 
-/// Controls whether poison-flag relaxation (`add_nuw x y => x + y`) fires automatically.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VerifiedRewriteMode {
-    /// Standard optimizer mode: keeps standalone `add_nuw x y` intact unless an algebraic
-    /// simplification rule (e.g., `add_nuw_zero`, `add_const_reassoc`) eliminates or folds it.
-    Optimize,
-    /// Lowering-preparation mode: also relaxes `add_nuw x y => x + y` (`rule_add_nuw_drop_flag`).
-    RelaxOverflowFlags,
-}
-
 /// Live, zero-allocation verified rewrite driver backed by [`VERIFIED_AIR_REWRITE_RULES`].
 ///
 /// Matches the instruction at `inst` against the 30 Lean-proved rules from
@@ -517,15 +489,15 @@ pub(super) fn apply_verified_rules<E: VerifiedRuleEnv>(
     inst: usize,
     env: &E,
 ) -> Option<VerifiedRewriteHit> {
-    apply_verified_rules_with_mode(view, inst, env, VerifiedRewriteMode::Optimize)
+    // Preserve standalone NUW facts during optimization. Algebraic eliminations
+    // such as add_nuw_zero can still consume the flagged instruction.
+    match_verified_rule(view, inst, env).filter(|hit| hit.rule != VerifiedRuleId::AddNuwDropFlag)
 }
 
-/// Live, zero-allocation verified rewrite driver with explicit [`VerifiedRewriteMode`].
-fn apply_verified_rules_with_mode<E: VerifiedRuleEnv>(
+fn match_verified_rule<E: VerifiedRuleEnv>(
     view: View<'_>,
     inst: usize,
     env: &E,
-    mode: VerifiedRewriteMode,
 ) -> Option<VerifiedRewriteHit> {
     let op = view.op(inst);
     let ty = view.ty(Value(inst as u32));
@@ -571,10 +543,10 @@ fn apply_verified_rules_with_mode<E: VerifiedRuleEnv>(
             let has_nuw = view.flags(inst).contains(Flags::NUW);
 
             // Commutative constant canonicalization.
-            let (lhs, _rhs, rconst, rconst_col) = if ca.is_some() && cb.is_none() {
-                (b, a, ca, ca_col)
+            let (lhs, rconst, rconst_col) = if ca.is_some() && cb.is_none() {
+                (b, ca, ca_col)
             } else {
-                (a, b, cb, cb_col)
+                (a, cb, cb_col)
             };
 
             // Rules 1 & 30: `x + 0 => x` / `add_nuw x 0 => x`.
@@ -627,8 +599,8 @@ fn apply_verified_rules_with_mode<E: VerifiedRuleEnv>(
                 });
             }
 
-            // Rule 29: `add_nuw x y => x + y` (only when overflow relaxation is requested).
-            if has_nuw && mode == VerifiedRewriteMode::RelaxOverflowFlags {
+            // Rule 29: `add_nuw x y => x + y`.
+            if has_nuw {
                 return Some(VerifiedRewriteHit {
                     rule: VerifiedRuleId::AddNuwDropFlag,
                     action: VerifiedRewriteAction::Binary { op: Op::Add, lhs: a, rhs: b },
@@ -1134,13 +1106,13 @@ fn match_and_or_not_select<E: VerifiedRuleEnv>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_lir::builder::{Builder, Param, Variadic};
-    use blaze_lir::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
-    use blaze_lir::func::{BlockKind, Conv};
-    use blaze_lir::{IntCond, Op, Ty};
+    use crate::builder::{Builder, Param, Variadic};
+    use crate::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
+    use crate::func::{BlockKind, Conv};
+    use crate::{IntCond, Op, Ty};
     use blaze_own::testing::heap;
 
-    use crate::stage_b::egraph_bce::{EgraphBceFuel, optimize_egraph_and_bce};
+    use super::super::{RuleFuel, apply_rules_owned as apply_rules};
 
     #[test]
     fn verified_table_has_30_rules_with_lean_provenance() {
@@ -1152,11 +1124,6 @@ mod tests {
                 spec.lean_proof.starts_with("BlazeSemantics.RewriteVerify.rule_"),
                 "rule `{}` missing RewriteVerify proof provenance",
                 spec.name
-            );
-            assert!(
-                VERIFIED_RULES_BLZRULES.contains(spec.lean_proof),
-                "verified_rules.blzrules missing proof `{}`",
-                spec.lean_proof
             );
         }
     }
@@ -1194,8 +1161,8 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_verified().expect("valid func").into_func();
 
-        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
-            .expect("optimize_egraph_and_bce");
+        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
+            .expect("apply_rules");
         assert!(out.changed, "verified rules must fire");
         assert!(
             out.stats.verified_rules_applied >= 4,
@@ -1218,7 +1185,9 @@ mod tests {
                 LirOutcome::Returned(vals) => {
                     assert_eq!(vals[0], LirVal::Int(u128::from(vx.wrapping_shl(3))));
                 }
-                other => panic!("unexpected outcome: {other:?}"),
+                other @ (LirOutcome::Trapped(_) | LirOutcome::Undefined { .. } | LirOutcome::OutOfFuel) => {
+                    panic!("unexpected outcome: {other:?}")
+                }
             }
         }
     }
@@ -1244,8 +1213,8 @@ mod tests {
         b.ret(&[checked_cmp]);
         let func = b.finish_verified().expect("valid assume func").into_func();
 
-        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
-            .expect("optimize_egraph_and_bce");
+        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
+            .expect("apply_rules");
         assert!(out.changed);
         assert!(out.stats.verified_rules_applied >= 1);
         let args = [LirVal::Int(3), LirVal::Int(10)];

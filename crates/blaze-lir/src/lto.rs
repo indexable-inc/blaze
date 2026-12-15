@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{Alloc, Erased, SharedAlloc, Vec as OwnVec};
 
 use crate::{
@@ -52,6 +52,23 @@ use crate::{
 pub struct ModuleBody<A: Allocator> {
     pub id: BodyId,
     pub func: Func<A>,
+}
+
+/// Profile offsets belong to the input body. Check each transformation's
+/// numbering invariant, including when visiting already-optimized callees.
+struct InputSiteWeights<'a, F> {
+    input: &'a dyn SiteWeights,
+    valid: F,
+}
+
+impl<F: Fn(BodyId) -> bool> SiteWeights for InputSiteWeights<'_, F> {
+    fn weight(&self, caller: BodyId, site_inst: u32) -> u64 {
+        if (self.valid)(caller) {
+            self.input.weight(caller, site_inst)
+        } else {
+            crate::inline::NoWeights.weight(caller, site_inst)
+        }
+    }
 }
 
 /// One optimized function body returned by [`lto_optimize_module`].
@@ -901,6 +918,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     let mut simplify_stats = LtoSimplifyStats::default();
     let mut prev_summaries: OwnVec<FnSummary, A> = OwnVec::with_capacity_in(n, alloc);
     let mut phase1_summaries: OwnVec<FnSummary, A> = OwnVec::with_capacity_in(n, alloc);
+    let mut unchanged: OwnVec<bool, A> = OwnVec::with_capacity_in(n, alloc);
     let mut summaries: Map<BodyId, FnSummary, FixedState, A> = Map::new(MapOpts {
         hasher: FixedState,
         alloc: alloc,
@@ -910,6 +928,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
         let prev = FnSummary::compute(mb.func.view(), &alloc);
         prev_summaries.push(prev);
         let (simplified, skipped) = simplify_body_counted(mb.func.view(), alloc)?;
+        unchanged.push(views_equal(mb.func.view(), simplified.view()));
         simplify_stats.simplify_body_runs += 1;
         simplify_stats.simplify_subpasses_skipped += skipped;
         let post = FnSummary::compute(simplified.view(), &alloc);
@@ -958,6 +977,10 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             let mut changed = false;
             if has_ci {
                 let inlined = if let Some(mb) = module.get(idx) {
+                    let weights = &InputSiteWeights {
+                        input: weights,
+                        valid: |caller: BodyId| caller == body_id && unchanged[idx],
+                    };
                     let caller_policy = if phase1_has_loops {
                         plan_reg_pressure_inline(
                             mb.func.view(),
@@ -1131,6 +1154,10 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             let mut imp_vec = None;
 
             if has_ci {
+                let weights = &InputSiteWeights {
+                    input: weights,
+                    valid: |caller: BodyId| caller == body_id && unchanged[idx],
+                };
                 let caller_policy = if phase1_summary.has_loops {
                     plan_reg_pressure_inline(
                         phase1_view,
@@ -1901,8 +1928,10 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
     let mut simplify_stats = LtoSimplifyStats::default();
     let mut prev_summaries: OwnVec<FnSummary, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
     let mut phase1_summaries: OwnVec<FnSummary, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
+    let mut unchanged: OwnVec<bool, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
     for (idx, res) in pre_results.into_iter().enumerate() {
         let (prev, post, simplified, skipped) = res?;
+        unchanged.push(simplified.is_none());
         simplify_stats.simplify_body_runs += 1;
         simplify_stats.simplify_subpasses_skipped += skipped;
         prev_summaries.push(prev);
@@ -2112,6 +2141,10 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
 
             let phase1_has_loops = phase1_ref.get(task_idx).is_some_and(|s| s.has_loops);
             if has_ci {
+                let weights = &InputSiteWeights {
+                    input: weights,
+                    valid: |caller: BodyId| caller == body_id && unchanged[task_idx],
+                };
                 let caller_policy = if phase1_has_loops {
                     plan_reg_pressure_inline(
                         phase1_view,
@@ -3936,6 +3969,7 @@ fn cha_entry_for_callee(
 ///    sites whose vtable slot or signature has 1 or 2 reachable implementers in the module.
 fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
     module: &mut [ModuleBody<A>],
+    renumbered: &mut Set<BodyId, FixedState, A>,
     id_to_index: &Map<BodyId, usize, FixedState, A>,
     external: &dyn Bodies,
     indirect: &dyn IndirectProfiles,
@@ -4337,10 +4371,14 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
         }
 
         // Step 2b-i: Pre-resolved explicit PGO `speculative_devirt` (takes priority over guesses).
-        let pgo_targets = indirect.targets(mb.id);
-        if !pgo_targets.is_empty() {
+        // Direct devirt edits in place. Defunctionalization and guarded
+        // rewrites split blocks, invalidating input instruction offsets.
+        if let Some(pgo_targets) = (!renumbered.contains(&mb.id)).then(|| indirect.targets(mb.id))
+            && !pgo_targets.is_empty()
+        {
             let dev = speculative_devirt(mb.func.view(), pgo_targets, min_hit_percent, alloc)?;
             if dev.stats.sites_devirtualized > 0 {
+                renumbered.insert(mb.id);
                 mb.func = dev.func;
             }
         }
@@ -4349,8 +4387,9 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
         // Emits `if vtable == EXPECTED_VTABLE { direct_call(); } else { indirect_call(); }` when
         // a target maps to a unique vtable at that slot (monomorphic when `>= 90%`, or top-2
         // bimorphic when combined hits `>= min_hit_percent`).
-        let bpg_sites = indirect.indirect_sites(mb.id);
-        if !bpg_sites.is_empty() {
+        if let Some(bpg_sites) = (!renumbered.contains(&mb.id)).then(|| indirect.indirect_sites(mb.id))
+            && !bpg_sites.is_empty()
+        {
             struct PendingPic {
                 inst_u32: u32,
                 sig_id: SigId,
@@ -4472,6 +4511,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 if !pic_targets.is_empty() {
                     let dev = speculative_devirt(mb.func.view(), pic_targets.as_slice(), min_hit_percent, alloc)?;
                     if dev.stats.sites_devirtualized > 0 {
+                        renumbered.insert(mb.id);
                         mb.func = dev.func;
                     }
                 }
@@ -4610,6 +4650,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
             if !guarded_targets.is_empty() {
                 let dev = speculative_devirt(mb.func.view(), guarded_targets.as_slice(), 80, alloc)?;
                 if dev.stats.sites_devirtualized > 0 {
+                    renumbered.insert(mb.id);
                     mb.func = dev.func;
                 }
             }
@@ -4743,6 +4784,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 let (def_func, def_stats) =
                     defunctionalize(mb.func.view(), sites.as_slice(), alloc)?;
                 if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
+                    renumbered.insert(mb.id);
                     mb.func = def_func;
                 }
             }
@@ -4805,6 +4847,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     // CHA / call-graph construction so closed `CallIndirect` closures / `dyn Fn` combinators
     // collapse into direct `Op::Call`s, enter Tarjan SCC order, and get inlined bottom-up!
     // Open `CallIndirect` sites (unknown callee set) are left completely untouched.
+    let mut renumbered = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     for mb in module.iter_mut() {
         let has_indirect = (0..mb.func.view().len()).any(|i| mb.func.view().op(i) == Op::CallIndirect);
         if has_indirect {
@@ -4815,6 +4858,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                 alloc,
             )?;
             if def_stats.indirect_calls_eliminated > 0 {
+                renumbered.insert(mb.id);
                 mb.func = def_func;
             }
         }
@@ -4832,6 +4876,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     }
     let cha_imports = devirt_module_cha_and_pgo(
         module.as_mut_slice(),
+        &mut renumbered,
         &pre_id_to_index,
         external,
         indirect,
@@ -4846,8 +4891,12 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
 
     // Phase 1: Bottom-up Tarjan SCC multi-function PGO inlining with reg-pressure headroom and
     // bottom-up SCC escape summaries.
+    let profile = InputSiteWeights {
+        input: weights,
+        valid: |caller: BodyId| !renumbered.contains(&caller),
+    };
     let mut lto =
-        lto_optimize_module_with_budget(module, &cha_overlay, weights, policy, opts.reg_budget, alloc)?;
+        lto_optimize_module_with_budget(module, &cha_overlay, &profile, policy, opts.reg_budget, alloc)?;
 
     // Merge any CHA-synthesized `ImportedRef` entries into each `OptimizedBody::imported_refs`
     // so downstream callers resolving `RefId`s see them identically to inline-imported refs.
@@ -4927,7 +4976,8 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                         lto.bodies[idx].func.view(),
                         body_id,
                         &overlay,
-                        weights,
+                        // Both inlining and defunctionalization changed the site numbering.
+                        &crate::inline::NoWeights,
                         policy,
                         &mut post_summaries,
                         alloc,
@@ -5692,9 +5742,24 @@ mod tests {
         par_mod.push(ModuleBody { id: b_id, func: b_func.view().to_func_in(shared) });
         par_mod.push(ModuleBody { id: c_id, func: c_func.view().to_func_in(shared) });
 
+        // Removing B's stack accesses moves its call to C. A profile indexed by
+        // input instructions must never be queried with that new call offset.
+        struct CheckedSites<'a> {
+            b_id: BodyId,
+            original_b: View<'a>,
+        }
+        impl SiteWeights for CheckedSites<'_> {
+            fn weight(&self, caller: BodyId, site_inst: u32) -> u64 {
+                if caller == self.b_id {
+                    assert_eq!(self.original_b.op(to_idx(site_inst)), Op::Call);
+                }
+                1
+            }
+        }
+        let sites = CheckedSites { b_id, original_b: b_func.view() };
         let policy = InlinePolicy::default();
-        let seq = lto_optimize_module(seq_mod, &bank, &NoWeights, policy, alloc).unwrap();
-        let par = lto_optimize_module_par(par_mod, &bank, &NoWeights, policy, shared, &SequentialLtoRunner).unwrap();
+        let seq = lto_optimize_module(seq_mod, &bank, &sites, policy, alloc).unwrap();
+        let par = lto_optimize_module_par(par_mod, &bank, &sites, policy, shared, &SequentialLtoRunner).unwrap();
 
         assert_eq!(par.scc_count, seq.scc_count);
         assert_eq!(par.total_inlined_bodies, seq.total_inlined_bodies);

@@ -44,7 +44,7 @@ impl TargetIsa {
     }
 }
 
-/// Pure scalar integer/bitwise/select op set matching `blaze_emit::stage_b::rule_data::AirOpKind` 1:1.
+/// Pure scalar integer/bitwise/select op set matching `blaze_lir::simplify::rules::rule_data::AirOpKind` 1:1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(crate) enum SliceOp {
@@ -695,7 +695,7 @@ pub(crate) fn eval_slice(slice: &AirSlice, inputs: &[u128], width: u32) -> EvalO
 }
 
 // ---------------------------------------------------------------------------
-// Declarative Rule Model (1:1 wire/text parity with `crates/blaze-emit/src/stage_b/rule_data.rs`)
+// Declarative Rule Model (1:1 wire/text parity with `crates/blaze-lir/src/simplify/rules/rule_data.rs`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -789,7 +789,7 @@ impl ConstFoldOp {
             Self::Or => ua | ub,
             Self::Xor => ua ^ ub,
             Self::Dec => ua.wrapping_sub(1),
-            Self::Ctz => u128::from(ua.trailing_zeros()),
+            Self::Ctz => u128::from(ua.trailing_zeros().min(width)),
             Self::Neg => ua.wrapping_neg(),
             Self::Not => !ua,
         };
@@ -1294,6 +1294,9 @@ pub(crate) fn parse_blzrules(src: &str) -> Result<Vec<RuleEntry>, String> {
             .split_once("=>")
             .ok_or_else(|| format!("line {line_no}: missing `=>` in `{}`", parts[1]))?;
         let lhs = parse_pat_expr(lhs_s.trim()).map_err(|e| format!("line {line_no} lhs: {e}"))?;
+        if !matches!(&lhs, PatExpr::Op { .. }) {
+            return Err(format!("line {line_no}: LHS must be rooted at an operation"));
+        }
         let rhs = parse_pat_expr(rhs_s.trim()).map_err(|e| format!("line {line_no} rhs: {e}"))?;
         let (lv, lc) = lhs.bound_masks();
         let (rv, rc) = rhs.bound_masks();
@@ -1338,6 +1341,8 @@ pub(crate) fn format_blzrules(rules: &[RuleEntry]) -> String {
     let mut out = String::new();
     out.push_str("# Blaze declarative E-Graph rewrite rules (zero-TCB Lean 4 certified).\n");
     out.push_str("# Auto-maintained by `blaze run -q -p scripts --bin superopt -- run --write-rules`.\n");
+    out.push_str("# Paired with `crates/blaze-lir/src/simplify/rules/verified_rules.blzrules` & `verified_rules.rs` (30 rules proved\n");
+    out.push_str("# by `BlazeSemantics.RewriteVerify.verifiedRules_all_sound` running live in `simplify::rules`).\n");
     out.push_str("# Every committed rule MUST carry zero-TCB certification (`proof=lean:<theorem>` or\n");
     out.push_str("# `proof=exhaustive:<width<=8>`); `rule_data::SHIPPED_RULES` refuses uncertified rules at compile time.\n");
     out.push_str("# Sorted deterministically by (delta * hits) desc, then name asc.\n");
