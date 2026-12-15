@@ -8111,18 +8111,27 @@ mod tests {
         let k1 = opt_ptr_key(sym, base, mac_lse, 0x03, producer);
         let k2 = opt_ptr_key(sym, base, mac_lse, 0x03, producer);
         assert_eq!(k1, k2, "opt_ptr_key must be deterministic");
-        assert_ne!(k1, opt_ptr_key([0x12u8; 32], base, mac_lse, 0x03), "symbol must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03), "base_code_key must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::Linux, lse: true }, 0x03), "os must affect key");
-        let windows = Isa { os: Os::Windows, ..mac_lse };
-        assert_ne!(k1, opt_ptr_key(sym, base, windows, 0x03));
+        assert_ne!(k1, opt_ptr_key([0x12u8; 32], base, mac_lse, 0x03, producer), "symbol must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03, producer), "base_code_key must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::Linux, lse: true }, 0x03, producer), "os must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: false }, 0x03, producer), "lse must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, os: Os::Linux, lse: false }, 0x03, producer), "arch must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x07, producer), "host features must affect key");
+        let other = LtoProducerId::for_tests(b"changed optimizer");
+        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x03, other));
+        let deps = [([7; 32], [8; 32])];
         assert_ne!(
-            opt_ptr_key(sym, base, windows, 0x03),
-            opt_ptr_key(sym, base, Isa { os: Os::Linux, ..windows }, 0x03),
+            opt_ptr_key_with_inlined(sym, base, mac_lse, 0x03, producer, &deps),
+            opt_ptr_key_with_inlined(sym, base, mac_lse, 0x03, other, &deps),
         );
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, os: Os::Linux, lse: false }, 0x03), "arch must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x07), "host features must affect key");
+        let manifest = opt_deps_ptr_key(sym, base, mac_lse, 0x03, producer);
+        assert_ne!(manifest, opt_deps_ptr_key(sym, base, mac_lse, 0x03, other));
+        assert_ne!(manifest, opt_deps_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, ..mac_lse }, 0x03, producer));
+        let windows = Isa { os: Os::Windows, ..mac_lse };
+        let win_key = opt_ptr_key(sym, base, windows, 0x03, producer);
+        assert_ne!(k1, win_key);
+        assert_ne!(win_key, opt_ptr_key(sym, base, Isa { os: Os::Linux, ..windows }, 0x03, producer));
+        assert_ne!(manifest, opt_deps_ptr_key(sym, base, windows, 0x03, producer));
     }
 
     #[test]

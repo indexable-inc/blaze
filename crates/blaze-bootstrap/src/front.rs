@@ -1817,7 +1817,7 @@ fn crate_code_inputs<'n>(
         deferred.body_with_environment(tokens(), environment)?;
         blaze_consteval::code_id::macro_inputs(tokens(), arena.alloc())
     };
-    let mut checked_sources: Map<ContentId, (), FixedState, _> =
+    let mut checked_sources: Map<ContentId, (), FixedState, Alloc<'_>> =
         Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
     let mut scan = |key: ScopeItemKey, text: &str, at: At| -> Option<()> {
         if !text.contains('!') && !text.contains("include") {
@@ -1968,7 +1968,7 @@ fn linked_crates<'a>(
                 )));
             }
         }
-        let mut wanted: Map<&str, (), FixedState, _> =
+        let mut wanted: Map<&str, (), FixedState, Alloc<'_>> =
             Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let dependency = |index: usize| names.crates().get(index).copied().ok_or_else(|| {
             BootstrapError::Front(fmt_msg(format_args!("missing dependency {index} of {}", c.name), alloc))

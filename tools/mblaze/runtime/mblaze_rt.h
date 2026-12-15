@@ -107,25 +107,11 @@ static inline MbString mb_fmt_location(MbLocation loc) {
     return out;
 }
 
-static inline MbString mb_fmt_try_from_int_error(MbTryFromIntError err, bool debug) {
-    const char *text = debug
-        ? (err.negative ? "TryFromIntError(NegOverflow)" : "TryFromIntError(PosOverflow)")
-        : (err.negative ? "number too small to fit in target type" : "number too large to fit in target type");
-    return MbString__from_str((MbStrSlice){text, strlen(text)});
-}
-
-static inline MbString mb_fmt_utf8_error(MbUtf8Error err, bool debug) {
+static inline MbString mb_fmt_utf8_error(MbUtf8Error err) {
     char buf[112];
-    int n;
-    if (debug) {
-        n = err.error_len == 0u
-            ? snprintf(buf, sizeof(buf), "Utf8Error { valid_up_to: %zu, error_len: None }", err.valid_up_to)
-            : snprintf(buf, sizeof(buf), "Utf8Error { valid_up_to: %zu, error_len: Some(%zu) }", err.valid_up_to, err.error_len);
-    } else {
-        n = err.error_len == 0u
-            ? snprintf(buf, sizeof(buf), "incomplete utf-8 byte sequence from index %zu", err.valid_up_to)
-            : snprintf(buf, sizeof(buf), "invalid utf-8 sequence of %zu bytes from index %zu", err.error_len, err.valid_up_to);
-    }
+    int n = err.error_len == 0u
+        ? snprintf(buf, sizeof(buf), "Utf8Error { valid_up_to: %zu, error_len: None }", err.valid_up_to)
+        : snprintf(buf, sizeof(buf), "Utf8Error { valid_up_to: %zu, error_len: Some(%zu) }", err.valid_up_to, err.error_len);
     if (n < 0 || (size_t)n >= sizeof(buf)) { mblaze_panic("formatting Utf8Error failed"); }
     return MbString__from_str((MbStrSlice){buf, (size_t)n});
 }

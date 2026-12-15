@@ -1798,7 +1798,7 @@ struct RemapSink<'a, A: Allocator, V, B, E> {
     map_blk: B,
     edges: EdgeEdit<'a>,
     ordinal: u32,
-    // Keep RewriteSink::Error explicit even when both mappers are closures.
+    // Stage-0 projects RewriteSink::Error from the sink type before checking callback bounds.
     error: core::marker::PhantomData<E>,
 }
 

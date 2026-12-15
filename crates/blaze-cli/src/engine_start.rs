@@ -2910,27 +2910,30 @@ fn run_program_with(
         overrides.pgo_key.as_ref(),
         alloc,
     )
-    .map_err(|why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Pgo(why), heap.alloc())))?;
+    .map_err(pgo_error)?;
     let native_send = native.and_then(|image| image.send);
     let native_library = native_send.map(|s| s.library.0);
-    let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
-    let direct_mmap_hit = today.as_ref().and_then(|today| probe_warm_direct_mmap(
-        standing.lent,
-        scope_is_whole,
-        standing.root,
-        cert,
-        standing.toolchain,
-        &standing.tools,
-        today,
-        &builder,
-        &pgo_keys,
-        native_library,
-        overrides.pgo_key.as_ref(),
-        overrides.pgo_shape,
-        prefetch.home_blzpgo_digest.map_err(pgo_error)?,
-        overrides.external_blzpgo_digest,
-        alloc,
-    ));
+    let home_blzpgo_digest = prefetch.home_blzpgo_digest.map_err(pgo_error)?;
+    let direct_mmap_hit = if let Some(today) = &today {
+        let cached_closed = crate::own_process::probe_direct_mmap_for_start(
+            standing.lent,
+            today,
+            &builder,
+            &pgo_keys,
+            native_library,
+            overrides.pgo_key.as_ref(),
+            overrides.pgo_shape,
+            home_blzpgo_digest,
+            overrides.external_blzpgo_digest,
+            alloc,
+        ).map_err(own)?;
+        match cached_closed {
+            Some(closed) => standing.lent.get(&today.tables[0]).map_err(cache)?.map(|held| (closed, held.bytes)),
+            None => None,
+        }
+    } else {
+        None
+    };
     let asked = crate::run_ids::Asked::default();
     let ids_snap = if direct_mmap_hit.is_some() {
         None
@@ -2975,7 +2978,13 @@ fn run_program_with(
     let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker);
-    let scope_records = crate::front_load::ScopeRecords::for_run(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
+    // Single-use guests have no persisted start list to own a run pack journal.
+    let crates = blaze_world::crate_list::CrateGraph::len(list);
+    let scope_records = if today.is_some() {
+        crate::front_load::ScopeRecords::for_run(found.snapshot(), crates, heap)
+    } else {
+        crate::front_load::ScopeRecords::new(found.snapshot(), crates, heap)
+    };
     let backing_heads = standing.frozen_heads_for(list)?;
     let impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource> = Some(standing.impl_shelf);
     let lazy_rows = standing.rows();
@@ -3197,10 +3206,12 @@ fn run_program_with(
             // A nonzero program exit is still a completed launch. Stage the
             // validated records and roots together for check_and_open's commit.
             // An actual run refusal skips that commit, so leave its roots alone.
-            scope_records.persist_pack_outlines(
-                cx, store, lent, today.name.id(), standing.toolchain,
-                |at| blaze_world::crate_list::CrateGraph::toolchain(list, at),
-            )?;
+            if let Some(today) = today {
+                scope_records.persist_pack_outlines(
+                    cx, store, lent, today.name.id(), standing.toolchain,
+                    |at| blaze_world::crate_list::CrateGraph::toolchain(list, at),
+                )?;
+            }
             Ok(Status(status))
         }
         // A body the program called that was not checked clean, or did not lower: the program

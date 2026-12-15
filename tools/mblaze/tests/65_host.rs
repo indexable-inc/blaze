@@ -79,10 +79,9 @@ fn check_narrow() {
     assert_eq!(narrow(255).ok(), Some(255));
     let high = narrow(256).err().unwrap();
     let low = narrow(-1).err().unwrap();
-    assert_eq!(format!("{}", high.cause), "number too large to fit in target type");
-    assert_eq!(format!("{}", low.cause), "number too small to fit in target type");
-    assert_eq!(render_error(&low.cause), "number too small to fit in target type");
-    assert_eq!(format!("{:?}", low.cause), "TryFromIntError(NegOverflow)");
+    // The Stage 0 prelude has one error value for all integer conversions.
+    assert_eq!(render_error(&high.cause), "out of range integral type conversion attempted");
+    assert_eq!(render_error(&low.cause), format!("{}", high.cause));
 }
 
 fn check_utf8_error(bytes: &[u8], expected: &str) {
