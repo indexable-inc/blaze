@@ -1296,7 +1296,7 @@ fn copy_impl_state<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     trait_: Option<tc::ItemKey>,
     adt: tc::ItemKey,
-) -> Result<CopyImpl, ImplsUnknown> {
+) -> Result<CopyImpl, ImplsUnknown> using alloc: Alloc<'_> {
     let trait_ = trait_.ok_or(ImplsUnknown::NoLangItem)?;
     let shape = tc::Shape::Adt(adt);
     // Keep the owned answer across mutable head queries. Only a partial answer needs a copy.
@@ -1306,8 +1306,7 @@ fn copy_impl_state<'n, S: NamesSource<'n>>(
         answer.as_slice()
     } else {
         let partial = partial_impls(r, trait_, shape)?;
-        let alloc = r.store.work_alloc();
-        copy = with alloc = alloc { Covariant::new(Vec::from_slice(partial), alloc) };
+        copy = Covariant::new(Vec::from_slice(partial), alloc);
         copy.as_slice()
     };
     let mut saw_neg = false;
@@ -1776,7 +1775,7 @@ fn collect_owner_param_traits<'n, 'a, S: NamesSource<'n>>(
     lt_pool: &mut Vec<Option<tc::regions::Region>>,
     param_traits: &mut Vec<(u32, tc::ItemKey, usize, usize)>,
 ) using alloc: Alloc<'a> {
-    let owner_regions = r.store.regions.reader(r.store.work_alloc());
+    let owner_regions = r.store.regions.reader(alloc);
     // Kept as read: an error is the body's refusal where a clause's lifetimes are needed
     // (before, `.ok()` and the clause taken with no lifetimes).
     let owner_views = owner_regions.clauses(owner);
@@ -1969,7 +1968,7 @@ fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
                 if found_copy && found_static {
                     break;
                 }
-                let t_regions = r.store.regions.reader(r.store.work_alloc());
+                let t_regions = r.store.regions.reader(alloc);
                 let t_views = if !supers.direct.is_empty() && t_len > 0 {
                     if clauses_recorded.insert(t) {
                         g.reads.push(clauses_read(t.0, &t_regions, r.store.tys.view(), alloc));
@@ -2207,7 +2206,7 @@ struct MethodSummary {
     reads: blaze_own::Vec<ViewRead, ViewAlloc>,
 }
 
-fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, alloc: ViewAlloc) -> Result<MethodSummary, FactUnread> {
+fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, alloc: ViewAlloc, scratch: Alloc<'_>) -> Result<MethodSummary, FactUnread> {
     use super::body::BodyError;
     use super::check::CheckFail;
     let item = method.key;
@@ -2258,7 +2257,7 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         // The callee reports its own type diagnostics. No narrowing follows from an ill-typed body.
         return Ok(summary);
     }
-    let inf = tc::infer_private_method_view(&body.typeck.view(r.store.tys.view()), &done, r.store.work_alloc());
+    let inf = tc::infer_private_method_view(&body.typeck.view(r.store.tys.view()), &done, scratch);
     if !inf.escapes_whole {
         summary.direct = inf.direct;
     }
@@ -2352,12 +2351,14 @@ impl<'n> super::tables::seeds::HeadSeed<'n> for ViewSeeds<'n> {
 /// Every edge carries its signature answer, so a hit needs no foreign type IDs.
 fn shared_view<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>, method: Method, records: &'n super::source::Records<'n>,
-    langs: &'n [usize], frame: &'n blaze_mem::Frame, alloc: ViewAlloc,
+    langs: &'n [usize], frame: &'n blaze_mem::Frame, alloc: ViewAlloc, scratch: Alloc<'_>,
 ) -> Result<(Summary, bool), FactUnread> {
     use super::tables::recorder::{Recorder, RecorderOpts, MOST_READS};
     use super::tables::view::{Tables, TablesOpts};
+    // The private head store requires item-lifetime handles. Its receiver
+    // inference and temporary table recorder only live through this probe.
     let work = r.store.work_alloc();
-    let reads = Recorder::new(RecorderOpts { alloc: work });
+    let reads = Recorder::new(RecorderOpts { alloc: scratch });
     let names = Tables::new(TablesOpts { records, impls: r.names.impl_tables(), lang_crates: langs, reads: &reads });
     let mut store = super::tables::head::store_boxed(r.store.sized, r.store.pointers, frame, work);
     // Even a seed or lowering can evaluate a constant with a stalled
@@ -2391,7 +2392,7 @@ fn shared_view<'n, S: NamesSource<'n>>(
         if source.1.body_holds_items {
             return Ok(None);
         }
-        direct_view(&mut probe, method, alloc).map(Some)
+        direct_view(&mut probe, method, alloc, scratch).map(Some)
     });
     let seed_failed = store.seed_error.is_some();
     if let Some(error) = store.seed_error.take() {
@@ -2405,7 +2406,7 @@ fn shared_view<'n, S: NamesSource<'n>>(
         r.names.impls_read(read);
     }
     let Some(mut summary) = answer? else {
-        return local_view(r, method).map(|summary| (summary, false));
+        return local_view(r, method, scratch).map(|summary| (summary, false));
     };
     let reusable = !seed_failed && records.errors().is_empty() && !host.is_some_and(|h| h.observed.get());
     if reusable { summary.reads.extend_from_slice(&inputs); }
@@ -2422,7 +2423,7 @@ impl Drop for ViewFlight<'_> {
     }
 }
 
-fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<Summary, FactUnread> {
+fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, scratch: Alloc<'_>) -> Result<Summary, FactUnread> {
     let key = method.key;
     if r.store.method_views.active.is_empty() && !method.lib.is_inner()
         && let Some(records) = r.names.obligation_records()
@@ -2440,7 +2441,7 @@ fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Me
         let entry = pinned.get_or_insert(identity, ViewCell::new());
         let mut produced = None;
         let cached = entry.get_or_init(|| {
-            let result = shared_view(r, method, records, langs, frame, views.alloc);
+            let result = shared_view(r, method, records, langs, frame, views.alloc, scratch);
             let publish = match &result {
                 Ok((summary, true)) => Some(summary.clone()),
                 Ok((_, false)) | Err(_) => None,
@@ -2457,9 +2458,9 @@ fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Me
             }
             return Ok(summary.clone());
         }
-        return shared_view(r, method, records, langs, frame, views.alloc).map(|(summary, _)| summary);
+        return shared_view(r, method, records, langs, frame, views.alloc, scratch).map(|(summary, _)| summary);
     }
-    local_view(r, method)
+    local_view(r, method, scratch)
 }
 
 fn ensure_method<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<(), FactUnread> {
@@ -2467,7 +2468,7 @@ fn ensure_method<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Met
     ensure_fact(r, method.key, Want::MemberFn(method.lib, method.key), "private receiver's signature")
 }
 
-fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<Summary, FactUnread> {
+fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, scratch: Alloc<'_>) -> Result<Summary, FactUnread> {
     let key = method.key;
     let frame = r.names.unrecorded_frame();
     let local = r.store.method_views.active.is_empty() && r.store.seeds.is_none() && r.store.maps.const_text_reads.is_none()
@@ -2489,7 +2490,7 @@ fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method
     let result = ensure_method(r, method).and_then(|()| {
         r.store.read_const_body(r.names, r.keys, key)
             .map_err(|_| FactUnread::Malformed { item: key, what: "private receiver's defining text" })?;
-        direct_view(r, method, alloc)
+        direct_view(r, method, alloc, scratch)
     });
     r.store.sources = sources;
     assert_eq!(r.store.method_views.active.pop(), Some(key));
@@ -2532,7 +2533,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let mut views = Covariant::new(Vec::new(), alloc);
     while summaries.len() < queue.len() {
         let method = queue[summaries.len()];
-        let summary = method_summary(r, method)?;
+        let summary = method_summary(r, method, alloc)?;
         for edge in &summary.uses {
             if queue.len() < MAX_METHODS && let Some(next) = edge.method
                 && eligible(next) && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key)
@@ -4401,23 +4402,33 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
     reads: &mut impl Extend<Read>,
     alloc: Alloc<'a>,
 ) -> Decision<'a> {
-    let mut interiors = AsyncInteriors::new_in(done, alloc);
-    if !done.stalled.is_empty() {
+    if done.stalled.is_empty() {
+        return Decision::Nothing;
+    }
+    let mut slot = r.store.borrow_scratch.take();
+    let result = super::check::with_round_scratch(&mut slot, |scratch| {
+        let mut interiors = AsyncInteriors::new_in(done, scratch);
         let langs = BorrowLangs::of(r.index);
-        let facts = gather_facts(r, body.owner, done, langs, alloc);
+        let facts = gather_facts(r, body.owner, done, langs, scratch);
         append_fact_reads(&facts, reads);
-        let reader = r.store.regions.reader(alloc);
+        let reader = r.store.regions.reader(scratch);
         let lowering = facts.read_by(&reader, r.store.tys.view());
         // Facts the gathering could not read or answer lower no block, so each stalled row is
         // `FutureWitness`, never a pass decided on a default (rule 3).
         let whole = facts.unread().is_none() && facts.unknown().is_empty();
         if whole && let Ok(tys) = body.tys.view(&r.store.tys) {
             let view = body.typeck.view(tys);
-            let requirements = Requirements::new_in(alloc);
-            interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
+            let requirements = Requirements::new_in(scratch);
+            interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), scratch);
         }
-    }
-    decide_stalled_goals(r, body, done, &interiors, reads, alloc)
+        decide_stalled_goals(r, body, done, &interiors, reads, scratch, alloc)
+    });
+    r.store.borrow_scratch = slot;
+    result.unwrap_or_else(|error| scratch_refusal(body.owner, error))
+}
+
+fn scratch_refusal(owner: tc::ItemKey, error: blaze_mem::MemError) -> Decision<'static> {
+    Decision::Refused(super::project::Refused::Check(super::check::CheckFail::Frame { owner, error }))
 }
 
 /// Control wrapper for [`FactsPlant::NoFieldRegions`]: delegates every head region query except
@@ -4868,9 +4879,29 @@ fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
     show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>,
 ) -> (BorrowVerdict<'a>, Decision<'a>) {
     let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
-    let mut interiors = AsyncInteriors::new_in(done, alloc);
-    let borrows = with alloc = alloc { borrows_of(r, body, done, reads, &mut interiors, show, plant) };
-    (borrows, decide_stalled_goals(r, body, done, &interiors, &mut ExtendScratch(reads, alloc), alloc))
+    // Only the findings and read certificate outlive this body. The flow, its
+    // facts and async witnesses must all die before the next local function.
+    let mut slot = r.store.borrow_scratch.take();
+    let result = super::check::with_round_scratch(&mut slot, |scratch| {
+        let mut interiors = AsyncInteriors::new_in(done, scratch);
+        let mut rows = Covariant::new(Vec::new(), scratch);
+        let checked = with alloc = scratch { borrows_of(r, body, done, &mut rows, &mut interiors, show, plant) };
+        let decision = decide_stalled_goals(r, body, done, &interiors, &mut ExtendScratch(&mut rows, scratch), scratch, alloc);
+        let mut verdict = BorrowVerdict::new_in(alloc);
+        verdict.refused = checked.refused;
+        verdict.within = checked.within;
+        with alloc = alloc {
+            verdict.findings.extend_from_slice(&checked.findings);
+            reads.extend_from_slice(&rows);
+        }
+        (verdict, decision)
+    });
+    r.store.borrow_scratch = slot;
+    result.unwrap_or_else(|error| {
+        let mut verdict = BorrowVerdict::new_in(alloc);
+        verdict.refused = Some(BorrowRefused::Untyped(Untyped::TypesNotChecked));
+        (verdict, scratch_refusal(body.owner, error))
+    })
 }
 
 /// File the fresh borrow and stalled-goal facts on both the full and reused type verdicts.
@@ -8003,7 +8034,7 @@ fn crc_for_loop_ok() -> u32 {
                 names, keys, index: &world.front.index, store: &mut world.store, buckets: &mut buckets,
                 order: crate::front2::check::BuildOrder::AsAsked, consts: Some((&mut consts, prepared)),
             };
-            let summary = super::method_summary(&mut r, method).expect("view");
+            let summary = super::method_summary(&mut r, method, a()).expect("view");
             assert!(!summary.direct.is_whole());
             let inputs = reads.finish().expect("recorded inputs");
             assert!(inputs.contains(&TableRead::Text { key: member.expect("leaf text") }));

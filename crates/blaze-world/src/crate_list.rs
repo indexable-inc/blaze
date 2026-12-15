@@ -257,6 +257,8 @@ pub trait CrateGraph<'n> {
     fn side(&self, at: usize) -> Side;
     fn proc_macro(&self, at: usize) -> bool;
     fn toolchain(&self, at: usize) -> bool;
+    /// The workspace member's package name, or `None` for crates outside the checkout.
+    fn member_package(&self, at: usize) -> Option<&'n str>;
     fn refused(&self, at: usize) -> bool;
     /// The crates `at` depends on, by index, in its own order.
     fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_;
@@ -279,6 +281,10 @@ impl<'w> CrateGraph<'w> for World<'w> {
     }
     fn toolchain(&self, at: usize) -> bool {
         matches!(self.crates[at].origin, Origin::Toolchain(_))
+    }
+    fn member_package(&self, at: usize) -> Option<&'w str> {
+        let krate = &self.crates[at];
+        krate.member.then_some(krate.package)
     }
     fn refused(&self, at: usize) -> bool {
         self.refusal(at).is_some()
@@ -1017,6 +1023,9 @@ impl<'b> CrateGraph<'b> for CrateList<'b> {
     }
     fn toolchain(&self, at: usize) -> bool {
         self.row(at)[FLAGS_AT] & TOOLCHAIN != 0
+    }
+    fn member_package(&self, at: usize) -> Option<&'b str> {
+        self.member(at).then(|| self.package(at))
     }
     fn refused(&self, at: usize) -> bool {
         self.row(at)[FLAGS_AT] & REFUSED != 0

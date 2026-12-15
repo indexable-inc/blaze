@@ -1893,130 +1893,144 @@ pub enum LocalBorrowState {
     MutablyBorrowed,
 }
 
-/// Computes the active borrow state of `local` at `Point::start(s)`.
-///
-/// A loan `l` on `local` is active at `Point::start(s)` iff:
-/// 1. `l` is not a shallow borrow (`BorrowKind::Shallow`),
-/// 2. some origin reachable from `l.origin` in `flow.subsets` is live at `Point::start(s)`
-///    (`facts.is_live`), AND
-/// 3. `l`'s issuing borrow statement reaches `s` along a CFG path that does not kill `l`.
-pub fn local_borrow_state<A: Allocator + Copy>(
-    flow: &Flow<A>,
-    facts: &Facts<A>,
-    s: Stmt,
-    local: Local,
-    alloc: A,
-) -> LocalBorrowState {
-    if flow.loans.is_empty() || s.index() >= flow.stmts.len() {
-        return LocalBorrowState::Unborrowed;
-    }
-    let at = Point::start(s);
-    let mut state = LocalBorrowState::Unborrowed;
-    let mut edges: Option<Vec<(Origin, Origin), A>> = None;
-    let mut o_seen: Vec<bool, A> = Vec::new_in(alloc);
-    let mut o_stack: Vec<Origin, A> = Vec::new_in(alloc);
-    let mut s_seen: Vec<bool, A> = Vec::new_in(alloc);
-    let mut s_queue: Vec<Stmt, A> = Vec::new_in(alloc);
+/// One index per DropWith flow. Origin reachability and CFG reachability
+/// run consecutively, so they can share a queue and generation marks.
+pub struct LocalBorrowQueries<'f, A: Allocator> {
+    flow: &'f Flow<A>,
+    by_local: Csr<Loan, A>,
+    subsets: Csr<Origin, A>,
+    walk: LinearGuard<WalkStorage<A>, fn(WalkStorage<A>)>,
+    generation: u32,
+}
 
-    for (i, row) in flow.loans.iter().enumerate() {
-        if row.kind == BorrowKind::Shallow || flow.place(row.place).local != local {
-            continue;
-        }
-        let loan = Loan(i as u32);
-        let loan_state = match row.kind {
-            BorrowKind::Mut | BorrowKind::Out => LocalBorrowState::MutablyBorrowed,
-            BorrowKind::TwoPhase if facts.is_active(flow, s, loan) => LocalBorrowState::MutablyBorrowed,
-            BorrowKind::Shared | BorrowKind::TwoPhase => LocalBorrowState::SharedBorrowed,
-            BorrowKind::Shallow => continue,
+type WalkStorage<A> = (Soa<(u32, u32)>, A);
+
+impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
+    /// Index the immutable flow once. Repeated edges need no sorting or
+    /// deduplication because the walk only queues an unseen vertex.
+    pub fn new(flow: &'f Flow<A>, alloc: A) -> Self {
+        let by_local = Csr::from_iter(flow.locals as usize, flow.loans.iter().enumerate().map(|(i, row)| {
+            (flow.place(row.place).local.index(), Loan(i as u32))
+        }), alloc);
+        let subsets = Csr::from_iter(flow.origins as usize, flow.subsets.iter().map(|&(_, a, b)| (a.index(), b)), alloc);
+        let erased = Erased::new(alloc);
+        let len = flow.stmts.len().max(flow.origins as usize);
+        let storage = with alloc = erased.handle() { Soa::from_elem((0u32, 0u32), len) };
+        let release: fn(WalkStorage<A>) = |(storage, alloc)| {
+            storage.drop_with(Erased::new(alloc).handle());
         };
-        if loan_state <= state {
-            continue;
+        let walk = LinearGuard::new((storage, alloc), release);
+        Self { flow, by_local, subsets, walk, generation: 0 }
+    }
+
+    /// A loan must both reach a live origin and reach the statement without
+    /// being killed. Neither walk allocates or retains answers across points.
+    pub fn local_borrow_state(&mut self, facts: &Facts<A>, s: Stmt, local: Local) -> LocalBorrowState {
+        let flow = self.flow;
+        if s.index() >= flow.stmts.len() {
+            return LocalBorrowState::Unborrowed;
         }
-        // (1) Check whether `row.origin` or any origin reachable via `flow.subsets` is live at `at`.
-        let mut live = facts.is_live(flow, at, row.origin);
-        if !live && !flow.subsets.is_empty() {
-            let e = edges.get_or_insert_with(|| subset_edges(flow, alloc));
-            let o_count = flow.origins as usize;
-            o_seen.clear();
-            o_seen.resize(o_count, false);
-            o_stack.clear();
-            if row.origin.index() < o_count {
-                o_seen[row.origin.index()] = true;
-                o_stack.push(row.origin);
+        let at = Point::start(s);
+        let mut state = LocalBorrowState::Unborrowed;
+        let (seen, queue) = self.walk.0.columns_mut();
+        for &loan in self.by_local.row(local.index()) {
+            let row = flow.loan(loan);
+            let loan_state = match row.kind {
+                BorrowKind::Mut | BorrowKind::Out => LocalBorrowState::MutablyBorrowed,
+                BorrowKind::TwoPhase if facts.is_active(flow, s, loan) => LocalBorrowState::MutablyBorrowed,
+                BorrowKind::Shared | BorrowKind::TwoPhase => LocalBorrowState::SharedBorrowed,
+                BorrowKind::Shallow => continue,
+            };
+            if loan_state <= state {
+                continue;
             }
-            while let Some(cur) = o_stack.pop() {
-                let start = e.partition_point(|&(a, _)| a < cur);
-                for &(a, b) in &e[start..] {
-                    if a != cur {
+            if row.at == s {
+                continue;
+            }
+            if !facts.is_live(flow, at, row.origin) {
+                let outgoing = self.subsets.row(row.origin.index());
+                if outgoing.is_empty() {
+                    continue;
+                }
+                let mut walk = Walk::new(seen, queue, &mut self.generation);
+                for &next in outgoing {
+                    walk.push(next.0);
+                }
+                let mut live = false;
+                while let Some(i) = walk.pop() {
+                    let origin = Origin(i);
+                    if facts.is_live(flow, at, origin) {
+                        live = true;
                         break;
                     }
-                    let bi = b.index();
-                    if bi < o_count && !o_seen[bi] {
-                        if facts.is_live(flow, at, b) {
-                            live = true;
-                            break;
-                        }
-                        o_seen[bi] = true;
-                        o_stack.push(b);
+                    for &next in self.subsets.row(origin.index()) {
+                        walk.push(next.0);
                     }
                 }
-                if live {
+                if !live {
+                    continue;
+                }
+            }
+            let mut walk = Walk::new(seen, queue, &mut self.generation);
+            flow.for_each_succ(row.at, |next| walk.push(next.0));
+            let mut active = false;
+            while let Some(i) = walk.pop() {
+                let cur = Stmt(i);
+                if cur == s {
+                    active = true;
+                    break;
+                }
+                if !kills(flow, cur, loan) {
+                    flow.for_each_succ(cur, |next| walk.push(next.0));
+                }
+            }
+            if active {
+                state = loan_state;
+                if state == LocalBorrowState::MutablyBorrowed {
                     break;
                 }
             }
         }
-        if !live {
-            continue;
+        state
+    }
+}
+
+/// Enqueue each vertex at most once, including on cyclic subset graphs and loop backedges.
+struct Walk<'a> {
+    seen: &'a mut [u32],
+    queue: &'a mut [u32],
+    generation: u32,
+    head: usize,
+    tail: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(seen: &'a mut [u32], queue: &'a mut [u32], generation: &mut u32) -> Self {
+        if *generation == u32::MAX {
+            seen.fill(0);
+            *generation = 0;
         }
-        // (2) Find the statement that issued `loan` and check whether it reaches `s` without killing `loan`.
-        let Some(issue_stmt) = flow.stmts.iter().enumerate().find_map(|(idx, st)| match st.kind {
-            StmtKind::Assign { value: Value::Borrow { loan: l, .. }, .. } if l == loan => Some(Stmt(idx as u32)),
-            _ => None,
-        }) else {
-            continue;
-        };
-        if issue_stmt == s {
-            continue;
-        }
-        let n_stmts = flow.stmts.len();
-        s_seen.clear();
-        s_seen.resize(n_stmts, false);
-        s_queue.clear();
-        flow.for_each_succ(issue_stmt, |u| {
-            let ui = u.index();
-            if ui < n_stmts && !s_seen[ui] {
-                s_seen[ui] = true;
-                s_queue.push(u);
-            }
-        });
-        let mut reaches = false;
-        let mut head = 0usize;
-        while head < s_queue.len() {
-            let cur = s_queue[head];
-            head += 1;
-            if cur == s {
-                reaches = true;
-                break;
-            }
-            if kills(flow, cur, loan) {
-                continue;
-            }
-            flow.for_each_succ(cur, |u| {
-                let ui = u.index();
-                if ui < n_stmts && !s_seen[ui] {
-                    s_seen[ui] = true;
-                    s_queue.push(u);
-                }
-            });
-        }
-        if reaches {
-            state = loan_state;
-            if state == LocalBorrowState::MutablyBorrowed {
-                return state;
-            }
+        *generation += 1;
+        Self { seen, queue, generation: *generation, head: 0, tail: 0 }
+    }
+
+    fn push(&mut self, next: u32) {
+        let mark = &mut self.seen[next as usize];
+        if *mark != self.generation {
+            *mark = self.generation;
+            self.queue[self.tail] = next;
+            self.tail += 1;
         }
     }
-    state
+
+    fn pop(&mut self) -> Option<u32> {
+        if self.head == self.tail {
+            return None;
+        }
+        let cur = self.queue[self.head];
+        self.head += 1;
+        Some(cur)
+    }
 }
 
 /// The parts of each `Invalidated` finding in `borrows`, in their order ([`LoanParts`]).

@@ -310,8 +310,9 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
     done: &tc::Checked<'_>,
-    interiors: &AsyncInteriors<'a>,
+    interiors: &AsyncInteriors<'_>,
     reads: &mut impl Extend<Read>,
+    scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Decision<'a> {
     if done.stalled.is_empty() {
@@ -352,45 +353,23 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     leaks.extend_from_slice(r.store.hidden.leaking());
     for _ in 0..MOST_ROUNDS {
         r.store.hidden.set_leaking(&leaks);
-        let mut failed_fields = guard(CapVec::new(), alloc);
-        let taken = match r.store.round_scratch.take() {
-            Some(frame) => Ok(frame),
-            None => blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Infer),
-        };
-        let round_res = match taken {
-            Ok(mut rf) => {
-                let res = rf.scope(|frame| {
-                    let erased = blaze_own::Erased::new(frame);
-                    let tys = match body.tys.view(&r.store.tys) {
-                        Ok(t) => t,
-                        Err(error) => return Err(error),
-                    };
-                    let view = body.typeck.view(tys);
-                    let world = world_at(r, &scope);
-                    let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, erased.handle(), alloc, |d, block, field| {
-                        with alloc = alloc {
-                            failed_fields.0.push((d, block, field));
-                        }
-                    });
-                    Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
-                });
-                r.store.round_scratch = Some(rf);
-                res
-            }
-            Err(_) => {
-                let tys = match body.tys.view(&r.store.tys) {
-                    Ok(t) => t,
-                    Err(error) => return check(error),
-                };
-                let view = body.typeck.view(tys);
-                let world = world_at(r, &scope);
-                let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, alloc, alloc, |d, block, field| {
-                    with alloc = alloc {
-                        failed_fields.0.push((d, block, field));
-                    }
-                });
-                Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
-            }
+        let mut failed_fields = guard(CapVec::new(), scratch);
+        let mut slot = r.store.round_scratch.take();
+        let round = super::check::with_round_scratch(&mut slot, |round| {
+            let tys = body.tys.view(&r.store.tys)?;
+            let view = body.typeck.view(tys);
+            let world = world_at(r, &scope);
+            let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, round, scratch, |d, block, field| {
+                with alloc = scratch {
+                    failed_fields.0.push((d, block, field));
+                }
+            });
+            Ok((got, world.fills.into_inner(), world.gaps.into_inner()))
+        });
+        r.store.round_scratch = slot;
+        let round_res = match round {
+            Ok(result) => result,
+            Err(error) => return Decision::Refused(Refused::Check(CheckFail::Frame { owner, error })),
         };
         let (got, fills, gaps) = match round_res {
             Ok(triple) => triple,
@@ -475,7 +454,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             },
             None => None,
         };
-        match facts_with_buckets(list.questions(), Some(list.rows.column::<1>()), module, written.paths, written.segments, buckets, alloc) {
+        match facts_with_buckets(list.questions(), Some(list.rows.column::<1>()), module, written.paths, written.segments, buckets, scratch) {
             Ok(rows) => reads.extend(rows.iter().copied()),
             Err(why) => return Decision::Reads(why),
         }
@@ -727,7 +706,7 @@ fn main() {}
                     }
                 }
             }
-            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc));
+            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc, alloc));
         });
         // The check stalled the block's `Send` on its superset interior: the `Stalls::Gap`
         // entry gave `INTERIOR_GAP` for this body before the witness decided it.

@@ -36,6 +36,7 @@
 //! **Asked past the gathering.** One the check asks about that has no answer is
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
+use core::cell::RefCell;
 use core::fmt::Write as _;
 
 use blaze_borrow::lower::linear::{
@@ -46,6 +47,7 @@ use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
+use super::super::check::with_round_scratch;
 use super::super::drop_with::{self, CandidateBinding, ImplPattern, MultiResolveOutcome};
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
@@ -125,10 +127,10 @@ impl Summaries<'_> {
 struct LinearView<'a, 's> {
     s: &'a Summaries<'a>,
     store_tys: tc::PTys<'s>,
-    alloc: Alloc<'a>,
+    resolution: RefCell<Option<blaze_mem::Frame>>,
 }
 
-impl<'a> LinearView<'a, '_> {
+impl LinearView<'_, '_> {
     /// Whether `ty` (in `tys`) holds any linear value according to `self.s`.
     fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
         if depth > 16 {
@@ -165,32 +167,28 @@ impl<'a> LinearView<'a, '_> {
 
     /// Recursively resolves `DropWith<C>` (direct multi-impl or structural composite) for `ty` in
     /// `work_tys` against `candidates`.
-    fn resolve_ty_in_work(
+    fn resolve_ty_in_work<'a>(
         &self,
         work_tys: &mut tc::PortableTys<'a>,
         ty: tc::PTy,
         candidates: &[CandidateBinding],
         scratch: &mut Vec<tc::drop_with::ScopeBinding>,
         depth: u32,
-    ) -> Option<Result<(), LinearKind>> {
+    ) -> Option<Result<(), LinearKind>> using alloc: Alloc<'a> {
         if depth > 16 {
             return None;
         }
         let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
-        let mut needs = guard(Vec::new(), self.alloc);
-        with alloc = self.alloc {
-            drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
-        }
+        let mut needs = guard(Vec::new(), alloc);
+        drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
         if !needs.0.is_empty() {
-            let selected = with alloc = self.alloc {
-                drop_with::select_need_for_candidates(
-                    needs.0.as_slice(),
-                    candidates,
-                    self.store_tys,
-                    work_tys.view(),
-                    scratch,
-                )
-            };
+            let selected = drop_with::select_need_for_candidates(
+                needs.0.as_slice(),
+                candidates,
+                self.store_tys,
+                work_tys.view(),
+                scratch,
+            );
             let direct = match selected {
                 MultiResolveOutcome::Resolved { .. } => Ok(()),
                 MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
@@ -210,11 +208,9 @@ impl<'a> LinearView<'a, '_> {
                 && let Some(n) = self.s.node(adt_k)
                 && (n.adt.holder || n.adt.boxed)
             {
-                let mut elem_args = guard(Vec::new(), self.alloc);
+                let mut elem_args = guard(Vec::new(), alloc);
                 if let Ok(list) = work_tys.view().list(args) {
-                    with alloc = self.alloc {
-                        elem_args.0.extend_from_slice(list);
-                    }
+                    elem_args.0.extend_from_slice(list);
                 }
                 for &arg in elem_args.0.iter() {
                     if !self.ty_holds_linear(work_tys.view(), arg, 0) {
@@ -238,10 +234,8 @@ impl<'a> LinearView<'a, '_> {
         let node = work_tys.view().node(ty).ok()?;
         match node {
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
-                let mut elems = guard(Vec::new(), self.alloc);
-                with alloc = self.alloc {
-                    elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
-                }
+                let mut elems = guard(Vec::new(), alloc);
+                elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
                 let mut saw_linear = false;
                 for &elem in elems.0.iter() {
                     if !self.ty_holds_linear(work_tys.view(), elem, 0) {
@@ -271,10 +265,8 @@ impl<'a> LinearView<'a, '_> {
                 if n.adt.holder || n.adt.boxed {
                     return None;
                 }
-                let mut subst_args = guard(Vec::new(), self.alloc);
-                with alloc = self.alloc {
-                    subst_args.0.extend_from_slice(work_tys.view().list(args).ok()?);
-                }
+                let mut subst_args = guard(Vec::new(), alloc);
+                subst_args.0.extend_from_slice(work_tys.view().list(args).ok()?);
                 // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear,
                 // EXCEPT when it is a parametric wrapper whose instantiated type arguments hold
                 // linear `DropWith` elements and all owned linear fields satisfy `DropWith`.
@@ -301,7 +293,7 @@ impl<'a> LinearView<'a, '_> {
                             raw_fty,
                             subst_args.0.as_slice(),
                             work_tys,
-                            self.alloc,
+                            alloc,
                             0,
                         )?;
                         if !self.ty_holds_linear(work_tys.view(), fty, 0) {
@@ -371,14 +363,14 @@ impl LinearFacts for LinearView<'_, '_> {
         if self.s.drop_with_impls.is_empty() {
             return None;
         }
-        let mut work_tys = tc::PortableTys::new_in(self.alloc);
-        let root_ty = drop_with::copy_ty_into_portable(tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
-        let mut work_cands = with alloc = self.alloc {
-            guard(Vec::with_capacity(candidates.len()), alloc)
-        };
-        for c in candidates {
-            if let Some(bt) = drop_with::copy_ty_into_portable(tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
-                with alloc = self.alloc {
+        // A drop can try every live binding. Only the decision survives this query,
+        // so release all copied types and matching scratch before the next drop.
+        with_round_scratch(&mut self.resolution.borrow_mut(), |alloc| with alloc = alloc {
+            let mut work_tys = tc::PortableTys::new_in(alloc);
+            let root_ty = drop_with::copy_ty_into_portable(tys, self_ty, &[], &mut work_tys, alloc, 0)?;
+            let mut work_cands = guard(Vec::with_capacity(candidates.len()), alloc);
+            for c in candidates {
+                if let Some(bt) = drop_with::copy_ty_into_portable(tys, c.base_ty, &[], &mut work_tys, alloc, 0) {
                     work_cands.0.push(CandidateBinding {
                         local: c.local,
                         base_ty: bt,
@@ -388,9 +380,9 @@ impl LinearFacts for LinearView<'_, '_> {
                     });
                 }
             }
-        }
-        let mut scratch = guard(Vec::new(), self.alloc);
-        self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.0.as_slice(), &mut scratch.0, 0)
+            let mut bindings = guard(Vec::new(), alloc);
+            self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.0.as_slice(), &mut bindings.0, 0)
+        }).expect("borrow_linear: could not reserve scratch for DropWith resolution")
     }
 }
 
@@ -1222,8 +1214,14 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let view = body.typeck.view(tys);
-    let linear_view = LinearView { s: &s, store_tys: r.store.tys.view(), alloc };
-    let refused = match check_linear(&view, done, &lowering, &linear_view, show, alloc) {
+    let linear_view = LinearView {
+        s: &s,
+        store_tys: r.store.tys.view(),
+        resolution: RefCell::new(r.store.round_scratch.take()),
+    };
+    let outcome = check_linear(&view, done, &lowering, &linear_view, show, alloc);
+    r.store.round_scratch = linear_view.resolution.into_inner();
+    let refused = match outcome {
         Ok(LinearOutcome::NoLinear) => None,
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {

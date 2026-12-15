@@ -3652,6 +3652,9 @@ pub struct Store<'n> {
     /// after every check round so multi-round bodies and transitive `opaque_auto` defining-body
     /// checks do not accumulate dead `InferCtx`/`Solver`/`Terms` arenas in `BODY_SCRATCH`.
     pub(crate) round_scratch: Option<blaze_mem::Frame>,
+    /// Borrow lowering spans nested inference rounds and DropWith queries. Roll it
+    /// back separately for each owner, including local functions in the same item.
+    pub(crate) borrow_scratch: Option<blaze_mem::Frame>,
 }
 
 /// How [`Store::ensure`] meets the needs of a trait's members (front2_tables_cost.rs runs
@@ -4329,6 +4332,7 @@ impl<'n> Store<'n> {
             seed_on_ensure: true,
             parse_scratch: core::cell::RefCell::new(None),
             round_scratch: None,
+            borrow_scratch: None,
         }
     }
 
@@ -4352,7 +4356,7 @@ impl<'n> Store<'n> {
             inferred_outputs, inferring_output_stack, inferred_output_wanted, inferred_output_cycle,
             inline_for_probe, inline_for_ran, needs, seeds, seed_error, lowered, imported,
             asks, asked, gate, stretch_facts, stretch_facts_crate, seed_on_ensure,
-            parse_scratch, round_scratch,
+            parse_scratch, round_scratch, borrow_scratch,
         } = self;
         *freeze_consts = None;
         method_views.clear();
@@ -4362,7 +4366,7 @@ impl<'n> Store<'n> {
         if let Some(frame) = parse_scratch.get_mut().as_mut() {
             frame.reset();
         }
-        if let Some(frame) = round_scratch.as_mut() {
+        for frame in [round_scratch, borrow_scratch].into_iter().filter_map(Option::as_mut) {
             frame.reset();
             frame.trim(8 << 20);
         }
@@ -4498,7 +4502,7 @@ impl<'n> Store<'n> {
     /// `work` survive `scratch.reset()`.
     pub(super) fn end_body_reuse(&mut self, snapshot: ReuseSnapshot, keys: &mut Keys) -> ReuseStatus {
         let heads_alloc = self.tys.alloc();
-        if let Some(frame) = self.round_scratch.as_mut() {
+        for frame in [&mut self.round_scratch, &mut self.borrow_scratch].into_iter().filter_map(Option::as_mut) {
             frame.reset();
             frame.trim(8 << 20);
         }

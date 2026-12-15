@@ -265,8 +265,8 @@ fn is_lang_crate_name(name: &str) -> bool {
     )
 }
 
-/// Preserve the scope's owner and world order. Only prune known toolchain
-/// support crates outside the sysroot slots.
+/// Select the checkout's copy of a Blaze library for all its lang items.
+/// Keep reader positions unchanged for ordinary lookups and diagnostics.
 pub(crate) fn lang_places_of(
     checked: &blaze_world::check_scope::CheckScope<'_>,
     list: &impl blaze_world::crate_list::CrateGraph<'static>,
@@ -275,14 +275,38 @@ pub(crate) fn lang_places_of(
     use blaze_world::check_scope::Seen;
     let sysroot = list.sysroot();
     let readers = checked.readers();
+    // The shelf stores library names in the graph. Require the exact workspace
+    // package too, since unrelated packages can export the same library name.
+    // Count before emitting: the shelf can precede the member, and two pinned
+    // providers must both reach the index for LangTwice.
+    let mut providers = [
+        ("blaze-own", "blaze_own", false, 0usize),
+        ("blaze-machine", "blaze_machine", false, 0),
+        ("blaze-std", "bstd", false, 0),
+    ];
     for place in checked.lang_places() {
         let (at, seen) = readers[place];
-        if !matches!(seen, Seen::Linked { toolchain: true })
-            || sysroot.contains(&Some(at))
-            || is_lang_crate_name(list.name(at))
-        {
-            emit(place);
+        let name = list.name(at);
+        for (package, lib, member, pinned) in &mut providers {
+            if name == *lib {
+                if matches!(seen, Seen::Linked { toolchain: true }) {
+                    *pinned += 1;
+                } else if list.member_package(at) == Some(*package) {
+                    *member = true;
+                }
+            }
         }
+    }
+    for place in checked.lang_places() {
+        let (at, seen) = readers[place];
+        if matches!(seen, Seen::Linked { toolchain: true }) {
+            let name = list.name(at);
+            let shadowed = providers.iter().any(|&(_, lib, member, pinned)| member && pinned == 1 && name == lib);
+            if shadowed || (!sysroot.contains(&Some(at)) && !is_lang_crate_name(name)) {
+                continue;
+            }
+        }
+        emit(place);
     }
 }
 
@@ -3317,6 +3341,7 @@ mod tests {
             fn side(&self, _: usize) -> blaze_world::Side { blaze_world::Side::Target }
             fn proc_macro(&self, _: usize) -> bool { false }
             fn toolchain(&self, _: usize) -> bool { false }
+            fn member_package(&self, at: usize) -> Option<&'static str> { (at == 0).then_some("app") }
             fn refused(&self, _: usize) -> bool { false }
             fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
                 (at == 0).then_some(1).into_iter()
@@ -3343,6 +3368,107 @@ mod tests {
         assert_eq!(places.as_slice(), &[0, 1]);
         let index = blaze_ladder::front2::index::Index::from_source_in(&names, places.as_slice(), bump.alloc()).expect("lang index");
         assert!(index.lang("blaze_drop_with").is_some());
+    }
+
+    #[test]
+    fn workspace_shadows_only_the_matching_pinned_lang_provider() {
+        use blaze_ladder::front2::index::Index;
+        use blaze_world::crate_list::CrateGraph;
+
+        #[derive(Clone, Copy)]
+        struct Graph {
+            lib: &'static str,
+            package: &'static str,
+            app_deps: &'static [usize],
+            extra_pinned: bool,
+        }
+        impl CrateGraph<'static> for Graph {
+            fn len(&self) -> usize { 5 }
+            fn name(&self, at: usize) -> &'static str { ["app", self.lib, self.lib, self.lib, "bridge"][at] }
+            fn side(&self, _: usize) -> blaze_world::Side { blaze_world::Side::Target }
+            fn proc_macro(&self, _: usize) -> bool { false }
+            fn toolchain(&self, at: usize) -> bool { at == 1 || (at == 3 && self.extra_pinned) }
+            fn member_package(&self, at: usize) -> Option<&'static str> {
+                [Some("app"), None, Some(self.package), (!self.extra_pinned).then_some(self.package), Some("bridge")][at]
+            }
+            fn refused(&self, _: usize) -> bool { false }
+            fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+                [self.app_deps, &[], &[1], &[], &[2]][at].iter().copied()
+            }
+            fn sysroot(&self) -> [Option<usize>; 5] {
+                [None, None, None, None, (self.lib == "bstd").then_some(1)]
+            }
+        }
+        struct Sources;
+        impl<'a> SourceTexts<'a> for Sources {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                if matches!(path, "/0/app/lib.rs" | "/0/bridge/lib.rs") {
+                    return Some("");
+                }
+                matches!(path, "/62/crates/blaze-own/src/lib.rs" | "/0/crates/blaze-own/src/lib.rs" | "/2/crates/blaze-own/src/lib.rs")
+                    .then_some("#![no_core]\n#[blaze::drop_with] pub trait DropWith<C> {}\n#[lang = \"blaze_soa\"] pub struct Soa<C>(C);")
+            }
+        }
+        let mut pinned = input("blaze_own", "/62/crates/blaze-own/src/lib.rs", &[]);
+        pinned.key = CrateItemKey(ContentId::of("blaze-cli front load test crate", b"pinned blaze_own"));
+        let mut extra = input("blaze_own", "/2/crates/blaze-own/src/lib.rs", &[]);
+        extra.key = CrateItemKey(ContentId::of("blaze-cli front load test crate", b"extra blaze_own"));
+        let inputs = [
+            input("app", "/0/app/lib.rs", &[("pinned", 1), ("blaze_own", 2)]),
+            pinned,
+            input("blaze_own", "/0/crates/blaze-own/src/lib.rs", &[]),
+            extra,
+            input("bridge", "/0/bridge/lib.rs", &[("blaze_own", 2)]),
+        ];
+        let bump = blaze_own::testing::bump();
+        let names = blaze_scope::resolve::resolve_crates(&inputs, Sysroot::default(), &Sources, &blaze_scope::task::Serial, bump)
+            .expect("distinct shelf and workspace records");
+        let select = |graph: Graph, owner, expected: &[usize]| {
+            let scope = blaze_world::check_scope::check_scope_in(&graph, owner, false, bump.alloc()).expect("scope");
+            let mut places = blaze_own::FixedVec::<usize, 5>::new();
+            lang_places_of(&scope, &graph, |place| places.push(place).expect("one place per reader"));
+            assert_eq!(places.as_slice(), expected);
+            // Resolved names use world indices, whereas the records path uses reader positions.
+            for place in places.iter_mut() {
+                *place = scope.readers()[*place].0;
+            }
+            places
+        };
+        let index = |graph, owner, expected: &[usize]| {
+            let places = select(graph, owner, expected);
+            Index::from_source_in(&names, places.as_slice(), bump.alloc())
+        };
+        let own = Graph { lib: "blaze_own", package: "blaze-own", app_deps: &[1, 2], extra_pinned: false };
+        for (lib, package) in [("bstd", "blaze-std"), ("blaze_machine", "blaze-machine")] {
+            let graph = Graph { lib, package, ..own };
+            assert_eq!(select(graph, 0, &[0, 2]).as_slice(), &[0, 2]);
+        }
+        // A different package can export the same library name. Both declarations must reach the index.
+        let Err(conflict) = index(Graph { package: "unrelated", ..own }, 0, &[0, 1, 2]) else {
+            panic!("unrelated DropWith declarations must conflict");
+        };
+        assert_eq!(conflict.name, "blaze_drop_with");
+        assert_ne!(conflict.first, conflict.second);
+        let shelf = index(Graph { app_deps: &[1], ..own }, 0, &[0, 1]).expect("shelf alone");
+        assert_eq!(shelf.lang("blaze_drop_with"), Some(conflict.first));
+        for linked in [
+            index(own, 0, &[0, 2]),
+            index(own, 2, &[0]),
+            index(Graph { app_deps: &[1, 4], ..own }, 0, &[0, 2, 3]),
+        ] {
+            let linked = linked.expect("self-build");
+            assert_eq!(linked.lang("blaze_drop_with"), Some(conflict.second));
+            assert_ne!(linked.lang("blaze_soa").expect("member Soa"), shelf.lang("blaze_soa").expect("pinned Soa"));
+        }
+        for duplicate in [
+            index(Graph { app_deps: &[1, 2, 3], ..own }, 0, &[0, 2, 3]),
+            index(Graph { app_deps: &[1, 3], extra_pinned: true, ..own }, 0, &[0, 1, 2]),
+            index(Graph { app_deps: &[1, 2, 3], extra_pinned: true, ..own }, 0, &[0, 1, 2, 3]),
+        ] {
+            let Err(twice) = duplicate else { panic!("same-side duplicates must conflict") };
+            assert_eq!(twice.name, "blaze_drop_with");
+            assert_ne!(twice.first, twice.second);
+        }
     }
 
     #[test]
