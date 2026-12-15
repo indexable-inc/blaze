@@ -605,6 +605,19 @@ impl<'b> ImageView<'b> {
         Ok(Self { header: Header::from_bzex(inner.header), inner })
     }
 
+    /// A checkpoint names a previously sealed or fully verified image. The
+    /// outer digest covers every mapped byte, including the inline table.
+    /// Recheck it on each mapping before using the structural reader.
+    pub(crate) fn reopen_record(bytes: &'b [u8], expected: CasKey) -> Result<Self, BootImageError> {
+        if bytes.len() > MOST_IMAGE_BYTES {
+            return Err(BootImageError::Oversized { len: bytes.len() });
+        }
+        if blaze_launch_rt::bzex::record_id(bytes) != expected.0.0 {
+            return Err(BootImageError::DigestMismatch);
+        }
+        Self::read(bytes)
+    }
+
     pub(crate) fn slot_count(&self) -> usize {
         self.inner.slot_count()
     }
@@ -2378,7 +2391,7 @@ pub(crate) fn materialize_record(
 
 /// Return the mapping that owns the caller's structural ImageView. A warm hit
 /// consults only the pointer and manifest, never the packed CAS image. The caller
-/// must use ImageView::verify_record before relying on the mapped contents.
+/// must verify the record (or reopen an exact checkpoint) before using it.
 pub(crate) fn find_and_materialize<D: Driver>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
