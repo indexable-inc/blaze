@@ -1195,8 +1195,8 @@ pub(crate) enum OutsideIs {
 
 /// The bodies of this request no unit holds, by name: said once a file, counted.
 pub(crate) struct Outside {
-    /// (name, file outline index, why), sorted by name after [`Outside::finish`].
-    bodies: Vec<(Name, u32, OutsideIs), Global>,
+    /// (name, file name, why), sorted by name after [`Outside::finish`].
+    bodies: Vec<(Name, Name, OutsideIs), Global>,
     /// The entered rows whose unit keeps them only because plan time could not decide their
     /// entry's cfg under its `test` ([`Reach::undecided`]): the profile's "undecided at plan
     /// time: N".
@@ -1219,7 +1219,7 @@ impl Outside {
         Outside { bodies: Vec::new_in(Global), undecided: 0 }
     }
 
-    pub(crate) fn push(&mut self, name: Name, file: u32, is: OutsideIs) {
+    pub(crate) fn push(&mut self, name: Name, file: Name, is: OutsideIs) {
         self.bodies.push((name, file, is));
     }
 
@@ -1234,9 +1234,9 @@ impl Outside {
         u32::try_from(self.bodies.len()).unwrap_or(u32::MAX)
     }
 
-    /// The outlines no unit holds this request, by index, sorted, each once. In `frame`.
-    fn not_held<'f>(&self, frame: &'f Frame) -> Vec<u32, &'f Frame> {
-        let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
+    /// The outlines no unit holds this request, by stable file name, sorted, each once.
+    fn not_held<'f>(&self, frame: &'f Frame) -> Vec<Name, &'f Frame> {
+        let mut files: Vec<Name, &'f Frame> = Vec::new_in(frame);
         files.extend(self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld).map(|one| one.1));
         files.sort_unstable();
         files.dedup();
@@ -1251,7 +1251,7 @@ impl Outside {
         let not_held = self.not_held(frame);
         let mut files: Vec<u32, &'f Frame> = Vec::new_in(frame);
         for file in by_file(outlined, frame).chunk_by(|a, b| a.0 == b.0) {
-            if file.iter().all(|one| not_held.binary_search(&one.1).is_ok()) {
+            if file.iter().all(|one| not_held.binary_search(&outlined[one.1 as usize].name).is_ok()) {
                 files.push(file[0].1);
             }
         }
@@ -1274,13 +1274,13 @@ impl Outside {
     /// setup's: their outlines stand and no body of them was entered), each its last block, as a
     /// read-back outline with none entered keeps it.
     /// Its scratch is `frame`'s.
-    pub(crate) fn lines<'a>(&self, entered: impl Iterator<Item = u32>, outlined: &[Outlined<'_>], unread: &[Name], last: Option<&crate::engine_lines::Last<'a, '_>>, lines: &mut crate::engine_lines::Lines<'a>, frame: &Frame) {
+    pub(crate) fn lines<'a>(&self, entered: impl Iterator<Item = Name>, outlined: &[Outlined<'_>], unread: &[Name], last: Option<&crate::engine_lines::Last<'a, '_>>, lines: &mut crate::engine_lines::Lines<'a>, frame: &Frame) {
         for name in unread.iter() {
             if let Some(block) = last.and_then(|last| last.block(*name)) {
                 lines.keep(*name, block);
             }
         }
-        let mut entered_files: Vec<u32, &Frame> = Vec::new_in(frame);
+        let mut entered_files: Vec<Name, &Frame> = Vec::new_in(frame);
         entered_files.extend(entered);
         entered_files.sort_unstable();
         entered_files.dedup();
@@ -1290,10 +1290,10 @@ impl Outside {
         // put in): (first, entered any, entered all, every entered one not held).
         let mut decided: Vec<(u32, bool, bool, bool), &Frame> = Vec::new_in(frame);
         for file in by_file(outlined, frame).chunk_by(|a, b| a.0 == b.0) {
-            let entered = |one: &(&[u8], u32)| entered_files.binary_search(&one.1).is_ok();
+            let entered = |one: &(&[u8], u32)| entered_files.binary_search(&outlined[one.1 as usize].name).is_ok();
             let any = file.iter().any(entered);
             let all = file.iter().all(entered);
-            let none_held = file.iter().filter(|one| entered(*one)).all(|one| not_held.binary_search(&one.1).is_ok());
+            let none_held = file.iter().filter(|one| entered(*one)).all(|one| not_held.binary_search(&outlined[one.1 as usize].name).is_ok());
             decided.push((file[0].1, any, all, none_held));
         }
         decided.sort_unstable_by_key(|one| one.0);
@@ -1326,9 +1326,10 @@ impl Outside {
     pub(crate) fn profile(&self, entered: usize, rows: RowsByView, outlined: &[Outlined<'_>], into: &mut blaze_own::String<&Frame>, frame: &Frame) {
         use core::fmt::Write as _;
         let absent = self.bodies.iter().filter(|one| one.2 == OutsideIs::EntryAbsent).count();
-        let files = self.files(outlined, frame);
+        let mut files = self.files(outlined, frame);
+        files.sort_unstable_by_key(|at| outlined[*at as usize].name);
         // A file's bodies once: by its first outline (a file named twice has two).
-        let in_files = self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld && files.binary_search(&one.1).is_ok()).count();
+        let in_files = self.bodies.iter().filter(|one| one.2 == OutsideIs::FileNotHeld && files.binary_search_by_key(&one.1, |at| outlined[*at as usize].name).is_ok()).count();
         let _ = writeln!(
             into,
             "bodies: {entered} rows entered; {absent} entries of outlines not in their unit's records (cfg or macro); {} file(s) no unit holds (cfg or macro) ({in_files} bodies); base rows {} checked, {} not; view rows {} checked, {} not; undecided at plan time: {}",
@@ -1427,9 +1428,9 @@ pub(crate) struct Named<'l> {
 
 impl<'l> Named<'l> {
     /// Body `name` of outline `file`, labelled `label` ("" when no records named it).
-    pub(crate) fn of(label: &'l str, outlined: &[Outlined<'_>], file: u32, name: Name) -> Named<'l> {
+    pub(crate) fn of(label: &'l str, file: &Outlined<'_>, name: Name) -> Named<'l> {
         let place = match label.is_empty() {
-            true => usize::try_from(file).ok().and_then(|i| outlined.get(i)).and_then(|one| one.made.as_ref().ok()).and_then(|record| record.parts.iter().find(|part| part.name == name)).map(|part| part.place),
+            true => file.made.as_ref().ok().and_then(|record| record.parts.iter().find(|part| part.name == name)).map(|part| part.place),
             false => None,
         };
         Named { label, place }

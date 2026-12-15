@@ -257,8 +257,8 @@ pub(crate) fn file_cuts<'g>(one: &Outlined<'_>, g: Alloc<'g>) -> Option<FileCuts
     if !planned {
         return None;
     }
-    let payload = record.payload_bytes().unwrap_or_else(|why| panic!("outline {:?} lists parts and has no payload: {why} (engine_plan_cfg.rs `file_cuts`)", one.name));
-    let view = FileItemsView::read(payload).unwrap_or_else(|why| panic!("outline {:?} lists parts and its payload is no FileItems record: {why:?} (engine_plan_cfg.rs `file_cuts`)", one.name));
+    let view = record.file_items().unwrap_or_else(|why| panic!("outline {:?} lists parts and has no payload: {why} (engine_plan_cfg.rs `file_cuts`)", one.name))
+        .unwrap_or_else(|why| panic!("outline {:?} lists parts and its payload is no FileItems record: {why:?} (engine_plan_cfg.rs `file_cuts`)", one.name));
     let edition = crate::work::FileEdition::from_byte(one.edition).unwrap_or_else(|| panic!("outline {:?} has an edition byte that is no edition (engine_plan_cfg.rs `file_cuts`)", one.name)).syntax;
     Some(cuts_of_view(one.name, &view, edition, g))
 }

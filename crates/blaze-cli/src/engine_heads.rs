@@ -1621,7 +1621,7 @@ fn steal_impl_chunks<'n>(
                     "its impl tables were not written (`file_impl_rows_chunk`, rows {start}..{end}): {error}"
                 )))
             })?;
-            if let Some((_, why)) = opened.load.refused() {
+            if let Some(why) = source_refusal(opened, g) {
                 return Err(TableReadRefused(why));
             }
             local_chunks.push(chunk);
@@ -1630,7 +1630,7 @@ fn steal_impl_chunks<'n>(
     }
     let recorded = recorder.finish().map_err(|_| TableReadRefused("its impl tables read more names cells than the recorder holds (front2 tables/recorder.rs)"))?;
     let (local_reads, local_heads) = place_table_reads(rec, crates, subjects, at_cells, listings, &recorded, frame, g, shared)?;
-    if let Some((_, why)) = opened.load.refused() {
+    if let Some(why) = source_refusal(opened, g) {
         return Err(TableReadRefused(why));
     }
     Ok((local_chunks, local_reads, local_heads))
@@ -1740,7 +1740,7 @@ fn tables_of<'p>(
     let records = opened.records;
     if let Some((framed_bytes, out, cached_defines, cached_reads)) = once.and_then(|o| o.member_impl(job.krate)) {
         let (reads, heads) = place_table_reads(records, scope_crates, subjects, at_cells, listings, cached_reads, frame, g, at_phase).map_err(|e| e.0)?;
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -1754,7 +1754,7 @@ fn tables_of<'p>(
     }
     let mut rows: Vec<ImplRow<'_>, &Frame> = Vec::new_in(frame);
     if !NamesSource::each_impl_row(records, 0, &mut |row| rows.push(row)) {
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -1772,7 +1772,7 @@ fn tables_of<'p>(
         let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &recorder });
         let (written, row_idx) = ImplTables::delta(view, 0, &rows, prev_framed, changed_modules, g)
             .map_err(|error| crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`delta_impl_tables`): {error}")))?;
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -1787,7 +1787,7 @@ fn tables_of<'p>(
             reads.sort_unstable();
             reads.dedup();
         }
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -1906,7 +1906,7 @@ fn tables_of<'p>(
                 chunk_err.get_or_insert("its impl tables chunk pool failed (engine_heads.rs `tables_of`)");
             }
         }
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -1927,7 +1927,7 @@ fn tables_of<'p>(
         (out, defines, reads, heads, written.records)
     } else {
         let done = impl_tables_task(records, 0, &rows, g);
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -1945,7 +1945,7 @@ fn tables_of<'p>(
         }
         let tables = done.records.ok_or("its impl tables' task made no records")?;
         let (reads, heads) = place_table_reads(records, scope_crates, subjects, at_cells, listings, &done.reads, frame, g, at_phase).map_err(|e| e.0)?;
-        if let Some((_, why)) = opened.load.refused() {
+        if let Some(why) = source_refusal(&opened, g) {
             return Err(why);
         }
         if let Some(why) = packs.refused() {
@@ -2853,7 +2853,7 @@ impl<'s> Owners<'s> {
         let at = mine.binary_search_by_key(&file, |one| one.file).ok()?;
         let subject = mine.get(at)?;
         let _edition = NamesSource::edition_of(records, k)?;
-        let current = items.file_current(file).ok()?;
+        let current = records.current_file(k, file)?;
         let view = current.view;
         let top = row.outline;
         let (cover, written) = if let Some(cover) = covering_entry_view(view, top) {
@@ -3425,7 +3425,11 @@ impl Listings {
         {
             return Ok(found);
         }
-        let made = self.list_crate(cx, records, over, k, key, subjects)?;
+        let made = self.list_crate(cx, records, over, k, key, subjects);
+        if let Some(why) = crate::engine_head_notes::source_failure(records, self.heap.alloc()) {
+            return Err(ListingError::Said(why));
+        }
+        let made = made?;
         if self.plant == ListingsPlant::PerAsk {
             return Ok(made);
         }
@@ -5397,6 +5401,12 @@ impl HeadsStage {
             closed_paired.sort_unstable_by_key(|(at, _)| *at);
             closed_worked.extend(closed_paired.into_iter().map(|(_, worked)| worked));
             scope.join(cx).map_err(CliError::Pool)?;
+            // Do not fan a single stale file out into every task in its crate.
+            for (setup, _) in setups.iter() {
+                if let Ok(Err(HeadAbort::Incomplete(what))) = setup {
+                    return Err(CliError::Text { what: *what });
+                }
+            }
             for ((_, job), result) in closed_jobs.iter().zip(closed_worked.iter_mut()) {
                 if let Ok(Ok(one)) = &result.made {
                     match shelf.upsert_framed(job.krate, &one.payload) {
@@ -5504,10 +5514,11 @@ impl HeadsStage {
             }
             match setup {
                 Ok(Ok(_)) => {}
+                Ok(Err(HeadAbort::Incomplete(what))) => return Err(CliError::Text { what: *what }),
                 // The scope's records not opened, or its lang index or listing refused
                 // (`crate_setup`): a function of the graph's cell (the packs) and each scope
                 // crate's names cell, unless a pack failed on the machine (owed).
-                Ok(Err(why)) => {
+                Ok(Err(HeadAbort::Refused(why))) => {
                     let why = *why;
                     let owed = packs.refused().is_some();
                     let cells: &[CellId] = if owed { &[] } else { &job.cells };
@@ -5535,14 +5546,14 @@ impl HeadsStage {
                 let each = u64::try_from(tasks.len()).unwrap_or(1).max(1);
                 let made = match ran {
                     Ok(Ok(made)) => made,
-                    // The split's records not opened again (`heads_of`): as the setup's.
-                    Ok(Err(why)) => {
-                        let owed = packs.refused().is_some();
-                        let cells: &[CellId] = if owed { &[] } else { &job.cells };
+                    Ok(Err(HeadAbort::Incomplete(what))) => return Err(CliError::Text { what }),
+                    // A shard with incomplete source or recorder reads has no reusable
+                    // dependency set. Retry it even when the names keys are unchanged.
+                    Ok(Err(HeadAbort::Refused(why))) => {
                         for task in tasks.iter() {
                             if let Some(i) = acc(&accs, task) {
                                 accs[i].1.ns = accs[i].1.ns.saturating_add(ns / each);
-                                accs[i].1.fail(why, cells, owed);
+                                accs[i].1.fail(why, &[], true);
                             }
                         }
                         continue;
@@ -5956,6 +5967,27 @@ fn open_scope_by_need<'n>(
         .map_err(|_| OpenScopeRefused)
 }
 
+/// Place setup reads identically for a scheduled owner and a recursive one.
+fn setup_cell<'n>(
+    base: Tables<'_, 'n>,
+    subjects: &Subjects,
+    members: &[Name],
+    view: View<'_, '_>,
+    labels: impl FnOnce() -> &'n [Crate<'n>],
+    g: Alloc<'static>,
+    read: blaze_ladder::front2::tables::recorder::TableRead,
+) -> Result<Option<CellId>, &'static str> {
+    let id = if read.is_source() {
+        crate::engine_head_consts::source_read(base.records(), subjects, read).map_err(|unplaced| {
+            let shown = crate::engine_head_consts::UnplacedIn { unplaced: &unplaced, crates: labels() };
+            crate::engine_head_notes::leak(g, format_args!("placing a source read of the lang index or receiver pointer types: {shown}"))
+        })?
+    } else {
+        cell_id(base, read).map_err(|why| crate::engine_head_notes::leak(g, format_args!("placing a read of the lang index or receiver pointer types: {why}")))?
+    };
+    Ok(id.map(|id| crate::engine_heads_once::coarse(members, names_read(view, id))))
+}
+
 /// One member crate's setup for its head tasks, on a worker, once a crate a phase: its records
 /// opened in the job's frame, its lang rows, the `Sized` item, its lang index's reads, its
 /// receiver pointers and their reads, its member crates, and its listing from the request's
@@ -5977,20 +6009,12 @@ fn crate_setup<'p>(
     listings: &Listings,
     snapshot: &crate::store::StoreSnapshot,
     at_phase: SharedAlloc<'p>,
-) -> Result<CrateSetup<'p>, &'static str> {
+) -> Result<CrateSetup<'p>, HeadAbort> {
     let frame = cx.frame();
     let g = heap.alloc();
     let opened = open_scope_by_need(cx, root, fs, outlined, job.scope_crates(scope_records), packs, corrected, procs, crate::run_names::Envs { owner: None, rest: None }, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
     let records = opened.records;
     let lang = job.lang.as_slice();
-    let mut sized = None;
-    for at in lang.iter() {
-        NamesSource::each_lang(records, *at, &mut |name, key| {
-            if name == "sized" {
-                sized = Some(key);
-            }
-        });
-    }
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let fa = bump.alloc();
     let unused = Recorder::new(RecorderOpts { alloc: fa });
@@ -5998,8 +6022,12 @@ fn crate_setup<'p>(
     // The constant evaluator's lang index; what it read is read by every head that evaluates
     // (engine_head_consts.rs).
     let lang_recorder = Recorder::new(RecorderOpts { alloc: fa });
-    let index_in = blaze_ladder::front2::index::IndexIn::from_source_in(base.reading_into(&lang_recorder), lang, heap.shared())
-        .map_err(|_| "two crates of its scope declare one lang item, so its constants have no index (front2 index.rs `LangTwice`)")?;
+    let index_in = blaze_ladder::front2::index::IndexIn::from_source_in(base.reading_into(&lang_recorder), lang, heap.shared());
+    if let Some(why) = source_refusal(&opened, g) {
+        return Err(HeadAbort::Incomplete(why));
+    }
+    let index_in = index_in.map_err(|_| "two crates of its scope declare one lang item, so its constants have no index (front2 index.rs `LangTwice`)")?;
+    let sized = index_in.borrow().lang("sized");
     // The scope names of the job's crates that are members, sorted: every other crate's names
     // reads are kept at its record's `WHOLE` (engine_heads_once.rs `coarse`).
     let mut members: SVec<'p, Name> = SVec::new_in(at_phase);
@@ -6011,21 +6039,13 @@ fn crate_setup<'p>(
     );
     members.sort_unstable();
     members.dedup();
-    let setup_cell = |read: blaze_ladder::front2::tables::recorder::TableRead| -> Result<Option<CellId>, &'static str> {
-        let id = if read.is_source() {
-            crate::engine_head_consts::source_read(records, subjects, read).map_err(|unplaced| {
-                let labels = scope_labels(job.own, &job.rest, frame);
-                let shown = crate::engine_head_consts::UnplacedIn { unplaced: &unplaced, crates: labels };
-                crate::engine_head_notes::leak(g, format_args!("placing a source read of the lang index or receiver pointer types: {shown}"))
-            })?
-        } else {
-            cell_id(base, read).map_err(|why| crate::engine_head_notes::leak(g, format_args!("placing a read of the lang index or receiver pointer types: {why}")))?
-        };
-        Ok(id.map(|id| crate::engine_heads_once::coarse(&members, names_read(view, id))))
+    let place_setup = |read| {
+        let result = setup_cell(base, subjects, &members, view, || scope_labels(job.own, &job.rest, frame), g, read);
+        result.map_err(|why| HeadAbort::Incomplete(source_refusal(&opened, g).unwrap_or(why)))
     };
     let mut pointer_reads: SVec<'p, CellId> = SVec::new_in(at_phase);
-    for one in lang_recorder.finish().map_err(|_| "its lang index read more names cells than the recorder holds (front2 tables/recorder.rs)")?.iter() {
-        pointer_reads.extend(setup_cell(*one)?);
+    for one in lang_recorder.finish().map_err(|_| HeadAbort::Incomplete("its lang index read more names cells than the recorder holds (front2 tables/recorder.rs)"))?.iter() {
+        pointer_reads.extend(place_setup(*one)?);
     }
     // The program's receiver pointer types (`Box`, `Rc`, `Arc`, `Pin`), once a crate as front2
     // project.rs `ProjectWorld::new` finds them: without them every struct receiver
@@ -6038,23 +6058,27 @@ fn crate_setup<'p>(
     // its `Alloc<'n>` (front2 index.rs IndexOwned; Vec's `Drop` takes no `#[may_dangle]`
     // allocator), so a view kept in scope where `index_in` moves into the setup is E0505.
     let pointers = blaze_ladder::front2::receiver::Pointers::find(&index_in.borrow(), blaze_ladder::resolve::Paths { names: base.reading_into(&pointer_recorder) });
-    for one in pointer_recorder.finish().map_err(|_| "finding its receiver pointer types read more names cells than the recorder holds (front2 tables/recorder.rs)")?.iter() {
-        pointer_reads.extend(setup_cell(*one)?);
+    if let Some(why) = source_refusal(&opened, g) {
+        return Err(HeadAbort::Incomplete(why));
+    }
+    for one in pointer_recorder.finish().map_err(|_| HeadAbort::Incomplete("finding its receiver pointer types read more names cells than the recorder holds (front2 tables/recorder.rs)"))?.iter() {
+        pointer_reads.extend(place_setup(*one)?);
     }
     pointer_reads.sort_unstable();
     pointer_reads.dedup();
     // The crate at 0 is this job's unit (run_names.rs `names_records` opens the job's own first).
     let crate_key = NamesSource::crate_key(records, 0).ok_or("its crate has no key in its own records (front2 source.rs `crate_key`)")?;
     if crate_key.prefix() != job.prefix {
-        return Err(NOT_OWN_FIRST);
+        return Err(HeadAbort::Refused(NOT_OWN_FIRST));
     }
     let over = (job.own.records.key == crate_key).then_some(&job.own.records).ok_or("its crate is not the first of the crates its records were opened over (run_names.rs `names_records`)")?;
-    let listing = listings.listing_with_cx(Some(cx), records, over, 0, crate_key, subjects).map_err(|why| why.words(heap.alloc()))?;
-    if let Some((_, why)) = opened.load.refused() {
-        return Err(why);
+    let listing = listings.listing_with_cx(Some(cx), records, over, 0, crate_key, subjects);
+    if let Some(why) = source_refusal(&opened, g) {
+        return Err(HeadAbort::Incomplete(why));
     }
+    let listing = listing.map_err(|why| why.words(heap.alloc()))?;
     if let Some(why) = packs.refused() {
-        return Err(why);
+        return Err(HeadAbort::Incomplete(why));
     }
     // Weight each Signature task by `1 + heads + calls` (from `listing`) in parallel on this
     // worker so the coordinator never does O(tasks * log(heads)) binary searches serially.
@@ -6114,11 +6138,24 @@ fn merge_head_shards<'p>(
 ) -> Result<SVec<'p, (HeadRun<HeadRows<'p>>, u64)>, CliError> {
     let ordered = in_split_order(arrived, count, plant, alloc)
         .map_err(|error| CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("{error}")) })?;
+    // Every worker has joined. A dependency fault may have arrived after
+    // another worker's final check but before publication.
+    if let Some(what) = once.dependency_fault() {
+        return Err(CliError::Text { what });
+    }
     let mut committed = SVec::with_capacity_in(count, alloc);
     for (ran, elapsed) in ordered {
         // Release each provisional memo as soon as the request owns its unique rows.
         let rows = match ran {
             Ok(Ok(output)) => {
+                // A failed placement can invalidate reads after recursion has
+                // produced a provisional memo. Drop the whole shard together.
+                if let Some(why) = output.rows.iter().find_map(|row| {
+                    row.as_ref().err().filter(|failure| failure.incomplete_reads).map(|failure| failure.why)
+                }) {
+                    committed.push((Ok(Err(HeadAbort::Incomplete(why))), elapsed));
+                    continue;
+                }
                 output.outcomes.commit(once)
                     .map_err(|error| CliError::Text { what: crate::engine_head_notes::leak(g, format_args!("{error}")) })?;
                 Ok(Ok(output.rows))
@@ -6132,9 +6169,22 @@ fn merge_head_shards<'p>(
 }
 
 type HeadRows<'p> = SVec<'p, Result<WorkedHead<'p>, HeadFailed<'p>>>;
-type HeadRun<T> = Result<Result<T, &'static str>, work::Panicked>;
+/// A source or recorder fault voids the evaluation. A semantic refusal
+/// belongs to the tasks themselves and still follows normal placement.
+enum HeadAbort {
+    Incomplete(&'static str),
+    Refused(&'static str),
+}
+
+impl From<&'static str> for HeadAbort {
+    fn from(why: &'static str) -> Self {
+        Self::Refused(why)
+    }
+}
+
+type HeadRun<T> = Result<Result<T, HeadAbort>, work::Panicked>;
 type HeadSplitRan<'p> = HeadRun<HeadShardOutput<'p>>;
-type CrateSetupRan<'p> = Result<Result<CrateSetup<'p>, &'static str>, work::Panicked>;
+type CrateSetupRan<'p> = HeadRun<CrateSetup<'p>>;
 
 #[derive(Clone, Copy)]
 struct HeadsWorkerEnv<'e, 'a, 'p, 'r, 'h> {
@@ -6187,7 +6237,7 @@ fn steal_head_splits<'p>(
         let shard = &env.splits[at];
         let began = env.on_board.clock.now();
         let made = match &mut frames {
-            Err(why) => Ok(Err(*why)),
+            Err(why) => Ok(Err(HeadAbort::Refused(*why))),
             Ok((scratch, frame)) => {
                 if frame.used() > 0 {
                     frame.reset();
@@ -6202,6 +6252,17 @@ fn steal_head_splits<'p>(
         out.push((shard.merge_index, (made, ns), crate::engine_times::ns(began.since_start())));
     }
     out
+}
+
+/// A missing answer is only a semantic failure if every source answered.
+/// Preserve the recorded source diagnostic before any secondary NoText or Needs.
+pub(crate) fn source_refusal<'n>(opened: &crate::run_names::Opened<'n>, g: Alloc<'static>) -> Option<&'static str> {
+    crate::engine_head_notes::source_failure(opened.records, g)
+        .or_else(|| opened.load.refused().map(|(_, why)| why))
+        .or_else(|| opened.load.with_first_unserved_error_since(0, |error| {
+            crate::engine_head_notes::leak(g, format_args!("head expansion read failed: {error}"))
+        }))
+        .or_else(|| (opened.load.unserved_len() != 0).then_some("a head's source expansion was not served"))
 }
 
 /// Use the same lazy records, environments and paged impl policy whether the
@@ -6234,9 +6295,9 @@ fn head_const_scope<'n>(
     Ok(crate::engine_heads_once::ConstScope { opened, lang, tables })
 }
 
-/// A dependency's constant must see exactly the crates its own job would
+/// A dependency's heads and constants must see exactly the crates its own job would
 /// see, even if it has no scheduled job. Reuse the parent scope's inputs.
-fn owner_const_scope<'n>(
+fn owner_head_scope<'n>(
     cx: &'n Cx,
     env: &'n HeadsWorkerEnv<'_, '_, '_, '_, '_>,
     job: &ItemJob<'_, '_>,
@@ -6244,14 +6305,14 @@ fn owner_const_scope<'n>(
     frame: &'n Frame,
 ) -> Result<crate::engine_heads_once::ConstScope<'n>, &'static str> {
     let owner = job.rest.iter().find(|one| one.key.prefix() == prefix)
-        .ok_or("head constant owner is absent from the requesting crate's check scope")?;
+        .ok_or("head owner is absent from the requesting crate's check scope")?;
     let records = env.scope_records.open(owner)?;
     let at = owner.world_at;
     let own = Crate { records, name: owner.name, package: owner.package, world_at: at };
     let no_core = blaze_scope::names_record::NamesRecord::open(records.names_proof).crate_root().head().no_core;
     let erased = blaze_own::Erased::new(frame);
     let checked = blaze_world::check_scope::check_scope_in(env.list, at, no_core, erased.handle())
-        .map_err(|error| crate::engine_head_notes::leak(env.heap.alloc(), format_args!("checking constant owner {}: {error}", owner.name)))?;
+        .map_err(|error| crate::engine_head_notes::leak(env.heap.alloc(), format_args!("checking head owner {}: {error}", owner.name)))?;
     let mut lang = Vec::new_in(frame);
     crate::engine_bodies::lang_places_of(&checked, env.list, &mut lang);
     let mut rest = Vec::with_capacity_in(checked.readers().len().saturating_sub(1), frame);
@@ -6268,12 +6329,21 @@ fn owner_const_scope<'n>(
         }
         let entry = available.find(|entry| entry.world_at == one).ok_or_else(|| {
             crate::engine_head_notes::leak(env.heap.alloc(), format_args!(
-                "constant owner {} needs {} outside the check scope of {}", owner.name, CrateGraph::name(env.list, one), job.own.name,
+                "head owner {} needs {} outside the check scope of {}", owner.name, CrateGraph::name(env.list, one), job.own.name,
             ))
         })?;
         rest.push(*entry);
     }
     head_const_scope(cx, env, own, rest.into_bump_slice(), lang.into_bump_slice(), frame)
+}
+
+/// Every resumed frame must use the same name lookup, lang items and
+/// receiver types as a top-level ask in the defining crate.
+struct RecursiveOwner<'n> {
+    scope: crate::engine_heads_once::ConstScope<'n>,
+    index: blaze_ladder::front2::index::Index<'n>,
+    pointer_reads: &'n [CellId],
+    pointers: blaze_ladder::front2::receiver::Pointers,
 }
 
 /// Lower a single contiguous run of signatures. A panic discards this shard's
@@ -6285,11 +6355,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
     scratch_frame: &mut blaze_ladder::front2::tables::head::FreezeScratch,
     scratch_reset_at: usize,
     shard: &HeadShard,
-) -> Result<HeadShardOutput<'p>, &'static str> {
+) -> Result<HeadShardOutput<'p>, HeadAbort> {
     let at = usize::try_from(shard.job).map_err(|_| "head shard job index overflow")?;
     let job = env.jobs.get(at).ok_or("head shard has no planned job")?;
     let Some((Ok(Ok(setup)), _)) = env.setups.get(at) else {
-        return Err("head shard has no prepared crate");
+        return Err(HeadAbort::Refused("head shard has no prepared crate"));
     };
     let from = usize::try_from(shard.from).map_err(|_| "head shard start overflow")?;
     let to = usize::try_from(shard.to).map_err(|_| "head shard end overflow")?;
@@ -6305,7 +6375,6 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
     let scope_crates = job.scope_crates(env.scope_records);
     let crate::engine_heads_once::ConstScope { opened, lang, tables } =
         head_const_scope(cx, &env, job.own, &job.rest, &job.lang, frame)?;
-    let owner_scope = |prefix: [u8; 8]| owner_const_scope(cx, &env, job, prefix, frame);
     let records = opened.records;
     let body_sources: Option<&dyn blaze_ladder::front2::body_host::BodySources> = Some(opened.sources);
     let CrateSetup { sized, pointers, ref pointer_reads, ref members, listing, ref index, .. } = *setup;
@@ -6313,6 +6382,46 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
     let members = members.as_slice();
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let fa = bump.alloc();
+    // Hold the scopes across scratch resets. Each cache entry is allocated
+    // separately so a new owner cannot move a live reader's records.
+    let foreign = core::cell::RefCell::new(Vec::<([u8; 8], &RecursiveOwner<'_>), _>::new_in(frame));
+    let owner = |prefix: [u8; 8]| {
+        let mut cache = foreign.borrow_mut();
+        let at = match cache.binary_search_by_key(&prefix, |row| row.0) {
+            Ok(at) => return Ok(cache[at].1),
+            Err(at) => at,
+        };
+        let scope = owner_head_scope(cx, &env, job, prefix, frame)?;
+        let records = scope.opened.records;
+        let recorder = Recorder::new(RecorderOpts { alloc: fa });
+        let names = Tables::new(TablesOpts { records, impls: None, lang_crates: scope.lang, reads: &recorder });
+        let index = blaze_ladder::front2::index::Index::from_source_in(names, scope.lang, fa);
+        if let Some(why) = source_refusal(&scope.opened, g) {
+            return Err(why);
+        }
+        let index = index.map_err(|_| "duplicate lang item in recursive head owner's scope")?;
+        let pointers = blaze_ladder::front2::receiver::Pointers::find(&index, blaze_ladder::resolve::Paths { names });
+        if let Some(why) = source_refusal(&scope.opened, g) {
+            return Err(why);
+        }
+        let unused = Recorder::new(RecorderOpts { alloc: fa });
+        let base = names.reading_into(&unused);
+        let mut reads = Vec::new_in(frame);
+        for &read in recorder.finish().map_err(|_| "recursive head owner's lang and receiver reads exceeded the recorder capacity")?.iter() {
+            let placed = setup_cell(base, env.subjects, members, env.view, || scope_labels(job.own, &job.rest, frame), g, read)
+                .map_err(|why| source_refusal(&scope.opened, g).unwrap_or(why))?;
+            reads.extend(placed);
+        }
+        once_each(&mut reads);
+        if let Some(why) = source_refusal(&scope.opened, g) {
+            return Err(why);
+        }
+        let one = RecursiveOwner { scope, index, pointer_reads: reads.into_bump_slice(), pointers };
+        let held: &RecursiveOwner<'_> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(one, frame));
+        cache.insert_shift(at, (prefix, held));
+        Ok(held)
+    };
+    let owner_scope = |prefix| owner(prefix).map(|one| (&one.scope, &one.index));
     let unused = Recorder::new(RecorderOpts { alloc: fa });
     let base = Tables::new(TablesOpts { records, impls: None, lang_crates: lang, reads: &unused });
     let const_base = tables.map(|table_set| {
@@ -6359,10 +6468,10 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
     let mut active: Option<ActiveTask<'_, '_, 'p>> = None;
     let memo = outcomes.memo();
     // Normally one source serves the entire shard. A single macro expansion can
-    // exceed the scratch budget. On pressure or refusal, reset the source, keeping
-    // the same records, task cursor and shard memo, including all prior failures.
+    // exceed the scratch budget. On pressure, reset the source, keeping the
+    // same records, task cursor and shard memo. A refusal discards the shard.
     while cur_at_task < cur_tasks.len() {
-        scratch_frame.with_batch_alloc(|scratch_alloc, batch_frame| -> Result<(), &'static str> {
+        scratch_frame.with_batch_alloc(|scratch_alloc, batch_frame| -> Result<(), HeadAbort> {
             let mut owners = Owners::new(env.subjects, scope_crates, env.listings, scratch_alloc);
             if env.plant != ListingsPlant::PerAsk {
                 owners.seed_listing(job.prefix, listing);
@@ -6374,7 +6483,49 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
             let both = blaze_ladder::front2::tables::owned_reads::BothOwners { names: &freeze_names, evals: &eval_names };
             let tracked = crate::engine_heads_once::TrackedOwners::new(both, env.once, env.on_board.clock, scratch_alloc, env.interface_reads);
             let shared = base.reading_into(&freeze_names);
+            // Only the active frame can have made new lookups. Check it
+            // before switching scopes, never scan the cache on a head hit.
+            let active_source = core::cell::Cell::new(None::<&crate::run_names::Opened<'_>>);
+            let refusal = || {
+                let why = tracked.refused()
+                    .or_else(|| active_source.get().and_then(|scope| source_refusal(scope, g)))
+                    .or_else(|| source_refusal(&opened, g))
+                    .or_else(|| env.packs.refused())
+                    .or_else(|| env.once.dependency_fault())
+                    .or_else(|| crate::engine_heads_once::job_refusal(&freeze_names, &eval_names, g));
+                if let Some(why) = why {
+                    tracked.refuse(why);
+                }
+                why
+            };
+            let freeze_scope = |want: Want| {
+                if let Some(why) = refusal() {
+                    return Err(why);
+                }
+                let prefix = want.key().crate_prefix();
+                if prefix == job.prefix || prefix == blaze_scope::BUILTIN_PREFIX {
+                    active_source.set(None);
+                    return Ok((shared, sized, pointers));
+                }
+                let one = owner(prefix).inspect_err(|&why| tracked.refuse(why))?;
+                active_source.set(Some(&one.scope.opened));
+                let names = Tables::new(TablesOpts {
+                    records: one.scope.opened.records, impls: None, lang_crates: one.scope.lang, reads: &freeze_names,
+                });
+                Ok((names, one.index.lang("sized"), one.pointers))
+            };
+            let reads_of = |want: Want| {
+                let prefix = want.key().crate_prefix();
+                if prefix == blaze_scope::BUILTIN_PREFIX {
+                    return Ok(&[] as &[CellId]);
+                }
+                if prefix == job.prefix {
+                    return Ok(pointer_reads);
+                }
+                owner(prefix).map(|one| one.pointer_reads).inspect_err(|&why| tracked.refuse(why))
+            };
             let job_cx = crate::engine_heads_once::JobCx {
+                refusal: &refusal,
                 base,
                 shared,
                 view: env.view,
@@ -6384,7 +6535,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 index: &index,
                 sized,
                 pointers,
-                pointer_reads,
+                pointer_reads: &reads_of,
                 frame,
                 g,
                 once: memo.table(env.once),
@@ -6400,7 +6551,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 .with_sources(job_cx.sources)
                 .with_impl_tables(const_base, records, env.shelf)
                 .with_context(opened.sources.0, &tracked, env.on_board.clock)
-                .with_owner_scope(&owner_scope);
+                .with_owner_scope(&owner_scope, job_cx.refusal);
             let mut source = SeededHeads::new(SeededHeadsOpts {
                 names: shared,
                 sized: job_cx.sized,
@@ -6411,8 +6562,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 consts: Some(&mut once_consts as &mut dyn ConstValues<'_>),
                 known: Some(&job_cx.once),
                 owners: Some(&tracked),
-            });
-            let mut reset_batch = false;
+            }).with_owner_scope(&freeze_scope);
             'tasks: while let Some(task) = cur_tasks.get(cur_at_task) {
                 let task_began = env.on_board.clock.now();
                 let mut cur = if let Some(cur) = active.take() {
@@ -6430,7 +6580,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     // The crate's listing: the setup's, or under the plant one made for this task alone
                     // (the control of engine_owners_once_tests.rs).
                     let listing = if env.plant == ListingsPlant::PerAsk {
-                        env.listings.listing(records, over, 0, crate_key, env.subjects).map_err(|why| why.words(g))?
+                        let listed = env.listings.listing(records, over, 0, crate_key, env.subjects);
+                        if let Some(why) = refusal() {
+                            return Err(HeadAbort::Incomplete(why));
+                        }
+                        listed.map_err(|why| why.words(g))?
                     } else {
                         listing
                     };
@@ -6535,9 +6689,12 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     if let Want::Adt(lib) = *want {
                         ctors_of(records, lib, &mut cur.worked.ctors);
                     }
-                    // Capture each head's own reads and any expansion failure it encountered.
-                    let unserved_before = opened.load.unserved_len();
+                    // one_head checks before writing provisional results. Placing
+                    // the resulting reads can itself fault, so check again here.
                     let made = crate::engine_heads_once::one_head(&job_cx, &mut source, &owners, *want, task, &mut |id| cur.worked.reads.push(id), &mut cur.failed);
+                    if let Some(why) = refusal() {
+                        return Err(HeadAbort::Incomplete(why));
+                    }
                     crate::engine_heads_once::task_blooms(&job_cx, *want, &mut |cell, bloom| {
                         if cell.of != task.planned.name {
                             cur.worked.blooms.push((cell, bloom));
@@ -6576,12 +6733,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                             cur.worked.payload.extend_from_slice(&u32::try_from(made.bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
                             cur.worked.payload.extend_from_slice(&made.bytes);
                         }
-                        Err(mut cause) => {
-                            if let Some(words) = opened.load.with_first_unserved_error_since(unserved_before, |err| {
-                                crate::engine_head_notes::leak(g, format_args!("{}; expansion read failed: {err}", cause.words))
-                            }) {
-                                cause.words = words;
-                            }
+                        Err(cause) => {
                             let head = crate::engine_head_consts::head_label(records, *want, g);
                             let digest = cause.digest(HEAD_FAILED_DOMAIN);
                             cur.worked.defines.push((cell, digest));
@@ -6595,28 +6747,13 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     // until the end of the task to reset. Yield mid-task so `scratch_frame` resets
                     // and trims cleanly between heads while preserving `cur` across batches.
                     if cur.at_head < cur.mine.len() && batch_frame.used() >= scratch_reset_at {
-                        if let Some(why) = crate::engine_heads_once::job_refusal(&freeze_names, &eval_names, g) {
-                            cur.failed.get_or_insert(why);
-                            cur.incomplete_reads = true;
-                        }
                         cur.elapsed_ns = cur.elapsed_ns.saturating_add(env.on_board.clock.now().since(task_began).map_or(0, crate::engine_times::ns));
                         active = Some(cur);
                         break 'tasks;
                     }
                 }
-                // A read offered with no owner, or past a cap, fails the task by name (rule 3).
-                if let Some(why) = crate::engine_heads_once::job_refusal(&freeze_names, &eval_names, g) {
-                    cur.failed.get_or_insert(why);
-                    cur.incomplete_reads = true;
-                    reset_batch = true;
-                }
-                if let Some((_, why)) = opened.load.refused() {
-                    cur.failed.get_or_insert(why);
-                    cur.incomplete_reads = true;
-                }
-                if let Some(why) = env.packs.refused() {
-                    cur.failed.get_or_insert(why);
-                    cur.incomplete_reads = true;
+                if let Some(why) = refusal() {
+                    return Err(HeadAbort::Incomplete(why));
                 }
                 if cur.failed.is_some() {
                     // Even a refusal before the first freeze depends on its member's names record.
@@ -6651,7 +6788,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     running.end(env.on_board.board.now(env.on_board.clock));
                 }
                 cur_at_task += 1;
-                if cur_at_task < cur_tasks.len() && (reset_batch || batch_frame.used() >= scratch_reset_at) {
+                if cur_at_task < cur_tasks.len() && batch_frame.used() >= scratch_reset_at {
                     break 'tasks;
                 }
             }
@@ -6925,6 +7062,67 @@ mod nested {
                     assert_eq!(merged.as_slice(), serial.shards.as_slice());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn recursive_source_refusal_discards_the_shard_in_both_commit_orders() {
+        use blaze_ladder::front2::source::{Load, LoadedExpansion, Log};
+        use crate::engine_head_notes::{Cause, RootKind, source_failure};
+        use crate::engine_heads_once::{Entry, FailedEntry, HeadsOnce, LocalHeads, OncePlant, ShardOutcomes, Sources, publish_head};
+
+        struct MissingItems;
+        impl<'n> Load<'n> for MissingItems {
+            fn names(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn items(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn file(&self, _: usize, _: blaze_scope::package_path::PackagePath<'_>) -> Option<&'n str> { None }
+            fn expansion(&self, _: usize, _: blaze_id::ItemKey) -> Option<LoadedExpansion<'n>> { None }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let g = heap.alloc();
+        let leaf = Want::Fn(blaze_id::ItemKey(ContentId([1; 32])));
+        let parent = Want::Fn(blaze_id::ItemKey(ContentId([2; 32])));
+        let sibling = Want::Fn(blaze_id::ItemKey(ContentId([3; 32])));
+        let frozen = Entry {
+            want: parent, member: true, bytes: b"clean", out: ContentId::of("head test", b"clean"),
+            reads: &[], blooms: &[], semantic_deps: &[], heads: &[leaf], consts: &[], record: None,
+        };
+        for dirty_slot in [0u32, 1] {
+            let once = HeadsOnce::new(heap, OncePlant::Rule, Sources::Job);
+            let clean = ShardOutcomes::new(alloc);
+            clean.memo().put(frozen).expect("clean recursive freeze");
+            let dirty = ShardOutcomes::new(alloc);
+            let frame = Frame::with_reserve(8 << 20, bstd::mem::Tag::Other).expect("records frame");
+            let bump = frame.alloc(blaze_own::Erased::new(&frame)).handle();
+            let log = frame.alloc(Log::new(&["leaf"], bump));
+            let keys = [blaze_id::CrateItemKey(leaf.key().0)];
+            let records: &Records<'_> = frame.alloc(Records::new(&keys, &MissingItems, log, &frame, bump));
+            let refusal = || source_failure(records, g);
+            let why = {
+                let memo = dirty.memo();
+                publish_head(&memo, &refusal, Ok(Entry { want: sibling, ..frozen }), g).expect("prior provisional head");
+                assert!(records.current_file(0, 0).is_none());
+                let why = refusal().expect("missing recursive source recorded");
+                assert!(why.contains("no items record"));
+                for (want, needs, words) in [(leaf, None, "NoText"), (parent, Some(leaf), "Needs")] {
+                    let failed = FailedEntry { want, needs, cause: Cause::new(RootKind::Head, words), reads: &[], heads: &[] };
+                    assert_eq!(publish_head(&memo, &refusal, Err(failed), g), Err(why));
+                    assert!(memo.get(want).is_none());
+                }
+                why
+            };
+            let mut rows = SVec::new_in(alloc);
+            rows.push(Err(HeadFailed { why, reads: SVec::new_in(alloc), incomplete_reads: true, ns: 0, label: None }));
+            let mut arrived = SVec::new_in(alloc);
+            arrived.push((dirty_slot, (Ok(Ok(HeadShardOutput { rows, outcomes: dirty })), 0)));
+            arrived.push((1 - dirty_slot, (Ok(Ok(HeadShardOutput { rows: SVec::new_in(alloc), outcomes: clean })), 0)));
+            let merged = merge_head_shards(arrived, 2, MergePlant::Rule, alloc, &once, g).expect("no false rule 21 conflict");
+            assert!(matches!(&merged[dirty_slot as usize].0, Ok(Err(HeadAbort::Incomplete(reason))) if *reason == why));
+            assert_eq!(once.look(parent), Some(frozen));
+            assert!(once.look_failed(parent).is_none() && once.look_failed(leaf).is_none());
+            assert!(once.look(sibling).is_none());
         }
     }
 

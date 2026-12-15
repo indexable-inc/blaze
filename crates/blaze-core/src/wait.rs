@@ -249,7 +249,7 @@ pub fn until<T>(
         // The deadline on `clock` said on the probe's clock, by the time left to it; none for
         // `Deadline::NEVER`, whose wait ends only when what it waits for is ready.
         let deadline_ns = deadline.filter(|it| *it != Deadline::NEVER).map(|it| {
-            let left = it.get().saturating_sub(clock.now());
+            let left = if it == Deadline::PASSED { Duration::ZERO } else { it.left(clock.now()) };
             now_ns.saturating_add(u64::try_from(left.as_nanos()).unwrap_or(u64::MAX))
         });
         crate::lock::graph::register(
@@ -275,7 +275,15 @@ pub(crate) fn unlisted<T>(
     deadline: Option<Deadline>,
     once: impl FnMut(Option<Duration>) -> std::io::Result<Once<T>>,
 ) -> Result<Waited<T>, WaitError> {
-    retry::drive(retry::Retry::new(what, deadline, clock.now()), &mut (clock, once))
+    // A poll still has to observe readiness or an error. Once the deadline has passed,
+    // the same reading proves expiry after that call too. Keep the proven retry loop
+    // intact and give it that reading only for polls, never for an early timeout.
+    let now = if deadline == Some(Deadline::PASSED) { Duration::ZERO } else { clock.now() };
+    let retry = retry::Retry::new(what, deadline, now);
+    if deadline.is_some_and(|it| it.passed(now)) {
+        return retry::drive(retry, &mut (&parking::Still(now), once));
+    }
+    retry::drive(retry, &mut (clock, once))
 }
 
 /// Sleeps while `word` holds `expected`, until a [`word_wake`] of it or `deadline` on `clock`
@@ -390,10 +398,30 @@ impl Parker {
         deadline: Option<Deadline>,
         clock: &impl Clock,
     ) -> Result<Waited<()>, WaitError> {
-        let plant = parking::ParkPlant::None;
-        // The thread's meter (D169): one park and its time on `clock`, the one this wait runs on.
+        self.park_on(what, deadline, clock, clock.now())
+    }
+
+    /// Parks for at most `within`, measured from the same instant as the park meter.
+    pub fn park_for(
+        &self,
+        what: &'static str,
+        within: Duration,
+        clock: &impl Clock,
+    ) -> Result<Waited<()>, WaitError> {
         let began = clock.now();
-        let parked = self.park_on(what, deadline, clock, plant);
+        self.park_on(what, Some(Deadline::after(began, within)), clock, began)
+    }
+
+    /// The metered park on the kernel this process chose.
+    fn park_on(
+        &self,
+        what: &'static str,
+        deadline: Option<Deadline>,
+        clock: &impl Clock,
+        began: Duration,
+    ) -> Result<Waited<()>, WaitError> {
+        // The thread's meter (D169): one park and its time on `clock`, the one this wait runs on.
+        let parked = self.park_kernel(what, deadline, clock);
         let ns = u64::try_from(clock.now().saturating_sub(began).as_nanos()).unwrap_or(u64::MAX);
         blaze_meter::add(blaze_meter::Count::Parks, 1);
         blaze_meter::add(blaze_meter::Count::ParkNs, ns);
@@ -401,13 +429,13 @@ impl Parker {
     }
 
     /// [`Parker::park`]'s wait, on the kernel this process chose.
-    fn park_on(
+    fn park_kernel(
         &self,
         what: &'static str,
         deadline: Option<Deadline>,
         clock: &impl Clock,
-        plant: parking::ParkPlant,
     ) -> Result<Waited<()>, WaitError> {
+        let plant = parking::ParkPlant::None;
         #[cfg(target_os = "linux")]
         if choice::chosen() == Waits::Direct {
             let kernel = direct::Direct(&direct::Kernel);

@@ -650,7 +650,7 @@ impl Head {
 ///   root, and failed call eagerly.
 /// - [`CheckMode::Lazy`]: [`Verified::check_header`] verified the header, all section bounds, and
 ///   the single `CrateRoot` in O(1); module scopes are verified on first access via
-///   [`ScopeView::read`] and recorded in the optional lock-free bitmap, and enum variants / failed
+///   [`ScopeView::read`] and recorded in the optional bitmap, and enum variants / failed
 ///   calls are verified on access.
 #[derive(Clone, Copy, Debug)]
 enum CheckMode<'m> {
@@ -658,11 +658,38 @@ enum CheckMode<'m> {
     Lazy(&'m [AtomicU64]),
 }
 
-/// Lock-free per-module verification bitmap for a lazy [`Verified`] names record.
-///
-/// Constructible only via [`Verified::new_module_cache`] (all bits zero) and tied to the immutable
-/// record bytes' lifetime `'m`; bits are set solely inside [`NamesRecord::scope`] after
-/// [`ScopeView::read`] succeeds and proves `view.module() == module`.
+/// One bit per row of an immutable record. Only cold misses take a lock. Striping the
+/// first reads keeps the bitmap small and free of destructors in bump storage.
+pub(crate) fn verify_module<T>(
+    words: &[AtomicU64],
+    index: usize,
+    check: impl FnOnce() -> Option<T>,
+    reopen: impl FnOnce() -> T,
+) -> Option<T> {
+    let Some(word) = words.get(index / 64) else { return check() };
+    let bit = 1u64 << (index % 64);
+    if word.load(Ordering::Acquire) & bit != 0 {
+        return Some(reopen());
+    }
+    #[cfg(feature = "parallel")]
+    let _guard = {
+        use crate::sync_shim::Lock;
+        static GATES: [Lock<()>; 128] = [const { Lock::new("scope module validation", ()) }; 128];
+        let slot = (core::ptr::from_ref(word).addr() / core::mem::size_of::<AtomicU64>()) ^ index;
+        GATES[slot % GATES.len()].lock()
+    };
+    #[cfg(feature = "parallel")]
+    if word.load(Ordering::Acquire) & bit != 0 {
+        return Some(reopen());
+    }
+    let view = check()?;
+    word.fetch_or(bit, Ordering::Release);
+    Some(view)
+}
+
+/// Per-module verification bitmap for a lazy names or exports record. Each record
+/// has a distinct header magic, so an exact immutable borrow also fixes the row layout
+/// and whether the stricter exports-only checks apply.
 #[derive(Debug)]
 pub struct VerifiedModules<'m, A: Allocator> {
     words: blaze_own::Vec<AtomicU64, A>,
@@ -670,6 +697,23 @@ pub struct VerifiedModules<'m, A: Allocator> {
     bytes_len: usize,
     key: CrateItemKey,
     _borrow: PhantomData<&'m [u8]>,
+}
+
+impl<'m, A: Allocator> VerifiedModules<'m, A> {
+    pub(crate) fn new(bytes: &'m [u8], key: CrateItemKey, modules: usize, alloc: A) -> Self {
+        let count = modules.div_ceil(64);
+        let mut words = blaze_own::Vec::with_capacity_in(count, alloc);
+        words.resize_with(count, || AtomicU64::new(0));
+        Self { words, bytes_addr: bytes.as_ptr().addr(), bytes_len: bytes.len(), key, _borrow: PhantomData }
+    }
+
+    /// # Safety
+    /// Keep these writable words private to the matching record. Only publish a
+    /// bit after validating that row's exact scope, module and exports policy.
+    pub(crate) unsafe fn for_record(&self, bytes: &[u8], key: CrateItemKey) -> Option<&[AtomicU64]> {
+        (self.bytes_addr == bytes.as_ptr().addr() && self.bytes_len == bytes.len() && self.key == key)
+            .then_some(self.words.as_slice())
+    }
 }
 
 /// A names record checked whole ([`Verified::check`]) or header-checked for on-demand verification
@@ -697,23 +741,15 @@ impl<'m> Verified<'m> {
         Ok(Verified { bytes, head, mode: CheckMode::Lazy(&[]) })
     }
 
-    /// Allocates a zeroed lock-free per-module verification bitmap for this proof (empty for a
+    /// Allocates a zeroed per-module verification bitmap for this proof (empty for a
     /// `Full` proof). Bind it with [`Verified::bind_cache`] so each lazily verified module runs
     /// [`ScopeView::read`] at most once across all workers.
     pub fn new_module_cache<A: Allocator>(self, alloc: A) -> VerifiedModules<'m, A> {
-        let count = match self.mode {
+        let modules = match self.mode {
             CheckMode::Full => 0,
-            CheckMode::Lazy(_) => self.head.modules.div_ceil(64),
+            CheckMode::Lazy(_) => self.head.modules,
         };
-        let mut words = blaze_own::Vec::with_capacity_in(count, alloc);
-        words.resize_with(count, || AtomicU64::new(0));
-        VerifiedModules {
-            words,
-            bytes_addr: self.bytes.as_ptr().addr(),
-            bytes_len: self.bytes.len(),
-            key: self.head.key,
-            _borrow: PhantomData,
-        }
+        VerifiedModules::new(self.bytes, self.head.key, modules, alloc)
     }
 
     /// Attaches `cache` (made by [`Verified::new_module_cache`] for this same record) to a lazy
@@ -723,17 +759,11 @@ impl<'m> Verified<'m> {
     where
         'm: 's,
     {
-        match self.mode {
-            CheckMode::Full => Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Full },
-            CheckMode::Lazy(_)
-                if cache.bytes_addr == self.bytes.as_ptr().addr()
-                    && cache.bytes_len == self.bytes.len()
-                    && cache.key == self.head.key =>
-            {
-                Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(cache.words.as_slice()) }
-            }
-            CheckMode::Lazy(prev) => Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(prev) },
-        }
+        let CheckMode::Lazy(_) = self.mode else { return self };
+        // SAFETY: only NamesRecord::scope writes these bits, after checking the row.
+        let words = unsafe { cache.for_record(self.bytes, self.head.key) };
+        let Some(words) = words else { return self };
+        Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(words) }
     }
 
     /// Allocates and attaches a zeroed per-module verification bitmap in `bump` when `self` is a
@@ -922,26 +952,15 @@ impl<'m> NamesRecord<'m> {
         }
         let start = self.head.blob_at.checked_add(rel)?;
         let part = bytes.get(start..start.checked_add(len)?)?;
-        if let CheckMode::Lazy(verified_modules) = self.mode {
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            let already = verified_modules.get(word_idx).is_some_and(|w| (w.load(Ordering::Acquire) & bit) != 0);
-            if !already {
-                let view = ScopeView::read(part).ok()?;
-                if view.module() != module {
-                    return None;
-                }
-                if let Some(w) = verified_modules.get(word_idx) {
-                    w.fetch_or(bit, Ordering::Release);
-                }
-                return Some(view);
-            }
+        // SAFETY: Full verified this exact immutable row. Lazy only invokes reopen
+        // after acquiring the bit published by a successful read of the same row.
+        let reopen = || unsafe { ScopeView::trusted(part) };
+        match self.mode {
+            CheckMode::Full => Some(reopen()),
+            CheckMode::Lazy(words) => verify_module(words, idx, || {
+                ScopeView::read(part).ok().filter(|view| view.module() == module)
+            }, reopen),
         }
-        // SAFETY: Either `Verified::check` ran `ScopeView::read` on these exact immutable `'m`
-        // bytes, or `CheckMode::Lazy` ran `ScopeView::read(part)` (and checked
-        // `view.module() == module`) before setting `verified_modules[idx]` with Release ordering,
-        // paired with the Acquire load above.
-        Some(unsafe { ScopeView::trusted(part) })
     }
 
     /// The module's chain up to the root, itself first: a slice of the bytes.
@@ -1325,6 +1344,34 @@ mod sizing_tests {
     use crate::graph::Sysroot;
     use crate::resolve::{CrateInput, SourceTexts, aligned};
     use crate::task::Serial;
+
+    #[test]
+    fn module_proofs_are_single_flight_and_local_to_the_record_and_row() {
+        let words = [AtomicU64::new(0), AtomicU64::new(0)];
+        assert_eq!(verify_module(&words, 0, || Some(1), || 2), Some(1));
+        assert_eq!(verify_module(&words, 0, || Some(1), || 2), Some(2));
+        assert_eq!(verify_module(&[], 0, || Some(1), || 2), Some(1));
+        let checks = AtomicU64::new(0);
+        let read = || {
+            let check = || {
+                checks.fetch_add(1, Ordering::Relaxed);
+                Some(())
+            };
+            assert_eq!(verify_module(&words, 63, check, || ()), Some(()));
+        };
+        #[cfg(feature = "parallel")]
+        std::thread::scope(|workers| {
+            for _ in 0..8 {
+                workers.spawn(&read);
+            }
+        });
+        read();
+        read();
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert!(verify_module(&words, 64, || None, || ()).is_none());
+        assert!(verify_module(&words, 64, || None, || ()).is_none());
+        assert!(verify_module(&[AtomicU64::new(0)], 63, || None, || ()).is_none());
+    }
 
     struct OneFile<'a>(&'a str, &'a str);
     impl<'a> SourceTexts<'a> for OneFile<'a> {

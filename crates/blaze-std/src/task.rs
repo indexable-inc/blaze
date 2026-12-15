@@ -578,7 +578,7 @@ fn outlast(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: Deadl
 
 fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: Deadline, mut ready: impl FnMut() -> bool) {
     let io = cx.io();
-    let waited = pool.wait(cx.here(), tally, "bstd.task.join", &mut ready, || until.passed(io.now()));
+    let waited = pool.wait(cx.here(), tally, "bstd.task.join", &mut ready, || until.left(io.now()));
     match waited {
         Ok(true) => return,
         Ok(false) => {}
@@ -587,7 +587,7 @@ fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: D
     tally.cancel();
     let clock = *pool.clock();
     let grace = Deadline::after(clock.now(), io.limits().abandon_wait);
-    match pool.wait(cx.here(), tally, "bstd.task.join.abandon", &mut ready, || grace.passed(clock.now())) {
+    match pool.wait(cx.here(), tally, "bstd.task.join.abandon", &mut ready, || grace.left(clock.now())) {
         Ok(true) => {}
         Ok(false) | Err(_) => crate::rt::hang(cx.name(), task),
     }
@@ -710,7 +710,9 @@ impl<T> Drop for Pending<T> {
         let deadline = self.deadline;
         let tally = self.queued.tally();
         let ready = || self.queued.done();
-        match self.pool.wait(self.here, tally, "bstd.task.drop", ready, || deadline.passed(world.now()) || until.passed(clock.now())) {
+        // These clocks have different origins. Compare only the durations left on each.
+        let remaining = || deadline.left(world.now()).min(until.left(clock.now()));
+        match self.pool.wait(self.here, tally, "bstd.task.drop", ready, remaining) {
             // A joined handle's result was taken already; an unjoined one's is dropped now.
             Ok(true) => self.queued.drop_out(),
             Ok(false) | Err(_) => crate::rt::hang(self.scope, self.queued.name()),

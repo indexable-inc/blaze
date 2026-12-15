@@ -16,19 +16,20 @@ use super::*;
 const BODIES: usize = 300;
 const EVERY: usize = 3;
 
-/// On a 64-bit host the row is 96 bytes. The labels f0 through f299 total 1090 bytes.
+/// On a 64-bit host the row is 128 bytes. Keeping the stable file Name across found-file
+/// reconciliation replaces a 4-byte index with a 33-byte name (96 to 128 after alignment).
+/// The labels f0 through f299 total 1090 bytes.
 /// Every third body has a 40-byte finding and a 49-byte message (E0308, separator,
 /// "found `u8`, expected `u16`", then " (E0308 Mismatch)": the finding's kind by its code,
 /// rule 19, blaze-ladder front2/check.rs). There are no notes. D191 (every holder checks):
 /// the library and its test build both hold each body, so the stage holds 600 rows, each
 /// label and finding twice, and the mean is unchanged by it:
-/// 96 + 2 * (1090 + 100 * (40 + 49)) / 600 = 129 bytes per body (integer part).
-/// Before the code's words were added (a 32-byte message) the mean was 123.
+/// 128 + 2 * (1090 + 100 * (40 + 49)) / 600 = 161 bytes per body (integer part).
 ///
 /// PINNED (first run, 2026-11-18, the cut of BD1 on c1ebcac4a3): the stage holds 843 bytes a
 /// body here, not the 512 this lane wrote without a run (it took `Ran` for under 200 bytes).
 /// That measurement was about 13 times `HELD_FLOOR` and the bound was raised to 900.
-const HELD_MOST: u64 = 129;
+const HELD_MOST: u64 = 161;
 
 /// A lib of [`BODIES`] fns, every [`EVERY`]th one returning a `u8` as a `u16`.
 fn many_bodies(io: &Io) {

@@ -173,6 +173,14 @@ pub struct Entered<'c, 'g> {
     want: Option<(Want, u64)>,
 }
 
+impl Entered<'_, '_> {
+    /// A counted entry just switched parts. Only an over-depth want needs its own
+    /// reading, since it leaves the enclosing part's accounting boundary intact.
+    fn boundary_ns(&self) -> u64 {
+        if self.counted { self.cost.at.get().0 } else { self.cost.gauge.now_ns() }
+    }
+}
+
 impl Drop for Entered<'_, '_> {
     fn drop(&mut self) {
         if self.counted {
@@ -180,7 +188,7 @@ impl Drop for Entered<'_, '_> {
             self.cost.depth.set(self.cost.depth.get() - 1);
         }
         if let Some((want, start)) = self.want {
-            let took = self.cost.gauge.now_ns().saturating_sub(start);
+            let took = self.boundary_ns().saturating_sub(start);
             let mut slowest = self.cost.slowest.get();
             if let Some(at) = slowest.iter().position(|s| s.is_none_or(|(ns, _)| ns < took)) {
                 slowest.copy_within(at..SLOWEST - 1, at + 1);
@@ -199,7 +207,7 @@ impl<'g> Cost<'g> {
     /// [`Part::Heads`] entered for `want`: its inclusive time is kept among the slowest.
     pub fn enter_want<'c>(cost: Option<&'c Cost<'g>>, want: Want) -> Option<Entered<'c, 'g>> {
         let mut entered = Cost::enter(cost, Part::Heads)?;
-        entered.want = Some((want, entered.cost.gauge.now_ns()));
+        entered.want = Some((want, entered.boundary_ns()));
         Some(entered)
     }
 
@@ -293,5 +301,54 @@ impl<'g> Cost<'g> {
             spent.bytes[top] += now.1.saturating_sub(b);
             self.spent.set(spent);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Ticks(Cell<u64>);
+
+    impl Gauge for Ticks {
+        fn now_ns(&self) -> u64 {
+            let tick = self.0.get();
+            self.0.set(tick + 1);
+            tick
+        }
+
+        fn bytes(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn want_reuses_part_boundaries_even_across_nested_work() {
+        let ticks = Ticks(Cell::new(0));
+        let cost = Cost::new(&ticks);
+        let want = Want::Head(blaze_id::ItemKey(blaze_id::ContentId([1; 32])));
+        assert!(Cost::enter_want(None, want).is_none());
+        assert_eq!(Cost::step_start(None), 0);
+        {
+            let _head = Cost::enter_want(Some(&cost), want);
+            let _nested = Cost::enter(Some(&cost), Part::Impls);
+        }
+        assert_eq!(ticks.0.get(), 4);
+        assert_eq!(cost.spent().ns[Part::Heads as usize], 2);
+        assert_eq!(cost.spent().ns[Part::Impls as usize], 1);
+        assert_eq!(cost.take_slowest()[0], Some((3, want)));
+    }
+
+    #[test]
+    fn over_depth_want_times_itself_without_switching_parts() {
+        let ticks = Ticks(Cell::new(0));
+        let cost = Cost::new(&ticks);
+        let want = Want::Head(blaze_id::ItemKey(blaze_id::ContentId([2; 32])));
+        let parts: [_; MOST_DEPTH] = core::array::from_fn(|_| Cost::enter(Some(&cost), Part::Lower));
+        drop(Cost::enter_want(Some(&cost), want));
+        assert_eq!(cost.take_slowest()[0], Some((1, want)));
+        drop(parts);
+        assert_eq!(cost.spent().too_deep, 1);
+        assert_eq!(cost.spent().ns[Part::Lower as usize], 2 * MOST_DEPTH as u64 + 1);
     }
 }

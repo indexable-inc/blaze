@@ -5547,7 +5547,7 @@ impl<'n> Store<'n> {
         noted: &mut dyn FnMut(Want),
         seed: &mut dyn FnMut(&mut Store<'n>, &mut Keys, Want) -> Result<Seeded, SeedFailed>,
     ) -> Result<(), HeadError> {
-        let want = stack.first().map_or(Want::Head(LibKey(blaze_id::ContentId([0; 32]))), |f| f.want);
+        let Some(want) = stack.first().map(|frame| frame.want) else { return Ok(()) };
         let _cost = super::tables::cost::Cost::enter_want(self.cost, want);
         // The want made by the step before: asked again at once, it was made and its lookup
         // still fails (no progress), which is named, never looped until `MOST_STEPS`.
@@ -5555,17 +5555,20 @@ impl<'n> Store<'n> {
         let work = self.work_alloc();
         let mut pending = guard(blaze_hash::cap::Set::new(), work);
         for _ in 0..MOST_STEPS {
-            let stepped = super::tables::cost::Cost::step_start(self.cost);
             self.more_needs.clear();
-            let (top, step) = {
-                let Some(frame) = stack.last_mut() else { return Ok(()) };
-                let top = frame.want;
-                (top, self.step(names, keys, top, frame.supers_only, &mut frame.lowered)?)
-            };
-            super::tables::cost::Cost::step_end(self.cost, stepped, matches!(step, Step::Need(_)));
+            let Some(frame) = stack.last_mut() else { return Ok(()) };
+            let top = frame.want;
+            let stepped = super::tables::cost::Cost::step_start(self.cost);
+            let step = self.step(names, keys, top, frame.supers_only, &mut frame.lowered);
+            super::tables::cost::Cost::step_end(self.cost, stepped, matches!(&step, Ok(Step::Need(_))));
+            let step = step?;
             let (need, need_supers) = match step {
                 Step::Done => {
                     just_made = stack.pop().map(|f| (f.want, f.supers_only));
+                    // Completing the last allowed step is still a success.
+                    if stack.is_empty() {
+                        return Ok(());
+                    }
                     continue;
                 }
                 Step::Need(k) => self.need_step(k),

@@ -397,6 +397,70 @@ impl Stamps for FromMeta {
 /// A file's content id: re-exported from `blaze_zir::FILE_ITEMS_DOMAIN` (one digest of a file in
 /// the tree, single canonical home per Rule 30).
 pub const FILE_DOMAIN: &str = blaze_zir::FILE_ITEMS_DOMAIN;
+
+/// One copy of a verified spelling, shared by the sweep and the request's outline.
+#[derive(Clone)]
+pub(crate) struct SourceSnapshot {
+    pub(crate) digest: ContentId,
+    pub(crate) text: blaze_own::ThinStr<std::alloc::Global>,
+}
+
+impl SourceSnapshot {
+    fn new(digest: ContentId, text: &str) -> Self {
+        Self { digest, text: blaze_own::ThinStr::from_str_in(text, std::alloc::Global) }
+    }
+
+    pub(crate) fn verified(path: &str, digest: ContentId, text: &str) -> Self {
+        cached_source(path.as_bytes(), |id| id == digest).unwrap_or_else(|| Self::new(digest, text))
+    }
+}
+
+// Region outlines consume the sweep's digest but do not retain the spelling. Bridge the
+// interval to the first reader with a bounded cache. A path selects candidates only. Even
+// concurrent checkouts at the same path must match the exact edition-bound source digest.
+struct SourceBucket {
+    bytes: usize,
+    entries: Vec<(ContentId, SourceSnapshot), std::alloc::Global>,
+}
+
+const BUCKET_BYTES: usize = 1 << 20;
+const BUCKET_ENTRIES: usize = 256;
+static SOURCES: [blaze_core::lock::Lock<SourceBucket>; 256] = [const {
+    blaze_core::lock::Lock::new("sweep source snapshots", SourceBucket {
+        bytes: 0, entries: Vec::new_in(std::alloc::Global),
+    })
+}; 256];
+
+fn remember_source(path: &str, digest: ContentId, data: &[u8]) {
+    if !edition::is_source_path(path) || data.len() > BUCKET_BYTES {
+        return;
+    }
+    let Ok(text) = core::str::from_utf8(data) else { return };
+    let id = blaze_drive::Name::file(path.as_bytes()).subject;
+    let mut bucket = SOURCES[usize::from(id.0[0])].lock();
+    if bucket.entries.iter().any(|(key, source)| *key == id && source.digest == digest) {
+        return;
+    }
+    while bucket.bytes + text.len() > BUCKET_BYTES || bucket.entries.len() >= BUCKET_ENTRIES {
+        let (_, evicted) = bucket.entries.remove_shift(0);
+        bucket.bytes -= evicted.text.as_str().len();
+    }
+    bucket.bytes += text.len();
+    bucket.entries.push((id, SourceSnapshot::new(digest, text)));
+}
+
+fn cached_source(path: &[u8], matches: impl Fn(ContentId) -> bool) -> Option<SourceSnapshot> {
+    let id = blaze_drive::Name::file(path).subject;
+    let bucket = SOURCES[usize::from(id.0[0])].lock();
+    bucket.entries.iter().rev().find_map(|(key, source)| {
+        (*key == id && matches(source.digest)).then(|| source.clone())
+    })
+}
+
+pub(crate) fn outlined_source(one: &crate::engine_tasks::Outlined<'_>) -> Option<SourceSnapshot> {
+    cached_source(&one.path, |digest| crate::engine_tasks::edition_source(digest, one.edition) == one.source)
+}
+
 const LISTING_DOMAIN: &str = "blaze-cli listing 1";
 pub(crate) const BOTH_DOMAIN: &str = "blaze-cli module at both 1";
 const UNITS_SOURCE_DOMAIN: &str = "blaze-cli units source 2";
@@ -842,7 +906,11 @@ fn look_at(
     }
     bytes.truncate(0);
     match read_checkout_file(cx, root, path, bytes) {
-        Ok(_) => Ok(Some((stamp, ContentId::of(FILE_DOMAIN, bytes.as_slice())))),
+        Ok(_) => {
+            let digest = ContentId::of(FILE_DOMAIN, bytes.as_slice());
+            remember_source(path, digest, bytes.as_slice());
+            Ok(Some((stamp, digest)))
+        }
         // A symbolic link to a directory: no file.
         Err(Unread::Fs(error)) if error.kind == FsKind::IsADirectory || error.kind == FsKind::NotFound => Ok(None),
         Err(error) => Err(error),

@@ -70,6 +70,25 @@ pub trait ImplRecords {
     /// The crate's bucket of content id `bucket`, as its directory names it.
     fn bucket(&self, krate: CrateItemKey, bucket: ContentId) -> Result<&[u8], Self::Error>;
 
+    /// Typed reads let an immutable owner retain each validation across candidate walks.
+    fn filter_view(&self, krate: CrateItemKey) -> Result<NoImplsOfView<'_>, ImplLookupError<Self::Error>> {
+        let record = RecordKind::NoImplsOf;
+        let bytes = self.no_impls_of(krate).map_err(|error| ImplLookupError::Records { krate, record, error })?;
+        NoImplsOfView::read(bytes).map_err(|error| ImplLookupError::Format { krate, record, error })
+    }
+
+    fn directory_view(&self, krate: CrateItemKey) -> Result<DirectoryView<'_>, ImplLookupError<Self::Error>> {
+        let record = RecordKind::Directory;
+        let bytes = self.directory(krate).map_err(|error| ImplLookupError::Records { krate, record, error })?;
+        DirectoryView::read(bytes).map_err(|error| ImplLookupError::Format { krate, record, error })
+    }
+
+    fn bucket_view(&self, krate: CrateItemKey, id: ContentId) -> Result<BucketView<'_>, ImplLookupError<Self::Error>> {
+        let record = RecordKind::Bucket;
+        let bytes = self.bucket(krate, id).map_err(|error| ImplLookupError::Records { krate, record, error })?;
+        BucketView::read(bytes).map_err(|error| ImplLookupError::Format { krate, record, error })
+    }
+
     /// The hash of `key` used by the writer. A reader serving many lookups can retain it
     /// across questions, including questions that visit different crates.
     fn bucket_hash(&self, key: BucketKey) -> BucketHash {
@@ -495,16 +514,7 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 continue;
             }
             let Some((holder, krate, names_shape)) = self.next_holder() else { return Ok(None) };
-            let bytes = cx.no_impls_of(krate).map_err(|error| ImplLookupError::Records {
-                krate,
-                record: RecordKind::NoImplsOf,
-                error,
-            })?;
-            let filter = NoImplsOfView::read(bytes).map_err(|error| ImplLookupError::Format {
-                krate,
-                record: RecordKind::NoImplsOf,
-                error,
-            })?;
+            let filter = cx.filter_view(krate)?;
             if filter.krate() != krate {
                 return Err(ImplLookupError::WrongCrate {
                     krate,
@@ -544,16 +554,7 @@ fn open_want<'c, C: ImplRecords>(
     let directory = match current.directory {
         Some(directory) => directory,
         None => {
-            let bytes = cx.directory(krate).map_err(|error| ImplLookupError::Records {
-                krate,
-                record: RecordKind::Directory,
-                error,
-            })?;
-            let directory = DirectoryView::read(bytes).map_err(|error| ImplLookupError::Format {
-                krate,
-                record: RecordKind::Directory,
-                error,
-            })?;
+            let directory = cx.directory_view(krate)?;
             if directory.krate() != krate {
                 return Err(ImplLookupError::WrongCrate {
                     krate,
@@ -568,17 +569,11 @@ fn open_want<'c, C: ImplRecords>(
     let hit = directory.lookup(hash);
     note(current.holder, slot, ImplRead::Directory { krate, bucket: hash, found: hit.map(|hit| hit.bucket) });
     let Some(hit) = hit else { return Ok(None) };
-    let bytes = cx.bucket(krate, hit.bucket).map_err(|error| ImplLookupError::Records {
-        krate,
-        record: RecordKind::Bucket,
-        error,
-    })?;
-    note(current.holder, slot, ImplRead::Bucket { krate, bucket: hit.bucket });
-    let bucket = BucketView::read(bytes).map_err(|error| ImplLookupError::Format {
-        krate,
-        record: RecordKind::Bucket,
-        error,
-    })?;
+    let opened = cx.bucket_view(krate, hit.bucket);
+    if !matches!(&opened, Err(ImplLookupError::Records { .. })) {
+        note(current.holder, slot, ImplRead::Bucket { krate, bucket: hit.bucket });
+    }
+    let bucket = opened?;
     if bucket.key() != want.key {
         return Err(ImplLookupError::WrongBucket {
             krate,

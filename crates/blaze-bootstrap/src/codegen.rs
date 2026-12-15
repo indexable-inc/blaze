@@ -15,7 +15,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_lir::body::{Bodies, BodyId};
 use blaze_lir::func::{FnAttrs, RefId, RefKind};
-use blaze_lir::inline::{TRIVIAL, inline_trivial};
+use blaze_lir::inline::{GuidedInlined, ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided};
 use blaze_lir::{Verified, View, verify_in};
 use blaze_own::{AVec, Alloc, Heap, HeapArena};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView, declare, encode, read};
@@ -168,10 +168,17 @@ struct BootstrapDeclares<'p, 'a> {
     items: Map<Symbol, Definition, FixedState, Alloc<'p>>,
 }
 
+impl BootstrapDeclares<'_, '_> {
+    fn function(&self, body: BodyId) -> Option<WorldFnId> {
+        let &Definition::Function(id) = self.items.get(&Symbol(body.0))? else { return None };
+        Some(id)
+    }
+}
+
 /// Resolve direct calls against the original bodies, independent of emission order.
 impl Bodies for BootstrapDeclares<'_, '_> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-        let Some(&Definition::Function(id)) = self.items.get(&Symbol(from.0)) else { return None };
+        let id = self.function(from)?;
         let caller = &self.program.functions[id.0 as usize];
         let rec = caller.func.view().reference(reference);
         if rec.kind != RefKind::Func as u32 {
@@ -179,7 +186,8 @@ impl Bodies for BootstrapDeclares<'_, '_> {
         }
         let deps = self.view.fn_emit_view(id)?.air_deps;
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
-        // Trap source indices belong to the emitting function's own table.
+        // Stage B can leave unreachable blocks even with UB checks off. Only
+        // actual TrapSource rows have layout ordinals that cannot be spliced.
         let callee = &self.program.functions[to.0 as usize];
         let body = callee.func.view();
         if emission_tier(self.view.air_body(to)?.stage_flags, body.head.attrs) == Tier::Fast {
@@ -197,31 +205,60 @@ enum References<'p, 'a> {
 
 struct BootstrapNames<'p, 'a> {
     refs: References<'p, 'a>,
+    imports: &'p [ImportedRef],
     runtime: &'p BootstrapDeclares<'p, 'a>,
 }
 
 impl Names for BootstrapNames<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         let program = self.runtime.program;
-        match (self.refs, of) {
-            (_, Outside::TlsDesc) => Some(Named::Symbol(self.runtime.descriptor)),
-            (_, Outside::TlsGetter) => Some(Named::Symbol(self.runtime.getter)),
-            (References::Tls(imports), Outside::Func(place)) => Some(Named::C(*imports.get(place as usize)?)),
-            (References::Tls(_), _) => None,
-            (References::Body(body, deps), Outside::Func(place)) => {
+        // Guided inlining allocates fresh places per kind. A residual call
+        // (including a foreign panic routine), static, vtable or TLS access
+        // still belongs to the original callee's directory.
+        let (kind, place) = match of {
+            Outside::Func(p) => (RefKind::Func, p),
+            Outside::Static(p) => (RefKind::Static, p),
+            Outside::Vtable(p) => (RefKind::Vtable, p),
+            Outside::Tls(p) => (RefKind::Tls, p),
+            Outside::TlsDesc => return Some(Named::Symbol(self.runtime.descriptor)),
+            Outside::TlsGetter => return Some(Named::Symbol(self.runtime.getter)),
+        };
+        let (refs, place) = match self.imports.binary_search_by_key(
+            &(kind as u32, place), |r| (r.rec.kind, r.rec.place),
+        ) {
+            Ok(i) => {
+                let import = &self.imports[i];
+                let id = self.runtime.function(import.source_body)?;
+                let body = &program.functions[id.0 as usize];
+                if import.source_ref == ImportedRef::DIRECT_BODY_REF {
+                    return (kind == RefKind::Func).then_some(Named::Symbol(body.symbol));
+                }
+                let source = body.func.view().refs.get(import.source_ref.index())?;
+                if source.kind != import.rec.kind {
+                    return None;
+                }
+                let deps = self.runtime.view.fn_emit_view(id)?.air_deps;
+                (References::Body(body, deps), source.place)
+            }
+            Err(_) => (self.refs, place),
+        };
+        match (refs, kind) {
+            (References::Tls(imports), RefKind::Func) => Some(Named::C(*imports.get(place as usize)?)),
+            (References::Tls(_), _) | (_, RefKind::Data) => None,
+            (References::Body(body, deps), RefKind::Func) => {
                 match resolve_place(body.foreign, deps, place)? {
                     Binding::Foreign(name) => Some(Named::C(name)),
                     Binding::Local(id) => Some(Named::Symbol(program.functions[id.0 as usize].symbol)),
                 }
             }
-            (References::Body(body, _), Outside::Static(place)) => {
+            (References::Body(body, _), RefKind::Static) => {
                 program.static_symbols.get(body.statics.get(place as usize)?).copied()
             }
-            (References::Body(body, _), Outside::Vtable(place)) => {
+            (References::Body(body, _), RefKind::Vtable) => {
                 let table = body.vtables.get(place as usize)?;
                 Some(Named::Symbol(*program.vtable_symbols.get(table)?))
             }
-            (References::Body(body, _), Outside::Tls(place)) => {
+            (References::Body(body, _), RefKind::Tls) => {
                 let key = body.thread_locals.get(place as usize)?;
                 let Some(&Named::Symbol(symbol)) = program.static_symbols.get(key) else { return None };
                 Some(Named::Symbol(symbol))
@@ -313,7 +350,7 @@ fn tls_record<'a>(
     target: TargetSpec,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, BootstrapError<'a>> {
-    let names = BootstrapNames { refs: References::Tls(imports), runtime };
+    let names = BootstrapNames { refs: References::Tls(imports), imports: &[], runtime };
     let sealed = emit_record(func, &names, Tier::Optimized, &[], display_name, target, alloc, alloc)?;
     let mut bytes = AVec::new_in(alloc);
     encode(&sealed, &mut bytes);
@@ -351,6 +388,129 @@ impl EmitWorker<'_, '_> {
     }
 }
 
+/// Keep residual references so wrappers can inline even if a nested
+/// precondition call survives until MidOpt folds the guard.
+fn inline_mid<'s>(
+    compiled: &CompiledFn<'_>,
+    runtime: &BootstrapDeclares<'_, '_>,
+    scratch: Alloc<'s>,
+) -> Result<GuidedInlined<Alloc<'s>>, InlineError> {
+    inline_guided(
+        compiled.func.view(), BodyId(compiled.symbol.0), runtime, &NoWeights,
+        InlinePolicy::default(), scratch,
+    )
+}
+
+// GuidedInlined promises caller_ref order. Only reorder the detached directory
+// at the emission boundary, where names are keyed by kind and place.
+fn emission_imports(imports: &mut [ImportedRef]) -> &[ImportedRef] {
+    imports.sort_unstable_by_key(|r| (r.rec.kind, r.rec.place));
+    imports
+}
+
+#[cfg(test)]
+#[test]
+fn midopt_inlines_ub_guard_through_wrapper_over_trivial_limit() {
+    check_midopt_wrapper(false);
+}
+
+#[cfg(test)]
+#[test]
+fn midopt_inlines_open_wrapper_preserving_foreign_place() {
+    check_midopt_wrapper(true);
+}
+
+#[cfg(test)]
+fn check_midopt_wrapper(open: bool) {
+    use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+    use blaze_lir::builder::{Param, Variadic};
+    use blaze_lir::func::{Conv, Inline};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
+
+    let arena = HeapArena::new();
+    let alloc = arena.alloc();
+    let mut world = CompiledWorldBuilder::new_in(alloc);
+    world.push_outline(OutlineRow {
+        item_key: 1, parent_item: u32::MAX, ..OutlineRow::default()
+    }).unwrap();
+    let mut functions = AVec::new_in(alloc);
+    let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+    // Caller -> wrapper -> check_language_ub. In the open case a foreign
+    // routine occupies place zero, which in the caller names the wrapper.
+    for (i, display_name) in ["caller", "from_raw_parts", "check_language_ub"].into_iter().enumerate() {
+        let id = WorldFnId(i as u32);
+        let symbol = Symbol([i as u8; 32]);
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        if i == 2 {
+            b.set_attrs(FnAttrs::default().with_inline(Inline::Always));
+        }
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let value = if i == 2 {
+            b.iconst(Ty::I8, 0)
+        } else {
+            let local = b.reference(RefKind::Func, u32::from(open && i == 1));
+            let mut result = b.call(Flags::NONE, local, sig, &[]);
+            if i == 1 && open {
+                let foreign = b.reference(RefKind::Func, 0);
+                let arg = b.call(Flags::NONE, foreign, sig, &[]);
+                result = b.binary(Op::Add, Flags::NONE, result, arg);
+            } else if i == 1 {
+                let arg = b.iconst(Ty::I8, 1);
+                for _ in 0..16 {
+                    result = b.binary(Op::Add, Flags::NONE, result, arg);
+                }
+            }
+            result
+        };
+        b.ret(&[value]);
+        functions.push(CompiledFn {
+            symbol, display_name, export_c_name: None, func: b.finish_verified().unwrap(),
+            traps: &[], statics: &[], thread_locals: &[], vtables: &[],
+            foreign: if i == 1 && open { &[(0, "external")] } else { &[] },
+        });
+        assert!(items.insert(symbol, Definition::Function(id)).is_none());
+        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        let dep = [WorldFnId(id.0 + 1)];
+        let air = AirRow { fn_id: id.0, ..AirRow::default() };
+        world.push_air(air, &[], if i == 2 { &[] } else { &dep }).unwrap();
+    }
+    let view = world.view().unwrap();
+    let program = EmitData {
+        entry_symbol: functions[0].symbol, entry_kind: EntryKind::RustMain, functions,
+        statics: AVec::new_in(alloc), files: AVec::new_in(alloc),
+        static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+    };
+    let runtime = BootstrapDeclares {
+        view: &view, program: &program, files: AVec::new_in(alloc), items,
+        descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
+    };
+    let caller = &program.functions[0];
+    let row = view.fn_emit_view(WorldFnId(0)).unwrap();
+    assert_eq!(emission_tier(row.air.stage_flags, caller.func.view().head.attrs), Tier::Optimized);
+    let result = inline_mid(caller, &runtime, alloc).unwrap();
+    assert_eq!(result.read.as_slice(), &[BodyId([1; 32]), BodyId([2; 32])]);
+    let body = verify_in(result.func.view(), alloc).unwrap().view();
+    assert_eq!((0..body.len()).filter(|&i| body.op(i) == Op::Call).count(), usize::from(open));
+    assert_eq!(result.imported_refs.len(), usize::from(open));
+    if !open {
+        return;
+    }
+    let mut imports = result.imported_refs;
+    let mut direct = imports[0];
+    direct.source_ref = ImportedRef::DIRECT_BODY_REF;
+    let names = BootstrapNames {
+        refs: References::Body(caller, row.air_deps), imports: emission_imports(&mut imports), runtime: &runtime,
+    };
+    assert_eq!(names.name(Outside::Func(0)), Some(Named::Symbol(program.functions[1].symbol)));
+    assert_eq!(names.name(Outside::Func(1)), Some(Named::C("external")));
+    let direct_names = BootstrapNames { imports: &[direct], ..names };
+    assert_eq!(direct_names.name(Outside::Func(1)), Some(Named::Symbol(program.functions[1].symbol)));
+}
+
 fn emit_one<'a>(
     runtime: &BootstrapDeclares<'_, '_>,
     i: usize,
@@ -365,23 +525,27 @@ fn emit_one<'a>(
     let row = view.fn_emit_view(WorldFnId(i as u32)).ok_or_else(|| BootstrapError::Emit(fmt_msg(
         format_args!("missing compiled function {i} for `{display_name}`"), alloc,
     )))?;
-    let names = BootstrapNames {
+    let mut names = BootstrapNames {
         refs: References::Body(compiled, row.air_deps),
+        imports: &[],
         runtime,
     };
     // Only inlining needs the other bodies. MidOpt handles scalar replacement,
     // constant folding and dead code elimination during emission.
     let original = compiled.func.verified();
     let inlined;
+    let mut imports;
     let tier = emission_tier(row.air.stage_flags, original.view().head.attrs);
     let verified = if tier == Tier::Optimized && !row.air_deps.is_empty() {
-        inlined = inline_trivial(original.view(), BodyId(compiled.symbol.0), runtime, TRIVIAL, scratch)
+        inlined = inline_mid(compiled, runtime, scratch)
             .map_err(|err| BootstrapError::Emit(fmt_msg(
                 format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,
             )))?;
         if inlined.read.is_empty() {
             original
         } else {
+            imports = inlined.imported_refs;
+            names.imports = emission_imports(&mut imports);
             verify_in(inlined.func.view(), scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
                 format_args!("invalid inlined LIR for `{display_name}`: {err}"), alloc,
             )))?

@@ -16,7 +16,7 @@
 use super::engine_check_tests::{engine_opts, opts};
 use super::*;
 
-use crate::engine_heads_once::{Entry, FailedEntry, HeadsOnce, OnceCounts, OnceError, OncePlant, Put, Sources};
+use crate::engine_heads_once::{Conflict, Entry, FailedEntry, HeadsOnce, OnceCounts, OnceError, OncePlant, Put, Sources};
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::tables::head::{Known, KnownHeads, NotTheirs};
 
@@ -137,7 +137,8 @@ fn two_failures_of_one_cell_leave_one_entry() {
     assert_eq!(table.put_failed(failed("other words", None)), Err(OnceError::UnequalFailure { cell: cell() }));
     assert_eq!(table.put_failed(failed("its own reason", Some(need()))), Err(OnceError::UnequalFailure { cell: cell() }));
     let frozen = Entry { want: cell(), member: true, bytes: b"bytes", out: blaze_ids::ContentId::of("blaze-cli heads failed once", b"bytes"), reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[], record: None };
-    assert_eq!(table.put(frozen), Err(OnceError::FrozenAndFailed { cell: cell() }));
+    let cause = failed("its own reason", None).cause;
+    assert_eq!(table.put(frozen), Err(OnceError::FrozenAndFailed { cell: cell(), direction: Conflict::Put, cause, needs: None }));
     let counts = table.counts();
     assert_eq!((counts.failed_cells, counts.failed, counts.failed_twice, counts.cells), (1, 4, 1, 0), "{counts:?}");
     assert_eq!(table.look_failed(cell()).map(|e| e.cause.words), Some("its own reason"));
@@ -145,5 +146,5 @@ fn two_failures_of_one_cell_leave_one_entry() {
     // And the other way: a frozen cell is never put failed.
     let other: HeadsOnce = HeadsOnce::new(heap(), OncePlant::Rule, Sources::Job);
     assert_eq!(other.put(frozen), Ok(Put::Kept));
-    assert_eq!(other.put_failed(failed("its own reason", None)), Err(OnceError::FrozenAndFailed { cell: cell() }));
+    assert_eq!(other.put_failed(failed("its own reason", None)), Err(OnceError::FrozenAndFailed { cell: cell(), direction: Conflict::PutFailed, cause, needs: None }));
 }

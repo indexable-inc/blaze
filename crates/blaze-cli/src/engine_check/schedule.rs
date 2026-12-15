@@ -94,7 +94,7 @@ impl Tasks {
         if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name)
             && let Ok(record) = &outlined[at].made
         {
-            let view = blaze_surface::FileItemsView::read(record.payload_bytes()?)
+            let view = record.file_items()?
                 .map_err(|_| CliError::Text { what: "invalid scheduled item's outline (engine_check/schedule.rs)" })?;
             let mut total = 0u64;
             for entry in view.items() {

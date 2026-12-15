@@ -1178,7 +1178,7 @@ impl Pool {
         Ok(())
     }
 
-    /// Waits on the scope's thread, `here`, until `ready`, or `passed` says its deadline is
+    /// Waits on the scope's thread, `here`, until `ready`, or `remaining` says its deadline is
     /// gone (`false`). A worker runs its own queued tasks meanwhile (they are its descendants
     /// or its siblings, each correct to run inline); any thread then spins and parks on the
     /// scope's `Parker`, which every task of it unparks when it ends.
@@ -1188,14 +1188,19 @@ impl Pool {
         tally: &Tally,
         what: &'static str,
         mut ready: impl FnMut() -> bool,
-        mut passed: impl FnMut() -> bool,
+        mut remaining: impl FnMut() -> Duration,
     ) -> Result<bool, WaitError> {
         let mut spins = 0;
         loop {
             if ready() {
                 return Ok(true);
             }
-            if passed() {
+            // Anchor a possible park before measuring the budget. Looking for queued
+            // work can take a lock, and that time also counts toward the deadline.
+            let clock = &self.0.clock;
+            let park_start = (spins == SPIN_ROUNDS).then(|| clock.now());
+            let left = remaining();
+            if left.is_zero() {
                 return Ok(false);
             }
             if let Here::Worker(at) = here
@@ -1204,13 +1209,13 @@ impl Pool {
                 self.run_job(at, job);
                 continue;
             }
-            if spins < SPIN_ROUNDS {
+            let Some(start) = park_start else {
                 spins += 1;
                 hint::spin_loop();
                 continue;
-            }
-            let clock = &self.0.clock;
-            match tally.owner.0.park(what, Some(Deadline::after(clock.now(), PARK_SLICE)), clock)? {
+            };
+            let deadline = Deadline::after(start, left.min(PARK_SLICE));
+            match tally.owner.0.park(what, Some(deadline), clock)? {
                 Waited::Ready(()) | Waited::Deadline => {}
             }
         }
@@ -1402,7 +1407,7 @@ impl Pool {
                 // sleep (avoiding per-park madvise/re-fault thrashing during active parallel waves).
                 blaze_mem::frame::settle_spare();
                 let clock = &self.0.clock;
-                let parked = worker.parker.park("bstd.task.worker.idle", Some(Deadline::after(clock.now(), PARK_SLICE)), clock);
+                let parked = worker.parker.park_for("bstd.task.worker.idle", PARK_SLICE, clock);
                 let woke = shared.idle.back_at(at_idx, &worker.mark);
                 if let Err(why) = parked {
                     *worker.broken.lock() = Some(why);

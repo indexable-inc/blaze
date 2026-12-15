@@ -91,11 +91,6 @@ fn ran_of<'a>(src: &Recorded<'_, 'a>, done: Done<'a>, standing: Standing, out: &
     }
 }
 
-/// The task's file's place in the planner's outlines and its outline.
-fn outline_of<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name) -> Option<(usize, &'o Outlined<'h>)> {
-    outlined.binary_search_by(|one| one.name.cmp(&file)).ok().and_then(|at| outlined.get(at).map(|one| (at, one)))
-}
-
 /// The source of the unit `name` as its file's outline lists it.
 fn unit_of(one: &Outlined<'_>, name: Name) -> Option<ContentId> {
     one.made.as_ref().ok().and_then(|record| {
@@ -521,13 +516,13 @@ impl<'a> TaskKind<'a, Cx> for LintKind<'_, '_, 'a, '_> {
         if let Some(needs) = src.need() {
             return Ran::Need(needs);
         }
-        let Some((file, outline)) = outline_of(self.outlined, task.planned.file) else {
+        let Some(outline) = crate::engine_bodies::outline_for(self.outlined, task.planned.file) else {
             return self.sink.fail(name, KindError::Host { task: name, what: "a `Lint` task whose file is none of the request's outlines" });
         };
         if unit_of(outline, name).is_none() {
             return self.sink.fail(name, KindError::Host { task: name, what: "a `Lint` task its file's outline lists no unit of" });
         }
-        let (done, kept) = self.lints.lint_one(cx, self.root, file, outline, task, out.alloc());
+        let (done, kept) = self.lints.lint_one(cx, self.root, outline, task, out.alloc());
         let ran = ran_of(src, done, Standing::As(Stands::ByKey), out);
         if let Ran::Done(_) = &ran {
             self.sink.push_lint(name, kept);

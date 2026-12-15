@@ -72,7 +72,7 @@ pub(crate) struct CrateRecords<'n> {
     /// The names section's one form check this process (rule 74): every later read of `names`
     /// opens it from here, in O(1), with no check again.
     pub names_proof: Verified<'n>,
-    /// The exports (`BZCS`) section's verified header proof (rule 74), enabling zero-copy
+    /// The exports (`BZCS`) section's verification proof (rule 74), enabling zero-copy
     /// `DepRecord::open` for record-backed D189 `BodyDeps` without re-verifying bytes.
     pub exports_proof: blaze_scope::scope_record::Verified<'n>,
     pub items: &'n [u8],
@@ -162,7 +162,7 @@ pub(crate) fn checked_records<'n>(
     expansions: &'n [u8],
     alloc: Alloc<'n>,
 ) -> Result<CrateRecords<'n>, LoadError> {
-    let exports_proof = blaze_scope::scope_record::Verified::check_header(exports).map_err(|error| LoadError::Exports { name, error })?;
+    let exports_proof = blaze_scope::scope_record::Verified::check(exports).map_err(|error| LoadError::Exports { name, error })?;
     let expansions = ExpansionTexts::open(expansions).map_err(|error| LoadError::Expansions { name, error })?;
     let names_proof = Verified::check(names).map_err(|error| LoadError::Names { name, error })?;
     let found = names_proof.key();
@@ -362,15 +362,45 @@ pub(crate) fn pack_file_items_head<'a>(
     blaze_drive::record::write_plain_head(name, text_digest, surface, &[], file_items_len, head_alloc)
 }
 
-/// Opens a persisted pack/dependency `FileItems` CAS record in place (zero-copy), validating the
-/// drive envelope, matching `text_digest`, `expected_surface`, and `FileItemsView`
-/// columns/alignment (rule 3, 21).
-pub(crate) fn open_pack_file_items<'n>(
-    bytes: &'n [u8],
-    file: u32,
-    text_digest: ContentId,
-    expected_surface: ContentId,
-) -> Result<(ContentId, blaze_surface::FileItemsView<'n>), ItemsRecordError> {
+/// One FileItemsRoot schema and one immutable slice for this cell's entire life.
+#[derive(Default)]
+pub(crate) struct FileItemsCheck {
+    checked: std::sync::OnceLock<Result<(), blaze_own::Box<blaze_format::FormatError, blaze_mem::Kept>>>,
+    #[cfg(test)]
+    validations: core::sync::atomic::AtomicUsize,
+}
+
+impl FileItemsCheck {
+    /// # Safety
+    /// Every call on this cell must supply the same immutable allocation, offset and
+    /// length. Discard the cell before mutation, deallocation or remapping.
+    #[expect(unsafe_code, reason = "the owning allocation pins the checked FileItems range")]
+    pub(crate) unsafe fn read<'a>(&self, bytes: &'a [u8]) -> Result<blaze_surface::FileItemsView<'a>, blaze_format::FormatError> {
+        let mut initial = None;
+        self.checked.get_or_init(|| {
+            #[cfg(test)]
+            self.validations.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            blaze_surface::FileItemsView::read(bytes)
+                .map(|view| initial = Some(view))
+                .map_err(|error| blaze_own::Box::new_in(error, blaze_mem::Kept(blaze_mem::Tag::Parse)))
+        }).as_ref().map_err(|error| (**error).clone())?;
+        if let Some(view) = initial {
+            return Ok(view);
+        }
+        // SAFETY: successful publication means read ran open_as for FileItemsRoot
+        // and its schema, plus all semantic checks, on this exact immutable range
+        // at this address. The caller pins the allocation for the life of this cell.
+        Ok(unsafe { blaze_surface::FileItemsView::reopen(bytes) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validations(&self) -> usize {
+        self.validations.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Check the drive envelope and source before consulting the snapshot's typed proof.
+pub(crate) fn pack_payload(bytes: &[u8], key: Key, file: u32, text_digest: ContentId) -> Result<(ContentId, &[u8]), ItemsRecordError> {
     let view = match blaze_drive::record::open(bytes) {
         Ok(blaze_drive::record::Stored::Whole(view)) => view,
         Ok(blaze_drive::record::Stored::Shape(_)) => {
@@ -388,6 +418,13 @@ pub(crate) fn open_pack_file_items<'n>(
             });
         }
     };
+    if view.name != Name::new(blaze_drive::Kind::FileItems, key.0) {
+        return Err(ItemsRecordError::FileItemsUnavailable {
+            file,
+            what: "cached pack FileItems record does not name its lookup key (front_load.rs)",
+            why: OpenRefusal::Found,
+        });
+    }
     if view.source != text_digest {
         return Err(ItemsRecordError::FileItemsUnavailable {
             file,
@@ -395,23 +432,7 @@ pub(crate) fn open_pack_file_items<'n>(
             why: OpenRefusal::Found,
         });
     }
-    let fi = blaze_surface::FileItemsView::read(view.payload)
-        .map_err(|why| ItemsRecordError::FileItemsRead { file, why })?;
-    if fi.file() != text_digest {
-        return Err(ItemsRecordError::FileItemsUnavailable {
-            file,
-            what: "cached pack FileItems view digest disagrees with file text (front_load.rs)",
-            why: OpenRefusal::Found,
-        });
-    }
-    if view.out != expected_surface {
-        return Err(ItemsRecordError::FileItemsSurfaceConflict {
-            file,
-            expected: expected_surface,
-            found: view.out,
-        });
-    }
-    Ok((view.out, fi))
+    Ok((view.out, view.payload))
 }
 
 const SLOT_EMPTY: u8 = 0;
@@ -620,6 +641,8 @@ impl<T> SingleflightSlot<T> {
 /// file, shared zero-copy via `Arc` between [`SharedPackOutlines`] (`Heads`/`Bodies` readers) and
 /// `DependencyFiles` (deterministic CAS persistence at `Bodies` merge).
 pub(crate) struct OwnedPackRecord {
+    // Drop the proof before the allocation it describes.
+    check: FileItemsCheck,
     /// Backing allocation sized `record_len + 15` (never reallocated), storing
     /// `[plain_head | file_items]` starting at `start` (16-aligned). Because `plain_head` is
     /// padded to `blaze_drive::record::PAYLOAD_ALIGN` (16), `bytes[start + head_len..start + record_len]`
@@ -640,7 +663,19 @@ impl OwnedPackRecord {
         bytes.resize(start, 0);
         bytes.extend_from_slice(head);
         bytes.extend_from_slice(raw);
-        Self { bytes, start, head_len, record_len }
+        Self { check: FileItemsCheck::default(), bytes, start, head_len, record_len }
+    }
+
+    #[expect(unsafe_code, reason = "the pack owns one fixed immutable payload range")]
+    pub(crate) fn file_items(&self, file: u32) -> Result<blaze_surface::FileItemsView<'_>, ItemsRecordError> {
+        let bytes = self.file_items_bytes().ok_or(ItemsRecordError::FileItemsUnavailable {
+            file,
+            what: "cached pack FileItems slice bounds invalid (front_load.rs)",
+            why: OpenRefusal::Found,
+        })?;
+        // SAFETY: from_record fixes the payload range and owns its immutable allocation.
+        // Moving or sharing the owner leaves that allocation and its private cell together.
+        unsafe { self.check.read(bytes) }.map_err(|why| ItemsRecordError::FileItemsRead { file, why })
     }
 
     pub(crate) fn record_bytes(&self) -> Option<&[u8]> {
@@ -740,7 +775,7 @@ impl CachedPackFileItems {
     fn open<'s>(&'s self, snapshot: &'s StoreSnapshot, file: u32, text: &'s str, expected_surface: ContentId) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
         match self {
             CachedPackFileItems::Snapshot { key, text_digest, .. } => {
-                let bytes = match snapshot.get(*key) {
+                let bytes = match snapshot.get_pack(*key) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
                         return Some(Err(ItemsRecordError::FileItemsUnavailable {
@@ -757,7 +792,7 @@ impl CachedPackFileItems {
                         }));
                     }
                 };
-                match open_pack_file_items(bytes, file, *text_digest, expected_surface) {
+                match bytes.open(file, *text_digest, expected_surface) {
                     Ok((surface, view)) => Some(Ok(CurrentFile { text, surface, view })),
                     Err(err) => Some(Err(err)),
                 }
@@ -770,12 +805,7 @@ impl CachedPackFileItems {
                         found: *surface,
                     }));
                 }
-                let bytes = record.file_items_bytes()?;
-                let view = match blaze_surface::FileItemsView::read(bytes) {
-                    Ok(v) => v,
-                    Err(why) => return Some(Err(ItemsRecordError::FileItemsRead { file, why })),
-                };
-                Some(Ok(CurrentFile { text, surface: *surface, view }))
+                Some(record.file_items(file).map(|view| CurrentFile { text, surface: *surface, view }))
             }
         }
     }
@@ -986,9 +1016,9 @@ impl SharedPackOutlines {
             || {
                 let digest = known_digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
                 let key = pack_file_items_key(edition, digest);
-                match snapshot.get(key) {
+                match snapshot.get_pack(key) {
                     Ok(Some(bytes)) => {
-                        let (surface, _view) = open_pack_file_items(bytes, file, digest, expected_surface)?;
+                        let (surface, _view) = bytes.open(file, digest, expected_surface)?;
                         return Ok(SlotBuild::Publish(CachedPackFileItems::Snapshot {
                             edition: edition.byte(),
                             key,
@@ -1030,16 +1060,7 @@ impl SharedPackOutlines {
                     }
                     let head = pack_file_items_head(key, digest, surface, encoded.len(), alloc);
                     let owned = OwnedPackRecord::from_record(&head, &encoded, self.heap.shared());
-                    let Some(check_slice) = owned.file_items_bytes() else {
-                        return Err(ItemsRecordError::FileItemsUnavailable {
-                            file,
-                            what: "cached pack FileItems slice bounds invalid (front_load.rs)",
-                            why: OpenRefusal::Found,
-                        });
-                    };
-                    if let Err(why) = blaze_surface::FileItemsView::read(check_slice) {
-                        return Err(ItemsRecordError::FileItemsRead { file, why });
-                    }
+                    owned.file_items(file)?;
                     let record = blaze_own::Arc::new_in(owned, self.heap.shared());
                     Ok(SlotBuild::Publish(CachedPackFileItems::Owned {
                         edition: edition.byte(),
@@ -1066,9 +1087,9 @@ impl SharedPackOutlines {
 
 struct OpenedCrate<'r> {
     records: CrateRecords<'r>,
-    /// Shared lock-free per-module verification bitmap for lazy `names_proof`, populated once per
-    /// accessed module across all workers of the request.
+    /// Names and exports have distinct module ranges and validation rules.
     module_cache: VerifiedModules<'r, SharedAlloc<'static>>,
+    exports_cache: VerifiedModules<'r, SharedAlloc<'static>>,
 }
 
 struct HeadsSnapNode {
@@ -1297,7 +1318,8 @@ impl<'r> ScopeRecords<'r> {
             self.bytes.fetch_add(counts.bytes, Relaxed);
             read.map(|records| {
                 let module_cache = records.names_proof.new_module_cache(self.heap.shared());
-                OpenedCrate { records, module_cache }
+                let exports_cache = records.exports_proof.new_module_cache(self.heap.shared());
+                OpenedCrate { records, module_cache, exports_cache }
             })
             .map_err(|why| {
                 let said = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}"));
@@ -1307,7 +1329,11 @@ impl<'r> ScopeRecords<'r> {
         });
         opened
             .as_ref()
-            .map(|o| CrateRecords { names_proof: o.records.names_proof.bind_cache(&o.module_cache), ..o.records })
+            .map(|o| CrateRecords {
+                names_proof: o.records.names_proof.bind_cache(&o.module_cache),
+                exports_proof: o.records.exports_proof.bind_cache(&o.exports_cache),
+                ..o.records
+            })
             .map_err(|&e| e)
     }
 
@@ -2130,30 +2156,9 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
             return Ok(Some(built));
         };
-        // A physical x/mod.rs can be a literal file or the module slot x.rs. Ignore DATA_FILE
-        // outlines (e.g. `include_str!("../src/foo/mod.rs")`) when looking up a Rust module's
-        // outline, and prefer the slot matching the crate's edition.
-        let locate = |slot: Name| outlines.binary_search_by_key(&slot, |one| one.name).ok()
-            .and_then(|i| outlines.get(i))
-            .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
-        let mod_slot = || {
-            let stem = crate::sweep::module_slot_stem(real)?;
-            let alloc = self.alloc;
-            with alloc = alloc {
-                let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);
-                slot.extend_from_slice(stem.as_bytes());
-                slot.extend_from_slice(b".rs");
-                locate(Name::file(slot.as_slice()))
-            }
-        };
-        let literal = locate(Name::file(real.as_bytes()));
-        let has_edition = |one: &&crate::engine_tasks::Outlined<'_>| one.edition == edition.byte();
-        let one = literal.filter(has_edition)
-            .or_else(|| mod_slot().filter(has_edition))
-            .or(literal)
-            .or_else(mod_slot)
+        let one = crate::job_texts::checkout_outline(outlines, real, Some(edition.byte()), self.alloc)
             .ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the checkout path has no planned file outline", why: OpenRefusal::Found })?;
-        if !has_edition(&one) {
+        if one.edition != edition.byte() {
             return Err(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has a different edition", why: OpenRefusal::Found });
         }
         let record = one.made.as_ref().map_err(|_| ItemsRecordError::FileItemsUnavailable { file: index, what: "the outline task failed", why: OpenRefusal::Found })?;
@@ -2162,11 +2167,11 @@ impl<'n> Load<'n> for StoreLoad<'n> {
         let found = crate::engine_tasks::surface_of(record).ok_or(ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline has no surface", why: OpenRefusal::Found })?;
         let Some(key) = self.crates.key(krate) else { return Ok(None) };
         let stale = |saw, found| ItemsRecordError::Stale { krate: key, file: Some(index), call: None, saw, found };
-        if found != expected { return Err(stale(expected, found)); }
-        let payload = record.payload_bytes().map_err(|released| ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline payload is unavailable", why: OpenRefusal::Released { bytes: released.bytes } })?;
-        let view = blaze_surface::FileItemsView::read(payload).map_err(|why| ItemsRecordError::FileItemsRead { file: index, why })?;
+        let checked = record.file_items().map_err(|released| ItemsRecordError::FileItemsUnavailable { file: index, what: "the planned outline payload is unavailable", why: OpenRefusal::Released { bytes: released.bytes } })?;
+        let view = checked.map_err(|why| ItemsRecordError::FileItemsRead { file: index, why })?;
         let digest = self.digests.and_then(|d| d.checkout_digest(real)).unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
         if view.file() != digest { return Err(stale(view.file(), digest)); }
+        if found != expected { return Err(stale(expected, found)); }
         Ok(Some(CurrentFile { text, surface, view }))
     }
 
@@ -2241,6 +2246,83 @@ mod tests {
         let sysroot = Sysroot::default();
         let names = blaze_scope::resolve::resolve_crates(&inputs, sysroot, &Files, &blaze_scope::task::Serial, blaze_own::testing::bump());
         names.unwrap_or_else(|e| panic!("the two crates' names: {e:?}"))
+    }
+
+    #[test]
+    fn checkout_mutation_after_outline_uses_the_pin_or_reports_both_digests() {
+        use bstd::fs::{Content, Durable};
+        use bstd::path::Path;
+        use crate::{engine_tasks, run_names, sweep, work};
+
+        let io = Io::simulated(SimWorld::new(197, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("path")).expect("workspace");
+        let heap = blaze_own::testing::heap();
+        let slot = "app/lib.rs";
+        let path = Path::new(slot).expect("file path");
+        root.publish(&cx, &path, Content::bytes(APP.as_bytes()), Durable::No).expect("write source");
+        let stamps = sweep::FromMeta::now(&io.need_clock().expect("clock"));
+        let Ok((flags, _, expect)) = sweep::probe_slot(&cx, &root, &stamps, slot, false, cx.frame()) else {
+            panic!("probe source");
+        };
+        let name = Name::file(slot.as_bytes());
+        let edition = Edition::E2021.byte();
+        let job = work::Job { name, slot, flags, edition, expect, lints: None };
+        let Ok(Ok(made)) = work::outline_file(&cx, &root, &job, cx.frame(), heap.shared()) else {
+            panic!("outline source");
+        };
+        let source = engine_tasks::edition_source(expect, edition);
+        let mut outlines = [engine_tasks::Outlined {
+            name, edition, source, outline_source: engine_tasks::outline_source(source, flags, false),
+            path: Vec::from_slice_in(slot.as_bytes(), heap.shared()), made: Ok(made),
+        }];
+        let changed = "pub fn changed() {}\n";
+        root.publish(&cx, &path, Content::bytes(changed.as_bytes()), Durable::No).expect("mutate checkout");
+        let observed = ContentId::of(sweep::FILE_DOMAIN, changed.as_bytes());
+        // Put the newer version in the same bucket before the first regional read.
+        let Ok((_, _, now)) = sweep::probe_slot(&cx, &root, &stamps, slot, false, cx.frame()) else {
+            panic!("probe changed source");
+        };
+        assert_eq!(now, observed);
+        let names = solved();
+        let bytes = payloads(&names);
+        let at = names.crates().iter().position(|c| c.name == "app").expect("app");
+        let key = names.crates()[at].key;
+        #[derive(Clone, Copy)]
+        enum Read { Direct, Region, Preloaded, Unpinned }
+        for mode in [Read::Direct, Read::Region, Read::Preloaded, Read::Unpinned] {
+            let record = outlines[0].made.as_mut().expect("outline");
+            let mut preload = std::vec::Vec::new();
+            match mode {
+                Read::Direct => assert!(matches!(record.outlined_text.get(), Some(Some(_)))),
+                Read::Region => record.outlined_text = std::sync::OnceLock::new(),
+                Read::Preloaded => preload.push((slot, Some(changed))),
+                Read::Unpinned => record.outlined_text = std::sync::OnceLock::from(None),
+            }
+            let frame = Frame::new(bstd::mem::Tag::Other).expect("reader frame");
+            let erased = blaze_own::Erased::new(&frame);
+            let records = crate_records(scope_name(key), &bytes[at], key, erased.bump()).expect("read app");
+            let crates = [run_names::Crate { records, name: "app", package: "/", world_at: at }];
+            let opened = run_names::names_records_with_snapshot(
+                &cx, &root, &crates, (crate::job_texts::Packs::Open(&[]), Some(&outlines)),
+                &[], None, preload, None, None, None, &frame, heap.alloc(),
+            ).expect("open after mutation");
+            let read = opened.records.try_file_now(0, 0);
+            if matches!(mode, Read::Preloaded | Read::Unpinned) {
+                let Err(ItemsRecordError::Stale { file: Some(0), saw, found, .. }) = read else {
+                    panic!("a changed checkout must fail as Stale");
+                };
+                assert_eq!((saw, found), (expect, observed));
+                assert_eq!(opened.sources.0.stale_checkout(), Some(slot));
+                let why = opened.records.first_failure().expect("typed source failure");
+                let message = std::format!("{why}");
+                assert!(message.contains(slot) && message.contains(&std::format!("{expect:x}")) && message.contains(&std::format!("{observed:x}")));
+            } else {
+                assert_eq!(read.expect("pinned bytes"), APP);
+                assert_eq!(opened.sources.0.stale_checkout(), None);
+                assert!(opened.records.errors().is_empty());
+            }
+        }
     }
 
     /// The same solved directory can be read against a complete generation or one with
@@ -2643,26 +2725,40 @@ mod tests {
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
         store.put(&cx, k2021, &encoded_a).expect("put cached pack FileItems");
         let snapshot = store.commit_for_body_reads().expect("committed snapshot");
-        let stored_bytes = snapshot.get(k2021).expect("snapshot get").expect("present in snapshot");
+        let stored_bytes = snapshot.get_pack(k2021).expect("snapshot get").expect("present in snapshot");
 
-        let (got_surface, view) = open_pack_file_items(stored_bytes, 0, digest, surface).expect("zero-copy open");
+        let (got_surface, view) = stored_bytes.open(0, digest, surface).expect("zero-copy open");
         assert_eq!(got_surface, surface);
         assert_eq!(view.file(), digest);
         assert_eq!(view.len(), outline.items().len());
 
+        snapshot.get_pack(k2021).expect("repeat snapshot read").expect("cached pack")
+            .open(0, digest, surface).expect("repeat zero-copy open");
+        assert_eq!(snapshot.pack_validations(), 1);
+        let head = pack_file_items_head(k2021, digest, surface, raw.len(), alloc);
+        let owned = OwnedPackRecord::from_record(&head, &raw, shared);
+        for _ in 0..3 {
+            assert_eq!(owned.file_items(0).expect("owned pack").file(), digest);
+        }
+        assert_eq!(owned.check.validations(), 1);
+        let truncated = OwnedPackRecord::from_record(&head, &raw[..blaze_format::HEADER_LEN], shared);
+        assert!(matches!(truncated.file_items(0), Err(ItemsRecordError::FileItemsRead { .. })));
+        assert_eq!(truncated.check.validations(), 1);
+
         // Stale / mismatched digest, conflicting surface, or corrupt record must be refused (rule 3, rule 21).
-        match open_pack_file_items(stored_bytes, 0, other_digest, surface) {
+        match stored_bytes.open(0, other_digest, surface) {
             Err(ItemsRecordError::FileItemsUnavailable { file: 0, .. }) => {}
             Ok(_) => panic!("mismatched digest must be refused"),
             Err(other) => panic!("mismatched digest must be refused as FileItemsUnavailable, got {other:?}"),
         }
-        match open_pack_file_items(&stored_bytes[..8], 0, digest, surface) {
+        assert!(matches!(pack_payload(&encoded_a, k2024, 0, digest), Err(ItemsRecordError::FileItemsUnavailable { .. })));
+        match pack_payload(&encoded_a[..8], k2021, 0, digest) {
             Err(ItemsRecordError::FileItemsUnavailable { file: 0, .. }) => {}
             Ok(_) => panic!("truncated bytes must be refused"),
             Err(other) => panic!("truncated bytes must be refused as FileItemsUnavailable, got {other:?}"),
         }
         let wrong_surface = ContentId([0xEE; 32]);
-        match open_pack_file_items(stored_bytes, 0, digest, wrong_surface) {
+        match stored_bytes.open(0, digest, wrong_surface) {
             Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found }) => {
                 assert_eq!((expected, found), (wrong_surface, surface));
             }
@@ -3044,11 +3140,12 @@ mod tests {
                                         )
                                         .expect("must return Some")
                                         .expect("singleflight outline must succeed");
-                                    let bytes = hit
+                                    let record = hit
                                         .entry
                                         .and_then(CachedPackFileItems::owned_record)
-                                        .and_then(|rec| rec.file_items_bytes())
-                                        .expect("owned FileItems bytes must be present");
+                                        .expect("an owned FileItems record");
+                                    assert_eq!(record.check.validations(), 1);
+                                    let bytes = record.file_items_bytes().expect("owned FileItems bytes must be present");
                                     let copied = Vec::from_slice_in(bytes, shared_alloc);
                                     Ok((hit.current.surface, hit.current.view.file(), hit.current.view.len(), copied))
                                 },

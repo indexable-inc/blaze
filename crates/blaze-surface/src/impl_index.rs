@@ -759,7 +759,19 @@ impl<'a> DirectoryView<'a> {
     /// plain.
     pub fn read(buffer: &'a [u8]) -> Result<DirectoryView<'a>, FormatError> {
         let root = blaze_format::open_as::<DirectoryRoot>(buffer, DIRECTORY_SCHEMA)?;
-        Ok(DirectoryView { krate: CrateItemKey(root.krate), entries: root.entries.follow(buffer)? })
+        Ok(Self::view(root))
+    }
+
+    /// # Safety
+    /// `Self::read` succeeded for this exact immutable slice at this address.
+    pub unsafe fn trusted(buffer: &'a [u8]) -> Self {
+        // SAFETY: read accepted this identical, unchanged range at the same address
+        // with open_as::<DirectoryRoot>(buffer, DIRECTORY_SCHEMA).
+        Self::view(unsafe { blaze_format::reopen::<DirectoryRoot>(buffer) })
+    }
+
+    fn view(root: &'a blaze_format::Verified<DirectoryRoot>) -> Self {
+        Self { krate: CrateItemKey(root.krate), entries: blaze_format::field!(root, DirectoryRoot, entries).items().as_slice() }
     }
 
     /// The crate whose directory it is.
@@ -807,11 +819,23 @@ impl<'a> BucketView<'a> {
     /// a row's flags are checked when it is read.
     pub fn read(buffer: &'a [u8]) -> Result<BucketView<'a>, FormatError> {
         let root = blaze_format::open_as::<BucketRoot>(buffer, BUCKET_SCHEMA)?;
-        let at = blaze_format::header(buffer)?.root;
+        Self::view(root)
+    }
+
+    /// # Safety
+    /// `Self::read` succeeded for this exact immutable slice at this address.
+    pub unsafe fn trusted(buffer: &'a [u8]) -> Result<Self, FormatError> {
+        // SAFETY: read accepted this identical, unchanged range at the same address
+        // with open_as::<BucketRoot>(buffer, BUCKET_SCHEMA).
+        Self::view(unsafe { blaze_format::reopen::<BucketRoot>(buffer) })
+    }
+
+    fn view(root: &'a blaze_format::Verified<BucketRoot>) -> Result<Self, FormatError> {
+        let at = blaze_format::Verified::at(root) as u64;
         let Some(key) = BucketKey::from_parts(root.kind, root.trait_.0, root.shape) else {
             return Err(FormatError::Invalid { at, what: "an impl bucket's key that no bucket writes" });
         };
-        Ok(BucketView { hash: BucketHash(root.hash), key, rows: root.rows.follow(buffer)?, at })
+        Ok(BucketView { hash: BucketHash(root.hash), key, rows: blaze_format::field!(root, BucketRoot, rows).items().as_slice(), at })
     }
 
     pub fn key(&self) -> BucketKey {
@@ -866,13 +890,25 @@ impl<'a> NoImplsOfView<'a> {
     /// The record in `buffer`, its schema and layout checked: O(1).
     pub fn read(buffer: &'a [u8]) -> Result<NoImplsOfView<'a>, FormatError> {
         let root = blaze_format::open_as::<NoImplsRoot>(buffer, NO_IMPLS_SCHEMA)?;
-        Ok(NoImplsOfView {
+        Ok(Self::view(root))
+    }
+
+    /// # Safety
+    /// `Self::read` succeeded for this exact immutable slice at this address.
+    pub unsafe fn trusted(buffer: &'a [u8]) -> Self {
+        // SAFETY: read accepted this identical, unchanged range at the same address
+        // with open_as::<NoImplsRoot>(buffer, NO_IMPLS_SCHEMA).
+        Self::view(unsafe { blaze_format::reopen::<NoImplsRoot>(buffer) })
+    }
+
+    fn view(root: &'a blaze_format::Verified<NoImplsRoot>) -> Self {
+        Self {
             krate: CrateItemKey(root.krate),
-            traits: root.traits.follow(buffer)?,
-            buckets: root.buckets.follow(buffer)?,
+            traits: blaze_format::field!(root, NoImplsRoot, traits).items().as_slice(),
+            buckets: blaze_format::field!(root, NoImplsRoot, buckets).items().as_slice(),
             unread_trait: root.unread_trait,
             blind: root.blind,
-        })
+        }
     }
 
     pub fn krate(&self) -> CrateItemKey {
