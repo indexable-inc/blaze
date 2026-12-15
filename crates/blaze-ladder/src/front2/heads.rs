@@ -1403,7 +1403,7 @@ fn blaze_attr(path: &str) -> Option<&str> {
     (tool.trim() == "blaze").then_some(rest.trim())
 }
 
-fn is_blaze_attr(path: &str, name: &str) -> bool {
+pub(super) fn is_blaze_attr(path: &str, name: &str) -> bool {
     blaze_attr(path) == Some(name)
 }
 
@@ -3463,6 +3463,8 @@ pub struct Store<'n> {
     /// visible only while its `waiting_const` is in this stack.
     pub(super) active_consts: core::cell::RefCell<blaze_own::Vec<LibKey, Alloc<'static>>>,
     pub fns: Rows<ItemKey, FnHead<'n>>,
+    /// Checked metadata follows the immutable fn row, including across temporary overrides.
+    pub(super) parametric: Rows<usize, super::parametric::ParametricHead>,
     /// Each head's regions (D148), by [`super::head_record::regions_key`]: a fn's made by
     /// [`Store::fn_head`] in the walk that makes its types, or filed from its record.
     pub regions: super::head_record::RegionTable,
@@ -4272,6 +4274,7 @@ impl<'n> Store<'n> {
             provisional_used: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)),
             active_consts: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)),
             fns: Rows::new_in(alloc),
+            parametric: Rows::new_in(alloc),
             regions: super::head_record::RegionTable::new_in(alloc),
             region_gaps: Rows::new_in(alloc),
             container_regions: Rows::new_in(alloc),
@@ -4346,7 +4349,7 @@ impl<'n> Store<'n> {
             method_views,
             tys, work, maps, where_const_answers, where_const_pending, where_const_owners,
             adts, auto_copy_pub, hot_state, adt_declarations, field_defaults,
-            impls, provisional_impls, provisional_used, active_consts, fns,
+            impls, provisional_impls, provisional_used, active_consts, fns, parametric,
             regions, region_gaps, container_regions, container_scopes, trait_inherits, preds,
             sized: sized_slot, from_trait, alloc_shims, pointers: pointers_slot,
             trait_defs, fn_gaps, gat_const_params, member_frames, const_waits,
@@ -4386,6 +4389,7 @@ impl<'n> Store<'n> {
         provisional_used.get_mut().clear();
         active_consts.get_mut().clear();
         fns.clear();
+        parametric.clear();
         regions.clear();
         region_gaps.clear();
         container_regions.clear();
@@ -8856,6 +8860,7 @@ impl<'n> Store<'n> {
         let mut seen_unstable = guard(blaze_hash::cap::Set::new(), alloc);
         let mut cost = tc::CostContract::NONE;
         let mut saw_cost = false;
+        let mut parametric = super::parametric::ParametricAttr::Unmarked;
         // Its declared effect row (effect-check.md, "Rows and marks"): a wrong form is kept as
         // the error the effect check names, never as unmarked.
         let mut effect_marks = blaze_effects::MarksReader::new();
@@ -8906,6 +8911,10 @@ impl<'n> Store<'n> {
                 lf::AttrMeta::KeyValue | lf::AttrMeta::Unsafe => blaze_effects::Args::Other,
             };
             effect_marks.read(path, mark_args);
+            if super::parametric::ParametricAttr::recognizes(path) {
+                let site = v.site(a.path)?;
+                parametric.read(mark_args, site)?;
+            }
             if path == "rustc_legacy_const_generics" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
@@ -9060,8 +9069,8 @@ impl<'n> Store<'n> {
             let rec_env = Env { module, params: &ps, bounds: Bounds::Done(&bounds), self_, self_assoc: &outer.assoc, anon: &anon.0, consts: &cs, body: None };
             self.register_record_defaults(names, keys, fn_owner_lib, key, owner, &rec_env, marks, v)?;
         }
-        self.fns.insert(
-            key,
+        parametric.file(
+            self, names, key,
             FnHead {
                 lib,
                 text,
@@ -9098,8 +9107,7 @@ impl<'n> Store<'n> {
                 self_,
                 self_assoc: outer.assoc,
             },
-        );
-        Ok(())
+        )
     }
 
     /// Resolve a parsed `.{...}` view clause (`&self.{a, mut b}`, `&T.{a, mut b}`, `&self.{.. - b}`)

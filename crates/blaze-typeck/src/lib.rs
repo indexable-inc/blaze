@@ -53,6 +53,7 @@ mod intern;
 mod obligation_cache;
 mod specialize;
 mod machine;
+pub mod parametric;
 /// Why a written path names nothing: the world's answer E0425 names the failing segment by.
 mod path_miss;
 mod portable;

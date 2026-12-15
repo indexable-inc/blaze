@@ -80,6 +80,7 @@ pub mod intrinsic_rule;
 pub mod head_record;
 pub mod head_text;
 pub mod heads;
+pub mod parametric;
 pub mod rows;
 pub mod index;
 pub mod inline_for;
