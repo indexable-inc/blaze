@@ -4980,7 +4980,8 @@ fn check_and_open<R>(
                 (false, CheckScope::Whole, None, None, false)
             }
         };
-        let skip_lints = matches!(mode, OpenMode::Start { .. });
+        let starting = matches!(mode, OpenMode::Start { .. });
+        let skip_lints = starting;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         #[cfg(test)]
         let allow_stale_fallback = crate::engine_answer::base_plant() != crate::engine_answer::BasePlant::NoStaleFallback;
@@ -4997,6 +4998,7 @@ fn check_and_open<R>(
             let toolchain = attempt_opts.toolchain;
             let opts_fresh = attempt_opts.fresh;
             let opts_driver = attempt_opts.driver;
+            let mut deferred_base = None;
             let checked = check_live_from(
                 cx,
                 fs,
@@ -5018,6 +5020,9 @@ fn check_and_open<R>(
                 crate::store::StoreTeardown::Drop,
                 start_recovery,
                 start_prior.take(),
+                // A later target can take the shared store and fail before returning it.
+                // Commit shared toolchain roots with this check while we still own them.
+                (starting && !keep_store).then_some(&mut deferred_base),
             )?;
             crate::check_cancelled()?;
             if start_recoveries > 0 {
@@ -5221,7 +5226,7 @@ fn check_and_open<R>(
                 frame,
                 member,
             };
-            if flags.stats && matches!(mode, OpenMode::Start { .. }) {
+            if flags.stats && starting {
                 err.line(
                     cx,
                     format_args!(
@@ -5246,7 +5251,11 @@ fn check_and_open<R>(
                 return Err(EngineCheckError::StartPage { name, why }.into());
             }
             let started = started?;
-            // The store's one commit, after the start: the run tables and the native image it put.
+            if let Some(deferred) = deferred_base {
+                phases.mark_cx(cx, "start returned", frame);
+                crate::engine_answer::publish_deferred_toolchain_base(cx, &mut store, &opened.lent, deferred, alloc, frame)?;
+                phases.mark_cx(cx, "toolchain base published", frame);
+            }
             crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
             drop(rows);
             drop(impl_shelf);
@@ -5264,6 +5273,7 @@ fn check_and_open<R>(
                     phases.clock(),
                     err,
                 )?;
+                phases.mark_cx(cx, "start store committed", frame);
             }
             return Ok(started);
         }
@@ -5923,6 +5933,7 @@ fn check_live<'f, 's: 'f>(
         teardown,
         StoredRecovery::Normal,
         None,
+        None,
     )
 }
 
@@ -5948,6 +5959,7 @@ fn check_live_from<'f, 's: 'f>(
     teardown: crate::store::StoreTeardown,
     initial_recovery: StoredRecovery,
     initial_unreadable: Option<crate::engine_answer::Unreadable>,
+    mut deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
 ) -> Result<Checked, CliError> {
     #[cfg(test)]
     stack_probe::at("check");
@@ -5986,6 +5998,7 @@ fn check_live_from<'f, 's: 'f>(
             let prior = prior_unreadable.take();
             let began = phases.now().since_start();
             let reuse = reuse_store.as_deref_mut();
+            let deferred = deferred_base.as_deref_mut();
             work::unwinding(|| {
                 if let Some(board_ref) = board.as_deref() {
                     crate::engine_status::watched(cx, Some(host), root, err, &clock, board_ref, asking.every, live, || {
@@ -6015,6 +6028,7 @@ fn check_live_from<'f, 's: 'f>(
                             reuse,
                             &request_mem_slot,
                             teardown,
+                            deferred,
                         )
                     }).map_err(EngineCheckError::Watcher)?
                 } else {
@@ -6044,6 +6058,7 @@ fn check_live_from<'f, 's: 'f>(
                         reuse,
                         &request_mem_slot,
                         teardown,
+                        deferred,
                     )
                 }
             })
@@ -6074,6 +6089,9 @@ fn check_live_from<'f, 's: 'f>(
             Ok(Ok(_)) | Err(work::Panicked) => {}
         }
         recoveries += 1;
+        if let Some(slot) = deferred_base.as_deref_mut() {
+            *slot = None;
+        }
         first_missing.get_or_insert(unreadable.kind());
         board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
         active = None;
@@ -6359,6 +6377,7 @@ fn checking<'f, 's: 'f>(
     mut reuse_store: Option<&mut Option<crate::store::Opened>>,
     request_mem_slot: &core::cell::OnceCell<crate::engine_phase_mem::RequestMem>,
     teardown: crate::store::StoreTeardown,
+    deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
@@ -8412,6 +8431,7 @@ fn checking<'f, 's: 'f>(
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
+    let mut name_results = NameResults::new(alloc);
     let rq = frame.alloc(Drive {
         cx,
         root,
@@ -8436,6 +8456,7 @@ fn checking<'f, 's: 'f>(
         discovered: &discovered,
         handles: &handles,
         names,
+        name_results: &mut name_results,
         scripts: &mut *scripts,
         bodies: &mut *bodies,
         heads: &mut *heads,
@@ -8609,6 +8630,7 @@ fn checking<'f, 's: 'f>(
             puts += written;
             (frames, keys, moved)
         };
+        phases.mark_cx(cx, "world published", frame);
 
         // 3. Print: the whole answer's lines (engine_lines.rs), each entered task's block made from
         // its result now, each standing row's copied from the last request's record.
@@ -8838,9 +8860,6 @@ fn checking<'f, 's: 'f>(
                 .then(|| pointer.as_ref().map(|p| (&p.leaves, p.leaves_bytes)))
                 .flatten(),
         };
-        // One commit call for both drivers, so what follows it (the scripts' status keep) follows
-        // either: the ready path's writes the pages its changed rows sit on and no header shard
-        // (engine_answer.rs `save_changes`); the phase path's rewrites the shards too (`save_edit`).
         let save_base = if check_scope.is_whole() {
             crate::engine_answer::SaveBase::KeepWith(crate::engine_answer::BaseAux {
                 members: next_members,
@@ -8849,16 +8868,31 @@ fn checking<'f, 's: 'f>(
         } else {
             crate::engine_answer::SaveBase::Skip
         };
-        let save_stored = if did_project { None } else { stored.as_ref() };
-        let save_last_root = if did_project { None } else { pointer.as_ref().map(|pointer| pointer.root) };
-        let save = match (chosen, stored.as_ref()) {
-            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), prev_stored, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
-            _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), save_stored, &rows, &journal, alloc, frame, kept_beside, (save_last_root, workers), save_base),
+        let prior_root = pointer.as_ref().map(|pointer| pointer.root);
+        let (save_stored, save_last_root, ready) = match (chosen, stored.as_ref()) {
+            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => (Some(prev_stored), prior_root, Some(save_hint)),
+            _ if did_project => (None, None, None),
+            (_, last) => (last, prior_root, None),
         };
+        let policy = if deferred_base.is_some() {
+            crate::engine_answer::ToolchainBaseSave::Defer(heap.shared())
+        } else {
+            crate::engine_answer::ToolchainBaseSave::Immediate
+        };
+        let save = crate::engine_answer::save_for_check(
+            cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer,
+            printed, (lines_key, &lines_bytes), save_stored, &rows, &journal, alloc, frame, kept_beside,
+            (save_last_root, workers), save_base, ready, policy,
+        );
         // A carried payload can disappear after diagnostics have been emitted. The page
         // preflight or reach-index build has refused publication; preserve the check's result.
         let (saved, save_skipped) = match save {
-            Ok(saved) => (saved, false),
+            Ok((saved, deferred)) => {
+                if let Some(base) = deferred {
+                    *deferred_base.expect("only a start can defer toolchain base publication") = Some(base);
+                }
+                (saved, false)
+            }
             Err(error) if missing_carried_save_payload(&error, stored.is_some(), |name| kept_answer.records.contains_key(&name)) =>
             {
                 let warning = bstd::mem::format_in!(frame, "stored answer save skipped: {error}\n");
@@ -8907,8 +8941,9 @@ fn checking<'f, 's: 'f>(
         #[cfg(not(test))]
         let audited = NotAudited;
         drop(kept_answer);
+        phases.mark_cx(cx, "kept answer freed", frame);
         let heap_stored = crate::engine_phase_mem::heap_now();
-        // The store's one commit, after the answer, as `check`'s (main.rs).
+        // Collect the command's counters before releasing the store borrows.
         {
             let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
             crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
@@ -8930,6 +8965,7 @@ fn checking<'f, 's: 'f>(
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
     let store_segments = opened.lent.mapped_of_named();
+    phases.mark_cx(cx, "answer resources released", frame);
     let cleanup = {
         let _commit_span = cx.span("store: commit");
         let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
@@ -9288,26 +9324,24 @@ fn lines_of<'a, 'f>(
 ) -> Result<Made<'a>, CliError> {
     #[cfg(test)]
     stack_probe::at("lines_of");
-    let mut entered_now: SSet<'_, Name> = SSet::new_in(alloc);
+    let findings = &finished.answer.with_findings;
+    let mut entered_now = (!findings.is_empty()).then(|| SSet::new_in(alloc));
     let mut units_or_scope_entered = false;
     let mut semantic_entered = false;
     for one in finished.causes.iter() {
-        entered_now.insert(one.name);
+        if let Some(entered) = entered_now.as_mut() && findings.contains(&one.name) {
+            entered.insert(one.name);
+        }
         if matches!(one.name.kind, Kind::Units | Kind::UnitGraph | Kind::CrateScope) {
             units_or_scope_entered = true;
             semantic_entered = true;
+            if entered_now.is_none() {
+                break;
+            }
         } else if matches!(one.name.kind, Kind::Signature | Kind::BodyCheck) {
             semantic_entered = true;
         }
     }
-    // Standing `Kind::BodyCheck` rows only need a `VIEW` header refresh when target/module reach
-    // topology may have shifted (the Phases path with narrowing `own_whole`, another checkout's
-    // base, moved layout, found files, or an entered Units/UnitGraph/CrateScope task). On the
-    // `Ready` path (`laid.is_none()`) and on non-topology Phases edits, every standing body's
-    // reaching unit set is unchanged, so keep its block in O(1) zero-copy without opening BEP6
-    // pages (`row_facts`) or re-lexing files (`standing_view` -> `file_cuts`).
-    let refresh_standing_view = bodies.reach().is_some()
-        && (topology_changed || units_or_scope_entered);
     let mut lines = crate::engine_lines::Lines::new_in(alloc);
     let mut unprinted = 0u32;
     let mut first_unprinted: Option<Name> = None;
@@ -9317,133 +9351,143 @@ fn lines_of<'a, 'f>(
     // stage not whole as a body entered now would (`bodies.whole()`). Read here, over the rows
     // with findings alone (a clean body has none), so O(rows with findings).
     let mut standing_bodies_whole = true;
-    let mut body_scratch = Frame::new(bstd::mem::Tag::Diagnostics)
-        .map_err(|_| CliError::Text { what: "the body lines scratch frame could not be reserved (engine_check.rs `lines_of`)" })?;
-    for name in finished.answer.with_findings.iter() {
-        if !entered_now.contains(name) {
-            match last_lines.and_then(|last| last.block(*name)) {
-                Some(block) => {
-                    // A block that does not decode is not known to be of a whole check: not
-                    // whole (a pass is never implied, rule 3); `print_all` says its error.
-                    if standing_bodies_whole && name.kind == blaze_drive::Kind::BodyCheck && crate::engine_lines::not_checked_whole(block).unwrap_or(true) {
-                        standing_bodies_whole = false;
-                    }
-                    // A file's Told note is the tail's (a target its features skip), made or
-                    // carried below: kept here too, it would print twice and grow a request.
-                    match name.kind {
-                        blaze_drive::Kind::FileItems => {
-                            lines.keep_split(*name, block, false).map_err(EngineCheckError::Lines)?;
+    if let Some(entered_now) = entered_now {
+        // Standing `Kind::BodyCheck` rows only need a `VIEW` header refresh when target/module reach
+        // topology may have shifted (the Phases path with narrowing `own_whole`, another checkout's
+        // base, moved layout, found files, or an entered Units/UnitGraph/CrateScope task). On the
+        // `Ready` path (`laid.is_none()`) and on non-topology Phases edits, every standing body's
+        // reaching unit set is unchanged, so keep its block in O(1) zero-copy without opening BEP6
+        // pages (`row_facts`) or re-lexing files (`standing_view` -> `file_cuts`).
+        let refresh_standing_view = bodies.reach().is_some()
+            && (topology_changed || units_or_scope_entered);
+        let mut body_scratch = Frame::new(bstd::mem::Tag::Diagnostics)
+            .map_err(|_| CliError::Text { what: "the body lines scratch frame could not be reserved (engine_check.rs `lines_of`)" })?;
+        for name in findings.iter() {
+            if !entered_now.contains(name) {
+                match last_lines.and_then(|last| last.block(*name)) {
+                    Some(block) => {
+                        // A block that does not decode is not known to be of a whole check: not
+                        // whole (a pass is never implied, rule 3); `print_all` says its error.
+                        if standing_bodies_whole && name.kind == blaze_drive::Kind::BodyCheck && crate::engine_lines::not_checked_whole(block).unwrap_or(true) {
+                            standing_bodies_whole = false;
                         }
-                        blaze_drive::Kind::Units => {
-                            lines.keep_split_rule(*name, block, crate::unused_deps::is_unused_dep_rule, false).map_err(EngineCheckError::Lines)?;
-                        }
-                        blaze_drive::Kind::BodyCheck if refresh_standing_view => {
-                            let scratch = body_scratch.reset_guard(16 << 20);
-                            let file = finished.answer.row_facts(*name).map_err(EngineError::from)?.map(|row| row.file);
-                            match file.map(|file| bodies.standing_view(*name, outlined, file, &scratch)).transpose()? {
-                                Some(Some(Some((base, row_at, units)))) => {
-                                    let body = strip_leading_view(block).map_err(EngineCheckError::Lines)?;
-                                    lines.view(*name, base, row_at, &units);
-                                    if !body.is_empty() {
-                                        lines.keep(*name, body);
-                                    }
-                                }
-                                Some(Some(None)) => {
-                                    let body = strip_leading_view(block).map_err(EngineCheckError::Lines)?;
-                                    if !body.is_empty() {
-                                        lines.keep(*name, body);
-                                    }
-                                }
-                                _ => lines.keep(*name, block),
+                        // A file's Told note is the tail's (a target its features skip), made or
+                        // carried below: kept here too, it would print twice and grow a request.
+                        match name.kind {
+                            blaze_drive::Kind::FileItems => {
+                                lines.keep_split(*name, block, false).map_err(EngineCheckError::Lines)?;
                             }
+                            blaze_drive::Kind::Units => {
+                                lines.keep_split_rule(*name, block, crate::unused_deps::is_unused_dep_rule, false).map_err(EngineCheckError::Lines)?;
+                            }
+                            blaze_drive::Kind::BodyCheck if refresh_standing_view => {
+                                let scratch = body_scratch.reset_guard(16 << 20);
+                                let file = finished.answer.row_facts(*name).map_err(EngineError::from)?.map(|row| row.file);
+                                match file.map(|file| bodies.standing_view(*name, outlined, file, &scratch)).transpose()? {
+                                    Some(Some(Some((base, row_at, units)))) => {
+                                        let body = strip_leading_view(block).map_err(EngineCheckError::Lines)?;
+                                        lines.view(*name, base, row_at, &units);
+                                        if !body.is_empty() {
+                                            lines.keep(*name, body);
+                                        }
+                                    }
+                                    Some(Some(None)) => {
+                                        let body = strip_leading_view(block).map_err(EngineCheckError::Lines)?;
+                                        if !body.is_empty() {
+                                            lines.keep(*name, body);
+                                        }
+                                    }
+                                    _ => lines.keep(*name, block),
+                                }
+                            }
+                            _ => lines.keep(*name, block),
                         }
-                        _ => lines.keep(*name, block),
+                    }
+                    None => {
+                        if name.kind == blaze_drive::Kind::BodyCheck {
+                            standing_bodies_whole = false;
+                        }
+                        unprinted += 1;
+                        first_unprinted.get_or_insert(*name);
                     }
                 }
-                None => {
-                    if name.kind == blaze_drive::Kind::BodyCheck {
-                        standing_bodies_whole = false;
-                    }
+                continue;
+            }
+            if name.kind == blaze_drive::Kind::BodyCheck {
+                let scratch = body_scratch.reset_guard(16 << 20);
+                bodies.lines(*name, outlined, &mut lines, &scratch)?;
+                continue;
+            }
+            if name.kind == blaze_drive::Kind::Lint {
+                lints.lines(*name, outlined, &mut lines, frame)?;
+                continue;
+            }
+            // A head task's heads not frozen, each with its reason (engine_head_notes.rs).
+            if crate::engine_head_notes::is_head_task(*name) {
+                if !bodies.heads_failed.ready {
+                    // PHASE-MEM-DEBT(Heads): as the Bodies phase's (`Failed::of`, `Alloc<'static>`).
+                    bodies.heads_failed = crate::engine_head_notes::Failed::of(heads, last_lines, heap.alloc())?;
+                }
+                bodies.heads_failed.note(heads, *name, &mut lines, frame);
+                continue;
+            }
+            let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(name)) else {
+                let one = match discovered.get(*name) {
+                    Some(one) => Some(one),
+                    None => names.and_then(|stage| stage.results.iter().rfind(|one| one.name == *name)).or_else(|| scripts.result(*name)),
+                };
+                let Some(one) = one else {
                     unprinted += 1;
                     first_unprinted.get_or_insert(*name);
-                }
-            }
-            continue;
-        }
-        if name.kind == blaze_drive::Kind::BodyCheck {
-            let scratch = body_scratch.reset_guard(16 << 20);
-            bodies.lines(*name, outlined, &mut lines, &scratch)?;
-            continue;
-        }
-        if name.kind == blaze_drive::Kind::Lint {
-            lints.lines(*name, outlined, &mut lines, frame)?;
-            continue;
-        }
-        // A head task's heads not frozen, each with its reason (engine_head_notes.rs).
-        if crate::engine_head_notes::is_head_task(*name) {
-            if !bodies.heads_failed.ready {
-                // PHASE-MEM-DEBT(Heads): as the Bodies phase's (`Failed::of`, `Alloc<'static>`).
-                bodies.heads_failed = crate::engine_head_notes::Failed::of(heads, last_lines, heap.alloc())?;
-            }
-            bodies.heads_failed.note(heads, *name, &mut lines, frame);
-            continue;
-        }
-        let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(name)) else {
-            let one = match discovered.get(*name) {
-                Some(one) => Some(one),
-                None => names.and_then(|stage| stage.results.iter().find(|one| one.name == *name)).or_else(|| scripts.result(*name)),
-            };
-            let Some(one) = one else {
-                unprinted += 1;
-                first_unprinted.get_or_insert(*name);
-                continue;
-            };
-            match &one.made {
-                Ok(record) => {
-                    // A member's units record's findings are at bytes of its manifest (units.rs
-                    // `member_units`: a refused target's table, a toolchain line), so they are
-                    // printed in that file: its path is the sweep row whose units name it is
-                    // (`Name::manifest`). The root's units record names no file of its own.
-                    let manifest = match name.kind {
-                        Kind::Units if !record.findings.is_empty() => manifest_path(rows, *name),
-                        _ => None,
-                    };
-                    for &(rule, start, end, from, to) in record.findings.iter() {
-                        lines.finding(*name, rule, start, end, manifest, &record.messages[from..to]);
-                    }
-                }
-                Err(failed) => match failed.failure.why {
-                    // Its words its cause's name and its crate, as the old path files a wait
-                    // (work.rs `filed_answer`): the printer groups the waiters under the cause.
-                    Why::Waited { on } => {
-                        let label = match name.kind {
-                            Kind::CrateScope => names.and_then(|stage| stage.names.as_ref()).and_then(|world| world.crate_at(name.subject).map(|at| world.crate_label(at))),
+                    continue;
+                };
+                match &one.made {
+                    Ok(record) => {
+                        // A member's units record's findings are at bytes of its manifest (units.rs
+                        // `member_units`: a refused target's table, a toolchain line), so they are
+                        // printed in that file: its path is the sweep row whose units name it is
+                        // (`Name::manifest`). The root's units record names no file of its own.
+                        let manifest = match name.kind {
+                            Kind::Units if !record.findings.is_empty() => manifest_path(rows, *name),
                             _ => None,
                         };
-                        lines.note(*name, crate::engine_lines::Class::Waited, crate::not_checked::waited::words(on, label, frame).as_bytes());
+                        for &(rule, start, end, from, to) in record.findings.iter() {
+                            lines.finding(*name, rule, start, end, manifest, &record.messages[from..to]);
+                        }
                     }
-                    _ => {
-                        let words = match failed.words {
-                            Some(words) => bstd::mem::format_in!(frame, "{}: {words}", failed.failure),
-                            None => bstd::mem::format_in!(frame, "{}", failed.failure),
-                        };
-                        lines.note(*name, crate::engine_lines::Class::Failure, words.as_bytes());
-                    }
-                },
-            }
-            continue;
-        };
-        let one = &outlined[at];
-        match &one.made {
-            Ok(record) => {
-                for &(rule, start, end, from, to) in record.findings.iter() {
-                    lines.finding(*name, rule, start, end, Some(&one.path), &record.messages[from..to]);
+                    Err(failed) => match failed.failure.why {
+                        // Its words its cause's name and its crate, as the old path files a wait
+                        // (work.rs `filed_answer`): the printer groups the waiters under the cause.
+                        Why::Waited { on } => {
+                            let label = match name.kind {
+                                Kind::CrateScope => names.and_then(|stage| stage.names.as_ref()).and_then(|world| world.crate_at(name.subject).map(|at| world.crate_label(at))),
+                                _ => None,
+                            };
+                            lines.note(*name, crate::engine_lines::Class::Waited, crate::not_checked::waited::words(on, label, frame).as_bytes());
+                        }
+                        _ => {
+                            let words = match failed.words {
+                                Some(words) => bstd::mem::format_in!(frame, "{}: {words}", failed.failure),
+                                None => bstd::mem::format_in!(frame, "{}", failed.failure),
+                            };
+                            lines.note(*name, crate::engine_lines::Class::Failure, words.as_bytes());
+                        }
+                    },
                 }
-            }
-            Err(why) => {
-                let path = slot_str(&one.path, Some(*name), "lines_of")?;
-                let failure = blaze_drive::TaskFailure { name: *name, why: *why };
-                lines.note(*name, crate::engine_lines::Class::Failure, bstd::mem::format_in!(frame, "`{path}`: its outline failed: {failure}").as_bytes());
+                continue;
+            };
+            let one = &outlined[at];
+            match &one.made {
+                Ok(record) => {
+                    for &(rule, start, end, from, to) in record.findings.iter() {
+                        lines.finding(*name, rule, start, end, Some(&one.path), &record.messages[from..to]);
+                    }
+                }
+                Err(why) => {
+                    let path = slot_str(&one.path, Some(*name), "lines_of")?;
+                    let failure = blaze_drive::TaskFailure { name: *name, why: *why };
+                    lines.note(*name, crate::engine_lines::Class::Failure, bstd::mem::format_in!(frame, "`{path}`: its outline failed: {failure}").as_bytes());
+                }
             }
         }
     }
@@ -9902,6 +9946,7 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
     /// The Names and Scripts stages' handles (engine_names.rs), shared with the pipeline.
     handles: &'d Handles<'s, 'f>,
     names: &'d mut Option<NamesStage<'f>>,
+    name_results: &'d mut NameResults<'r>,
     scripts: &'d mut ScriptsStage<'f>,
     bodies: &'d mut crate::engine_bodies::BodiesStage<'f>,
     heads: &'d mut crate::engine_heads::HeadsStage,
@@ -10918,7 +10963,7 @@ impl ScopeIndex {
     fn ensure_member_held(
         &mut self,
         m: usize,
-        stage: &NamesStage<'_>,
+        (stage, results): (&NamesStage<'_>, &NameResults<'_>),
         snap_cache: &mut Option<crate::store::SharedSnapshot>,
         store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
     ) {
@@ -10929,7 +10974,8 @@ impl ScopeIndex {
         }
         self.member_held_scanned[m] = true;
         let scope_name = self.scope_names[m];
-        if let Some(row) = stage.results.iter().rev().find(|one| one.name == scope_name) {
+        if let Some(at) = results.latest(scope_name) {
+            let row = &stage.results[at];
             if let Ok(record) = row.made.as_ref() {
                 for &(read, out) in record.reads.iter() {
                     if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
@@ -10974,13 +11020,13 @@ impl ScopeIndex {
     fn scan_settled_members_from(
         &mut self,
         scope_unsettled: &[bool],
-        stage: &NamesStage<'_>,
+        names: (&NamesStage<'_>, &NameResults<'_>),
         snap_cache: &mut Option<crate::store::SharedSnapshot>,
         store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
     ) {
         for m in 0..self.scope_names.len() {
             if self.is_scoped_member[m] && !self.member_held_scanned[m] && !scope_unsettled[m] {
-                self.ensure_member_held(m, stage, snap_cache, store);
+                self.ensure_member_held(m, names, snap_cache, store);
             }
         }
     }
@@ -11087,13 +11133,13 @@ impl ScopeIndex {
         &mut self,
         unsettled: &dyn Fn(Name) -> bool,
         found: &[bool],
-        stage: &NamesStage<'_>,
+        names: (&NamesStage<'_>, &NameResults<'_>),
         snap_cache: &mut Option<crate::store::SharedSnapshot>,
         store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
         frame: &'f Frame,
     ) -> &'f [bool] {
         let scope_unsettled = self.unsettled_scopes(unsettled, found, frame);
-        self.scan_settled_members_from(scope_unsettled, stage, snap_cache, store);
+        self.scan_settled_members_from(scope_unsettled, names, snap_cache, store);
         scope_unsettled
     }
 
@@ -11451,13 +11497,15 @@ fn stop_point(rq: &Drive<'_, '_, '_, '_, '_>) -> Result<(), CliError> {
     }
 }
 
-/// Upstream dispatch has first claim on pool slots. With no remaining runnable jobs
-/// a nonempty pipeline has answers to file immediately. A full pool also needs the
-/// coordinator in collect, where any completion can release a slot and wake readers.
-fn consumer_slot(upstream: Option<usize>, width: u32) -> bool {
+/// Only Pipeline::collect can observe individual completions. File first, then
+/// lend at most one turn of spare slots before collecting again. Zero demand
+/// with a nonempty pipeline means there are already answers to file.
+fn consumer_slot(upstream: Option<usize>, width: u32, previous: Option<Stage>) -> Option<usize> {
     match upstream {
-        None => true,
-        Some(runnable) => runnable != 0 && runnable < width as usize,
+        None => Some(usize::MAX),
+        Some(runnable) if runnable > 0 && runnable < width as usize
+            && matches!(previous, Some(Stage::Scripts | Stage::Names)) => Some(width as usize - runnable),
+        Some(_) => None,
     }
 }
 
@@ -11469,9 +11517,9 @@ fn scheduled_consumer(
     engine: &mut Engine<'_, Everything>,
     store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
     stage: &NamesStage<'_>,
-    index: &mut ScopeIndex,
-    schedule: &mut schedule::Schedule,
+    (index, schedule): &mut (ScopeIndex, schedule::Schedule),
     sealed: bool,
+    mut remaining: usize,
 ) -> Result<Option<Phase>, CliError> {
     let scratch = Frame::new(bstd::mem::Tag::Query)
         .map_err(|_| CliError::Text { what: "the consumer readiness frame could not be reserved (engine_check.rs)" })?;
@@ -11487,7 +11535,15 @@ fn scheduled_consumer(
         let mut heads = None;
         let mut bodies = None;
         let mut selected = false;
+        // Recursive signatures need each other's same-wave definitions (require_producers).
+        // An impl table also needs its signatures to avoid widening a read to the whole file.
+        // Probe without entering anything, stopping at one name beyond the available slots.
+        let probe_heads = kind == Stage::Heads && remaining != usize::MAX;
+        let mut eligible = Vec::new_in(&scratch);
         let phase = engine.next_phase_in(kind, &mut |name, unsettled| {
+            if remaining == 0 || eligible.len() > remaining {
+                return false;
+            }
             if refresh {
                 refresh = false;
                 if let Err(error) = schedule.update(unsettled) {
@@ -11506,7 +11562,7 @@ fn scheduled_consumer(
             } else if kind == Stage::Heads {
                 let snap = heads.get_or_insert_with(|| {
                     let found = index.found_units(rq.handles.found, stage.found(), rq.outlined, &scratch);
-                    let scopes = index.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    let scopes = index.prepare_scopes(unsettled, found, (stage, rq.name_results), &mut snap_cache, store, &scratch);
                     index.prepare_heads_from_scopes(scopes, unsettled, &scratch)
                 });
                 index.head_ready_from(name, snap)
@@ -11529,7 +11585,7 @@ fn scheduled_consumer(
                     } else {
                         &[][..]
                     };
-                    let scopes = index.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    let scopes = index.prepare_scopes(unsettled, found, (stage, rq.name_results), &mut snap_cache, store, &scratch);
                     index.prepare_bodies_from_scopes(scopes, unsettled, &scratch)
                 });
                 index.body_ready_from(name, snap) || schedule.added_body_owner(name).is_some_and(|owner| {
@@ -11537,14 +11593,30 @@ fn scheduled_consumer(
                         .is_ok_and(|at| snap.file_body_ready[at])
                 })
             };
-            selected |= ready;
+            if ready && probe_heads {
+                eligible.push(name);
+                return false;
+            }
+            if ready {
+                selected = true;
+                remaining -= 1;
+            }
             ready
         });
         if let Some(error) = fault {
             return Err(error);
         }
-        let phase = phase?;
-        if phase.is_some() {
+        let mut phase = phase?;
+        if !eligible.is_empty() && eligible.len() <= remaining {
+            // Engine::select visits waves in order, with names sorted within each wave.
+            // No admission during the probe changed the pending or in-flight sets.
+            eligible.sort_unstable();
+            selected = true;
+            remaining -= eligible.len();
+            phase = engine.next_phase_in(kind, &mut |name, _| eligible.binary_search(&name).is_ok())?;
+        }
+        if phase.is_some() || remaining == 0 {
+            // Even a turn spent entirely validating standing rows yields to collect.
             return Ok(phase);
         }
         refresh = selected;
@@ -11671,13 +11743,13 @@ where
     let width = if crate::engine_scripts::runner_clock().is_some() { rq.workers.get() } else { width };
     if prior.is_none()
         && allow_overlap
-        && consumer_slot(mixed.map(|_| pipeline.runnable_upstream()), width)
+        && let Some(limit) = consumer_slot(mixed.map(|_| pipeline.runnable_upstream()), width, rq.ran.last().map(|(phase, _, _)| phase.stage))
         && (mixed.is_some() || rq.found_served)
         && (engine.has_pending_stage(Stage::Heads) || engine.has_pending_stage(Stage::Bodies))
-        && let Some((index, schedule)) = consumers.as_mut()
+        && let Some(frontier) = consumers.as_mut()
         && let Some(stage) = rq.names.as_ref()
     {
-        prior = scheduled_consumer(rq, engine, store, stage, index, schedule, *upstream_sealed)?;
+        prior = scheduled_consumer(rq, engine, store, stage, frontier, *upstream_sealed, limit)?;
         if prior.is_some() {
             mixed = None;
         } else if mixed.is_none() {
@@ -14551,6 +14623,59 @@ where
     rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once, crate::engine_body_plan::OutlineReachMode::Complete)
 }
 
+/// NamesStage appends in merge order. Index every row, including failures that
+/// supersede an earlier success. Only the engine's entered order drives publication.
+struct NameResults<'r> {
+    by_name: blaze_hash::HashMap<Name, usize, SharedAlloc<'r>>,
+    indexed_len: usize,
+}
+
+impl<'r> NameResults<'r> {
+    fn new(alloc: SharedAlloc<'r>) -> Self {
+        Self { by_name: blaze_hash::HashMap::new_in(alloc), indexed_len: 0 }
+    }
+
+    fn extend(&mut self, results: &[crate::engine_units::Published<'_>]) {
+        for row in &results[self.indexed_len..] {
+            self.by_name.insert(row.name, self.indexed_len);
+            self.indexed_len += 1;
+        }
+    }
+
+    fn latest(&self, name: Name) -> Option<usize> {
+        self.by_name.get(&name).copied()
+    }
+}
+
+#[test]
+fn latest_names_result_includes_failed_replacements() {
+    use crate::engine_units::{Failure, Published};
+
+    let frame = Frame::new(bstd::mem::Tag::Query).expect("Names results frame");
+    let mut index = NameResults::new(SharedAlloc::global());
+    let source = blaze_ids::ContentId([1; 32]);
+    let name = Name::new(Kind::CrateScope, source);
+    let other = Name::new(Kind::CrateScope, blaze_ids::ContentId([2; 32]));
+    let success = |name| Published { name, source, wave: 0, made: Ok(work::Record::new_in(name, &frame)) };
+    let failure = blaze_drive::TaskFailure { name, why: Why::Refused { what: "replacement", rule: "test" } };
+    let rows = [
+        success(name),
+        success(other),
+        Published { name, source, wave: 1, made: Err(Failure { failure, words: None }) },
+        success(name),
+    ];
+    index.extend(&rows[..1]);
+    assert_eq!(index.latest(name), Some(0));
+    assert_eq!(index.latest(other), None);
+    index.extend(&rows[..3]);
+    index.extend(&rows[..3]);
+    assert_eq!(index.latest(name), Some(2));
+    assert_eq!(index.latest(other), Some(1));
+    index.extend(&rows);
+    assert_eq!(index.latest(name), Some(3));
+    assert_eq!(index.indexed_len, rows.len());
+}
+
 /// Publish Names and Heads to the request and stage other producers in key order.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "put phase handles, each named")]
@@ -14590,6 +14715,11 @@ fn put_phase<'f: 'm, 'm>(
     let mut put: Vec<Put<'_>, blaze_own::Alloc<'_>> = Vec::new_in(mem.alloc());
     let mut marks: Vec<(Name, Option<(blaze_drive::Key, blaze_ids::ContentId)>), blaze_own::Alloc<'_>> = Vec::new_in(mem.alloc());
     let names = rq.names.as_ref();
+    let mut name_slots = Vec::new_in(mem.alloc());
+    if phase.stage == Stage::Names && let Some(stage) = names {
+        rq.name_results.extend(&stage.results);
+        name_slots.reserve(entered.len());
+    }
     let (scripts, lints) = (&*rq.scripts, &*rq.lints);
     let mut has_children = false;
     let remaining = if phase.stage == Stage::Heads {
@@ -14615,12 +14745,12 @@ fn put_phase<'f: 'm, 'm>(
             Stage::Units if name.kind == Kind::Units => discovered.get(name).and_then(|one| one.made.as_ref().ok()).map(crate::engine_store::Listing::of),
             _ => None,
         };
-        let names_record = match phase.stage {
-            Stage::Names => names.and_then(|stage| {
-                let row = stage.results.iter().rev().find(|one| one.name == name)?;
-                Some((stage, row.made.as_ref().ok()?))
-            }),
-            _ => None,
+        let names_record = if phase.stage == Stage::Names && let Some(stage) = names {
+            let slot = rq.name_results.latest(name).ok_or(EngineCheckError::MissingRecord { name })?;
+            name_slots.push(slot);
+            stage.results[slot].made.as_ref().ok().map(|record| (stage, record))
+        } else {
+            None
         };
         let found = match phase.stage {
             Stage::Units => discovered.get(name).and_then(|one| one.made.as_ref().ok()).map(|record| (record.out, &record.reads[..], record.payload_bytes())),
@@ -14701,12 +14831,11 @@ fn put_phase<'f: 'm, 'm>(
     }
     drop(put);
     // The request owns the live payloads before wave construction storage is released.
-    for task in entered.iter() {
+    for (index, task) in entered.iter().enumerate() {
         let name = task.planned.name;
         let freed = match phase.stage {
             Stage::Names => rq.names.as_mut()
-                .and_then(|stage| stage.results.iter_mut().rev().find(|one| one.name == name))
-                .and_then(|one| one.made.as_mut().ok())
+                .and_then(|stage| stage.results[name_slots[index]].made.as_mut().ok())
                 .map_or(0, |record| record.release_handed()),
             Stage::Scripts => rq.scripts.results.iter_mut().find(|one| one.name == name)
                 .and_then(|one| one.made.as_mut().ok())
@@ -18183,6 +18312,71 @@ mod ready_notes_tests {
     use blaze_ids::ContentId;
     use bstd::mem::Frame;
 
+    #[test]
+    fn empty_task_findings_keep_plan_and_skipped_notes_and_unused_dependency_keys() {
+        use crate::engine_lines::{Class, Lines, decode_in_frame};
+        use blaze_engine::{Answer, Finished, Gen, Phase, Row, SMap, SVec, Stage};
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let io = Io::simulated(SimWorld::new(43, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("filesystem");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let err = io.need_err().expect("stderr");
+        let lent = home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 43 }, heap.alloc()).expect("store");
+        let mut store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, erased.handle()).expect("command store");
+
+        let units = Name::units();
+        let id = ContentId::of("units", b"standing");
+        let key = blaze_drive::Key(id);
+        let mut answer = Answer::new_in(alloc);
+        answer.serial = Gen(1);
+        answer.rows.insert(units, Row {
+            key, phase: Phase::new(Stage::Units, 0), file: units, source: id, out: id, serial: answer.serial,
+            defines: SVec::new_in(alloc), reads: SVec::new_in(alloc), by_cell: SVec::new_in(alloc),
+            findings: 0, inline: false, failed: false,
+        });
+        assert!(answer.with_findings.is_empty());
+        let finished = Finished {
+            answer, report: Default::default(), entered: SVec::new_in(alloc),
+            causes: SVec::new_in(alloc), touched: Default::default(),
+        };
+        let outside = crate::engine_body_plan::note_name(b"src/orphan.rs");
+        let bin = Name::new(Kind::FileItems, ContentId::of("bin", b"src/bin/off.rs"));
+        let mut prior = Lines::new_in(alloc);
+        prior.note(outside, Class::Outside, b"no unit holds this file");
+        prior.note(bin, Class::Told, b"required feature is off");
+        prior.finding(units, crate::unused_deps::UNUSED_DEPENDENCY_WARN, 0, 1, Some(b"Cargo.toml"), b"unused dependency");
+        let (prior_key, raw) = prior.record();
+        let last = decode_in_frame(&raw, frame, alloc).expect("standing lines");
+
+        let reads = crate::engine_scope_reads::ScopeReadsAs::DEFAULT;
+        let scripts = crate::engine_scripts::ScriptsStage::new(frame);
+        let mut bodies = crate::engine_bodies::BodiesStage::new(reads);
+        let heads = crate::engine_heads::HeadsStage::new(reads);
+        let lints = crate::engine_lints::LintsStage::new(None, id);
+        let discovered = crate::engine_units::Discovered {
+            published: blaze_own::Vec::new_in(frame), names: None, units: Default::default(),
+            cause: crate::engine_units::UnitsCause::ReadBack, plan: Default::default(), owed: blaze_own::Vec::new_in(frame),
+        };
+        let skipped = super::Skipped {
+            files: SVec::new_in(alloc), external: SVec::new_in(alloc), targets: SVec::new_in(alloc), carried: true,
+        };
+        let records = super::RecordKeys { base: None, changes: SMap::new_in(alloc) };
+        let made = super::lines_of(
+            &cx, &fs.root(), &mut store, None, false, &finished, &records, Some(&last),
+            (None, &scripts, &mut bodies, &heads, &lints), (&[], &[outside]), &discovered,
+            &crate::sweep::Rows::new_in(frame), &skipped, None, None, heap, alloc, frame,
+        ).expect("carry independent diagnostics");
+        assert_eq!(made.unused_dep_keys.as_slice(), &[crate::unused_deps::member_deps_key(key)]);
+        assert_eq!(made.lines.record().0, prior_key);
+        assert_eq!((made.unprinted, made.first_unprinted, made.standing_bodies_whole), (0, None, true));
+    }
+
     /// When `last_lines` has zero `Outside` (`Class::Told` on `Kind::BodyCheck`) notes — even if
     /// it holds normal body findings/notes — `has_outside_notes` is false and
     /// `unread_outside_notes` returns empty without hashing unread submodules. When an `Outside`
@@ -18338,6 +18532,18 @@ mod r4_tests {
         skip_lints: bool,
         driver: Option<crate::engine_ready_edit::Driver>,
     ) -> (u32, super::Checked) {
+        run_check_with_workers(io, checkout, toolchain, scope, skip_lints, driver, heads_shards::workers())
+    }
+
+    fn run_check_with_workers(
+        io: &Io,
+        checkout: &'static str,
+        toolchain: blaze_toolchain::ToolchainId,
+        scope: CheckScope<'static>,
+        skip_lints: bool,
+        driver: Option<crate::engine_ready_edit::Driver>,
+        workers: core::num::NonZeroU32,
+    ) -> (u32, super::Checked) {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root = fs.open_dir(&cx, &Path::new(checkout).expect("checkout")).expect("open checkout");
@@ -18353,7 +18559,7 @@ mod r4_tests {
         let opts = Opts {
             tools: crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
             producers,
-            workers: heads_shards::workers(),
+            workers,
             toolchain,
             heap: blaze_own::testing::heap(),
             place: Place {
@@ -18408,6 +18614,73 @@ mod r4_tests {
                 .expect("check succeeds");
             (shown.counts.errors, checked)
         })
+    }
+
+    #[test]
+    fn spare_consumer_turns_keep_serial_rows_keys_and_findings() {
+        use blaze_drive::Name;
+        use blaze_engine::Stage;
+        use crate::engine_scripts::{KeptReads, ScriptClock, ScriptRunner, with_runner};
+
+        // Hold one independent scope while the other releases several signatures at once.
+        struct SlowScope;
+        impl ScriptClock for SlowScope {
+            fn start(&self, _: Name, _: u64) -> u64 { panic!("no script in this workspace") }
+            fn end(&self, _: Name, _: u64) { panic!("no script in this workspace") }
+            fn names_admitted(&self, _: Name, krate: &str) -> u64 {
+                if krate == "slow" { 1000 } else { 1 }
+            }
+        }
+        impl ScriptRunner for SlowScope {
+            fn clock(&self) -> Option<&dyn ScriptClock> { Some(self) }
+            fn run(
+                &self, _: &bstd::Cx, _: &bstd::fs::Dir<bstd::fs::ReadWrite>, _: Name,
+                _: Option<KeptReads>, _: &[(blaze_drive::Input, &[u8])],
+            ) -> crate::scripts::PooledScript {
+                panic!("no script in this workspace")
+            }
+        }
+
+        let cold = |width| {
+            let io = Io::simulated(SimWorld::new(247, Limits::USUAL));
+            let toolchain = install_test_shelf(&io);
+            write_file(&io, "Cargo.toml", "[workspace]\nmembers = [\"fast\", \"slow\"]\nresolver = \"2\"\n");
+            for member in ["fast", "slow"] {
+                write_file(&io, &std::format!("{member}/Cargo.toml"), &std::format!(
+                    "[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ntest = false\n"
+                ));
+            }
+            write_file(&io, "fast/src/lib.rs", "pub struct A(pub &'static B);\npub struct B(pub &'static A);\npub fn c() {}\n");
+            write_file(&io, "slow/src/lib.rs", "pub fn wrong() -> u8 { true }\n");
+            let ((errors, checked), mut rows) = crate::engine_names::schedule_test::capture(false, false, || {
+                with_runner(&SlowScope, || run_check_with_workers(
+                    &io, "ws", toolchain, CheckScope::Whole, false,
+                    Some(crate::engine_ready_edit::Driver::Phases), core::num::NonZeroU32::new(width).expect("workers"),
+                ))
+            });
+            let last_name = checked.phases.iter().rposition(|(p, _, _)| p.stage == Stage::Names).expect("Names ran");
+            let mut early = checked.phases[..last_name].iter().filter(|(p, _, _)| matches!(p.stage, Stage::Heads | Stage::Bodies));
+            if width == 1 {
+                assert!(early.next().is_none());
+                assert!(checked.phases.iter().any(|(p, _, n)| p.stage == Stage::Heads && *n > 1));
+            } else {
+                assert!(early.clone().all(|(_, _, n)| *n < width));
+                if width == 2 {
+                    assert!(checked.phases[last_name..].iter().any(|(p, _, n)| p.stage == Stage::Heads && *n >= 3));
+                } else {
+                    assert!(early.any(|(p, _, n)| p.stage == Stage::Heads && *n >= 3), "expected overlapping heads: {:?}", checked.phases);
+                }
+            }
+            rows.sort_unstable_by_key(|row| row.name);
+            assert!(rows.len() >= 2 && checked.bodies_checked > 0 && errors > 0);
+            let printed = io.script(|host| host.out.clone()).expect("printed findings");
+            assert!(!printed.is_empty());
+            let stored = checked.stored.expect("cold publication");
+            (rows, checked.records.digest(), stored.root, stored.pages, errors, printed)
+        };
+        let serial = cold(1);
+        assert_eq!(serial, cold(2));
+        assert_eq!(serial, cold(16));
     }
 
     #[test]
@@ -19154,13 +19427,23 @@ mod scope_index_tests {
     }
 
     #[test]
-    fn consumer_dispatch_uses_the_first_spare_slot() {
-        assert!(super::consumer_slot(None, 1));
-        assert!(!super::consumer_slot(Some(0), 18)); // answered, file now
-        assert!(!super::consumer_slot(Some(1), 1));
-        assert!(super::consumer_slot(Some(17), 18));
-        assert!(!super::consumer_slot(Some(18), 18));
-        assert!(!super::consumer_slot(Some(19), 18));
+    fn consumer_dispatch_lends_only_spare_slots_between_collections() {
+        use blaze_engine::Stage;
+        use super::consumer_slot;
+
+        for producer in [Stage::Scripts, Stage::Names] {
+            let last = Some(producer);
+            assert_eq!(consumer_slot(Some(0), 18, last), None);
+            assert_eq!(consumer_slot(Some(1), 1, last), None);
+            assert_eq!(consumer_slot(Some(1), 4, last), Some(3));
+            assert_eq!(consumer_slot(Some(17), 18, last), Some(1));
+            assert_eq!(consumer_slot(Some(18), 18, last), None);
+            assert_eq!(consumer_slot(Some(19), 18, last), None);
+        }
+        for last in [None, Some(Stage::Heads), Some(Stage::Bodies)] {
+            assert_eq!(consumer_slot(Some(1), 4, last), None);
+            assert_eq!(consumer_slot(None, 1, last), Some(usize::MAX));
+        }
     }
 
     #[test]

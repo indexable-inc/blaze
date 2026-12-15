@@ -2289,7 +2289,7 @@ pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, ToolchainBaseSave::Immediate).map(|(saved, _)| saved)
 }
 
 /// [`save_edit`] keying every page into the reach root: the page edit test's planted control.
@@ -2313,7 +2313,7 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
     frame: &Frame,
     last_root: Option<Key>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep, LastSaveHint::NONE)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep, LastSaveHint::NONE, ToolchainBaseSave::Immediate).map(|(saved, _)| saved)
 }
 
 /// The `Ready` driver's commit of an edit (D187, engine_ready_check.rs): `kept`'s changed rows
@@ -2343,7 +2343,69 @@ pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     save_base: SaveBase,
     hint: LastSaveHint<'_>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, ToolchainBaseSave::Immediate).map(|(saved, _)| saved)
+}
+
+pub(crate) enum ToolchainBaseSave {
+    Immediate,
+    Defer(SharedAlloc<'static>),
+}
+
+struct ToolchainRow<R> {
+    name: Name,
+    record: Key,
+    cause: Option<(blaze_engine::Gen, blaze_engine::Cause)>,
+    row: R,
+}
+
+/// Compact checkout pages can omit read digests. Keep only the selected
+/// rows in full, independent of the request arena and its standing pages.
+pub(crate) struct DeferredToolchainBase {
+    serial: blaze_engine::Gen,
+    rows: blaze_engine::SVec<'static, ToolchainRow<blaze_engine::Row<'static>>>,
+    toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
+    tools: Tools,
+    workers: core::num::NonZeroU32,
+}
+
+#[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
+pub(crate) fn save_for_check<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    name: &str,
+    toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
+    tools: &Tools,
+    kept: &Kept<'_>,
+    printed: Printed,
+    lines: (Key, &[u8]),
+    last: Option<&Stored<'_>>,
+    rows: &Rows<'_>,
+    journal: &crate::journal_sweep::Taken<'_>,
+    alloc: SharedAlloc<'_>,
+    frame: &Frame,
+    row_keys: &[Key],
+    (last_root, workers): (Option<Key>, core::num::NonZeroU32),
+    save_base: SaveBase,
+    ready: Option<LastSaveHint<'_>>,
+    policy: ToolchainBaseSave,
+) -> Result<(Saved, Option<DeferredToolchainBase>), CliError> {
+    let (writer, hint) = match (ready, last, &policy) {
+        (Some(_), None, _) => return Err(page_error(PagesError::Base { serial: kept.answer.serial })),
+        (Some(hint), Some(base), ToolchainBaseSave::Immediate) => {
+            return save_changes(cx, store, lent, name, toolchain, target, tools, kept, printed, lines,
+                base, rows, journal, alloc, frame, row_keys, (last_root, workers), save_base, hint).map(|saved| (saved, None));
+        }
+        (None, _, ToolchainBaseSave::Immediate) => {
+            return save_edit(cx, store, lent, name, toolchain, target, tools, kept, printed, lines,
+                last, rows, journal, alloc, frame, row_keys, (last_root, workers), save_base).map(|saved| (saved, None));
+        }
+        (Some(hint), Some(_), ToolchainBaseSave::Defer(_)) => (Writer::Ready, hint),
+        (None, _, ToolchainBaseSave::Defer(_)) => (Writer::Phases, LastSaveHint::NONE),
+    };
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, writer, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, policy)
 }
 
 const SAVE_TASK_FRAME: usize = 64 << 10;
@@ -2711,19 +2773,70 @@ fn put_local_answer_one<'m, D: Driver, S: Sharing>(
     }
 }
 
+/// Successful payload checks for one save and one held store generation. The scope
+/// check covers owned children too. Only failure diagnostics depend on the full name.
+struct VerifiedRecords<'a> {
+    generation: Option<u64>,
+    held: blaze_hash::Map<(blaze_drive::Kind, Key), core::ops::Range<usize>, blaze_hash::FixedState, SharedAlloc<'a>>,
+    children: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>>,
+    scratch: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>>,
+}
+
+impl<'a> VerifiedRecords<'a> {
+    fn new(alloc: SharedAlloc<'a>) -> Self {
+        Self {
+            generation: None,
+            held: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
+            children: blaze_own::Vec::new_in(alloc),
+            scratch: blaze_own::Vec::new_in(alloc),
+        }
+    }
+
+    fn verify<D: Driver>(
+        &mut self,
+        lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+        name: Name,
+        record: Key,
+    ) -> Result<&[blaze_cas::Key], crate::engine_answer_rows::PublishError> {
+        if !matches!(name.kind, blaze_drive::Kind::CrateScope | blaze_drive::Kind::Signature) {
+            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut self.scratch)?;
+            return Ok(&[]);
+        }
+        let generation = lent.generation();
+        if self.generation != Some(generation) {
+            self.held.clear();
+            self.children.clear();
+            self.generation = Some(generation);
+        }
+        let key = (name.kind, record);
+        if let Some(range) = self.held.get(&key) {
+            return Ok(&self.children[range.clone()]);
+        }
+        let start = self.children.len();
+        if name.kind == blaze_drive::Kind::CrateScope {
+            if let Err(error) = crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut self.children) {
+                self.children.truncate(start);
+                return Err(error);
+            }
+        } else {
+            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut self.scratch)?;
+        }
+        self.held.insert(key, start..self.children.len());
+        Ok(&self.children[start..])
+    }
+}
+
 /// Enforces strict bottom-up Merkle visibility before writing any answer page, radix shard,
 /// header shard, lines record, or sealed pointer. Verify each encoded page's names and heads
 /// using the same payload list that supplies the page's reach index.
 fn verify_encoded_records<D: Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     encoded: &pages::Encoded<'_>,
-    alloc: SharedAlloc<'_>,
+    verified: &mut VerifiedRecords<'_>,
 ) -> Result<(), CliError> {
-    let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
     for (_, rows) in encoded.page_records() {
         for &(name, record) in rows {
-            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut cas_buf)
-                .map_err(|why| payload_error(name, record, why))?;
+            verified.verify(lent, name, record).map_err(|why| payload_error(name, record, why))?;
         }
     }
     Ok(())
@@ -2738,7 +2851,7 @@ std::thread_local! {
 /// workers compute `beside_key`, sort & deduplicate non-scope key lists, pack contiguous 32-byte
 /// key slices, and compute `record_crc` while bytes are hot in cache; the main thread publishes
 /// all non-scope pages in one batched `index_beside_presorted_batch_par` call and delegates the
-/// few `CrateScope` pages to `StoreSink::index_rows_into`.
+/// few `CrateScope` pages to `StoreSink::index_rows_into` with their worker-collected records.
 #[expect(clippy::too_many_arguments, reason = "parallel reach publisher: each handle is one store, pool, or allocator input")]
 fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     cx: &Cx,
@@ -2749,23 +2862,26 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     workers: core::num::NonZeroU32,
     span: &'static str,
     batch_par: &crate::store::CxPar<'_>,
-    mut collect_toolchain: Option<&mut blaze_own::Vec<Key, SharedAlloc<'a>>>,
+    collect_toolchain: Option<&mut blaze_own::Vec<Key, SharedAlloc<'a>>>,
     alloc: SharedAlloc<'a>,
+    verified: &mut VerifiedRecords<'_>,
 ) -> Result<(BesideCache<'a>, u32), CliError> {
     use crate::engine_answer_rows::{PublishError, StoreSink};
 
     enum ReachPayload<'a> {
         Single([u8; 32]),
         Many(blaze_own::Vec<u8, SharedAlloc<'a>>),
-        Scopes,
+        Scopes {
+            records: blaze_own::Vec<Key, SharedAlloc<'a>>,
+            scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>>,
+        },
+        OverCap,
     }
     struct PreparedReach<'a> {
         page: Key,
         beside: blaze_cas::Key,
         payload: ReachPayload<'a>,
         crc: u32,
-        scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>>,
-        over_cap: bool,
     }
 
     let mut all_recs: blaze_own::Vec<(Key, &[(Name, Key)]), SharedAlloc<'a>> =
@@ -2779,7 +2895,7 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     let omit_payload = None;
     let admit_payload = |&(_, record): &(Name, Key)| omit_payload != Some(record);
     let index_tag = blaze_keyed::kind::ReservedTag::Index.tag();
-    let prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows), scratch| {
+    let mut prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows), scratch| {
         let cas_page = blaze_cas::Key(page.0);
         let beside = blaze_cas::plain::beside_key(cas_page);
         if rows.is_empty() {
@@ -2789,27 +2905,28 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
                 beside,
                 payload: ReachPayload::Single(page.0.0),
                 crc,
-                scopes: blaze_own::Vec::new_in(alloc),
-                over_cap: false,
             };
         }
-        let mut keys: blaze_own::Vec<blaze_cas::Key, &Frame> =
+        let mut keys: blaze_own::Vec<Key, &Frame> =
             blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), scratch);
         let mut scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
-        keys.push(cas_page);
+        keys.push(page);
         for &(name, record) in rows.iter().filter(|row| admit_payload(row)) {
-            keys.push(blaze_cas::Key(record.0));
+            keys.push(record);
             if name.kind == blaze_drive::Kind::CrateScope {
                 scopes.push((name, record));
             }
         }
         if !scopes.is_empty() {
-            return PreparedReach { page, beside, payload: ReachPayload::Scopes, crc: 0, scopes, over_cap: false };
+            // Only scope pages need the record list to outlive this worker's scratch frame.
+            let mut records = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
+            records.extend_from_slice(&keys);
+            return PreparedReach { page, beside, payload: ReachPayload::Scopes { records, scopes }, crc: 0 };
         }
         keys.sort_unstable();
         keys.dedup();
         if keys.len() > blaze_cas::plain::INDEX_KEYS_MOST {
-            return PreparedReach { page, beside, payload: ReachPayload::Scopes, crc: 0, scopes, over_cap: true };
+            return PreparedReach { page, beside, payload: ReachPayload::OverCap, crc: 0 };
         }
         let mut packed: blaze_own::Vec<u8, SharedAlloc<'a>> =
             blaze_own::Vec::with_capacity_in(keys.len().saturating_mul(32), alloc);
@@ -2817,26 +2934,8 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
             packed.extend_from_slice(&k.0.0);
         }
         let crc = blaze_cas::plain::record_crc(&beside.0, index_tag, packed.as_slice());
-        PreparedReach { page, beside, payload: ReachPayload::Many(packed), crc, scopes, over_cap: false }
+        PreparedReach { page, beside, payload: ReachPayload::Many(packed), crc }
     })?;
-
-    for item in &prepared {
-        if item.over_cap {
-            return Err(reach_error(PublishError::RowsReach {
-                segment: item.page,
-                cap: blaze_cas::plain::INDEX_KEYS_MOST,
-            }));
-        }
-    }
-    if let Some(tc_out) = collect_toolchain.as_deref_mut() {
-        for &(_, rows) in &all_recs {
-            for &(name, record) in rows {
-                if store.is_toolchain(name) {
-                    tc_out.push(record);
-                }
-            }
-        }
-    }
 
     let total_pages = u32::try_from(all_recs.len()).unwrap_or(u32::MAX);
     let mut indexed_beside: BesideCache<'a> = blaze_hash::Map::new(blaze_hash::MapOpts {
@@ -2846,9 +2945,9 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     });
     let mut presorted: blaze_own::Vec<(blaze_cas::Key, &[u8], u32), SharedAlloc<'a>> =
         blaze_own::Vec::with_capacity_in(prepared.len(), alloc);
-    let mut has_scopes = false;
-    for item in &prepared {
-        match &item.payload {
+    let mut scope_pages = blaze_own::Vec::new_in(alloc);
+    for item in &mut prepared {
+        match &mut item.payload {
             ReachPayload::Single(raw) => {
                 presorted.push((item.beside, raw.as_slice(), item.crc));
                 indexed_beside.insert(item.page.0.0, item.beside);
@@ -2857,8 +2956,23 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
                 presorted.push((item.beside, packed.as_slice(), item.crc));
                 indexed_beside.insert(item.page.0.0, item.beside);
             }
-            ReachPayload::Scopes => {
-                has_scopes = true;
+            ReachPayload::Scopes { records, scopes } => {
+                scope_pages.push((item.page, records, scopes.as_slice()));
+            }
+            ReachPayload::OverCap => {
+                return Err(reach_error(PublishError::RowsReach {
+                    segment: item.page,
+                    cap: blaze_cas::plain::INDEX_KEYS_MOST,
+                }));
+            }
+        }
+    }
+    if let Some(tc_out) = collect_toolchain {
+        for &(_, rows) in &all_recs {
+            for &(name, record) in rows {
+                if store.is_toolchain(name) {
+                    tc_out.push(record);
+                }
             }
         }
     }
@@ -2868,29 +2982,23 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     }
     drop(presorted);
 
-    if has_scopes {
+    if !scope_pages.is_empty() {
         let mut sink = StoreSink { cx, store, lent, toolchain };
-        let mut records = blaze_own::Vec::new_in(alloc);
         let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
-        for (item, &(_, rows)) in prepared.into_iter().zip(all_recs.iter()) {
-            if item.scopes.is_empty() {
-                continue;
-            }
-            records.clear();
-            records.reserve(rows.len().saturating_add(1));
-            records.push(item.page);
-            for &(_, record) in rows.iter().filter(|row| admit_payload(row)) {
-                records.push(record);
-            }
-            let beside = sink.index_rows_into(item.page, &records, &item.scopes, &mut cas_buf).map_err(|error| {
-                if let PublishError::ScopeRecord { record, .. } = &error
-                    && let Some(&(name, record)) = item.scopes.iter().find(|(_, key)| key == record)
-                {
-                    return payload_error(name, record, error);
+        for (page, records, scopes) in scope_pages {
+            // Reach follows one index level. Recreate the side index from the
+            // verified record's own children, even if GC swept its old index.
+            for &(name, record) in scopes {
+                let children = verified.verify(lent, name, record).map_err(|error| payload_error(name, record, error))?;
+                if !children.is_empty() {
+                    let index = lent.index_beside(blaze_cas::Key(record.0), children)
+                        .map_err(|error| reach_error(PublishError::Cas(error)))?;
+                    records.extend(children.iter().map(|child| Key(child.0)));
+                    records.push(Key(index.0));
                 }
-                reach_error(error)
-            })?;
-            indexed_beside.insert(item.page.0.0, beside);
+            }
+            let beside = sink.index_rows_into(page, records, &[], &mut cas_buf).map_err(reach_error)?;
+            indexed_beside.insert(page.0.0, beside);
         }
     }
     Ok((indexed_beside, total_pages))
@@ -2949,7 +3057,8 @@ fn save<'m, D: Driver, S: Sharing>(
     workers: core::num::NonZeroU32,
     save_base: SaveBase,
     hint: LastSaveHint<'_>,
-) -> Result<Saved, CliError> {
+    policy: ToolchainBaseSave,
+) -> Result<(Saved, Option<DeferredToolchainBase>), CliError> {
     // Incremental edits (`last.is_some()` with few changed causes) reuse `request_alloc` and the
     // caller's scratch frame directly, avoiding the cost of reserving and unmapping a brand-new
     // 64 GiB `PHASE_RESERVE` `blaze_mem::Root` + 1 GiB `PAGE_SCRATCH_FRAME` on every edit.
@@ -2973,7 +3082,7 @@ fn save<'m, D: Driver, S: Sharing>(
         None => request_alloc,
     };
     let inline_scratch = small_edit.then_some(frame);
-    let result = (|| -> Result<Saved, CliError> {
+    let result = (|| -> Result<(Saved, Option<DeferredToolchainBase>), CliError> {
     let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
     let drive_crc = |key: &[u8; 32], bytes: &[u8]| blaze_cas::plain::record_crc(&ContentId(*key), drive_tag, bytes);
     let encode_cx = cx.span("answer: encode");
@@ -3111,7 +3220,8 @@ fn save<'m, D: Driver, S: Sharing>(
     };
     drop(encode_cx);
     let verified_generation = lent.generation();
-    verify_encoded_records(lent, &encoded, alloc)?;
+    let mut verified = VerifiedRecords::new(alloc);
+    verify_encoded_records(lent, &encoded, &mut verified)?;
     // The encoder's puts are task pages first (`..task_puts`), then radix/directory sub-records,
     // then the top root last (durable order: children before parent).
     let task_puts = usize::try_from(encoded.task_puts).unwrap_or(0);
@@ -3319,11 +3429,11 @@ fn save<'m, D: Driver, S: Sharing>(
     saved.lines_key = lines.0;
     saved.facts = facts;
     // A page and the payloads of *every* row on it share one immutable reach index.
-    // StoreSink also includes each names payload's expansion index and its children.
+    // Include each names payload's expansion index and its verified children.
     // The store follows exactly one index level from an indexed root.
     // A large save can commit page batches and adopt a newer manifest before the root flip.
     if lent.generation() != verified_generation {
-        verify_encoded_records(lent, &encoded, alloc)?;
+        verify_encoded_records(lent, &encoded, &mut verified)?;
     }
     let mut toolchain_records = blaze_own::Vec::new_in(alloc);
     let (indexed_beside, reach_puts) = publish_page_reach_par(
@@ -3337,6 +3447,7 @@ fn save<'m, D: Driver, S: Sharing>(
         &reach_par,
         Some(&mut toolchain_records),
         alloc,
+        &mut verified,
     )?;
     saved.puts += reach_puts;
     let reach_name = bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}");
@@ -3459,9 +3570,20 @@ fn save<'m, D: Driver, S: Sharing>(
     // Refresh the toolchain-only fallback base (`tool-base.<PINNED>.<TRIPLE>.<tools>`) whenever
     // this build holds non-failed closed toolchain rows, so any fresh project or git worktree
     // automatically reuses pre-warmed `core`/`alloc`/`std`/`bstd`.
-    let tc_cx = cx.span("answer: toolchain_base");
-    keep_toolchain_base(&tc_cx, store, lent, toolchain, target, tools, kept, workers, alloc, frame)?;
-    drop(tc_cx);
+    let deferred = match policy {
+        ToolchainBaseSave::Immediate => {
+            let tc_cx = cx.span("answer: toolchain_base");
+            let fresh = toolchain_rows(store, kept, frame, |row| row);
+            keep_toolchain_base(&tc_cx, store, lent, toolchain, target, tools, kept.answer.serial, workers, alloc, frame, &mut verified, &fresh)?;
+            None
+        }
+        ToolchainBaseSave::Defer(heap) => {
+            let rows = toolchain_rows(store, kept, heap, |row| copy_row(row, heap));
+            (!rows.is_empty()).then_some(DeferredToolchainBase {
+                serial: kept.answer.serial, rows, toolchain, target, tools: *tools, workers,
+            })
+        }
+    };
     store.pin(name, &[key])?;
     // Reset `<name>.journal` to `[key]` (reusing the exact same 32-byte root record as `name`)
     // so subsequent runs do not probe older segments for a stale checkpoint of an earlier answer.
@@ -3472,7 +3594,7 @@ fn save<'m, D: Driver, S: Sharing>(
     let base_aux = match save_base {
         SaveBase::Skip => {
             saved.base = BaseKept::NotAsked;
-            return Ok(saved);
+            return Ok((saved, deferred));
         }
         SaveBase::Keep => BaseAux::default(),
         SaveBase::KeepWith(aux) => aux,
@@ -3480,7 +3602,7 @@ fn save<'m, D: Driver, S: Sharing>(
     #[cfg(test)]
     if base_plant() == BasePlant::OnePointer {
         store.pin(LATEST_ROOT, &[key])?;
-        return Ok(saved);
+        return Ok((saved, deferred));
     }
     let base_cx = cx.span("answer: keep_base");
     saved.base = keep_base(
@@ -3501,7 +3623,7 @@ fn save<'m, D: Driver, S: Sharing>(
         frame,
     )?;
     drop(base_cx);
-    Ok(saved)
+    Ok((saved, deferred))
     })();
     drop(save_mem);
     result
@@ -4345,66 +4467,85 @@ fn copy_row<'a>(row: &blaze_engine::Row<'_>, alloc: SharedAlloc<'a>) -> blaze_en
     }
 }
 
+/// The check's store owns the trusted subject list. Select only its live rows,
+/// excluding carried rows outside a delta, before that store is dropped.
+fn toolchain_rows<'r, 'a, D: Driver, S: Sharing, A: core::alloc::Allocator, R>(
+    store: &CommandStore<'_, '_, D, S>,
+    kept: &'r Kept<'a>,
+    alloc: A,
+    take: impl Fn(&'r blaze_engine::Row<'a>) -> R,
+) -> blaze_own::Vec<ToolchainRow<R>, A> {
+    let mut rows = blaze_own::Vec::new_in(alloc);
+    // Name is ordered by kind first. Seek directly to the three eligible
+    // ranges in the payload map, without walking all bodies or source files.
+    use blaze_drive::Kind;
+    let work = kept.answer.work();
+    for kind in [Kind::Signature, Kind::ImplBucket, Kind::CrateScope] {
+        let first = Name::new(kind, ContentId([0; 32]));
+        let last = Name::new(kind, ContentId([u8::MAX; 32]));
+        for (&name, &record) in kept.records.range(first..=last) {
+            if !store.is_toolchain(name) {
+                continue;
+            }
+            let row = match work {
+                Some(delta) => delta.rows.get(&name).and_then(Option::as_ref),
+                None => kept.answer.rows.get(&name),
+            };
+            if let Some(row) = row.filter(|row| !row.failed) {
+                rows.push(ToolchainRow { name, record, cause: kept.causes.get(&name).copied(), row: take(row) });
+            }
+        }
+    }
+    rows
+}
+
+/// Verification starts afresh after the check commit and any guest writes.
+pub(crate) fn publish_deferred_toolchain_base<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    deferred: DeferredToolchainBase,
+    alloc: SharedAlloc<'_>,
+    frame: &Frame,
+) -> Result<(), CliError> {
+    let tc_cx = cx.span("answer: toolchain_base");
+    keep_toolchain_base(
+        &tc_cx, store, lent, deferred.toolchain, deferred.target, &deferred.tools, deferred.serial,
+        deferred.workers, alloc, frame, &mut VerifiedRecords::new(alloc), &deferred.rows,
+    )
+}
+
 /// Writes or merges the toolchain-only fallback base (`tool-base.<PINNED>.<target>.<tools>`)
-/// whenever `kept` contains non-failed toolchain rows (`store.is_toolchain`). Unchanged bases
+/// for the check's non-failed toolchain rows (`store.is_toolchain`). Unchanged bases
 /// perform no writes; new toolchain sets (e.g. `bstd` added after `std`) are merged cleanly.
 #[expect(clippy::too_many_arguments, reason = "toolchain base save edge: each argument one handle")]
-fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
+fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<blaze_engine::Row<'r>>>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     toolchain: blaze_toolchain::ToolchainId,
     target: crate::graph::TargetTriple,
     tools: &Tools,
-    kept: &Kept<'_>,
+    serial: blaze_engine::Gen,
     workers: core::num::NonZeroU32,
     alloc: SharedAlloc<'_>,
     frame: &Frame,
+    verified: &mut VerifiedRecords<'_>,
+    fresh: &[ToolchainRow<R>],
 ) -> Result<(), CliError> {
-    let row_of = |name: &Name| -> Option<&blaze_engine::Row<'_>> {
-        if let Some(work) = kept.answer.work()
-            && let Some(slot) = work.rows.get(name)
-        {
-            return slot.as_ref();
-        }
-        kept.answer.rows.get(name)
-    };
-    let mut fresh_names: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(frame);
-    if let Some(work) = kept.answer.work() {
-        for (&name, slot) in work.rows.iter() {
-            if let Some(row) = slot
-                && !row.failed
-                && store.is_toolchain(name)
-                && kept.records.contains_key(&name)
-            {
-                fresh_names.push(name);
-            }
-        }
-    } else {
-        for (&name, row) in kept.answer.rows.iter() {
-            if !row.failed && store.is_toolchain(name) && kept.records.contains_key(&name) {
-                fresh_names.push(name);
-            }
-        }
-    }
-    fresh_names.sort_unstable();
-    fresh_names.dedup();
-    let mut scope_check_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
-    let mut verified_fresh: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::with_capacity_in(fresh_names.len(), frame);
-    for &name in fresh_names.iter() {
-        let Some(&record) = kept.records.get(&name) else {
-            continue;
-        };
-        match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut scope_check_buf) {
-            Ok(()) => verified_fresh.push(name),
+    let mut verified_rows = blaze_own::Vec::with_capacity_in(fresh.len(), frame);
+    for item in fresh {
+        match verified.verify(lent, item.name, item.record) {
+            Ok(_) => verified_rows.push(item),
             Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
                 bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
             }
             Err(error) => return Err(reach_error(error)),
         }
     }
-    let verified_names = verified_fresh;
-    if verified_names.is_empty() {
+    // toolchain_rows visits disjoint ranges in Name order.
+    debug_assert!(verified_rows.windows(2).all(|pair| pair[0].name < pair[1].name));
+    if verified_rows.is_empty() {
         return Ok(());
     }
     let tc_root = toolchain_base_root(toolchain, target, tools, frame);
@@ -4412,7 +4553,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         Some(Ok(ptr)) => Some((ptr.root, ptr.headers)),
         _ => None,
     };
-    // Fast unchanged check: inspect ONLY the pages holding `fresh_names` in place via `Stored`
+    // Fast unchanged check: inspect only the pages holding fresh rows in place via `Stored`
     // without decoding the entire `tool-base` answer. Only fall through to `pages::decode` +
     // merge when at least one toolchain row is new or changed, reach roots are missing, or a
     // pre-fix `tool-base` lacks `root.files` ownership for its rows.
@@ -4425,30 +4566,54 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         existing_reach_ok = true;
         let snapshot = store.snapshot_in(alloc)?;
         let existing = Stored::new(&root, &snapshot, ptr_headers, pages::Check::Store, alloc);
-        let unchanged = verified_names.iter().all(|name| {
-            let Some(new_row) = row_of(name) else { return false };
+        let unchanged = verified_rows.iter().all(|item| {
+            let name = &item.name;
+            let new_row: &blaze_engine::Row<'r> = item.row.borrow();
             if !new_row.inline && !root.files.contains_key(&new_row.file) {
                 return false;
             }
             let Ok(Some(page)) = existing.page(*name) else { return false };
             let Ok(Some(old_row)) = existing.row_on(page, *name) else { return false };
             let Ok(old_record) = existing.record_on(page, *name) else { return false };
-            !old_row.facts.failed
-                && old_row.facts.key == new_row.key
-                && old_row.facts.out == new_row.out
-                && old_record == kept.records.get(name).copied()
-                && new_row.defines.iter().all(|&(cell, digest)| {
-                    let cid = blaze_engine::CellId { of: *name, cell };
-                    if page.is_compact() {
-                        let Ok(Some(tasks)) = existing.task_table() else { return false };
-                        page.cell_prefix(&cid, Some(tasks)).is_some_and(|(prefix, _)| {
-                            prefix == pages::digest_prefix16(&digest)
-                                && old_row.defines().any(|(c, d)| c == cell && d == digest)
-                        })
-                    } else {
-                        page.cell(&cid).is_some_and(|(stored_digest, _)| stored_digest == digest)
-                    }
+            if old_row.facts.failed
+                || old_row.facts.key != new_row.key
+                || old_row.facts.out != new_row.out
+                || old_record != Some(item.record)
+            {
+                return false;
+            }
+            if !page.is_compact() {
+                return new_row.defines.iter().all(|&(cell, digest)| {
+                    page.cell(&blaze_engine::CellId { of: *name, cell }).is_some_and(|(stored, _)| stored == digest)
+                });
+            }
+            if new_row.defines.is_empty() {
+                return true;
+            }
+            let Ok(Some(tasks)) = existing.task_table() else { return false };
+            // Compact cells only carry a prefix. Index full pairs once for large rows
+            // so a prefix match never requires a fresh scan of every definition.
+            let pairs = (new_row.defines.len() >= 16).then(|| {
+                let mut pairs = blaze_hash::Set::new(blaze_hash::SetOpts {
+                    hasher: blaze_hash::FixedState,
+                    alloc,
+                    capacity: Some(old_row.defines().len()),
+                });
+                for pair in old_row.defines() {
+                    pairs.insert(pair);
+                }
+                pairs
+            });
+            new_row.defines.iter().all(|&(cell, digest)| {
+                let cid = blaze_engine::CellId { of: *name, cell };
+                page.cell_prefix(&cid, Some(tasks)).is_some_and(|(prefix, _)| {
+                    prefix == pages::digest_prefix16(&digest)
+                        && match &pairs {
+                            Some(index) => index.contains(&(cell, digest)),
+                            None => old_row.defines().any(|pair| pair == (cell, digest)),
+                        }
                 })
+            })
         });
         if unchanged {
             return Ok(());
@@ -4456,7 +4621,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     }
     // Never decode or carry rows from a `tool-base` whose reach root failed verification or whose
     // carried `CrateScope` records (or their expansion/D189 children) are no longer held in `lent`:
-    // rebuild `tool-base` cleanly from `fresh_names` instead of aborting the checkout's `save()`.
+    // rebuild `tool-base` cleanly from fresh rows instead of aborting the checkout's `save()`.
     let prev = if existing_reach_ok {
         match existing_ptr {
             Some((ptr_root, _)) => {
@@ -4485,11 +4650,11 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
                     Some(existing) => {
                         let mut prev_ok = true;
                         for (&name, &record) in existing.records.iter() {
-                            if verified_names.binary_search(&name).is_ok() {
+                            if verified_rows.binary_search_by_key(&name, |item| item.name).is_ok() {
                                 continue;
                             }
-                            match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut scope_check_buf) {
-                                Ok(()) => {}
+                            match verified.verify(lent, name, record) {
+                                Ok(_) => {}
                                 Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
                                     bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
                                     prev_ok = false;
@@ -4515,18 +4680,14 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         }
         None => Kept::new_in(alloc),
     };
-    if tc_kept.answer.serial.0 < kept.answer.serial.0 {
-        tc_kept.answer.serial = kept.answer.serial;
+    if tc_kept.answer.serial.0 < serial.0 {
+        tc_kept.answer.serial = serial;
     }
-    for &name in verified_names.iter() {
-        if let Some(row) = row_of(&name) {
-            tc_kept.answer.rows.insert(name, copy_row(row, alloc));
-        }
-        if let Some(&record) = kept.records.get(&name) {
-            tc_kept.records.insert(name, record);
-        }
-        if let Some(&cause) = kept.causes.get(&name) {
-            tc_kept.causes.insert(name, cause);
+    for item in verified_rows {
+        tc_kept.answer.rows.insert(item.name, copy_row(item.row.borrow(), alloc));
+        tc_kept.records.insert(item.name, item.record);
+        if let Some(cause) = item.cause {
+            tc_kept.causes.insert(item.name, cause);
         }
     }
     // Rebuild `by_file`, `cells`, and `readers` from all standing toolchain rows so:
@@ -4586,7 +4747,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     }
     let encoded = tc_out.encoded;
     let verified_generation = lent.generation();
-    match verify_encoded_records(lent, &encoded, alloc) {
+    match verify_encoded_records(lent, &encoded, verified) {
         Ok(()) => {}
         // This cache is optional and its previous rows may have been collected during save.
         Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
@@ -4685,9 +4846,9 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     put_local_answer_one(cx, store, lent, ptr_key, &sealed, &tc_batch_par)?;
     let mut publish_reach = || {
         if lent.generation() != verified_generation {
-            verify_encoded_records(lent, &encoded, alloc)?;
+            verify_encoded_records(lent, &encoded, verified)?;
         }
-        publish_page_reach_par(cx, store, lent, toolchain, &encoded, workers, "toolchain base reach", &tc_batch_par, None, alloc)
+        publish_page_reach_par(cx, store, lent, toolchain, &encoded, workers, "toolchain base reach", &tc_batch_par, None, alloc, verified)
     };
     let (indexed_beside, _) = match publish_reach() {
         Ok(indexed) => indexed,
@@ -7031,8 +7192,7 @@ mod reach_shard_tests {
 
     /// Rule 43 DST: a stale/holed `tool-base` whose `.reach` root was evicted and whose carried
     /// toolchain `CrateScope` record was swept by compaction MUST NOT poison a subsequent
-    /// `save_edit` via `keep_toolchain_base`: `keep_toolchain_base` discards the holed `prev`,
-    /// rebuilds `tool-base` cleanly from `fresh_names`, and `save_edit` commits intact.
+    /// start. The checkout commits independently, then the deferred save rebuilds the base.
     #[test]
     fn keep_toolchain_base_rebuilds_cleanly_when_prev_reach_evicted_and_scope_swept() {
         use blaze_cas::plain::LEASE_NS;
@@ -7062,6 +7222,7 @@ mod reach_shard_tests {
         let file_new = Name::new(Kind::FileItems, ContentId::of("tc new file", b"f-new"));
         let tc_root = toolchain_base_root(toolchain, target, &tools, frame);
         let tc_reach = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}", tc_root.as_str());
+        let mut verified = VerifiedRecords::new(alloc);
 
         // 1. Seed `tool-base` with `tc_old` via a first `save_edit`, then unroot `tc_root.reach`
         //    and checkout roots while keeping `tc_root` + `tc_root.answer` live and compacting so
@@ -7094,6 +7255,31 @@ mod reach_shard_tests {
                 (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
             ).expect("first save_edit populates tool-base");
             lent.commit().expect("commit first save_edit and tool-base");
+            // Force both writers to build from scratch. Leaving the immediate pointer
+            // in place would let the deferred writer pass via its unchanged fast path.
+            let tc_answer = bstd::mem::format_in!(frame, "{}.{ANSWER_ROOT}", tc_root.as_str());
+            let names = [tc_root.as_str(), tc_answer.as_str(), tc_reach.as_str()];
+            let immediate = names.map(|name| lent.root_named(name).expect("immediate root"));
+            for name in names {
+                lent.unroot(name);
+            }
+            lent.commit().expect("remove immediate roots");
+            let (_, deferred) = save_for_check(
+                &cx, &mut store, &lent, "checkout.one", toolchain, target, &tools, &kept1,
+                Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+                (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip, None, ToolchainBaseSave::Defer(heap.shared()),
+            ).expect("defer the same toolchain rows");
+            drop(kept1);
+            lent.commit().expect("commit checkout before start");
+            assert!(names.iter().all(|name| !lent.has_root(name)));
+            publish_deferred_toolchain_base(&cx, &mut store, &lent, deferred.expect("selected scope"), alloc, frame)
+                .expect("publish after start");
+            lent.commit().expect("commit deferred roots");
+            assert_eq!(names.map(|name| lent.root_named(name).expect("deferred root")), immediate);
+            assert!(verified.verify(&lent, tc_old, rec_old).is_ok());
+            assert!(verified.verify(&lent, tc_old, rec_old).is_ok());
+            assert_eq!(verified.held.len(), 1);
             // Unroot checkout + toolchain reach so ONLY `tc_root` + `tc_root.answer` survive.
             for (rname, _) in lent.roots() {
                 if rname.starts_with("checkout.one") || rname.starts_with("tool.") || rname.as_str() == tc_reach.as_str() {
@@ -7113,12 +7299,16 @@ mod reach_shard_tests {
             let _ = lent.compact_foreground(32).expect("compact");
             lent.commit().expect("commit compact");
             assert!(lent.tag_of(&blaze_cas::Key(rec_old.0)).expect("probe").is_none(), "rec_old must be swept by compaction");
+            assert_ne!(verified.generation, Some(lent.generation()));
+            assert!(matches!(verified.verify(&lent, tc_old, rec_old),
+                Err(crate::engine_answer_rows::PublishError::ScopeRecord { record, .. }) if record == rec_old));
+            assert!(verified.held.is_empty());
             assert!(lent.has_root(tc_root.as_str()), "stale tool-base pointer root remains live");
             assert!(!lent.has_root(tc_reach.as_str()), "stale tool-base reach root was unrooted");
         }
 
-        // 2. Second `save_edit` with `tc_new` MUST succeed (discarding holed `prev` instead of
-        //    crashing with `ScopeRecordWhy::Missing` on swept `rec_old`).
+        // 2. A start publishes its checkout first. Only the post-start save
+        //    may replace the holed base, discarding the swept scope.
         {
             let cx2 = io.cx(BUDGET, TASK_FRAME).expect("cx2");
             let frame2 = cx2.frame();
@@ -7126,7 +7316,9 @@ mod reach_shard_tests {
             let lent2 = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 95 }, heap.alloc()).expect("reopen2");
             let mut store2 = CommandStore::new(&cx2, &lent2, false, 0, None, clock.clone(), &err, erased2.handle()).expect("store2");
             store2.toolchain_crates(&[tc_old_subject, tc_new_subject]);
-            let new_bytes = test_scope_record(tc_new, &[], alloc);
+            let child = Key(ContentId::of("tc new expansion", b"expansion"));
+            store2.put(&cx2, child, b"expansion").expect("put expansion");
+            let new_bytes = test_scope_record(tc_new, &[child], alloc);
             store2.put(&cx2, rec_new, &new_bytes).expect("put new scope");
             let mut kept2 = Kept::new_in(alloc);
             kept2.answer.serial = Gen(2);
@@ -7143,16 +7335,33 @@ mod reach_shard_tests {
             let rows = Rows::new_in(frame2);
             let journal = crate::journal_sweep::take(&cx2, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame2).expect("journal");
             let lines = crate::engine_lines::Lines::new_in(alloc).record();
-            let _ = save_edit(
+            let (saved, deferred) = save_for_check(
                 &cx2, &mut store2, &lent2, "checkout.two", toolchain, target, &tools, &kept2,
                 Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
                 (lines.0, &lines.1), None, &rows, &journal, alloc, frame2, &[],
-                (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
-            ).expect("save_edit must recover from stale holed tool-base instead of failing with Missing");
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip, None, ToolchainBaseSave::Defer(heap.shared()),
+            ).expect("save checkout independently of stale base");
+            drop(kept2);
+            lent2.commit().expect("commit before start");
+            let checkout = load_pointer(&cx2, &mut store2, "checkout.two").expect("load").expect("present").expect("valid");
+            assert_eq!(checkout.root, saved.root);
+            assert!(!lent2.has_root(tc_reach.as_str()), "the base was repaired before start");
+            publish_deferred_toolchain_base(&cx2, &mut store2, &lent2, deferred.expect("selected scope"), alloc, frame2)
+                .expect("rebuild the base without the swept scope");
             lent2.commit().expect("commit healed tool-base");
             let ptr = load_pointer(&cx2, &mut store2, tc_root.as_str()).expect("load").expect("present").expect("valid");
             let root = open_root(&cx2, &mut store2, ptr.root, alloc).expect("open").expect("valid");
             assert!(verify_reach_roots(&lent2, tc_root.as_str(), &root, false, alloc, frame2).expect("verify").is_ok(), "rebuilt tool-base reach must be intact");
+            let side = blaze_cas::plain::beside_key(blaze_cas::Key(rec_new.0));
+            let index = lent2.get(&side).expect("read scope index").expect("scope index");
+            assert_eq!(index.bytes, child.0.0.as_slice());
+            // GC follows one index level. The page owning the scope must retain both
+            // its expansion and the side index, even when that index already exists.
+            let reach = held_root_bytes(&lent2, tc_reach.as_str()).expect("read reach").expect("reach root");
+            assert!((0..reach.len() / 32).any(|i| {
+                let page = lent2.get(&cas_key_at(reach, i)).expect("read page index").expect("page index");
+                [rec_new.0, child.0, side.0].iter().all(|key| page.bytes.chunks_exact(32).any(|chunk| chunk == key.0))
+            }), "no toolchain page index retains the scope, its expansion and its side index");
         }
     }
 
