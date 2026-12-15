@@ -54,12 +54,16 @@ pub(super) fn impl_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     // impl const Send for S {}
     p.eat(T![const]);
 
+    // Only a following trait path makes `!` a polarity marker. Leave `! where`
+    // and `unsafe fn()` intact for the type parser.
+    let bang = usize::from(p.at(T![unsafe]));
     // test impl_item_never_type
     // impl ! {}
-    if p.at(T![!]) && !p.nth_at(1, T!['{']) {
+    if p.nth_at(bang, T![!]) && paths::PATH_FIRST.contains(p.nth(bang + 1)) {
+        p.eat(T![unsafe]);
         // test impl_item_neg
         // impl !Send for S {}
-        p.eat(T![!]);
+        p.bump(T![!]);
     }
     impl_type(p);
     let is_trait_impl = if p.eat(T![for]) {
@@ -341,6 +345,24 @@ mod tests {
             StrStep::Exit => {}
         });
         (tree, errors)
+    }
+
+    #[test]
+    fn impl_bang_is_a_type_unless_it_introduces_a_trait_path() {
+        for (src, ty) in [
+            ("impl ! {}", "NEVER_TYPE"),
+            ("impl ! where Self: Sized {}", "NEVER_TYPE"),
+            ("impl<T> ! where T: Copy {}", "NEVER_TYPE"),
+            ("impl !Trait for Foo {}", "PATH_TYPE"),
+            ("impl unsafe !Trait for Foo {}", "PATH_TYPE"),
+            ("impl !Foo::Bar for Baz {}", "PATH_TYPE"),
+            ("impl unsafe fn() {}", "FN_PTR_TYPE"),
+        ] {
+            let (tree, errors) = parse_with_extensions(src, Edition::Edition2024, Extensions::NONE);
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+            let first_type = tree.iter().find(|node| node.ends_with("_TYPE"));
+            assert_eq!(first_type.map(String::as_str), Some(ty), "{src}");
+        }
     }
 
     #[test]

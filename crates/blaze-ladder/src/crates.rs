@@ -595,7 +595,7 @@ mod tests {
         let mut pb = blaze_fetch::pack::Builder::new(blaze_fetch::pack::Kind::Tree, [3; 32], limits, 0, alloc).map_err(|_| "pack builder")?;
         pb.file("src/lib.rs", blaze_fetch::Mode::File, b"#![no_core]\n").map_err(|_| "pack file")?;
         let pack = pb.finish().map_err(|_| "pack finish")?.to_vec();
-        let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).map_err(|_| "pack footer")?;
+        let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).ok_or("pack footer")?;
         let pack_hex = blaze_toolchain::Hex::of(&pack_digest);
 
         let dir = std::env::temp_dir().join(format!("blaze-ladder-edition-test-{}", std::process::id()));

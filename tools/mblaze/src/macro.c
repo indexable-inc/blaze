@@ -391,7 +391,7 @@ static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char
         if (mb_str_eq_cstr(name, "unix") || mb_str_eq_cstr(name, "windows")) {
             return mb_str_eq_cstr(name, mb_target_cfg_host().target_family);
         }
-        if (mb_str_eq_cstr(name, "true")) {
+        if (mb_str_eq_cstr(name, "true") || mb_str_eq_cstr(name, "mblaze")) {
             return true;
         }
         if (mb_str_eq_cstr(name, "test") || mb_str_eq_cstr(name, "blaze_check") ||

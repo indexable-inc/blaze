@@ -203,7 +203,7 @@ test-host:
 	for fixture in 64_exit_code 65_host; do \
 	    prefix="$$work/$$fixture"; \
 	    "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
-	    $(CC) $(CFLAGS) $(SANFLAGS) -I tools/mblaze/runtime "$$prefix.c" \
+	    $(CC) $(CFLAGS) $(SANFLAGS) -DMBLAZE_PTHREADS -pthread -I tools/mblaze/runtime "$$prefix.c" \
 	        tools/mblaze/runtime/mblaze_std_shim.c -o "$$prefix"; \
 	done; \
 	mv "$$work/64_exit_code" "$$work/replacement"; \
@@ -238,7 +238,7 @@ STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
 .PHONY: stage1-debug-link
 stage1-debug-link:
 	$(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
-		runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
+		-DMBLAZE_PTHREADS -pthread runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)
@@ -312,6 +312,7 @@ stage1-check-changes: probe_args = $(ITEM_ARGS) --check-changes "$$_CHANGE_MANIF
 endif
 endif
 
+STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke
 ifeq ($(PINNED_STAGE1),)
 STAGE1_OBJ_DIR := $(abspath $(OUT)).stage1
 STAGE1_OBJS := $(addprefix $(STAGE1_OBJ_DIR)/,$(addsuffix $(STAGE1_SUFFIX).o,main mblaze_std_shim mblaze_sys_bridge))
@@ -327,7 +328,7 @@ $(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(wildcard runtime/*.h) check
 	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
 
 # Direct runtime object builds need neither Stage-0 nor the workspace graph.
-ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke $(PROBES),$(MAKECMDGOALS)),)
+ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
 .DELETE_ON_ERROR:
 .PHONY: stage1-blaze-bootstrap
 stage1-blaze-bootstrap: $(STAGE1_EXE)
@@ -360,11 +361,13 @@ ifneq ($(filter FAILED,$(STAGE1_INPUTS)),)
 $(error Could not list Stage-1 source files with fd)
 endif
 endif
+# Publish even identical C so newer inputs don't force regeneration on every
+# invocation. The object cache still reuses identical content.
 $(STAGE1_OBJ_DIR)/main.c: $(STAGE1_GRAPH) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
 	@set -eu; cd ../..; \
 	tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs -o "$$tmp"; \
-	if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
+	mv "$$tmp" "$@"
 
 $(STAGE1_OBJ_DIR)/main$(STAGE1_SUFFIX).o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h) check-stage1-key
 	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
@@ -373,7 +376,8 @@ $(STAGE1_EXE): $(STAGE1_OBJS) check-stage1-key
 	@mkdir -p "$(@D)"
 	@sh stage1-cache.sh bin $(STAGE1_CACHE_ARGS) $(STAGE1_OBJS)
 
-stage1-front-smoke: stage1-blaze-bootstrap
+# Mixed parallel goals must all test the compiler built by this invocation.
+$(STAGE1_CHECKS): stage1-blaze-bootstrap
 $(PROBES): stage1-blaze-bootstrap
 # With multiple explicit goals, finish the shared rebuild before a submake
 # can ask for the same object files.
@@ -441,9 +445,27 @@ test-stage1-log:
 	rg -q 'compiler=pinned command=.* build -p blaze-bootstrap --bin blaze-bootstrap --check-item probe::body$$' "$$dir"/pinned-logs/stage1-check-item.*; \
 	test ! -e "$$dir/unused.stage1"
 
-STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke
-.PHONY: test-stage1-println $(STAGE1_CHECKS)
+.PHONY: test-stage1-println test-stage1-determinism $(STAGE1_CHECKS)
 test-stage1-println: test-stage1-hello test-stage1-front
+
+export STAGE1_DETERMINISM_JOBS ?= 1 4 8
+test-stage1-determinism: stage1-blaze-bootstrap
+	@set -efu; set -- $$STAGE1_DETERMINISM_JOBS; \
+	test "$$#" -ge 2 && test "$$1" = 1 || { echo 'STAGE1_DETERMINISM_JOBS must start with 1 followed by parallel counts' >&2; exit 1; }; \
+	shift; \
+	for jobs do \
+	    case "$$jobs" in *[!0-9]*|0*|1) echo "Invalid parallel worker count $$jobs" >&2; exit 1 ;; esac; \
+	done; \
+	cd ../..; out="$(abspath $(STAGE1_SMOKE_DIR))"; mkdir -p "$$out"; \
+	work=$$(mktemp -d "$$out/determinism.XXXXXX"); trap 'rm -r "$$work"' EXIT; \
+	for jobs in 1 "$$@"; do \
+	    run=$$(mktemp -d "$$work/$$jobs.XXXXXX"); bin="$$run/front-smoke"; \
+	    BLAZE_BOOTSTRAP_JOBS=$$jobs "$(abspath $(STAGE1_EXE))" build \
+	        --manifest-path crates/blaze-bootstrap/tests/front/Cargo.toml \
+	        -p front-smoke --out-dir "$$out" -o "$$bin"; \
+	    shasum -a 256 "$$bin"; \
+	    if test "$$jobs" = 1; then reference=$$bin; else cmp "$$reference" "$$bin"; fi; \
+	done
 
 test-stage1-hello: pkg = hello_println
 test-stage1-front stage1-front-smoke: pkg = front-smoke

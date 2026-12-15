@@ -1751,12 +1751,13 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(home), |scratch| {
             let bytes = d.write(tree.modules[i].key, &info, scratch.alloc()).map_err(RecordError::Refused)?;
             let view = ModuleDeclsView::read(aligned_ref(&bytes, scratch.bump())).map_err(RecordError::NotRead)?;
-            Ok(ModuleInfo { parent: view.info().parent, ..info })
+            let checked: ModuleInfo<&'a str> = ModuleInfo { parent: view.info().parent, ..info };
+            Ok(checked)
         })
     };
     // Preserve every refusal in module order, including the first one, as in serial.
-    let mut decls = HashMap::new_in(alloc);
-    let mut commit = |i: usize, d, result| {
+    let mut decls: HashMap<ItemKey, (ModuleInfo<&'a str>, DeclsBuilder<'a, &'a str>), Alloc<'a>> = HashMap::new_in(alloc);
+    let mut commit = |i: usize, d: DeclsBuilder<'a, &'a str>, result: Result<ModuleInfo<&'a str>, RecordError>| {
         let module = tree.modules[i].key;
         match result {
             Ok(info) => {
@@ -1767,7 +1768,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     };
     if let Some(shared) = opts.parallel_bump.filter(|_| opts.par_workers > 1 && at.len() >= 8) {
         let builders = low.decls.as_slice();
-        let mut checked = AVec::with_capacity_in(at.len(), alloc);
+        let mut checked: AVec<'a, Result<ModuleInfo<&'a str>, RecordError>> = AVec::with_capacity_in(at.len(), alloc);
         par.map(at.len(), |j| validate(at[j], &builders[j], shared), &mut checked);
         for ((&i, d), result) in at.iter().zip(low.decls).zip(checked) {
             commit(i, d, result);
@@ -3518,9 +3519,9 @@ fn lower_modules<'a, P: Par>(
 ) -> Lowering<'a> {
     let alloc = bump.alloc();
     // The modules lowered, ascending: every one, or a one-group solve's members.
-    let at: AVec<'a, usize> = only.unwrap_or_else(|| AVec::from_iter_in(0..tree.modules.len(), alloc));
+    let indices: AVec<'a, usize> = only.unwrap_or_else(|| AVec::from_iter_in(0..tree.modules.len(), alloc));
     let mut run_in = |s_alloc: Alloc<'_>| -> Lowering<'a> {
-        let at = at.as_slice();
+        let at = indices.as_slice();
         let parallel = opts.parallel_bump.filter(|_| opts.par_workers > 1 && at.len() >= 8);
         let (work_bump, work_out) = match parallel {
             Some(shared) => (shared, shared.alloc()),
@@ -3637,7 +3638,7 @@ fn lower_modules<'a, P: Par>(
         out = Some(run_in(s_alloc));
     });
     let mut out = out.unwrap_or_else(|| run_in(alloc));
-    out.at = at;
+    out.at = indices;
     out
 }
 
@@ -3823,7 +3824,7 @@ fn blocks_of<'a, S: SourceTexts<'a>, P: Par>(
                 // worker scratch, so tokens and held entries are published in body order.
                 let texts = AVec::from_iter_in(bodies.iter().map(|b| b.text), scratch);
                 let texts = texts.as_slice();
-                let mut flags = AVec::with_capacity_in(texts.len(), scratch);
+                let mut flags: AVec<'_, bool> = AVec::with_capacity_in(texts.len(), scratch);
                 par.map(texts.len(), |i| {
                     crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(bump), |work| body_writes(texts[i], work.alloc()))
                 }, &mut flags);
@@ -6829,7 +6830,7 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
                 return;
             }
             if parallel.is_none() || (base.blocks == BlocksAt::Held && bodies.len() < 8) {
-                blocks_of(base, run, bodies, Some(writer), arena.alloc(), tokens, None::<(&crate::task::Serial, _)>);
+                blocks_of(base, run, bodies, Some(writer), arena.alloc(), tokens, None::<(&crate::task::Serial, Bump<'a>)>);
                 return;
             }
             // The deferred renderer belongs to the call. Only seal it when a
@@ -7842,9 +7843,10 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
     work.extend(bodies.iter().map(|&b| (b, 0u32)));
     // The prepared prefix mirrors the bottom of the original LIFO stack. New
     // children go above it and must all commit before the next prepared sibling.
-    let mut ready = AVec::new_in(scratch);
-    let mut parts = AVec::new_in(scratch);
-    let mut inputs = AVec::new_in(scratch);
+    type Part<'a> = Option<blaze_own::FrameBox<'a, Result<PreparedBlock<'a, 'a>, NamesNote<'a>>>>;
+    let mut ready: AVec<'_, Part<'a>> = AVec::new_in(scratch);
+    let mut parts: AVec<'_, Part<'a>> = AVec::new_in(scratch);
+    let mut inputs: AVec<'_, (crate::task::BodySrc<'a>, u32, bool)> = AVec::new_in(scratch);
     let (krate, edition, tools, cfg, walked, procs) = (base.key, base.edition, base.root.tools.as_slice(), base.cfg, base.tree, base.expansion_procs());
     let order = base.sources.attr_order();
     let context = || LowerCx { krate, tools, edition, cfg, walked, procs, entry: false, harness: false, order };

@@ -158,7 +158,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             diagnostics: HashMap::new_in(alloc),
             r8: HashMap::new_in(alloc),
         };
-        let empty = || ModuleDiagnostics { bad_extern: AVec::new_in(alloc), bad_vis: AVec::new_in(alloc), vis_paths: AVec::new_in(alloc) };
+        let empty = || -> ModuleDiagnostics<'a, N> {
+            ModuleDiagnostics { bad_extern: AVec::new_in(alloc), bad_vis: AVec::new_in(alloc), vis_paths: AVec::new_in(alloc) }
+        };
         for &(key, name) in self.bad_extern.iter() {
             ix.diagnostics.entry(self.by_key[&key]).or_insert_with(empty).bad_extern.push(name);
         }

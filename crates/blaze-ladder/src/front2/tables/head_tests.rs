@@ -624,6 +624,61 @@ fn the_two_sources_answer_alike() {
     std::println!("sources: {} cells alike; {reads} reads, `total` reads `Area`", cells.len());
 }
 
+/// Kqueue imports Dispatch's default type and trait predicate. Another import
+/// may already have filed Planted's origin in this store before Dispatch arrives.
+#[test]
+fn imported_adt_predicate_reads_are_independent_of_prefiled_origins() {
+    use super::head::{FrozenImportCache, file_frozen_cached};
+    use super::owned_reads::{OwnedRecorder, OwnedRecorderOpts, Owning, ReadOwners};
+    use super::recorder::TableRead;
+    use super::view::{Tables, TablesOpts};
+    use blaze_scope::names_cells::NameCell;
+
+    let (records, sized, frame) = world_of("#![no_std]
+        pub trait Planted {}
+        pub struct NoPlant;
+        impl Planted for NoPlant {}
+        pub struct Dispatch<P: Planted = NoPlant> { pub plant: P }
+        pub struct Kqueue { pub dispatch: Dispatch }");
+    let item = |name: &str| {
+        let mut found = None;
+        NamesSource::each_item(records, APP_AT, &mut |key, _| {
+            if NamesSource::name_of(records, key) == Some(name) {
+                found = Some(key);
+            }
+        });
+        found.unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let owner = Want::Adt(item("Kqueue"));
+    let cell = Want::Adt(item("Dispatch"));
+    let planted = item("Planted");
+    let frozen = freeze(records, sized, crate::front2::receiver::Pointers::NOT_LOOKED_UP, cell, frame, a(), a())
+        .unwrap_or_else(|e| panic!("freeze Dispatch: {e}"));
+    let import = |cache: &FrozenImportCache<'static>, prefile: bool| {
+        let reads = OwnedRecorder::new(OwnedRecorderOpts { alloc: a(), owning: Owning::Each });
+        let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
+        let store = Store::new(sized, frame, a());
+        let keys = Keys::new_in(a());
+        if prefile {
+            keys.item(planted).expect("file Planted");
+        }
+        assert_eq!(keys.origin(checker_of(planted)).is_some(), prefile);
+        reads.enter(owner);
+        let head = FrozenHead::read(&frozen.bytes).unwrap_or_else(|e| panic!("read Dispatch: {e}"));
+        file_frozen_cached(names, cell, head, &store, &keys, cache, a()).unwrap_or_else(|e| panic!("import Dispatch: {e}"));
+        reads.leave();
+        let mut kept = AVec::new_in(a());
+        reads.reads_of(owner, &mut |read| kept.push(read)).expect("Kqueue reads");
+        kept
+    };
+    let cache = FrozenImportCache::new(a());
+    let cold = import(&cache, false);
+    let first = checker_of(planted).0.to_be_bytes();
+    assert!(cold.contains(&TableRead::Names(NameCell::Beginning { first })));
+    assert_eq!(cold.as_slice(), import(&FrozenImportCache::new(a()), true).as_slice());
+    assert_eq!(cold.as_slice(), import(&cache, true).as_slice());
+}
+
 /// A body's store filed from frozen heads alone (`seed` with no own cell, as a body's world
 /// would build it): no lowering, and each cell exports the bytes a lowering store does.
 /// Expected line: `filed: N cells from frozen heads, 0 lowered, bytes equal`.

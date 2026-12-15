@@ -29,6 +29,39 @@ fn const_impl_headers_read_as_const() {
 }
 
 #[test]
+fn impl_bang_is_a_never_type_or_a_negative_trait_marker() {
+    let negative = ImplFlags::NEGATIVE;
+    let unsafe_negative = ImplFlags::UNSAFE.union(negative);
+    let alloc = blaze_own::testing::heap().alloc();
+    for (text, flags, trait_, self_ty) in [
+        ("impl ! {}", ImplFlags::NONE, None, "!"),
+        ("impl ! where Self: Sized {}", ImplFlags::NONE, None, "!"),
+        ("impl<T> ! {}", ImplFlags::NONE, None, "!"),
+        ("impl<T> ! where T: Copy {}", ImplFlags::NONE, None, "!"),
+        ("impl Trait for ! {}", ImplFlags::NONE, Some("Trait"), "!"),
+        ("impl !Trait for Foo {}", negative, Some("Trait"), "Foo"),
+        ("impl unsafe !Trait for Foo {}", unsafe_negative, Some("Trait"), "Foo"),
+        ("unsafe impl !Trait for Foo {}", unsafe_negative, Some("Trait"), "Foo"),
+        ("impl !Foo::Bar for Baz {}", negative, Some("Foo::Bar"), "Baz"),
+        ("impl unsafe fn() {}", ImplFlags::NONE, None, "unsafe fn()"),
+    ] {
+        let outline = OutlineScratch::new_in(alloc).outline(text, Edition::E2024, alloc);
+        assert!(outline.errors().is_empty(), "{text}");
+        let [item] = outline.items() else { panic!("expected one impl: {text}") };
+        // Scope reads only the signature, so core's `impl ! {}` ends at the bang.
+        let signature = item.text(text, item.signature).trim();
+        assert_eq!(signature, text.trim_end_matches(" {}"));
+        for input in [text, signature] {
+            let (actual, params, path, ty) = read(input);
+            assert_eq!((actual, path, ty), (flags, trait_, self_ty), "{input}");
+            if input.starts_with("impl<T>") {
+                assert_eq!(params, ["T"], "{input}");
+            }
+        }
+    }
+}
+
+#[test]
 fn headers_read_by_tokens() {
     // `for` and `where` on their own lines (core/src/slice/cmp.rs:349).
     let (_, params, trait_, self_ty) = read(

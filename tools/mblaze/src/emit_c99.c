@@ -19680,14 +19680,9 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     e->rt_method == MB_RT_ATOMIC_FETCH_OR || e->rt_method == MB_RT_ATOMIC_FETCH_XOR ||
                     e->rt_method == MB_RT_ATOMIC_GET_MUT || e->rt_method == MB_RT_ATOMIC_INTO_INNER) {
                     bool is_aptr = mb_str_eq_cstr(base_t->name, "MbAtomicPtr");
-                    bool is_ext_ord = (e->rt_method == MB_RT_ATOMIC_FETCH_AND ||
-                                       e->rt_method == MB_RT_ATOMIC_FETCH_OR ||
-                                       e->rt_method == MB_RT_ATOMIC_FETCH_XOR ||
-                                       is_aptr ||
-                                       mb_str_eq_cstr(base_t->name, "MbAtomicU16") ||
-                                       mb_str_eq_cstr(base_t->name, "MbAtomicI32") ||
-                                       mb_str_eq_cstr(base_t->name, "MbAtomicI64"));
-                    bool has_ord = is_ext_ord && e->rt_method != MB_RT_ATOMIC_GET_MUT &&
+                    /* Short forms can resolve to plain accesses in mblaze_core.h.
+                     * Use the ordered API even for byte-sized Once publication. */
+                    bool has_ord = e->rt_method != MB_RT_ATOMIC_GET_MUT &&
                                    e->rt_method != MB_RT_ATOMIC_INTO_INNER;
                     bool has_val = (e->rt_method != MB_RT_ATOMIC_LOAD &&
                                     e->rt_method != MB_RT_ATOMIC_GET_MUT &&

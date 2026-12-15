@@ -98,7 +98,7 @@ use blaze_ladder::front2::buckets::{ImplShelf, ShelfSource, TableSet, check_fram
 use blaze_ladder::front2::consts::ConstFail;
 use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::index::Index;
-use blaze_ladder::front2::keys::Keys;
+use blaze_ladder::front2::keys::{Keys, Origin, checker_of};
 use blaze_ladder::front2::source::{NamesSource, Records};
 use blaze_ladder::front2::tables::head::{ConstValues, FreezeScratch, HeadCells, HeadDone, Known, KnownHeads, NotTheirs, SeededHeads, WANT_BYTES, cell_id as head_cell_id, head_task_with_key, want_bytes};
 #[cfg(test)]
@@ -286,12 +286,37 @@ struct StoredCover {
     members: SliceRef,
 }
 
-/// `'static` handle stored inside `HeadsOnce::const_cache`: evaluated constant bits plus the
+/// The complete result of evaluating a named constant. Only primitive nodes
+/// returned by `Consts::body_prim_ty` cross the evaluation store boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConstAnswer {
+    bits: u128,
+    ty: Option<blaze_typeck::PNode>,
+}
+
+impl ConstAnswer {
+    fn from_eval(store: &Store<'_>, c: LibKey) -> Result<Self, ConstFail> {
+        let bits = *store.maps.const_bits.get(&c).ok_or(ConstFail::NotUsize { item: checker_of(c) })?;
+        Ok(Self { bits, ty: store.maps.const_tys.get(&c).copied() })
+    }
+
+    fn file(self, store: &mut Store<'_>, c: LibKey) {
+        store.maps.const_bits.insert(c, self.bits);
+        if let Ok(v) = u64::try_from(self.bits) {
+            store.maps.const_lens.insert(c, v);
+        }
+        if let Some(ty) = self.ty {
+            store.maps.const_tys.insert(c, ty);
+        }
+    }
+}
+
+/// `'static` handle stored inside `HeadsOnce::const_cache`: evaluated constant plus the
 /// exact `TableRead`s recorded during its evaluation (replayed into each hitting unit's
 /// `eval_names` recorder so Rule 21 read lists stay 100% exact).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StoredConst {
-    bits: u128,
+    answer: ConstAnswer,
     reads: SliceRef,
 }
 
@@ -327,7 +352,7 @@ struct StoredMemberImpl {
 #[derive(Clone, Copy, Debug)]
 enum AuxVal {
     Const(StoredConst),
-    ClosedConst(u128),
+    ClosedConst(ConstAnswer),
     MemberImpl(StoredMemberImpl),
 }
 
@@ -441,7 +466,7 @@ pub(crate) struct TrackedOwners<'a> {
     interface_reads: bool,
     stack: RefCell<Vec<(Want, bool), Alloc<'static>>>,
     /// Absolute data-file indices read by constant evaluations in this ask.
-    data_owners: RefCell<Vec<(usize, Want), Alloc<'static>>>,
+    data_owners: RefCell<Vec<(usize, Option<Want>), Alloc<'static>>>,
     closed_depth: LocalCell<u32>,
     closed_started: LocalCell<Option<bstd::clock::Instant>>,
     dep_freeze_ns: LocalCell<u64>,
@@ -474,6 +499,16 @@ impl<'a> TrackedOwners<'a> {
 }
 
 impl ReadOwners for TrackedOwners<'_> {
+    fn restart(&self, owner: Want) {
+        self.inner.restart(owner);
+        // Keep the file indices stable while dropping provisional attribution.
+        for (_, cell) in self.data_owners.borrow_mut().iter_mut() {
+            if *cell == Some(owner) {
+                *cell = None;
+            }
+        }
+    }
+
     fn enter(&self, owner: Want) {
         self.inner.enter(owner);
         let is_closed = matches!(self.once.keyed(owner), Keyed::Closed { .. });
@@ -592,11 +627,46 @@ pub(crate) enum Put {
     Twice,
 }
 
+/// Computed only after equality fails. Keep the diagnostic independent of the
+/// entries' storage so a worker can return it after releasing its shard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Difference {
+    Entry([bool; 10]),
+    Cover,
+}
+
+impl Difference {
+    fn between(held: Entry<'_>, other: Entry<'_>) -> Self {
+        let Entry { want, member, bytes, out, reads, blooms, semantic_deps, heads, consts, record } = held;
+        Self::Entry([
+            want != other.want, member != other.member, bytes != other.bytes, out != other.out,
+            reads != other.reads, blooms != other.blooms, semantic_deps != other.semantic_deps,
+            heads != other.heads, consts != other.consts, record != other.record,
+        ])
+    }
+}
+
+impl core::fmt::Display for Difference {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self::Entry(fields) = self else { return f.write_str("cover") };
+        let names = ["want", "member", "bytes", "out", "reads", "blooms", "semantic_deps", "heads", "consts", "record"];
+        let mut sep = "";
+        for (i, changed) in fields.iter().enumerate() {
+            if *changed {
+                f.write_str(sep)?;
+                f.write_str(names[i])?;
+                sep = ", ";
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Why a put was refused (rules 18, 21).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OnceError {
     /// Two freezes disagree on the payload, its meaning, or its dependencies.
-    Unequal { cell: Want },
+    Unequal { cell: Want, difference: Difference },
     /// The table holds [`MOST_CELLS`] cells already.
     Full { cell: Want, most: usize },
     /// Two failures disagree on cause, direct need, reads, or referenced heads.
@@ -608,7 +678,13 @@ pub(crate) enum OnceError {
 impl core::fmt::Display for OnceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            OnceError::Unequal { cell } => write!(f, "two freezes of its head cell {cell:?} disagree on bytes or metadata (engine_heads_once.rs `HeadsOnce::put`, rule 21)"),
+            OnceError::Unequal { cell, difference } => {
+                write!(f, "two freezes of its head cell {cell:?} disagree on {difference} (engine_heads_once.rs `HeadsOnce::put`, rule 21, want=")?;
+                for byte in want_bytes(*cell) {
+                    write!(f, "{byte:02x}")?;
+                }
+                f.write_str(")")
+            }
             OnceError::UnequalFailure { cell } => write!(f, "two failures of its head cell {cell:?} disagree on cause or dependencies (engine_heads_once.rs `HeadsOnce::put_failed`, rule 21)"),
             OnceError::FrozenAndFailed { cell } => write!(f, "its head cell {cell:?} was put both frozen and failed (engine_heads_once.rs `HeadsOnce::put_failed`, rule 21)"),
             OnceError::Full { cell, most } => write!(f, "the request's table of heads holds {most} cells, so {cell:?} is not put (engine_heads_once.rs, front2 seeds.rs `MOST_CELLS`)"),
@@ -1103,7 +1179,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             if held.bytes == entry.bytes {
                 self.reads_unequal.fetch_add(1, Ordering::Relaxed);
             }
-            return Err(OnceError::Unequal { cell: entry.want });
+            return Err(OnceError::Unequal { cell: entry.want, difference: Difference::between(held, entry) });
         }
         self.twice.fetch_add(1, Ordering::Relaxed);
         Ok(Put::Twice)
@@ -1216,30 +1292,30 @@ impl<R: HeadRecords> HeadsOnce<R> {
         matches!(self.keyed(Want::Head(LibKey(ContentId(bytes)))), Keyed::Closed { .. })
     }
 
-    fn look_const(&self, unit: [u8; 8], c: LibKey) -> Option<(u128, &[TableRead])> {
+    fn look_const(&self, unit: [u8; 8], c: LibKey) -> Option<(ConstAnswer, &[TableRead])> {
         let AuxVal::Const(stored) = self.aux.pin().get(&AuxKey::Const(unit, c)).copied()? else {
             return None;
         };
-        Some((stored.bits, self.const_reads_slab.get(stored.reads)))
+        Some((stored.answer, self.const_reads_slab.get(stored.reads)))
     }
 
-    fn look_closed_const(&self, c: LibKey) -> Option<u128> {
+    fn look_closed_const(&self, c: LibKey) -> Option<ConstAnswer> {
         match self.aux.pin().get(&AuxKey::ClosedConst(c)).copied() {
-            Some(AuxVal::ClosedConst(bits)) => Some(bits),
+            Some(AuxVal::ClosedConst(answer)) => Some(answer),
             _ => None,
         }
     }
 
-    fn put_const(&self, unit: [u8; 8], c: LibKey, bits: u128, reads: &[TableRead], c_is_closed: bool) {
+    fn put_const(&self, unit: [u8; 8], c: LibKey, answer: ConstAnswer, reads: &[TableRead], c_is_closed: bool) {
         if c_is_closed && self.closed_const_count.load(Ordering::Relaxed) < MOST_CELLS {
-            if self.aux.pin().try_insert(AuxKey::ClosedConst(c), AuxVal::ClosedConst(bits)).is_ok() {
+            if self.aux.pin().try_insert(AuxKey::ClosedConst(c), AuxVal::ClosedConst(answer)).is_ok() {
                 self.closed_const_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         if self.const_cache_count.load(Ordering::Relaxed) < MOST_CELLS {
             let hint = shard_of_const_key(unit, c);
             if let Some(reads_ref) = self.const_reads_slab.push(hint, reads)
-                && self.aux.pin().try_insert(AuxKey::Const(unit, c), AuxVal::Const(StoredConst { bits, reads: reads_ref })).is_ok()
+                && self.aux.pin().try_insert(AuxKey::Const(unit, c), AuxVal::Const(StoredConst { answer, reads: reads_ref })).is_ok()
             {
                 self.const_cache_count.fetch_add(1, Ordering::Relaxed);
             }
@@ -1734,6 +1810,24 @@ pub(crate) fn profile(counts: &OnceCounts, into: &mut blaze_own::String<&Frame>)
     );
 }
 
+/// A recursive member's own check scope. Crate positions in the index, the
+/// source host and the impl tables must all describe this same reader.
+pub(crate) struct ConstScope<'n> {
+    pub(crate) opened: crate::run_names::Opened<'n>,
+    pub(crate) lang: &'n [usize],
+    pub(crate) tables: Option<&'n TableSet<'n>>,
+}
+
+type OpenConstScope<'r, 'n> = dyn Fn([u8; 8]) -> Result<ConstScope<'n>, &'static str> + 'r;
+
+fn eval_unit(requester: [u8; 8], current: Option<(Want, bool)>) -> [u8; 8] {
+    match current {
+        Some((owner, false)) => want_crate_prefix(owner),
+        // Closed records are consumed as a whole and publish no read list.
+        Some((_, true)) | None => requester,
+    }
+}
+
 /// A job source's constant evaluator: engine_head_consts.rs `HeadConsts` backed by concurrent
 /// singleflight + value/read caching in [`HeadsOnce`], reusable per-worker `FreezeScratch`, and
 /// optional paged [`ImplShelf`] tables (`TableSet::paged`) so `eval_len` avoids re-parsing unfiled
@@ -1748,10 +1842,14 @@ pub(crate) struct OnceConsts<'r, 'n> {
     bump: blaze_own::Bump<'n>,
     once: &'r HeadsOnce,
     unit: [u8; 8],
+    owner_scope: Option<&'r OpenConstScope<'r, 'n>>,
+    scopes: Vec<([u8; 8], ConstScope<'n>, Index<'n>), Alloc<'static>>,
     sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>,
     texts: Option<&'n crate::job_texts::JobTexts<'n>>,
     owners: Option<&'r TrackedOwners<'r>>,
     clock: Option<&'r bstd::clock::Clock>,
+    frame: &'n Frame,
+    named: Option<(blaze_own::Box<Store<'n>, Alloc<'static>>, Keys)>,
     bucket_scratch: Option<FreezeScratch>,
     tables_checked: bool,
     tables_ready: bool,
@@ -1763,6 +1861,7 @@ impl<'r, 'n> OnceConsts<'r, 'n> {
         eval_sink: &'r dyn ReadSink,
         index: &'r Index<'n>,
         bump: blaze_own::Bump<'n>,
+        frame: &'n Frame,
         once: &'r HeadsOnce,
         unit: [u8; 8],
     ) -> OnceConsts<'r, 'n> {
@@ -1776,14 +1875,23 @@ impl<'r, 'n> OnceConsts<'r, 'n> {
             bump,
             once,
             unit,
+            owner_scope: None,
+            scopes: Vec::new_in(once.heap.alloc()),
             sources: None,
             texts: None,
             owners: None,
             clock: None,
+            frame,
+            named: None,
             bucket_scratch: None,
             tables_checked: false,
             tables_ready: false,
         }
+    }
+
+    pub(crate) fn with_owner_scope(mut self, open: &'r OpenConstScope<'r, 'n>) -> Self {
+        self.owner_scope = Some(open);
+        self
     }
 
     pub(crate) fn with_sources(mut self, sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>) -> OnceConsts<'r, 'n> {
@@ -1814,45 +1922,28 @@ impl<'r, 'n> OnceConsts<'r, 'n> {
         self.clock = Some(clock);
         self
     }
-
-    fn apply_hit(&self, store: &mut Store<'n>, c: LibKey, bits: u128, reads: Option<&[TableRead]>) {
-        if let Some(reads) = reads {
-            for &read in reads {
-                self.eval_sink.read(read);
-            }
-        }
-        store.maps.const_bits.insert(c, bits);
-        if let Ok(v) = u64::try_from(bits) {
-            store.maps.const_lens.insert(c, v);
-        }
-    }
 }
 
 impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
-        // Only cache pure named constants or single module-level anonymous constants with no
-        // qualified-path or inherent side-table asks, so cached `(bits, TableRead[])` is an exact
-        // pure function of `(unit, c)` (rule 21).
-        let mut cacheable = store.maps.qpaths.borrow().is_empty()
+        // Only library items can be rebuilt from (unit, c). Anonymous, qualified
+        // and inherent asks drain side tables and can file sibling results, so
+        // they must always run in the requesting head's store.
+        let named = matches!(keys.origin(checker_of(c)), Some(Origin::Item(key)) if *key == c)
+            && store.maps.qpaths.borrow().is_empty()
             && store.maps.inherents.borrow().is_empty()
-            && {
-                let anon = store.maps.anon_asked.borrow();
-                anon.is_empty()
-                    || (anon.len() == 1
-                        && anon.first().is_some_and(|ask| {
-                            ask.need == c && ask.self_ty.is_none() && ask.body.is_none()
-                        }))
-            };
+            && store.maps.anon_asked.borrow().is_empty();
         let current = self.owners.and_then(TrackedOwners::current);
+        let unit = eval_unit(self.unit, current);
         let in_closed_dep = current.is_some_and(|(_, closed)| closed);
         let c_is_closed = self.once.is_closed_prefix(c.crate_prefix());
 
         let mut flight_guard = None;
-        if cacheable {
-            let flight_key = if in_closed_dep && c_is_closed { ([0u8; 8], c) } else { (self.unit, c) };
+        if named {
+            let flight_key = if in_closed_dep && c_is_closed { ([0u8; 8], c) } else { (unit, c) };
             let mut waited = false;
             loop {
-                if let Some((bits, reads)) = self.once.look_const(self.unit, c) {
+                if let Some((answer, reads)) = self.once.look_const(unit, c) {
                     // A cached Binding holds only a hashed name. Replaying it via read()
                     // would widen the owner's exact binding mask to all ones and cause
                     // equal freezes to disagree at shard commit. Re-evaluate only when
@@ -1865,18 +1956,20 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
                         ))
                     {
                         // The existing cache row remains usable by other owners.
-                        cacheable = false;
                         break;
                     }
                     self.once.record_const_hit();
-                    self.apply_hit(store, c, bits, Some(reads));
+                    for &read in reads {
+                        self.eval_sink.read(read);
+                    }
+                    answer.file(store, c);
                     return Ok(());
                 }
                 if in_closed_dep && c_is_closed
-                    && let Some(bits) = self.once.look_closed_const(c)
+                    && let Some(answer) = self.once.look_closed_const(c)
                 {
                     self.once.record_const_hit();
-                    self.apply_hit(store, c, bits, None);
+                    answer.file(store, c);
                     return Ok(());
                 }
                 if waited {
@@ -1896,21 +1989,49 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
         }
 
         let began = self.clock.map(|clock| clock.now());
-        self.once.evaluated_one(c, self.unit);
+        self.once.evaluated_one(c, unit);
 
-        if !self.tables_checked {
+        if unit == self.unit && !self.tables_checked {
             self.tables_checked = true;
             if let (Some(_), Some(records), Some(shelf)) = (self.const_base, self.records, self.shelf) {
                 self.tables_ready = self.once.ensure_member_tables(records, shelf, self.once.heap.alloc());
             }
         }
-        let eval_base = if self.tables_ready
-            && let Some((const_base, table_set)) = self.const_base
-        {
-            let _ = table_set.take_notes();
-            const_base
+        // An inherent lookup such as array.len() can probe every crate in
+        // scope. Never let a downstream target participate in that lookup.
+        let (eval_base, index, sources, foreign) = if unit != self.unit {
+            let at = match self.scopes.binary_search_by_key(&unit, |row| row.0) {
+                Ok(at) => at,
+                Err(at) => {
+                    let open = self.owner_scope.expect("recursive head requires its owner's scope");
+                    let mut scope = open(unit).map_err(|why| ConstFail::Eval(why.into()))?;
+                    let records = scope.opened.records;
+                    let index = Index::from_source_in(records, scope.lang, self.bump.alloc())
+                        .map_err(|_| ConstFail::Eval("duplicate lang item in constant owner's scope".into()))?;
+                    if scope.tables.is_some() && !self.once.ensure_member_tables(records, self.shelf.expect("head impl shelf"), self.once.heap.alloc()) {
+                        scope.tables = None;
+                    }
+                    self.scopes.insert_shift(at, (unit, scope, index));
+                    at
+                }
+            };
+            let (_, scope, index) = &self.scopes[at];
+            let base = Tables::new(blaze_ladder::front2::tables::view::TablesOpts {
+                records: scope.opened.records, impls: scope.tables, lang_crates: scope.lang, reads: self.eval_sink,
+            });
+            if let Some(tables) = scope.tables {
+                let _ = tables.take_notes();
+            }
+            let host: &'n dyn blaze_ladder::front2::body_host::BodySources = scope.opened.sources;
+            (base, index, Some(host), Some(&scope.opened))
         } else {
-            self.base
+            let base = if self.tables_ready && let Some((base, tables)) = self.const_base {
+                let _ = tables.take_notes();
+                base
+            } else {
+                self.base
+            };
+            (base, self.index, self.sources, None)
         };
 
         let bucket_scratch = match self.bucket_scratch.as_mut() {
@@ -1923,19 +2044,50 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
         };
 
         let data_before = self.texts.map_or(0, |t| t.data.borrow().len());
-        let (res, recorded) = if cacheable {
+        let (res, recorded) = if named {
+            // A miss must neither see the caller's accumulated definitions nor
+            // leak the evaluator's transitive keys, heads or constants into the
+            // head being frozen. Only the same answer as a hit crosses back.
+            let (eval_store, eval_keys) = match self.named.as_mut() {
+                Some((inner, inner_keys)) => {
+                    inner.reset(store.sized, store.pointers);
+                    inner_keys.clear();
+                    (inner, inner_keys)
+                }
+                None => {
+                    let alloc = store.tys.alloc();
+                    let inner = blaze_ladder::front2::tables::head::store_boxed(store.sized, store.pointers, self.frame, alloc);
+                    let (inner, inner_keys) = self.named.insert((inner, Keys::new_in(alloc)));
+                    (inner, inner_keys)
+                }
+            };
+            eval_keys.item(c).map_err(|error| ConstFail::Body {
+                item: checker_of(c),
+                error: blaze_ladder::front2::body::BodyError::Head {
+                    item: c, error: blaze_ladder::front2::heads::HeadError::Key(error),
+                },
+            })?;
             let local = Recorder::new(RecorderOpts { alloc: self.once.heap.alloc() });
             let res = {
                 let tee = TeeSink { primary: self.eval_sink, local: &local };
-                HeadConsts::new(eval_base.reading_into(&tee), self.index, self.bump)
-                    .with_sources(self.sources)
-                    .eval_with_scratch(store, keys, c, bucket_scratch)
+                HeadConsts::new(eval_base.reading_into(&tee), index, self.bump)
+                    .with_sources(sources)
+                    .eval_with_scratch(eval_store, eval_keys, c, bucket_scratch)
             };
-            let recorded = if res.is_ok() { local.finish().ok() } else { None };
-            (res, recorded)
+            let res = res.and_then(|()| ConstAnswer::from_eval(eval_store, c));
+            let recorded = match res {
+                Ok(answer) => {
+                    answer.file(store, c);
+                    // The primary owner recorder receives every read and reports
+                    // overflow. Never cache a truncated secondary recording.
+                    local.finish().ok().map(|reads| (answer, reads))
+                }
+                Err(_) => None,
+            };
+            (res.map(|_| ()), recorded)
         } else {
-            let res = HeadConsts::new(eval_base.reading_into(self.eval_sink), self.index, self.bump)
-                .with_sources(self.sources)
+            let res = HeadConsts::new(eval_base.reading_into(self.eval_sink), index, self.bump)
+                .with_sources(sources)
                 .eval_with_scratch(store, keys, c, bucket_scratch);
             (res, None)
         };
@@ -1945,17 +2097,26 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             self.once.add_const_eval_ns(elapsed);
         }
 
+        if let Some(opened) = foreign {
+            let texts = self.texts.expect("outer head's source host");
+            texts.data.borrow_mut().append(&mut opened.sources.0.data.borrow_mut());
+            if let Some((_, why)) = opened.load.refused() {
+                return Err(ConstFail::Eval(why.into()));
+            }
+            if !opened.records.log().is_empty() || opened.load.unserved_len() != 0 {
+                return Err(ConstFail::Eval("unserved source in constant owner's scope".into()));
+            }
+        }
         let data_after = self.texts.map_or(0, |t| t.data.borrow().len());
         if data_after > data_before && let Some(owners) = self.owners {
             let (owner, _) = current.expect("constant evaluated inside a head");
-            owners.data_owners.borrow_mut().extend((data_before..data_after).map(|at| (at, owner)));
+            owners.data_owners.borrow_mut().extend((data_before..data_after).map(|at| (at, Some(owner))));
         }
         if res.is_ok()
             && data_after == data_before
-            && let Some(reads) = recorded
-            && let Some(&bits) = store.maps.const_bits.get(&c)
+            && let Some((answer, reads)) = recorded
         {
-            self.once.put_const(self.unit, c, bits, &reads, c_is_closed);
+            self.once.put_const(unit, c, answer, &reads, c_is_closed);
         }
         drop(flight_guard);
         res
@@ -2110,7 +2271,7 @@ impl<'p> ShardOutcomes<'p> {
             // Covers ending at member cells depend on the asking unit's placement.
             if cover.members.is_empty() {
                 match once.cover_of(cover.want) {
-                    Some(held) if held != cover.view() => return Err(OnceError::Unequal { cell: cover.want }),
+                    Some(held) if held != cover.view() => return Err(OnceError::Unequal { cell: cover.want, difference: Difference::Cover }),
                     Some(_) => {}
                     None => { once.put_cover(cover.want, cover.view())?; }
                 }
@@ -2185,7 +2346,7 @@ impl LocalHeads for ShardMemo<'_, '_> {
         if let Some(held) = self.get(cell) {
             return match (held, row) {
                 (a, b) if a == b => Ok(()),
-                (Ok(_), Ok(_)) => Err(OnceError::Unequal { cell }),
+                (Ok(a), Ok(b)) => Err(OnceError::Unequal { cell, difference: Difference::between(a, b) }),
                 (Err(_), Err(_)) => Err(OnceError::UnequalFailure { cell }),
                 (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(OnceError::FrozenAndFailed { cell }),
             };
@@ -2311,8 +2472,10 @@ pub(crate) fn one_head<'n, 's: 'n>(
     let mut owned_data = Vec::with_capacity_in(data_cells.len(), job.g);
     for (offset, id) in data_cells.into_iter().enumerate() {
         let owner = data_owners.binary_search_by_key(&(data_mark + offset), |&(at, _)| at)
-            .map_or(want, |at| data_owners[at].1);
-        owned_data.push((owner, id));
+            .map_or(Some(want), |at| data_owners[at].1);
+        if let Some(owner) = owner {
+            owned_data.push((owner, id));
+        }
     }
     if let Err(why) = publish_since(job, &mut owners_guard, source, mark, fail_mark, &owned_data) {
         failed.get_or_insert(why);
@@ -3301,26 +3464,35 @@ mod slab_tests {
         let out = ContentId::of("test metadata", b"bytes");
         let entry = Entry { want, member: true, bytes: b"bytes", out, reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[], record: None };
         assert_eq!(table.put(entry), Ok(Put::Kept));
-        for other in [
-            Entry { member: false, ..entry },
-            Entry { out: ContentId::of("test metadata", b"changed"), ..entry },
-            Entry { reads: &[read], ..entry },
-            Entry { blooms: &[(read, blaze_engine::ModBloom(1))], ..entry },
-            Entry { semantic_deps: &[*b"member04"], ..entry },
-            Entry { heads: &[dep], ..entry },
-            Entry { consts: &[(key, 5)], ..entry },
-            Entry { record: Some((Key(out), Key(out))), ..entry },
+        for (fields, other) in [
+            ("member", Entry { member: false, ..entry }),
+            ("bytes", Entry { bytes: b"changed", ..entry }),
+            ("out", Entry { out: ContentId::of("test metadata", b"changed"), ..entry }),
+            ("reads", Entry { reads: &[read], ..entry }),
+            ("blooms", Entry { blooms: &[(read, blaze_engine::ModBloom(1))], ..entry }),
+            ("semantic_deps", Entry { semantic_deps: &[*b"member04"], ..entry }),
+            ("heads", Entry { heads: &[dep], ..entry }),
+            ("consts", Entry { consts: &[(key, 5)], ..entry }),
+            ("record", Entry { record: Some((Key(out), Key(out))), ..entry }),
+            ("reads, heads", Entry { reads: &[read], heads: &[dep], ..entry }),
         ] {
-            assert_eq!(table.put(other), Err(OnceError::Unequal { cell: want }));
+            let error = table.put(other).expect_err("unequal freeze");
+            let OnceError::Unequal { cell, difference } = error else { panic!("wrong refusal {error}") };
+            assert_eq!(cell, want);
+            assert_eq!(blaze_own::text::format(heap.alloc(), format_args!("{difference}")).as_str(), fields);
+            let message = blaze_own::text::format(heap.alloc(), format_args!("{error}"));
+            assert!(message.contains("want=046d656d6265723033000000000000000000000000000000000000000000000001"));
         }
         assert_eq!(table.look(want), Some(entry));
         let shard = ShardOutcomes::new(heap.shared());
+        let changed = Entry { reads: &[read], ..entry };
+        let mismatch = OnceError::Unequal { cell: want, difference: Difference::between(entry, changed) };
         {
             let memo = shard.memo();
-            memo.put(Entry { reads: &[read], ..entry }).expect("first local outcome");
-            assert_eq!(memo.put(entry), Err(OnceError::Unequal { cell: want }));
+            memo.put(changed).expect("first local outcome");
+            assert_eq!(memo.put(entry), Err(mismatch));
         }
-        assert_eq!(shard.commit(&table), Err(OnceError::Unequal { cell: want }));
+        assert_eq!(shard.commit(&table), Err(mismatch));
         assert_eq!(table.look(want), Some(entry));
         let cause = Cause::new(crate::engine_head_notes::RootKind::Head, "failed");
         let failure = FailedEntry { want: dep, cause, needs: None, reads: &[], heads: &[] };
@@ -3364,11 +3536,47 @@ mod slab_tests {
     }
 
     #[test]
+    fn recursive_const_probes_and_cache_keys_follow_the_head_owner() {
+        let owner = *b"member03";
+        let read_tally = Want::Adt(make_lib_key(owner, 1));
+        let member = Some((read_tally, false));
+        let from_lib = eval_unit(owner, member);
+        let from_bin = eval_unit(*b"member04", member);
+        assert_eq!(from_lib, owner);
+        assert_eq!(from_bin, owner);
+        assert_eq!(eval_unit(*b"member05", member), owner);
+        assert_eq!(eval_unit(*b"member04", Some((read_tally, true))), *b"member04");
+    }
+
+    #[test]
+    fn named_const_result_carries_only_its_own_bits_length_and_primitive() {
+        let heap = blaze_own::testing::heap();
+        let frame = Frame::new(blaze_mem::Tag::Infer).expect("constant frame");
+        let new_store = || blaze_ladder::front2::tables::head::store_boxed(None, Pointers::NOT_LOOKED_UP, &frame, heap.alloc());
+        let mut evaluated = new_store();
+        let mut requester = new_store();
+        let c = make_lib_key(*b"member03", 1);
+        let sibling = make_lib_key(*b"member03", 2);
+        evaluated.maps.const_bits.insert(c, 65);
+        evaluated.maps.const_tys.insert(c, blaze_typeck::PNode::Char);
+        evaluated.maps.const_bits.insert(sibling, 7);
+        let answer = ConstAnswer::from_eval(&evaluated, c).expect("named result");
+        answer.file(&mut requester, c);
+        assert_eq!(requester.maps.const_bits.get(&c), Some(&65));
+        assert_eq!(requester.maps.const_tys.get(&c), Some(&blaze_typeck::PNode::Char));
+        assert_eq!(requester.maps.const_lens.get(&c), Some(&65));
+        assert!(!requester.maps.const_bits.contains_key(&sibling));
+        ConstAnswer { bits: u128::MAX, ty: None }.file(&mut requester, sibling);
+        assert!(!requester.maps.const_lens.contains_key(&sibling));
+    }
+
+    #[test]
     fn once_consts_cache_and_singleflight_deduplicate_and_replay_exact_reads() {
         let heap = blaze_own::testing::heap();
         let (table, core_p, _dep_p, mem_p) = make_closed_table(heap);
         let other_unit = *b"member99";
         let c = make_lib_key(core_p, 77);
+        let expected = ConstAnswer { bits: 0x1234, ty: Some(blaze_typeck::PNode::Char) };
         let expected_reads = [
             TableRead::Text { key: c },
             TableRead::Signature { key: c },
@@ -3404,11 +3612,11 @@ mod slab_tests {
                             for _ in 0..200 {
                                 core::hint::spin_loop();
                             }
-                            table_ref.put_const(mem_p, c, 0x1234_5678u128, reads_ref, true);
+                            table_ref.put_const(mem_p, c, expected, reads_ref, true);
                             drop(guard);
                             let mut copy = Vec::with_capacity_in(reads_ref.len(), heap.shared());
                             copy.extend_from_slice(reads_ref);
-                            break (0x1234_5678u128, copy);
+                            break (expected, copy);
                         }
                         Err(()) => {
                             waited = true;
@@ -3420,13 +3628,13 @@ mod slab_tests {
         }
         for h in handles.into_iter() {
             let (bits, reads) = h.join(&cx).expect("join const worker");
-            assert_eq!(bits, 0x1234_5678u128);
+            assert_eq!(bits, expected);
             assert_eq!(reads.as_slice(), &expected_reads, "cached constant must replay exact TableReads (rule 21)");
         }
         scope.join(&cx).expect("join const scope");
 
         assert_eq!(eval_count.load(Ordering::Relaxed), 1, "constant must be evaluated exactly once across concurrent workers");
-        assert_eq!(table.look_closed_const(c), Some(0x1234_5678u128), "closed-dep constant must be cached cross-unit");
+        assert_eq!(table.look_closed_const(c), Some(expected), "closed-dep constant must be cached cross-unit");
         assert!(table.look_const(other_unit, c).is_none(), "member-unit TableReads must never leak across units (rule 21)");
         let counts = table.counts();
         assert_eq!(counts.evaluated, 1);
@@ -3439,6 +3647,7 @@ mod slab_tests {
         let heap = blaze_own::testing::heap();
         let (table, _core_p, dep_p, mem_p) = make_closed_table(heap);
         let c = make_lib_key(dep_p, 11);
+        let expected = ConstAnswer { bits: 99, ty: None };
 
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(47, bstd::io::Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, 8 << 20).expect("root context");
@@ -3473,11 +3682,11 @@ mod slab_tests {
                     let Ok(guard) = table_ref.acquire_const_flight((mem_p, c)) else {
                         panic!("second claim must succeed after panic unwind");
                     };
-                    table_ref.put_const(mem_p, c, 99, &[], true);
+                    table_ref.put_const(mem_p, c, expected, &[], true);
                     drop(guard);
                 }
                 Ok(guard) => {
-                    table_ref.put_const(mem_p, c, 99, &[], true);
+                    table_ref.put_const(mem_p, c, expected, &[], true);
                     drop(guard);
                 }
             }
@@ -3488,7 +3697,7 @@ mod slab_tests {
         scope.join(&cx).expect("join panic recovery scope");
 
         assert_eq!(table.counts().flight_timeouts, 0, "panic unwind must wake peers immediately without timeout");
-        assert_eq!(table.look_closed_const(c), Some(99));
+        assert_eq!(table.look_closed_const(c), Some(expected));
     }
 
     /// Rearch Lane R3: `project_head_interface_cell` preserves exact per-symbol `NameCell::Binding`,

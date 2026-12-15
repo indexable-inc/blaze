@@ -302,6 +302,53 @@ Check whether SIGBUS precedes SIGILL at the same PC. For a default Rust worker s
 the diagnosis in a fresh session with `settings set target.env-vars RUST_MIN_STACK=8388608`,
 a breakpoint at the enclosing function (e.g. `b blaze_http::tls`), `run`, then `thread step-out`.
 
+## Darwin arm64 Stage-2 HeadsOnce disagreement (rule 21)
+
+Read the field list after `disagree on` first. The `want=` hex string gives the exact
+`want_bytes` key (one tag byte, 32 item bytes, 16 member bytes). Use that key to filter
+the offending cell directly. For `reads`, skip to the `cell_reads` instructions below.
+For older binaries or to inspect individual values, compare the entries in LLDB.
+
+Use `nm -n <binary>` to find `_blaze::again` near `store_entry`. In `lldb -- <binary>`,
+run `disassemble -s <again-address> -c 100`. Find the `cbnz` after the call to `core::ne`
+and break on its unequal target. Specify the executable module so LLDB relocates the address.
+
+```text
+br s -s blaze -a <unequal-target>
+process launch -- check --workers 12 -p blaze-ids
+bt 6
+memory read -fx -s8 -c34 $x21
+memory read -fx -s8 -c34 $x22
+```
+
+The registers and word count above worked on one build. Derive the two `Entry` addresses
+from the inputs to `core::ne` and check its field offsets for your build. Compare lengths
+and slice contents, ignoring pointer values and padding. The printed `ItemKey` shows only
+part of the crate prefix. Match the full key and `Want` variant to identify the same cell.
+
+For unequal read sets, dump **both read slices first**. LLDB stops a batch at a
+zero-length dump, which is common for the heads and constants of an ADT. On the
+arm64 build with the reads pointer at offset 80 and length at 88, use the two
+registers you identified above (here x23 and x22).
+
+```text
+settings set target.max-memory-read-size 10485760
+memory read -b -o target/reads-a -c `*(unsigned long long*)($x23+88)*49` `*(unsigned long long*)($x23+80)`
+memory read -b -o target/reads-b -c `*(unsigned long long*)($x22+88)*49` `*(unsigned long long*)($x22+80)`
+```
+
+Compare with `diff -U0 <(xxd -p -c49 target/reads-a) <(xxd -p -c49 target/reads-b)`.
+Each row is one kind byte, a 32-byte subject and a 16-byte cell. Check
+`blaze-drive/src/key.rs` for the tags. Identical probe sets on different
+`ImplBucket` subjects point to the requesting crate's scope leaking into
+constant evaluation. Check the owner's check scope and `Records::name_lang_crates`.
+
+For unequal reads, stop in `cell_reads` with a condition on that full key. On each hit set
+a one-shot breakpoint for the current thread (`br s -s blaze -a <call> -t <tid> -o true`)
+at the call to `core::sort_unstable` in `OwnedRecorder::reads_of`. Inspect the raw
+`TableRead` slice (`x0` pointer, `x1` length on the tested build) before projection to
+`CellId`. Compare sets across freezes since the slice is still unsorted.
+
 ## Darwin arm64 lock parent EINVAL
 
 In LLDB set `breakpoint set -n openat -c '$w2 == 0x21100100'` and `process launch`. Inspect the
