@@ -1019,8 +1019,9 @@ impl<A: Allocator + Copy> Brands<A> {
 /// Lazily computed move-init, active-loan, and lexical-scope-liveness facts for `DropWith<C>`
 /// context resolution inside [`Pass`]. Allocated only when a body actually drops a `DropWith<C>`
 /// linear value.
-pub(crate) struct DropWithFlowEnv<A: Allocator> {
+pub(crate) struct DropWithFlowEnv<'p, A: Allocator> {
     loan_facts: blaze_flow::loans::Facts<A>,
+    queries: Option<blaze_flow::LocalBorrowQueries<'p, A>>,
     brands: Brands<A>,
     /// Per block: bitset (`words` u64s) of locals lexically in scope at block entry.
     live_in: Vec<Vec<u64, A>, A>,
@@ -1033,8 +1034,8 @@ pub(crate) struct DropWithFlowEnv<A: Allocator> {
     candidates: Vec<DropWithCandidate, A>,
 }
 
-impl<A: Allocator + Copy> DropWithFlowEnv<A> {
-    pub(crate) fn build(flow: &Flow<A>, identity: &[Identity], alloc: A) -> Option<Self> {
+impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
+    pub(crate) fn build(flow: &'p Flow<A>, identity: &[Identity], alloc: A) -> Option<Self> {
         let loan_facts = blaze_flow::loans::facts(flow, alloc).ok()?;
         let brands = Brands::new(flow, alloc);
         let nb = flow.blocks.len();
@@ -1050,7 +1051,7 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
         reached.resize(nb, false);
         let candidates = Vec::new_in(alloc);
         if nb == 0 {
-            return Some(Self { loan_facts, brands, live_in, reached, live_bits: Vec::new_in(alloc), live_position: None, candidates });
+            return Some(Self { loan_facts, queries: None, brands, live_in, reached, live_bits: Vec::new_in(alloc), live_position: None, candidates });
         }
         // Entry block: all argument locals (`1..=flow.args`, including params renamed to
         // `Identity::Binding(p)` without an explicit `StorageLive`) are lexically in scope at entry.
@@ -1110,7 +1111,7 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
                 });
             }
         }
-        Some(Self { loan_facts, brands, live_in, reached, live_bits: cur, live_position: None, candidates })
+        Some(Self { loan_facts, queries: None, brands, live_in, reached, live_bits: cur, live_position: None, candidates })
     }
 
     fn apply_storage(flow: &Flow<A>, range: core::ops::Range<u32>, out: &mut [u64]) {
@@ -1211,7 +1212,7 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     /// [`MOST_TOUCHED`]).
     touched: Vec<(u32, u32), A>,
     /// Lazily initialized move-init + active-loan + scope-liveness environment for `DropWith<C>`.
-    drop_with_env: Option<Option<DropWithFlowEnv<A>>>,
+    drop_with_env: Option<Option<DropWithFlowEnv<'p, A>>>,
     alloc: A,
 }
 
@@ -2432,10 +2433,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let (base_ty, form) = binding_form(self.types.tys, l_ty);
             let (init, uninit) = env.loan_facts.init.place_state_at(flow, blk, s, lp);
             let initialized = init && !uninit;
-            let borrow = match blaze_flow::local_borrow_state(flow, &env.loan_facts, s, l, self.alloc) {
-                LocalBorrowState::Unborrowed => BorrowState::Unborrowed,
-                LocalBorrowState::SharedBorrowed => BorrowState::SharedBorrowed,
-                LocalBorrowState::MutablyBorrowed => BorrowState::MutablyBorrowed,
+            let borrow = if flow.loans.is_empty() {
+                BorrowState::Unborrowed
+            } else {
+                let queries = env.queries.get_or_insert_with(|| blaze_flow::LocalBorrowQueries::new(flow, self.alloc));
+                match queries.local_borrow_state(&env.loan_facts, s, l) {
+                    LocalBorrowState::Unborrowed => BorrowState::Unborrowed,
+                    LocalBorrowState::SharedBorrowed => BorrowState::SharedBorrowed,
+                    LocalBorrowState::MutablyBorrowed => BorrowState::MutablyBorrowed,
+                }
             };
             env.candidates.push(DropWithCandidate {
                 local: l.0,
