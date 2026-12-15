@@ -50,8 +50,7 @@ pub(crate) use sched::{
     CachedLirTierPool, INTERACTIVE_HAND_WAIT, MAX_QUEUED_PER_WORKER, MAX_WORKERS, MultiSuiteConfig,
     MultiSuiteDriver, MultiSuiteError, MultiSuitePool, PER_WORKER_IN_FLIGHT, STEAL_LOW_WATER,
     SUITE_CODE_WAIT, SUITE_MOST_ASKS, SUITE_MOST_KEPT, SuiteAsker, TieredJitDriver, TieredJitError,
-    TieredJitPool, TieredJitScheduler, WALK_END_WAIT, WALK_HAND_WAIT, WALK_RECV_SLICE,
-    WORKER_SCRATCH, item_home_worker,
+    TieredJitPool, WALK_END_WAIT, WALK_HAND_WAIT, WALK_RECV_SLICE, WORKER_SCRATCH,
 };
 pub(crate) use worker::{
     CachedLirWork, CompileError, CompileOutcome, CompileRequest, CompileSuccess, LirKeySpec,

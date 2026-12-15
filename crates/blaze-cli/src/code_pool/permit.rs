@@ -31,15 +31,15 @@ impl<G> PoolGrant<G> {
     }
 
     /// Borrows the underlying gate proof inside `crate::code_pool`.
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code, reason = "accessor available to code_pool internals and diagnostics")]
     pub(in crate::code_pool) const fn inner(&self) -> &G {
         &self.0
     }
 
     /// Unwraps the underlying gate proof inside `crate::code_pool`.
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code, reason = "unwrapper available to code_pool internals")]
     pub(in crate::code_pool) fn into_inner(self) -> G {
         self.0
     }
