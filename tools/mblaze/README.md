@@ -343,33 +343,49 @@ test and Gate D to verify the executable.
 
 Keep the default `STAGE1_OPT=0` while editing the compiler for quick rebuilds.
 For repeated checks with a fixed compiler, add `STAGE1_OPT=1` to each Make
-invocation. On one Apple silicon host the initial optimized C build took
-about 12 minutes. The warm `core::prefetch_read` probe then took about
-14 seconds at `-O1` versus over 3 minutes at `-O0`. Batch related probes
-before deciding how often you will reuse the compiler.
+invocation. The optimized build spends more time in Clang and speeds up
+subsequent probes.
 
 ```sh
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=1 stage1-check-item ITEM=core::prefetch_read ITEM_CONTEXT=front-smoke
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=1 gate-d
 ```
 
-Use the same `OUT` to share `graph.mk` and `main.c`. Each mode keeps its own
-main and runtime shim objects. Make appends `-O1` to the optimized compiler's
-base path, including a custom `STAGE1_BIN`. Leave the suffix off that variable.
+Use the same `OUT` and `SHARDS` to reuse `graph.mk` and generated C across
+successive builds. Concurrent Make invocations should use separate `OUT`
+and `STAGE1_BIN` paths. Both optimization modes compile the files in
+`$(OUT).stage1/shards-<count>/shards.list` in parallel and link them in
+manifest order with the two runtime shims. `SHARDS` defaults to 16 function
+shards plus a separate main unit. Set `JOBS` to a positive integer to limit
+parallel C compiler workers independently of Make's `-j`. The default uses
+the host CPU count, capped at the number of translation units.
+
+```sh
+make -C tools/mblaze stage1-blaze-bootstrap-O1 SHARDS=16 JOBS=8
+```
+
+The `stage1-blaze-bootstrap-O1` goal selects `STAGE1_OPT=1` for that Make
+invocation. Make appends `-O1` to the optimized compiler's base path, including
+a custom `STAGE1_BIN`. Leave the suffix off that variable.
 The default optimized executable is `/tmp/blaze-stage-out/stage1-blaze-bootstrap-O1`.
 The `test-stage1-*` smoke checks select the same mode and require a linked compiler.
 
 Gate D and Gate E share Stage-1 objects and executables across `OUT` paths
 through `STAGE1_CACHE_DIR`. It defaults to `$HOME/.cache/mblaze/stage1`
 when `HOME` is set and nonempty. Otherwise sharing defaults to off.
-Pass `STAGE1_CACHE_DIR=` to disable sharing explicitly.
+Pass `STAGE1_CACHE_DIR=` to disable sharing explicitly. `make clean` removes
+the generated shard directories for the selected `OUT` and keeps the cache.
 
-Keys include the compiler command, version, tool bytes, optimization mode
+Keys include the cache schema, compiler command, version, tool bytes, flags
 and relevant environment variables. Object keys cover source, runtime headers
-and preprocessed input. Link keys include linker bytes and the ordered object
-snapshots passed to the linker. Writers install a payload named by its digest
-before atomically replacing the key's `.sha256` pointer. Readers verify a
-private copy and rebuild missing or corrupt entries.
+and preprocessed input. Each shard key also covers its filename and the
+complete `shared.h`. A body-only edit can reuse the other shards, while
+a shared declaration change recompiles every shard. Link keys include linker
+bytes, `LDFLAGS`, and the ordered object snapshots passed to the linker.
+The link puts `-pthread` and `-lm` after the objects. Writers install
+a payload named by its digest before atomically replacing the key's
+`.sha256` pointer. Readers verify a private copy and rebuild missing or
+corrupt entries.
 
 Keep both caches local and writable only by trusted users. Anyone who can
 replace both a payload and its digest can supply executable code. Keep sources
@@ -378,9 +394,38 @@ libraries or hidden wrapper dependencies. A wrapper must forward tool probes
 and expose changes in its behavior through the hashed command, tool bytes,
 version or environment. Disable caching if it cannot do so.
 
-Run
-`make -C tools/mblaze test-stage1-cache CC=clang` to check reuse and recovery
-without running either gate.
+For direct emission use `mblaze input.rs --emit-shards out --shards 16`.
+Both `--shards` and `SHARDS` accept unsigned decimal counts clamped to 1–256.
+Compile only the relative paths in
+`out/shards.list` with the runtime include directory on the search path.
+For host programs compile both `mblaze_std_shim.c` and `mblaze_sys_bridge.c`
+with `-DMBLAZE_SHARDED=1` so they use the state defined by `shard_main.c`.
+Reusing a directory with a smaller count can leave unlisted files.
+`shared.h` holds types, declarations and inline helpers. `shard_main.c`
+owns the entry point, shared runtime state, constants and vtables. The
+remaining files group functions by FNV-1a of the mangled name modulo the
+count. For a single translation unit continue to use `-o output.c`.
+
+Run `make -C tools/mblaze test-shards CC=clang` for emission and linkage
+checks (also included in `make -C tools/mblaze test`) and
+`make -C tools/mblaze test-stage1-cache CC=clang` for cache
+reuse and recovery. Neither runs a gate.
+
+For a syntax-only shard audit from the repository root, check each script
+separately. A single `sh -n` treats additional paths as script arguments.
+
+```sh
+git diff --no-ext-diff origin/main -- tools/mblaze
+git diff --check
+(
+    set -e
+    cd tools/mblaze
+    cc -std=c99 -Wall -Wextra -fsyntax-only src/*.c
+    for script in stage1-cache.sh tests/test_shards.sh tests/test_stage1_cache.sh; do
+        sh -n "$script"
+    done
+)
+```
 
 ### Rebuild Stage-1 and probe Gate D
 

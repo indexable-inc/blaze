@@ -111,7 +111,7 @@ test-process-pool: tests/test_process_pool.c src/process_pool.c src/process_pool
 	"$(abspath $(OUT))_test_pool"
 	rm -f "$(OUT)_test_pool"
 
-test: test-engines test-diag test-abi-contract test-ladder test-process-pool
+test: test-engines test-diag test-abi-contract test-ladder test-process-pool test-shards
 
 .PHONY: test-ladder
 test-ladder: mblaze
@@ -154,6 +154,13 @@ clean:
 	rm -f $(OUT) "$(OUT)_test_diag" $(abspath $(OUT))_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
 	rm -f $(PARALLEL_OBJS) "$(PARALLEL_FLAGS)"
 	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
+	@set -eu; root="$(abspath $(OUT)).stage1"; \
+	if test -d "$$root" && ! test -L "$$root"; then \
+	    for dir in "$$root"/shards-[0-9]*; do \
+	        case $${dir##*/shards-} in *[!0-9]*) continue ;; esac; \
+	        rm -rf "$$dir"; \
+	    done; \
+	fi
 
 BOOTSTRAP_OUT ?= $(OUT)-bootstrap
 STAGE0_OUT ?= $(OUT)-stage0
@@ -169,12 +176,16 @@ mblaze-stage0: $(SRCS)
 bootstrap: bootstrap.c bootstrap_cache.inc bootstrap_sources.inc src/hop_chain.h src/hop_chain.c src/process_pool.h src/process_pool.c
 	$(CC) $(STAGE1_CFLAGS) bootstrap.c -o "$(BOOTSTRAP_OUT)"
 
-.PHONY: test-cache test-stage1-cache
+.PHONY: test-cache test-stage1-cache test-shards
+# The aggregate test already builds mblaze. Don't race a second writer to OUT.
+test-shards: $(if $(filter test mblaze all test-diag test-abi-contract test-ladder,$(MAKECMDGOALS)),mblaze,$(OUT))
+	@sh tests/test_shards.sh "$(abspath $(OUT))" $(call parallel_quote,$(CC))
+
 test-cache: $(OUT) bootstrap
 	cd ../.. && sh tools/mblaze/tests/test_parallel.sh "$(abspath $(OUT))" "$(abspath $(BOOTSTRAP_OUT))"
 
 test-stage1-cache:
-	+@sh tests/test_stage1_cache.sh '$(MAKE)' '$(CC)'
+	+@sh tests/test_stage1_cache.sh $(call parallel_quote,$(MAKE)) $(call parallel_quote,$(CC))
 
 stage1-live: mblaze-stage0 bootstrap
 	cd ../.. && "$(abspath $(BOOTSTRAP_OUT))" --stage1-live --sanitize --cc "$(CC)" --mblaze-bin "$(abspath $(STAGE0_OUT))" --out-dir "$(abspath $(STAGE1_OUT))"
@@ -243,6 +254,16 @@ stage1-debug-link:
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)
 STAGE1_BIN ?= $(STAGE1_SMOKE_DIR)/stage1-blaze-bootstrap
+SHARDS ?= 16
+JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+ifneq ($(filter stage1-blaze-bootstrap-O1,$(MAKECMDGOALS)),)
+STAGE1_OPT ?= 1
+ifneq ($(STAGE1_OPT),1)
+$(error stage1-blaze-bootstrap-O1 requires STAGE1_OPT=1)
+endif
+.PHONY: stage1-blaze-bootstrap-O1
+stage1-blaze-bootstrap-O1: stage1-blaze-bootstrap
+endif
 STAGE1_OPT ?= 0
 ifeq ($(STAGE1_OPT),0)
 STAGE1_SUFFIX :=
@@ -315,7 +336,7 @@ endif
 STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke
 ifeq ($(PINNED_STAGE1),)
 STAGE1_OBJ_DIR := $(abspath $(OUT)).stage1
-STAGE1_OBJS := $(addprefix $(STAGE1_OBJ_DIR)/,$(addsuffix $(STAGE1_SUFFIX).o,main mblaze_std_shim mblaze_sys_bridge))
+STAGE1_SHIMS := $(addprefix $(STAGE1_OBJ_DIR)/,$(addsuffix $(STAGE1_SUFFIX).o,mblaze_std_shim mblaze_sys_bridge))
 
 $(STAGE1_OBJ_DIR):
 	mkdir -p "$@"
@@ -323,12 +344,13 @@ $(STAGE1_OBJ_DIR):
 # Check the key even when timestamps look fresh. CC can change in place,
 # and another OUT may have installed a different executable at STAGE1_BIN.
 .PHONY: check-stage1-key
-STAGE1_CACHE_ARGS = "$@" "$(STAGE1_OPT)" "$(STAGE1_CACHE_DIR)" '$(CC)'
-$(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(wildcard runtime/*.h) check-stage1-key | $(STAGE1_OBJ_DIR)
+STAGE1_CACHE_ARGS = "$@" "$(STAGE1_OPT)" $(call parallel_quote,$(STAGE1_CACHE_DIR)) $(call parallel_quote,$(CC))
+STAGE1_CACHE_DEPS := stage1-cache.sh $(wildcard runtime/*.h) check-stage1-key
+$(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(STAGE1_CACHE_DEPS) | $(STAGE1_OBJ_DIR)
 	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
 
 # Direct runtime object builds need neither Stage-0 nor the workspace graph.
-ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
+ifneq ($(filter stage1-blaze-bootstrap stage1-blaze-bootstrap-O1 stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
 .DELETE_ON_ERROR:
 .PHONY: stage1-blaze-bootstrap
 stage1-blaze-bootstrap: $(STAGE1_EXE)
@@ -361,20 +383,33 @@ ifneq ($(filter FAILED,$(STAGE1_INPUTS)),)
 $(error Could not list Stage-1 source files with fd)
 endif
 endif
-# Publish even identical C so newer inputs don't force regeneration on every
-# invocation. The object cache still reuses identical content.
-$(STAGE1_OBJ_DIR)/main.c: $(STAGE1_GRAPH) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
+# Normalize before using the count in a path. Switching counts must never
+# reuse a manifest for a different partition, even with unchanged inputs.
+STAGE1_SHARD_COUNT := $(shell printf '%s\n' $(call parallel_quote,$(SHARDS)) | LC_ALL=C awk 'END { if (NR == 1 && /^[0-9]+$$/) { n = $$0+0; print (n < 1 ? 1 : n > 256 ? 256 : n) } }')
+ifeq ($(STAGE1_SHARD_COUNT),)
+$(error SHARDS must be a decimal integer)
+endif
+STAGE1_SHARD_DIR := $(STAGE1_OBJ_DIR)/shards-$(STAGE1_SHARD_COUNT)
+STAGE1_LIST := $(STAGE1_SHARD_DIR)/shards.list
+# A surviving manifest alone does not imply all of its outputs still exist.
+STAGE1_GENERATED := $(addprefix $(STAGE1_SHARD_DIR)/,shared.h shard_main.c $(shell awk 'BEGIN { for (i=0; i<$(STAGE1_SHARD_COUNT); i++) printf "shard_%02d.c ", i }'))
+ifneq ($(filter-out $(wildcard $(STAGE1_GENERATED)),$(STAGE1_GENERATED)),)
+.PHONY: force-stage1-emission
+$(STAGE1_LIST): force-stage1-emission
+endif
+$(STAGE1_LIST): $(STAGE1_GRAPH) $(OUT) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
 	@set -eu; cd ../..; \
-	tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs -o "$$tmp"; \
-	mv "$$tmp" "$@"
+	mkdir -p "$(@D)"; \
+	tmp=$$(mktemp -d "$(@D)/emit.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
+	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs \
+	    --emit-shards "$$tmp" --shards $(STAGE1_SHARD_COUNT); \
+	rm -f "$@"; \
+	mv -f "$$tmp/shared.h" "$$tmp"/shard_*.c "$(@D)/"; \
+	mv -f "$$tmp/shards.list" "$@"
 
-$(STAGE1_OBJ_DIR)/main$(STAGE1_SUFFIX).o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h) check-stage1-key
-	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
-
-$(STAGE1_EXE): $(STAGE1_OBJS) check-stage1-key
+$(STAGE1_EXE): $(STAGE1_LIST) $(STAGE1_SHIMS) $(STAGE1_CACHE_DEPS)
 	@mkdir -p "$(@D)"
-	@sh stage1-cache.sh bin $(STAGE1_CACHE_ARGS) $(STAGE1_OBJS)
+	@sh stage1-cache.sh shards $(STAGE1_CACHE_ARGS) "$<" $(STAGE1_SHARD_COUNT) $(call parallel_quote,$(JOBS)) $(foreach obj,$(STAGE1_SHIMS),$(call parallel_quote,$(obj)))
 
 # Mixed parallel goals must all test the compiler built by this invocation.
 $(STAGE1_CHECKS): stage1-blaze-bootstrap

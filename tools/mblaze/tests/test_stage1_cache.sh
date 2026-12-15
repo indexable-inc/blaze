@@ -4,15 +4,20 @@ set -eu
 make_cmd=$1
 export REAL_CC="$2"
 work=$(mktemp -d /tmp/mblaze-stage1-test.XXXXXX)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' 0
+trap 'exit 1' HUP INT TERM
 cat > "$work/cc" <<'SH'
 #!/bin/sh
-set -eu
+set -efu
 if test "$1" = --version; then
     printf 'test compiler %s\n' "${TEST_CC_VERSION:-1}"
 elif test "$1" != -E && test "$1" != -print-prog-name=ld; then
-    printf '%s\n' "$*" >> "$CALLS"
+    case " $* " in
+        *" -c "*) echo compile >> "$CALLS" ;;
+        *) echo link >> "$CALLS" ;;
+    esac
 fi
+if test -f "$REAL_CC"; then exec "$REAL_CC" "$@"; fi
 exec $REAL_CC "$@"
 SH
 chmod +x "$work/cc"
@@ -54,23 +59,109 @@ rm "$1"
 runtime 1 missing 0
 runtime 2 warm 1
 
-# Supply a tiny emitted unit. Both shims must hit after repair, then a new
-# OUT must reuse all three objects and the executable without invoking CC.
+# Supply a tiny emission. Ignore stale shards and reuse both repaired shims.
 program() {
     dir=$work/$2.stage1
-    mkdir "$dir"
+    shards=$dir/shards-2
+    mkdir -p "$shards"
     : > "$dir/graph.mk"
-    echo 'int main(void) { return 0; }' > "$dir/main.c"
-    build "$1" "$2" 0 -o "$dir/graph.mk" -o "$dir/main.c" stage1-blaze-bootstrap
-    "$work/$2-bin"
+    printf '%s\n' shard_main.c shard_00.c shard_01.c > "$shards/shards.list"
+    cat > "$shards/shared.h" <<EOF
+#define MBLAZE_SHARDED 1
+#include "mblaze_std_shim.h"
+#include "mblaze_sys_pal.h"
+#define BASE ${4:-0}
+int a(void);
+int b(void);
+EOF
+    cat > "$shards/shard_main.c" <<'EOF'
+#include "shared.h"
+MBLAZE_DEFINE_CORE_STATE
+MBLAZE_DEFINE_OS_STATE
+MBLAZE_DEFINE_STD_STATE
+MBLAZE_DEFINE_SYS_STATE
+int main(int argc, char **argv) {
+    mb_os_args_init(argc, (const char *const *)argv);
+    if (mb_std_arg_count() != (size_t)argc || mb_std_arg_get(0) != argv[0]) return 97;
+    mb_os_args_init(0, NULL);
+    mb_std_init_args(argc, (const char *const *)argv);
+    if (mb_os_process_argc() != (size_t)argc) return 99;
+    return a() + b();
 }
-program 2 first
+EOF
+    printf '#include "shared.h"\nint a(void) { return %s; }\n' "${3:-0}" > "$shards/shard_00.c"
+    printf '#include "shared.h"\nint b(void) { return mb_os_process_argc() ? BASE : 98; }\n' > "$shards/shard_01.c"
+    echo '#error stale shard' > "$shards/shard_02.c"
+    suffix=
+    if test "${5:-0}" = 1; then suffix=-O1; fi
+    build "$1" "$2" "${5:-0}" -o "$dir/graph.mk" -o "$shards/shards.list" SHARDS=2 JOBS=2 "stage1-blaze-bootstrap$suffix"
+    status=0
+    "$work/$2-bin$suffix" || status=$?
+    test "$status" -eq "$((${3:-0} + ${4:-0}))"
+}
+program 4 first
 program 0 second
 cmp "$work/first-bin" "$work/second-bin"
 set -- "$work"/cache/bin/*.sha256
 test "$#" -eq 1
 echo invalid > "$1"
 program 1 relink
+# Link flags change the executable key without invalidating any objects.
+(
+    export LDFLAGS="${LDFLAGS-} -L$work"
+    program 1 link_flags
+    program 0 link_flags_warm
+)
+# A body edit recompiles one shard and relinks. A shared header edit must
+# invalidate even shards that never expand the changed macro.
+program 2 body 1
+program 4 header 1 1
+program 4 optimized 0 0 1
+program 0 optimized_warm 0 0 1
+
+# Exercise relative paths with spaces through the real xargs worker interface.
+(
+    root=$PWD
+    case $REAL_CC in /*) ;; */*) if test -f "$REAL_CC"; then REAL_CC=$root/$REAL_CC; fi ;; esac
+    cp "$work/cc" "$work/compiler wrapper"
+    cp -R "$shards" "$work/input dir"
+    ln -s "$root/runtime" "$work/runtime"
+    cd "$work"
+    for pass in cold warm; do
+        : > "$CALLS"
+        sh "$root/stage1-cache.sh" shards "out $pass" 0 "cache dir" "./compiler wrapper" \
+            "input dir/shards.list" 2 2 "$dir/mblaze_std_shim-O1.o" "$dir/mblaze_sys_bridge-O1.o"
+        "./out $pass"
+    done
+    test ! -s "$CALLS"
+)
+
+# Reject reordered or truncated manifests before any worker starts.
+for bad in reordered truncated; do
+    case $bad in
+        reordered) printf '%s\n' shard_main.c shard_01.c shard_00.c ;;
+        truncated) printf 'shard_main.c\nshard_00.c\nshard_01.c' ;;
+    esac > "$shards/bad.list"
+    : > "$CALLS"
+    if sh stage1-cache.sh shards "$work/failed" 0 "" "$work/cc" "$shards/bad.list" 2 2 \
+            > "$work/failure.log" 2>&1; then
+        echo "accepted $bad manifest" >&2
+        exit 1
+    fi
+    test ! -s "$CALLS"
+done
+
+# A failed worker must stop the build before a linker is even invoked.
+echo '#error worker failed' > "$shards/shard_00.c"
+if sh stage1-cache.sh shards "$work/failed" 0 "" "$work/cc" "$shards/shards.list" 2 2 \
+        "$dir/mblaze_std_shim-O1.o" "$dir/mblaze_sys_bridge-O1.o" \
+        > "$work/failure.log" 2>&1; then
+    echo 'Stage-1 continued after a shard compile failure' >&2
+    exit 1
+fi
+awk '/worker failed/ { found=1 } END { exit !found }' "$work/failure.log"
+awk '$0 != "compile" { exit 1 } END { if (!NR) exit 1 }' "$CALLS"
+test ! -e "$work/failed"
 
 # The command and OUT stay fixed as the installed compiler changes.
 build 1 disabled 0 STAGE1_CACHE_DIR= "$work/disabled.stage1/mblaze_std_shim.o"
