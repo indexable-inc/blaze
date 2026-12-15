@@ -550,16 +550,24 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
     store.make_record_lives(names, keys, &heads);
     let store: &Store<'n> = store;
     let count = u32::try_from(heads.len()).map_err(|_| FreezeError::TooBig { want, what: "the head count" })?;
-    let mut dir = RecordBytes::with_capacity_in(heads.len() * ENTRY, alloc);
-    let mut payload = RecordBytes::new_in(alloc);
-    for at in heads.iter().copied() {
+    // Reserve the directory up front. Append BZHD records to their final buffer,
+    // filling each directory entry by offset after the encoder may have grown it.
+    let payload = heads.len().checked_mul(ENTRY).and_then(|n| n.checked_add(HEADER))
+        .ok_or(FreezeError::TooBig { want, what: "the directory" })?;
+    let mut out = RecordBytes::with_capacity_in(payload, alloc);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&want_bytes(want));
+    out.extend_from_slice(&count.to_le_bytes());
+    out.resize(payload, 0);
+    for (i, at) in heads.iter().copied().enumerate() {
         let rec = |error| FreezeError::Record { want, at, error };
         let head = head_record::from_store(store, at).map_err(rec)?;
         let origin = |key| crate::front2::project::head_digest::opaque_origin(names, keys, store, key);
-        let offset = u32::try_from(payload.len()).map_err(|_| FreezeError::TooBig { want, what: "the records" })?;
-        // Single-pass encoding: appends the record bytes directly into `payload` and computes
+        let offset = u32::try_from(out.len() - payload).map_err(|_| FreezeError::TooBig { want, what: "the records" })?;
+        // Single-pass encoding: appends the record bytes directly into `out` and computes
         // both the erased reader digest (`meaning`) and the regions digest (`regions`, form 22).
-        let (meaning, regions) = head_record::encode_with_digests_into(head, store.tys.view(), &origin, enc_scratch, &mut payload).map_err(rec)?;
+        let (meaning, regions) = head_record::encode_with_digests_into(head, store.tys.view(), &origin, enc_scratch, &mut out).map_err(rec)?;
         // A refusal's kind and detail are part of what a region reader reads
         // (`UnreadWhy::Refused`): they move the regions digest too (forms 11, 12).
         let recorded = RecordedRegions::of(store, at, head);
@@ -573,23 +581,19 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
             RecordedRegions::None | RecordedRegions::Laid => regions,
         };
         if let (Plant::JobLocalId, HeadRef::Fn { head, .. }) = (plant, head) {
-            payload.extend_from_slice(&head.output.0.to_le_bytes());
+            out.extend_from_slice(&head.output.0.to_le_bytes());
         }
-        let len = u32::try_from(payload.len()).map_err(|_| FreezeError::TooBig { want, what: "the records" })? - offset;
-        dir.extend_from_slice(&at_bytes(at));
-        dir.extend_from_slice(&meaning.0);
-        dir.extend_from_slice(&regions.0);
-        dir.extend_from_slice(&offset.to_le_bytes());
-        dir.extend_from_slice(&len.to_le_bytes());
-        dir.extend_from_slice(&recorded.bytes());
+        let len = u32::try_from(out.len() - payload).map_err(|_| FreezeError::TooBig { want, what: "the records" })? - offset;
+        let start = HEADER + i * ENTRY;
+        let entry = &mut out[start..start + ENTRY];
+        entry[..AT_BYTES].copy_from_slice(&at_bytes(at));
+        entry[AT_BYTES..AT_BYTES + 32].copy_from_slice(&meaning.0);
+        entry[AT_BYTES + 32..AT_BYTES + 64].copy_from_slice(&regions.0);
+        let tail = &mut entry[AT_BYTES + 64..];
+        tail[..4].copy_from_slice(&offset.to_le_bytes());
+        tail[4..8].copy_from_slice(&len.to_le_bytes());
+        tail[8..].copy_from_slice(&recorded.bytes());
     }
-    let mut out = RecordBytes::with_capacity_in(HEADER + dir.len() + payload.len(), alloc);
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&want_bytes(want));
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&dir);
-    out.extend_from_slice(&payload);
     Ok(out)
 }
 
@@ -1846,8 +1850,8 @@ impl<'b> FrozenHead<'b> {
         let frozen = FrozenHead { bytes, want, count };
         let mut next = 0u32;
         for i in 0..count {
-            let (at_b, _, _, offset, len) = frozen.entry_raw(i);
-            at_of(&at_b)?;
+            let (at_b, offset, len) = frozen.entry_raw(i);
+            at_of(at_b)?;
             let state = frozen.state_raw(i);
             RecordedRegions::of_bytes(state).ok_or(FrozenError::Byte { what: "a head's recorded regions (its kind byte, or the detail after it)", byte: state[0] })?;
             if offset != next {
@@ -1865,18 +1869,19 @@ impl<'b> FrozenHead<'b> {
         Ok(frozen)
     }
 
-    /// Entry `i`'s fields; `i` below the count [`FrozenHead::read`] checked.
-    fn entry_raw(&self, i: u32) -> ([u8; AT_BYTES], [u8; 32], [u8; 32], u32, u32) {
+    /// Validate the tag and payload span without touching either digest.
+    fn entry_raw(&self, i: u32) -> (&[u8; AT_BYTES], u32, u32) {
         let at = HEADER + i as usize * ENTRY;
         let e = &self.bytes[at..at + ENTRY];
-        let mut at_b = [0; AT_BYTES];
-        at_b.copy_from_slice(&e[..AT_BYTES]);
-        let mut meaning = [0; 32];
-        meaning.copy_from_slice(&e[AT_BYTES..AT_BYTES + 32]);
-        let mut regions = [0; 32];
-        regions.copy_from_slice(&e[AT_BYTES + 32..AT_BYTES + 64]);
+        let tag = e[..AT_BYTES].try_into().expect("fixed-width head tag");
         let o = &e[AT_BYTES + 64..];
-        (at_b, meaning, regions, u32::from_le_bytes([o[0], o[1], o[2], o[3]]), u32::from_le_bytes([o[4], o[5], o[6], o[7]]))
+        (tag, u32::from_le_bytes([o[0], o[1], o[2], o[3]]), u32::from_le_bytes([o[4], o[5], o[6], o[7]]))
+    }
+
+    /// Digest-only reads need neither the payload span nor the decoded tag.
+    fn entry_id(&self, i: u32, field: usize) -> ContentId {
+        let at = HEADER + i as usize * ENTRY + field;
+        ContentId(self.bytes[at..at + 32].try_into().expect("fixed-width head digest"))
     }
 
     /// Entry `i`'s [`RecordedRegions`] bytes (its last); `i` below the count.
@@ -1887,10 +1892,11 @@ impl<'b> FrozenHead<'b> {
         b
     }
 
-    /// Reconstructs a `FrozenHead` from bytes already validated by [`FrozenHead::read`]
-    /// (Rule 74: verify once on insert into `SeededHeads::kept`, never re-scan directory on read).
-    fn from_verified(bytes: &'b [u8], want: Want, count: u32) -> FrozenHead<'b> {
-        FrozenHead { bytes, want, count }
+    /// Transfer the proof with an exact copy when the table outlives its producer.
+    pub(super) fn copy_in<'a>(&self, alloc: Alloc<'a>) -> OwnedHead<'a> {
+        let mut bytes = RecordBytes::with_capacity_in(self.bytes.len(), alloc);
+        bytes.extend_from_slice(self.bytes);
+        OwnedHead { bytes, want: self.want, count: self.count }
     }
 
     /// The want (the item's cell) it is the frozen head of.
@@ -1907,13 +1913,15 @@ impl<'b> FrozenHead<'b> {
     pub fn heads(&self) -> impl Iterator<Item = FrozenEntry<'b>> + '_ {
         let payload = HEADER + self.count as usize * ENTRY;
         (0..self.count).map(move |i| {
-            let (at_b, meaning, regions, offset, len) = self.entry_raw(i);
+            let (at_b, offset, len) = self.entry_raw(i);
             // Checked by `read`: the tag and the range.
-            let at = at_of(&at_b).unwrap_or(HeadAt::Fn(ItemKey(0)));
+            let at = at_of(at_b).expect("verified frozen head tag");
             let from = payload + offset as usize;
             // Checked by `read` too.
-            let recorded = RecordedRegions::of_bytes(self.state_raw(i)).unwrap_or(RecordedRegions::None);
-            FrozenEntry { at, meaning: ContentId(meaning), regions: ContentId(regions), record: &self.bytes[from..from + len as usize], recorded }
+            let recorded = RecordedRegions::of_bytes(self.state_raw(i)).expect("verified frozen head regions");
+            let meaning = self.entry_id(i, AT_BYTES);
+            let regions = self.entry_id(i, AT_BYTES + 32);
+            FrozenEntry { at, meaning, regions, record: &self.bytes[from..from + len as usize], recorded }
         })
     }
 
@@ -1921,14 +1929,14 @@ impl<'b> FrozenHead<'b> {
     /// as [`FrozenHead::meaning`]. A lifetime-only edit moves it and not `meaning`; the borrow
     /// verdict of a reader keys on it.
     pub fn regions(&self) -> ContentId {
-        digest_of_heads(self.count as usize, self.heads().map(|e| e.regions))
+        digest_of_heads(self.count as usize, (0..self.count).map(|i| self.entry_id(i, AT_BYTES + 32)))
     }
 
     /// What the item's heads mean: their reader digests by the `Signature` out's formula
     /// (head_digest.rs `digest_of_heads`), so equal to `want_digest` of the same item made in
     /// any store. Its cell's digest: what a reader of the cell records.
     pub fn meaning(&self) -> ContentId {
-        digest_of_heads(self.count as usize, self.heads().map(|e| e.meaning))
+        digest_of_heads(self.count as usize, (0..self.count).map(|i| self.entry_id(i, AT_BYTES)))
     }
 }
 
@@ -2086,23 +2094,44 @@ fn head_task_made<'a, H: HeadCells>(
     Ok((out, bytes, defines, reads))
 }
 
+/// Never separate a checked directory from the immutable buffer it describes.
+pub(super) struct OwnedHead<'a> {
+    bytes: RecordBytes<'a>,
+    want: Want,
+    count: u32,
+}
+
+impl<'a> OwnedHead<'a> {
+    fn read(want: Want, bytes: RecordBytes<'a>) -> Result<Self, FreezeError> {
+        let frozen = FrozenHead::read(&bytes).map_err(|error| FreezeError::Read { want, error })?;
+        if frozen.want != want {
+            return Err(FreezeError::Read { want, error: FrozenError::WrongCell { found: frozen.want } });
+        }
+        let count = frozen.count;
+        Ok(Self { bytes, want, count })
+    }
+
+    pub(super) fn view(&self) -> FrozenHead<'_> {
+        FrozenHead { bytes: &self.bytes, want: self.want, count: self.count }
+    }
+}
+
 /// The kept frozen heads of one source, by cell, in the order first asked.
 struct Kept<'a> {
-    cells: Covariant<'a, CapVec<(Want, RecordBytes<'a>)>>,
+    cells: Covariant<'a, CapVec<OwnedHead<'a>>>,
 }
 
 impl<'a> Kept<'a> {
     fn get_or_make(&mut self, want: Want, make: impl FnOnce() -> Result<RecordBytes<'a>, FreezeError>) -> Result<FrozenHead<'_>, FreezeError> {
-        let at = match self.cells.iter().position(|(w, _)| *w == want) {
+        let at = match self.cells.iter().position(|head| head.want == want) {
             Some(at) => at,
             None => {
-                let bytes = make()?;
-                with alloc = self.cells.get().1 { self.cells.push((want, bytes)); }
+                let head = OwnedHead::read(want, make()?)?;
+                with alloc = self.cells.get().1 { self.cells.push(head); }
                 self.cells.len() - 1
             }
         };
-        let (_, bytes) = &self.cells[at];
-        FrozenHead::read(bytes).map_err(|error| FreezeError::Read { want, error })
+        Ok(self.cells[at].view())
     }
 }
 
@@ -2182,15 +2211,19 @@ impl<'n, N: NamesSource<'n>> HeadSource for FrozenHeads<'n, '_, N> {
     }
 }
 
-const KEPT_FROM_KNOWN: u8 = 1 << 0;
-const KEPT_PUBLISHED_EARLY: u8 = 1 << 1;
+/// The request outlives the worker. Only a cell frozen here needs owned storage.
+enum KeptHead<'a> {
+    Known(FrozenHead<'a>),
+    Made(OwnedHead<'a>),
+}
 
-/// Per-entry metadata verified once on insert into [`SeededHeads::kept`] (Rule 74: verify once).
-#[derive(Clone, Copy)]
-struct KeptMeta {
-    want: Want,
-    count: u32,
-    flags: u8,
+impl KeptHead<'_> {
+    fn view(&self) -> FrozenHead<'_> {
+        match self {
+            Self::Known(head) => *head,
+            Self::Made(head) => head.view(),
+        }
+    }
 }
 
 type OwnerScope<'a, N> = dyn Fn(Want) -> Result<(N, Option<LibKey>, Pointers), &'static str> + 'a;
@@ -2204,10 +2237,8 @@ pub struct SeededHeads<'n, 'a, N> {
     pointers: Pointers,
     frame: &'n blaze_mem::Frame,
     scratch: Alloc<'static>,
-    /// Each kept cell's `(want, bytes, reads, values, lowered_each, meta)` in one SoA slab
-    /// (`meta.flags`: `KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY`; `meta.want`/`meta.count` from
-    /// the single [`FrozenHead::read`] check on insert).
-    kept: Soa<(Want, RecordBytes<'a>, AVec<'a, Want>, AVec<'a, (LibKey, u128)>, u32, KeptMeta), Alloc<'a>>,
+    /// Each kept cell's `(want, head, reads, values, lowered_each, published)`.
+    kept: Soa<(Want, KeptHead<'a>, AVec<'a, Want>, AVec<'a, (LibKey, u128)>, u32, bool), Alloc<'a>>,
     /// The cells being frozen now, innermost last: the driver's explicit stack ([`MOST_MAKING`]
     /// deep at most) holding `(want, parked MakingFrame, singleflight claim)` in one SoA slab.
     making: Soa<(Want, Option<MakingFrame<'n, 'a>>, Option<(Want, u64)>), Alloc<'a>>,
@@ -2608,14 +2639,13 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// its frozen bytes, in the order finished: what a caller publishes after an ask
     /// (seeds.rs `RequestSeed`).
     pub fn frozen_from(&self, from: usize) -> impl Iterator<Item = (Want, &[u8])> + '_ {
-        let (wants, bytes, _, _, _, meta) = self.kept.columns();
+        let (wants, heads, _, _, _, published) = self.kept.columns();
         wants
             .iter()
-            .zip(bytes.iter())
-            .zip(meta.iter())
+            .zip(heads.iter())
+            .zip(published.iter())
             .skip(from)
-            .filter(|(_, m)| (m.flags & (KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY)) == 0)
-            .map(|((&w, b), _)| (w, &b[..]))
+            .filter_map(|((&want, head), &published)| (!published).then(|| (want, head.view().bytes())))
     }
 
     /// Cell `want`'s index in `kept`, frozen on first ask ([`freeze_seeded`], this source the
@@ -2633,7 +2663,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             return Err(unmade.again(want));
         }
         // Known already (the request's table, another worker's freeze, or completed by a
-        // singleflight peer): copied in, so its bytes are read like a cell frozen here, and
+        // singleflight peer): borrow its immutable bytes for the worker's lifetime, and
         // never frozen again. Not the asker's to freeze: refused by the knower's words.
         let mut claim: Option<(Want, u64)> = None;
         let bytes = match self.known.map(|known| known.known_or_claim(want, self.making.column::<0>())) {
@@ -2647,10 +2677,10 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         };
         if let Some(bytes) = bytes {
             let parsed = FrozenHead::read(bytes).map_err(|error| FreezeError::Read { want, error })?;
-            let meta = KeptMeta { want: parsed.want, count: parsed.count, flags: KEPT_FROM_KNOWN };
-            let mut copy = RecordBytes::with_capacity_in(bytes.len(), self.alloc);
-            copy.extend_from_slice(bytes);
-            self.kept.push((want, copy, AVec::new_in(self.alloc), AVec::new_in(self.alloc), 0, meta));
+            if parsed.want != want {
+                return Err(FreezeError::Read { want, error: FrozenError::WrongCell { found: parsed.want } });
+            }
+            self.kept.push((want, KeptHead::Known(parsed), AVec::new_in(self.alloc), AVec::new_in(self.alloc), 0, true));
             self.index_last(want);
             self.taken += 1;
             return Ok(self.kept.len() - 1);
@@ -2806,7 +2836,6 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     if let (Some((w, tok)), Some(known)) = (self.pending_claim.take(), self.known) {
                         known.release_claim(w, tok);
                     }
-                    let claim = self.making.pop().and_then(|(_, _, c)| c);
                     let replay = owners.is_some() && active.as_ref().is_some_and(|frame| frame.used_open_head);
                     if let Some(frame) = active.take() {
                         self.recycle_frame(frame);
@@ -2814,29 +2843,24 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     // Verify once on insert (Rule 74) and immediately publish newly frozen cells
                     // before releasing any singleflight claim so woken peers observe the published
                     // bytes on their very next lookup.
-                    let parsed = FrozenHead::read(&f.bytes).map_err(|error| FreezeError::Read { want: top, error });
-                    let meta = match parsed {
-                        Ok(frozen) => {
-                            if replay {
-                                provisional.push(self.kept.len());
-                            }
-                            let early = if provisional.is_empty() && let Some(known) = self.known {
-                                known.publish_frozen(top, &f.bytes, frozen.meaning(), &f.reads, &f.consts)
-                            } else {
-                                false
-                            };
-                            let flags = if early { KEPT_PUBLISHED_EARLY } else { 0 };
-                            Ok(KeptMeta { want: frozen.want, count: frozen.count, flags })
-                        }
-                        Err(err) => Err(err),
+                    // Leave the claim on the guarded stack through validation and
+                    // publication. ClearScratchGuard releases it on error or unwind.
+                    let head = OwnedHead::read(top, f.bytes)?;
+                    if replay {
+                        provisional.push(self.kept.len());
+                    }
+                    let early = if provisional.is_empty() && let Some(known) = self.known {
+                        known.publish_frozen(top, &head.bytes, head.view().meaning(), &f.reads, &f.consts)
+                    } else {
+                        false
                     };
+                    let (_, _, claim) = self.making.pop().expect("active head on the making stack");
                     if let (Some((w, tok)), Some(known)) = (claim, self.known) {
                         known.release_claim(w, tok);
                     }
-                    let meta = meta?;
                     self.lowered += f.lowered;
                     self.eval_lowered += f.eval_lowered;
-                    self.kept.push((top, f.bytes, f.reads, f.consts, f.lowered, meta));
+                    self.kept.push((top, KeptHead::Made(head), f.reads, f.consts, f.lowered, early));
                     self.index_last(top);
                 }
                 Err(FreezeError::Unfrozen { need }) => {
@@ -2911,7 +2935,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             let result = freeze_seeded(names, sized, pointers, want, self, frame, scratch, alloc);
             owners.leave();
             let complete = result?;
-            if complete.bytes.as_slice() != self.kept.column::<1>()[at].as_slice() {
+            if complete.bytes.as_slice() != self.kept.column::<1>()[at].view().bytes() {
                 return Err(FreezeError::Read { want, error: FrozenError::CycleChanged });
             }
             self.kept.column_mut::<2>()[at] = complete.reads;
@@ -3040,9 +3064,8 @@ pub trait HeadCells: HeadSource {
 impl<'n, N: NamesSource<'n>> HeadCells for SeededHeads<'n, '_, N> {
     fn cell(&mut self, want: Want) -> Result<(FrozenHead<'_>, CellReads<'_>), FreezeError> {
         let at = self.made(want)?;
-        let (_, bytes, reads, values, _, meta) = self.kept.columns();
-        let m = meta[at];
-        let frozen = FrozenHead::from_verified(&bytes[at], m.want, m.count);
+        let (_, heads, reads, values, _, _) = self.kept.columns();
+        let frozen = heads[at].view();
         Ok((frozen, CellReads { heads: &reads[at][..], consts: &values[at][..] }))
     }
 }
@@ -3050,9 +3073,7 @@ impl<'n, N: NamesSource<'n>> HeadCells for SeededHeads<'n, '_, N> {
 impl<'n, N: NamesSource<'n>> HeadSource for SeededHeads<'n, '_, N> {
     fn frozen(&mut self, want: Want) -> Result<FrozenHead<'_>, FreezeError> {
         let at = self.made(want)?;
-        let (_, bytes, _, _, _, meta) = self.kept.columns();
-        let m = meta[at];
-        Ok(FrozenHead::from_verified(&bytes[at], m.want, m.count))
+        Ok(self.kept.column::<1>()[at].view())
     }
 
     fn open(&mut self, want: Want) -> bool {

@@ -1033,6 +1033,10 @@ pub enum SourceError<'n> {
     Items { krate: usize, name: &'n str, error: ItemsRecordError },
     /// The crate's names record did not read.
     Names { krate: usize, name: &'n str, error: NamesRecordError },
+    /// The loader supplied a valid names record belonging to a different crate.
+    NamesOwner { krate: usize, name: &'n str, expected: CrateItemKey, found: CrateItemKey },
+    /// A supplied impl shelf frame was corrupt when identifying the solver inputs.
+    ImplFrame { krate: usize, name: &'n str, error: super::buckets::ShelfError },
     /// A question no record answers yet (the names library's next piece), or a function of
     /// front2 not yet switched to a source: `question` names it.
     Gap { question: &'static str, key: Option<ItemKey> },
@@ -1052,7 +1056,8 @@ impl SourceError<'_> {
     fn stale_file(&self) -> Option<(usize, u32)> {
         match self {
             Self::Items { krate, error: ItemsRecordError::Stale { file: Some(file), .. }, .. } => Some((*krate, *file)),
-            _ => None,
+            Self::NoRecord { .. } | Self::Items { .. } | Self::Names { .. } | Self::NamesOwner { .. }
+            | Self::ImplFrame { .. } | Self::Gap { .. } | Self::KeysBeginAlike { .. } | Self::ItemStale { .. } => None,
         }
     }
 }
@@ -1067,6 +1072,8 @@ impl core::fmt::Display for SourceError<'_> {
             }
             SourceError::Items { krate, name, error } => write!(f, "the items record of crate `{name}` (crate {krate}): {error:?}"),
             SourceError::Names { krate, name, error } => write!(f, "the names record of crate `{name}` (crate {krate}): {error:?}"),
+            SourceError::NamesOwner { krate, name, expected, found } => write!(f, "the names record of crate `{name}` (crate {krate}) belongs to {found:x}, expected {expected:x}"),
+            SourceError::ImplFrame { krate, name, error } => write!(f, "the impl tables of crate `{name}` (crate {krate}): {error}"),
             SourceError::Gap { question, key: Some(key) } => write!(f, "no record answers yet: {question} (asked of {key:x})"),
             SourceError::Gap { question, key: None } => write!(f, "no record answers yet: {question}"),
             SourceError::KeysBeginAlike { krate, name, first, second } => {
@@ -1134,6 +1141,14 @@ pub trait Load<'n> {
     fn names(&self, krate: usize) -> Option<&'n [u8]>;
     /// The items record of crate `krate`, 16-aligned; `None` when none is kept.
     fn items(&self, krate: usize) -> Option<&'n [u8]>;
+    /// Identity covering both immutable sections, including private rows. Store
+    /// loaders can lend the enclosing record's content key. An exports digest
+    /// alone is insufficient. Byte-only loaders delimit the two sections here.
+    fn content_id(&self, krate: usize) -> Option<blaze_id::ContentId> {
+        let mut h = blaze_ids::Hasher::new("front2 names and items 1");
+        h.part(self.names(krate)?).part(self.items(krate)?);
+        Some(h.finish())
+    }
     /// The text of the crate's file at `path` in its package as it is now (the record checks
     /// its digest): the loader joins `path` onto the directory its world placed the crate's
     /// package at (D96).
@@ -1200,71 +1215,81 @@ pub struct Loader<'n> {
     origins: ARc<'n, OriginParts<'n>>,
 }
 
-/// Names records reader using pre-verified [`Verified`] proofs from [`Load::names_verified`]
-/// when available (O(1), zero re-verification per stretch), falling back to [`Verified::check`].
-struct VerifiedNames<'n> {
-    by_prefix: Covariant<'n, Map<[u8; 8], usize>>,
-    proofs: Covariant<'n, Vec<OnceCell<Option<Verified<'n>>>>>,
-    load: &'n dyn Load<'n>,
-    log: &'n Log<'n>,
+/// Keep the large opened header out of untouched slots. Asking for the
+/// content key alone need not open a dependency's names or items.
+#[derive(Default)]
+struct CrateSlot<'n> {
+    names: OnceCell<Option<&'n NamesRecord<'n>>>,
+    content: OnceCell<Option<blaze_id::ContentId>>,
 }
 
-impl<'n> VerifiedNames<'n> {
-    fn new(keys: &[CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, alloc: Alloc<'n>) -> VerifiedNames<'n> {
-        let mut by_prefix = Covariant::new(Map::new(), alloc);
-        with alloc = alloc {
-            for (i, k) in keys.iter().enumerate() {
-                by_prefix.insert(k.prefix(), i);
-            }
-        };
-        let mut proofs = Covariant::new(with alloc = alloc { Vec::with_capacity(keys.len()) }, alloc);
-        with alloc = alloc {
-            for _ in keys {
-                proofs.push(OnceCell::new());
-            }
-        };
-        VerifiedNames { by_prefix, proofs, load, log }
+impl<'n> Records<'n> {
+    /// The immutable names and items generation, memoized per reader crate.
+    pub fn content_id(&self, krate: usize) -> Option<blaze_id::ContentId> {
+        *self.slots.get(krate)?.content.get_or_init(|| self.load.content_id(krate))
     }
 
-    fn crate_of(&self, key: ItemKey) -> Option<usize> {
-        self.by_prefix.get().0.get(&key.crate_prefix()).copied()
-    }
-
-    fn record(&self, krate: usize) -> Option<NamesRecord<'n>> {
-        let proof = self.proofs.as_slice().get(krate)?.get_or_init(|| {
-            if let Some(proof) = self.load.names_verified(krate) {
-                return Some(proof);
-            }
-            let Some(bytes) = self.load.names(krate) else {
-                self.log.put(SourceError::NoRecord { krate, name: self.log.name(krate), which: Which::Names });
-                return None;
-            };
-            match Verified::check(bytes) {
-                Ok(proof) => Some(proof),
-                Err(error) => {
-                    self.log.put(SourceError::Names { krate, name: self.log.name(krate), error });
-                    None
+    fn names_of(&self, krate: usize) -> Option<&'n NamesRecord<'n>> {
+        *self.slots.get(krate)?.names.get_or_init(|| {
+            let proof = match self.load.names_verified(krate) {
+                // Keep a loader's shared bitmap. For an unbound lazy proof, scope_of
+                // already caches each validated view. A bitmap per reader would
+                // zero the entire crate's module inventory on every stretch.
+                Some(proof) => proof,
+                None => {
+                    let Some(bytes) = self.load.names(krate) else {
+                        self.log.put(SourceError::NoRecord { krate, name: self.log.name(krate), which: Which::Names });
+                        return None;
+                    };
+                    match Verified::check(bytes) {
+                        Ok(proof) => proof,
+                        Err(error) => {
+                            self.log.put(SourceError::Names { krate, name: self.log.name(krate), error });
+                            return None;
+                        }
+                    }
                 }
+            };
+            let expected = self.keys[krate];
+            if proof.key() != expected {
+                self.log.put(SourceError::NamesOwner { krate, name: self.log.name(krate), expected, found: proof.key() });
+                return None;
             }
-        });
-        proof.map(NamesRecord::open)
+            let mut decoded = self.names_decoded.get();
+            decoded.crates += 1;
+            decoded.bytes += proof.byte_len();
+            self.names_decoded.set(decoded);
+            Some(&*self.bump.alloc_val(NamesRecord::open(proof)))
+        })
     }
 
-    fn decoded(&self) -> Decoded {
-        let mut sum = Decoded::default();
-        for proof in self.proofs.iter().filter_map(|c| c.get()).flatten() {
-            sum.crates += 1;
-            sum.bytes += proof.byte_len();
+    fn names_for_key(&self, key: ItemKey) -> Option<&'n NamesRecord<'n>> {
+        self.names_of(self.items.crate_of(key)?)
+    }
+
+    // Cache only present rows, bounding both maps by the immutable input.
+    // Release the map borrow before the loader can call back into this reader.
+    fn scope_of(&self, module: ItemKey) -> Option<&'n ScopeView<'n>> {
+        if let Some(&view) = self.scopes.borrow().get(&module) {
+            return Some(view);
         }
-        sum
+        let view = &*self.bump.alloc_val(self.names_for_key(module)?.scope(module)?);
+        self.scopes.borrow_mut().insert(module, view);
+        Some(view)
     }
 
-    fn of(&self, key: ItemKey) -> Option<NamesRecord<'n>> {
-        self.record(self.crate_of(key)?)
+    fn variants_of(&self, owner: ItemKey) -> Option<blaze_scope::names_record::Variants<'n>> {
+        if let Some(&rows) = self.enums.borrow().get(&owner) {
+            return Some(rows);
+        }
+        let rows = self.names_for_key(owner)?.variants(owner)?;
+        self.enums.borrow_mut().insert(owner, rows);
+        Some(rows)
     }
 }
 
-impl<'n, 's> World<&'s str> for VerifiedNames<'n> {
+// Names and items share the one crate-prefix index in RecordItems.
+impl<'n, 's> World<&'s str> for Records<'n> {
     type Scope<'w>
         = ScopeView<'w>
     where
@@ -1275,31 +1300,35 @@ impl<'n, 's> World<&'s str> for VerifiedNames<'n> {
         Self: 'w;
 
     fn scope(&self, module: ItemKey) -> Option<ScopeView<'_>> {
-        self.of(module)?.scope(module)
+        self.scope_of(module).copied()
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
-        self.of(module)?.chain(module)
+        self.names_for_key(module)?.chain(module)
     }
 
     fn root_of(&self, key: ItemKey) -> Option<CrateRootView<'_>> {
-        Some(self.of(key)?.crate_root())
+        Some(self.names_for_key(key)?.crate_root())
     }
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
-        Some(self.record(*self.by_prefix.get().0.get(&krate.prefix())?)?.crate_root())
+        let index = self.items.crate_of(ItemKey(krate.0))?;
+        if self.keys[index] != krate {
+            return None;
+        }
+        Some(self.names_of(index)?.crate_root())
     }
 
     fn variant(&self, owner: ItemKey, name: &'s str) -> Option<Option<VariantHit>> {
-        Some(self.of(owner)?.variants(owner)?.find(name))
+        Some(self.variants_of(owner)?.find(name))
     }
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
-        self.of(module).is_some_and(|r| r.no_implicit_prelude(module))
+        self.names_for_key(module).is_some_and(|r| r.no_implicit_prelude(module))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
-        self.of(module).is_some_and(|r| r.anonymous(module))
+        self.names_for_key(module).is_some_and(|r| r.anonymous(module))
     }
 }
 
@@ -1422,7 +1451,11 @@ impl ExactSizeIterator for VariantIter<'_> {}
 
 /// Every crate's names through its two records: the second [`NamesSource`] (as `&Records`).
 pub struct Records<'n> {
-    paths: VerifiedNames<'n>,
+    slots: &'n [CrateSlot<'n>],
+    scopes: RefCell<HashMap<ItemKey, &'n ScopeView<'n>, Alloc<'n>>>,
+    enums: RefCell<HashMap<ItemKey, blaze_scope::names_record::Variants<'n>, Alloc<'n>>>,
+    names_decoded: Cell<Decoded>,
+    bump: Bump<'n>,
     items: RecordItems<'n, Loader<'n>>,
     keys: &'n [CrateItemKey],
     /// The origin parts the items reader's loader brought with each expansion text it read, the
@@ -1534,23 +1567,34 @@ impl<'n> Records<'n> {
 
     /// Bind the proof to this reader, even when a BSF1 front survives an edit.
     /// Reference equality only validates the memo. No address enters the key.
-    pub(super) fn solver_snapshot(&'n self, tables: Option<&'n super::buckets::TableSet<'n>>) -> Option<blaze_id::ContentId> {
+    pub fn solver_snapshot(&'n self, tables: Option<&'n super::buckets::TableSet<'n>>) -> Option<blaze_id::ContentId> {
         if !self.solver_snapshot_intact() {
             return None;
         }
-        // Raw immutable records, outside Tables' recorder. Even with a shelf,
+        // Immutable record identities, outside Tables' recorder. Even with a shelf,
         // directory rows alone cannot identify trait flags, roots or externs.
         let compute = || {
-            let mut h = blaze_ids::Hasher::new("front2 solver records");
+            let mut h = blaze_ids::Hasher::new("front2 solver record ids 1");
             h.update(&[u8::from(tables.is_some())]);
             for (i, key) in self.keys.iter().enumerate() {
-                h.id(&key.0).part(self.load.names(i)?).part(self.load.items(i)?);
+                h.id(&key.0).id(&self.content_id(i)?);
                 let proc_macro = self.proc_macro(i)?;
                 h.update(&[u8::from(proc_macro)]);
                 // Same inventory as the member group's SharedAnyFilter.
                 // Host-only macro dependencies have no target impl table.
                 if let Some(tables) = tables && super::linked::links_unit(i == 0, proc_macro) {
-                    h.id(&tables.snapshot(*key).ok()?);
+                    let id = match tables.content_id(*key) {
+                        Ok(id) => id,
+                        Err(unavailable) => {
+                            // A partial shelf cannot certify a shared proof. A supplied
+                            // but malformed frame also invalidates this reader's answer.
+                            if let Some(error) = unavailable.frame {
+                                self.log.put(SourceError::ImplFrame { krate: i, name: self.log.name(i), error });
+                            }
+                            return None;
+                        }
+                    };
+                    h.id(&id);
                 }
             }
             Some(h.finish())
@@ -1586,8 +1630,14 @@ impl<'n> Records<'n> {
     pub fn new(keys: &'n [CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'n>) -> Records<'n> {
         let origin_parts: ARc<'n, OriginParts<'n>> = ARc::new_in(RefCell::new(Covariant::new(Map::new(), alloc)), alloc);
         let bump = frame.alloc(Erased::new(frame)).bump();
+        let mut slots = blaze_own::Vec::with_capacity_in(keys.len(), bump);
+        slots.resize_with(keys.len(), CrateSlot::default);
         Records {
-            paths: VerifiedNames::new(keys, load, log, alloc),
+            slots: slots.into_bump_slice(),
+            scopes: RefCell::new(HashMap::new_in(bump.alloc())),
+            enums: RefCell::new(HashMap::new_in(bump.alloc())),
+            names_decoded: Cell::new(Decoded::default()),
+            bump,
             items: RecordItems::new(keys, Loader { load, log, origins: origin_parts.local_share() }, bump),
             keys,
             origin_parts,
@@ -1636,7 +1686,7 @@ impl<'n> Records<'n> {
     /// one untouched: the oracle tests/front2_walk_scratch.rs compares the held walk with.
     #[doc(hidden)]
     pub fn walk_fresh(&'n self, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
-        names::path(&self.paths, module, ns, written, self.alloc)
+        names::path(self, module, ns, written, self.alloc)
     }
 
     /// The held scratch's walks through globs so far, and its buffers' capacities (a warm pass
@@ -1773,7 +1823,7 @@ impl<'n> Records<'n> {
     /// names_cells.rs `Logged`, the one seam a reader by cell walks through): what the
     /// read-only view (front2 tables/view.rs) answers a path from.
     pub fn walk_logged(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
-        let logged = blaze_scope::names_cells::Logged { world: &self.paths, log: sink };
+        let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         // The segments are read for the call alone ([`Records::walk`]'s note); the glob walk's
         // memory is the records' one scratch.
         names::path_in(&logged, module, ns, written, &mut self.scratch.borrow_mut())
@@ -1781,25 +1831,25 @@ impl<'n> Records<'n> {
 
     /// [`NamesSource::written_module`] with every cell consulted put in `sink`.
     pub fn written_module_logged(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, n: u8) -> Result<ItemKey, PathError> {
-        let logged = blaze_scope::names_cells::Logged { world: &self.paths, log: sink };
+        let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::written_module::<&'n str, _>(&logged, module, n)
     }
 
     /// [`NamesSource::traits_in_scope`] with every cell consulted put in `sink`.
     pub fn traits_in_scope_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
-        let logged = blaze_scope::names_cells::Logged { world: &self.paths, log: sink };
+        let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::traits_in_scope::<&'n str, _>(&logged, module, alloc)
     }
 
     /// [`NamesSource::traits_exported`] with every cell consulted put in `sink`.
     pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
-        let logged = blaze_scope::names_cells::Logged { world: &self.paths, log: sink };
+        let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::traits_exported::<&'n str, _>(&logged, module, alloc)
     }
 
     /// What was opened and decoded so far.
     pub fn opened(&self) -> Opened {
-        Opened { names: self.paths.decoded(), items: self.items.decoded(), origins: self.origins_opened.get() }
+        Opened { names: self.names_decoded.get(), items: self.items.decoded(), origins: self.origins_opened.get() }
     }
 
     /// PLANTED BUG, for tests/front2_records.rs only: crate `krate`'s impl rows are withheld
@@ -1827,11 +1877,7 @@ impl<'n> Records<'n> {
 
     /// Crate `krate`'s verified `NamesRecord`, opened in O(1) from the loader's proof.
     pub fn names_record(&'n self, krate: usize) -> Option<NamesRecord<'n>> {
-        self.names_of(krate)
-    }
-
-    fn names_of(&'n self, krate: usize) -> Option<NamesRecord<'n>> {
-        self.paths.record(krate)
+        self.names_of(krate).copied()
     }
 
     /// An items record's answer, its error filed.
@@ -2000,7 +2046,7 @@ impl<'n> Records<'n> {
             |at, link| {
                 touch(at);
                 let names = self.names_of(at).ok_or(())?;
-                let crate_of = |root: ItemKey| match self.paths.crate_of(root) {
+                let crate_of = |root: ItemKey| match self.items.crate_of(root) {
                     Some(i) => Ok(i),
                     None => {
                         self.gap("linked: a crate's extern prelude or `extern crate` names a root module of no crate the records hold", Some(root));
@@ -2198,26 +2244,23 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     /// views compare the name's bytes in place), so the walk's `N` is the caller's `&'w str` and
     /// no segment is copied to the records' lifetime; `Resolved` and `PathError` hold none.
     fn walk(self, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
-        names::path_in(&self.paths, module, ns, written, &mut self.scratch.borrow_mut())
+        names::path_in(self, module, ns, written, &mut self.scratch.borrow_mut())
     }
 
     fn written_module(self, module: ItemKey, n: u8) -> Result<ItemKey, PathError> {
-        names::written_module::<&'n str, _>(&self.paths, module, n)
+        names::written_module::<&'n str, _>(self, module, n)
     }
 
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
-        names::traits_in_scope::<&'n str, _>(&self.paths, module, alloc)
+        names::traits_in_scope::<&'n str, _>(self, module, alloc)
     }
 
     fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
-        names::traits_exported::<&'n str, _>(&self.paths, module, alloc)
+        names::traits_exported::<&'n str, _>(self, module, alloc)
     }
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
-        let krate = self.paths.crate_of(owner)?;
-        // The record's rows, read in place: nothing is copied per question (a copy into the
-        // command's frame per call grew it by every enum every body matched on: tempo, 2026-11-17).
-        Some(VariantRows::Record(self.names_of(krate)?.variants(owner)?))
+        Some(VariantRows::Record(self.variants_of(owner)?))
     }
 
     fn variant_of(self, variant: ItemKey) -> Option<(ItemKey, u32)> {
@@ -2796,7 +2839,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>> {
-        Some(self.names_of(self.crate_of(module)?)?.scope(module)?.get(ns, name))
+        Some(self.scope_of(module)?.get(ns, name))
     }
 
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool {
@@ -2808,7 +2851,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // block's own items.) `false` is the answer "no"; a refusal (the scope is not held, an
         // ambiguous or unbounded glob walk) is no answer: a typed gap naming the module, never
         // taken for "no".
-        let bound = names::binds_in(&self.paths, module, ns, name, &mut self.scratch.borrow_mut());
+        let bound = names::binds_in(self, module, ns, name, &mut self.scratch.borrow_mut());
         match bound {
             Ok(bound) => bound,
             Err(PathError { why: Why::NotRead { .. }, .. }) => {
@@ -2955,6 +2998,10 @@ mod tests {
                     continue;
                 }
                 let digest = records.solver_snapshot(Some(view)).expect("complete snapshot");
+                if stretch == 1 {
+                    let id = records.content_id(0).expect("memoized record identity");
+                    assert_eq!(records.content_id(0), Some(id));
+                }
                 assert_eq!(group.get(), Some(&Some(digest)));
                 assert_eq!((load.names_calls.get(), load.items_calls.get()), (1, 1));
                 records.plant_no_impls(0);
@@ -3069,6 +3116,7 @@ mod tests {
         // Fast path: `names_verified` and `proc_macro` provided.
         let fast_pm = {
             let fast_frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("fast frame");
+            let swapped = [keys[1], keys[0]];
             let fast_load = FastLoad { names_bytes: &names_bytes, proofs: &proofs, items_bytes: &items_bytes, proc_macros: &proc_macros, use_fast: true, names_calls: Cell::new(0), items_calls: Cell::new(0) };
             let fast_log = fast_frame.alloc(Log::new(&crate_names, g));
             let fast = fast_frame.alloc(Records::new(&keys, &fast_load, fast_log, &fast_frame, g));
@@ -3079,8 +3127,22 @@ mod tests {
             assert_eq!(fast_load.items_calls.get(), 0, "proc_macro fast-path must not open ItemsRecord");
             assert_eq!(fast.opened().items.crates, 0, "no ItemsRecord decoded for proc_macro");
             assert!(NamesSource::binds(&*fast, root0, Namespace::Types, "Alpha"));
+            let names = fast.names_of(0).expect("first names view");
+            assert!(core::ptr::eq(names, fast.names_for_key(root0).expect("same names view")));
+            let scope = fast.scope_of(root0).expect("first module view");
+            assert!(core::ptr::eq(scope, fast.scope_of(root0).expect("same module view")));
+            assert_eq!(fast.opened().names, Decoded { crates: 1, bytes: n0.len() });
             assert_eq!(fast_load.names_calls.get(), 0, "names_verified fast-path must not call Load::names");
             assert!(fast_log.errors().is_empty(), "zero source errors on fast path");
+            let mut lookalike = keys[0].0;
+            lookalike.0[31] ^= 1;
+            assert!(World::<&str>::root(&*fast, CrateItemKey(lookalike)).is_none());
+            let wrong = fast_frame.alloc(Records::new(&swapped, &fast_load, fast_log, &fast_frame, g));
+            assert!(wrong.names_of(0).is_none());
+            assert!(wrong.names_of(0).is_none());
+            assert_eq!(wrong.opened().names.crates, 0);
+            assert!(matches!(fast_log.errors().as_slice(), [SourceError::NamesOwner { krate: 0, expected, found, .. }]
+                if *expected == keys[1] && *found == keys[0]));
             (pm0, pm1)
         };
 
@@ -3093,6 +3155,7 @@ mod tests {
             assert_eq!(NamesSource::proc_macro(&*slow, 0), fast_pm.0);
             assert_eq!(NamesSource::proc_macro(&*slow, 1), fast_pm.1);
             assert_eq!(slow_load.items_calls.get(), 2, "fallback opens ItemsRecord for each crate");
+            assert!(NamesSource::binds(&*slow, root0, Namespace::Types, "Alpha"));
             assert!(NamesSource::binds(&*slow, root0, Namespace::Types, "Alpha"));
             assert_eq!(slow_load.names_calls.get(), 1, "fallback calls Load::names");
             assert!(slow_log.errors().is_empty(), "zero source errors on fallback path");
