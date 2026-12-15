@@ -208,12 +208,16 @@ pub fn column_of_copy<'a>(
 ) -> Result<blaze_own::AVec<'a, u8>, blaze_expand::origin_column::ColumnError> {
     let mut column = blaze_expand::origin_column::OriginColumn::new_in(alloc);
     for (i, &(start, mark)) in marked.iter().enumerate() {
+        let next = marked.get(i + 1).map_or(text.len(), |n| n.0 as usize);
         let rest = text.get(start as usize..).unwrap_or("");
         let lead = ["$", "r#", "'"].iter().find(|p| rest.starts_with(**p)).map_or(0, |p| p.len());
+        // Adjacent marks may split one identifier. Scan each byte at most once.
         let word = lead
-            + rest[lead..].bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            + rest[lead..].bytes()
+                .take(next.saturating_sub(start as usize + lead))
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
         let word = if word == 0 { rest.chars().next().map_or(0, char::len_utf8) } else { word };
-        let next = marked.get(i + 1).map_or(text.len(), |n| n.0 as usize);
         let end = (start as usize + word).min(next).min(text.len());
         column.push(
             start as usize,

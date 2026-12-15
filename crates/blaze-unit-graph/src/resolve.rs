@@ -4,11 +4,12 @@
 
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc, BTreeMap, String, Vec};
+use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, String, Vec, swap_linear};
 
 use crate::input::{Ask, Bin, CfgAtom, DepSource, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, OutsidePatch, Package, Resolver, TargetDesc};
 use crate::extra::{Extra, has_test_cfg};
-use crate::{LeftOut, LeftOutKind, Pass, PartialGraph, Plant, Text, Unit, UnitDep, UnitError, UnitGraph, UnitId, UnitKind};
+use crate::{LeftOut, LeftOutKind, Pass, PartialGraph, Plant, Scratch, Text, Unit, UnitDep, UnitError, UnitGraph, UnitId, UnitKind, scratch, scratch_capacity};
 
 /// An answer to a [`Pass::Need`].
 pub(crate) enum Answer<'a> {
@@ -82,20 +83,35 @@ enum Work<'s> {
     DepFeat(u32, u32, &'s str),
 }
 
+// One cleanup grant for the entire column. Each package/node keeps just a compact row.
+type RowData<'a, T> = (CapVec<CompactVec<T>>, Alloc<'a>);
+type Rows<'a, T> = LinearGuard<RowData<'a, T>, for<'b> fn(RowData<'b, T>)>;
+
+fn rows<'a, T>(len: usize) -> Rows<'a, T> using alloc: Alloc<'a> {
+    fn release<T>(#[blaze::consumes] (rows, alloc): RowData<'_, T>) {
+        rows.drop_with_alloc_elems(alloc);
+    }
+    let mut rows = LinearGuard::new((CapVec::with_capacity(len), alloc), release::<T> as for<'b> fn(RowData<'b, T>));
+    for _ in 0..len {
+        rows.0.push(CompactVec::new());
+    }
+    rows
+}
+
 /// The fixpoint's state.
 struct State<'s, 'a> {
     /// Per node (`id * 2 + side`): its features, a bit per index into its package's features.
-    feats: AVec<'a, AVec<'a, u64>>,
-    visited: AVec<'a, bool>,
+    feats: Rows<'a, u64>,
+    visited: Scratch<'a, bool>,
     /// Per node: its optional dependency entries turned on, a bit per entry.
-    active: AVec<'a, AVec<'a, u64>>,
+    active: Rows<'a, u64>,
     /// Weak `dep?/feature` values waiting for `dep` to be turned on: (node, dep, feature).
-    deferred: AVec<'a, (u32, &'s str, &'s str)>,
-    needs: AVec<'a, LockId>,
-    work: AVec<'a, Work<'s>>,
+    deferred: Scratch<'a, (u32, &'s str, &'s str)>,
+    needs: Scratch<'a, LockId>,
+    work: Scratch<'a, Work<'s>>,
 }
 
-fn set(bits: &mut AVec<'_, u64>, at: usize) -> bool {
+fn set(bits: &mut CompactVec<u64>, at: usize) -> bool using alloc: Alloc<'_> {
     let (word, bit) = (at / 64, 1u64 << (at % 64));
     if bits.len() <= word {
         bits.resize(word + 1, 0);
@@ -118,10 +134,7 @@ fn node_id(node: u32) -> LockId {
 }
 
 fn node_side(node: u32) -> Side {
-    match node % 2 {
-        0 => Side::Target,
-        _ => Side::Host,
-    }
+    if node % 2 == 0 { Side::Target } else { Side::Host }
 }
 
 fn own<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
@@ -130,7 +143,7 @@ fn own<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
 
 enum Mode<'l, 'a> {
     Workspace(&'l Ask<'a>),
-    HostUnits(AVec<'a, HostUnitAsk<'a>>),
+    HostUnits(Scratch<'a, HostUnitAsk<'a>>),
 }
 
 /// The sans-IO request: the lock, the platforms and the ask; packages answered as asked.
@@ -141,25 +154,25 @@ pub struct Resolution<'l, 'a> {
     host: &'l TargetDesc<'a>,
     mode: Mode<'l, 'a>,
     resolver: Resolver,
-    members: AVec<'a, bool>,
+    members: Scratch<'a, bool>,
     /// Selected root packages (`Ask::roots`): ONLY roots may activate `[dev-dependencies]`.
-    roots: AVec<'a, bool>,
-    answers: AVec<'a, Answer<'a>>,
+    roots: Scratch<'a, bool>,
+    answers: Scratch<'a, Answer<'a>>,
     /// Per package, per dependency entry: whether its platform holds on (target, host).
-    holds: AVec<'a, AVec<'a, (bool, bool)>>,
+    holds: Rows<'a, (bool, bool)>,
     /// Per package, per dependency entry: cached unambiguous target `LockId.0`, or `u32::MAX` to
     /// run the full disambiguation path in [`Resolution::locked`].
-    cached_locked: AVec<'a, AVec<'a, u32>>,
+    cached_locked: Rows<'a, u32>,
     /// Root `[patch.*]` entries whose `path` left the layout's anchor: named via
     /// [`UnitError::PathOutsideAnchor`] if a `LockSource::Path` entry of that package is reached
     /// while still unanswered.
-    outside_patches: AVec<'a, OutsidePatch<'a>>,
+    outside_patches: Scratch<'a, OutsidePatch<'a>>,
     plant: Plant,
 }
 
 impl<'l, 'a> Resolution<'l, 'a> {
     pub fn new(lock: &'l Lock<'a>, target: &'l TargetDesc<'a>, host: &'l TargetDesc<'a>, ask: &'l Ask<'a>, resolver: Resolver, alloc: Alloc<'a>) -> Resolution<'l, 'a> {
-        Self::with_mode(lock, target, host, Mode::Workspace(ask), resolver, alloc)
+        with alloc = alloc { Self::with_mode(lock, target, host, Mode::Workspace(ask), resolver) }
     }
 
     /// Resolves one or more host-executed units (`BuildScript` and/or `ProcMacro`) and their
@@ -168,11 +181,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
     pub fn for_host_units(
         lock: &'l Lock<'a>,
         platform: &'l TargetDesc<'a>,
-        roots: AVec<'a, HostUnitAsk<'a>>,
+        roots: Scratch<'a, HostUnitAsk<'a>>,
         resolver: Resolver,
         alloc: Alloc<'a>,
     ) -> Resolution<'l, 'a> {
-        Self::with_mode(lock, platform, platform, Mode::HostUnits(roots), resolver, alloc)
+        with alloc = alloc { Self::with_mode(lock, platform, platform, Mode::HostUnits(roots), resolver) }
     }
 
     fn with_mode(
@@ -181,12 +194,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
         host: &'l TargetDesc<'a>,
         mode: Mode<'l, 'a>,
         resolver: Resolver,
-        alloc: Alloc<'a>,
-    ) -> Resolution<'l, 'a> {
+    ) -> Resolution<'l, 'a> using alloc: Alloc<'a> {
         let n = lock.packages.len();
-        let mut members = Vec::with_capacity_in(n, alloc);
+        let mut members = scratch_capacity(n, alloc);
         members.resize(n, false);
-        let mut roots = Vec::with_capacity_in(n, alloc);
+        let mut roots = scratch_capacity(n, alloc);
         roots.resize(n, false);
         if let Mode::Workspace(ask) = &mode {
             for &root in ask.roots.iter() {
@@ -195,13 +207,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
             }
         }
-        let mut answers = Vec::with_capacity_in(n, alloc);
-        let mut holds = Vec::with_capacity_in(n, alloc);
-        let mut cached_locked = Vec::with_capacity_in(n, alloc);
+        let mut answers = scratch_capacity(n, alloc);
         for _ in 0..n {
             answers.push(Answer::Pending);
-            holds.push(Vec::new_in(alloc));
-            cached_locked.push(Vec::new_in(alloc));
         }
         Resolution {
             alloc,
@@ -213,9 +221,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
             members,
             roots,
             answers,
-            holds,
-            cached_locked,
-            outside_patches: Vec::new_in(alloc),
+            holds: rows(n),
+            cached_locked: rows(n),
+            outside_patches: scratch(alloc),
             plant: Plant::None,
         }
     }
@@ -232,7 +240,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     pub fn move_packages_into(&mut self, dst: &mut Resolution<'_, 'a>) -> Result<(), UnitError<'a>> {
         for (idx, slot) in self.answers.iter_mut().enumerate() {
             let Ok(id) = u32::try_from(idx) else { continue };
-            match core::mem::replace(slot, Answer::Pending) {
+            match blaze_own::replace_linear(slot, Answer::Pending) {
                 Answer::Pending => {}
                 Answer::Unavailable => dst.package(LockId(id), None)?,
                 Answer::Read(package) => dst.package(LockId(id), Some(package))?,
@@ -262,7 +270,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
             self.answers[id.index()] = Answer::Unavailable;
             return Ok(());
         };
-        let mut holds = Vec::with_capacity_in(package.deps.len(), self.alloc);
+        with alloc = self.alloc { self.record_package(id, package) }
+    }
+
+    fn record_package(&mut self, id: LockId, package: Package<'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
+        let mut holds = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<(bool, bool)>| v.drop_with(alloc));
         for dep in package.deps.iter() {
             let pair = match &dep.platform {
                 None => (true, true),
@@ -282,26 +294,24 @@ impl<'l, 'a> Resolution<'l, 'a> {
             holds.push(pair);
         }
         let me = self.lock.package(id);
-        let mut cached = Vec::with_capacity_in(package.deps.len(), self.alloc);
-        for dep in package.deps.iter() {
-            let mut found = u32::MAX;
-            let mut count = 0usize;
-            for &d in me.deps.iter() {
-                if self.lock.package(d).name == dep.package.as_str() {
-                    found = d.0;
-                    count += 1;
-                    if count > 1 {
-                        found = u32::MAX;
-                        break;
-                    }
+        let mut cached = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<u32>| v.drop_with(alloc));
+        // Index each locked edge once. Duplicates still require full disambiguation.
+        let mut by_name = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<&str, u32>| map.drop_with(alloc));
+        for &d in me.deps.iter() {
+            let name = self.lock.package(d).name.as_str();
+            match by_name.get_mut(name) {
+                Some(slot) => *slot = u32::MAX,
+                None => {
+                    by_name.insert(name, d.0);
                 }
             }
-            cached.push(found);
         }
-        if let Some(slot) = self.cached_locked.get_mut(id.index()) {
-            *slot = cached;
+        for dep in package.deps.iter() {
+            cached.push(by_name.get(dep.package.as_str()).copied().unwrap_or(u32::MAX));
         }
-        self.holds[id.index()] = holds;
+        // Keep the old rows guarded too when a package is answered again.
+        swap_linear(&mut self.cached_locked.0[id.index()], &mut *cached);
+        swap_linear(&mut self.holds.0[id.index()], &mut *holds);
         self.answers[id.index()] = Answer::Read(package);
         Ok(())
     }
@@ -314,14 +324,19 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// [`Resolution::pass`] taking the work in the order `pick` chooses (it is handed the
     /// worklist's length and returns an index).
     pub(crate) fn run(&self, pick: &mut dyn FnMut(usize) -> usize) -> Result<Pass<'a>, UnitError<'a>> {
-        let state = self.fixpoint(pick)?;
-        if !state.needs.is_empty() {
-            let mut needs = state.needs;
-            needs.sort_unstable();
-            needs.dedup();
-            return Ok(Pass::Need(needs));
+        with alloc = self.alloc {
+            let state = self.fixpoint(pick)?;
+            if !state.needs.is_empty() {
+                return Ok(self.need(state.needs));
+            }
+            self.units(&state)
         }
-        self.units(&state)
+    }
+
+    fn need(&self, mut needs: Scratch<'a, LockId>) -> Pass<'a> {
+        needs.sort_unstable();
+        needs.dedup();
+        Pass::Need(Vec::from_slice_in(&needs, self.alloc))
     }
 
     fn decouple(&self) -> bool {
@@ -342,7 +357,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     /// The facts of `id`; `None` (and a need when not asked yet) when there are none.
-    fn facts<'s>(&'s self, id: LockId, needs: &mut AVec<'a, LockId>) -> Option<&'s Package<'a>> {
+    fn facts<'s>(&'s self, id: LockId, needs: &mut Scratch<'a, LockId>) -> Option<&'s Package<'a>> {
         match &self.answers[id.index()] {
             Answer::Read(package) => Some(package),
             Answer::Unavailable => None,
@@ -377,7 +392,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     // during feature unification, while `units()` still emits only WASI-active edges.
                     return true;
                 }
-                return self.holds.get(id.index()).and_then(|h| h.get(e)).is_some_and(|&(_, on_host)| on_host);
+                return self.holds.0.get(id.index()).and_then(|h| h.get(e)).is_some_and(|&(_, on_host)| on_host);
             }
         };
         if dep.kind == DepKind::Dev {
@@ -394,7 +409,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             // Resolver 1: a target-specific dependency's features count on every target.
             return true;
         }
-        let (on_target, on_host) = self.holds[id.index()][e];
+        let (on_target, on_host) = self.holds.0[id.index()][e];
         match dep.kind == DepKind::Build || side == Side::Host {
             true => on_host,
             false => on_target,
@@ -414,9 +429,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let child = self.locked_entry(id, package, e)?;
         let child_pending = matches!(self.answers.get(child.index()), Some(Answer::Pending));
         let locked_child = self.lock.package(child);
-        if let Some(dep) = package.deps.get(e)
-            && let DepSource::OutsideAnchor { path } = &dep.source
-        {
+        let dep = &package.deps[e];
+        if let DepSource::OutsideAnchor { path } = &dep.source {
             let parent_is_local = matches!(self.lock.package(id).source, LockSource::Path);
             let child_is_local = matches!(locked_child.source, LockSource::Path);
             if child_pending || (!parent_is_local && child_is_local) {
@@ -427,10 +441,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 });
             }
         }
-        if child_pending
-            && matches!(locked_child.source, LockSource::Path)
-            && let Some(patch) = self.outside_patches.iter().find(|p| p.package.as_str() == locked_child.name.as_str())
-        {
+        if child_pending && matches!(locked_child.source, LockSource::Path) {
+            let Some(patch) = self.outside_patches.iter().find(|p| p.package.as_str() == locked_child.name.as_str()) else {
+                return Ok(child);
+            };
             let mut patch_table = String::from_str_in("[patch.", self.alloc);
             patch_table.push_str(patch.source.as_str());
             patch_table.push(']');
@@ -445,9 +459,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     /// The lock entry dependency entry `e` of `id` names, by name, then by source and requirement.
     fn locked_entry(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
-        if let Some(fast) = self.cached_locked.get(id.index()).and_then(|deps| deps.get(e)).copied()
-            && fast != u32::MAX
-        {
+        if let Some(fast) = self.cached_locked.0.get(id.index()).and_then(|deps| deps.get(e)).copied().filter(|&id| id != u32::MAX) {
             return Ok(LockId(fast));
         }
         let dep = &package.deps[e];
@@ -466,14 +478,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 (DepSource::Registry { .. }, LockSource::Registry { .. }) => true,
                 (DepSource::Registry { .. } | DepSource::Git { .. }, LockSource::Path) => allow_patched_path,
                 (DepSource::Git { url }, LockSource::Git { url: locked, .. }) => url.trim_end_matches(".git") == locked.trim_end_matches(".git"),
-                _ => false,
+                (DepSource::Registry { .. }, LockSource::Git { .. }) | (DepSource::Git { .. }, LockSource::Registry { .. }) => false,
             };
             let req = match &dep.source {
                 DepSource::Registry { req: Some(req) } => match blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, self.alloc) {
                     Ok(req) => Some(req),
                     Err(_) => return Err(UnitError::Requirement { package: package.name.clone(), dep: dep.key.clone(), req: req.clone() }),
                 },
-                _ => None,
+                DepSource::Registry { req: None } | DepSource::Path | DepSource::OutsideAnchor { .. } | DepSource::Git { .. } => None,
             };
             found = None;
             count = 0;
@@ -492,17 +504,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         count += 1;
                     }
                 }
-                if count > 1
-                    && let DepSource::Git { url } = &dep.source
-                {
+                if let (true, DepSource::Git { url }) = (count > 1, &dep.source) {
                     let want = url.trim_end_matches(".git");
                     let mut narrowed = None;
                     let mut narrowed_count = 0usize;
                     for d in named() {
-                        if kind_fits(d, true)
-                            && let Some(Answer::Read(candidate)) = self.answers.get(d.index())
-                            && candidate.patched_from.iter().any(|src| src.trim_end_matches(".git") == want)
-                        {
+                        if !kind_fits(d, true) {
+                            continue;
+                        }
+                        let Some(Answer::Read(candidate)) = self.answers.get(d.index()) else { continue };
+                        if candidate.patched_from.iter().any(|src| src.trim_end_matches(".git") == want) {
                             narrowed = Some(d);
                             narrowed_count += 1;
                         }
@@ -517,7 +528,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         match (found, count) {
             (Some(d), 1) => Ok(d),
             (_, 0) => Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() }),
-            _ => Err(UnitError::AmbiguousLock { package: package.name.clone(), dep: dep.key.clone() }),
+            (None, 1) | (_, 2..) => Err(UnitError::AmbiguousLock { package: package.name.clone(), dep: dep.key.clone() }),
         }
     }
 
@@ -536,21 +547,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
         UnitError::NoSuchFeature { package: package.name.clone(), feature: own(feature, self.alloc), asked_by: own(by, self.alloc) }
     }
 
-    fn fixpoint<'s>(&'s self, pick: &mut dyn FnMut(usize) -> usize) -> Result<State<'s, 'a>, UnitError<'a>> {
-        let alloc = self.alloc;
+    fn fixpoint<'s>(&'s self, pick: &mut dyn FnMut(usize) -> usize) -> Result<State<'s, 'a>, UnitError<'a>> using alloc: Alloc<'a> {
         let nodes = self.lock.packages.len() * 2;
         let mut st = State {
-            feats: Vec::with_capacity_in(nodes, alloc),
-            visited: Vec::with_capacity_in(nodes, alloc),
-            active: Vec::with_capacity_in(nodes, alloc),
-            deferred: Vec::new_in(alloc),
-            needs: Vec::new_in(alloc),
-            work: Vec::new_in(alloc),
+            feats: rows(nodes),
+            visited: scratch_capacity(nodes, alloc),
+            active: rows(nodes),
+            deferred: scratch(alloc),
+            needs: scratch(alloc),
+            work: scratch(alloc),
         };
-        for _ in 0..nodes {
-            st.feats.push(Vec::new_in(alloc));
-            st.active.push(Vec::new_in(alloc));
-        }
         st.visited.resize(nodes, false);
         self.seed(&mut st)?;
         while !st.work.is_empty() {
@@ -562,7 +568,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     /// The roots' features, from the command line's flags (or explicit host-unit feature sets).
-    fn seed<'s>(&'s self, st: &mut State<'s, 'a>) -> Result<(), UnitError<'a>> {
+    fn seed<'s>(&'s self, st: &mut State<'s, 'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
         let ask = match &self.mode {
             Mode::Workspace(ask) => ask,
             Mode::HostUnits(host_roots) => {
@@ -583,7 +589,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 return Ok(());
             }
         };
-        let mut roots: AVec<'_, (LockId, &'s Package<'a>)> = Vec::new_in(self.alloc);
+        let mut roots = scratch_capacity(ask.roots.len(), alloc);
         for &root in ask.roots.iter() {
             match &self.answers[root.index()] {
                 Answer::Read(package) => roots.push((root, package)),
@@ -632,7 +638,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         Ok(())
     }
 
-    fn step<'s>(&'s self, st: &mut State<'s, 'a>, work: Work<'s>) -> Result<(), UnitError<'a>> {
+    fn step<'s>(&'s self, st: &mut State<'s, 'a>, work: Work<'s>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
         match work {
             Work::Visit(n) => {
                 let index = usize::try_from(n).expect("node index fits in usize");
@@ -685,7 +691,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         Ok(())
     }
 
-    fn value<'s>(&'s self, st: &mut State<'s, 'a>, n: u32, value: V<'s>, by: &'s str) -> Result<(), UnitError<'a>> {
+    fn value<'s>(&'s self, st: &mut State<'s, 'a>, n: u32, value: V<'s>, by: &'s str) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
         let id = node_id(n);
         let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
         let side = node_side(n);
@@ -701,7 +707,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     }
                     return Err(self.no_feature(package, name, by));
                 };
-                if set(&mut st.feats[index], f) {
+                if set(&mut st.feats.0[index], f) {
                     for value in package.features[f].values.iter() {
                         st.work.push(Work::Value(n, V::of(value), &package.name));
                     }
@@ -716,7 +722,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         continue;
                     }
                     if dep.optional {
-                        set(&mut st.active[index], e);
+                        set(&mut st.active.0[index], e);
                     }
                     let e = crate::low_u32(e);
                     st.work.push(Work::Edge(n, e));
@@ -736,7 +742,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         continue;
                     }
                     if dep.optional {
-                        let on = get(&st.active[index], e);
+                        let on = get(&st.active.0[index], e);
                         if weak && !on && self.plant != Plant::WeakEnables {
                             st.deferred.push((n, name, feature));
                             continue;
@@ -763,9 +769,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// whose facts are not answered keeps the target (empty): the walk reports that package as
     /// needed or unavailable. An integration test, example or bench builds with the
     /// dev-dependencies (rule 8), so its `dep/feature` may name one; a binary's may not.
-    fn required_off<'s>(&'s self, st: &State<'s, 'a>, id: LockId, package: &Package<'a>, kind: LeftOutKind, name: &str, required: &[Text<'a>]) -> Result<AVec<'a, Text<'a>>, UnitError<'a>> {
+    fn required_off<'s>(&'s self, st: &State<'s, 'a>, id: LockId, package: &Package<'a>, kind: LeftOutKind, name: &str, required: &[Text<'a>]) -> Result<Scratch<'a, Text<'a>>, UnitError<'a>> using alloc: Alloc<'a> {
         let n = usize::try_from(node(id, Side::Target)).expect("node index fits in usize");
-        let mut off = Vec::new_in(self.alloc);
+        let mut off = scratch(alloc);
         let asked_by = || {
             let mut by = String::new_in(self.alloc);
             by.push_str("the required-features of ");
@@ -778,7 +784,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         for text in required.iter() {
             let Some((dep_key, feature)) = text.as_str().split_once('/') else {
                 match package.feature(text.as_str()) {
-                    Some(f) if get(&st.feats[n], f) => {}
+                    Some(f) if get(&st.feats.0[n], f) => {}
                     Some(_) => off.push(text.clone()),
                     None => return Err(UnitError::NoSuchFeature { package: package.name.clone(), feature: text.clone(), asked_by: asked_by() }),
                 }
@@ -792,8 +798,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     continue;
                 }
                 named = true;
-                let (on_target, _) = self.holds[id.index()][e];
-                if !on_target || (dep.optional && !get(&st.active[n], e)) {
+                let (on_target, _) = self.holds.0[id.index()][e];
+                if !on_target || (dep.optional && !get(&st.active.0[n], e)) {
                     continue;
                 }
                 if let Some(artifact) = &dep.artifact {
@@ -805,12 +811,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     });
                 }
                 let child_id = self.locked(id, package, e)?;
-                let Answer::Read(child) = &self.answers[child_id.index()] else { return Ok(Vec::new_in(self.alloc)) };
+                let Answer::Read(child) = &self.answers[child_id.index()] else { return Ok(scratch(alloc)) };
                 let Some(f) = child.feature(feature) else {
                     return Err(UnitError::NoSuchFeature { package: child.name.clone(), feature: own(feature, self.alloc), asked_by: asked_by() });
                 };
                 let cn = usize::try_from(node(child_id, self.fside(self.child_side(Side::Target, dep.kind, child)))).expect("node index fits in usize");
-                on |= get(&st.feats[cn], f);
+                on |= get(&st.feats.0[cn], f);
             }
             if !named {
                 return Err(UnitError::NoSuchDependency { package: package.name.clone(), dep: own(dep_key, self.alloc) });
@@ -823,26 +829,25 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     /// The units, walked from the roots.
-    fn units<'s>(&'s self, st: &State<'s, 'a>) -> Result<Pass<'a>, UnitError<'a>> {
-        let alloc = self.alloc;
-        let mut needs: AVec<'a, LockId> = Vec::new_in(alloc);
-        let mut unavailable: AVec<'a, LockId> = Vec::new_in(alloc);
-        let mut keys: AVec<'a, Key> = Vec::new_in(alloc);
-        let mut index: BTreeMap<Key, u32, Alloc<'a>> = BTreeMap::new_in(alloc);
-        let mut tmp: AVec<'a, Tmp<'s, 'a>> = Vec::new_in(alloc);
-        let mut left_out: AVec<'a, LeftOut<'a>> = Vec::new_in(alloc);
+    fn units<'s>(&'s self, st: &State<'s, 'a>) -> Result<Pass<'a>, UnitError<'a>> using alloc: Alloc<'a> {
+        let mut needs = scratch(alloc);
+        let mut unavailable = scratch(alloc);
+        let mut keys = scratch(alloc);
+        let mut index = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<Key, u32>| map.drop_with(alloc));
+        let mut tmp = scratch(alloc);
+        let mut left_out = Vec::new_in(alloc);
         // Each unit is added as the target it compiles (finding 9): its key's kind is the
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
-        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut AVec<'a, Key>, index: &mut BTreeMap<Key, u32, Alloc<'a>>, tmp: &mut AVec<'a, Tmp<'s, 'a>>| -> u32 {
+        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, u32>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> u32 {
             let key = Key::new(id, target.kind(), target.idx(), platform, fside);
             if let Some(&at) = index.get(&key) {
                 return at;
             }
             let at = crate::low_u32(keys.len());
             keys.push(key);
-            index.insert(key, at);
-            tmp.push(Tmp { target, deps: Vec::new_in(alloc), build_script: None });
+            with alloc = alloc { index.insert(key, at); }
+            tmp.push(Tmp { target, deps: scratch(alloc), build_script: None });
             at
         };
         match &self.mode {
@@ -908,7 +913,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     // was three false "cannot find `nix`"; turso's bench `logical_log_serialization`
                     // (`bench`) and example `sync_example` (`sync`) were checked without their
                     // features (c1814).
-                    let mut skipped = |kind: LeftOutKind, name: &Text<'a>, off: AVec<'a, Text<'a>>| {
+                    let mut skipped = |kind: LeftOutKind, name: &Text<'a>, off: Scratch<'a, Text<'a>>| {
                         left_out.push(LeftOut { package: root, package_name: package.name.clone(), kind, name: name.clone(), off });
                     };
                     for i in 0..crate::low_u32(package.bins.len()) {
@@ -957,7 +962,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let id = LockId(key.id);
             let Answer::Read(package) = &self.answers[id.index()] else { continue };
             let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
-            let mut deps: AVec<'a, (Text<'a>, u32)> = Vec::new_in(alloc);
+            let mut deps = scratch(alloc);
             for (e, dep) in package.deps.iter().enumerate() {
                 let wanted = match key.kind {
                     Kind::BuildScript => dep.kind == DepKind::Build,
@@ -969,12 +974,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 if !wanted {
                     continue;
                 }
-                let (on_target, on_host) = self.holds[id.index()][e];
+                let (on_target, on_host) = self.holds.0[id.index()][e];
                 let on = match key.kind == Kind::BuildScript || key.platform == Side::Host {
                     true => on_host,
                     false => on_target,
                 };
-                if !on || (dep.optional && !get(&st.active[n], e)) {
+                if !on || (dep.optional && !get(&st.active.0[n], e)) {
                     continue;
                 }
                 if let Some(artifact) = &dep.artifact {
@@ -1014,9 +1019,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
             // A binary, and an integration test, example or bench, uses its package's plain
             // library unit (never the library's test unit).
-            if matches!(key.kind, Kind::Bin | Kind::TestBin | Kind::Extra)
-                && let Some(lib) = &package.lib
-            {
+            if let (Kind::Bin | Kind::TestBin | Kind::Extra, Some(lib)) = (key.kind, &package.lib) {
                 let cu = match lib.proc_macro {
                     true => add(id, Target::ProcMacro(lib), Side::Host, self.fside(Side::Host), &mut keys, &mut index, &mut tmp),
                     false => add(id, Target::Lib(lib), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp),
@@ -1025,15 +1028,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
             let build_script = match (key.kind != Kind::BuildScript, &package.build) {
                 (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut index, &mut tmp)),
-                _ => None,
+                (false, _) | (true, None) => None,
             };
             tmp[at].deps = deps;
             tmp[at].build_script = build_script;
         }
         if !needs.is_empty() {
-            needs.sort_unstable();
-            needs.dedup();
-            return Ok(Pass::Need(needs));
+            return Ok(self.need(needs));
         }
         // A package reached without its manifest: no graph, the missing named (states.md 35).
         if let Some(partial) = PartialGraph::of(unavailable) {
@@ -1041,7 +1042,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
-        let mut order: AVec<'a, u32> = Vec::with_capacity_in(keys.len(), alloc);
+        let mut order = scratch_capacity(keys.len(), alloc);
         for i in 0..crate::low_u32(keys.len()) {
             order.push(i);
         }
@@ -1050,7 +1051,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
         order.sort_unstable_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
-        let mut new_id: AVec<'a, u32> = Vec::with_capacity_in(keys.len(), alloc);
+        let mut new_id = scratch_capacity(keys.len(), alloc);
         new_id.resize(keys.len(), 0);
         for (pos, &old) in order.iter().enumerate() {
             new_id[UnitId(old).index()] = u32::try_from(pos).expect("unit index fits in u32");
@@ -1065,8 +1066,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
             units.push(self.unit(st, key, package, t, &new_id));
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
-        let mut ids: AVec<'a, LockId> = Vec::with_capacity_in(units.len(), alloc);
-        ids.extend(units.iter().map(|unit: &Unit<'a>| unit.package));
+        let mut ids = scratch_capacity(units.len(), alloc);
+        ids.extend_from_iter(units.iter().map(|unit: &Unit<'a>| unit.package));
         ids.sort_unstable();
         ids.dedup();
         let mut meta = Vec::with_capacity_in(ids.len(), alloc);
@@ -1084,7 +1085,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
         let mut features = Vec::new_in(alloc);
         for (f, def) in package.features.iter().enumerate() {
-            if get(&st.feats[n], f) {
+            if get(&st.feats.0[n], f) {
                 features.push(def.name.clone());
             }
         }
@@ -1272,6 +1273,6 @@ impl Target<'_, '_> {
 
 struct Tmp<'s, 'a> {
     target: Target<'s, 'a>,
-    deps: AVec<'a, (Text<'a>, u32)>,
+    deps: Scratch<'a, (Text<'a>, u32)>,
     build_script: Option<u32>,
 }

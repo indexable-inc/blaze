@@ -24,10 +24,11 @@
 //! ([`Lexed`]) with no second pass over the text; or its bytes, for an entry a macro may read the
 //! layout of, and for every entry under the planted [`ByBytes`].
 
+use crate::scratch::{Guarded, guard, vector};
 use crate::{Compress, RangeU32};
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_ids::{ContentId, Domain, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{Item, ItemFlags, ItemIndex, Range};
 
 use super::Outline;
@@ -178,17 +179,19 @@ pub(crate) fn digest<C: Compress, F: Feed>(
     bytes.clear();
     siblings.clear();
     let own = Own { bytes: text.as_bytes(), lexed };
-    sibling_keys::<C>(own, out, bytes, siblings);
-    entry_digests::<C, F>(own, edition, &mut out.items, bytes, held);
-    // Last: an entry's names digest may take its `hash` or `signature_hash`.
-    crate::names_digest::names_digests::<C>(
-        text,
-        edition,
-        &out.items,
-        &out.attrs,
-        &mut out.names,
-        bytes,
-    );
+    with alloc = bytes.alloc() {
+        sibling_keys::<C>(own, out, bytes, siblings);
+        entry_digests::<C, F>(own, edition, &mut out.items, bytes, held);
+        // Last: an entry's names digest may take its `hash` or `signature_hash`.
+        crate::names_digest::names_digests::<C>(
+            text,
+            edition,
+            &out.items,
+            &out.attrs,
+            &mut out.names,
+            bytes,
+        );
+    }
     out.file_names =
         crate::names_digest::file_names_digest(text, &out.attrs[out.file_attrs.to_usize()]);
 }
@@ -197,23 +200,19 @@ pub(crate) fn digest<C: Compress, F: Feed>(
 /// messages of one batch, and a long entry's [`Buffered`] bytes. Cleared on each use, never
 /// freed.
 pub(crate) struct Scratch<'a> {
-    bytes: AVec<'a, u8>,
-    siblings: Map<ContentId, u32, BuildKeyHasher, Alloc<'a>>,
+    bytes: Guarded<'a, Vec<u8>>,
+    siblings: Guarded<'a, Map<ContentId, u32, BuildKeyHasher>>,
     /// [`HELD`] bytes from the first entry longer than [`SHORT`], empty until then.
-    held: AVec<'a, u8>,
+    held: Guarded<'a, Vec<u8>>,
 }
 
 impl<'a> Scratch<'a> {
     /// Empty: nothing is allocated until the first digest.
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
+    pub(crate) fn new() -> Scratch<'a> using alloc: Alloc<'a> {
         Scratch {
-            bytes: Vec::new_in(alloc),
-            siblings: Map::new(MapOpts {
-                hasher: BuildKeyHasher::default(),
-                alloc: alloc,
-                capacity: None,
-            }),
-            held: Vec::new_in(alloc),
+            bytes: vector(alloc),
+            siblings: guard(Map::<ContentId, u32, BuildKeyHasher>::with_hasher(BuildKeyHasher::default()), alloc),
+            held: vector(alloc),
         }
     }
 }
@@ -224,9 +223,9 @@ impl<'a> Scratch<'a> {
 fn sibling_keys<C: Compress>(
     own: Own<'_>,
     out: &mut Outline<'_>,
-    scratch: &mut AVec<'_, u8>,
-    siblings: &mut Map<ContentId, u32, BuildKeyHasher, Alloc<'_>>,
-) {
+    scratch: &mut Guarded<'_, Vec<u8>>,
+    siblings: &mut Map<ContentId, u32, BuildKeyHasher>,
+) using alloc: Alloc<'_> {
     let mut from = 0;
     while from < out.items.len() {
         let to = (from + BATCH).min(out.items.len());
@@ -241,9 +240,9 @@ fn key_batch<C: Compress>(
     own: Own<'_>,
     out: &mut Outline<'_>,
     batch: core::ops::Range<usize>,
-    scratch: &mut AVec<'_, u8>,
-    siblings: &mut Map<ContentId, u32, BuildKeyHasher, Alloc<'_>>,
-) {
+    scratch: &mut Guarded<'_, Vec<u8>>,
+    siblings: &mut Map<ContentId, u32, BuildKeyHasher>,
+) using alloc: Alloc<'_> {
     let bytes = own.bytes;
     let mut keyed = [Keyed { tag: 0, by: By::Position }; BATCH];
     for (keyed, item) in keyed.iter_mut().zip(&out.items[batch.clone()]) {
@@ -300,7 +299,9 @@ fn key_batch<C: Compress>(
         let key = ContentId(key);
         let item = &mut out.items[at];
         if item.parent.is_none() {
-            out.keys.push((ItemIndex(narrow(at)), key));
+            with alloc = out.keys.alloc() {
+                out.keys.push((ItemIndex(narrow(at)), key));
+            }
         }
         let count = siblings.entry(key).or_insert(0);
         item.disambiguator = *count;
@@ -319,9 +320,9 @@ fn entry_digests<C: Compress, F: Feed>(
     own: Own<'_>,
     edition: u8,
     items: &mut [Item],
-    scratch: &mut AVec<'_, u8>,
-    held: &mut AVec<'_, u8>,
-) {
+    scratch: &mut Guarded<'_, Vec<u8>>,
+    held: &mut Vec<u8>,
+) using alloc: Alloc<'_> {
     scratch.clear();
     let mut batch = Batch {
         entries: [0; BATCH],
@@ -382,7 +383,7 @@ impl Batch {
         &mut self,
         own: Own<'_>,
         items: &mut [Item],
-        scratch: &mut AVec<'_, u8>,
+        scratch: &mut Guarded<'_, Vec<u8>>,
     ) {
         let count = self.count;
         let mut out = [[0u8; 32]; BATCH];
@@ -419,9 +420,9 @@ pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8]);
 }
 
-impl Sink for AVec<'_, u8> {
+impl Sink for Guarded<'_, Vec<u8>> {
     fn put(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+        with alloc = self.alloc() { self.extend_from_slice(bytes) }
     }
 }
 
@@ -631,7 +632,6 @@ fn narrow(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::CollectIn;
     use blaze_sim::Config;
 
     use super::*;
@@ -645,8 +645,10 @@ mod tests {
     #[test]
     fn buffered_is_the_hasher() {
         let alloc = blaze_own::testing::heap().alloc();
-        let data: AVec<'_, u8> =
-            (0..4 * HELD).map(|n: usize| n.wrapping_mul(31).to_le_bytes()[0]).collect_in(alloc);
+        let mut data = vector::<u8>(alloc);
+        with alloc = alloc {
+            data.extend_from_iter((0..4 * HELD).map(|n: usize| n.wrapping_mul(31).to_le_bytes()[0]));
+        }
         let mut held = [0u8; HELD];
         blaze_sim::check(Config::cases(if cfg!(miri) { 8 } else { 256 }), |tape| {
             let mut by_hand = Hasher::of(&ITEM);
@@ -678,9 +680,12 @@ mod tests {
     fn buffered_across_chunk_edges_is_one_shot() {
         let chunk = blaze_ids::b3::CHUNK_LEN;
         let alloc = blaze_own::testing::heap().alloc();
-        let data: AVec<'_, u8> = (0..32 * chunk + 1)
-            .map(|n: usize| n.wrapping_mul(131).to_le_bytes()[0])
-            .collect_in(alloc);
+        let mut data = vector::<u8>(alloc);
+        with alloc = alloc {
+            data.extend_from_iter(
+                (0..32 * chunk + 1).map(|n: usize| n.wrapping_mul(131).to_le_bytes()[0]),
+            );
+        }
         let mut held = [0u8; HELD];
         for chunks in [1, 2, 4, 8, 16, 32] {
             for total in [chunks * chunk - 1, chunks * chunk, chunks * chunk + 1] {

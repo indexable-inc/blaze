@@ -60,7 +60,7 @@ pub fn synthesize_struct_slab(
     let field_count = u32::try_from(fields.len()).map_err(|_| ParseError::TooLarge)?;
     let total_insts = 1u32.checked_add(field_count).ok_or(ParseError::TooLarge)?;
 
-    let mut topology = BpTreeBuilder::new_in(alloc);
+    let mut topology = BpTreeBuilder::new();
     topology.open().map_err(|_| ParseError::BadExpansion("synthesized struct topology open"))?;
 
     // Struct item (item 0, instruction 0).
@@ -77,9 +77,7 @@ pub fn synthesize_struct_slab(
         struct_meta,
         NONE,
         struct_name_ptr,
-        RangeU32 { start: 0, end: 1 },
-        RangeU32 { start: 1, end: total_insts },
-        entry.key.0,
+        RangeU32 { start: 0, end: total_insts },
         entry.key.0,
     );
 
@@ -118,8 +116,6 @@ pub fn synthesize_struct_slab(
             0,
             fname_ptr,
             RangeU32 { start: field_item, end: field_item + 1 },
-            RangeU32 { start: field_item + 1, end: field_item + 1 },
-            fhash,
             fhash,
         );
     }
@@ -154,7 +150,7 @@ pub fn expand_impl_for_to_slab(
     let count = u32::try_from(items.len()).map_err(|_| ParseError::TooLarge)?;
     let total_insts = 1u32.checked_add(count).ok_or(ParseError::TooLarge)?;
 
-    let mut topology = BpTreeBuilder::new_in(alloc);
+    let mut topology = BpTreeBuilder::new();
     topology.open().map_err(|_| ParseError::BadExpansion("expanded impl topology open"))?;
 
     let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
@@ -167,9 +163,7 @@ pub fn expand_impl_for_to_slab(
         ItemMetadata::default(),
         NONE,
         impl_name_ptr,
-        RangeU32 { start: 0, end: 1 },
-        RangeU32 { start: 1, end: total_insts },
-        digest,
+        RangeU32 { start: 0, end: total_insts },
         digest,
     );
 
@@ -204,8 +198,6 @@ pub fn expand_impl_for_to_slab(
             0,
             name_ptr,
             RangeU32 { start: child_idx, end: child_idx + 1 },
-            RangeU32 { start: child_idx + 1, end: child_idx + 1 },
-            hash,
             hash,
         );
     }
@@ -381,13 +373,16 @@ pub fn extract_comptime_for_blocks<'a>(
     view: ZirView<'a>,
     impl_item: ItemIdx,
 ) -> CapVec<ZirComptimeForBlock<'a>> using alloc: Alloc<'_> {
-    let mut out = CapVec::new();
+    let mut out = LinearGuard::new(
+        CapVec::<ZirComptimeForBlock<'a>>::new(),
+        move |v: CapVec<ZirComptimeForBlock<'a>>| v.drop_with(alloc),
+    );
     if view.extensions.is_none() {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let idx = impl_item.0 as usize;
     if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let body = view.item_body_range[idx];
     for inst in body.start..body.end {
@@ -441,7 +436,19 @@ pub fn extract_comptime_for_blocks<'a>(
             token_range: toks,
         });
     }
-    out
+    LinearGuard::dismiss(out)
+}
+
+fn assoc_kind(byte: u8) -> Option<AssocItemKind> {
+    match ItemKind::from_byte(byte)? {
+        ItemKind::Fn => Some(AssocItemKind::Fn),
+        ItemKind::Const => Some(AssocItemKind::Const),
+        ItemKind::Type => Some(AssocItemKind::Type),
+        ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::Impl
+        | ItemKind::Mod | ItemKind::Use | ItemKind::Static | ItemKind::MacroDef | ItemKind::MacroCall
+        | ItemKind::ExternBlock | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field
+        | ItemKind::MacroRules | ItemKind::TraitAlias | ItemKind::Machine => None,
+    }
 }
 
 /// Collects the template associated items declared directly inside `block` from `view`.
@@ -449,7 +456,10 @@ pub fn extract_comptime_for_template_items<'a>(
     view: ZirView<'a>,
     block: ZirComptimeForBlock<'a>,
 ) -> CapVec<ZirComptimeForTemplateItem<'a>> using alloc: Alloc<'_> {
-    let mut out = CapVec::new();
+    let mut out = LinearGuard::new(
+        CapVec::<ZirComptimeForTemplateItem<'a>>::new(),
+        move |v: CapVec<ZirComptimeForTemplateItem<'a>>| v.drop_with(alloc),
+    );
     for i in 0..view.item_kind.len() {
         if view.item_parent[i] != block.impl_item.0 {
             continue;
@@ -458,12 +468,7 @@ pub fn extract_comptime_for_template_items<'a>(
         if toks.start < block.token_range.start || toks.end > block.token_range.end {
             continue;
         }
-        let kind = match ItemKind::from_byte(view.item_kind[i]) {
-            Some(ItemKind::Fn) => AssocItemKind::Fn,
-            Some(ItemKind::Const) => AssocItemKind::Const,
-            Some(ItemKind::Type) => AssocItemKind::Type,
-            _ => continue,
-        };
+        let Some(kind) = assoc_kind(view.item_kind[i]) else { continue };
         let root = view.item_sig_range[i].start as usize;
         let vis = if view.flags[root] & inst_flags::PUBLIC != 0 {
             FieldVis::Pub
@@ -480,7 +485,7 @@ pub fn extract_comptime_for_template_items<'a>(
             body_snippet,
         });
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Reads the auxiliary detail string recorded by [`synthesize_struct_slab`] (field type spelling
@@ -581,30 +586,38 @@ pub fn extract_explicit_impl_items<'a>(
     impl_item: ItemIdx,
     for_blocks: &[ZirComptimeForBlock<'_>],
 ) -> CapVec<ExistingAssocItem<'a>> using alloc: Alloc<'_> {
-    let mut out = CapVec::new();
+    let mut out = LinearGuard::new(
+        CapVec::<ExistingAssocItem<'a>>::new(),
+        move |v: CapVec<ExistingAssocItem<'a>>| v.drop_with(alloc),
+    );
+    // An item belongs to a loop iff a loop starting no later than the item
+    // reaches its end. Prefix maxima cover nested and unordered loop ranges.
+    let mut ranges = crate::scratch::guard(CapVec::<RangeU32>::with_capacity(for_blocks.len()), alloc);
+    for block in for_blocks {
+        ranges.push(block.token_range);
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut furthest = 0;
+    for range in ranges.as_mut_slice() {
+        furthest = furthest.max(range.end);
+        range.end = furthest;
+    }
     for i in 0..view.item_kind.len() {
         if view.item_parent[i] != impl_item.0 {
             continue;
         }
         let toks = view.item_tokens[i];
-        let inside_for = for_blocks
-            .iter()
-            .any(|b| toks.start >= b.token_range.start && toks.end <= b.token_range.end);
-        if inside_for {
+        let past = ranges.partition_point(|range| range.start <= toks.start);
+        if past != 0 && toks.end <= ranges[past - 1].end {
             continue;
         }
-        let kind = match ItemKind::from_byte(view.item_kind[i]) {
-            Some(ItemKind::Fn) => AssocItemKind::Fn,
-            Some(ItemKind::Const) => AssocItemKind::Const,
-            Some(ItemKind::Type) => AssocItemKind::Type,
-            _ => continue,
-        };
+        let Some(kind) = assoc_kind(view.item_kind[i]) else { continue };
         let name = view.item_name_text(i);
         if !name.is_empty() {
             out.push(ExistingAssocItem { kind, name });
         }
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 fn push_zir_name_with_detail(
@@ -640,17 +653,16 @@ using alloc: Alloc<'_>
     file.inst_span_delta.push(0);
 }
 
-#[allow(clippy::too_many_arguments)]
+// Synthesized items have one signature instruction followed by their children.
+// Their key commits to the whole item, so it covers both fingerprint columns.
 fn push_synth_item(
     file: &mut ZirFile,
     kind: ItemKind,
     metadata: ItemMetadata,
     parent: u32,
     name_ptr: u32,
-    sig_range: RangeU32,
-    body_range: RangeU32,
-    sig_hash: [u8; 32],
-    body_hash: [u8; 32],
+    insts: RangeU32,
+    hash: [u8; 32],
 ) using alloc: Alloc<'_> {
     file.item_kind.push(kind as u8);
     file.item_flags.push(0);
@@ -658,10 +670,11 @@ fn push_synth_item(
     file.item_parent.push(parent);
     file.item_name.push(name_ptr);
     file.item_disambig.push(0);
-    file.item_sig_range.push(sig_range);
-    file.item_body_range.push(body_range);
-    file.item_sig_hash.push(sig_hash);
-    file.item_body_hash.push(body_hash);
+    let body = insts.start + 1;
+    file.item_sig_range.push(RangeU32 { start: insts.start, end: body });
+    file.item_body_range.push(RangeU32 { start: body, end: insts.end });
+    file.item_sig_hash.push(hash);
+    file.item_body_hash.push(hash);
     file.item_file_starts.push(file.source_len);
     file.item_tokens.push(RangeU32 { start: 0, end: 0 });
     file.item_sig_tokens.push(RangeU32 { start: 0, end: 0 });
@@ -692,13 +705,14 @@ mod tests {
 
     use super::*;
     use crate::lower_file;
+    use crate::scratch::guard;
 
     #[test]
     fn synthesized_struct_slab_passes_validate_with_zero_tokens() {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         with alloc = alloc {
-            let mut arena = ComptimeTypeArena::new();
+            let mut arena = guard(ComptimeTypeArena::new(), alloc);
             let u64_ty = arena.prim(PrimType::U64).unwrap();
             let f32_ty = arena.prim(PrimType::F32).unwrap();
             let user_ty = arena
@@ -715,9 +729,11 @@ mod tests {
 
             let patch_ty = synthesize_partial(&mut arena, user_ty).unwrap();
             let entry = arena.get_synthesized_by_ty(patch_ty).unwrap();
-            let slab =
+            let slab = guard(
                 synthesize_struct_slab("UserPatch", entry, &arena, Edition::Edition2024, ext)
-                    .expect("synthesized struct slab");
+                    .expect("synthesized struct slab"),
+                alloc,
+            );
 
             // Zero re-lexing / zero token streams, yet valid first-class ZIR!
             assert!(slab.file.raw_tokens.is_empty());
@@ -738,15 +754,13 @@ mod tests {
             // SoaColumns(Particle) slab validates identically.
             let soa_ty = synthesize_soa_columns(&mut arena, user_ty).unwrap();
             let soa_entry = arena.get_synthesized_by_ty(soa_ty).unwrap();
-            let soa_slab =
+            let soa_slab = guard(
                 synthesize_struct_slab("UserSoa", soa_entry, &arena, Edition::Edition2024, ext)
-                    .expect("soa slab");
+                    .expect("soa slab"),
+                alloc,
+            );
             soa_slab.view().validate().expect("valid SoA ZirView");
             assert_eq!(soa_slab.file.item_name_text(0), "UserSoa");
-
-            slab.drop_with(alloc);
-            soa_slab.drop_with(alloc);
-            arena.drop_with(alloc);
         }
     }
 
@@ -770,7 +784,7 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).expect("lower comptime file");
+            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower comptime file"), alloc);
             let view = file.view();
 
             // 1. Concrete `type UserPatch = Partial(User);`
@@ -793,18 +807,20 @@ mod tests {
                 .rev()
                 .find(|&i| view.item_kind[i] == ItemKind::Impl as u8)
                 .expect("impl User");
-            let blocks = extract_comptime_for_blocks(view, ItemIdx(impl_idx as u32));
+            let blocks = guard(extract_comptime_for_blocks(view, ItemIdx(impl_idx as u32)), alloc);
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks.as_slice()[0].loop_var, "f");
             assert_eq!(blocks.as_slice()[0].iter_target, "User::FIELDS");
 
-            let tmpls = extract_comptime_for_template_items(view, blocks.as_slice()[0]);
+            let tmpls = guard(extract_comptime_for_template_items(view, blocks.as_slice()[0]), alloc);
             assert_eq!(tmpls.len(), 2);
             assert_eq!(tmpls.as_slice()[0].name_template, "{f.name}");
             assert_eq!(tmpls.as_slice()[1].name_template, "set_{f.name}");
 
-            let explicit =
-                extract_explicit_impl_items(view, ItemIdx(impl_idx as u32), blocks.as_slice());
+            let explicit = guard(
+                extract_explicit_impl_items(view, ItemIdx(impl_idx as u32), blocks.as_slice()),
+                alloc,
+            );
             assert_eq!(
                 explicit.as_slice(),
                 &[ExistingAssocItem { kind: AssocItemKind::Fn, name: "existing" }]
@@ -812,7 +828,7 @@ mod tests {
             assert_eq!(extract_impl_receiver_name(view, ItemIdx(impl_idx as u32)), Some("User"));
 
             // 4. Expand directly into a validated ZirSlab!
-            let mut arena = ComptimeTypeArena::new();
+            let mut arena = guard(ComptimeTypeArena::new(), alloc);
             let u64_ty = arena.prim(PrimType::U64).unwrap();
             let user_ty = arena
                 .register_source_struct(
@@ -836,35 +852,34 @@ mod tests {
                     body_snippet: tmpls.as_slice()[1].body_snippet,
                 },
             ];
-            let expanded = expand_impl_for(
-                &arena,
-                user_ty,
-                blocks.as_slice()[0].loop_var,
-                &templates,
-                explicit.as_slice(),
-            )
-            .expect("expand impl for");
-            let slab =
+            let expanded = guard(
+                expand_impl_for(
+                    &arena,
+                    user_ty,
+                    blocks.as_slice()[0].loop_var,
+                    &templates,
+                    explicit.as_slice(),
+                )
+                .expect("expand impl for"),
+                alloc,
+            );
+            let slab = guard(
                 expand_impl_for_to_slab("User", &expanded, Edition::Edition2024, ext)
-                    .expect("expanded ZirSlab");
+                    .expect("expanded ZirSlab"),
+                alloc,
+            );
             slab.view().validate().expect("valid expanded impl slab");
             assert_eq!(slab.file.item_count(), 3);
             assert_eq!(slab.file.item_name_text(1), "id");
             assert_eq!(slab.file.item_name_text(2), "set_id");
 
             // Plain Rust `Extensions::NONE` returns `None` for type alias extraction.
-            let plain = lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE)
-                .expect("plain Rust alias");
+            let plain = guard(
+                lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE)
+                    .expect("plain Rust alias"),
+                alloc,
+            );
             assert!(extract_comptime_type_alias(plain.view(), ItemIdx(0)).is_none());
-
-            plain.drop_with(alloc);
-            slab.drop_with(alloc);
-            expanded.drop_with(alloc);
-            arena.drop_with(alloc);
-            explicit.free();
-            tmpls.free();
-            blocks.free();
-            file.drop_with(alloc);
         }
     }
 }

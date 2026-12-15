@@ -12,7 +12,8 @@ use core::fmt;
 use std::{format, string::String, vec::Vec as StdVec};
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{Arena, FrameVec, planted::Planted};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Arena, DropWith, LinearGuard, planted::Planted};
 use blaze_sim::{Broken, Config, NoPlant, Point, Tape, check, controls};
 
 use crate::cfg::{self, Op};
@@ -20,10 +21,14 @@ use crate::isop::Cover;
 use crate::portable::{export, import};
 use crate::{
     Atom, Bdd, Cond, CondError, CondPlant, ImportError, Limits, PlantedBdd, Space, SpaceBuilder,
-    Var,
+    Var, VarKey,
 };
 
 mod space;
+
+fn output<'a, T: Copy + 'a>(alloc: Alloc<'a>) -> LinearGuard<CompactVec<T>, impl FnOnce(CompactVec<T>) + 'a> {
+    LinearGuard::new(CompactVec::<T>::new(), move |v: CompactVec<T>| v.drop_with(alloc))
+}
 
 const MOST_VARS: usize = 10;
 
@@ -263,10 +268,11 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
         holds(again == c, || CondBroken::DifferentIds { op, one: c, other: again })?;
     }
     let valid = pool[tape.index(pool.len(), "valid")];
-    let mut support: FrameVec<'_, Var> = FrameVec::new();
-    let mut witness: FrameVec<'_, (Var, bool)> = FrameVec::new();
-    let mut bytes: FrameVec<'_, u8> = FrameVec::new();
-    let mut again: FrameVec<'_, u8> = FrameVec::new();
+    let alloc = arena.alloc();
+    let mut support = output::<Var>(alloc);
+    let mut witness = output::<(Var, bool)>(alloc);
+    let mut bytes = output::<u8>(alloc);
+    let mut again = output::<u8>(alloc);
     let mut cover = Cover::new();
     for &(c, t, op) in &pool {
         let other = pool[tape.index(pool.len(), "other")];
@@ -277,17 +283,17 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
         let within = t.map2(valid.1, |x, y| x && y);
         let count = bdd.sat_count(arena, c, valid.0).map_err(harness)?;
         holds(count == within.count(), || CondBroken::SatCountNotPopcount { op })?;
-        let found = bdd.any_sat(arena, c, valid.0, &mut witness).map_err(harness)?;
+        let found = with alloc = alloc { bdd.any_sat(arena, c, valid.0, &mut witness).map_err(harness)? };
         let row = witness.iter().filter(|(_, on)| *on).fold(0usize, |j, (v, _)| j | 1 << v.index());
         holds(found == (within.count() > 0) && (!found || within.get(row)), || CondBroken::NoWitness { op })?;
-        bdd.support(arena, c, &mut support).map_err(harness)?;
+        with alloc = alloc { bdd.support(arena, c, &mut support).map_err(harness)? };
         let depends: StdVec<u16> = (0..n).filter(|&i| t.depends(i)).map(|i| i as u16).collect();
         let listed: StdVec<u16> = support.iter().map(|v| v.index()).collect();
         if listed != depends {
             return Err(Broken::Oracle(CondBroken::Support { op, listed, depends }));
         }
         // Portable: into this arena gives the id; into a fresh one, equal bytes back.
-        export(arena, &mut bdd, &space, c, &mut bytes).map_err(harness)?;
+        with alloc = alloc { export(arena, &mut bdd, &space, c, &mut bytes).map_err(harness)? };
         let same = import(arena, &mut bdd, &space, &bytes)
             .map_err(|error| Broken::Oracle(CondBroken::PortableRefused { op, error }))?;
         holds(same == c, || CondBroken::PortableOtherId { op })?;
@@ -295,7 +301,7 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
             PlantedBdd::new_planted(arena, n, Limits { nodes: 1 << 16, cache_bits: 8 }, plant).map_err(harness)?;
         let there = import(arena, &mut fresh, &space, &bytes)
             .map_err(|error| Broken::Oracle(CondBroken::PortableRefused { op, error }))?;
-        export(arena, &mut fresh, &space, there, &mut again).map_err(harness)?;
+        with alloc = alloc { export(arena, &mut fresh, &space, there, &mut again).map_err(harness)? };
         holds(again.as_slice() == bytes.as_slice() && table(&fresh, there, n) == t, || {
             CondBroken::PortableOtherBytes { op }
         })?;
@@ -517,8 +523,11 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
         let expr = cfg::parse(arena, &text).map_err(|e| {
             Broken::Oracle(CondBroken::CfgUnparsed { text: text.clone(), error: format!("{e}") })
         })?;
-        let mut absent = FrameVec::new();
-        let c = cfg::lower(arena, &expr, &space, "pkg", &mut bdd, &mut absent).map_err(harness)?;
+        let alloc = arena.alloc();
+        let mut absent = output::<VarKey>(alloc);
+        let c = with alloc = alloc {
+            cfg::lower(arena, &expr, &space, "pkg", &mut bdd, &mut absent).map_err(harness)?
+        };
         let want = Tt::from_fn(n, |j| eval_ops(expr.ops, n, j));
         holds(table(&bdd, c, n) == want, || CondBroken::CfgLoweredWrong { text: text.clone() })?;
         // The allocation-free reader agrees with the postfix one under every assignment.
@@ -537,14 +546,47 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
 }
 
 #[test]
+fn output_allocation_refusals_release_scratch_and_partial_results() {
+    use blaze_own::Erased;
+    use blaze_own::testing::{every_failure, heap};
+
+    let frame = Frame::new(Tag::Other).unwrap();
+    let arena = frame.arena();
+    let space = switches(arena, 2);
+    let expr = cfg::parse(arena, "any(missing, all(v00, v01))").unwrap();
+    let events = every_failure(&heap().alloc(), |allocator| -> Result<(), CondError> {
+        let erased = Erased::new(allocator);
+        let alloc = erased.handle();
+        let mut bdd = Bdd::new_in(arena, space.len(), Limits { nodes: 16, cache_bits: 2 })?;
+        let mut absent = output::<VarKey>(alloc);
+        let mut support = output::<Var>(alloc);
+        let mut witness = output::<(Var, bool)>(alloc);
+        let mut bytes = output::<u8>(alloc);
+        with alloc = alloc {
+            let f = cfg::lower(arena, &expr, &space, "pkg", &mut bdd, &mut absent)?;
+            bdd.support(arena, f, &mut support)?;
+            let found = bdd.any_sat(arena, f, Cond::TRUE, &mut witness)?;
+            assert!(found);
+            export(arena, &mut bdd, &space, f, &mut bytes)?;
+        };
+        assert_eq!((absent.len(), support.len(), witness.len()), (1, 2, 2));
+        assert!(!bytes.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert!(events >= 4);
+}
+
+#[test]
 fn malformed_portable_rows_are_refused_by_name() {
     let arena = blaze_own::testing::arena();
     let space = switches(arena, 3);
     let mut bdd = Bdd::new_in(arena, 3, Limits::SHIPPED).unwrap();
     let (a, b) = (bdd.var(arena, Var::new(0)).unwrap(), bdd.var(arena, Var::new(1)).unwrap());
     let f = bdd.xor(arena, a, b).unwrap();
-    let mut bytes = FrameVec::new();
-    export(arena, &mut bdd, &space, f, &mut bytes).unwrap();
+    let alloc = arena.alloc();
+    let mut bytes = output::<u8>(alloc);
+    with alloc = alloc { export(arena, &mut bdd, &space, f, &mut bytes).unwrap() };
     // Rows: v01 (one node, the root's children's), then v00 (the root).
     assert_eq!(bytes.len(), 8 + 2 * 16);
     let mut bad = |at: usize, value: u32| {

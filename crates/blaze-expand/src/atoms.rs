@@ -42,7 +42,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, LinearGuard, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 
@@ -328,7 +328,7 @@ pub struct Built<'b> {
 impl Built<'_> {
     /// Appends to `out` the rows of a stream whose tokens were interned as `interned` (the
     /// ids [`AtomsBuilder::intern`] gave, in the stream's order).
-    pub fn rows(&self, interned: &[u32], out: &mut AVec<'_, u8>) {
+    pub fn rows(&self, interned: &[u32], out: &mut CapVec<u8>) using alloc: Alloc<'_> {
         out.reserve(interned.len() * ROW);
         for &id in interned {
             out.extend_from_slice(&self.ids[wide(id)].to_le_bytes());
@@ -411,6 +411,8 @@ impl<'b> AtomsBuilder<'b> {
     /// Twice the slots (16 at first), every atom placed again.
     fn grow(&mut self) using alloc: Alloc<'_> {
         let slots = (self.slots.0.len() * 2).max(16);
+        let additional = slots - self.slots.0.len();
+        self.slots.0.reserve(additional);
         self.slots.0.clear();
         self.slots.0.resize(slots, 0);
         for index in 0..self.made.0.len() {
@@ -451,6 +453,7 @@ impl<'b> AtomsBuilder<'b> {
         let id = u32::try_from(self.made.0.len()).ok().filter(|id| *id < u32::MAX).ok_or(AtomsError::TooLarge)?;
         let start = u32::try_from(self.text.0.len()).map_err(|_| AtomsError::TooLarge)?;
         let end = u32::try_from(text.len()).ok().and_then(|len| start.checked_add(len)).ok_or(AtomsError::TooLarge)?;
+        self.made.0.reserve(1);
         self.text.0.extend_from_slice(text);
         self.made.0.push(Made { word, suffix_len, start, end });
         self.slots.0[at] = id + 1;
@@ -458,11 +461,29 @@ impl<'b> AtomsBuilder<'b> {
     }
 
     /// Interns every token of `stream`, appending each one's id to `interned` in order.
-    pub fn intern_stream(&mut self, stream: &TokenStream<'_>, interned: &mut AVec<'_, u32>) -> Result<(), AtomsError> {
+    pub fn intern_stream(&mut self, stream: &TokenStream<'_>, interned: &mut CapVec<u32>) -> Result<(), AtomsError> using alloc: Alloc<'_> {
         interned.reserve(stream.len());
+        let old_ids = interned.len();
+        let old_atoms = self.len();
+        let old_text = self.text.0.len();
+        let mut pending = LinearGuard::new((self, interned), |pair: (&mut Self, &mut CapVec<u32>)| {
+            let (builder, ids) = pair;
+            // Growth rehashes in insertion order. Removing new entries in reverse
+            // therefore never breaks a probe chain leading to an older entry.
+            for i in (old_atoms..builder.len()).rev() {
+                let made = builder.made.0[i];
+                let slot = builder.slot(made.word, made.suffix_len, builder.text_of(made));
+                builder.slots.0[slot] = 0;
+            }
+            builder.made.0.truncate(old_atoms);
+            builder.text.0.truncate(old_text);
+            ids.truncate(old_ids);
+        });
         for (at, token) in stream.tokens().iter().enumerate() {
-            interned.push(self.intern_bytes(token.kind, stream.bytes_at(at))?);
+            let id = pending.0.intern_bytes(token.kind, stream.bytes_at(at))?;
+            pending.1.push(id);
         }
+        let _ = LinearGuard::dismiss(pending);
         Ok(())
     }
 
@@ -480,7 +501,7 @@ impl<'b> AtomsBuilder<'b> {
     fn first_use_order(&self) -> Guarded<'b, CapVec<u32>> {
         let alloc = self.made.1;
         with alloc = alloc {
-            let mut order = guard(CapVec::with_capacity(self.len()), alloc);
+            let mut order = guard(CapVec::<u32>::with_capacity(self.len()), alloc);
             for index in 0..self.len() {
                 order.0.push(u32::try_from(index).expect("`intern` refused an atom past 32 bits"));
             }
@@ -519,12 +540,11 @@ impl<'b> AtomsBuilder<'b> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AVec, Vec};
     use blaze_own::cap::Vec as CapVec;
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{AtomPlant, Atoms, AtomsBuilder, AtomsError, Built};
-    use crate::guarded::guard;
+    use crate::guarded::{Guarded, guard};
     use crate::tokens::{Ctx, Delim, Edition, LitKind, Raw, Spacing, TokenKind, TokenStream};
 
     const SPACINGS: [Spacing; 3] = [Spacing::Alone, Spacing::Joint, Spacing::JointHidden];
@@ -561,7 +581,12 @@ mod tests {
 
     /// The table and rows of `tokens`, interned from the last to the first when `backward`,
     /// the rows in the stream's own order.
-    fn written(tokens: &[(TokenKind, &'static str)], backward: bool, seed: u64, plant: AtomPlant) -> Result<(Built<'static>, AVec<'static, u8>), Broke> {
+    fn written(
+        tokens: &[(TokenKind, &'static str)],
+        backward: bool,
+        seed: u64,
+        plant: AtomPlant,
+    ) -> Result<(Built<'static>, Guarded<'static, CapVec<u8>>), Broke> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut builder = AtomsBuilder::planted(alloc, seed, plant);
         let mut interned = with alloc = alloc {
@@ -573,8 +598,10 @@ mod tests {
             interned.0[at] = builder.intern(kind, text).map_err(|_| harness("an atom was not interned"))?;
         }
         let built = builder.finish();
-        let mut rows: AVec<'static, u8> = Vec::new_in(alloc);
-        built.rows(&interned.0, &mut rows);
+        let mut rows = guard(CapVec::<u8>::new(), alloc);
+        with alloc = alloc {
+            built.rows(&interned.0, &mut rows.0);
+        }
         Ok((built, rows))
     }
 
@@ -598,11 +625,11 @@ mod tests {
         let (one, one_rows) = written(&tokens.0, false, 1, plant)?;
         let (two, two_rows) = written(&tokens.0, true, tape.below(u64::MAX, "seed"), plant)?;
         let atoms = Atoms::of(&one.atoms, &one.text).map_err(|_| Broke::Oracle("the written table is refused".into()))?;
-        let back = TokenStream::from_rows(&atoms, &one_rows, ctx, alloc).map_err(|_| Broke::Oracle("the written rows are refused".into()))?;
+        let back = TokenStream::from_rows(&atoms, &one_rows.0, ctx, alloc).map_err(|_| Broke::Oracle("the written rows are refused".into()))?;
         if back != stream {
             return Err(Broke::Oracle("a stream read back from its rows is not the stream".into()));
         }
-        if one.atoms[..] != two.atoms[..] || one.text[..] != two.text[..] || one_rows[..] != two_rows[..] {
+        if one.atoms[..] != two.atoms[..] || one.text[..] != two.text[..] || one_rows.0[..] != two_rows.0[..] {
             return Err(Broke::Oracle("two interning orders of one stream wrote unequal bytes".into()));
         }
         Ok(())
@@ -629,8 +656,10 @@ mod tests {
         let b = builder.intern(TokenKind::Punct { char: '+', spacing: Spacing::Joint }, "").expect("interned");
         assert_eq!(builder.intern(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}"), Ok(a));
         let built = builder.finish();
-        let mut rows: AVec<'static, u8> = Vec::new_in(alloc);
-        built.rows(&[a, b, a], &mut rows);
+        let mut rows = guard(CapVec::<u8>::new(), alloc);
+        with alloc = alloc {
+            built.rows(&[a, b, a], &mut rows.0);
+        }
         let atoms = Atoms::of(&built.atoms, &built.text).expect("the table is one");
         assert_eq!(atoms.len(), 2);
         assert_eq!(atoms.atom(built.ids[0]), Some((TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "caf\u{e9}")));
@@ -654,8 +683,8 @@ mod tests {
         inside.0[ident + 4] = 4;
         assert!(matches!(Atoms::of(&inside.0, &built.text).err(), Some(AtomsError::TextEnd { .. })));
         let ctx = Ctx::root(Edition::E2021);
-        assert_eq!(TokenStream::from_rows(&atoms, &rows[..5], ctx, alloc).err(), Some(AtomsError::CutRow { len: 5 }));
+        assert_eq!(TokenStream::from_rows(&atoms, &rows.0[..5], ctx, alloc).err(), Some(AtomsError::CutRow { len: 5 }));
         assert_eq!(TokenStream::from_rows(&atoms, &[2, 0, 0, 0], ctx, alloc).err(), Some(AtomsError::NoSuchAtom { row: 0, id: 2 }));
-        assert_eq!(TokenStream::from_rows(&atoms, &rows, ctx, alloc).map(|stream| stream.len()), Ok(3));
+        assert_eq!(TokenStream::from_rows(&atoms, &rows.0, ctx, alloc).map(|stream| stream.len()), Ok(3));
     }
 }

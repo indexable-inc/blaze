@@ -6,7 +6,8 @@
 //! `where` on their own lines) and the forms of the pinned nightly read as the plain ones:
 //! `const impl<T> Trait for T` and `impl<T> const Trait for T` are both a const impl.
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+use crate::scratch::guard;
 use blaze_surface::{Edition, ImplFlags};
 use parser::SyntaxKind::{
     self, COMMA, CONST_KW, ENUM_KW, FOR_KW, IDENT, IMPL_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
@@ -75,14 +76,14 @@ pub fn impl_header<'t, 'a>(
     if lexed.errors().next().is_some() {
         return Err(HeaderError::Lex);
     }
-    let mut toks: AVec<'a, Tok> = AVec::with_capacity_in(lexed.len(), alloc);
+    let mut toks = with alloc = alloc { guard(Vec::<Tok>::with_capacity(lexed.len()), alloc) };
     let mut offset = 0;
     for i in 0..lexed.len() {
         let start = offset;
         offset += lexed.text_len(i);
         let kind = lexed.kind(i);
         if !kind.is_trivia() {
-            toks.push(Tok { kind, start, end: offset });
+            with alloc = alloc { toks.push(Tok { kind, start, end: offset }); }
         }
     }
     let word = |tok: &Tok| text.get(tok.start..tok.end).unwrap_or("");

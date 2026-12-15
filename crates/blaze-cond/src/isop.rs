@@ -13,12 +13,13 @@
 use core::fmt;
 
 use blaze_int::{Int, idx};
-use blaze_own::{Arena, FrameVec, planted::Planted};
+use blaze_own::{Arena, cap::CompactVec, planted::Planted, replace_linear};
 
 use crate::bdd::{Cond, PlantedBdd, Var};
 use crate::error::CondError;
 use crate::plant::CondPlant;
 use crate::space::{Space, VarKind};
+use crate::spush;
 
 const NONE: u32 = u32::MAX;
 
@@ -34,15 +35,21 @@ enum Frame {
 /// in the arena [`Cover::compute`] is handed, the diagram's.
 pub struct Cover<'a> {
     /// Each cube's first literal, or `NONE` for the empty cube (true).
-    cubes: FrameVec<'a, u32>,
+    cubes: CompactVec<u32>,
     /// Literals: `var << 1 | positive`, and the next literal of the cube.
-    lits: FrameVec<'a, (u32, u32)>,
-    frames: FrameVec<'a, Frame>,
-    results: FrameVec<'a, Cond>,
+    lits: CompactVec<(u32, u32)>,
+    frames: CompactVec<Frame>,
+    results: CompactVec<Cond>,
+    arena: core::marker::PhantomData<Arena<'a>>,
 }
 
-fn spush<'a, T>(arena: Arena<'a>, v: &mut FrameVec<'a, T>, x: T) -> Result<(), CondError> {
-    v.try_push(&arena, x).map_err(|r| CondError::Alloc(r.why))
+impl Drop for Cover<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.cubes, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.lits, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.frames, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.results, CompactVec::new()).drop_in_bump();
+    }
 }
 
 impl Default for Cover<'_> {
@@ -53,7 +60,13 @@ impl Default for Cover<'_> {
 
 impl<'a> Cover<'a> {
     pub const fn new() -> Cover<'a> {
-        Cover { cubes: FrameVec::new(), lits: FrameVec::new(), frames: FrameVec::new(), results: FrameVec::new() }
+        Cover {
+            cubes: CompactVec::new(),
+            lits: CompactVec::new(),
+            frames: CompactVec::new(),
+            results: CompactVec::new(),
+            arena: core::marker::PhantomData,
+        }
     }
 
     /// How many cubes.

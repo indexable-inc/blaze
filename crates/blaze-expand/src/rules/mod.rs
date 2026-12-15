@@ -34,7 +34,7 @@ pub(crate) use input::{consumed, words_of};
 mod transcribe;
 
 use crate::frame::{Frame, Tag, task};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 use core::fmt::{self, Write as _};
@@ -380,19 +380,45 @@ impl fmt::Display for DefError {
 /// the definition's content.
 pub(crate) struct Program<'a> {
     dispatch: dispatch::Index<'a>,
-    pub(crate) arms: AVec<'a, Arm>,
-    pub(crate) locs: AVec<'a, Loc>,
-    pub(crate) reps: AVec<'a, Rep>,
-    pub(crate) rep_vars: AVec<'a, u32>,
-    pub(crate) seps: AVec<'a, Sep>,
-    pub(crate) ops: AVec<'a, Op>,
-    pub(crate) concat: AVec<'a, ConcatElem>,
+    columns: Guarded<'a, ProgramColumns>,
     /// Number of binder slots across all arms.
     pub(crate) binder_count: u32,
     /// The first parse error; the arms before it are kept, as rustc keeps them.
     pub(crate) error: Option<DefError>,
     /// The matchers' nesting, for the linear matcher ([`linear::nest`]).
     pub(crate) nests: linear::Nests<'a>,
+}
+
+#[blaze::linear]
+pub(crate) struct ProgramColumns {
+    pub(crate) arms: CapVec<Arm>,
+    pub(crate) locs: CapVec<Loc>,
+    pub(crate) reps: CapVec<Rep>,
+    pub(crate) rep_vars: CapVec<u32>,
+    pub(crate) seps: CapVec<Sep>,
+    pub(crate) ops: CapVec<Op>,
+    pub(crate) concat: CapVec<ConcatElem>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for ProgramColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.arms.drop_with(alloc);
+        self.locs.drop_with(alloc);
+        self.reps.drop_with(alloc);
+        self.rep_vars.drop_with(alloc);
+        self.seps.drop_with(alloc);
+        self.ops.drop_with(alloc);
+        self.concat.drop_with(alloc);
+    }
+}
+
+impl core::ops::Deref for Program<'_> {
+    type Target = ProgramColumns;
+
+    fn deref(&self) -> &ProgramColumns {
+        &self.columns.0
+    }
 }
 
 pub use copy::{CopyPlant, rules_copy_plant};
@@ -420,13 +446,15 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
     let alloc = body.allocator();
     let mut program = Program {
         dispatch: dispatch::Index::new_in(alloc),
-        arms: Vec::new_in(alloc),
-        locs: Vec::new_in(alloc),
-        reps: Vec::new_in(alloc),
-        rep_vars: Vec::new_in(alloc),
-        seps: Vec::new_in(alloc),
-        ops: Vec::new_in(alloc),
-        concat: Vec::new_in(alloc),
+        columns: guard(ProgramColumns {
+            arms: CapVec::new(),
+            locs: CapVec::new(),
+            reps: CapVec::new(),
+            rep_vars: CapVec::new(),
+            seps: CapVec::new(),
+            ops: CapVec::new(),
+            concat: CapVec::new(),
+        }, alloc),
         binder_count: 0,
         error: None,
         nests: linear::Nests::new_in(alloc),
@@ -469,7 +497,7 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
         }
     })?;
     if program.error.is_none() {
-        program.dispatch.build(Def::of(def), &program.arms);
+        program.dispatch.build(Def::of(def), &program.columns.0.arms);
     }
     linear::nest(&mut program);
     Ok(program)
@@ -756,17 +784,21 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let locs = crate::tokens::index(self.program.locs.len());
         self.declarations.0.clear();
         self.binder_slots.0.clear();
-        with alloc = Alloc::of(self.frame) {
+        with alloc = self.program.columns.1 {
             self.flatten();
         }
         let binders = crate::tokens::index(self.declarations.0.len());
         self.program.binder_count += binders;
-        self.program.locs.push(Loc::Eof);
+        with alloc = self.program.columns.1 {
+            self.program.columns.0.locs.push(Loc::Eof);
+        }
         let first = self.first(locs);
         let ops = crate::tokens::index(self.program.ops.len());
         self.template(rhs, 0)?;
         let ops_end = crate::tokens::index(self.program.ops.len());
-        self.program.arms.push(Arm { style, locs, ops, ops_end, binders, names, first });
+        with alloc = self.program.columns.1 {
+            self.program.columns.0.arms.push(Arm { style, locs, ops, ops_end, binders, names, first });
+        }
         Ok(())
     }
 
@@ -816,25 +848,27 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             to: usize,
             close: Option<Close>,
         }
-        let mut storage = guard(CapVec::new(), alloc);
+        let mut storage = guard(CapVec::<FlatFrame>::new(), Alloc::of(self.frame));
         let stack = &mut storage.0;
         let mut repetitions = 0usize;
-        stack.push(FlatFrame { at: 0, to: self.scratch.0.len(), close: None });
+        with alloc = Alloc::of(self.frame) {
+            stack.push(FlatFrame { at: 0, to: self.scratch.0.len(), close: None });
+        }
         while let Some(top) = stack.last_mut() {
             if top.at >= top.to {
                 let Some(done) = stack.pop() else { break };
                 match done.close {
                     Some(Close::Group(delim)) => {
                         if delim != Delim::Invisible {
-                            self.program.locs.push(Loc::Close(delim));
+                            self.program.columns.0.locs.push(Loc::Close(delim));
                         }
                     }
                     Some(Close::Repeat { rep, body }) => {
                         repetitions -= 1;
-                        self.program.locs.push(Loc::RepEnd(rep));
+                        self.program.columns.0.locs.push(Loc::RepEnd(rep));
                         let after = crate::tokens::index(self.program.locs.len());
                         let vars_end = crate::tokens::index(self.program.rep_vars.len());
-                        let rep = &mut self.program.reps[rep as usize];
+                        let rep = &mut self.program.columns.0.reps[rep as usize];
                         rep.body = body;
                         rep.after = after;
                         rep.vars_len = vars_end - rep.vars;
@@ -846,47 +880,53 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             let at = top.at;
             match self.scratch.0[at] {
                 Op::Tok(tok) => {
-                    self.program.locs.push(match self.def.kind(tok) {
+                    self.program.columns.0.locs.push(match self.def.kind(tok) {
                         TokenKind::Literal { .. } => Loc::Literal(tok),
                         _ => Loc::Ident(tok),
                     });
                     top.at = at + 1;
                 }
                 Op::Crate(tok) => {
-                    self.program.locs.push(Loc::Crate(tok));
+                    self.program.columns.0.locs.push(Loc::Crate(tok));
                     top.at = at + 1;
                 }
                 Op::Puncts { at: tok, len } => {
-                    self.program.locs.push(Loc::Punct { at: tok, len });
+                    self.program.columns.0.locs.push(Loc::Punct { at: tok, len });
                     top.at = at + 1;
                 }
                 Op::Var { kind, name, spec, .. } => {
-                    let binder = self.declare(name);
+                    let binder = with alloc = Alloc::of(self.frame) {
+                        self.declare(name)
+                    };
                     // Nested repetitions share slices of one declaration-order list.
                     if repetitions != 0 {
-                        self.program.rep_vars.push(binder);
+                        self.program.columns.0.rep_vars.push(binder);
                     }
-                    self.program.locs.push(Loc::Var { binder, kind, name, spec });
+                    self.program.columns.0.locs.push(Loc::Var { binder, kind, name, spec });
                     top.at = at + 1;
                 }
                 Op::Group { delim, end, .. } => {
-                    self.program.locs.push(Loc::Subtree(delim));
+                    self.program.columns.0.locs.push(Loc::Subtree(delim));
                     let visible = delim != Delim::Invisible;
                     if visible {
-                        self.program.locs.push(Loc::Open(delim));
+                        self.program.columns.0.locs.push(Loc::Open(delim));
                     }
                     top.at = end as usize;
-                    stack.push(FlatFrame { at: at + 1, to: end as usize, close: Some(Close::Group(delim)) });
+                    with alloc = Alloc::of(self.frame) {
+                        stack.push(FlatFrame { at: at + 1, to: end as usize, close: Some(Close::Group(delim)) });
+                    }
                 }
                 Op::Repeat { end, sep, kind } => {
                     let rep = crate::tokens::index(self.program.reps.len());
                     let vars = crate::tokens::index(self.program.rep_vars.len());
                     repetitions += 1;
-                    self.program.reps.push(Rep { body: 0, after: 0, vars, vars_len: 0, sep, kind });
-                    self.program.locs.push(Loc::RepStart(rep));
+                    self.program.columns.0.reps.push(Rep { body: 0, after: 0, vars, vars_len: 0, sep, kind });
+                    self.program.columns.0.locs.push(Loc::RepStart(rep));
                     let body = crate::tokens::index(self.program.locs.len());
                     top.at = end as usize;
-                    stack.push(FlatFrame { at: at + 1, to: end as usize, close: Some(Close::Repeat { rep, body }) });
+                    with alloc = Alloc::of(self.frame) {
+                        stack.push(FlatFrame { at: at + 1, to: end as usize, close: Some(Close::Repeat { rep, body }) });
+                    }
                 }
                 Op::Ignore { .. }
                 | Op::Index { .. }
@@ -904,7 +944,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             Loc::Crate(_) => First::Crate,
             Loc::Subtree(delim) if delim != Delim::Invisible => First::Group(delim),
             Loc::Eof => First::Empty,
-            _ => First::Any,
+            Loc::Var { .. } | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_)
+            | Loc::RepStart(_) | Loc::RepEnd(_) => First::Any,
         }
     }
 
@@ -921,7 +962,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                         return Err(DefError::EmptyRepetition);
                     }
                 }
-                _ => {}
+                Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. }
+                | Loc::Var { .. } | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_) | Loc::RepEnd(_) => {}
             }
             at += 1;
         }
@@ -942,7 +984,9 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     }
                     at = inner.after as usize;
                 }
-                _ => return false,
+                Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. }
+                | Loc::Var { .. } | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_)
+                | Loc::RepEnd(_) | Loc::Eof => return false,
             }
         }
         true
@@ -972,7 +1016,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             return Err(Stop::Deep);
         }
         // Each open level: the enclosing level's cursor after it, and its operation's index.
-        let mut storage = guard(CapVec::new(), alloc);
+        let mut storage = guard(CapVec::<(Cur<'f>, usize)>::new(), alloc);
         let open = &mut storage.0;
         loop {
             if c.is_empty() {
@@ -982,11 +1026,11 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 c = outer;
                 continue;
             }
-            if mode == Mode::Pattern
-                && let Some(after) = self.doc_attr_end(c)
-            {
-                c = after;
-                continue;
+            if mode == Mode::Pattern {
+                if let Some(after) = self.doc_attr_end(c) {
+                    c = after;
+                    continue;
+                }
             }
             match self.next_op(&mut c, mode)? {
                 Next::Op(op) => {
@@ -1043,7 +1087,9 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 self.scratch.0.len() - 1
             }
             Mode::Template => {
-                self.program.ops.push(op);
+                with alloc = self.program.columns.1 {
+                    self.program.columns.0.ops.push(op);
+                }
                 self.program.ops.len() - 1
             }
         }
@@ -1059,11 +1105,13 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
     fn set_end(&mut self, mode: Mode, at: usize, end: u32) {
         let op = match mode {
             Mode::Pattern => &mut self.scratch.0[at],
-            Mode::Template => &mut self.program.ops[at],
+            Mode::Template => &mut self.program.columns.0.ops[at],
         };
         match op {
             Op::Group { end: slot, .. } | Op::Repeat { end: slot, .. } => *slot = end,
-            _ => unreachable!("only groups and repetitions have an end"),
+            Op::Tok(_) | Op::Crate(_) | Op::Puncts { .. } | Op::Var { .. }
+            | Op::Ignore { .. } | Op::Index { .. } | Op::Len { .. }
+            | Op::Count { .. } | Op::Concat { .. } => unreachable!("only groups and repetitions have an end"),
         }
     }
 
@@ -1172,7 +1220,9 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         match self.kleene_or_sep(c)? {
             Ok(RepKind::ZeroOrOne) | Err(_) => Err(DefError::InvalidRepeat.into()),
             Ok(kind) => {
-                self.program.seps.push(sep);
+                with alloc = self.program.columns.1 {
+                    self.program.columns.0.seps.push(sep);
+                }
                 Ok((crate::tokens::index(self.program.seps.len() - 1), kind))
             }
         }
@@ -1255,16 +1305,18 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                             }
                         }
                     };
-                    self.program.concat.push(elem);
+                    with alloc = self.program.columns.1 {
+                        self.program.columns.0.concat.push(elem);
+                    }
                     // astlog-ignore: expand-hand-extent (the macro language: `${concat(a, $b)}`)
                     if !args.is_empty() && !self.expect_char(&mut args, &[',']) {
-                        self.program.concat.truncate(start as usize);
+                        self.program.columns.0.concat.truncate(start as usize);
                         return None;
                     }
                 }
                 let len = crate::tokens::index(self.program.concat.len()) - start;
                 if len < 2 {
-                    self.program.concat.truncate(start as usize);
+                    self.program.columns.0.concat.truncate(start as usize);
                     return None;
                 }
                 Op::Concat { start, len, func }
@@ -1506,12 +1558,12 @@ pub(crate) struct Engine<'p, 'd, 'f> {
     pub(crate) frame: &'f Frame,
     pub(crate) budget: Budget,
     /// The fragment parser's messages of errors kept, by [`Msg::Parser`].
-    pub(crate) parser_texts: Vec<u8, &'f Frame>,
+    pub(crate) parser_texts: Guarded<'f, CapVec<u8>>,
 }
 
 impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
     fn new_in(program: &'p Program<'p>, def: Def<'d>, frame: &'f Frame) -> Self {
-        Engine { program, def, frame, budget: Budget { steps: 0 }, parser_texts: Vec::new_in(frame) }
+        Engine { program, def, frame, budget: Budget { steps: 0 }, parser_texts: guard(CapVec::new(), Alloc::of(frame)) }
     }
 
     /// The call: the first arm that matches and transcribes, else the error rustc gives.
@@ -1548,9 +1600,9 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                     linear::Outcome::Exact => {
                         ORACLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    _ => {
+                    linear::Outcome::Matched | linear::Outcome::Failed => {
                         let checked = self.oracle_arm(
-                            &arm, outcome, &mut view, &mut buffers, &mut scratch, &lin, &mut tx, out,
+                            &arm, outcome, &mut view, &mut buffers.0, &mut scratch, &lin.0, &mut tx, out,
                         )?;
                         if let Err(error) = checked {
                             return Ok(Err(error));
@@ -1561,14 +1613,14 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
             let written = match outcome {
                 linear::Outcome::Failed => continue,
                 linear::Outcome::Matched => {
-                    transcribe::transcribe(self, &arm, &view, &lin.flat, out, &mut tx)?
+                    transcribe::transcribe(self, &arm, &view, &lin.0.flat, out, &mut tx)?
                 }
                 linear::Outcome::Exact => {
-                    matcher::match_(self, &arm, &mut view, &mut buffers, &mut scratch, None)?;
+                    matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, None)?;
                     if scratch.err.is_some() {
                         continue;
                     }
-                    transcribe::transcribe(self, &arm, &view, &scratch.bindings, out, &mut tx)?
+                    transcribe::transcribe(self, &arm, &view, &scratch.bindings.0, out, &mut tx)?
                 }
             };
             match written {
@@ -1595,18 +1647,18 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                 continue;
             }
             track.arm = crate::tokens::index(idx);
-            matcher::match_(self, &arm, &mut view, &mut buffers, &mut scratch, Some(&mut track))?;
+            matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, Some(&mut track))?;
             match &mut best {
                 Some((prev, prev_idx)) => {
                     let better = (scratch.unmatched, -(scratch.bound as i64))
                         < (prev.unmatched, -(prev.bound as i64));
                     if better {
-                        core::mem::swap(prev, &mut scratch);
+                        blaze_own::swap_linear(prev, &mut scratch);
                         *prev_idx = idx;
                     }
                 }
                 None => {
-                    let taken = core::mem::replace(&mut scratch, matcher::Match::new_in(self.frame));
+                    let taken = blaze_own::replace_linear(&mut scratch, matcher::Match::new_in(self.frame));
                     best = Some((taken, idx));
                 }
             }
@@ -1627,7 +1679,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                 }
             }
             None => {
-                match transcribe::transcribe(self, &arm, &view, &best.bindings, out, &mut tx)? {
+                match transcribe::transcribe(self, &arm, &view, &best.bindings.0, out, &mut tx)? {
                     Ok(Some(error)) => {
                         tx.truncate(out, start);
                         error
@@ -1649,9 +1701,9 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         arm: &Arm,
         outcome: linear::Outcome,
         view: &mut input::View<'_, 'f>,
-        buffers: &mut matcher::Buffers<'f>,
+        buffers: &mut matcher::Buffers,
         scratch: &mut matcher::Match<'f>,
-        lin: &linear::Linear<'_, 'f>,
+        lin: &linear::Linear<'_>,
         tx: &mut transcribe::Scratch<'f>,
         out: &mut Out<'_, '_>,
     ) -> Result<Result<(), ExpandError>, Bound> {
@@ -1659,17 +1711,20 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         let old = scratch.err.is_none();
         let mut equal = old == (outcome == linear::Outcome::Matched);
         if equal && old {
-            equal = linear::same(&scratch.bindings, &lin.flat, arm.binders, self.frame, view);
+            equal = linear::same(&scratch.bindings.0, &lin.flat, arm.binders, self.frame, view);
             let start = out.exp.tokens.mark();
-            let a = match transcribe::transcribe(self, arm, view, &scratch.bindings, out, tx)? {
+            let a = match transcribe::transcribe(self, arm, view, &scratch.bindings.0, out, tx)? {
                 Ok(error) => error,
                 Err(error) => return Ok(Err(error)),
             };
             // Compare complete tables, including any spacing changed at the join.
             // TokenStream equality checks token rows, text bytes and context nodes.
             let wrote = out.exp.tokens.clone_in(Alloc::of(self.frame));
-            let mut origins = Vec::new_in(self.frame);
-            origins.extend_from_slice(&out.exp.origins);
+            let alloc = Alloc::of(self.frame);
+            let origins = with alloc = alloc {
+                guard(CapVec::from_slice(&out.exp.origins), alloc)
+            };
+            let origins = &origins.0;
             tx.truncate(out, start);
             let b = match transcribe::transcribe(self, arm, view, &lin.flat, out, tx)? {
                 Ok(error) => error,
@@ -1687,14 +1742,16 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
 
     /// The text of a kept parser message.
     pub(crate) fn parser_text(&self, start: u32, len: u32) -> &str {
-        let bytes = &self.parser_texts[start as usize..(start + len) as usize];
+        let bytes = &self.parser_texts.0[start as usize..(start + len) as usize];
         core::str::from_utf8(bytes).expect("a parser message is kept whole")
     }
 
     /// Keeps a parser message for the error that names it.
     pub(crate) fn keep_text(&mut self, text: &str) -> Msg {
-        let start = crate::tokens::index(self.parser_texts.len());
-        self.parser_texts.extend_from_slice(text.as_bytes());
+        let start = crate::tokens::index(self.parser_texts.0.len());
+        with alloc = self.parser_texts.1 {
+            self.parser_texts.0.extend_from_slice(text.as_bytes());
+        }
         Msg::Parser { start, len: crate::tokens::index(text.len()) }
     }
 }

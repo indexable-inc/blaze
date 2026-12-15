@@ -16,10 +16,11 @@ use blaze_expand::{
     LexError, MacroDefinition, NestedCall, NestedKind, Place, PlaceOf, Prepared, ProcKind, Raw, ReadAnswer, ReadKind, Reads, Spacing, StreamError, TokenKind, TokenStream, call_key, expand, expand_prepared, lex, prepare,
 };
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{AString, Alloc, DropWith, FixedString, cap};
 use blaze_surface::Edition;
 
 use crate::body::expand::{BodyCall, BodyOut, CallInput, Expand, Expansion, InputMarks, LocalForm, LocalMacro, MacroLookupError};
+use crate::scratch::{Guarded, guard, string, vector};
 
 /// How deep eager inputs nest (`concat!(concat!(..))`) before the call is refused.
 pub const EAGER_DEPTH: u32 = 8;
@@ -154,7 +155,7 @@ pub enum Failure<'a> {
     /// The expansion's first error ([`blaze_expand::Diagnostic::is_error`]), and the text that
     /// error names (its message, its expected token, its variable or path) from the
     /// expansion's notes.
-    Diagnostic { diagnostic: blaze_expand::Diagnostic, text: AString<'a> },
+    Diagnostic { diagnostic: blaze_expand::Diagnostic, text: Guarded<'a, cap::String> },
     /// The expander stopped ([`blaze_expand::ExpandError`]).
     Expand(blaze_expand::ExpandError),
     /// The call's input, or a `macro_rules!` of the body, does not lex.
@@ -186,9 +187,9 @@ impl core::fmt::Display for Failure<'_> {
                     I::NotUtf8 => "not UTF-8",
                     I::DoesNotLex | I::Outside => "does not lex",
                 };
-                write!(f, "its expansion's error Include: including `{text}`: {why}")
+                write!(f, "its expansion's error Include: including `{}`: {why}", text.as_str())
             }
-            Failure::Diagnostic { diagnostic, text } => write!(f, "its expansion's error {}: `{text}`", diagnostic_name(diagnostic)),
+            Failure::Diagnostic { diagnostic, text } => write!(f, "its expansion's error {}: `{}`", diagnostic_name(diagnostic), text.as_str()),
             Failure::Expand(e) => write!(f, "the expander stopped: {e:?}"),
             Failure::Lex(e) => write!(f, "its input does not lex: {e:?}"),
             Failure::Stream(e) => write!(f, "its input could not be copied: {e}"),
@@ -223,7 +224,7 @@ fn diagnostic_name(d: &blaze_expand::Diagnostic) -> &'static str {
 }
 
 /// The text a diagnostic names, from its expansion's `notes`.
-fn diagnostic_text<'a>(d: &blaze_expand::Diagnostic, notes: &[u8], alloc: Alloc<'a>) -> AString<'a> {
+fn diagnostic_text<'a>(d: &blaze_expand::Diagnostic, notes: &[u8]) -> Guarded<'a, cap::String> using alloc: Alloc<'a> {
     use blaze_expand::Diagnostic as D;
     let t = match *d {
         D::NoRuleMatched { expected, .. } => expected,
@@ -238,17 +239,16 @@ fn diagnostic_text<'a>(d: &blaze_expand::Diagnostic, notes: &[u8], alloc: Alloc<
         D::Include { path, .. } => path,
         D::LeftoverTokens { .. } | D::LimitExceeded | D::UnexpectedToken { .. } => blaze_expand::Text::EMPTY,
     };
-    let mut out = AString::new_in(alloc);
     // The expander writes its notes as whole `str`s; a range off them is named as such.
     let slice = usize::try_from(t.at)
         .ok()
         .zip(usize::try_from(t.len).ok())
         .and_then(|(at, len)| notes.get(at..at.saturating_add(len)));
-    match slice.map(core::str::from_utf8) {
-        Some(Ok(text)) => out.push_str(text),
-        _ => out.push_str("(a range off the expansion's notes)"),
-    }
-    out
+    let text = match slice.map(core::str::from_utf8) {
+        Some(Ok(text)) => text,
+        Some(Err(_)) | None => "(a range off the expansion's notes)",
+    };
+    guard(cap::String::from_str(text), alloc)
 }
 
 /// The bound a body's read list met.
@@ -336,7 +336,7 @@ impl PathAt {
             first = Some(word);
             match prev(word).and_then(|second| Some((second, prev(second)?))) {
                 Some((second, colon_one)) if colon(second) && colon(colon_one) => at = colon_one,
-                _ => break,
+                Some(_) | None => break,
             }
         }
         PathAt { mark: first.and_then(|it| tokens.get(it)).and_then(|t| stream.non_transparent_mark(t.ctx)).map(crate::body::mark_site::TextMark::of), written: None, block: None }
@@ -403,7 +403,7 @@ enum Names<'d> {
 pub struct ByName<'d, 'a, C> {
     names: Names<'d>,
     cx: C,
-    buffers: LinearGuard<(BodyBuffers<'a>, Alloc<'a>), fn((BodyBuffers<'a>, Alloc<'a>))>,
+    buffers: Guarded<'a, BodyBuffers<'a>>,
     /// This body's read list: every outside read its expansions made (an `env!` name and
     /// value, an `include_str!`/`include_bytes!`/`include!` path and content digest), in call
     /// order, eager inputs' included. The body's record keeps it: a changed answer reruns
@@ -414,6 +414,7 @@ pub struct ByName<'d, 'a, C> {
     alloc: Alloc<'a>,
 }
 
+#[blaze::linear]
 struct BodyBuffers<'a> {
     /// This body's expansions, by [`CallInput::Expanded`]'s `expansion`: each one's key and
     /// tokens, while the body is lowered.
@@ -425,9 +426,10 @@ struct BodyBuffers<'a> {
     call_reads: cap::Vec<crate::body::call_reads::CallReads<'a>>,
 }
 
-impl<'a> BodyBuffers<'a> {
-    fn release((buffers, alloc): (Self, Alloc<'a>)) {
-        let Self { expansions, findings, call_reads } = buffers;
+impl<'a> DropWith<Alloc<'a>> for BodyBuffers<'a> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { expansions, findings, call_reads } = self;
         expansions.drop_with(alloc);
         findings.drop_with(alloc);
         call_reads.drop_with(alloc);
@@ -460,9 +462,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         ByName {
             names,
             cx,
-            buffers: LinearGuard::new(
-                (BodyBuffers { expansions: cap::Vec::new(), findings: cap::Vec::new(), call_reads: cap::Vec::new() }, alloc),
-                BodyBuffers::release as fn(_),
+            buffers: guard(
+                BodyBuffers { expansions: cap::Vec::new(), findings: cap::Vec::new(), call_reads: cap::Vec::new() },
+                alloc,
             ),
             reads: Reads::new_in(alloc),
             read_cap: BODY_READ_CAP,
@@ -488,7 +490,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
 
     /// The body calls of the body lowered last whose path named no macro, in source order.
     pub fn findings(&self) -> &[MacroFinding<'a>] {
-        &self.buffers.0.findings
+        &self.buffers.findings
     }
 
     /// The read list of the body lowered last ([`ByName::reads`]'s field doc).
@@ -499,7 +501,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// The calls of the body lowered last whose expansion joined reads, in call order, each
     /// with its span of [`ByName::reads`] (blaze-ladder front2 `body_left` files D111 from them).
     pub fn call_reads(&self) -> &[crate::body::call_reads::CallReads<'a>] {
-        &self.buffers.0.call_reads
+        &self.buffers.call_reads
     }
 
     /// Keeps the span of the read list the call at `at` (written `path`) joined since `before`
@@ -507,9 +509,19 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     fn note_reads(&mut self, at: Option<blaze_surface::Range>, path: &str, shape: blaze_surface::CallShape, before: usize) {
         let after = self.reads.list().len();
         if after > before {
-            let mut written = AString::new_in(self.alloc);
-            written.push_str(path);
-            with alloc = self.alloc { self.buffers.0.call_reads.push(crate::body::call_reads::CallReads { at, path: written, shape, reads: before..after }) };
+            with alloc = self.alloc {
+                self.buffers.call_reads.reserve(1);
+                let path = AString::from_str_in(path, self.alloc);
+                self.buffers.call_reads.push(crate::body::call_reads::CallReads { at, path, shape, reads: before..after });
+            }
+        }
+    }
+
+    fn note_finding(&mut self, at: blaze_surface::Range, path: &str, why: NotExpanded<'a>) {
+        with alloc = self.alloc {
+            self.buffers.findings.reserve(1);
+            let path = AString::from_str_in(path, self.alloc);
+            self.buffers.findings.push(MacroFinding { at, path, why });
         }
     }
 
@@ -531,7 +543,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// from an earlier body expansion and seals them with that expansion's key.
     fn expanded_slice(&self, expansion: u32, start: u32, end: u32, strip_delims: bool) -> Result<TokenStream<'a>, Refused<'a>> {
         let (key, tokens) =
-            self.buffers.0.expansions.get(expansion as usize).ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
+            self.buffers.expansions.get(expansion as usize).ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
         let (s, e) = (
             usize::try_from(start).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
             usize::try_from(end).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
@@ -586,7 +598,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             // A call an expansion wrote: its path's mark from its first word, and the written
             // call it came from (`BodyCall::written`), where a call-site path is read.
             CallInput::Expanded { expansion, start, .. } => {
-                let at = self.buffers.0.expansions.get(expansion as usize).map_or(PathAt::default(), |(_, tokens)| PathAt::before(tokens, start));
+                let at = self.buffers.expansions.get(expansion as usize).map_or(PathAt::default(), |(_, tokens)| PathAt::before(tokens, start));
                 PathAt { written: Some(call.written), ..at }
             }
         }
@@ -621,7 +633,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             CallInput::Expanded { expansion, start, end } => {
                 let (key, tokens) = usize::try_from(expansion)
                     .ok()
-                    .and_then(|i| self.buffers.0.expansions.get(i))
+                    .and_then(|i| self.buffers.expansions.get(i))
                     .ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
                 let (s, e) = (
                     usize::try_from(start).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
@@ -670,8 +682,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             written,
             written_range: at.written,
             block: at.block,
-            answers: LinearGuard::new((cap::Vec::new(), self.alloc), release_answers as fn(_)),
-            pending: Vec::new_in(self.alloc),
+            answers: vector(self.alloc),
+            pending: vector(self.alloc),
         })
     }
 
@@ -692,10 +704,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         written: Option<u32>,
     ) -> Result<(ContentId, TokenStream<'a>, bool), Refused<'a>> {
         let alloc = self.alloc;
-        let mut parents = LinearGuard::new(
-            cap::Vec::new(),
-            move |v: cap::Vec<CallFrame<'d, 'a>>| with alloc = alloc { v.free() },
-        );
+        let mut parents = vector::<CallFrame<'d, 'a>>(alloc);
         let mut current = self.call_frame(path, at, input, site, edition, inside, depth, locals, written)?;
         loop {
             if let Some(n) = current.pending.pop() {
@@ -704,7 +713,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 }
                 let path_start = usize::try_from(n.path.start).unwrap_or(0);
                 let path_end = usize::try_from(n.path.end).unwrap_or(0);
-                let mut child_path = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
+                let mut child_path = string(alloc);
                 with alloc = alloc { push_path_text(&current.input, path_start, path_end, &mut child_path) };
                 let inner = n.inner();
                 let inner_start = usize::try_from(inner.start).unwrap_or(0);
@@ -731,7 +740,10 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     locals,
                     current.written,
                 )?;
-                with alloc = alloc { parents.push(current) };
+                with alloc = alloc {
+                    parents.reserve(1);
+                    parents.push(current);
+                }
                 current = child;
                 continue;
             }
@@ -742,11 +754,10 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     // The kept compile error, as a call whose expansion stopped reports it.
                     Resolved::Failed { error, .. } => return Err(Refused::Failed(Failure::Expand(*error))),
                 };
-                let mut refs = LinearGuard::new(
-                    with alloc = alloc { cap::Vec::with_capacity(current.answers.0.len()) },
-                    move |v: cap::Vec<&TokenStream<'_>>| with alloc = alloc { v.free() },
-                );
-                with alloc = alloc { refs.extend_from_iter(current.answers.0.iter()) };
+                let mut refs = with alloc = alloc {
+                    guard(cap::Vec::<&TokenStream<'a>>::with_capacity(current.answers.len()), alloc)
+                };
+                with alloc = alloc { refs.extend_from_iter(current.answers.iter()) };
                 let call = Call {
                     kind: blaze_expand::CallKind::FnLike { args: &current.input },
                     site: current.site,
@@ -769,7 +780,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 Ok(Expanded::Expansion(exp)) => {
                     self.join_reads(&exp.reads).map_err(Refused::ReadList)?;
                     if let Some(diagnostic) = exp.diagnostics.iter().find(|d| d.is_error()) {
-                        let text = diagnostic_text(diagnostic, &exp.notes, self.alloc);
+                        let text = with alloc = alloc { diagnostic_text(diagnostic, &exp.notes) };
                         return Err(Refused::Failed(Failure::Diagnostic { diagnostic: *diagnostic, text }));
                     }
                     let tokens = if exp.holes.is_empty() {
@@ -789,7 +800,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                             if current.depth >= EAGER_DEPTH {
                                 return Err(Refused::Failed(Failure::EagerAgain { depth: current.depth }));
                             }
-                            let mut next_path = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
+                            let mut next_path = string(alloc);
                             with alloc = alloc { push_path_text(&tokens, next_call.path.0, next_call.path.1, &mut next_path) };
                             let mut next_args = tokens
                                 .copy_in(next_call.open + 1..next_call.close, self.alloc)
@@ -815,7 +826,10 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                             continue;
                         }
                         if let Some(mut parent) = parents.pop() {
-                            with alloc = alloc { parent.answers.0.push(tokens) };
+                            with alloc = alloc {
+                                parent.answers.reserve(1);
+                                parent.answers.push(tokens);
+                            }
                             current = parent;
                         }
                     } else {
@@ -828,9 +842,10 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                         return Ok((key, tokens, non_local));
                     }
                 }
-                Ok(Expanded::NeedsExpanded(mut nested)) if current.answers.0.is_empty() && current.depth < EAGER_DEPTH => {
-                    nested.reverse();
-                    current.pending = nested;
+                Ok(Expanded::NeedsExpanded(nested)) if current.answers.is_empty() && current.depth < EAGER_DEPTH => {
+                    with alloc = alloc {
+                        current.pending.extend_from_iter(nested.iter().rev().copied());
+                    }
                 }
                 Ok(Expanded::NeedsExpanded(_)) => return Err(Refused::Failed(Failure::EagerAgain { depth: current.depth })),
                 Err(e) => return Err(Refused::Failed(Failure::Expand(e))),
@@ -877,8 +892,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             match (place, number) {
                 (Place::Number(value), true) => {
                     use core::fmt::Write;
-                    let mut text = AString::new_in(self.alloc);
-                    let _ = write!(text, "{value}u32");
+                    let mut text = FixedString::<13>::new();
+                    write!(text, "{value}u32").expect("ten decimal digits and the u32 suffix fit");
                     let kind = TokenKind::Literal { kind: LitKind::Integer, suffix_len: 3, spacing: Spacing::Alone };
                     out.push(kind, text.as_str(), ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }
@@ -886,25 +901,27 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     use core::fmt::Write;
                     // `TokenStream` stores the unquoted body of `LitKind::Str` and wraps it in
                     // `"` quotes on print (matching `blaze_expand::builtin::push_str_literal`).
-                    let mut text = AString::new_in(self.alloc);
-                    for ch in value.chars() {
-                        match ch {
-                            '\\' => text.push_str("\\\\"),
-                            '"' => text.push_str("\\\""),
-                            '\n' => text.push_str("\\n"),
-                            '\r' => text.push_str("\\r"),
-                            '\t' => text.push_str("\\t"),
-                            '\0' => text.push_str("\\0"),
-                            c if c.is_control() => {
-                                let _ = write!(text, "\\u{{{:x}}}", u32::from(c));
+                    let mut text = string(self.alloc);
+                    with alloc = self.alloc {
+                        for ch in value.chars() {
+                            match ch {
+                                '\\' => text.push_str("\\\\"),
+                                '"' => text.push_str("\\\""),
+                                '\n' => text.push_str("\\n"),
+                                '\r' => text.push_str("\\r"),
+                                '\t' => text.push_str("\\t"),
+                                '\0' => text.push_str("\\0"),
+                                c if c.is_control() => {
+                                    write!(text, "\\u{{{:x}}}", u32::from(c)).expect("write escaped control character");
+                                }
+                                c => text.push(c),
                             }
-                            c => text.push(c),
                         }
                     }
                     let kind = TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
                     out.push(kind, text.as_str(), ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }
-                _ => {
+                (Place::Text(_), true) | (Place::Number(_), false) => {
                     out.push_from(from, at).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }
             }
@@ -923,12 +940,8 @@ struct CallFrame<'d, 'a> {
     written: Option<u32>,
     written_range: Option<blaze_surface::Range>,
     block: Option<blaze_surface::ItemKey>,
-    answers: LinearGuard<(cap::Vec<TokenStream<'a>>, Alloc<'a>), fn((cap::Vec<TokenStream<'a>>, Alloc<'a>))>,
-    pending: AVec<'a, NestedCall>,
-}
-
-fn release_answers<'a>((answers, alloc): (cap::Vec<TokenStream<'a>>, Alloc<'a>)) {
-    answers.drop_with(alloc);
+    answers: Guarded<'a, cap::Vec<TokenStream<'a>>>,
+    pending: Guarded<'a, cap::Vec<NestedCall>>,
 }
 
 /// The body's `macro` whose trees after its name are `stream`, defined `at`: `(params) { body }`
@@ -938,9 +951,12 @@ fn release_answers<'a>((answers, alloc): (cap::Vec<TokenStream<'a>>, Alloc<'a>))
 fn macro2_of_stream<'a>(stream: &TokenStream<'_>, at: DefAt, alloc: Alloc<'a>) -> Result<MacroDefinition<'a>, Failure<'a>> {
     use blaze_expand::Delim;
     let tokens = stream.tokens();
-    let group = |open: usize, delim: Delim| match tokens.get(open).map(|t| t.kind) {
-        Some(TokenKind::Open(d)) if d == delim => stream.close_of(open),
-        _ => None,
+    let group = |open: usize, delim: Delim| {
+        if tokens.get(open)?.kind == TokenKind::Open(delim) {
+            stream.close_of(open)
+        } else {
+            None
+        }
     };
     let inside = |open: usize, close: usize| stream.copy_in(open + 1..close, alloc).map_err(Failure::Stream);
     let (params, body_open) = match group(0, Delim::Paren) {
@@ -1055,10 +1071,7 @@ fn dollar_crate(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
     {
         return Some(2);
     }
-    match stream.tokens().get(at).map(|t| t.kind) {
-        Some(TokenKind::Ident { .. }) if stream.text_at(at) == "$crate" => Some(1),
-        _ => None,
-    }
+    (matches!(stream.tokens().get(at)?.kind, TokenKind::Ident { .. }) && stream.text_at(at) == "$crate").then_some(1)
 }
 
 /// The stream as ONE function-like call `path!(..)` (any delimiter; path segments words or
@@ -1091,7 +1104,7 @@ fn one_call(stream: &TokenStream<'_>) -> Option<EagerCall> {
                 last_ident = Some(i);
                 i = skip_inv(i + 1);
             }
-            _ => return None,
+            (None, None | Some(TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_))) => return None,
         }
         if is_colons(stream, i) {
             i = skip_inv(i + 2);
@@ -1128,9 +1141,8 @@ fn one_call(stream: &TokenStream<'_>) -> Option<EagerCall> {
         return None;
     }
     let open = i + 1;
-    match tokens.get(open).map(|t| t.kind) {
-        Some(TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)) => {}
-        _ => return None,
+    if !matches!(tokens.get(open)?.kind, TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)) {
+        return None;
     }
     let close = stream.close_of(open)?;
     (close + 1 == hi).then_some(EagerCall { path, open, close })
@@ -1144,7 +1156,7 @@ fn push_path_text(stream: &TokenStream<'_>, start: usize, end: usize, out: &mut 
             Some(TokenKind::Ident { .. }) => out.push_str(stream.text_at(at)),
             Some(TokenKind::Punct { char: ':', .. }) => out.push(':'),
             Some(TokenKind::Punct { char: '$', .. }) => out.push('$'),
-            _ => {}
+            None | Some(TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_)) => {}
         }
     }
 }
@@ -1172,9 +1184,7 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
             match block {
                 Ok(block) => at.block = block,
                 Err(why) => {
-                    let mut path = AString::new_in(self.alloc);
-                    path.push_str(call.path);
-                    with alloc = self.alloc { self.buffers.0.findings.push(MacroFinding { at: call.range, path, why: NotExpanded::NoMacro(NoMacro::Block(why)) }) };
+                    self.note_finding(call.range, call.path, NotExpanded::NoMacro(NoMacro::Block(why)));
                     return Expansion::Unsupported;
                 }
             }
@@ -1191,34 +1201,31 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
                 out.key = key;
                 out.words = blaze_expand::body_words(&tokens, key, *out.words.words.allocator());
                 out.non_local = non_local;
-                with alloc = self.alloc { self.buffers.0.expansions.push((key, tokens)) };
+                with alloc = self.alloc {
+                    self.buffers.expansions.reserve(1);
+                    self.buffers.expansions.push((key, tokens));
+                }
                 Expansion::Expanded
             }
             Err(Refused::Unknown(why)) => {
-                let mut path = AString::new_in(self.alloc);
-                path.push_str(call.path);
-                with alloc = self.alloc { self.buffers.0.findings.push(MacroFinding { at: call.range, path, why: NotExpanded::NoMacro(why) }) };
+                self.note_finding(call.range, call.path, NotExpanded::NoMacro(why));
                 Expansion::Unsupported
             }
             Err(Refused::ReadList(limit)) => {
-                let mut path = AString::new_in(self.alloc);
-                path.push_str(call.path);
-                with alloc = self.alloc { self.buffers.0.findings.push(MacroFinding { at: call.range, path, why: NotExpanded::ReadList(limit) }) };
+                self.note_finding(call.range, call.path, NotExpanded::ReadList(limit));
                 Expansion::Failed
             }
             Err(Refused::Failed(why)) => {
-                let mut path = AString::new_in(self.alloc);
-                path.push_str(call.path);
-                with alloc = self.alloc { self.buffers.0.findings.push(MacroFinding { at: call.range, path, why: NotExpanded::Failed(why) }) };
+                self.note_finding(call.range, call.path, NotExpanded::Failed(why));
                 Expansion::Failed
             }
         }
     }
 
     fn begin_body(&mut self) {
-        self.buffers.0.expansions.clear();
-        self.buffers.0.findings.clear();
-        self.buffers.0.call_reads.clear();
+        self.buffers.expansions.clear();
+        self.buffers.findings.clear();
+        self.buffers.call_reads.clear();
         self.reads = Reads::new_in(self.alloc);
     }
 }

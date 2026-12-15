@@ -16,10 +16,10 @@ pub(crate) fn local_item(
         let scope = v.scope(s)?;
         for i in scope.items.start..scope.items.start + scope.items.len {
             let item = v.local_item(v.row(RowIdx(i))?)?;
-            if let Some(n) = item.name
-                && v.name(n)? == name
-            {
-                return Ok(Some(RowIdx(i)));
+            if let Some(n) = item.name {
+                if v.name(n)? == name {
+                    return Ok(Some(RowIdx(i)));
+                }
             }
         }
         at = scope.parent;

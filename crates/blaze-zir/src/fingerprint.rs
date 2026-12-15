@@ -2,9 +2,10 @@
 //! The crate's no_std and sans-IO attributes apply to this module.
 
 use blaze_blake3::Hasher;
-use blaze_own::{Alloc, DropWith, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use parser::SyntaxKind as K;
 
+use crate::scratch::{Guarded, guard};
 use crate::{Edition, ItemIdx, ItemKind, ItemSpan, NONE, RangeU32, ZirFile, ZirTag, ZirView,
     inst_flags};
 
@@ -194,7 +195,8 @@ fn item_exports_body_with_cache(
                 })
             }
         }
-        _ => false,
+        ItemKind::Trait | ItemKind::Impl | ItemKind::Mod | ItemKind::Use | ItemKind::Static
+        | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Machine => false,
     }
 }
 
@@ -386,13 +388,15 @@ pub(crate) fn item_fingerprint(view: ZirView<'_>, item: usize) -> ItemFingerprin
 /// Populate digests and assign sibling disambiguators without reordering the item directory.
 pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) using alloc: Alloc<'_> {
     let item_count = file.item_count();
-    file.item_sig_hash.clear();
-    file.item_body_hash.clear();
-    file.item_sig_hash.reserve(item_count);
-    file.item_body_hash.reserve(item_count);
+    // Keep the previous columns intact until all fallible growth has finished.
+    file.item_sig_hash.reserve(item_count.saturating_sub(file.item_sig_hash.len()));
+    file.item_body_hash.reserve(item_count.saturating_sub(file.item_body_hash.len()));
+    let mut order = guard(Vec::<usize>::with_capacity(item_count), alloc);
     // Precompute once per `impl`/`trait` whether it declares type/const generics so methods inside
     // large generic `impl` blocks check in O(1) instead of re-scanning the owner signature O(M*S).
-    let mut owner_generic = Vec::with_capacity(item_count);
+    let mut owner_generic = guard(Vec::<u8>::with_capacity(item_count), alloc);
+    file.item_sig_hash.clear();
+    file.item_body_hash.clear();
     let keys = {
         let view = file.view();
         for item in 0..item_count {
@@ -412,8 +416,7 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
         file.item_sig_hash.push(sig.0);
         file.item_body_hash.push(body.0);
     }
-    owner_generic.drop_with(alloc);
-    let mut order = Vec::with_capacity(item_count);
+    drop(owner_generic);
     order.extend_from_iter(0..item_count);
     order.sort_unstable_by(|&a, &b| sibling_key(file, a).cmp(&sibling_key(file, b)).then(a.cmp(&b)));
     let mut previous = None;
@@ -427,7 +430,6 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
         file.item_disambig[item] = count;
         previous = Some(item);
     }
-    order.drop_with(alloc);
 }
 
 #[inline]
@@ -480,6 +482,7 @@ pub struct SpanMapView<'a> {
 }
 
 /// Owned diagnostic coordinates, independent of the lifetime of the semantic record.
+#[blaze::linear]
 pub struct SpanMap {
     item_file_starts: Vec<u32>,
     item_byte_ranges: Vec<RangeU32>,
@@ -545,15 +548,22 @@ impl<'a> SpanMapView<'a> {
 impl SpanMap {
     pub fn from_view(view: ZirView<'_>) -> Self using alloc: Alloc<'_> {
         let spans = SpanMapView::from_view(view);
-        let mut item_file_starts = Vec::with_capacity(spans.item_file_starts.len());
-        item_file_starts.extend_from_slice(spans.item_file_starts);
-        let mut item_byte_ranges = Vec::with_capacity(item_file_starts.len());
-        item_byte_ranges.extend_from_iter((0..item_file_starts.len()).map(|index| {
+        let mut map = LinearGuard::new(Self {
+            item_file_starts: Vec::new(),
+            item_byte_ranges: Vec::new(),
+            line_starts: Vec::new(),
+            source_len: spans.source_len,
+        }, move |map: Self| map.drop_with(alloc));
+        let count = spans.item_file_starts.len();
+        map.item_file_starts.reserve_exact(count);
+        map.item_file_starts.extend_from_slice(spans.item_file_starts);
+        map.item_byte_ranges.reserve_exact(count);
+        map.item_byte_ranges.extend_from_iter((0..count).map(|index| {
             spans.item_byte_range(ItemIdx(index as u32)).expect("ZIR item range")
         }));
-        let mut line_starts = Vec::with_capacity(spans.line_starts.len());
-        line_starts.extend_from_slice(spans.line_starts);
-        Self { item_file_starts, item_byte_ranges, line_starts, source_len: spans.source_len }
+        map.line_starts.reserve_exact(spans.line_starts.len());
+        map.line_starts.extend_from_slice(spans.line_starts);
+        LinearGuard::dismiss(map)
     }
 
     pub fn item_file_starts(&self) -> &[u32] { &self.item_file_starts }
@@ -589,6 +599,7 @@ impl SpanMap {
 }
 
 impl DropWith<Alloc<'_>> for SpanMap {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         self.item_file_starts.drop_with(alloc);
         self.item_byte_ranges.drop_with(alloc);
@@ -663,12 +674,14 @@ impl core::fmt::Display for EarlyCutoffStats {
 }
 
 #[must_use = "early-cutoff decisions must be consumed by the caller"]
+#[blaze::linear]
 pub struct CutoffPlan {
     pub stats: EarlyCutoffStats,
     pub decisions: Vec<ItemDecision>,
 }
 
 impl DropWith<Alloc<'_>> for CutoffPlan {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         self.decisions.drop_with(alloc);
     }
@@ -730,19 +743,22 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
     let mut before = cutoff_rows::<P>(old);
     let mut after = cutoff_rows::<P>(new);
     let mut stats = EarlyCutoffStats::default();
-    let mut decisions = Vec::with_capacity(before.len().max(after.len()));
+    let mut decisions = LinearGuard::new(
+        Vec::<ItemDecision>::with_capacity(before.len().max(after.len())),
+        move |rows: Vec<ItemDecision>| rows.drop_with(alloc),
+    );
     join_cutoff(&mut before, &mut after, |decision| {
         stats.record(decision.verdict);
-        decisions.push(decision);
+        with alloc = alloc { decisions.push(decision) }
     });
-    after.drop_with(alloc);
-    before.drop_with(alloc);
-    CutoffPlan { stats, decisions }
+    CutoffPlan { stats, decisions: LinearGuard::dismiss(decisions) }
 }
 
-fn cutoff_rows<P: FingerprintPolicy>(view: ZirView<'_>) -> Vec<CutoffRow> using alloc: Alloc<'_> {
+fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<CutoffRow>>
+    using alloc: Alloc<'a>
+{
     let keys = HashKeys::new(view);
-    let mut rows = Vec::with_capacity(view.item_kind.len());
+    let mut rows = guard(Vec::<CutoffRow>::with_capacity(view.item_kind.len()), alloc);
     for item in 0..view.item_kind.len() {
         let fingerprint = fingerprint_item_with::<P>(view, item, &keys);
         rows.push(CutoffRow {

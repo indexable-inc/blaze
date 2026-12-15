@@ -17,7 +17,7 @@ use blaze_zir::{
 fn guarded<T: DropWith<Alloc<'static>>>(
     #[blaze::consumes] value: T, alloc: Alloc<'static>,
 ) -> LinearGuard<T, impl FnOnce(T)> {
-    LinearGuard::new(value, move |value| value.drop_with(alloc))
+    LinearGuard::new(value, move |value: T| value.drop_with(alloc))
 }
 
 fn parse(text: &str, alloc: Alloc<'static>) -> Result<ZirFile, CutoffFailure> {
@@ -64,7 +64,7 @@ fn stored_items(view: ZirView<'_>) -> FileItemsView<'_> {
 fn causal_source(edit: Option<(&str, &str, &str)>) -> FixedString<32768> {
     let mut source = FixedString::new();
     for number in 0..496 {
-        if number == 250 && let Some(("f_250", head, body)) = edit {
+        if let (250, Some(("f_250", head, body))) = (number, edit) {
             writeln!(&mut source, "{head} {{ {body} }}").unwrap();
         } else {
             writeln!(&mut source, "pub fn f_{number}() -> usize {{ {number} }}").unwrap();

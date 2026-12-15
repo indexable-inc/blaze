@@ -28,7 +28,8 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::{BTreeMap, Vec as CapVec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
 
 use crate::image::ImageError;
 use crate::place::Words;
@@ -149,11 +150,31 @@ pub struct Datum<'a> {
     pub bytes: AVec<'a, u8>,
     pub targets: AVec<'a, Target>,
     pub words: AVec<'a, Word>,
-    /// Each C name added ([`Datum::outside`]): its symbol and its text's start and length in
-    /// `text`. Sealed: one row per C name target, in target order, end to end.
-    names: AVec<'a, (Symbol, u32, u32)>,
-    text: AVec<'a, u8>,
+    names: LinearGuard<Names<'a>, for<'b> fn(Names<'b>)>,
+}
+
+/// The builder indexes unique spellings by symbol. The seal writes one row per
+/// outside target, including distinct strong and weak references to the same name.
+#[blaze::linear]
+struct Names<'a> {
+    index: BTreeMap<Symbol, (u32, u32)>,
+    rows: CapVec<(u32, u32)>,
+    text: CapVec<u8>,
     alloc: Alloc<'a>,
+}
+
+impl<'a> Names<'a> {
+    fn new_in(alloc: Alloc<'a>) -> LinearGuard<Self, for<'b> fn(Names<'b>)> {
+        let names = Self { index: BTreeMap::new(), rows: CapVec::new(), text: CapVec::new(), alloc };
+        LinearGuard::new(names, release_names as for<'b> fn(Names<'b>))
+    }
+}
+
+fn release_names(#[blaze::consumes] names: Names<'_>) {
+    let Names { index, rows, text, alloc } = names;
+    let _text = LinearGuard::new(text, |v| v.drop_with(alloc));
+    let _rows = LinearGuard::new(rows, |v| v.drop_with(alloc));
+    index.drop_with(alloc);
 }
 
 impl<'a> Datum<'a> {
@@ -164,9 +185,7 @@ impl<'a> Datum<'a> {
             bytes: Vec::new_in(alloc),
             targets: Vec::new_in(alloc),
             words: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            text: Vec::new_in(alloc),
-            alloc,
+            names: Names::new_in(alloc),
         }
     }
 
@@ -193,12 +212,14 @@ impl<'a> Datum<'a> {
 
     fn outside_in(&mut self, space: Space, name: &str) -> u32 {
         let symbol = Symbol::of_name(name);
-        if !self.names.iter().any(|&(kept, _, _)| kept == symbol) {
+        if !self.names.index.contains_key(&symbol) {
             // A length past a u32 is refused at the seal (`TooLarge`); saturated here.
-            let start = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
+            let start = u32::try_from(self.names.text.len()).unwrap_or(u32::MAX);
             let len = u32::try_from(name.len()).unwrap_or(u32::MAX);
-            self.names.push((symbol, start, len));
-            self.text.extend_from_slice(name.as_bytes());
+            with alloc = self.names.alloc {
+                self.names.text.extend_from_slice(name.as_bytes());
+                let _ = self.names.index.insert(symbol, (start, len));
+            }
         }
         self.target(Target { space, symbol })
     }
@@ -207,8 +228,12 @@ impl<'a> Datum<'a> {
     /// words sorted by offset, one name per C name target in target order; every rule checked
     /// once here.
     pub fn seal(self) -> Result<SealedDatum<'a>, DatumError> {
-        let Datum { place, align, bytes, targets, mut words, names, text, alloc } = self;
-        if u32::try_from(text.len()).is_err() {
+        with alloc = self.names.alloc { self.seal_in() }
+    }
+
+    fn seal_in(self) -> Result<SealedDatum<'a>, DatumError> using alloc: Alloc<'a> {
+        let Datum { place, align, bytes, targets, mut words, names } = self;
+        if u32::try_from(names.text.len()).is_err() {
             return Err(DatumError::TooLarge { what: "C names' text" });
         }
         if align > MOST_ALIGN {
@@ -227,13 +252,13 @@ impl<'a> Datum<'a> {
         for t in targets.iter() {
             allowed(*t)?;
         }
-        let mut order: AVec<'a, u32> = Vec::with_capacity_in(targets.len(), alloc);
+        let mut order = LinearGuard::new(CapVec::<u32>::with_capacity(targets.len()), |v| v.drop_with(alloc));
         for i in 0..targets.len() {
             order.push(section_count(i));
         }
         order.sort_unstable_by(|&a, &b| targets[datum_index(a)].cmp(&targets[datum_index(b)]));
-        let mut renumber: AVec<'a, u32> = Vec::from_elem_in(0, targets.len(), alloc);
-        let mut sorted: AVec<'a, Target> = Vec::with_capacity_in(targets.len(), alloc);
+        let mut renumber = LinearGuard::new(CapVec::from_elem(0u32, targets.len()), |v| v.drop_with(alloc));
+        let mut sorted = Vec::with_capacity_in(targets.len(), alloc);
         for &old in order.iter() {
             let old = datum_index(old);
             let t = targets[old];
@@ -255,21 +280,26 @@ impl<'a> Datum<'a> {
         check_words(words.iter().copied(), align, len, sorted.len())?;
         // One name per C name target, in target order, end to end: the canonical section
         // (equal data write equal bytes however their names were added).
-        let mut kept: AVec<'a, (Symbol, u32, u32)> = Vec::new_in(alloc);
-        let mut kept_text: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut kept = Names::new_in(alloc);
+        // Strong and weak targets can repeat one spelling. The wire count
+        // includes each copy and its row, even when the index held it once.
+        let mut remaining = datum_index(u32::MAX);
         for t in sorted.iter().filter(|t| t.space.is_outside()) {
-            let Some(&(_, start, name_len)) = names.iter().find(|&&(symbol, _, _)| symbol == t.symbol) else {
+            let Some(&(start, name_len)) = names.index.get(&t.symbol) else {
                 return Err(DatumError::NoName { symbol: t.symbol });
             };
+            remaining = remaining.checked_sub(NAME_ROW)
+                .and_then(|bytes| bytes.checked_sub(datum_index(name_len)))
+                .ok_or(DatumError::TooLarge { what: "C names section" })?;
             let start = datum_index(start);
-            let at = section_count(kept_text.len());
-            kept_text.extend_from_slice(&text[start..start + datum_index(name_len)]);
-            kept.push((t.symbol, at, name_len));
+            let at = section_count(kept.text.len());
+            kept.text.extend_from_slice(&names.text[start..start + datum_index(name_len)]);
+            kept.rows.push((at, name_len));
         }
-        if matches!(place, Place::Zeroed { .. }) && !kept.is_empty() {
+        if matches!(place, Place::Zeroed { .. }) && !kept.rows.is_empty() {
             return Err(DatumError::ZeroedHolds);
         }
-        Ok(SealedDatum(Datum { place, align, bytes, targets: sorted, words, names: kept, text: kept_text, alloc }))
+        Ok(SealedDatum(Datum { place, align, bytes, targets: sorted, words, names: kept }))
     }
 }
 
@@ -344,7 +374,7 @@ impl<'a> SealedDatum<'a> {
             Place::ReadOnly | Place::Writable => u64::try_from(d.bytes.len()).expect("datum length fits u64"),
         };
         out.extend_from_slice(&len.to_le_bytes());
-        let names = names_len(d.names.len(), d.text.len());
+        let names = names_len(d.names.rows.len(), d.names.text.len());
         for count in [d.bytes.len(), d.targets.len(), d.words.len(), names] {
             out.extend_from_slice(&section_count(count).to_le_bytes());
         }
@@ -364,11 +394,11 @@ impl<'a> SealedDatum<'a> {
         }
         // The names section (sealed: one row per C name target, in target order, end to end),
         // padded to 8; absent when the datum names no C name.
-        for &(_, start, name_len) in d.names.iter() {
+        for &(start, name_len) in d.names.rows.iter() {
             out.extend_from_slice(&start.to_le_bytes());
             out.extend_from_slice(&name_len.to_le_bytes());
         }
-        out.extend_from_slice(&d.text);
+        out.extend_from_slice(&d.names.text);
         while (out.len() - start) % 8 != 0 {
             out.push(0);
         }

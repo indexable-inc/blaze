@@ -52,8 +52,9 @@
 #![blaze::spelling_table = "builtin attribute names classified before computing the names digest"]
 
 use blaze_ids::{ContentId, Domain};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
+use crate::scratch::Guarded;
 use crate::{Extensions, split::Compress};
 use blaze_surface::builtin_attrs::BUILTIN_ATTRS;
 use blaze_surface::tool_attrs::TOOLS;
@@ -87,25 +88,27 @@ fn inert(name: &str) -> bool {
 /// up to [`BATCH`] or [`BATCH_BYTES`] at a time, as the entries' other digests are
 /// (crate::digest): the same bytes as one hasher an entry gives (`names_digest`, the definition,
 /// in the tests), a message being short and a hasher's fixed cost most of a short one's.
-pub fn names_digests<C: Compress>(
+pub(crate) fn names_digests<C: Compress>(
     text: &str,
     edition: u8,
     items: &[Item],
     attrs: &[Attr],
-    out: &mut AVec<'_, ContentId>,
-    scratch: &mut AVec<'_, u8>,
-) {
+    out: &mut Guarded<'_, Vec<ContentId>>,
+    scratch: &mut Vec<u8>,
+) using alloc: Alloc<'_> {
+    // The outline can outlive the scratch that batches its messages.
+    let output = out.alloc();
+    let additional = items.len().saturating_sub(out.len());
+    with alloc = output { out.reserve(additional) }
     out.clear();
-    out.reserve(items.len());
     scratch.clear();
     let mut ends = [0usize; BATCH + 1];
     let mut count = 0;
-    let alloc = *scratch.allocator();
     for (at, item) in items.iter().enumerate() {
         let calls_macros =
             item.parent.is_none_or(|parent| lowered_one_by_one(items[parent.at()].detail));
-        let mut sink = Message(|bytes: &[u8]| scratch.extend_from_slice(bytes));
-        message(&mut sink, text, edition, item, &attrs[item.attrs.to_usize()], calls_macros, alloc);
+        let mut sink = Message(|bytes: &[u8]| with alloc = alloc { scratch.extend_from_slice(bytes) });
+        message(&mut sink, text, edition, item, &attrs[item.attrs.to_usize()], calls_macros);
         count += 1;
         ends[count] = scratch.len();
         if count == BATCH || scratch.len() >= BATCH_BYTES || at + 1 == items.len() {
@@ -115,7 +118,9 @@ pub fn names_digests<C: Compress>(
             }
             let mut digests = [[0u8; 32]; BATCH];
             C::derive_many(NAMES.context_key(), &inputs[..count], &mut digests[..count]);
-            out.extend(digests[..count].iter().map(|digest| ContentId(*digest)));
+            with alloc = output {
+                out.extend_from_iter(digests[..count].iter().map(|digest| ContentId(*digest)));
+            }
             scratch.clear();
             count = 0;
         }
@@ -157,13 +162,12 @@ pub fn names_digest(
     item: &Item,
     attrs: &[Attr],
     calls_macros: bool,
-    alloc: Alloc<'_>,
-) -> ContentId {
+) -> ContentId using alloc: Alloc<'_> {
     let mut hasher = blaze_ids::Hasher::of(&NAMES);
     let mut sink = Message(|bytes: &[u8]| {
         hasher.update(bytes);
     });
-    message(&mut sink, text, edition, item, attrs, calls_macros, alloc);
+    message(&mut sink, text, edition, item, attrs, calls_macros);
     hasher.finish()
 }
 
@@ -176,8 +180,7 @@ fn message(
     item: &Item,
     attrs: &[Attr],
     calls_macros: bool,
-    alloc: Alloc<'_>,
-) {
+) using alloc: Alloc<'_> {
     let own = |range: Range| item.text(text, range).as_bytes();
     sink.part(&[edition, item.kind() as u8]);
     match item.name {
@@ -226,7 +229,7 @@ fn message(
             }
             if body_holds_items {
                 whole |=
-                    crate::nested::digest_body_blocks(item.range.of(text), alloc, &mut |bytes| {
+                    crate::nested::digest_body_blocks(item.range.of(text), &mut |bytes| {
                         sink.part(bytes);
                     });
             }

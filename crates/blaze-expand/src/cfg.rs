@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
-use crate::guarded::guard;
+use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::literal::{Buf, string_value};
 use crate::tokens::{Delim, TokenKind, TokenStream};
@@ -264,7 +264,7 @@ fn predicate_in<V: Truth, E>(
     // Macro-by-example captures (`$s:expr`, `$m:meta`, `$l:literal`) wrap substituted tokens in
     // invisible `Delim::Invisible` groups (e.g. `#[cfg(all(feature = $algo_s))]`); skip them while
     // preserving original token indices for error reporting.
-    let mut real = guard(CapVec::new(), alloc);
+    let mut real = guard(CapVec::<usize>::new(), alloc);
     for i in range.start..list.len() {
         if !matches!(list[i].kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)) {
             real.0.push(i);
@@ -273,7 +273,7 @@ fn predicate_in<V: Truth, E>(
     let raw = |pos: usize| real.0.get(pos).copied().unwrap_or(range.end);
     let tok = |pos: usize| real.0.get(pos).and_then(|&i| list.get(i));
     let malformed = |pos: usize| CfgPredicateError::Malformed { token: u32::try_from(raw(pos)).unwrap_or(u32::MAX) };
-    let mut stack = guard(CapVec::new(), alloc);
+    let mut stack = guard(CapVec::<Open<V>>::new(), alloc);
     let mut value_buf = Buf::new_in(alloc);
     let mut pos = 0usize;
     loop {
@@ -395,10 +395,19 @@ pub enum CfgAttrError<E> {
 /// recursion). An empty meta between commas is skipped, as a trailing comma is.
 pub fn cfg_attr_metas<'a, E>(
     attr: &TokenStream<'_>,
-    alloc: Alloc<'a>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
-) -> Result<AVec<'a, Range<u32>>, CfgAttrError<E>> {
-    cfg_attr_metas_with_version(attr, false, alloc, atom)
+) -> Result<GuardedVec<'a, Range<u32>>, CfgAttrError<E>> using alloc: Alloc<'a> {
+    cfg_attr_ranges(attr, false, atom).map(GuardedVec::new)
+}
+
+pub(crate) fn cfg_attr_ranges<'a, E>(
+    attr: &TokenStream<'_>,
+    cfg_version: bool,
+    atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
+) -> Result<Guarded<'a, CapVec<Range<u32>>>, CfgAttrError<E>> using alloc: Alloc<'a> {
+    let mut out = guard(CapVec::<Range<u32>>::new(), alloc);
+    cfg_attr_metas_in(attr, cfg_version, atom, |range| out.0.push(range))?;
+    Ok(out)
 }
 
 /// Like [`cfg_attr_metas`], allowing RFC 2523 `version(..)` when `cfg_version` is true.
@@ -408,16 +417,19 @@ pub fn cfg_attr_metas_with_version<'a, E>(
     alloc: Alloc<'a>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
 ) -> Result<AVec<'a, Range<u32>>, CfgAttrError<E>> {
+    let mut out = Vec::new_in(alloc);
     with alloc = alloc {
-        cfg_attr_metas_in(attr, cfg_version, atom)
+        cfg_attr_metas_in(attr, cfg_version, atom, |range| out.push(range))?;
     }
+    Ok(out)
 }
 
-fn cfg_attr_metas_in<'a, E>(
+fn cfg_attr_metas_in<E>(
     attr: &TokenStream<'_>,
     cfg_version: bool,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
-) -> Result<AVec<'a, Range<u32>>, CfgAttrError<E>> using alloc: Alloc<'a> {
+    mut emit: impl FnMut(Range<u32>),
+) -> Result<(), CfgAttrError<E>> using alloc: Alloc<'_> {
     let list = attr.tokens();
     let is_hash = matches!(list.first().map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. }));
     let is_bracket = matches!(list.get(1).map(|t| t.kind), Some(TokenKind::Open(Delim::Bracket)));
@@ -436,16 +448,15 @@ fn cfg_attr_metas_in<'a, E>(
     if cfg_attr_inside(&whole).is_none() {
         return Err(CfgAttrError::NotCfgAttr);
     }
-    let mut out = Vec::new_in(alloc);
     // The metas left to read, the next one last.
-    let mut left_storage = guard(CapVec::new(), alloc);
-    let mut piece_storage = guard(CapVec::new(), alloc);
+    let mut left_storage = guard(CapVec::<Range<usize>>::new(), alloc);
+    let mut piece_storage = guard(CapVec::<Range<usize>>::new(), alloc);
     let left = &mut left_storage.0;
     let pieces = &mut piece_storage.0;
     left.push(whole);
     while let Some(meta) = left.pop() {
         let Some(inside) = cfg_attr_inside(&meta) else {
-            out.push(index(meta.start)..index(meta.end));
+            emit(index(meta.start)..index(meta.end));
             continue;
         };
         // Its arguments, split at the commas outside any group.
@@ -472,5 +483,5 @@ fn cfg_attr_metas_in<'a, E>(
             left.extend_from_iter(pieces[1..].iter().rev().filter(|p| !p.is_empty()).cloned());
         }
     }
-    Ok(out)
+    Ok(())
 }

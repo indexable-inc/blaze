@@ -232,10 +232,10 @@ macro_rules! parse_ints {
             /// refuses is this crate's parser's to name the error of.
             #[inline]
             fn parse_whole(text: &'a str) -> Result<$t, ParseError> {
-                if text.as_bytes().first() != Some(&b'+')
-                    && let Ok(value) = text.parse::<$t>()
-                {
-                    return Ok(value);
+                if text.as_bytes().first() != Some(&b'+') {
+                    if let Ok(value) = text.parse::<$t>() {
+                        return Ok(value);
+                    }
                 }
                 let (value, rest) = <$t as ParseInt>::parse_with(text, IntSyntax::DECIMAL)?;
                 match rest.is_empty() {
@@ -347,10 +347,10 @@ fn parse_float<F: Float>(text: &str) -> Result<(F, &str), ParseError> {
     let bytes = text.as_bytes();
     let end = bytes.iter().position(|&b| !NUMBER_BYTE[usize::from(b)]).unwrap_or(bytes.len());
     let token = &text[..end];
-    if plain_float(token.as_bytes())
-        && let Some(x) = F::core_parse(token)
-    {
-        return Ok((x, &text[end..]));
+    if plain_float(token.as_bytes()) {
+        if let Some(x) = F::core_parse(token) {
+            return Ok((x, &text[end..]));
+        }
     }
     match scan_float::<F>(text)? {
         Scanned::Special(x, rest) => Ok((x, rest)),
@@ -476,10 +476,10 @@ fn plain_float(bytes: &[u8]) -> bool {
 /// not depend on which ran.
 #[inline]
 fn parse_whole_float<F: Float>(text: &str) -> Result<F, ParseError> {
-    if plain_float(text.as_bytes())
-        && let Some(x) = F::core_parse(text)
-    {
-        return Ok(x);
+    if plain_float(text.as_bytes()) {
+        if let Some(x) = F::core_parse(text) {
+            return Ok(x);
+        }
     }
     let (x, rest) = parse_float::<F>(text)?;
     match rest.is_empty() {

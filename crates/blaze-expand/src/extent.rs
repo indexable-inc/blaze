@@ -24,13 +24,13 @@
 
 use core::{fmt, ops::Range};
 
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use crate::guarded::{Guarded, guard};
 use parser::{PrefixEntryPoint, Step, SyntaxKind};
 
 use crate::{
-    body::{ParserWords, parser_words},
+    body::emit_words,
     tokens::{Delim, Token, TokenKind, TokenStream, index},
 };
 
@@ -192,7 +192,7 @@ struct Node {
 /// An element parsed once, its nodes and tokens in preorder: what the readers of a derive's
 /// item take ranges from.
 pub(crate) struct Tree<'a> {
-    nodes: Guarded<'a, CapVec<Node>>,
+    nodes: Guarded<'a, Vec<Node>>,
     /// The token past the element.
     end: usize,
 }
@@ -291,8 +291,9 @@ struct Boundary {
     visible: u32,
 }
 
-fn boundaries<'a>(tokens: &[Token], alloc: Alloc<'a>) -> AVec<'a, Boundary> {
-    let mut rows = Vec::with_capacity_in(tokens.len() + 1, alloc);
+fn boundaries<'a>(tokens: &[Token]) -> Guarded<'a, Vec<Boundary>> using alloc: Alloc<'a> {
+    let mut storage = guard(Vec::<Boundary>::with_capacity(tokens.len() + 1), alloc);
+    let rows = &mut storage.0;
     let mut row = Boundary { depth: 0, parent: ROOT, opens: 0, closes: 0, visible: 0 };
     for (at, t) in tokens.iter().enumerate() {
         rows.push(row);
@@ -309,7 +310,11 @@ fn boundaries<'a>(tokens: &[Token], alloc: Alloc<'a>) -> AVec<'a, Boundary> {
                 }
                 row.opens = 0;
             }
-            _ => row.opens = 0,
+            TokenKind::Ident { .. }
+            | TokenKind::Literal { .. }
+            | TokenKind::Punct { .. }
+            | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)
+            | TokenKind::Close(Delim::Paren | Delim::Bracket | Delim::Brace) => row.opens = 0,
         }
     }
     row.visible = index(tokens.len());
@@ -322,34 +327,46 @@ fn boundaries<'a>(tokens: &[Token], alloc: Alloc<'a>) -> AVec<'a, Boundary> {
                 rows[at].visible = next.visible;
                 rows[at].closes = next.closes + 1;
             }
-            _ => rows[at].visible = index(at),
+            TokenKind::Ident { .. }
+            | TokenKind::Literal { .. }
+            | TokenKind::Punct { .. }
+            | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)
+            | TokenKind::Close(Delim::Paren | Delim::Bracket | Delim::Brace) => rows[at].visible = index(at),
         }
     }
-    rows
+    storage
 }
 
 /// A stream's parser words: what every extent of it is read from, converted once.
 pub struct Words<'s, 'a> {
     tokens: &'s [Token],
-    words: ParserWords<'a>,
+    words: Guarded<'a, Vec<u32>>,
+    word_at: Guarded<'a, Vec<u32>>,
     /// Inverse of word_at, empty for the identity mapping.
-    first: AVec<'a, u32>,
+    first: Guarded<'a, Vec<u32>>,
     /// No boundary storage or range adjustment for ordinary streams.
-    invisible: Option<AVec<'a, Boundary>>,
+    invisible: Option<Guarded<'a, Vec<Boundary>>>,
 }
 
 impl<'s, 'a> Words<'s, 'a> {
     /// Prepare a token stream for repeated syntax extent reads.
     pub fn new(stream: &'s TokenStream<'_>, alloc: Alloc<'a>) -> Words<'s, 'a> {
+        with alloc = alloc {
+            Self::read(stream)
+        }
+    }
+
+    fn read(stream: &'s TokenStream<'_>) -> Self using alloc: Alloc<'a> {
         let tokens = stream.tokens();
-        let words = parser_words(stream, alloc);
-        let count = words.word_at[tokens.len()] as usize;
-        let mut first = Vec::new_in(alloc);
+        let mut words = guard(Vec::<u32>::with_capacity(tokens.len() + parser::Tokens::PAD), alloc);
+        let mut word_at = guard(Vec::<u32>::with_capacity(tokens.len() + 1), alloc);
+        let count = emit_words(stream, |word| words.0.push(word), |at| word_at.0.push(at));
+        let mut first = guard(Vec::<u32>::new(), alloc);
         if count != tokens.len() {
-            first.reserve(count + 1);
-            for (at, &word) in words.word_at.iter().enumerate() {
-                if first.len() == word as usize {
-                    first.push(index(at));
+            first.0.reserve(count + 1);
+            for (at, &word) in word_at.0.iter().enumerate() {
+                if first.0.len() == word as usize {
+                    first.0.push(index(at));
                 }
             }
         }
@@ -358,30 +375,30 @@ impl<'s, 'a> Words<'s, 'a> {
         let invisible = if count != tokens.len()
             && tokens.iter().any(|t| matches!(t.kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)))
         {
-            Some(boundaries(tokens, alloc))
+            Some(boundaries(tokens))
         } else {
             None
         };
-        Words { tokens, words, first, invisible }
+        Words { tokens, words, word_at, first, invisible }
     }
 
     /// The word the token `at` starts (the next one, for an invisible delimiter).
     fn word_of(&self, at: usize) -> usize {
-        self.words.word_at[at] as usize
+        self.word_at.0[at] as usize
     }
 
     /// The first token whose word is `word` or later.
     fn token_at(&self, word: usize) -> usize {
-        if self.first.is_empty() {
+        if self.first.0.is_empty() {
             word.min(self.tokens.len())
         } else {
-            self.first.get(word).map_or(self.tokens.len(), |&at| at as usize)
+            self.first.0.get(word).map_or(self.tokens.len(), |&at| at as usize)
         }
     }
 
     fn visible(&self, start: usize, end: usize) -> usize {
         match &self.invisible {
-            Some(rows) => (rows[start].visible as usize).min(end),
+            Some(rows) => (rows.0[start].visible as usize).min(end),
             None => start,
         }
     }
@@ -392,6 +409,7 @@ impl<'s, 'a> Words<'s, 'a> {
     /// without revisiting the interior of each left-associated expression.
     fn balanced(&self, start: usize, end: usize, from: usize) -> Option<Range<usize>> {
         let Some(rows) = &self.invisible else { return Some(start..end) };
+        let rows = &rows.0;
         let left = rows[start];
         let right = rows[end];
         let opens = (left.opens as usize).min(start - from);
@@ -434,16 +452,15 @@ impl<'s, 'a> Words<'s, 'a> {
         &self,
         prefix: Prefix,
         range: Range<usize>,
-        alloc: Alloc<'b>,
-    ) -> Result<AVec<'b, Range<usize>>, ExtentError> {
-        let mut out = Vec::new_in(alloc);
+    ) -> Result<Guarded<'b, Vec<Range<usize>>>, ExtentError> using alloc: Alloc<'b> {
+        let mut out = guard(Vec::<Range<usize>>::new(), alloc);
         let mut at = range.start;
         while at < range.end {
             let end = self.extent(prefix, at, alloc)?;
             if end > range.end {
                 return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Trailing, token: index(range.end) });
             }
-            out.push(at..end);
+            out.0.push(at..end);
             if end == range.end {
                 break;
             }
@@ -464,14 +481,14 @@ impl<'s, 'a> Words<'s, 'a> {
 
     fn tree_in<'b>(&self, prefix: Prefix, from: usize) -> Result<Tree<'b>, ExtentError> using alloc: Alloc<'b> {
         let base = self.word_of(from);
-        let output = prefix.entry().parse(parser::Tokens::new(&self.words.words[base..], true));
-        let mut node_storage = guard(CapVec::new(), alloc);
-        let mut open_storage = guard(CapVec::new(), alloc);
+        let output = prefix.entry().parse(parser::Tokens::new(&self.words.0[base..], true));
+        let mut node_storage = guard(Vec::<Node>::new(), alloc);
+        let mut open_storage = guard(Vec::<u32>::new(), alloc);
         let nodes = &mut node_storage.0;
         let open = &mut open_storage.0;
         let mut word = base;
         // Word ranges first; tokens once the parse is whole.
-        fn leaf(nodes: &mut CapVec<Node>, parent: u32, kind: SyntaxKind, word: usize, n: usize) using alloc: Alloc<'_> {
+        fn leaf(nodes: &mut Vec<Node>, parent: u32, kind: SyntaxKind, word: usize, n: usize) using alloc: Alloc<'_> {
             let past = index(nodes.len() + 1);
             nodes.push(Node { kind, start: index(word), end: index(word + n), parent, past, leaf: true });
         }

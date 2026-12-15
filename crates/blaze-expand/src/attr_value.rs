@@ -90,7 +90,7 @@ pub fn attr_literal<'a>(expr: &str, edition: Edition, bump: Bump<'a>) -> Result<
     let alloc = bump.alloc();
     let stream = lex(expr, edition, alloc).map_err(|_| AttrLiteralError::Lex)?;
     let mut value = Buf::new_in(alloc);
-    let mut work = guard(Vec::new(), alloc);
+    let mut work = guard(Vec::<Piece>::new(), alloc);
     with alloc = alloc {
         work.0.push(Piece { start: 0, end: stream.len(), depth: 0, top: true });
         while let Some(piece) = work.0.pop() {
@@ -171,10 +171,10 @@ fn read_piece<'a>(
             // a comma inside `f::<A, B>()` ends no argument.
             let words = Words::new(stream, alloc);
             let args = words
-                .list(Prefix::Expr, inner, alloc)
+                .list(Prefix::Expr, inner)
                 .map_err(|error| AttrLiteralError::Malformed { index: error.token })?;
             let first = work.len();
-            for arg in args.iter() {
+            for arg in args.0.iter() {
                 work.push(Piece { start: arg.start, end: arg.end, depth: depth + 1, top: false });
             }
             work[first..].reverse();

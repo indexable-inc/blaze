@@ -311,7 +311,7 @@ fn differential(flow: &Air, linear: bool, has_cycle: bool, clean: bool) -> Case 
         return Err(broke!(oracle: "unexpected acceptance or certificate refusal"));
     }
     if accepted
-        && (certify_flow(flow, alloc).is_err()
+        && (with alloc = alloc { certify_flow(flow).is_err() }
             || actual.proof.and_then(|p| p.tcb_proof()).is_none()
             || explore_concrete_ub(flow, DEFAULT_MAX_STATES, alloc).is_some())
     {

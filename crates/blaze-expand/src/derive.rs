@@ -11,6 +11,8 @@
 
 use core::{fmt, ops::Range};
 
+use blaze_own::{Alloc, cap::Vec};
+
 use crate::{
     adt::{self, Adt, AdtKind, FieldsKind, ParamKind, Variant},
     call::{AlsoCopy, CallKind, Constness, DeriveFacts},
@@ -18,6 +20,7 @@ use crate::{
     error::ExpandError,
     expand::Out,
     expansion::{Diagnostic, TokenOrigin},
+    guarded::{GuardedVec, guard},
     literal::{self, Buf},
     tokens::{Delim, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
 };
@@ -87,14 +90,14 @@ pub(crate) fn expand(
 /// or `#[derive_const(..)]`, each path's token range in `attr` in order. `None` for another
 /// attribute, or a derive list that is not paths between commas (the attribute's own checker
 /// names that).
-pub fn derive_attr<'a>(attr: &TokenStream<'_>, alloc: blaze_own::Alloc<'a>) -> Option<(Constness, blaze_own::AVec<'a, Range<u32>>)> {
+pub fn derive_attr<'a>(attr: &TokenStream<'_>) -> Option<(Constness, GuardedVec<'a, Range<u32>>)> using alloc: Alloc<'a> {
     let tokens = attr.tokens();
     let is_hash = matches!(tokens.first().map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. }));
     let is_bracket = matches!(tokens.get(1).map(|t| t.kind), Some(TokenKind::Open(Delim::Bracket)));
     if !(is_hash && is_bracket) {
         return None;
     }
-    derive_meta(attr, 2..index(attr.close_of(1)?), alloc)
+    derive_meta(attr, 2..index(attr.close_of(1)?))
 }
 
 /// [`derive_attr`] of the meta at `meta` of `tokens` (`derive(A, b::C)`, as a
@@ -102,8 +105,7 @@ pub fn derive_attr<'a>(attr: &TokenStream<'_>, alloc: blaze_own::Alloc<'a>) -> O
 pub fn derive_meta<'a>(
     attr: &TokenStream<'_>,
     meta: Range<u32>,
-    alloc: blaze_own::Alloc<'a>,
-) -> Option<(Constness, blaze_own::AVec<'a, Range<u32>>)> {
+) -> Option<(Constness, GuardedVec<'a, Range<u32>>)> using alloc: Alloc<'a> {
     let tokens = attr.tokens();
     let punct = |at: usize, want: char| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char, .. }) if char == want);
     let open = |at: usize, want: Delim| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Open(d)) if d == want);
@@ -144,7 +146,7 @@ pub fn derive_meta<'a>(
     if !open(name + 1, Delim::Paren) || close + 1 != meta.end as usize {
         return None;
     }
-    let mut paths = blaze_own::Vec::new_in(alloc);
+    let mut paths = guard(Vec::<Range<u32>>::new(), alloc);
     let mut at = name + 2;
     while at < close {
         // A path a macro forwarded as a `$x:path` fragment arrives inside invisible delimiters
@@ -157,7 +159,7 @@ pub fn derive_meta<'a>(
         let start = at;
         // A path: `::`? ident (`::` ident)*, its head possibly `$crate` (crate::attr_path).
         at = crate::attr_path::path_end(attr, start)?;
-        paths.push(index(start)..index(at));
+        paths.0.push(index(start)..index(at));
         for _ in outer..start {
             if tokens.get(at)?.kind != TokenKind::Close(Delim::Invisible) {
                 return None;
@@ -171,7 +173,7 @@ pub fn derive_meta<'a>(
             false => return None,
         }
     }
-    Some((constness, paths))
+    Some((constness, GuardedVec::new(paths)))
 }
 
 /// What an outer attribute's tokens (`#[..]`, from the `#`) call, when it may be an

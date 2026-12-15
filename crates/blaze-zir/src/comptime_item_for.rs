@@ -197,6 +197,7 @@ impl fmt::Display for ItemComptimeForError {
 }
 
 /// Deterministic ZIR expansion output of one item-level `comptime for` block or a whole file.
+#[blaze::linear]
 pub struct ExpandedItemForSlab {
     /// Rendered deterministic Rust/Blaze item source for the expanded items.
     pub source: CapString,
@@ -211,13 +212,16 @@ pub struct ExpandedItemForSlab {
 }
 
 impl DropWith<Alloc<'_>> for ExpandedItemForSlab {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.source.drop_with(alloc);
-        self.slab.drop_with(alloc);
+        let Self { source, slab, .. } = self;
+        source.drop_with(alloc);
+        slab.drop_with(alloc);
     }
 }
 
 /// Deterministic expansion outcome for a whole source file (compact 1-word enum via `CapBox`).
+#[blaze::linear]
 pub enum ExpandedFileItemFors {
     /// File contained zero item-level `comptime for` blocks (fast path: zero copy, zero re-lowering).
     Unchanged,
@@ -226,13 +230,11 @@ pub enum ExpandedFileItemFors {
 }
 
 impl DropWith<Alloc<'_>> for ExpandedFileItemFors {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         match self {
             Self::Unchanged => {}
-            Self::Expanded(boxed) => {
-                let payload = with alloc = alloc { boxed.into_inner() };
-                payload.drop_with(alloc);
-            }
+            Self::Expanded(boxed) => boxed.drop_with_alloc_inner(alloc),
         }
     }
 }
@@ -243,10 +245,13 @@ impl DropWith<Alloc<'_>> for ExpandedFileItemFors {
 pub fn extract_item_comptime_for_blocks<'a>(
     view: ZirView<'a>,
 ) -> CapVec<ZirItemComptimeForBlock<'a>> using alloc: Alloc<'_> {
-    let mut out = CapVec::new();
     if view.extensions.is_none() {
-        return out;
+        return CapVec::new();
     }
+    let mut out = LinearGuard::new(
+        CapVec::<ZirItemComptimeForBlock<'a>>::new(),
+        move |v: CapVec<ZirItemComptimeForBlock<'a>>| v.drop_with(alloc),
+    );
 
     for inst_idx in 0..view.tags.len() {
         if view.tags[inst_idx] != ZirTag::Loop as u8 {
@@ -273,11 +278,11 @@ pub fn extract_item_comptime_for_blocks<'a>(
         }
 
         let toks = view.inst_tokens[inst_idx];
-        let nested_in_recorded = out
-            .as_slice()
-            .iter()
-            .any(|b| toks.start >= b.token_range.start && toks.end <= b.token_range.end);
-        if nested_in_recorded {
+        // Lowering emits parents before children in source order. Only the last
+        // outer block can still contain this instruction.
+        if out.last().is_some_and(|b| {
+            toks.start >= b.token_range.start && toks.end <= b.token_range.end
+        }) {
             continue;
         }
 
@@ -420,7 +425,7 @@ pub fn extract_item_comptime_for_blocks<'a>(
             token_range: toks,
         });
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Parses and validates an item-level `comptime for` binding (`T`, `_`, or `(U, S)`).
@@ -644,12 +649,12 @@ fn lower_and_validate_expanded_slab(
     slab.view().validate().map_err(|_| ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("expanded slab failed ZirView::validate"),
     })?;
-    if let Some(fi) = slab.view().file_items()
-        && let Some(err) = fi.errors().next()
-    {
-        return Err(ItemComptimeForError::ExpandedLoweringFailed {
-            detail: TextHead::of(fi.message(&err)),
-        });
+    if let Some(fi) = slab.view().file_items() {
+        if let Some(err) = fi.errors().next() {
+            return Err(ItemComptimeForError::ExpandedLoweringFailed {
+                detail: TextHead::of(fi.message(&err)),
+            });
+        }
     }
     Ok(LinearGuard::dismiss(slab))
 }
@@ -838,6 +843,12 @@ pub fn substitute_type_bindings(
     let lexed = LexedStr::new(edition, body);
     let tok_count = lexed.len();
 
+    // A rejected append must leave the caller's prefix intact, even when
+    // growth fails partway through a multi-token replacement.
+    let prefix = out.len();
+    let mut rollback = LinearGuard::new(out, move |buf: &mut CapString| buf.truncate(prefix));
+    let out = &mut **rollback;
+
     let mut brace_depth = 0u32;
     let mut paren_depth = 0u32;
     let mut brack_depth = 0u32;
@@ -863,6 +874,10 @@ pub fn substitute_type_bindings(
     for i in 0..tok_count {
         let kind = lexed.kind(i);
         let text = lexed.text(i);
+        if kind.is_trivia() {
+            out.try_push_str(text)?;
+            continue;
+        }
 
         let prev_i = prev_non_trivia(&lexed, i);
         let prev_kind = prev_i.map(|p| lexed.kind(p));
@@ -895,10 +910,10 @@ pub fn substitute_type_bindings(
 
         // Track angle-bracket depth for active item headers and `where` clauses (ignoring `->`/`=>`).
         if kind == K::L_ANGLE && paren_depth == 0 && brack_depth == 0 {
-            if let Some((wd, ref mut wa)) = where_state
-                && wd == brace_depth
-            {
-                *wa = wa.saturating_add(1);
+            if let Some((wd, ref mut wa)) = where_state {
+                if wd == brace_depth {
+                    *wa = wa.saturating_add(1);
+                }
             }
             if item_shadow_len > 0 {
                 let top = &mut item_shadows[item_shadow_len - 1];
@@ -912,10 +927,10 @@ pub fn substitute_type_bindings(
         if kind == K::R_ANGLE && paren_depth == 0 && brack_depth == 0 {
             let is_arrow = i > 0 && matches!(lexed.kind(i - 1), K::MINUS | K::EQ);
             if !is_arrow {
-                if let Some((wd, ref mut wa)) = where_state
-                    && wd == brace_depth
-                {
-                    *wa = wa.saturating_sub(1);
+                if let Some((wd, ref mut wa)) = where_state {
+                    if wd == brace_depth {
+                        *wa = wa.saturating_sub(1);
+                    }
                 }
                 if item_shadow_len > 0 {
                     let top = &mut item_shadows[item_shadow_len - 1];
@@ -930,9 +945,7 @@ pub fn substitute_type_bindings(
 
         // Track brace depth and update/pop shadow frames cleanly.
         if kind == K::L_CURLY {
-            if let Some((wd, wa)) = where_state
-                && wd == brace_depth
-                && wa == 0
+            if where_state == Some((brace_depth, 0))
                 && paren_depth == 0
                 && brack_depth == 0
             {
@@ -952,9 +965,7 @@ pub fn substitute_type_bindings(
                 }
             }
             brace_depth = brace_depth.saturating_add(1);
-            if let Some((_, _, target_idx, mask)) = pending_loop_shadow
-                && i == target_idx
-            {
+            if let Some((_, _, _, mask)) = pending_loop_shadow.filter(|s| s.2 == i) {
                 if loop_shadow_len < MAX_SHADOW_DEPTH {
                     loop_shadows[loop_shadow_len] = (brace_depth, mask);
                     loop_shadow_len += 1;
@@ -982,9 +993,7 @@ pub fn substitute_type_bindings(
             continue;
         }
         if kind == K::SEMICOLON {
-            if let Some((wd, _)) = where_state
-                && wd == brace_depth
-            {
+            if where_state.is_some_and(|(wd, _)| wd == brace_depth) {
                 where_state = None;
             }
             while item_shadow_len > 0
@@ -1018,16 +1027,11 @@ pub fn substitute_type_bindings(
         }
 
         // Detect inner `comptime for <binding> in ... {` that shadows one of our bindings.
-        if kind == K::IDENT
-            && text == "comptime"
-            && pending_loop_shadow.is_none()
-            && let Some(next_i) = next_non_trivia(&lexed, i + 1)
-            && lexed.kind(next_i) == K::FOR_KW
-            && let Some((bind_start, in_idx, body_lcurly, mask)) =
-                detect_inner_comptime_for_shadow(&lexed, next_i + 1, bindings)
-            && mask != 0
-        {
-            pending_loop_shadow = Some((bind_start, in_idx, body_lcurly, mask));
+        if kind == K::IDENT && text == "comptime" && pending_loop_shadow.is_none() {
+            pending_loop_shadow = next_non_trivia(&lexed, i + 1)
+                .filter(|&n| lexed.kind(n) == K::FOR_KW)
+                .and_then(|n| detect_inner_comptime_for_shadow(&lexed, n + 1, bindings))
+                .filter(|shadow| shadow.3 != 0);
         }
 
         // Detect inner item generic parameters (`impl<T>`, `fn foo<T>`, `struct/union/enum/trait/type S<T>`).
@@ -1069,10 +1073,7 @@ pub fn substitute_type_bindings(
         };
 
         // Never substitute inside an inner `comptime for`'s binding pattern (`bind_start..in_idx`).
-        if let Some((bind_start, in_idx, _, _)) = pending_loop_shadow
-            && i >= bind_start
-            && i < in_idx
-        {
+        if pending_loop_shadow.is_some_and(|(start, end, _, _)| (start..end).contains(&i)) {
             out.try_push_str(text)?;
             continue;
         }
@@ -1157,6 +1158,7 @@ pub fn substitute_type_bindings(
         }
     }
 
+    LinearGuard::dismiss(rollback);
     Ok(())
 }
 
@@ -1642,14 +1644,12 @@ fn scan_generic_param_shadow_mask(
             continue;
         }
         // Skip outer attributes on generic parameters (`fn f<#[attr] T>()`).
-        if k == K::POUND
-            && angle == 1
-            && paren == 0
-            && brack == 0
-            && curly == 0
-            && let Some(lb) = next_non_trivia(lexed, i + 1)
-            && lexed.kind(lb) == K::L_BRACK
-        {
+        let attr = if k == K::POUND && angle == 1 && paren == 0 && brack == 0 && curly == 0 {
+            next_non_trivia(lexed, i + 1).filter(|&lb| lexed.kind(lb) == K::L_BRACK)
+        } else {
+            None
+        };
+        if let Some(lb) = attr {
             let mut attr_d = 1u32;
             let mut cur = lb + 1;
             while cur < lexed.len() && attr_d > 0 {
@@ -1744,11 +1744,10 @@ fn scan_let_pattern_shadow_mask(
                             && (n + 1 < lexed.len() && lexed.kind(n + 1) == K::COLON
                                 || curly > 0))
                 });
-                if !prev_colon2
-                    && !next_is_path_or_ctor_or_field
-                    && let Some(slot) = find_binding_slot(bindings, lexed.text(i))
-                {
-                    mask |= 1u8 << slot;
+                if !prev_colon2 && !next_is_path_or_ctor_or_field {
+                    if let Some(slot) = find_binding_slot(bindings, lexed.text(i)) {
+                        mask |= 1u8 << slot;
+                    }
                 }
             }
             _ => {}
@@ -1810,11 +1809,35 @@ mod tests {
     use parser::BlazeEdition;
 
     use super::*;
+    use crate::scratch::{guard, string};
     use crate::{ItemIdx, extract_impl_receiver_name};
+
+    #[test]
+    fn substitution_preserves_the_prefix_on_refused_growth() {
+        let base = blaze_own::testing::heap().alloc();
+        let events = blaze_own::testing::every_failure(&base, |allocator| -> Result<(), ItemComptimeForError> {
+            let erased = blaze_own::Erased::new(allocator);
+            let alloc = erased.handle();
+            with alloc = alloc {
+                let mut out = guard(CapString::try_with_capacity(16)?, alloc);
+                out.try_push_str("prefix ")?;
+                let result = substitute_type_bindings(
+                    "x: T", &[("T", "VeryLongConcreteType")], Edition::Edition2024, &mut out,
+                );
+                if result.is_err() {
+                    assert_eq!(out.as_str(), "prefix ");
+                } else {
+                    assert_eq!(out.as_str(), "prefix x: VeryLongConcreteType");
+                }
+                result
+            }
+        }).expect("each allocation failure must roll back without leaks");
+        assert!(events >= 2);
+    }
 
     /// Consumes `Ok` linearly via `DropWith` instead of calling unmarked `Result::err`.
     fn expect_expand_err(
-        res: Result<ExpandedFileItemFors, ItemComptimeForError>,
+        #[blaze::consumes] res: Result<ExpandedFileItemFors, ItemComptimeForError>,
         alloc: Alloc<'_>,
     ) -> ItemComptimeForError {
         match res {
@@ -1839,18 +1862,20 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src.as_bytes(), Edition::Edition2024, ext).expect("lower file");
-            let blocks = extract_item_comptime_for_blocks(file.view());
+            let file = guard(
+                lower_file(src.as_bytes(), Edition::Edition2024, ext).expect("lower file"),
+                alloc,
+            );
+            let blocks = guard(extract_item_comptime_for_blocks(file.view()), alloc);
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks.as_slice()[0].binding_text, "T");
             assert_eq!(blocks.as_slice()[0].iter_target, "[u8, u16, bool]");
 
-            let expanded = expand_item_comptime_for_to_slab(
-                blocks.as_slice()[0],
-                Edition::Edition2024,
-                ext,
-            )
-            .expect("expand inline list");
+            let expanded = guard(
+                expand_item_comptime_for_to_slab(blocks[0], Edition::Edition2024, ext)
+                    .expect("expand inline list"),
+                alloc,
+            );
             let view = expanded.slab.view();
             view.validate().expect("valid expanded ZIR");
             assert_eq!(expanded.expanded_item_count, 3);
@@ -1867,25 +1892,21 @@ mod tests {
 
             // Causal Rule-21 check: shifting source lines/comments outside the block keeps the
             // exact same expansion digest and item-relative hashes.
-            let shifted_src = std::format!("\n\n// leading comment\n{src}");
-            let shifted_file =
-                lower_file(shifted_src.as_bytes(), Edition::Edition2024, ext).expect("lower shifted");
-            let shifted_blocks = extract_item_comptime_for_blocks(shifted_file.view());
-            let shifted_expanded = expand_item_comptime_for_to_slab(
-                shifted_blocks.as_slice()[0],
-                Edition::Edition2024,
-                ext,
-            )
-            .expect("expand shifted");
+            let mut shifted_src = string(alloc);
+            shifted_src.push_str("\n\n// leading comment\n");
+            shifted_src.push_str(src);
+            let shifted_file = guard(
+                lower_file(shifted_src.as_bytes(), Edition::Edition2024, ext).expect("lower shifted"),
+                alloc,
+            );
+            let shifted_blocks = guard(extract_item_comptime_for_blocks(shifted_file.view()), alloc);
+            let shifted_expanded = guard(
+                expand_item_comptime_for_to_slab(shifted_blocks[0], Edition::Edition2024, ext)
+                    .expect("expand shifted"),
+                alloc,
+            );
             assert_eq!(expanded.digest, shifted_expanded.digest);
             assert_eq!(view.item_sig_hash, shifted_expanded.slab.view().item_sig_hash);
-
-            shifted_expanded.drop_with(alloc);
-            shifted_blocks.free();
-            shifted_file.drop_with(alloc);
-            expanded.drop_with(alloc);
-            blocks.free();
-            file.drop_with(alloc);
         }
     }
 
@@ -1900,15 +1921,17 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src.as_bytes(), Edition::Edition2024, ext).expect("lower prims");
-            let blocks = extract_item_comptime_for_blocks(file.view());
+            let file = guard(
+                lower_file(src.as_bytes(), Edition::Edition2024, ext).expect("lower prims"),
+                alloc,
+            );
+            let blocks = guard(extract_item_comptime_for_blocks(file.view()), alloc);
             assert_eq!(blocks.len(), 1);
-            let expanded = expand_item_comptime_for_to_slab(
-                blocks.as_slice()[0],
-                Edition::Edition2024,
-                ext,
-            )
-            .expect("expand PRIM_TYPES");
+            let expanded = guard(
+                expand_item_comptime_for_to_slab(blocks[0], Edition::Edition2024, ext)
+                    .expect("expand PRIM_TYPES"),
+                alloc,
+            );
             let view = expanded.slab.view();
             view.validate().expect("valid 17-impl ZIR");
             assert_eq!(expanded.expanded_item_count, 17);
@@ -1981,10 +2004,6 @@ mod tests {
                     expr: TextHead::of("42")
                 }
             );
-
-            expanded.drop_with(alloc);
-            blocks.free();
-            file.drop_with(alloc);
         }
     }
 
@@ -2022,7 +2041,7 @@ mod tests {
             else {
                 panic!("expected Expanded outcome");
             };
-            let payload = boxed.into_inner();
+            let payload = guard(boxed.into_inner(), alloc);
             payload.slab.view().validate().expect("valid rich ZIR");
             assert_eq!(payload.expanded_block_count, 3);
             // Counts strictly expanded items: 2*2 (Marker + IntMeta) + 2 (SignedTwin) + 2*2 (Pair) = 10.
@@ -2032,8 +2051,6 @@ mod tests {
             assert!(payload.source.as_str().contains("type Twin = i8;"));
             assert!(payload.source.as_str().contains("type Twin = i16;"));
             assert!(payload.source.as_str().contains("impl Pair<i16> for u16 {}"));
-
-            payload.drop_with(alloc);
         }
     }
 
@@ -2071,7 +2088,7 @@ mod tests {
             else {
                 panic!("expected Expanded");
             };
-            let payload = boxed.into_inner();
+            let payload = guard(boxed.into_inner(), alloc);
             payload.slab.view().validate().expect("valid hygienic ZIR");
             let text = payload.source.as_str();
 
@@ -2098,8 +2115,6 @@ mod tests {
             // Compound type `()` gets `<()>::default()`, while bare `u8` stays `u8::default()`.
             assert!(text.contains("<()>::default()"), "{text}");
             assert!(text.contains("u8::default()"), "{text}");
-
-            payload.drop_with(alloc);
         }
     }
 }

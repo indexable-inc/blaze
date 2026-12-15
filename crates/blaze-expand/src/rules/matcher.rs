@@ -4,7 +4,8 @@
 //! cells shared with the positions it forked from, built into a tree only for the match kept.
 
 use crate::frame::Frame;
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, cap::Vec};
+use crate::guarded::{Guarded, guard};
 use parser::PrefixEntryPoint;
 
 use super::{
@@ -76,20 +77,31 @@ pub(crate) enum Binding {
 }
 
 /// The bindings of one match: each binder's root node, or [`NONE`].
-pub(crate) struct Bindings<'f> {
-    pub(crate) roots: Vec<u32, &'f Frame>,
-    pub(crate) nodes: Vec<Binding, &'f Frame>,
-    pub(crate) fragments: Vec<Fragment, &'f Frame>,
-    pub(crate) children: Vec<u32, &'f Frame>,
+#[blaze::linear]
+pub(crate) struct Bindings {
+    pub(crate) roots: Vec<u32>,
+    pub(crate) nodes: Vec<Binding>,
+    pub(crate) fragments: Vec<Fragment>,
+    pub(crate) children: Vec<u32>,
 }
 
-impl<'f> Bindings<'f> {
-    fn new_in(frame: &'f Frame) -> Self {
+impl<'a> DropWith<Alloc<'a>> for Bindings {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.roots.drop_with(alloc);
+        self.nodes.drop_with(alloc);
+        self.fragments.drop_with(alloc);
+        self.children.drop_with(alloc);
+    }
+}
+
+impl Bindings {
+    fn new() -> Self {
         Bindings {
-            roots: Vec::new_in(frame),
-            nodes: Vec::new_in(frame),
-            fragments: Vec::new_in(frame),
-            children: Vec::new_in(frame),
+            roots: Vec::new(),
+            nodes: Vec::new(),
+            fragments: Vec::new(),
+            children: Vec::new(),
         }
     }
 
@@ -100,12 +112,12 @@ impl<'f> Bindings<'f> {
         self.children.clear();
     }
 
-    fn push_node(&mut self, binding: Binding) -> u32 {
+    fn push_node(&mut self, binding: Binding) -> u32 using alloc: Alloc<'_> {
         self.nodes.push(binding);
         crate::tokens::index(self.nodes.len() - 1)
     }
 
-    fn push_fragment(&mut self, fragment: Fragment) -> u32 {
+    fn push_fragment(&mut self, fragment: Fragment) -> u32 using alloc: Alloc<'_> {
         self.fragments.push(fragment);
         crate::tokens::index(self.fragments.len() - 1)
     }
@@ -122,15 +134,9 @@ impl<'f> Bindings<'f> {
     }
 
     /// How many values a node binds.
-    fn bound(&self, binding: Binding) -> usize {
+    fn bound(&self, binding: Binding) -> usize using alloc: Alloc<'_> {
         let Binding::Nested { start, len } = binding else { return 1 };
-        with alloc = blaze_own::Alloc::of(*self.nodes.allocator()) {
-            self.bound_nested(start, len)
-        }
-    }
-
-    fn bound_nested(&self, start: u32, len: u32) -> usize using alloc: blaze_own::Alloc<'_> {
-        let mut storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut storage = guard(Vec::<(u32, u32, u32)>::new(), alloc);
         let stack = &mut storage.0;
         stack.push((start, 0, len));
         let mut total = 0usize;
@@ -143,14 +149,14 @@ impl<'f> Bindings<'f> {
             *idx = cur + 1;
             match self.child(*s, cur) {
                 Binding::Nested { start, len } => stack.push((start, 0, len)),
-                _ => total += 1,
+                Binding::Empty | Binding::Fragment(_) | Binding::Missing(_) => total += 1,
             }
         }
         total
     }
 }
 
-impl super::linear::Values for Bindings<'_> {
+impl super::linear::Values for Bindings {
     type Node = Binding;
 
     fn root(&self, binder: u32) -> Option<Binding> {
@@ -196,7 +202,7 @@ impl MatchError {
 
 /// One match of an arm.
 pub(crate) struct Match<'f> {
-    pub(crate) bindings: Bindings<'f>,
+    pub(crate) bindings: Guarded<'f, Bindings>,
     /// The first error.
     pub(crate) err: Option<MatchError>,
     /// How many tokens were left to match.
@@ -207,11 +213,11 @@ pub(crate) struct Match<'f> {
 
 impl<'f> Match<'f> {
     pub(crate) fn new_in(frame: &'f Frame) -> Self {
-        Match { bindings: Bindings::new_in(frame), err: None, unmatched: 0, bound: 0 }
+        Match { bindings: guard(Bindings::new(), Alloc::of(frame)), err: None, unmatched: 0, bound: 0 }
     }
 
     fn clear(&mut self) {
-        self.bindings.clear();
+        self.bindings.0.clear();
         self.err = None;
         self.unmatched = 0;
         self.bound = 0;
@@ -298,47 +304,68 @@ struct Link {
 }
 
 /// The matcher's lists, kept across the arms of a call.
-pub(crate) struct Buffers<'f> {
-    frame: &'f Frame,
-    cur_items: Vec<Pos, &'f Frame>,
-    next_items: Vec<Pos, &'f Frame>,
-    bb_items: Vec<Pos, &'f Frame>,
-    eof_items: Vec<Pos, &'f Frame>,
-    error_items: Vec<Pos, &'f Frame>,
-    ups: Vec<Pos, &'f Frame>,
-    entries: Vec<Entry, &'f Frame>,
-    iterations: Vec<Iteration, &'f Frame>,
-    fragments: Vec<Fragment, &'f Frame>,
-    metas: Vec<Meta, &'f Frame>,
-    stack: Vec<Level, &'f Frame>,
-    order: Vec<u32, &'f Frame>,
-    slots: Vec<u32, &'f Frame>,
-    touched: Vec<Vec<u32, &'f Frame>, &'f Frame>,
-    lists: Vec<List, &'f Frame>,
-    links: Vec<Link, &'f Frame>,
+#[blaze::linear]
+pub(crate) struct Buffers {
+    cur_items: Vec<Pos>,
+    next_items: Vec<Pos>,
+    bb_items: Vec<Pos>,
+    eof_items: Vec<Pos>,
+    error_items: Vec<Pos>,
+    ups: Vec<Pos>,
+    entries: Vec<Entry>,
+    iterations: Vec<Iteration>,
+    fragments: Vec<Fragment>,
+    metas: Vec<Meta>,
+    stack: Vec<Level>,
+    order: Vec<u32>,
+    slots: Vec<u32>,
+    touched: Vec<Vec<u32>>,
+    lists: Vec<List>,
+    links: Vec<Link>,
 }
 
-impl<'f> Buffers<'f> {
-    pub(crate) fn new_in(frame: &'f Frame) -> Self {
-        Buffers {
-            frame,
-            cur_items: Vec::new_in(frame),
-            next_items: Vec::new_in(frame),
-            bb_items: Vec::new_in(frame),
-            eof_items: Vec::new_in(frame),
-            error_items: Vec::new_in(frame),
-            ups: Vec::new_in(frame),
-            entries: Vec::new_in(frame),
-            iterations: Vec::new_in(frame),
-            fragments: Vec::new_in(frame),
-            metas: Vec::new_in(frame),
-            stack: Vec::new_in(frame),
-            order: Vec::new_in(frame),
-            slots: Vec::new_in(frame),
-            touched: Vec::new_in(frame),
-            lists: Vec::new_in(frame),
-            links: Vec::new_in(frame),
-        }
+impl<'a> DropWith<Alloc<'a>> for Buffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.cur_items.drop_with(alloc);
+        self.next_items.drop_with(alloc);
+        self.bb_items.drop_with(alloc);
+        self.eof_items.drop_with(alloc);
+        self.error_items.drop_with(alloc);
+        self.ups.drop_with(alloc);
+        self.entries.drop_with(alloc);
+        self.iterations.drop_with(alloc);
+        self.fragments.drop_with(alloc);
+        self.metas.drop_with(alloc);
+        self.stack.drop_with(alloc);
+        self.order.drop_with(alloc);
+        self.slots.drop_with(alloc);
+        self.touched.drop_with_alloc_elems(alloc);
+        self.lists.drop_with(alloc);
+        self.links.drop_with(alloc);
+    }
+}
+
+impl Buffers {
+    pub(crate) fn new_in(frame: &Frame) -> Guarded<'_, Self> {
+        guard(Buffers {
+            cur_items: Vec::new(),
+            next_items: Vec::new(),
+            bb_items: Vec::new(),
+            eof_items: Vec::new(),
+            error_items: Vec::new(),
+            ups: Vec::new(),
+            entries: Vec::new(),
+            iterations: Vec::new(),
+            fragments: Vec::new(),
+            metas: Vec::new(),
+            stack: Vec::new(),
+            order: Vec::new(),
+            slots: Vec::new(),
+            touched: Vec::new(),
+            lists: Vec::new(),
+            links: Vec::new(),
+        }, Alloc::of(frame))
     }
 
     fn clear(&mut self) {
@@ -355,38 +382,36 @@ impl<'f> Buffers<'f> {
         self.stack.clear();
     }
 
-    fn push(&mut self, head: &mut u32, binder: u32, kind: EntryKind) {
+    fn push(&mut self, head: &mut u32, binder: u32, kind: EntryKind) using alloc: Alloc<'_> {
         self.entries.push(Entry { prev: *head, binder, kind });
         *head = crate::tokens::index(self.entries.len() - 1);
     }
 
-    fn push_iteration(&mut self, item: &mut Pos) {
+    fn push_iteration(&mut self, item: &mut Pos) using alloc: Alloc<'_> {
         self.iterations.push(Iteration { prev: item.iterations, head: item.cur });
         item.iterations = crate::tokens::index(self.iterations.len() - 1);
         item.cur = NONE;
     }
 
-    fn push_fragment(&mut self, fragment: Fragment) -> u32 {
+    fn push_fragment(&mut self, fragment: Fragment) -> u32 using alloc: Alloc<'_> {
         self.fragments.push(fragment);
         crate::tokens::index(self.fragments.len() - 1)
     }
 
-    fn push_meta(&mut self, at: u32, fragment: u32) -> u32 {
+    fn push_meta(&mut self, at: u32, fragment: u32) -> u32 using alloc: Alloc<'_> {
         self.metas.push(Meta { at, fragment });
         crate::tokens::index(self.metas.len() - 1)
     }
 
     /// The bindings of the position whose entries end at `head`.
-    fn build(&mut self, binders: u32, head: u32, out: &mut Bindings<'f>) {
+    fn build(&mut self, binders: u32, head: u32, out: &mut Bindings) using alloc: Alloc<'_> {
         let binders = binders as usize;
         out.clear();
         self.build_level(head, 0, binders, out);
         out.roots.resize(binders, NONE);
-        let touched = core::mem::replace(&mut self.touched[0], Vec::new_in(self.frame));
-        for &binder in touched.iter() {
+        for &binder in self.touched[0].iter() {
             out.roots[binder as usize] = core::mem::replace(&mut self.slots[binder as usize], NONE);
         }
-        self.touched[0] = touched;
         self.touched[0].clear();
         for node in 0..out.nodes.len() {
             if let Binding::Nested { start: list, .. } = out.nodes[node] {
@@ -407,12 +432,10 @@ impl<'f> Buffers<'f> {
 
     /// The entries from `head` back, oldest first, into the slots of `level`: a later binding
     /// of a binder replaces an earlier one.
-    fn build_level(&mut self, head: u32, level: usize, binders: usize, out: &mut Bindings<'f>) {
-        if self.touched.len() <= level {
-            let frame = self.frame;
-            while self.touched.len() <= level {
-                self.touched.push(Vec::new_in(frame));
-            }
+    fn build_level(&mut self, head: u32, level: usize, binders: usize, out: &mut Bindings) using alloc: Alloc<'_> {
+        while self.touched.len() <= level {
+            self.touched.reserve(1);
+            self.touched.push(Vec::new());
         }
         if self.slots.len() < (level + 1) * binders {
             self.slots.resize((level + 1) * binders, NONE);
@@ -461,8 +484,8 @@ impl<'f> Buffers<'f> {
         last: u32,
         level: usize,
         binders: usize,
-        out: &mut Bindings<'f>,
-    ) {
+        out: &mut Bindings,
+    ) using alloc: Alloc<'_> {
         let base = self.order.len();
         let mut at = iterations;
         while at != NONE {
@@ -475,9 +498,8 @@ impl<'f> Buffers<'f> {
             let head = if idx + 1 == count { last } else { self.order[base + count - 2 - idx] };
             self.build_level(head, level + 1, binders, out);
             let inner = (level + 1) * binders;
-            let mut touched =
-                core::mem::replace(&mut self.touched[level + 1], Vec::new_in(self.frame));
-            for &binder in touched.iter() {
+            for at in 0..self.touched[level + 1].len() {
+                let binder = self.touched[level + 1][at];
                 let value = core::mem::replace(&mut self.slots[inner + binder as usize], NONE);
                 let slot = level * binders + binder as usize;
                 let mut target = self.slots[slot];
@@ -496,18 +518,17 @@ impl<'f> Buffers<'f> {
                     self.append(list, value);
                 }
             }
-            touched.clear();
-            self.touched[level + 1] = touched;
+            self.touched[level + 1].clear();
         }
         self.order.truncate(base);
     }
 
-    fn new_list(&mut self) -> u32 {
+    fn new_list(&mut self) -> u32 using alloc: Alloc<'_> {
         self.lists.push(List { head: NONE, tail: NONE, len: 0 });
         crate::tokens::index(self.lists.len() - 1)
     }
 
-    fn append(&mut self, list: u32, node: u32) {
+    fn append(&mut self, list: u32, node: u32) using alloc: Alloc<'_> {
         let link = crate::tokens::index(self.links.len());
         self.links.push(Link { node, next: NONE });
         let list = &mut self.lists[list as usize];
@@ -526,19 +547,21 @@ pub(crate) fn match_<'f>(
     engine: &mut Engine<'_, '_, 'f>,
     arm: &Arm,
     view: &mut View<'_, 'f>,
-    a: &mut Buffers<'f>,
+    a: &mut Buffers,
     res: &mut Match<'f>,
     track: Option<&mut Tracker>,
 ) -> Result<(), Bound> {
-    match_loop(engine, arm, view, a, res, track)?;
-    let bindings = &res.bindings;
-    res.bound = bindings
-        .roots
-        .iter()
-        .filter(|&&node| node != NONE)
-        .map(|&node| bindings.bound(bindings.nodes[node as usize]))
-        .sum();
-    Ok(())
+    with alloc = res.bindings.1 {
+        match_loop(engine, arm, view, a, res, track)?;
+        let bindings = &res.bindings.0;
+        res.bound = bindings
+            .roots
+            .iter()
+            .filter(|&&node| node != NONE)
+            .map(|&node| bindings.bound(bindings.nodes[node as usize]))
+            .sum();
+        Ok(())
+    }
 }
 
 /// The origin of the tree at the start of `level`, or the call site.
@@ -558,9 +581,9 @@ fn match_loop_inner<'f>(
     view: &mut View<'_, 'f>,
     src: Level,
     res: &mut Match<'f>,
-    a: &mut Buffers<'f>,
+    a: &mut Buffers,
     mut track: Option<&mut Tracker>,
-) -> Result<(), Bound> {
+) -> Result<(), Bound> using alloc: Alloc<'_> {
     let program = engine.program;
     let def = engine.def;
     let is_delim_closed = src.is_empty() && !a.stack.is_empty();
@@ -630,9 +653,7 @@ fn match_loop_inner<'f>(
                 a.cur_items.push(Pos { up, ..Pos::start(rep.body) });
             }
             Loc::Subtree(delim) => {
-                if let Some(at) = token
-                    && view.kind(at) == TokenKind::Open(delim)
-                {
+                if token.is_some_and(|at| view.kind(at) == TokenKind::Open(delim)) {
                     item.dot += 1;
                     a.cur_items.push(item);
                 }
@@ -754,9 +775,7 @@ fn match_loop_inner<'f>(
                 a.error_items.push(item);
             }
             Loc::Open(_) => {
-                if let Some(at) = token
-                    && matches!(view.kind(at), TokenKind::Open(_))
-                {
+                if token.is_some_and(|at| matches!(view.kind(at), TokenKind::Open(_))) {
                     item.dot += 1;
                     try_push!(next_items, item);
                 }
@@ -778,10 +797,10 @@ fn match_loop<'f>(
     engine: &mut Engine<'_, '_, 'f>,
     arm: &Arm,
     view: &mut View<'_, 'f>,
-    a: &mut Buffers<'f>,
+    a: &mut Buffers,
     res: &mut Match<'f>,
     mut track: Option<&mut Tracker>,
-) -> Result<(), Bound> {
+) -> Result<(), Bound> using alloc: Alloc<'_> {
     let mut src = view.top();
     a.clear();
     res.clear();
@@ -803,16 +822,16 @@ fn match_loop<'f>(
         if src.is_empty() && a.stack.is_empty() {
             if let &[state] = &a.eof_items[..] {
                 res.clear();
-                a.build(arm.binders, state.cur, &mut res.bindings);
+                a.build(arm.binders, state.cur, &mut res.bindings.0);
             } else {
                 if let Some(item) = error_recover_item {
-                    a.build(arm.binders, item, &mut res.bindings);
+                    a.build(arm.binders, item, &mut res.bindings.0);
                 }
                 res.add_err(MatchError::Built(CallError::UnexpectedToken(SITE)));
-                if a.eof_items.is_empty()
-                    && let Some(track) = track
-                {
-                    track.fail(view, None);
+                if a.eof_items.is_empty() {
+                    if let Some(track) = track {
+                        track.fail(view, None);
+                    }
                 }
             }
             return Ok(());
@@ -823,14 +842,13 @@ fn match_loop<'f>(
         if has_leftover_tokens {
             res.unmatched += view.remaining(src);
             res.add_err(MatchError::Built(CallError::LeftoverTokens(SITE)));
-            if a.bb_items.is_empty()
-                && a.next_items.is_empty()
-                && let Some(track) = track
-            {
-                track.fail(view, Some(src));
+            if a.bb_items.is_empty() && a.next_items.is_empty() {
+                if let Some(track) = track {
+                    track.fail(view, Some(src));
+                }
             }
             if let Some(item) = error_recover_item {
-                a.build(arm.binders, item, &mut res.bindings);
+                a.build(arm.binders, item, &mut res.bindings.0);
             }
             return Ok(());
         } else if !a.next_items.is_empty() {
@@ -864,9 +882,8 @@ fn match_loop<'f>(
             if let Some(track) = track.as_deref_mut() {
                 track.bump(1);
             }
-            let mut next = core::mem::replace(&mut a.next_items, Vec::new_in(a.frame));
-            a.cur_items.append(&mut next);
-            a.next_items = next;
+            // match_loop_inner drains the current positions before advancing.
+            blaze_own::swap_linear(&mut a.cur_items, &mut a.next_items);
         } else {
             let mut item = a.bb_items.pop().expect("one position waits on a fragment");
             let Loc::Var { binder, .. } = engine.program.locs[item.dot as usize] else {
@@ -920,9 +937,7 @@ pub(super) fn match_meta_var<'f>(
             };
         }
         Frag::Expr | Frag::Expr2021 => {
-            if !src.is_empty()
-                && let TokenKind::Ident { raw: Raw::No, .. } = view.kind(src.at)
-            {
+            if !src.is_empty() && matches!(view.kind(src.at), TokenKind::Ident { raw: Raw::No, .. }) {
                 let text = view.bytes(src.at);
                 if text == b"let" || (kind == Frag::Expr2021 && matches!(text, b"_" | b"const")) {
                     let error = CallError::NoMatchingRule(view.origin(src.at));

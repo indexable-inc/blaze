@@ -2,7 +2,7 @@
 //! straight into the expansion with its origin, its context made once per source context.
 
 use crate::frame::Frame;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;
 
@@ -81,7 +81,7 @@ fn memo_hash((role, raw): (u8, u32)) -> u64 {
 pub(crate) struct Scratch<'f> {
     stack: Guarded<'f, CapVec<Entry>>,
     nesting: Guarded<'f, CapVec<Nesting>>,
-    memo: Vec<Memo, &'f Frame>,
+    memo: Guarded<'f, CapVec<Memo>>,
     slots: Guarded<'f, CapVec<u32>>,
     /// The memo's entry the last token took.
     last: usize,
@@ -94,7 +94,7 @@ impl<'f> Scratch<'f> {
         Scratch {
             stack: guard(CapVec::new(), alloc),
             nesting: guard(CapVec::new(), alloc),
-            memo: Vec::new_in(frame),
+            memo: guard(CapVec::new(), alloc),
             slots: guard(CapVec::new(), alloc),
             last: 0,
             text: Buf::new_in(alloc),
@@ -116,25 +116,25 @@ impl<'f> Scratch<'f> {
         out.exp.origins.truncate(mark.tokens);
         // First uses are ordered by output position. As with the stream's context
         // index, no earlier insertion can have probed through a later one.
-        while let Some(&entry) = self.memo.last() {
+        while let Some(&entry) = self.memo.0.last() {
             if entry.at < mark.tokens {
                 break;
             }
-            let row = self.memo.len() - 1;
+            let row = self.memo.0.len() - 1;
             if row == 0 {
                 self.slots.0.clear();
             } else {
                 let slot = row_slot(&self.slots.0, memo_hash(entry.key), |at| at == row);
                 self.slots.0[slot] = 0;
             }
-            self.memo.truncate(row);
+            self.memo.0.truncate(row);
         }
         self.last = 0;
         // The token now last was joined to one let go of: it is last, so `Alone`.
-        if let Some(last) = mark.tokens.checked_sub(1)
-            && out.exp.tokens.tokens()[last].kind.spacing() == Spacing::JointHidden
-        {
-            out.exp.tokens.set_spacing(last, Spacing::Alone);
+        if let Some(last) = mark.tokens.checked_sub(1) {
+            if out.exp.tokens.tokens()[last].kind.spacing() == Spacing::JointHidden {
+                out.exp.tokens.set_spacing(last, Spacing::Alone);
+            }
         }
     }
 }
@@ -161,18 +161,20 @@ fn memo_ctx(
     origin: TokenOrigin,
     key: (u8, u32),
 ) -> Result<Ctx, ExpandError> {
-    let memo = &mut scratch.memo;
+    let alloc = scratch.memo.1;
+    let memo = &mut scratch.memo.0;
     if memo.is_empty() {
         let ctx = out.ctx_for(origin)?;
-        memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+        with alloc = alloc {
+            memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+        }
         return Ok(ctx);
     }
-    if let Some(entry) = memo.get(scratch.last)
-        && entry.key == key
-    {
-        return Ok(entry.ctx);
+    if let Some(entry) = memo.get(scratch.last) {
+        if entry.key == key {
+            return Ok(entry.ctx);
+        }
     }
-    let alloc = scratch.slots.1;
     let slot = probe_row(
         &mut scratch.slots.0, memo.len(), memo_hash(key),
         |at| memo_hash(memo[at].key), |at| memo[at].key == key, alloc,
@@ -183,7 +185,9 @@ fn memo_ctx(
     }
     let ctx = out.ctx_for(origin)?;
     scratch.last = memo.len();
-    memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+    with alloc = alloc {
+        memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+    }
     scratch.slots.0[slot] = index(memo.len());
     Ok(ctx)
 }
@@ -394,14 +398,16 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         && sep == NONE
                         && end == at + 2
                         && scratch.stack.0.len() < DEPTH_BOUND
-                        && let Op::Var { binder, .. } = program.ops[(at + 1) as usize]
-                        && let Some((run, len)) = tt_run(bindings, &scratch.nesting.0, binder)
                     {
-                        scratch.stack.0[top].at = end;
-                        if let Err(error) = repeat_run(engine, view, bindings, scratch, out, run, len)? {
-                            return Ok(Err(error));
+                        if let Op::Var { binder, .. } = program.ops[(at + 1) as usize] {
+                            if let Some((run, len)) = tt_run(bindings, &scratch.nesting.0, binder) {
+                                scratch.stack.0[top].at = end;
+                                if let Err(error) = repeat_run(engine, view, bindings, scratch, out, run, len)? {
+                                    return Ok(Err(error));
+                                }
+                                continue;
+                            }
                         }
-                        continue;
                     }
                     scratch.stack.0[top].at = end;
                     with alloc = scratch.nesting.1 {
@@ -479,10 +485,10 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         }
                     }
                     let alloc = scratch.stack.1;
-                    if !ended
-                        && let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, alloc))
-                    {
-                        return Ok(Err(error));
+                    if !ended {
+                        if let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, alloc)) {
+                            return Ok(Err(error));
+                        }
                     }
                     None
                 }
@@ -521,10 +527,10 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         finished = true;
                     } else if done.err.is_some() {
                         err = err.or(done.err);
-                    } else if sep != NONE
-                        && let Err(error) = separator(engine, scratch, out, program.seps[sep as usize])
-                    {
-                        return Ok(Err(error));
+                    } else if sep != NONE {
+                        if let Err(error) = separator(engine, scratch, out, program.seps[sep as usize]) {
+                            return Ok(Err(error));
+                        }
                     }
                 }
                 if !finished {
@@ -565,14 +571,16 @@ enum Run<N> {
 /// (no iteration, the iteration limit, a value put in a group or parenthesized, a binder not
 /// repeated here, a name no binder declares) to the stack machine, which decides it as before.
 fn tt_run<B: Copying>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<(Run<B::Node>, u32)> {
-    if nesting.is_empty() && let Some((toks, len)) = bindings.direct_run(binder) {
-        return Some((Run::Direct(toks), len));
+    if nesting.is_empty() {
+        if let Some((toks, len)) = bindings.direct_run(binder) {
+            return Some((Run::Direct(toks), len));
+        }
     }
     let mut node = bindings.root(binder)?;
     for state in nesting {
         match bindings.kind(node) {
             NodeKind::Nested(len) if state.idx < len => node = bindings.child(node, state.idx),
-            _ => return None,
+            NodeKind::Nested(_) | NodeKind::Empty | NodeKind::Fragment(_) | NodeKind::Missing(_) => return None,
         }
     }
     let NodeKind::Nested(len) = bindings.kind(node) else { return None };
@@ -583,7 +591,7 @@ fn tt_run<B: Copying>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<
         match bindings.kind(bindings.child(node, idx)) {
             NodeKind::Fragment(Fragment::Tokens { toks, origin: Origin::Raw | Origin::Ast })
                 if !toks.is_empty() => {}
-            _ => return None,
+            NodeKind::Nested(_) | NodeKind::Empty | NodeKind::Fragment(_) | NodeKind::Missing(_) => return None,
         }
     }
     Some((Run::Fragments(node), len))
@@ -671,7 +679,7 @@ fn count<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32, alloc:
 }
 
 fn count_in<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32) -> u32 using alloc: Alloc<'_> {
-    let mut storage = guard(CapVec::new(), alloc);
+    let mut storage = guard(CapVec::<(B::Node, u32, u32, u32)>::new(), alloc);
     let stack = &mut storage.0;
     let mut total = 0u32;
     match bindings.kind(binding) {
@@ -899,7 +907,7 @@ fn concat<'f, B: Values>(
 ) -> Result<Option<CallError>, ExpandError> {
     let def = engine.def;
     let mut err = None;
-    let mut text = core::mem::replace(&mut scratch.text, Buf::new_in(Alloc::of(engine.frame)));
+    let mut text = blaze_own::replace_linear(&mut scratch.text, Buf::new_in(Alloc::of(engine.frame)));
     text.clear();
     for &elem in &engine.program.concat[start as usize..(start + len) as usize] {
         match elem {

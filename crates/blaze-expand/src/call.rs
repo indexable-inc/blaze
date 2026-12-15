@@ -283,9 +283,7 @@ impl<'a> Call<'a> {
                 return Err(ExpandError::Unsealed { stream });
             }
         }
-        if let Some(at) = self.site.ctx.node()
-            && usize::try_from(at).is_ok_and(|at| at >= self.input().contexts().len())
-        {
+        if self.site.ctx.node().is_some_and(|at| usize::try_from(at).is_ok_and(|at| at >= self.input().contexts().len())) {
             return Err(ExpandError::Stream {
                 stream: Some(Stream::Input),
                 error: StreamError::NoSuchContext { ctx: self.site.ctx.raw() },

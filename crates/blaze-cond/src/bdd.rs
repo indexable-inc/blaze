@@ -10,21 +10,24 @@
 //! Every operation runs on explicit stacks the arena keeps (no recursion), with a direct-mapped
 //! cache of results keyed by the operation and its operands, overwritten on collision.
 //!
-//! The columns are `FrameVec`s: the diagram stores no allocator, and every operation that may
+//! The columns are compact vectors. The diagram stores no allocator, and every operation that may
 //! grow one takes the task's [`Arena`] first (UNMANAGED-RULES section 3). A column that grows
 //! leaves its old block in the arena until the task's frame resets, so a diagram that grew to its
 //! cap holds about twice its columns' bytes ([`PlantedBdd::bytes`] counts the live ones only).
 
 #![blaze::sans_io]
 
+use core::marker::PhantomData;
+
 use blaze_int::{Int, idx};
 use blaze_own::{
-    Arena, FrameVec,
+    Alloc, Arena, DropWith, LinearGuard, cap::CompactVec, replace_linear,
     planted::{NoPlant, Planted},
 };
 
 use crate::error::CondError;
 use crate::plant::CondPlant;
+use crate::spush;
 
 /// The most nodes one arena may hold: a [`Cond`]'s 31 bits of node, less room for the cache's
 /// operation tags above them.
@@ -149,7 +152,7 @@ pub struct Stats {
 
 /// A witness: the variables on one satisfying path and their values; any variable not listed
 /// may take either value.
-pub type Witness<'a> = FrameVec<'a, (Var, bool)>;
+pub type Witness = CompactVec<(Var, bool)>;
 
 const EMPTY: u32 = u32::MAX;
 const OP_RESTRICT: u32 = u32::MAX - 1;
@@ -266,39 +269,53 @@ struct Node {
     var: u16,
 }
 
-fn spush<'a, T>(arena: Arena<'a>, v: &mut FrameVec<'a, T>, x: T) -> Result<(), CondError> {
-    v.try_push(&arena, x).map_err(|refused| CondError::Alloc(refused.why))
-}
-
 /// The arena of one task's conditions over one space's variables, as it ships: no plant.
 pub type Bdd<'a> = PlantedBdd<'a, NoPlant>;
 
 /// The arena of one task's conditions over one space's variables, with its plant seam `P`
 /// (D165, rule 78): [`NoPlant`] where it ships ([`Bdd`]), a [`CondPlant`] under a control.
 pub struct PlantedBdd<'a, P> {
+    arena: PhantomData<Arena<'a>>,
     plant: P,
     vars: u16,
     cap: u32,
-    node: FrameVec<'a, Node>,
+    node: CompactVec<Node>,
     /// Open addressing over nodes ([`slot_of`]), 0 empty (node 0, the constant, is never in
     /// it); at most half full.
-    unique: FrameVec<'a, u64>,
-    cache: FrameVec<'a, Entry>,
+    unique: CompactVec<u64>,
+    cache: CompactVec<Entry>,
     cache_mask: usize,
-    frames: FrameVec<'a, Frame>,
-    results: FrameVec<'a, Cond>,
+    frames: CompactVec<Frame>,
+    results: CompactVec<Cond>,
     /// [`Bdd::disjoint`]'s pairs still to check, and the marks of pairs proven once their
     /// cofactors are.
-    pairs: FrameVec<'a, (Cond, Cond, bool)>,
+    pairs: CompactVec<(Cond, Cond, bool)>,
     /// Traversals: a node is visited in this traversal when its stamp is `epoch`; `slot` is
     /// its place in `order`, from 1.
-    stamp: FrameVec<'a, u32>,
-    pub(crate) slot: FrameVec<'a, u32>,
+    stamp: CompactVec<u32>,
+    pub(crate) slot: CompactVec<u32>,
     epoch: u32,
-    walk: FrameVec<'a, (u32, bool)>,
-    pub(crate) order: FrameVec<'a, u32>,
-    counts: FrameVec<'a, u128>,
+    walk: CompactVec<(u32, bool)>,
+    pub(crate) order: CompactVec<u32>,
+    counts: CompactVec<u128>,
     stats: Stats,
+}
+
+// Every column holds Copy rows in a live bump arena, even after a failed operation.
+impl<P> Drop for PlantedBdd<'_, P> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.node, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.unique, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.cache, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.frames, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.results, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.pairs, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.stamp, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.slot, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.walk, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.order, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.counts, CompactVec::new()).drop_in_bump();
+    }
 }
 
 impl<'a> PlantedBdd<'a, NoPlant> {
@@ -320,25 +337,31 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             return Err(CondError::BadLimits { nodes: limits.nodes, cache_bits: limits.cache_bits });
         }
         let entries = 1usize << limits.cache_bits;
-        let unique = FrameVec::try_from_elem_in(&arena, 0, 1024)?;
-        let cache = FrameVec::try_from_elem_in(&arena, Entry { a: EMPTY, b: 0, c: 0, r: 0 }, entries)?;
+        let unique = LinearGuard::new(
+            with alloc = arena.alloc() { CompactVec::try_from_elem(0u64, 1024)? },
+            |v: CompactVec<u64>| v.drop_in_bump(),
+        );
+        let cache = with alloc = arena.alloc() {
+            CompactVec::try_from_elem(Entry { a: EMPTY, b: 0, c: 0, r: 0 }, entries)?
+        };
         let mut bdd = PlantedBdd {
+            arena: PhantomData,
             plant,
             vars,
             cap: limits.nodes,
-            node: FrameVec::new(),
-            unique,
+            node: CompactVec::new(),
+            unique: LinearGuard::dismiss(unique),
             cache,
             cache_mask: entries - 1,
-            frames: FrameVec::new(),
-            results: FrameVec::new(),
-            pairs: FrameVec::new(),
-            stamp: FrameVec::new(),
-            slot: FrameVec::new(),
+            frames: CompactVec::new(),
+            results: CompactVec::new(),
+            pairs: CompactVec::new(),
+            stamp: CompactVec::new(),
+            slot: CompactVec::new(),
             epoch: 0,
-            walk: FrameVec::new(),
-            order: FrameVec::new(),
-            counts: FrameVec::new(),
+            walk: CompactVec::new(),
+            order: CompactVec::new(),
+            counts: CompactVec::new(),
             stats: Stats::default(),
         };
         // Node 0: the constant true; its variable is after every other.
@@ -434,9 +457,15 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         spush(arena, &mut self.node, Node { low: low.0, high: high.0, var })?;
         // `n` is below the cap, which is below 2^30.
         let n32 = n.narrow_or_stop::<u32>();
-        self.unique[at] = slot_of(hash, n32);
         if n * 2 > self.unique.len() {
-            self.grow_unique(arena)?;
+            // Rehash includes the new node. On refusal the old table is untouched,
+            // so roll the node back too, preserving room for a retry.
+            if let Err(error) = self.grow_unique(arena) {
+                self.node.truncate(n);
+                return Err(error);
+            }
+        } else {
+            self.unique[at] = slot_of(hash, n32);
         }
         Ok(Cond(n32 << 1).neg_if(neg))
     }
@@ -445,7 +474,10 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// unread, until the task's frame resets.
     fn grow_unique(&mut self, arena: Arena<'a>) -> Result<(), CondError> {
         let len = self.unique.len() * 2;
-        let mut table: FrameVec<'a, u64> = FrameVec::try_from_elem_in(&arena, 0, len)?;
+        let mut table = LinearGuard::new(
+            with alloc = arena.alloc() { CompactVec::try_from_elem(0u64, len)? },
+            |v: CompactVec<u64>| v.drop_in_bump(),
+        );
         let mask = len - 1;
         for (n, node) in self.node.iter().enumerate().skip(1) {
             let hash = hash64(u32::from(node.var), node.low, node.high);
@@ -455,7 +487,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             }
             table[at] = slot_of(hash, n.narrow_or_stop::<u32>());
         }
-        self.unique = table;
+        replace_linear(&mut self.unique, LinearGuard::dismiss(table)).drop_in_bump();
         Ok(())
     }
 
@@ -697,8 +729,14 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     fn begin(&mut self, arena: Arena<'a>) -> Result<(), CondError> {
         let n = self.node.len();
         if self.stamp.len() < n {
-            self.stamp.try_resize(&arena, n, 0)?;
-            self.slot.try_resize(&arena, n, 0)?;
+            // Reserve both before changing either length, so a refusal can be retried.
+            let more = n - self.stamp.len();
+            with alloc = arena.alloc() {
+                crate::reserve(&mut self.stamp, more)?;
+                crate::reserve(&mut self.slot, more)?;
+                self.stamp.try_resize(n, 0)?;
+                self.slot.try_resize(n, 0)?;
+            };
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -760,11 +798,16 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The variables `f` depends on, in the space's order, into `out` (cleared first): a
     /// record's cfg read list.
-    pub fn support(&mut self, arena: Arena<'a>, f: Cond, out: &mut FrameVec<'a, Var>) -> Result<(), CondError> {
+    pub fn support(&mut self, arena: Arena<'a>, f: Cond, out: &mut CompactVec<Var>) -> Result<(), CondError>
+    using alloc: Alloc<'_>
+    {
         out.clear();
         self.post_order(arena, f)?;
         let words = idx(u32::from(self.vars)).div_ceil(64);
-        let mut seen: FrameVec<'a, u64> = FrameVec::try_from_elem_in(&arena, 0, words)?;
+        let mut seen = LinearGuard::new(
+            CompactVec::try_from_elem(0u64, words)?,
+            move |v: CompactVec<u64>| v.drop_with(alloc),
+        );
         for &n in self.order.iter() {
             let v = self.node[idx(n)].var;
             seen[usize::from(v / 64)] |= 1 << (v % 64);
@@ -775,7 +818,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                 let b = bits.trailing_zeros();
                 bits &= bits - 1;
                 let v = (w * 64 + idx(b)).narrow_or_stop::<u16>();
-                spush(arena, out, Var(v))?;
+                out.try_push(Var(v)).map_err(|r| CondError::Alloc(r.why))?;
             }
         }
         Ok(())
@@ -789,7 +832,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         }
         self.post_order(arena, f)?;
         self.counts.clear();
-        self.counts.try_reserve(&arena, self.order.len())?;
+        with alloc = arena.alloc() { crate::reserve(&mut self.counts, self.order.len())? };
         // Models of edge `e` over the variables from its node's on.
         let from = |bdd: &Self, e: Cond| -> (u128, u32) {
             let lvl = u32::from(bdd.level(e)).min(n);
@@ -818,7 +861,9 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// A configuration of `valid` that satisfies `f`, into `out` (cleared first): the
     /// variables on one path, the low edge taken where it can be. `false` if there is none.
-    pub fn any_sat(&mut self, arena: Arena<'a>, f: Cond, valid: Cond, out: &mut Witness<'a>) -> Result<bool, CondError> {
+    pub fn any_sat(&mut self, arena: Arena<'a>, f: Cond, valid: Cond, out: &mut Witness) -> Result<bool, CondError>
+    using alloc: Alloc<'_>
+    {
         out.clear();
         let mut e = self.and(arena, f, valid)?;
         if e.is_false() {
@@ -830,13 +875,9 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             let node = self.node[at];
             let low = Cond(node.low ^ c);
             let v = Var(node.var);
-            if low.is_false() {
-                spush(arena, out, (v, true))?;
-                e = Cond(node.high ^ c);
-            } else {
-                spush(arena, out, (v, false))?;
-                e = low;
-            }
+            let high = low.is_false();
+            out.try_push((v, high)).map_err(|r| CondError::Alloc(r.why))?;
+            e = if high { Cond(node.high ^ c) } else { low };
         }
         Ok(true)
     }

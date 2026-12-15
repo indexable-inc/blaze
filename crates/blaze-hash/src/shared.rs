@@ -1008,16 +1008,14 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         let horizon = self.horizon(shard);
         let (wrote, passed) = {
             let mut writer = lock(shard);
-            let wrote = if let Some(total_cap) = cap
-                && self.map.shard_at_cap(shard, total_cap)
-            {
+            let wrote = if cap.is_some_and(|total_cap| self.map.shard_at_cap(shard, total_cap)) {
                 let mut existing = None;
-                if held == Held::Keep
-                    && let Some(table) = shard.current()
-                {
-                    let (at, holds) = table.place(hash, &key);
-                    if holds {
-                        existing = table.slots.get(at).map(|slot| slot.load(Ordering::Relaxed));
+                if held == Held::Keep {
+                    if let Some(table) = shard.current() {
+                        let (at, holds) = table.place(hash, &key);
+                        if holds {
+                            existing = table.slots.get(at).map(|slot| slot.load(Ordering::Relaxed));
+                        }
                     }
                 }
                 if let Some(entry) = existing {

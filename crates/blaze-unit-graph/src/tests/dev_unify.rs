@@ -14,8 +14,6 @@
 //! `std`, `alloy`, `account-ext` and `test-utils = ["std", "alloy"]`, and (in the real crate)
 //! an item a dependent's test reaches only where `feature = "test-utils"` holds on `codecs`.
 
-use blaze_own::CollectIn as _;
-
 use super::{Opts, Own as _, P, a, dep, features_of, lines, ok, opts, pkg, solve, solve_by};
 use crate::input::{CfgAtom, Resolver};
 use crate::{Plant, UnitGraph, UnitKind};
@@ -54,7 +52,7 @@ fn has_cfg(graph: &UnitGraph<'_>, name: &str, kind: &UnitKind<'_>, atom: &CfgAto
 }
 
 fn with(tests: bool, no_default_features: bool, features: &[&str], plant: Plant) -> Opts {
-    Opts { tests, no_default_features, features: features.iter().map(|f| (*f).own()).collect_in(a()), plant, ..opts(Resolver::V2) }
+    Opts { tests, no_default_features, features: features.iter().map(|f| (*f).own()).collect(), plant, ..opts(Resolver::V2) }
 }
 
 /// Rule 6 (resolver 2, "Feature resolver version 2": "Dev-dependencies do not activate features

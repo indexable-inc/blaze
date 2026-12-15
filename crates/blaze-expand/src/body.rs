@@ -88,8 +88,18 @@ impl ParserWords<'_> {
 
 /// The parser's words for `stream`, in `alloc`.
 pub fn parser_words<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> ParserWords<'a> {
-    let mut words = Vec::new_in(alloc);
-    let mut word_at = Vec::new_in(alloc);
+    let mut words = Vec::with_capacity_in(stream.len() + parser::Tokens::PAD, alloc);
+    let mut word_at = Vec::with_capacity_in(stream.len() + 1, alloc);
+    emit_words(stream, |word| words.push(word), |at| word_at.push(at));
+    ParserWords { words, word_at }
+}
+
+/// Emit the padded words and source indexes independently. The count excludes padding.
+pub(crate) fn emit_words(
+    stream: &TokenStream<'_>,
+    push_word: impl FnMut(u32),
+    push_at: impl FnMut(u32),
+) -> usize {
     let tokens = stream.tokens();
     crate::rules::words_of(
         crate::tokens::index(tokens.len()),
@@ -97,10 +107,9 @@ pub fn parser_words<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> ParserWor
             let token = tokens[at as usize];
             (token.kind, stream.text_of(&token), stream.edition_of(token.ctx))
         },
-        &mut words,
-        &mut word_at,
-    );
-    ParserWords { words, word_at }
+        push_word,
+        push_at,
+    ) as usize
 }
 
 /// Hash domain shared by [`local_hygiene`] and [`crate::TextMark::local_hygiene`].
@@ -322,9 +331,7 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
         }),
         TokenKind::Literal { kind, suffix_len, .. } => {
             let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
-            if let LitKind::StrRaw(n) | LitKind::DocStrRaw(n) = kind
-                && !raw_str_fits(n, body)
-            {
+            if matches!(kind, LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !raw_str_fits(n, body)) {
                 put("\"");
                 for ch in body.escape_debug() {
                     put(ch.encode_utf8(&mut [0; 4]));
@@ -391,7 +398,7 @@ mod tests {
             for (was, now) in tokens.iter().zip(again.tokens()) {
                 let kind = |k: TokenKind| match k {
                     TokenKind::Literal { kind, .. } => Some(kind),
-                    _ => None,
+                    TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => None,
                 };
                 assert_eq!(kind(now.kind), kind(was.kind), "{text} written as {out}: the integer lexed back as {:?}", kind(now.kind));
             }

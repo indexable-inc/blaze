@@ -95,3 +95,46 @@ pub use bdd::{Bdd, Cond, Limits, MOST_NODES, MOST_VARS, PlantedBdd, Stats, Var, 
 pub use plant::CondPlant;
 pub use error::{CondError, ImportError, ParseError, SpaceError};
 pub use space::{Atom, Space, SpaceBuilder, VarKey, VarKind};
+
+use blaze_own::{Alloc, AllocFailure, Arena, LinearGuard, cap::CompactVec, replace_linear};
+
+// A later call may supply another live arena. Never grow the old block through
+// that arena's allocator. Copy only on overflow, retaining geometric growth.
+#[inline]
+fn reserve<T: Copy>(column: &mut CompactVec<T>, additional: usize) -> Result<(), AllocFailure>
+using alloc: Alloc<'_>
+{
+    let capacity = column.capacity();
+    let len = column.len();
+    if additional <= capacity - len {
+        return Ok(());
+    }
+    if capacity == 0 {
+        return column.try_reserve(additional);
+    }
+    let required = len.checked_add(additional).ok_or(AllocFailure::CapacityOverflow {
+        what: "condition column", len, additional,
+    })?;
+    let doubled = capacity.saturating_mul(2).min(blaze_int::idx(u32::MAX));
+    let mut next = LinearGuard::new(
+        CompactVec::<T>::try_with_capacity(required.max(doubled))?,
+        |v: CompactVec<T>| v.drop_in_bump(),
+    );
+    next.try_extend_from_slice(column.as_slice())?;
+    replace_linear(column, LinearGuard::dismiss(next)).drop_in_bump();
+    Ok(())
+}
+
+#[inline]
+fn append<T: Copy>(column: &mut CompactVec<T>, values: &[T]) -> Result<(), AllocFailure>
+using alloc: Alloc<'_>
+{
+    reserve(column, values.len())?;
+    column.try_extend_from_slice(values)
+}
+
+#[inline]
+fn spush<T: Copy>(arena: Arena<'_>, column: &mut CompactVec<T>, value: T) -> Result<(), CondError> {
+    with alloc = arena.alloc() { append(column, &[value])? };
+    Ok(())
+}

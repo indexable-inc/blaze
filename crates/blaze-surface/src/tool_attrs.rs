@@ -253,9 +253,10 @@ pub fn classify(name: &str) -> BlazeAttr {
     }
     let mut nearest: Option<(usize, u16)> = None;
     for (i, k) in KNOWN.iter().enumerate() {
-        if let Some(d) = distance_within(name.as_bytes(), k.name.as_bytes(), NEAREST_DISTANCE)
-            && nearest.is_none_or(|(best, _)| d < best)
-        {
+        let Some(d) = distance_within(name.as_bytes(), k.name.as_bytes(), NEAREST_DISTANCE) else {
+            continue;
+        };
+        if nearest.is_none_or(|(best, _)| d < best) {
             nearest = Some((d, i as u16));
         }
     }

@@ -524,7 +524,7 @@ fn put_one(out: &mut impl Put, write: &Write, written: usize) {
     }
 }
 
-/// The arena sink (`FrameVec<u8>::sink`) writes, for any mix of calls, exactly the bytes the
+/// The arena sink (`blaze_own::FrameBytes`) writes, for any mix of calls, exactly the bytes the
 /// stored-allocator sinks write: `std`'s `Vec<u8>` (cursor.rs) and blaze-own's `Vec<u8, A>`
 /// (own.rs, here over the same arena downgraded). A fresh sink per call, as callers make them.
 #[test]

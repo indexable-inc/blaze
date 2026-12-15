@@ -268,9 +268,7 @@ fn check_env(env: &[EnvGrant<'_>]) -> Result<(), GrantsError> {
         if grant.name.is_empty() || grant.name.contains(&b'=') || grant.name.contains(&0) {
             return Err(GrantsError::EnvName { at });
         }
-        if let EnvValue::Set(value) = grant.value
-            && value.contains(&0)
-        {
+        if matches!(grant.value, EnvValue::Set(value) if value.contains(&0)) {
             return Err(GrantsError::EnvName { at });
         }
         if at > 0 && env[at - 1].name >= grant.name {

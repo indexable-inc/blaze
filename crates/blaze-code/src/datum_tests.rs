@@ -43,6 +43,31 @@ fn encode(d: Datum<'static>) -> AVec<'static, u8> {
     out
 }
 
+#[test]
+fn sealing_releases_the_name_index_and_scratch_on_success_and_error() {
+    use blaze_own::Erased;
+    use blaze_own::testing::{Counting, heap};
+
+    let counting = Counting::new(heap().alloc());
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    for invalid in [false, true] {
+        let mut d = Datum::new_in(Place::ReadOnly, 3, alloc);
+        d.outside("puts");
+        d.weak_outside("puts");
+        if invalid {
+            d.target(Target { space: Space::WeakOutside, symbol: Symbol::of_name("missing") });
+            assert_eq!(d.seal().err(), Some(DatumError::NoName { symbol: Symbol::of_name("missing") }));
+        } else {
+            let sealed = d.seal().expect("both targets have text");
+            let mut out = Vec::new_in(alloc);
+            sealed.encode(&mut out);
+            assert_eq!(DatumView::read(&out).unwrap().targets(), 2);
+        }
+        counting.assert_empty();
+    }
+}
+
 /// A read-only datum of plain bytes reads back as written and fills to its bytes; one with
 /// words fills each from the run's words or its own address, in any order the builder added
 /// targets (two builders write equal bytes). Prints "datum: plain and worded data round-trip
@@ -207,13 +232,6 @@ impl Words for ByName<'_> {
     }
 }
 
-fn sealed_bytes(d: Datum<'static>) -> AVec<'static, u8> {
-    let sealed = d.seal().expect("the datum seals");
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    sealed.encode(&mut out);
-    out
-}
-
 /// A datum names a C name (a C table of function pointers: `{ f, puts, puts + 4 }`): it seals
 /// with the name's text whatever order its targets came in, reads back with `name` giving the
 /// text for the symbol, and fills each C name word from the run's binding of that text. A datum
@@ -239,7 +257,7 @@ fn a_datum_names_a_c_name_by_its_text() {
         d.words.push(Word { at: 0, target: f, addend: 0 });
         d.words.push(Word { at: 8, target: p, addend: 0 });
         d.words.push(Word { at: 16, target: again, addend: 4 });
-        sealed_bytes(d)
+        encode(d)
     };
     let one = table(true);
     assert_eq!(one, table(false), "the builder's order of targets and names leaves no trace");
@@ -257,7 +275,7 @@ fn a_datum_names_a_c_name_by_its_text() {
     plain.bytes.extend_from_slice(&[0; 8]);
     let f = plain.target(func("f"));
     plain.words.push(Word { at: 0, target: f, addend: 0 });
-    let plain = sealed_bytes(plain);
+    let plain = encode(plain);
     assert_eq!(&plain[36..40], &[0; 4], "a datum naming no C name keeps the old form's fourth count");
     assert_eq!(plain.len(), 40 + 8 + 40 + 16, "and no names section");
 
@@ -316,7 +334,7 @@ fn datum_weak_and_strong_outside_targets_round_trip_and_fill() {
     d.words.push(Word { at: 8, target: t_weak_same, addend: 0 });
     d.words.push(Word { at: 16, target: t_weak_present, addend: 0 });
     d.words.push(Word { at: 24, target: t_weak_missing, addend: 0 });
-    let bytes = sealed_bytes(d);
+    let bytes = encode(d);
     assert_eq!(&bytes[..8], b"bzdata02");
 
     let Ok(view) = DatumView::read(&bytes) else { panic!("mixed strong+weak datum must read") };

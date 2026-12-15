@@ -11,7 +11,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind as K;
 
@@ -105,13 +105,13 @@ pub fn extract_trait_laws<'a>(
     view: ZirView<'a>,
     trait_item: ItemIdx,
 ) -> CapVec<ZirTraitLaw<'a>> using alloc: Alloc<'_> {
-    let mut out = CapVec::new();
+    let mut out = LinearGuard::new(CapVec::<ZirTraitLaw<'a>>::new(), |v: CapVec<ZirTraitLaw<'a>>| v.drop_with(alloc));
     if view.extensions.is_none() {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let idx = trait_item.0 as usize;
     if view.item_kind.get(idx).copied() != Some(ItemKind::Trait as u8) {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let body = view.item_body_range[idx];
     for inst in body.start..body.end {
@@ -212,7 +212,7 @@ pub fn extract_trait_laws<'a>(
             token_range: toks,
         });
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Extracts all erased `proof <law_name> = <expr_or_lean_ref>;` clauses declared directly inside
@@ -223,13 +223,13 @@ pub fn extract_impl_proofs<'a>(
     view: ZirView<'a>,
     impl_item: ItemIdx,
 ) -> CapVec<ZirImplProof<'a>> using alloc: Alloc<'_> {
-    let mut out = CapVec::new();
+    let mut out = LinearGuard::new(CapVec::<ZirImplProof<'a>>::new(), |v: CapVec<ZirImplProof<'a>>| v.drop_with(alloc));
     if view.extensions.is_none() {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let idx = impl_item.0 as usize;
     if view.item_kind.get(idx).copied() != Some(ItemKind::Impl as u8) {
-        return out;
+        return LinearGuard::dismiss(out);
     }
     let body = view.item_body_range[idx];
     for inst in body.start..body.end {
@@ -305,14 +305,14 @@ pub fn extract_impl_proofs<'a>(
             token_range: toks,
         });
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Edition, Extensions, ZirFile, lower_file};
-    use blaze_own::DropWith;
+    use crate::{Edition, Extensions, lower_file};
+    use crate::scratch::guard;
 
     #[test]
     fn extracts_trait_laws_and_impl_proofs_and_erases_them_from_runtime_items() {
@@ -335,8 +335,7 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file: ZirFile =
-                lower_file(src, Edition::Edition2024, ext).expect("lower lawful trait file");
+            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower lawful trait file"), alloc);
             let view = file.view();
 
             let trait_idx = (0..view.item_kind.len())
@@ -356,7 +355,7 @@ mod tests {
             assert_eq!(trait_children, 1, "laws must be erased from runtime trait children");
             assert_eq!(impl_children, 1, "proofs must be erased from runtime impl children");
 
-            let laws = extract_trait_laws(view, ItemIdx(trait_idx as u32));
+            let laws = guard(extract_trait_laws(view, ItemIdx(trait_idx as u32)), alloc);
             assert_eq!(laws.len(), 3);
             assert_eq!(laws.as_slice()[0].name, "reflexive");
             assert_eq!(laws.as_slice()[0].params_text, "&self, a: &T");
@@ -364,7 +363,7 @@ mod tests {
             assert_eq!(laws.as_slice()[1].name, "antisymmetric");
             assert_eq!(laws.as_slice()[2].name, "transitive");
 
-            let proofs = extract_impl_proofs(view, ItemIdx(impl_idx as u32));
+            let proofs = guard(extract_impl_proofs(view, ItemIdx(impl_idx as u32)), alloc);
             assert_eq!(proofs.len(), 3);
             assert_eq!(proofs.as_slice()[0].law_name, "reflexive");
             assert_eq!(
@@ -376,9 +375,6 @@ mod tests {
             assert_eq!(proofs.as_slice()[2].law_name, "transitive");
             assert_eq!(proofs.as_slice()[2].kind, ZirProofKind::Expr("a <= b && b <= c"));
 
-            laws.free();
-            proofs.free();
-            file.drop_with(alloc);
         }
     }
 
@@ -394,13 +390,11 @@ mod tests {
             }
         "#;
         with alloc = alloc {
-            let file: ZirFile = lower_file(plain_src, Edition::Edition2024, Extensions::NONE)
-                .expect("lower plain Rust file");
+            let file = guard(lower_file(plain_src, Edition::Edition2024, Extensions::NONE)
+                .expect("lower plain Rust file"), alloc);
             let view = file.view();
-            let laws = extract_trait_laws(view, ItemIdx(0));
+            let laws = guard(extract_trait_laws(view, ItemIdx(0)), alloc);
             assert!(laws.is_empty());
-            laws.free();
-            file.drop_with(alloc);
 
             // In Blaze edition, a bogus lead keyword (`bogus foo(a: i32): true;`) is NOT a law.
             let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
@@ -412,8 +406,7 @@ mod tests {
                     bogus foo = auto;
                 }
             "#;
-            let bogus_file: ZirFile =
-                lower_file(bogus_src, Edition::Edition2024, ext).expect("lower bogus file");
+            let bogus_file = guard(lower_file(bogus_src, Edition::Edition2024, ext).expect("lower bogus file"), alloc);
             let bv = bogus_file.view();
             let trait_idx = (0..bv.item_kind.len())
                 .find(|&i| bv.item_kind[i] == ItemKind::Trait as u8)
@@ -421,13 +414,10 @@ mod tests {
             let impl_idx = (0..bv.item_kind.len())
                 .find(|&i| bv.item_kind[i] == ItemKind::Impl as u8)
                 .unwrap();
-            let blaws = extract_trait_laws(bv, ItemIdx(trait_idx as u32));
-            let bproofs = extract_impl_proofs(bv, ItemIdx(impl_idx as u32));
+            let blaws = guard(extract_trait_laws(bv, ItemIdx(trait_idx as u32)), alloc);
+            let bproofs = guard(extract_impl_proofs(bv, ItemIdx(impl_idx as u32)), alloc);
             assert!(blaws.is_empty(), "non-`law` identifier must not extract as a trait law");
             assert!(bproofs.is_empty(), "non-`proof` identifier must not extract as an impl proof");
-            blaws.free();
-            bproofs.free();
-            bogus_file.drop_with(alloc);
         }
     }
 }

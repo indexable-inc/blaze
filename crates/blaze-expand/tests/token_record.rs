@@ -8,11 +8,12 @@ use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Expansion, Export, HostAsk, HostError,
     HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, OriginMaps, Place, PlaceOf, ProcCall, Produced,
     SourceIndexes, TokenKind, TokenOrigin, TokenStream, Transparency, expand, glued_in_text, lex, token_record,
-    write_token,
+    spell_token,
 };
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AString, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::String as CapString;
 use blaze_tokens::{MarkOf, Origin, Tokens};
 use parser::SyntaxKind;
 
@@ -83,8 +84,7 @@ fn expanded(def: &MacroDefinition<'static>, input: &str) -> (Expansion<'static>,
 /// The old item text of `stream` (blaze-scope resolve.rs `render_with`, `$crate` aside): each
 /// token as `write_token` writes it, invisible delimiters not at all, a space between two
 /// unless `glued_in_text`.
-fn rendered(stream: &TokenStream<'_>) -> String {
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+fn render(stream: &TokenStream<'_>, out: &mut CapString) using alloc: Alloc<'_> {
     let mut prev: Option<TokenKind> = None;
     for token in stream.tokens() {
         if matches!(token.kind, TokenKind::Open(blaze_expand::Delim::Invisible) | TokenKind::Close(blaze_expand::Delim::Invisible)) {
@@ -93,10 +93,9 @@ fn rendered(stream: &TokenStream<'_>) -> String {
         if prev.is_some_and(|prev| !glued_in_text(prev, token.kind)) {
             out.push(' ');
         }
-        write_token(stream, token, &mut out);
+        spell_token(stream, token, &mut |part| out.push_str(part));
         prev = Some(token.kind);
     }
-    out.as_str().to_owned()
 }
 
 /// The token record of `text` lexed: every token made, no source.
@@ -115,8 +114,13 @@ fn relexed(text: &str) -> Aligned {
 fn same_as_rendered(def: &MacroDefinition<'static>, input: &str) -> usize {
     let (expansion, bytes) = expanded(def, input);
     let record = Tokens::open(&bytes).expect("the record opens");
-    let text = rendered(&expansion.tokens);
-    let back_bytes = relexed(&text);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut rendered = LinearGuard::new(CapString::new(), |out: CapString| out.drop_with(alloc));
+    with alloc = alloc {
+        render(&expansion.tokens, &mut rendered);
+    }
+    let text = rendered.as_str();
+    let back_bytes = relexed(text);
     let back = Tokens::open(&back_bytes).expect("the record opens");
     assert_eq!(record.len(), back.len(), "the record and the text `{text}` have other token counts");
     let mask = !(parser::FRAGMENT | parser::JOINT);

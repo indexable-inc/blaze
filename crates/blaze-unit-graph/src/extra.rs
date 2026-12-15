@@ -7,7 +7,7 @@
 use blaze_manifest::layout::ExtraKind;
 use blaze_own::{AVec, Alloc, String, Vec};
 
-use crate::{Text, UnitKind};
+use crate::{Scratch, Text, UnitKind, scratch_capacity};
 
 /// An integration test, example or bench of a package, as the rules read it.
 #[derive(Clone, Debug)]
@@ -19,19 +19,19 @@ pub struct Extra<'a> {
     pub harness: bool,
     pub test: bool,
     /// `required-features`, as written (sorted here).
-    pub required_features: AVec<'a, Text<'a>>,
+    pub required_features: Scratch<'a, Text<'a>>,
 }
 
 impl<'a> Extra<'a> {
     /// The layout's target; `root` is its root relative to the package's directory.
-    pub fn of(target: &blaze_manifest::layout::ExtraTarget<'_>, root: Text<'a>, alloc: Alloc<'a>) -> Extra<'a> {
-        let mut required_features = Vec::with_capacity_in(target.required_features.len(), alloc);
+    pub fn of(target: &blaze_manifest::layout::ExtraTarget<'_>, root: Text<'a>) -> Extra<'a> using alloc: Alloc<'a> {
+        let mut required_features = scratch_capacity(target.required_features.len(), alloc);
         for feature in target.required_features.iter() {
             required_features.push(String::from_str_in(feature, alloc));
         }
         // Sorted at the boundary: the unit's record holds them, and the written order is not
         // what they mean.
-        required_features.sort_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
+        required_features.sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
         required_features.dedup();
         Extra {
             kind: target.kind,
@@ -45,7 +45,12 @@ impl<'a> Extra<'a> {
 
     /// The unit's kind.
     pub(crate) fn unit_kind(&self) -> UnitKind<'a> {
-        let unit = ExtraUnit { name: self.name.clone(), harness: self.harness, test: self.test, required_features: self.required_features.clone() };
+        let unit = ExtraUnit {
+            name: self.name.clone(),
+            harness: self.harness,
+            test: self.test,
+            required_features: Vec::from_slice_in(self.required_features.as_slice(), self.required_features.alloc()),
+        };
         match self.kind {
             ExtraKind::Test => UnitKind::IntegrationTest(unit),
             ExtraKind::Example => UnitKind::Example(unit),

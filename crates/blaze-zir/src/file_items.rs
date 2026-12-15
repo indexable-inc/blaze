@@ -18,7 +18,8 @@ mod walk;
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::scratch::{Guarded, guard};
 use blaze_surface::{
     Attr, AttrSpan, BuildError, Edition, FileItems, Item, ItemFlags, ItemIndex, RecordBytes,
     SyntaxError,
@@ -64,8 +65,8 @@ pub fn outline<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a
 
 /// [`outline`], each entry's text fed to its digests as `F` says: [`ByTokens`] is [`outline`];
 /// [`ByBytes`], every entry by its bytes, is the control that puts trivia back in the keys.
-pub fn outline_fed_by<'a, F: Feed>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Outline<'a> {
-    source_outline::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE, alloc)
+pub fn outline_fed_by<'a, F: Feed>(text: &str, edition: Edition) -> Outline<'a> using alloc: Alloc<'a> {
+    source_outline::<SideBySide, F>(text, edition, Bodies::Skipped, Extensions::NONE)
 }
 
 pub use walk::OutlineScratch;
@@ -86,8 +87,7 @@ impl OutlineScratch<'_> {
         &mut self,
         text: &str,
         edition: Edition,
-        alloc: Alloc<'a>,
-    ) -> Outline<'a> {
+    ) -> Outline<'a> using alloc: Alloc<'a> {
         walk::rows::outline::<SideBySide, F>(
             text,
             parser_edition(edition),
@@ -104,8 +104,7 @@ impl OutlineScratch<'_> {
         text: &str,
         tokens: &TokenColumns<'_>,
         edition: Edition,
-        alloc: Alloc<'a>,
-    ) -> Result<Outline<'a>, TokensRefused> {
+    ) -> Result<Outline<'a>, TokensRefused> using alloc: Alloc<'a> {
         walk::rows::outline_tokens::<SideBySide, ByTokens>(
             text,
             tokens,
@@ -133,7 +132,7 @@ impl OutlineScratch<'_> {
         bodies: Bodies,
         alloc: Alloc<'a>,
     ) -> Outline<'a> {
-        self.outline_with_extensions(text, edition, bodies, Extensions::NONE, alloc)
+        with alloc = alloc { self.outline_with_extensions(text, edition, bodies, Extensions::NONE) }
     }
 
     /// [`OutlineScratch::outline_with`] with blaze syntax extensions on the parser
@@ -144,8 +143,7 @@ impl OutlineScratch<'_> {
         edition: Edition,
         bodies: Bodies,
         extensions: Extensions,
-        alloc: Alloc<'a>,
-    ) -> Outline<'a> {
+    ) -> Outline<'a> using alloc: Alloc<'a> {
         walk::rows::outline::<SideBySide, ByTokens>(
             text,
             parser_edition(edition),
@@ -163,10 +161,9 @@ impl OutlineScratch<'_> {
         text: &str,
         edition: Edition,
         bodies: Bodies,
-        alloc: Alloc<'a>,
-    ) -> Outline<'a> {
+    ) -> Outline<'a> using alloc: Alloc<'a> {
         let extensions = detect_blaze_extensions(text);
-        self.outline_with_extensions(text, edition, bodies, extensions, alloc)
+        self.outline_with_extensions(text, edition, bodies, extensions)
     }
 
     /// [`OutlineScratch::outline_with`], its digests hashed by `C` ([`outline_hashed_by`]).
@@ -175,8 +172,7 @@ impl OutlineScratch<'_> {
         text: &str,
         edition: Edition,
         bodies: Bodies,
-        alloc: Alloc<'a>,
-    ) -> Outline<'a> {
+    ) -> Outline<'a> using alloc: Alloc<'a> {
         walk::rows::outline::<C, ByTokens>(
             text,
             parser_edition(edition),
@@ -210,7 +206,7 @@ pub fn outline_tokens<'a>(
         parser_edition(edition),
         &mut scratch,
     )?;
-    Ok(scratch.into_outline(alloc))
+    with alloc = alloc { Ok(scratch.into_outline()) }
 }
 
 pub use walk::rows::{DelimToken, LitToken, TokenColumns, TokensRefused};
@@ -249,7 +245,7 @@ pub fn outline_with_extensions<'a>(
     extensions: Extensions,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    source_outline::<SideBySide, ByTokens>(text, edition, bodies, extensions, alloc)
+    with alloc = alloc { source_outline::<SideBySide, ByTokens>(text, edition, bodies, extensions) }
 }
 
 /// [`outline_with_extensions`] using the blaze syntax extensions declared in `text`'s leading
@@ -280,9 +276,8 @@ pub fn outline_hashed_by<'a, C: Compress>(
     text: &str,
     edition: Edition,
     bodies: Bodies,
-    alloc: Alloc<'a>,
-) -> Outline<'a> {
-    source_outline::<C, ByTokens>(text, edition, bodies, Extensions::NONE, alloc)
+) -> Outline<'a> using alloc: Alloc<'a> {
+    source_outline::<C, ByTokens>(text, edition, bodies, Extensions::NONE)
 }
 
 fn source_outline<'a, C: Compress, F: Feed>(
@@ -290,11 +285,10 @@ fn source_outline<'a, C: Compress, F: Feed>(
     edition: Edition,
     bodies: Bodies,
     extensions: Extensions,
-    alloc: Alloc<'a>,
-) -> Outline<'a> {
+) -> Outline<'a> using alloc: Alloc<'a> {
     let mut scratch = OutlineScratch::new_in(alloc);
     walk::rows::outline::<C, F>(text, parser_edition(edition), bodies, extensions, &mut scratch);
-    scratch.into_outline(alloc)
+    scratch.into_outline()
 }
 
 pub use digest::{ByBytes, ByTokens, Feed};
@@ -308,21 +302,21 @@ pub use crate::{
 /// What [`outline`] gives: plain data in the allocator `'a` names, the working form of a file's
 /// `FileItems` record ([`Outline::to_file_items`]).
 pub struct Outline<'a> {
-    items: AVec<'a, Item>,
+    items: Guarded<'a, Vec<Item>>,
     /// Preorder topology. The parser's in-progress scratch outline has no topology yet.
     topology: Option<BpTree<'a>>,
-    attrs: AVec<'a, Attr>,
+    attrs: Guarded<'a, Vec<Attr>>,
     file_attrs: AttrSpan,
-    errors: AVec<'a, SyntaxError>,
+    errors: Guarded<'a, Vec<SyntaxError>>,
     /// The errors' messages, one after another, each copied from a `&str`.
-    messages: AVec<'a, u8>,
+    messages: Guarded<'a, Vec<u8>>,
     /// Each top-level entry and its sibling key (its parent, kind and name or head), in order:
     /// what its disambiguator counts.
-    keys: AVec<'a, (ItemIndex, ContentId)>,
+    keys: Guarded<'a, Vec<(ItemIndex, ContentId)>>,
     /// Each entry's names digest, beside `items`: what [`Outline::surface`]
     /// hashes. A column of the outline, not a field of blaze-surface's `Item`, so the record's
     /// form is unchanged; position-free, so a part's are the whole file's.
-    names: AVec<'a, ContentId>,
+    names: Guarded<'a, Vec<ContentId>>,
     /// The digest of the file's inner attributes but its doc comments, by their text
     /// (`crate::names_digest::file_names_digest`): what the name solver reads of them, hashed
     /// first by [`Outline::surface`] (names-attr-4, rule 21).
@@ -338,7 +332,7 @@ pub struct Outline<'a> {
 impl Outline<'_> {
     /// Storage kept by the outline's owned columns and topology.
     pub fn retained_bytes(&self) -> usize {
-        fn bytes<T>(column: &AVec<'_, T>) -> usize {
+        fn bytes<T>(column: &Vec<T>) -> usize {
             column.capacity().saturating_mul(core::mem::size_of::<T>())
         }
         bytes(&self.items)
@@ -353,29 +347,26 @@ impl Outline<'_> {
     /// Copy every column at its exact length into the caller's allocator. The names resolver
     /// uses this to move a file worker's result into the owning crate's frame.
     pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
-        let mut out = self.copy_rows_in(alloc);
-        out.topology = Some(match &self.topology {
-            Some(topology) => topology.copy_in(alloc),
-            None => BpTree::from_items(&out.items, alloc),
-        });
-        out
+        with alloc = alloc {
+            let mut out = self.copy_rows();
+            out.topology = Some(match &self.topology {
+                Some(topology) => topology.copy_in(),
+                None => BpTree::from_items(&out.items),
+            });
+            out
+        }
     }
 
-    fn copy_rows_in<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
-        fn exact<'b, T: Copy>(from: &[T], alloc: Alloc<'b>) -> AVec<'b, T> {
-            let mut to = AVec::with_capacity_in(from.len(), alloc);
-            to.extend_from_slice(from);
-            to
-        }
+    fn copy_rows<'b>(&self) -> Outline<'b> using alloc: Alloc<'b> {
         Outline {
-            items: exact(&self.items, alloc),
+            items: guard(Vec::from_slice(&self.items), alloc),
             topology: None,
-            attrs: exact(&self.attrs, alloc),
+            attrs: guard(Vec::from_slice(&self.attrs), alloc),
             file_attrs: self.file_attrs,
-            errors: exact(&self.errors, alloc),
-            messages: exact(&self.messages, alloc),
-            keys: exact(&self.keys, alloc),
-            names: exact(&self.names, alloc),
+            errors: guard(Vec::from_slice(&self.errors), alloc),
+            messages: guard(Vec::from_slice(&self.messages), alloc),
+            keys: guard(Vec::from_slice(&self.keys), alloc),
+            names: guard(Vec::from_slice(&self.names), alloc),
             file_names: self.file_names,
             own_flags: self.own_flags,
             flags: self.flags,
@@ -585,7 +576,6 @@ impl fmt::Debug for Outline<'_> {
 
 #[cfg(test)]
 mod extensions_tests {
-    use blaze_own::DropWith;
     use blaze_surface::ItemKind;
 
     use super::*;
@@ -604,8 +594,10 @@ mod extensions_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let exact = outline(text, Edition::E2024, alloc);
         assert!(!exact.errors().is_empty());
-        let file = crate::outline(text, parser_edition(Edition::E2024), alloc)
-            .expect("recoverable syntax");
+        let file = guard(
+            crate::outline(text, parser_edition(Edition::E2024), alloc).expect("recoverable syntax"),
+            alloc,
+        );
         let zir = file.view().outline();
         assert_eq!(zir.surface(), Some(exact.surface()));
         assert!(zir.surface_items().map(|entry| entry.item).eq(exact.items().iter().copied()));
@@ -622,24 +614,21 @@ mod extensions_tests {
             assert_eq!(zir.message(error), Some(exact.message(error)));
         }
         assert!(zir.surface_items().any(|entry| entry.name == "sibling"));
-        file.drop_with(alloc);
     }
 
     #[test]
     fn bp_tree_outline_children() {
-        use blaze_own::CollectIn;
-
         let alloc = blaze_own::testing::heap().alloc();
         let first = "mod m { struct S { x: u32 } fn f() {} } fn repeated() {}";
         let second = "enum E { A, B(u32) } fn repeated() {}";
         let left = outline(first, Edition::E2024, alloc);
         let right = outline(second, Edition::E2024, alloc);
         let parts = [(0, &left), (first.len() as u32, &right)];
-        let placed = Assembled::new(parts.into_iter(), alloc);
+        let placed = with alloc = alloc { Assembled::new(parts.into_iter()) };
         for (index, item) in placed.items().enumerate() {
             assert_eq!(placed.item(ItemIndex(index as u32)), item);
         }
-        let assembled = placed.to_outline(alloc);
+        let assembled = with alloc = alloc { placed.to_outline() };
         let copied = assembled.copy_in(alloc);
         for outline in [&left, &right, &assembled, &copied] {
             let topology = outline.topology();
@@ -648,12 +637,10 @@ mod extensions_tests {
                 let index = ItemIndex(index as u32);
                 assert_eq!(outline.parent(index), item.parent);
                 assert_eq!(outline.subtree_size(index), item.end.0 - index.0);
-                let ancestors: AVec<'_, _> =
-                    core::iter::successors(Some(index), |&id| outline.item(id).parent)
-                        .collect_in(alloc);
-                assert_eq!(outline.depth(index) as usize, ancestors.len() - 1);
+                let ancestors = core::iter::successors(Some(index), |&id| outline.item(id).parent);
+                assert_eq!(outline.depth(index) as usize, ancestors.clone().count() - 1);
                 for other in (0..topology.len()).map(ItemIndex) {
-                    let expected = ancestors.iter().copied().find(|&ancestor| {
+                    let expected = ancestors.clone().find(|&ancestor| {
                         ancestor.0 <= other.0 && other.0 < outline.item(ancestor).end.0
                     });
                     assert_eq!(outline.lca(index, other), expected);
@@ -662,21 +649,19 @@ mod extensions_tests {
             for parent in
                 core::iter::once(None).chain((0..topology.len()).map(|id| Some(ItemIndex(id))))
             {
-                let expected: AVec<'_, _> = outline
+                let expected = outline
                     .items()
                     .iter()
                     .enumerate()
                     .filter(|(_, item)| item.parent == parent)
-                    .map(|(index, _)| ItemIndex(index as u32))
-                    .collect_in(alloc);
-                let actual: AVec<'_, _> =
-                    outline.children(parent).map(|(index, _)| index).collect_in(alloc);
-                assert_eq!(actual, expected);
+                    .map(|(index, _)| ItemIndex(index as u32));
+                assert!(outline.children(parent).map(|(index, _)| index).eq(expected.clone()));
+                let mut expected = expected.peekable();
                 if let Some(parent) = parent {
-                    assert_eq!(outline.first_child(parent), expected.first().copied());
+                    assert_eq!(outline.first_child(parent), expected.peek().copied());
                 }
-                for (i, &child) in expected.iter().enumerate() {
-                    assert_eq!(outline.next_sibling(child), expected.get(i + 1).copied());
+                while let Some(child) = expected.next() {
+                    assert_eq!(outline.next_sibling(child), expected.peek().copied());
                 }
             }
         }
@@ -691,7 +676,9 @@ mod extensions_tests {
         assert_eq!(detected, Extensions::UNIQ.with(Extensions::RECORDS));
 
         let mut scratch = OutlineScratch::new_in(alloc);
-        let out = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped, alloc);
+        let out = with alloc = alloc {
+            scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped)
+        };
         assert_eq!(out.extensions(), Extensions::UNIQ.with(Extensions::RECORDS));
         assert!(
             out.errors().is_empty(),
@@ -704,24 +691,12 @@ mod extensions_tests {
 
         // Surface digest is sensitive to active syntax extensions even without inner attributes.
         let plain = "fn f(x: &u32) {}\n";
-        let s_none = scratch
-            .outline_with_extensions(
-                plain,
-                Edition::E2024,
-                Bodies::Skipped,
-                Extensions::NONE,
-                alloc,
-            )
-            .surface();
-        let s_uniq = scratch
-            .outline_with_extensions(
-                plain,
-                Edition::E2024,
-                Bodies::Skipped,
-                Extensions::UNIQ,
-                alloc,
-            )
-            .surface();
+        let s_none = with alloc = alloc {
+            scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::NONE).surface()
+        };
+        let s_uniq = with alloc = alloc {
+            scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::UNIQ).surface()
+        };
         assert_ne!(s_none, s_uniq, "extensions must participate in Outline::surface()");
     }
 
@@ -781,7 +756,9 @@ mod extensions_tests {
         let alloc = heap.alloc();
         let mut scratch = OutlineScratch::new_in(alloc);
         let src = "#![blaze::edition = \"2027\"]\nfn kernel(x: &u32) {}\n";
-        let out = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped, alloc);
+        let out = with alloc = alloc {
+            scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped)
+        };
         assert_eq!(out.extensions(), Extensions::BLAZE_2027);
         assert!(
             out.errors().is_empty(),
@@ -809,10 +786,8 @@ mod extensions_tests {
             Extensions::ENUM_LITERALS,
             Extensions::BLAZE_2027,
         ];
-        let surfaces = sets.map(|ext| {
-            scratch
-                .outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, ext, alloc)
-                .surface()
+        let surfaces = sets.map(|ext| with alloc = alloc {
+            scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, ext).surface()
         });
         for i in 0..sets.len() {
             for j in (i + 1)..sets.len() {

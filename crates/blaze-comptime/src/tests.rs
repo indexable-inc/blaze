@@ -492,6 +492,15 @@ fn exchange<P: Planted<HostPlant>>(
 }
 
 fn run(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Broken<CompBroken>> {
+    // Check teardown after both successful transfer to Done and aborted runs.
+    let counting = blaze_own::testing::Counting::new(heap());
+    let erased = blaze_own::Erased::new(&counting);
+    let log = with alloc = erased.handle() { run_protocol(case, plant, t0) };
+    counting.assert_empty();
+    log
+}
+
+fn run_protocol(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Broken<CompBroken>> using alloc: Alloc<'_> {
     let globs = [Glob::new("Cargo.toml").map_err(harness)?, Glob::new("src/**").map_err(harness)?, Glob::new("abi/*.json").map_err(harness)?];
     let root_list = [
         Root { name: "tree", kind: RootKind::Tree { tree: Digest([3; 32]) } },
@@ -531,8 +540,8 @@ fn run(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Brok
         Grants::build_script(BuildScriptOpts { key, roots, mounts, env: &env, fuel, deadline, .. })
     }
     .map_err(harness)?;
-    let mut host = Host::new_planted(HostOpts { grants, alloc: heap(), .. }, plant);
-    let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
+    let mut host = Host::new_planted(HostOpts { grants, alloc, .. }, plant);
+    let mut guest = Guest::new(GuestOpts { alloc, .. });
     let mut now = t0;
     let mut answers = StdVec::new();
     let mut live = exchange(&mut host, &mut guest, Nanos(now), &Call::Hello { protocol: crate::PROTOCOL })?.is_some();
@@ -546,7 +555,7 @@ fn run(case: &Case, plant: impl Planted<HostPlant>, t0: u64) -> Result<Log, Brok
         }
         let (step, cpu) = case.steps[at];
         now += step;
-        if live && let Some(used_ns) = cpu {
+        if let (true, Some(used_ns)) = (live, cpu) {
             host.step(Nanos(now), Event::Cpu { used_ns }).map_err(harness)?;
             live = !host.state().ended();
         }
@@ -710,9 +719,7 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             G::Args => Some(Ans::Words(if is_macro { StdVec::new() } else { b"build-script-build\0".to_vec() })),
             _ => None,
         };
-        if let Some(expected) = expected
-            && *answer != expected
-        {
+        if let Some(expected) = expected.filter(|want| answer != want) {
             let (got, expected) = (format!("{answer:?}"), format!("{expected:?}"));
             return Err(Broken::Oracle(if answer.has_content() {
                 CompBroken::Leaked { call, got, expected }
@@ -732,17 +739,19 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             (G::Spawn, Ans::Spawned(..)) => tape.reach(Reached::Spawned),
             _ => {}
         }
-        if let G::Look(path, _) | G::TrackPath(path) = g
-            && let Res::At(root @ (0 | 1), rel) = model_resolve(path, is_macro)
-            && admitted(root, &rel)
-        {
-            let fs = seen_fs(root, &rel);
-            // A directory stat'ed or opened is seen to exist; only a listing lists it.
-            let seen = match (g, &fs) {
-                (G::Look(_, Want::Stat | Want::Read), Fs::Dir(_)) => Seen::Dir,
-                _ => seen_of(&fs),
-            };
-            expected_reads.push((root, rel, seen));
+        if let G::Look(path, _) | G::TrackPath(path) = g {
+            if let Res::At(root @ (0 | 1), rel) = model_resolve(path, is_macro) {
+                if admitted(root, &rel) {
+                    let fs = seen_fs(root, &rel);
+                    // A directory stat'ed or opened is seen to exist; only a listing lists it.
+                    let seen = if matches!((g, &fs), (G::Look(_, Want::Stat | Want::Read), Fs::Dir(_))) {
+                        Seen::Dir
+                    } else {
+                        seen_of(&fs)
+                    };
+                    expected_reads.push((root, rel, seen));
+                }
+            }
         }
         if let Some(finding) = expect_finding(g, is_macro) {
             expected_findings.push(finding);

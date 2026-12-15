@@ -90,9 +90,9 @@ impl Machine<'_, '_, '_, '_> {
         if usize::try_from(body_end).ok()? > self.text.len() {
             let first = self.buffers.0.words.partition_point(|w| w.text.start < body_start);
             let last = self.buffers.0.words.partition_point(|w| w.text.start < body_end).saturating_sub(1);
-            if let (Some(a), Some(b)) = (self.buffers.0.words.get(first), self.buffers.0.words.get(last))
-                && a.expansion == b.expansion
-                && a.token < b.end
+            if let Some((a, b)) = self.buffers.0.words.get(first)
+                .zip(self.buffers.0.words.get(last))
+                .filter(|(a, b)| a.expansion == b.expansion && a.token < b.end)
             {
                 return Some(match l.macro2 {
                     true => LocalForm::Macro2Expanded { expansion: a.expansion, start: a.token, end: b.end },

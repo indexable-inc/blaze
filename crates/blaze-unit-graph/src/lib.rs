@@ -136,7 +136,8 @@ mod tests;
 use core::fmt;
 
 use blaze_manifest::lock::LockId;
-use blaze_own::{AVec, Alloc, String};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, String};
 use edition::PackageEdition;
 
 /// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
@@ -153,6 +154,128 @@ pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
+
+/// A guarded column of ordinary Drop values, including other guarded columns.
+/// The grant travels with the column across returns and partial passes. A stored
+/// fn(T) cleanup would make borrowed graph data invariant in its lifetime.
+pub struct Scratch<'a, T> {
+    values: Option<CapVec<T>>,
+    alloc: Alloc<'a>,
+}
+
+impl<T> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        blaze_own::take_option(&mut self.values).drop_with(self.alloc);
+    }
+}
+
+fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
+    Scratch { values: Some(CapVec::new()), alloc }
+}
+
+fn scratch_capacity<'a, T>(capacity: usize, alloc: Alloc<'a>) -> Scratch<'a, T> {
+    with alloc = alloc {
+        Scratch { values: Some(CapVec::with_capacity(capacity)), alloc }
+    }
+}
+
+impl<'a, T> Scratch<'a, T> {
+    /// Collect a column using the grant that will release it.
+    pub fn from_iter(values: impl IntoIterator<Item = T>) -> Self using alloc: Alloc<'a> {
+        let mut column = scratch(alloc);
+        column.extend_from_iter(values);
+        column
+    }
+
+    fn alloc(&self) -> Alloc<'a> {
+        self.alloc
+    }
+
+    fn values_mut(&mut self) -> &mut CapVec<T> {
+        self.values.as_mut().expect("a live graph column")
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.values.as_ref().expect("a live graph column").as_slice()
+    }
+
+    fn push(&mut self, value: T) {
+        with alloc = self.alloc { self.values_mut().push(value); }
+    }
+
+    fn remove_swap(&mut self, index: usize) -> T {
+        self.values_mut().remove_swap(index)
+    }
+
+    fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+    {
+        with alloc = self.alloc { self.values_mut().resize(len, value); }
+    }
+
+    fn extend_from_iter(&mut self, values: impl IntoIterator<Item = T>) {
+        with alloc = self.alloc { self.values_mut().extend_from_iter(values); }
+    }
+
+    fn extend_from_slice(&mut self, values: &[T])
+    where
+        T: Clone,
+    {
+        with alloc = self.alloc { self.values_mut().extend_from_slice(values); }
+    }
+
+    fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        let mut kept = 0;
+        for i in 0..self.len() {
+            if kept == 0 || self[i] != self[kept - 1] {
+                self.swap(kept, i);
+                kept += 1;
+            }
+        }
+        self.values_mut().truncate(kept);
+    }
+}
+
+impl<T> core::ops::Deref for Scratch<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> core::ops::DerefMut for Scratch<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.values_mut().as_mut_slice()
+    }
+}
+
+impl<T: Clone> Clone for Scratch<'_, T> {
+    fn clone(&self) -> Self {
+        let alloc = self.alloc();
+        let mut copy = scratch_capacity(self.len(), alloc);
+        copy.extend_from_slice(self.as_slice());
+        copy
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Scratch<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Scratch<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for Scratch<'_, T> {}
 
 /// Retain the low 32 bits when putting an index or count in a u32 field.
 fn low_u32(value: usize) -> u32 {
@@ -185,12 +308,12 @@ pub enum Pass<'a> {
 /// is not compiled (states.md, 35).
 #[derive(Debug)]
 pub struct PartialGraph<'a> {
-    missing: AVec<'a, LockId>,
+    missing: Scratch<'a, LockId>,
 }
 
 impl<'a> PartialGraph<'a> {
     /// `missing` sorted and deduplicated; `None` when it is empty (the graph is whole).
-    pub(crate) fn of(mut missing: AVec<'a, LockId>) -> Option<PartialGraph<'a>> {
+    pub(crate) fn of(mut missing: Scratch<'a, LockId>) -> Option<PartialGraph<'a>> {
         missing.sort_unstable();
         missing.dedup();
         (!missing.is_empty()).then_some(PartialGraph { missing })
@@ -309,7 +432,7 @@ pub struct LeftOut<'a> {
     pub name: Text<'a>,
     /// The entries of its `required-features` that are off, sorted, each once, never empty:
     /// a feature of the package (`bench`) or `dep/feature` as written.
-    pub off: AVec<'a, Text<'a>>,
+    pub off: Scratch<'a, Text<'a>>,
 }
 
 impl fmt::Display for LeftOut<'_> {

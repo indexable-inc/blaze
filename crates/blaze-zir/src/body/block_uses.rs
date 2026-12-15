@@ -21,12 +21,13 @@
 //! Every question is a row of the record's read list (`value_reads`, flagged [`BY_USES`]):
 //! [`reads_hold`] asks each again.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use parser::SyntaxKind::USE;
 
 use crate::body::form::{BadRow, NameIdx, Node, RowIdx, ScopeId};
 use crate::body::view::{TextAt, ZirBodyView};
 use crate::body::{ValueName, ValueNames};
+use crate::scratch::{Guarded, vector};
 
 /// A read-list row's flag: the name was asked through the `use`s of the blocks around the
 /// pattern; `b` is the pattern's block. A row with no flag is the module's answer.
@@ -71,10 +72,10 @@ pub enum Asked {
 /// The `use` items of the blocks around `scope`, innermost first, and the names of the other
 /// items those blocks declare.
 pub struct InScope<'a, 'b> {
-    pub uses: AVec<'a, BlockUse<'b>>,
+    pub uses: Guarded<'a, Vec<BlockUse<'b>>>,
     /// The names of the blocks' own items (any namespace): a `use` path that starts with one
     /// names an item of a block, which the world reads at the block's module or refuses.
-    pub locals: AVec<'a, &'b str>,
+    pub locals: Guarded<'a, Vec<&'b str>>,
 }
 
 /// The `use`s and item names of the blocks around `scope`. With `own_item`, only those inside
@@ -84,9 +85,8 @@ pub fn in_scope<'a, 'b>(
     scope: ScopeId,
     name: u64,
     own_item: bool,
-    alloc: Alloc<'a>,
-) -> Result<InScope<'a, 'b>, TextAt> {
-    let mut found = InScope { uses: Vec::new_in(alloc.clone()), locals: Vec::new_in(alloc) };
+) -> Result<InScope<'a, 'b>, TextAt> using alloc: Alloc<'a> {
+    let mut found = InScope { uses: vector(alloc), locals: vector(alloc) };
     let mut at = Some(scope);
     let mut depth = 0u32;
     // A chain is at most as long as the scopes column: a cycle is a malformed record.
@@ -124,15 +124,14 @@ pub fn in_scope<'a, 'b>(
 /// Asks `names` what `name`, an identifier pattern written in `scope`, is through the `use`s
 /// around it. `own_item`: an item of one of the blocks answers for the name in the value
 /// namespace (the lowering's own `local_value`).
-pub fn ask<'a>(
+pub fn ask(
     v: &ZirBodyView<'_>,
     scope: ScopeId,
     name: NameIdx,
     own_item: bool,
     names: &mut dyn ValueNames,
-    alloc: Alloc<'a>,
-) -> Result<Asked, TextAt> {
-    let found = in_scope(v, scope, v.name(name)?, own_item, alloc)?;
+) -> Result<Asked, TextAt> using alloc: Alloc<'_> {
+    let found = in_scope(v, scope, v.name(name)?, own_item)?;
     if found.uses.is_empty() {
         return Ok(Asked::NoUses);
     }
@@ -162,11 +161,10 @@ pub fn read_row(name: NameIdx, scope: ScopeId, own_item: bool, asked: Asked) -> 
 /// Whether every answer of `view`'s read list still holds: the module's
 /// ([`ValueNames::value_name`]) and those through the blocks' `use`s. When one does not (a glob
 /// import's enum gained a variant of a name the body binds), the body is lowered again.
-pub fn reads_hold<'a>(
+pub fn reads_hold(
     view: &ZirBodyView<'_>,
     names: &mut dyn ValueNames,
-    alloc: Alloc<'a>,
-) -> Result<bool, TextAt> {
+) -> Result<bool, TextAt> using alloc: Alloc<'_> {
     for row in view.value_reads.iter() {
         let Some(answer) = ValueName::of_code(row.tag) else {
             return Err(TextAt::Row(BadRow { column: "value_reads", tag: row.tag }));
@@ -179,8 +177,7 @@ pub fn reads_hold<'a>(
             continue;
         }
         let was = if row.flags & UNBOUND != 0 { Asked::Unbound } else { Asked::Bound(answer) };
-        if ask(view, ScopeId(row.b), name, row.flags & OWN_ITEM != 0, names, alloc.clone())? != was
-        {
+        if ask(view, ScopeId(row.b), name, row.flags & OWN_ITEM != 0, names)? != was {
             return Ok(false);
         }
     }

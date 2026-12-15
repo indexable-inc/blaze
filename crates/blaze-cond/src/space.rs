@@ -14,10 +14,13 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::marker::PhantomData;
 
 use blaze_int::{Int, idx};
-use blaze_own::{Arena, FrameVec, planted::Planted};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Arena, DropWith, LinearGuard, planted::Planted, replace_linear};
 
+use crate::append;
 use crate::bdd::{Cond, PlantedBdd, Var};
 use crate::error::{CondError, SpaceError};
 use crate::plant::CondPlant;
@@ -121,7 +124,7 @@ impl<'s> NameParts<'s> {
 }
 
 /// A range of a table as two `u32`s: `Copy`, so a finished table of them is a slice in the
-/// arena (`core::ops::Range` is not `Copy`, and `FrameVec::into_slice` takes only `Copy` rows).
+/// arena (`core::ops::Range` is not `Copy`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Span {
     start: u32,
@@ -138,29 +141,43 @@ struct Entry {
 /// [`build`](SpaceBuilder::build). It stores no allocator: every declaration that may grow a
 /// table takes the arena first, the one the space will live in.
 pub struct SpaceBuilder<'a> {
-    pool: FrameVec<'a, u8>,
-    entries: FrameVec<'a, Entry>,
+    arena: PhantomData<Arena<'a>>,
+    pool: CompactVec<u8>,
+    entries: CompactVec<Entry>,
     /// Each target: its name and its atoms' entries (a range of `target_atoms`).
-    targets: FrameVec<'a, (Span, Span)>,
-    target_atoms: FrameVec<'a, u32>,
-    implications: FrameVec<'a, (u32, u32)>,
+    targets: CompactVec<(Span, Span)>,
+    target_atoms: CompactVec<u32>,
+    implications: CompactVec<(u32, u32)>,
+}
+
+// The builder may be abandoned after any declaration. Its Copy rows belong to
+// the supplying arenas, which reclaim all blocks together on reset.
+impl Drop for SpaceBuilder<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.pool, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.entries, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.targets, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.target_atoms, CompactVec::new()).drop_in_bump();
+        replace_linear(&mut self.implications, CompactVec::new()).drop_in_bump();
+    }
 }
 
 impl<'a> SpaceBuilder<'a> {
     pub const fn new() -> SpaceBuilder<'a> {
         SpaceBuilder {
-            pool: FrameVec::new(),
-            entries: FrameVec::new(),
-            targets: FrameVec::new(),
-            target_atoms: FrameVec::new(),
-            implications: FrameVec::new(),
+            arena: PhantomData,
+            pool: CompactVec::new(),
+            entries: CompactVec::new(),
+            targets: CompactVec::new(),
+            target_atoms: CompactVec::new(),
+            implications: CompactVec::new(),
         }
     }
 
-    fn text(&mut self, arena: Arena<'a>, parts: &[&[u8]]) -> Result<Span, SpaceError> {
+    fn text(&mut self, parts: &[&[u8]]) -> Result<Span, SpaceError> using alloc: Alloc<'_> {
         let start = self.pool.len();
         for p in parts {
-            self.pool.try_extend_from_slice(&arena, p)?;
+            append(&mut self.pool, p)?;
         }
         let end = self.pool.len();
         let start32 = u32::try_from(start).map_err(|_| SpaceError::NameTooLong { len: end - start })?;
@@ -168,127 +185,130 @@ impl<'a> SpaceBuilder<'a> {
         Ok(Span { start: start32, end: end32 })
     }
 
-    fn entry(&mut self, arena: Arena<'a>, parts: NameParts<'_>, kind: VarKind) -> Result<u32, SpaceError> {
-        let name = self.text(arena, &parts.parts)?;
+    fn entry(&mut self, parts: NameParts<'_>, kind: VarKind) -> Result<u32, SpaceError> using alloc: Alloc<'_> {
+        let name = self.text(&parts.parts)?;
         let at = self.entries.len();
-        self.entries.try_push(&arena, Entry { name, kind }).map_err(|r| SpaceError::Alloc(r.why))?;
+        append(&mut self.entries, &[Entry { name, kind }])?;
         u32::try_from(at).map_err(|_| SpaceError::TooManyVars { vars: at })
     }
 
     /// A target and the atoms it sets (every other target atom is unset under it).
     pub fn target(&mut self, arena: Arena<'a>, name: &str, atoms: &[Atom<'_>]) -> Result<(), SpaceError> {
-        let name = self.text(arena, &[name.as_bytes()])?;
-        let start = self.target_atoms.len();
-        for &atom in atoms {
-            let e = self.entry(arena, NameParts::atom(atom), VarKind::TargetAtom)?;
-            self.target_atoms.try_push(&arena, e).map_err(|r| SpaceError::Alloc(r.why))?;
+        with alloc = arena.alloc() {
+            let name = self.text(&[name.as_bytes()])?;
+            let start = self.target_atoms.len();
+            for &atom in atoms {
+                let e = self.entry(NameParts::atom(atom), VarKind::TargetAtom)?;
+                append(&mut self.target_atoms, &[e])?;
+            }
+            let end = self.target_atoms.len();
+            let range = Span { start: start.narrow_or_stop::<u32>(), end: end.narrow_or_stop::<u32>() };
+            append(&mut self.targets, &[(name, range)])?;
         }
-        let end = self.target_atoms.len();
-        let range = Span { start: start.narrow_or_stop::<u32>(), end: end.narrow_or_stop::<u32>() };
-        self.targets.try_push(&arena, (name, range)).map_err(|r| SpaceError::Alloc(r.why))?;
         Ok(())
     }
 
     /// A package's feature.
     pub fn feature(&mut self, arena: Arena<'a>, package: &str, feature: &str) -> Result<(), SpaceError> {
-        self.entry(arena, NameParts::feature(package, feature), VarKind::Feature).map(|_| ())
+        with alloc = arena.alloc() { self.entry(NameParts::feature(package, feature), VarKind::Feature).map(|_| ()) }
     }
 
     /// `a` implies `b` (`[features] a = ["b"]`, or `a = ["dep/b"]` across packages); both are
     /// declared as features.
     pub fn implies(&mut self, arena: Arena<'a>, a: (&str, &str), b: (&str, &str)) -> Result<(), SpaceError> {
-        let ea = self.entry(arena, NameParts::feature(a.0, a.1), VarKind::Feature)?;
-        let eb = self.entry(arena, NameParts::feature(b.0, b.1), VarKind::Feature)?;
-        self.implications.try_push(&arena, (ea, eb)).map_err(|r| SpaceError::Alloc(r.why))
+        with alloc = arena.alloc() {
+            let ea = self.entry(NameParts::feature(a.0, a.1), VarKind::Feature)?;
+            let eb = self.entry(NameParts::feature(b.0, b.1), VarKind::Feature)?;
+            append(&mut self.implications, &[(ea, eb)]).map_err(SpaceError::Alloc)
+        }
     }
 
     /// A switch of the build: `test`, `debug_assertions`, a `--cfg name` or `--cfg name="v"`.
     pub fn switch(&mut self, arena: Arena<'a>, atom: Atom<'_>) -> Result<(), SpaceError> {
-        self.entry(arena, NameParts::atom(atom), VarKind::Switch).map(|_| ())
+        with alloc = arena.alloc() { self.entry(NameParts::atom(atom), VarKind::Switch).map(|_| ()) }
     }
 
     /// The space: the variables sorted by name, one per distinct name, each keyed. Its tables
     /// are finished slices in `arena`; the builder's own scratch stays there unread.
     pub fn build(self, arena: Arena<'a>) -> Result<Space<'a>, SpaceError> {
-        let SpaceBuilder { pool, entries, targets, target_atoms, implications } = self;
-        // Entries sorted by name; a variable per distinct name.
-        let mut sorted: FrameVec<'a, u32> = FrameVec::try_with_capacity_in(&arena, entries.len())?;
-        for i in 0..entries.len() {
-            sorted.try_push(&arena, i.narrow_or_stop::<u32>()).map_err(|r| SpaceError::Alloc(r.why))?;
-        }
+        let pool = self.pool.as_slice();
+        let entries = self.entries.as_slice();
+        // Compact the sorted indices in place to one representative per distinct name.
+        let sorted = arena.try_put_iter((0..entries.len()).map(|i| i.narrow_or_stop::<u32>()))?;
         let name = |e: &Entry| &pool[idx(e.name.start)..idx(e.name.end)];
-        sorted.as_mut_slice().sort_unstable_by(|a, b| {
+        sorted.sort_unstable_by(|a, b| {
             name(&entries[idx(*a)]).cmp(name(&entries[idx(*b)])).then(a.cmp(b))
         });
-        let mut vars: FrameVec<'a, VarInfo> = FrameVec::new();
-        let mut var_of: FrameVec<'a, u16> = FrameVec::try_from_elem_in(&arena, 0, entries.len())?;
-        for &e in sorted.iter() {
-            let entry = &entries[idx(e)];
-            let same = vars.last().is_some_and(|last: &VarInfo| {
-                &pool[idx(last.name.start)..idx(last.name.end)] == name(entry)
-            });
-            if same {
-                let at = vars.len() - 1;
-                if vars[at].kind != entry.kind {
-                    return Err(SpaceError::KindConflict { at });
+        let var_of = arena.try_put_iter(core::iter::repeat_n(0u16, entries.len()))?;
+        let mut count = 0usize;
+        for i in 0..sorted.len() {
+            let e = idx(sorted[i]);
+            let entry = &entries[e];
+            if count > 0 && name(&entries[idx(sorted[count - 1])]) == name(entry) {
+                if entries[idx(sorted[count - 1])].kind != entry.kind {
+                    return Err(SpaceError::KindConflict { at: count - 1 });
                 }
             } else {
-                if vars.len() >= usize::from(crate::MOST_VARS) {
-                    return Err(SpaceError::TooManyVars { vars: vars.len() + 1 });
+                if count >= usize::from(crate::MOST_VARS) {
+                    return Err(SpaceError::TooManyVars { vars: count + 1 });
                 }
-                let key = VarKey::of(name(entry));
-                vars.try_push(&arena, VarInfo { name: entry.name, kind: entry.kind, key })
-                    .map_err(|r| SpaceError::Alloc(r.why))?;
+                sorted[count] = sorted[i];
+                count += 1;
             }
-            var_of[idx(e)] = (vars.len() - 1).narrow_or_stop::<u16>();
+            var_of[e] = (count - 1).narrow_or_stop::<u16>();
         }
+        let vars = arena.try_put_iter(sorted[..count].iter().map(|&e| {
+            let entry = &entries[idx(e)];
+            VarInfo { name: entry.name, kind: entry.kind, key: VarKey::of(name(entry)) }
+        }))?;
         // Keys, for import; two names with one key are refused (rule 21).
-        let mut by_key: FrameVec<'a, (VarKey, u16)> = FrameVec::try_with_capacity_in(&arena, vars.len())?;
-        for (i, v) in vars.iter().enumerate() {
-            by_key.try_push(&arena, (v.key, i.narrow_or_stop::<u16>())).map_err(|r| SpaceError::Alloc(r.why))?;
-        }
-        by_key.as_mut_slice().sort_unstable();
+        let by_key = arena.try_put_iter(vars.iter().enumerate().map(|(i, v)| (v.key, i.narrow_or_stop::<u16>())))?;
+        by_key.sort_unstable();
         for pair in by_key.windows(2) {
             if pair[0].0 == pair[1].0 {
                 return Err(SpaceError::KeyCollision { a: usize::from(pair[0].1), b: usize::from(pair[1].1) });
             }
         }
-        // Targets: each one's atoms as sorted, distinct variables; names distinct.
-        let mut cubes: FrameVec<'a, u16> = FrameVec::new();
-        let mut target_list: FrameVec<'a, (Span, Span)> = FrameVec::try_with_capacity_in(&arena, targets.len())?;
-        for (t, &(tname, atoms)) in targets.iter().enumerate() {
-            let start = cubes.len();
-            for &e in &target_atoms[idx(atoms.start)..idx(atoms.end)] {
-                cubes.try_push(&arena, var_of[idx(e)]).map_err(|r| SpaceError::Alloc(r.why))?;
-            }
-            cubes.as_mut_slice()[start..].sort_unstable();
-            let mut keep = start;
-            for i in start..cubes.len() {
+        // Sort indices to find the earliest repeated target without reordering declarations.
+        let targets = arena.try_put_slice(self.targets.as_slice())?;
+        let order = arena.try_put_iter(0..targets.len())?;
+        let target_name = |i: usize| {
+            let span = targets[i].0;
+            &pool[idx(span.start)..idx(span.end)]
+        };
+        order.sort_unstable_by(|&a, &b| target_name(a).cmp(target_name(b)).then(a.cmp(&b)));
+        if let Some(at) = order.windows(2)
+            .filter(|p| target_name(p[0]) == target_name(p[1]))
+            .map(|p| p[1])
+            .min()
+        {
+            return Err(SpaceError::DuplicateTarget { at });
+        }
+        // Compact sorted, distinct atoms toward the front. Each output range ends
+        // no later than its input, so subsequent targets still see their original rows.
+        let cubes = arena.try_put_iter(self.target_atoms.iter().map(|&e| var_of[idx(e)]))?;
+        let mut keep = 0usize;
+        for (_, atoms) in targets.iter_mut() {
+            let start = keep;
+            let range = idx(atoms.start)..idx(atoms.end);
+            cubes[range.clone()].sort_unstable();
+            for i in range {
                 if keep == start || cubes[keep - 1] != cubes[i] {
                     cubes[keep] = cubes[i];
                     keep += 1;
                 }
             }
-            cubes.truncate(keep);
-            let this = &pool[idx(tname.start)..idx(tname.end)];
-            if target_list.iter().any(|(n, _)| &pool[idx(n.start)..idx(n.end)] == this) {
-                return Err(SpaceError::DuplicateTarget { at: t });
-            }
-            let cubes_span = Span { start: start.narrow_or_stop::<u32>(), end: cubes.len().narrow_or_stop::<u32>() };
-            target_list.try_push(&arena, (tname, cubes_span)).map_err(|r| SpaceError::Alloc(r.why))?;
+            *atoms = Span { start: start.narrow_or_stop::<u32>(), end: keep.narrow_or_stop::<u32>() };
         }
-        let mut imps: FrameVec<'a, (u16, u16)> = FrameVec::try_with_capacity_in(&arena, implications.len())?;
-        for &(a, b) in implications.iter() {
-            imps.try_push(&arena, (var_of[idx(a)], var_of[idx(b)])).map_err(|r| SpaceError::Alloc(r.why))?;
-        }
-        imps.as_mut_slice().sort_unstable();
+        let implications = arena.try_put_iter(self.implications.iter().map(|&(a, b)| (var_of[idx(a)], var_of[idx(b)])))?;
+        implications.sort_unstable();
         Ok(Space {
-            pool: pool.into_slice(),
-            vars: vars.into_slice(),
-            by_key: by_key.into_slice(),
-            targets: target_list.into_slice(),
-            cubes: cubes.into_slice(),
-            implications: imps.into_slice(),
+            pool: arena.try_put_slice(pool)?,
+            vars,
+            by_key,
+            targets,
+            cubes: &cubes[..keep],
+            implications,
         })
     }
 }
@@ -374,10 +394,13 @@ impl Space<'_> {
     /// over the target atoms), every implication between features. `TRUE` with no targets and
     /// no implications.
     pub fn valid_in<'b>(&self, arena: Arena<'b>, bdd: &mut PlantedBdd<'b, impl Planted<CondPlant>>) -> Result<Cond, CondError> {
-        let mut atoms: FrameVec<'b, u16> = FrameVec::new();
-        for (i, v) in self.vars.iter().enumerate() {
-            if v.kind == VarKind::TargetAtom {
-                atoms.try_push(&arena, i.narrow_or_stop::<u16>()).map_err(|r| CondError::Alloc(r.why))?;
+        let alloc = arena.alloc();
+        let mut atoms = LinearGuard::new(CompactVec::<u16>::new(), move |v: CompactVec<u16>| v.drop_with(alloc));
+        with alloc = alloc {
+            for (i, v) in self.vars.iter().enumerate() {
+                if v.kind == VarKind::TargetAtom {
+                    atoms.try_push(i.narrow_or_stop::<u16>()).map_err(|r| CondError::Alloc(r.why))?;
+                }
             }
         }
         let mut targets = if self.targets.is_empty() { Cond::TRUE } else { Cond::FALSE };

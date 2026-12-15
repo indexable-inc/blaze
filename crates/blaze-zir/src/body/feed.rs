@@ -5,11 +5,12 @@
 //! expansion's parse fed next, its words' ranges those [`Machine::append_expansion`] gave.
 
 use blaze_expand::origin_column::OriginsRef;
-use blaze_own::{AVec, Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, Output, Reparser, Step, SyntaxKind, Tokens};
 
 use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
+use crate::scratch::{Guarded, guard, vector};
 use crate::{MacroPlace, RangeU32, ZirFile, ZirInst, ZirTag, ZirView, inst_flags};
 use super::expand::{BodyCall, BodyOut, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, LocalMacro};
 use super::form::Why;
@@ -60,7 +61,7 @@ pub(crate) fn feed(m: &mut Machine<'_, '_, '_, '_>, lexed: &LexedStr<'_>, output
 }
 
 /// The lexer's tokens of `lexed` from its first, their ranges shifted by `base`.
-fn lexed_toks<'l, 't>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 'static> {
+fn lexed_toks<'l, 't, 's>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 's> {
     assert!(u32::try_from(lexed.as_str().len()).is_ok(), "an item of over 4 GiB: ranges are u32 pairs");
     Toks::Lexed(Cursor { lexed, pos: 0, offset: 0, base })
 }
@@ -80,7 +81,7 @@ pub(crate) fn feed_words<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, r
 /// text's length. A step takes its range from the column in one step, never walking the trivia
 /// between its tokens; what it takes is [`Cursor::take`]'s on the same text (a take of no token
 /// is where the next token starts, or the text's end past the last).
-pub(crate) fn feed_input<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: AVec<'s, Range>, end: u32) {
+pub(crate) fn feed_input<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: Guarded<'s, Vec<Range>>, end: u32) {
     run(m, output, Toks::Input { ranges, pos: 0, end }, None);
 }
 
@@ -105,9 +106,9 @@ enum Toks<'l, 't, 'a> {
     /// The base parse borrows its caller's words for the duration of the feed.
     Supplied { ranges: &'l [Range], pos: usize },
     /// A nested expansion owns its ranges until its level closes.
-    Words { ranges: AVec<'a, Range>, pos: usize },
+    Words { ranges: Guarded<'a, Vec<Range>>, pos: usize },
     /// A text's input words' ranges ([`feed_input`]), the next word, and the text's length.
-    Input { ranges: AVec<'a, Range>, pos: usize, end: u32 },
+    Input { ranges: Guarded<'a, Vec<Range>>, pos: usize, end: u32 },
     Zir(ZirTokens<'t>),
 }
 
@@ -168,10 +169,7 @@ fn run_events<'s>(
 ) {
     let scratch = m.scratch_allocator();
     let alloc = m.allocator();
-    let mut levels = LinearGuard::new(
-        Vec::new(),
-        move |v: Vec<Level<'_, '_, '_>>| with alloc = scratch { v.free() },
-    );
+    let mut levels = vector::<Level<'_, '_, 's>>(scratch);
     // The calls this body has run, every nesting counted: past the budget, a call is refused.
     let mut spent = 0u32;
     loop {
@@ -202,7 +200,7 @@ fn run_events<'s>(
         let mut out = BodyOut::new_in(alloc);
         // The body's cfg set answers the call's `cfg!`; it is back before the next step.
         let cfg = m.lend_cfg();
-        let mut locals = LinearGuard::new(Vec::new(), move |v: Vec<LocalMacro<'_>>| with alloc = alloc { v.free() });
+        let mut locals = vector::<LocalMacro<'_>>(alloc);
         with alloc = alloc { locals.extend_from_iter(m.local_macros()) };
         let call = BodyCall {
             path: request.path_range.of(m.text()),
@@ -224,11 +222,12 @@ fn run_events<'s>(
             Expansion::Expanded => {
                 let mut ranges = m.append_expansion(&request, &out);
                 if request.fragment == blaze_expand::Fragment::Expr && out.non_local {
-                    strip_trailing_expr_semis(&mut out.words.parser.words, &mut ranges);
+                    strip_trailing_expr_semis(&mut out.words.parser, &mut ranges);
                 }
                 let tokens = parser::Tokens::new(&out.words.parser.words, true);
                 let output = request.fragment.entry().parse(tokens);
                 with alloc = scratch {
+                    levels.reserve(1);
                     levels.push(Level { output, at: 0, toks: Toks::Words { ranges, pos: 0 } });
                 }
             }
@@ -278,7 +277,8 @@ fn skip_outer_attrs(words: &[u32]) -> Option<usize> {
 /// - nothing follows leading outer attributes (e.g. `#[allow(unused)] ;`), or
 /// - the first token after leading outer attributes is `let` (`let x = 1;` must stay a syntax
 ///   error rather than parsing as `LET_EXPR`).
-fn strip_trailing_expr_semis(words: &mut AVec<'_, u32>, ranges: &mut AVec<'_, Range>) {
+fn strip_trailing_expr_semis(parser: &mut blaze_expand::ParserWords<'_>, ranges: &mut Vec<Range>) {
+    let words = &mut parser.words;
     let Some(real) = words.len().checked_sub(parser::Tokens::PAD) else {
         return;
     };
@@ -395,7 +395,7 @@ struct ZirFeed<'z, 's> {
     at: usize,
     end: usize,
     mode: Mode,
-    closes: AVec<'s, Close>,
+    closes: Guarded<'s, Vec<Close>>,
     replay: Option<Replay<'z>>,
 }
 
@@ -438,8 +438,10 @@ impl<'z> ZirFeed<'z, '_> {
                     apply(m, step, tokens);
                     return true;
                 }
-                if let Toks::Zir(tokens) = tokens && tokens.at != tokens.ranges.len() {
-                    m.parse_error();
+                if let Toks::Zir(tokens) = tokens {
+                    if tokens.at != tokens.ranges.len() {
+                        m.parse_error();
+                    }
                 }
                 self.replay = None;
             }
@@ -464,7 +466,8 @@ impl<'z> ZirFeed<'z, '_> {
             let call = self.zir.macro_call(ZirInst(inst as u32)).expect("checked macro payload");
             let kind = match call.place {
                 MacroPlace::Attribute | MacroPlace::Derive => SyntaxKind::ATTR,
-                _ => SyntaxKind::MACRO_CALL,
+                MacroPlace::Item | MacroPlace::Statement | MacroPlace::Expression
+                | MacroPlace::Pattern | MacroPlace::Type => SyntaxKind::MACRO_CALL,
             };
             let events = self.zir.macro_events(inst).expect("checked macro parser events").iter();
             m.enter(kind);
@@ -495,9 +498,13 @@ impl<'z> ZirFeed<'z, '_> {
                 if self.mode == Mode::Signature || self.zir.inst_item[inst] != self.item {
                     m.lazy(kind, tokens.take(span.len()));
                 } else {
-                    let mut words = AVec::with_capacity_in(span.len() as usize + Tokens::PAD, m.scratch_allocator());
-                    words.extend_from_slice(&self.zir.raw_tokens[span.as_range()]);
-                    words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+                    let scratch = m.scratch_allocator();
+                    let words = with alloc = scratch {
+                        let mut words = guard(Vec::<u32>::with_capacity(span.len() as usize + Tokens::PAD), scratch);
+                        words.extend_from_slice(&self.zir.raw_tokens[span.as_range()]);
+                        words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+                        words
+                    };
                     let input = Tokens::new(&words, true)
                         .with_extensions(self.zir.extensions);
                     let output = Reparser::for_node(kind, None, None).expect("a deferred block has a parser").parse(input);
@@ -508,7 +515,9 @@ impl<'z> ZirFeed<'z, '_> {
                 // The machine consumes these as one skipped node holding the raw span.
                 m.lazy(kind, self.tokens(span).take(span.len()));
             } else {
-                self.closes.push(Close { at: end, token_end: span.end, kind });
+                with alloc = self.closes.alloc() {
+                    self.closes.push(Close { at: end, token_end: span.end, kind });
+                }
                 m.enter(kind);
             }
         }
@@ -519,7 +528,7 @@ impl<'z> ZirFeed<'z, '_> {
 /// Verify the selected item's pre-order stream before exposing it to the machine.
 /// The record checks rows independently. This stack also checks their nesting,
 /// token ownership and implicit float exits, with scratch only for this item.
-fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut AVec<'_, Close>) -> bool {
+fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<Close>) -> bool using alloc: Alloc<'_> {
     let mut at = start;
     let mut token = zir.inst_tokens[start].start;
     let last = zir.inst_tokens[start].end;
@@ -578,8 +587,10 @@ fn feed_zir_item(
         (zir.data[start] >> 32) as usize
     };
     let end = start + size;
-    let mut ends = AVec::new_in(m.scratch_allocator());
-    if !valid_item_events(zir, start, end, &mut ends) {
+    let scratch = m.scratch_allocator();
+    let mut ends = vector::<Close>(scratch);
+    let valid = with alloc = scratch { valid_item_events(zir, start, end, &mut ends) };
+    if !valid {
         m.parse_error();
         return;
     }

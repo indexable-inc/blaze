@@ -6,7 +6,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 
 use crate::call::{Answer, Call, CallKind, SysError};
 use crate::host::Nanos;
@@ -54,18 +55,35 @@ pub struct GuestOpts<'a> {
     pub alloc: Alloc<'a>,
 }
 
+// The wire writer needs an allocator-backed send buffer. Its grant also owns
+// the last answer, so abandoning an in-flight call releases both together.
+#[blaze::linear]
+struct Frames<'a> {
+    send: AVec<'a, u8>,
+    answer: Vec<u8>,
+}
+
+fn release_frames(#[blaze::consumes] frames: Frames<'_>) {
+    let Frames { send, answer } = frames;
+    answer.drop_with(*send.allocator());
+}
+
 pub struct Guest<'a> {
     wire: WireLimits,
     state: GuestState,
-    send: AVec<'a, u8>,
+    frames: LinearGuard<Frames<'a>, for<'b> fn(Frames<'b>)>,
     sent: bool,
-    /// The last answer frame's body, kept so the answer can borrow it.
-    answer: AVec<'a, u8>,
 }
 
 impl<'a> Guest<'a> {
     pub fn new(opts: GuestOpts<'a>) -> Guest<'a> {
-        Guest { wire: opts.wire, state: GuestState::Ready, send: Vec::new_in(opts.alloc), sent: true, answer: Vec::new_in(opts.alloc) }
+        let frames = Frames { send: blaze_own::Vec::new_in(opts.alloc), answer: Vec::new() };
+        Guest {
+            wire: opts.wire,
+            state: GuestState::Ready,
+            frames: LinearGuard::new(frames, release_frames as for<'b> fn(Frames<'b>)),
+            sent: true,
+        }
     }
 
     pub fn state(&self) -> GuestState {
@@ -82,8 +100,8 @@ impl<'a> Guest<'a> {
             GuestState::Ready | GuestState::Answered { .. } => {}
             state => return Err(GuestError::Busy { state }),
         }
-        self.send.clear();
-        write_call(call, &mut self.send, self.wire).map_err(GuestError::Wire)?;
+        self.frames.send.clear();
+        write_call(call, &mut self.frames.send, self.wire).map_err(GuestError::Wire)?;
         self.sent = false;
         self.state = match call {
             Call::Return { .. } | Call::Exit { .. } => GuestState::Ended,
@@ -97,7 +115,7 @@ impl<'a> Guest<'a> {
             return None;
         }
         self.sent = true;
-        Some(GuestEffect::Send { frame: &self.send })
+        Some(GuestEffect::Send { frame: &self.frames.send })
     }
 
     pub fn step(&mut self, _now: Nanos, event: GuestEvent<'_>) -> Result<(), GuestError> {
@@ -107,15 +125,17 @@ impl<'a> Guest<'a> {
         if !fits(on, &answer) {
             return Err(GuestError::Mismatch { on });
         }
-        self.answer.clear();
-        self.answer.extend_from_slice(body);
+        with alloc = *self.frames.send.allocator() {
+            self.frames.answer.clear();
+            self.frames.answer.extend_from_slice(body);
+        }
         self.state = GuestState::Answered { on };
         Ok(())
     }
 
     pub fn answer(&self) -> Result<Answer<'_>, GuestError> {
         match self.state {
-            GuestState::Answered { .. } => read_answer(&self.answer, self.wire).map_err(GuestError::Wire),
+            GuestState::Answered { .. } => read_answer(self.frames.answer.as_slice(), self.wire).map_err(GuestError::Wire),
             _ => Err(GuestError::NoAnswer),
         }
     }

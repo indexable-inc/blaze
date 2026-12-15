@@ -25,7 +25,8 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
 use blaze_roots::{Checked, Digest, Full, ReadList, ReadListOpts, Refused, RelPath, RootId, RootKind, Seen, listing_digest};
 
 use crate::call::{Answer, Call, CallKind, ClockKind, FileKind, Stream, SysError, Want, Words};
@@ -249,30 +250,49 @@ struct Row<K> {
     value: Option<Digest>,
 }
 
+// Facts and findings can outlive the host. Keep a single grant per table
+// through early stops, failed read checks and transfer to Done.
+#[blaze::linear]
+struct Table<K> {
+    text: CapVec<u8>,
+    rows: CapVec<Row<K>>,
+}
+
+type TableGuard<'a, K> = LinearGuard<(Table<K>, Alloc<'a>), for<'b> fn((Table<K>, Alloc<'b>))>;
+
+fn table<K: Copy>(alloc: Alloc<'_>) -> TableGuard<'_, K> {
+    fn release<K: Copy>(#[blaze::consumes] (table, alloc): (Table<K>, Alloc<'_>)) {
+        let Table { text, rows } = table;
+        let _text = LinearGuard::new(text, move |v: CapVec<u8>| v.drop_with(alloc));
+        rows.drop_with(alloc);
+    }
+    let table = Table { text: CapVec::new(), rows: CapVec::new() };
+    LinearGuard::new((table, alloc), release::<K> as for<'b> fn((Table<K>, Alloc<'b>)))
+}
+
 /// Facts, as rows over one text buffer.
 pub struct Facts<'a> {
-    text: AVec<'a, u8>,
-    rows: AVec<'a, Row<FactKind>>,
+    table: TableGuard<'a, FactKind>,
 }
 
 impl<'a> Facts<'a> {
     fn new(alloc: Alloc<'a>) -> Facts<'a> {
-        Facts { text: Vec::new_in(alloc), rows: Vec::new_in(alloc) }
+        Facts { table: table(alloc) }
     }
 
     fn push(&mut self, kind: FactKind, name: &[u8], value: Option<Digest>, limits: blaze_roots::Limits) -> Result<(), Full> {
-        let text = self.text.as_slice();
-        let pos = match self.rows.binary_search_by(|row| {
+        let text = self.table.0.text.as_slice();
+        let pos = match self.table.0.rows.binary_search_by(|row| {
             let row_name = &text[wide(row.at)..wide(row.at) + wide(row.len)];
             (row.kind, row_name, row.value).cmp(&(kind, name, value))
         }) {
             Ok(_) => return Ok(()),
             Err(pos) => pos,
         };
-        if self.rows.len() >= wide(limits.most_entries) {
+        if self.table.0.rows.len() >= wide(limits.most_entries) {
             return Err(Full::Entries { most: limits.most_entries });
         }
-        let Ok(at) = u32::try_from(self.text.len()) else {
+        let Ok(at) = u32::try_from(self.table.0.text.len()) else {
             return Err(Full::Text { most: limits.most_text });
         };
         let Ok(len) = u32::try_from(name.len()) else {
@@ -281,25 +301,27 @@ impl<'a> Facts<'a> {
         if at.checked_add(len).is_none_or(|end| end > limits.most_text) {
             return Err(Full::Text { most: limits.most_text });
         }
-        self.text.extend_from_slice(name);
-        self.rows.insert_shift(pos, Row { kind, at, len, value });
+        with alloc = self.table.1 {
+            self.table.0.text.extend_from_slice(name);
+            self.table.0.rows.insert_shift(pos, Row { kind, at, len, value });
+        }
         Ok(())
     }
 
     fn name(&self, row: &Row<FactKind>) -> &[u8] {
-        &self.text[wide(row.at)..wide(row.at) + wide(row.len)]
+        &self.table.0.text[wide(row.at)..wide(row.at) + wide(row.len)]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Fact<'_>> + '_ {
-        self.rows.iter().map(|row| Fact { kind: row.kind, name: self.name(row), value: row.value })
+        self.table.0.rows.iter().map(|row| Fact { kind: row.kind, name: self.name(row), value: row.value })
     }
 
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.table.0.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.table.0.rows.is_empty()
     }
 
     /// The facts' digest, for the record's key with the read list's.
@@ -323,20 +345,19 @@ impl<'a> Facts<'a> {
 
 /// Refusals, in the order they happened.
 pub struct Findings<'a> {
-    text: AVec<'a, u8>,
-    rows: AVec<'a, Row<(CallKind, Grant)>>,
+    table: TableGuard<'a, (CallKind, Grant)>,
 }
 
 impl<'a> Findings<'a> {
     fn new(alloc: Alloc<'a>) -> Findings<'a> {
-        Findings { text: Vec::new_in(alloc), rows: Vec::new_in(alloc) }
+        Findings { table: table(alloc) }
     }
 
     fn push(&mut self, call: CallKind, name: &[u8], grant: Grant, limits: blaze_roots::Limits) {
-        if self.rows.len() >= wide(limits.most_entries) {
+        if self.table.0.rows.len() >= wide(limits.most_entries) {
             return;
         }
-        let Ok(at) = u32::try_from(self.text.len()) else {
+        let Ok(at) = u32::try_from(self.table.0.text.len()) else {
             return;
         };
         let Ok(len) = u32::try_from(name.len()) else {
@@ -345,24 +366,26 @@ impl<'a> Findings<'a> {
         if at.checked_add(len).is_none_or(|end| end > limits.most_text) {
             return;
         }
-        self.text.extend_from_slice(name);
-        self.rows.push(Row { kind: (call, grant), at, len, value: None });
+        with alloc = self.table.1 {
+            self.table.0.text.extend_from_slice(name);
+            self.table.0.rows.push(Row { kind: (call, grant), at, len, value: None });
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Finding<'_>> + '_ {
-        self.rows.iter().map(|row| Finding {
+        self.table.0.rows.iter().map(|row| Finding {
             call: row.kind.0,
-            name: &self.text[wide(row.at)..wide(row.at) + wide(row.len)],
+            name: &self.table.0.text[wide(row.at)..wide(row.at) + wide(row.len)],
             grant: row.kind.1,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.table.0.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.table.0.rows.is_empty()
     }
 }
 
@@ -844,38 +867,23 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             // A directory stat'ed or opened as a file is seen to exist, not listed: adding a
             // file under it moves nothing the run saw.
             Found::Dir { .. } if matches!(want, Some(Want::Stat | Want::Read)) => Ok(Seen::Dir),
-            Found::Dir { names } => {
+            Found::Dir { names } => with alloc = self.alloc {
                 // The names the root admits, sorted and each once, into `spare` as words.
-                let mut kept: AVec<'_, &str> = Vec::new_in(self.alloc);
-                let mut child: AVec<'_, u8> = Vec::new_in(self.alloc);
-                for name in names.iter() {
-                    let Ok(name) = core::str::from_utf8(name) else { continue };
-                    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-                        continue;
-                    }
-                    child.clear();
-                    child.extend_from_slice(rel.as_str().as_bytes());
-                    if !rel.is_root() {
-                        child.push(b'/');
-                    }
-                    child.extend_from_slice(name.as_bytes());
-                    let admitted = match RelPath::from_bytes(&child, u32::MAX) {
-                        Ok(path) => ignore_globs || r.admits_file(path) || r.admits_dir(path),
-                        Err(_) => false,
-                    };
-                    if admitted {
-                        kept.push(name);
-                    }
-                }
-                kept.sort_unstable();
-                kept.dedup();
+                let grant = self.alloc;
+                let mut kept = LinearGuard::new(CapVec::new(), move |v: CapVec<&str>| v.drop_with(grant));
+                admitted_names(names, r, rel, ignore_globs, &mut kept);
+                kept.as_mut_slice().sort_unstable();
                 self.spare.clear();
-                for name in kept.iter() {
+                let unique = kept.iter().copied().enumerate().filter_map(|(i, name)| {
+                    if i > 0 && kept[i - 1] == name {
+                        return None;
+                    }
                     self.spare.extend_from_slice(name.as_bytes());
                     self.spare.push(0);
-                }
-                listing_digest(kept.iter().copied()).map(|digest| Seen::Listing { digest }).map_err(|_| Crash::Listing)
-            }
+                    Some(name)
+                });
+                listing_digest(unique).map(|digest| Seen::Listing { digest }).map_err(|_| Crash::Listing)
+            },
         };
         let pushed = match seen {
             Ok(_) if !listed || self.plant.has(HostPlant::ReadUnlisted) => Ok(()),
@@ -1143,18 +1151,16 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             }
         }
         let Some(at) = at else { return Err(SysError::NotFound) };
-        let mut from = Vec::new_in(self.alloc);
-        from.extend_from_slice(&self.scratch);
+        let from = self.scratch.as_slice();
         // Into itself (a directory moved beneath itself) or onto the root: refused, as `rename(2)`.
-        if self.spare.is_empty() || (self.spare.starts_with(from.as_slice()) && self.spare.get(from.len()) == Some(&b'/')) {
+        if self.spare.is_empty() || (self.spare.starts_with(from) && self.spare.get(from.len()) == Some(&b'/')) {
             return Err(SysError::Invalid);
         }
-        let mut target = Vec::new_in(self.alloc);
-        target.extend_from_slice(&self.spare);
-        if !self.parent_is_dir(&target) {
+        let target = self.spare.as_slice();
+        if !self.parent_is_dir(target) {
             return Err(SysError::NotFound);
         }
-        if let Some(existing) = self.find(&target) {
+        if let Some(existing) = self.find(target) {
             if existing == at {
                 return Ok(());
             }
@@ -1166,17 +1172,46 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         }
         // The entry and, for a directory, everything beneath it, moved to the new prefix.
         for file in self.files.iter_mut() {
-            let rest = match file.path.strip_prefix(from.as_slice()) {
+            let rest = match file.path.strip_prefix(from) {
                 Some(rest) if rest.is_empty() || rest.first() == Some(&b'/') => rest,
                 _ => continue,
             };
             let mut moved = Vec::new_in(self.alloc);
-            moved.extend_from_slice(&target);
+            moved.extend_from_slice(target);
             moved.extend_from_slice(rest);
             file.path = moved;
         }
         self.files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
         Ok(())
+    }
+}
+
+fn admitted_names<'n>(
+    names: Words<'n>,
+    root: &blaze_roots::Root<'_>,
+    rel: RelPath<'_>,
+    ignore_globs: bool,
+    kept: &mut CapVec<&'n str>,
+) using alloc: Alloc<'_> {
+    let mut child = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
+    for name in names.iter() {
+        let Ok(name) = core::str::from_utf8(name) else { continue };
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            continue;
+        }
+        child.clear();
+        child.extend_from_slice(rel.as_str().as_bytes());
+        if !rel.is_root() {
+            child.push(b'/');
+        }
+        child.extend_from_slice(name.as_bytes());
+        let admitted = match RelPath::from_bytes(child.as_slice(), u32::MAX) {
+            Ok(path) => ignore_globs || root.admits_file(path) || root.admits_dir(path),
+            Err(_) => false,
+        };
+        if admitted {
+            kept.push(name);
+        }
     }
 }
 

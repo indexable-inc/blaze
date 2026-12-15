@@ -652,9 +652,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
             if tag == VisibilityTag::Public && key == ZERO {
                 return;
             }
-            if let Some(prefix) = seen_vis.get(..vis_len)
-                && prefix.contains(&key)
-            {
+            if seen_vis.get(..vis_len).is_some_and(|prefix| prefix.contains(&key)) {
                 return;
             }
             if let Some(slot) = seen_vis.get_mut(vis_len) {
@@ -953,7 +951,7 @@ impl<'a, 'b> ScopeBuilder<'b, &'a str> {
         let mut out = ScopeBuilder::new_in(view.module(), alloc);
         out.bindings.extend(view.bindings());
         out.globs.extend(view.globs());
-        out.errors.extend(view.errors().map(|e| e.map_path(|p| p.to_path_in(alloc))));
+        out.errors.extend(view.errors().map(|e| e.map_path(|p| with alloc = alloc { p.to_path() })));
         out.textual.extend(view.textual());
         out.marks.extend(view.marks());
         out.traits.extend(view.traits());
@@ -1237,7 +1235,7 @@ mod prefix_probe {
     #[test]
     fn encoded_len_and_write_into_match_write_byte_for_byte() {
         use super::{
-            AVec, Binding, BindingState, ContentId, Def, DefKind, GlobEdge, ItemKey, MacroShapes,
+            Binding, BindingState, ContentId, Def, DefKind, GlobEdge, ItemKey, MacroShapes,
             Namespace, Origin, Path, RecordBytes, ScopeBuilder, ScopeEntry, ScopeError, TextualDef,
             Unresolved, UseSite, Visibility,
         };
@@ -1272,12 +1270,11 @@ mod prefix_probe {
             vis: Visibility::Restricted(vis_mod),
             expansion: 0,
         });
-        let mut segs = AVec::new_in(heap);
-        segs.push("missing_mod");
-        segs.push("missing_item");
         builder.errors.push(ScopeError::Import {
             site: UseSite { expansion: None, index: 0 },
-            path: Path { kind: crate::path::PathKind::Plain, segments: segs },
+            path: with alloc = heap {
+                Path::from_segments(crate::path::PathKind::Plain, ["missing_mod", "missing_item"])
+            },
             segment: 1,
             why: Unresolved::NotFound,
         });

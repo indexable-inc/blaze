@@ -1,7 +1,8 @@
 //! First-token postings. Each hash slot names the first arm with that exact key.
 //! Links use arm + 1 so zero ends a list and also marks a vacant hash slot.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::{Guarded, guard};
 
 use super::{Arm, Def, First, Style, input::View};
 use crate::tokens::{Delim, TokenKind, hash_bytes, index, row_slot};
@@ -59,8 +60,8 @@ struct Links {
 }
 
 pub(super) struct Index<'a> {
-    heads: AVec<'a, u32>,
-    links: AVec<'a, Links>,
+    heads: Guarded<'a, Vec<u32>>,
+    links: Guarded<'a, Vec<Links>>,
     /// All fixed tokens admitted by an invisible input, in source order.
     invisible: [u32; 3],
     styles: u8,
@@ -69,34 +70,37 @@ pub(super) struct Index<'a> {
 impl<'a> Index<'a> {
     pub(super) fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            heads: Vec::new_in(alloc),
-            links: Vec::new_in(alloc),
+            heads: guard(Vec::new(), alloc),
+            links: guard(Vec::new(), alloc),
             invisible: [0; 3],
             styles: 0,
         }
     }
 
     fn slot(&self, def: Def<'_>, arms: &[Arm], style: Style, key: Key<'_>) -> usize {
-        row_slot(&self.heads, key.hash(style), |idx| {
+        row_slot(&self.heads.0, key.hash(style), |idx| {
             let arm = arms[idx];
             arm.style == style && Key::of(def, arm.first) == key
         })
     }
 
     pub(super) fn build(&mut self, def: Def<'_>, arms: &[Arm]) {
-        self.heads.clear();
-        self.links.clear();
+        let mut size = if arms.is_empty() { 0usize } else { 2usize };
+        while size / 2 < arms.len() {
+            size = size.checked_mul(2).expect("macro dispatch table exceeds address space");
+        }
+        let more_heads = size.saturating_sub(self.heads.0.len());
+        let more_links = arms.len().saturating_sub(self.links.0.len());
+        with alloc = self.heads.1 {
+            self.heads.0.reserve(more_heads);
+            self.links.0.reserve(more_links);
+            self.heads.0.clear();
+            self.links.0.clear();
+            self.heads.0.resize(size, 0);
+            self.links.0.resize(arms.len(), Links { next: 0, invisible: 0 });
+        }
         self.invisible = [0; 3];
         self.styles = 0;
-        if arms.is_empty() {
-            return;
-        }
-        let mut size = 2;
-        while size / 2 < arms.len() {
-            size *= 2;
-        }
-        self.heads.resize(size, 0);
-        self.links.resize(arms.len(), Links { next: 0, invisible: 0 });
         // Prepending in reverse makes both lists strictly increasing without a sort.
         for idx in (0..arms.len()).rev() {
             let arm = arms[idx];
@@ -104,10 +108,10 @@ impl<'a> Index<'a> {
             self.styles |= 1 << style;
             let slot = self.slot(def, arms, arm.style, Key::of(def, arm.first));
             let id = index(idx + 1);
-            self.links[idx].next = core::mem::replace(&mut self.heads[slot], id);
+            self.links.0[idx].next = core::mem::replace(&mut self.heads.0[slot], id);
             // First::Crate shares the ident bucket but never admits an invisible group.
             if matches!(arm.first, First::Token(_) | First::Group(Delim::Invisible)) {
-                self.links[idx].invisible = core::mem::replace(&mut self.invisible[style], id);
+                self.links.0[idx].invisible = core::mem::replace(&mut self.invisible[style], id);
             }
         }
     }
@@ -132,11 +136,11 @@ impl<'a> Index<'a> {
         let fixed = if invisible {
             self.invisible[style as usize]
         } else {
-            self.heads[self.slot(def, arms, style, key)]
+            self.heads.0[self.slot(def, arms, style, key)]
         };
         Candidates {
-            links: &self.links,
-            any: self.heads[self.slot(def, arms, style, Key::Any)],
+            links: &self.links.0,
+            any: self.heads.0[self.slot(def, arms, style, Key::Any)],
             fixed,
             invisible,
         }
@@ -193,7 +197,7 @@ mod tests {
         let arms = [fixed(a), arm(First::Any), fixed(b), fixed(a)];
         let mut table = Index::new_in(alloc);
         table.build(def, &arms);
-        assert_eq!(table.heads.len(), seen.len());
+        assert_eq!(table.heads.0.len(), seen.len());
         assert!(!table.has(Style::Derive));
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             for (at, expected) in [(a, &[0, 1, 3][..]), (b, &[1, 2][..])] {

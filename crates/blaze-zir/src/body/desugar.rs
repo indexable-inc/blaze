@@ -618,7 +618,7 @@ impl Machine<'_, '_, '_, '_> {
         flags: &[PatId],
         r: Range,
     ) -> (ExprId, ExprId) {
-        if !want_loop && let Some(val) = value {
+        if let (false, Some(val)) = (want_loop, value) {
             let val_pat = self.hygienic_bind("val", false, r);
             let bind_stmt = self.put_stmt(Stmt::Let {
                 pat: val_pat,
@@ -704,8 +704,9 @@ impl Machine<'_, '_, '_, '_> {
                 }
                 // `PAT: T` => `__argN: T`, then `let mut __argN = __argN; let PAT = __argN;`.
                 None => {
-                    let mut text = blaze_own::String::new_in(self.scratch_allocator());
-                    let _ = core::fmt::Write::write_fmt(&mut text, format_args!("__arg{n}"));
+                    let mut text = crate::scratch::string(self.scratch_allocator());
+                    core::fmt::Write::write_fmt(&mut text, format_args!("__arg{n}"))
+                        .expect("format synthetic argument name");
                     let param = self.hygienic_bind(text.as_str(), false, pr);
                     let moved = self.hygienic_bind(text.as_str(), true, pr);
                     let init = self.hygienic_local(param, pr);

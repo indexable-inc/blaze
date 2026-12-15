@@ -33,7 +33,7 @@
 //! Sans-IO, no recursion; everything allocated is in the caller's `alloc`.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, LinearGuard};
 use blaze_own::cap::Vec;
 use crate::guarded::{Guarded, guard};
 
@@ -425,13 +425,17 @@ impl<'a> OriginColumn<'a> {
     /// The column's bytes ([`OriginsRef::open`] reads them), appended to `out`. The mark table is
     /// built in this column's allocator, sorted by bytes, each once.
     pub fn write(&self, out: &mut AVec<'_, u8>) -> Result<(), ColumnError> {
+        let start = out.len();
+        let mut pending = LinearGuard::new(out, |bytes: &mut AVec<'_, u8>| bytes.truncate(start));
         with alloc = self.rows.1 {
-            self.write_in(out)
+            self.write_in(|bytes| pending.extend_from_slice(bytes))?;
         }
+        let _ = LinearGuard::dismiss(pending);
+        Ok(())
     }
 
-    fn write_in(&self, out: &mut AVec<'_, u8>) -> Result<(), ColumnError> using alloc: Alloc<'_> {
-        let mut storage = guard(Vec::new(), alloc);
+    pub(crate) fn write_in(&self, mut put: impl FnMut(&[u8])) -> Result<(), ColumnError> using alloc: Alloc<'_> {
+        let mut storage = guard(Vec::<[u8; MARK]>::new(), alloc);
         let marks = &mut storage.0;
         marks.extend_from_iter(self.rows().iter().filter_map(|r| r.mark.map(TextMark::to_bytes)));
         marks.sort_unstable();
@@ -444,10 +448,10 @@ impl<'a> OriginColumn<'a> {
             }
         }
         marks.truncate(unique);
-        out.extend_from_slice(&place32(self.rows().len())?.to_le_bytes());
-        out.extend_from_slice(&place32(marks.len())?.to_le_bytes());
+        put(&place32(self.rows().len())?.to_le_bytes());
+        put(&place32(marks.len())?.to_le_bytes());
         for mark in marks.iter() {
-            out.extend_from_slice(mark);
+            put(mark);
         }
         for row in self.rows() {
             let (tag, value) = row.origin.tag();
@@ -457,7 +461,7 @@ impl<'a> OriginColumn<'a> {
                 None => NO_MARK,
             };
             for word in [row.start, row.end, tag, value, index] {
-                out.extend_from_slice(&word.to_le_bytes());
+                put(&word.to_le_bytes());
             }
         }
         Ok(())
@@ -650,10 +654,10 @@ impl InputShape {
 /// column's [`TextOrigin::Input`] counts in: lexed exactly as the expander lexed it, so the n-th
 /// place is the n-th token's.
 pub fn input_places<'a>(input: &str, shape: InputShape, edition: Edition, alloc: Alloc<'a>) -> Result<AVec<'a, (u32, u32)>, LexError> {
-    let mut places: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
+    let mut places = AVec::new_in(alloc);
     match shape {
         InputShape::Whole => {
-            crate::tokens::lex_placed(input, edition, alloc, Some(&mut places))?;
+            crate::tokens::lex_placed(input, edition, alloc, Some(|n, place| places.resize(n, place)))?;
         }
         InputShape::Inside => {
             // As `lex_inside`: the text in parentheses, the two of them dropped.
@@ -661,13 +665,12 @@ pub fn input_places<'a>(input: &str, shape: InputShape, edition: Edition, alloc:
             group.push_char('(');
             group.push_str(input);
             group.push_char(')');
-            let mut all: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
-            crate::tokens::lex_placed(group.as_str(), edition, alloc, Some(&mut all))?;
+            // Skip the first token and shift offsets back by the opening parenthesis.
+            crate::tokens::lex_placed(group.as_str(), edition, alloc, Some(|n: usize, (start, end): (u32, u32)| {
+                places.resize(n.saturating_sub(1), (start.saturating_sub(1), end.saturating_sub(1)));
+            }))?;
             // The two parentheses are always tokens: fewer is a text the lexer refused.
-            if all.len() < 2 {
-                return Err(LexError::Refused { edition });
-            }
-            places.extend(all[1..all.len() - 1].iter().map(|&(s, e)| (s.saturating_sub(1), e.saturating_sub(1))));
+            places.pop().ok_or(LexError::Refused { edition })?;
         }
     }
     Ok(places)

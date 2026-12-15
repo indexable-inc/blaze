@@ -1422,14 +1422,18 @@ impl ComptimeTypeArena {
             .zip(self.ty_kinds.as_slice().iter())
             .enumerate()
         {
-            if k == key
-                && let TypeExprKind::GenericApp {
-                    ctor_key: existing_ctor,
-                    ctor_name: existing_name,
-                    args_start: existing_start,
-                    args_len: existing_len,
-                } = kind
-                && existing_ctor == ctor_key
+            if k != key {
+                continue;
+            }
+            let TypeExprKind::GenericApp {
+                ctor_key: existing_ctor,
+                ctor_name: existing_name,
+                args_start: existing_start,
+                args_len: existing_len,
+            } = kind else {
+                continue;
+            };
+            if existing_ctor == ctor_key
                 && self.str_at(existing_name) == ctor_name
                 && self.generic_args_of(existing_start, existing_len) == args
             {

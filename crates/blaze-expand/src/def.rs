@@ -11,7 +11,8 @@ use core::fmt;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, CollectIn, Vec};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::{Guarded, guard};
 use blaze_surface::{BuildError, MacroDef, MacroDefHead, MacroDefView};
 
 use crate::{
@@ -67,6 +68,32 @@ unsafe impl Portable for DefAt {}
 // enums); the allocator is where the bytes are.
 unsafe impl Portable for MacroDefinition<'_> {}
 
+struct Names<'a> {
+    bytes: Guarded<'a, Vec<u8>>,
+    helpers: Guarded<'a, Vec<Text>>,
+}
+
+impl Clone for Names<'_> {
+    fn clone(&self) -> Self {
+        let alloc = self.bytes.1;
+        with alloc = alloc {
+            Self {
+                bytes: guard(self.bytes.0.clone_in(), alloc),
+                helpers: guard(self.helpers.0.clone_in(), alloc),
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Names<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Names")
+            .field("bytes", &self.bytes.0.as_slice())
+            .field("helpers", &self.helpers.0.as_slice())
+            .finish()
+    }
+}
+
 /// A macro's definition, as expansion reads it.
 #[derive(Clone, Debug)]
 pub struct MacroDefinition<'a> {
@@ -74,10 +101,9 @@ pub struct MacroDefinition<'a> {
     body: TokenStream<'a>,
     params: Option<TokenStream<'a>>,
     /// The text of a proc macro's name and of the helper attributes.
-    names: AVec<'a, u8>,
+    names: Names<'a>,
     /// A proc macro's export name, in `names`.
     proc_name: Option<Text>,
-    helpers: AVec<'a, Text>,
     at: DefAt,
     /// When a macro-generating-macro of another crate wrote this definition (`token-mark-3`),
     /// explicit `$crate` tokens in this definition's template name this crate while `at.site.krate`
@@ -190,26 +216,31 @@ impl<'a> MacroDefinition<'a> {
         body: TokenStream<'a>,
         params: Option<TokenStream<'a>>,
         proc_name: Option<&str>,
-        helpers: impl ExactSizeIterator<Item = &'h str>,
+        helpers: impl Iterator<Item = &'h str>,
         at: DefAt,
         alloc: Alloc<'a>,
     ) -> Result<MacroDefinition<'a>, StreamError> {
-        let mut names = Vec::new_in(alloc);
-        let proc_name = match proc_name {
-            Some(name) => Some(push_text(&mut names, name, Table::Text)?),
-            None => None,
+        let mut names = Names {
+            bytes: guard(Vec::new(), alloc),
+            helpers: guard(Vec::new(), alloc),
         };
-        let mut helper_texts = Vec::with_capacity_in(helpers.len(), alloc);
-        for helper in helpers {
-            helper_texts.push(push_text(&mut names, helper, Table::Text)?);
-        }
+        let proc_name = with alloc = alloc {
+            let name = match proc_name {
+                Some(name) => Some(push_text(&mut names.bytes.0, name, Table::Text)?),
+                None => None,
+            };
+            names.helpers.0.reserve(helpers.size_hint().0);
+            for helper in helpers {
+                names.helpers.0.push(push_text(&mut names.bytes.0, helper, Table::Text)?);
+            }
+            name
+        };
         let mut def = MacroDefinition {
             kind,
             body,
             params,
             names,
             proc_name,
-            helpers: helper_texts,
             at,
             dollar_crate: None,
             transparency: at.transparency.unwrap_or(kind.own_transparency()),
@@ -272,7 +303,7 @@ impl<'a> MacroDefinition<'a> {
             body,
             params,
             proc_name,
-            view.helpers().collect_in(alloc).into_iter(),
+            view.helpers(),
             at,
             alloc,
         )
@@ -328,12 +359,12 @@ impl<'a> MacroDefinition<'a> {
 
     /// A proc macro's export name.
     pub fn proc_name(&self) -> Option<&str> {
-        self.proc_name.map(|name| name.of(&self.names))
+        self.proc_name.map(|name| name.of(&self.names.bytes.0))
     }
 
     /// A derive's helper attributes, in the order declared.
     pub fn helpers(&self) -> impl Iterator<Item = &str> + '_ {
-        self.helpers.iter().map(|text| text.of(&self.names))
+        self.names.helpers.0.iter().map(|text| text.of(&self.names.bytes.0))
     }
 
     /// The definition as records, in `alloc`: the `MacroDef` of the macro `item` named `name`
@@ -438,7 +469,7 @@ impl<'a> MacroDefinition<'a> {
                 params.encode(&mut Buffered::new(&mut hasher));
             }
         }
-        hasher.put(&crate::tokens::index(self.helpers.len()).to_be_bytes());
+        hasher.put(&crate::tokens::index(self.names.helpers.0.len()).to_be_bytes());
         for helper in self.helpers() {
             hasher.part(helper.as_bytes());
         }

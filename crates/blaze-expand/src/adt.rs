@@ -258,7 +258,7 @@ fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using allo
             adt.predicates.0.push(tree.range(predicate));
         }
     }
-    match kind {
+    match &mut adt.kind {
         AdtKind::Struct => {
             let fields = r.fields(root, &mut adt.fields.0, &adt.params.0, &mut adt.assoc.0)?;
             adt.variants.0.push(Variant { name, kind: fields, fields: 0..adt.fields.0.len() });
@@ -266,16 +266,13 @@ fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using allo
         AdtKind::Union => {
             r.fields(root, &mut adt.fields.0, &adt.params.0, &mut adt.assoc.0)?;
         }
-        AdtKind::Enum { .. } => {
+        AdtKind::Enum { default_variant } => {
             let list = tree.child(root, SyntaxKind::VARIANT_LIST).ok_or(NotAnAdt::Malformed)?;
             for variant in tree.children(list).filter(|&c| tree.kind(c) == SyntaxKind::VARIANT) {
                 let name = tree.token(tree.child(variant, SyntaxKind::NAME).ok_or(NotAnAdt::NoName)?);
                 let start = adt.fields.0.len();
                 let fields = r.fields(variant, &mut adt.fields.0, &adt.params.0, &mut adt.assoc.0)?;
-                if r.is_default(variant)
-                    && let AdtKind::Enum { default_variant } = &mut adt.kind
-                    && default_variant.is_none()
-                {
+                if default_variant.is_none() && r.is_default(variant) {
                     *default_variant = Some(adt.variants.0.len());
                 }
                 adt.variants.0.push(Variant { name, kind: fields, fields: start..adt.fields.0.len() });

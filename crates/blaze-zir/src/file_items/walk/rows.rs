@@ -15,6 +15,7 @@
 
 use parser::{Done, JOINT, Joiner, Message, Output, Sink, Tokens, TopEntryPoint};
 
+use crate::scratch::Guarded;
 use crate::{RangeU32, ZirFile};
 use super::*;
 
@@ -151,21 +152,23 @@ pub enum LitToken {
 }
 
 pub struct TokenColumns<'a> {
-    words: AVec<'a, u32>,
-    ranges: AVec<'a, RangeU32>,
+    words: Guarded<'a, Vec<u32>>,
+    ranges: Guarded<'a, Vec<RangeU32>>,
 }
 
 impl<'a> TokenColumns<'a> {
     /// No token: nothing is allocated until the first.
-    pub fn new_in(alloc: Alloc<'a>) -> TokenColumns<'a> {
-        TokenColumns { words: Vec::new_in(alloc), ranges: Vec::new_in(alloc) }
+    pub fn new() -> TokenColumns<'a> using alloc: Alloc<'a> {
+        TokenColumns { words: vector(alloc), ranges: vector(alloc) }
     }
 
     /// No token yet, with room reserved for `cap` tokens in `alloc`.
     pub fn with_capacity_in(cap: usize, alloc: Alloc<'a>) -> TokenColumns<'a> {
-        TokenColumns {
-            words: AVec::with_capacity_in(cap, alloc),
-            ranges: AVec::with_capacity_in(cap, alloc),
+        with alloc = alloc {
+            let mut columns = Self::new();
+            columns.words.reserve_exact(cap);
+            columns.ranges.reserve_exact(cap);
+            columns
         }
     }
 
@@ -198,9 +201,7 @@ impl<'a> TokenColumns<'a> {
         if end <= start {
             return Err(TokensRefused::Empty { token, start, end });
         }
-        if let Some(before) = self.ranges.last()
-            && start < before.end
-        {
+        if let Some(before) = self.ranges.last().filter(|before| start < before.end) {
             return Err(TokensRefused::Overlaps { token, start, before_end: before.end });
         }
         let word = match parser::token_word(word) {
@@ -211,8 +212,12 @@ impl<'a> TokenColumns<'a> {
         if kind.is_trivia() || kind == EOF {
             return Err(TokensRefused::NotAToken { token, syntax: u16::from(kind) });
         }
-        self.words.push(word);
-        self.ranges.push(RangeU32 { start, end });
+        with alloc = self.words.alloc() {
+            self.words.reserve(1);
+            self.ranges.reserve(1);
+            self.words.push(word);
+            self.ranges.push(RangeU32 { start, end });
+        }
         Ok(())
     }
 
@@ -335,6 +340,11 @@ impl<'a> TokenColumns<'a> {
                 let token = narrow(self.words.len());
                 return Err(TokensRefused::Empty { token, start, end });
             }
+            // Commit the expansion as one unit even if growing either column fails.
+            with alloc = self.words.alloc() {
+                self.words.reserve(2);
+                self.ranges.reserve(2);
+            }
             self.push(parser::word(DOLLAR, EOF, ed), start, dollar_end)?;
             self.push(parser::word(CRATE_KW, EOF, ed), dollar_end, end)
         } else {
@@ -351,26 +361,28 @@ impl<'a> TokenColumns<'a> {
 /// for each text.
 pub(super) struct Columns<'a> {
     /// The words, then the parser's pad of `EOF` words.
-    words: AVec<'a, u32>,
-    ranges: AVec<'a, RangeU32>,
+    words: Guarded<'a, Vec<u32>>,
+    ranges: Guarded<'a, Vec<RangeU32>>,
 }
 
 /// One token into the words: its word, its own joint mark in it; `joins`, the
 /// token before it is joint to it (`parser::Joins::before`). The one place a token of either
 /// source goes through.
 #[inline]
-fn put(words: &mut AVec<'_, u32>, word: u32, joins: bool) {
-    if joins && let Some(last) = words.last_mut() {
-        *last |= JOINT;
+fn put(words: &mut Vec<u32>, word: u32, joins: bool) using alloc: Alloc<'_> {
+    if joins {
+        if let Some(last) = words.last_mut() {
+            *last |= JOINT;
+        }
     }
     words.push(word);
 }
 
 impl<'a> Columns<'a> {
-    pub(super) fn new_in(alloc: Alloc<'a>) -> Columns<'a> {
+    pub(super) fn new() -> Columns<'a> using alloc: Alloc<'a> {
         Columns {
-            words: Vec::new_in(alloc),
-            ranges: Vec::new_in(alloc),
+            words: vector(alloc),
+            ranges: vector(alloc),
         }
     }
 
@@ -391,10 +403,12 @@ impl<'a> Columns<'a> {
         let mut joiner = Joiner::new();
         lexed.each_input_token(edition, &mut joiner, |word, bytes, joins| {
             // A text's offsets fit `u32`: `outline` refuses a longer one before it lexes.
-            ranges.push(RangeU32 { start: bytes.start as u32, end: bytes.end as u32 });
-            put(words, word, joins);
+            with alloc = words.alloc() {
+                ranges.push(RangeU32 { start: bytes.start as u32, end: bytes.end as u32 });
+                put(words, word, joins);
+            }
         });
-        words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+        with alloc = words.alloc() { words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]); }
     }
 
     /// Fills the words from `tokens`, the tokens of `text` its writer handed
@@ -426,9 +440,9 @@ impl<'a> Columns<'a> {
             // A token is never empty (`TokenColumns::push`), and a UTF-8 continuation byte is
             // never `.`.
             let joins = joiner.token(parser::word_kind(word), || text.as_bytes()[bytes.end - 1] == b'.');
-            put(words, joins.marked(word), joins.before);
+            with alloc = words.alloc() { put(words, joins.marked(word), joins.before); }
         }
-        words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+        with alloc = words.alloc() { words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]); }
         Ok(())
     }
 }
@@ -438,6 +452,8 @@ pub(crate) fn copy_rendered_tokens(
 ) -> Result<(), TokensRefused> using alloc: Alloc<'_> {
     let columns = &mut scratch.working.columns;
     columns.mark(text, tokens)?;
+    file.raw_tokens.reserve(tokens.len());
+    file.token_ranges.reserve(tokens.len());
     file.raw_tokens.extend_from_slice(&columns.words[..tokens.len()]);
     file.token_ranges.extend_from_slice(&tokens.ranges);
     Ok(())
@@ -445,25 +461,25 @@ pub(crate) fn copy_rendered_tokens(
 
 /// The sink's working vectors, one set per worker, cleared for each text.
 pub(super) struct Stacks<'a> {
-    frames: AVec<'a, Frame>,
-    nodes: AVec<'a, Node>,
+    frames: Guarded<'a, Vec<Frame>>,
+    nodes: Guarded<'a, Vec<Node>>,
     /// The tokens that set a flag, in order, not yet given to an entry.
-    flagged: AVec<'a, (u32, ItemFlags)>,
-    tokens: AVec<'a, Tok>,
-    order: AVec<'a, u32>,
+    flagged: Guarded<'a, Vec<(u32, ItemFlags)>>,
+    tokens: Guarded<'a, Vec<Tok>>,
+    order: Guarded<'a, Vec<u32>>,
     /// The words of a body parsed for what it holds, with their pad.
-    body: AVec<'a, u32>,
+    body: Guarded<'a, Vec<u32>>,
 }
 
 impl<'a> Stacks<'a> {
-    pub(super) fn new_in(alloc: Alloc<'a>) -> Stacks<'a> {
+    pub(super) fn new() -> Stacks<'a> using alloc: Alloc<'a> {
         Stacks {
-            frames: Vec::new_in(alloc),
-            nodes: Vec::new_in(alloc),
-            flagged: Vec::new_in(alloc),
-            tokens: Vec::new_in(alloc),
-            order: Vec::new_in(alloc),
-            body: Vec::new_in(alloc),
+            frames: vector(alloc),
+            nodes: vector(alloc),
+            flagged: vector(alloc),
+            tokens: vector(alloc),
+            order: vector(alloc),
+            body: vector(alloc),
         }
     }
 
@@ -565,7 +581,9 @@ fn finish<C: Compress, F: Feed>(
         for (token, message) in lexed.errors() {
             let at = lexed.text_range(token);
             let range = Range::new(narrow(at.start), narrow(at.end));
-            push_error(&mut out.errors, &mut out.messages, range, ErrorOrigin::Lexer, message);
+            with alloc = out.errors.alloc() {
+                push_error(&mut out.errors, &mut out.messages, range, ErrorOrigin::Lexer, message);
+            }
         }
     }
     out.flags = out.items.iter().fold(out.own_flags, |flags, item| flags | item.flags);
@@ -730,7 +748,7 @@ impl Rows<'_, '_, '_> {
             let word = self.words[at];
             let set = self.scan.token(parser::word_kind(word), || &self.text[self.ranges[at].as_range()]);
             if !set.is_empty() {
-                self.s.flagged.push((token, set));
+                with alloc = self.s.flagged.alloc() { self.s.flagged.push((token, set)); }
             }
         }
         self.scanned = self.scanned.max(upto);
@@ -768,7 +786,9 @@ impl Rows<'_, '_, '_> {
         for at in tokens.0 as usize..tokens.1 as usize {
             let range = self.ranges[at];
             let range = Range::new(range.start, range.end);
-            self.s.tokens.push(Tok { kind: self.tokens.kind(at), range });
+            with alloc = self.s.tokens.alloc() {
+                self.s.tokens.push(Tok { kind: self.tokens.kind(at), range });
+            }
         }
     }
 
@@ -782,7 +802,9 @@ impl Rows<'_, '_, '_> {
             other => other,
         };
         let range = self.range(start, end);
-        self.out.attrs.push(Attr { range: relative(range, base), inner, kind: attr });
+        with alloc = self.out.attrs.alloc() {
+            self.out.attrs.push(Attr { range: relative(range, base), inner, kind: attr });
+        }
         narrow(self.out.attrs.len())
     }
 
@@ -793,7 +815,7 @@ impl Rows<'_, '_, '_> {
         let mut at = hi;
         while at > lo {
             let node = at - 1;
-            self.s.order.push(node);
+            with alloc = self.s.order.alloc() { self.s.order.push(node); }
             at = node - self.s.nodes[node as usize].kept;
         }
         from
@@ -997,7 +1019,7 @@ impl Rows<'_, '_, '_> {
             let index = self.s.order[child];
             let c = self.s.nodes[index as usize];
             let row = narrow(self.out.items.len());
-            self.out.items.push(PLACEHOLDER);
+            with alloc = self.out.items.alloc() { self.out.items.push(PLACEHOLDER); }
             self.s.frames.last_mut().expect("an entry is in a list").count += 1;
             let attrs = narrow(self.out.attrs.len());
             self.finish(c.kind, c.start, c.end, index - c.kept, index, row, AttrSpan { start: attrs, end: attrs }, NONE, false);
@@ -1025,9 +1047,7 @@ impl Sink for Rows<'_, '_, '_> {
             list: ERROR,
             list_at: NONE,
         };
-        if let Some(list) = self.s.frames.last_mut()
-            && list.shape == Shape::List
-        {
+        if let Some(list) = self.s.frames.last_mut().filter(|list| list.shape == Shape::List) {
             // An inner attribute before the first item is the owner's; any other node at
             // item level is an entry.
             if inner && is_item_list(list.list) && list.count == 0 {
@@ -1038,10 +1058,10 @@ impl Sink for Rows<'_, '_, '_> {
                 frame.row = narrow(self.out.items.len());
                 let attrs = narrow(self.out.attrs.len());
                 frame.attrs = AttrSpan { start: attrs, end: attrs };
-                self.out.items.push(PLACEHOLDER);
+                with alloc = self.out.items.alloc() { self.out.items.push(PLACEHOLDER); }
             }
         }
-        self.s.frames.push(frame);
+        with alloc = self.s.frames.alloc() { self.s.frames.push(frame); }
         narrow(self.s.frames.len() - 1)
     }
 
@@ -1083,9 +1103,7 @@ impl Sink for Rows<'_, '_, '_> {
             Shape::Plain => {
                 // Every node keeps what is below it: the entry around it may be given up.
                 node.kept = narrow(self.s.nodes.len()) - frame.base;
-                if let Some((Shape::Entry, first)) = parent
-                    && matches!(kind, ATTR | DOC_COMMENT)
-                {
+                if let Some((Shape::Entry, first)) = parent.filter(|_| matches!(kind, ATTR | DOC_COMMENT)) {
                     let base = self.ranges[first as usize].start;
                     let end = self.push_attr(kind, frame.start, at, base);
                     self.s.frames.last_mut().expect("the entry").attrs.end = end;
@@ -1117,7 +1135,7 @@ impl Sink for Rows<'_, '_, '_> {
                 return Done { start: NONE, end: at };
             }
         }
-        self.s.nodes.push(node);
+        with alloc = self.s.nodes.alloc() { self.s.nodes.push(node); }
         Done { start: narrow(self.s.nodes.len() - 1), end: at }
     }
 
@@ -1170,7 +1188,7 @@ impl Sink for Rows<'_, '_, '_> {
             holds |= child.holds || is_item(child.kind);
             at -= 1 + child.kept;
         }
-        self.s.frames.push(Frame {
+        let frame = Frame {
             shape: Shape::Plain,
             holds,
             start: node.start,
@@ -1180,7 +1198,8 @@ impl Sink for Rows<'_, '_, '_> {
             attrs: AttrSpan { start: 0, end: 0 },
             list: ERROR,
             list_at: NONE,
-        });
+        };
+        with alloc = self.s.frames.alloc() { self.s.frames.push(frame); }
         narrow(self.s.frames.len() - 1)
     }
 
@@ -1212,7 +1231,9 @@ impl Sink for Rows<'_, '_, '_> {
     fn error(&mut self, message: Message, at: u32) {
         let at = self.offset_before(at);
         let range = Range::new(at, at);
-        push_error(&mut self.out.errors, &mut self.out.messages, range, ErrorOrigin::Parser, &message);
+        with alloc = self.out.errors.alloc() {
+            push_error(&mut self.out.errors, &mut self.out.messages, range, ErrorOrigin::Parser, &message);
+        }
     }
 
     fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32, at: u32) {
@@ -1224,15 +1245,19 @@ impl Sink for Rows<'_, '_, '_> {
             // subtree a full parse makes there (crates/parser/src/outline.rs).
             let body = &mut self.s.body;
             body.clear();
-            body.extend_from_slice(&self.words[from..from + len]);
-            body.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+            with alloc = body.alloc() {
+                body.extend_from_slice(&self.words[from..from + len]);
+                body.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
+            }
             let tokens = Tokens::new(body, self.fragments).with_extensions(self.out.extensions);
             holds = parser::block_into(tokens, Holds(false)).0;
         }
         if let Some(above) = self.s.frames.last_mut() {
             above.holds |= holds;
         }
-        self.s.nodes.push(Node { kind, holds, start: at, end: at + n_input_tokens, kept: 0 });
+        with alloc = self.s.nodes.alloc() {
+            self.s.nodes.push(Node { kind, holds, start: at, end: at + n_input_tokens, kept: 0 });
+        }
     }
 
     fn last_token(&self, end: u32, _input: Tokens<'_>) -> Option<SyntaxKind> {
@@ -1253,8 +1278,7 @@ mod tests {
     fn driven(
         text: &'static str,
         drive: impl for<'t, 'o> FnOnce(&mut Rows<'t, 'o, 'static>),
-    ) -> blaze_own::AVec<'static, (ItemDetail, Option<&'static str>, usize)> {
-        use blaze_own::CollectIn as _;
+    ) -> Guarded<'static, Vec<(ItemDetail, Option<&'static str>, usize)>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = OutlineScratch::new_in(alloc);
         let OutlineScratch { out, working } = &mut scratch;
@@ -1265,10 +1289,13 @@ mod tests {
             drive(&mut rows);
             ((), rows)
         });
-        out.items
-            .iter()
-            .map(|item| (item.detail, item.name.map(|name| item.text(text, name)), item.attrs.to_usize().len()))
-            .collect_in(alloc)
+        let mut result = vector::<(ItemDetail, Option<&'static str>, usize)>(alloc);
+        with alloc = alloc {
+            result.extend_from_iter(out.items.iter().map(|item| {
+                (item.detail, item.name.map(|name| item.text(text, name)), item.attrs.to_usize().len())
+            }));
+        }
+        result
     }
 
     /// `Sink::abandon`: "All its children are attached to its parent instead" (crates/parser

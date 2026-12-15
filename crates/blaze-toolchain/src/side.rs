@@ -18,7 +18,8 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc, AllocFailure, DropWith, LinearGuard};
 use blaze_unit_graph::Sysroot;
 
 use crate::record::{Role, ToolchainView, UnitKind};
@@ -140,20 +141,24 @@ pub fn cut_triples<'t, 'a>(
     if targets.is_empty() && macros.is_none() {
         return Err(CutRefused::NothingAsked);
     }
-    let mut out: AVec<'a, &'t str> = AVec::new_in(alloc);
+    let mut out = AVec::new_in(alloc);
     out.try_reserve(targets.len() + 1).map_err(CutRefused::Alloc)?;
+    let mut recorded = with alloc = alloc {
+        LinearGuard::new(Vec::try_from_slice(recorded).map_err(CutRefused::Alloc)?, move |v: Vec<&str>| v.drop_with(alloc))
+    };
+    recorded.sort_unstable();
     let asked = targets
         .iter()
         .map(|t| -> (SideName, &'t str) { (t.side(), t.triple()) })
         .chain(macros.iter().map(|m| -> (SideName, &'t str) { (m.side(), m.triple()) }));
     for (side, triple) in asked {
-        if !recorded.contains(&triple) {
+        if recorded.binary_search(&triple).is_err() {
             return Err(CutRefused::NotRecorded { side, triple });
         }
-        if let Err(at) = out.binary_search(&triple) {
-            out.insert_shift(at, triple);
-        }
+        out.push(triple);
     }
+    out.sort_unstable();
+    out.dedup();
     Ok(out)
 }
 
@@ -236,7 +241,8 @@ pub fn side_sysroot<'t, S: Side>(view: &ToolchainView<'_>, asked: SideTriple<'t,
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AVec, Alloc, CollectIn};
+    use blaze_own::cap::Vec;
+    use blaze_own::{Alloc, DropWith, LinearGuard};
 
     use super::{CutRefused, MACRO_TRIPLE, MacroSide, SideError, SideName, SideTriple, TargetSide, cut_triples, side_sysroot};
     use crate::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
@@ -260,7 +266,7 @@ mod tests {
     ];
 
     /// A one-crate manifest (`core` only) cut for `triple` with the one cfg atom `target_os`.
-    fn manifest<'a>(triple: &str, os: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    fn manifest(triple: &str, os: &str, alloc: Alloc<'_>) -> crate::tests::Bytes {
         let crates = [CrateIn {
             name: "core",
             version: "0.0.0",
@@ -276,7 +282,7 @@ mod tests {
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot: crate::ImplicitSysroot::None }];
         let cfg = [("target_os", Some(os))];
         let targets = [TargetIn { triple, units: &units, cfg: &cfg }];
-        record::write(&crates, &targets, alloc).expect("a record")
+        crate::tests::Bytes::copy(&record::write(&crates, &targets, alloc).expect("a record"))
     }
 
     /// The Rust Reference, Conditional compilation, `target_os`: "Key-value option set once with
@@ -313,7 +319,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let refused = cut_triples(&[SideTriple::target("riscv64gc-unknown-linux-gnu")], None, &RECORDED, alloc);
         assert_eq!(refused.err(), Some(CutRefused::NotRecorded { side: SideName::Target, triple: "riscv64gc-unknown-linux-gnu" }));
-        let without_wasi: AVec<'_, &str> = RECORDED.iter().copied().filter(|t| *t != MACRO_TRIPLE).collect_in(alloc);
+        let without_wasi = with alloc = alloc {
+            let mut triples = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
+            triples.extend_from_iter(RECORDED.iter().copied().filter(|t| *t != MACRO_TRIPLE));
+            triples
+        };
         let refused = cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &without_wasi, alloc);
         assert_eq!(refused.err(), Some(CutRefused::NotRecorded { side: SideName::Macro, triple: MACRO_TRIPLE }));
         assert_eq!(cut_triples(&[], None, &RECORDED, alloc).err(), Some(CutRefused::NothingAsked));

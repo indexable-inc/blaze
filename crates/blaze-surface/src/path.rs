@@ -88,10 +88,10 @@ impl<'b, N: PartialEq> PartialEq<Path<'b, N>> for Path<'_, N> {
 
 impl<N: Eq> Eq for Path<'_, N> {}
 
-impl<N: Copy> Path<'_, N> {
-    /// The same path in `alloc`.
-    pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Path<'b, N> {
-        Path { kind: self.kind, segments: AVec::from_slice_in(&self.segments, alloc) }
+impl<'a, N> Path<'a, N> {
+    /// Collect the segments directly into the working path's public column.
+    pub(crate) fn from_segments(kind: PathKind, segments: impl IntoIterator<Item = N>) -> Self using alloc: Alloc<'a> {
+        Path { kind, segments: AVec::from_iter_in(segments, alloc) }
     }
 }
 
@@ -233,12 +233,6 @@ impl<'a> NameListView<'a> {
     pub fn contains(&self, name: &str) -> bool {
         let strings = self.strings;
         self.names.iter().any(|text| blaze_unicode::eq_canonical(text_of(strings, *text), name))
-    }
-
-    pub fn to_vec_in<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, &'a str> {
-        let mut out = AVec::with_capacity_in(self.names.len(), alloc);
-        out.extend(self.iter());
-        out
     }
 }
 
@@ -422,10 +416,8 @@ impl<'a> PathView<'a> {
     }
 
     /// The path as a working form, its segments borrowed from the record, in `alloc`.
-    pub fn to_path_in<'b>(&self, alloc: Alloc<'b>) -> Path<'b, &'a str> {
-        let mut segments = AVec::with_capacity_in(self.segments.len(), alloc);
-        segments.extend(self.segments());
-        Path { kind: self.kind, segments }
+    pub fn to_path<'b>(&self) -> Path<'b, &'a str> using alloc: Alloc<'b> {
+        Path::from_segments(self.kind, self.segments())
     }
 }
 

@@ -39,13 +39,14 @@
 use core::fmt;
 
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, Arena};
+use blaze_own::{Alloc, Arena};
+use crate::GuardedVec;
 use crate::guarded::guard;
 use crate::literal::Buf;
 use blaze_tokens::{BuildError, NewToken, Origin, TokenRange, TokensBuilder};
 
 use crate::{
-    body::{parser_words, spell_token},
+    body::{emit_words, spell_token},
     call::Call,
     def::MacroDefinition,
     expansion::{Expansion, TokenOrigin},
@@ -75,20 +76,22 @@ impl OriginMaps<'static> {
 
 /// The [`record_indexes`] of one call's and one definition's sources, in the allocator named.
 pub struct SourceIndexes<'a> {
-    input: AVec<'a, u32>,
-    attr_args: Option<AVec<'a, u32>>,
-    body: AVec<'a, u32>,
-    params: Option<AVec<'a, u32>>,
+    input: GuardedVec<'a, u32>,
+    attr_args: Option<GuardedVec<'a, u32>>,
+    body: GuardedVec<'a, u32>,
+    params: Option<GuardedVec<'a, u32>>,
 }
 
 impl<'a> SourceIndexes<'a> {
     /// The sources of `call` of `def`: what [`crate::expand`] read the expansion's tokens from.
     pub fn of(def: &MacroDefinition<'_>, call: &Call<'_>, alloc: Alloc<'a>) -> SourceIndexes<'a> {
-        SourceIndexes {
-            input: record_indexes(call.input(), alloc),
-            attr_args: call.attr_args().map(|args| record_indexes(args, alloc)),
-            body: record_indexes(def.body(), alloc),
-            params: def.params().map(|params| record_indexes(params, alloc)),
+        with alloc = alloc {
+            SourceIndexes {
+                input: record_indexes(call.input()),
+                attr_args: call.attr_args().map(|args| record_indexes(args)),
+                body: record_indexes(def.body()),
+                params: def.params().map(|params| record_indexes(params)),
+            }
         }
     }
 
@@ -105,8 +108,10 @@ impl<'a> SourceIndexes<'a> {
 /// For each token of `stream`, the record token it is or is part of (a lifetime's `'` and name
 /// the same one; an invisible delimiter the record token after it), then the record's token
 /// count: the `word_at` of the one conversion ([`crate::parser_words`]).
-pub fn record_indexes<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> AVec<'a, u32> {
-    parser_words(stream, alloc).word_at
+pub fn record_indexes<'a>(stream: &TokenStream<'_>) -> GuardedVec<'a, u32> using alloc: Alloc<'a> {
+    let mut indexes = guard(Vec::<u32>::with_capacity(stream.len() + 1), alloc);
+    emit_words(stream, |_| {}, |at| indexes.0.push(at));
+    GuardedVec::new(indexes)
 }
 
 /// Why an expansion's tokens are not a token record.
@@ -188,8 +193,9 @@ fn token_record_in<'b>(
     origins: &[TokenOrigin],
     maps: &OriginMaps<'_>,
 ) -> Result<&'b [u8], TokenRecordError> using alloc: Alloc<'_> {
-    let parser = parser_words(stream, alloc);
-    let words = &parser.words[..parser.words.len() - parser::Tokens::PAD];
+    let mut storage = guard(Vec::<u32>::with_capacity(stream.len() + parser::Tokens::PAD), alloc);
+    let count = emit_words(stream, |word| storage.0.push(word), |_| {});
+    let words = &storage.0[..count];
     let tokens = stream.tokens();
     assert_eq!(tokens.len(), origins.len(), "an expansion holds one origin per token");
     // The builder's columns, its lexeme table, this function's scratch and the record's bytes
@@ -197,7 +203,7 @@ fn token_record_in<'b>(
     let mut out = TokensBuilder::new();
     // The stream's context table in its order: each parent is a root or an earlier node, so
     // node `k` of the stream is node `k` of the record.
-    let mut ctxs = guard(Vec::with_capacity(stream.contexts().len()), alloc);
+    let mut ctxs = guard(Vec::<blaze_tokens::Ctx>::with_capacity(stream.contexts().len()), alloc);
     for node in stream.contexts() {
         let parent = record_ctx(node.parent, &ctxs.0);
         ctxs.0.push(out.context(arena, blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?);
@@ -205,8 +211,8 @@ fn token_record_in<'b>(
     let made = Made { words, origins, maps, ctxs: &ctxs.0 };
     let mut spelled = Buf::new_in(alloc);
     // The record token each open invisible group starts at, the innermost last.
-    let mut open = guard(Vec::new(), alloc);
-    let mut groups = guard(Vec::new(), alloc);
+    let mut open = guard(Vec::<u32>::new(), alloc);
+    let mut groups = guard(Vec::<TokenRange>::new(), alloc);
     // A `'` waiting for its name: `words_of` makes the next token, whatever it is, its name.
     let mut quote: Option<usize> = None;
     for (at, token) in tokens.iter().enumerate() {
@@ -227,7 +233,11 @@ fn token_record_in<'b>(
                 })?;
                 groups.0.push(TokenRange::new(start, index(out.len())));
             }
-            _ => {
+            TokenKind::Ident { .. }
+            | TokenKind::Punct { .. }
+            | TokenKind::Literal { .. }
+            | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)
+            | TokenKind::Close(Delim::Paren | Delim::Bracket | Delim::Brace) => {
                 spelled.clear();
                 spell_token(stream, token, &mut |piece| spelled.push_str(piece));
                 made.push(arena, &mut out, at, token, spelled.as_str())?;

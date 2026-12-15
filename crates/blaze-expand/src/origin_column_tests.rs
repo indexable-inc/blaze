@@ -12,14 +12,26 @@
 
 extern crate std;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::guarded::{Guarded, guard};
 
 use crate::literal::Buf;
 use crate::origin_column::{InputShape, Mapped, NotInput, OriginColumn, OriginsRef, TextOrigin, input_places, map_range};
 use crate::Edition;
 
+fn encode<'a>(column: &OriginColumn<'_>, alloc: Alloc<'a>) -> Guarded<'a, Vec<u8>> {
+    let mut bytes = guard(Vec::<u8>::new(), alloc);
+    with alloc = alloc {
+        column.write_in(|part| {
+            with alloc = alloc { bytes.0.extend_from_slice(part) }
+        }).expect("a small column");
+    }
+    bytes
+}
+
 /// An expansion's text from `tokens`, one space between two, and its column's bytes.
-fn render<'a>(tokens: &[(&str, TextOrigin)], alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
+fn render<'a>(tokens: &[(&str, TextOrigin)], alloc: Alloc<'a>) -> (Buf<'a>, Guarded<'a, Vec<u8>>) {
     let mut text = Buf::new_in(alloc);
     let mut column = OriginColumn::new_in(alloc);
     for (i, (token, origin)) in tokens.iter().enumerate() {
@@ -30,8 +42,7 @@ fn render<'a>(tokens: &[(&str, TextOrigin)], alloc: Alloc<'a>) -> (Buf<'a>, AVec
         text.push_str(token);
         column.push(start, text.as_str().len(), *origin, None).expect("rows in order");
     }
-    let mut bytes: AVec<'a, u8> = AVec::new_in(alloc);
-    column.write(&mut bytes).expect("a small column");
+    let bytes = encode(&column, alloc);
     (text, bytes)
 }
 
@@ -59,7 +70,7 @@ const MAIN: &str = "fn main(cx: &Cx, io: Io) {}";
 /// D104's refusal of `fn main(cx: &Cx, io: Io)`: the launcher's expansion copies the parameter
 /// `io: Io` from its input (the implicit `#[std::main]`'s input is the whole item); a finding on
 /// those tokens is filed at `io: Io` in the user's file, not at bytes of the launcher's text.
-fn launcher<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
+fn launcher<'a>(alloc: Alloc<'a>) -> (Buf<'a>, Guarded<'a, Vec<u8>>) {
     let at = |t| TextOrigin::Input(index_of(MAIN, InputShape::Whole, t, alloc));
     let made = TextOrigin::Made;
     render(
@@ -88,7 +99,7 @@ fn launcher<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
 fn io_parameter_is_reported_at_io_io() {
     let alloc = blaze_own::testing::heap().alloc();
     let (text, bytes) = launcher(alloc);
-    let (column, rest) = OriginsRef::open(&bytes).expect("the column reads back");
+    let (column, rest) = OriginsRef::open(&bytes.0).expect("the column reads back");
     assert!(rest.is_empty());
     let (start, end) = range_of(text.as_str(), "io : Io");
     let mapped = map_range(column, start, end);
@@ -107,7 +118,7 @@ fn sol_input() -> (&'static str, usize) {
 }
 
 /// A `sol!`-like expansion: the call's types and names copied into a struct the macro makes.
-fn sol_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
+fn sol_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, Guarded<'a, Vec<u8>>) {
     let (input, _) = sol_input();
     let at = |t| TextOrigin::Input(index_of(input, InputShape::Inside, t, alloc));
     let made = TextOrigin::Made;
@@ -137,7 +148,7 @@ fn sol_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
 fn sol_input_error_is_reported_inside_the_braces() {
     let alloc = blaze_own::testing::heap().alloc();
     let (text, bytes) = sol_expansion(alloc);
-    let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
+    let (column, _) = OriginsRef::open(&bytes.0).expect("the column reads back");
     let (start, end) = range_of(text.as_str(), "uint256");
     let mapped = map_range(column, start, end);
     let (input, input_at) = sol_input();
@@ -150,7 +161,7 @@ fn sol_input_error_is_reported_inside_the_braces() {
 }
 
 /// A macro whose finding is wholly in its own tokens: `-> u8` from the definition.
-fn def_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
+fn def_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, Guarded<'a, Vec<u8>>) {
     let made = TextOrigin::Made;
     render(&[("fn", TextOrigin::Def(0)), ("helper", made), ("(", made), (")", made), ("->", TextOrigin::Def(3)), ("u8", TextOrigin::Def(4)), ("{", made), ("0", made), ("}", made)], alloc)
 }
@@ -159,7 +170,7 @@ fn def_expansion<'a>(alloc: Alloc<'a>) -> (Buf<'a>, AVec<'a, u8>) {
 fn own_tokens_are_reported_at_the_call() {
     let alloc = blaze_own::testing::heap().alloc();
     let (text, bytes) = def_expansion(alloc);
-    let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
+    let (column, _) = OriginsRef::open(&bytes.0).expect("the column reads back");
     let (start, end) = range_of(text.as_str(), "u8");
     let mapped = map_range(column, start, end);
     std::println!("origin def: at the call ({:?})", match mapped {
@@ -169,7 +180,7 @@ fn own_tokens_are_reported_at_the_call() {
     assert_eq!(mapped, Mapped::Call(NotInput::Def));
     // A range of input and made tokens together is not wholly the user's: the call.
     let (text, bytes) = launcher(alloc);
-    let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
+    let (column, _) = OriginsRef::open(&bytes.0).expect("the column reads back");
     let (start, end) = range_of(text.as_str(), "let io : Io =");
     assert_eq!(map_range(column, start, end), Mapped::Call(NotInput::Made));
 }
@@ -201,9 +212,8 @@ fn shared_places_are_one_row_each() {
     let text = "/// Doc.\n#[derive(Show)]\npub struct N<'a> { n: &'a u8 }";
     let places = input_places(text, InputShape::Whole, Edition::E2021, alloc).expect("the text lexes");
     let column = OriginColumn::input_identity(&places, |_| None, alloc).expect("one row a place is sorted");
-    let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
-    column.write(&mut bytes).expect("a small column");
-    let (read, _) = OriginsRef::open(&bytes).expect("the column reads back");
+    let bytes = encode(&column, alloc);
+    let (read, _) = OriginsRef::open(&bytes.0).expect("the column reads back");
     assert!(read.len() < places.len(), "tokens share places: {} rows for {} tokens", read.len(), places.len());
     for (needle, from) in [("/// Doc.", 0), ("'a", text.find("n:").expect("the field")), ("#[derive(Show)]", 0)] {
         let at = from + text[from..].find(needle).expect("the needle");
@@ -235,19 +245,17 @@ fn marks_ride_in_the_same_column() {
         column.push(0, 2, TextOrigin::Def(0), marks[0]).expect("in order");
         column.push(3, 9, TextOrigin::Input(4), marks[1]).expect("in order");
         column.push(10, 12, TextOrigin::Def(1), marks[2]).expect("in order");
-        let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
-        column.write(&mut bytes).expect("a small column");
-        bytes
+        encode(&column, alloc)
     };
     let bytes = bytes_of([Some(opaque), None, Some(opaque)]);
-    let (column, _) = OriginsRef::open(&bytes).expect("the column reads back");
+    let (column, _) = OriginsRef::open(&bytes.0).expect("the column reads back");
     assert_eq!((column.mark(0), column.mark(1), column.mark(2)), (Some(opaque), None, Some(opaque)));
-    assert_eq!(bytes.len(), 8 + crate::origin_column::MARK + 3 * crate::origin_column::ROW, "one mark kept once");
+    assert_eq!(bytes.0.len(), 8 + crate::origin_column::MARK + 3 * crate::origin_column::ROW, "one mark kept once");
     // Two marks met in either order: equal bytes.
     let (a, b) = (bytes_of([Some(opaque), None, Some(other)]), bytes_of([Some(other), None, Some(opaque)]));
-    let (ra, _) = OriginsRef::open(&a).expect("reads");
+    let (ra, _) = OriginsRef::open(&a.0).expect("reads");
     assert_eq!((ra.mark(0), ra.mark(2)), (Some(opaque), Some(other)));
-    assert_eq!(a[..8 + 2 * crate::origin_column::MARK], b[..8 + 2 * crate::origin_column::MARK]);
+    assert_eq!(a.0[..8 + 2 * crate::origin_column::MARK], b.0[..8 + 2 * crate::origin_column::MARK]);
     assert_eq!(crate::origin_column::MARK, 84, "TextMark is 76 bytes plus 8-byte little-endian hygiene");
     assert!(other.as_outer_mark().local_inner, "as_outer_mark preserves local_inner");
     assert!(!opaque.as_outer_mark().local_inner, "as_outer_mark preserves local_inner = false");
@@ -257,9 +265,9 @@ fn marks_ride_in_the_same_column() {
     assert_ne!(other.as_outer_mark().of, other_arm2.as_outer_mark().of);
     assert_ne!(other.local_hygiene(), other_arm2.local_hygiene());
     let rec_bytes = bytes_of([Some(other), None, Some(other_arm2)]);
-    let (rec_col, _) = OriginsRef::open(&rec_bytes).expect("recursive marks open");
+    let (rec_col, _) = OriginsRef::open(&rec_bytes.0).expect("recursive marks open");
     assert_eq!((rec_col.mark(0), rec_col.mark(2)), (Some(other), Some(other_arm2)));
-    assert_eq!(rec_bytes.len(), 8 + 2 * crate::origin_column::MARK + 3 * crate::origin_column::ROW);
+    assert_eq!(rec_bytes.0.len(), 8 + 2 * crate::origin_column::MARK + 3 * crate::origin_column::ROW);
     // Negative controls: corrupt flag bits, even non-zero hygiene, or non-zero hygiene on Transparent.
     let mut bad_flags = other.to_bytes();
     bad_flags[69] |= 0x02; // unknown flag bit above LOCAL_INNER_BIT

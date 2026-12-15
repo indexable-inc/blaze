@@ -25,10 +25,10 @@
 //! and their bound are the same. A map's order never reaches an answer: the key index is a
 //! lookup only. The memo lives for one call; the scratch holds no answer between calls.
 
-use core::mem;
+use core::ptr;
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec, swap_linear};
 
 use crate::scratch::{ScratchMap, ScratchVec, scratch_map};
 
@@ -61,7 +61,7 @@ pub struct ThroughScratch<'a> {
     /// Slot -> the node the world handed: EMPTY between walks. Its block is lent to each walk
     /// as the node list of that walk's world ([`Walk`]) and given back empty, so the lifetime
     /// here is never a world's (`'static` names no borrow: the vector holds no value).
-    reached: AVec<'a, Reached<'static>>,
+    reached: ScratchVec<'a, Reached<'static>>,
     /// The slot of each walked edge's source, node after node, resolved once when its node is
     /// walked (node `i`'s edges from `reached[i].first_edge`).
     edge_slots: ScratchVec<'a, u32>,
@@ -84,7 +84,7 @@ impl<'a> ThroughScratch<'a> {
             alloc,
             keys: ScratchVec::new_in(alloc),
             index: scratch_map(alloc),
-            reached: Vec::new_in(alloc),
+            reached: ScratchVec::new_in(alloc),
             edge_slots: ScratchVec::new_in(alloc),
             vals: ScratchVec::new_in(alloc),
             finds: 0,
@@ -128,8 +128,9 @@ impl<'a> ThroughScratch<'a> {
     fn walk<'s, 'w>(&'s mut self) -> Walk<'s, 'a, 'w> {
         self.clear();
         self.walks += 1;
-        let lent = mem::replace(&mut self.reached, Vec::new_in(self.alloc));
-        Walk { reached: relifetime(lent), edges: 0, scratch: self }
+        let mut walk = Walk { reached: ScratchVec::new_in(self.alloc), edges: 0, scratch: self };
+        walk.swap_empty_nodes();
+        walk
     }
 
     /// The capacities of every buffer: a second walk of a graph no larger than the first does
@@ -145,38 +146,33 @@ impl<'a> ThroughScratch<'a> {
     }
 }
 
-/// `v`'s block as an empty vector of the same values under another lifetime: what lends the
-/// scratch's node list to one walk and takes it back.
-/// The legacy vector supplies the raw-parts transfer used to keep the allocation across walks.
-fn relifetime<'a, 'x, 'y>(mut v: AVec<'a, Reached<'x>>) -> AVec<'a, Reached<'y>> {
-    v.clear();
-    let (ptr, _, capacity, alloc) = v.into_raw_parts_with_alloc();
-    // SAFETY: `Reached<'x>` and `Reached<'y>` differ only in a lifetime, which no layout depends
-    // on: one size, one alignment. So the block `ptr` of `capacity` values, which `alloc` made for
-    // `Reached<'x>` (or, at capacity 0, the dangling aligned pointer of an empty vector), is
-    // exactly a block of `capacity` `Reached<'y>`, freed later by the same `alloc` with the same
-    // layout. The length is 0: no value of lifetime `'x` is ever read as one of `'y`.
-    unsafe { Vec::from_raw_parts_in(ptr.cast::<Reached<'y>>(), 0, capacity, alloc) }
-}
-
 /// One walk's view of a [`ThroughScratch`]: the scratch's buffers, and its node list as the
 /// nodes of the world `'w`, borrowed for this walk alone. Dropped (at the walk's end, or on an
 /// early return), it gives the node list back to the scratch, empty.
 struct Walk<'s, 'a, 'w> {
     scratch: &'s mut ThroughScratch<'a>,
-    reached: AVec<'a, Reached<'w>>,
+    reached: ScratchVec<'a, Reached<'w>>,
     /// The edges of the nodes reached so far: where the next node's edge slots begin.
     edges: u32,
 }
 
 impl Drop for Walk<'_, '_, '_> {
     fn drop(&mut self) {
-        let lent = mem::replace(&mut self.reached, Vec::new_in(self.scratch.alloc));
-        self.scratch.reached = relifetime(lent);
+        self.swap_empty_nodes();
     }
 }
 
 impl<'w> Walk<'_, '_, 'w> {
+    /// Lend or return only the empty backing block. Each guard keeps its typed cleanup.
+    fn swap_empty_nodes(&mut self) {
+        self.reached.clear();
+        let stored = ptr::from_mut(&mut *self.scratch.reached).cast::<Vec<Reached<'w>>>();
+        // SAFETY: The stored list starts empty and only receives an empty list here.
+        // Both use scratch.alloc, have identical layouts and are exclusively borrowed.
+        // No reference to this walk's world can reach the 'static list.
+        unsafe { swap_linear(&mut *stored, &mut *self.reached) };
+    }
+
     /// The slot of `key`, if the walk has reached it.
     fn find(&mut self, key: ItemKey) -> Option<u32> {
         let scratch = &mut *self.scratch;

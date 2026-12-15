@@ -41,7 +41,7 @@ pub(crate) trait Copying: Values {
     fn direct_run(&self, binder: u32) -> Option<(Toks, u32)>;
 }
 
-impl Copying for Flat<'_, '_> {
+impl Copying for Flat<'_> {
     const RANGES: bool = true;
 
     fn direct_run(&self, binder: u32) -> Option<(Toks, u32)> {
@@ -49,7 +49,7 @@ impl Copying for Flat<'_, '_> {
     }
 }
 
-impl Copying for Bindings<'_> {
+impl Copying for Bindings {
     const RANGES: bool = false;
 
     fn direct_run(&self, _binder: u32) -> Option<(Toks, u32)> {
@@ -147,9 +147,7 @@ pub(super) fn joint(out: &Out<'_, '_>, a: TokenOrigin, b: TokenOrigin) -> bool {
 pub(super) fn set_last_alone(out: &mut Out<'_, '_>) {
     let tokens = out.exp.tokens.tokens();
     let last = tokens.iter().rposition(|token| !matches!(token.kind, TokenKind::Close(_)));
-    if let Some(at) = last
-        && matches!(tokens[at].kind, TokenKind::Punct { .. })
-    {
+    if let Some(at) = last.filter(|&at| matches!(tokens[at].kind, TokenKind::Punct { .. })) {
         out.exp.tokens.set_spacing(at, Spacing::Alone);
     }
 }
@@ -182,9 +180,7 @@ pub(super) fn copy_frags(
         out.exp.origins.reserve(n);
         for at in toks.at..end {
             let origin = view.origin(at);
-            if let Some(before) = prev
-                && joint(out, before, origin)
-            {
+            if prev.is_some_and(|before| joint(out, before, origin)) {
                 let last = out.exp.tokens.len() - 1;
                 out.exp.tokens.set_spacing(last, Spacing::JointHidden);
             }
@@ -208,9 +204,9 @@ pub(super) fn copy_frags(
         }
         if alone {
             set_last_alone(out);
-            if let Some(last) = out.exp.tokens.tokens().last()
-                && matches!(last.kind, TokenKind::Punct { spacing: Spacing::Alone, .. })
-            {
+            if out.exp.tokens.tokens().last().is_some_and(|last| {
+                matches!(last.kind, TokenKind::Punct { spacing: Spacing::Alone, .. })
+            }) {
                 prev = Some(*out.exp.origins.last().expect("one origin per token"));
             }
         }
