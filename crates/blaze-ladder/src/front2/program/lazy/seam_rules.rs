@@ -665,7 +665,7 @@ impl<'n> Anchor<'n> {
             return Some(Self::Item(lib));
         }
         let (container, _) = names.member_owner(lib)?;
-        let row = member_row(names, container, lib)?;
+        let row = names.position_member(container, lib)?;
         Some(Self::Member { container, row })
     }
 
@@ -935,7 +935,7 @@ impl<'n> Anchor<'n> {
                 TextAt::Expansion(call) => call,
             };
             if let Self::Member { container, .. } = anchor
-                && let Some(row) = member_row(names, container, call)
+                && let Some(row) = names.position_member(container, call)
             {
                 anchor = Self::Member { container, row };
             } else if names.has_text(call) {
@@ -1047,20 +1047,6 @@ impl<'n> Anchor<'n> {
             }
         }
     }
-}
-
-fn member_row<'n, S: NamesSource<'n>>(
-    names: S,
-    container: LibKey,
-    lib: LibKey,
-) -> Option<MemberOf<'n>> {
-    let mut row = None;
-    names.each_member(container, &mut |m| {
-        if m.key == lib {
-            row = Some(m);
-        }
-    });
-    row
 }
 
 #[derive(Clone, Copy)]
@@ -1426,7 +1412,9 @@ fn position_at<'n, S: NamesSource<'n>>(
 ) -> Result<(u32, u32), PositionGap> {
     let text = names.file_text(krate, i).ok_or(PositionGap::NoFile)?;
     let site = if start.is_invocation() { 0 } else { site };
-    line_and_column(text, start.byte(names, krate, text, alloc)?, site)
+    let start = start.byte(names, krate, text, alloc)?;
+    let byte = start.checked_add(site).ok_or(PositionGap::PastText)?;
+    names.indexed_position(krate, i, byte).unwrap_or_else(|| line_and_column(text, start, site))
 }
 
 /// Byte `start + site` of `text` as a line and a column, each from 1, the column in chars.
