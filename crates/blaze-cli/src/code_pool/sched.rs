@@ -618,6 +618,7 @@ impl TierAdmission {
 
     /// Only a short slice timeout is retryable. A cancelled or expired
     /// parent would stop every subsequent receive immediately.
+    #[cfg(test)]
     fn recv_slice<'t>(
         &self,
         done: &PoolQueue<TierUpOutcome<'t>>,
@@ -827,25 +828,6 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         let outcome = self.channels.tier_up_done.try_recv().ok()?;
         self.admission.opt_finished();
         Some(outcome)
-    }
-
-    /// Closes all worker *inboxes* (`compile_inboxes` + `tier_up_inboxes`) while keeping
-    /// `tier_up_done` open so already-dispatched Tier-1 opt jobs finish and can be drained
-    /// within a bounded post-exit budget (Rule 18).
-    pub(crate) fn close_inboxes(&self) {
-        for ch in self.channels.compile_inboxes.iter() {
-            ch.close();
-        }
-        for ch in self.channels.tier_up_inboxes.iter() {
-            ch.close();
-        }
-    }
-
-    /// Waits up to `wait` for one completed Tier-1 [`TierUpOutcome`] (Rule 18 bounded).
-    /// Returns `Ok(Some(outcome))` on completion, `Ok(None)` if the slice elapsed, or `Err(())`
-    /// if the channel closed or the parent stopped.
-    pub(crate) fn recv_tier_up_slice(&self, wait: Duration) -> Result<Option<TierUpOutcome<'t>>, ()> {
-        self.admission.recv_slice(&self.channels.tier_up_done, self.cx, self.clock, wait)
     }
 
     /// Cooperatively stops all workers (`stop = true`, closes worker inboxes and `procs_relay`)
@@ -1087,10 +1069,7 @@ impl CachedLirChannels<'_> {
     }
 
     fn close(&self) {
-        self.stop.store(true, Ordering::Release);
-        for ch in self.inboxes.iter() {
-            ch.close();
-        }
+        self.request_stop();
         self.done.close();
     }
 
@@ -1173,12 +1152,12 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
         Some(outcome)
     }
 
-    pub(crate) fn close_inboxes(&self) {
-        for ch in self.channels.inboxes.iter() {
-            ch.close();
-        }
+    /// Wake idle workers and cancel active ones, leaving completed replies drainable.
+    pub(crate) fn request_stop(&self) {
+        self.channels.request_stop();
     }
 
+    #[cfg(test)]
     pub(crate) fn recv_tier_up_slice(&self, wait: Duration) -> Result<Option<TierUpOutcome<'t>>, ()> {
         self.admission.recv_slice(&self.channels.done, self.cx, self.clock, wait)
     }
@@ -1188,7 +1167,7 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
         end_wait: Duration,
         mut on_tier_up: impl FnMut(TierUpOutcome<'t>),
     ) -> Result<(), TaskError> {
-        self.channels.request_stop();
+        self.request_stop();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
         let joined = join_workers(&mut self.tasks, &ending);
         while let Some(done) = self.try_recv_tier_up() {
@@ -1703,6 +1682,41 @@ mod tests {
     use blaze_typeck::ItemKey;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_exit_cancels_queued_cached_lir_without_closing_replies() {
+        let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("test world");
+        io.with_test_workers(core::num::NonZeroU32::MIN, |cx| {
+            let shared = heap().shared();
+            let arena = Arena::new(bstd::mem::Tag::Other);
+            let mut inboxes = Vec::new_in(shared);
+            inboxes.push(pool_queue("cached ticket", NonZeroUsize::MIN, shared));
+            let channels = CachedLirChannels {
+                inboxes,
+                done: pool_queue("cached reply", NonZeroUsize::MIN, shared),
+                wake: Arc::new_in(WakePipe::new().expect("wake pipe"), shared),
+                stop: CachePadded::new(AtomicBool::new(false)),
+            };
+            let jobs = &channels.inboxes[0];
+            let job = CachedLirWork {
+                slot: blaze_launch::Slot(7), symbol: [1; 32], base_key: [2; 32], blzlir_bytes: &[],
+            };
+            assert!(jobs.try_send(job).is_ok());
+            channels.request_stop();
+            assert!(channels.stop.load(Ordering::Acquire));
+            let machine = crate::own_process::portable_opt_machine(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true,
+            });
+            run_cached_lir_worker_loop(
+                TierUpWorkerId(0), cx, jobs, &channels.done, None, &channels.stop, &arena, None, machine,
+            ).expect("retire queued ticket");
+            let reply = channels.done.try_recv().expect("cancellation reply");
+            assert_eq!(reply.slot, blaze_launch::Slot(7));
+            assert!(reply.cancelled && reply.compiled.is_none());
+            assert!(matches!(channels.done.try_recv(), Err(RecvError::Empty { .. })));
+        });
+    }
 
     #[test]
     fn eager_split_moves_spare_workers_to_demand_and_queues_hot_jobs_first() {
