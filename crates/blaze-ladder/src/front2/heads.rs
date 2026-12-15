@@ -3425,6 +3425,10 @@ pub fn is_trait_container<'n, S: NamesSource<'n>>(
 }
 
 pub struct Store<'n> {
+    /// Only installed by a head freeze. Its checked bodies refer to this
+    /// store's types and its inputs belong to that one recording owner.
+    pub(super) freeze_consts: Option<Box<super::consts::Consts<'n>, Alloc<'static>>>,
+    pub(super) method_views: super::borrows::LocalMethodViews,
     pub tys: PortableTys<'static>,
     /// Per-body scratch allocator (`BODY_SCRATCH` during stretch reuse; equal to `tys.alloc()`
     /// otherwise). Persistent head rows always allocate in `tys.alloc()`; per-body temporary
@@ -4234,6 +4238,8 @@ impl<'n> Store<'n> {
     /// in it, and `tys.alloc()` gives it to everything the store keeps for the check.
     pub fn new(sized: Option<LibKey>, frame: &'n blaze_mem::Frame, alloc: Alloc<'static>) -> Store<'n> {
         Store {
+            method_views: super::borrows::LocalMethodViews::new(alloc),
+            freeze_consts: None,
             tys: match super::rows::stable_tys(alloc) {
                 Ok(tys) => tys,
                 // `new_stable` refuses only columns that already hold rows; these are new.
@@ -4323,6 +4329,8 @@ impl<'n> Store<'n> {
     pub fn reset(&mut self, sized: Option<LibKey>, pointers: super::receiver::Pointers) {
         let heads_alloc = self.tys.alloc();
         let Store {
+            freeze_consts,
+            method_views,
             tys, work, maps, where_const_answers, where_const_pending, where_const_owners,
             adts, auto_copy_pub, hot_state, adt_declarations, field_defaults,
             impls, provisional_impls, provisional_used, active_consts, fns,
@@ -4337,6 +4345,8 @@ impl<'n> Store<'n> {
             asks, asked, gate, stretch_facts, stretch_facts_crate, seed_on_ensure,
             parse_scratch, round_scratch,
         } = self;
+        *freeze_consts = None;
+        method_views.clear();
         *stretch_facts = None;
         *stretch_facts_crate = None;
         *seed_on_ensure = true;
@@ -6151,8 +6161,17 @@ impl<'n> Store<'n> {
         match detail {
             ItemDetail::Impl => it.impl_header.filter(|h| blaze_zir::nested::has_writing_block(h)).map(|h| (key, h)),
             ItemDetail::Trait => {
-                let head = blaze_zir::nested::trait_head(it.text);
-                blaze_zir::nested::has_writing_block(head).then_some((key, head))
+                // Keep seeded_text_of and detail_of above the memo. Other
+                // freezes over this reader have independent read recorders.
+                let scan = || {
+                    let head = blaze_zir::nested::trait_head(it.text);
+                    blaze_zir::nested::has_writing_block(head).then_some(head.len())
+                };
+                let len = match names.obligation_records() {
+                    Some(records) => records.trait_header_len(key, scan),
+                    None => scan(),
+                }?;
+                Some((key, &it.text[..len]))
             }
             ItemDetail::TraitAlias => blaze_zir::nested::has_writing_block(it.text).then_some((key, it.text)),
             ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => blaze_zir::nested::adt_has_writing_block(it.text).then_some((key, it.text)),

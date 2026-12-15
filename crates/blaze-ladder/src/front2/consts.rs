@@ -55,6 +55,157 @@ pub const MOST_NEEDS: u32 = 256;
 /// the needs do not settle (rule 18).
 pub const MOST_STEPS: u32 = 4096;
 
+/// A deliberately bounded subset of head constants. Only successful operations
+/// on concrete primitives can bypass checking. The normal evaluator owns all
+/// diagnostics (including invalid suffixes, overflow and division by zero).
+pub(super) fn primitive_bits(text: &str, ty: tc::PNode) -> Option<u128> {
+    use blaze_consteval::arith::{Plant, int_binop, int_info};
+    use tc::{BinOp, PNode};
+
+    if text.len() > 128 || !text.is_ascii() {
+        return None;
+    }
+    let text = ungroup(text);
+    if ty == PNode::Bool {
+        return match text {
+            "true" | "!false" => Some(1),
+            "false" | "!true" => Some(0),
+            _ => None,
+        };
+    }
+    if ty == PNode::Char {
+        return text.starts_with('\'').then(|| crate::front_words::int_value(text))?;
+    }
+    let (bits, signed) = int_info(ty)?;
+    // At most one binary operation. Each side must independently consume
+    // a complete literal, so there is no precedence or associativity guess.
+    let Some((at, _)) = text.bytes().enumerate().skip(1).find(|&(_, b)| b"+-*/%<>&|^".contains(&b)) else {
+        return integer_operand(text, ty);
+    };
+    let (left, rest) = text.split_at(at);
+    let (op, len) = match rest.as_bytes() {
+        [b'<', b'<', ..] => (BinOp::Shl, 2),
+        [b'>', b'>', ..] => (BinOp::Shr, 2),
+        [b'+', ..] => (BinOp::Add, 1),
+        [b'-', ..] => (BinOp::Sub, 1),
+        [b'*', ..] => (BinOp::Mul, 1),
+        [b'/', ..] => (BinOp::Div, 1),
+        [b'%', ..] => (BinOp::Rem, 1),
+        [b'&', ..] => (BinOp::BitAnd, 1),
+        [b'|', ..] => (BinOp::BitOr, 1),
+        [b'^', ..] => (BinOp::BitXor, 1),
+        _ => return None,
+    };
+    let right = ungroup(&rest[len..]);
+    let rhs = if matches!(op, BinOp::Shl | BinOp::Shr) {
+        integer_suffix(right).unwrap_or(PNode::Int(tc::IntTy::I32))
+    } else {
+        ty
+    };
+    let a = integer_operand(left, ty)?;
+    let b = integer_operand(right, rhs)?;
+    // Even 0 << 32 and 0 >> 32 are invalid on a 32-bit target. The
+    // evaluator's arithmetic works on 64-bit pointer integers, but the
+    // record's byte width is determined by the defining crate.
+    if matches!(op, BinOp::Shl | BinOp::Shr) && b >= 32 && is_pointer_int(ty) {
+        return None;
+    }
+    match int_binop(op, a, b, bits, signed, int_info(rhs)?, Plant::None) {
+        Ok(value) => portable_bits(ty, value),
+        Err(_) => None, // rerun with the source span and the evaluator's diagnostic
+    }
+}
+
+fn ungroup(text: &str) -> &str {
+    let mut s = text.trim();
+    // Do not peel the two independent groups of `(1) + (2)`.
+    for _ in 0..8 {
+        let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else { break };
+        let mut depth = 0i32;
+        for b in inner.bytes() {
+            depth += i32::from(b == b'(') - i32::from(b == b')');
+            if depth < 0 { return s; }
+        }
+        if depth != 0 { return s; }
+        s = inner.trim();
+    }
+    s
+}
+
+fn integer_suffix(text: &str) -> Option<tc::PNode> {
+    super::types::PRIMS.iter().find_map(|&(name, node)| {
+        (matches!(node, tc::PNode::Int(_) | tc::PNode::Uint(_)) && text.ends_with(name)).then_some(node)
+    })
+}
+
+/// A cast names a type. Resolve it for this owner even when another head
+/// wrote the same expression. Hygiene, local scopes and aliases require the
+/// full checker. Only a single literal (possibly signed) may precede `as`.
+pub(super) fn literal_cast<'n, S: NamesSource<'n>>(names: S, ask: &super::anon::Ask) -> Option<u128> {
+    use crate::resolve::{Kind, Ns, Paths};
+    use blaze_consteval::arith::num_cast;
+    if ask.text.len() > 128 || !ask.text.is_ascii() || !matches!(ask.ty, tc::PNode::Int(_) | tc::PNode::Uint(_)) {
+        return None;
+    }
+    let (input, target) = ungroup(&ask.text).split_once(" as ")?;
+    let target = target.trim();
+    if super::anon::prim_name(ask.ty)? != target
+        || super::keys::anon_const_key(super::keys::checker_of(ask.module), &ask.name) != super::keys::checker_of(ask.need)
+        || ask.body.is_some() || ask.self_ty.is_some()
+    {
+        return None;
+    }
+    let input = ungroup(input);
+    let from = integer_suffix(input).unwrap_or(tc::PNode::Int(tc::IntTy::I32));
+    let value = integer_operand(input, from)?;
+    let Ok(found) = (Paths { names }).path(ask.module, false, &[target], Ns::Type) else { return None };
+    if !matches!(found.kind, Kind::Builtin(name) if name == target) {
+        return None;
+    }
+    match num_cast(from, ask.ty, value) {
+        Ok(value) => portable_bits(ask.ty, value),
+        Err(_) => None, // Let the checked body report the cast refusal.
+    }
+}
+
+fn is_pointer_int(ty: tc::PNode) -> bool {
+    matches!(ty, tc::PNode::Int(tc::IntTy::Isize) | tc::PNode::Uint(tc::UintTy::Usize))
+}
+
+/// Only memoize values with identical validity and bits at both pointer
+/// widths. Check each operand too, before a later operation can hide a
+/// too-large literal, signed overflow, or width-dependent complement.
+fn portable_bits(ty: tc::PNode, value: u128) -> Option<u128> {
+    if is_pointer_int(ty) {
+        let signed = matches!(ty, tc::PNode::Int(_));
+        if value > (u128::from(u32::MAX) >> u32::from(signed)) {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+fn integer_operand(text: &str, ty: tc::PNode) -> Option<u128> {
+    use blaze_consteval::arith::{int_info, mask};
+    let text = ungroup(text);
+    let (bits, signed) = int_info(ty)?;
+    let neg = text.starts_with('-');
+    let invert = text.starts_with('!');
+    let literal = if neg || invert { ungroup(&text[1..]) } else { text };
+    if !literal.as_bytes().first()?.is_ascii_digit() || integer_suffix(literal).is_some_and(|suffix| suffix != ty) {
+        return None;
+    }
+    let value = crate::front_words::int_value(literal)?;
+    let max = mask(u128::MAX, bits - u32::from(signed));
+    if neg {
+        if !signed || value > max + 1 { return None; }
+        return portable_bits(ty, mask(value.wrapping_neg(), bits));
+    }
+    if value > max { return None; }
+    portable_bits(ty, value)?;
+    portable_bits(ty, if invert { mask(!value, bits) } else { value })
+}
+
 /// The first failure encountered while preparing a body for interpretation.
 pub enum RequiredBodyCause {
     Lower(BodyError),
