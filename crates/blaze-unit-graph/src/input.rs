@@ -73,8 +73,8 @@ pub enum DepSource<'a> {
     Path,
     /// By `path`, to a directory that is absolute or leaves the folder the layout reads the
     /// workspace under (blaze-manifest `Source::Outside`): `path` as the manifest writes it
-    /// (manifest text, so nothing of the machine is added). When unanswered for a local package
-    /// — or whenever reached from a non-local (registry/git) package — reaching it is
+    /// (manifest text, so nothing of the machine is added). When the lock names a local package
+    /// for it that is unanswered, or that a non-local (registry/git) package reaches, it is
     /// [`crate::UnitError::PathOutsideAnchor`], naming the package, the dependency and this
     /// path, never a lookup that cannot succeed. It locks as [`DepSource::Path`] does.
     OutsideAnchor { path: Text<'a> },
