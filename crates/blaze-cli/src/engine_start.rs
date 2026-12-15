@@ -51,9 +51,6 @@ enum Ignore {
     /// The error's words are the start's refusal returned: the error borrows the start's frame
     /// or crate list, or its holder is words by design.
     KeptAsWords,
-    /// Optional warm-reuse probe (home `.blzpgo` or cached lazy table) failed; execution proceeds
-    /// cleanly via the standard start path.
-    OptionalWarmReuse,
     /// A non-`Send` `CliError` inside an overlapped startup prefetch worker is recomputed verbatim
     /// on the coordinator thread upon join.
     RecomputeOnCoordinator,
@@ -67,7 +64,6 @@ impl bstd::error::Why for Ignore {
             Ignore::ChildStatusWins => "child-status-wins: report store cleanup failures without replacing the prebuilt program's result",
             Ignore::AfterFirstRead => "after-first-read: a decode's store reads already failed once and that first error is returned when the decode ends; a later read's failure comes after the decode is already refused",
             Ignore::KeptAsWords => "kept-as-words: the start's refusal holds the error's words, which are returned: the error borrows the start's frame or crate list (`RunIdsError<'_>`, `NativeError<'r>`) and the command's error outlives both, or its holder is words by design (run_parent.rs `ParentError::Names`)",
-            Ignore::OptionalWarmReuse => "optional-warm-reuse: probing an optional warm-reuse cache record or home .blzpgo profile failed; execution proceeds cleanly via the standard start path",
             Ignore::RecomputeOnCoordinator => "recompute-on-coordinator: non-Send startup prefetch CliError is discarded here and recomputed verbatim on the coordinator thread",
         }
     }
@@ -103,6 +99,10 @@ pub(crate) enum StartError {
     NoProgram,
     /// The answer has no `Units` row with a record: the program's entry has no crate list.
     NoUnits,
+    NoPackJournal,
+    PackBounds { key: Key },
+    PackConflict { key: Key },
+    PackIndex { key: Key },
     /// A test unit's run place (its package root and run-time variables) could not be made
     /// (test_drive.rs `package_run`): its words, frame-free as [`StartError::BodyIds`]'s.
     TestPlace { shown: std::boxed::Box<str> },
@@ -132,6 +132,10 @@ impl fmt::Display for StartError {
             StartError::BodyIds { shown } => write!(f, "the body ids of the answer: {shown} (run_ids.rs, engine_start.rs `body_ids`)"),
             StartError::NoProgram => write!(f, "the walk of the answer found no program (run_names.rs `found_answered`, engine_start.rs `run_program`)"),
             StartError::NoUnits => write!(f, "the checkout's answer has no `Units` record: the program's entry cannot be found (engine_start.rs `run_program`)"),
+            StartError::NoPackJournal => f.write_str("lazy run has no pack FileItems publication journal"),
+            StartError::PackBounds { key } => write!(f, "run pack FileItems record at {key:?} has invalid bounds"),
+            StartError::PackConflict { key } => write!(f, "different run pack FileItems records were produced for {key:?}"),
+            StartError::PackIndex { key } => write!(f, "run pack FileItems root at {key:?} is missing or malformed"),
             StartError::TestPlace { shown } => write!(f, "a test unit's run place: {shown} (engine_start.rs `run_tests`)"),
             StartError::AbortTests { test, dependency } => write!(
                 f,
@@ -2556,32 +2560,21 @@ pub(crate) fn run_jit_built(
     run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None)
 }
 
-/// Loads and decodes any home `.blzpgo` portable PGO profile digest for `pgo_shape`, returning
-/// `None` on miss or optional-warm-reuse error (matching `probe_warm_direct_mmap`).
+/// Only an absent home profile contributes no digest to the launch identity.
 fn load_home_blzpgo_digest(
     cx: &Cx,
     fs: &bstd::fs::Fs,
     home_root: Option<crate::store::HomeRoot<'_>>,
     pgo_shape: ContentId,
     frame: &bstd::mem::Frame,
-) -> Option<[u8; 32]> {
-    home_root.and_then(|root| {
-        let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, fs, root, pgo_shape, frame) {
-            Ok(opt) => opt,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
-                None
-            }
-        };
-        let raw = raw_opt?;
-        match blaze_lir::portable_pgo::decode_blzpgo(raw.as_slice()) {
-            Ok(v) => Some(v.digest()),
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptionalWarmReuse);
-                None
-            }
-        }
-    })
+) -> Result<Option<[u8; 32]>, crate::pgo_store::PgoStoreError> {
+    let Some(root) = home_root else { return Ok(None) };
+    let Some(raw) = crate::pgo_store::load_home_blzpgo(cx, fs, root, pgo_shape, frame)? else {
+        return Ok(None);
+    };
+    let profile = blaze_lir::portable_pgo::decode_blzpgo(raw.as_slice())
+        .map_err(|why| crate::pgo_store::PgoStoreError::Portable(crate::pgo_store::portable_pgo_error_label(why)))?;
+    Ok(Some(profile.digest()))
 }
 
 /// `Send`-safe subset of [`CliError`] returned by overlapped startup prefetch workers
@@ -2637,7 +2630,7 @@ impl StartupPrefetchError {
 struct RunStartupPrefetch {
     profile_settings: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), StartupPrefetchError>,
     ext_pgo: Result<Option<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, [u8; 32])>, StartupPrefetchError>,
-    home_blzpgo_digest: Option<[u8; 32]>,
+    home_blzpgo_digest: Result<Option<[u8; 32]>, crate::pgo_store::PgoStoreError>,
 }
 
 #[expect(clippy::too_many_arguments, reason = "overlapped startup prefetch takes explicit root_manifest captured on the command thread")]
@@ -2667,57 +2660,9 @@ fn prefetch_run_startup(
     RunStartupPrefetch { profile_settings, ext_pgo, home_blzpgo_digest }
 }
 
-#[expect(clippy::too_many_arguments, reason = "isolated warm direct-mmap probe helper keeping run_program_with borrows disjoint")]
-fn probe_warm_direct_mmap<'r>(
-    lent: &'r crate::store::CommandLent,
-    scope_is_whole: bool,
-    root: ContentId,
-    cert: Key,
-    toolchain: blaze_toolchain::ToolchainId,
-    tools: &[Tool; KINDS],
-    today: &crate::start_list::Today,
-    builder: &blaze_ladder::code_records::Builder,
-    pgo_keys: &crate::pgo_store::PgoKeyBundle,
-    native_library: Option<[u8; 32]>,
-    pgo_key: Option<&blaze_cas::Key>,
-    overrides_pgo_shape: Option<ContentId>,
-    home_blzpgo_digest: Option<[u8; 32]>,
-    external_blzpgo_digest: Option<[u8; 32]>,
-    alloc: Alloc<'_>,
-) -> Option<([u8; 32], &'r [u8])> {
-    let cached_closed = crate::own_process::probe_direct_mmap_for_start(
-        lent,
-        today,
-        builder,
-        pgo_keys,
-        native_library,
-        pgo_key,
-        overrides_pgo_shape,
-        home_blzpgo_digest,
-        external_blzpgo_digest,
-        alloc,
-    )?;
-    if !scope_is_whole {
-        let whole_table_cas_key = crate::run_ids::table_key(Key(root), toolchain, tools);
-        match lent.get(&blaze_cas::Key(whole_table_cas_key.0)) {
-            Ok(Some(held)) => return Some((cached_closed, held.bytes)),
-            Ok(None) => {}
-            Err(why) => bstd::error::ignored(why, Ignore::OptionalWarmReuse),
-        }
-    }
-    let table_cas_key = crate::run_ids::table_key(cert, toolchain, tools);
-    match lent.get(&blaze_cas::Key(table_cas_key.0)) {
-        Ok(Some(held)) => Some((cached_closed, held.bytes)),
-        Ok(None) => None,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::OptionalWarmReuse);
-            None
-        }
-    }
-}
-
 fn mount_lazy_run_ids<'a, 'r: 'a>(
     table_bytes: &'a [u8],
+    build: (blaze_toolchain::ToolchainId, &[Tool; KINDS]),
     lazy_snapshot: &'a crate::store::StoreSnapshot,
     lazy_rows: &'a blaze_engine::Answer<'r>,
     asked: &'a crate::run_ids::Asked,
@@ -2729,6 +2674,11 @@ fn mount_lazy_run_ids<'a, 'r: 'a>(
         bstd::error::ignored(why, Ignore::KeptAsWords);
         crate::run_parent::ParentError::BodyIds { shown }
     })?;
+    if !parsed.matches_build(build.0, build.1) {
+        return Err(crate::run_parent::ParentError::BodyIds {
+            shown: std::boxed::Box::from("cached body IDs were built by another toolchain or check producer"),
+        });
+    }
     let from = crate::run_ids::ReadsFrom::new(lazy_rows, asked, crate::run_ids::Most::USUAL);
     parsed.reading::<crate::run_ids::Production>(from).map_err(|why| {
         let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
@@ -2782,7 +2732,7 @@ fn run_program_with(
     // unit graph is not read again here (pure-Rust programs hit the CAS memo with zero store reads).
     let closure = program_found.closure_in(alloc);
     let workspace_id = workspace_anchor_id(list, alloc);
-    let pgo_shape = crate::build::build_program_shape(picked, workspace_id, list.key(at));
+    let pgo_shape = overrides.pgo_shape.unwrap_or_else(|| crate::build::build_program_shape(picked, workspace_id, list.key(at)));
     let home_root = standing.place.home_root();
     let pgo_profile = launch.pgo_profile;
     let launch_fs = launch.fs;
@@ -2833,7 +2783,16 @@ fn run_program_with(
     let builder = crate::run_parent::builder_for(picked.edition, overflow, panic, producer, isa).map_err(parent)?;
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
-    let cert = body_ids_cert(standing.root, standing.scope);
+    // Match body_ids_with_root's preference and root the manifest whose shards we mount.
+    let cache = |why| CliError::Start(StartError::Cache { what: "reading the body IDs table", why });
+    let mut cert = body_ids_cert(standing.root, standing.scope);
+    if !matches!(standing.scope, crate::engine_check::CheckScope::Whole) && !standing.defer_target_bodies {
+        let whole = Key(standing.root);
+        let table = crate::run_ids::table_key(whole, standing.toolchain, &standing.tools);
+        if standing.lent.tag_of(&blaze_cas::Key(table.0)).map_err(cache)?.is_some() {
+            cert = whole;
+        }
+    }
     let certificate = crate::start_list::Certificate::of_answer(&standing);
     let today = crate::start_list::Today {
         certificate,
@@ -2870,6 +2829,8 @@ fn run_program_with(
         overrides.external_blzpgo = Some(ext_bytes.as_slice());
         overrides.external_blzpgo_digest = Some(*ext_digest);
     }
+    let own = |why| CliError::OwnProcess(blaze_own::Box::new_in(why, heap.alloc()));
+    let pgo_error = |why| own(crate::own_process::OwnError::Pgo(why));
     let (pgo_keys, _) = crate::pgo_store::PgoKeyBundle::derive_for_store(
         standing.lent,
         producer,
@@ -2877,26 +2838,24 @@ fn run_program_with(
         overrides.pgo_key.as_ref(),
         alloc,
     )
-    .map_err(|why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Pgo(why), heap.alloc())))?;
+    .map_err(pgo_error)?;
     let native_library = native.send.map(|s| s.library.0);
-    let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
-    let direct_mmap_hit = probe_warm_direct_mmap(
+    let cached_closed = crate::own_process::probe_direct_mmap_for_start(
         standing.lent,
-        scope_is_whole,
-        standing.root,
-        cert,
-        standing.toolchain,
-        &standing.tools,
         &today,
         &builder,
         &pgo_keys,
         native_library,
         overrides.pgo_key.as_ref(),
         overrides.pgo_shape,
-        prefetch.home_blzpgo_digest,
+        prefetch.home_blzpgo_digest.map_err(pgo_error)?,
         overrides.external_blzpgo_digest,
         alloc,
-    );
+    ).map_err(own)?;
+    let direct_mmap_hit = match cached_closed {
+        Some(closed) => standing.lent.get(&today.tables[0]).map_err(cache)?.map(|held| (closed, held.bytes)),
+        None => None,
+    };
     let asked = crate::run_ids::Asked::default();
     let ids_snap = if direct_mmap_hit.is_some() {
         None
@@ -2940,11 +2899,12 @@ fn run_program_with(
     let inputs = RunProcs { cx, root, snapshot: found.snapshot(), graph: standing.graph, env, sdk, probes, scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(), frame, names: standing.names, reflect_patches: standing.reflect_patches };
     let maker = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker);
-    let scope_records = crate::front_load::ScopeRecords::new(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
+    let scope_records = crate::front_load::ScopeRecords::for_run(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
     let backing_heads = standing.frozen_heads_for(list)?;
     let impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource> = Some(standing.impl_shelf);
     let lazy_rows = standing.rows();
     let lazy_snapshot = found.snapshot();
+    let lazy_build = (standing.toolchain, &standing.tools);
     let store = &mut *standing.store;
     let (bodies, reads, seen_ref, dirs_ref) = (&mut facts.bodies, &mut read, &seen, &pack_dirs);
     // A speculative AIR walk and a native handoff share the same checked inputs.
@@ -2975,7 +2935,7 @@ fn run_program_with(
             return Ok(ready);
         }
         if let Some(table_bytes) = lazy_bytes_opt.take() {
-            let ready = mount_lazy_run_ids(table_bytes, lazy_snapshot, lazy_rows, &asked, bump, frame)?;
+            let ready = mount_lazy_run_ids(table_bytes, lazy_build, lazy_snapshot, lazy_rows, &asked, bump, frame)?;
             made = Some(ready);
             return Ok(ready);
         }
@@ -3135,7 +3095,16 @@ fn run_program_with(
         return Err(first_of(cx, standing.err, "run", CliError::RunNames(run_names::RunNamesError::Trees { why }), ran));
     }
     match ran {
-        Ok(status) => Ok(Status(status)),
+        Ok(status) => {
+            // A nonzero program exit is still a completed launch. Stage the
+            // validated records and roots together for check_and_open's commit.
+            // An actual run refusal skips that commit, so leave its roots alone.
+            scope_records.persist_pack_outlines(
+                cx, store, lent, today.name.id(), standing.toolchain,
+                |at| blaze_world::crate_list::CrateGraph::toolchain(list, at),
+            )?;
+            Ok(Status(status))
+        }
         // A body the program called that was not checked clean, or did not lower: the program
         // did not run; its words are the parent's, said once (main.rs `run`).
         Err(CliError::Program(error)) => Err(CliError::Ran { command: "run", error }),
@@ -4505,7 +4474,7 @@ mod tests {
             assert_eq!(ov_bytes.as_slice(), ext_bpg1_slice);
             assert_eq!(ov_bytes.as_slice(), in_bytes.as_slice());
             assert_eq!(ov_digest, in_digest);
-            assert_eq!(overlapped.home_blzpgo_digest, inline.home_blzpgo_digest);
+            assert_eq!(overlapped.home_blzpgo_digest.expect("worker digest"), inline.home_blzpgo_digest.expect("inline digest"));
 
             // Lossless error round-trip through `StartupPrefetchError`.
             let usage_err = super::StartupPrefetchError::from_cli(crate::CliError::Usage("bad flag"));

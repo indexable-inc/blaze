@@ -29,16 +29,19 @@
 
 use core::fmt;
 
-use blaze_hash::BuildKeyHasher;
+use blaze_hash::{BuildKeyHasher, ByHash, ByHashSet};
 use blaze_hash::cap::{Map, Set};
 use blaze_ids::ContentId;
 use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, StoreError, entry_of};
 use blaze_launch::wire::RecordId;
+use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::{BYTES_RECORD_MOST, Symbol};
-use blaze_own::Alloc;
+use blaze_own::{AVec, Alloc, Vec};
 use crate::guarded::{Guarded, Scratch, guard};
 
+use crate::boot_image::BootImageMissReason;
 use crate::run_parent::{Folder, Front, ParentError, RecordsDir};
+use crate::start_list::Row;
 
 /// The pointer domain of a datum that is its entry's own record (a static's datum).
 pub(crate) const RECORD_OF: &str = "blaze-cli run record by id: the entry's own record 1";
@@ -74,6 +77,123 @@ pub(crate) enum Kept {
     Vtable { under: CodeKey },
     /// Only in hand: an unkeyed entry's, never put; a replay resolves it again.
     Unkept,
+}
+
+/// The baseline is pinned through selection. A file is already available to the launcher.
+/// For inline delivery the immutable store borrow keeps the validated bytes alive.
+pub(crate) enum Baseline<'s> {
+    Filed,
+    Inline { key: CodeKey, bytes: &'s [u8] },
+}
+
+fn admit_code<'s, F: Front>(
+    row: Row,
+    front: &F,
+    store: &'s dyn CodeStore,
+    accept: impl FnOnce(&'s [u8], CodeKey) -> Result<(), ParentError>,
+) -> Result<Option<BootImageMissReason>, ParentError> {
+    let stored = |why| ParentError::Store { symbol: row.symbol.0, why };
+    let target = store.pointed(row.key).map_err(stored)?;
+    let under = target.unwrap_or(row.key);
+    let Some(entry) = store.get(under).map_err(stored)? else {
+        return Ok(Some(BootImageMissReason::MissingCode));
+    };
+    let bytes = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: row.symbol.0, why })?;
+    if blaze_blake3::hash(bytes) != row.record.0 {
+        if target.is_some() {
+            return Ok(Some(BootImageMissReason::MovedCode));
+        }
+        return Err(stored(StoreError::Failed { key: under, what: "code digest disagrees with the certified start list" }));
+    }
+    accept(bytes, under)?;
+    Ok(None)
+}
+
+struct Siblings<'a> {
+    symbols: ByHashSet<[u8; 32], Alloc<'a>>,
+    records: ByHash<[u8; 32], AVec<'a, u8>, Alloc<'a>>,
+}
+
+/// One decode per containing entry, even when a group names every vtable it carries.
+/// Like VTABLE_OF, index siblings by record digest. Different symbols can share a
+/// datum, and the retained carrier need only name one of them.
+/// The front lends vtable bytes only inside its callback, so keep them in batch scratch.
+pub(crate) struct VtableCache<'a> {
+    entries: ByHash<[u8; 32], Siblings<'a>, Alloc<'a>>,
+}
+
+impl<'a> VtableCache<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self { entries: ByHash::new_in(alloc) }
+    }
+}
+
+/// Resolve the same immutable bytes for inline placement and image construction. A moved
+/// special is a normal miss. Bytes disagreeing with an immutable key are a store failure.
+pub(crate) fn admit_record<F: Front>(
+    symbol: Symbol,
+    record: RecordId,
+    code: Option<CodeKey>,
+    front: &F,
+    store: &dyn CodeStore,
+    vtables: &mut VtableCache<'_>,
+    mut accept: impl FnMut(&[u8], Kept) -> Result<(), ParentError>,
+) -> Result<Option<BootImageMissReason>, ParentError> {
+    let stored = |why| ParentError::Store { symbol: symbol.0, why };
+    let unread = |why| ParentError::Entry { symbol: symbol.0, why };
+    let mismatch = |key| stored(StoreError::Failed { key, what: "record digest disagrees with the certified start list" });
+    if let Some(key) = code {
+        return admit_code(Row { symbol, key, record }, front, store, |bytes, under| accept(bytes, Kept::Code(under)));
+    }
+    if let Some(under) = store.pointed(pointer(RECORD_OF, &record.0)).map_err(stored)?
+        && let Some(entry) = store.get(under).map_err(stored)?
+    {
+        let bytes = front.record_of(entry).map_err(unread)?;
+        if blaze_blake3::hash(bytes) != record.0 {
+            return Err(mismatch(under));
+        }
+        accept(bytes, Kept::Static { under })?;
+        return Ok(None);
+    }
+    let Some(under) = store.pointed(pointer(VTABLE_OF, &record.0)).map_err(stored)? else {
+        return Ok(Some(BootImageMissReason::MissingDatum));
+    };
+    let alloc = *vtables.entries.allocator();
+    let no_room = |len| ParentError::Sent { record: record.0, why: SentWhy::NoRoom { len } };
+    let siblings: &Siblings<'_> = match vtables.entries.get(&under.0.0) {
+        Some(hit) => hit,
+        None => {
+            let Some(entry) = store.get(under).map_err(stored)? else {
+                return Ok(Some(BootImageMissReason::MissingVtable));
+            };
+            let mut siblings = Siblings { symbols: ByHashSet::new_in(alloc), records: ByHash::new_in(alloc) };
+            front.each_vtable(symbol.0, entry, &mut |name, bytes| {
+                siblings.symbols.try_reserve(1).map_err(|_| no_room(name.0.len()))?;
+                if !siblings.symbols.insert(name.0) {
+                    return Err(unread(EntryError::VtablesOrder));
+                }
+                let digest = blaze_blake3::hash(bytes);
+                let held = siblings.records.try_get_or_insert_with(&digest, |id| (*id, Vec::new_in(alloc)))
+                    .map_err(|_| no_room(bytes.len()))?;
+                if held.is_empty() {
+                    held.try_extend_from_slice(bytes).map_err(|_| no_room(bytes.len()))?;
+                } else if held.as_slice() != bytes {
+                    return Err(mismatch(under));
+                }
+                Ok(())
+            })?;
+            vtables.entries.try_get_or_insert_with(&under.0.0, |key| (*key, siblings))
+                .map_err(|_| no_room(core::mem::size_of::<([u8; 32], Siblings<'_>)>()))?
+        }
+    };
+    let Some(bytes) = siblings.records.get(&record.0) else {
+        if siblings.symbols.contains(&symbol.0) {
+            return Err(mismatch(under));
+        }
+        return Ok(Some(BootImageMissReason::MissingVtable));
+    };
+    accept(bytes, Kept::Vtable { under })?;
+    Ok(None)
 }
 
 /// The records an answer (or a start-list group) sends inline, in the order queued, each
@@ -172,6 +292,27 @@ impl<'r, 'a> Chosen<'r, 'a> {
 }
 
 impl Folder for Chosen<'_, '_> {
+    fn canonical_record(&mut self, record: &[u8]) -> Result<RecordId, ParentError> {
+        match self {
+            Chosen::Files(files) => files.canonical_record(record),
+            Chosen::Inline(inline) => inline.canonical_record(record),
+        }
+    }
+
+    fn admit_datum<F: Front>(&mut self, datum: Datum, front: &F, store: &dyn CodeStore, vtables: &mut VtableCache<'_>) -> Result<bool, ParentError> {
+        match self {
+            Chosen::Files(files) => files.admit_datum(datum, front, store, vtables),
+            Chosen::Inline(inline) => inline.admit_datum(datum, front, store, vtables),
+        }
+    }
+
+    fn probe_code<'s, F: Front>(&mut self, row: Row, front: &F, store: &'s dyn CodeStore) -> Result<Option<Baseline<'s>>, ParentError> {
+        match self {
+            Chosen::Files(files) => files.probe_code(row, front, store),
+            Chosen::Inline(inline) => inline.probe_code(row, front, store),
+        }
+    }
+
     fn begin(&mut self) {
         match self {
             Chosen::Files(files) => files.begin(),
@@ -297,6 +438,10 @@ impl<'a> RunBytes<'a> {
 }
 
 impl Folder for RunBytes<'_> {
+    fn canonical_record(&mut self, record: &[u8]) -> Result<RecordId, ParentError> {
+        Ok(RecordId(blaze_blake3::hash(record)))
+    }
+
     fn begin(&mut self) {
         for (id, _) in &self.queued[self.taken..] {
             self.sent.0.remove(id);
@@ -364,54 +509,38 @@ impl Folder for RunBytes<'_> {
     }
 
     fn ahead<F: Front>(&mut self, symbol: Symbol, record: &RecordId, code: Option<CodeKey>, front: &F, store: &dyn CodeStore) -> Result<bool, ParentError> {
-        if self.sent.0.contains(&record.0) {
-            return Ok(true);
-        }
-        let stored = |why| ParentError::Sent { record: record.0, why: SentWhy::Store(why) };
-        let unread = |why| ParentError::Sent { record: record.0, why: SentWhy::Entry(why) };
         if let Some(key) = code {
-            // A row's key is its entry's content key, whose entry never changes: its record
-            // is the row's. A key that is a pointer (a special's code key) may name another
-            // entry since the list was written: its record is checked to be the row's, and a
-            // moved one is resolved at its first call.
-            let moves = store.pointed(key).map_err(stored)?.is_some();
-            let Some(entry) = entry_of(store, key).map_err(stored)? else { return Ok(false) };
-            let bytes = front.record_of(entry).map_err(unread)?;
-            if moves && blaze_blake3::hash(bytes) != record.0 {
+            let Some(baseline) = self.probe_code(Row { symbol, record: *record, key }, front, store)? else {
                 return Ok(false);
+            };
+            if let Baseline::Inline { key, bytes } = baseline {
+                self.note_preloaded(*record, Some(key));
+                self.queue(record.0, bytes)?;
             }
-            self.keep_code(*record, key);
-            if !moves {
-                self.seed_key_record(key, *record);
-            }
-            self.queue(record.0, bytes)?;
             return Ok(true);
         }
-        // A static's datum: the pointed entry's own record, whose bytes the id names.
-        if let Some(under) = store.pointed(pointer(RECORD_OF, &record.0)).map_err(stored)?
-            && let Some(entry) = store.get(under).map_err(stored)?
-        {
-            let bytes = front.record_of(entry).map_err(unread)?;
-            self.seed_key_record(under, *record);
-            self.queue(record.0, bytes)?;
-            return Ok(true);
-        }
-        // A vtable's datum: match by vtable symbol first before hashing so sibling vtables in the
-        // same entry are never hashed needlessly.
-        if let Some(under) = store.pointed(pointer(VTABLE_OF, &record.0)).map_err(stored)?
-            && let Some(entry) = store.get(under).map_err(stored)?
-        {
-            let mut found = false;
-            front.each_vtable(symbol.0, entry, &mut |vtable_sym, datum| {
-                if !found && vtable_sym == symbol && blaze_blake3::hash(datum) == record.0 {
-                    self.queue(record.0, datum)?;
-                    found = true;
-                }
-                Ok(())
-            })?;
-            return Ok(found);
-        }
-        Ok(false)
+        let mut vtables = VtableCache::new(self.sent.1);
+        self.admit_datum(Datum { symbol, record: *record }, front, store, &mut vtables)
+    }
+
+    fn admit_datum<F: Front>(&mut self, datum: Datum, front: &F, store: &dyn CodeStore, vtables: &mut VtableCache<'_>) -> Result<bool, ParentError> {
+        let miss = admit_record(datum.symbol, datum.record, None, front, store, vtables, |bytes, kept| {
+            if let Kept::Static { under } = kept {
+                self.seed_key_record(under, datum.record);
+            }
+            self.queue(datum.record.0, bytes)
+        })?;
+        Ok(miss.is_none())
+    }
+
+    fn probe_code<'s, F: Front>(&mut self, row: Row, front: &F, store: &'s dyn CodeStore) -> Result<Option<Baseline<'s>>, ParentError> {
+        let mut baseline = None;
+        let miss = admit_code(row, front, store, |bytes, key| {
+            baseline = Some(Baseline::Inline { key, bytes });
+            Ok(())
+        })?;
+        debug_assert_eq!(miss.is_some(), baseline.is_none());
+        Ok(baseline)
     }
 
     fn take(&mut self) -> Sent<'_> {

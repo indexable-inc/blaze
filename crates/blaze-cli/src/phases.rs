@@ -435,7 +435,7 @@ impl Phases {
             err.line(
                 cx,
                 format_args!(
-                    "run jit: need_rpcs={} placed={} found={} made={} unkeyed={} make={}ms verify={}ms serve={}ms opt_hits={} opt_promoted={} boot_image_hit={}",
+                    "run jit: need_rpcs={} placed={} found={} made={} unkeyed={} make={}ms verify={}ms serve={}ms {}",
                     tally.codes.need_rpcs,
                     tally.start.placed,
                     tally.codes.found,
@@ -444,9 +444,7 @@ impl Phases {
                     tally.codes.make_ns / 1_000_000,
                     tally.codes.verify_ns / 1_000_000,
                     tally.codes.need_serve_ns / 1_000_000,
-                    tally.opt_hits,
-                    tally.opt_promoted,
-                    tally.boot_image_hit,
+                    run_cache_stats(&tally),
                 ),
             )?;
             err.line(cx, format_args!("blaze: {}", tally.lowerings))?;
@@ -470,6 +468,32 @@ impl Phases {
         }
         Ok(())
     }
+}
+
+/// Keep the cache fields identical in stderr and the machine-readable profile.
+fn run_cache_stats(tally: &crate::run_parent::RunTally) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| {
+        write!(
+            f,
+            "opt_hits={} opt_promoted={} opt_preloaded={} opt_cas_replayed={} opt_compiled={} \
+             opt_rejected_target={} opt_rejected_dependency={} opt_malformed={} \
+             boot_image_hit={} boot_image={} boot_miss={} boot_omitted={} boot_first_omission={} boot_publish={}",
+            tally.opt_hits,
+            tally.opt_promoted,
+            tally.opt_preloaded,
+            tally.opt_cas_replayed,
+            tally.opt_compiled,
+            tally.opt_rejected_target,
+            tally.opt_rejected_dependency,
+            tally.opt_malformed,
+            tally.boot_image_hit,
+            tally.boot_image.as_str(),
+            tally.boot_miss.map_or("none", |reason| reason.as_str()),
+            tally.boot_omitted,
+            tally.boot_first_omission.map_or("none", |reason| reason.as_str()),
+            tally.boot_publish.as_str(),
+        )
+    })
 }
 
 fn nanos(d: core::time::Duration) -> u64 {
@@ -581,7 +605,7 @@ impl fmt::Display for Phases {
             writeln!(f, "run          {}", tally.start)?;
             writeln!(
                 f,
-                "run jit      need_rpcs={} placed={} found={} made={} make_ms={} verify_ms={} serve_ms={} opt_hits={} opt_promoted={} boot_image_hit={}",
+                "run jit      need_rpcs={} placed={} found={} made={} make_ms={} verify_ms={} serve_ms={} {}",
                 tally.codes.need_rpcs,
                 tally.start.placed,
                 tally.codes.found,
@@ -589,9 +613,7 @@ impl fmt::Display for Phases {
                 tally.codes.make_ns / 1_000_000,
                 tally.codes.verify_ns / 1_000_000,
                 tally.codes.need_serve_ns / 1_000_000,
-                tally.opt_hits,
-                tally.opt_promoted,
-                tally.boot_image_hit,
+                run_cache_stats(&tally),
             )?;
             writeln!(
                 f,
@@ -841,12 +863,13 @@ fn held_line(f: &mut fmt::Formatter<'_>, s: &blaze_mem::tag::Snapshot) -> fmt::R
 #[cfg(test)]
 mod tests {
     use super::Phases;
+    use crate::boot_image::{BootImageMissReason, BootImageOutcome, BootImagePublishOutcome};
     use crate::run_parent::{Built, ListHeld, RunTally, StartTally, Tally};
     use blaze_ladder::run::make_one::LoweringCounts;
     use bstd::io::{Io, Limits, SimWorld};
 
     #[test]
-    fn run_stats_and_profile_print_lowering_counts() {
+    fn run_stats_and_profile_print_lowerings_and_cache_outcomes() {
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let mut phases = Phases::new(io.need_clock().expect("the simulated clock"));
         let start = StartTally { placed: 5, answered: 7, data: 0, positioned: 0, resolved: 2, built: Built::Head, held: ListHeld::None };
@@ -865,8 +888,19 @@ mod tests {
             walk: None,
             telemetry: None,
             boot_image_hit: true,
+            boot_image: BootImageOutcome::Reused,
+            boot_miss: None,
+            boot_omitted: 1,
+            boot_first_omission: Some(BootImageMissReason::MissingVtable),
+            boot_publish: BootImagePublishOutcome::Unchanged,
             opt_hits: 3,
-            opt_promoted: 1,
+            opt_promoted: 0,
+            opt_preloaded: 3,
+            opt_cas_replayed: 0,
+            opt_compiled: 0,
+            opt_rejected_target: 0,
+            opt_rejected_dependency: 0,
+            opt_malformed: 0,
             pre_front_ms: 4,
             jit_loop_ms: 15,
             post_boot_image_ms: 2,
@@ -911,10 +945,11 @@ mod tests {
 
         let profile = std::format!("{phases}");
         assert!(profile.lines().any(|line| line == "run          bodies lowered 7, lower_again calls 2, forks 1"), "{profile}");
-        assert!(
-            profile.contains("run jit      need_rpcs=4 placed=5 found=5 made=2 make_ms=12 verify_ms=3 serve_ms=15 opt_hits=3 opt_promoted=1 boot_image_hit=true"),
-            "{profile}"
-        );
+        let reused = "opt_hits=3 opt_promoted=0 opt_preloaded=3 opt_cas_replayed=0 opt_compiled=0 \
+                      opt_rejected_target=0 opt_rejected_dependency=0 opt_malformed=0 \
+                      boot_image_hit=true boot_image=reused boot_miss=none boot_omitted=1 boot_first_omission=missing_vtable boot_publish=unchanged";
+        let profile_line = std::format!("run jit      need_rpcs=4 placed=5 found=5 made=2 make_ms=12 verify_ms=3 serve_ms=15 {reused}");
+        assert!(profile.lines().any(|line| line == profile_line.as_str()), "{profile}");
         assert!(profile.contains("build phases mode=aot front=10ms walk=50ms (verify=20ms) lto=30ms assemble=5ms link=15ms io=2ms"), "{profile}");
         assert!(profile.contains("lto phases   bfs=0ms"), "{profile}");
         assert!(profile.contains("link phases  assemble=5ms"), "{profile}");
@@ -926,12 +961,31 @@ mod tests {
         phases.write_run_stats(&cx, &err).unwrap();
         err.flush(&cx).unwrap();
         let stderr = io.script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned()).expect("the simulated host");
-        assert!(
-            stderr.contains("run jit: need_rpcs=4 placed=5 found=5 made=2 unkeyed=0 make=12ms verify=3ms serve=15ms opt_hits=3 opt_promoted=1 boot_image_hit=true\n"),
-            "{stderr}"
-        );
+        let stats_line = std::format!("run jit: need_rpcs=4 placed=5 found=5 made=2 unkeyed=0 make=12ms verify=3ms serve=15ms {reused}");
+        assert!(stderr.lines().any(|line| line == stats_line.as_str()), "{stderr}");
         assert!(stderr.contains("blaze: bodies lowered 7, lower_again calls 2, forks 1\n"), "{stderr}");
         assert!(stderr.contains("demo::hot_fn"), "{stderr}");
+
+        let tally = phases.code_records.as_mut().expect("run tally");
+        tally.boot_image_hit = false;
+        tally.boot_image = BootImageOutcome::Rebuilt;
+        tally.boot_miss = Some(BootImageMissReason::MissingManifest);
+        tally.boot_omitted = 0;
+        tally.boot_first_omission = None;
+        tally.boot_publish = BootImagePublishOutcome::Published;
+        tally.opt_preloaded = 2;
+        tally.opt_promoted = 3;
+        tally.opt_cas_replayed = 1;
+        tally.opt_compiled = 2;
+        tally.opt_rejected_target = 4;
+        tally.opt_rejected_dependency = 5;
+        tally.opt_malformed = 6;
+        assert_eq!(
+            std::format!("{}", super::run_cache_stats(tally)),
+            "opt_hits=3 opt_promoted=3 opt_preloaded=2 opt_cas_replayed=1 opt_compiled=2 \
+             opt_rejected_target=4 opt_rejected_dependency=5 opt_malformed=6 \
+             boot_image_hit=false boot_image=rebuilt boot_miss=missing_manifest boot_omitted=0 boot_first_omission=none boot_publish=published",
+        );
     }
 
     /// A bstd wait in a phase is in that phase's use when it is marked through the command's

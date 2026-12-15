@@ -2970,16 +2970,180 @@ impl<'t> Front for OptFront<'t> {
     fn each_vtable(&self, symbol: [u8; 32], entry: &[u8], each: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
         self.inner.each_vtable(symbol, entry, each)
     }
-    fn opt_record_for(&mut self, symbol: Symbol, _base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
+    fn opt_record_for(
+        &mut self,
+        symbol: Symbol,
+        _base_key: CodeKey,
+        _baseline: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>,
+        out: &mut AVec<'_, u8>,
+    ) -> Result<bool, ParentError> {
         self.probed.borrow_mut().push(symbol);
         if let Some(bytes) = self.opt_map.get(&symbol.0) {
             self.hits.set(self.hits.get() + 1);
             out.extend_from_slice(bytes.as_slice());
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
+}
+
+#[test]
+fn a_vtable_pointer_can_supply_identical_bytes_under_a_different_symbol() {
+    use crate::run_bytes::RunBytes;
+    use blaze_ladder::code_records::CodeClass;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut store = MemoryStore::new_in(alloc);
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let front = ToyFront { calls: &calls, starts: &starts, clean: true, root: DYN };
+    let mut entry = Vec::new_in(alloc);
+    static_rows(DYN, &mut entry);
+    entry.extend_from_slice(&DYN.to_le_bytes());
+    let under = content_key(&entry);
+    store.put(CodeClass::Program, under, &entry).expect("carrier");
+    let bytes = W.to_le_bytes();
+    let record = RecordId(blaze_blake3::hash(&bytes));
+    let mut folder = RunBytes::new(alloc);
+    folder.kept(record, Kept::Vtable { under }, &mut store).expect("pointer");
+    assert!(folder.ahead(vtable_of(W + 1), &record, None, &front, &store).expect("alias"));
+    assert_eq!(folder.take().each().next(), Some((record, bytes.as_slice())));
+}
+
+#[test]
+fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_baseline() {
+    use blaze_code::record::Word;
+    use blaze_ladder::code_records::CodeClass;
+    use blaze_ladder::run::make_one::export_lto::LtoProducerId;
+    use blaze_tier::record::{DeclaredKind, DeclaredRow};
+    use crate::boot_image::{self, Geometry, ImageView, SLOT_FLAG_OPT};
+    use crate::own_process::{TierUpFront, portable_opt_machine, save_opt_cas_with_inlined};
+
+    const C: u128 = 0xA010;
+    let io = Io::simulated(SimWorld::new(51, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let alloc = blaze_own::testing::heap().alloc();
+    let settings = StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() };
+    let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 19 }, alloc);
+    cfg.liveness = Liveness::Reached;
+    let lent = open(Sim::new(52, Faults::default()), cfg, alloc).expect("open opt store");
+    let isa = builder().isa;
+    let machine = portable_opt_machine(isa);
+    let producer = crate::producers::lto_producer_id(&builder());
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let front = |id| TierUpFront::new(ToyFront { calls: &calls, starts: &starts, clean: true, root: A }, &lent, isa, machine, id, alloc);
+    let mut store = MemoryStore::new_in(alloc);
+    let mut baseline = |item, instruction: u32| {
+        let mut code = Emitted::new_in(alloc);
+        code.code.extend_from_slice(&instruction.to_le_bytes());
+        code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        let mut bytes = Vec::new_in(alloc);
+        record::encode(&record::seal(code).expect("baseline"), &mut bytes);
+        let key = CodeKey(blaze_ids::ContentId::of("startup test baseline", &bytes));
+        store.put(CodeClass::Program, key, &bytes).expect("put baseline");
+        Row { symbol: symbol_of(item), key, record: RecordId(blaze_blake3::hash(&bytes)) }
+    };
+    let a = baseline(A, 0xd280_0020);
+    let b = baseline(B, 0xd280_0040);
+    let c = baseline(C, 0xd280_0060);
+    let changed_b = baseline(B, 0xd280_0080);
+    let rows = [a, b, c];
+    let head = StartHead { line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(a.symbol.0) }, personality: None };
+    let mut roots = Vec::new_in(alloc);
+    let mut optimized = ByHash::new_in(alloc);
+    // A retains a recursive call edge to B as well as an inlined copy. LEAF is
+    // deliberately absent from the list, so C's optimized body cannot stand.
+    for (row, target) in [(a, B), (b, A), (c, LEAF), (changed_b, A)] {
+        let mut code = Emitted::new_in(alloc);
+        code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        code.relro.resize(8, 0);
+        let symbol = CodeSymbol(symbol_of(target).0);
+        code.targets.push(Target { space: Space::Func, symbol });
+        code.words.push(Word { at: 0, target: 0, addend: 0 });
+        code.declared.push(DeclaredRow { symbol, kind: DeclaredKind::Instance, item: target, at: 0, len: 20 });
+        code.text.extend_from_slice(&name_of(target));
+        let mut bytes = Vec::new_in(alloc);
+        record::encode(&record::seal(code).expect("optimized function"), &mut bytes);
+        let deps = [(b.symbol.0, [0x55; 32])];
+        assert!(save_opt_cas_with_inlined(
+            &lent, row.symbol.0, row.key.0.0, isa, machine.features, producer, &bytes,
+            if row == a { &deps } else { &[] },
+            |sym| (*sym == b.symbol.0).then_some(b.key.0.0), &mut roots, alloc,
+        ).expect("save opt"));
+        optimized.insert(row.key.0.0, RecordId(blaze_blake3::hash(&bytes)));
+    }
+    assert_eq!(roots.len(), 5, "four code pointers and the BZSI manifest");
+    let encode = |lines: &[Line]| {
+        let mut bytes = Vec::new_in(alloc);
+        start_list::encode_lines(&LISTED, head, lines, &mut bytes).expect("encode baseline list");
+        bytes
+    };
+    let other_producer = LtoProducerId::from_parts([0x17; 32], b"changed driver", b"test");
+    // B's new key has its own valid override. Only A's dependency check should fail.
+    for (current, id, preloaded) in [(rows, producer, 2), ([a, changed_b, c], producer, 1), (rows, other_producer, 0)] {
+        let list = encode(&current.map(Line::Code));
+        let mut lazy = Lazy::new(&cx, front(id), crate::run_bytes::RunBytes::new(alloc), &mut store, builder(), alloc);
+        let mut needs = Needs::new(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
+        let mut out = wire_out(alloc);
+        ahead_of(Some(today_rows(&list, alloc)), &mut lazy, &mut needs, &mut kept, &mut out).expect("wire placement");
+        let loaded = lazy.image_sources().0;
+        assert_eq!(loaded.loaded_opt_count(), preloaded);
+        for row in current {
+            let selected = id == producer && (row.symbol == b.symbol || (row == a && current[1] == b));
+            assert_eq!(loaded.is_opt_served_on_first_need(&row.symbol.0), selected);
+            let expected = if selected { *optimized.get(&row.key.0.0).expect("saved opt") } else { row.record };
+            assert_eq!(needs.published_record(&row.symbol.0), Some(expected));
+            assert_eq!(needs.symbol_slot_key(&row.symbol.0).map(|(_, key)| key), Some(row.key));
+        }
+        assert!(frames(&out).iter().all(|frame| !frame.starts_with("Promote ")));
+        assert_eq!(encode(&first_lines(&needs)).as_slice(), list.as_slice());
+    }
+
+    let list = encode(&rows.map(Line::Code));
+    let groups = today_groups(&list, alloc);
+    let mut reader = front(producer);
+    let mut keys = ByHash::new_in(alloc);
+    for row in rows {
+        keys.insert(row.symbol.0, row.key.0.0);
+    }
+    let mut records = Vec::new_in(alloc);
+    for row in rows {
+        let mut bytes = Vec::new_in(alloc);
+        assert!(reader.opt_record_for(row.symbol, row.key, &|sym| keys.get(sym).copied(), &mut bytes).expect("read opt"));
+        records.push((row, bytes));
+    }
+    let mut overrides = ByHash::new_in(alloc);
+    for (row, bytes) in records.iter() {
+        overrides.insert(row.symbol.0, boot_image::OptOverride { record_id: blaze_blake3::hash(bytes), code_bytes: bytes, values: &[] });
+    }
+    let mut image = Vec::new_in(alloc);
+    let geometry = Geometry::for_page_size(16_384).expect("geometry");
+    let built = boot_image::build_from_today_groups_with_opt(
+        head, &groups, &reader, &store, Some(&overrides), None, geometry, false, alloc, &mut image,
+    ).expect("build image");
+    assert!(built.built);
+    assert_eq!(built.omitted, 0, "unavailable opt target must keep the baseline group");
+    let key = boot_image::ImageKey::full(&LISTED, head, &list, geometry, isa, None);
+    let saved = boot_image::save_cas(&lent, key, &image).expect("publish image");
+    for _ in 2..=3 {
+        let (keys, bytes) = boot_image::load_cas(&lent, key).expect("read image").expect("image hit");
+        assert_eq!(keys, saved);
+        let view = ImageView::verify(bytes).expect("verify image");
+        assert_eq!(view.header.opt_slot_count, 2);
+        let mut needs = Needs::new(alloc);
+        needs.load_boot_image(&view, &groups).expect("load image");
+        for row in rows {
+            let (slot, baseline) = needs.symbol_slot_key(&row.symbol.0).expect("placed group");
+            assert_eq!(baseline, row.key);
+            let entry = view.slot(usize::try_from(slot.0).expect("slot index"));
+            assert_eq!(entry.flags & SLOT_FLAG_OPT != 0, row != c);
+            let expected = if row == c { row.record } else { *optimized.get(&row.key.0.0).expect("saved opt") };
+            assert_eq!(needs.published_record(&row.symbol.0), Some(expected));
+        }
+        assert_eq!(encode(&first_lines(&needs)).as_slice(), list.as_slice());
+    }
+    assert_eq!((calls.get(), starts.get()), (0, 0));
 }
 
 #[test]
@@ -3190,6 +3354,20 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
         matches!(down, Down::Publish { slot, record, .. } if slot == Slot(0) && record == opt_main_id),
         "repeat need for opt-placed MAIN must re-publish opt record id"
     );
+
+    // An optimized payload can be byte-identical to its baseline. The certified values
+    // then serve both roles, even if the override supplies different coordinates.
+    let same_record = OptOverride {
+        record: b_row.record,
+        values: Vec::from_slice_in(&[0; 8], alloc),
+        named: Vec::new_in(alloc),
+    };
+    let mut same = Needs::new(alloc);
+    let mut wire = wire_out(alloc);
+    same.place_ahead_with_records(kept.as_slice(), &[None, None, Some(same_record)], &mut wire)
+        .expect("same-record placement");
+    assert_eq!(same.start_tally(Built::No, ListHeld::Today).positioned, 1);
+    assert_eq!(first_lines(&same), lines);
 }
 
 const S_MAIN: u128 = 0x9100;

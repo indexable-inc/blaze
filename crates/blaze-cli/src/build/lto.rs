@@ -1506,17 +1506,20 @@ pub(super) const fn select_export_tier_policy(
     }
 }
 
-/// Returns `true` iff `bytes` is a valid sealed `bzcode10` code record with zero unresolved
-/// source-position slots, so it is safe to persist into `Namespace::PUBLIC` opt CAS.
+/// Distinguish an invalid record from valid code with unresolved position slots.
+fn positionless_opt_record(bytes: &[u8]) -> Result<bool, blaze_tier::record::FormError> {
+    Ok(read_record(bytes)?.position_slots() == 0)
+}
+
+#[cfg(test)]
 pub(super) fn is_positionless_opt_record(bytes: &[u8]) -> bool {
-    read_record(bytes).is_ok_and(|v| v.position_slots() == 0)
+    matches!(positionless_opt_record(bytes), Ok(true))
 }
 
 /// Persists a position-free `bzcode10` (V2) or `bzcode09` (V1) toolchain opt record into
 /// `Namespace::PUBLIC` CAS at `opt_key` and records the saved key in `dep_typed_toolchain` for
 /// GC rooting. Returns `Ok(true)` when the key was persisted or confirmed already present under
-/// `ReservedTag::Code`, and `Ok(false)` when `record` is invalid or carries unresolved position
-/// slots.
+/// `ReservedTag::Code`, and `Ok(false)` for unresolved position slots. Invalid code is an error.
 pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     opt_key: blaze_cas::Key,
@@ -1524,7 +1527,11 @@ pub(super) fn persist_public_toolchain_opt_record<D: blaze_core::Driver>(
     dep_typed_toolchain: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
 ) -> Result<bool, CliError> {
-    if !is_positionless_opt_record(record) {
+    let positionless = positionless_opt_record(record).map_err(|why| {
+        let shown = ErrorText::format(format_args!("invalid public toolchain opt record {:?}: {why}", opt_key.0), heap.alloc());
+        box_err(ExportCliError::Lto { shown }, heap)
+    })?;
+    if !positionless {
         return Ok(false);
     }
     if lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES {
@@ -1839,6 +1846,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     lto_opts.tier_policy = select_export_tier_policy(opt_all, fast_dev, prepared_pgo.bpg1.is_some());
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
+    // The plain JIT key cannot represent a profile, a baseline tier, or whole-program
+    // calling conventions. Keep those artifacts under their own LTO keys.
+    let publish_plain = crate::store::TRUSTED_BUILDER && opt_all
+        && prepared_pgo.bpg1.is_none() && lto_mode == blaze_api::LtoMode::Thin;
     lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
     let lto_runner = CliLtoRunner { cx, clock, workers };
     let lto_progress = CliLtoProgress::new(
@@ -1946,25 +1957,19 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     let lto_profile_digest = lto_out.profile_digest;
     let mut extra_roots: Vec<(Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
-    let mut publish_toolchain = |row, source: ToolchainOpt<'_>| -> Result<(), CliError> {
-        if !crate::store::TRUSTED_BUILDER
+    let mut publish_toolchain = |row, inlined_bodies: usize, source: ToolchainOpt<'_>| -> Result<(), CliError> {
+        // An LTO row carries only a count, not the callee identities needed for BZSI.
+        if !publish_plain || inlined_bodies != 0
             || ids.grain(walk.tabled(row)) != Some(crate::run_ids::Grain::Toolchain)
         {
             return Ok(());
         }
         let Some(base_key) = walk.key(row) else { return Ok(()) };
         let symbol = walk.symbol(row).0;
-        let opt_key = crate::own_process::opt_ptr_key(symbol, base_key.0.0, isa, lto_machine_features);
+        let opt_key = crate::own_process::opt_ptr_key(symbol, base_key.0.0, isa, lto_machine_features, lto_producer);
         let record = match source {
             ToolchainOpt::Inline(record) => record,
             ToolchainOpt::Cached(cas_key) => {
-                let tag = lent.tag_of(&opt_key).map_err(|why| {
-                    box_err(ExportCliError::KeepStore { class: "public toolchain opt probe", why }, heap)
-                })?;
-                if tag == Some(blaze_keyed::kind::ReservedTag::Code.tag()) {
-                    with alloc = heap.alloc() { dep_typed_toolchain.push(opt_key); }
-                    return Ok(());
-                }
                 let held = lent.get(&cas_key)
                     .map_err(|why| {
                         box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
@@ -1987,15 +1992,15 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     };
     for row_res in lto_out.rows {
         match row_res {
-            LtoRowResult::Cached { row, cache_key, .. } => {
+            LtoRowResult::Cached { row, cache_key, inlined_bodies, .. } => {
                 let cas_key = blaze_cas::Key(blaze_ids::ContentId(cache_key));
-                publish_toolchain(row, ToolchainOpt::Cached(cas_key))?;
+                publish_toolchain(row, inlined_bodies, ToolchainOpt::Cached(cas_key))?;
                 if let Some(slot) = outcomes.get_mut(row) {
                     *slot = RowOutcome::LtoCached(cas_key);
                 }
             }
             LtoRowResult::Inline(body) => {
-                publish_toolchain(body.row, ToolchainOpt::Inline(body.record.as_slice()))?;
+                publish_toolchain(body.row, body.inlined_bodies, ToolchainOpt::Inline(body.record.as_slice()))?;
                 if let Some(slot) = outcomes.get_mut(body.row) {
                     *slot = RowOutcome::Lto {
                         record: body.record,
