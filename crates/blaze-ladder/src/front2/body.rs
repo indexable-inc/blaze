@@ -44,6 +44,79 @@ use super::types::{Bounds, Builder, ContainerParamBound, Env, HeadsArity, ParamB
 use crate::guarded::Covariant;
 use crate::resolve::Paths;
 
+/// One immutable D189 input per member generation. RecordHost requires all
+/// file indices (including the root and files referenced by macro definitions).
+/// Its expansion memo and the current-file callbacks remain worker-local.
+#[derive(Default)]
+pub struct CrateBodyScopes<'a> {
+    files: std::sync::OnceLock<Result<ScopeFiles<'a>, &'static str>>,
+    deps: std::sync::OnceLock<Result<ScopeDeps<'a>, &'static str>>,
+}
+
+struct ScopeFiles<'a>(&'a [&'a blaze_scope::resolve::SourceFile<'a>]);
+struct ScopeDeps<'a>(&'a blaze_scope::resolve::BodyDeps<'a, 'a>);
+
+// SAFETY: only the constructors below can publish these. All erased
+// allocators point into the borrowed thread-safe SharedBump. The outlines
+// are immutable columns, and paths and texts are copied out of worker scratch.
+unsafe impl Send for ScopeFiles<'_> {}
+// SAFETY: shared borrows only, with no interior mutation in SourceFile.
+unsafe impl Sync for ScopeFiles<'_> {}
+// SAFETY: of_dep_records constructs only InPlace slots, never a lazy
+// resolver or worker-local names. DepRecord borrows immutable verified
+// bytes and, for lazy checks, an atomic verification bitmap.
+unsafe impl Send for ScopeDeps<'_> {}
+// SAFETY: the prefix map and slots are immutable after construction.
+unsafe impl Sync for ScopeDeps<'_> {}
+
+impl<'a> CrateBodyScopes<'a> {
+    /// The reader supplies paths in world space and text from the current
+    /// checkout. Neither borrow needs to outlive the initializing stretch.
+    pub fn files<'s>(
+        &self,
+        arena: &'a blaze_mem::SharedBump,
+        count: usize,
+        edition: blaze_surface::Edition,
+        shown_from: &str,
+        mut read: impl FnMut(u32) -> Result<(&'s str, &'s str), &'static str>,
+    ) -> Result<&'a [&'a blaze_scope::resolve::SourceFile<'a>], &'static str> {
+        let result = self.files.get_or_init(|| {
+            // The ItemsRecord file count is a u32. Refuse invalid input before
+            // reserving a potentially unrepresentable slice in the shared arena.
+            let end = u32::try_from(count).map_err(|_| "held scope file count exceeds u32")?;
+            let bump = blaze_own::Bump::of(arena);
+            let mut files = blaze_own::Vec::with_capacity_in(count, bump);
+            for index in 0..end {
+                let (path, text) = read(index)?;
+                files.push(blaze_scope::resolve::source_file_from_text(
+                    bump.alloc_str(path), bump.alloc_str(text), edition, shown_from, bump,
+                ));
+            }
+            Ok(ScopeFiles(files.into_bump_slice()))
+        });
+        result.as_ref().map(|files| files.0).map_err(|why| *why)
+    }
+
+    /// Read each dependency proof once, keeping the reader's original slots.
+    pub fn dependencies(
+        &self,
+        arena: &'a blaze_mem::SharedBump,
+        count: usize,
+        mut proof: impl FnMut(usize) -> Result<blaze_scope::scope_record::Verified<'a>, &'static str>,
+    ) -> Result<&'a blaze_scope::resolve::BodyDeps<'a, 'a>, &'static str> {
+        let result = self.deps.get_or_init(|| {
+            let bump = blaze_own::Bump::of(arena);
+            let mut records = blaze_own::AVec::with_capacity_in(count.saturating_sub(1), bump.alloc());
+            for index in 1..count {
+                records.push((index, blaze_scope::scope_record::DepRecord::open(proof(index)?)));
+            }
+            let deps = blaze_scope::resolve::BodyDeps::of_dep_records(&records, count, bump);
+            Ok(ScopeDeps(bump.alloc_val(deps)))
+        });
+        result.as_ref().map(|deps| deps.0).map_err(|why| *why)
+    }
+}
+
 /// What a body's lowering did not take, by its range in the item's text (or past it, in an
 /// expansion appended to it).
 #[derive(Debug)]

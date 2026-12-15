@@ -38,7 +38,7 @@ use crate::guarded::Covariant;
 use super::super::heads::{Seeded, Store, Want};
 use super::super::keys::Keys;
 use super::super::source::NamesSource;
-use super::head::{CellFailure, FreezeError, FrozenHead, HeadSource, Known, KnownHeads, NotTheirs, SeededHeads, cell_of, file_frozen, seed, want_bytes};
+use super::head::{CellFailure, FreezeError, FrozenHead, HeadSource, Known, KnownHeads, NotTheirs, OwnedHead, SeededHeads, cell_of, file_frozen, seed, want_bytes};
 
 /// What a body's store asks for each head it needs (heads.rs `Store::seeds`).
 pub trait HeadSeed<'n> {
@@ -204,7 +204,7 @@ pub const MOST_CELLS: usize = 1 << 20;
 /// differs per group is only how a body's NEED becomes a cell (head.rs `cell_of` through that
 /// group's names): a body reads the table through a [`TableView`] of its own names.
 pub struct FrozenTable<'a> {
-    cells: Covariant<'a, Vec<(Want, Covariant<'a, Vec<u8>>)>>,
+    cells: Covariant<'a, Vec<OwnedHead<'a>>>,
 }
 
 // SAFETY: the table is read by every worker of a request at once (blaze-cli engine_seeds.rs
@@ -212,7 +212,8 @@ pub struct FrozenTable<'a> {
 // through it from two threads at once races on its header; a `&FrozenTable` reaches the
 // handles only through the vector's shared methods (`iter`, `len`, a slice index, `binary_search`:
 // this file's `bytes_of`, `iter`, `len`, `view`), none of which allocates or frees. Growing or
-// dropping the table takes `&mut` or ownership, so one thread. `Want` and `u8` are plain data.
+// dropping the table takes `&mut` or ownership, so one thread. The owned head's only other
+// fields are a plain `Want` and its verified entry count.
 unsafe impl Sync for FrozenTable<'_> {}
 
 /// One group's view of the request's [`FrozenTable`]: its names turn a need into a cell, the
@@ -251,11 +252,10 @@ impl<'a> FrozenTable<'a> {
         for w in wants.iter().copied() {
             let frozen = heads.frozen(w).map_err(TableError::Freeze)?;
             with alloc = alloc {
-                let bytes = Covariant::new(Vec::from_slice(frozen.bytes()), alloc);
-                cells.push((w, bytes));
+                cells.push(frozen.copy_in(alloc));
             }
         }
-        cells.sort_unstable_by(|a, b| want_bytes(a.0).cmp(&want_bytes(b.0)));
+        cells.sort_unstable_by_key(|head| want_bytes(head.view().want()));
         Ok(FrozenTable { cells })
     }
 
@@ -268,21 +268,21 @@ impl<'a> FrozenTable<'a> {
             if cells.len() == MOST_CELLS {
                 return Err(TableError::Full { cells: MOST_CELLS + 1 });
             }
-            let want = FrozenHead::read(bytes).map_err(TableError::Read)?.want();
+            let frozen = FrozenHead::read(bytes).map_err(TableError::Read)?;
             with alloc = alloc {
-                let copy = Covariant::new(Vec::from_slice(bytes), alloc);
-                cells.push((want, copy));
+                cells.push(frozen.copy_in(alloc));
             }
         }
-        cells.sort_unstable_by(|a, b| want_bytes(a.0).cmp(&want_bytes(b.0)).then_with(|| a.1[..].cmp(&b.1[..])));
+        cells.sort_unstable_by_key(|head| want_bytes(head.view().want()));
         for two in cells.windows(2) {
-            if two[0].0 == two[1].0 && two[0].1[..] != two[1].1[..] {
-                return Err(TableError::Twice { cell: two[0].0 });
+            let (a, b) = (two[0].view(), two[1].view());
+            if a.want() == b.want() && a.bytes() != b.bytes() {
+                return Err(TableError::Twice { cell: a.want() });
             }
         }
         let mut kept = 0;
         for read in 0..cells.len() {
-            if kept == 0 || cells[kept - 1].0 != cells[read].0 {
+            if kept == 0 || cells[kept - 1].view().want() != cells[read].view().want() {
                 cells.swap(kept, read);
                 kept += 1;
             }
@@ -293,7 +293,7 @@ impl<'a> FrozenTable<'a> {
 
     /// Every cell and its bytes, sorted by the cell's bytes.
     pub fn iter(&self) -> impl Iterator<Item = (Want, &[u8])> + '_ {
-        self.cells.iter().map(|(w, bytes)| (*w, &bytes[..]))
+        self.cells.iter().map(|head| (head.view().want(), head.view().bytes()))
     }
 
     /// This table read through `names`: what a body of that names' group is handed.
@@ -313,8 +313,13 @@ impl<'a> FrozenTable<'a> {
 
     /// Cell `cell`'s frozen bytes (the `BZFZ` form), if the request froze it.
     pub fn bytes_of(&self, cell: Want) -> Option<&[u8]> {
-        let at = self.cells.binary_search_by(|(w, _)| want_bytes(*w).cmp(&want_bytes(cell))).ok()?;
-        Some(&self.cells[at].1)
+        self.frozen(cell).map(|head| head.bytes())
+    }
+
+    fn frozen(&self, cell: Want) -> Option<FrozenHead<'_>> {
+        let key = want_bytes(cell);
+        let at = self.cells.binary_search_by_key(&key, |head| want_bytes(head.view().want())).ok()?;
+        Some(self.cells[at].view())
     }
 }
 
@@ -324,8 +329,7 @@ impl<'n, N: NamesSource<'n>> HeadSeed<'n> for TableView<'_, '_, N> {
             return Ok(Seeded::Lower);
         }
         let cell = cell_of(self.names, need).map_err(SeedError::Freeze)?;
-        let bytes = self.table.bytes_of(cell).ok_or(SeedError::NotFrozen { need, cell })?;
-        let frozen = FrozenHead::read(bytes).map_err(|error| SeedError::Freeze(FreezeError::Read { want: cell, error }))?;
+        let frozen = self.table.frozen(cell).ok_or(SeedError::NotFrozen { need, cell })?;
         file_frozen(self.names, cell, frozen, store, keys, scratch).map_err(SeedError::Freeze)?;
         Ok(Seeded::Filed)
     }

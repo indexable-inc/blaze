@@ -3503,7 +3503,7 @@ pub(crate) fn pin_jit_cert_roots(
     let prefix = jit_cert_root_prefix(cert, frame);
     let answer_dst = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT);
     let reach_dst = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
-    let mut pinned_answer = false;
+    let pinned_answer;
     if let Some(src_root) = answer_root {
         let answer_src = bstd::mem::format_in!(frame, "{src_root}.{}", crate::engine_answer::ANSWER_ROOT);
         pinned_answer = copy_named_cas_root(lent, answer_src.as_str(), answer_dst.as_str(), frame)?;
@@ -3522,8 +3522,7 @@ pub(crate) fn pin_jit_cert_roots(
             }
         }
     } else {
-        renew_jit_cert_roots(lent, cert, frame);
-        pinned_answer = lent.root_named(answer_dst.as_str()).is_some();
+        pinned_answer = renew_jit_cert_roots(lent, cert, frame).answer_live;
     }
     if !pinned_answer {
         lent.root_for(answer_dst.as_str(), &[blaze_cas::Key(cert)], blaze_cas::plain::ROOT_LIFE_NS)
@@ -3537,23 +3536,38 @@ pub(crate) fn pin_jit_cert_roots(
     Ok(())
 }
 
-/// Renews `jit.<16-hex(cert)>` and `jit.<16-hex(cert)>.{answer,reach*}` root leases in O(1) at
-/// exit of `open_pinned_standing`.
-fn renew_jit_cert_roots(lent: &crate::store::CommandLent, cert: blaze_ids::ContentId, frame: &Frame) {
+pub(crate) struct JitRenewal {
+    answer_live: bool,
+    pub(crate) extended: bool,
+}
+
+/// Pinning needs the live answer status immediately. A pinned execution
+/// renews only at the commit gate, where a TTL extension forces publication.
+pub(crate) fn renew_jit_cert_roots(lent: &crate::store::CommandLent, cert: blaze_ids::ContentId, frame: &Frame) -> JitRenewal {
+    use blaze_cas::plain::Renewed;
+    let mut extended = false;
+    let mut renew = |name: &str| match lent.renew_root(name, blaze_cas::plain::ROOT_LIFE_NS) {
+        Renewed::Extended(_) => {
+            extended = true;
+            true
+        }
+        Renewed::Fresh(_) => true,
+        Renewed::Missing => false,
+    };
     let prefix = jit_cert_root_prefix(cert, frame);
-    lent.renew_root(prefix.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
+    renew(prefix.as_str());
     let answer_name = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT);
-    let _ = lent.renew_root(answer_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
+    let answer_live = renew(answer_name.as_str());
     let reach_name = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
-    if lent.renew_root(reach_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
-        return;
+    if !renew(reach_name.as_str()) {
+        let delta_name = bstd::mem::format_in!(frame, "{}.{}.delta", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+        renew(delta_name.as_str());
+        for shard in 0..crate::engine_answer::REACH_SHARDS_MOST {
+            let shard_name = bstd::mem::format_in!(frame, "{}.{}.{shard:02x}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+            renew(shard_name.as_str());
+        }
     }
-    let delta_name = bstd::mem::format_in!(frame, "{}.{}.delta", prefix.as_str(), crate::engine_answer::REACH_ROOT);
-    let _ = lent.renew_root(delta_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
-    for shard in 0..crate::engine_answer::REACH_SHARDS_MOST {
-        let shard_name = bstd::mem::format_in!(frame, "{}.{}.{shard:02x}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
-        let _ = lent.renew_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
-    }
+    JitRenewal { answer_live, extended }
 }
 
 /// Opens a pinned engine answer `Standing` directly from `cert` (`standing.root`) in `store_home`
@@ -3821,7 +3835,7 @@ pub(crate) fn open_pinned_standing<R>(
         return Err(EngineCheckError::StartPage { name, why }.into());
     }
     let started = started?;
-    renew_jit_cert_roots(&opened.lent, cert, frame);
+    let renewals = Some(crate::store::CertificateRenewals::PinnedJit { cert, frame });
     crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
     drop(rows);
     drop(impl_shelf);
@@ -3832,8 +3846,7 @@ pub(crate) fn open_pinned_standing<R>(
         cx,
         opened.lent,
         &opened.home,
-        false,
-        crate::store::StoreTeardown::ForgetForExit,
+        crate::store::StoreExit { stats: false, teardown: crate::store::StoreTeardown::ForgetForExit, renewals },
         phases.clock(),
         err,
     )?;
@@ -5164,8 +5177,7 @@ fn check_and_open<R>(
                     cx,
                     opened.lent,
                     &opened.home,
-                    false,
-                    crate::store::StoreTeardown::ForgetForExit,
+                    crate::store::StoreExit { stats: false, teardown: crate::store::StoreTeardown::ForgetForExit, renewals: None },
                     phases.clock(),
                     err,
                 )?;
@@ -5798,39 +5810,17 @@ fn finish_store_for_check(
     opened: crate::store::Opened,
     reuse_store: Option<&mut Option<crate::store::Opened>>,
     teardown: crate::store::StoreTeardown,
+    renewals: Option<crate::store::CertificateRenewals<'_>>,
     clock: &bstd::clock::Clock,
     err: &Out,
 ) -> Result<crate::store::roots::CleanupLine, CliError> {
     match reuse_store {
-        None => crate::store::after_answer_printed_with(cx, opened.lent, &opened.home, false, teardown, clock, err),
+        None => {
+            let exit = crate::store::StoreExit { stats: false, teardown, renewals };
+            crate::store::after_answer_printed_with(cx, opened.lent, &opened.home, exit, clock, err)
+        }
         Some(slot) => {
-            let cleanup = if opened.lent.needs_commit() {
-                let cleanup = crate::store::plain_place::after_answer(cx, &opened.lent, 0)?.cleanup;
-                // `after_answer` released the check phase's lease (`Plain::release_lease`,
-                // setting `released = true`). Re-arm automatic lease acquisition before handing
-                // the reused store to `Standing` (`blaze build`/`run`/`test`/`ci`) so any
-                // mid-command commits (such as `HomeCodeStore` past `COMMIT_BYTES`) acquire a
-                // fresh lease and cannot be swept by concurrent `blaze gc --background` before
-                // the command commits its closing roots.
-                opened.lent.rearm_lease();
-                cleanup
-            } else {
-                let named = opened.lent.named();
-                let before = opened.lent.put_tally();
-                crate::store::roots::CleanupLine {
-                    roots: named.roots,
-                    keys: named.keys,
-                    indexed: named.indexed,
-                    swept_bytes: 0,
-                    slices: 0,
-                    carried: opened.lent.carried(),
-                    leases: u32::try_from(opened.lent.leases_len()).unwrap_or(u32::MAX),
-                    put: crate::store::roots::PutLine {
-                        before_answer: before,
-                        after_answer: blaze_cas::plain::PutTally::default(),
-                    },
-                }
-            };
+            let cleanup = crate::store::commit_answer(cx, &opened.lent, renewals, crate::store::AnswerDisposition::Reuse)?.cleanup;
             *slot = Some(opened);
             Ok(cleanup)
         }
@@ -8956,7 +8946,7 @@ fn checking<'f, 's: 'f>(
     let cleanup = {
         let _commit_span = cx.span("store: commit");
         let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
-        finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?
+        finish_store_for_check(cx, opened, reuse_store, teardown, None, phases.clock(), err)?
     };
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
@@ -9725,7 +9715,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     (request_mem, heap): (&core::cell::OnceCell<crate::engine_phase_mem::RequestMem>, &'static blaze_own::Heap),
     frame: &'f Frame,
     out: &Out,
-) -> Result<(Status, crate::engine_lines::Tally, u32), CliError> {
+) -> Result<(Status, crate::engine_lines::Tally, u32, crate::store::CertificateRenewals<'f>), CliError> {
     let (chosen, now_places, journal_counts) = journal;
     let facts = pointer.facts;
     // A rendered view is immutable under its semantic lines key and presentation.  A hit
@@ -9785,48 +9775,27 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     }
     phases.mark_cx(cx, "answer printed (the certificate)", frame);
     let status = status_of(&tally, 0, shown, coverage.is_some());
-    // Read through, so renewed (store/roots.rs, the census).
-    let seeds_root = crate::engine_seeds::root_name(tools, frame);
-    if adopted {
-        // `adopt_certified` already pinned `answer_root`, its reach/answer roots, and its journal
-        // root with this checkout's fresh cursor; only renew shared seeds/toolchain (and view).
-        let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(2, frame);
-        if view_hit
-            && let Some(slot) = view_slot
-        {
-            to_renew.push(slot.name.as_str());
-        }
-        to_renew.push(seeds_root.as_str());
-        store.renew(&to_renew, toolchain)?;
-    } else {
-        let reach = bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::REACH_ROOT);
-        let answer_index = bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::ANSWER_ROOT);
-        // The certificate stood on this pointer at this replay's places: when due, they are kept as
-        // its journal checkpoint, riding the commit after (journal_checkpoint.rs).
+    // Hold names in the caller's frame until the final possible store mutation.
+    // An adopted answer already pinned its own roots and fresh journal cursor.
+    let mut names = Vec::with_capacity_in(7, frame);
+    if !adopted {
         journal_counts.written = crate::journal_checkpoint::after_certificate(cx, store, answer_root, pointer.key, chosen, now_places.stored(), crate::journal_checkpoint::DUE_EVENTS, frame)?;
-        let journal_root = crate::journal_checkpoint::name(answer_root, frame);
-        let mut reach_shards = blaze_own::Vec::new_in(frame);
-        crate::engine_answer::push_reach_shards(store, answer_root, frame, &mut reach_shards)?;
-        let world = bstd::mem::format_in!(frame, "{answer_root}.world");
-        let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(7 + reach_shards.len(), frame);
-        to_renew.push(world.as_str());
-        to_renew.push(answer_root);
-        to_renew.push(reach.as_str());
-        to_renew.push(answer_index.as_str());
-        to_renew.push(journal_root.as_str());
-        if view_hit
-            && let Some(slot) = view_slot
-        {
-            to_renew.push(slot.name.as_str());
-        }
-        to_renew.push(seeds_root.as_str());
-        for shard in &reach_shards {
-            to_renew.push(shard.as_str());
-        }
-        store.renew(&to_renew, toolchain)?;
+        names.push(bstd::mem::format_in!(frame, "{answer_root}.world"));
+        names.push(blaze_own::String::from_str_in(answer_root, frame));
+        names.push(bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::REACH_ROOT));
+        names.push(bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::ANSWER_ROOT));
+        names.push(crate::journal_checkpoint::name(answer_root, frame));
     }
+    if view_hit && let Some(slot) = view_slot {
+        names.push(blaze_own::String::from_str_in(slot.name.as_str(), frame));
+    }
+    names.push(crate::engine_seeds::root_name(tools, frame));
+    if !adopted {
+        crate::engine_answer::push_reach_shards(store, answer_root, frame, &mut names)?;
+    }
+    let renewals = crate::store::CertificateRenewals::Check { names, toolchain };
     crate::store::Store::after_answer(store, cx, &mut blaze_drive::profile::Profile::default())?;
-    Ok((status, tally, shown.counts.failures.saturating_add(tally.failures)))
+    Ok((status, tally, shown.counts.failures.saturating_add(tally.failures), renewals))
 }
 
 /// The certificate's profile and its [`Checked`]: a call of its own, so the result's lists and
@@ -9836,7 +9805,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
 fn certificate_checked(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    (status, tally, failures): (Status, crate::engine_lines::Tally, u32),
+    (status, tally, failures, renewals): (Status, crate::engine_lines::Tally, u32, crate::store::CertificateRenewals<'_>),
     sweep_counts: crate::journal_sweep::SweepCounts,
     journal_counts: &crate::journal_checkpoint::Counts,
     phases: &mut Phases,
@@ -9854,7 +9823,7 @@ fn certificate_checked(
     if status == Status::OK && failures == 0 && let Some(remote_cas) = remote_cas {
         remote_cas.finish_green(cx, opened.home.dir(), &opened.lent, opened.lent.wall_ns() / 1_000_000)?;
     }
-    let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
+    let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, Some(renewals), phases.clock(), err)?;
     phases.mark_cx(cx, "store committed", frame);
     let tail = tally.tail.line(tally.listed, frame);
     let reflect_patches = blaze_proc_macro::comptime_patch::ComptimePatchStats::default();

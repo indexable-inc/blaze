@@ -1524,6 +1524,91 @@ pub enum StoreTeardown {
     ForgetForExit,
 }
 
+/// Only the final certificate renewals can be proven to require no publication.
+/// Keep the names until remote completion, checkpoints and all puts have finished.
+pub(crate) enum CertificateRenewals<'f> {
+    Check {
+        names: blaze_own::Vec<blaze_own::String<&'f bstd::mem::Frame>, &'f bstd::mem::Frame>,
+        toolchain: blaze_toolchain::ToolchainId,
+    },
+    PinnedJit { cert: ContentId, frame: &'f bstd::mem::Frame },
+}
+
+pub(crate) struct StoreExit<'f> {
+    pub stats: bool,
+    pub teardown: StoreTeardown,
+    pub renewals: Option<CertificateRenewals<'f>>,
+}
+
+/// Closing queues any owed lease release before testing for work. A store handed
+/// to Standing keeps its lease until a real commit, then needs it rearmed.
+pub(crate) enum AnswerDisposition {
+    Close { inline_gc: bool },
+    Reuse,
+}
+
+pub(crate) fn commit_answer(
+    cx: &Cx,
+    lent: &CommandLent,
+    renewals: Option<CertificateRenewals<'_>>,
+    disposition: AnswerDisposition,
+) -> Result<plain_place::AfterAnswer, CliError> {
+    use blaze_cas::plain::Renewed;
+
+    if matches!(disposition, AnswerDisposition::Close { .. }) {
+        lent.release_lease();
+    }
+    // CAS owns every dirty bit, including zero-byte writes, staged segments,
+    // root edits, access counts, leases, stamps, loss marks and folded slices.
+    // Sample it BEFORE renew_root records EnsureFresh dependencies. Those must
+    // accompany any flip (concurrent eviction), but Fresh itself edits no TTL.
+    // No other mutation may intervene between this test and the commit.
+    let mut publish = lent.needs_commit();
+    match renewals {
+        Some(CertificateRenewals::Check { names, toolchain }) => {
+            let toolchain = roots::RootName::toolchain(toolchain);
+            let answer = names.iter().map(|name| (name.as_str(), blaze_cas::plain::ROOT_LIFE_NS));
+            for (name, life) in answer.chain(core::iter::once((toolchain.as_str(), roots::TOOLCHAIN_LIFE_NS))) {
+                match lent.renew_root(name, life) {
+                    Renewed::Extended(_) => publish = true,
+                    // Fresh carries an EnsureFresh dependency on any later
+                    // flip. Missing includes expired and explicitly unset roots.
+                    Renewed::Fresh(_) | Renewed::Missing => {}
+                }
+            }
+        }
+        Some(CertificateRenewals::PinnedJit { cert, frame }) => {
+            publish |= crate::engine_check::renew_jit_cert_roots(lent, cert, frame).extended;
+        }
+        None => {}
+    }
+    if !publish {
+        let named = lent.named();
+        let cleanup = roots::CleanupLine {
+            roots: named.roots,
+            keys: named.keys,
+            indexed: named.indexed,
+            swept_bytes: 0,
+            slices: 0,
+            carried: lent.carried(),
+            leases: u32::try_from(lent.leases_len()).unwrap_or(u32::MAX),
+            put: roots::PutLine { before_answer: lent.put_tally(), after_answer: blaze_cas::plain::PutTally::default() },
+        };
+        return Ok(plain_place::AfterAnswer { cleanup, ..plain_place::AfterAnswer::default() });
+    }
+
+    let slices = if matches!(disposition, AnswerDisposition::Close { inline_gc: true }) && lent.needs_housekeeping(lent.wall_ns()) {
+        AFTER_ANSWER_SLICES
+    } else {
+        0
+    };
+    let after = plain_place::after_answer(cx, lent, slices)?;
+    if matches!(disposition, AnswerDisposition::Reuse) {
+        lent.rearm_lease();
+    }
+    Ok(after)
+}
+
 /// After the answer is printed, once every handle over `lent` is gone: the ONE commit of this
 /// command's records and roots ([`plain_place::after_answer`]), and with `stats` its line on
 /// `err`: the commit's time, and the time from the answer's last byte to the store's last
@@ -1534,100 +1619,43 @@ pub enum StoreTeardown {
 /// other forms under `home` (D160, clean.rs `sweep_other_forms`): one unused past forms.rs
 /// `EXPIRY_DAYS` is removed and said; this blaze's own folder never is.
 pub fn after_answer_printed(cx: &Cx, lent: CommandLent, home: &Home, stats: bool, clock: &Clock, err: &Out) -> Result<roots::CleanupLine, CliError> {
-    after_answer_printed_with(cx, lent, home, stats, StoreTeardown::Drop, clock, err)
+    after_answer_printed_with(cx, lent, home, StoreExit { stats, teardown: StoreTeardown::Drop, renewals: None }, clock, err)
 }
 
 /// [`after_answer_printed`] with an explicit [`StoreTeardown`] policy.
-pub fn after_answer_printed_with(
+pub(crate) fn after_answer_printed_with(
     cx: &Cx,
     lent: CommandLent,
     home: &Home,
-    stats: bool,
-    teardown: StoreTeardown,
+    StoreExit { stats, teardown, renewals }: StoreExit<'_>,
     clock: &Clock,
     err: &Out,
 ) -> Result<roots::CleanupLine, CliError> {
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
     let answered = ns(clock);
-    // Queue lease release (if this process held one) before testing whether a commit is owed.
-    lent.release_lease();
     let bg_detached = home.bg_gc.is_detached();
     let forget_for_exit = !cfg!(test) && !cx.is_simulated() && teardown == StoreTeardown::ForgetForExit;
-    // On a native host with detached background GC, commit immediately with 0 foreground slices
-    // (1 flip, 0 seal barriers, full foreground QoS) and spawn detached `blaze gc --background`
-    // only when `Driven::needs_bg_gc` fires (urgent triggers immediately, or unsealed segments
-    // batched past `BG_GC_UNSEALED_SEGMENTS` / `BG_GC_UNSEALED_BYTES`). In simulated worlds
-    // without a spawner, run inline slices when `needs_housekeeping` is true.
-    let slices = if !bg_detached && lent.needs_commit() && lent.needs_housekeeping(lent.wall_ns()) {
-        AFTER_ANSWER_SLICES
-    } else {
-        0
-    };
-    let has_work = slices > 0 || lent.needs_commit();
-    let (after, commit_ns, spawn_bg) = if !has_work {
-        let named = lent.named();
-        let before = lent.put_tally();
-        let cleanup = roots::CleanupLine {
-            roots: named.roots,
-            keys: named.keys,
-            indexed: named.indexed,
-            swept_bytes: 0,
-            slices: 0,
-            carried: lent.carried(),
-            leases: u32::try_from(lent.leases_len()).unwrap_or(u32::MAX),
-            put: roots::PutLine { before_answer: before, after_answer: blaze_cas::plain::PutTally::default() },
-        };
-        let after = plain_place::AfterAnswer { cleanup, ..plain_place::AfterAnswer::default() };
-        let commit_ns = ns(clock).saturating_sub(answered);
-        let spawn_bg = if bg_detached {
-            let now_ns = lent.wall_ns();
-            let driven = lent.into_store();
-            let due = driven.needs_bg_gc(now_ns);
-            if !due && forget_for_exit {
-                // Zero writes committed (no lock ever acquired) and no background GC pending on
-                // this one-shot native CLI exit: let the kernel reclaim read-only segment
-                // mappings and store heap tables at process exit.
-                core::mem::forget(driven);
-            } else {
-                drop(driven);
-            }
-            due
+    let after = commit_answer(cx, &lent, renewals, AnswerDisposition::Close { inline_gc: !bg_detached })?;
+    let commit_ns = ns(clock).saturating_sub(answered);
+    // Keep scheduled maintenance independent of publication. An earlier command
+    // may have left urgent work, even when this command made no changes.
+    let spawn_bg = if bg_detached {
+        let now_ns = lent.wall_ns();
+        let driven = lent.into_store();
+        let due = driven.needs_bg_gc(now_ns);
+        if !due && forget_for_exit {
+            core::mem::forget(driven);
         } else {
-            if forget_for_exit {
-                core::mem::forget(lent);
-            } else {
-                drop(lent);
-            }
-            false
-        };
-        (after, commit_ns, spawn_bg)
+            drop(driven);
+        }
+        due
     } else {
-        // `plain_place::after_answer` keeps `lent.commit()` at caller QoS (P-cores) and scopes
-        // QoS lowering strictly to inline maintenance (`fold_slice`, `clean_on`, `seal`).
-        let after = plain_place::after_answer(cx, &lent, slices)?;
-        let commit_ns = ns(clock).saturating_sub(answered);
-        let spawn_bg = if bg_detached {
-            let now_ns = lent.wall_ns();
-            let driven = lent.into_store();
-            let due = driven.needs_bg_gc(now_ns);
-            if !due && forget_for_exit {
-                // `plain_place::after_answer` already committed and released `flip.lock`, and no
-                // background GC is pending on this one-shot native CLI exit: skip unmapping
-                // read-only segments and freeing store tables.
-                core::mem::forget(driven);
-            } else {
-                drop(driven);
-            }
-            due
+        if forget_for_exit {
+            core::mem::forget(lent);
         } else {
-            if forget_for_exit {
-                core::mem::forget(lent);
-            } else {
-                drop(lent);
-            }
-            false
-        };
-        (after, commit_ns, spawn_bg)
+            drop(lent);
+        }
+        false
     };
     // Release our own process's session lease now that `lent` has committed and closed, before
     // spawning detached background GC (other live `blaze` processes keep their own leases active).
@@ -2940,6 +2968,78 @@ mod after_answer_commit_tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
+    #[test]
+    fn certificate_skips_only_clean_replays() {
+        let io = Io::simulated(SimWorld::new(84, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let heap = blaze_own::testing::heap();
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
+        let open = |nonce| home.open_store(&Settings::default(), Facts { boot: Some(1), nonce }, heap.alloc()).expect("open");
+        let close = AnswerDisposition::Close { inline_gc: false };
+        let seed = open(84);
+        let key = blaze_cas::Key(ContentId::of("certificate renewal test", b"payload"));
+        seed.put(&key, blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"payload").expect("put");
+        seed.root_for("fresh", &[key], blaze_cas::plain::ROOT_LIFE_NS).expect("fresh root");
+        seed.root_for("short", &[key], blaze_cas::plain::ROOT_LIFE_NS / 2).expect("short root");
+        seed.root_for("expired", &[key], 1).expect("expiring root");
+        seed.root_for("jit.0000000000000000.reach.00", &[key], blaze_cas::plain::ROOT_LIFE_NS / 2).expect("short JIT shard");
+        commit_answer(&cx, &seed, None, close).expect("seed");
+        let initial = seed.generation();
+        drop(seed);
+        io.with_sim(|sim| sim.advance(Duration::from_millis(1))).expect("advance past expiry");
+
+        let frame = cx.frame();
+        let certificate = |extra: &str| {
+            let mut names = blaze_own::Vec::new_in(frame);
+            names.push(blaze_own::String::from_str_in("fresh", frame));
+            names.push(blaze_own::String::from_str_in("expired", frame));
+            names.push(blaze_own::String::from_str_in(extra, frame));
+            Some(CertificateRenewals::Check { names, toolchain: blaze_toolchain::ToolchainId([84; 32]) })
+        };
+        let warm = open(85);
+        assert!(warm.root_named("expired").is_none());
+        assert!(warm.root_named("fresh").is_some());
+        let before = warm.put_tally();
+        let answer = commit_answer(&cx, &warm, certificate("missing"), AnswerDisposition::Close { inline_gc: false }).expect("clean");
+        assert_eq!(warm.put_tally(), before, "no commit or disk work for fresh or missing roots");
+        assert_eq!(answer.cleanup.put.after_answer, blaze_cas::plain::PutTally::default());
+        assert_eq!(warm.generation(), initial);
+        drop(warm);
+
+        let extend = open(86);
+        commit_answer(&cx, &extend, certificate("short"), AnswerDisposition::Reuse).expect("extend TTL");
+        assert!(extend.generation() > initial, "a TTL extension alone must publish");
+        drop(extend);
+        let remove = open(87);
+        assert!(remove.root_named("expired").is_none(), "an expired root must never be revived");
+        let remaining = remove.roots_expiring().iter().find(|(name, _, _)| name.as_str() == "short")
+            .expect("renewed root").2.saturating_sub(remove.wall_ns());
+        assert!(remaining >= blaze_cas::plain::ROOT_LIFE_NS - blaze_cas::plain::TOUCH_NS, "the extension must survive reopen");
+        remove.unroot("short");
+        commit_answer(&cx, &remove, certificate("short"), AnswerDisposition::Close { inline_gc: false }).expect("unset");
+        drop(remove);
+        let check = open(88);
+        assert!(check.root_named("short").is_none(), "a pending unset must survive a Missing renewal");
+        assert!(check.root_named("fresh").is_some());
+
+        let empty = blaze_cas::Key(ContentId::of("certificate zero-byte put", b""));
+        check.put(&empty, blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"").expect("empty put");
+        assert_eq!(check.uncommitted_bytes(), 0);
+        commit_answer(&cx, &check, certificate("missing"), AnswerDisposition::Close { inline_gc: false }).expect("commit empty put");
+        drop(check);
+        let reopened = open(89);
+        assert!(reopened.get(&empty).expect("read empty record").expect("committed empty record").bytes.is_empty());
+        let jit = || Some(CertificateRenewals::PinnedJit { cert: ContentId([0; 32]), frame });
+        let extended = commit_answer(&cx, &reopened, jit(), AnswerDisposition::Close { inline_gc: false }).expect("renew JIT shard");
+        assert_eq!(extended.cleanup.put.after_answer.commits, 1);
+        drop(reopened);
+        let pinned = open(90);
+        assert!(pinned.root_named("jit.0000000000000000.reach.00").is_some());
+        let replay = commit_answer(&cx, &pinned, jit(), AnswerDisposition::Close { inline_gc: false }).expect("fresh JIT shard");
+        assert_eq!(replay.cleanup.put.after_answer, blaze_cas::plain::PutTally::default());
+    }
+
     /// Foreground zero-slice `after_answer_printed` commits in 1 flip with 0 seal barriers,
     /// and `gc::gc_lock_is_free` detects an active GC lock so `BgGc::spawn` skips redundant spawns.
     #[test]
@@ -2973,6 +3073,7 @@ mod after_answer_commit_tests {
         let noop = after_answer_printed(&cx, lent2, &home, false, &clock, &err).expect("noop after answer");
         assert_eq!(noop.put.after_answer.commits, 0, "no-op command does not commit or seal");
         assert_eq!(noop.put.after_answer.disk.barriers, 0, "no-op command does 0 barriers");
+        assert_eq!(noop.put.after_answer.disk.syncs, 0, "no-op command does 0 segment syncs");
 
         // 2. `gc_lock_is_free` returns true when unlocked, false while `gc.lock` is held, and true
         //    again after release — ensuring `BgGc::spawn` never spawns duplicate GC processes.
@@ -2981,6 +3082,42 @@ mod after_answer_commit_tests {
         assert!(!crate::gc::gc_lock_is_free(&cx, home.dir()).expect("probe contended gc.lock"), "gc_lock_is_free returns false while GC holds gc.lock");
         drop(held_lock);
         assert!(crate::gc::gc_lock_is_free(&cx, home.dir()).expect("probe released gc.lock"), "gc.lock free again after drop");
+    }
+
+    #[test]
+    fn dirty_answer_and_reused_store_renewal_survive_power_loss() {
+        let io = Io::simulated(SimWorld::new(90, Limits::USUAL));
+        let heap = blaze_own::testing::heap();
+        let key = blaze_cas::Key(ContentId::of("durable answer", b"payload"));
+        {
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+            let fs = io.need_fs().expect("fs");
+            let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
+            let boot = Some(boot_fact(&io.boot().expect("boot")));
+            let lent = home.open_store(&Settings::default(), Facts { boot, nonce: 90 }, heap.alloc()).expect("open");
+            lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
+            lent.put(&key, blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"payload").expect("put");
+            lent.root_for("answer", &[key], blaze_cas::plain::ROOT_LIFE_NS / 2).expect("root");
+            commit_answer(&cx, &lent, None, AnswerDisposition::Close { inline_gc: false }).expect("publish answer");
+            drop(lent);
+
+            let lent = home.open_store(&Settings::default(), Facts { boot, nonce: 91 }, heap.alloc()).expect("reopen");
+            lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
+            let mut names = blaze_own::Vec::new_in(cx.frame());
+            names.push(blaze_own::String::from_str_in("answer", cx.frame()));
+            let renewals = CertificateRenewals::Check { names, toolchain: blaze_toolchain::ToolchainId([90; 32]) };
+            commit_answer(&cx, &lent, Some(renewals), AnswerDisposition::Reuse).expect("publish renewal");
+        }
+        assert!(io.crash());
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("reboot cx");
+        let fs = io.need_fs().expect("fs");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("reboot home");
+        let boot = Some(boot_fact(&io.boot().expect("new boot")));
+        let lent = home.open_store(&Settings::default(), Facts { boot, nonce: 92 }, heap.alloc()).expect("reboot open");
+        assert_eq!(lent.get(&key).expect("get").expect("committed payload").bytes, b"payload");
+        let remaining = lent.roots_expiring().iter().find(|(name, _, _)| name.as_str() == "answer")
+            .expect("renewed root").2.saturating_sub(lent.wall_ns());
+        assert!(remaining >= blaze_cas::plain::ROOT_LIFE_NS - blaze_cas::plain::TOUCH_NS);
     }
 
     #[test]

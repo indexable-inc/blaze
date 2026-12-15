@@ -625,6 +625,81 @@ fn the_two_sources_answer_alike() {
 }
 
 #[test]
+fn known_heads_borrow_the_request_buffer_and_are_never_republished() {
+    use super::head::{FrozenError, Known, KnownHeads};
+
+    struct Request<'a>(&'a [u8]);
+    impl KnownHeads for Request<'_> {
+        fn known(&self, _: Want) -> Known<'_> {
+            Known::Bytes(self.0)
+        }
+    }
+
+    let (names, sized, frame) = world();
+    let want = cells(names).iter().copied().find(|w| names.name_of(w.key()) == Some("total")).expect("total");
+    let pointers = crate::front2::receiver::Pointers::NOT_LOOKED_UP;
+    let frozen = freeze(names, sized, pointers, want, frame, a(), a()).expect("freeze total");
+    let request = Request(&frozen.bytes);
+    let mut source = SeededHeads::new(SeededHeadsOpts {
+        names, sized, pointers, frame, scratch: a(), alloc: a(), consts: None, known: Some(&request), owners: None,
+    });
+    for _ in 0..2 {
+        let view = source.frozen(want).expect("borrow known head");
+        assert!(core::ptr::eq(view.bytes(), request.0));
+    }
+    let other = cells(names).iter().copied().find(|&cell| cell != want).expect("another cell");
+    assert!(matches!(
+        source.frozen(other),
+        Err(FreezeError::Read { want: asked, error: FrozenError::WrongCell { found } }) if asked == other && found == want
+    ));
+    assert_eq!(source.kept_len(), 1);
+    assert_eq!(source.frozen_from(0).count(), 0);
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn publication_unwind_releases_the_active_claim() {
+    use super::head::{Known, KnownClaim, KnownHeads};
+    use core::cell::Cell;
+
+    struct Publisher {
+        active: Cell<usize>,
+        publishing: Cell<bool>,
+    }
+    impl KnownHeads for Publisher {
+        fn known(&self, _: Want) -> Known<'_> {
+            Known::Freeze
+        }
+
+        fn known_or_claim(&self, _: Want, _: &[Want]) -> KnownClaim<'_> {
+            self.active.set(self.active.get() + 1);
+            KnownClaim::Freeze(Some(1))
+        }
+
+        fn publish_closed(&self, _: Want, _: &[u8], _: ContentId) -> bool {
+            self.publishing.set(true);
+            panic!("injected publication failure")
+        }
+
+        fn release_claim(&self, _: Want, _: u64) {
+            self.active.set(self.active.get() - 1);
+        }
+    }
+
+    let (names, sized, frame) = world_of("#![no_std]\npub fn simple() {}");
+    let want = cells(names).iter().copied().find(|w| names.name_of(w.key()) == Some("simple")).expect("simple");
+    let publisher = Publisher { active: Cell::new(0), publishing: Cell::new(false) };
+    let pointers = crate::front2::receiver::Pointers::NOT_LOOKED_UP;
+    let mut source = SeededHeads::new(SeededHeadsOpts {
+        names, sized, pointers, frame, scratch: a(), alloc: a(), consts: None, known: Some(&publisher), owners: None,
+    });
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| source.frozen(want).map(|_| ())));
+    assert!(result.is_err());
+    assert!(publisher.publishing.get());
+    assert_eq!(publisher.active.get(), 0);
+}
+
+#[test]
 fn a_recursive_owner_refusal_leaves_no_failed_cell() {
     let (names, sized, frame) = world();
     let items = cells(names);

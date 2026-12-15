@@ -2457,6 +2457,8 @@ fn execute_member_job<'f, 'r, 'snap>(
             cx,
             ctx.root,
             group.scope(ctx.setup_records, ctx.heap),
+            &group.columns,
+            ctx.setup_records.names,
             ctx.list,
             (ctx.packs, ctx.fs).into(),
             ctx.outlined,
@@ -3162,7 +3164,6 @@ struct GroupsStage1Ctx<'a, 'h, 'e, 'n, 'o, 'f, 'snap> {
     plan_reach: Option<&'a Reach>,
     owed: &'a [u32],
     owed_slots: &'a [(Name, u32)],
-    listings: &'a crate::engine_heads::Listings,
     frame: &'f Frame,
     snapshot: &'snap StoreSnapshot,
     heap: &'static blaze_own::Heap,
@@ -3546,11 +3547,6 @@ fn build_member_group<'f, 'r>(
             }
             scope.scope.sort_unstable();
             scope.scope.dedup();
-            for one in scope.crates.iter() {
-                if let Some(inp) = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(one.world_at))) {
-                    ctx.listings.record_scope_key(one.records.key, inp.at);
-                }
-            }
             let (cut_words, cut_missing) = member_scope_cut(ctx, &scope.cut);
             (
                 GroupCrates::Opened(scope.crates),
@@ -3583,7 +3579,16 @@ fn build_member_group<'f, 'r>(
             why,
         })),
     };
+    let columns = ReaderColumns::new(&crates, own.at, |at| {
+        let input = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(at)))
+            .ok_or_else(|| CliError::Text {
+                what: leak(ctx.g, format_args!("opened scope for {} lost its Names input", ctx.list.root(at))),
+            })?;
+        Ok(input.at)
+    })?;
     let group = Some(Group {
+        columns,
+        scope_arena: std::sync::OnceLock::new(),
         list: *ctx.list,
         own: own.name,
         tool: ctx.handles.tool,
@@ -3806,7 +3811,6 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
         }
         return Ok(Ok(()));
     };
-    ctx.listings.record_scope_key(ctx.list.key(slot.member), own.at);
     if slot.again.is_none() {
         state.members.push(own.name);
     }
@@ -4468,6 +4472,8 @@ fn stretch_front_reads_in_lang_crates(
 /// One member crate's check scope as a run reads it: all read-only, shared by its runs. Its
 /// crates' records are borrowed in place from the store's mapping for `'r` (engine_records.rs).
 struct Group<'f, 'r> {
+    columns: ReaderColumns<'r>,
+    scope_arena: std::sync::OnceLock<Result<blaze_own::Box<bstd::mem::SharedBump, Global>, &'static str>>,
     list: blaze_world::crate_list::CrateList<'static>,
     /// The member's own `CrateScope` name.
     own: Name,
@@ -4849,7 +4855,6 @@ fn scope_by_need<'f, 'r>(
                 break;
             }
         }
-        ctx.listings.record_scope_key(key, input.at);
         rest.push(unopened);
     }
     let mut names = Vec::with_capacity_in(rest.len() + 1, ctx.g);
@@ -6161,6 +6166,8 @@ impl DependencyFiles {
 /// opening unused dependency `CrateScope` records during impl lookup), uses planned outlines
 /// whenever present, and caches outlined packed/unread dependency files across stretches.
 struct BodiesLoad<'n> {
+    scope_ids: &'n [Key],
+    names_keys: Option<crate::engine_names::NamesKeys<'n>>,
     inner: &'n crate::front_load::StoreLoad<'n>,
     crates: crate::front_load::CratesFrom<'n>,
     texts: &'n crate::job_texts::JobTexts<'n>,
@@ -6177,6 +6184,18 @@ struct BodiesLoad<'n> {
 }
 
 impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
+    fn content_id(&self, krate: usize) -> Option<ContentId> {
+        let id = *self.scope_ids.get(krate)?;
+        if id != Key::default() {
+            return Some(id.0);
+        }
+        // Standing rows defer their Names input until first use. Resolve the
+        // same drive record the loader would open, never hash its placeholder.
+        let name = blaze_drive::key::crate_scope_name(&self.crates.key(krate)?);
+        let input = self.names_keys?.input_of(name)?;
+        (input.at != Key::default()).then_some(input.at.0)
+    }
+
     fn names(&self, krate: usize) -> Option<&'n [u8]> {
         self.inner.names(krate)
     }
@@ -6290,6 +6309,66 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
     }
 }
 
+/// Immutable reader order. No stretch rebuilds the scope's parallel columns
+/// or copies every crate's verified records into worker scratch.
+struct ReaderColumns<'r> {
+    names: Vec<&'r str, Global>,
+    packages: Vec<&'r str, Global>,
+    world: Vec<usize, Global>,
+    keys: Vec<blaze_id::CrateItemKey, Global>,
+    ids: Vec<Key, Global>,
+    callers: Vec<(usize, usize, blaze_expand::Edition), Global>,
+    opened: Vec<crate::front_load::CrateRecords<'r>, Global>,
+}
+
+impl<'r> ReaderColumns<'r> {
+    fn new(
+        crates: &GroupCrates<'_, 'r>,
+        own: Key,
+        input: impl Fn(usize) -> Result<Key, CliError>,
+    ) -> Result<Self, CliError> {
+        let count = crates.len();
+        let mut out = Self {
+            names: Vec::with_capacity_in(count, Global),
+            packages: Vec::with_capacity_in(count, Global),
+            world: Vec::with_capacity_in(count, Global),
+            keys: Vec::with_capacity_in(count, Global),
+            ids: Vec::with_capacity_in(count, Global),
+            callers: Vec::new_in(Global),
+            opened: Vec::new_in(Global),
+        };
+        match crates {
+            GroupCrates::Opened(all) => {
+                for (place, one) in all.iter().enumerate() {
+                    out.names.push(one.name);
+                    out.packages.push(one.package);
+                    out.world.push(one.world_at);
+                    out.keys.push(one.records.key);
+                    out.ids.push(if place == 0 { own } else { input(one.world_at)? });
+                    out.callers.push((place, one.world_at, one.records.edition));
+                    out.opened.push(one.records);
+                }
+            }
+            GroupCrates::ByNeed { own: member, rest } => {
+                out.names.push(member.name);
+                out.packages.push(member.package);
+                out.world.push(member.world_at);
+                out.keys.push(member.records.key);
+                out.ids.push(own);
+                out.callers.push((0, member.world_at, member.records.edition));
+                for one in *rest {
+                    out.names.push(one.name);
+                    out.packages.push(one.package);
+                    out.world.push(one.world_at);
+                    out.keys.push(one.key);
+                    out.ids.push(one.input.at);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Opens one stretch's `Records` directly over [`BodiesLoad`], matching
 /// `run_names::names_records_over` while reusing verified names proofs, crate-graph `proc_macro`
 /// flags, planned outlines, and cached dependency file outlines.
@@ -6299,6 +6378,8 @@ fn open_stretch_records<'n>(
     cx: &'n Cx,
     root: &'n Dir<ReadWrite>,
     crates: crate::run_names::ScopeCrates<'_, 'n>,
+    columns: &'n ReaderColumns<'n>,
+    names_keys: Option<crate::engine_names::NamesKeys<'n>>,
     list: &'n blaze_world::crate_list::CrateList<'static>,
     packs: crate::job_texts::Packs<'n>,
     outlines: &'n [Outlined<'n>],
@@ -6316,42 +6397,19 @@ fn open_stretch_records<'n>(
     g: blaze_own::Alloc<'static>,
 ) -> crate::run_names::Opened<'n> {
     use core::cell::RefCell;
-    let count = crates.len();
-    let mut crate_names: Vec<&'n str, &'n Frame> = Vec::with_capacity_in(count, frame);
-    let mut packages: Vec<&'n str, &'n Frame> = Vec::with_capacity_in(count, frame);
-    let mut world_ats: Vec<usize, &'n Frame> = Vec::with_capacity_in(count, frame);
-    let mut callers: Vec<(usize, usize, blaze_expand::Edition), &'n Frame> = Vec::with_capacity_in(count, frame);
-    let mut by_need: Option<(&'n [crate::front_load::Unopened], &'n dyn crate::front_load::OpenByNeed)> = None;
-    let from = match crates {
-        crate::run_names::ScopeCrates::Opened(crates) => {
-            let mut records: Vec<crate::front_load::CrateRecords<'n>, &'n Frame> = Vec::with_capacity_in(count, frame);
-            for (at, one) in crates.iter().enumerate() {
-                records.push(one.records);
-                crate_names.push(one.name);
-                packages.push(one.package);
-                world_ats.push(one.world_at);
-                callers.push((at, one.world_at, one.records.edition));
-            }
-            crate::front_load::CratesFrom::Opened(records.into_bump_slice())
-        }
-        crate::run_names::ScopeCrates::ByNeed(scope) => {
-            crate_names.push(scope.own.name);
-            packages.push(scope.own.package);
-            world_ats.push(scope.own.world_at);
-            callers.push((0, scope.own.world_at, scope.own.records.edition));
-            by_need = Some((scope.rest, scope.records));
-            for one in scope.rest {
-                crate_names.push(one.name);
-                packages.push(one.package);
-                world_ats.push(one.world_at);
-            }
-            crate::front_load::CratesFrom::ByNeed { own: scope.own.records, own_world_at: scope.own.world_at, rest: scope.rest, records: scope.records }
-        }
+    let crate_names = columns.names.as_slice();
+    let packages = columns.packages.as_slice();
+    let world_ats = columns.world.as_slice();
+    let callers = columns.callers.as_slice();
+    let (from, by_need) = match crates {
+        crate::run_names::ScopeCrates::Opened(_) => (crate::front_load::CratesFrom::Opened(&columns.opened), None),
+        crate::run_names::ScopeCrates::ByNeed(scope) => (
+            crate::front_load::CratesFrom::ByNeed {
+                own: scope.own.records, own_world_at: scope.own.world_at, rest: scope.rest, records: scope.records,
+            },
+            Some((scope.rest, scope.records)),
+        ),
     };
-    let crate_names: &'n [&'n str] = crate_names.into_bump_slice();
-    let packages: &'n [&'n str] = packages.into_bump_slice();
-    let world_ats: &'n [usize] = world_ats.into_bump_slice();
-    let callers: &'n [(usize, usize, blaze_expand::Edition)] = callers.into_bump_slice();
     let texts: &'n crate::job_texts::JobTexts<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
         crate::job_texts::JobTexts {
             cx,
@@ -6387,14 +6445,14 @@ fn open_stretch_records<'n>(
         frame,
     ));
     let bodies_load: &'n BodiesLoad<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        BodiesLoad { inner: load, crates: from, texts, world_ats, packages, list, outlines, has_unread_outlines, unread_digests, dep_files, snapshot, clock, alloc },
+        BodiesLoad { scope_ids: &columns.ids, names_keys, inner: load, crates: from, texts, world_ats, packages, list, outlines, has_unread_outlines, unread_digests, dep_files, snapshot, clock, alloc },
         frame,
     ));
     let log: &'n blaze_ladder::front2::source::Log<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
         blaze_ladder::front2::source::Log::new(crate_names, g),
         frame,
     ));
-    let keys = load.keys(frame);
+    let keys = columns.keys.as_slice();
     let records: &'n blaze_ladder::front2::source::Records<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
         blaze_ladder::front2::source::Records::new(keys, bodies_load, log, frame, g),
         frame,
@@ -6826,6 +6884,8 @@ pub(crate) struct StageReads<'v> {
 /// allocator). A run is [`Shared`] over this and its own digests ([`BodyRunner::over`]): one
 /// shape for both drivers (rule 30).
 pub(crate) struct BodyRunner<'v, 'f, 'r> {
+    snapshots: Vec<std::boxed::Box<dyn MemberSnapshot + 'v>, Global>,
+    names_keys: Option<crate::engine_names::NamesKeys<'v>>,
     grains: &'v ReadGrains<'static>,
     outlined: &'v [Outlined<'v>],
     listings: &'v crate::engine_heads::Listings,
@@ -6924,6 +6984,17 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
     fn runner_of<'v>(&'v self, found: &'v Found<'f, 'r>, stage: StageReads<'v>, by_need: &'v dyn crate::front_load::OpenByNeed) -> BodyRunner<'v, 'f, 'r> {
         let (packs, corrected) = found.trees;
         BodyRunner {
+            names_keys: self.names_keys,
+            snapshots: Vec::from_iter_in(found.groups.iter().map(|group| -> std::boxed::Box<dyn MemberSnapshot + 'v> {
+                std::boxed::Box::new(CrateSnapshot {
+                    group,
+                    store: self.snapshot.as_ref(),
+                    by_need,
+                    heap: self.heap,
+                    held: std::sync::OnceLock::new(),
+                    scopes: blaze_ladder::front2::body::CrateBodyScopes::default(),
+                })
+            }), Global),
             grains: &found.grains,
             outlined: self.outlined,
             listings: self.listings,
@@ -7775,9 +7846,9 @@ impl<'f> BodiesStage<'f> {
         let entered = Entered { tasks, rows: rows.as_slice(), reach: reach.as_ref() };
         let found = match standing {
             #[cfg(test)]
-            true | false if plants.open_whole => self.groups::<Whole, EveryMember>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
-            false => self.groups::<ByNeed, EveryMember>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
-            true => self.groups::<ByNeed, StandingMembers>(&cx, store, read, handles, view, plants, listings, frame, snapshot, &expansion_keys, &owed, entered)?,
+            true | false if plants.open_whole => self.groups::<Whole, EveryMember>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
+            false => self.groups::<ByNeed, EveryMember>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
+            true => self.groups::<ByNeed, StandingMembers>(&cx, store, read, handles, view, plants, frame, snapshot, &expansion_keys, &owed, entered)?,
         };
         let (mut found, stopped) = match found {
             Ok(found) => (Some(found), None),
@@ -8540,7 +8611,7 @@ impl<'f> BodiesStage<'f> {
     /// the files it reaches and does not hold, row key and uncovered bodies), unvisited: no names
     /// record asked, no environment made, no items record opened, no module tree walked. Every
     /// member visited ([`EveryMember`]) gives the same outputs; both write the record.
-    fn groups<'r, O: OpenWorld, S: SetupInputs>(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, handles: &Handles<'_, '_, '_, '_>, view: &(impl CellDigests + ?Sized), _plants: RowPlants, listings: &crate::engine_heads::Listings, frame: &'f Frame, snapshot: &StoreSnapshot, expansion_keys: &SharedSet<Key, SharedAlloc<'static>>, owed: &[u32], asked: Entered<'_>) -> Result<Result<Found<'f, 'r>, Stop<'f>>, CliError> {
+    fn groups<'r, O: OpenWorld, S: SetupInputs>(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'r>, read: &mut EngineRecords<'r>, handles: &Handles<'_, '_, '_, '_>, view: &(impl CellDigests + ?Sized), _plants: RowPlants, frame: &'f Frame, snapshot: &StoreSnapshot, expansion_keys: &SharedSet<Key, SharedAlloc<'static>>, owed: &[u32], asked: Entered<'_>) -> Result<Result<Found<'f, 'r>, Stop<'f>>, CliError> {
         let Entered { tasks, rows, reach: plan_reach } = asked;
         let heap = handles.env.heap;
         let g = heap.alloc();
@@ -8726,7 +8797,6 @@ impl<'f> BodiesStage<'f> {
                 plan_reach,
                 owed,
                 owed_slots: &owed_slots,
-                listings,
                 frame,
                 snapshot,
                 heap,
@@ -11467,7 +11537,9 @@ where
     #[cfg(test)]
     crate::engine_check::stack_probe::at("run_stretch");
     let Some(group_id) = driver.group_id() else { return 0 };
-    let Some(group) = usize::try_from(group_id).ok().and_then(|idx| shared.groups.get(idx)) else {
+    let Some((group, snapshot)) = usize::try_from(group_id).ok().and_then(|idx| {
+        shared.runner.groups.get(idx).zip(shared.runner.snapshots.get(idx))
+    }) else {
         return driver.refuse_current::<R>("a body's member group is gone", None, local_mem, clock, alloc);
     };
     // The setup's marks (D168 (2) (e)): what the stretch does before its first body begins.
@@ -11491,6 +11563,8 @@ where
         cx,
         shared.root,
         group.scope(shared.by_need, shared.heap),
+        &group.columns,
+        shared.names_keys,
         &group.list,
         (shared.packs, shared.fs).into(),
         shared.outlined,
@@ -11568,17 +11642,11 @@ where
         None => impls_val,
     });
     opened.records.share_solver_snapshot(impls, &group.solver_snapshot);
-    // D189 (`BZHB` v2): open the member's verified `HeldBodiesRecord` + `TreeRecord` once per
-    // stretch in O(1) header-check time when the member's `CrateScope` record carries them.
-    use crate::engine_body_plan::HeldBodiesLoadError;
-    let d189_held = match group.d189_parts.map(|parts| crate::engine_body_plan::OpenedHeldBodies::open_from_parts(parts, shared.snapshot, fb)).transpose() {
+    // The runner borrows this generation's group arenas, store and by-need
+    // loader. No borrow of worker scratch can enter the published snapshot.
+    let d189_held = match snapshot.held() {
         Ok(held) => held,
-        Err(why @ (HeldBodiesLoadError::MissingHeldBodies(_) | HeldBodiesLoadError::MissingTreeRecord(_))) => {
-            bstd::error::ignored(why, Ignore::PendingSidecar);
-            None
-        }
-        // A storage failure is not a verdict certified by scope reads. Retry it on the next request.
-        Err(why) => return driver.refuse_current::<R>(leak(g, format_args!("its member's held bodies could not be opened: {why}")), None, local_mem, clock, alloc),
+        Err(why) => return driver.refuse_current::<R>(why, None, local_mem, clock, alloc),
     };
     let unused: &Recorder<'_> = frame.alloc(Recorder::new(RecorderOpts { alloc: fa }));
     let tables = Tables::new(TablesOpts { records: opened.records, impls: Some(impls), lang_crates: group.lang, reads: unused });
@@ -11740,15 +11808,17 @@ where
     let prepared: &blaze_scope::prepares::Prepares<'_> = blaze_scope::prepares::Prepares::new_in(fb);
     // D189 record-backed `BodyScopes`: lazily initializes `RecordBodyScopes` only when a body in
     // this stretch actually has held block scopes in `BZHB`, skipping per-body re-parsing.
+    let scope_failure = &*frame.alloc(core::cell::Cell::new(None));
     let body_scopes_ref: Option<&'n (dyn blaze_ladder::front2::locals::BodyScopes + 'n)> =
         d189_held.as_ref().map(|held| {
             let lazy: &'n LazyRecordBodyScopes<'n, 'f, 'r> = frame.alloc(LazyRecordBodyScopes {
+                snapshot: snapshot.as_ref(),
+                failure: scope_failure,
                 held: crate::engine_body_plan::OpenedHeldBodies::clone_view(held),
                 group,
                 records: opened.records,
                 load: opened.load,
                 sources: &opened.sources.0,
-                by_need: shared.by_need,
                 script: env.and_then(blaze_scope::crate_env::CrateEnv::script),
                 prepares: prepared,
                 g,
@@ -12319,6 +12389,14 @@ where
                     single = Some(whole.finish());
                 }
             }
+            // A failed snapshot can reflect a transient file or store read. Even
+            // unchanged scope cells cannot certify it on the next request.
+            let scope_error = scope_failure.take();
+            if let Some(words) = scope_error && !matches!(said, Some(Said::Panicked)) {
+                said = Some(Said::Refused(words));
+                scope_required = true;
+                seed_refused = false;
+            }
             // A scope crate opened by need whose record did not open (front_load.rs
             // `StoreLoad::refused`): the records answered this body, and every later one of the
             // stretch, as if the crate held nothing (front2 keeps the miss per job), so its verdict
@@ -12445,7 +12523,7 @@ where
                 body_tally.rounds = body_tally.rounds.saturating_add(body_cost.rounds);
             }
             if let Some(said) = said {
-                let (done, stands) = if matches!(said, Said::Panicked) {
+                let (done, stands) = if scope_error.is_some() || matches!(said, Said::Panicked) {
                     Outcome::owed(&one.task, alloc)
                 } else if scope_required {
                     let done = shared.refused_scope(one, group, data_reads.iter().copied(), alloc);
@@ -13566,21 +13644,106 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> blaze_ladder::front2::locals:
     }
 }
 
+/// Only the producer knows the setup lifetime. The ready driver can shorten
+/// its borrow of BodyRunner to the local result sink without ever lending a
+/// short-lived store or arena to the snapshot's invariant OnceLocks.
+trait MemberSnapshot: Send + Sync {
+    fn held(&self) -> Result<Option<crate::engine_body_plan::OpenedHeldBodies<'_>>, &'static str>;
+
+    fn inputs<'n>(
+        &'n self,
+        records: &'n blaze_ladder::front2::source::Records<'n>,
+        scratch: blaze_own::Bump<'n>,
+    ) -> Result<ScopeInputs<'n>, &'static str>;
+}
+
+struct ScopeInputs<'n> {
+    files: &'n [&'n blaze_scope::resolve::SourceFile<'n>],
+    deps: &'n blaze_scope::resolve::BodyDeps<'n, 'n>,
+}
+
+struct CrateSnapshot<'v, 'f, 'r> {
+    group: &'v Group<'f, 'r>,
+    store: &'v StoreSnapshot,
+    by_need: &'v dyn crate::front_load::OpenByNeed,
+    heap: &'static blaze_own::Heap,
+    held: std::sync::OnceLock<Result<Option<crate::engine_body_plan::OpenedHeldBodies<'v>>, &'static str>>,
+    scopes: blaze_ladder::front2::body::CrateBodyScopes<'v>,
+}
+
+impl<'v, 'f, 'r> CrateSnapshot<'v, 'f, 'r> {
+    fn arena(&self) -> Result<&'v bstd::mem::SharedBump, &'static str> {
+        self.group.scope_arena.get_or_init(|| {
+            bstd::mem::SharedBump::new(BODIES_FRAME, bstd::mem::Tag::Nameres)
+                .map(|arena| blaze_own::Box::new_in(arena, Global))
+                .map_err(|why| leak(self.heap.alloc(), format_args!("cannot reserve the held body scope arena: {why:?}")))
+        }).as_deref().map_err(|why| *why)
+    }
+}
+
+impl MemberSnapshot for CrateSnapshot<'_, '_, '_> {
+    fn held(&self) -> Result<Option<crate::engine_body_plan::OpenedHeldBodies<'_>>, &'static str> {
+        use crate::engine_body_plan::{HeldBodiesLoadError, OpenedHeldBodies};
+        *self.held.get_or_init(|| {
+            let Some(parts) = self.group.d189_parts else { return Ok(None) };
+            match OpenedHeldBodies::open_from_parts(parts, self.store, blaze_own::Bump::of(self.arena()?)) {
+                Ok(held) => Ok(Some(held)),
+                Err(why @ (HeldBodiesLoadError::MissingHeldBodies(_) | HeldBodiesLoadError::MissingTreeRecord(_))) => {
+                    bstd::error::ignored(why, Ignore::PendingSidecar);
+                    Ok(None)
+                }
+                Err(why) => Err(leak(self.heap.alloc(), format_args!("its member's held bodies could not be opened: {why}"))),
+            }
+        })
+    }
+
+    fn inputs<'n>(
+        &'n self,
+        records: &'n blaze_ladder::front2::source::Records<'n>,
+        scratch: blaze_own::Bump<'n>,
+    ) -> Result<ScopeInputs<'n>, &'static str> {
+        let arena = self.arena()?;
+        let own = self.group.crates.own().ok_or("held scope missing its own crate")?;
+        let items = records.items_record(0).ok_or("held scope missing its items record")?;
+        let shown_from = self.group.list.shown_from(own.world_at);
+        let files = self.scopes.files(arena, items.files(), own.records.edition, shown_from, |idx| {
+            let row = items.file_surface(idx)
+                .map_err(|why| leak(self.heap.alloc(), format_args!("held scope file row {idx} failed: {why:?}")))?
+                .ok_or("held scope file index missing from its items record")?;
+            let text = records.try_file_now(0, idx)
+                .map_err(|why| leak(self.heap.alloc(), format_args!("held scope file {idx} failed: {why:?}")))?;
+            let path = match row.path.in_package(shown_from, scratch.alloc()) {
+                Some(joined) => scratch.alloc_str(joined.as_str()),
+                None => row.path.as_str(),
+            };
+            Ok((path, text))
+        })?;
+        let deps = self.scopes.dependencies(arena, self.group.crates.len(), |idx| {
+            match &self.group.crates {
+                GroupCrates::Opened(all) => Ok(all[idx].records.exports_proof),
+                GroupCrates::ByNeed { rest, .. } => Ok(self.by_need.open(&rest[idx - 1])?.exports_proof),
+            }
+        })?;
+        Ok(ScopeInputs { files, deps })
+    }
+}
+
 /// Stretch-scoped lazy wrapper over [`RecordBodyScopes`]: rejects non-held bodies in O(log H)
 /// directly against `BZHB` with 0 setup cost on stretches that never query a held body's block
-/// scopes, and initializes `RecordHost` + `BodyDeps` once per stretch on the first held-body ask.
+/// scopes. Only the host's private expansion and body memos belong to the stretch.
 struct LazyRecordBodyScopes<'n, 'f, 'r> {
+    snapshot: &'n dyn MemberSnapshot,
+    failure: &'n core::cell::Cell<Option<&'static str>>,
     held: crate::engine_body_plan::OpenedHeldBodies<'n>,
     group: &'n Group<'f, 'r>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
     load: &'n crate::front_load::StoreLoad<'n>,
     sources: &'n crate::job_texts::JobTexts<'n>,
-    by_need: &'n (dyn crate::front_load::OpenByNeed + 'n),
     script: Option<blaze_build_script::outputs::OutputsRef<'n>>,
     prepares: &'n blaze_scope::prepares::Prepares<'n>,
     g: blaze_own::Alloc<'static>,
     fb: blaze_own::Bump<'n>,
-    inner: core::cell::OnceCell<Option<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>>>,
+    inner: core::cell::OnceCell<Result<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>, &'static str>>,
 }
 
 impl<'n, 'f, 'r> LazyRecordBodyScopes<'n, 'f, 'r>
@@ -13588,35 +13751,19 @@ where
     'r: 'n,
     'f: 'n,
 {
-    fn init(&self) -> Option<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>> {
-        let own = self.group.crates.own()?;
-        let names = self.records.names_record(0)?;
-        let items = self.records.items_record(0)?;
+    fn init(&self) -> Result<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>, &'static str> {
+        let own = self.group.crates.own().ok_or("held scope missing its own crate")?;
+        let names = self.records.names_record(0).ok_or("held scope missing its names record")?;
+        let items = self.records.items_record(0).ok_or("held scope missing its items record")?;
         let world_at = own.world_at;
         let shown_from = self.group.list.shown_from(world_at);
-        let edition = own.records.edition;
         let alloc = self.fb.alloc();
-
-        // Build `files` slice matching `ItemsRecord` file indices for crate 0.
-        let file_count = items.files();
-        let mut files: blaze_own::AVec<'n, &'n blaze_scope::resolve::SourceFile<'n>> =
-            blaze_own::AVec::with_capacity_in(file_count, alloc);
-        for i in 0..file_count {
-            let idx = u32::try_from(i).ok()?;
-            let row = items.file(idx).ok()??;
-            let text = self.records.file_now(0, idx)?;
-            let path = match row.path.in_package(shown_from, alloc) {
-                Some(joined) => self.fb.alloc_str(joined.as_str()),
-                None => row.path.as_str(),
-            };
-            files.push(blaze_scope::resolve::source_file_from_text(path, text, edition, shown_from, self.fb));
-        }
-        let files_slice: &'n [&'n blaze_scope::resolve::SourceFile<'n>] =
-            self.fb.alloc_slice_copy(files.as_slice());
+        let ScopeInputs { files, deps } = self.snapshot.inputs(self.records, self.fb)?;
 
         // Share checked file snapshots. Expansion reads have a private memo because the front-end
         // loader populates its origin parts on its own first read of each expansion.
-        let proof = blaze_ladder::front2::source::Load::items_verified(self.load, 0)?;
+        let proof = blaze_ladder::front2::source::Load::items_verified(self.load, 0)
+            .ok_or("held scope missing its items proof")?;
         let host_items = blaze_scope::items_record::ItemsRecord::from_verified_with_files(
             proof,
             alloc,
@@ -13629,24 +13776,11 @@ where
                 host_items,
                 self.held.tree_bytes(),
                 expansions,
-                files_slice,
+                files,
                 self.fb,
             )
-            .ok()?,
+            .map_err(|why| leak(self.g, format_args!("held scope tree could not be read: {why:?}")))?,
         );
-
-        // Build zero-copy `BodyDeps` from the group's opened dependency `BZCS` proofs (skipping own=0).
-        let opened_crates = self.group.crates.opened(self.by_need, self.g);
-        let mut dep_records: blaze_own::AVec<'n, (usize, blaze_scope::scope_record::DepRecord<'n>)> =
-            blaze_own::AVec::with_capacity_in(opened_crates.len().saturating_sub(1), alloc);
-        for (idx, c) in opened_crates.iter().enumerate().skip(1) {
-            dep_records.push((idx, blaze_scope::scope_record::DepRecord::open(c.records.exports_proof)));
-        }
-        let deps = self.fb.alloc_val(blaze_scope::resolve::BodyDeps::of_dep_records(
-            dep_records.as_slice(),
-            opened_crates.len(),
-            self.fb,
-        ));
 
         let input = blaze_scope::resolve::RecordBodyInput {
             name: own.name,
@@ -13655,7 +13789,7 @@ where
             script: self.script,
         };
 
-        Some(RecordBodyScopes::new(
+        Ok(RecordBodyScopes::new(
             crate::engine_body_plan::OpenedHeldBodies::clone_view(&self.held),
             host,
             deps,
@@ -13683,8 +13817,11 @@ where
             return Err(NoBodyScope::NotHeld);
         }
         match self.inner.get_or_init(|| self.init()) {
-            Some(scopes) => scopes.of(body),
-            None => Err(NoBodyScope::NotHeld),
+            Ok(scopes) => scopes.of(body),
+            Err(why) => {
+                self.failure.set(Some(*why));
+                Err(NoBodyScope::Refused)
+            }
         }
     }
 }

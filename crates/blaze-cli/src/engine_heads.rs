@@ -87,7 +87,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
 use blaze_ids::ContentId;
-use blaze_ladder::front2::buckets::{ImplShelf, ImplTables, ShelfError, TableSet, file_impl_rows_chunk, finish_impl_tables, impl_tables_name, impl_tables_out, impl_tables_task};
+use blaze_ladder::front2::buckets::{ImplShelf, ImplTables, SharedPages, ShelfError, TableSet, file_impl_rows_chunk, finish_impl_tables, impl_tables_name, impl_tables_out, impl_tables_task};
 use blaze_ladder::front2::by_origin;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
@@ -115,6 +115,7 @@ use crate::engine_listing_record::{self as listing_record, name_part};
 use crate::engine_names::NamesStage;
 use crate::engine_records::EngineRecords;
 use crate::engine_tasks::{CELLS, Outlined, WHOLE};
+use crate::front_load::OpenByNeed;
 use crate::names::expansion_texts::ExpansionTexts;
 use crate::run_names::Crate;
 use crate::work;
@@ -219,12 +220,6 @@ struct Job<'r, 'p> {
     prev_reads: Option<SVec<'p, CellId>>,
 }
 
-impl<'r> Job<'r, '_> {
-    fn scope_crates<'s>(&'s self, records: &'s dyn crate::front_load::OpenByNeed) -> crate::run_names::ScopeCrates<'s, 's> {
-        crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope { own: self.own_crate, rest: &self.rest[..], records })
-    }
-}
-
 /// One crate's check scope for the Heads stage: its own records opened, every non-member crate
 /// verified present in the committed snapshot and deferred to [`HeadsScopeRecords`] on workers.
 struct HeadsScope<'r, 'p> {
@@ -246,20 +241,59 @@ impl HeadsScope<'_, '_> {
     }
 }
 
+/// Keep both verification maps next to the exact borrowed records they certify.
+struct HeadRecords<'r, 'p> {
+    records: crate::front_load::CrateRecords<'r>,
+    names: blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'p>>,
+    exports: blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'p>>,
+}
+
 /// Phase-wide lazy scope records for `Heads`: serves any crate already opened in
 /// [`crate::front_load::CrateRecordsCache`] (active members) directly without re-reading the
 /// store, and opens every other scope crate at most once on demand from the shared request-wide
-/// [`ScopeRecords`].
-struct HeadsScopeRecords<'r, 's, 'l, 'p> {
-    preopened: SVec<'p, Option<crate::front_load::CrateRecords<'r>>>,
-    lazy: &'s crate::front_load::ScopeRecords<'l>,
+/// [`crate::front_load::ScopeRecords`].
+struct HeadsScopeRecords<'r, 's, 'p> {
+    preopened: &'s [Option<HeadRecords<'r, 'p>>],
+    lazy: &'s dyn OpenByNeed,
 }
 
-impl<'r, 's, 'l, 'p> HeadsScopeRecords<'r, 's, 'l, 'p> {
-    fn new(cache: &crate::front_load::CrateRecordsCache<'r>, lazy: &'s crate::front_load::ScopeRecords<'l>, crates: usize, at_phase: SharedAlloc<'p>) -> HeadsScopeRecords<'r, 's, 'l, 'p> {
-        let mut preopened = SVec::with_capacity_in(crates, at_phase);
-        preopened.extend(cache.slots().iter().map(|slot| slot.map(|(_, records)| records)));
+impl<'r, 's, 'p> HeadsScopeRecords<'r, 's, 'p> {
+    fn new(
+        cache: &crate::front_load::CrateRecordsCache<'r>,
+        lazy: &'s dyn OpenByNeed,
+        preopened: &'s mut SVec<'p, Option<HeadRecords<'r, 'p>>>,
+        at_phase: SharedAlloc<'p>,
+    ) -> Self {
+        // The phase's cache is append-only. Its second pass adds impl jobs
+        // after the signature workers join and keeps their verification bits.
+        preopened.resize_with(cache.slots().len(), || None);
+        for (slot, loaded) in preopened.iter_mut().zip(cache.slots()) {
+            if let Some((_, records)) = *loaded {
+                slot.get_or_insert_with(|| HeadRecords {
+                    names: records.names_proof.new_module_cache(at_phase),
+                    exports: records.exports_proof.new_module_cache(at_phase),
+                    records,
+                });
+            }
+        }
         HeadsScopeRecords { preopened, lazy }
+    }
+
+    fn bound(&self, world_at: usize) -> Option<crate::front_load::CrateRecords<'_>> {
+        let entry = self.preopened.get(world_at)?.as_ref()?;
+        Some(crate::front_load::CrateRecords {
+            names_proof: entry.records.names_proof.bind_cache(&entry.names),
+            exports_proof: entry.records.exports_proof.bind_cache(&entry.exports),
+            ..entry.records
+        })
+    }
+
+    /// Route crate zero through the same proof table as dependency reads. Passing
+    /// the planning copy directly would allocate a fresh bitmap in every worker.
+    fn scope<'a>(&'a self, own: Crate<'a>, rest: &'a [crate::front_load::Unopened]) -> Result<crate::run_names::ByNeedScope<'a>, &'static str> {
+        let records = self.bound(own.world_at).ok_or("planned head owner missing from the phase's opened records")?;
+        let own = Crate { records, ..own };
+        Ok(crate::run_names::ByNeedScope { own, rest, records: self })
     }
 }
 
@@ -271,10 +305,10 @@ fn by_need_delta(after: crate::front_load::ByNeedCounts, before: crate::front_lo
     }
 }
 
-impl crate::front_load::OpenByNeed for HeadsScopeRecords<'_, '_, '_, '_> {
+impl OpenByNeed for HeadsScopeRecords<'_, '_, '_> {
     fn open<'s>(&'s self, one: &crate::front_load::Unopened) -> Result<crate::front_load::CrateRecords<'s>, &'static str> {
-        if let Some(Some(records)) = self.preopened.get(one.world_at) {
-            return Ok(*records);
+        if let Some(records) = self.bound(one.world_at) {
+            return Ok(records);
         }
         self.lazy.open(one)
     }
@@ -1097,6 +1131,7 @@ impl HeadsStage {
         let listings_plant = self.jobs.listings;
         let mut prev_deltas = core::mem::replace(&mut self.prev_impl_deltas, std::vec::Vec::new_in(Global));
         let mut scope_cache: Option<crate::front_load::CrateRecordsCache<'r>> = None;
+        let mut preopened = SVec::new_in(at_phase);
         let mut closed_jobs: SVec<'p, (usize, Job<'r, 'p>)> = SVec::new_in(at_phase);
         let mut pre_refused: SVec<'p, (usize, &'static str, SVec<'p, CellId>)> = SVec::new_in(at_phase);
         if !items.is_empty() && !tasks.is_empty()
@@ -1157,7 +1192,7 @@ impl HeadsStage {
         let mut phase_subjects: SVec<'p, Subject> = SVec::new_in(at_phase);
         let mut loaded_prefixes: SVec<'p, [u8; 8]> = SVec::new_in(at_phase);
         let done_before_items = buffer.done.len();
-        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, outline_paths, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes, outline_mode)?;
+        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &mut preopened, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, outline_paths, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes, outline_mode)?;
         let done_after_items = buffer.done.len();
         if tasks.is_empty() {
             if !prev_deltas.is_empty() {
@@ -1285,7 +1320,7 @@ impl HeadsStage {
             &[]
         };
         for (input, records) in cache.slots().iter().copied().flatten() {
-            listings.record_scope_key(records.key, input.at);
+            listings.record_scope_key(records.key, input.at).map_err(|what| CliError::Text { what })?;
         }
         let exp_cache = self.expansion_cache.get_or_insert_with(|| {
             blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
@@ -1295,7 +1330,7 @@ impl HeadsStage {
                 .with_expansion_cache(blaze_own::Share::share(exp_cache))
         });
         let lazy_before = lazy.counts();
-        let scope_records = HeadsScopeRecords::new(cache, lazy, CrateGraph::len(&list), at_phase);
+        let scope_records = HeadsScopeRecords::new(cache, lazy, &mut preopened, at_phase);
         let scope_records = &scope_records;
         // 2. The tables, largest-first (LPT) on the workers; restored to task order below.
         let procs = names.stage().names.as_ref().and_then(|names| names.procs());
@@ -1723,7 +1758,7 @@ fn tables_of<'p>(
     corrected: &'static [(u32, &'static str, &'static str)],
     procs: Option<&'static crate::proc_runner::ProcRunner<'static>>,
     job: &Job<'_, '_>,
-    scope_records: &dyn crate::front_load::OpenByNeed,
+    scope_records: &HeadsScopeRecords<'_, '_, '_>,
     subjects: &Subjects,
     at_cells: bool,
     heap: &'static blaze_own::Heap,
@@ -1735,7 +1770,7 @@ fn tables_of<'p>(
 ) -> Result<Worked<'p>, &'static str> {
     let frame = cx.frame();
     let g = heap.alloc();
-    let scope_crates = job.scope_crates(scope_records);
+    let scope_crates = crate::run_names::ScopeCrates::ByNeed(scope_records.scope(job.own_crate, &job.rest)?);
     let opened = open_scope_by_need(cx, root, fs, outlined, scope_crates, packs, corrected, procs, crate::run_names::Envs { owner: None, rest: None }, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
     let records = opened.records;
     if let Some((framed_bytes, out, cached_defines, cached_reads)) = once.and_then(|o| o.member_impl(job.krate)) {
@@ -1859,7 +1894,7 @@ fn tables_of<'p>(
                     let _checkout = checkout.enter();
                     let g = heap.alloc();
                     let chunk_frame = cx.frame();
-                    let chunk_crates = job.scope_crates(scope_records);
+                    let chunk_crates = scope_crates;
                     let opened_chunk = match open_scope_by_need(cx, root, fs, outlined, chunk_crates, packs, corrected, procs, crate::run_names::Envs { owner: None, rest: None }, chunk_frame, g, snapshot) {
                         Ok(opened_chunk) => opened_chunk,
                         Err(err) => return Ok(Err(err.message())),
@@ -1897,8 +1932,9 @@ fn tables_of<'p>(
                         chunk_err.get_or_insert(why);
                     }
                     Err(error) => {
-                        let _ = error;
-                        chunk_err.get_or_insert("its impl tables chunk failed on worker (engine_heads.rs `tables_of`)");
+                        chunk_err.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!(
+                            "its impl tables chunk failed on worker (engine_heads.rs `tables_of`): {error}"
+                        )));
                     }
                 }
             }
@@ -2836,12 +2872,18 @@ impl<'s> Owners<'s> {
         if let Some(placed) = self.place_direct_file(records, k, prefix, id) {
             return Some(placed);
         }
-        if let crate::run_names::ScopeCrates::ByNeed(by_need) = self.over
-            && let Some(unopened) = k.checked_sub(1).and_then(|i| by_need.rest.get(i))
-        {
-            self.listings.record_scope_key(unopened.key, unopened.input.at);
-        }
-        let listing = self.listings.listing_with_cx(None, records, &one, k, at, self.subjects);
+        // Heads registers member inputs before dispatch. BodiesLoad resolves a
+        // deferred Standing input against the same NamesKeys as the by-need
+        // loader. Never publish a placeholder or choose a key by arrival order.
+        let registered = if self.body_indexes.is_some() {
+            records.content_id(k)
+                .ok_or("missing CrateScope input for a body's head listing")
+                .and_then(|id| self.listings.record_scope_key(key, Key(id)))
+                .map_err(ListingError::Said)
+        } else {
+            Ok(())
+        };
+        let listing = registered.and_then(|()| self.listings.listing_with_cx(None, records, &one, k, at, self.subjects));
         // Linear in the crates this reader asked of (a scope's crates, once each).
         if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
             self.filled.insert_shift(at, (prefix, listing));
@@ -3071,8 +3113,8 @@ impl Listing {
 
 }
 
-/// A crate's listing from its opened join (`joined`, over bytes on the request heap): its
-/// heads labelled, its lists leaked to the request heap with it.
+/// Copy all text out of the snapshot or slab before publishing the listing.
+/// The numeric columns already belong to the request heap.
 fn listing_of(joined: crate::engine_listing_record::Joined<'_, 'static>, g: Alloc<'static>) -> &'static Listing {
     let crate::engine_listing_record::Joined { rows, by_sig, digest } = joined;
     let keep = |text: &str| &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(text, g).into_boxed_str());
@@ -3087,9 +3129,10 @@ fn listing_of(joined: crate::engine_listing_record::Joined<'_, 'static>, g: Allo
         body_holds_items: one.body_holds_items,
         label: HeadLabel { want: Some(one.want), name: keep(one.name), member: one.member.map(keep), entry_name: keep(one.entry_name), by: one.by.map(|by| by.map(keep)) },
     }));
-    let by_sig = Vec::from_iter_in(by_sig.iter().copied(), g).leak_static();
+    // These two columns already live on the request heap and borrow no record text.
+    let by_sig = by_sig.leak_static();
     let unlisted = Vec::from_iter_in(rows.unlisted.iter().map(|&(name, why)| (name, keep(why))), g).leak_static();
-    let calls = Vec::from_iter_in(rows.calls.iter().copied(), g).leak_static();
+    let calls = rows.calls.leak_static();
     let mut one: Vec<Listing, Alloc<'static>> = Vec::with_capacity_in(1, g);
     one.push(Listing { heads: heads.leak_static(), by_sig, unlisted, calls, digest });
     let one: &'static [Listing] = one.leak_static();
@@ -3292,6 +3335,9 @@ enum HeldKey {
 #[derive(Clone, Copy)]
 enum HeldVal {
     Record(Held),
+    /// A raw record borrowed from the immutable snapshot. Only the answer root's
+    /// key and (for a join) the statistics digest outlive the opening borrow.
+    Mapped { join_digest: Option<ContentId> },
     Scope(Key),
 }
 
@@ -3306,9 +3352,9 @@ struct Held {
 
 /// What a listing record's key found ([`Listings::stored`]). A read that failed is not here: it
 /// is a [`ListingError`], never a cue to make the listing again (rule 3).
-enum Found {
-    /// Its bytes, from the store or made this phase, in the listing byte slab.
-    Bytes(crate::engine_heads_once::SliceRef),
+enum Found<'s> {
+    /// Only newly encoded or decompressed records need a slot in the slab.
+    Bytes { data: &'s [u8], slot: Option<crate::engine_heads_once::SliceRef> },
     /// No record at the key: made and put.
     Absent,
     /// No store to read: made, not put.
@@ -3394,8 +3440,15 @@ impl Listings {
 
     /// Records crate `key`'s `CrateScope` CAS key (`Input::at`) so [`Self::list_crate`] can
     /// derive `join_key` in O(1) without re-hashing raw `items` and `names` section bytes.
-    pub(crate) fn record_scope_key(&self, key: blaze_id::CrateItemKey, at: Key) {
-        let _ = self.held.pin().try_insert(HeldKey::Scope(key), HeldVal::Scope(at));
+    fn record_scope_key(&self, key: blaze_id::CrateItemKey, at: Key) -> Result<(), &'static str> {
+        if at == Key::default() {
+            return Err("unresolved CrateScope input for a head listing");
+        }
+        match self.held.pin().try_insert(HeldKey::Scope(key), HeldVal::Scope(at)) {
+            Ok(_) => Ok(()),
+            Err(occupied) if matches!(occupied.current, HeldVal::Scope(prior) if *prior == at) => Ok(()),
+            Err(_) => Err("two different CrateScope inputs for one crate's head listing"),
+        }
     }
 
     /// Returns crate `key`'s listing if already cached in this request's table, with zero disk
@@ -3408,29 +3461,48 @@ impl Listings {
     }
 
     /// The record at `key`: one this request holds, else the store's (transparently decoding a
-    /// `BZR1` envelope when compressed), copied/decoded onto the request heap. Only "not there"
+    /// `BZR1` envelope when compressed), borrowed from the snapshot or the slab. Only "not there"
     /// is [`Found::Absent`]; a read the store refused, or an envelope that does not decode, is the
     /// error by key and reason (making the listing again over it would be a fallback, rule 3).
-    fn stored(&self, key: Key) -> Result<Found, ListingError> {
+    fn stored(&self, key: Key) -> Result<Found<'_>, ListingError> {
         if let Some(HeldVal::Record(Held { bytes, .. })) = self.held.pin().get(&HeldKey::Record(key)).copied() {
-            return Ok(Found::Bytes(bytes));
+            return Ok(Found::Bytes { data: self.bytes(bytes), slot: Some(bytes) });
         }
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(Found::NoStore) };
         match snapshot.get(key) {
             Ok(Some(bytes)) => {
                 let raw = crate::store::record_codec::decode_if_envelope_in(
-                bytes,
-                crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
-                self.heap.shared(),
+                    bytes,
+                    crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
+                    self.heap.shared(),
                 ).map_err(|why| ListingError::Decode { key, why })?;
-                let bytes = match raw {
-                    crate::store::record_codec::Decoded::Borrowed(raw) => Vec::from_iter_in(raw.iter().copied(), self.heap.shared()),
-                    crate::store::record_codec::Decoded::Owned(bytes) => bytes,
-                };
-                self.keep_bytes(bytes).map(Found::Bytes).map_err(ListingError::Said)
+                match raw {
+                    crate::store::record_codec::Decoded::Borrowed(data) => Ok(Found::Bytes { data, slot: None }),
+                    crate::store::record_codec::Decoded::Owned(bytes) => {
+                        let slot = self.keep_bytes(bytes)?;
+                        Ok(Found::Bytes { data: self.bytes(slot), slot: Some(slot) })
+                    }
+                }
             }
             Ok(None) => Ok(Found::Absent),
             Err(why) => Err(ListingError::StoreRead { key, why: crate::front_load::store_refusal(key, why) }),
+        }
+    }
+
+    /// Register only records that opened successfully. Two mapped reads of a key
+    /// necessarily refer to the same immutable snapshot owned by this table.
+    fn hold_read(&self, key: Key, data: &[u8], slot: Option<crate::engine_heads_once::SliceRef>, join: bool) -> Result<(), &'static str> {
+        if let Some(slot) = slot {
+            return self.hold(key, slot, false, join);
+        }
+        let join_digest = join.then(|| listing_record::bytes_digest(data));
+        match self.held.pin().try_insert(HeldKey::Record(key), HeldVal::Mapped { join_digest }) {
+            Ok(_) => Ok(()),
+            Err(occupied) if matches!(occupied.current, HeldVal::Mapped { join_digest: prior } if *prior == join_digest) => Ok(()),
+            Err(_) => {
+                self.unequal.fetch_add(1, Ordering::Relaxed);
+                Err(LISTINGS_UNEQUAL)
+            }
         }
     }
 
@@ -3538,17 +3610,13 @@ impl Listings {
         let stores = self.plant != ListingsPlant::PerAsk;
         let join_key = match listing_record::directory_digest(&over.expansions) {
             Ok(directory) if stores => {
-                // Prefer the already-hashed `CrateScope` CAS key (`Input::at`, covering every
-                // byte of `items`, `names`, and `expansions`) over re-hashing megabytes of raw
-                // `over.items` + `over.names` bytes on every command (rule 21 + rule 77).
-                let (items_id, names_id) = match self.held.pin().get(&HeldKey::Scope(key)).copied() {
-                    Some(HeldVal::Scope(at)) => (at.0, at.0),
-                    _ => (listing_record::bytes_digest(over.items), listing_record::bytes_digest(over.names)),
+                let Some(HeldVal::Scope(at)) = self.held.pin().get(&HeldKey::Scope(key)).copied() else {
+                    return Err(ListingError::Said("missing CrateScope input for a head listing"));
                 };
                 Some(listing_record::join_key(&listing_record::JoinKey {
                     krate,
-                    items: items_id,
-                    names: names_id,
+                    items: at.0,
+                    names: at.0,
                     directory,
                     files: &files,
                 }))
@@ -3564,9 +3632,9 @@ impl Listings {
         let mut put_join = join_key.is_some();
         if let Some(at) = join_key {
             match self.stored(at)? {
-                Found::Bytes(bytes) => match listing_record::open_join(self.bytes(bytes), listing_record::Check::Store, g) {
+                Found::Bytes { data, slot } => match listing_record::open_join(data, listing_record::Check::Store, g) {
                     Ok(joined) => {
-                        self.hold(at, bytes, false, true)?;
+                        self.hold_read(at, data, slot, true)?;
                         self.read.fetch_add(1, Ordering::Relaxed);
                         return Ok(listing_of(joined, self.heap.alloc()));
                     }
@@ -3618,9 +3686,9 @@ impl Listings {
                     None => None,
                 };
                 match stored {
-                    Some((at, Found::Bytes(bytes))) => match listing_record::open_part(self.bytes(bytes), g) {
+                    Some((at, Found::Bytes { data, slot })) => match listing_record::open_part(data, g) {
                         Ok(rows) => {
-                            self.hold(at, bytes, false, false)?;
+                            self.hold_read(at, data, slot, false)?;
                             self.parts_read.fetch_add(1, Ordering::Relaxed);
                             file_slots.push(Some(rows));
                         }
@@ -3773,9 +3841,9 @@ impl Listings {
                     None => None,
                 };
                 let rows = match stored {
-                    Some((at, Found::Bytes(bytes))) => match listing_record::open_part(self.bytes(bytes), g) {
+                    Some((at, Found::Bytes { data, slot })) => match listing_record::open_part(data, g) {
                         Ok(rows) => {
-                            self.hold(at, bytes, false, false)?;
+                            self.hold_read(at, data, slot, false)?;
                             self.parts_read.fetch_add(1, Ordering::Relaxed);
                             rows
                         }
@@ -3887,7 +3955,7 @@ impl Listings {
     fn keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
         let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len(), g);
         keys.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
-            (HeldKey::Record(key), HeldVal::Record(_)) => Some(*key),
+            (HeldKey::Record(key), HeldVal::Record(_) | HeldVal::Mapped { .. }) => Some(*key),
             _ => None,
         }));
         keys.sort_unstable();
@@ -3909,6 +3977,7 @@ impl Listings {
         let mut joins: Vec<(Key, ContentId), Alloc<'static>> = Vec::new_in(g);
         joins.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
             (HeldKey::Record(key), HeldVal::Record(held)) if held.join => Some((*key, listing_record::bytes_digest(self.bytes(held.bytes)))),
+            (HeldKey::Record(key), HeldVal::Mapped { join_digest: Some(digest) }) => Some((*key, *digest)),
             _ => None,
         }));
         joins.sort_unstable_by_key(|(key, _)| *key);
@@ -4490,12 +4559,6 @@ struct ItemJob<'r, 'p> {
     tasks: SVec<'p, Task>,
 }
 
-impl<'r> ItemJob<'r, '_> {
-    fn scope_crates<'s>(&'s self, records: &'s dyn crate::front_load::OpenByNeed) -> crate::run_names::ScopeCrates<'s, 's> {
-        crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope { own: self.own, rest: &self.rest[..], records })
-    }
-}
-
 /// One head task as a worker made it.
 struct WorkedHead<'p> {
     out: ContentId,
@@ -4626,19 +4689,21 @@ impl<'a> UnitsMade<'a> {
 
     /// Unit `prefix`'s freeze of the task (its items carry `prefix` already, `heads_of`).
     fn take(&mut self, prefix: [u8; 8], mut one: WorkedHead<'a>) {
+        // Transfer a worker's whole column on the first contribution. Planning
+        // may already have supplied reads for units that did not hold the file.
+        fn merge<'p, T: Copy>(all: &mut SVec<'p, T>, part: &mut SVec<'p, T>) {
+            if all.is_empty() {
+                core::mem::swap(all, part);
+            } else {
+                all.extend_from_slice(part);
+                part.clear();
+                part.shrink_to_fit();
+            }
+        }
         self.out.update(&prefix).update(&one.out.0);
-        self.reads.extend(one.reads.iter().copied());
-        // Its list is in the union now: freed here, not kept a second time to the phase's merge
-        // with the first unit's freeze (lane H8: each list was held three times until its row).
-        one.reads.clear();
-        one.reads.shrink_to_fit();
-        self.blooms.extend(one.blooms.iter().copied());
-        one.blooms.clear();
-        one.blooms.shrink_to_fit();
-        // The final per-task union is sorted and deduplicated before encoding.
-        self.semantic_deps.extend_from_slice(&one.semantic_deps);
-        one.semantic_deps.clear();
-        one.semantic_deps.shrink_to_fit();
+        merge(&mut self.reads, &mut one.reads);
+        merge(&mut self.blooms, &mut one.blooms);
+        merge(&mut self.semantic_deps, &mut one.semantic_deps);
         match &mut self.first {
             None => self.first = Some(one),
             Some(all) => {
@@ -4745,6 +4810,7 @@ impl HeadsStage {
         snapshot: &crate::store::StoreSnapshot,
         snapshot_owner: &crate::store::SharedSnapshot,
         scope_cache: &mut Option<crate::front_load::CrateRecordsCache<'r>>,
+        preopened: &mut SVec<'p, Option<HeadRecords<'r, 'p>>>,
         closed_jobs: &[(usize, Job<'r, 'p>)],
         at_cells: bool,
         lazy_snap: &'l crate::store::StoreSnapshot,
@@ -5341,7 +5407,7 @@ impl HeadsStage {
                 .with_expansion_cache(blaze_own::Share::share(exp_cache))
         });
         let lazy_before = lazy.counts();
-        let scope_records = HeadsScopeRecords::new(cache, lazy, CrateGraph::len(&list), at_phase);
+        let scope_records = HeadsScopeRecords::new(cache, lazy, preopened, at_phase);
         let scope_records = &scope_records;
         // Demand prioritizes crate setup. Once prepared, split signatures by
         // API relevance independently of the request's choice of body roots.
@@ -5367,7 +5433,7 @@ impl HeadsStage {
         // The request's crate listings, lent to every worker as the frozen heads are.
         let listings: &Listings = self.listings.get_or_insert_with(|| Listings::new(heap, head_jobs.listings, Some(snapshot_owner.clone()), handles.tool));
         for (input, records) in cache.slots().iter().copied().flatten() {
-            listings.record_scope_key(records.key, input.at);
+            listings.record_scope_key(records.key, input.at).map_err(|what| CliError::Text { what })?;
         }
         let board = handles.board;
         // Each crate's setup, each split job, and any closed-dep `ImplBucket` jobs overlap inside
@@ -5491,6 +5557,9 @@ impl HeadsStage {
                 most_splits = plan.most_splits;
                 splits = plan.shards;
                 let dispatch = ready_order(splits.iter().map(|shard| (shard.weight, shard.api)), g)?;
+                // All split workers and recursive owners borrow one set of checks
+                // while the shelf and the request's aligned pages are pinned.
+                let pages = SharedPages::new(once);
                 let split_scope = cx.scope();
                 split_scope.narrow_workers(handles.workers, Class::Foreground);
                 // Persistent work-stealing workers (one `FreezeScratch` and one `crate_frame` per
@@ -5518,6 +5587,7 @@ impl HeadsStage {
                     interface_reads,
                     heap,
                     once,
+                    pages: &pages,
                     shelf: &*shelf,
                     listings,
                     plant: head_jobs.listings,
@@ -5947,6 +6017,8 @@ struct CrateSetup<'p> {
     pointer_reads: SVec<'p, CellId>,
     /// The scope names of the job's crates that are members, sorted.
     members: SVec<'p, Name>,
+    /// Name-cell placement for all shards sharing this phase's view.
+    crate_scopes: SVec<'p, crate::engine_heads_once::ScopeCrate>,
     /// The crate's listing, from the request's table.
     listing: &'static Listing,
     /// Owned lang-item index built once per crate setup and borrowed by every split job in
@@ -6065,7 +6137,7 @@ fn crate_setup<'p>(
     corrected: &'static [(u32, &'static str, &'static str)],
     procs: Option<&'static crate::proc_runner::ProcRunner<'static>>,
     job: &ItemJob<'_, '_>,
-    scope_records: &dyn crate::front_load::OpenByNeed,
+    scope_records: &HeadsScopeRecords<'_, '_, '_>,
     subjects: &Subjects,
     view: View<'_, '_>,
     heap: &'static blaze_own::Heap,
@@ -6075,7 +6147,8 @@ fn crate_setup<'p>(
 ) -> Result<CrateSetup<'p>, HeadAbort> {
     let frame = cx.frame();
     let g = heap.alloc();
-    let opened = open_scope_by_need(cx, root, fs, outlined, job.scope_crates(scope_records), packs, corrected, procs, crate::run_names::Envs { owner: None, rest: None }, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
+    let crates = crate::run_names::ScopeCrates::ByNeed(scope_records.scope(job.own, &job.rest)?);
+    let opened = open_scope_by_need(cx, root, fs, outlined, crates, packs, corrected, procs, crate::run_names::Envs { owner: None, rest: None }, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
     let records = opened.records;
     let lang = job.lang.as_slice();
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
@@ -6094,12 +6167,18 @@ fn crate_setup<'p>(
     // The scope names of the job's crates that are members, sorted: every other crate's names
     // reads are kept at its record's `WHOLE` (engine_heads_once.rs `coarse`).
     let mut members: SVec<'p, Name> = SVec::new_in(at_phase);
-    members.extend(
-        core::iter::once(job.own.records.key)
-            .chain(job.rest.iter().map(|one| one.key))
-            .filter(|key| subjects.binary_search_by(|row| row.prefix.cmp(&key.prefix())).is_ok())
-            .map(|key| blaze_drive::key::crate_scope_name(&key)),
-    );
+    let mut crate_scopes = SVec::with_capacity_in(1 + job.rest.len(), at_phase);
+    for key in core::iter::once(job.own.records.key).chain(job.rest.iter().map(|one| one.key)) {
+        let prefix = key.prefix();
+        let scope = blaze_drive::key::crate_scope_name(&key);
+        let is_member = subjects.binary_search_by(|row| row.prefix.cmp(&prefix)).is_ok();
+        if is_member {
+            members.push(scope);
+        }
+        let has_cells = is_member && view.cell(&CellId { of: scope, cell: CELLS }) != blaze_drive::key::ABSENT;
+        crate_scopes.push(crate::engine_heads_once::ScopeCrate { prefix, scope, is_member, has_cells });
+    }
+    crate_scopes.sort_unstable_by_key(|c| c.prefix);
     members.sort_unstable();
     members.dedup();
     let place_setup = |read| {
@@ -6154,7 +6233,7 @@ fn crate_setup<'p>(
             .saturating_add(listing.calls_of(name).len());
         task_weights.push(w);
     }
-    Ok(CrateSetup { sized, pointers, pointer_reads, members, listing, index: index_in, task_weights })
+    Ok(CrateSetup { sized, pointers, pointer_reads, members, crate_scopes, listing, index: index_in, task_weights })
 }
 
 /// Reset threshold for `heads_of`'s per-split bump scratch frame: once a batch's scratch
@@ -6263,13 +6342,14 @@ struct HeadsWorkerEnv<'e, 'a, 'p, 'r, 'h> {
     setups: &'e [(CrateSetupRan<'p>, u64)],
     splits: &'e [HeadShard],
     dispatch: &'e [usize],
-    scope_records: &'e dyn crate::front_load::OpenByNeed,
+    scope_records: &'e HeadsScopeRecords<'r, 'e, 'p>,
     subjects: &'e Subjects,
     view: View<'e, 'a>,
     expansion_reads: bool,
     interface_reads: bool,
     heap: &'static blaze_own::Heap,
     once: &'e crate::engine_heads_once::HeadsOnce,
+    pages: &'e SharedPages<'e>,
     shelf: &'e ImplShelf,
     listings: &'e Listings,
     plant: ListingsPlant,
@@ -6353,7 +6433,7 @@ fn head_const_scope<'n>(
         });
     let tables = all_closed_shelved.then(|| {
         let alloc = frame.alloc(blaze_own::Erased::new(frame)).bump().alloc();
-        let table_set: &TableSet<'_> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(TableSet::paged(env.shelf, env.once, alloc), frame));
+        let table_set: &TableSet<'_> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(TableSet::paged(env.shelf, env.pages, alloc), frame));
         table_set
     });
     Ok(crate::engine_heads_once::ConstScope { opened, lang, tables })
@@ -6436,9 +6516,10 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
     }
 
     let g = env.heap.alloc();
-    let scope_crates = job.scope_crates(env.scope_records);
+    let scope = env.scope_records.scope(job.own, &job.rest)?;
+    let scope_crates = crate::run_names::ScopeCrates::ByNeed(scope);
     let crate::engine_heads_once::ConstScope { opened, lang, tables } =
-        head_const_scope(cx, &env, job.own, &job.rest, &job.lang, frame)?;
+        head_const_scope(cx, &env, scope.own, scope.rest, &job.lang, frame)?;
     let records = opened.records;
     let body_sources: Option<&dyn blaze_ladder::front2::body_host::BodySources> = Some(opened.sources);
     let CrateSetup { sized, pointers, ref pointer_reads, ref members, listing, ref index, .. } = *setup;
@@ -6499,16 +6580,6 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
         .ok_or("its crate is not the first of the crates its records were opened over (run_names.rs `names_records`)")?;
     let scope_name = blaze_drive::key::crate_scope_name(&crate_key);
     let labels = scope_labels(job.own, &job.rest, frame);
-    let mut crate_scopes: blaze_own::Vec<crate::engine_heads_once::ScopeCrate, Alloc<'_>> =
-        blaze_own::Vec::with_capacity_in(NamesSource::crate_count(records), fa);
-    for ci in 0..NamesSource::crate_count(records) {
-        let Some(key) = NamesSource::crate_key(records, ci) else { continue };
-        let scope = blaze_drive::key::crate_scope_name(&key);
-        let is_member = members.binary_search(&scope).is_ok();
-        let has_cells = is_member && env.view.cell(&CellId { of: scope, cell: CELLS }) != blaze_drive::key::ABSENT;
-        crate_scopes.push(crate::engine_heads_once::ScopeCrate { prefix: key.prefix(), scope, is_member, has_cells });
-    }
-    crate_scopes.sort_unstable_by_key(|c| c.prefix);
 
     struct ActiveTask<'b, 'f, 'p> {
         mine: &'static [ListedHead],
@@ -6607,7 +6678,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 names: &freeze_names,
                 evals: &eval_names,
                 members,
-                crate_scopes: &crate_scopes,
+                crate_scopes: &setup.crate_scopes,
                 sources: body_sources,
                 texts: opened.sources.0,
             };
@@ -6783,9 +6854,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                             let wb = want_bytes(*want);
                             let entry_bytes = wb.len().saturating_add(16).saturating_add(4).saturating_add(made.bytes.len());
                             if cur.worked.payload.is_empty() && cur.mine.len() == 1 {
-                                // Single-head entry (common case): reserve exact entry bytes + trailer room
-                                // so `payload` takes one `Global` allocation instead of doubling 4-5 times.
-                                cur.worked.payload.reserve_exact(entry_bytes.saturating_add(24));
+                                // Form 5: 20-byte header, constructor keys, three absent
+                                // option tags and a u32 length. Reserving 24 forced even a
+                                // constructor-free signature to move its whole payload.
+                                let trailer = 27usize.saturating_add(core::mem::size_of_val(cur.worked.ctors.as_slice()));
+                                cur.worked.payload.reserve_exact(entry_bytes.saturating_add(trailer));
                             } else {
                                 cur.worked.payload.reserve(entry_bytes);
                             }
@@ -7272,6 +7345,45 @@ mod nested {
         arrived.extend(even.shards.iter().rev().map(|shard| (shard.merge_index, shard.merge_index)));
         let planted = in_split_order(arrived, 3, MergePlant::Arrival, alloc).expect("arrival order control");
         assert_eq!(planted.as_slice(), &[2, 1, 0]);
+    }
+
+    #[test]
+    fn listing_scope_identity_rejects_placeholders_and_conflicting_publication_in_either_order() {
+        let heap = blaze_own::testing::heap();
+        let krate = blaze_id::CrateItemKey(ContentId([1; 32]));
+        let a = Key(ContentId([2; 32]));
+        let b = Key(ContentId([3; 32]));
+        for (first, second) in [(a, b), (b, a)] {
+            let listings = Listings::new(heap, ListingsPlant::Rule, None, blaze_drive::Tool(ContentId([4; 32])));
+            assert!(listings.record_scope_key(krate, Key::default()).is_err());
+            listings.record_scope_key(krate, first).expect("first real scope");
+            listings.record_scope_key(krate, first).expect("same input from a second reader");
+            assert!(listings.record_scope_key(krate, second).is_err());
+            listings.record_scope_key(krate, first).expect("conflict did not replace the input");
+            assert!(listings.keys(heap.alloc()).is_empty());
+        }
+    }
+
+    #[test]
+    fn mapped_listing_reads_keep_root_keys_and_join_digest_without_a_slab() {
+        let heap = blaze_own::testing::heap();
+        let table = || Listings::new(heap, ListingsPlant::Rule, None, blaze_drive::Tool(ContentId([1; 32])));
+        let mapped = table();
+        let owned = table();
+        let rows = listing_record::Rows::new(heap.alloc());
+        let mut part = Vec::new_in(heap.shared());
+        listing_record::encode_part(&rows, &mut part);
+        let mut join = Vec::new_in(heap.shared());
+        listing_record::encode_join(&listing_record::join(rows, heap.alloc()), &mut join);
+        for (key, bytes, is_join) in [(Key(ContentId([2; 32])), part, false), (Key(ContentId([3; 32])), join, true)] {
+            mapped.hold_read(key, &bytes, None, is_join).expect("mapped read");
+            mapped.hold_read(key, &bytes, None, is_join).expect("same snapshot and key");
+            let slot = owned.keep_bytes(bytes).expect("owned bytes");
+            owned.hold(key, slot, false, is_join).expect("owned read");
+        }
+        assert!(mapped.records.get().is_none());
+        assert_eq!(mapped.keys(heap.alloc()).as_slice(), owned.keys(heap.alloc()).as_slice());
+        assert_eq!(mapped.counts().bytes, owned.counts().bytes);
     }
 
     #[test]

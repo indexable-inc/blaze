@@ -1072,17 +1072,57 @@ pub struct ImplShelf {
 /// bucket IDs and their offset/length columns provide the second level of the index.
 struct Shelved {
     krate: CrateItemKey,
-    snapshot: OnceLock<ContentId>,
     start: usize,
     len: usize,
+    layout: PageLayout,
+    digest: OnceLock<ContentId>,
+    filter: Validation,
+    directory: Validation,
+    buckets: Vec<Validation, ShelfAlloc>,
+}
+
+/// Only offsets survive a slab move. For mapped pages the source pins the
+/// identical range, so every worker can also share this descriptor and digest.
+struct PageDescriptor {
+    digest: OnceLock<ContentId>,
+    layout: PageLayout,
+}
+
+struct PageLayout {
     dir_off: usize,
     dir_len: usize,
     no_impls_off: usize,
     no_impls_len: usize,
     toc: BucketToc,
-    filter: Validation,
-    directory: Validation,
-    buckets: Vec<Validation, ShelfAlloc>,
+}
+
+impl PageLayout {
+    fn new(view: &FramedView<'_>) -> Self {
+        Self {
+            dir_off: view.dir_off,
+            dir_len: view.dir_len,
+            no_impls_off: view.no_impls_off,
+            no_impls_len: view.no_impls_len,
+            toc: view.toc,
+        }
+    }
+
+    fn directory<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.dir_off..self.dir_off + self.dir_len]
+    }
+
+    fn no_impls_of<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        &bytes[self.no_impls_off..self.no_impls_off + self.no_impls_len]
+    }
+
+    fn digest(&self, bytes: &[u8]) -> ContentId {
+        tables_digest(self.directory(bytes), self.no_impls_of(bytes))
+    }
+
+    fn open(krate: CrateItemKey, bytes: &[u8], missing: NoTables) -> Result<Self, NoTables> {
+        let view = FramedView::open_header(krate, bytes).map_err(|error| NoTables { frame: Some(error), ..missing })?;
+        Ok(Self::new(&view))
+    }
 }
 
 // Each slot is private to one fixed record range and one root/schema. Keep failures
@@ -1209,12 +1249,15 @@ pub trait ShelfSource: Sync {
 }
 
 type PageChecks = blaze_hash::Map<(usize, usize, u8), (), blaze_hash::FixedState, ShelfAlloc>;
+type PageLayouts = blaze_hash::Map<(usize, usize), usize, blaze_hash::FixedState, ShelfAlloc>;
 
 /// The source borrow pins all of its immutable ranges until the last reader is done.
 /// Checks never cross a source or phase boundary, even if an address is recycled.
 pub struct SharedPages<'a> {
     source: &'a dyn ShelfSource,
     checks: [blaze_core::lock::Lock<PageChecks>; 32],
+    layouts: blaze_core::lock::Lock<PageLayouts>,
+    descriptors: blaze_own::SharedSegs<PageDescriptor, ShelfAlloc>,
 }
 
 impl<'a> SharedPages<'a> {
@@ -1246,6 +1289,10 @@ impl<'a> SharedPages<'a> {
     pub fn new(source: &'a dyn ShelfSource) -> Self {
         Self {
             source,
+            descriptors: blaze_own::SharedSegs::new_in(Global),
+            layouts: blaze_core::lock::Lock::new("paged impl layouts", blaze_hash::Map::new(
+                blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: Global, capacity: None },
+            )),
             checks: core::array::from_fn(|_| blaze_core::lock::Lock::new("paged impl validation", blaze_hash::Map::new(
                 blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: Global, capacity: None },
             ))),
@@ -1254,6 +1301,29 @@ impl<'a> SharedPages<'a> {
 
     fn pinned(&self, krate: CrateItemKey) -> Option<&'a [u8]> {
         self.source.framed(krate)
+    }
+
+    fn open(&self, krate: CrateItemKey, missing: NoTables) -> Result<OpenedPage<'_>, NoTables> {
+        let bytes = self.pinned(krate).ok_or(missing)?;
+        // This address identifies an immutable range only inside its owner.
+        // Neither the digest nor the iteration order depends on it. Do not
+        // hold the map lock while asking the source or hashing the page.
+        let range = (bytes.as_ptr().addr(), bytes.len());
+        let mut layouts = self.layouts.lock();
+        // The header has no crate field. Keep only offsets and the digest,
+        // never a crate-specific diagnosis or a caller's crate key.
+        let index = match layouts.get(&range) {
+            Some(&index) => index,
+            None => {
+                let layout = PageLayout::open(krate, bytes, missing)?;
+                let descriptor = PageDescriptor { layout, digest: OnceLock::new() };
+                let index = self.descriptors.appender().expect("layout lock serializes publication").push(descriptor);
+                layouts.insert(range, index);
+                index
+            }
+        };
+        let layout = self.descriptors.get(index).expect("published impl page layout");
+        Ok(OpenedPage { bytes, layout: LayoutOwner::Shared(layout) })
     }
 }
 
@@ -1731,14 +1801,10 @@ impl ImplShelf {
         self.slab.extend(blocks.iter().copied().map(FramedBlock));
         Ok(Shelved {
             krate,
-            snapshot: OnceLock::new(),
             start,
             len: bytes.len(),
-            dir_off: view.dir_off,
-            dir_len: view.dir_len,
-            no_impls_off: view.no_impls_off,
-            no_impls_len: view.no_impls_len,
-            toc: view.toc,
+            layout: PageLayout::new(&view),
+            digest: OnceLock::new(),
             filter: OnceLock::new(),
             directory: OnceLock::new(),
             buckets: (0..view.toc.count).map(|_| OnceLock::new()).collect(),
@@ -1815,10 +1881,8 @@ struct ShelvedView<'a> {
 }
 
 impl<'a> ShelvedView<'a> {
-    fn snapshot(&self) -> ContentId {
-        // Moving the slab preserves its bytes. An upsert replaces the entire
-        // Shelved entry, including this memo.
-        *self.table.snapshot.get_or_init(|| tables_digest(self.directory(), self.no_impls_of()))
+    fn content_id(&self) -> ContentId {
+        *self.table.digest.get_or_init(|| self.table.layout.digest(self.bytes))
     }
 
     #[inline]
@@ -1828,12 +1892,12 @@ impl<'a> ShelvedView<'a> {
 
     #[inline]
     fn directory(&self) -> &'a [u8] {
-        &self.bytes[self.table.dir_off..self.table.dir_off + self.table.dir_len]
+        self.table.layout.directory(self.bytes)
     }
 
     #[inline]
     fn no_impls_of(&self) -> &'a [u8] {
-        &self.bytes[self.table.no_impls_off..self.table.no_impls_off + self.table.no_impls_len]
+        self.table.layout.no_impls_of(self.bytes)
     }
 
     fn bucket(self, bucket: ContentId) -> Option<&'a [u8]> {
@@ -1841,7 +1905,7 @@ impl<'a> ShelvedView<'a> {
     }
 
     fn bucket_with_proof(self, bucket: ContentId) -> Option<(&'a [u8], &'a Validation)> {
-        let (idx, bytes) = self.table.toc.lookup(self.bytes, bucket)?;
+        let (idx, bytes) = self.table.layout.toc.lookup(self.bytes, bucket)?;
         Some((bytes, self.table.buckets.get(idx)?))
     }
 }
@@ -1853,7 +1917,7 @@ enum Held<'a> {
         /// Sorted by crate key.
         tables: AVec<'a, ImplTables<'a>>,
         /// Per table, its buckets' content ids with their places, sorted.
-        ids: AVec<'a, AVec<'a, (ContentId, u32)>>,
+        ids: AVec<'a, (AVec<'a, (ContentId, u32)>, OnceCell<ContentId>)>,
     },
     /// A request's shelf, shared read-only by every reader ([`TableSet::lent`]).
     Lent(&'a ImplShelf),
@@ -1864,7 +1928,39 @@ enum Held<'a> {
 
 // Keep only page descriptors. A sorted Vec would shift every previous
 // descriptor on reverse-order probes.
-type OpenPages<'a> = RefCell<blaze_own::BTreeMap<CrateItemKey, FramedView<'a>, Alloc<'a>>>;
+type OpenPages<'a> = RefCell<blaze_own::BTreeMap<CrateItemKey, OpenedPage<'a>, Alloc<'a>>>;
+
+struct OpenedPage<'a> {
+    bytes: &'a [u8],
+    layout: LayoutOwner<'a>,
+}
+
+// Readers may be reclaimed by resetting a worker frame without running Drop.
+// SharedSegs pins shared layouts until the owning phase ends. A standalone
+// reader keeps its own descriptor inline, with no heap owner to release.
+enum LayoutOwner<'a> {
+    Shared(&'a PageDescriptor),
+    Local(PageLayout, OnceCell<ContentId>),
+}
+
+const _: () = assert!(!core::mem::needs_drop::<OpenedPage<'static>>());
+
+impl OpenedPage<'_> {
+    fn layout(&self) -> &PageLayout {
+        match &self.layout {
+            LayoutOwner::Shared(descriptor) => &descriptor.layout,
+            LayoutOwner::Local(layout, _) => layout,
+        }
+    }
+
+    fn content_id(&self) -> ContentId {
+        let compute = || self.layout().digest(self.bytes);
+        match &self.layout {
+            LayoutOwner::Shared(descriptor) => *descriptor.digest.get_or_init(compute),
+            LayoutOwner::Local(_, digest) => *digest.get_or_init(compute),
+        }
+    }
+}
 
 /// Group-shared, immutable, lock-free (`Send + Sync`) inverted index over all linked crates'
 /// `NoImplsOf` records, built ONCE per member group across all worker threads instead of
@@ -2039,28 +2135,43 @@ struct ProbeId(usize);
 impl<'a> TableSet<'a> {
     /// Same identity as the writer, without a candidate probe or a body read.
     /// The directory commits to every bucket, including blanket and inherent rows.
-    pub(in crate::front2) fn snapshot(&self, krate: CrateItemKey) -> Result<ContentId, NoTables> {
-        // Snapshot walks need no long-lived descriptor for every crate.
+    pub fn content_id(&self, krate: CrateItemKey) -> Result<ContentId, NoTables> {
         match &self.held {
-            Held::Own { .. } => Ok(tables_digest(self.directory(krate)?, self.no_impls_of(krate)?)),
-            Held::Lent(shelf) => Ok(shelf.of(krate, RecordKind::Directory)?.snapshot()),
-            Held::Paged { shelf, source, .. } => match shelf.of(krate, RecordKind::Directory) {
-                Ok(row) => Ok(row.snapshot()),
-                Err(missing) => {
-                    let page = self.page(*source, krate, missing)?;
-                    Ok(tables_digest(page.directory(), page.no_impls_of()))
-                }
+            Held::Own { tables, ids } => {
+                let at = tables.binary_search_by_key(&krate, |t| t.krate)
+                    .map_err(|_| NoTables { krate, record: RecordKind::Directory, frame: None })?;
+                Ok(*ids[at].1.get_or_init(|| impl_tables_out(&tables[at].records)))
+            }
+            Held::Lent(shelf) => Ok(shelf.of(krate, RecordKind::Directory)?.content_id()),
+            Held::Paged { shelf, source, opened } => match shelf.of(krate, RecordKind::Directory) {
+                Ok(row) => Ok(row.content_id()),
+                Err(missing) => self.with_page(*source, opened, krate, missing, |page| Ok(page.content_id())),
             },
         }
     }
 
-    fn page(&self, source: &'a dyn ShelfSource, krate: CrateItemKey, missing: NoTables) -> Result<FramedView<'a>, NoTables> {
-        // Always obtain bytes from the proof owner itself when sharing checks.
-        let bytes = match self.pages {
-            Some(pages) => pages.pinned(krate),
-            None => source.framed(krate),
-        }.ok_or(missing)?;
-        FramedView::open_header(krate, bytes).map_err(|error| NoTables { frame: Some(error), ..missing })
+    fn with_page<R>(
+        &self,
+        source: &'a dyn ShelfSource,
+        opened: &OpenPages<'a>,
+        krate: CrateItemKey,
+        missing: NoTables,
+        read: impl FnOnce(&OpenedPage<'a>) -> Result<R, NoTables>,
+    ) -> Result<R, NoTables> {
+        if let Some(page) = opened.borrow().get(&krate) {
+            return read(page);
+        }
+        let page = match self.pages {
+            Some(pages) => pages.open(krate, missing)?,
+            None => {
+                let bytes = source.framed(krate).ok_or(missing)?;
+                let layout = PageLayout::open(krate, bytes, missing)?;
+                OpenedPage { bytes, layout: LayoutOwner::Local(layout, OnceCell::new()) }
+            }
+        };
+        let result = read(&page);
+        opened.borrow_mut().insert(krate, page);
+        result
     }
 
     pub fn new(alloc: Alloc<'a>) -> TableSet<'a> {
@@ -2087,20 +2198,14 @@ impl<'a> TableSet<'a> {
     /// with `bucket`, that bucket's bytes. `missing` when the source has no tables for it or the
     /// bucket is not among them. A malformed header identifies the frame error.
     fn paged_of(&self, source: &'a dyn ShelfSource, opened: &OpenPages<'a>, krate: CrateItemKey, bucket: Option<ContentId>, missing: NoTables) -> Result<(&'a [u8], &'a [u8], Option<&'a [u8]>), NoTables> {
-        let cached = opened.borrow().get(&krate).copied();
-        let one = match cached {
-            Some(page) => page,
-            None => {
-                let page = self.page(source, krate, missing)?;
-                opened.borrow_mut().insert(page.krate(), page);
-                page
-            }
-        };
-        let found = match bucket {
-            Some(id) => Some(one.bucket(id).ok_or(missing)?),
-            None => None,
-        };
-        Ok((one.directory(), one.no_impls_of(), found))
+        self.with_page(source, opened, krate, missing, |page| {
+            let layout = page.layout();
+            let found = match bucket {
+                Some(id) => Some(layout.toc.lookup(page.bytes, id).ok_or(missing)?.1),
+                None => None,
+            };
+            Ok((layout.directory(page.bytes), layout.no_impls_of(page.bytes), found))
+        })
     }
 
     /// Attaches a group-shared immutable [`SharedAnyFilter`] so this worker's `TableSet` skips
@@ -2389,11 +2494,11 @@ impl<'a> TableSet<'a> {
         match held.binary_search_by_key(&tables.krate, |t| t.krate) {
             Ok(at) => {
                 held[at] = tables;
-                held_ids[at] = ids;
+                held_ids[at] = (ids, OnceCell::new());
             }
             Err(at) => {
                 held.insert_shift(at, tables);
-                held_ids.insert_shift(at, ids);
+                held_ids.insert_shift(at, (ids, OnceCell::new()));
             }
         }
     }
@@ -2545,7 +2650,7 @@ impl<'a> ImplRecords for TableSet<'a> {
         match &self.held {
             Held::Own { tables, ids } => {
                 let at = tables.binary_search_by_key(&krate, |t| t.krate).map_err(|_| missing)?;
-                let ids = &ids[at];
+                let ids = &ids[at].0;
                 let place = ids.binary_search_by_key(&bucket, |it| it.0).map_err(|_| missing)?;
                 Ok(&tables[at].records.buckets[ids[place].1 as usize].bytes)
             }
@@ -3817,7 +3922,7 @@ mod read_id_tests {
         let checks = Cell::new(0);
         for _ in 0..3 {
             let reader = TableSet::lent(&shelf, alloc);
-            assert_eq!(reader.snapshot(krate), Ok(impl_tables_out(&built)));
+            assert_eq!(reader.content_id(krate), Ok(impl_tables_out(&built)));
             assert!(reader.take_notes().is_empty());
             // SAFETY: the directory checker is the real DirectoryView::read, with
             // a counter. The same slot retains the identical immutable range.
@@ -3840,9 +3945,17 @@ mod read_id_tests {
         let malformed = Pages(b"cut");
         assert!(matches!(TableSet::paged(&empty, &malformed, alloc).directory(krate),
             Err(NoTables { frame: Some(ShelfError::Malformed { at: 0, .. }), .. })));
+        let missing = NoTables { krate, record: RecordKind::Directory, frame: None };
+        let page = shared.open(krate, missing).expect("pin layout");
+        let LayoutOwner::Shared(descriptor) = &page.layout else { panic!("expected shared page") };
+        assert!(descriptor.digest.get().is_none(), "ordinary lookups do not hash the page");
+        let expected = impl_tables_out(&built);
         for _ in 0..3 {
             let reader = TableSet::paged(&empty, &shared, alloc);
-            assert_eq!(reader.snapshot(krate), Ok(impl_tables_out(&built)));
+            assert_eq!(reader.content_id(krate), Ok(expected));
+            assert_eq!(descriptor.digest.get(), Some(&expected));
+            let Held::Paged { opened, .. } = &reader.held else { panic!("expected paged reader") };
+            assert!(core::ptr::eq(opened.borrow().get(&krate).expect("cached page").layout(), page.layout()));
             assert!(reader.take_notes().is_empty());
             // SAFETY: the directory check validates the exact range borrowed from source.
             unsafe {
@@ -3856,7 +3969,7 @@ mod read_id_tests {
         drop(shared);
         let table = &shelf.tables[0];
         assert!(table.filter.get().is_none(), "the directory cannot verify a filter");
-        raw[table.dir_off] ^= 1;
+        raw[table.layout.dir_off] ^= 1;
         shelf.upsert_framed(krate, &raw).expect("valid framing with corrupt directory");
         let reader = TableSet::lent(&shelf, alloc);
         assert!(matches!(reader.directory_view(krate), Err(ImplLookupError::Format { record: RecordKind::Directory, .. })));
@@ -3898,14 +4011,14 @@ mod read_id_tests {
 
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
         shelf.upsert_framed(krate, &raw_v1).expect("wave 0 upsert");
-        let before = TableSet::lent(&shelf, alloc).snapshot(krate).expect("original snapshot");
+        let before = TableSet::lent(&shelf, alloc).content_id(krate).expect("original snapshot");
         assert_eq!(before, impl_tables_out(&built_v1));
         assert!(matches!(shelf.put_framed(krate, &raw_v2), Err(ShelfError::Twice(_))), "strict put_framed still refuses duplicates");
         shelf.upsert_framed(krate, &raw_v2).expect("wave 1 re-entry upsert must replace instead of failing Twice");
         assert_eq!(shelf.len(), 1);
         let set = TableSet::lent(&shelf, alloc);
-        assert_ne!(before, set.snapshot(krate).expect("replacement snapshot"));
-        assert_eq!(set.snapshot(krate), Ok(impl_tables_out(&built_v2)));
+        assert_ne!(before, set.content_id(krate).expect("replacement snapshot"));
+        assert_eq!(set.content_id(krate), Ok(impl_tables_out(&built_v2)));
         assert_eq!(set.directory(krate).expect("dir"), &built_v2.directory[..]);
         assert_eq!(set.no_impls_of(krate).expect("no_impls"), &built_v2.no_impls_of[..]);
         for b in built_v2.buckets.iter() {
