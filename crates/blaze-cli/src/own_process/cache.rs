@@ -37,6 +37,7 @@ pub(super) fn blzlir_base_ptr_key(
     isa: Isa,
     features: u64,
 ) -> CasKey {
+    let os_byte = isa.os.tier().key_byte();
     let mut h = Hasher::new(BLZLIR_BASE_PTR_DOMAIN);
     h.part(&blaze_lir::persist::SCHEMA.0.0);
     h.part(&symbol);
@@ -218,14 +219,24 @@ impl OptPointer {
         h.part(producer.as_bytes());
         h.part(&symbol);
         h.part(&base_code_key);
-        let [os_byte, arch_byte, lse] = target_bytes(isa);
-        let tier_byte = match TierName::Optimizer {
-            TierName::Reference => 0,
-            TierName::Fast => 1,
-            TierName::Optimizer => 2,
-        };
-        // Both the manifest and the executable address bind the complete target.
-        h.part(&[os_byte, arch_byte, lse, tier_byte]);
+        let os_byte = isa.os.tier().key_byte();
+        // The manifest wire format omits both the tier and the optional x86_64 part.
+        match self {
+            Self::Dependencies => {
+                h.part(&[os_byte, u8::from(isa.lse)]);
+            }
+            Self::Code | Self::InlinedCode => {
+                let tier_byte: u8 = match TierName::Optimizer {
+                    TierName::Reference => 0,
+                    TierName::Fast => 1,
+                    TierName::Optimizer => 2,
+                };
+                h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+                if isa.arch == blaze_emit::Arch::X86_64 {
+                    h.part(b"x86_64");
+                }
+            }
+        }
         h.part(&features.to_le_bytes());
         h
     }

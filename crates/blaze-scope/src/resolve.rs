@@ -2183,7 +2183,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(home), |scratch| {
             let bytes = d.write(module, &info, scratch.alloc()).map_err(RecordError::Refused)?;
             let view = ModuleDeclsView::read(aligned_ref(&bytes, scratch.bump())).map_err(RecordError::NotRead)?;
-            Ok(ModuleInfo::<&str> { parent: view.info().parent, ..info })
+            let checked: ModuleInfo<&'a str> = ModuleInfo { parent: view.info().parent, ..info };
+            Ok(checked)
         })
     };
     // Preserve every refusal in module order, including the first one, as in serial.

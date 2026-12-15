@@ -14,7 +14,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
 use blaze_scope::body_macros::{BodyScoped, Scoped};
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
-use blaze_scope::task::{Loc, Par, Scratch, Serial};
+use blaze_scope::task::{Loc, Member, Par};
 use blaze_scope::units::{Origin, UnitCrates};
 use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
@@ -472,7 +472,7 @@ pub fn resolve_workspace<'a, S: SourceTexts<'a>, P: Par>(
     let inputs = crates.checked_inputs().map_err(|refused| {
         BootstrapError::Units(fmt_msg(format_args!("{}", refused.why), alloc))
     })?;
-    resolve_crates(&inputs, crates.sysroot, sources, &ScratchSerial, bump).map_err(|err| {
+    resolve_crates(&inputs, crates.sysroot, sources, par, bump).map_err(|err| {
         BootstrapError::Scope(fmt_msg(format_args!("{err}"), alloc))
     })
 }

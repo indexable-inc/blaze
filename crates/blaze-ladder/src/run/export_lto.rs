@@ -806,15 +806,7 @@ pub fn built_lir_cache_key(
     h.update(&blaze_tier::record::MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
     h.update(producer.as_bytes());
-    let arch_byte: u8 = match machine.arch {
-        Arch::Arm64 => 1,
-        Arch::X86_64 => 2,
-        Arch::Nvptx64 => 3,
-        Arch::Amdgpu => 4,
-    };
-    let os_byte = machine.os.key_byte();
-    h.update(&[arch_byte, os_byte]);
-    h.update(&machine.features.to_le_bytes());
+    super::session::hash_machine(&mut h, machine, None);
     h.update(&symbol.0);
     h.update(&content_key);
     h.update(&body_key);

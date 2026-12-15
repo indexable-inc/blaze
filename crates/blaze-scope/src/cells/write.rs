@@ -192,7 +192,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             ix.diagnostics.entry(row.at.module).or_insert_with(empty).bad_vis.push(i);
         }
         for (i, &(f, _)) in self.r8.iter().enumerate() {
-            ix.r8.entry(f).or_insert_with(|| AVec::<usize>::new_in(alloc)).push(i);
+            ix.r8.entry(f).or_insert_with(|| AVec::new_in(alloc)).push(i);
         }
         for _ in 0..n {
             ix.uses.push(GuardedVec::new_in(alloc));

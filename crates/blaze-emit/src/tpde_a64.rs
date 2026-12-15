@@ -1805,26 +1805,11 @@ impl<'a> DirectEncodeSink<'a> {
                 what: "reserved or frame-owned TPDE physical register",
             });
         }
-        p.gpr_or_zr_enc().ok_or(TierError::Refused {
-            tier: TierName::Fast,
-            inst: None,
-            what: "illegal physical register for GPR/XZR operand",
-        })
-    }
-
-    fn check_phys_gpr_or_sp(&self, p: PReg) -> Result<Reg, TierError> {
-        if p.is_os_reserved(self.machine.os) {
-            return Err(TierError::Refused {
-                tier: TierName::Fast,
-                inst: None,
-                what: "OS-reserved physical register (X18 on macOS and Windows)",
-            });
-        }
-        p.gpr_or_sp_enc().ok_or(TierError::Refused {
-            tier: TierName::Fast,
-            inst: None,
-            what: "illegal physical register for GPR/SP operand",
-        })
+        let (reg, what) = match mode {
+            Reg31::Zr => (p.gpr_or_zr_enc(), "illegal physical register for GPR/XZR operand"),
+            Reg31::Sp => (p.gpr_or_sp_enc(), "illegal physical register for GPR/SP operand"),
+        };
+        reg.ok_or(TierError::Refused { tier: TierName::Fast, inst: None, what })
     }
 
     fn use_vreg(&mut self, v: VReg, lock_mask: u32) -> Result<Reg, TierError> {
