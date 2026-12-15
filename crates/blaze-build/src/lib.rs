@@ -38,6 +38,7 @@ mod mono_outline;
 mod normalize;
 mod object_reads;
 mod panic_const;
+pub mod parametric_mono;
 #[cfg(any(test, feature = "testing"))]
 pub mod read_back;
 pub mod schema_hash;
