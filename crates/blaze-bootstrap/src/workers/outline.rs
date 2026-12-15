@@ -2,7 +2,7 @@
 
 use blaze_bootstrap::guarded::Buffer;
 use blaze_export::ExportRunner;
-use blaze_own::{Alloc, Heap};
+use blaze_own::{Alloc, Arena, Heap, HeapArena};
 use blaze_scope::GuardedVec;
 use blaze_scope::resolve::{NamesError, SharedOutline};
 use blaze_scope::task::{Par, Scratch, Serial};

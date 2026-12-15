@@ -23,7 +23,7 @@ use blaze_ids::ContentId;
 use blaze_manifest::layout;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{Alloc, Vec};
-use blaze_unit_graph::{Ask, CfgAtom, NoResolver, OutsidePatch, Package, Records, Resolver, Scratch, TargetDesc};
+use blaze_unit_graph::{Ask, CfgAtom, NoResolver, OutsidePatch, Package, Records, Resolver, TargetDesc};
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 

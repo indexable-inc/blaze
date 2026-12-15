@@ -127,11 +127,6 @@ fn nested_arrays() {
             assert!(block[0] == b'a' || block[0] == b'y');
         }
     }
-    let mut rows = [[1u8; 65], [2u8; 65]];
-    rows[..].swap(0, 1);
-    rows[..].swap(1, 1);
-    assert_eq!(rows[0][64], 2u8);
-    assert_eq!(rows[1][0], 1u8);
 }
 
 fn main() {

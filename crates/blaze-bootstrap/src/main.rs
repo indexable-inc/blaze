@@ -402,16 +402,14 @@ fn drive<'a>(
             format_args!("no crate for environment {index}"), alloc,
         )))?;
         if let blaze_expand::seen::SeenRoot::Member { dir } = c.seen {
-            use core::fmt::Write as _;
-
             let relative = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or_else(|| {
                 BootstrapError::Units(fmt_msg(format_args!("invalid root for {}", c.name), alloc))
             })?;
             let mut base = GuardedString::from_str_in(c.seen.mount(), alloc);
             base.push_str("/");
             if !dir.is_empty() {
-                base.write_str(dir).expect("writing to a string cannot fail");
-                base.write_str("/").expect("writing to a string cannot fail");
+                base.push_str(dir);
+                base.push_str("/");
             }
             let mut root = base.clone();
             root.push_str(relative);
