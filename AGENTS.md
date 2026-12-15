@@ -11,6 +11,8 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 3. **Subtract first.** Keep one canonical home per concept. Delete legacy scaffolding, wrappers, and dual paths in one whole-port with zero backward compatibility. Fix root causes. On failure, explain why and how you prevent the entire class with a type, language feature, proof, lint, or deterministic simulation test.
 4. **Own and dogfood the whole stack.** `blaze` builds, checks, tests, and smokes everything — no `cargo`, `rustc`, or Python. Prefer JIT-first workflows with zero silent stubs, real sandboxed execution, and dual interfaces over one typed core: optimize the core maximally for agents (even when out-of-distribution to human tools), and put human-friendly views only as a thin shell over that core without ever weakening agent power.
 5. **Check progress softly; kill only confirmed stalls.** Monitor long runs with non-killing wakeup checkpoints; kill only when a stall watchdog confirms zero progress (0% CPU / deadlocked stack sample) — never put a hard wall-clock `timeout` on an actively progressing build.
+   - [Profile immediately](.agents/skills/perf-and-tracing/SKILL.md) when any compiler phase or command exceeds 5 s (warm run > 100 ms). Capture an 8-second stack sample and `blaze --stats`. Fix the frame with the most measured self time first. Never stack unprofiled performance PRs.
+   - Once Stage-2 `blaze` works, use it to rebuild `blaze-cli` incrementally and run a 10-second workload per edit. Bootstrap Stage-0 → 1 → 2 → 3 only once for final verification and pinning.
 
 ## Non-Negotiables
 
@@ -34,6 +36,7 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 
 ## Code Review Red Lines
 
+- **Prevent O(items × workspace).** Every verified record handle exposes its precomputed `ContentId`. Never rehash record bytes for keys or fingerprints. Explicit crate/session parent types own shared immutable caches and snapshots, never bodies or items. Gate per-body and per-item hot paths with `perfladder` in `< 30s` (`N = 10` vs `N = 100`, `α̂ <= 1.15`, `O(1)` bytes hashed and outlined per item).
 - **Correctness & trust:** flag broken Rust semantics, unverified fetched bytes, incomplete or machine-local cache keys, and undocumented `unsafe`.
 - **No duplicates or dead islands.** Flag duplicate drivers, worlds, stores, and helpers. Reject stubs, fallbacks, lossy error swallowing, wildcard IR drift, unit-tested islands with no live caller, and leftover scaffolding.
 - **Durability, sandbox & secrets:** flag concurrent, durable, or deleting code without a crash/interleaving simulation test, user code outside the sandbox, or exposed secrets.

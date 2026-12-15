@@ -1,9 +1,24 @@
 ---
 name: perf-and-tracing
-description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — design zero-cost sans-IO cores so the exact same codebase hits the literal speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon floor (commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC, pre-registered zero-copy DMA/NVMe, HW SIMD/crypto, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs) instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops; explicitly call out which exact hot-path bottleneck (inline line-rate BLAKE3+FEC, `IXTP01` framing, hardware SFI/bounds, CAS lookup) wins on custom FPGA/SmartNIC or custom ASIC AND the concrete scale threshold where it pays off; **`.orc` empirical telemetry & scaling verification:** verify algorithmic scaling via `perfladder` (Theil-Sen slope `α̂ <= 1.35`, Amdahl serial fraction `s`), run interleaved `AB`/`BA` causal tests with `BF10` via `blaze run -q -p scripts --bin swarm -- ab --rev-a <A> --rev-b <B> --pairs <N> --cmd <shell>`, record every real build/bench to `tools/orc/kpis.tab` via `scripts --bin swarm -- kpi record` + check BOCPD changepoints via `kpi report`, calibrate priors via `scripts --bin swarm -- calibrate` (`tools/orc/{priors,machines}.tab`, Brier score), run `<30s` inner oracles (`canary_ladder`, `smith`, `perfladder`), and flag any **>50% speedup** opportunity with **`🚨`**; a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs + LPT heaviest-first scheduling to eliminate fixed-batch/wavefront stragglers, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
+description: "How a slow thing is found and fixed: open your third eye to the literal silicon & speed-of-light floor on any hardware given — design zero-cost sans-IO cores so the exact same codebase hits the literal speed-of-light floor (min RTTs, 0-RTT UDP+FEC/overlapped prefetch, single-flight streams, wire bytes) and silicon floor (commodity NIC -> `io_uring` `SEND_ZC`/GSO / `AF_XDP` -> ConnectX `mlx5` Direct Verbs/`BlueFlame` MMIO/1-sided RDMA on lossy switches -> ZNS/NVMe-oF/CXL/SME2/GPU/SmartNIC, pre-registered zero-copy DMA/NVMe, HW SIMD/crypto, L1/L2 cache-line-dense SoA, zero stray syscalls/allocs) instead of defaulting to generic TCP/HTTP/tarballs/kernel copies/scalar loops; explicitly call out which exact hot-path bottleneck (inline line-rate BLAKE3+FEC, `IXTP01` framing, hardware SFI/bounds, CAS lookup) wins on custom FPGA/SmartNIC or custom ASIC AND the concrete scale threshold where it pays off; **`.orc` empirical telemetry & scaling verification:** verify algorithmic scaling via `perfladder` (Theil-Sen slope `α̂ <= 1.15` for per-body/per-item hot paths, `α̂ <= 1.35` otherwise, Amdahl serial fraction `s`), run interleaved `AB`/`BA` causal tests with `BF10` via `blaze run -q -p scripts --bin swarm -- ab --rev-a <A> --rev-b <B> --pairs <N> --cmd <shell>`, record every real build/bench to `tools/orc/kpis.tab` via `scripts --bin swarm -- kpi record` + check BOCPD changepoints via `kpi report`, calibrate priors via `scripts --bin swarm -- calibrate` (`tools/orc/{priors,machines}.tab`, Brier score), run `<30s` inner oracles (`canary_ladder`, `smith`, `perfladder`), and flag any **>50% speedup** opportunity with **`🚨`**; a span names every stretch of worker time, `self_cpu_ns` is filled, and `.blaze/profile.txt` plus stack samples answer which item took the time; before tuning, compare against the physical floor and replace flawed architectures/protocols clean-slate (single-flight framed streams, content-addressed Bloom/batch deltas, speculative multi-source racing + proactive cancel, cooperative BDP work-stealing, Kahn forward-wake DAGs + LPT heaviest-first scheduling to eliminate fixed-batch/wavefront stragglers, zero-copy wire layouts); eliminate phase barriers (`Max`, never `Sum`); and quote before/after from spans (cold/warm/incremental + per-core). Querying the profile to find out why a build did what it did is the `debugging` skill. Load before investigating anything slow, optimizing anything, designing or rethinking protocols/transports/storage/kernels, scheduling pipelines/IO/caches, adding tracing, or making a speed claim."
 ---
 
 # Performance and tracing
+
+## Fast hill-climbing
+
+1. **Sample immediately.** When any compiler phase or command exceeds 5 s (warm run > 100 ms),
+   capture `sample <pid> 8` and `blaze --stats` for the same workload. Fix the frame with the
+   highest measured self time first. Reprofile after each fix. Never stack unprofiled PRs.
+2. **Iterate on Stage-2.** Once Stage-2 works, run `"$STAGE2" build -p blaze-cli` incrementally
+   after each edit (`$STAGE2` points to that executable). Use the rebuilt CLI for the same ~10 s
+   workload, e.g. `blaze check -p blaze-cli --stats` or a ripgrep check with `--stats`. Run the full
+   Stage-0 → 1 → 2 → 3 bootstrap once, only for final verification and pinning.
+3. **Prevent O(items × workspace).** Every verified record handle exposes its precomputed
+   `ContentId`. Use it for keys and fingerprints without rehashing raw record bytes. Explicit crate
+   or session parent types own shared immutable caches and snapshots. Bodies and items borrow them.
+   Gate per-body and per-item hot paths with `perfladder` in `< 30s`. Compare `N = 10` vs `N = 100`
+   at fixed item size. Assert `α̂ <= 1.15` and `O(1)` bytes per item for both hashing and outlining.
 
 ## slow-is-p0-traced (rule 16)
 
@@ -13,7 +28,8 @@ Whenever anything seems slower than it should be or you are unsure why work is t
 immediately spin up a subagent to sample/trace it and fix the root cause from first principles
 rather than waiting blindly or accepting slowness. **Empirical scaling & causal verification
 (`perfladder` + `.orc` `ab`/`kpi`):** Verify algorithmic scaling via `perfladder` (Theil-Sen slope
-`α̂ <= 1.35`, Amdahl serial fraction `s`), prove before/after speedups with interleaved `AB`/`BA`
+`α̂ <= 1.35` outside per-body/per-item hot paths, Amdahl serial fraction `s`), prove before/after
+speedups with interleaved `AB`/`BA`
 causal runs and Bayes factor `BF10` via `blaze run -q -p scripts --bin swarm -- ab --rev-a <A>
 --rev-b <B> --pairs <N> --cmd <shell>`, log every real build/bench to `tools/orc/kpis.tab` via
 `scripts --bin swarm -- kpi record` (monitoring BOCPD changepoints and Pearl back-door confounders
@@ -87,7 +103,7 @@ core or 18.
 
 What blaze is for is the shortest time from an edit to its result — on realistic multi-million-line
 monorepos, enormous crates, enormous files, and even after a machine restart with nothing running.
-**A crate can be arbitrarily big or small: NEVER design caching, allocation (bump frames), sharding,
+**A crate can be arbitrarily big or small: NEVER design cache keys, allocation (bump frames), sharding,
 or invalidation at crate granularity.** A 500k-LOC crate must compile, allocate, and invalidate just
 as smoothly as 500 1k-LOC crates. When goals conflict, earlier wins strictly: (1) incremental
 compile time = fast lints (including incremental tests: only rerun tests whose observed inputs
@@ -303,9 +319,9 @@ Before writing or optimizing any hot kernel (codecs, parsers, hashers, scanners,
    - out-of-line `bl _memcpy` / `bl Vec::try_push` calls inside the inner loop,
    - loop-invariant pointer/limit stack spills (`ldr ..., [sp, #...]`),
    - redundant slice bounds checks inside `while pos <= len.saturating_sub(K)`.
-4. **Profile before tuning**: run `sample` (or read `.blaze/profile.txt`) to confirm the true
-   top-of-stack bottleneck before changing algorithms, and benchmark back-to-back with the C
-   reference in the same host load window.
+4. **Profile before tuning.** Follow [Fast hill-climbing](#fast-hill-climbing) to confirm the
+   bottleneck before changing algorithms. Benchmark back-to-back with the C reference in the same
+   host load window.
 
 ## Beware of stragglers (no batch barriers + LPT heaviest-first)
 
@@ -317,4 +333,3 @@ In every parallel or batched phase (typeck, codegen, LTO, fetching, hashing, tes
 - **Schedule heaviest/largest items first (LPT — Longest-Processing-Time-first):** order ready work
   by descending cost (body/IR/SCC size, file length, or prior profile duration) so small items fill
   the tail gaps instead of leaving one giant straggler hanging off the end on a single core.
-
