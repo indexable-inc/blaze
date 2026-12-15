@@ -369,7 +369,76 @@ pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
     Ok(out)
 }
 
+#[cfg(test)]
+#[test]
+fn checked_scopes_partition_one_cache_and_track_impl_edits() {
+    use super::index::IndexIn;
+    use super::tables::head_tests::{Src, a, world_of};
+
+    const WITH_IMPL: &str = "#![no_std]\npub trait Marker        {} impl Marker for u8 {}";
+    let initial = world_of(WITH_IMPL);
+    let (base, sized_key, owner) = initial;
+    let core_at = base.crate_of(sized_key.expect("fixture Sized")).expect("core crate");
+    let shared: &'static IndexIn = owner.alloc(
+        IndexIn::from_source_in(base, &[0, core_at], blaze_own::testing::heap().shared()).expect("fixture index"),
+    );
+    let scopes = |(names, sized, frame): (Src, Option<LibKey>, &'static blaze_mem::Frame)| {
+        assert_eq!(names.crate_key(0), base.crate_key(0));
+        assert_eq!(names.crate_key(core_at), base.crate_key(core_at));
+        assert_eq!(sized, sized_key);
+        let index = shared.borrow();
+        names.name_lang_crates(index.scope());
+        let keys = Keys::new_in(a());
+        let store = Store::new(sized, frame, a());
+        let blocks = super::block_traits::BlockTraits::module(a());
+        let spell = Spelling::fixed();
+        let body = |krate| {
+            let module = names.root_module(krate).expect("fixture crate");
+            BodyWorld {
+                names, keys: &keys, index: &index, store: &store, buckets: None,
+                owner: checker_of(module), module, params: &[], self_: &SelfTy::None,
+                spell: &spell, traits: &[], blocks: &blocks, path_marks: &[], path_ns: &[],
+                fills: RefCell::new(Vec::new_in(Global)), gaps: RefCell::new(Vec::new_in(Global)),
+                reveal: super::opaque_auto::Reveal::InBody,
+            }
+        };
+        let app = body(0);
+        let core_body = body(core_at);
+        assert!(core::ptr::eq(app.obligation_cache().expect("app cache"), core_body.obligation_cache().expect("core cache")));
+        let app_scope = app.impl_scope_fingerprint().expect("app snapshot");
+        let core_scope = core_body.impl_scope_fingerprint().expect("core snapshot");
+        // Every shared table compares the full scope, even on a slot collision.
+        assert_ne!(app_scope, core_scope, "core cannot see the downstream impl");
+        (app_scope, core_scope)
+    };
+
+    let original = scopes(initial);
+    assert_eq!(original, scopes(world_of(WITH_IMPL)));
+    assert_ne!(original.0, scopes(world_of("#![no_std]\npub trait Marker        {}")).0);
+    // Keep the impl text and its offset fixed. Only the supertrait changes.
+    let changed = scopes(world_of("#![no_std]\npub trait Marker: Sized {} impl Marker for u8 {}"));
+    assert_ne!(original.0, changed.0);
+    assert_eq!(original, scopes(initial));
+}
+
 impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
+    fn body_proofs(&self) -> Option<(&tc::SharedObligationCache<'static>, u128)> {
+        // Whole-program revelation, local definitions and provisional rounds
+        // are outside the immutable crate snapshot used for body checking.
+        let Seen::From(krate) = self.seen().ok()? else { return None };
+        if !self.store.provisional_impls.is_empty()
+            || !self.store.inferring_output_stack.is_empty()
+            || !self.store.inferred_outputs.is_empty()
+            || self.store.inline_for_probe
+            || self.keys.local_kind(self.owner).is_some()
+            || self.keys.source_local_body(self.owner).is_some()
+            || self.store.locals.body(self.owner).is_some_and(|body| !body.rows.is_empty())
+        {
+            return None;
+        }
+        self.index.obligations(self.names, krate)
+    }
+
     pub(super) fn resolver(&self) -> Paths<S> {
         Paths { names: self.names }
     }
@@ -570,8 +639,33 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
 
 /// The world's answers, each asked again after an import on the spot ([`BodyWorld::again`]).
 impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
+    // Rule 21: typeck skips solving, not the World queries. Selection re-asks
+    // both buckets, the sole header (including trait arity) and predicates.
+    // Structural witnesses re-ask trait definitions, empty buckets and lang
+    // items through Reads. Other questions disqualify a structural witness.
+    // Thus asking(), again(), fills/gaps, head imports and Tables' independent
+    // recorder all see the queries in this body. ProjectWorld::check_then expands the
+    // resulting ReadList with this body's sight. No TableRead from the body
+    // that populated the cache can be substituted for those local effects.
+    fn obligation_cache(&self) -> Option<&tc::SharedObligationCache<'_>> {
+        Some(self.body_proofs()?.0)
+    }
+
+    fn impl_scope_fingerprint(&self) -> Option<u128> {
+        Some(self.body_proofs()?.1)
+    }
+
     fn goal_share(&self) -> Option<&dyn blaze_solve::share::GoalShare> {
-        self.store.goals
+        let goals = self.store.goals?;
+        // Structural witnesses require fresh facts and a single source of
+        // reads. Preserve audited sharing and the stretch's warm fact path.
+        if self.store.stretch_facts_crate.is_none()
+            && goals.opts() == super::tables::goals::share_opts_same_scope()
+            && self.body_proofs().is_some()
+        {
+            return None;
+        }
+        Some(goals)
     }
     /// Under the one ask over frozen heads (`AsksMet::Once` with `Store::seeds`: D161, front2
     /// asks.rs) every head and impl answer that can be made is made on the spot, so a hole is a

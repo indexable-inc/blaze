@@ -7,15 +7,17 @@
 
 use core::borrow::Borrow;
 use core::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 use blaze_hash::cap::{Entry, Map};
 use blaze_id::ItemKey as LibKey;
 use blaze_mem::Frame;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, SharedAlloc};
 use blaze_own::cap::{String, Vec};
 use blaze_scope::resolve::Names;
 
 use super::linked::Linked;
+use super::source::NamesSource;
 use crate::guarded::{Covariant, dedup_sorted};
 
 /// One impl of the program's crates.
@@ -46,7 +48,7 @@ impl core::fmt::Display for LangTwice {
 }
 
 /// The lang items by name, and the deterministic reverse map by key (for O(1) `lang_name_of`).
-fn keys_of<'n>(found: &Map<&'n str, (LibKey, usize)>, scope: Covariant<'n, Vec<usize>>) -> IndexOwned<'n>
+fn keys_of<'n>(found: &Map<&'n str, (LibKey, usize)>, scope: Covariant<'n, Vec<usize>>, solved: Option<&'n Names<'n>>) -> IndexOwned<'n>
 using alloc: Alloc<'n>
 {
     let mut langs = Covariant::new(Map::with_capacity(found.len()), alloc);
@@ -60,7 +62,7 @@ using alloc: Alloc<'n>
             }
         }).or_insert(name);
     }
-    IndexOwned { langs, lang_by_key, scope }
+    IndexOwned { langs, lang_by_key, scope, obligations: Obligations::default(), graph_order: solved.map(|s| s.graph().order()) }
 }
 
 fn copy_scope<'a>(scope: &[usize]) -> Covariant<'a, Vec<usize>> using alloc: Alloc<'a> {
@@ -129,6 +131,8 @@ impl Hash for IndexName {
 /// so a member group can build it once across all stretches with zero `Global` allocations and
 /// lend it to every body and lazy head freezer via [`IndexIn::borrow`].
 pub struct IndexIn {
+    obligations: Obligations,
+    shared: SharedAlloc<'static>,
     langs: Covariant<'static, Map<IndexName, LibKey>>,
     lang_by_key: Covariant<'static, Map<LibKey, IndexName>>,
     scope: Covariant<'static, Vec<usize>>,
@@ -137,16 +141,28 @@ pub struct IndexIn {
 // SAFETY: all the guards, including the string guards, use the same allocator from the only
 // constructor's SharedAlloc. Its allocator supports calls from any thread, including on drop.
 // Once constructed the index only lends shared access to its strings, keys and scope.
+// The runtime proof table synchronizes its own initialization and slot accesses.
 unsafe impl Send for IndexIn {}
 unsafe impl Sync for IndexIn {}
 
+const _: () = {
+    fn thread_safe<T: Send + Sync>() {}
+    let _ = thread_safe::<Obligations>;
+};
+
 impl IndexIn {
+    #[cfg(test)]
+    pub(super) fn disable_obligations(&self) {
+        assert!(self.obligations.0.set(None).is_ok(), "disable before the first body");
+    }
+
     pub fn from_source_in<'n, S: super::source::NamesSource<'n>>(
         names: S,
         lang_crates: &[usize],
         alloc: blaze_own::SharedAlloc<'static>,
     ) -> Result<IndexIn, LangTwice> {
-        let alloc = alloc.local();
+        let shared = alloc;
+        let alloc = shared.local();
         with alloc = alloc {
             let found = collect_source_langs(names, lang_crates)?;
             let scope = copy_scope(lang_crates);
@@ -168,7 +184,7 @@ impl IndexIn {
                     }
                 }
             }
-            Ok(IndexIn { langs, lang_by_key, scope })
+            Ok(IndexIn { langs, lang_by_key, scope, obligations: Obligations::default(), shared })
         }
     }
 
@@ -179,6 +195,10 @@ impl IndexIn {
 }
 
 struct IndexOwned<'n> {
+    obligations: Obligations,
+    // The graph owns this nonempty allocation for the index's lifetime.
+    // Use it only to reject a different solve, never as fingerprint bytes.
+    graph_order: Option<&'n [blaze_scope::graph::CrateId]>,
     langs: Covariant<'n, Map<&'n str, LibKey>>,
     lang_by_key: Covariant<'n, Map<LibKey, &'n str>>,
     /// What the lang rows are a function of (with the names; rule 21): the roots of the
@@ -192,6 +212,15 @@ enum IndexData<'n> {
     Borrowed(&'n IndexIn),
 }
 
+/// Request-local, never persisted with BSF1.
+#[derive(Default)]
+struct Obligations(OnceLock<Option<Proofs>>);
+
+struct Proofs {
+    cache: blaze_typeck::SharedObligationCache<'static>,
+    index: blaze_ids::ContentId,
+}
+
 /// Every impl, and every lang item of ONE program by its name.
 pub struct Index<'n> {
     /// Made once, by key, in the command's frame ([`Index::new`]); empty from records.
@@ -200,6 +229,125 @@ pub struct Index<'n> {
 }
 
 impl<'n> Index<'n> {
+    pub(super) fn obligations<S: NamesSource<'n>>(
+        &self, names: S, krate: usize,
+    ) -> Option<(&blaze_typeck::SharedObligationCache<'static>, u128)> {
+        let (session, alloc, solved) = match &self.data {
+            IndexData::Borrowed(group) => (&group.obligations, group.shared, None),
+            // Without a group, a table task builds a new index per body. Never
+            // allocate shared slots there, or in a no-drop Records frame.
+            IndexData::Owned(index) => {
+                let solved = names.solved()?;
+                if !core::ptr::eq(index.graph_order?, solved.graph().order()) {
+                    return None;
+                }
+                (&index.obligations, SharedAlloc::global(), Some(solved))
+            }
+        };
+        let proofs = session.0.get_or_init(|| self.proofs(solved, alloc)).as_ref()?;
+        let mut scope = blaze_ids::Hasher::new("front2 checked crate");
+        scope.id(&proofs.index).id(&names.crate_key(krate)?.0);
+        if solved.is_none() {
+            let records = names.obligation_records()?;
+            scope.id(&records.solver_snapshot(names.impl_tables())?);
+            // This optional fact may be installed after the records open.
+            if let Some((_, digest)) = records.incoherent_crates() {
+                scope.id(&digest);
+            }
+        }
+        Some((&proofs.cache, scope.finish().fingerprint().0))
+    }
+
+    // Only the index's immutable inputs belong in its OnceLock. Each
+    // stretch supplies its own verified record and shelf generation above.
+    fn proofs(&self, solved: Option<&Names<'_>>, alloc: SharedAlloc<'static>) -> Option<Proofs> {
+        let mut h = blaze_ids::Hasher::new("front2 obligation snapshot");
+        h.update(&u64::try_from(self.scope().len()).ok()?.to_le_bytes());
+        for &i in self.scope() {
+            h.update(&u64::try_from(i).ok()?.to_le_bytes());
+        }
+        let mut langs = blaze_own::Vec::with_capacity_in(self.lang_count(), alloc);
+        match &self.data {
+            IndexData::Owned(index) => {
+                for (&name, &key) in index.langs.iter() {
+                    langs.push((name, key));
+                }
+            }
+            IndexData::Borrowed(index) => {
+                for (name, &key) in index.langs.iter() {
+                    langs.push((name.0.as_str(), key));
+                }
+            }
+        }
+        langs.sort_unstable();
+        h.update(&u64::try_from(langs.len()).ok()?.to_le_bytes());
+        for &(name, key) in langs.iter() {
+            h.part(name.as_bytes()).id(&key.0);
+        }
+        if let Some(solved) = solved {
+            h.part(b"solved");
+            for slot in solved.graph().sysroot().all() {
+                h.update(&[u8::from(slot.is_some())]);
+                if let Some(id) = slot {
+                    h.id(&solved.crates().get(id.index())?.key.0);
+                }
+            }
+            h.update(&u64::try_from(solved.crates().len()).ok()?.to_le_bytes());
+            for (i, c) in solved.crates().iter().enumerate() {
+                let id = blaze_scope::graph::CrateId(u32::try_from(i).ok()?);
+                let unit = solved.graph().crates().get(i)?;
+                h.id(&c.key.0).part(c.name.as_bytes()).part(c.implicit.prelude.module().as_bytes());
+                h.update(&[c.edition.byte(), u8::from(c.implicit.entry), u8::from(c.root_attrs.no_std),
+                    u8::from(c.root_attrs.no_core), u8::from(c.root_attrs.arbitrary_ints)]);
+                h.update(&c.root_attrs.recursion_limit.to_le_bytes());
+                h.update(&u64::try_from(unit.features.len()).ok()?.to_le_bytes());
+                for feature in unit.features.iter() {
+                    h.part(feature.as_bytes());
+                }
+                h.update(&u64::try_from(c.cfg.atoms().len()).ok()?.to_le_bytes());
+                for &(name, value) in c.cfg.atoms() {
+                    h.part(name.as_bytes()).update(&[u8::from(value.is_some())]);
+                    if let Some(value) = value {
+                        h.part(value.as_bytes());
+                    }
+                }
+                let externs = solved.graph().externs(id, c.root_attrs);
+                // Same sorted graph edges as Linked::of. Include both the
+                // prelude and what explicit extern declarations can name.
+                for edges in [externs.prelude.as_slice(), externs.deps.as_slice()] {
+                    h.update(&u64::try_from(edges.len()).ok()?.to_le_bytes());
+                    for edge in edges {
+                        h.part(edge.name.as_bytes()).id(&solved.crates().get(edge.krate.index())?.key.0);
+                    }
+                }
+                h.update(&[u8::from(c.implicit.proc_macro), u8::from(c.proc_key.is_some())]);
+                if let Some(runner) = c.proc_key {
+                    h.id(&runner.0);
+                }
+                h.update(&u64::try_from(c.files.len()).ok()?.to_le_bytes());
+                for file in c.files.iter() {
+                    h.part(file.package.as_str().as_bytes()).id(&file.id);
+                }
+                let mut expansions = blaze_own::Vec::with_capacity_in(c.expansions.len(), alloc);
+                for (&call, expansion) in c.expansions.iter() {
+                    if let Some(made) = expansion.made {
+                        expansions.push((call, made.id, made.origins.ok()?));
+                    }
+                }
+                expansions.sort_unstable_by_key(|row| row.0);
+                h.update(&u64::try_from(expansions.len()).ok()?.to_le_bytes());
+                for &(call, id, origins) in expansions.iter() {
+                    h.id(&call.0).id(&id).part(origins);
+                }
+            }
+            // Index::new sorts by stable library key, including generated impls.
+            for row in self.impls {
+                h.id(&row.key.0).id(&row.module.0).part(row.header.as_bytes());
+            }
+        }
+        Some(Proofs { cache: blaze_typeck::SharedObligationCache::new_in(alloc), index: h.finish() })
+    }
+
     /// The impls and the lang items of the program `linked`: each linked crate's own rows
     /// (the names library's `tables.impls` and `tables.langs`, filed once per crate) joined
     /// over the closure. A crate the program does not link adds no row: another binary of the
@@ -247,7 +395,7 @@ impl<'n> Index<'n> {
         let impls: &'n [ImplAt<'n>] = frame.alloc_slice_copy(&impls);
         let data = with alloc = alloc {
             let scope = Covariant::new(Vec::from_slice(linked.roots()), alloc);
-            keys_of(&langs, scope)
+            keys_of(&langs, scope, Some(names))
         };
         Ok(Index { impls, data: IndexData::Owned(data) })
     }
@@ -279,7 +427,7 @@ impl<'n> Index<'n> {
     pub fn from_source_in<S: super::source::NamesSource<'n>>(names: S, lang_crates: &[usize], alloc: Alloc<'n>) -> Result<Index<'n>, LangTwice> {
         with alloc = alloc {
             let langs = collect_source_langs(names, lang_crates)?;
-            let data = IndexData::Owned(keys_of(&langs, copy_scope(lang_crates)));
+            let data = IndexData::Owned(keys_of(&langs, copy_scope(lang_crates), names.solved()));
             Ok(Index { impls: Default::default(), data })
         }
     }
