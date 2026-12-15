@@ -24,7 +24,7 @@ mod outline;
 pub(crate) mod place;
 mod types;
 
-pub use crate::air_layout::build_air_stage_b;
+pub use crate::body_layout::build_air_stage_b;
 
 /// How a lowered AIR callee row resolves at Stage B.
 ///
@@ -1061,7 +1061,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             }
             StmtKind::Assign { value, .. } => {
                 if let Value::Aggregate { kind: AggregateKind::Array, ty, .. } = value {
-                    crate::air_layout::mark_array_ty(&mut self.array_tys, ty);
+                    crate::body_layout::mark_array_ty(&mut self.array_tys, ty);
                 }
             }
             StmtKind::Nop
@@ -1355,7 +1355,7 @@ using alloc: Alloc<'a> {
     fn concrete_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
         let adts = self.adts;
         let subst = &mut *self.subst;
-        crate::air_layout::cached_drop_answer(&mut self.drop_answers, ty, || {
+        crate::body_layout::cached_drop_answer(&mut self.drop_answers, ty, || {
             crate::drop_facts::needs_drop(
                 ty,
                 subst.ground,

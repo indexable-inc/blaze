@@ -244,7 +244,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
-) -> Result<crate::air_lower::DirectAirLowering<A>, BuildError> {
+) -> Result<crate::body_lower::DirectAirLowering<A>, BuildError> {
     let malformed = |what| BuildError::Malformed { what };
     if !subst.args.is_empty() {
         return Err(malformed("an outlined helper with generic arguments"));
@@ -340,14 +340,14 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         ..*body
     };
     let entry = crate::mono_outline_instance(target, subst.ground)?;
-    let mut air = crate::air_lower::lower_checked_direct(
+    let mut air = crate::body_lower::lower_checked_direct(
         &outline,
         checked,
         &outline_sig,
         subst,
         adts,
         alloc,
-        crate::air_lower::LowerEntry::Owned { source_entry: false },
+        crate::body_lower::LowerEntry::Owned { source_entry: false },
         crate::ContractAssumeMode::VerifiedOnly,
         false,
     )?;
@@ -421,7 +421,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             && is_concrete(tys, lty, owner, alloc)
         {
             pat_simple_bind[i] = 1;
-            if crate::air_lower::place::is_copy_pty(tys, lty, None, alloc).unwrap_or(false) {
+            if crate::body_lower::place::is_copy_pty(tys, lty, None, alloc).unwrap_or(false) {
                 pat_copy[i] = 1;
             }
         }
@@ -757,7 +757,7 @@ pub(crate) fn visit_extended_temps(
             Expr::Block { stmts, tail: Some(inner), .. } => {
                 // A `super let` inside an extending block extends its lifetime to the enclosing
                 // `let` scope (RFC 3707, e.g. `core::pin::pin!`). Visit the block itself when it
-                // holds a `super let` so both `air_lower` and `mono_outline` preserve its scope.
+                // holds a `super let` so both `body_lower` and `mono_outline` preserve its scope.
                 let has_super_let = body
                     .stmt_lists
                     .get(stmts.range())?

@@ -43,8 +43,8 @@ use blaze_typeck::{
 };
 
 use crate::abi::{self, Pass};
-use crate::air_lower::{ReadyCoroutine, lower_ready_coroutine};
-use crate::air_layout::{CoroutineSlotMap, DirectStage, build_from_stage_b};
+use crate::body_lower::{ReadyCoroutine, lower_ready_coroutine};
+use crate::body_layout::{CoroutineSlotMap, DirectStage, build_from_stage_b};
 use crate::coroutine_state::{StatePlan, StatePlant, UNNAMED_ACROSS};
 use crate::guarded::guard;
 use crate::layout::{LayoutCx, LayoutError, Layouts};
@@ -296,7 +296,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
             core::mem::drop(direct);
             let (air, _) = blaze_own::LinearGuard::dismiss(air);
             let owned = guard(air.into_owned(scratch)?, scratch);
-            crate::air_layout::build_owned_coroutine(
+            crate::body_layout::build_owned_coroutine(
                 &owned.0, subst, adts, coroutine, slot_map, &mut slot_locals, alloc,
             )
         }

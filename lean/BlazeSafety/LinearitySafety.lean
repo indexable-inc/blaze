@@ -18,7 +18,7 @@ torn down via `DropWith<C>` **exact-once** along every terminating execution pat
 ## Rust Source Correspondence
 - `crates/blaze-borrow/src/lower/linear.rs` (`check_linear`, `LinearKind`,
   `LinearFacts::resolve_drop_with`)
-- `crates/blaze-build/src/air_drop.rs` (move analysis for drop state)
+- `crates/blaze-build/src/drop_lower.rs` (move analysis for drop state)
 - `crates/blaze-build/src/lower_lir.rs` (`DropState`, `drop_place`)
 
 Core Lean 4 only (no Mathlib, zero `sorry`, zero custom axioms).

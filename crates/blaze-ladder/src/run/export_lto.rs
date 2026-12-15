@@ -17,7 +17,7 @@ use blaze_hash::{FixedState, Map};
 use blaze_hex::Hex;
 use blaze_lir::{
     Block, BlockKind, Field, Flags, Layout, Op, Ty, VerifyError,
-    func::{Conv, FnAttrs, Inline, ParamKind, RefId, RefKind, SigId, SigRec},
+    func::{Conv, FnAttrs, Inline, ParamKind, RefId, SigId, SigRec},
     inline::InlinePolicy,
     op::{Word, walk},
     pgo::{PgoRecordError, PgoSiteTable},
@@ -1547,15 +1547,13 @@ fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
 fn detect_libm_call<A: core::alloc::Allocator>(built: &BuiltLir<A>, inst: usize, machine: Machine) -> Option<LoweredLibmCall> {
     let view = built.func.view();
     let op = Op::from_byte(*view.ops.get(inst)?)?;
-    let is_invoke = match op {
-        Op::Call => false,
-        Op::Invoke => true,
-        _ => return None,
-    };
+    if !matches!(op, Op::Call | Op::Invoke) {
+        return None;
+    }
     let extra_start = usize::try_from(*view.data.get(inst)?).ok()?;
     let ref_word = *view.extra.get(extra_start)?;
     let sig_word = *view.extra.get(extra_start.checked_add(1)?)?;
-    let (invoke_normal, args_len_pos) = if is_invoke {
+    let (invoke_normal, args_len_pos) = if op == Op::Invoke {
         let normal_blk = *view.extra.get(extra_start.checked_add(2)?)?;
         let normal_idx = usize::try_from(normal_blk).ok()?;
         if normal_blk == 0 || normal_idx >= view.blocks() || normal_idx >= view.block_kinds.len() {
@@ -1570,11 +1568,7 @@ fn detect_libm_call<A: core::alloc::Allocator>(built: &BuiltLir<A>, inst: usize,
         (None, extra_start.checked_add(2)?)
     };
 
-    let ref_rec = view.refs.get(RefId(ref_word).index())?;
-    if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
-        return None;
-    }
-    let place_idx = usize::try_from(ref_rec.place).ok()?;
+    let place_idx = super::session::func_place(&view, RefId(ref_word))?;
     let BuiltCallee::C { start, len } = *built.funcs.get(place_idx)? else {
         return None;
     };
@@ -1726,30 +1720,31 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
     }
 
     // Fast path: scan before allocating any rewrite buffers.
-    let mut first_match: Option<(usize, LoweredLibmCall)> = None;
-    for i in 0..n {
-        if let Some(hit) = detect_libm_call(built, i, machine) {
-            first_match = Some((i, hit));
-            break;
-        }
-    }
-    let Some((first_idx, first_hit)) = first_match else {
+    let Some((first_idx, first_hit)) = (0..n)
+        .find_map(|i| detect_libm_call(built, i, machine).map(|hit| (i, hit)))
+    else {
         return false;
     };
+    rewrite_libm_calls(built, machine, first_idx, first_hit).is_some()
+}
 
+/// Stage all columns before committing. A failed remap leaves the original body intact.
+fn rewrite_libm_calls<A: core::alloc::Allocator>(
+    built: &mut BuiltLir<A>,
+    machine: Machine,
+    first_idx: usize,
+    first_hit: LoweredLibmCall,
+) -> Option<()> using alloc: Alloc<'_> {
+    let n = built.func.ops.len();
     let mut rewrites = guard(CapVec::from_elem(None, n), alloc);
-    if let Some(slot) = rewrites.0.get_mut(first_idx) {
-        *slot = Some(first_hit);
-    }
+    *rewrites.0.get_mut(first_idx)? = Some(first_hit);
     let mut extra_insts = usize::from(first_hit.invoke_normal.is_some());
     for i in (first_idx + 1)..n {
         if let Some(hit) = detect_libm_call(built, i, machine) {
             if hit.invoke_normal.is_some() {
                 extra_insts = extra_insts.saturating_add(1);
             }
-            if let Some(slot) = rewrites.0.get_mut(i) {
-                *slot = Some(hit);
-            }
+            *rewrites.0.get_mut(i)? = Some(hit);
         }
     }
 
@@ -1757,21 +1752,13 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
     let mut next_inst = 0u32;
     for i in 0..n {
         val_map.0.push(next_inst);
-        let Some(step1) = next_inst.checked_add(1) else {
-            return false;
-        };
-        next_inst = step1;
+        next_inst = next_inst.checked_add(1)?;
         if matches!(rewrites.0.get(i), Some(Some(r)) if r.invoke_normal.is_some()) {
-            let Some(step2) = next_inst.checked_add(1) else {
-                return false;
-            };
-            next_inst = step2;
+            next_inst = next_inst.checked_add(1)?;
         }
     }
 
-    let Some(jump_byte) = op_byte(Op::Jump) else {
-        return false;
-    };
+    let jump_byte = op_byte(Op::Jump)?;
     let new_cap = n.saturating_add(extra_insts);
     let mut new_ops = guard(CapVec::with_capacity(new_cap), alloc);
     let mut new_flags = guard(CapVec::with_capacity(new_cap), alloc);
@@ -1784,30 +1771,17 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
     {
         let view = built.func.view();
         for i in 0..n {
-            let Some(&old_loc) = view.locs.get(i) else {
-                return false;
-            };
+            let old_loc = *view.locs.get(i)?;
             if let Some(Some(hit)) = rewrites.0.get(i).copied() {
-                let Some(byte) = op_byte(hit.op) else {
-                    return false;
-                };
+                let byte = op_byte(hit.op)?;
                 let data_word = if hit.arity == 1 {
                     let [a0_old, ..] = hit.args;
-                    let Some(a0) = remap_val(val_map.0.as_slice(), a0_old) else {
-                        return false;
-                    };
-                    a0
+                    remap_val(val_map.0.as_slice(), a0_old)?
                 } else {
-                    let Ok(pos) = u32::try_from(new_extra.0.len()) else {
-                        return false;
-                    };
+                    let pos = u32::try_from(new_extra.0.len()).ok()?;
                     for k in 0..usize::from(hit.arity) {
-                        let Some(&arg) = hit.args.get(k) else {
-                            return false;
-                        };
-                        let Some(mapped) = remap_val(val_map.0.as_slice(), arg) else {
-                            return false;
-                        };
+                        let arg = *hit.args.get(k)?;
+                        let mapped = remap_val(val_map.0.as_slice(), arg)?;
                         new_extra.0.push(mapped);
                     }
                     pos
@@ -1820,9 +1794,7 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                 new_locs.0.push(old_loc);
 
                 if let Some(normal_blk) = hit.invoke_normal {
-                    let Ok(jump_pos) = u32::try_from(new_extra.0.len()) else {
-                        return false;
-                    };
+                    let jump_pos = u32::try_from(new_extra.0.len()).ok()?;
                     new_ops.0.push(jump_byte);
                     new_flags.0.push(Flags::NONE.0);
                     new_tys.0.push(Ty::NONE.0);
@@ -1835,42 +1807,21 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                 continue;
             }
 
-            let Some(&old_op_byte) = view.ops.get(i) else {
-                return false;
-            };
-            let Some(old_op) = Op::from_byte(old_op_byte) else {
-                return false;
-            };
-            let Some(&old_flag) = view.flags.get(i) else {
-                return false;
-            };
-            let Some(&old_ty_raw) = view.tys.get(i) else {
-                return false;
-            };
-            let Some(&old_data) = view.data.get(i) else {
-                return false;
-            };
-            let Some(&old_attr) = view.attrs.get(i) else {
-                return false;
-            };
+            let old_op_byte = *view.ops.get(i)?;
+            let old_op = Op::from_byte(old_op_byte)?;
+            let old_flag = *view.flags.get(i)?;
+            let old_ty_raw = *view.tys.get(i)?;
+            let old_data = *view.data.get(i)?;
+            let old_attr = *view.attrs.get(i)?;
 
             let new_data_word = match old_op.info().layout {
                 Layout::None => 0,
-                Layout::Data(Field::Value) => {
-                    let Some(mapped) = remap_val(val_map.0.as_slice(), old_data) else {
-                        return false;
-                    };
-                    mapped
-                }
+                Layout::Data(Field::Value) => remap_val(val_map.0.as_slice(), old_data)?,
                 Layout::Data(_) => old_data,
                 Layout::Extra(fields) => {
-                    let Ok(pos) = u32::try_from(new_extra.0.len()) else {
-                        return false;
-                    };
-                    let Ok(old_start) = usize::try_from(old_data) else {
-                        return false;
-                    };
-                    if copy_remapped_extra(
+                    let pos = u32::try_from(new_extra.0.len()).ok()?;
+                    let old_start = usize::try_from(old_data).ok()?;
+                    copy_remapped_extra(
                         view.extra,
                         old_start,
                         fields,
@@ -1878,11 +1829,7 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                         view.tys,
                         val_map.0.as_slice(),
                         &mut new_extra.0,
-                    )
-                    .is_none()
-                    {
-                        return false;
-                    }
+                    )?;
                     pos
                 }
             };
@@ -1898,9 +1845,7 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
 
     let mut new_block_starts = guard(CapVec::with_capacity(built.func.block_starts.len()), alloc);
     for &old_start in built.func.block_starts.iter() {
-        let Some(mapped) = remap_val(val_map.0.as_slice(), old_start) else {
-            return false;
-        };
+        let mapped = remap_val(val_map.0.as_slice(), old_start)?;
         new_block_starts.0.push(mapped);
     }
 
@@ -1920,7 +1865,7 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
     built.func.locs.extend_from_slice(new_locs.0.as_slice());
     built.func.block_starts.clear();
     built.func.block_starts.extend_from_slice(new_block_starts.0.as_slice());
-    true
+    Some(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2322,6 +2267,7 @@ mod tests {
     use blaze_lir::{
         Builder, Full,
         builder::{Param, Variadic},
+        func::RefKind,
     };
     use blaze_own::AVec;
     use blaze_tier::{CallClobbers, Os as TierOs};

@@ -183,7 +183,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Resolves a value-position inferred enum variant (unit `.Variant`, tuple callee `.Variant`
     /// in `.Variant(args...)`, or unit/tuple pattern `.Variant` / `.Variant(...)`), recording
-    /// `Def::Ctor` in `self.defs` so `blaze-build`'s `air_lower` and `match_exhaust` lower it
+    /// `Def::Ctor` in `self.defs` so `blaze-build`'s `body_lower` and `match_exhaust` lower it
     /// through the exact same path as `Enum::Variant`.
     pub(crate) fn inferred_variant_value(&mut self, at: At, path: PathIdx, expect: Expectation) -> Result<Ty, Stop> {
         let bp = self.body.path(path)?;

@@ -780,28 +780,50 @@ fn finish_sota_scan_epoch<D: Driver>(
     Ok(epoch)
 }
 
+fn root_worker_put(
+    key: CasKey,
+    class: blaze_ladder::code_records::CodeClass,
+    seen: &mut ByHash<[u8; 32], (), Alloc<'_>>,
+    result: Result<bool, LentError>,
+    program: &mut std::vec::Vec<CasKey, StoreAlloc>,
+    toolchain: &mut std::vec::Vec<CasKey, StoreAlloc>,
+) {
+    use blaze_ladder::code_records::CodeClass;
+    match result {
+        Ok(wrote) => match class {
+            CodeClass::Program => program.push(key),
+            CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => toolchain.push(key),
+            CodeClass::Toolchain => {}
+        },
+        Err(why) => {
+            // A duplicate can skip the write only after a successful put or a confirmed hit.
+            let removed = seen.remove(&key.0.0);
+            debug_assert!(removed.is_some());
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+        }
+    }
+}
+
+/// Only speculative reads and best-effort metadata writes may miss on error.
+#[track_caller]
+fn optional_warm<T, E>(result: Result<T, E>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            None
+        }
+    }
+}
+
 fn load_warm_launch_meta<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     img_key: crate::boot_image::ImageKey,
 ) -> Option<(WarmLaunchMeta, (CasKey, CasKey))> {
     let ptr = warm_meta_ptr_key(img_key);
     let tag = ReservedTag::Drive.tag();
-    let rec_key = match lent.pointed(tag, &ptr) {
-        Ok(Some(k)) => k,
-        Ok(None) => return None,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
-    let held = match lent.get(&rec_key) {
-        Ok(Some(h)) => h,
-        Ok(None) => return None,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
+    let rec_key = optional_warm(lent.pointed(tag, &ptr))??;
+    let held = optional_warm(lent.get(&rec_key))??;
     if CasKey(ContentId::of(WARM_META_REC_DOMAIN, held.bytes)) != rec_key {
         return None;
     }
@@ -818,14 +840,8 @@ pub(crate) fn save_warm_launch_meta<D: Driver>(
     let bytes = meta.encode();
     let rec = CasKey(blaze_ids::ContentId::of(WARM_META_REC_DOMAIN, &bytes));
     let tag = ReservedTag::Drive.tag();
-    if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, &bytes) {
-        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-        return None;
-    }
-    if let Err(why) = lent.point(tag, &ptr, &rec) {
-        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-        return None;
-    }
+    let _ = optional_warm(lent.put(&rec, Namespace::LOCAL, tag, &bytes))?;
+    let _ = optional_warm(lent.point(tag, &ptr, &rec))?;
     Some((ptr, rec))
 }
 
@@ -1049,28 +1065,9 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     external_blzpgo_digest: Option<[u8; 32]>,
     alloc: Alloc<'_>,
 ) -> Option<[u8; 32]> {
-    let geom = match crate::boot_image::Geometry::for_host() {
-        Ok(g) => g,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
-    let held_bytes = match start_list::held(lent, pgo_keys.start_list()) {
-        Ok(Some(b)) => b,
-        Ok(None) => return None,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
-    let view = match start_list::read(held_bytes, alloc) {
-        Ok(v) => v,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
+    let geom = optional_warm(crate::boot_image::Geometry::for_host())?;
+    let held_bytes = optional_warm(start_list::held(lent, pgo_keys.start_list()))??;
+    let view = optional_warm(start_list::read(held_bytes, alloc))?;
     let start_list::Held::Today(rows) = view.under(&today.certificate) else {
         return None;
     };
@@ -1088,31 +1085,11 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     ));
     let (meta, _) = load_warm_launch_meta(lent, img_key)?;
     // Ensure the actual `BZEX01` image record is still live in CAS.
-    let img_rec = match crate::boot_image::probe_cas(lent, img_key) {
-        Ok(Some(r)) => r,
-        Ok(None) => return None,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
+    let img_rec = optional_warm(crate::boot_image::probe_cas(lent, img_key))??;
     let machine = opt_machine(builder.isa);
-    let bpg1_rec = pgo_key.and_then(|k| match crate::pgo_store::load_pgo(lent, k) {
-        Ok(Some((r, _))) => Some(r),
-        Ok(None) => None,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            None
-        }
-    });
+    let bpg1_rec = pgo_key.and_then(|k| optional_warm(crate::pgo_store::load_pgo(lent, k))?.map(|(r, _)| r));
     // Only decline the speculative probe here. run_own reports epoch failures before launch.
-    let sota_epoch = match load_sota_scan_epoch(lent, pgo_shape) {
-        Ok(epoch) => epoch,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return None;
-        }
-    };
+    let sota_epoch = optional_warm(load_sota_scan_epoch(lent, pgo_shape))?;
     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
         target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
         pgo_digest: warm_pgo_digest(bpg1_rec, home_blzpgo_digest, external_blzpgo_digest),
@@ -1304,16 +1281,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut needs = Needs::new(alloc);
         let mut ahead = wire_out(alloc);
         let mut placed = with alloc = alloc { Scratch::new() };
-        let boot_geom = match crate::boot_image::Geometry::for_host() {
-            Ok(geom) => Some(geom),
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                None
-            }
-        };
+        let boot_geom = optional_warm(crate::boot_image::Geometry::for_host());
         let mut boot_image_record: Option<CasKey> = None;
         let mut boot_image_reused = false;
         let mut boot_image_keys: Vec<(blaze_ids::ContentId, CasKey), _> = Vec::new_in(alloc);
+        let save_image = |key, bytes: &[u8]| -> Result<crate::boot_image::ImageKeys, crate::boot_image::BootImageError> {
+            let keys = crate::boot_image::save_cas(lent, key, bytes)?;
+            crate::boot_image::materialize_record(cx, &extent_dir, keys.record, bytes)?;
+            Ok(keys)
+        };
         let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
             t.drop_with(&brand_alloc);
         });
@@ -1334,16 +1310,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         )?;
         // Load persisted home `.blzpgo` and optional `--pgo-profile <path.blzpgo>` via
         // `blaze_lir::portable_pgo::{decode_blzpgo, project_weights}` and merge into `tier_table`.
-        let existing_home_blzpgo = match overrides.pgo_shape {
-            Some(shape) => match crate::pgo_store::load_home_blzpgo(cx, fs, home_root, shape, frame) {
-                Ok(found) => found,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                    None
-                }
-            },
-            None => None,
-        };
+        let existing_home_blzpgo = overrides.pgo_shape.and_then(|shape| {
+            optional_warm(crate::pgo_store::load_home_blzpgo(cx, fs, home_root, shape, frame)).flatten()
+        });
         let mut home_blzpgo_digest: Option<[u8; 32]> = None;
         if let Some(ref raw_home) = existing_home_blzpgo {
             if let Ok(verified) = blaze_lir::portable_pgo::decode_blzpgo(raw_home.as_slice()) {
@@ -1388,6 +1357,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut startup_ready_cached: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
         let native_library = native.map(|send| send.library.0);
         let mut today_warm_key: Option<crate::boot_image::ImageKey> = None;
+        let warm_identity = |geom| WarmImageIdentity {
+            target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
+            pgo_digest: active_pgo_digest,
+            sota_tier_epoch: sota_epoch.0,
+        };
         let head = match list {
             Some(start_list::Held::Today(rows)) => {
                 listed = run_parent::ListHeld::Today;
@@ -1404,16 +1378,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         builder.isa,
                         native_library,
                     ));
-                    let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
-                        target_abi_digest: warm_target_abi_digest(
-                            builder.isa,
-                            machine.features,
-                            geom,
-                            native_library,
-                        ),
-                        pgo_digest: active_pgo_digest,
-                        sota_tier_epoch: sota_epoch.0,
-                    };
+                    let current_identity = warm_identity(geom);
+                    let save_meta = |record: CasKey| save_warm_launch_meta(lent, img_key, WarmLaunchMeta {
+                        manifest: img_key.0.0,
+                        image: record.0.0,
+                        identity: current_identity,
+                        closed_crates_digest,
+                    });
                     with alloc = alloc {
                         placed.extend_from_iter(rows.groups());
                     }
@@ -1478,7 +1449,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             let (img_front, img_store) = lazy.image_sources();
                             let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
                             let mut img_buf = Vec::new_in(alloc);
-                            match crate::boot_image::build_from_today_groups_with_opt(
+                            if crate::boot_image::build_from_today_groups_with_opt(
                                 today_head,
                                 placed.as_slice(),
                                 img_front,
@@ -1489,62 +1460,28 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 false,
                                 alloc,
                                 &mut img_buf,
-                            ) {
-                                Ok(true) => match crate::boot_image::ImageView::read(img_buf.as_slice()) {
-                                    Ok(view)
-                                        if view.header.entry_symbol == today_head.line.symbol.0
-                                            && view.header.geometry == geom =>
-                                    {
-                                        let saved: Result<crate::boot_image::ImageKeys, crate::boot_image::BootImageError> = (|| {
-                                            let keys = crate::boot_image::save_cas(lent, img_key, img_buf.as_slice())?;
-                                            crate::boot_image::materialize_record(cx, &extent_dir, keys.record, img_buf.as_slice())?;
-                                            Ok(keys)
-                                        })();
-                                        match saved {
-                                            Ok(keys) => {
-                                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
-                                                needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
-                                                lazy.note_boot_image_loaded(placed.as_slice());
-                                                boot_image_keys.extend_from_slice(&img_key.rooted(keys.all()));
-                                                if let Some((mp, mr)) = save_warm_launch_meta(
-                                                    lent,
-                                                    img_key,
-                                                    WarmLaunchMeta {
-                                                        manifest: img_key.0.0,
-                                                        image: keys.record.0.0,
-                                                        identity: current_identity,
-                                                        closed_crates_digest,
-                                                    },
-                                                ) {
-                                                    boot_image_keys.extend_from_slice(&img_key.rooted([mp, mr]));
-                                                }
-                                                today_warm_key = Some(img_key);
-                                                boot_image_record = Some(keys.record);
-                                                hit = true;
-                                            }
-                                            Err(why) => return Err(OwnError::BootImage(why)),
-                                        }
-                                    }
-                                    Ok(_) => return Err(OwnError::WarmPlan("rebuilt image disagrees with today's entry or geometry")),
-                                    Err(why) => return Err(OwnError::BootImage(why)),
-                                },
-                                Ok(false) => {}
-                                Err(why) => return Err(OwnError::BootImage(why)),
+                            ).map_err(OwnError::BootImage)? {
+                                let view = rebuilt_image(
+                                    img_buf.as_slice(), today_head.line.symbol.0, geom,
+                                    "rebuilt image disagrees with today's entry or geometry",
+                                )?;
+                                let keys = save_image(img_key, img_buf.as_slice()).map_err(OwnError::BootImage)?;
+                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
+                                needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
+                                lazy.note_boot_image_loaded(placed.as_slice());
+                                boot_image_keys.extend_from_slice(&img_key.rooted(keys.all()));
+                                if let Some((mp, mr)) = save_meta(keys.record) {
+                                    boot_image_keys.extend_from_slice(&img_key.rooted([mp, mr]));
+                                }
+                                today_warm_key = Some(img_key);
+                                boot_image_record = Some(keys.record);
+                                hit = true;
                             }
                         } else if scan_complete && !opt_changed && let Some((keys, _)) = existing.as_ref() {
                             // Scanned SOTA CAS and confirmed existing image matches this epoch:
                             // persist `WarmLaunchMeta` so future unchanged reruns take `DirectMmap`
                             // with zero SOTA CAS rescan even when `opt_slot_count == 0`.
-                            if let Some(refreshed) = save_warm_launch_meta(
-                                lent,
-                                img_key,
-                                WarmLaunchMeta {
-                                    manifest: img_key.0.0,
-                                    image: keys.record.0.0,
-                                    identity: current_identity,
-                                    closed_crates_digest,
-                                },
-                            ) {
+                            if let Some(refreshed) = save_meta(keys.record) {
                                 meta_keys = Some(refreshed);
                             }
                         }
@@ -1628,13 +1565,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         }
                     }
                     if hit_head.is_none() {
-                        let index = match slot_index(lent, previous.map_or(today.name, |hint| hint.name)) {
-                            Ok(index) => index,
-                            Err(why) => {
-                                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                                None
-                            }
-                        };
+                        let index = optional_warm(slot_index(lent, previous.map_or(today.name, |hint| hint.name))).flatten();
                         let mut frontier = Vec::new_in(alloc);
                         frontier.push(WireSymbol(fresh_head.line.symbol.0));
                         if let Some(index) = index {
@@ -1716,11 +1647,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                             // Only the verified overlay can supply code. Project the index
                             // onto that frontier to schedule changed and hot overrides.
-                            let identity = WarmImageIdentity {
-                                target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
-                                pgo_digest: active_pgo_digest,
-                                sota_tier_epoch: sota_epoch.0,
-                            };
+                            let identity = warm_identity(geom);
                             let mut probes = Vec::new_in(alloc);
                             let mut previous = Vec::new_in(alloc);
                             for symbol in frontier.iter() {
@@ -1761,7 +1688,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             for (og, _) in unchanged_ws.iter() {
                                 combined_groups.push(og.as_group());
                             }
-                            match crate::boot_image::build_from_groups_with_opt(
+                            if crate::boot_image::build_from_groups_with_opt(
                                 fresh_head,
                                 combined_groups.iter().copied(),
                                 img_front,
@@ -1772,38 +1699,22 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 true,
                                 alloc,
                                 &mut img_buf,
-                            ) {
-                                Ok(true) => match crate::boot_image::ImageView::read(img_buf.as_slice()) {
-                                    Ok(view)
-                                        if view.header.entry_symbol == fresh_head.line.symbol.0
-                                            && view.header.geometry == geom =>
-                                    {
-                                        let saved: Result<crate::boot_image::ImageKeys, crate::boot_image::BootImageError> = (|| {
-                                            let keys = crate::boot_image::save_cas(lent, overlay_key, img_buf.as_slice())?;
-                                            crate::boot_image::materialize_record(cx, &extent_dir, keys.record, img_buf.as_slice())?;
-                                            Ok(keys)
-                                        })();
-                                        match saved {
-                                            Ok(keys) => {
-                                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
-                                                needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
-                                                with alloc = alloc {
-                                                    placed.extend_from_slice(closed_groups.as_slice());
-                                                }
-                                                lazy.note_boot_image_loaded(placed.as_slice());
-                                                lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
-                                                boot_image_keys.extend_from_slice(&overlay_key.rooted(keys.all()));
-                                                boot_image_record = Some(keys.record);
-                                                hit_head = Some(fresh_head);
-                                            }
-                                            Err(why) => return Err(OwnError::BootImage(why)),
-                                        }
-                                    }
-                                    Ok(_) => return Err(OwnError::WarmPlan("overlay disagrees with today's entry or geometry")),
-                                    Err(why) => return Err(OwnError::BootImage(why)),
-                                },
-                                Ok(false) => {}
-                                Err(why) => return Err(OwnError::BootImage(why)),
+                            ).map_err(OwnError::BootImage)? {
+                                let view = rebuilt_image(
+                                    img_buf.as_slice(), fresh_head.line.symbol.0, geom,
+                                    "overlay disagrees with today's entry or geometry",
+                                )?;
+                                let keys = save_image(overlay_key, img_buf.as_slice()).map_err(OwnError::BootImage)?;
+                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
+                                needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
+                                with alloc = alloc {
+                                    placed.extend_from_slice(closed_groups.as_slice());
+                                }
+                                lazy.note_boot_image_loaded(placed.as_slice());
+                                lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
+                                boot_image_keys.extend_from_slice(&overlay_key.rooted(keys.all()));
+                                boot_image_record = Some(keys.record);
+                                hit_head = Some(fresh_head);
                             }
                         }
                     }
@@ -2072,41 +1983,39 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     hosted_grants_wire,
                 }
             };
+            let run = TieredRun {
+                cx: &cx,
+                err_stream: launch.err,
+                clock: launch.clock,
+                needs: &mut needs,
+                lazy: &mut lazy,
+                ahead: &ahead,
+                lent,
+                builder: &builder,
+                machine,
+                tier_arena: &tier_arena,
+                procs,
+                host_cores: host.cores().get(),
+                heap,
+                startup_spec_jobs: &mut startup_spec_jobs,
+                tier_table: &mut tier_table,
+                brand_alloc: &brand_alloc,
+                opt_cas_keys: &mut opt_cas_keys,
+                blzlir_cas_keys: &mut blzlir_cas_keys,
+                pending_typed_batches: &mut pending_typed_batches,
+                pending_dep_air: &mut pending_dep_air,
+                hit_program_air: &mut hit_program_air,
+                live_reload: live_session.as_mut(),
+                alloc,
+            };
             let ran = run_program_tiered(
-                &cx,
-                env,
-                launch.out,
-                launch.err,
-                launch.clock,
-                &spawner,
-                &started,
-                route,
+                run, env, launch.out, &spawner, &started, route,
                 #[cfg(any(
                     all(target_os = "macos", target_arch = "aarch64"),
                     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
                     all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
                 ))]
                 &inproc,
-                &mut needs,
-                &mut lazy,
-                &ahead,
-                lent,
-                &builder,
-                machine,
-                &tier_arena,
-                procs,
-                host.cores().get(),
-                heap,
-                &mut startup_spec_jobs,
-                &mut tier_table,
-                &brand_alloc,
-                &mut opt_cas_keys,
-                &mut blzlir_cas_keys,
-                &mut pending_typed_batches,
-                &mut pending_dep_air,
-                &mut hit_program_air,
-                live_session.as_mut(),
-                alloc,
             );
             if let Err(why) = lazy.withdraw_all_in_flight() {
                 bstd::error::ignored(why, Ignore::WithdrawInFlight);
@@ -2316,8 +2225,6 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             },
         );
         let (img_front, img_store) = lazy.image_sources();
-        let has_opt = !opt_overrides.is_empty();
-        let opt_arg = has_opt.then_some(&opt_overrides);
         let mut all_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
         tier_table.for_each_no_tierup(|sym| {
             if !opt_overrides.contains_key(&sym) {
@@ -2328,6 +2235,53 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let has_new_no_tierup = tier_table.has_newly_no_tierup();
         let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
         let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
+        enum ImageGroups<'g, 'b> {
+            Full,
+            Closed {
+                groups: &'g [start_list::TodayGroup<'b>],
+                signature: &'g mut [([u8; 32], [u8; 32])],
+            },
+        }
+        let mut persist_image = |key: crate::boot_image::ImageKey,
+                                 mut source: ImageGroups<'_, '_>,
+                                 image_opts: &ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>>| -> Result<(), OwnError> {
+            let closed = matches!(&source, ImageGroups::Closed { .. });
+            let extent = crate::boot_image::find_and_materialize(cx, &extent_dir, lent, key)
+                .map_err(OwnError::BootImage)?;
+            let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, closed)?;
+            let current = if !has_new_no_tierup
+                && let Some((keys, view)) = existing.as_ref()
+                && (match &mut source {
+                    ImageGroups::Full => view.header.opt_slot_count == new_opt_count
+                        && view.header.opt_digest == new_opt_digest,
+                    ImageGroups::Closed { signature, .. } => u32::try_from(signature.len()) == Ok(view.header.opt_slot_count)
+                        && view.header.opt_digest == opt_digest_of(signature),
+                })
+            {
+                Some(*keys)
+            } else {
+                let opt = (!image_opts.is_empty()).then_some(image_opts);
+                let mut buf = Vec::new_in(alloc);
+                let built = match source {
+                    ImageGroups::Full => crate::boot_image::build_from_groups_with_opt(
+                        head, needs.first().groups(), img_front, img_store, opt, no_tierup_arg, geom, closed, alloc, &mut buf,
+                    ),
+                    ImageGroups::Closed { groups, .. } => crate::boot_image::build_from_today_groups_with_opt(
+                        head, groups, img_front, img_store, opt, no_tierup_arg, geom, closed, alloc, &mut buf,
+                    ),
+                }.map_err(OwnError::BootImage)?;
+                if built { Some(save_image(key, buf.as_slice()).map_err(OwnError::BootImage)?) } else { None }
+            };
+            // Keep a prior image rooted even on a declined build. Only a current full image certifies the epoch.
+            if let Some(keys) = current.or_else(|| existing.map(|(keys, _)| keys)) {
+                boot_image_keys.extend_from_slice(&key.rooted(keys.all()));
+            }
+            if !closed && let Some(keys) = current {
+                checkpoint_image = Some((key, keys.record));
+            }
+            Ok(())
+        };
+
         // 1. Full `Held::Today` warm-boot image (preferring opt records over -O0 when available).
         let full_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
             &today.certificate,
@@ -2338,47 +2292,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             native_library,
         ));
         today_warm_key = Some(full_key);
-        match crate::boot_image::find_and_materialize(cx, &extent_dir, lent, full_key) {
-            Ok(extent) => {
-                let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, false)?;
-                let built: Result<Option<crate::boot_image::ImageKeys>, crate::boot_image::BootImageError> = (|| {
-                    if !has_new_no_tierup
-                        && let Some((keys, view)) = existing.as_ref()
-                        && view.header.opt_slot_count == new_opt_count
-                        && view.header.opt_digest == new_opt_digest
-                    {
-                        return Ok(Some(*keys));
-                    }
-                    let mut img_buf = Vec::new_in(alloc);
-                    if !crate::boot_image::build_from_groups_with_opt(
-                        head,
-                        needs.first().groups(),
-                        img_front,
-                        img_store,
-                        opt_arg,
-                        no_tierup_arg,
-                        geom,
-                        false,
-                        alloc,
-                        &mut img_buf,
-                    )? {
-                        return Ok(None);
-                    }
-                    let keys = crate::boot_image::save_cas(lent, full_key, img_buf.as_slice())?;
-                    crate::boot_image::materialize_record(cx, &extent_dir, keys.record, img_buf.as_slice())?;
-                    Ok(Some(keys))
-                })();
-                let current = built.map_err(OwnError::BootImage)?;
-                if let Some(keys) = current {
-                    boot_image_keys.extend_from_slice(&full_key.rooted(keys.all()));
-                    checkpoint_image = Some((full_key, keys.record));
-                } else if let Some((keys, _)) = existing {
-                    // Keep the prior image rooted without certifying it for the new epoch.
-                    boot_image_keys.extend_from_slice(&full_key.rooted(keys.all()));
-                }
-            }
-            Err(why) => return Err(OwnError::BootImage(why)),
-        }
+        persist_image(full_key, ImageGroups::Full, &opt_overrides)?;
         // 2. `Closed` prefix warm-boot image so the next 1-line workspace edit (`Held::Other`)
         //    maps all closed toolchain/dependency functions in ~15 ms and only overlays changed fns.
         if let Some(ref verified_ref) = verified {
@@ -2422,44 +2336,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             }
                         }
                     }
-                    let closed_opt_arg = (!closed_overrides.is_empty()).then_some(&closed_overrides);
-                    match crate::boot_image::find_and_materialize(cx, &extent_dir, lent, closed_key) {
-                        Ok(extent) => {
-                            let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, true)?;
-                            let built: Result<Option<crate::boot_image::ImageKeys>, crate::boot_image::BootImageError> = (|| {
-                                if !has_new_no_tierup
-                                    && let Some((keys, view)) = existing.as_ref()
-                                    && u32::try_from(closed_sig.len()) == Ok(view.header.opt_slot_count)
-                                    && view.header.opt_digest == opt_digest_of(&mut closed_sig)
-                                {
-                                    return Ok(Some(*keys));
-                                }
-                                let mut img_buf = Vec::new_in(alloc);
-                                if !crate::boot_image::build_from_today_groups_with_opt(
-                                    head,
-                                    closed_groups.as_slice(),
-                                    img_front,
-                                    img_store,
-                                    closed_opt_arg,
-                                    no_tierup_arg,
-                                    geom,
-                                    true,
-                                    alloc,
-                                    &mut img_buf,
-                                )? {
-                                    return Ok(None);
-                                }
-                                let keys = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())?;
-                                crate::boot_image::materialize_record(cx, &extent_dir, keys.record, img_buf.as_slice())?;
-                                Ok(Some(keys))
-                            })();
-                            let current = built.map_err(OwnError::BootImage)?;
-                            if let Some(keys) = current.or_else(|| existing.map(|(keys, _)| keys)) {
-                                boot_image_keys.extend_from_slice(&closed_key.rooted(keys.all()));
-                            }
-                        }
-                        Err(why) => return Err(OwnError::BootImage(why)),
-                    }
+                    persist_image(
+                        closed_key,
+                        ImageGroups::Closed { groups: closed_groups.as_slice(), signature: &mut closed_sig },
+                        &closed_overrides,
+                    )?;
                 }
             }
         }
@@ -2559,27 +2440,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 toolchain_made.push(key);
             }
             for put in batch.puts {
-                let cas_key = CasKey(put.key.0);
-                if seen_puts.insert(put.key.0.0, ()).is_some() {
-                    match put.class {
-                        blaze_ladder::code_records::CodeClass::Program => walked.push(cas_key),
-                        blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
-                            toolchain_made.push(cas_key);
-                        }
-                        blaze_ladder::code_records::CodeClass::Toolchain => {}
-                    }
-                    continue;
-                }
-                match crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice()) {
-                    Ok(wrote) => match put.class {
-                        blaze_ladder::code_records::CodeClass::Program => walked.push(cas_key),
-                        blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
-                            toolchain_made.push(cas_key);
-                        }
-                        blaze_ladder::code_records::CodeClass::Toolchain => {}
-                    },
-                    Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
-                }
+                let wrote = if seen_puts.insert(put.key.0.0, ()).is_some() {
+                    Ok(false)
+                } else {
+                    crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
+                };
+                root_worker_put(CasKey(put.key.0), put.class, &mut seen_puts, wrote, &mut walked, &mut toolchain_made);
             }
         }
     }
@@ -2597,16 +2463,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
                 Err(why) => Err(why),
             };
-            match wrote {
-                Ok(wrote) => match put.class {
-                    blaze_ladder::code_records::CodeClass::Program => walked.push(put.key),
-                    blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
-                        toolchain_made.push(put.key);
-                    }
-                    blaze_ladder::code_records::CodeClass::Toolchain => {}
-                },
-                Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
-            }
+            root_worker_put(put.key, put.class, &mut seen_air, wrote, &mut walked, &mut toolchain_made);
         }
     }
     if crate::store::TRUSTED_BUILDER {
@@ -3505,6 +3362,10 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         self.pgo_count > 0
     }
 
+    fn weights(&self) -> Option<&dyn PgoWeights> {
+        self.has_pgo_weights().then_some(self as &dyn PgoWeights)
+    }
+
     #[inline]
     fn pgo_weight(&self, sym: &[u8; 32]) -> u64 {
         self.row_of(sym).map_or(0, |r| self.cols.pgo_weights()[r])
@@ -3738,6 +3599,20 @@ impl PgoWeights for SymbolTierTable<'_, '_> {
     }
 }
 
+/// Validate the rebuilt bytes before publishing them or installing any slots.
+fn rebuilt_image<'b>(
+    bytes: &'b [u8],
+    entry_symbol: [u8; 32],
+    geometry: crate::boot_image::Geometry,
+    mismatch: &'static str,
+) -> Result<crate::boot_image::ImageView<'b>, OwnError> {
+    let view = crate::boot_image::ImageView::read(bytes).map_err(OwnError::BootImage)?;
+    if view.header.entry_symbol != entry_symbol || view.header.geometry != geometry {
+        return Err(OwnError::WarmPlan(mismatch));
+    }
+    Ok(view)
+}
+
 /// Borrow the standalone extent for structural checks. The child verifies the record digest.
 fn mapped_image(
     extent: Option<&(crate::boot_image::ImageKeys, blaze_core::Mapping)>,
@@ -3822,6 +3697,15 @@ struct CompileDone {
     worker: JitWorkerId,
     symbol: [u8; 32],
     result: Result<CompileResult, run_parent::CodeRefusal>,
+}
+
+pub(crate) fn compile_refusal(error: CompileError) -> run_parent::CodeRefusal {
+    match error {
+        CompileError::Refused(refusal) => refusal,
+        CompileError::Fatal(walk) | CompileError::Panicked(walk) => run_parent::CodeRefusal {
+            at: None, cause: None, walk, instance: None, site: None, whole: true,
+        },
+    }
 }
 
 enum TierUpDispatch<'t> {
@@ -4134,7 +4018,6 @@ where
         if let Some(dep_ir) = outcome.dep_body_ir {
             self.pending_dep_air.push(dep_ir);
         }
-        let shared = self.heap.shared();
         let result = match outcome.result {
             Ok(CompileSuccess::Made(entry)) => Ok(CompileResult::Made(CompileMade {
                 entry,
@@ -4144,15 +4027,7 @@ where
                 sizes: outcome.sizes,
             })),
             Ok(CompileSuccess::VerifiedHit { key, under }) => Ok(CompileResult::VerifiedHit { key, under }),
-            Err(CompileError::Refused(refusal)) => Err(refusal),
-            Err(CompileError::Fatal(msg)) | Err(CompileError::Panicked(msg)) => Err(run_parent::CodeRefusal {
-                at: None,
-                cause: None,
-                walk: msg,
-                instance: None,
-                site: None,
-                whole: true,
-            }),
+            Err(error) => Err(compile_refusal(error)),
         };
         Ok(Some(CompileDone { worker, symbol: outcome.symbol, result }))
     }
@@ -4603,8 +4478,13 @@ mod in_process_jit {
                     let arg_refs: std::vec::Vec<&str> =
                         guest_args.iter().map(std::string::String::as_str).collect();
                     let outcome = match entry_form {
-                        EntryForm::Unit => {
+                        EntryForm::Unit | EntryForm::CMain => {
                             type NoHost = fn() -> Result<((), ()), &'static str>;
+                            let handed = if entry_form == EntryForm::Unit {
+                                InProcessHanded::Unit
+                            } else {
+                                InProcessHanded::CMain
+                            };
                             run_in_process::<_, _, NoHost, (), ()>(
                                 &runner_bridge,
                                 &folder,
@@ -4612,21 +4492,7 @@ mod in_process_jit {
                                 native_start,
                                 boot_image,
                                 &arg_refs,
-                                InProcessHanded::Unit,
-                                LauncherOwn::new(Dlsym),
-                                shared,
-                            )
-                        }
-                        EntryForm::CMain => {
-                            type NoHost = fn() -> Result<((), ()), &'static str>;
-                            run_in_process::<_, _, NoHost, (), ()>(
-                                &runner_bridge,
-                                &folder,
-                                entry_symbol,
-                                native_start,
-                                boot_image,
-                                &arg_refs,
-                                InProcessHanded::CMain,
+                                handed,
                                 LauncherOwn::new(Dlsym),
                                 shared,
                             )
@@ -4899,13 +4765,37 @@ mod in_process_jit {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "tiered parent loop edge: each argument one handle, store, or output sink")]
-fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
-    cx: &Cx,
+/// Both launch routes hand the same run state to the child driver.
+struct TieredRun<'s, 'r, 'a, 'm, 't, 'b, 'n, 'id, F: Front> {
+    cx: &'s Cx,
+    err_stream: &'s bstd::out::Out,
+    clock: &'s Clock,
+    needs: &'s mut Needs<'a>,
+    lazy: &'s mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
+    ahead: &'s [u8],
+    lent: &'m crate::store::CommandLent,
+    builder: &'b Builder,
+    machine: ExportLtoMachine,
+    tier_arena: &'t Arena,
+    procs: crate::job_texts::Procs<'n>,
+    host_cores: usize,
+    heap: &'static blaze_own::Heap,
+    startup_spec_jobs: &'s mut AVec<'a, (run_parent::PooledJob, u64)>,
+    tier_table: &'s mut SymbolTierTable<'id, 't>,
+    brand_alloc: &'s BrandedAlloc<'id, Alloc<'a>>,
+    opt_cas_keys: &'s mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    blzlir_cas_keys: &'s mut Vec<CasKey, Alloc<'a>>,
+    pending_typed_batches: &'s mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
+    pending_dep_air: &'s mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    hit_program_air: &'s mut AVec<'a, CasKey>,
+    live_reload: Option<&'s mut crate::hot_reload::LiveReloadSession>,
+    alloc: Alloc<'a>,
+}
+
+fn run_program_tiered<'h, 'm, 't, 'b, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
+    run: TieredRun<'_, '_, '_, 'm, 't, 'b, '_, '_, F>,
     env: &bstd::env::Env,
     out_stream: &bstd::out::Out,
-    err_stream: &bstd::out::Out,
-    clock: &Clock,
     spawner: &Spawner,
     launch: &run_loop::Launch<'_>,
     route: LaunchRoute,
@@ -4915,26 +4805,6 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
         all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
     ))]
     inproc: &InProcessLaunch<'_>,
-    needs: &mut Needs<'a>,
-    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
-    ahead: &[u8],
-    lent: &'m crate::store::CommandLent,
-    builder: &'b Builder,
-    machine: ExportLtoMachine,
-    tier_arena: &'t Arena,
-    procs: crate::job_texts::Procs<'_>,
-    host_cores: usize,
-    heap: &'static blaze_own::Heap,
-    startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
-    tier_table: &mut SymbolTierTable<'id, 't>,
-    brand_alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
-    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
-    pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_air: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    hit_program_air: &mut AVec<'a, CasKey>,
-    live_reload: Option<&mut crate::hot_reload::LiveReloadSession>,
-    alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
 where
     'm: 't,
@@ -4946,45 +4816,18 @@ where
         all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
     ))]
     if route == LaunchRoute::InProcess {
-        lazy.watch().see(Step::Started);
-        let child = in_process_jit::InProcessJitChild::start(inproc, clock, heap)
+        run.lazy.watch().see(Step::Started);
+        let child = in_process_jit::InProcessJitChild::start(inproc, run.clock, run.heap)
             .map_err(LoopError::Start)?;
         let mut dock = crate::split_pane_driver::NoopJitDock;
         let mut signals = in_process_jit::InProcessSignals;
-        return run_program_tiered_with_child(
-            cx,
-            err_stream,
-            clock,
-            child,
-            &mut dock,
-            &mut signals,
-            needs,
-            lazy,
-            ahead,
-            lent,
-            builder,
-            machine,
-            tier_arena,
-            procs,
-            host_cores,
-            heap,
-            startup_spec_jobs,
-            tier_table,
-            brand_alloc,
-            opt_cas_keys,
-            blzlir_cas_keys,
-            pending_typed_batches,
-            pending_dep_air,
-            hit_program_air,
-            live_reload,
-            alloc,
-        );
+        return run_program_tiered_with_child(run, child, &mut dock, &mut signals);
     }
 
     let (mut split_driver, pty_slave) = if route == LaunchRoute::WithGrants {
         (SplitPaneDriver::passthrough(), None)
     } else {
-        SplitPaneDriver::prepare(env, out_stream, err_stream).map_err(LoopError::SplitPane)?
+        SplitPaneDriver::prepare(env, out_stream, run.err_stream).map_err(LoopError::SplitPane)?
     };
     #[cfg(unix)]
     let streams = match &pty_slave {
@@ -5003,90 +4846,33 @@ where
         own_group: false,
         parent_death: ParentDeath::STRONGEST,
     };
-    lazy.watch().see(Step::Started);
-    let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
+    run.lazy.watch().see(Step::Started);
+    let Started { child, pipes: _ } = spawner.start_served(run.cx, &spec).map_err(LoopError::Start)?;
     split_driver.set_child_pid(child.id().0);
     // Close parent's copy of the PTY slave immediately after spawn so child exit triggers EOF/EIO
     // on the PTY master without hanging.
     drop(pty_slave);
     let mut held = ForegroundGuard::enter().map_err(LoopError::Signals)?;
-    let ran = run_program_tiered_with_child(
-        cx,
-        err_stream,
-        clock,
-        child,
-        &mut split_driver,
-        &mut held,
-        needs,
-        lazy,
-        ahead,
-        lent,
-        builder,
-        machine,
-        tier_arena,
-        procs,
-        host_cores,
-        heap,
-        startup_spec_jobs,
-        tier_table,
-        brand_alloc,
-        opt_cas_keys,
-        blzlir_cas_keys,
-        pending_typed_batches,
-        pending_dep_air,
-        hit_program_air,
-        live_reload,
-        alloc,
-    );
+    let ran = run_program_tiered_with_child(run, child, &mut split_driver, &mut held);
     drop(held);
     ran
 }
 
-#[expect(clippy::too_many_arguments, reason = "shared tiered JIT execution loop over in-process or simulated RunChild")]
-fn run_program_tiered_with_child<
-    'h,
-    'r,
-    'a,
-    'm,
-    't,
-    'b,
-    'id,
-    C: RunChild,
-    D: JitDock,
-    S: ParentSignals,
-    F: Front<Maker = run_parent::VerifiedRunMaker<'h>>,
->(
-    cx: &Cx,
-    err_stream: &bstd::out::Out,
-    clock: &Clock,
-    child: C,
-    dock: &mut D,
-    signals: &mut S,
-    needs: &mut Needs<'a>,
-    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
-    ahead: &[u8],
-    lent: &'m crate::store::CommandLent,
-    builder: &'b Builder,
-    machine: ExportLtoMachine,
-    tier_arena: &'t Arena,
-    procs: crate::job_texts::Procs<'_>,
-    host_cores: usize,
-    heap: &'static blaze_own::Heap,
-    startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
-    tier_table: &mut SymbolTierTable<'id, 't>,
-    brand_alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
-    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
-    pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_air: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    hit_program_air: &mut AVec<'a, CasKey>,
-    mut live_reload: Option<&mut crate::hot_reload::LiveReloadSession>,
-    alloc: Alloc<'a>,
+fn run_program_tiered_with_child<'h, 'm, 't, 'b, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
+    run: TieredRun<'_, '_, '_, 'm, 't, 'b, '_, '_, F>,
+    child: impl RunChild,
+    dock: &mut impl JitDock,
+    signals: &mut impl ParentSignals,
 ) -> Result<Ran, LoopError>
 where
     'm: 't,
     'h: 'b,
 {
+    let TieredRun {
+        cx, err_stream, clock, needs, lazy, ahead, lent, builder, machine, tier_arena, procs,
+        host_cores, heap, startup_spec_jobs, tier_table, brand_alloc, opt_cas_keys, blzlir_cas_keys,
+        pending_typed_batches, pending_dep_air, hit_program_air, live_reload, alloc,
+    } = run;
     let shared = heap.shared();
     let isa = builder.isa;
     let dep_air_pool = DepBodyIrPool::new_in(shared);
@@ -5117,18 +4903,18 @@ where
             NonZeroU32::MIN.saturating_add(compile_want.saturating_add(tier_up_want)),
             bstd::task::Class::Foreground,
         );
-        let pool_config = JitConfig {
-            compile_workers: compile_want,
-            tier_up_workers: tier_up_want,
-            reserve_demand_workers: if compile_want >= 2 {
-                base_jit_config.reserve_demand_workers.min(compile_want - 1).max(1)
+        let config_for = |compile_workers: u32, tier_up_workers| JitConfig {
+            compile_workers,
+            tier_up_workers,
+            reserve_demand_workers: if compile_workers >= 2 {
+                base_jit_config.reserve_demand_workers.min(compile_workers - 1).max(1)
             } else {
                 0
             },
-            max_speculative_queued: base_jit_config.max_speculative_queued,
             max_tier_up_inflight: tier_up_inflight,
-            demand_bound: base_jit_config.demand_bound,
+            ..base_jit_config
         };
+        let pool_config = config_for(compile_want, tier_up_want);
 
         let result = {
             let eager_result = match initial_pctx {
@@ -5160,24 +4946,12 @@ where
             match eager_result {
             Err(err) => Err(err),
             Ok(eager_pool) => {
-                let (effective_compile_workers, effective_tier_up_workers) = match eager_pool.as_ref() {
-                    Some(started) => (
+                let jit_config = match eager_pool.as_ref() {
+                    Some(started) => config_for(
                         u32::try_from(started.compile_workers()).unwrap_or(1).max(1),
                         u32::try_from(started.tier_up_workers()).unwrap_or(0),
                     ),
-                    None => (compile_want, tier_up_want),
-                };
-                let jit_config = JitConfig {
-                    compile_workers: effective_compile_workers,
-                    tier_up_workers: effective_tier_up_workers,
-                    reserve_demand_workers: if effective_compile_workers >= 2 {
-                        base_jit_config.reserve_demand_workers.min(effective_compile_workers - 1).max(1)
-                    } else {
-                        0
-                    },
-                    max_speculative_queued: base_jit_config.max_speculative_queued,
-                    max_tier_up_inflight: tier_up_inflight,
-                    demand_bound: base_jit_config.demand_bound,
+                    None => pool_config,
                 };
 
                 let mut live_pool = LiveTieredPool {
@@ -5223,7 +4997,7 @@ where
                     brand_alloc,
                     opt_cas_keys,
                     blzlir_cas_keys,
-                    live_reload.as_deref_mut().map(|s| (s, cx, err_stream)),
+                    live_reload.map(|s| (s, cx, err_stream)),
                     alloc,
                 );
                 dock.finish();
@@ -5245,15 +5019,15 @@ where
                             done, needs, lazy, Some(&blzlir_cache), tier_table, brand_alloc, opt_cas_keys,
                         );
                     };
-                    if let Some(pool) = pool_opt.as_ref() {
-                        while let Some(done) = pool.try_recv_tier_up() {
-                            persist_done(done, &mut remaining_tier_up);
-                        }
-                    }
-                    if let Some(cached) = cached_opt.as_ref() {
-                        while let Some(done) = cached.try_recv_tier_up() {
-                            persist_done(done, &mut remaining_tier_up);
-                        }
+                    // Drain the main pool fully before polling the cached-LIR pool.
+                    let ready = || {
+                        let pool = pool_opt.as_ref();
+                        let cached = cached_opt.as_ref();
+                        core::iter::from_fn(move || pool?.try_recv_tier_up())
+                            .chain(core::iter::from_fn(move || cached?.try_recv_tier_up()))
+                    };
+                    for done in ready() {
+                        persist_done(done, &mut remaining_tier_up);
                     }
                     if remaining_tier_up > 0 && result.is_ok() {
                         if let Some(pool) = pool_opt.as_ref() {
@@ -5266,14 +5040,9 @@ where
                         while remaining_tier_up > 0 {
                             if let Some(pool) = pool_opt.as_ref() {
                                 let _ = pool.serve_procs();
-                                while let Some(done) = pool.try_recv_tier_up() {
-                                    persist_done(done, &mut remaining_tier_up);
-                                }
                             }
-                            if let Some(cached) = cached_opt.as_ref() {
-                                while let Some(done) = cached.try_recv_tier_up() {
-                                    persist_done(done, &mut remaining_tier_up);
-                                }
+                            for done in ready() {
+                                persist_done(done, &mut remaining_tier_up);
                             }
                             if remaining_tier_up == 0 {
                                 break;
@@ -5283,20 +5052,17 @@ where
                                 break;
                             }
                             let slice = drain_end.left(now_drain).min(Duration::from_millis(20));
-                            if let Some(pool) = pool_opt.as_ref() {
-                                match pool.recv_tier_up_slice(slice) {
-                                    Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
-                                    Ok(None) => {}
-                                    Err(()) => break,
-                                }
+                            let received = if let Some(pool) = pool_opt.as_ref() {
+                                pool.recv_tier_up_slice(slice)
                             } else if let Some(cached) = cached_opt.as_ref() {
-                                match cached.recv_tier_up_slice(slice) {
-                                    Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
-                                    Ok(None) => {}
-                                    Err(()) => break,
-                                }
+                                cached.recv_tier_up_slice(slice)
                             } else {
                                 break;
+                            };
+                            match received {
+                                Ok(Some(done)) => persist_done(done, &mut remaining_tier_up),
+                                Ok(None) => {}
+                                Err(()) => break,
                             }
                         }
                     }
@@ -5797,7 +5563,7 @@ where
                                 // in parallel with coordinator walk/dispatch.
                                 let _ = out_flush.flush(child, out, bounds, open, false)?;
                                 lazy.prefetch_last_served(
-                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                    tier_table.weights(),
                                     jit_config.max_speculative_queued,
                                     shared,
                                     new_spec_jobs,
@@ -6165,7 +5931,7 @@ where
                             made.entry.as_slice(),
                             made.lir.as_deref(),
                             made.poly_artifact.as_ref(),
-                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                            tier_table.weights(),
                             jit_config.max_speculative_queued,
                             shared,
                             &mut new_spec_jobs,
@@ -6182,7 +5948,7 @@ where
                             done.symbol,
                             key,
                             under,
-                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                            tier_table.weights(),
                             jit_config.max_speculative_queued,
                             shared,
                             &mut new_spec_jobs,
@@ -6409,6 +6175,18 @@ where
                             if is_tier_up_frame(item) {
                                 let (_, up) = TierUpUp::decode(item)
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
+                                let mut mark_executed = |symbol: WireSymbol,
+                                                         needs: &mut Needs<'a>,
+                                                         table: &SymbolTierTable<'id, 't>| {
+                                    if needs.mark_executed(ExecutedSym(symbol)).map_err(LoopError::Parent)? {
+                                        lazy.note_executed_speculative();
+                                        lazy.prefetch_executed_symbol(
+                                            symbol.0, table.weights(), jit_config.max_speculative_queued,
+                                            shared, &mut new_spec_jobs, &mut new_cached_ready,
+                                        );
+                                    }
+                                    Ok::<(), LoopError>(())
+                                };
                                 match up {
                                     TierUpUp::Heat { entries } => {
                                         for (slot, calls) in iter_heat_entries(entries) {
@@ -6416,40 +6194,14 @@ where
                                                 continue;
                                             }
                                             if let Some(sym) = needs.slot_symbol(slot) {
-                                                if needs
-                                                    .mark_executed(ExecutedSym(sym))
-                                                    .map_err(LoopError::Parent)?
-                                                {
-                                                    lazy.note_executed_speculative();
-                                                    lazy.prefetch_executed_symbol(
-                                                        sym.0,
-                                                        tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                                        jit_config.max_speculative_queued,
-                                                        shared,
-                                                        &mut new_spec_jobs,
-                                                        &mut new_cached_ready,
-                                                    );
-                                                }
+                                                mark_executed(sym, needs, tier_table)?;
                                                 tier_table.record_call_count(brand_alloc, sym.0, calls);
                                             }
                                         }
                                     }
                                     TierUpUp::Request(req) => {
                                         let sym = req.symbol.0;
-                                        if needs
-                                            .mark_executed(ExecutedSym(req.symbol))
-                                            .map_err(LoopError::Parent)?
-                                        {
-                                            lazy.note_executed_speculative();
-                                            lazy.prefetch_executed_symbol(
-                                                sym,
-                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                                jit_config.max_speculative_queued,
-                                                shared,
-                                                &mut new_spec_jobs,
-                                                &mut new_cached_ready,
-                                            );
-                                        }
+                                        mark_executed(req.symbol, needs, tier_table)?;
                                         tier_table.record_heat(brand_alloc, sym, TIER_UP_CALL_THRESHOLD);
                                         request_tier_up(
                                             sym, TierUpTrigger::Runtime(req.slot), msg_now_ns,
@@ -6461,20 +6213,7 @@ where
                                     }
                                     TierUpUp::OsrRequest { slot, symbol, header, loop_depth, urgency: _ } => {
                                         let sym = symbol.0;
-                                        if needs
-                                            .mark_executed(ExecutedSym(symbol))
-                                            .map_err(LoopError::Parent)?
-                                        {
-                                            lazy.note_executed_speculative();
-                                            lazy.prefetch_executed_symbol(
-                                                sym,
-                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                                jit_config.max_speculative_queued,
-                                                shared,
-                                                &mut new_spec_jobs,
-                                                &mut new_cached_ready,
-                                            );
-                                        }
+                                        mark_executed(symbol, needs, tier_table)?;
                                         tier_table.record_heat(brand_alloc, sym, TIER_UP_CALL_THRESHOLD);
                                         sched
                                             .step(
@@ -6517,7 +6256,7 @@ where
                                             let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                             lazy.prefetch_executed_symbol(
                                                 sym.0,
-                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                tier_table.weights(),
                                                 jit_config.max_speculative_queued,
                                                 shared,
                                                 &mut new_spec_jobs,
@@ -6577,7 +6316,7 @@ where
                                                         lazy.note_need_rpc();
                                                         let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                                         lazy.prefetch_last_served(
-                                                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                            tier_table.weights(),
                                                             jit_config.max_speculative_queued,
                                                             shared,
                                                             &mut new_spec_jobs,
@@ -6686,6 +6425,132 @@ mod tests {
 
     use super::*;
     use super::test_support::{EmptyForm, SimFront, SimIo, SimPool, SimWork, finish_tier_up, make_entry, name_of, sym_of};
+
+    fn sim_store(seed: u64, nonce: u64, settings: &StoreSettings, alloc: StoreAlloc)
+        -> Result<Lent<Sim, StoreAlloc>, crate::store::PlaceError>
+    {
+        let sim = Sim::new(seed, Faults::default());
+        let mut cfg = config(FileName::new("store").expect("dir"), settings, Facts { boot: Some(1), nonce }, alloc);
+        cfg.liveness = Liveness::Reached;
+        open(sim, cfg, alloc)
+    }
+
+    struct SimTarget {
+        isa: Isa,
+        machine: ExportLtoMachine,
+        producer_bytes: LtoProducerId,
+        builder: Builder,
+    }
+
+    impl SimTarget {
+        fn new(seed: &[u8]) -> Self {
+            let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
+            let machine = export_machine(isa);
+            let producer = Producers::for_tests(seed).get::<CodeBuilder>();
+            let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
+            let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa)
+                .unwrap_or_else(|e| panic!("builder: {e:?}"));
+            Self { isa, machine, producer_bytes, builder }
+        }
+
+        fn pooled<'r, 'a, 'm>(
+            &self,
+            inner: SimFront,
+            lent: &'m Lent<Sim, StoreAlloc>,
+            files: RecordsDir<'r>,
+            store: &'r mut dyn CodeStore,
+            alloc: Alloc<'a>,
+        ) -> Lazy<'r, 'a, TierUpFront<'a, 'm, SimFront, Sim>, Chosen<'r, 'a>> {
+            let front = TierUpFront::new(inner, lent, self.isa, self.machine, self.producer_bytes, alloc);
+            let cx = files.cx;
+            let folder = Chosen::of(Delivery::Files, files, alloc);
+            let mut lazy = Lazy::new(cx, front, folder, store, self.builder, alloc);
+            lazy.make_by(run_parent::Codes::Pooled);
+            lazy
+        }
+    }
+
+    impl<'a> SimIo<'a> {
+        // Keep the wire buffers across phases, but give each child a fresh tier table.
+        fn drive<'r, 'm: 't, 't, P, R>(
+            &mut self,
+            child: &mut SimChild<'_>,
+            needs: &mut Needs<'a>,
+            lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, SimFront, Sim>, Chosen<'r, 'a>>,
+            config: JitConfig,
+            pool: &mut P,
+            shared: SharedAlloc<'static>,
+            alloc: Alloc<'a>,
+            weights: &[([u8; 32], u64)],
+            inspect: impl for<'id> FnOnce(Result<Ran, LoopError>, &SymbolTierTable<'id, 't>) -> R,
+        ) -> R
+        where
+            P: TieredPool<'r, 'a, 'm, 't, SimFront, Sim>,
+        {
+            let front = lazy.image_sources().0;
+            let (lent, isa, machine) = (front.lent, front.isa, front.machine);
+            with_brand(|brand| {
+                let brand_alloc = BrandedAlloc::new(alloc, brand);
+                let mut table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                    t.drop_with(&brand_alloc);
+                });
+                for &(sym, weight) in weights {
+                    table.set_pgo_weight(&brand_alloc, sym, weight);
+                }
+                let result = drive_tiered_with_live(
+                    child, needs, lazy, &[], &self.bounds, &mut self.signals, &mut self.inbox, &mut self.out,
+                    lent, isa, machine, config, pool, &mut crate::split_pane_driver::NoopJitDock, shared,
+                    &mut self.startup, &mut table, &brand_alloc, &mut self.opt, &mut self.lir, None, alloc,
+                );
+                inspect(result, &table)
+            })
+        }
+    }
+
+    fn sim_item(entry: &[u8]) -> Result<u128, EntryError> {
+        let raw = entry.get(..16)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(EntryError::Truncated { what: "item" })?;
+        Ok(u128::from_le_bytes(raw))
+    }
+
+    fn encode_need(sym: [u8; 32], tid: u64, id: u64) -> std::vec::Vec<u8> {
+        let mut buf = std::vec::Vec::new();
+        Up::Need { need: Needed::Symbol(WireSymbol(sym)), thread: Thread(tid) }
+            .encode(id, &mut buf)
+            .expect("encode Up::Need");
+        buf
+    }
+
+    fn encode_tier_up<'a>(slot: Slot, sym: [u8; 32], id: u64, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        let mut buf = Vec::new_in(alloc);
+        TierUpUp::Request(TierUpRequest { slot, symbol: WireSymbol(sym) })
+            .encode(id, &mut buf)
+            .expect("encode TierUpUp::Request");
+        buf
+    }
+
+    fn placed_needs<'a>(cert: [u8; 32], rows: &[start_list::Row], alloc: Alloc<'a>) -> Needs<'a> {
+        let mut needs = Needs::new(alloc);
+        let mut boot_out = wire_out(alloc);
+        let cert = start_list::Certificate::for_tests(cert);
+        let head = StartHead {
+            line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(rows[0].symbol.0) },
+            personality: None,
+        };
+        let mut bytes = Vec::new_in(alloc);
+        start_list::encode_lines(&cert, head, rows, &mut bytes).expect("encode start list");
+        let start_list::Held::Today(today) = start_list::read(bytes.as_slice(), alloc).expect("read").under(&cert)
+        else {
+            panic!("expected Today");
+        };
+        let mut groups = Vec::new_in(alloc);
+        groups.extend(today.groups());
+        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
+            panic!("place_ahead: {err:?}");
+        }
+        needs
+    }
 
     /// A variable the run reads that the command's env may not read is refused by name, not
     /// taken as unset: `HOME` is not "no home", `BLAZE_NO_TELEMETRY` is not "telemetry on".
@@ -6872,14 +6737,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_worker_put_allows_a_retry_before_rooting() {
+        use blaze_ladder::code_records::CodeClass;
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = CasKey(ContentId([0x61; 32]));
+        for class in [CodeClass::Program, CodeClass::Toolchain] {
+            let mut seen = ByHash::new_in(alloc);
+            let mut program = std::vec::Vec::new_in(alloc);
+            let mut toolchain = std::vec::Vec::new_in(alloc);
+            assert!(seen.insert(key.0.0, ()).is_none());
+            root_worker_put(key, class, &mut seen, Err(LentError::Arena { bytes: 1 }), &mut program, &mut toolchain);
+            assert!(program.is_empty() && toolchain.is_empty());
+            assert!(seen.insert(key.0.0, ()).is_none());
+            root_worker_put(key, class, &mut seen, Ok(true), &mut program, &mut toolchain);
+            assert!(seen.contains_key(&key.0.0));
+            match class {
+                CodeClass::Program => assert!(program.as_slice() == [key] && toolchain.is_empty()),
+                CodeClass::Toolchain => assert!(toolchain.as_slice() == [key] && program.is_empty()),
+            }
+        }
+    }
+
+    #[test]
     fn sota_epoch_tracks_opt_writes_not_cached_roots() {
         let alloc = blaze_own::testing::heap().alloc();
         let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
-        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 1 }, alloc);
-        cfg.liveness = Liveness::Reached;
-        let Ok(lent) = open(Sim::new(17, Faults::default()), cfg, alloc) else {
-            panic!("open store");
-        };
+        let Ok(lent) = sim_store(17, 1, &settings, alloc) else { panic!("open store") };
         let shape = ContentId([1; 32]);
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let code = fleet_test_code_record(alloc);
@@ -6938,14 +6821,8 @@ mod tests {
         use blaze_tier::record::{Emitted, encode, seal};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let sim = Sim::new(7, Faults::default());
         let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
-        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 1 }, alloc);
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(7, 1, &settings, alloc).expect("open store");
 
         let ptr = opt_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, 0x01);
         assert!(load_opt_cas(&lent, ptr).expect("miss").is_none());
@@ -7118,19 +6995,8 @@ mod tests {
         assert_eq!(view.position_slots(), 0);
         assert!(!view.code().is_empty());
 
-        let sim = Sim::new(11, Faults::default());
         let settings = StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() };
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &settings,
-            Facts { boot: Some(1), nonce: 2 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(11, 2, &settings, alloc).expect("open store");
         let ptr = opt_ptr_key(symbol, got_base, isa, machine.features);
         let (saved_rec, wrote) = save_opt_cas(&lent, ptr, code_bytes).expect("save opt CAS");
         assert!(wrote);
@@ -7158,33 +7024,15 @@ mod tests {
         root_name[..16].copy_from_slice(&ROOT_ITEM.to_le_bytes());
         let root_sym = blaze_ladder::symbols::fn_symbol_of_name(&root_name).0;
 
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
-        let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"tier-up-blzlir-test").get::<CodeBuilder>();
-        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
-        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
-            Ok(b) => b,
-            Err(e) => panic!("builder: {e:?}"),
-        };
+        let SimTarget { isa, machine, producer_bytes, builder } = SimTarget::new(b"tier-up-blzlir-test");
 
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root_dir = fs.root();
 
-        let sim = Sim::new(13, Faults::default());
         let settings = StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() };
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &settings,
-            Facts { boot: Some(1), nonce: 3 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(13, 3, &settings, alloc).expect("open store");
 
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let base_key = [0x99u8; 32];
@@ -7294,11 +7142,7 @@ mod tests {
         struct DstForm;
         impl Form for DstForm {
             fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
-                let raw: [u8; 16] = entry
-                    .get(..16)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(EntryError::Truncated { what: "item" })?;
-                match u128::from_le_bytes(raw) {
+                match sim_item(entry)? {
                     M_MAIN => {
                         out.push(ItemKey(M_A), &name_of(M_A));
                         out.push(ItemKey(M_B), &name_of(M_B));
@@ -7316,11 +7160,7 @@ mod tests {
         fn sim_front() -> SimFront {
             let mut front = SimFront::new(&[M_MAIN], &DST_FORM, FACT, DIGEST);
             front.statics = |entry, out| {
-                let raw: [u8; 16] = entry
-                    .get(..16)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(EntryError::Truncated { what: "item" })?;
-                if matches!(u128::from_le_bytes(raw), M_A | M_B) {
+                if matches!(sim_item(entry)?, M_A | M_B) {
                     out.push(WireSymbol(sym_of(M_S)));
                 }
                 Ok(())
@@ -7331,40 +7171,18 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
-        let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"drive-tiered-dst").get::<CodeBuilder>();
-        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
-        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
-            Ok(b) => b,
-            Err(e) => panic!("builder: {e:?}"),
-        };
+        let target = SimTarget::new(b"drive-tiered-dst");
 
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let leaf_blzlir: &[u8] = tier_arena.local().alloc_slice_copy(leaf_encoded.as_slice());
 
-        let encode_need = |sym: [u8; 32], tid: u64, id: u64| {
-            let mut buf = std::vec::Vec::new();
-            Up::Need { need: Needed::Symbol(WireSymbol(sym)), thread: Thread(tid) }
-                .encode(id, &mut buf)
-                .expect("encode Up::Need");
-            buf
-        };
-        let encode_tier_up = |slot: Slot, sym: [u8; 32], id: u64| {
-            let mut buf: AVec<'_, u8> = Vec::new_in(alloc);
-            TierUpUp::Request(TierUpRequest { slot, symbol: WireSymbol(sym) })
-                .encode(id, &mut buf)
-                .expect("encode TierUpUp::Request");
-            buf
-        };
-
         let m_main = encode_need(sym_of(M_MAIN), 1, 1);
         let m_a_t1 = encode_need(sym_of(M_A), 1, 2);
         let m_a_t2 = encode_need(sym_of(M_A), 2, 3);
         let m_b_t3 = encode_need(sym_of(M_B), 3, 4);
-        let tu_a = encode_tier_up(Slot(1), sym_of(M_A), 5);
-        let tu_b = encode_tier_up(Slot(2), sym_of(M_B), 6);
+        let tu_a = encode_tier_up(Slot(1), sym_of(M_A), 5, alloc);
+        let tu_b = encode_tier_up(Slot(2), sym_of(M_B), 6, alloc);
         let ms = Duration::from_millis;
 
         let acts = [
@@ -7389,53 +7207,34 @@ mod tests {
             let fs = io.need_fs().expect("fs");
             let root_dir = fs.root();
 
-            let sim = Sim::new(seed + 200, Faults::default());
             let settings = StoreSettings { trusted_writer: false, ..StoreSettings::default() };
-            let mut cfg = config(
-                FileName::new("store").expect("dir"),
-                &settings,
-                Facts { boot: Some(1), nonce: seed + 1 },
-                alloc,
-            );
-            cfg.liveness = Liveness::Reached;
-            let lent = match open(sim, cfg, alloc) {
-                Ok(l) => l,
-                Err(e) => panic!("open store: {e:?}"),
-            };
+            let lent = sim_store(seed + 200, seed + 1, &settings, alloc).expect("open store");
 
             let mut code_store = MemoryStore::new_in(alloc);
-            let front = TierUpFront::new(sim_front(), &lent, isa, machine, producer_bytes, alloc);
-            let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-            let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-            lazy.make_by(run_parent::Codes::Pooled);
+            let mut lazy = target.pooled(
+                sim_front(), &lent,
+                RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
+            );
 
             let mut needs = Needs::new(alloc);
             let mut sim_io = SimIo::new(alloc);
 
-            let mut pool = SimPool::new(alloc, seed, machine, tier_arena.local(), leaf_blzlir, SimWork::Demand(M_A));
+            let mut pool = SimPool::new(alloc, seed, target.machine, tier_arena.local(), leaf_blzlir, SimWork::Demand(M_A));
             let jit_config = JitConfig::new(4, 2, DEMAND_BOUND);
             let mut child = SimChild::new(&acts, seed, ProcId(99));
-            let (ran, promoted_a, promoted_b, tier_main, tier_a, tier_b) = with_brand(|brand| {
-                let brand_alloc = BrandedAlloc::new(alloc, brand);
-                let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                    t.drop_with(&brand_alloc);
-                });
-                let ran = drive_tiered_with_live(
-                    &mut child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                    &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                    &lent, isa, machine, jit_config,
-                    &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                    &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                    &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-                )
-                .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
-                let promoted_a = tier_table.promoted_of(&sym_of(M_A)).is_some();
-                let promoted_b = tier_table.promoted_of(&sym_of(M_B)).is_some();
-                let tier_main = tier_table.active_tier(&sym_of(M_MAIN));
-                let tier_a = tier_table.active_tier(&sym_of(M_A));
-                let tier_b = tier_table.active_tier(&sym_of(M_B));
-                (ran, promoted_a, promoted_b, tier_main, tier_a, tier_b)
-            });
+            let (ran, promoted_a, promoted_b, tier_main, tier_a, tier_b) = sim_io.drive(
+                &mut child, &mut needs, &mut lazy, jit_config, &mut pool, shared, alloc,
+                &[],
+                |result, tier_table| {
+                    let ran = result.unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+                    let promoted_a = tier_table.promoted_of(&sym_of(M_A)).is_some();
+                    let promoted_b = tier_table.promoted_of(&sym_of(M_B)).is_some();
+                    let tier_main = tier_table.active_tier(&sym_of(M_MAIN));
+                    let tier_a = tier_table.active_tier(&sym_of(M_A));
+                    let tier_b = tier_table.active_tier(&sym_of(M_B));
+                    (ran, promoted_a, promoted_b, tier_main, tier_a, tier_b)
+                },
+            );
 
             assert_eq!(ran.status, 0, "seed {seed}: clean exit");
             assert_eq!(child.answers(), 8, "seed {seed}: 2 (MAIN) + 4 (A,A,B,S) + 2 (Ready+Skip)");
@@ -7468,55 +7267,26 @@ mod tests {
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root_dir = fs.root();
-        let sim = Sim::new(778, Faults::default());
         let settings = StoreSettings { trusted_writer: false, ..StoreSettings::default() };
-        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 99 }, alloc);
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(778, 99, &settings, alloc).expect("open store");
 
         let mut code_store = MemoryStore::new_in(alloc);
-        let front = TierUpFront::new(sim_front(), &lent, isa, machine, producer_bytes, alloc);
-        let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-        let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-        lazy.make_by(run_parent::Codes::Pooled);
+        let mut lazy = target.pooled(
+            sim_front(), &lent,
+            RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
+        );
 
         // Pre-populate `needs` with `M_A` already published with a known `CodeKey`, and seed its
         // `BLZLIR03` in CAS so proactive PGO promotion dispatches `FromCachedLir` at startup!
         let a_sym = sym_of(M_A);
         let a_base_key = [0x42u8; 32];
         let a_rec = RecordId(blaze_blake3::hash(&M_A.to_le_bytes()));
-        let mut needs = Needs::new(alloc);
-        let mut boot_out = wire_out(alloc);
-        let cert = start_list::Certificate::for_tests([0x33; 32]);
         let row_a = start_list::Row {
             symbol: WireSymbol(a_sym),
             key: CodeKey(ContentId(a_base_key)),
             record: a_rec,
         };
-        let mut sl_bytes: AVec<'_, u8> = Vec::new_in(alloc);
-        start_list::encode_lines(
-            &cert,
-            StartHead {
-                line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(a_sym) },
-                personality: None,
-            },
-            &[start_list::Line::Code(row_a)],
-            &mut sl_bytes,
-        )
-        .expect("encode start list");
-        let start_list::Held::Today(today_rows) =
-            start_list::read(sl_bytes.as_slice(), alloc).expect("read").under(&cert)
-        else {
-            panic!("expected Today");
-        };
-        let mut groups = Vec::new_in(alloc);
-        groups.extend(today_rows.groups());
-        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
-            panic!("place_ahead: {err:?}");
-        }
+        let mut needs = placed_needs([0x33; 32], &[row_a], alloc);
         assert_eq!(needs.symbol_slot_key(&a_sym), Some((Slot(0), CodeKey(ContentId(a_base_key)))));
 
         // Persist `BLZLIR03` under `blzlir_base_ptr_key` so proactive PGO finds it in O(1).
@@ -7529,25 +7299,16 @@ mod tests {
         ];
         let mut pgo_child = SimChild::new(&pgo_acts, 1, ProcId(100));
         let mut sim_io = SimIo::new(alloc);
-        let mut pool = SimPool::new(alloc, 1, machine, tier_arena.local(), leaf_blzlir, SimWork::Demand(M_A));
-        let (ran, promoted_a) = with_brand(|brand| {
-            let brand_alloc = BrandedAlloc::new(alloc, brand);
-            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                t.drop_with(&brand_alloc);
-            });
-            tier_table.set_pgo_weight(&brand_alloc, a_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-            let ran = drive_tiered_with_live(
-                &mut pgo_child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                &lent, isa, machine, JitConfig::new(2, 2, DEMAND_BOUND),
-                &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-            )
-            .expect("proactive PGO run");
-            let promoted_a = tier_table.promoted_of(&a_sym).is_some();
-            (ran, promoted_a)
-        });
+        let mut pool = SimPool::new(alloc, 1, target.machine, tier_arena.local(), leaf_blzlir, SimWork::Demand(M_A));
+        let (ran, promoted_a) = sim_io.drive(
+            &mut pgo_child, &mut needs, &mut lazy, JitConfig::new(2, 2, DEMAND_BOUND), &mut pool, shared, alloc,
+            &[(a_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT)],
+            |result, tier_table| {
+                let ran = result.expect("proactive PGO run");
+                let promoted_a = tier_table.promoted_of(&a_sym).is_some();
+                (ran, promoted_a)
+            },
+        );
         assert_eq!(ran.status, 0);
         assert_eq!(pgo_child.answers(), 1, "proactive PGO must deliver TierUpDown::Ready without child request");
         assert!(promoted_a, "hot PGO symbol must be proactively promoted to opt");
@@ -7560,23 +7321,17 @@ mod tests {
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root_dir = fs.root();
-        let sim = Sim::new(889, Faults::default());
         let settings = StoreSettings { trusted_writer: false, ..StoreSettings::default() };
-        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 100 }, alloc);
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(889, 100, &settings, alloc).expect("open store");
         let mut code_store = MemoryStore::new_in(alloc);
-        let front = TierUpFront::new(sim_front(), &lent, isa, machine, producer_bytes, alloc);
-        let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-        let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-        lazy.make_by(run_parent::Codes::Pooled);
+        let mut lazy = target.pooled(
+            sim_front(), &lent,
+            RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
+        );
 
         let mut needs = Needs::new(alloc);
         let mut sim_io = SimIo::new(alloc);
-        let mut fail_pool = SimPool::new(alloc, 9, machine, tier_arena.local(), leaf_blzlir, SimWork::Demand(M_A));
+        let mut fail_pool = SimPool::new(alloc, 9, target.machine, tier_arena.local(), leaf_blzlir, SimWork::Demand(M_A));
         fail_pool.fail_dispatch_symbol = Some(sym_of(M_A));
         let fail_acts = [
             Act::Send { after: ms(1), message: &m_main },
@@ -7586,21 +7341,11 @@ mod tests {
             Act::Exit { after: ms(1), status: 0 },
         ];
         let mut fail_child = SimChild::new(&fail_acts, 9, ProcId(101));
-        let err = with_brand(|brand| {
-            let brand_alloc = BrandedAlloc::new(alloc, brand);
-            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                t.drop_with(&brand_alloc);
-            });
-            drive_tiered_with_live(
-                &mut fail_child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                &lent, isa, machine, JitConfig::new(2, 2, DEMAND_BOUND),
-                &mut fail_pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-            )
-            .expect_err("channel failure during dispatch_compile must surface immediately")
-        });
+        let err = sim_io.drive(
+            &mut fail_child, &mut needs, &mut lazy, JitConfig::new(2, 2, DEMAND_BOUND), &mut fail_pool, shared, alloc,
+            &[],
+            |result, _| result.expect_err("channel failure during dispatch_compile must surface immediately"),
+        );
         match err {
             LoopError::Parent(ParentError::CodeRefused { symbol, .. }) => {
                 assert_eq!(symbol, sym_of(M_A), "typed refusal must name the failed symbol");
@@ -7711,14 +7456,8 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let store = |seed| {
-            let mut cfg = config(
-                FileName::new("store").expect("dir"),
-                &StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() },
-                Facts { boot: Some(1), nonce: seed },
-                alloc,
-            );
-            cfg.liveness = Liveness::Reached;
-            open(Sim::new(seed, Faults::default()), cfg, alloc).expect("open fleet store")
+            let settings = StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() };
+            sim_store(seed, seed, &settings, alloc).expect("open fleet store")
         };
         let source = store(317);
         let target = store(319);
@@ -7793,14 +7532,7 @@ mod tests {
     fn fleet_pgo_rejects_tampered_payloads_before_persisting_any_record() {
         let alloc = blaze_own::testing::heap().alloc();
         let store = |seed| {
-            let mut cfg = config(
-                FileName::new("store").expect("dir"),
-                &StoreSettings::default(),
-                Facts { boot: Some(1), nonce: seed },
-                alloc,
-            );
-            cfg.liveness = Liveness::Reached;
-            open(Sim::new(seed, Faults::default()), cfg, alloc).expect("open fleet store")
+            sim_store(seed, seed, &StoreSettings::default(), alloc).expect("open fleet store")
         };
         let source = store(315);
         let target = store(316);
@@ -7851,18 +7583,7 @@ mod tests {
     #[test]
     fn load_pgo_weights_refuses_corrupt_bpg1_and_accepts_absent_or_valid() {
         let alloc = blaze_own::testing::heap().alloc();
-        let sim = Sim::new(313, Faults::default());
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
-            Facts { boot: Some(1), nonce: 3 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(313, 3, &StoreSettings::default(), alloc).expect("open store");
 
         let shape = ContentId::of("own_process pgo load test", b"shape");
         let ptr = crate::pgo_store::pgo_ptr_key(shape);
@@ -7914,11 +7635,7 @@ mod tests {
         struct PushForm;
         impl Form for PushForm {
             fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
-                let raw: [u8; 16] = entry
-                    .get(..16)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(EntryError::Truncated { what: "item" })?;
-                if u128::from_le_bytes(raw) == M_MAIN {
+                if sim_item(entry)? == M_MAIN {
                     out.push(ItemKey(M_HOT), &name_of(M_HOT));
                     out.push(ItemKey(M_WARM), &name_of(M_WARM));
                 }
@@ -7935,23 +7652,13 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
-        let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"finish-spec-push-dst").get::<CodeBuilder>();
-        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
-        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
-            Ok(b) => b,
-            Err(e) => panic!("builder: {e:?}"),
-        };
+        let target = SimTarget::new(b"finish-spec-push-dst");
 
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let leaf_blzlir: &[u8] = tier_arena.local().alloc_slice_copy(leaf_encoded.as_slice());
 
-        let mut m_main = std::vec::Vec::new();
-        Up::Need { need: Needed::Symbol(WireSymbol(sym_of(M_MAIN))), thread: Thread(1) }
-            .encode(1, &mut m_main)
-            .expect("encode Up::Need");
+        let m_main = encode_need(sym_of(M_MAIN), 1, 1);
         let ms = Duration::from_millis;
 
         // Child asks ONLY for M_MAIN; receives 5 frames total:
@@ -7970,52 +7677,30 @@ mod tests {
             let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
             let fs = io.need_fs().expect("fs");
             let root_dir = fs.root();
-            let sim = Sim::new(seed + 500, Faults::default());
-            let mut cfg = config(
-                FileName::new("store").expect("dir"),
-                &StoreSettings::default(),
-                Facts { boot: Some(1), nonce: seed + 10 },
-                alloc,
-            );
-            cfg.liveness = Liveness::Reached;
-            let lent = match open(sim, cfg, alloc) {
-                Ok(l) => l,
-                Err(e) => panic!("open store: {e:?}"),
-            };
+            let lent = sim_store(seed + 500, seed + 10, &StoreSettings::default(), alloc).expect("open store");
 
             let mut code_store = MemoryStore::new_in(alloc);
             let sim_front = SimFront::new(&[M_MAIN], &PUSH_FORM, FACT, DIGEST);
-            let front = TierUpFront::new(sim_front, &lent, isa, machine, producer_bytes, alloc);
-            let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-            let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-            lazy.make_by(run_parent::Codes::Pooled);
+            let mut lazy = target.pooled(
+                sim_front, &lent,
+                RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
+            );
 
             let mut needs = Needs::new(alloc);
             let mut sim_io = SimIo::new(alloc);
 
-            let mut pool = SimPool::new(alloc, seed, machine, tier_arena.local(), leaf_blzlir, SimWork::Speculative(M_HOT));
+            let mut pool = SimPool::new(alloc, seed, target.machine, tier_arena.local(), leaf_blzlir, SimWork::Speculative(M_HOT));
             let mut child = SimChild::new(&acts, seed, ProcId(200));
-            let (ran, promoted_hot, promoted_warm) = with_brand(|brand| {
-                let brand_alloc = BrandedAlloc::new(alloc, brand);
-                let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                    t.drop_with(&brand_alloc);
-                });
-                tier_table.set_pgo_weight(&brand_alloc, sym_of(M_MAIN), 100);
-                tier_table.set_pgo_weight(&brand_alloc, sym_of(M_HOT), crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-                tier_table.set_pgo_weight(&brand_alloc, sym_of(M_WARM), 100);
-                let ran = drive_tiered_with_live(
-                    &mut child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                    &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                    &lent, isa, machine, jit_config,
-                    &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                    &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                    &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-                )
-                .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
-                let promoted_hot = tier_table.promoted_of(&sym_of(M_HOT)).is_some();
-                let promoted_warm = tier_table.promoted_of(&sym_of(M_WARM)).is_some();
-                (ran, promoted_hot, promoted_warm)
-            });
+            let (ran, promoted_hot, promoted_warm) = sim_io.drive(
+                &mut child, &mut needs, &mut lazy, jit_config, &mut pool, shared, alloc,
+                &[(sym_of(M_MAIN), 100), (sym_of(M_HOT), crate::pgo_store::JIT_HOT_BODY_WEIGHT), (sym_of(M_WARM), 100)],
+                |result, tier_table| {
+                    let ran = result.unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+                    let promoted_hot = tier_table.promoted_of(&sym_of(M_HOT)).is_some();
+                    let promoted_warm = tier_table.promoted_of(&sym_of(M_WARM)).is_some();
+                    (ran, promoted_hot, promoted_warm)
+                },
+            );
 
             assert_eq!(ran.status, 0, "seed {seed}: clean exit");
             assert_eq!(child.answers(), 5, "seed {seed}: Declare + Publish(MAIN) + 2 unsolicited Publish + proactive TierUpDown::Ready");
@@ -8054,11 +7739,7 @@ mod tests {
         struct ColdForm;
         impl Form for ColdForm {
             fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
-                let raw: [u8; 16] = entry
-                    .get(..16)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or(EntryError::Truncated { what: "item" })?;
-                match u128::from_le_bytes(raw) {
+                match sim_item(entry)? {
                     C_MAIN => {
                         for i in 0..C_D1_COUNT {
                             let id = C_D1_BASE + (i as u128);
@@ -8154,19 +7835,9 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
-        let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"cold-wavefront-dst").get::<CodeBuilder>();
-        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
-        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
-            Ok(b) => b,
-            Err(e) => panic!("builder: {e:?}"),
-        };
+        let target = SimTarget::new(b"cold-wavefront-dst");
 
-        let mut m_main = std::vec::Vec::new();
-        Up::Need { need: Needed::Symbol(WireSymbol(sym_of(C_MAIN))), thread: Thread(1) }
-            .encode(1, &mut m_main)
-            .expect("encode Up::Need");
+        let m_main = encode_need(sym_of(C_MAIN), 1, 1);
         let ms = Duration::from_millis;
 
         // Pre-compute the exact CodeKey of C_CACHED via `body_ids::instance_key` (Rule 30) so we
@@ -8177,8 +7848,8 @@ mod tests {
             ItemKey(C_CACHED),
             &name_of(C_CACHED),
             &seed_ids,
-            &builder,
-            &builder.producer,
+            &target.builder,
+            &target.builder.producer,
             alloc,
         )
         .expect("cached_key");
@@ -8189,28 +7860,17 @@ mod tests {
             let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
             let fs = io.need_fs().expect("fs");
             let root_dir = fs.root();
-            let sim = Sim::new(seed + 800, Faults::default());
-            let mut cfg = config(
-                FileName::new("store").expect("dir"),
-                &StoreSettings::default(),
-                Facts { boot: Some(1), nonce: seed + 20 },
-                alloc,
-            );
-            cfg.liveness = Liveness::Reached;
-            let lent = match open(sim, cfg, alloc) {
-                Ok(l) => l,
-                Err(e) => panic!("open store: {e:?}"),
-            };
+            let lent = sim_store(seed + 800, seed + 20, &StoreSettings::default(), alloc).expect("open store");
 
             let mut code_store = MemoryStore::new_in(alloc);
             code_store
                 .put(blaze_ladder::code_records::CodeClass::Toolchain, cached_key, cached_entry.as_slice())
                 .expect("seed C_CACHED");
 
-            let front = TierUpFront::new(sim_front(), &lent, isa, machine, producer_bytes, alloc);
-            let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-            let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-            lazy.make_by(run_parent::Codes::Pooled);
+            let mut lazy = target.pooled(
+                sim_front(), &lent,
+                RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
+            );
 
             let mut needs = Needs::new(alloc);
             let mut sim_io = SimIo::new(alloc);
@@ -8231,21 +7891,11 @@ mod tests {
                 Act::Exit { after: ms(5), status: 0 },
             ];
             let mut child = SimChild::new(&acts, seed, ProcId(300));
-            let ran = with_brand(|brand| {
-                let brand_alloc = BrandedAlloc::new(alloc, brand);
-                let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                    t.drop_with(&brand_alloc);
-                });
-                drive_tiered_with_live(
-                    &mut child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                    &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                    &lent, isa, machine, jit_config,
-                    &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                    &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                    &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-                )
-                .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"))
-            });
+            let ran = sim_io.drive(
+                &mut child, &mut needs, &mut lazy, jit_config, &mut pool, shared, alloc,
+                &[],
+                |result, _| result.unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}")),
+            );
 
             assert_eq!(ran.status, 0, "seed {seed}: clean exit");
             assert!(
@@ -8330,31 +7980,14 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
-        let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"opt-identical-test").get::<CodeBuilder>();
-        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
-        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
-            Ok(b) => b,
-            Err(e) => panic!("builder: {e:?}"),
-        };
+        let target = SimTarget::new(b"opt-identical-test");
 
         let io = Io::simulated(SimWorld::new(901, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root_dir = fs.root();
-        let sim = Sim::new(902, Faults::default());
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &StoreSettings { trusted_writer: true, ..StoreSettings::default() },
-            Facts { boot: Some(1), nonce: 1 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let lent = sim_store(902, 1, &settings, alloc).expect("open store");
 
         // Compile a real 0-position opt `CodeRecord` and use the exact same bytes for both the
         // published `-O0` slot record and the cached opt CAS record.
@@ -8363,7 +7996,7 @@ mod tests {
         let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
         let (rec_hash, rec_bytes) = compile_blzlir_to_opt_in(
             leaf_encoded.as_slice(),
-            machine,
+            target.machine,
             &mut wf,
             &tier_arena.local(),
         )
@@ -8374,7 +8007,7 @@ mod tests {
         let base_key = [0x77u8; 32];
 
         // Seed opt CAS with the EXACT same bytes as the published `-O0` record.
-        let opt_ptr = opt_ptr_key(sym, base_key, isa, machine.features);
+        let opt_ptr = opt_ptr_key(sym, base_key, target.isa, target.machine.features);
         let (_, wrote) = save_opt_cas(&lent, opt_ptr, rec_bytes).expect("save opt cas");
         let shape = Some(ContentId([0x28; 32]));
         let mut walked = std::vec::Vec::new_in(*lent.alloc());
@@ -8384,49 +8017,23 @@ mod tests {
 
         // Pre-populate `needs` with `sym` already published at `rec_id` (simulating BZEX01 load
         // where `record_loaded_opt_symbols` skipped `sym` because `entry.record_id == o0_rec`).
-        let mut needs = Needs::new(alloc);
-        let mut boot_out = wire_out(alloc);
-        let cert = start_list::Certificate::for_tests([0x55; 32]);
         let row = start_list::Row {
             symbol: WireSymbol(sym),
             key: CodeKey(ContentId(base_key)),
             record: rec_id,
         };
-        let mut sl_bytes: AVec<'_, u8> = Vec::new_in(alloc);
-        start_list::encode_lines(
-            &cert,
-            StartHead {
-                line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(sym) },
-                personality: None,
-            },
-            &[start_list::Line::Code(row)],
-            &mut sl_bytes,
-        )
-        .expect("encode start list");
-        let start_list::Held::Today(today_rows) =
-            start_list::read(sl_bytes.as_slice(), alloc).expect("read").under(&cert)
-        else {
-            panic!("expected Today");
-        };
-        let mut groups = Vec::new_in(alloc);
-        groups.extend(today_rows.groups());
-        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
-            panic!("place_ahead: {err:?}");
-        }
+        let mut needs = placed_needs([0x55; 32], &[row], alloc);
         assert_eq!(needs.published_record(&sym), Some(rec_id));
 
         let mut code_store = MemoryStore::new_in(alloc);
-        let front = TierUpFront::new(SimFront::empty(sym, &EmptyForm), &lent, isa, machine, producer_bytes, alloc);
-        let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-        let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-        lazy.make_by(run_parent::Codes::Pooled);
+        let mut lazy = target.pooled(
+            SimFront::empty(sym, &EmptyForm), &lent,
+            RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
+        );
 
         // Child also sends a runtime `TierUpUp::Request` for `sym` and expects exactly 1 reply
         // (`TierUpDown::Skip`, with ZERO unsolicited proactive `TierUpDown::Ready` frames!).
-        let mut tu_req: AVec<'_, u8> = Vec::new_in(alloc);
-        TierUpUp::Request(TierUpRequest { slot: Slot(0), symbol: WireSymbol(sym) })
-            .encode(1, &mut tu_req)
-            .expect("encode TierUpUp::Request");
+        let tu_req = encode_tier_up(Slot(0), sym, 1, alloc);
         let ms = Duration::from_millis;
         let acts = [
             Act::Send { after: ms(1), message: tu_req.as_slice() },
@@ -8437,29 +8044,19 @@ mod tests {
         let mut sim_io = SimIo::new(alloc);
         let mut pool = NoopPool { tier_up_dispatches: 0 };
 
-        let (ran, promoted_empty) = with_brand(|brand| {
-            let brand_alloc = BrandedAlloc::new(alloc, brand);
-            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                t.drop_with(&brand_alloc);
-            });
-            // Mark `sym` hot in PGO (`JIT_HOT_BODY_WEIGHT`) with empty `LOADED_OPT` flag.
-            tier_table.set_pgo_weight(&brand_alloc, sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-            let ran = drive_tiered_with_live(
-                &mut child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                &lent, isa, machine, JitConfig::new(2, 2, DEMAND_BOUND),
-                &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-            )
-            .expect("drive_tiered_with_live byte-identical opt run");
-            let warm = finish_sota_scan_epoch(&lent, shape, seeded, tier_table.wrote_new_opt, &mut walked).expect("warm epoch");
-            assert_eq!(warm.0, seeded.0, "cached opt hits advanced the scan epoch");
-            assert_eq!(load_sota_scan_epoch(&lent, shape).expect("reload epoch").0, seeded.0);
-            assert_eq!(walked.len(), 2, "a warm root must retain the epoch pair");
-            let promoted_empty = tier_table.promoted_len() == 0;
-            (ran, promoted_empty)
-        });
+        let (ran, promoted_empty) = sim_io.drive(
+            &mut child, &mut needs, &mut lazy, JitConfig::new(2, 2, DEMAND_BOUND), &mut pool, shared, alloc,
+            &[(sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT)],
+            |result, tier_table| {
+                let ran = result.expect("drive_tiered_with_live byte-identical opt run");
+                let warm = finish_sota_scan_epoch(&lent, shape, seeded, tier_table.wrote_new_opt, &mut walked).expect("warm epoch");
+                assert_eq!(warm.0, seeded.0, "cached opt hits advanced the scan epoch");
+                assert_eq!(load_sota_scan_epoch(&lent, shape).expect("reload epoch").0, seeded.0);
+                assert_eq!(walked.len(), 2, "a warm root must retain the epoch pair");
+                let promoted_empty = tier_table.promoted_len() == 0;
+                (ran, promoted_empty)
+            },
+        );
 
         assert_eq!(ran.status, 0);
         assert!(
@@ -8547,18 +8144,7 @@ mod tests {
         use blaze_tier::record::{Emitted, encode, seal};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let sim = Sim::new(91, Faults::default());
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
-            Facts { boot: Some(1), nonce: 9 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+        let lent = sim_store(91, 9, &StoreSettings::default(), alloc).expect("open store");
 
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let features = ExportLtoMachine::LSE;
@@ -8769,14 +8355,7 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared = heap.shared();
-        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
-        let machine = export_machine(isa);
-        let producer = Producers::for_tests(b"warm-proactive-cold-front").get::<CodeBuilder>();
-        let producer_bytes = LtoProducerId::from_parts(producer.id().0, b"test-driver", b"0.0.0-test");
-        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
-            Ok(b) => b,
-            Err(e) => panic!("builder: {e:?}"),
-        };
+        let target = SimTarget::new(b"warm-proactive-cold-front");
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let leaf_blzlir: &[u8] = tier_arena.local().alloc_slice_copy(leaf_encoded.as_slice());
@@ -8785,71 +8364,34 @@ mod tests {
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root_dir = fs.root();
-        let sim = Sim::new(921, Faults::default());
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
-            Facts { boot: Some(1), nonce: 42 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let lent = match open(sim, cfg, alloc) {
-            Ok(l) => l,
-            Err(e) => panic!("open store: {e:?}"),
-        };
+        let lent = sim_store(921, 42, &StoreSettings::default(), alloc).expect("open store");
         let mut code_store = MemoryStore::new_in(alloc);
-        let front = TierUpFront::new(
-            SimFront::new(&[M_CACHED, M_UNCACHED], &EmptyForm, FACT, DIGEST),
-            &lent,
-            isa,
-            machine,
-            producer_bytes,
-            alloc,
+        let mut lazy = target.pooled(
+            SimFront::new(&[M_CACHED, M_UNCACHED], &EmptyForm, FACT, DIGEST), &lent,
+            RecordsDir { cx: &cx, dir: &root_dir }, &mut code_store, alloc,
         );
-        let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
-        let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
-        lazy.make_by(run_parent::Codes::Pooled);
 
         // Pre-place BOTH hot PGO symbols, but seed `BLZLIR03` ONLY for `M_CACHED`.
         let cached_sym = sym_of(M_CACHED);
         let uncached_sym = sym_of(M_UNCACHED);
         let cached_base = [0x51u8; 32];
         let uncached_base = [0x52u8; 32];
-        let mut needs = Needs::new(alloc);
-        let mut boot_out = wire_out(alloc);
-        let cert = start_list::Certificate::for_tests([0x77; 32]);
-        let mut sl_bytes: AVec<'_, u8> = Vec::new_in(alloc);
-        start_list::encode_lines(
-            &cert,
-            StartHead {
-                line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(cached_sym) },
-                personality: None,
-            },
+        let mut needs = placed_needs(
+            [0x77; 32],
             &[
-                start_list::Line::Code(start_list::Row {
+                start_list::Row {
                     symbol: WireSymbol(cached_sym),
                     key: CodeKey(ContentId(cached_base)),
                     record: RecordId(blaze_blake3::hash(&M_CACHED.to_le_bytes())),
-                }),
-                start_list::Line::Code(start_list::Row {
+                },
+                start_list::Row {
                     symbol: WireSymbol(uncached_sym),
                     key: CodeKey(ContentId(uncached_base)),
                     record: RecordId(blaze_blake3::hash(&M_UNCACHED.to_le_bytes())),
-                }),
+                },
             ],
-            &mut sl_bytes,
-        )
-        .expect("encode start list");
-        let start_list::Held::Today(today_rows) =
-            start_list::read(sl_bytes.as_slice(), alloc).expect("read").under(&cert)
-        else {
-            panic!("expected Today");
-        };
-        let mut groups = Vec::new_in(alloc);
-        groups.extend(today_rows.groups());
-        if let Err(err) = needs.place_ahead(groups.as_slice(), &mut boot_out) {
-            panic!("place_ahead: {err:?}");
-        }
+            alloc,
+        );
         let lir_key = blaze_blake3::hash(leaf_blzlir);
         lazy.image_sources().0.persist_blzlir_bytes(
             CodeSymbol(cached_sym),
@@ -8861,7 +8403,7 @@ mod tests {
         let ms = Duration::from_millis;
         let mut sim_io = SimIo::new(alloc);
         let mut pool = WarmPool {
-            machine,
+            machine: target.machine,
             tier_local: tier_arena.local(),
             leaf_blzlir,
             in_flight_tier_ups: Vec::new_in(alloc),
@@ -8873,32 +8415,23 @@ mod tests {
         // without calling `M_UNCACHED` — front end MUST stay 100% cold!
         let short_acts = [Act::Await { answers: 1 }, Act::Exit { after: ms(1), status: 0 }];
         let mut short_child = SimChild::new(&short_acts, 1, ProcId(301));
-        let (promoted_cached, promoted_uncached, uncached_no_tierup, still_cold) = with_brand(|brand| {
-            let brand_alloc = BrandedAlloc::new(alloc, brand);
-            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                t.drop_with(&brand_alloc);
-            });
-            tier_table.set_pgo_weight(&brand_alloc, cached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-            tier_table.set_pgo_weight(&brand_alloc, uncached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-            let ran = match drive_tiered_with_live(
-                &mut short_child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                &lent, isa, machine, JitConfig::new(2, 2, DEMAND_BOUND),
-                &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-            ) {
-                Ok(ran) => ran,
-                Err(err) => panic!("warm proactive run: {err:?}"),
-            };
-            assert_eq!(ran.status, 0);
-            (
-                tier_table.promoted_of(&cached_sym).is_some(),
-                tier_table.promoted_of(&uncached_sym).is_some(),
-                tier_table.is_newly_no_tierup(&uncached_sym),
-                lazy.is_cold(),
-            )
-        });
+        let (promoted_cached, promoted_uncached, uncached_no_tierup) = sim_io.drive(
+            &mut short_child, &mut needs, &mut lazy, JitConfig::new(2, 2, DEMAND_BOUND), &mut pool, shared, alloc,
+            &[(cached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT), (uncached_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT)],
+            |result, tier_table| {
+                let ran = match result {
+                    Ok(ran) => ran,
+                    Err(err) => panic!("warm proactive run: {err:?}"),
+                };
+                assert_eq!(ran.status, 0);
+                (
+                    tier_table.promoted_of(&cached_sym).is_some(),
+                    tier_table.promoted_of(&uncached_sym).is_some(),
+                    tier_table.is_newly_no_tierup(&uncached_sym),
+                )
+            },
+        );
+        let still_cold = lazy.is_cold();
         assert!(still_cold, "startup proactive PGO MUST keep warm run front end 100% cold");
         assert!(promoted_cached, "BLZLIR03-cached hot symbol must still proactively promote");
         assert!(!promoted_uncached, "uncached hot symbol must not trigger startup LowerAndOptimize");
@@ -8909,38 +8442,25 @@ mod tests {
         // Phase 2: a real run that actually calls `M_UNCACHED` hotly sends `TierUpUp::Request`,
         // which MUST use `AllowFrontendLower` and promote `M_UNCACHED` via `LowerAndOptimize`.
         let (uncached_slot, _) = needs.symbol_slot_key(&uncached_sym).expect("slot");
-        let mut req_frame: AVec<'_, u8> = Vec::new_in(alloc);
-        TierUpUp::Request(blaze_launch::wire::tier_up::TierUpRequest {
-            slot: uncached_slot,
-            symbol: WireSymbol(uncached_sym),
-        })
-        .encode(1, &mut req_frame)
-        .expect("encode TierUpUp::Request");
+        let req_frame = encode_tier_up(uncached_slot, uncached_sym, 1, alloc);
         let hot_acts = [
             Act::Send { after: ms(1), message: req_frame.as_slice() },
             Act::Await { answers: 1 },
             Act::Exit { after: ms(1), status: 0 },
         ];
         let mut hot_child = SimChild::new(&hot_acts, 2, ProcId(302));
-        let promoted_after_req = with_brand(|brand| {
-            let brand_alloc = BrandedAlloc::new(alloc, brand);
-            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
-                t.drop_with(&brand_alloc);
-            });
-            let ran = match drive_tiered_with_live(
-                &mut hot_child, &mut needs, &mut lazy, &[], &sim_io.bounds,
-                &mut sim_io.signals, &mut sim_io.inbox, &mut sim_io.out,
-                &lent, isa, machine, JitConfig::new(2, 2, DEMAND_BOUND),
-                &mut pool, &mut crate::split_pane_driver::NoopJitDock, shared,
-                &mut sim_io.startup, &mut tier_table, &brand_alloc,
-                &mut sim_io.opt, &mut sim_io.lir, None, alloc,
-            ) {
-                Ok(ran) => ran,
-                Err(err) => panic!("runtime TierUpUp::Request run: {err:?}"),
-            };
-            assert_eq!(ran.status, 0);
-            tier_table.promoted_of(&uncached_sym).is_some()
-        });
+        let promoted_after_req = sim_io.drive(
+            &mut hot_child, &mut needs, &mut lazy, JitConfig::new(2, 2, DEMAND_BOUND), &mut pool, shared, alloc,
+            &[],
+            |result, tier_table| {
+                let ran = match result {
+                    Ok(ran) => ran,
+                    Err(err) => panic!("runtime TierUpUp::Request run: {err:?}"),
+                };
+                assert_eq!(ran.status, 0);
+                tier_table.promoted_of(&uncached_sym).is_some()
+            },
+        );
         assert!(promoted_after_req, "actual runtime TierUpUp::Request must promote via LowerAndOptimize");
         assert_eq!(pool.lower_dispatches, 1);
     }
@@ -9093,17 +8613,7 @@ mod tests {
     #[test]
     fn warm_launch_plan_skips_sota_rescan_when_sota_slot_count_is_zero_and_rescans_on_epoch_bump() {
         let alloc = blaze_own::testing::heap().alloc();
-        let sim = Sim::new(2040, Faults::default());
-        let mut cfg = config(
-            FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
-            Facts { boot: Some(1), nonce: 9 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let Ok(lent) = open(sim, cfg, alloc) else {
-            panic!("open store");
-        };
+        let Ok(lent) = sim_store(2040, 9, &StoreSettings::default(), alloc) else { panic!("open store") };
 
         let shape = blaze_ids::ContentId::of("warm zero sota test shape", b"hello-world");
         let name = crate::start_list::ListName::of(&shape);

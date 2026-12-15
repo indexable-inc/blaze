@@ -22,7 +22,7 @@
 #[cfg(test)]
 extern crate std;
 
-pub mod air_tv;
+pub mod tv;
 pub mod backend_and_runtime_proofs;
 pub mod bv_lrat;
 pub mod check;

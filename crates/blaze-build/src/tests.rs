@@ -1226,7 +1226,7 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
         .expect("the AIR literal lowers to verified Stage B");
     let (func, coroutine) = stage.lir.into_parts();
     assert!(coroutine.is_none());
-    let built = crate::air_layout::build_from_stage_b(func, stage.refs, stage.statics, stage.vtables, Global);
+    let built = crate::body_layout::build_from_stage_b(func, stage.refs, stage.statics, stage.vtables, Global);
     assert_eq!(one(&built, &[]), 42);
 }
 

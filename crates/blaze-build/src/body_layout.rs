@@ -16,8 +16,8 @@ use blaze_typeck::typed_body::{
 };
 use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
-use crate::air_drop::{self, DropAnalysis};
-use crate::air_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
+use crate::drop_lower::{self, DropAnalysis};
+use crate::body_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
 use crate::guarded::guard;
 use crate::instance::PtyMap;
 use crate::intrinsics::target::{self, Target};
@@ -712,7 +712,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             .map(|c| Local(c.plan.state_param + 1));
         let DirectHints { hints, ground_to_air, array_literal_tys, drop_answers } =
             direct.unwrap_or_else(|| DirectHints::collect(air, alloc));
-        let drops = air_drop::analyze_with_coroutine(
+        let drops = drop_lower::analyze_with_coroutine(
             body,
             air.ground_types,
             &mut layouts,

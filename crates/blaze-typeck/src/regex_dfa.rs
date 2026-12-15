@@ -1966,7 +1966,7 @@ fn extract_pure_suffix_literal<A: Allocator + Copy>(
 // Single-Pass Compiled Multi-Arm DFA + Capture Extraction
 // ============================================================================
 
-/// Compiled single-pass multi-arm regex dispatcher ready for `air_lower` / runtime execution.
+/// Compiled single-pass multi-arm regex dispatcher ready for `body_lower` / runtime execution.
 #[derive(Debug)]
 pub struct CompiledMultiDfa<A: Allocator> {
     minterms: MintermTable<A>,

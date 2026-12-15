@@ -12,7 +12,7 @@ mod drops;
 pub(super) fn compare_machine<'a>(
     view: &BodyView<'_>, checked: &blaze_typeck::Checked<'_>, sig: &FnSig<'_>, adts: &dyn Adts, alloc: Alloc<'a>,
 ) -> (blaze_lir::Func<Alloc<'a>>, blaze_lir::coroutine_machine::MachineShape) {
-    use crate::air_lower::{ContractAssumeMode, LowerEntry, lower_checked_direct};
+    use crate::body_lower::{ContractAssumeMode, LowerEntry, lower_checked_direct};
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     reset();
@@ -24,10 +24,10 @@ pub(super) fn compare_machine<'a>(
     let air = lower_checked_direct(view, checked, sig, &mut subst, adts, alloc,
         LowerEntry::Owned { source_entry: true }, ContractAssumeMode::VerifiedOnly, false).unwrap();
     let mut air = guard(air, alloc);
-    let plan = with alloc = alloc { crate::air_machine::prepare(&mut air.0, &mut subst, adts, 2, alloc).unwrap() };
+    let plan = with alloc = alloc { crate::machine_lower::prepare(&mut air.0, &mut subst, adts, 2, alloc).unwrap() };
     let (air, _) = blaze_own::LinearGuard::dismiss(air);
     let owned = guard(air.into_owned(alloc).unwrap(), alloc);
-    let (reference, expected) = crate::air_layout::owned_pre_split(&owned.0, &mut subst, adts, plan, alloc);
+    let (reference, expected) = crate::body_layout::owned_pre_split(&owned.0, &mut subst, adts, plan, alloc);
     let copies = assert_owned_counts();
     assert!(copies > 0, "machine argument initializers precede the original entry");
     assert_eq!(func.view(), reference.view());

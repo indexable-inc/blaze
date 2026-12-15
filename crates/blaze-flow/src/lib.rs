@@ -44,7 +44,7 @@ pub mod suspend;
 pub mod view_borrows;
 
 #[cfg(test)]
-mod air_dst_tests;
+mod dst_tests;
 #[cfg(test)]
 mod operand_order_tests;
 #[cfg(test)]

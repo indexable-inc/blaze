@@ -11,7 +11,7 @@ certificate checkers:
   3. Lexical `region` / stack-frame outlives preorder & non-escape (`regionOutlives_refl`,
      `regionOutlives_trans`, `local_frame_cannot_escape_to_caller`,
      `inner_region_cannot_escape_to_outer`).
-- `crates/blaze-cert/src/air_tv.rs` (Alive2-style `AIR` translation validation):
+- `crates/blaze-cert/src/tv.rs` (Alive2-style `AIR` translation validation):
   4. Exact `AirRefines` reflexivity, transitivity, UB bottom, and trap/value preservation.
 
 Core Lean 4 `v4.35.0` only — zero external dependencies, zero `sorry`, zero `admit`, zero custom
@@ -231,14 +231,14 @@ theorem inner_region_cannot_escape_to_outer (inner outer : RegionDepth) (hStrict
 
 /-! ### 4. Alive2-Style `AIR` Translation Validation Refinement (`AirRefines`) -/
 
-/-- Execution outcome matching `air_tv::AirOutcome`. -/
+/-- Execution outcome matching `tv::AirOutcome`. -/
 inductive AirOutcome (α : Type) where
   | ok (v : α)
   | trap
   | ub
   deriving DecidableEq, Repr
 
-/-- Exact Alive2 refinement relation `before ⊑ after` matching `air_tv::air_refines`:
+/-- Exact Alive2 refinement relation `before ⊑ after` matching `tv::air_refines`:
     whenever `before` is not `ub`, `after` MUST equal `before` (exact value or exact trap). -/
 def AirRefines {α : Type} (before after : AirOutcome α) : Prop :=
   before ≠ .ub → after = before
