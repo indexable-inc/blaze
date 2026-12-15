@@ -293,6 +293,32 @@ fn by_name<'w>(w: &'w World<'static>, name: &str) -> StdVec<&'w crate::Crate<'st
 const IN_ORDER: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 #[test]
+fn graphs_bypassing_manifest_layout_still_obey_blaze_editions() {
+    let lock = lock();
+    let mut store = store(lock);
+    for blaze in BlazeEdition::ALL {
+        let edition = PackageEdition { syntax: blaze.rust(), blaze: Some(blaze) };
+        for (kind, script) in [(UnitKind::BuildScript, None), (UnitKind::ProcMacro, None), (UnitKind::Lib, Some(1))] {
+            let is_macro = kind == UnitKind::ProcMacro;
+            let host = kind != UnitKind::Lib;
+            let mut units = AVec::new_in(g());
+            units.push(unit(lock, "util", kind, host, edition, &[], script));
+            if script.is_some() {
+                // A Rust script row alone is legal. The Blaze library's edge must fail.
+                units.push(unit(lock, "util", UnitKind::BuildScript, true, RUST21, &[], None));
+            }
+            let graph = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(g()), left_out: AVec::new_in(g()) }));
+            let error = listed_or(graph, lock, &mut store).err().expect("forbidden Blaze unit");
+            if is_macro {
+                assert!(matches!(error, WorldError::BlazeEditionProcMacro { package: "util" }));
+            } else {
+                assert!(matches!(error, WorldError::BlazeEditionBuildScript { package: "util" }));
+            }
+        }
+    }
+}
+
+#[test]
 fn the_inputs_hold_what_each_unit_is_given() {
     let w = made(&IN_ORDER);
     let names: StdVec<&str> = w.crates.iter().map(|c| c.input.name).collect();

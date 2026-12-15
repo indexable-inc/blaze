@@ -109,8 +109,8 @@ impl fmt::Display for Edition {
 /// A blaze edition (docs/plan/design/std.md, "The blaze edition: opting in";
 /// docs/plan/design/edition.md): a package opts in with `edition = "blaze-2026.11"` in
 /// its manifest, which is the Rust edition [`BlazeEdition::rust`] plus the crate attribute
-/// [`BlazeEdition::crate_attr`] on each of the package's crates (but its build script and a
-/// proc-macro target). Under it the crate's `std` is the dependency named
+/// [`BlazeEdition::crate_attr`] on each of the package's crates. Both Blaze editions forbid
+/// build scripts and proc-macro targets. The crate's `std` is the dependency named
 /// [`BlazeEdition::STD`], its prelude is that crate's `prelude::` module
 /// [`BlazeEdition::prelude`], and a program's `main` takes its world as parameters. A crate
 /// without the attribute is Rust's, unchanged. The one home of every spelling: the manifest's
@@ -243,6 +243,13 @@ impl BlazeEdition {
         }
     }
 
+    /// Whether packages on this edition omit the Scripts stage entirely.
+    pub const fn forbids_scripts_and_proc_macros(self) -> bool {
+        match self {
+            BlazeEdition::Blaze2026_11 | BlazeEdition::Blaze2027 => true,
+        }
+    }
+
     /// The blaze syntax extensions enabled by default for crates on this edition.
     /// Every Blaze edition enables all finished 2040 syntax extensions automatically with zero
     /// `#![blaze::...]` boilerplate; plain Rust editions (`2015`–`2024`) remain `Extensions::NONE`.
@@ -308,6 +315,9 @@ pub struct PackageEdition {
     pub blaze: Option<BlazeEdition>,
 }
 
+/// A source file inherits its package's resolved edition.
+pub use PackageEdition as FileEdition;
+
 /// A manifest `edition` value that is no Rust edition and no blaze edition: the value is the
 /// caller's text, so the error holds none of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +349,16 @@ impl PackageEdition {
     /// Whether this package uses a Blaze edition.
     pub const fn is_blaze(self) -> bool {
         self.blaze.is_some()
+    }
+
+    /// Whether the manifest must reject build scripts and proc-macro targets.
+    pub const fn forbids_scripts_and_proc_macros(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.forbids_scripts_and_proc_macros(),
+            None => match self.syntax {
+                Edition::Edition2015 | Edition::Edition2018 | Edition::Edition2021 | Edition::Edition2024 => false,
+            },
+        }
     }
 
     /// The syntax extensions enabled by default for this package's edition (`Extensions::ALL_BLAZE`
@@ -598,7 +618,7 @@ mod blaze_edition_tests {
     use blaze_own::FixedString;
 
     use super::{
-        BlazeEdition, Edition, Extensions, KnownBlazeEditions, NoEdition, PackageEdition,
+        BlazeEdition, Edition, Extensions, FileEdition, KnownBlazeEditions, NoEdition, PackageEdition,
         ParseEditionError,
     };
 
@@ -634,6 +654,19 @@ mod blaze_edition_tests {
         assert_eq!(BlazeEdition::NEXT, *BlazeEdition::ALL.last().unwrap());
         assert_eq!(BlazeEdition::Blaze2026_11.rust(), Edition::Edition2024);
         assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
+    }
+
+    #[test]
+    fn only_blaze_editions_forbid_scripts_and_proc_macros() {
+        for edition in BlazeEdition::ALL {
+            assert!(edition.forbids_scripts_and_proc_macros(), "{edition}");
+            let file = FileEdition::of_manifest(edition.manifest()).unwrap();
+            assert!(file.forbids_scripts_and_proc_macros(), "{edition}");
+        }
+        for syntax in Edition::iter() {
+            let file = FileEdition { syntax, blaze: None };
+            assert!(!file.forbids_scripts_and_proc_macros(), "Rust {syntax}");
+        }
     }
 
     /// Both `Blaze2026_11` and `Blaze2027` enable all 7 syntax extensions, arbitrary-width
