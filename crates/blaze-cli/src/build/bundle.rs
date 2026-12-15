@@ -4,7 +4,7 @@ use blaze_cas::plain::Par as _;
 use blaze_code::record::{Space, Symbol};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::RowKind;
-use blaze_ladder::code_records::{Builder, CodeKey, EntryError, EntryView, entry_of, statics};
+use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryError, EntryView, entry_under, statics};
 use blaze_ladder::native_links::Platform;
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm, Roots, Special, make_special};
@@ -42,8 +42,8 @@ fn read_entry<'a>(
     symbol: Symbol,
     frame: &Frame,
     heap: &'static Heap,
-) -> Result<&'a [u8], CliError> {
-    entry_of(store, key)
+) -> Result<(CodeKey, &'a [u8]), CliError> {
+    entry_under(store, key)
         .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("reading ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap))?
         .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol: symbol.0 }, heap))
 }
@@ -118,7 +118,7 @@ fn validate_native_exports(
 #[derive(Clone, Copy)]
 struct BundleRecord<'a> {
     symbol: Symbol,
-    bytes: &'a [u8],
+    proof: blaze_tier::record::VerifiedRecordBytes<'a>,
     id: [u8; 32],
     // None means the caller must resolve position slots with its NamesRecords.
     publication: Option<Result<bool, blaze_code::unwind::UnwindError>>,
@@ -137,7 +137,7 @@ impl<'a> BundleRecord<'a> {
         } else {
             Some(Ok(false))
         };
-        Self { symbol, bytes, id: blaze_blake3::hash(bytes), publication }
+        Self { symbol, proof: view.verified_bytes(), id: blaze_blake3::hash(bytes), publication }
     }
 }
 
@@ -181,15 +181,15 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     for (row, outcome) in state.outcomes.iter().enumerate() {
         let symbol = state.walk.symbol(row);
         let kind = state.walk.kind(row);
-        let entry = match outcome {
+        let (entry, proof) = match outcome {
             RowOutcome::Keyed(key) => match read_entry(&state.codes, *key, symbol, frame, heap) {
-                Ok(bytes) => bytes,
+                Ok((under, bytes)) => (bytes, state.codes.pinned_record(under, bytes)),
                 Err(why) => {
                     walk_error = Some(why);
                     break;
                 }
             },
-            RowOutcome::Unkeyed(bytes) => bytes.as_slice(),
+            RowOutcome::Unkeyed(bytes) => (bytes.as_slice(), None),
             RowOutcome::SkippedColdLazy => match (bundle_scope, kind) {
                 (BundleScope::Hot, RowKind::Instance) => {
                     skipped.push(symbol.0);
@@ -212,7 +212,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
                 break;
             }
         };
-        entries.push((symbol, kind, entry));
+        entries.push((symbol, kind, entry, proof));
     }
     let tls_descriptor = blaze_ladder::symbols::tls_desc_symbol();
     let getter = blaze_ladder::symbols::tls_getter_symbol();
@@ -223,12 +223,12 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
         let mut records = Vec::with_capacity_in(hi - lo, shared);
         let mut datums = Vec::new_in(shared);
         let mut has_tls = false;
-        for &(symbol, kind, bytes) in rows.iter().skip(lo).take(hi - lo) {
+        for &(symbol, kind, bytes, proof) in rows.iter().skip(lo).take(hi - lo) {
             // One checked entry view supplies both the record and its vtables.
             let malformed = |why| (symbol, why);
             match kind {
                 RowKind::Instance => {
-                    let entry = EntryView::read(bytes).map_err(malformed)?;
+                    let entry = EntryView::read_pinned(bytes, proof).map_err(malformed)?;
                     let view = &entry.record;
                     has_tls |= (0..view.targets()).any(|i| {
                         let reference = view.target(i);
@@ -283,8 +283,8 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
             .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("generating ").str(name).str(": ").debug(&why)), frame, heap))?);
     }
     for special in made {
-        let entry = read_entry(&special_store, special.key, special.symbol, frame, heap)?;
-        let view = EntryView::read(entry)
+        let (under, entry) = read_entry(&special_store, special.key, special.symbol, frame, heap)?;
+        let view = special_store.read_entry(under, entry)
             .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("decoding generated ").hex_bytes(&special.symbol.0).str(": ").put_display(&why)), frame, heap))?;
         records.push(BundleRecord::new(special.symbol, &view, no_personality));
     }
@@ -296,7 +296,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
         let needs_personality = match record.publication {
             Some(result) => result.map_err(|why| crate::run_parent::ParentError::Unwind { symbol: symbol.0, why }),
             None => with alloc = alloc {
-                crate::run_parent::record_publication(symbol.0, record.bytes, no_personality, &mut row, || Ok(names))
+                crate::run_parent::verified_publication(symbol.0, record.proof, no_personality, &mut row, || Ok(names))
             },
         }.map_err(|why| box_err(ExportCliError::BundleRecord { symbol: symbol.0, why }, heap))?;
         if needs_personality {
@@ -309,7 +309,8 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
         groups.push(GroupInput {
             symbol: record.symbol.0,
             record_id: record.id,
-            code_bytes: record.bytes,
+            code_bytes: record.proof.bytes(),
+            proof: Some(record.proof),
             values: row_values.as_slice(),
             // Datums belong to the image as a whole. Supply their table once.
             datums: if groups.is_empty() { datums.as_slice() } else { &[] },
@@ -436,8 +437,9 @@ pub(super) fn publish(
         .map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
     let launcher = crate::launcher_stub::read_file_bytes(path.as_str(), heap.alloc())
         .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("reading ").str(path.as_str()).str(": ").put_display(&why)), frame, heap))?;
-    let bundle = blaze_export::bundle::assemble(launcher.as_slice(), image, heap.alloc())
+    let bundle = with alloc = heap.alloc() { blaze_export::bundle::assemble(launcher.as_slice(), image) }
         .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("embedding BZBA01 in ").str(path.as_str()).str(": ").show(&why)), frame, heap))?;
+    let bundle = blaze_ladder::Covariant::new(bundle, heap.alloc());
     super::link::write_executable(cx, fs, output, bundle.as_slice(), heap)?;
     u64::try_from(bundle.len()).map_err(|_| CliError::Usage("JIT bundle length too large"))
 }

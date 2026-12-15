@@ -35,7 +35,7 @@ use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_keyed::store::Put;
 use blaze_ladder::body_ids::{EntryForm, Form, LIR_STUB_MAGIC};
-use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, StoreError};
+use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, EntryError, EntryView, StoreError};
 use blaze_ladder::run::make_one::export_lto::BuiltLirView;
 use blaze_own::Vec as OwnVec;
 
@@ -128,6 +128,11 @@ pub(crate) fn single_flight_code_entry<E>(
 // registry of reserved tags). A record under a code key with another tag is refused by name,
 // never read as code.
 
+struct PinnedEntry<'m> {
+    bytes: &'m [u8],
+    record: Option<blaze_tier::record::VerifiedRecordBytes<'m>>,
+}
+
 /// The code index over the command's store (the module doc). `'m` is the borrow of the
 /// command's [`Lent`]; every byte a get returns lives as long.
 pub(crate) struct HomeCodeStore<'m, D: Driver> {
@@ -152,7 +157,7 @@ pub(crate) struct HomeCodeStore<'m, D: Driver> {
     /// manifest (after concurrent `blaze gc` swept an unrooted pre-existing segment) from making
     /// an already-stepped entry disappear (`MissingEntry`) before the command finishes reading it,
     /// and enables [`HomeCodeStore::ensure_persisted`] to rewrite any swept entry before rooting.
-    lent_entries: RefCell<Map<[u8; 32], &'m [u8], BuildKeyHasher, StoreAlloc>>,
+    lent_entries: RefCell<Map<[u8; 32], PinnedEntry<'m>, BuildKeyHasher, StoreAlloc>>,
     /// Pointer associations (`code_key -> content_key`) observed or written during this command so
     /// [`HomeCodeStore::ensure_persisted`] can rewrite any swept pointer before `keep_program`
     /// roots it.
@@ -177,6 +182,16 @@ pub(crate) struct HomeCodeStore<'m, D: Driver> {
 const REACHED_MOST: usize = INDEX_KEYS_MOST;
 
 impl<'m, D: Driver> HomeCodeStore<'m, D> {
+    /// Copy only the immutable proof to parallel decoders. The pin index
+    /// stays on the command thread and a cold entry is checked by its worker.
+    pub(crate) fn pinned_record(
+        &self, under: CodeKey, bytes: &[u8],
+    ) -> Option<blaze_tier::record::VerifiedRecordBytes<'m>> {
+        let pins = self.lent_entries.borrow();
+        let pin = pins.get(&under.0.0)?;
+        if core::ptr::eq(pin.bytes, bytes) { pin.record } else { None }
+    }
+
     pub(crate) fn new(lent: &'m Lent<D, StoreAlloc>) -> HomeCodeStore<'m, D> {
         let alloc = *lent.alloc();
         let opened_gen = lent.generation();
@@ -212,17 +227,25 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         self.flight_root.as_deref()
     }
 
-    fn pin_committed(&self, key: CodeKey, cas: CasKey) -> Result<(), StoreError> {
+    fn pin_committed(&self, key: CodeKey, cas: CasKey) -> Result<bool, StoreError> {
         if self.lent_entries.borrow().contains_key(&cas.0.0) {
-            return Ok(());
+            return Ok(true);
         }
         match self.lent.get_committed(&cas).map_err(|error| refused(key, error))? {
             CommittedLend::Found(lend) if ReservedTag::Code.is(lend.tag) => {
-                self.lent_entries.borrow_mut().insert(cas.0.0, lend.bytes);
+                self.lent_entries.borrow_mut().insert(cas.0.0, PinnedEntry { bytes: lend.bytes, record: None });
             }
-            CommittedLend::Found(_) | CommittedLend::InArena | CommittedLend::Absent => {}
+            CommittedLend::Found(_) => return Err(StoreError::Failed {
+                key, what: "cannot pin a code payload filed under another tag",
+            }),
+            CommittedLend::Absent => return Err(StoreError::Failed {
+                key, what: "a code payload disappeared before it could be pinned",
+            }),
+            // A point can precede the commit of its target. The pending put
+            // will be pinned from its mapping as soon as the commit completes.
+            CommittedLend::InArena => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Commits `self.lent` and pins every key in `self.pending_puts` (both `BLZLRS01` / `BZCE`
@@ -230,19 +253,25 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     /// sweeping an unrooted mid-walk segment can always be restored by [`Self::ensure_persisted`].
     pub(crate) fn commit_and_pin(&mut self, key: CodeKey) -> Result<(), StoreError> {
         self.lent.commit().map_err(|error| refused(key, error))?;
-        let mut idx = 0usize;
-        while idx < self.pending_puts.len() {
-            let cas = self.pending_puts[idx];
-            self.pin_committed(CodeKey(cas.0), cas)?;
-            idx += 1;
+        self.pin_pending()
+    }
+
+    fn pin_pending(&mut self) -> Result<(), StoreError> {
+        for &cas in self.pending_puts.iter() {
+            let key = CodeKey(cas.0);
+            if !self.pin_committed(key, cas)? {
+                return Err(StoreError::Failed { key, what: "a committed code payload is still in the arena" });
+            }
         }
         self.pending_puts.clear();
         Ok(())
     }
 
-    /// Commits and pins `self.pending_puts` only when `self.lent.needs_commit()` is true.
+    /// Pin pending payloads even if another publisher already committed them.
     pub(crate) fn commit_and_pin_if_needed(&mut self, key: CodeKey) -> Result<bool, StoreError> {
         if !self.lent.needs_commit() {
+            // The shard barrier can have flushed these payloads already.
+            self.pin_pending()?;
             return Ok(false);
         }
         self.commit_and_pin(key)?;
@@ -305,8 +334,8 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         }
         let alloc = *self.lent.alloc();
         let mut entries: OwnVec<([u8; 32], &'m [u8]), StoreAlloc> = OwnVec::with_capacity_in(self.lent_entries.borrow().len(), alloc);
-        for (&raw, &bytes) in self.lent_entries.borrow().iter() {
-            entries.push((raw, bytes));
+        for (&raw, pin) in self.lent_entries.borrow().iter() {
+            entries.push((raw, pin.bytes));
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut restored = 0usize;
@@ -478,14 +507,16 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
         let use_cache = self.use_lent_entries;
         #[cfg(not(test))]
         let use_cache = true;
-        if use_cache && let Some(&bytes) = self.lent_entries.borrow().get(&key.0.0) {
-            return Ok(Some(bytes));
+        if use_cache {
+            if let Some(pin) = self.lent_entries.borrow().get(&key.0.0) {
+                return Ok(Some(pin.bytes));
+            }
         }
         match self.lent.get(&CasKey(key.0)) {
             Ok(None) => Ok(None),
             Ok(Some(lend)) if ReservedTag::Code.is(lend.tag) => {
                 self.reach(key, &[CasKey(key.0)])?;
-                self.lent_entries.borrow_mut().insert(key.0.0, lend.bytes);
+                self.lent_entries.borrow_mut().insert(key.0.0, PinnedEntry { bytes: lend.bytes, record: None });
                 Ok(Some(lend.bytes))
             }
             Ok(Some(_)) => Err(StoreError::Failed { key, what: "a record under a code key is filed under another tag than ReservedTag::Code: not a code entry" }),
@@ -494,6 +525,17 @@ impl<D: Driver> CodeStore for HomeCodeStore<'_, D> {
             Err(LentError::PointerTag { .. }) => Ok(None),
             Err(error) => Err(refused(key, error)),
         }
+    }
+
+    fn read_entry<'a>(&'a self, under: CodeKey, bytes: &'a [u8]) -> Result<EntryView<'a>, EntryError> {
+        let mut pins = self.lent_entries.borrow_mut();
+        let Some(pin) = pins.get_mut(&under.0.0).filter(|pin| core::ptr::eq(pin.bytes, bytes)) else {
+            // A maker's scratch or a copied entry carries no store proof.
+            return EntryView::read(bytes);
+        };
+        let view = EntryView::read_pinned(pin.bytes, pin.record)?;
+        pin.record = Some(view.record.verified_bytes());
+        Ok(view)
     }
 
     fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {

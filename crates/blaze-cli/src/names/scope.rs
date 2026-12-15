@@ -498,7 +498,7 @@ impl Par for FilePar<'_> {
         self.oracle.plant()
     }
 
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if par_workers <= 1 || n < 2 {
             self.meter.map(n, f, out);
@@ -624,7 +624,7 @@ impl Par for FilePar<'_> {
         edition: blaze_surface::Edition,
         defaults: blaze_zir::Extensions,
         alloc: blaze_own::Alloc<'a>,
-        out: &mut blaze_own::Vec<blaze_zir::file_items::Outline<'a>, blaze_own::Alloc<'a>>,
+        out: &mut blaze_scope::GuardedVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if let Some(cache) = self.outlines {
@@ -1441,22 +1441,22 @@ fn item_path<'n, 'a: 'n>(names: &'n blaze_scope::resolve::CrateNames<'a>, def: b
     if def.kind == blaze_surface::DefKind::Module {
         return Some((names.path_of(def.key)?, ""));
     }
-    let declares = |decls: &blaze_surface::DeclsBuilder<'a, &'a str>| -> Option<&'a str> {
+    let declares = |decls: &blaze_surface::DeclsBuilder<&'a str>| -> Option<&'a str> {
         decls.items.iter().find(|item| item.def.key == def.key).map(|item| item.name)
             .or_else(|| decls.macro_rules.iter().find(|m| m.def == def.key).map(|m| m.name))
     };
     for (module, (_, decls)) in names.decls.iter() {
-        if let Some(name) = declares(decls) {
+        if let Some(name) = declares(decls.as_ref()) {
             return Some((names.path_of(*module)?, name));
         }
     }
     for (module, made) in names.made.iter() {
-        if let Some(name) = declares(&made.decls) {
+        if let Some(name) = declares(made.decls.as_ref()) {
             return Some((names.path_of(*module)?, name));
         }
     }
     for (call, expansion) in names.expansions.iter() {
-        if let Some(decls) = expansion.decls() && let Some(name) = declares(decls) {
+        if let Some(name) = expansion.decls().and_then(declares) {
             return Some((names.path_of(call_module(names, *call)?)?, name));
         }
     }
@@ -1466,12 +1466,12 @@ fn item_path<'n, 'a: 'n>(names: &'n blaze_scope::resolve::CrateNames<'a>, def: b
 /// The module whose text, or whose call's expansion, holds macro call `call` (expansions
 /// nest at most [`blaze_scope::MAX_EXPANSIONS`] deep: the walk is bounded by it, rule 18).
 fn call_module<'a>(names: &blaze_scope::resolve::CrateNames<'a>, mut call: blaze_id::ItemKey) -> Option<blaze_id::ItemKey> {
-    let holds = |decls: &blaze_surface::DeclsBuilder<'a, &'a str>, call: blaze_id::ItemKey| decls.calls.iter().any(|c| c.call == call);
+    let holds = |decls: &blaze_surface::DeclsBuilder<&'a str>, call: blaze_id::ItemKey| decls.calls.iter().any(|c| c.call == call);
     for _ in 0..blaze_scope::MAX_EXPANSIONS {
-        if let Some((module, _)) = names.decls.iter().find(|(_, (_, decls))| holds(decls, call)) {
+        if let Some((module, _)) = names.decls.iter().find(|(_, (_, decls))| holds(decls.as_ref(), call)) {
             return Some(*module);
         }
-        if let Some((module, _)) = names.made.iter().find(|(_, made)| holds(&made.decls, call)) {
+        if let Some((module, _)) = names.made.iter().find(|(_, made)| holds(made.decls.as_ref(), call)) {
             return Some(*module);
         }
         call = *names.expansions.iter().find(|(_, expansion)| expansion.decls().is_some_and(|d| holds(d, call)))?.0;

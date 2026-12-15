@@ -92,7 +92,7 @@ const UNFILED_BLOCK: &str = "the block declares items or holds statement calls, 
 /// from, so the same keys. A text whose scan does not end whole has none (`None`): its blocks
 /// are not the library's either.
 pub fn body_blocks<'a>(krate: blaze_id::CrateItemKey, body: ItemKey, text: &str, alloc: Alloc<'a>) -> Option<BodyBlocks<'a>> {
-    let nested = blaze_zir::nested::scan(text, alloc);
+    let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
     if nested.end != blaze_zir::nested::NestedEnd::Whole {
         return None;
     }
@@ -421,7 +421,7 @@ mod tests {
         let krate = CrateItemKey(key(b"app"));
         let body = ItemKey(key(b"body"));
         let blocks = body_blocks(krate, body, text, alloc).unwrap_or_else(|| panic!("the text scans whole"));
-        let nested = blaze_zir::nested::scan(text, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
         let modules = blaze_scope::blocks::block_modules(krate, body, &nested, alloc);
         let outer = modules.first().copied().flatten().unwrap_or_else(|| panic!("the constant's block is written: {modules:?}"));
         assert_eq!(blocks.hand_module(nth(text, "_dep::m!();", 0)), Some(outer), "the call in the constant's block");

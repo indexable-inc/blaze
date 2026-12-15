@@ -50,7 +50,7 @@ use core::time::Duration;
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_tier::record::read as read_record;
+use blaze_tier::record::{VerifiedRecordBytes, read as read_record, read_preverified};
 use blaze_core::Driver;
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash};
@@ -365,6 +365,14 @@ fn hydrate_fleet_pgo<D: Driver>(
                 false
             }
             Err(LentError::PointerTag { .. }) => match lent.pointed(tag, &ptr) {
+                Err(LentError::TargetTag { .. }) if !manifest => {
+                    match load_opt_cas(lent, ptr, isa).map_err(store_error)? {
+                        OptLookup::Hit((_, _, proof)) if proof.bytes() == code => false,
+                        OptLookup::Hit(_) | OptLookup::Malformed | OptLookup::Miss | OptLookup::RejectedDependency => {
+                            return Err("fleet optimized code conflicts with a stored extent");
+                        }
+                    }
+                }
                 Ok(Some(target)) if !manifest && target != rec => return Err("fleet optimized code conflicts with a stored pointer"),
                 Ok(Some(_)) => false,
                 Ok(None) | Err(LentError::TargetGone { .. }) => true,
@@ -422,7 +430,21 @@ fn seal_fleet_pgo<'a, D: Driver>(
         let key = if ptr == key {
             key
         } else {
-            lent.pointed(tag, &ptr).map_err(lookup_error)?.ok_or("fleet publication pointer disappeared")?
+            match lent.pointed(tag, &ptr) {
+                Ok(target) => target.ok_or("fleet publication pointer disappeared")?,
+                Err(LentError::TargetTag { .. }) => {
+                    let OptLookup::Hit((_, _, proof)) = load_opt_cas(lent, ptr, isa).map_err(lookup_error)? else {
+                        return Err("fleet publication code extent failed verification");
+                    };
+                    // Fleet addresses raw records in the wire domain. The
+                    // mapping's root is local and never goes on the wire.
+                    let bytes = proof.bytes();
+                    let size = bytes.len().checked_add(68).ok_or("fleet publication extent is too large")?;
+                    rows.push((ptr, ptr, bytes, false, size));
+                    continue;
+                }
+                Err(why) => return Err(lookup_error(why)),
+            }
         };
         let record = lent.get(&key).map_err(lookup_error)?.ok_or("fleet publication record disappeared")?;
         if record.tag != tag || (key == ptr && record.namespace != Namespace::PUBLIC) {
@@ -1120,6 +1142,13 @@ fn decide_today_warm_launch(
     )
 }
 
+/// Amortize the full and closed slab rewrites over distinct Tier-1 promotions.
+const BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS: usize = 16;
+
+fn defer_image_republish(image: BootImageOutcome, promoted: usize) -> bool {
+    image == BootImageOutcome::Reused && promoted < BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS
+}
+
 /// Pure post-exit persistence decision for `run_own` (Rule 14, Rule 16, Rule 23).
 ///
 /// On a trivial warm exit where an existing `Held::Today` `BZEX01` slab was reused verbatim and
@@ -1335,9 +1364,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut fleet_stats = FleetJumpStartStats::default();
         let mut fleet_warmed = Vec::new_in(alloc);
         let mut fleet_hydrated = false;
-        if let Some(program) = overrides.pgo_key
-            && crate::pgo_store::load_pgo(lent, &program).map_err(OwnError::Pgo)?.is_none()
-        {
+        let missing_profile = match overrides.pgo_key {
+            Some(program) if crate::pgo_store::load_pgo(lent, &program).map_err(OwnError::Pgo)?.is_none() => Some(program),
+            Some(_) | None => None,
+        };
+        if let Some(program) = missing_profile {
             let pulled = FLEET_ORIGIN.with(|slot| {
                 let origin = slot.borrow();
                 let Some(origin) = origin.as_ref() else { return Ok(false); };
@@ -1372,9 +1403,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         // Only derive/apply witness specialization keys via `PgoKeyBundle` when fleet jump-start
         // hydrated a fresh PGO record or the pre-derived `PgoKeyBundle` has active specializations.
         // Empty plans keep `(builder.producer, today.name)` 100% unmutated by construction.
-        if (fleet_hydrated || active_pgo_keys.has_specializations())
-            && let Some(key) = overrides.pgo_key
-        {
+        if let Some(key) = overrides.pgo_key.filter(|_| fleet_hydrated || active_pgo_keys.has_specializations()) {
             let (derived, plan) = crate::pgo_store::PgoKeyBundle::derive_for_store(
                 lent,
                 base_producer,
@@ -1403,7 +1432,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let hint_ptr = || overrides.pgo_shape.map(|shape| {
             LaunchHint::pointer(shape, &closed_crates_digest, crate::producers::semantic_producer(&builder))
         });
-        let previous = if held.is_none() && let Some(ptr) = hint_ptr() {
+        let previous = if let Some(ptr) = hint_ptr().filter(|_| held.is_none()) {
             LaunchHint::load(lent, ptr)?
         } else {
             None
@@ -1531,9 +1560,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 listed = run_parent::ListHeld::Today;
                 let today_head = rows.head();
                 // Only a verified, attached image suppresses wire placement.
-                if today_head.line.form != EntryForm::Comptime
-                    && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
-                {
+                if let Some((geom, held_bytes)) = boot_geom.zip(held).filter(|_| today_head.line.form != EntryForm::Comptime) {
                     let img_key = image_key(crate::boot_image::ImageKey::full(
                         &today.certificate,
                         today_head,
@@ -1623,6 +1650,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             })?,
                             None => true,
                         };
+                        let unchanged = scan_complete && !opt_changed;
                         if scan_complete && opt_changed && !placed.is_empty() {
                             let (img_front, img_store) = lazy.image_sources();
                             let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
@@ -1672,7 +1700,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 boot_publish = BootImagePublishOutcome::Declined;
                                 boot_miss = boot_build.first_omission;
                             }
-                        } else if scan_complete && !opt_changed && let Some((keys, _)) = existing.as_ref() {
+                        } else if let Some((keys, _)) = existing.as_ref().filter(|_| unchanged) {
                             // Scanned SOTA CAS and confirmed existing image matches this epoch:
                             // persist `WarmLaunchMeta` so future unchanged reruns take `DirectMmap`
                             // with zero SOTA CAS rescan even when `opt_slot_count == 0`.
@@ -1685,9 +1713,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         }
                     }
                     // A failed scan or declined replacement cannot certify the old opt targets.
-                    if boot_image == BootImageOutcome::Miss && boot_miss.is_none()
-                        && let Some((keys, view)) = existing
-                    {
+                    let usable = boot_image == BootImageOutcome::Miss && boot_miss.is_none();
+                    if let Some((keys, view)) = existing.filter(|_| usable) {
                         boot_image = attach_image(
                             &view, &mut boot_build, &mut placed, &mut needs, &mut tier_table, &brand_alloc, alloc,
                         )?;
@@ -1781,9 +1808,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             tier_table.for_each(&mut |sym, weight| {
                                 if weight >= crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD
                                     && sym != fresh_head.line.symbol.0
-                                    && let Some((slot, _)) = index.lookup(&sym)
                                 {
-                                    hot.push((core::cmp::Reverse(weight), slot, sym));
+                                    if let Some((slot, _)) = index.lookup(&sym) {
+                                        hot.push((core::cmp::Reverse(weight), slot, sym));
+                                    }
                                 }
                             });
                             hot.sort_unstable();
@@ -2182,26 +2210,23 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             // end is already started (`!lazy.is_cold()`) and lazily on first miss during a 100%
             // warm `Held::Today` boot-image hit so warm runs keep their zero-worker floor.
             lazy.make_by(run_parent::Codes::Pooled);
-            let mut enable_buf = Vec::new_in(alloc);
             let max_inflight = u32::try_from(MAX_INFLIGHT_TIERUP).unwrap_or(u32::MAX);
             let enable_msg = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight };
-            if enable_msg.encode(0, &mut enable_buf).is_ok() {
-                ahead.extend_from_slice(enable_buf.as_slice());
-            }
+            enable_msg.encode_into(0, &mut ahead).map_err(|why| OwnError::Parent(ParentError::Wire(why)))?;
             let mut live_session = if launch.live {
                 match crate::hot_reload::LiveReloadSession::open(std::path::Path::new("."), heap) {
                     Ok(session) => {
-                        let _ = launch.err.line(
+                        launch.err.line(
                             &cx,
                             format_args!(
                                 "[blaze live] watching {} path(s) — save any .rs file to hot-reload (Ctrl-C to exit)",
                                 session.watched_count()
                             ),
-                        );
+                        ).map_err(OwnError::Out)?;
                         Some(session)
                     }
                     Err(why) => {
-                        let _ = launch.err.line(&cx, format_args!("{why}"));
+                        launch.err.line(&cx, format_args!("{why}")).map_err(OwnError::Out)?;
                         None
                     }
                 }
@@ -2424,19 +2449,23 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // list nor the `BZEX01` slabs changed — skip re-encoding the start list, scanning 16k+ opt
     // CAS entries, and re-reading/rebuilding `full_key` and `closed_key` (retaining
     // `boot_image_keys` for GC rooting below).
-    let warm_boot_unchanged = ran.is_ok()
-        && boot_image == BootImageOutcome::Reused
+    let defer_image = ran.is_ok() && defer_image_republish(boot_image, tier_table.promoted_len());
+    let warm_boot_unchanged = defer_image
         && boot_miss.is_none()
         && boot_image_path.is_some()
         && tier_table.unchanged_placement(&needs, start_tally, tally.placed_evicted);
-    if warm_boot_unchanged {
-        boot_publish = BootImagePublishOutcome::Unchanged;
+    // Deferring an image is not proof of unchanged placement. Commit the list,
+    // optimized records, PGO and tier epoch normally, keeping the old checkpoint
+    // at its original epoch so the next launch can discover the new records.
+    if defer_image {
+        boot_publish = BootImagePublishOutcome::SkippedSmallDelta;
     }
     // Close the list over the selected opt dependencies before deriving its
     // image key. The unchanged path allocates no probe or image buffers.
     let mut opt_overrides = ByHash::new_in(alloc);
     let mut scan_complete = true;
-    if !warm_boot_unchanged && ran.is_ok() && line.form != EntryForm::Comptime && boot_geom.is_some() {
+    let skip_images = defer_image || line.form == EntryForm::Comptime;
+    if !skip_images && ran.is_ok() && boot_geom.is_some() {
         // Lent reads this run's staged puts first. Require the same BZSI proof
         // for freshly promoted records as for the next process's cache hits.
         scan_complete = scan_exit_image(
@@ -2472,7 +2501,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             Ok(completed) => completed,
             Err(why) => break 'images Err(why),
         };
-        if warm_boot_unchanged || line.form == EntryForm::Comptime || encoded_list.is_err() {
+        if skip_images || encoded_list.is_err() {
             break 'images Ok(completed);
         }
         let Some(geom) = boot_geom else { break 'images Ok(completed) };
@@ -2509,8 +2538,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
             };
             let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, closed)?;
-            let current = if let Some((keys, view)) = existing.as_ref()
-                && (0..view.slot_count()).all(|i| {
+            let reusable = match existing.as_ref() {
+                Some((keys, view)) if (0..view.slot_count()).all(|i| {
                     let slot = view.slot(i);
                     slot.code_off == crate::boot_image::NONE_U32
                         || !all_no_tierup.contains_key(&slot.symbol)
@@ -2524,12 +2553,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 })
                 && image_matches_opt(view, image_opts, alloc, |row| {
                     crate::run_bytes::admitted_functions(row, (img_front, img_store), alloc)
-                })?
-            {
+                })? => Some(*keys),
+                Some(_) | None => None,
+            };
+            let current = if let Some(keys) = reusable {
                 if !closed && boot_publish != BootImagePublishOutcome::Published {
                     boot_publish = BootImagePublishOutcome::Unchanged;
                 }
-                Some(*keys)
+                Some(keys)
             } else {
                 let opt = (!image_opts.is_empty()).then_some(image_opts);
                 let mut buf = with alloc = alloc { Scratch::new() };
@@ -2559,7 +2590,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             if let Some(keys) = current.or_else(|| existing.map(|(keys, _)| keys)) {
                 boot_image_keys.extend_from_slice(&key.rooted(keys.all()));
             }
-            if !closed && let Some(keys) = current {
+            if let Some(keys) = current.filter(|_| !closed) {
                 checkpoint_image = Some((key, keys.record));
             }
             Ok(())
@@ -2617,7 +2648,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         if !ov.inlined.iter().all(|(s, key)| closed_symbols.get(s) == Some(key)) {
                             continue;
                         }
-                        let view = read_record(ov.code_bytes)
+                        let view = read_preverified(ov.code())
                             .map_err(|why| OwnError::Parent(ParentError::Decode { symbol: sym, why }))?;
                         if run_parent::opt_functions_known(&view, |target| closed_symbols.contains_key(&target.0)) {
                             closed_overrides.insert(sym, *ov);
@@ -2757,13 +2788,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         has_external_blzpgo,
         hot_opt_symbols.is_empty(),
     );
-    if !persist_plan.skip_verified_cache
-        && let Some(verified) = verified
-        && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
-    {
-        let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
-        bstd::error::ignored(why, Ignore::KeptAfterRun);
-        keep_unsaid(&mut unsaid, told);
+    if let Some(verified) = verified.filter(|_| !persist_plan.skip_verified_cache) {
+        if let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc) {
+            if ran.is_ok() {
+                return Err(OwnError::Parent(ParentError::VerifiedCache(why)));
+            }
+            let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            keep_unsaid(&mut unsaid, told);
+        }
     }
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
@@ -2896,9 +2929,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // Record `WarmLaunchMeta` for the persisted full `BZEX01` slab whenever this run built or
     // updated it (so the very next unchanged rerun hits `DirectMmap` with zero `body_ids` /
     // zero SOTA CAS rescan / zero `BZEX01` rewrite).
-    if scan_complete && !trivial_warm_renew_only
-        && let (Some((full_key, rec)), Some(geom)) = (checkpoint_image, boot_geom)
-    {
+    let checkpoint = checkpoint_image.zip(boot_geom).filter(|_| scan_complete && !trivial_warm_renew_only);
+    if let Some(((full_key, rec), geom)) = checkpoint {
         let meta = WarmLaunchMeta {
             manifest: full_key.0.0,
             first_omission: boot_build.first_omission,
@@ -2931,9 +2963,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             .and_then(|()| start_list::write(lent, &today.name, held, bytes.as_slice()));
         match wrote {
             Ok(outcome) => {
-                if outcome == start_list::Wrote::Written
-                    && let Some(ptr) = hint_ptr()
-                {
+                if let Some(ptr) = hint_ptr().filter(|_| outcome == start_list::Wrote::Written) {
                     LaunchHint { name: today.name, verified: run_verified_id }.save(lent, ptr)
                         .map_err(|why| OwnError::StartList(start_list::ListError::Store(why)))?;
                 }
@@ -2957,11 +2987,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     // Keep the list and walk together under this descriptor's own program root.
     #[cfg(feature = "publish")]
-    if ran.status == 0
-        // The pre-run profile selected the code's contexts and therefore its producer key.
-        && let (Some(program), Some(profile)) = (overrides.pgo_key, existing_pgo_rec)
-        && let Some(path) = own_var(env, "BLAZE_REMOTE_CACHE_FLEET_OUTPUT")?
-    {
+    let fleet_output = match overrides.pgo_key.zip(existing_pgo_rec) {
+        Some(pair) if ran.status == 0 => own_var(env, "BLAZE_REMOTE_CACHE_FLEET_OUTPUT")?.map(|path| (pair, path)),
+        Some(_) | None => None,
+    };
+    #[cfg(feature = "publish")]
+    if let Some(((program, profile), path)) = fleet_output {
         let seed = own_var(env, "BLAZE_CACHE_SIGNING_SEED")?
             .ok_or(OwnError::FleetJumpStart("fleet publication requires BLAZE_CACHE_SIGNING_SEED"))?;
         let signer = blaze_remote::Signer::from_hex("the fleet signing seed", seed)
@@ -2980,9 +3011,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         // The full image was renewed above. Keep any secondary images too.
         boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
-            if let Some(&(root_id, _)) = group.first()
-                && today_warm_key.is_none_or(|key| key.root_id() != root_id)
-            {
+            let Some(&(root_id, _)) = group.first() else { continue };
+            if today_warm_key.is_none_or(|key| key.root_id() != root_id) {
                 crate::store::roots::renew_warm_boot_image(lent, &root_id);
             }
         }
@@ -3218,7 +3248,7 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         key: CodeKey,
         baseline: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
         roots: &mut Covariant<'_, CapVec<(CasKey, CasKey)>>,
-    ) -> Result<Option<&'l [u8]>, ParentError> {
+    ) -> Result<Option<VerifiedRecordBytes<'l>>, ParentError> {
         let alloc = roots.get().1;
         match load_opt_cas_for_machine_with_deps(
             self.lent, symbol, key.0.0, self.isa, self.machine.features, self.producer(),
@@ -3300,6 +3330,13 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
 }
 
 impl<F: Publication, D: Driver> Publication for TierUpFront<'_, '_, F, D> {
+    fn for_verified_publication(
+        &mut self, symbol: [u8; 32], record: blaze_tier::record::VerifiedRecordBytes<'_>, no_personality: bool,
+        values: &mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<bool, ParentError> {
+        self.inner.for_verified_publication(symbol, record, no_personality, values)
+    }
+
     fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut Covariant<'_, CapVec<u8>>) -> Result<bool, ParentError> {
         self.inner.for_publication(symbol, record, no_personality, values)
     }
@@ -3403,19 +3440,22 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         self.inner.take_verified(maker)
     }
 
-    fn opt_record_for(
+    fn opt_record_for<'b>(
         &mut self,
         symbol: WireSymbol,
         base_key: CodeKey,
         baseline: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>,
-        out: &mut Covariant<'_, CapVec<u8>>,
-    ) -> Result<bool, ParentError> {
-        let Some(bytes) = self.cached_opt(symbol.0, base_key, baseline, &mut self.loaded_opt_keys.borrow_mut())? else {
-            return Ok(false);
+        _out: &'b mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<Option<VerifiedRecordBytes<'b>>, ParentError>
+    where
+        Self: 'b,
+    {
+        let Some(proof) = self.cached_opt(symbol.0, base_key, baseline, &mut self.loaded_opt_keys.borrow_mut())? else {
+            return Ok(None);
         };
+        let bytes = proof.bytes();
         self.loaded_opt_records.borrow_mut().insert(blaze_blake3::hash(bytes), bytes);
-        with alloc = out.get().1 { out.extend_from_slice(bytes); }
-        Ok(true)
+        Ok(Some(proof))
     }
 
     fn opt_rejected_target(&self) {
@@ -3456,9 +3496,7 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
     }
 
     fn persist_captured_lir(&self, ids: &Self::Ids, symbol: CodeSymbol, tabled: ItemKey, under: CodeKey, lir: &[u8]) {
-        if let Some(body) = ids.body_check(tabled)
-            && !body.reads.is_empty()
-        {
+        if let Some(body) = ids.body_check(tabled).filter(|body| !body.reads.is_empty()) {
             let key = LirKeyCtx::from_body(self.producer, self.machine, symbol, body).key_for(under);
             self.persist_blzlir_bytes(symbol, under.0.0, key, lir);
             self.blzlir_keys.borrow_mut().insert(symbol.0, key);
@@ -3472,15 +3510,14 @@ const POST_EXIT_TIER_UP_DRAIN: Duration = Duration::from_millis(250);
 
 /// Resolves late-bound `core::panic::Location` source-position values for an opt `CodeRecord`
 /// into `out` via `lazy.resolve_opt_positions`. Returns `true` immediately with `out` empty when
-/// `view.positions() == 0` (zero `names()` work); returns `false` if `opt_bytes` is malformed or
-/// any position site cannot be resolved.
+/// `view.positions() == 0` (zero `names()` work). Unresolved positions decline publication.
 fn resolve_opt_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     symbol: [u8; 32],
-    opt_bytes: &[u8],
+    opt_bytes: VerifiedRecordBytes<'_>,
     out: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<bool, ParentError> {
-    let view = read_record(opt_bytes).map_err(|why| ParentError::Decode { symbol, why })?;
+    let view = read_preverified(opt_bytes).map_err(|why| ParentError::Decode { symbol, why })?;
     out.clear();
     let count = view.position_slots();
     if count == 0 {
@@ -3940,7 +3977,7 @@ fn image_matches_opt<'a>(
             {
                 continue;
             }
-            let code = read_record(candidate.code_bytes)
+            let code = read_preverified(candidate.code())
                 .map_err(|why| OwnError::Parent(ParentError::Decode { symbol, why }))?;
             let cold = if run_parent::opt_functions_known(&code, |target| bound.contains_key(&target.0)) {
                 None
@@ -3952,7 +3989,7 @@ fn image_matches_opt<'a>(
                 |target| bound.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0)),
                 &available,
             ).map_err(OwnError::BootImage)?.is_some() {
-                signature.push((symbol, candidate.record_id));
+                signature.push((symbol, candidate.record_id()));
             }
         }
     }
@@ -4009,7 +4046,7 @@ fn record_loaded_slot_flags<'id>(
 #[derive(Clone, Copy)]
 struct OptPromoted<'t> {
     record_id: [u8; 32],
-    code_bytes: &'t [u8],
+    code_bytes: VerifiedRecordBytes<'t>,
 }
 
 /// Short socket poll tick whenever `JitScheduler::has_inflight()` is true so completed Tier-0
@@ -4028,7 +4065,7 @@ const TIERED_RUN_ID: RunId = RunId(0);
 fn run_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> blaze_own::String<SharedAlloc<'static>> {
     use core::fmt::Write as _;
     let mut s = blaze_own::String::new_in(alloc);
-    let _ = write!(s, "{why}");
+    write!(s, "{why}").expect("writing a JIT diagnostic to an owned string");
     s
 }
 
@@ -4399,9 +4436,10 @@ where
         // (warm `Held::Today` run with `lazy.is_cold()`), OR when `cached_lir_pool` already owns
         // the upfront Tier-1 worker budget (so `self.pool` was started with 0 duplicate Tier-1
         // workers), serve `FromCachedLir` on `cached_lir_pool`.
-        if (self.pool.is_none() || self.cached_lir_pool.is_some())
-            && let TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes } = dispatch
+        let use_cached_pool = self.pool.is_none() || self.cached_lir_pool.is_some();
+        if let (true, TierUpDispatch::FromCachedLir { slot, symbol, base_key, blzlir_bytes }) = (use_cached_pool, &dispatch)
         {
+            let (slot, symbol, base_key, blzlir_bytes) = (*slot, *symbol, *base_key, *blzlir_bytes);
             if !self.ensure_cached_lir_pool()? {
                 return Ok(false);
             }
@@ -4482,15 +4520,26 @@ where
 struct OptForTierUp<'b>(&'b [u8]);
 
 impl<'b> OptForTierUp<'b> {
+    fn resolve<'r, 'a, 'm, F: Front, D: Driver>(
+        symbol: [u8; 32],
+        proof: VerifiedRecordBytes<'b>,
+        lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, D>, Chosen<'r, 'a>>,
+        needs: &Needs<'_>,
+        values: &mut Covariant<'_, CapVec<u8>>,
+    ) -> Result<Option<Self>, ParentError> {
+        let Some(code) = Self::check(symbol, proof, lazy, needs)? else { return Ok(None) };
+        Ok(resolve_opt_values_in(lazy, symbol, proof, values)?.then_some(code))
+    }
+
     fn check<F: Front, D: run_parent::Folder, StoreD: Driver>(
         symbol: [u8; 32],
-        bytes: &'b [u8],
+        bytes: VerifiedRecordBytes<'b>,
         lazy: &Lazy<'_, '_, TierUpFront<'_, '_, F, StoreD>, D>,
         needs: &Needs<'_>,
     ) -> Result<Option<Self>, ParentError> {
         let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
         let mut needs_descriptor = false;
-        let Some(view) = run_parent::opt_publication(
+        let Some(view) = run_parent::opt_publication_verified(
             bytes,
             |target| lazy.has_function_row(target) || needs.published_record(&target.0).is_some(),
             |target| needs.has_static(target),
@@ -4507,7 +4556,7 @@ impl<'b> OptForTierUp<'b> {
         {
             return Ok(None);
         }
-        Ok(Some(Self(bytes)))
+        Ok(Some(Self(bytes.bytes())))
     }
 }
 
@@ -4571,10 +4620,8 @@ fn append_osr_ready(
     record_id: [u8; 32],
     code_bytes: &[u8],
     values: &[u8],
-    alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
-) {
-    let mut buf = Vec::new_in(alloc);
+) -> Result<(), LoopError> {
     let msg = TierUpDown::OsrReady {
         slot,
         symbol: WireSymbol(symbol),
@@ -4583,11 +4630,9 @@ fn append_osr_ready(
         code_record: code_bytes,
         values,
     };
-    let max_wire_len = usize::try_from(LONGEST_FRAME).unwrap_or(usize::MAX).saturating_add(4);
-    if msg.encode(*seq, &mut buf).is_ok() && buf.len() <= max_wire_len {
-        *seq = seq.wrapping_add(1);
-        out.extend_from_slice(buf.as_slice());
-    }
+    msg.encode_into(*seq, out).map_err(ParentError::Wire).map_err(LoopError::Parent)?;
+    *seq = seq.wrapping_add(1);
+    Ok(())
 }
 
 /// Compiles a mid-loop OSR variant for `(symbol, header)` from the published fast `CodeRecord`'s
@@ -4682,23 +4727,15 @@ fn format_dock_symbol<'r, 'a, F: Front, R: run_parent::Folder>(
 ) {
     use core::fmt::Write as _;
     match lazy.name_of(symbol) {
-        crate::run_fault::Named::Shown { item, .. } => {
-            let _ = write!(out, "{item}");
-        }
-        crate::run_fault::Named::Path(path) => {
-            let _ = out.write_str(&path);
-        }
-        crate::run_fault::Named::Item(key) => {
-            let _ = write!(out, "item:{:012x}", key.0 & 0xffff_ffff_ffff);
-        }
-        crate::run_fault::Named::NoRow => {
-            let _ = write!(
-                out,
-                "sym:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                symbol[0], symbol[1], symbol[2], symbol[3], symbol[4], symbol[5]
-            );
-        }
-    }
+        crate::run_fault::Named::Shown { item, .. } => write!(out, "{item}"),
+        crate::run_fault::Named::Path(path) => out.write_str(&path),
+        crate::run_fault::Named::Item(key) => write!(out, "item:{:012x}", key.0 & 0xffff_ffff_ffff),
+        crate::run_fault::Named::NoRow => write!(
+            out,
+            "sym:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            symbol[0], symbol[1], symbol[2], symbol[3], symbol[4], symbol[5]
+        ),
+    }.expect("DockLabelBuf only truncates at character boundaries");
 }
 
 /// Whether this host target supports zero-socket 1-process in-process JIT execution.
@@ -5420,11 +5457,11 @@ where
                         }
                         let drain_end = pool_clock.deadline_after(POST_EXIT_TIER_UP_DRAIN);
                         while remaining_tier_up > 0 {
-                            if let Some(pool) = pool_opt.as_ref()
-                                && let Err(why) = pool.serve_procs()
-                            {
-                                shutdown_error(&mut result, tiered_jit_error([0; 32], why, shared));
-                                break;
+                            if let Some(pool) = pool_opt.as_ref() {
+                                if let Err(why) = pool.serve_procs() {
+                                    shutdown_error(&mut result, tiered_jit_error([0; 32], why, shared));
+                                    break;
+                                }
                             }
                             for done in ready() {
                                 persist_done(done, &mut remaining_tier_up);
@@ -5519,10 +5556,17 @@ fn persist_tier_up<'r, 'a, 'm, 't, 'id, F: Front, D: Driver>(
         }
         return false;
     };
+    let code_bytes = match read_record(code_bytes) {
+        Ok(view) => view.verified_bytes(),
+        Err(why) => {
+            front.deferred_error.borrow_mut().get_or_insert(ParentError::Decode { symbol: sym, why });
+            return false;
+        }
+    };
     let alloc = opt_cas_keys.get().1;
     table.save_opt(|| {
         save_opt_cas_with_inlined(
-            front.lent, sym, done.base_key, front.isa, front.machine.features, front.producer(), code_bytes, done.inlined_callees,
+            front.lent, sym, done.base_key, front.isa, front.machine.features, front.producer(), code_bytes.bytes(), done.inlined_callees,
             |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), opt_cas_keys, alloc,
         )
     });
@@ -5672,12 +5716,9 @@ where
         return Ok(());
     }
     let mut values = Covariant::new(CapVec::new(), alloc);
-    if let Some(slot) = requested
-        && let Some(prom) = tier_table.promoted_of(&sym)
-    {
-        if let Some(code) = OptForTierUp::check(sym, prom.code_bytes, lazy, needs).map_err(LoopError::Parent)?
-            && resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut values).map_err(LoopError::Parent)?
-        {
+    if let Some((slot, prom)) = requested.zip(tier_table.promoted_of(&sym)) {
+        let resolved = OptForTierUp::resolve(sym, prom.code_bytes, lazy, needs, &mut values).map_err(LoopError::Parent)?;
+        if let Some(code) = resolved {
             append_tier_up_ready(tier_up_seq, slot, sym, prom.record_id, code, values.as_slice(), alloc, out)?;
         } else {
             append_tier_up_skip(tier_up_seq, slot, sym, alloc, out)?;
@@ -5697,9 +5738,11 @@ where
     let cached = front.cached_opt(
         sym, base_key, |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), opt_cas_keys,
     ).map_err(LoopError::Parent)?;
-    if let Some(code_bytes) = cached
-        && resolve_opt_values_in(lazy, sym, code_bytes, &mut values).map_err(LoopError::Parent)?
-    {
+    let resolved = match cached {
+        Some(proof) => resolve_opt_values_in(lazy, sym, proof, &mut values).map_err(LoopError::Parent)?.then_some(proof),
+        None => None,
+    };
+    if let Some(code_bytes) = resolved {
         let code = OptForTierUp::check(sym, code_bytes, lazy, needs).map_err(LoopError::Parent)?;
         if code.is_none() {
             lazy.image_sources().0.opt_rejected_target();
@@ -5708,7 +5751,7 @@ where
         if requested.is_none() && code.is_none() {
             return Ok(());
         }
-        let record_id = blaze_blake3::hash(code_bytes);
+        let record_id = blaze_blake3::hash(code_bytes.bytes());
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             tier_table.mark_newly_no_tierup(brand_alloc, sym);
         } else if let Some(code) = code {
@@ -5977,7 +6020,7 @@ where
                                 // Flush the Demand answer non-blockingly BEFORE callee
                                 // prefetch so the blocked child thread wakes immediately
                                 // in parallel with coordinator walk/dispatch.
-                                let _ = out_flush.flush(child, out, bounds, open, false)?;
+                                out_flush.flush(child, out, bounds, open, false)?;
                                 lazy.prefetch_last_served(
                                     tier_table.weights(),
                                     jit_config.max_speculative_queued,
@@ -6067,9 +6110,11 @@ where
                         }
                     }
                     JitEffect::DispatchTierUp { worker, symbol, .. } => {
-                        if let Some(dispatch) = pending_tier_up_jobs.remove(&symbol.0)
-                            && pool.dispatch_tier_up(worker, dispatch, lazy)?
-                        {
+                        let dispatched = match pending_tier_up_jobs.remove(&symbol.0) {
+                            Some(dispatch) => pool.dispatch_tier_up(worker, dispatch, lazy)?,
+                            None => false,
+                        };
+                        if dispatched {
                             begin_dock_worker(dock, lazy, worker.0, JitTier::Opt, symbol, elapsed_ms_of(child.now()));
                         } else {
                             sched.step(
@@ -6079,14 +6124,12 @@ where
                         }
                     }
                     JitEffect::EmitTierUpReady { slot, symbol, .. } => {
-                        if *open
-                            && let Some(prom) = tier_table.promoted_of(&symbol.0)
-                        {
+                        if let Some(prom) = tier_table.promoted_of(&symbol.0).filter(|_| *open) {
                             let mut val_scratch = Covariant::new(CapVec::new(), alloc);
                             out_flush.compact(out);
-                            if let Some(code) = OptForTierUp::check(symbol.0, prom.code_bytes, lazy, needs).map_err(LoopError::Parent)?
-                                && resolve_opt_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch).map_err(LoopError::Parent)?
-                            {
+                            let resolved = OptForTierUp::resolve(symbol.0, prom.code_bytes, lazy, needs, &mut val_scratch)
+                                .map_err(LoopError::Parent)?;
+                            if let Some(code) = resolved {
                                 append_tier_up_ready(
                                     tier_up_seq,
                                     Slot(slot.0),
@@ -6121,9 +6164,16 @@ where
                             machine,
                             blzlir_cas_keys,
                             alloc,
-                        ) && resolve_opt_values_in(lazy, symbol.0, &ready.code_bytes, &mut ready.values).map_err(LoopError::Parent)? {
-                            pending_osr_ready.insert((symbol.0, header), ready);
-                            true
+                        ) {
+                            let proof = read_record(&ready.code_bytes)
+                                .map_err(|why| LoopError::Parent(ParentError::Decode { symbol: symbol.0, why }))?
+                                .verified_bytes();
+                            let resolved = resolve_opt_values_in(lazy, symbol.0, proof, &mut ready.values)
+                                .map_err(LoopError::Parent)?;
+                            if resolved {
+                                pending_osr_ready.insert((symbol.0, header), ready);
+                            }
+                            resolved
                         } else {
                             false
                         };
@@ -6135,9 +6185,7 @@ where
                             .map_err(|err| jit_sched_error(symbol.0, err, shared))?;
                     }
                     JitEffect::EmitOsrReady { slot, symbol, header, .. } => {
-                        if let Some(ready) = pending_osr_ready.remove(&(symbol.0, header))
-                            && *open
-                        {
+                        if let Some(ready) = pending_osr_ready.remove(&(symbol.0, header)).filter(|_| *open) {
                             out_flush.compact(out);
                             append_osr_ready(
                                 tier_up_seq,
@@ -6147,9 +6195,8 @@ where
                                 ready.record_id,
                                 ready.code_bytes.as_slice(),
                                 ready.values.as_slice(),
-                                alloc,
                                 out,
-                            );
+                            )?;
                         }
                     }
                 }
@@ -6434,7 +6481,8 @@ where
         if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
             if open {
                 out_flush.compact(out);
-                let _ = live.sync_published_slots(needs, out, &mut tier_up_seq);
+                live.sync_published_slots(needs, out, &mut tier_up_seq)
+                    .map_err(|why| tiered_jit_error([0; 32], why, shared))?;
             }
             match live.poll_ready_batch(now_ns.0) {
                 Ok(Some(batch)) if !batch.paths.is_empty() => {
@@ -6443,37 +6491,38 @@ where
                             for (path, fn_name, sig_changed) in changed_fns.iter() {
                                 let fn_name = fn_name.as_str();
                                 if *sig_changed {
-                                    let _ = live_err.line(
+                                    live_err.line(
                                         live_cx,
                                         format_args!(
                                             "[blaze live] hot-reload refused ({fn_name} in {}): signature changed — live process untouched",
                                             path.display()
                                         ),
-                                    );
+                                    ).map_err(|why| tiered_jit_error([0; 32], why, shared))?;
                                 } else {
-                                    let _ = live_err.line(
+                                    live_err.line(
                                         live_cx,
                                         format_args!(
                                             "[blaze live] change detected in {} ({fn_name}) [gen #{}]",
                                             path.display(),
                                             live.generation()
                                         ),
-                                    );
+                                    ).map_err(|why| tiered_jit_error([0; 32], why, shared))?;
                                 }
                             }
                         }
                         Err(syntax_err) => {
                             // Rule 3: report exact compile error without killing live child.
-                            let _ = live_err.line(
+                            live_err.line(
                                 live_cx,
                                 format_args!("[blaze live] compile error: {syntax_err}"),
-                            );
+                            ).map_err(|why| tiered_jit_error([0; 32], why, shared))?;
                         }
                     }
                 }
                 Ok(Some(_)) | Ok(None) => {}
                 Err(why) => {
-                    let _ = live_err.line(live_cx, format_args!("{why}"));
+                    live_err.line(live_cx, format_args!("{why}"))
+                        .map_err(|error| tiered_jit_error([0; 32], error, shared))?;
                 }
             }
         }
@@ -6481,9 +6530,7 @@ where
         // 5. Run deadline, signal relay, CommandInterrupt Ctrl-C check, and live split-pane pump.
         let now = child.now();
         dock.pump(elapsed_ms_of(now), signals.take_winch());
-        if live_reload.is_some()
-            && let Some(by) = bstd::procs::CancelToken::active().reason()
-        {
+        if let Some(by) = live_reload.as_ref().and_then(|_| bstd::procs::CancelToken::active().reason()) {
             sched
                 .step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects)
                 .map_err(|err| jit_sched_error([0; 32], err, shared))?;
@@ -6585,10 +6632,9 @@ where
                         // `inbox` with zero head-of-line blocking across child threads and zero
                         // serial compilation on the parent thread.
                         let mut taken = 0usize;
-                        while let Some(rest) = inbox.get(taken..)
-                            && let Some((item, len)) =
-                                split(rest).map_err(|why| LoopError::Parent(ParentError::Wire(why)))?
-                        {
+                        while let Some(rest) = inbox.get(taken..) {
+                            let Some((item, len)) = split(rest).map_err(|why| LoopError::Parent(ParentError::Wire(why)))?
+                                else { break };
                             if is_tier_up_frame(item) {
                                 let (_, up) = TierUpUp::decode(item)
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
@@ -6653,7 +6699,8 @@ where
                                     .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
                                 if let Some((live, live_cx, live_err)) = live_reload.as_mut() {
                                     let status_line = live.on_child_reply(reply, msg_now_ns.0);
-                                    let _ = live_err.line(live_cx, format_args!("[blaze live] {status_line}"));
+                                    live_err.line(live_cx, format_args!("[blaze live] {status_line}"))
+                                        .map_err(|why| tiered_jit_error([0; 32], why, shared))?;
                                 }
                                 served = served.saturating_add(1);
                             } else {
@@ -6670,7 +6717,7 @@ where
                                         let sym = needs.decode_symbol(need).map_err(LoopError::Parent)?;
                                         if needs.try_answer_settled(need, out).map_err(LoopError::Parent)? {
                                             lazy.note_need_rpc();
-                                            let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
+                                            out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                             lazy.prefetch_executed_symbol(
                                                 sym.0,
                                                 tier_table.weights(),
@@ -6731,7 +6778,7 @@ where
                                                     }
                                                     if answered {
                                                         lazy.note_need_rpc();
-                                                        let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
+                                                        out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                                         lazy.prefetch_last_served(
                                                             tier_table.weights(),
                                                             jit_config.max_speculative_queued,
@@ -7275,6 +7322,45 @@ mod tests {
     }
 
     #[test]
+    fn large_local_opt_code_is_bound_to_its_extent_and_pointer() {
+        use blaze_tier::record::{Emitted, encoded, seal};
+
+        if crate::store::TRUSTED_BUILDER {
+            // Public records use the portable wire format.
+            return;
+        }
+        let alloc = blaze_own::testing::heap().alloc();
+        let lent = sim_store(7, 1, &StoreSettings::default(), alloc).expect("open store");
+        let producer = LtoProducerId::for_tests(b"extent");
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
+        let ptr = opt_ptr_key([1; 32], [2; 32], isa, 1, producer);
+        let other = opt_ptr_key([3; 32], [2; 32], isa, 1, producer);
+        let mut rec = Emitted::new_in(alloc);
+        with alloc = alloc {
+            for _ in 0..blaze_ids::extent::STORE_EXTENT_ALIGNMENT / 4 {
+                rec.code.extend_from_slice(&0xd503_201fu32.to_le_bytes());
+            }
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        }
+        let bytes = encoded(&seal(rec).expect("seal"), alloc);
+        let (target, wrote) = save_opt_cas(&lent, ptr, &bytes).expect("admit extent");
+        assert!(wrote);
+        lent.commit().expect("publish pointer");
+        let extent = lent.get_extent(target).expect("map").expect("code extent");
+        let OptLookup::Hit((_, found, proof)) = load_opt_cas(&lent, ptr, isa).expect("open") else {
+            panic!("missing admitted code");
+        };
+        assert_eq!(found, target);
+        assert_eq!(proof.bytes(), bytes.as_slice());
+        assert!(core::ptr::eq(proof.bytes(), extent.verified_bytes().bytes()));
+        assert_eq!(save_opt_cas(&lent, ptr, &bytes).expect("identical save"), (target, false));
+        assert!(matches!(save_opt_cas(&lent, ptr, b"conflict"), Err(LentError::TwoValues { .. })));
+        let tag = lent.tag_of(&target).expect("probe tag").expect("target");
+        lent.point(tag, &other, &target).expect("plant mismatched logical key");
+        assert!(matches!(load_opt_cas(&lent, other, isa).expect("reject alias"), OptLookup::Malformed));
+    }
+
+    #[test]
     fn opt_cas_round_trip_persists_and_verifies_code_record() {
         use blaze_tier::record::{Emitted, encode, seal};
 
@@ -7285,11 +7371,13 @@ mod tests {
         let producer = LtoProducerId::for_tests(b"roundtrip");
         let mac_isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let ptr = opt_ptr_key([0x33u8; 32], [0x44u8; 32], mac_isa, 0x01, producer);
-        assert_eq!(load_opt_cas(&lent, ptr, mac_isa).expect("miss"), OptLookup::Miss);
+        assert!(matches!(load_opt_cas(&lent, ptr, mac_isa).expect("miss"), OptLookup::Miss));
 
         let mut rec = Emitted::new_in(alloc);
-        rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
-        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        with alloc = alloc {
+            rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
+            rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        }
         let mut code_bytes = Vec::new_in(alloc);
         encode(&seal(rec).expect("seal"), &mut code_bytes);
 
@@ -7300,11 +7388,12 @@ mod tests {
         };
         assert_eq!(loaded_ptr, ptr);
         assert_eq!(loaded_rec, saved_rec);
-        assert_eq!(loaded_bytes, code_bytes.as_slice());
+        assert_eq!(loaded_bytes.bytes(), code_bytes.as_slice());
         assert!(matches!(save_opt_cas(&lent, ptr, b"conflicting code"), Err(LentError::TwoValues { .. })));
-        assert_eq!(load_opt_cas(&lent, ptr, mac_isa).expect("retained"), OptLookup::Hit((ptr, saved_rec, loaded_bytes)));
+        assert!(matches!(load_opt_cas(&lent, ptr, mac_isa).expect("retained"),
+            OptLookup::Hit((p, r, proof)) if (p, r, proof.bytes()) == (ptr, saved_rec, loaded_bytes.bytes())));
         let wrong_isa = Isa { arch: blaze_emit::Arch::X86_64, ..mac_isa };
-        assert_eq!(load_opt_cas(&lent, ptr, wrong_isa).expect("check target"), OptLookup::Malformed);
+        assert!(matches!(load_opt_cas(&lent, ptr, wrong_isa).expect("check target"), OptLookup::Malformed));
 
         // Direct `Namespace::PUBLIC` opt persistence (used by TRUSTED_BUILDER / R2 publish)
         // must hit via `load_opt_cas` AND `load_opt_cas_for_machine_with_deps` portable fallback!
@@ -7330,12 +7419,12 @@ mod tests {
         };
         assert_eq!(hp, pub_ptr);
         assert_eq!(hr, pub_ptr);
-        assert_eq!(hbytes, code_bytes.as_slice());
+        assert_eq!(hbytes.bytes(), code_bytes.as_slice());
 
         // Corrupt bytes stored under a separate pointer must be rejected by `CodeView::read`.
         let bad_ptr = opt_ptr_key([0x55u8; 32], [0x44u8; 32], mac_isa, 0x01, producer);
         assert!(save_opt_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad").1);
-        assert_eq!(load_opt_cas(&lent, bad_ptr, mac_isa).expect("load bad"), OptLookup::Malformed);
+        assert!(matches!(load_opt_cas(&lent, bad_ptr, mac_isa).expect("load bad"), OptLookup::Malformed));
 
         // Even well-formed code is malformed at the wrong local content address.
         let wrong_rec = CasKey(ContentId([0xde; 32]));
@@ -7343,7 +7432,7 @@ mod tests {
         let tag = ReservedTag::Code.tag();
         lent.put(&wrong_rec, Namespace::LOCAL, tag, &code_bytes).expect("plant miskeyed code");
         lent.point(tag, &local_ptr, &wrong_rec).expect("point at miskeyed code");
-        assert_eq!(load_opt_cas(&lent, local_ptr, mac_isa).expect("check code digest"), OptLookup::Malformed);
+        assert!(matches!(load_opt_cas(&lent, local_ptr, mac_isa).expect("check code digest"), OptLookup::Malformed));
     }
 
     #[test]
@@ -7473,7 +7562,7 @@ mod tests {
         };
         assert_eq!(loaded_ptr, ptr);
         assert_eq!(loaded_rec, saved_rec);
-        assert_eq!(loaded_bytes, code_bytes);
+        assert_eq!(loaded_bytes.bytes(), code_bytes);
     }
 
     #[test]
@@ -7546,7 +7635,8 @@ mod tests {
         assert_eq!(blaze_blake3::hash(opt_bytes), record_id);
         let ptr = opt_ptr_key(root_sym, base_key, isa, machine.features, producer_bytes);
         let (record, _) = save_opt_cas(&lent, ptr, opt_bytes).expect("save opt CAS");
-        assert_eq!(load_opt_cas(&lent, ptr, isa).expect("load opt"), OptLookup::Hit((ptr, record, opt_bytes)));
+        assert!(matches!(load_opt_cas(&lent, ptr, isa).expect("load opt"),
+            OptLookup::Hit((p, r, proof)) if (p, r, proof.bytes()) == (ptr, record, opt_bytes)));
 
         // Missing from this walk is not proof of permanent ineligibility.
         assert!(matches!(
@@ -7895,15 +7985,17 @@ mod tests {
         use blaze_tier::record::{Emitted, Reloc, RelocKind, encode, seal};
 
         let mut emitted = Emitted::new_in(alloc);
-        emitted.code.extend_from_slice(&0x1400_0000u32.to_le_bytes()); // b
-        emitted.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        emitted.relocs.push(Reloc {
-            at: 0,
-            in_relro: false,
-            kind: RelocKind::Branch26,
-            target: blaze_code::record::OWN_CODE,
-            addend: 4,
-        });
+        with alloc = alloc {
+            emitted.code.extend_from_slice(&0x1400_0000u32.to_le_bytes()); // b
+            emitted.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            emitted.relocs.push(Reloc {
+                at: 0,
+                in_relro: false,
+                kind: RelocKind::Branch26,
+                target: blaze_code::record::OWN_CODE,
+                addend: 4,
+            });
+        }
         let mut code = Vec::new_in(alloc);
         encode(&seal(emitted).expect("seal relocatable code"), &mut code);
         code
@@ -7976,7 +8068,7 @@ mod tests {
         let mut reader = Reader::new_in(Namespace::PUBLIC, &check, Limits::PUBLISHED, alloc);
         fetch(&mut reader, &mut Publication(&objects), &mut || 0, &[snapshot], alloc)
             .expect("fetch signed fleet publication");
-        assert_eq!(load_opt_cas(&target, ptr, isa).expect("cold lookup"), OptLookup::Miss);
+        assert!(matches!(load_opt_cas(&target, ptr, isa).expect("cold lookup"), OptLookup::Miss));
         assert!(crate::pgo_store::load_pgo(&target, &program).expect("cold PGO").is_none());
 
         let mut stats = FleetJumpStartStats::default();
@@ -7984,17 +8076,17 @@ mod tests {
         hydrate_fleet_pgo(
             &target, program, isa, reader.found(0).expect("verified publication"), alloc, &mut stats, &mut warmed,
         ).expect("hydrate fleet publication");
-        let mut used_keys = Vec::new_in(alloc);
-        assert_eq!(load_opt_cas_for_machine_with_deps(
+        let mut used_keys = Covariant::new(CapVec::new(), alloc);
+        assert!(matches!(load_opt_cas_for_machine_with_deps(
             &target, [2; 32], [3; 32], isa, 1, producer, |_| Some([7; 32]), None, &mut used_keys, alloc,
-        ).expect("changed inline callee"), OptLookup::RejectedDependency);
+        ).expect("changed inline callee"), OptLookup::RejectedDependency));
         let OptLookup::Hit((used_ptr, used_rec, used)) = load_opt_cas_for_machine_with_deps(
             &target, [2; 32], [3; 32], isa, 1, producer, |_| Some([6; 32]), None, &mut used_keys, alloc,
         ).expect("first lookup") else {
             panic!("expected Tier-1 hit");
         };
-        assert_eq!(used, code.as_slice());
-        assert_eq!(read_record(used).expect("relocatable Tier-1 record").relocs(), 1);
+        assert_eq!(used.bytes(), code.as_slice());
+        assert_eq!(read_preverified(used).expect("relocatable Tier-1 record").relocs(), 1);
         stats.count_used(&warmed, &[(used_ptr, CasKey(ContentId([0xff; 32])))], &used_keys, alloc);
         assert_eq!(stats.jump_start_hits, 0, "the pointer alone does not identify hydrated code");
         stats.count_used(&warmed, &[(used_ptr, used_rec)], &[(used_ptr, used_rec)], alloc);
@@ -8566,8 +8658,10 @@ mod tests {
     #[test]
     fn symbol_tier_table_zero_leak_on_counting() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
-        let code_a: &[u8] = b"opt-code-a";
-        let code_b: &[u8] = b"opt-code-b";
+        let a = fleet_test_code_record(blaze_own::testing::heap().alloc());
+        let b = fleet_test_code_record(blaze_own::testing::heap().alloc());
+        let code_a = read_record(&a).expect("code A").verified_bytes();
+        let code_b = read_record(&b).expect("code B").verified_bytes();
         with_brand(|brand| {
             let erased = blaze_own::Erased::new(&counting);
             let alloc = BrandedAlloc::new(erased.handle(), brand);
@@ -8617,7 +8711,8 @@ mod tests {
             assert_eq!(table.weight(&sym12), 120);
             assert!(table.should_skip_tier_up(&sym0));
             assert!(!table.should_skip_tier_up(&sym1));
-            assert_eq!(table.promoted_of(&sym12).map(|p| p.code_bytes), Some(code_a));
+            let stored = table.promoted_of(&sym12).expect("stored promotion");
+            assert!(core::ptr::eq(stored.code_bytes.bytes(), code_a.bytes()));
             assert_eq!(table.observed_heat(&sym12), 15);
             assert!(table.has_newly_no_tierup());
             assert!(table.is_newly_no_tierup(&blaze_blake3::hash(&7u32.to_le_bytes())));
@@ -8657,7 +8752,7 @@ mod tests {
         // Build two distinct valid minimal `CodeRecord` payloads representing v1 and v2.
         let make_rec = |ret_word: u32| -> blaze_ladder::code_records::EncodedRecord<'_> {
             let mut rec = Emitted::new_in(alloc);
-            rec.code.extend_from_slice(&ret_word.to_le_bytes());
+            with alloc = alloc { rec.code.extend_from_slice(&ret_word.to_le_bytes()); }
             let mut out = Vec::new_in(alloc);
             encode(&seal(rec).expect("seal"), &mut out);
             out
@@ -8702,7 +8797,7 @@ mod tests {
             Ok(OptLookup::Miss | OptLookup::Malformed | OptLookup::RejectedDependency) => panic!("must hit when callee unchanged"),
             Err(err) => panic!("load v1: {err:?}"),
         };
-        assert_eq!(hit.2, code_v1.as_slice());
+        assert_eq!(hit.2.bytes(), code_v1.as_slice());
         // A richer host must check the portable manifest too. In particular it
         // cannot treat portable inlined code as a dependency-free record.
         load_roots.clear();
@@ -8711,20 +8806,21 @@ mod tests {
             &lent, sym_caller, base_caller, isa, richer, producer,
             |s| (*s == sym_callee).then_some(base_callee_v1), None, &mut load_roots, alloc,
         ).expect("probe portable inline");
-        assert_eq!(portable, OptLookup::Hit(hit));
+        assert!(matches!(portable,
+            OptLookup::Hit((p, r, proof)) if (p, r, proof.bytes()) == (hit.0, hit.1, hit.2.bytes())));
         assert_eq!(load_roots.as_slice(), &rooted[1..]);
         load_roots.clear();
         let stale = load_opt_cas_for_machine_with_deps(
             &lent, sym_caller, base_caller, isa, richer, producer,
             |s| (*s == sym_callee).then_some(base_callee_v2), None, &mut load_roots, alloc,
         ).expect("validate portable dependency");
-        assert_eq!(stale, OptLookup::RejectedDependency);
+        assert!(matches!(stale, OptLookup::RejectedDependency));
         assert!(load_roots.is_empty());
         let changed = load_opt_cas_for_machine_with_deps(
             &lent, sym_caller, base_caller, isa, features, LtoProducerId::for_tests(b"optimizer v2"),
             |s| (*s == sym_callee).then_some(base_callee_v1), None, &mut load_roots, alloc,
         ).expect("probe changed producer");
-        assert_eq!(changed, OptLookup::Miss);
+        assert!(matches!(changed, OptLookup::Miss));
         assert!(load_roots.is_empty());
 
         // MISS (invalidated!) when callee was edited (`base_callee_v2 != base_callee_v1`).
@@ -8743,7 +8839,7 @@ mod tests {
             Ok(v) => v,
             Err(err) => panic!("load after edit: {err:?}"),
         };
-        assert_eq!(miss, OptLookup::RejectedDependency, "Rule 21: edited callee MUST invalidate cached inlined opt record");
+        assert!(matches!(miss, OptLookup::RejectedDependency), "Rule 21: edited callee MUST invalidate cached inlined opt record");
 
         // Saving v2 refreshes the manifest and serves `code_v2` for `base_callee_v2`.
         match save_opt_cas_with_inlined(
@@ -8778,7 +8874,7 @@ mod tests {
             Ok(OptLookup::Miss | OptLookup::Malformed | OptLookup::RejectedDependency) => panic!("must hit refreshed v2"),
             Err(err) => panic!("load v2: {err:?}"),
         };
-        assert_eq!(hit_v2.2, code_v2.as_slice());
+        assert_eq!(hit_v2.2.bytes(), code_v2.as_slice());
 
         // A decodable manifest at the wrong address cannot authorize or root an opt hit.
         let &(deps_ptr, deps_rec) = load_roots.last().expect("manifest rooted on hit");
@@ -8792,7 +8888,7 @@ mod tests {
             &lent, sym_caller, base_caller, isa, features, producer,
             |s| (*s == sym_callee).then_some(base_callee_v2), None, &mut load_roots, alloc,
         ).expect("check manifest digest");
-        assert_eq!(hit, OptLookup::Malformed);
+        assert!(matches!(hit, OptLookup::Malformed));
         assert!(load_roots.is_empty());
     }
 
@@ -9088,7 +9184,7 @@ mod tests {
         let record_id = blaze_blake3::hash(&code);
         let mut bytes = with alloc = alloc { Scratch::new() };
         build_image(head, &[GroupInput {
-            symbol: sym, record_id, code_bytes: &code, values: &[], datums: &[],
+            symbol: sym, record_id, code_bytes: &code, proof: None, values: &[], datums: &[],
             names_tls_desc: false, slot_flags: SLOT_FLAG_OPT,
         }], geom, false, alloc, &mut bytes).expect("promoted image");
         let key_for = |producer, features, held: &[u8]| checked_opt_image_key(
@@ -9139,7 +9235,9 @@ mod tests {
             let mut candidates = ByHash::new_in(alloc);
             assert!(!image_matches_opt(&view, &candidates, alloc, |_| unreachable!()).expect("missing promotion"));
             for symbol in [sym, [0xee; 32]] {
-                candidates.insert(symbol, OptOverride { baseline: row, inlined: &[], record_id, code_bytes: &code, values: &[] });
+                candidates.insert(symbol, OptOverride::new(
+                    row, &[], read_record(&code).expect("candidate").verified_bytes(), &[],
+                ));
             }
             assert!(image_matches_opt(&view, &candidates, alloc, |_| unreachable!()).expect("ignore absent caller"));
             with_brand(|brand| {
@@ -9174,16 +9272,19 @@ mod tests {
                 assert_eq!(needs.first().groups().next().expect("baseline").code, row);
                 assert_eq!(needs.start_tally(run_parent::Built::No, run_parent::ListHeld::Today).resolved, 0);
                 let mut body = blaze_tier::record::Emitted::new_in(alloc);
-                body.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+                with alloc = alloc { body.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); }
                 let mut replacement = Vec::new_in(alloc);
                 blaze_tier::record::encode(&blaze_tier::record::seal(body).expect("replacement"), &mut replacement);
                 let mut fresh = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
-                fresh.record_promoted(&branded, sym, OptPromoted { record_id, code_bytes: &code });
+                fresh.record_promoted(&branded, sym, OptPromoted {
+                    record_id, code_bytes: read_record(&code).expect("promotion").verified_bytes(),
+                });
                 assert!(!fresh.unchanged_placement(&needs, start, 0));
                 fresh.mark_loaded_opt(&branded, sym);
                 assert!(fresh.unchanged_placement(&needs, start, 0));
                 fresh.record_promoted(&branded, sym, OptPromoted {
-                    record_id: blaze_blake3::hash(&replacement), code_bytes: &replacement,
+                    record_id: blaze_blake3::hash(&replacement),
+                    code_bytes: read_record(&replacement).expect("replacement").verified_bytes(),
                 });
                 assert!(!fresh.unchanged_placement(&needs, start, 0));
             });
@@ -9206,6 +9307,7 @@ mod tests {
             symbol,
             record_id: blaze_blake3::hash(&code),
             code_bytes: &code,
+            proof: None,
             values: &[],
             datums: &[],
             names_tls_desc: false,
@@ -9464,6 +9566,19 @@ mod tests {
         assert!(!fresh_run_roots(&dirty, &list, image, short));
         let after = commit_answer(&cx, &dirty, None, AnswerDisposition::Close { inline_gc: false }).expect("publish empty");
         assert_eq!(after.cleanup.put.after_answer.commits, 1);
+    }
+
+    #[test]
+    fn small_promotion_delta_defers_only_reused_images() {
+        use super::{BootImageOutcome, BootImagePublishOutcome, defer_image_republish};
+
+        for promoted in [0, 8, 15] {
+            assert!(defer_image_republish(BootImageOutcome::Reused, promoted));
+            assert!(!defer_image_republish(BootImageOutcome::Miss, promoted));
+            assert!(!defer_image_republish(BootImageOutcome::Rebuilt, promoted));
+        }
+        assert!(!defer_image_republish(BootImageOutcome::Reused, 16));
+        assert_eq!(BootImagePublishOutcome::SkippedSmallDelta.as_str(), "skipped_small_delta");
     }
 
     #[test]

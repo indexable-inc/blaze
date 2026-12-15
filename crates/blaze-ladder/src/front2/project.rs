@@ -2064,10 +2064,7 @@ fn declared_unseen_row(effects: blaze_effects::ItemRow) -> blaze_effects::Effect
     }
 }
 
-fn unseen_no_body_summary<'a>(
-    row: blaze_effects::EffectSet,
-    alloc: Alloc<'a>,
-) -> blaze_effects::Summary<'a, super::effects_driver::EffectInst> {
+fn unseen_no_body_summary(row: blaze_effects::EffectSet) -> blaze_effects::Summary<super::effects_driver::EffectInst> {
     let wit = blaze_effects::Witness {
         at: blaze_typeck::typed_body::Span::default(),
         cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
@@ -2081,17 +2078,16 @@ fn unseen_no_body_summary<'a>(
     blaze_effects::Summary {
         row,
         witness,
-        via: blaze_own::Vec::new_in(alloc),
-        hops: blaze_own::Vec::new_in(alloc),
+        via: Vec::new(),
+        hops: Vec::new(),
     }
 }
 
-impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_, 'a> {
+impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
     fn ask_body(
         &mut self,
         inst: super::effects_driver::EffectInst,
-        alloc: Alloc<'a>,
-    ) -> Result<blaze_effects::Answer<super::effects_driver::BodyOrSummary<'_, 'a>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
+    ) -> Result<blaze_effects::Answer<super::effects_driver::BodyOrSummary<'_>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
         use blaze_effects::{Answer, ItemRow};
         use super::effects_driver::{BodyOrSummary, EffectInst, EffectNeed, FnEffectSummary};
         if inst == self.root_inst {
@@ -2113,7 +2109,7 @@ impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_,
                     .map_or(blaze_effects::EffectSet::HOST_ALL, |head| declared_unseen_row(head.effects)),
                 EffectInst::Closure { .. } => blaze_effects::EffectSet::HOST_ALL,
             };
-            return Ok(Answer::Have(BodyOrSummary::Summary(unseen_no_body_summary(row, alloc))));
+            return Ok(Answer::Have(BodyOrSummary::Summary(unseen_no_body_summary(row))));
         }
         let Some(entry) = self.cached.get(&body_key) else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
@@ -3041,7 +3037,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
         ensure_lang_trait_fn(r, "fn_mut", "call_mut"),
         ensure_lang_trait_fn(r, "fn_once", "call_once"),
     ];
-    let mut solver = blaze_effects::Solver::new(alloc);
+    let mut solver = Covariant::new(blaze_effects::Solver::new(), alloc);
     let mut last_need: Option<EffectNeed> = None;
     let mut root_body: Option<EffectAir<'a>> = None;
     let mut cached_bodies = Covariant::new(Map::new(), alloc);
@@ -3105,7 +3101,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 failed_bodies: &failed_bodies,
                 store: &r.store,
             };
-            check_body_effects_with_solver(&mut solver, body_view, done, owner_summary, &provider, &mut bodies, alloc)
+            check_body_effects_with_solver(&mut solver, body_view, done, owner_summary, &provider, &mut bodies)
         };
         if let EffectCheckOutcome::Need(need) = &outcome {
             if last_need == Some(*need) {

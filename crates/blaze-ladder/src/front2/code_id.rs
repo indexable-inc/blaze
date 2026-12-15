@@ -118,8 +118,8 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
                 }
                 // An explicit extern can refer to a missing sysroot slot.
                 // Check declarations, including ones that bind no name.
-                let declared = c.decls.values().map(|(_, decls)| decls)
-                    .chain(c.made.values().map(|module| &module.decls))
+                let declared = c.decls.values().map(|(_, decls)| decls.as_ref())
+                    .chain(c.made.values().map(|module| module.decls.as_ref()))
                     .chain(c.expansions.values().filter_map(|expansion| expansion.decls()));
                 for decls in declared {
                     for import in decls.uses.iter() {

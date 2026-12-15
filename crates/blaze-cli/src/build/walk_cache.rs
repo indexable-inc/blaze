@@ -464,6 +464,12 @@ impl<'s, 'm, 'k, 'l, D: blaze_core::Driver> LirOnlyCodeStore<'s, 'm, 'k, 'l, D> 
 }
 
 impl<D: blaze_core::Driver> blaze_ladder::code_records::CodeStore for LirOnlyCodeStore<'_, '_, '_, '_, D> {
+    fn read_entry<'a>(
+        &'a self, under: CodeKey, bytes: &'a [u8],
+    ) -> Result<blaze_ladder::code_records::EntryView<'a>, blaze_ladder::code_records::EntryError> {
+        self.inner.read_entry(under, bytes)
+    }
+
     fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, blaze_ladder::code_records::StoreError> {
         if self.lir_only_instance {
             if self.last_missed_ptr.get() == Some(key) {
@@ -519,9 +525,7 @@ impl<D: blaze_core::Driver> blaze_ladder::code_records::CodeStore for LirOnlyCod
 
     fn pointed(&self, key: CodeKey) -> Result<Option<CodeKey>, blaze_ladder::code_records::StoreError> {
         if self.lir_only_instance {
-            if let Some(target) = self.inner.pointed(lir_stub_ptr_key(key))?
-                && let Some(ctx) = self.lir_key_ctx
-            {
+            if let (Some(target), Some(ctx)) = (self.inner.pointed(lir_stub_ptr_key(key))?, self.lir_key_ctx) {
                 let lir_key = ctx.key_for(target);
                 if self.inner.has_and_reach_code(CodeKey(blaze_ids::ContentId(lir_key)))? {
                     self.resolved_lir_key.set(Some(lir_key));
@@ -554,16 +558,18 @@ impl<D: blaze_core::Driver> blaze_ladder::code_records::CodeStore for LirOnlyCod
 pub(super) fn found_outcome<D: blaze_core::Driver>(
     codes: &HomeCodeStore<'_, D>,
     under: CodeKey,
-) -> RowOutcome {
-    if entry_of(codes, under)
-        .ok()
-        .flatten()
-        .is_some_and(|bytes| bytes.starts_with(LIR_STUB_MAGIC))
-    {
+    heap: &'static blaze_own::Heap,
+) -> Result<RowOutcome, CliError> {
+    let bytes = entry_of(codes, under)
+        .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?
+        .ok_or_else(|| box_err(ExportCliError::KeepCode(blaze_ladder::code_records::StoreError::Failed {
+            key: under, what: "walk cache hit has no entry",
+        }), heap))?;
+    Ok(if bytes.starts_with(LIR_STUB_MAGIC) {
         RowOutcome::LirStubKeyed(under)
     } else {
         RowOutcome::Keyed(under)
-    }
+    })
 }
 
 /// Returns `true` iff a `BLZLRS01` walk stub touches ONLY settled non-workspace (`Toolchain` /
@@ -668,13 +674,14 @@ pub(super) fn record_verified_any(
     tabled: ItemKey,
     name: &[u8],
     entry: &[u8],
+    proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
     ids: &crate::run_ids::RunIds<'_>,
 ) -> bool {
     let pair = (key.0.0, under.0.0);
     let is_closed = if entry.starts_with(LIR_STUB_MAGIC) {
         is_closed_lir_stub(tabled, name, entry, ids)
     } else {
-        crate::test_cache::is_closed_verified_entry(tabled, name, entry, ids)
+        crate::test_cache::is_closed_verified_entry(tabled, name, entry, ids, proof)
     };
     let inserted = if is_closed {
         verified.closed.insert(pair)
@@ -705,7 +712,7 @@ pub(super) fn record_verified_made(
     reset_row_scratch(row_scratch);
     let scratch_erased = Erased::new(&*row_scratch);
     body_ids::instance_key(symbol, tabled, name, ids, builder, &builder.producer, scratch_erased.handle())
-        .map(|ik| record_verified_any(verified, ik, under, tabled, name, entry, ids))
+        .map(|ik| record_verified_any(verified, ik, under, tabled, name, entry, None, ids))
 }
 
 /// Computes the checkout-path-free CAS pointer key for a persisted `BLZCEG01` [`WalkEdgeCache`]
@@ -1090,15 +1097,22 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
     }
 
     fn verify_keyed(&mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
+        self.verify_pinned(key, under, tabled, name, entry, None)
+    }
+
+    fn verify_pinned(
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8],
+        proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
         if self.verified.contains(key, under) {
             return Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds));
         }
         self.uncached_verifies = self.uncached_verifies.saturating_add(1);
         let began = self.clock.now();
         self.ensure_prepared();
-        let verdict = self.maker.verify(tabled, name, entry)?;
+        let verdict = self.maker.verify_pinned(key, under, tabled, name, entry, proof)?;
         if matches!(verdict, Some(blaze_ladder::code_records::reads::Verdict::Holds)) {
-            let is_closed = record_verified_any(self.verified, key, under, tabled, name, entry, self.ids);
+            let is_closed = record_verified_any(self.verified, key, under, tabled, name, entry, proof, self.ids);
             self.last_verified_closed = Some(is_closed);
         }
         let elapsed = self
@@ -1155,17 +1169,30 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
     }
 
     fn verify_keyed(
-        &mut self,
-        key: CodeKey,
-        under: CodeKey,
-        tabled: ItemKey,
-        _name: &[u8],
-        entry: &[u8],
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8],
+    ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
+        self.verify_pinned(key, under, tabled, name, entry, None)
+    }
+
+    fn verify_pinned(
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, _name: &[u8], entry: &[u8],
+        proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
     ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
         if self.verified.contains(key, under) {
             return Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds));
         }
-        if blaze_ladder::run::make_one::entry_or_stub_reads_all_in_shared(entry, self.shared) {
+        let rows = if entry.starts_with(LIR_STUB_MAGIC) {
+            LirStubView::read(entry).map(|view| view.reads())
+        } else {
+            blaze_ladder::code_records::EntryView::read_pinned(entry, proof).map(|view| view.reads())
+        }.map_err(|why| RunError::CodeRecord {
+            function: blaze_ladder::run::Named {
+                path: "deferred walk cache entry".into(),
+                at: blaze_ladder::front_words::At { file: 0, place: 0 },
+            },
+            error: blaze_ladder::code_records::CodeRecordError::Entry(why),
+        })?;
+        if blaze_ladder::run::make_one::reads_all_in_shared(rows, self.shared) {
             // Workspace-scoped proof requires only the shared answers. Settled classification
             // inspects the read names and crate closure.
             if self.verified.workspace.insert((key.0.0, under.0.0)) {
@@ -1346,9 +1373,11 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
         result
     };
     if let Err(why) = made {
-        let _ = verify_maker.take_captured_lir();
-        let _ = verify_maker.take_poly_artifact();
-        let _ = walk.abandon::<RunError>(pend);
+        drop(verify_maker.take_captured_lir());
+        drop(verify_maker.take_poly_artifact());
+        if let Err(cleanup) = walk.abandon::<RunError>(pend) {
+            std::eprintln!("blaze: abandoning a failed export row also failed: {cleanup}");
+        }
         return Err(why);
     }
     let poly_artifact = verify_maker.take_poly_artifact();

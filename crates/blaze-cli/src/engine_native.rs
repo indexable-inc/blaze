@@ -1506,7 +1506,7 @@ fn image_in_with_payload<'s, 'w>(
         Ok(out) => out,
         Err(error) => return Err(NativeError::Link { what: "the program's native key", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
     };
-    let mut image = Vec::new_in(alloc);
+    let mut image = Covariant::new(CapVec::new(), alloc);
     if let Err(error) = native_links::program_image(&linked, &installs, platform, &ask.producer, blaze_hash::FixedState, &mut image, erased.bump()) {
         return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) });
     }
@@ -1655,8 +1655,8 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
         let outputs = Outputs::read(printed, "/out", OutputLimits::DEFAULT, alloc).expect("the script's lines read");
-        let mut record = Vec::new_in(alloc);
-        outputs.encode(&mut record);
+        let mut record = blaze_build_script::guarded::GuardedVec::new_in(alloc);
+        outputs.encode_into(&mut record);
         let mut payload = std::vec![crate::scripts::RanAs::Native as u8];
         payload.extend_from_slice(&record);
         payload

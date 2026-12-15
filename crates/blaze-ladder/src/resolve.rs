@@ -5,14 +5,14 @@
 //! entry, and finds a variant's enum and index.
 //!
 //! A written path's leading `crate`, `self`, `super` and `::` are read by the library's
-//! `to_path`, so a path means here what it means to the library.
+//! `to_path_head`, so a path means here what it means to the library.
 
 
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 use blaze_scope::names::{PathError, Unheld, Why, Written};
 use blaze_scope::resolve::Names;
-use blaze_scope::task::{to_path, to_path_head};
+use blaze_scope::task::to_path_head;
 use blaze_surface::{Def, DefKind, ItemDetail, ItemKind, Namespace};
 
 use crate::front2::source::NamesSource;
@@ -264,17 +264,16 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
     /// The traits method resolution may use in `module`, sorted.
     /// They are held in `alloc`, the caller's.
     /// Forward the allocator-bearing result of NamesSource and blaze_scope without copying it.
-    pub fn traits_in_scope<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_own::Vec<ItemKey, Alloc<'b>>, ResolveError> {
+    pub fn traits_in_scope<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, ResolveError> {
         self.names.traits_in_scope(module, alloc).map_err(ResolveError::Path)
     }
 
     /// The definition the macro path `segments` written in `module` names, as the names
     /// library holds it (`None`: a definition with no source record).
-    /// `alloc` is the caller's scratch for the path as written.
-    pub fn macro_body(&self, module: ItemKey, abs: bool, segments: &[&str], alloc: Alloc<'_>) -> Result<Option<blaze_scope::task::MacroBody<'n>>, ResolveError> {
+    pub fn macro_body(&self, module: ItemKey, abs: bool, segments: &[&str], _alloc: Alloc<'_>) -> Result<Option<blaze_scope::task::MacroBody<'n>>, ResolveError> {
         let krate = self.krate_key(module)?;
-        let written = to_path(abs, segments, krate, alloc);
-        let w = Written { kind: written.kind, segments: &written.segments };
+        let (kind, skip) = to_path_head(abs, segments, None, krate);
+        let w = Written { kind, segments: &segments[skip..] };
         self.names.macro_body_of(module, w).map_err(ResolveError::Path)
     }
 

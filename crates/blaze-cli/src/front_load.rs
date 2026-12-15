@@ -160,7 +160,7 @@ pub(crate) fn checked_records<'n>(
     names: &'n [u8],
     items: &'n [u8],
     expansions: &'n [u8],
-    alloc: Alloc<'n>,
+    _alloc: Alloc<'n>,
 ) -> Result<CrateRecords<'n>, LoadError> {
     let exports_proof = blaze_scope::scope_record::Verified::check(exports).map_err(|error| LoadError::Exports { name, error })?;
     let expansions = ExpansionTexts::open(expansions).map_err(|error| LoadError::Expansions { name, error })?;
@@ -171,7 +171,6 @@ pub(crate) fn checked_records<'n>(
     }
     // The section's one form + UTF-8 check this command (rule 74): its key checked, its proof
     // and edition kept beside it so every job and stretch opens `ItemsRecord` in O(1).
-    let _ = alloc;
     let items_proof = VerifiedItems::check(items).map_err(|error| LoadError::Items { name, error })?;
     let (found, edition) = (items_proof.key(), items_proof.edition());
     if found != key {
@@ -1285,8 +1284,10 @@ impl SharedPackOutlines {
                 // Checkout reads keep their digest checks and a private launch
                 // lease even when the run has no planned checkout outlines.
                 let owner = (!verify_digest).then_some(world_at);
-                if let Some(snapshot) = snapshot && let Some(bytes) = request.stored(snapshot)? {
-                    return Ok(self.publish(owner, request.checked(bytes)?));
+                if let Some(snapshot) = snapshot {
+                    if let Some(bytes) = request.stored(snapshot)? {
+                        return Ok(self.publish(owner, request.checked(bytes)?));
+                    }
                 }
                 if let Some(hook) = on_outline {
                     hook();
@@ -1470,13 +1471,13 @@ impl<'r> ScopeRecords<'r> {
         let mut batch = with alloc = alloc { crate::guarded::Scratch::with_capacity(log.dirty.len()) };
         for (key, record) in log.dirty.iter() {
             let bytes = record.record_bytes().ok_or_else(|| CliError::Start(StartError::PackBounds { key: *key }))?;
-            if let Some(&(prev, _, other, _)) = batch.last()
-                && prev == *key
-            {
-                if other != bytes {
-                    return Err(CliError::Start(StartError::PackConflict { key: *key }));
+            if let Some(&(prev, _, other, _)) = batch.last() {
+                if prev == *key {
+                    if other != bytes {
+                        return Err(CliError::Start(StartError::PackConflict { key: *key }));
+                    }
+                    continue;
                 }
-                continue;
             }
             with alloc = alloc {
                 batch.push((*key, tag, bytes, blaze_cas::plain::record_crc(&key.0, tag, bytes)));
@@ -1495,7 +1496,54 @@ impl<'r> ScopeRecords<'r> {
                 deps.push(key);
             }
         }
-        if !tools.is_empty() {
+        let cache = |why| CliError::Start(StartError::Cache { what: "retaining run pack FileItems", why });
+        use blaze_keyed::kind::ReservedTag;
+        let read_keys = |key: blaze_cas::Key, tag: ReservedTag| {
+            let malformed = || CliError::Start(StartError::PackIndex { key: Key(key.0) });
+            let held = lent.get(&key).map_err(cache)?.ok_or_else(malformed)?;
+            let (keys, tail) = held.bytes.as_chunks::<32>();
+            if !tag.is(held.tag) || !tail.is_empty() {
+                return Err(malformed());
+            }
+            Ok(keys)
+        };
+        // A hit can come from a different launch or toolchain. Renew only
+        // after proving every pin is already reachable from this root. Probe
+        // the sorted CAS indexes in place, moving covered pins to the end so
+        // a miss (including expiry during renewal) still publishes every pin.
+        let renew_covered = |name: &str, life, pins: &mut [blaze_cas::Key]| -> Result<bool, CliError> {
+            if !log.dirty.is_empty() && pins.iter().any(|key| {
+                log.dirty.binary_search_by_key(&Key(key.0), |(dirty, _)| *dirty).is_ok()
+            }) {
+                return Ok(false);
+            }
+            let Some(base) = lent.root_named(name) else { return Ok(false) };
+            let mut remaining = pins.len();
+            for &raw in read_keys(base, ReservedTag::IndexedRoot)? {
+                let keys = read_keys(blaze_cas::Key(ContentId(raw)), ReservedTag::Index)?;
+                let mut at = 0;
+                while at < remaining {
+                    if keys.binary_search(&pins[at].0.0).is_ok() {
+                        remaining -= 1;
+                        pins.swap(at, remaining);
+                    } else {
+                        at += 1;
+                    }
+                }
+                if remaining == 0 {
+                    // root_named reads the committed manifest. renew_root
+                    // can instead find a pending replacement or deletion.
+                    // Only the exact index set just probed proves coverage.
+                    return Ok(lent.renew_root(name, life).key() == Some(base));
+                }
+            }
+            Ok(false)
+        };
+        if !tools.is_empty() && !renew_covered(
+            crate::store::roots::RootName::toolchain(toolchain).as_str(),
+            crate::store::roots::TOOLCHAIN_LIFE_NS,
+            &mut tools,
+        )? {
             // The answer's keep_with_toolchain queue was already flushed before
             // launch. Merge directly into the same indexed toolchain root.
             crate::store::roots::keep_toolchain(lent, toolchain, &tools, &[])
@@ -1506,20 +1554,13 @@ impl<'r> ScopeRecords<'r> {
                 blaze_cas::plain::Renewed::Fresh(_) | blaze_cas::plain::Renewed::Extended(_)
                 | blaze_cas::plain::Renewed::Missing => {}
             }
-        } else {
-            let cache = |why| CliError::Start(StartError::Cache { what: "retaining run pack FileItems", why });
+        } else if !renew_covered(root.as_str(), ROOT_LIFE_NS, &mut deps)? {
             // Two runs of one launch can demand disjoint subsets. Preserve
             // prior indexes and let CAS merge any concurrent publisher's delta.
             let expected_base = lent.root_named(root.as_str());
             let mut indexes = Vec::new_in(alloc);
             if let Some(key) = expected_base {
-                let malformed = || CliError::Start(StartError::PackIndex { key: Key(key.0) });
-                let held = lent.get(&key).map_err(cache)?.ok_or_else(malformed)?;
-                if !blaze_keyed::kind::ReservedTag::IndexedRoot.is(held.tag) || !held.bytes.len().is_multiple_of(32) {
-                    return Err(malformed());
-                }
-                for bytes in held.bytes.chunks_exact(32) {
-                    let raw = bytes.try_into().map_err(|_| malformed())?;
+                for &raw in read_keys(key, ReservedTag::IndexedRoot)? {
                     indexes.push(blaze_cas::Key(ContentId(raw)));
                 }
             }
@@ -2404,7 +2445,7 @@ impl<'n> StoreLoad<'n> {
         let key = Key(entry.record);
         let snapshot = self.snapshot.ok_or_else(|| ExpansionReadError::NoSnapshot { call, key })?;
         if let Some(keys) = self.expansion_keys {
-            let _ = keys.pin().insert(key);
+            keys.pin().insert(key);
         }
         let record = if let Some(cache) = self.expansion_cache {
             if let Some(cached) = cache.get(key) {
@@ -2490,10 +2531,8 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                 if let Some((world_at, proof)) = target {
                     let nfiles = proof.files();
                     let known_digest = known_digest();
-                    if checkout.is_none() && nfiles > 1
-                        && let Some((cache, snapshot)) = records.run_pack_cache()
-                        && let (Some(cx), Some(digest)) = (self.cx, known_digest)
-                    {
+                    let window = (checkout.is_none() && nfiles > 1).then(|| records.run_pack_cache()).flatten();
+                    if let (Some((cache, snapshot)), Some(cx), Some(digest)) = (window, self.cx, known_digest) {
                         // One bounded, aligned window per cold request. Never read
                         // checkout files speculatively or move JobTexts to a worker.
                         const WINDOW: u32 = 16;
@@ -2523,11 +2562,10 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             let cache_key = (krate, index, pack_edition(edition));
             // Both immutable strings live for 'n. Compare the full slice,
             // including its length, and the caller's expected surface.
-            if let Some(&cached) = self.opened_file_items.borrow().0.get(&cache_key)
-                && core::ptr::eq(cached.text, text)
-                && cached.surface == surface
-            {
-                return Ok(Some(cached));
+            if let Some(&cached) = self.opened_file_items.borrow().0.get(&cache_key) {
+                if core::ptr::eq(cached.text, text) && cached.surface == surface {
+                    return Ok(Some(cached));
+                }
             }
             // Opened crates have no ScopeRecords singleflight table. Their
             // reader can still borrow verified columns from its own snapshot.
@@ -2603,7 +2641,7 @@ mod tests {
     /// `made` and `Made` are written by a macro call (piece 16): their text is the call's
     /// expansion, read through [`StoreLoad::expansion`] from the record's expansion texts.
     const LIB: &str = "#![no_core]\npub mod m {\n    pub struct Thing;\n    pub fn make() -> Thing { Thing }\n}\npub use m::Thing;\nfn hidden() {}\nmacro_rules! write_two {\n    () => {\n        pub struct Made;\n        pub fn made() -> Made { Made }\n    };\n}\nwrite_two!();\n";
-    const APP: &str = "#![no_core]\nuse lib::m::make;\npub struct Own;\nfn main() { let _ = make(); }\nmod inner { pub fn g() {} }\n";
+    const APP: &str = "#![no_core]\nuse lib::m::make;\npub struct Own;\nfn main() { make(); }\nmod inner { pub fn g() {} }\n";
 
     /// The files of the two crates, at their world paths.
     pub(super) struct Files;
@@ -3604,17 +3642,49 @@ mod tests {
             let scope = ScopeRecords::for_run(&snapshot, 1, heap);
             let frame = Frame::new(bstd::mem::Tag::Other).expect("run frame");
             let erased = blaze_own::Erased::new(&frame);
-            for file in [a, b] {
+            // A later run can demand a strict subset of the original index.
+            for file in [a, b].into_iter().take(if run == 2 { 2 } else { 1 }) {
                 scope.pack_outlines.outline_window(&cx, &snapshot, 0, krate, core::iter::once(Ok(file))).expect("probe");
                 let hit = scope.cached_pack_file_items(0, 2, file.file, file.surface, file.edition, file.text, false, erased.bump())
                     .expect("published slot").expect("read committed FileItems");
                 assert_eq!(hit.view.file(), file.digest);
             }
             assert_eq!(count(&scope), 0, "run {run} must not outline");
+            let indexed = lent.named().indexed;
+            let generation = lent.generation();
             scope.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false).expect("retain reads");
+            assert_eq!(lent.named().indexed, indexed, "clean pins should only renew the lease");
+            assert!(!lent.needs_commit());
             lent.commit().expect("commit read lease");
+            assert_eq!(lent.generation(), generation);
         }
         let snapshot = StoreSnapshot::from_lent(&lent).expect("committed read lease");
+        // A second launch can hit the same two immutable records before it
+        // has rooted either one. Each disjoint demand must extend its reach.
+        let other = ContentId([47; 32]);
+        let other_root = bstd::mem::format_in!(cx.frame(), "pack.{other:x}");
+        for file in [a, b] {
+            let before = lent.root_named(other_root.as_str());
+            let scope = ScopeRecords::for_run(&snapshot, 1, heap);
+            scope.pack_outlines.outline_window(&cx, &snapshot, 0, krate, core::iter::once(Ok(file))).expect("shared hit");
+            assert_eq!(count(&scope), 0);
+            scope.persist_pack_outlines(&cx, &mut store, &lent, other, toolchain, |_| false).expect("retain shared hit");
+            lent.commit().expect("publish disjoint reach");
+            let after = lent.root_named(other_root.as_str()).expect("other launch lease");
+            assert_ne!(before, Some(after));
+        }
+        // The committed root covers a and b, but a replacement pending in
+        // this command covers only b. A clean hit on a must restore its pin.
+        let both = lent.root_named(other_root.as_str()).expect("both indexes");
+        let only_b = lent.index(&[blaze_cas::Key(b.key.0)]).expect("index b");
+        let replacement = lent.root_through(other_root.as_str(), &[only_b], blaze_cas::plain::ROOT_LIFE_NS)
+            .expect("stage replacement");
+        assert_ne!(replacement, both);
+        let scope = ScopeRecords::for_run(&snapshot, 1, heap);
+        scope.pack_outlines.outline_window(&cx, &snapshot, 0, krate, core::iter::once(Ok(a))).expect("shared hit");
+        scope.persist_pack_outlines(&cx, &mut store, &lent, other, toolchain, |_| false).expect("retain a");
+        lent.commit().expect("publish restored pin");
+        assert_eq!(lent.root_named(other_root.as_str()), Some(both));
         let mut changed_producer = a;
         changed_producer.key = pack_file_items_key_with_producer(a.edition.syntax, a.digest, [0x73; 32]);
         assert_ne!(a.key, changed_producer.key);
@@ -3874,7 +3944,7 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let frame = Frame::new(bstd::mem::Tag::Other).expect("panic frame");
             let erased = blaze_own::Erased::new(&frame);
-            let _ = shared_outlines.get_or_outline_with_hook(
+            shared_outlines.get_or_outline_with_hook(
                 &empty_snap,
                 2,
                 1,
@@ -3887,9 +3957,9 @@ mod tests {
                 None,
                 erased.bump(),
                 &|| panic!("simulated outliner panic"),
-            );
+            ).transpose().map(|hit| hit.is_some())
         }));
-        assert!(panicked.is_err(), "simulated panic must unwind");
+        assert!(panicked.is_err(), "simulated panic must unwind, got {panicked:?}");
         assert!(shared_outlines.is_slot_empty(2, 1, ed), "panicked claim must leave slot empty, not poisoned");
 
         // Second caller cleanly claims, outlines once, and succeeds.

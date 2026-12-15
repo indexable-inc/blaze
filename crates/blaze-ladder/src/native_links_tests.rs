@@ -122,7 +122,7 @@ fn a_program_with_no_c_input_gets_a_system_only_image() {
     let stub: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
     let installs = [at.linked(stub).unwrap_or_else(|e| panic!("the stub: {e}"))];
     let key = program_key(&crates, &installs, Platform::MacosArm64, &producer, alloc).unwrap_or_else(|e| panic!("the key: {e:?}"));
-    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let mut bytes = Covariant::new(Vec::new(), alloc);
     let summary = program_image(&crates, &installs, Platform::MacosArm64, &producer, FixedState, &mut bytes, bump)
         .unwrap_or_else(|e| panic!("a program with no C input is refused: {e:?}"));
     assert_eq!(summary.inputs, 0, "no archive or object on the link line");
@@ -148,7 +148,7 @@ fn linux_arm64_no_c_input_writes_elf_so() {
     let asked = program_libraries(&crates, Platform::LinuxArm64, &producer, alloc).unwrap_or_else(|e| panic!("linux libraries: {e:?}"));
     let [one] = asked.as_slice() else { panic!("a program with no C input asks for c alone: {:?}", asked.as_slice()) };
     assert!(matches!(one.source, Source::Linked(_)), "Linux resolves c directly without SDK stubs");
-    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let mut bytes = Covariant::new(Vec::new(), alloc);
     let summary = program_image(&crates, &[], Platform::LinuxArm64, &producer, FixedState, &mut bytes, bump)
         .unwrap_or_else(|e| panic!("linux arm64 image refused: {e:?}"));
     assert_eq!(summary.inputs, 0);

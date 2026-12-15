@@ -43,7 +43,7 @@ fn find(
     let mut found = None;
     let mut scratch = OutlineScratch::new_in(alloc);
     while let Some((parent, base, body)) = bodies.pop() {
-        let nested = blaze_zir::nested::scan(body, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(body) };
         if nested.end != NestedEnd::Whole {
             return Err(PositionGap::NoItem);
         }
@@ -160,7 +160,7 @@ fn collect_all<'n>(
     let mut bodies = Covariant::new(Vec::new(), alloc);
     with alloc = alloc { bodies.push((top, 0u32, text)); }
     while let Some((parent, base, body)) = bodies.pop() {
-        let nested = blaze_zir::nested::scan(body, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(body) };
         if nested.end != NestedEnd::Whole {
             return Err(PositionGap::NoItem);
         }
@@ -318,7 +318,7 @@ pub(super) fn block_call_site<'n, S: PositionSource<'n>>(
 /// `body` rendered again (`blaze_scope::blocks::module_text`) must be `rendered`, else the
 /// byte would be counted in another text (refused, `NoItem`, as a byte in no copied slice).
 fn copied_from(body: &str, rendered: &str, at: u32, alloc: Alloc<'_>) -> Result<u32, PositionGap> {
-    let nested = blaze_zir::nested::scan(body, alloc);
+    let nested = with alloc = alloc { blaze_zir::nested::scan(body) };
     if nested.end != NestedEnd::Whole {
         return Err(PositionGap::NoItem);
     }
@@ -360,7 +360,7 @@ pub(super) fn copied_declaration<'n, S: PositionSource<'n>>(
 /// The original source range of the declaration with this outline chain in the
 /// block module rendered from today's enclosing body.
 pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, alloc: Alloc<'_>) -> Result<Range, PositionGap> {
-    let nested = blaze_zir::nested::scan(body, alloc);
+    let nested = with alloc = alloc { blaze_zir::nested::scan(body) };
     if nested.end != NestedEnd::Whole {
         return Err(PositionGap::NoItem);
     }
@@ -436,7 +436,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for call in ["stream_select!(a, b)", "stream_select! { a, b }"] {
             let body = format!("fn f() {{\n    #[expect(clippy::needless_continue)]\n    let events = {call};\n}}\n");
-            let nested = blaze_zir::nested::scan(&body, alloc);
+            let nested = with alloc = alloc { blaze_zir::nested::scan(&body) };
             let rendered = blaze_scope::blocks::module_text(&body, &nested, &mut |_| {}, alloc);
             let outline = blaze_zir::file_items::outline(&rendered, Edition::E2024, alloc);
             let macro_item = outline

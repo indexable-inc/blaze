@@ -1078,7 +1078,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 return None;
             };
             let root_call_offset = head.base_offset.checked_add(root_start)?;
-            let owner_nested = blaze_zir::nested::scan(head.owner_text, alloc);
+            let owner_nested = with alloc = alloc { blaze_zir::nested::scan(head.owner_text) };
             if owner_nested.end != blaze_zir::nested::NestedEnd::Whole {
                 return None;
             }

@@ -1517,7 +1517,7 @@ fn edge_at<'l, R>(
     let target = flags.target_triple()?;
     let target_given = flags.target.is_some();
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
-    let target_sysroot_var = blaze_build_script::toolchain::pinned_sysroot_env_var(target.as_str(), heap.alloc());
+    let target_sysroot_var = with alloc = heap.alloc() { blaze_build_script::toolchain::pinned_sysroot_env_var(target.as_str()) };
     let target_sysroot_env = var(target_sysroot_var.as_str())?;
     // Keep an explicitly set empty flag variable distinct too. The graph only hashes the cfgs
     // the flags changed, while their presence alone disables declarative build scripts.
@@ -5396,7 +5396,24 @@ pub(crate) struct EarlyJit {
 pub(crate) type EmittedEntry = blaze_own::Box<EarlyEntry, SharedAlloc<'static>>;
 pub(crate) type DeclaredCalls = SVec<'static, (blaze_typeck::ItemKey, SVec<'static, u8>)>;
 
-pub(crate) type EarlyCode = Result<SVec<'static, u8>, blaze_own::String<SharedAlloc<'static>>>;
+pub(crate) type EarlyCode = Result<EarlyProduct, blaze_own::ThinStr<SharedAlloc<'static>>>;
+
+/// Immutable outputs of one checked ground instance, retained only for the
+/// bounded pre-join window. The instance name includes the defining item.
+pub(crate) struct EarlyProduct {
+    pub(crate) name: SVec<'static, u8>,
+    pub(crate) body: blaze_ladder::front2::program::lazy::shared::SharedBytes,
+    pub(crate) lower: Option<SVec<'static, u8>>,
+    pub(crate) code: SVec<'static, u8>,
+}
+
+impl core::ops::Deref for EarlyProduct {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.code
+    }
+}
 
 /// Each order has one maker. Expand completed orders in declaration order,
 /// so a race cannot decide which callees fit in the bounded lookahead.
@@ -8665,8 +8682,10 @@ fn checking<'f, 's: 'f>(
             if from_followed && !finished.answer.reader_removed(cell) {
                 return true;
             }
-            match blaze_engine::LastAnswer::readers(&finished.answer, cell, blaze_own::Alloc::from(alloc)) {
-                Ok(readers) => readers.iter().any(|reader| *reader != name),
+            let memory = blaze_own::Alloc::from(alloc);
+            let result = with alloc = memory { blaze_engine::LastAnswer::readers(&finished.answer, cell) };
+            match result {
+                Ok(readers) => crate::guarded::guard(readers, memory).0.iter().any(|reader| *reader != name),
                 Err(error) => {
                     refused.set(Some(error));
                     false
@@ -14419,12 +14438,13 @@ fn ready_drive<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     if let Some(&name) = panicked.first() {
         return Err(EngineCheckError::ReadyHost { task: name, what: "its run panicked on the ready driver's workers (engine_ready_check.rs `Workers`)" }.into());
     }
-    let owed_tasks = blaze_engine::LastAnswer::owed(&finished.answer, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
-    if let Some(planned) = owed_tasks.iter().find(|planned| names.binary_search(&planned.name).is_err()) {
+    let column_alloc = blaze_own::Alloc::from(alloc);
+    let owed_tasks = crate::guarded::guard(with alloc = column_alloc { blaze_engine::LastAnswer::owed(&finished.answer).map_err(EngineError::from)? }, column_alloc);
+    if let Some(planned) = owed_tasks.0.iter().find(|planned| names.binary_search(&planned.name).is_err()) {
         return Err(EngineCheckError::ReadyHost { task: planned.name, what: "owed by the ready scope: the forward wake did not enter it, and the edit moved its key or a cell it reads (engine_ready_edit.rs `wake`)" }.into());
     }
-    let owed_cells = blaze_engine::LastAnswer::owed_cells(&finished.answer, blaze_own::Alloc::from(alloc)).map_err(EngineError::from)?;
-    if let Some((cell, _)) = owed_cells.iter().find(|(cell, _)| names.binary_search(&cell.of).is_err()) {
+    let owed_cells = crate::guarded::guard(with alloc = column_alloc { blaze_engine::LastAnswer::owed_cells(&finished.answer).map_err(EngineError::from)? }, column_alloc);
+    if let Some((cell, _)) = owed_cells.0.iter().find(|(cell, _)| names.binary_search(&cell.of).is_err()) {
         return Err(EngineCheckError::ReadyHost { task: cell.of, what: "a cell it defines is owed by the ready scope: the forward wake did not enter its definer (engine_ready_edit.rs `wake`)" }.into());
     }
     if let Some(error) = stored.and_then(StoredPages::refusal) {
@@ -17689,7 +17709,7 @@ fn splice_outline<'a, 'h, A: core::alloc::Allocator + Copy>(
         // Keep the cold grouping canonical. The lexer cuts only after a
         // complete top-level brace or semicolon with compatible lookahead.
         // Preserve the lookahead token at a noninitial leaf.
-        let cuts = blaze_zir::split_top_level(new_changed_text, erased.handle());
+        let cuts = with alloc = erased.handle() { blaze_zir::split_top_level(new_changed_text) };
         if !top_trivia_equal
             || old_changed_text.as_bytes().last() != new_changed_text.as_bytes().last()
             || cuts.len() > REGION_PARTS
@@ -17871,7 +17891,7 @@ fn tail() {}";
     );
     let whole = parse(before);
     assert!(whole.errors().is_empty());
-    let ranges = blaze_zir::split_top_level(before, erased.handle());
+    let ranges = with alloc = erased.handle() { blaze_zir::split_top_level(before) };
     let tree = outline_regions(edition.byte(), 0, before, &ranges, &whole, &scratch, alloc).expect("cold tree");
     assert_eq!(tree.pages.len(), 3);
     let record = |text: &str| {
@@ -17979,10 +17999,11 @@ fn outline_source_regions<'h>(
     let erased = blaze_own::Erased::new(scratch);
     let par = FileOutlinePool { cx, workers, alloc };
     let chunks = usize::try_from(workers.get()).unwrap_or(usize::MAX);
-    let (whole, ranges) = blaze_zir::file_items::outline_parallel_with_ranges(
-        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text),
-        chunks, &par, erased.handle(),
-    );
+    let (whole, ranges) = with alloc = erased.handle() {
+        blaze_zir::file_items::outline_parallel_with_ranges(
+            text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), chunks, &par,
+        )
+    };
     if ranges.is_empty() {
         return (None, None);
     }

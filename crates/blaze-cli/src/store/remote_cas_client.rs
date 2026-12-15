@@ -601,8 +601,11 @@ pub(crate) trait RemoteCasTransport {
     ) -> Result<(), RemoteCasClientError> {
         let erased = Erased::new(alloc.alloc());
         for request in requests {
-            let wire = encode_pull_batch_req(request.keys.as_slice(), alloc).map_err(RemoteCasClientError::Cas)?;
-            let wire = LinearGuard::new(wire, |v| v.free(alloc));
+            let wire = LinearGuard::new(
+                with alloc = erased.handle() { encode_pull_batch_req(request.keys.as_slice()) }
+                    .map_err(RemoteCasClientError::Cas)?,
+                |v| v.drop_with(erased.handle()),
+            );
             let mut answer = with alloc = erased.handle() { Scratch::new() };
             with alloc = erased.handle() {
                 self.post_batch(
@@ -790,10 +793,12 @@ impl RemoteCasTransport for HttpRemoteCasTransport {
         #[cfg(feature = "fetch")]
         {
             let (tx, rx) = blaze_core::chan::unbounded();
+            let erased = Erased::new(alloc.alloc());
             for (index, request) in requests.iter().enumerate() {
                 let wire = LinearGuard::new(
-                    encode_pull_batch_req(request.keys.as_slice(), alloc).map_err(RemoteCasClientError::Cas)?,
-                    |v| v.free(alloc),
+                    with alloc = erased.handle() { encode_pull_batch_req(request.keys.as_slice()) }
+                        .map_err(RemoteCasClientError::Cas)?,
+                    |v| v.drop_with(erased.handle()),
                 );
                 let key = u64::try_from(index).map_err(|_| RemoteCasClientError::TransportFailed)?;
                 self.submit_post(
@@ -1813,9 +1818,9 @@ impl RemoteCasClient {
                     }
                 }
                 LinearGuard::new(
-                    encode_push_batch_req(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
+                    with alloc = scratch { encode_push_batch_req(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES) }
                         .map_err(RemoteCasClientError::Cas)?,
-                    move |v| v.free(alloc),
+                    |v| v.drop_with(scratch),
                 )
             };
 
@@ -1927,11 +1932,11 @@ fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator, R>(
             ).map_err(|_| RemoteCasClientError::AllocFailure)?;
         }
     }
-    // Keep the fetch codec's branded output local and lend its bytes without a second copy.
+    // Keep the fetch codec's output local and lend its bytes without a second copy.
     let wire = LinearGuard::new(
-        encode_pull_batch_resp(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
+        with alloc = scratch { encode_pull_batch_resp(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES) }
             .map_err(RemoteCasClientError::Cas)?,
-        |v| v.free(alloc),
+        |v| v.drop_with(scratch),
     );
     Ok(consume(wire.as_slice()))
 }
@@ -2998,16 +3003,13 @@ pub(crate) mod tests {
                         });
                     }
                 }
-                return with_brand(|brand| {
-                    let codec = BrandedAlloc::new(alloc, brand);
-                    let encoded = LinearGuard::new(
-                        encode_pull_batch_resp(resp_items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &codec)
-                            .map_err(RemoteCasClientError::Cas)?,
-                        |v| v.free(&codec),
-                    );
-                    with alloc = alloc { out_buf.try_extend_from_slice(encoded.as_slice()) }
-                        .map_err(|_| RemoteCasClientError::AllocFailure)
-                });
+                let encoded = LinearGuard::new(
+                    encode_pull_batch_resp(resp_items.as_slice(), MAX_BATCH_PAYLOAD_BYTES)
+                        .map_err(RemoteCasClientError::Cas)?,
+                    |v| v.drop_with(alloc),
+                );
+                return out_buf.try_extend_from_slice(encoded.as_slice())
+                    .map_err(|_| RemoteCasClientError::AllocFailure);
             }
 
             with_brand(|brand| {
@@ -3490,9 +3492,14 @@ pub(crate) mod tests {
                     payload: r1.as_slice(),
                 },
             ];
+            let erased = Erased::new(&counting);
+            let grant = erased.handle();
             let seed_wire = LinearGuard::new(
-                must_ok(encode_pull_batch_resp(&items, MAX_BATCH_PAYLOAD_BYTES, &alloc), "encode seed"),
-                |v| v.free(&alloc),
+                must_ok(
+                    with alloc = grant { encode_pull_batch_resp(&items, MAX_BATCH_PAYLOAD_BYTES) },
+                    "encode seed",
+                ),
+                |v| v.drop_with(grant),
             );
 
             // 1. Honest branch seed pack verifies and populates local store cleanly (skipping duplicates).
@@ -3519,10 +3526,10 @@ pub(crate) mod tests {
             }];
             let bad_wire = LinearGuard::new(
                 must_ok(
-                    encode_pull_batch_resp(&bad_items, MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    with alloc = grant { encode_pull_batch_resp(&bad_items, MAX_BATCH_PAYLOAD_BYTES) },
                     "encode bad seed",
                 ),
-                |v| v.free(&alloc),
+                |v| v.drop_with(grant),
             );
             let mut clean_sink = InMemoryCasSink::new();
             let err = must_err(
@@ -3686,9 +3693,14 @@ pub(crate) mod tests {
                 signature_verified: false,
                 payload: record.as_slice(),
             });
+            let erased = Erased::new(&counting);
+            let grant = erased.handle();
             let wire = LinearGuard::new(
-                must_ok(encode_pull_batch_resp(&items, MAX_BATCH_PAYLOAD_BYTES, &alloc), "peer seed"),
-                |v| v.free(&alloc),
+                must_ok(
+                    with alloc = grant { encode_pull_batch_resp(&items, MAX_BATCH_PAYLOAD_BYTES) },
+                    "peer seed",
+                ),
+                |v| v.drop_with(grant),
             );
             let mut sink = InMemoryCasSink::new();
             sink.seed(common);
@@ -3708,10 +3720,10 @@ pub(crate) mod tests {
             items[2].payload = b"tampered payload";
             let tampered_wire = LinearGuard::new(
                 must_ok(
-                    encode_pull_batch_resp(&items[2..], MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    with alloc = grant { encode_pull_batch_resp(&items[2..], MAX_BATCH_PAYLOAD_BYTES) },
                     "tampered record in valid frame",
                 ),
-                |v| v.free(&alloc),
+                |v| v.drop_with(grant),
             );
             let mut empty_sink = InMemoryCasSink::new();
             assert!(matches!(

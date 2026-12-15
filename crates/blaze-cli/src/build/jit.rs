@@ -11,7 +11,7 @@ use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::MOST_WALKED;
 use blaze_ladder::run::special::run_roots;
-use blaze_own::{Alloc, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, String, ThinStr, Vec};
 use bstd::Cx;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
@@ -45,6 +45,7 @@ use super::{build_program_shape, report_build_activity};
 /// it cannot start a second workspace check or wait for a sibling worker.
 struct EntryColumns<'a> {
     front: &'a SharedLazyFrontHandle,
+    current: (blaze_typeck::ItemKey, &'a [u8]),
     alloc: Alloc<'static>,
 }
 
@@ -54,8 +55,14 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for EntryColumns<'_>
         blaze_ladder::front2::program::lazy::typed::TypedGap,
     > {
         use blaze_ladder::front2::program::lazy::typed::{BodySource, TypedGap};
-        let bytes = self.front.get_typed_bytes(key).ok_or(TypedGap::NoRecord { key })?;
-        blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
+        let other;
+        let bytes = if key == self.current.0 {
+            self.current.1
+        } else {
+            other = self.front.get_typed_bytes(key).ok_or(TypedGap::NoRecord { key })?;
+            other.as_slice()
+        };
+        blaze_typeck::checked_record::decode(bytes, self.alloc)
             .map(BodySource::Read)
             .map_err(|why| TypedGap::Record { key, why })
     }
@@ -108,9 +115,9 @@ impl crate::engine_check::EarlyJit {
         bytes: &[u8],
         frame: &Frame,
         heap: &'static blaze_own::Heap,
-    ) -> Result<DeclaredCalls, String<SharedAlloc<'static>>> {
+    ) -> Result<DeclaredCalls, ThinStr<SharedAlloc<'static>>> {
         let words = |args: core::fmt::Arguments<'_>| {
-            String::from_str_in(bstd::mem::format_in!(frame, "{args}").as_str(), heap.shared())
+            ThinStr::from_str_in(bstd::mem::format_in!(frame, "{args}").as_str(), heap.shared())
         };
         let mut calls = Vec::new_in(heap.shared());
         let view = blaze_ladder::code_records::EntryView::read(bytes)
@@ -203,7 +210,7 @@ impl crate::engine_check::EarlyJit {
             return;
         }
         let words = |args: core::fmt::Arguments<'_>| {
-            String::from_str_in(bstd::mem::format_in!(names.frame, "{args}").as_str(), heap.shared())
+            ThinStr::from_str_in(bstd::mem::format_in!(names.frame, "{args}").as_str(), heap.shared())
         };
         let mut symbol = None;
         let mut calls = EarlyCalls { orders: blaze_hash::IndexMap::new_in(heap.shared()), next: 0 };
@@ -252,12 +259,15 @@ impl crate::engine_check::EarlyJit {
     ) -> Option<crate::engine_check::EarlyCode> {
         use blaze_ladder::front2::program::lazy::typed::TypedGap;
         let words = |args: core::fmt::Arguments<'_>| {
-            String::from_str_in(bstd::mem::format_in!(names.frame, "{args}").as_str(), heap.shared())
+            ThinStr::from_str_in(bstd::mem::format_in!(names.frame, "{args}").as_str(), heap.shared())
         };
         let result = (|| {
+            // A missing speculative body must still pass through the loader's
+            // refusal and expansion checks below.
+            let Some(body) = self.front.get_typed_bytes(item) else { return Ok(None) };
             let proof = crate::run_ids::Checked::Clean.runs(item).map_err(|why| words(format_args!("{why}")))?;
             let typing = blaze_ladder::run::make_one::ByKind::new(EntryColumns {
-                front: &self.front, alloc: heap.alloc(),
+                front: &self.front, current: (item, body.as_slice()), alloc: heap.alloc(),
             });
             let mut maker = CodePool::serial_maker::<crate::run_ids::Runnable, _>(
                 names, Some(entry), blaze_ladder::run::special::MakerStart::ByRule, typing, &self.builder,
@@ -270,7 +280,12 @@ impl crate::engine_check::EarlyJit {
                 Ok(()) => {
                     let mut owned = Vec::with_capacity_in(bytes.len(), heap.shared());
                     owned.extend_from_slice(&bytes);
-                    Ok(Some(owned))
+                    Ok(Some(crate::engine_check::EarlyProduct {
+                        name: Vec::from_slice_in(name, heap.shared()),
+                        body: body.clone(),
+                        lower: None,
+                        code: owned,
+                    }))
                 }
                 Err(why @ blaze_ladder::body_ids::WalkError::Make {
                     why: blaze_ladder::run::RunError::Front2(
@@ -740,9 +755,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         publish_export_walk(&walk_inputs, &mut walk_state)
     })?;
     phases.mark_cx(cx, "build_jit_stub_walk", frame);
-    if let Some(top_stats) = walk_state.top_stats
-        && !top_stats.is_empty()
-    {
+    if let Some(top_stats) = walk_state.top_stats.filter(|stats| !stats.is_empty()) {
         phases.top_compile = Some(top_stats);
     }
     let edge_hits = walk_state.walk.edge_cache_hits();
@@ -1077,6 +1090,10 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
 
 const JIT_LAUNCHER_BINARY_DOMAIN: &str = "blaze-cli jit launcher binary 1";
 
+// The prefetch worker transfers the buffer with the allocator that owns it.
+type LauncherBuffer = (blaze_own::cap::Vec<u8>, SharedAlloc<'static>);
+type SharedLauncher = blaze_own::LinearGuard<LauncherBuffer, fn(LauncherBuffer)>;
+
 /// Prefetched `blaze-launcher` binary path, cached/fresh 128-byte geometry (and optional ~25 MB
 /// raw bytes when cold-scanned), resolved concurrently with crates/native/body_ids/walk/roots
 /// (`Max`, never `Sum`, Rule 100).
@@ -1084,7 +1101,7 @@ struct PrefetchedJitLauncher {
     blaze_exe: String<SharedAlloc<'static>>,
     launcher_path: String<SharedAlloc<'static>>,
     geom: crate::launcher_stub::LauncherGeometry,
-    cached_launcher_bytes: Option<Vec<u8, SharedAlloc<'static>>>,
+    cached_launcher_bytes: Option<SharedLauncher>,
     pid: u32,
 }
 
@@ -1162,13 +1179,13 @@ fn prepare_jit_launcher_geometry(
     let pid = 0u32;
     // Load cached 128-byte geometry keyed by `(mtime_ns, size)` so repeat builds NEVER
     // re-read, re-hash, or re-scan the ~25 MB template `blaze-launcher` binary.
-    let mut cached_launcher_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
+    let mut cached_launcher_bytes: Option<SharedLauncher> = None;
     let geom = if let Some(hit) = crate::launcher_stub::read_geometry_sidecar(sidecar_path.as_str())
         .filter(|g| g.matches(mtime_ns, size))
     {
         hit
     } else {
-        let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), shared).map_err(|why| {
+        let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), shared.local()).map_err(|why| {
             LauncherPrefetchError::jit(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, shared)
         })?;
         let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, bytes.as_slice()).0;
@@ -1208,7 +1225,10 @@ fn prepare_jit_launcher_geometry(
             .map_err(|why| LauncherPrefetchError::jit(
                 format_args!("writing launcher geometry `{sidecar_path}`: {why}"), frame, shared,
             ))?;
-        cached_launcher_bytes = Some(bytes);
+        let (bytes, _) = bytes.into_inner().dismiss();
+        cached_launcher_bytes = Some(blaze_own::LinearGuard::new((bytes, shared), |(bytes, owner)| {
+            blaze_own::DropWith::drop_with(bytes, owner.local());
+        }));
         fresh
     };
     Ok(PrefetchedJitLauncher {
@@ -1325,9 +1345,7 @@ pub(super) fn build_jit_program<'f>(
         // Join both prefetch tasks before any JIT root is published, even if
         // opening the program or preparing its native image failed.
         let mut prepare = || -> Result<_, CliError> {
-            let (early_res, ext_pgo_prefetched) = if cx.workers() > 1
-                && let Some(ext_path) = pgo_profile
-            {
+            let (early_res, ext_pgo_prefetched) = if let Some(ext_path) = pgo_profile.filter(|_| cx.workers() > 1) {
                 let pgo_scope = cx.scope();
                 let pgo_handle = pgo_scope.may_overlap(
                     "build: prefetch external blzpgo",
@@ -1462,9 +1480,7 @@ pub(super) fn build_jit_program<'f>(
             }
             Some(super::BundleScope::All) | None => None,
         };
-        let pgo_candidates = if !parallel_walk
-            && let Some(bytes) = pgo_bytes
-        {
+        let pgo_candidates = if let Some(bytes) = pgo_bytes.filter(|_| !parallel_walk) {
             plan_jit_build_pgo_warmup(bytes, alloc).map_err(|why| box_err(ExportCliError::Pgo(why), heap))?
         } else {
             Vec::new_in(alloc)
@@ -1628,9 +1644,10 @@ pub(super) fn build_jit_program<'f>(
             }
             stub_walk = Some(summary);
             committed
-        } else if !pgo_candidates.is_empty()
-            && let Some(ids) = walk_ids
-        {
+        } else if !pgo_candidates.is_empty() {
+            let Some(ids) = walk_ids else {
+                return Err(CliError::Usage("PGO prewarm requires body IDs"));
+            };
             let (summary, committed) = run_bounded_pgo_prewarm(
                 cx,
                 &mut standing,
@@ -1753,8 +1770,11 @@ pub(super) fn build_jit_program<'f>(
                         }
                         Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
                             // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
-                            let mut launcher_bytes = match cached_launcher_bytes {
-                                Some(bytes) => Vec::from_slice_in(bytes.as_slice(), alloc),
+                            let mut launcher = match cached_launcher_bytes {
+                                Some(bytes) => {
+                                    let (bytes, owner) = blaze_own::LinearGuard::dismiss(bytes);
+                                    crate::guarded::guard(bytes, owner.local())
+                                }
                                 None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
                                     box_err(
                                         ExportCliError::JitLauncher {
@@ -1762,8 +1782,11 @@ pub(super) fn build_jit_program<'f>(
                                         },
                                         heap,
                                     )
-                                })?,
+                                })?.into_inner(),
                             };
+                            #[cfg(target_os = "macos")]
+                            let owner = launcher.1;
+                            let launcher_bytes = &mut launcher.0;
                             let slot_offset = geom.slot_off as usize;
                             crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
                                 box_err(
@@ -1772,9 +1795,9 @@ pub(super) fn build_jit_program<'f>(
                                 )
                             })?;
                             #[cfg(target_os = "macos")]
-                            crate::launcher_stub::resign_macho_after_patch(
-                                &mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE,
-                            ).map_err(|why| {
+                            with alloc = owner {
+                                crate::launcher_stub::resign_macho_after_patch(launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE)
+                            }.map_err(|why| {
                                 box_err(
                                     ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
                                     heap,
@@ -1847,9 +1870,9 @@ pub(super) fn build_jit_program<'f>(
                     )
                 })?;
                 #[cfg(target_os = "macos")]
-                crate::launcher_stub::resign_macho_after_patch(
-                    &mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE,
-                ).map_err(|why| {
+                with alloc = alloc {
+                    crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE)
+                }.map_err(|why| {
                     box_err(
                         ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
                         heap,
@@ -1998,13 +2021,11 @@ pub(super) fn print_jit_summary(
                 ),
             )?;
         }
-        if let Some(snap) = summary.phase_telemetry
-            && snap.has_activity()
-        {
+        if let Some(snap) = summary.phase_telemetry.filter(|snap| snap.has_activity()) {
             let mut line = blaze_screen::LineBuf::<512>::new();
-            if crate::code_pool::format_profile_phase_line(&snap, "phase ticks: ", &mut line).is_ok() {
-                err.line(cx, line.as_str())?;
-            }
+            crate::code_pool::format_profile_phase_line(&snap, "phase ticks: ", &mut line)
+                .map_err(|_| CliError::Usage("JIT phase telemetry exceeded its line buffer"))?;
+            err.line(cx, line.as_str())?;
         }
     }
     Ok(())

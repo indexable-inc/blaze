@@ -112,7 +112,7 @@ pub(super) fn ask<L: LastAnswer>(form: &L, names: &[Name], cells: &[CellId], fil
         let found = form.cell(cell);
         asked.digests.push((*cell, found.map_or(CellDigest::ABSENT, |c| form.digest(c))));
         let mut readers: List<Name> = match found {
-            Some(c) => form.readers(c, alloc).expect("the readers read").iter().map(|task| named(*task)).collect(),
+            Some(c) => crate::guarded::guard(with alloc = alloc { form.readers(c).expect("the readers read") }, alloc).0.iter().map(|task| named(*task)).collect(),
             None => List::new(),
         };
         readers.sort();
@@ -120,17 +120,17 @@ pub(super) fn ask<L: LastAnswer>(form: &L, names: &[Name], cells: &[CellId], fil
     }
     for file in files {
         let mut tasks: List<Name> = match form.task(file) {
-            Some(t) => form.file_tasks(t, alloc).expect("a file's tasks read").iter().map(|task| named(*task)).collect(),
+            Some(t) => crate::guarded::guard(with alloc = alloc { form.file_tasks(t).expect("a file's tasks read") }, alloc).0.iter().map(|task| named(*task)).collect(),
             None => List::new(),
         };
         tasks.sort();
         asked.file_tasks.push((*file, tasks));
     }
-    asked.owed = form.owed(alloc).expect("the owed tasks read").iter().copied().collect();
+    asked.owed = crate::guarded::guard(with alloc = alloc { form.owed().expect("the owed tasks read") }, alloc).0.iter().copied().collect();
     asked.owed.sort_by_key(|planned| planned.name);
-    asked.owed_cells = form.owed_cells(alloc).expect("the owed cells read").iter().map(|(cell, _)| id_of(*cell)).collect();
+    asked.owed_cells = crate::guarded::guard(with alloc = alloc { form.owed_cells().expect("the owed cells read") }, alloc).0.iter().map(|(cell, _)| id_of(*cell)).collect();
     asked.owed_cells.sort();
-    asked.with_findings = form.with_findings(alloc).expect("the rows with findings read").iter().map(|(task, n)| (named(*task), *n)).collect();
+    asked.with_findings = crate::guarded::guard(with alloc = alloc { form.with_findings().expect("the rows with findings read") }, alloc).0.iter().map(|(task, n)| (named(*task), *n)).collect();
     asked.with_findings.sort();
     asked.certificate = (form.certificate(tree), form.certificate(other));
     asked
@@ -452,14 +452,14 @@ fn one_question_touches_one_row() {
     let row = answer.row(task).expect("its row reads").expect("it has a row");
     assert_eq!(row.reads, 20, "task 1000 read twenty cells");
     let cell = answer.cell(&cell_of(999)).expect("task 999's cell is named");
-    let readers = answer.readers(cell, alloc).expect("its readers read");
-    assert_eq!(readers.len(), 20, "tasks 1000 to 1019 read task 999's cell");
+    let readers = crate::guarded::guard(with alloc = alloc { answer.readers(cell).expect("its readers read") }, alloc);
+    assert_eq!(readers.0.len(), 20, "tasks 1000 to 1019 read task 999's cell");
     let touched = answer.touched();
     println!("open fetched {children_fetched} child records ({child_bytes} mapped bytes); lookup of one row and one cell's readers: {touched:?} of {total} B");
     assert_eq!(touched.rows, 1, "one row's question touched one row: {touched:?}");
     assert!(touched.bytes * 100 < total, "under 1% of the answer's {total} B: {touched:?}");
     // The rows with findings come from their column: none here, so no row is read.
-    assert!(answer.with_findings(alloc).expect("the rows with findings read").is_empty(), "no row has findings");
+    assert!(crate::guarded::guard(with alloc = alloc { answer.with_findings().expect("the rows with findings read") }, alloc).0.is_empty(), "no row has findings");
     assert_eq!(answer.touched().rows, 1, "the findings column read no row: {:?}", answer.touched());
 }
 
@@ -830,7 +830,7 @@ fn a_stale_row_does_not_stand() {
         let answer = memory.open(names.checkout.as_str()).expect("the answer opens");
         let reader = answer.task(&task_name(1)).expect("task 1 is named");
         let cell = answer.cell(&cell_of(0)).expect("task 0's cell is named");
-        let owed = answer.owed_cells(alloc).expect("the owed cells read").iter().map(|(c, _)| answer.cell_id(*c).expect("a cell's id")).collect();
+        let owed = crate::guarded::guard(with alloc = alloc { answer.owed_cells().expect("the owed cells read") }, alloc).0.iter().map(|(c, _)| answer.cell_id(*c).expect("a cell's id")).collect();
         (answer.stands(reader), answer.saw(reader, cell).expect("a read found by search"), owed)
     };
     assert_eq!(stands(&[put_of(0, 0..0, 1)]), (Some(false), false, vec![]), "task 0's cell moved after task 1's row");

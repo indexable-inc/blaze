@@ -2924,11 +2924,11 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         let program = &*self.program;
         let name = || program.function(i).named();
         let fail = |error| RunError::CodeRecord { function: name(), error };
-        let found = crate::code_records::entry_of(&*run.store, key).map_err(|e| fail(CodeRecordError::Store(e)))?;
-        let Some(bytes) = found else {
+        let found = crate::code_records::entry_under(&*run.store, key).map_err(|e| fail(CodeRecordError::Store(e)))?;
+        let Some((under, bytes)) = found else {
             return Ok(false);
         };
-        let entry = crate::code_records::EntryView::read(bytes).map_err(|e| fail(CodeRecordError::Entry(e)))?;
+        let entry = run.store.read_entry(under, bytes).map_err(|e| fail(CodeRecordError::Entry(e)))?;
         let world = FrontAdts(program, i, &self.consts, &self.langs, &self.checked_bodies);
         let mut resolve = |item: ItemKey, args: List, ground: &mut PortableTys<'_>| program.resolve(i, item, args, ground);
         match verify(&entry, &world, &mut resolve, &mut self.ground, self.alloc).map_err(|e| fail(CodeRecordError::Reads(e)))? {

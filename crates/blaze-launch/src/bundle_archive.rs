@@ -277,15 +277,8 @@ fn read_u64(bytes: &[u8], at: usize) -> Result<u64, BundleArchiveError> {
     Ok(u64::from_le_bytes(raw))
 }
 
-/// Encodes a `BZEX01` boot image and zero or more embedded native libraries into a canonical,
-/// deterministic `BZBA01` bundle archive appended to `out`.
-pub fn encode(
-    boot_image: &[u8],
-    natives: &[NativeArtifactInput<'_>],
-    out: &mut blaze_own::AVec<'_, u8>,
-) -> Result<(), BundleArchiveError> {
-    encode_into(boot_image, natives, out)
-}
+/// The same encoder accepts a capability vector paired with its allocator or any byte sink.
+pub use self::encode_into as encode;
 
 /// Appends a deterministic archive to the caller's byte sink, rolling back on failure.
 pub fn encode_into(

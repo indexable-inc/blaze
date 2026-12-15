@@ -1809,7 +1809,7 @@ fn open_native_run(
             ) {
                 Ok(v) => v,
                 Err(error) => {
-                    let msg = error.format_message(scratch_alloc);
+                    let msg = with alloc = scratch_alloc { error.format_message() };
                     return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, msg.as_str(), shared));
                 }
             };
@@ -2013,15 +2013,26 @@ enum Files<'j> {
     Pack { view: blaze_fetch::pack::PackView<'j>, dir: &'j str, git: Option<blaze_build_script::git::Oid> },
 }
 
+/// A source refusal can resume exactly once, retaining the original input
+/// snapshot and the digest that admission verified for this binary.
+#[derive(Clone, Copy)]
+pub(crate) enum Admission<'j> {
+    Native,
+    Source(crate::script_modules::Wanted<'j>),
+    Resumed(crate::script_modules::Wanted<'j>, ContentId),
+}
+
 /// One `Script` task's job: all of it `Sync`, so it runs on any worker.
+#[derive(Clone, Copy)]
 pub(crate) struct ScriptJob<'j> {
+    pub(crate) admission: Admission<'j>,
     name: Name,
     shared: &'j Shared<'j>,
     /// Command-level lazy probe/native-runner handle resolved on the worker thread so
     /// `AdmitPipeline` never blocks synchronously on clang shelf downloads or jobserver setup.
     probes: CommandProbes<'j>,
     workers: u32,
-    script: UnitId,
+    pub(crate) script: UnitId,
     /// The side of the crates that read it: a macro-side run has TARGET [`MACRO_TARGET`].
     side: Side,
     /// The cfg of the crate of the list that reads this run (its world row's, sorted): a
@@ -2397,7 +2408,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(folded) => folded,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    Ok(Prepared::Ready(ScriptJob { name: task.name, shared, probes, workers, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest }))
+    Ok(Prepared::Ready(ScriptJob { name: task.name, shared, probes, workers, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
 }
 
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
@@ -2442,6 +2453,8 @@ fn fold_script_dep_probes<'j>(
 /// What a script's run gave on its worker, in `Global` (its task frame ends with it): the
 /// record, or a failure with its words.
 pub(crate) enum Ran {
+    /// No transcript was committed. Resume this same job after module admission.
+    NeedsModule,
     Made(Record<Global>),
     Failed { what: &'static str, words: blaze_own::Vec<u8, Global>, hole: bool },
 }
@@ -2492,6 +2505,21 @@ fn failed_text(what: &'static str, text: &str, hole: bool) -> Ran {
     let mut held = blaze_own::Vec::new_in(Global);
     held.extend_from_slice(text.as_bytes());
     Ran::Failed { what, words: held, hole }
+}
+
+/// outputs_given consults setting.store after a source refusal. Keep that lookup
+/// disjoint from concurrent native publishers until the scheduler admits a
+/// binary. This reserved name must stay absent, even as a dangling symlink.
+pub(crate) fn source_lookup_root(store: &Path) -> std::io::Result<PathBuf> {
+    let path = store.join(".source-only");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(std::io::Error::new(error.kind(), std::format!("inspect {}: {error}", path.display()))),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            std::format!("reserved source lookup path {} must be absent", path.display()),
+        )),
+    }
 }
 
 /// The run on the worker; a kept member run's reads of the checkout onto `checkout`, or why its
@@ -2556,7 +2584,44 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // archive altogether for statically verified pure-Rust build scripts (Rule 3, Rule 30).
     let runner = blaze_proc_macro::native_unit::placed_in_store(&shared.store, graph, job.script, MODE, crate::graph::TRIPLE, alloc);
     let ran_as = RanAs::of(&runner);
-    let can_skip_clang_shelf = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
+    let source_miss = if let Admission::Source(wanted) | Admission::Resumed(wanted, _) = job.admission {
+        if wanted.files != files_digest.as_deref() || wanted.deps != job.deps_digest
+            || wanted.script_unit != job.script || !given.is_empty() || !unit.deps.is_empty()
+            || unit.links.is_some() || unit.root.as_str() != "build.rs"
+            || unit.kind != blaze_unit_graph::UnitKind::BuildScript
+            || wanted.package != unit.name.as_str() || wanted.version != unit.version.as_str()
+            || !unit.features.iter().map(|feature| feature.as_str()).eq(wanted.features.iter().copied())
+        {
+            return failed("build script inputs changed after planning", format_args!("the source inputs of {package} changed before execution"), true);
+        }
+        // A prior command may have needed a binary. Never let a source refusal
+        // execute an unchecked files-index hit (it does not bind build-deps).
+        if let Admission::Resumed(_, expected) = job.admission {
+            match crate::script_modules::lookup_digest(&shared.store, &wanted, shared.producer_id) {
+                Ok(Some(digest)) if crate::script_modules::module_out(&digest) == expected => false,
+                Ok(Some(_)) | Ok(None) => return failed("build script changed after admission", format_args!("the admitted module of {package} changed before execution"), true),
+                Err(error) => return failed("cannot validate admitted build script", format_args!("the build script of {package}: {error}"), true),
+            }
+        } else if wanted.allows_files_lookup() {
+            match crate::script_modules::lookup_digest(&shared.store, &wanted, shared.producer_id) {
+                Ok(Some(_)) => false,
+                Ok(None) => true,
+                Err(error) => return failed("cannot validate build script", format_args!("the build script of {package}: {error}"), true),
+            }
+        } else {
+            match script_unit::module_of_native_files(
+                &shared.store, wanted.package, wanted.version, wanted.features, crate::graph::TRIPLE,
+                wanted.files, Some(shared.producer_id),
+            ) {
+                Ok(Some(_)) => return Ran::NeedsModule,
+                Ok(None) => true,
+                Err(error) => return failed("cannot look up build script", format_args!("the build script of {package}: {error}"), true),
+            }
+        }
+    } else {
+        false
+    };
+    let can_skip_clang_shelf = source_miss || blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
         &shared.store,
         graph,
         job.script,
@@ -2580,8 +2645,16 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Side::Target => shared.target.as_str(),
         Side::Macro => crate::graph::TRIPLE,
     };
+    let source_root = if source_miss {
+        match source_lookup_root(&shared.store) {
+            Ok(path) => Some(path),
+            Err(error) => return failed("cannot isolate source build script", format_args!("the build script of {package}: {error}"), true),
+        }
+    } else {
+        None
+    };
     let setting = Setting {
-        store: &shared.store,
+        store: source_root.as_deref().unwrap_or(shared.store.as_path()),
         // Target-side build scripts see the requested `--target` triple in `TARGET` and
         // `CARGO_CFG_TARGET_*`, while host/macro-side build scripts keep the host triple.
         target: script_target,
@@ -2621,14 +2694,13 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     };
     let ran = match outputs {
         Ok(ran) => ran,
+        Err(error) if matches!(job.admission, Admission::Source(_)) && crate::script_modules::needs_native(&error) => return Ran::NeedsModule,
         Err(error) => {
             let hole = failed_hole || error.is_host_environment_failure();
             return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), hole);
         }
     };
-    if let Some(linux) = shared.linux_sysroot
-        && let Err(why) = linux.verify_unchanged(crate::graph::TRIPLE, alloc)
-    {
+    if let Some(Err(why)) = shared.linux_sysroot.map(|linux| linux.verify_unchanged(crate::graph::TRIPLE, alloc)) {
         let text = blaze_text::text_in(scratch, |out| {
             use blaze_text::{PutDisplay as _, Writes as _};
             out.str("the build script of ")
@@ -2856,23 +2928,19 @@ pub(crate) fn admit_reads_with_probes<'a>(
 
 /// The record `name` of a run that read `reads` and made `outputs`: how it ran, then the
 /// outputs record ([`payload_parts`]); the out is the outputs' alone, so a reader moves only
-/// when what it reads moves. Encoded on the heap and handed whole to the record, which outlives
-/// the worker's frame (rules 11 and 51): never encoded in the frame and copied out. The one
+/// when what it reads moves. Both encoding and record storage live on the heap so large
+/// records never consume the worker's frame (rules 11 and 51). The one
 /// maker of a script's record: the real run's and a test's runner's (engine_scripts.rs
 /// `ScriptRunner`).
 pub(crate) fn outputs_record(name: Name, reads: &[(Name, ContentId)], ran_as: RanAs, outputs: &blaze_build_script::outputs::Outputs<'_>, package: &str) -> Ran {
     let mut made = Record::new_in(name, Global);
     made.reads.extend_from_slice(reads);
     let heap = Erased::new(Global);
-    // The external encoder and heap.adopt share this buffer without copying.
-    let mut payload = blaze_own::Vec::new_in(heap.handle());
+    let mut payload = blaze_build_script::guarded::GuardedVec::new_in(heap.handle());
     payload.push(ran_as as u8);
-    outputs.encode(&mut payload);
+    outputs.encode_into(&mut payload);
     made.out = ContentId::of(OUT_DOMAIN, &payload[1..]);
-    let Ok(payload) = heap.adopt(payload) else {
-        return failed("a build script's outputs record was not made on its own heap handle", format_args!("the build script of {package}: its outputs record was not made over the handle `adopt` was asked of (scripts.rs `run`)"), false);
-    };
-    if let Err(error) = made.hand(payload) {
+    if let Err(error) = made.hand(blaze_own::CloneIn::clone_in(payload.as_slice(), Global)) {
         return failed("a build script's record refused its outputs", format_args!("the build script of {package}: {error}"), false);
     }
     Ran::Made(made)
@@ -2883,6 +2951,7 @@ mod shared_command_probes_dst {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
+    use blaze_build_script::guarded::GuardedString;
     use blaze_ids::ContentId;
     use blaze_own::SharedAlloc;
     use blaze_proc_macro::probe_clang::CProbeSetting;
@@ -2895,7 +2964,7 @@ mod shared_command_probes_dst {
 
     struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, SharedAlloc<'static>>);
     impl ProbeAnswerer for MutableAnswerer {
-        fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, blaze_own::String<blaze_own::Alloc<'a>>> {
+        fn id<'a>(&self, _alloc: blaze_own::Alloc<'a>) -> Result<ContentId, GuardedString<'a>> {
             Ok(ContentId([self.0.load(Ordering::SeqCst); 32]))
         }
         fn answer<'a, 'b>(
@@ -2903,8 +2972,8 @@ mod shared_command_probes_dst {
             _probe: &CanonicalProbe<'_, '_>,
             _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
             alloc: blaze_own::Alloc<'a>,
-        ) -> Result<ProbeAnswer<'a>, blaze_own::String<blaze_own::Alloc<'a>>> {
-            Err(blaze_own::String::from_str_in("unused", alloc))
+        ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
+            Err(GuardedString::from_str_in("unused", alloc))
         }
     }
 

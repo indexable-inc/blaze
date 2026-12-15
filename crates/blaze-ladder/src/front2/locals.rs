@@ -761,7 +761,7 @@ impl<'n> Locals<'n> {
         // or static's own body is the library's item of its block's module when its blocks
         // are written (`Self::library_twin`). A head-level anonymous constant maps its blocks
         // back to its enclosing library item's block modules (`self.head_anons`).
-        let nested = blaze_zir::nested::scan(at.text, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(at.text) };
         let (modules, scope_body) = self.body_block_modules(names, keys, crate_key, at.item, at.owner, at.text, &nested, alloc);
         // The module of each block scope of the body, by the scope (super::scope_table): built
         // once, here, and kept with the body. A refusal names the whole item: the table is the
@@ -801,12 +801,12 @@ impl<'n> Locals<'n> {
                     Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_zir::body::TextAt::Malformed(it.range))))?, at.marks),
                     None => {
                         let copy: &'n str = self.arena.alloc_str(view.text_at(it.range).map_err(|t| bad(Why::from(t)))?);
-                        let marked = view.marks_in(it.range, alloc).map_err(|t| bad(Why::from(t)))?;
+                        let marked = with alloc = alloc { view.marks_in(it.range) }.map_err(|t| bad(Why::from(t)))?;
                         let marks = match marked.is_empty() {
                             true => None,
                             false => {
                                 let unwritten = |_| bad(Why::Unsupported("a local item's copied text whose marks' column cannot be written", range));
-                                let bytes = blaze_zir::body::mark_site::column_of_copy(copy, &marked, alloc).map_err(unwritten)?;
+                                let bytes = with alloc = alloc { Covariant::new(blaze_zir::body::mark_site::column_of_copy(copy, &marked).map_err(unwritten)?, alloc) };
                                 let bytes: &'n [u8] = self.arena.alloc_slice_copy(&bytes);
                                 let (column, _) = blaze_expand::origin_column::OriginsRef::open(bytes).map_err(unwritten)?;
                                 Some(TextMarks { text: copy, column })
@@ -1115,7 +1115,7 @@ impl<'n> Locals<'n> {
         let Some(owner_text) = owner_scanned_text(names, ha.owner_item) else {
             return (None, None);
         };
-        let owner_nested = blaze_zir::nested::scan(owner_text, alloc);
+        let owner_nested = with alloc = alloc { blaze_zir::nested::scan(owner_text) };
         if owner_nested.end != blaze_zir::nested::NestedEnd::Whole {
             return (None, None);
         }

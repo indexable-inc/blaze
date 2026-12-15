@@ -12,7 +12,7 @@
 use blaze_hash::cap::{Map, Set};
 use blaze_ids::Hasher;
 use blaze_scope::body_macros::Prepares;
-use blaze_typeck::zir::{InlineForKind, InlineForSite, TypeckBody};
+use blaze_typeck::zir::{InlineForKind, InlineForSite};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, Rc, Vec as OwnVec};
 use blaze_typeck::{
@@ -54,66 +54,6 @@ pub struct SpecializedBody<'n> {
     pub spec_key: ItemKey,
     pub body: Body<'n>,
     pub checked: Checked<'static>,
-}
-
-/// Substitutes `Param(i)` / `ConstParam(i)` with `args[i]` across every `PTy` held in `typeck`.
-pub fn subst_typeck_body(
-    typeck: &mut TypeckBody<'_>,
-    tys: &mut PortableTys<'_>,
-    args: &[PTy],
-) -> Result<(), tc::CheckError> {
-    for t in typeck.type_lists.iter_mut() {
-        *t = tys.subst(*t, args)?;
-    }
-    for slot in typeck.opt_types.iter_mut() {
-        if let Some(t) = slot {
-            *t = tys.subst(*t, args)?;
-        }
-    }
-    for (_, t) in typeck.legacy_args.iter_mut() {
-        *t = tys.subst(*t, args)?;
-    }
-    for expr in typeck.exprs.iter_mut() {
-        match expr {
-            tc::Expr::Cast { ty, .. } | tc::Expr::OffsetOf { ty, .. } => {
-                *ty = tys.subst(*ty, args)?;
-            }
-            tc::Expr::Repeat { len, .. } => {
-                *len = tys.subst(*len, args)?;
-            }
-            tc::Expr::Closure { ret: Some(t), .. } => {
-                *t = tys.subst(*t, args)?;
-            }
-            _ => {}
-        }
-    }
-    for pat in typeck.pats.iter_mut() {
-        if let tc::Pat::Bind { ty: Some(t), .. } = pat {
-            *t = tys.subst(*t, args)?;
-        }
-    }
-    for stmt in typeck.stmts.iter_mut() {
-        if let tc::Stmt::Let { ty: Some(t), .. } = stmt {
-            *t = tys.subst(*t, args)?;
-        }
-    }
-    for p in typeck.paths.iter_mut() {
-        if let Some(anchor) = &mut p.anchor {
-            anchor.ty = tys.subst(anchor.ty, args)?;
-        }
-    }
-    for site in typeck.inline_fors.iter_mut() {
-        match &mut site.kind {
-            InlineForKind::Variants { ty, .. } | InlineForKind::Fields { ty, .. } => {
-                *ty = tys.subst(*ty, args)?;
-            }
-            _ => {}
-        }
-    }
-    if let Some(tc::CoroutineKind::Async { output }) = &mut typeck.coroutine {
-        *output = tys.subst(*output, args)?;
-    }
-    Ok(())
 }
 
 /// Structural equality of two `PTy` argument slices stored in possibly distinct `PTys` tables.
@@ -5192,7 +5132,7 @@ pub extern "C" fn main() -> i32 {
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
         let mut dt = DummyTypes;
-        let Ok(tb) = to_typeck(&view, ItemKey(1), &mut tys, &mut dt, alloc) else {
+        let Ok(tb) = (with alloc = alloc { to_typeck(&view, ItemKey(1), &mut tys, &mut dt) }) else {
             assert!(false, "to_typeck failed");
             return;
         };
@@ -5650,7 +5590,7 @@ pub extern \"C\" fn main() -> i32 {
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
         let mut types = DummyTypes;
-        let Ok(tb) = to_typeck(&view, ItemKey(1), &mut tys, &mut types, alloc) else {
+        let Ok(tb) = (with alloc = alloc { to_typeck(&view, ItemKey(1), &mut tys, &mut types) }) else {
             assert!(false, "to_typeck failed");
             return;
         };
@@ -6094,7 +6034,7 @@ pub extern \"C\" fn main() -> i32 {
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
         let mut dt = DummyTypes;
-        let Ok(tb) = to_typeck(&view, ItemKey(1), &mut tys, &mut dt, alloc) else {
+        let Ok(tb) = (with alloc = alloc { to_typeck(&view, ItemKey(1), &mut tys, &mut dt) }) else {
             assert!(false, "to_typeck failed");
             return;
         };

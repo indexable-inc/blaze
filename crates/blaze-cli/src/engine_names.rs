@@ -1866,7 +1866,7 @@ pub(crate) struct BodiesPar;
 
 #[cfg(test)]
 impl blaze_scope::task::Par for BodiesPar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         out.reserve(n);
         blaze_scope::task::Par::map(&blaze_scope::task::Serial, n, f, out);
     }

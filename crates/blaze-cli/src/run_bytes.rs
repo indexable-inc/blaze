@@ -32,7 +32,8 @@ use core::fmt;
 use blaze_hash::{BuildKeyHasher, ByHash, ByHashSet};
 use blaze_hash::cap::{Map, Set};
 use blaze_ids::ContentId;
-use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, StoreError, entry_of};
+use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, ENTRY_FORM, EntryError, EntryView, StoreError, entry_under};
+use blaze_tier::record::VerifiedRecordBytes;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::{BYTES_RECORD_MOST, Symbol};
@@ -103,18 +104,80 @@ impl blaze_ladder::body_ids::Form for RawRecordForm {
     }
 }
 
+/// Keep the canonical decoder's proof next to its original entry. Static and
+/// model forms have their own decoders and never receive a bzcode proof.
+#[derive(Clone, Copy)]
+pub(crate) struct DecodedEntry<'e> {
+    bytes: &'e [u8],
+    view: Option<EntryView<'e>>,
+}
+
+impl<'e> DecodedEntry<'e> {
+    pub(crate) fn read(
+        front: &impl Front, store: &'e dyn CodeStore, under: CodeKey, bytes: &'e [u8],
+    ) -> Result<Self, EntryError> {
+        Ok(Self { bytes, view: front.form().code_entry(store, under, bytes)? })
+    }
+
+    pub(crate) fn record(self, front: &impl Front) -> Result<&'e [u8], EntryError> {
+        match self.view {
+            Some(view) => Ok(view.record.bytes()),
+            None => front.record_of(self.bytes),
+        }
+    }
+
+    pub(crate) fn proof(self) -> Option<VerifiedRecordBytes<'e>> {
+        self.view.map(|view| view.record.verified_bytes())
+    }
+
+    pub(crate) fn bytes(self) -> &'e [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn declared(self, front: &impl Front, out: &mut blaze_ladder::body_ids::DeclaredList<'_>) -> Result<(), EntryError> {
+        match self.view {
+            Some(view) => view.append_declared(out),
+            None => front.form().declared(self.bytes, out),
+        }
+    }
+
+    pub(crate) fn statics_named(
+        self, front: &impl Front, out: &mut blaze_ladder::Covariant<'_, blaze_own::cap::Vec<Symbol>>,
+    ) -> Result<(), EntryError> {
+        let Some(view) = self.view else { return front.statics_named(self.bytes, out) };
+        view.each_static_named(|target| with alloc = out.get().1 { out.push(Symbol(target.0)) })
+    }
+
+    pub(crate) fn each_vtable(
+        self, front: &impl Front, symbol: [u8; 32], each: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>,
+    ) -> Result<(), ParentError> {
+        let Some(view) = self.view else { return front.each_vtable(symbol, self.bytes, each) };
+        view.each_vtable(|name, datum| each(Symbol(name.0), datum.encoded()), |why| ParentError::Entry { symbol, why })
+    }
+}
+
 /// These are the exact names that Walk::step_placed will reconstruct.
 /// The optimized record's own declarations cannot certify a cold edge.
-pub(crate) fn baseline_functions<'a>(
-    front: &impl Front, symbol: [u8; 32], entry: &[u8], alloc: Alloc<'a>,
+fn baseline_functions<'a>(
+    front: &impl Front, symbol: [u8; 32], entry: DecodedEntry<'_>, alloc: Alloc<'a>,
 ) -> Result<ByHashSet<[u8; 32], Alloc<'a>>, ParentError> {
     let mut declarations = blaze_ladder::body_ids::DeclaredList::new_in(alloc);
-    front.form().declared(entry, &mut declarations).map_err(|why| ParentError::Entry { symbol, why })?;
+    entry.declared(front, &mut declarations).map_err(|why| ParentError::Entry { symbol, why })?;
     let mut functions = ByHashSet::with_capacity_in(declarations.len(), alloc);
     for i in 0..declarations.len() {
         functions.insert(blaze_ladder::symbols::fn_symbol_of_name(declarations.row(i).1).0);
     }
     Ok(functions)
+}
+
+/// A staged image keeps just the entry slice and its proof per row. Only a
+/// promoted target with a cold edge needs the full declarations again.
+pub(crate) fn staged_functions<'a>(
+    front: &impl Front, symbol: [u8; 32], bytes: &[u8], proof: Option<VerifiedRecordBytes<'_>>, alloc: Alloc<'a>,
+) -> Result<ByHashSet<[u8; 32], Alloc<'a>>, ParentError> {
+    let view = proof.map(|checked| EntryView::read_pinned(bytes, Some(checked)))
+        .transpose().map_err(|why| ParentError::Entry { symbol, why })?;
+    baseline_functions(front, symbol, DecodedEntry { bytes, view }, alloc)
 }
 
 /// Recover a cold edge only from the entry matching the certified row.
@@ -135,7 +198,7 @@ pub(crate) fn admit_code<'s, F: Front>(
     row: Row,
     front: &F,
     store: &'s dyn CodeStore,
-    accept: impl FnOnce(&'s [u8], CodeKey, &'s [u8]) -> Result<(), ParentError>,
+    accept: impl FnOnce(&'s [u8], CodeKey, DecodedEntry<'s>) -> Result<(), ParentError>,
 ) -> Result<Option<BootImageMissReason>, ParentError> {
     let stored = |why| ParentError::Store { symbol: row.symbol.0, why };
     let target = store.pointed(row.key).map_err(stored)?;
@@ -143,7 +206,9 @@ pub(crate) fn admit_code<'s, F: Front>(
     let Some(entry) = store.get(under).map_err(stored)? else {
         return Ok(Some(BootImageMissReason::MissingCode));
     };
-    let bytes = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: row.symbol.0, why })?;
+    let unread = |why| ParentError::Entry { symbol: row.symbol.0, why };
+    let entry = DecodedEntry::read(front, store, under, entry).map_err(unread)?;
+    let bytes = entry.record(front).map_err(unread)?;
     if blaze_blake3::hash(bytes) != row.record.0 {
         if target.is_some() {
             return Ok(Some(BootImageMissReason::MovedCode));
@@ -190,15 +255,15 @@ pub(crate) fn admit_record<F: Front>(
     if let Some(key) = code {
         return admit_code(Row { symbol, key, record }, front, store, |bytes, under, _| accept(bytes, Kept::Code(under)));
     }
-    if let Some(under) = store.pointed(pointer(RECORD_OF, &record.0)).map_err(stored)?
-        && let Some(entry) = store.get(under).map_err(stored)?
-    {
-        let bytes = front.record_of(entry).map_err(unread)?;
-        if blaze_blake3::hash(bytes) != record.0 {
-            return Err(mismatch(under));
+    if let Some(under) = store.pointed(pointer(RECORD_OF, &record.0)).map_err(stored)? {
+        if let Some(entry) = store.get(under).map_err(stored)? {
+            let bytes = front.record_of(entry).map_err(unread)?;
+            if blaze_blake3::hash(bytes) != record.0 {
+                return Err(mismatch(under));
+            }
+            accept(bytes, Kept::Static { under })?;
+            return Ok(None);
         }
-        accept(bytes, Kept::Static { under })?;
-        return Ok(None);
     }
     let Some(under) = store.pointed(pointer(VTABLE_OF, &record.0)).map_err(stored)? else {
         return Ok(Some(BootImageMissReason::MissingDatum));
@@ -212,7 +277,7 @@ pub(crate) fn admit_record<F: Front>(
                 return Ok(Some(BootImageMissReason::MissingVtable));
             };
             let mut siblings = Siblings { symbols: ByHashSet::new_in(alloc), records: ByHash::new_in(alloc) };
-            front.each_vtable(symbol.0, entry, &mut |name, bytes| {
+            DecodedEntry::read(front, store, under, entry).map_err(unread)?.each_vtable(front, symbol.0, &mut |name, bytes| {
                 siblings.symbols.try_reserve(1).map_err(|_| no_room(name.0.len()))?;
                 if !siblings.symbols.insert(name.0) {
                     return Err(unread(EntryError::VtablesOrder));
@@ -505,9 +570,7 @@ impl Folder for RunBytes<'_> {
     }
 
     fn file_keyed(&mut self, key: Option<CodeKey>, record: &[u8]) -> Result<RecordId, ParentError> {
-        if let Some(key) = key
-            && let Some(&cached) = self.by_key.0.get(&key.0.0)
-        {
+        if let Some(&cached) = key.and_then(|key| self.by_key.0.get(&key.0.0)) {
             self.queue(cached.0, record)?;
             return Ok(cached);
         }
@@ -598,8 +661,16 @@ impl Folder for RunBytes<'_> {
     fn read<F: Front>(&self, record: &RecordId, front: &F, store: &dyn CodeStore, into: &mut bstd::mem::Bytes<'_>) -> Result<(), ParentError> {
         let refused = |why| ParentError::Sent { record: record.0, why };
         let Some(&key) = self.codes.0.get(&record.0) else { return Err(refused(SentWhy::NotKept)) };
-        let Some(entry) = entry_of(store, key).map_err(|why| refused(SentWhy::Store(why)))? else { return Err(refused(SentWhy::NotKept)) };
-        let bytes = front.record_of(entry).map_err(|why| refused(SentWhy::Entry(why)))?;
+        let Some((under, entry)) = entry_under(store, key).map_err(|why| refused(SentWhy::Store(why)))? else {
+            return Err(refused(SentWhy::NotKept));
+        };
+        let unread = |why| refused(SentWhy::Entry(why));
+        let bytes = DecodedEntry::read(front, store, under, entry).map_err(unread)?.record(front).map_err(unread)?;
+        if blaze_blake3::hash(bytes) != record.0 {
+            return Err(refused(SentWhy::Store(StoreError::Failed {
+                key: under, what: "crash record digest disagrees with the published code",
+            })));
+        }
         into.try_extend(bytes).map_err(|_| refused(SentWhy::NoRoom { len: bytes.len() }))
     }
 }

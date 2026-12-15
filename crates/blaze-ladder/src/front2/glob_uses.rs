@@ -449,7 +449,7 @@ impl<'a> PatternBlocks<'a> {
     /// Of the body `owner` whose text is `text`, the item `item` (a member's: its container)
     /// of crate `krate`.
     pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &super::locals::Locals<'n>, keys: &super::keys::Keys, krate: usize, item: LibKey, owner: ItemKey, text: &str, alloc: Alloc<'a>) -> PatternBlocks<'a> {
-        let nested = blaze_zir::nested::scan(text, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
         // The library's block modules, the one answer `Locals::keep` and `body::lower_at` take too.
         let modules = names.crate_key(krate).and_then(|crate_key| locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc).0);
         PatternBlocks { nested, modules }
@@ -494,7 +494,7 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
         // The marks of the `use`'s words, each at its start in `u.text`: a `$crate` (or opaque
         // `crate`) a macro wrote names that macro's crate (blaze-scope `root_by_mark`, as a
         // module's `use` and a block's kept row are read, locals.rs `Row::first_mark`).
-        let marks = view.marks_in(u.range, alloc).map_err(|_| LocalGap { item, form: MARKS_UNREAD, range })?;
+        let marks = with alloc = alloc { view.marks_in(u.range) }.map_err(|_| LocalGap { item, form: MARKS_UNREAD, range })?;
         for leaf in leaves.iter() {
             let first = leaf.segments.first().copied();
             let mark = match first {

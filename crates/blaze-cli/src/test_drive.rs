@@ -243,6 +243,7 @@ pub(crate) enum OneError {
     /// taken for `HOME` unset ([`OneError::NoHome`]).
     HomeNotAllowed(bstd::env::NotAllowed),
     Parent(ParentError),
+    CodeKeys(core::cell::BorrowMutError),
     CannotBuild(InstanceRefusal),
     Launcher(crate::own_process::OwnError),
     /// No file at `launcher`, the launcher's path beside this binary `exe`
@@ -286,6 +287,7 @@ impl fmt::Display for OneError {
             OneError::NoHome => f.write_str("the command's environment names no `HOME`"),
             OneError::HomeNotAllowed(why) => write!(f, "the command's environment: {why}"),
             OneError::Parent(error) => write!(f, "a test's run parent: {error}"),
+            OneError::CodeKeys(error) => write!(f, "recording persisted code keys in the test suite: {error}"),
             OneError::CannotBuild(refusal) => refusal.fmt(f),
             OneError::Launcher(error) => write!(f, "the launcher: {error}"),
             OneError::NoLauncher { launcher, exe } => write!(
@@ -3048,24 +3050,40 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
             }
         };
         struct FlushCodes<'m, 's, 'h> {
-            codes: HomeCodeStore<'m, bstd::io::LentDriver>,
+            codes: Option<HomeCodeStore<'m, bstd::io::LentDriver>>,
             suite_cache: &'s RefCell<suite_cache::SuiteCache<'h>>,
+            cx: &'s Cx,
+            symbol: [u8; 32],
+        }
+        impl FlushCodes<'_, '_, '_> {
+            fn finish(&mut self) -> Result<(), OneError> {
+                let Some(mut codes) = self.codes.take() else { return Ok(()) };
+                if codes.has_activity() {
+                    codes.ensure_persisted()
+                        .map_err(|why| OneError::Parent(ParentError::Store { symbol: self.symbol, why }))?;
+                    let mut sc = self.suite_cache.try_borrow_mut().map_err(OneError::CodeKeys)?;
+                    let reached = codes.reached();
+                    let toolchain_made = codes.toolchain_made();
+                    sc.record_code_keys(reached.as_slice(), toolchain_made.as_slice());
+                }
+                Ok(())
+            }
         }
         impl Drop for FlushCodes<'_, '_, '_> {
             fn drop(&mut self) {
-                if !self.codes.has_activity() {
-                    return;
-                }
-                let _ = self.codes.ensure_persisted();
-                if let Ok(mut sc) = self.suite_cache.try_borrow_mut() {
-                    let reached = self.codes.reached();
-                    let toolchain_made = self.codes.toolchain_made();
-                    sc.record_code_keys(reached.as_slice(), toolchain_made.as_slice());
+                use std::io::Write;
+                if let Err(why) = self.finish() {
+                    self.cx.event("test: code persistence failed during cleanup");
+                    if writeln!(std::io::stderr().lock(), "blaze: test code cleanup: {why}").is_err() {
+                        self.cx.event("test: could not report code persistence failure");
+                    }
                 }
             }
         }
-        let mut codes_guard = FlushCodes { codes: HomeCodeStore::new(self.lent), suite_cache: self.suite_cache };
-        let codes = &mut codes_guard.codes;
+        let mut codes_guard = FlushCodes {
+            codes: Some(HomeCodeStore::new(self.lent)), suite_cache: self.suite_cache, cx, symbol: test_entry,
+        };
+        let codes = codes_guard.codes.as_mut().expect("new test owns its code store");
         // Its place in the relay, opened for this run and told its end however the run ends (D194).
         let child = Child(self.child_base + usize::try_from(row).unwrap_or(0));
         let _asking = match self.codes {
@@ -3828,6 +3846,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
             keep = Err(NotKept::Untraced);
             keep_detail = Some(with alloc = self.tables { Covariant::new(cap::String::from_str("no traced functions entered"), self.tables) });
         }
+        codes_guard.finish()?;
         entered_fns.sort_unstable_by_key(|e| e.symbol);
         let mut entered = with alloc = self.tables { Scratch::with_capacity(entered_fns.len()) };
         if !entered_fns.is_empty() {

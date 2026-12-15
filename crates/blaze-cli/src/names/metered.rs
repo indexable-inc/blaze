@@ -155,7 +155,7 @@ impl<'f> Metered<'f> {
 }
 
 impl Par for Metered<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         for at in 0..n {
             out.push(f(at));
         }

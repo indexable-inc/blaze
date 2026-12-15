@@ -9,9 +9,7 @@
 //!   under that checkout-path-free key and hands it to `export_lto::optimize_export_all_par_with_calls`
 //!   (as `ExportLtoOpts::pgo_bytes`).
 
-use core::alloc::Allocator;
 use core::fmt;
-use core::ops::Deref;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
@@ -871,12 +869,12 @@ pub(crate) fn build_local_portable_pgo<'id>(
 ///
 /// Commutative, associative, and idempotent: re-merging the same CI/attested `.blzpgo` produces
 /// bit-identical output without double-counting.
-pub(crate) fn merge_portable_pgo_bytes<'a, 'id, A: Allocator>(
+pub(crate) fn merge_portable_pgo_bytes<'a, 'id>(
     existing_blzpgo: Option<&[u8]>,
     external_blzpgo: Option<&[u8]>,
     local_pgo: &PortablePgo<'_>,
-    alloc: &'a BrandedAlloc<'id, A>,
-) -> Result<impl Deref<Target: Deref<Target = [u8]>> + use<'a, 'id, A>, PortablePgoError> {
+    alloc: &BrandedAlloc<'id, Alloc<'a>>,
+) -> Result<blaze_ladder::Covariant<'a, blaze_own::cap::Vec<u8>>, PortablePgoError> {
     let mut acc = LinearGuard::new(PortablePgo::empty(), move |p: PortablePgo<'id>| p.free(alloc));
 
     if let Some(bytes) = existing_blzpgo {
@@ -905,9 +903,9 @@ pub(crate) fn merge_portable_pgo_bytes<'a, 'id, A: Allocator>(
         prev.free(alloc);
     }
 
-    // Keep the encoder's branded buffer in place and tie its release to the same allocator.
-    let bytes = encode_blzpgo(&acc, alloc)?;
-    Ok(LinearGuard::new(bytes, move |v| v.free(alloc)))
+    let owner = *alloc.alloc();
+    let bytes = with alloc = owner { encode_blzpgo(&acc) }?;
+    Ok(blaze_ladder::Covariant::new(bytes, owner))
 }
 
 /// Verifies `blzpgo_bytes` once (Rule 74), projects across source buckets via
@@ -1499,10 +1497,10 @@ mod tests {
                 panic!("ci portable pgo");
             };
             let ci_pgo = LinearGuard::new(ci_pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
-            let Ok(ci_bytes_raw) = encode_blzpgo(&ci_pgo, &ba) else {
+            let Ok(ci_bytes_raw) = (with alloc = alloc { encode_blzpgo(&ci_pgo) }) else {
                 panic!("encode ci blzpgo");
             };
-            let ci_bytes = LinearGuard::new(ci_bytes_raw, |v| v.free(&ba));
+            let ci_bytes = blaze_ladder::Covariant::new(ci_bytes_raw, alloc);
 
             // Build local JIT observation lattice.
             let Ok(local_raw) = build_local_portable_pgo(
@@ -1700,10 +1698,10 @@ mod tests {
                 panic!("pgo");
             };
             let pgo = LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
-            let Ok(bytes_raw) = encode_blzpgo(&pgo, &ba) else {
+            let Ok(bytes_raw) = (with alloc = alloc { encode_blzpgo(&pgo) }) else {
                 panic!("encode");
             };
-            let blzpgo_bytes = LinearGuard::new(bytes_raw, |v| v.free(&ba));
+            let blzpgo_bytes = blaze_ladder::Covariant::new(bytes_raw, alloc);
 
             // Stale `.blzpgo` projection:
             // - body_foo_edited has unique CFG shape `shape_foo` -> StaleShapeExact (75% = 750).

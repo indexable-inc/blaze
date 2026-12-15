@@ -49,8 +49,8 @@ use super::source::NamesSource;
 /// One async block's exact interior: the elements of its tuple, types of the owner's check
 /// record (`Checked::types`), sorted by record id; or why the block's flow was refused.
 pub enum BlockInterior<'a> {
-    /// The witness already owns a sorted, deduplicated buffer.
-    Exact(blaze_own::AVec<'a, InteriorPart>),
+    /// Sorted, deduplicated parts kept with the other block records.
+    Exact(Covariant<'a, Vec<InteriorPart>>),
     Refused(Refusal),
 }
 
@@ -97,7 +97,7 @@ pub fn exact_interiors<'n, 'a, S: NamesSource<'n>>(
         // a region refusal of the borrow lowering (tempo's 45 and 65 rows) no longer leaves the
         // row a superset; only a form or layout refusal does (typeck.md "Witness records", W1).
         let got = match lower_async_witness(&view, done, block, &nested, alloc).and_then(|w| w.interior_parts(done, block, alloc)) {
-            Ok(parts) => BlockInterior::Exact(parts),
+            Ok(parts) => BlockInterior::Exact(Covariant::new(with alloc = alloc { Vec::from_slice(&parts) }, alloc)),
             Err(why) => BlockInterior::Refused(why),
         };
         with alloc = alloc {
