@@ -4654,6 +4654,20 @@ static bool eval_const_fn_item(
         ce_set_err(env, MB_CERR_UNKNOWN_FN, call_span, "const fn has no body");
         return false;
     }
+    /* This evaluator's call frame contains only explicit arguments. Even an
+     * unused hidden parameter may invoke a provider at the call site. */
+    if (fn_item->using_count != 0u || fn_item->resolved_self_drop_with != NULL) {
+        ce_set_err(env, MB_CERR_NON_CONST_EXPR, call_span,
+                   "cannot evaluate a function requiring a using provider at compile time");
+        return false;
+    }
+    for (i = 0u; i < fn_item->param_count; ++i) {
+        if (fn_item->params[i].resolved_drop_with != NULL) {
+            ce_set_err(env, MB_CERR_NON_CONST_EXPR, call_span,
+                       "cannot perform contextual parameter teardown at compile time");
+            return false;
+        }
+    }
     if (!ce_tick(env, call_span)) {
         return false;
     }
@@ -5039,6 +5053,24 @@ static bool label_matches(MbStr loop_label, MbStr flow_label) {
     return mb_str_eq(loop_label, flow_label);
 }
 
+/* A false match selects another arm. Reject unsupported drops before matching. */
+static bool const_pattern_supported(MbConstEnv *env, const MbPat *pat) {
+    if (pat == NULL) { return true; }
+    if (pat->resolved_drop_with != NULL) {
+        ce_set_err(env, MB_CERR_NON_CONST_EXPR, pat->span,
+                   "cannot perform contextual pattern teardown at compile time");
+        return false;
+    }
+    if (!const_pattern_supported(env, pat->inner)) { return false; }
+    for (size_t i = 0u; i < pat->sub_pat_count; ++i) {
+        if (!const_pattern_supported(env, pat->sub_pats[i])) { return false; }
+    }
+    for (size_t i = 0u; i < pat->field_pat_count; ++i) {
+        if (!const_pattern_supported(env, pat->field_pats[i].pat)) { return false; }
+    }
+    return true;
+}
+
 static bool eval_stmt_flow(MbConstEnv *env, const MbStmt *st, MbFlow *flow) {
     MbConstVal init_v;
     MbPrimKind hint = MB_PRIM_NONE;
@@ -5046,6 +5078,11 @@ static bool eval_stmt_flow(MbConstEnv *env, const MbStmt *st, MbFlow *flow) {
         return true;
     }
     if (!ce_tick(env, st->span)) {
+        return false;
+    }
+    if (st->resolved_drop_with != NULL) {
+        ce_set_err(env, MB_CERR_NON_CONST_EXPR, st->span,
+                   "cannot perform contextual teardown at compile time");
         return false;
     }
     switch (st->kind) {
@@ -5076,6 +5113,7 @@ static bool eval_stmt_flow(MbConstEnv *env, const MbStmt *st, MbFlow *flow) {
             }
             if (st->pat != NULL) {
                 size_t saved = env->local_count;
+                if (!const_pattern_supported(env, st->pat)) { return false; }
                 if (!match_pat_rec(env, st->pat, &init_v, true)) {
                     env->local_count = saved;
                     if (st->else_branch != NULL) {
@@ -5656,6 +5694,14 @@ static bool eval_expr_flow(
     if (!ce_tick(env, expr->span)) {
         return false;
     }
+    if (expr->resolved_using_arg_count != 0u || expr->container_init != NULL ||
+        expr->resolved_drop_with != NULL) {
+        ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span,
+                   "cannot evaluate a capability-dependent call at compile time");
+        return false;
+    }
+    if ((expr->let_pat && !const_pattern_supported(env, expr->let_pat)) ||
+        (expr->for_pat && !const_pattern_supported(env, expr->for_pat))) { return false; }
     if (env->resolved_program != NULL && expr->resolved_const_cval != NULL) {
         *out = cval_deep_clone(env->arena, (const MbConstVal *)expr->resolved_const_cval);
         return true;
@@ -7080,6 +7126,8 @@ static bool eval_expr_flow(
                 const MbMatchArm *arm = &expr->arms[i];
                 size_t enter_depth = env->scope_depth + 1u;
                 bool matched;
+                if (!const_pattern_supported(env, arm->pat) ||
+                    !const_pattern_supported(env, arm->guard_pat)) { return false; }
                 env->scope_depth = enter_depth;
                 matched = match_pat_rec(env, arm->pat, &scrut, true);
                 if (matched && arm->guard_pat != NULL && arm->guard_scrut != NULL) {

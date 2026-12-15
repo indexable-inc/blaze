@@ -419,7 +419,7 @@ typedef uint32_t MbLocalId;
 typedef enum MbDropGlueKind {
     MB_DROP_NONE = 0,       /* !needs_drop / Copy -> 0 generated noise */
     MB_DROP_FN,             /* Drop::drop(&var) */
-    MB_DROP_WITH_ALLOC      /* DropWith::drop_with(&var, alloc_expr) */
+    MB_DROP_WITH_ALLOC      /* DropWith::drop_with(var, alloc_expr) consumes self */
 } MbDropGlueKind;
 
 typedef enum MbLocalState {
@@ -447,7 +447,7 @@ typedef enum MbDropErrKind {
 typedef struct MbDropLocalDesc {
     const char *name;           /* source name */
     const char *c_name;         /* C99 identifier */
-    const char *c_type;         /* C99 type (used for temp on reassignment) */
+    const char *c_type;         /* required for reassignment of a live owner */
     MbDropGlueKind glue_kind;
     const char *drop_fn;        /* required when glue_kind != MB_DROP_NONE */
     const char *alloc_expr;     /* required when glue_kind == MB_DROP_WITH_ALLOC */
@@ -526,7 +526,9 @@ MbLocalState mb_drop_local_state(const MbDropScope *ds, MbLocalId id);
 bool mb_drop_local_has_flag(const MbDropScope *ds, MbLocalId id);
 uint32_t mb_drop_local_flag_id(const MbDropScope *ds, MbLocalId id);
 
-/* Branch snapshots & control-flow join */
+/* Branch snapshots & control-flow join. When flags are inferred at a
+ * merge, analyze with NULL output, then restore the pre-branch snapshot
+ * and emit the branches with those flags enabled. Prepend flag_decls. */
 MbDropSnapshot mb_drop_snapshot(const MbDropScope *ds);
 void mb_drop_snapshot_free(MbDropSnapshot *snap);
 void mb_drop_restore(MbDropScope *ds, const MbDropSnapshot *snap);

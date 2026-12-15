@@ -55,6 +55,12 @@ static void test_mangling_and_collision_freedom(void) {
 
     CHECK(ctx != NULL);
     mb_mono_buf_init(&buf);
+    CHECK(mb_mono_buf_push_cstr(&buf, NULL));
+    CHECK(strcmp(mb_mono_buf_cstr(&buf), "") == 0);
+    CHECK(!mb_mono_buf_push_mem(&buf, NULL, 1u));
+    CHECK(mb_mono_buf_push_cstr(&buf, "0123456789012345678901234567890123456789"));
+    CHECK(mb_mono_buf_push_cstr(&buf, mb_mono_buf_cstr(&buf) + 10));
+    CHECK(buf.len == 70u && memcmp(buf.data + 40, buf.data + 10, 30u) == 0);
 
     ty_u8 = mb_mono_ty_prim(ctx, MB_MPRIM_U8);
     ty_u32 = mb_mono_ty_prim(ctx, MB_MPRIM_U32);
@@ -584,6 +590,7 @@ static void test_recursive_pointer_vs_value_cycles(void) {
         boom_def.body_op_count = 1u;
 
         CHECK(mb_mono_register_fn(ctx, &boom_def) == MB_MONO_OK);
+        CHECK(mb_mono_request_fn(ctx, "", "", "boom", NULL, 1u, NULL) == MB_MONO_ERR_INVALID_ARG);
         CHECK(mb_mono_request_fn(ctx, "", "", "boom", &a_u32, 1u, NULL) == MB_MONO_OK);
         CHECK(mb_mono_run_worklist(ctx) == MB_MONO_ERR_INST_LIMIT);
         mb_mono_ctx_free(ctx);
@@ -630,6 +637,23 @@ static void test_using_capabilities_and_with_shadowing(void) {
         /* Missing capability */
         CHECK(!mb_cap_stack_resolve(&st, "clock", "Clock", &b, &mismatch));
         CHECK(!mismatch);
+
+        CHECK(mb_cap_stack_bind(&st, "pool", "&'a mut own::Pool<'a, data::Row<u8>>", "rows", false));
+        CHECK(mb_cap_stack_resolve(&st, "pool", "Pool<data::Row<u8>>", &b, &mismatch));
+        CHECK(!mb_cap_stack_resolve(&st, "pool", "Pool<data::Row<u64>>", &b, &mismatch));
+        CHECK(mismatch);
+        CHECK(!mb_cap_stack_resolve(&st, "pool", "Row<u8>", &b, &mismatch));
+        CHECK(mismatch);
+        {
+            MbMonoBuf left, right;
+            mb_mono_buf_init(&left);
+            mb_mono_buf_init(&right);
+            CHECK(mb_mono_cap_c_type("Pool<A, B>", NULL, &left));
+            CHECK(mb_mono_cap_c_type("Pool<AB>", NULL, &right));
+            CHECK(strcmp(mb_mono_buf_cstr(&left), mb_mono_buf_cstr(&right)) != 0);
+            mb_mono_buf_free(&left);
+            mb_mono_buf_free(&right);
+        }
 
         mb_cap_stack_free(&st);
     }
@@ -1033,6 +1057,25 @@ static void test_dyn_alloc_vtable_generation_and_dispatch(void) {
     ty_bump = mb_mono_ty_adt(ctx, "", "BumpAlloc", NULL, 0u);
     ty_arena = mb_mono_ty_adt(ctx, "", "ArenaAlloc", NULL, 0u);
 
+    {
+        MbMonoTypeId pair = mb_mono_ty_array(ctx, ty_u8, 2);
+        MbMonoParamDef input = { "input", pair };
+        MbMonoCapParam scale = { "scale", "Scale", "uint8_t", true };
+        MbMonoTraitMethodDef method = { "pair", MB_MSELF_REF, &input, 1u, pair, &scale, 1u };
+        MbMonoTraitDef trait = { "Pair", &method, 1u };
+        const char *symbol = "BumpAlloc__pair";
+        MbMonoDynImplDef impl = { "Pair", ty_bump, NULL, &symbol, 1u };
+        MbMonoFnDef fn = {
+            .owner_type = "BumpAlloc", .name = "pair", .self_kind = MB_MSELF_REF, .self_ty = ty_bump,
+            .params = &input, .param_count = 1u, .ret_ty = pair, .using_caps = &scale, .using_cap_count = 1u
+        };
+        CHECK(mb_mono_register_fn(ctx, &fn) == MB_MONO_OK);
+        CHECK(mb_mono_request_fn(ctx, "", "BumpAlloc", "pair", NULL, 0u, NULL) == MB_MONO_OK);
+        CHECK(mb_mono_register_trait(ctx, &trait) == MB_MONO_OK);
+        CHECK(mb_mono_register_dyn_impl(ctx, &impl) == MB_MONO_OK);
+        CHECK(mb_mono_request_dyn_vtable(ctx, "Pair", ty_bump, NULL) == MB_MONO_OK);
+    }
+
     /* Register dyn Alloc impls for BumpAlloc (with drop) & ArenaAlloc (no-op drop) */
     {
         const char *bump_methods[2] = { "BumpAlloc__alloc", "BumpAlloc__dealloc" };
@@ -1080,6 +1123,10 @@ static void test_dyn_alloc_vtable_generation_and_dispatch(void) {
     {
         const char *code = mb_mono_buf_cstr(&c99);
         CHECK(str_contains(code, "typedef struct MbVtable_Alloc {"));
+        CHECK(str_contains(code, "void BumpAlloc__pair(uint8_t (*_mb_sret)[2], const BumpAlloc* self, const uint8_t input[2], const uint8_t* __cap_scale);"));
+        CHECK(str_contains(code, "void (*pair)(uint8_t (*_mb_sret)[2], void* self, const uint8_t input[2], const uint8_t* __cap_scale);"));
+        CHECK(str_contains(code, "static void mb_vt_tramp_Pair__BumpAlloc__pair(uint8_t (*_mb_sret)[2], void* self, const uint8_t input[2], const uint8_t* __cap_scale)"));
+        CHECK(str_contains(code, "BumpAlloc__pair(_mb_sret, (BumpAlloc*)self, input, __cap_scale);"));
         CHECK(str_contains(code, "size_t size;"));
         CHECK(str_contains(code, "size_t align;"));
         CHECK(str_contains(code, "void (*drop_fn)(void* data);"));
@@ -1429,6 +1476,17 @@ static void test_adversarial_edge_cases(void) {
         /* Passing NULL args with arg_count > 0 or non-concrete param rejected cleanly */
         CHECK(mb_mono_register_struct(ctx, &tdef) == MB_MONO_OK);
         CHECK(mb_mono_request_struct(ctx, "", "Boxed", NULL, 1u, NULL) == MB_MONO_ERR_INVALID_ARG);
+        {
+            MbMonoVariantDef variant = { .name = "V", .field_count = 1u };
+            MbMonoEnumDef en = { .name = "E", .variants = &variant, .variant_count = 1u };
+            MbMonoBodyOp call = { .kind = MB_BOP_CALL, .callee_arg_count = 1u };
+            MbMonoFnDef fn = { .name = "f", .body_ops = &call, .body_op_count = 1u };
+            MbMonoTraitMethodDef method = { .name = "m", .using_cap_count = 1u };
+            MbMonoTraitDef trait = { "Trait", &method, 1u };
+            CHECK(mb_mono_register_enum(ctx, &en) == MB_MONO_ERR_INVALID_ARG);
+            CHECK(mb_mono_register_fn(ctx, &fn) == MB_MONO_ERR_INVALID_ARG);
+            CHECK(mb_mono_register_trait(ctx, &trait) == MB_MONO_ERR_INVALID_ARG);
+        }
         {
             MbMonoGenericArg non_concrete = mb_mono_garg_type(mb_mono_ty_param(ctx, "T"));
             CHECK(mb_mono_request_struct(ctx, "", "Boxed", &non_concrete, 1u, NULL) == MB_MONO_ERR_UNBOUND_PARAM);

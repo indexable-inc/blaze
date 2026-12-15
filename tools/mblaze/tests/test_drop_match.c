@@ -536,6 +536,8 @@ static void test_drop_basic_reverse_order_and_copy_elision(void) {
     memset(&lc, 0, sizeof(lc));
     lc.name = "c"; lc.c_name = "c"; lc.c_type = "Vec";
     lc.glue_kind = MB_DROP_WITH_ALLOC; lc.drop_fn = "vec_drop_with";
+    CHECK(mb_drop_declare_local(ds, &lc, &out) == MB_LOCAL_ID_NONE);
+    CHECK(mb_drop_last_error(ds) == MB_DROP_ERR_INVALID_LOCAL);
     lc.alloc_expr = "&arena";
     lc.initial_state = MB_LOCAL_LIVE;
     CHECK(mb_drop_declare_local(ds, &lc, &out) != MB_LOCAL_ID_NONE);
@@ -549,7 +551,7 @@ static void test_drop_basic_reverse_order_and_copy_elision(void) {
     CHECK(mb_drop_exit_scope(ds, &out));
     s = mb_dm_buf_cstr(&out);
     p_d = strstr(s, "guard_drop(&d);");
-    p_c = strstr(s, "vec_drop_with(&c, &arena);");
+    p_c = strstr(s, "vec_drop_with(c, &arena);");
     p_a = strstr(s, "guard_drop(&a);");
     CHECK(p_d != NULL && p_c != NULL && p_a != NULL);
     CHECK(p_d < p_c && p_c < p_a);
@@ -872,14 +874,20 @@ static void test_drop_block_value_and_deferred_flags(void) {
     CHECK(!mb_drop_local_has_flag(ds, id_x));
 
     before = mb_drop_snapshot(ds);
-    CHECK(mb_drop_mark_moved(ds, id_x, &out));
+    CHECK(mb_drop_mark_moved(ds, id_x, NULL));
     a_snap = mb_drop_snapshot(ds);
     mb_drop_restore(ds, &before);
     b_snap = mb_drop_snapshot(ds);
     CHECK(mb_drop_merge(ds, &a_snap, &b_snap) == 1u);
     CHECK(mb_drop_local_has_flag(ds, id_x));
     CHECK(mb_drop_emit_flag_decls(ds, &flags));
-    CHECK(str_contains(mb_dm_buf_cstr(&flags), "bool __drop_flag_0 = false;"));
+    CHECK(str_contains(mb_dm_buf_cstr(&flags), "bool __drop_flag_0 = true;"));
+    mb_drop_restore(ds, &before);
+    mb_dm_buf_puts(&out, "if (cond) {\n");
+    CHECK(mb_drop_mark_moved(ds, id_x, &out));
+    mb_dm_buf_puts(&out, "}\n");
+    CHECK(str_contains(mb_dm_buf_cstr(&out), "__drop_flag_0 = false;"));
+    CHECK(mb_drop_merge(ds, &a_snap, &b_snap) == 1u);
 
     /* Value-producing block evaluates tail_expr BEFORE dropping block local */
     CHECK(mb_drop_enter_scope(ds, &sc_blk));
@@ -1409,8 +1417,8 @@ static void emit_e2e_drop_functions(MbDmBuf *src) {
 }
 
 static void test_e2e_compile_and_run_generated_c99(void) {
-    const char *c_path = "/tmp/mb_dm_e2e_test.c";
-    const char *bin_path = "/tmp/mb_dm_e2e_bin";
+    const char *c_path = "./mb_dm_e2e_test.c";
+    const char *bin_path = "./mb_dm_e2e_bin";
     MbDmBuf src;
     FILE *fp;
     int rc;
@@ -1472,9 +1480,9 @@ static void test_e2e_compile_and_run_generated_c99(void) {
         "    snprintf(buf, sizeof(buf), \"drop:%s\", g->name);\n"
         "    trace_add(buf);\n"
         "}\n"
-        "static void drop_guard_alloc(Guard *g, int64_t *arena) {\n"
+        "static void drop_guard_alloc(Guard g, int64_t *arena) {\n"
         "    char buf[64];\n"
-        "    snprintf(buf, sizeof(buf), \"drop:%s@%ld\", g->name, (long)*arena);\n"
+        "    snprintf(buf, sizeof(buf), \"drop:%s@%ld\", g.name, (long)*arena);\n"
         "    trace_add(buf);\n"
         "}\n"
         "static void consume_guard(Guard g) {\n"
@@ -1613,14 +1621,14 @@ static void test_e2e_compile_and_run_generated_c99(void) {
     CHECK(fclose(fp) == 0);
 
     rc = system("cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion "
-                "/tmp/mb_dm_e2e_test.c -o /tmp/mb_dm_e2e_bin");
+                "./mb_dm_e2e_test.c -o ./mb_dm_e2e_bin");
     if (rc != 0) {
         fprintf(stderr, "E2E C99 compile failed (rc=%d). Generated source:\n%s\n",
                 rc, mb_dm_buf_cstr(&src));
     }
     CHECK(rc == 0);
 
-    rc = system("/tmp/mb_dm_e2e_bin");
+    rc = system(bin_path);
     CHECK(rc == 0);
 
     (void)remove(c_path);
