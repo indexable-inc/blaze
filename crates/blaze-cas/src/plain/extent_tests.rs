@@ -185,8 +185,54 @@ fn all_three_lends_point_into_the_same_verified_map() {
     assert_eq!(ptr, map.unwrap()[PAGE..].as_ptr());
     let lent = Lent::new(store, &root);
     let mut snapshot = lent.snapshot_in(&root).unwrap();
-    assert_eq!(lent.get_extent(key).unwrap().unwrap().bytes.as_ptr(), ptr);
-    assert_eq!(snapshot.get_extent(key).unwrap().unwrap().bytes.as_ptr(), ptr);
+    let live = lent.get_extent(key).unwrap().unwrap().verified_bytes();
+    let frozen = snapshot.get_extent(key).unwrap().unwrap().verified_bytes();
+    for verified in [live, frozen] {
+        assert_eq!(verified.bytes().as_ptr(), ptr);
+        assert_eq!(verified.spec(), s);
+        assert_eq!(verified.content_id(), s.extent.id);
+        assert!(matches!(verified.code_record(), Err(ExtentError::InvalidSpec)));
+    }
+}
+
+#[test]
+fn extent_publication_preserves_the_next_root_transaction() {
+    let root = test_root();
+    let store = Lent::new(open(Sim::new(43, Faults::default()), 0, 1, &root), &root);
+    let first = spec(ExtentFamily::CodeRecord, b"first");
+    let key = store.admit_extent(NS, first, b"first").unwrap().key();
+    store.root("code", &[key]).unwrap();
+    store.commit().unwrap();
+    assert!(matches!(store.rely_root("code", super::format::NEVER), super::Renewed::Fresh(_)));
+    let before = store.generation();
+    let second = spec(ExtentFamily::CodeRecord, b"second");
+    let next = store.admit_extent(NS, second, b"second").unwrap().key();
+    assert!(store.generation() > before);
+    assert!(store.has_pending_roots());
+    assert!(!store.needs_commit());
+    store.root("next", &[next]).unwrap();
+    assert!(store.needs_commit());
+    store.commit().unwrap();
+    assert!(!store.has_pending_roots());
+    assert!(!store.needs_commit());
+}
+
+#[test]
+fn detached_payload_cannot_rebind_a_verified_extent() {
+    let root = test_root();
+    let mut store = open(Sim::new(42, Faults::default()), 0, 1, &root);
+    let s = spec(ExtentFamily::CodeRecord, b"original");
+    let receipt = store.admit_extent(NS, s, b"original").unwrap();
+    let got = store.get_extent(receipt.key()).unwrap().unwrap();
+    let mut detached = *got;
+    detached.bytes = b"replaced";
+    detached.spec = spec(ExtentFamily::CodeRecord, detached.bytes);
+    let verified = got.verified_bytes();
+    assert_ne!(verified.bytes(), detached.bytes);
+    assert_ne!(verified.content_id(), detached.spec.extent.id);
+    assert_eq!(verified.bytes(), b"original");
+    assert!(core::ptr::eq(verified.code_record().unwrap().bytes(), verified.bytes()));
+    assert_eq!(verified.content_id(), s.extent.id);
 }
 
 // Subtract runs differing only in payload length. This removes the fixed-size BZEX01
@@ -206,8 +252,10 @@ fn hash_cost(n: usize) -> [u64; 4] {
     let admission = hashed() - before;
     let check_mapped = |store: &mut Driven<Sim, &Frame>| {
         let got = store.get_extent(admitted.key()).unwrap().unwrap();
-        assert_eq!(got.bytes, payload.as_slice());
-        let ptr = got.bytes.as_ptr();
+        let verified = got.verified_bytes();
+        assert_eq!(verified.bytes(), payload.as_slice());
+        assert_eq!(verified.content_id(), s.extent.id);
+        let ptr = verified.bytes().as_ptr();
         let (_, map) = store.core().segment(admitted.segment()).unwrap();
         assert_eq!(ptr, map.unwrap()[PAGE..].as_ptr());
     };

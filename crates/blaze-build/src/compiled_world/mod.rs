@@ -6,13 +6,19 @@
 //! resolves imports against sealed global images and upstream API images without patching them.
 //! [`CrateShardSplit`] keeps private implementation bytes out of the upstream API digest.
 //! At commit, [`ShardSet::enqueue_dirty`] lends only changed frames to the writer.
+//! For dense crate-local phase outputs, [`InRamShardWorld`] borrows each completed
+//! slot directly. [`AsyncShardFlusher`] serializes only sealed, changed shards.
 
 #![forbid(unsafe_code)]
 
+mod dense;
+mod flush;
 pub mod scheduler;
 pub mod shards;
 pub mod soa;
 
+pub use dense::{CrateIdx, DenseShardId, InsertError, LocalItemIdx, ShardPhase};
+pub use flush::*;
 pub use scheduler::*;
 pub use shards::*;
 pub use soa::*;
@@ -73,7 +79,7 @@ pub enum EnqueueError<E> {
     Sink(E),
 }
 
-impl<A: std::alloc::Allocator + Copy> ShardSet<A> {
+impl<A: core::alloc::Allocator + Copy> ShardSet<A> {
     /// Lend BZEX01 frames to a scoped asynchronous writer after applying the plan.
     /// Validate the entire list before submission. A sink error may leave a prefix queued.
     pub fn enqueue_dirty<'a, E>(

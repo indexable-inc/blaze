@@ -4132,12 +4132,15 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Whether [`Plain::commit`] / [`Plain::commit_records`] with empty inputs has any pending
     /// work (held records, root edits, open stamps, acknowledged loss marks, or a folded
-    /// compaction slice).
+    /// compaction slice). Fresh roots constrain the next real flip but do not change the
+    /// manifest, even when retained across commands on a reused store.
     pub fn needs_commit(&self) -> bool {
-        self.holds_uncommitted()
-            || !self.staged_segments.is_empty()
+        self.holds_uncommitted() || self.pending_metadata()
+    }
+
+    fn pending_metadata(&self) -> bool {
+        !self.staged_segments.is_empty()
             || !self.roots_pending.is_empty()
-            || !self.roots_relied.is_empty()
             || (self.released && self.leased)
             || self.pending_stamps()
             || self.folding.is_some()
@@ -5481,6 +5484,12 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             return Renewed::Fresh(key);
         }
+        // A longer lease can promote an earlier exact-key dependency to a real edit.
+        // A plain renewal must not weaken that dependency before the locked recheck.
+        let must_match_key = must_match_key || self.roots_relied.iter().any(|edit| {
+            matches!(edit, RootEdit::EnsureFresh { name: n, key: k, must_match_key: true, .. }
+                if n == name && *k == key)
+        });
         self.push_root_set(name, key, life_ns, true, must_match_key);
         Renewed::Extended(key)
     }
@@ -5979,7 +5988,6 @@ impl<A: Allocator + Clone> Plain<A> {
             // filter automatically whenever all indexes are already in-hand or mapped.
             return Ok(CommitRootMap::Ready);
         }
-        self.root_map_now_ns = Some(self.root_map_now_ns.map_or(now_ns, |prev| prev.min(now_ns)));
         let has_non_renew_set = self
             .roots_pending
             .iter()
@@ -5987,6 +5995,7 @@ impl<A: Allocator + Clone> Plain<A> {
         if !has_non_renew_set {
             return Ok(CommitRootMap::Ready);
         }
+        self.root_map_now_ns = Some(self.root_map_now_ns.map_or(now_ns, |prev| prev.min(now_ns)));
         let has_unmapped_local = self
             .manifest
             .segments
@@ -6449,7 +6458,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         // Fast path: nothing to lay out, no pending roots/stamps/folded slice — skip batch
         // replacement and layout allocations completely.
-        let has_metadata = (scope == CommitScope::All && self.needs_commit())
+        let has_metadata = (scope == CommitScope::All && self.pending_metadata())
             || (scope == CommitScope::PayloadsOnly && !self.staged_segments.is_empty());
         if batches.iter().all(|it| it.is_empty()) && records.is_empty() && !self.holds_uncommitted() && !has_metadata {
             self.committed = Some(Ok(self.empty_committed()));
@@ -6531,7 +6540,9 @@ impl<A: Allocator + Clone> Plain<A> {
             self.record_committed_keys(&nexts);
         }
         let mut roots = self.alloc_vec();
-        if scope == CommitScope::All {
+        // Layout can discard every input as already committed. In that case leave
+        // fresh dependencies in place just as on the empty-input fast path.
+        if scope == CommitScope::All && (!nexts.is_empty() || has_metadata) {
             if self.released && self.leased {
                 self.release_lease();
             }
