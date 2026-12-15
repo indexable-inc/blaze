@@ -85,13 +85,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use blaze_answer::{CellDigest, Flags, Serial};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Key, Kind, Name};
+use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
-use crate::last::{Found, LastAnswer, LastError, LastRow, Touched};
-use crate::readers::ReaderEdits;
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched};
+use crate::readers::{NameKey, ReaderEdits, canonicalize, merge_readers, name_order};
 
 /// 128-bit Bloom filter over looked-up `(namespace, ident)` hashes inside a `ModNames` or
 /// `ModExports` module cell.
@@ -298,10 +299,11 @@ pub struct Taken<'a> {
 pub(crate) struct TakenFile<'a> {
     /// Old planned member names, sorted ascending.
     pub(crate) names: SVec<'a, Name>,
-    /// Certified standing keys from `self.last` (`Some`), sorted ascending by `Name`, or `None`
-    /// when `self.work.by_file` shadowed the file or the last answer has no batch key column.
-    pub(crate) standing: Option<SVec<'a, (Name, Option<Key>)>>,
+    /// Only made members with a key can certify a plan. Membership order lives in names.
+    pub(crate) standing: Option<StandingKeys<'a>>,
 }
+
+pub(crate) type StandingKeys<'a> = Map<NameKey, Key, DigestState, SharedAlloc<'a>>;
 
 /// A membership is undefined iff both its cell and its defining row are absent.
 /// Ordinary failures are indexed by reader so removing an example promotes the next
@@ -865,6 +867,17 @@ pub(crate) struct SawCell<C> {
     last_moved: Serial,
 }
 
+/// One frozen reader, including the plan used when no edit or debt overrides it.
+pub(crate) enum BatchRow<'a> {
+    Point,
+    Missing,
+    Made {
+        plan: Planned,
+        generation: Option<Serial>,
+        matches: Set<CellId, DigestState, SharedAlloc<'a>>,
+    },
+}
+
 /// The last answer `L` under this request's [`Work`] (the module's shadowing rules). `Sync`
 /// when `L` is: a phase's workers read it at once through the engine's `View`.
 pub struct Overlay<'a, L> {
@@ -1283,6 +1296,87 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         SawCell { id, now, last_cell, moved_now, last_moved }
     }
 
+    /// All targets except the remaining owed cells have moved to ABSENT.
+    /// The batch never outlives the frozen rows and cell contents.
+    pub(crate) fn batch_row(
+        &self,
+        reader: Name,
+        owed: Option<&CellTable<'a, ContentId>>,
+        compared: &mut u64,
+    ) -> Result<BatchRow<'a>, EngineError> {
+        debug_assert!(self.plant == Plant::None);
+        let mut matches = Set::new(SetOpts { hasher: DigestState, alloc: self.work.alloc, capacity: None });
+        // Only retired and owed cells can be queried. A wide reader may
+        // reference millions of unrelated cells, which must not be retained.
+        let target = |id: &CellId| {
+            owed.and_then(|cells| cells.get(id)).copied().or_else(|| self.cell_tombstoned(id).then_some(ABSENT))
+        };
+        if let Some(slot) = self.work.rows.get(&reader) {
+            let Some(row) = slot else { return Ok(BatchRow::Missing) };
+            for &(id, seen) in row.reads.iter() {
+                *compared += 1;
+                if target(&id) == Some(seen) {
+                    matches.insert(id);
+                }
+            }
+            let plan = RowFacts::of(row).planned(reader);
+            return Ok(BatchRow::Made { plan, generation: None, matches });
+        }
+        let Some(task) = self.last.task(&reader) else { return Ok(BatchRow::Missing) };
+        let (plan, generation) = match self.last.batch_reads(task)? {
+            BatchReads::Point => return Ok(BatchRow::Point),
+            BatchReads::Missing => return Ok(BatchRow::Missing),
+            BatchReads::Seen(plan, seen) => {
+                for (cell, digest) in seen {
+                    *compared += 1;
+                    if owed.is_none() && digest != ABSENT {
+                        continue;
+                    }
+                    let id = self.id_of(cell, reader)?;
+                    if target(&id) == Some(digest) {
+                        matches.insert(id);
+                    }
+                }
+                (plan, None)
+            }
+            BatchReads::Generation(plan, serial, reads) => {
+                for cell in reads {
+                    *compared += 1;
+                    let id = self.id_of(cell, reader)?;
+                    if target(&id).is_some() {
+                        matches.insert(id);
+                    }
+                }
+                (plan, Some(serial))
+            }
+        };
+        self.check_last()?;
+        Ok(BatchRow::Made { plan, generation, matches })
+    }
+
+    pub(crate) fn saw_batch(
+        &self,
+        reader: Name,
+        row: &BatchRow<'a>,
+        cell: &SawCell<L::Cell>,
+        compared: &mut u64,
+    ) -> Result<Option<bool>, EngineError> {
+        match row {
+            BatchRow::Point => {
+                let (saw, probes) = self.saw_prepared(reader, cell)?;
+                *compared += u64::from(probes);
+                Ok(saw)
+            }
+            BatchRow::Missing => Ok(None),
+            BatchRow::Made { generation, matches, .. } => {
+                let current = generation.is_none_or(|serial| {
+                    cell.last_cell.is_some() && !cell.moved_now && cell.last_moved <= serial
+                });
+                Ok(Some(current && matches.contains(&cell.id)))
+            }
+        }
+    }
+
     /// [`Self::saw`] using precomputed loop-invariant [`SawCell`] state for `cell.id`.
     pub(crate) fn saw_prepared(&self, reader: Name, cell: &SawCell<L::Cell>) -> Result<(Option<bool>, u32), EngineError> {
         let linear = self.plant == Plant::LinearSaw;
@@ -1493,17 +1587,11 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         let effective = delta.with_plant(self.plant);
         let mut readers: SVec<'a, Name> = Vec::new_in(self.work.alloc);
         self.last_readers_into(effective.id, &mut readers)?;
+        canonicalize(&mut readers, Alloc::from(self.work.alloc), |&name| name_order(name));
+        readers.dedup();
         if let Some(edits) = self.work.readers.edits_of(effective.id) {
-            if self.plant != Plant::ReadersStale {
-                readers.retain(|reader| edits.get(reader).is_none());
-            }
-            for (reader, added) in edits.iter() {
-                if added {
-                    readers.push(reader);
-                }
-            }
-            readers.sort_unstable();
-            readers.dedup();
+            let stale = self.plant == Plant::ReadersStale;
+            merge_readers(&mut readers, edits.iter().filter(|&(_, added)| !stale || added));
         }
         self.wake_with_mask_from_readers(delta, &readers, out);
         Ok(())
@@ -1539,36 +1627,26 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     // File plans (rule 4).
 
-    /// Compare a planned member's key against a batch-read `standing` slice from
+    /// Compare a planned member's key against the batch of certified keys from
     /// [`Self::take_file_members`] (falling back to `last.planned_key` when `standing` is `None`).
     /// Rows changed or retired in this request shadow every proof in the last root. A task newly
     /// listed by this file can still have a row elsewhere in the last answer.
     pub(crate) fn member_stands_with(
         &self,
         file: Name,
-        standing: Option<&[(Name, Option<Key>)]>,
+        standing: Option<&StandingKeys<'a>>,
         name: Name,
         key: Key,
     ) -> Result<bool, EngineError> {
         if let Some(slot) = self.work.rows.get(&name) {
             return Ok(slot.as_ref().is_some_and(|row| row.key == key));
         }
-        match standing {
-            Some(members) => {
-                if members
-                    .binary_search_by_key(&name, |(n, _)| *n)
-                    .ok()
-                    .and_then(|at| members.get(at).and_then(|(_, k)| *k))
-                    == Some(key)
-                {
-                    return Ok(true);
-                }
-            }
-            None => {
-                if self.last.planned_key(file, name)? == Some(key) {
-                    return Ok(true);
-                }
-            }
+        let certified = match standing {
+            Some(members) => members.get(&NameKey(name)).copied(),
+            None => self.last.planned_key(file, name)?,
+        };
+        if certified == Some(key) {
+            return Ok(true);
         }
         Ok(self.row(name)?.is_some_and(|row| row.key == key))
     }
@@ -1584,24 +1662,16 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(task) = self.last.task(&file)
             && let Some(members) = self.last.file_member_keys(task, Alloc::from(alloc))?
         {
-            let mut standing: SVec<'a, (Name, Option<Key>)> = Vec::with_capacity_in(members.len(), alloc);
-            let mut sorted = true;
-            let mut prev: Option<Name> = None;
-            for (one, key) in members.iter() {
-                let name = self.name_of(*one, file)?;
-                if prev.is_some_and(|p| p > name) {
-                    sorted = false;
+            let mut standing = Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
+            let mut names = Vec::with_capacity_in(members.len(), alloc);
+            for &(one, key) in members.iter() {
+                let name = self.name_of(one, file)?;
+                names.push(name);
+                if let Some(key) = key {
+                    standing.insert(NameKey(name), key);
                 }
-                prev = Some(name);
-                standing.push((name, *key));
             }
-            if !sorted {
-                standing.sort_unstable_by_key(|(name, _)| *name);
-            }
-            let mut names: SVec<'a, Name> = Vec::with_capacity_in(standing.len(), alloc);
-            for (name, _) in standing.iter() {
-                names.push(*name);
-            }
+            canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name));
             self.work.by_file.insert(file, None);
             return Ok(TakenFile { names, standing: Some(standing) });
         }
@@ -1621,7 +1691,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 out.push(self.name_of(*one, file)?);
             }
         }
-        out.sort_unstable();
+        canonicalize(&mut out, Alloc::from(alloc), |&name| name_order(name));
         if !out.is_empty() {
             self.work.by_file.insert(file, None);
         }

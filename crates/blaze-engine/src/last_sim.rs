@@ -376,6 +376,18 @@ impl LastAnswer for SimLast {
         }
     }
 
+    fn batch_reads(&self, task: u32) -> Result<crate::last::BatchReads<SimSeen<'_>, SimReads<'_>>, LastError> {
+        use crate::last::BatchReads;
+        self.touch(task);
+        let Some(row) = self.found_row(task) else { return Ok(BatchReads::Missing) };
+        let name = self.name(task).ok_or(LastError::NoName { what: "a reader", id: task })?;
+        let plan = self.owed_of(task).copied().unwrap_or(Planned {
+            name, phase: row.phase, file: row.file, source: row.source,
+        });
+        self.touched_reads.fetch_add(u64::try_from(row.reads.len()).expect("bounded read count"), Ordering::Relaxed);
+        Ok(BatchReads::Seen(plan, row.reads.iter().copied()))
+    }
+
     fn read_of(&self, task: u32, cell: u32) -> Result<ReadOf, LastError> {
         self.touch(task);
         Ok(match self.found_row(task) {

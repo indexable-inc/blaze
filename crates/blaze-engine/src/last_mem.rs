@@ -14,7 +14,7 @@ use blaze_id::ContentId;
 use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
 
 use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
-use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
 use crate::overlay::{RowFacts, Work};
 use crate::pages::{Header, PagesError, StoredDefines, StoredGenReads, StoredReads, StoredRow, VerifiedPage};
 
@@ -109,14 +109,14 @@ impl Ask {
 #[derive(Clone, Copy)]
 enum Entry<'r, 'a> {
     Owned(&'r Row<'a>),
-    Stored(StoredRow<'r>),
+    Stored(StoredRow<'r>, Option<&'r crate::TaskTable<'r>>),
 }
 
 impl<'r, 'a> Entry<'r, 'a> {
     fn defines(&self) -> Defines<'r> {
         match *self {
             Self::Owned(row) => Defines::Owned(row.defines.iter()),
-            Self::Stored(row) => Defines::Stored(row.defines()),
+            Self::Stored(row, _) => Defines::Stored(row.defines()),
         }
     }
 }
@@ -164,15 +164,17 @@ impl<'a> Answer<'a> {
         let Some(page) = self.page(name, Ask::Row)? else {
             return Ok(None);
         };
-        let row = if page.is_compact() {
-            let Some(tasks) = self.task_table()? else {
-                return Ok(None);
-            };
-            page.row_with_tasks(name, tasks)
+        let tasks = if page.is_compact() || page.is_global_delta() {
+            let Some(table) = self.task_table()? else { return Ok(None) };
+            Some(table)
         } else {
-            page.row(name)
+            None
         };
-        Ok(row.map(Entry::Stored))
+        let row = match tasks {
+            Some(table) => page.row_with_tasks(name, table),
+            None => page.row(name),
+        };
+        Ok(row.map(|row| Entry::Stored(row, tasks)))
     }
 
     fn row_header(&self, name: Name) -> Result<Option<(RowFacts, u32, u32)>, LastError> {
@@ -199,8 +201,8 @@ impl<'a> Answer<'a> {
     pub fn observations(&self, name: Name) -> Result<Option<MemSeen<'_>>, LastError> {
         Ok(match self.entry(name)? {
             Some(Entry::Owned(row)) => Some(MemSeen::Owned(row.reads.iter())),
-            Some(Entry::Stored(row)) if !row.is_gen_reads() => Some(MemSeen::Stored(row.reads())),
-            Some(Entry::Stored(_)) | None => None,
+            Some(Entry::Stored(row, _)) if !row.is_gen_reads() => Some(MemSeen::Stored(row.reads())),
+            Some(Entry::Stored(..)) | None => None,
         })
     }
 
@@ -209,13 +211,7 @@ impl<'a> Answer<'a> {
     pub fn read_cells(&self, name: Name) -> Result<Option<MemReads<'_>>, LastError> {
         Ok(match self.entry(name)? {
             Some(Entry::Owned(row)) => Some(MemReads { inner: ReadsInner::Seen(MemSeen::Owned(row.reads.iter())) }),
-            Some(Entry::Stored(row)) if row.is_gen_reads() => {
-                let Some(tasks) = self.task_table()? else {
-                    return Ok(None);
-                };
-                Some(MemReads { inner: ReadsInner::Gen(row.gen_reads_with_tasks(tasks)) })
-            }
-            Some(Entry::Stored(row)) => Some(MemReads { inner: ReadsInner::Seen(MemSeen::Stored(row.reads())) }),
+            Some(Entry::Stored(row, tasks)) => Some(MemReads::stored(&row, tasks)),
             None => None,
         })
     }
@@ -342,7 +338,17 @@ pub struct MemReads<'r> {
     inner: ReadsInner<'r>,
 }
 
-impl MemReads<'_> {
+impl<'r> MemReads<'r> {
+    fn stored(row: &StoredRow<'r>, tasks: Option<&'r crate::TaskTable<'r>>) -> Self {
+        // Self-contained generation rows use the local dictionary. StoredReads
+        // supplies the cell id, and MemReads discards its placeholder digest.
+        let inner = match tasks {
+            Some(table) if row.is_gen_reads() => ReadsInner::Gen(row.gen_reads_with_tasks(table)),
+            _ => ReadsInner::Seen(MemSeen::Stored(row.reads())),
+        };
+        Self { inner }
+    }
+
     /// Number of remaining raw read entries.
     #[inline]
     pub fn len(&self) -> usize {
@@ -510,7 +516,7 @@ impl<'a> LastAnswer for Answer<'a> {
         let Some(page) = self.page(task, Ask::Row)? else {
             return Ok(Some(None));
         };
-        let tasks = if page.is_compact() {
+        let tasks = if page.is_compact() || page.is_global_delta() {
             let Some(t) = self.task_table()? else {
                 return Ok(Some(None));
             };
@@ -532,15 +538,7 @@ impl<'a> LastAnswer for Answer<'a> {
             facts.source = planned.source;
         }
         let mut reads = Vec::with_capacity_in(stored.reads_len(), alloc);
-        if stored.is_gen_reads() {
-            if let Some(t) = tasks {
-                reads.extend(stored.gen_reads_with_tasks(t));
-            } else {
-                reads.extend(stored.reads().map(|(id, _)| id));
-            }
-        } else {
-            reads.extend(stored.reads().map(|(id, _)| id));
-        }
+        reads.extend(MemReads::stored(&stored, tasks));
         let defs = stored.defines();
         let mut defines = Vec::with_capacity_in(defs.len(), alloc);
         for (cell, digest) in defs {
@@ -553,18 +551,29 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn reads(&self, task: Name) -> Option<MemReads<'_>> {
-        match self.entry(task).ok()? {
-            Some(Entry::Owned(row)) => Some(MemReads { inner: ReadsInner::Seen(MemSeen::Owned(row.reads.iter())) }),
-            Some(Entry::Stored(row)) if row.is_gen_reads() => {
-                let tasks = self.task_table().ok()??;
-                Some(MemReads { inner: ReadsInner::Gen(row.gen_reads_with_tasks(tasks)) })
+        self.read_cells(task).ok()?.or_else(|| {
+            self.current_owed_tasks().contains_key(&task).then_some(MemReads { inner: ReadsInner::Seen(MemSeen::Owned([].iter())) })
+        })
+    }
+
+    fn batch_reads(&self, task: Name) -> Result<BatchReads<Self::Seen<'_>, Self::Reads<'_>>, LastError> {
+        let Some(entry) = self.entry(task)? else { return Ok(BatchReads::Missing) };
+        let facts = match entry {
+            Entry::Owned(row) => RowFacts::of(row),
+            Entry::Stored(row, _) => row.facts,
+        };
+        let plan = self.current_owed_tasks().get(&task).copied().unwrap_or_else(|| facts.planned(task));
+        Ok(match entry {
+            Entry::Owned(row) => BatchReads::Seen(plan, MemSeen::Owned(row.reads.iter())),
+            Entry::Stored(row, tasks) if row.is_gen_reads() => {
+                let reads = match tasks {
+                    Some(table) => MemReads { inner: ReadsInner::Gen(row.gen_reads_with_tasks(table).live_only()) },
+                    None => MemReads::stored(&row, None),
+                };
+                BatchReads::Generation(plan, Serial(facts.serial.0), reads)
             }
-            Some(Entry::Stored(row)) => Some(MemReads { inner: ReadsInner::Seen(MemSeen::Stored(row.reads())) }),
-            None if self.current_owed_tasks().contains_key(&task) => {
-                Some(MemReads { inner: ReadsInner::Seen(MemSeen::Owned([].iter())) })
-            }
-            None => None,
-        }
+            Entry::Stored(row, _) => BatchReads::Seen(plan, MemSeen::Stored(row.reads())),
+        })
     }
 
     fn defines(&self, task: Name) -> Option<MemDefines<'_>> {
@@ -580,8 +589,8 @@ impl<'a> LastAnswer for Answer<'a> {
     fn seen(&self, task: Name) -> Option<MemSeen<'_>> {
         match self.entry(task).ok()? {
             Some(Entry::Owned(row)) => Some(MemSeen::Owned(row.reads.iter())),
-            Some(Entry::Stored(row)) if !row.is_gen_reads() => Some(MemSeen::Stored(row.reads())),
-            Some(Entry::Stored(_)) => None,
+            Some(Entry::Stored(row, _)) if !row.is_gen_reads() => Some(MemSeen::Stored(row.reads())),
+            Some(Entry::Stored(..)) => None,
             None if self.current_owed_tasks().contains_key(&task) => Some(MemSeen::Owned([].iter())),
             None => None,
         }
@@ -591,12 +600,11 @@ impl<'a> LastAnswer for Answer<'a> {
         if let Some(mut reads) = self.seen(task) {
             return Some(reads.all(|(id, seen)| self.cell(&id) == seen));
         }
-        let Some(Entry::Stored(row)) = self.entry(task).ok()? else {
+        let Some(Entry::Stored(row, tasks)) = self.entry(task).ok()? else {
             return None;
         };
-        let tasks = self.task_table().ok()??;
         let serial = Serial(row.facts.serial.0);
-        Some(row.gen_reads_with_tasks(tasks).all(|id| self.moved(id) <= serial))
+        Some(MemReads::stored(&row, tasks).all(|id| self.moved(id) <= serial))
     }
 
     /// A read list is in read order (engine.rs invariant 9), or canonical cell order on compact
@@ -747,15 +755,13 @@ impl<'a> LastAnswer for Answer<'a> {
                 }
             }
         }
+        crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
+        out.dedup();
         if let Some(work) = &self.work
             && let Some(delta) = work.readers.edits_of(cell)
         {
-            out.retain(|name| delta.get(name).is_none());
-            out.extend(delta.iter().filter_map(|(reader, added)| added.then_some(reader)));
-            out.sort_unstable();
+            crate::readers::merge_readers(&mut out, delta.iter());
         }
-        out.sort_unstable();
-        out.dedup();
         Ok(out)
     }
 
@@ -846,7 +852,7 @@ impl<'a> LastAnswer for Answer<'a> {
             if page.is_compact() {
                 if let Some(tasks) = self.task_table()? {
                     out.extend(page.file_tasks_with_tasks(file, tasks));
-                    out.sort_unstable();
+                    crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
                 }
             } else {
                 out.extend(page.file_tasks(file));
@@ -895,7 +901,7 @@ impl<'a> LastAnswer for Answer<'a> {
                         };
                         out.push((name, key));
                     }
-                    out.sort_unstable_by_key(|(name, _)| *name);
+                    crate::readers::canonicalize(&mut out, alloc, |&(name, _)| crate::readers::name_order(name));
                 }
             } else {
                 let members = page.file_member_keys(file);

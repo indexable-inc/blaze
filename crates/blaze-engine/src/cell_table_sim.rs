@@ -12,28 +12,20 @@ use crate::sim::{alloc, oracle};
 
 type Value = Option<(ContentId, Gen)>;
 
-// The first six have the last slot as their home, even after growth. The first four
-// differ only in the kind, the high selector word, or the last subject byte. The next
-// two change a pair of tag inputs whose differences cancel out.
+// Force six same-tag keys into the final bucket to exercise wraparound.
 fn key(seed: u64, i: u64) -> CellId {
     let mut subject = [0; 32];
     let mut selector = [0; 16];
     let mut kind = Kind::CrateScope;
     if i < 6 {
-        subject[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        subject[16..24].copy_from_slice(&i.to_le_bytes());
         subject[24..32].copy_from_slice(&seed.to_le_bytes());
         match i {
             1 => kind = Kind::Signature,
             2 => selector[15] = 1,
             3 => subject[31] ^= 1,
-            4 => {
-                subject[0] ^= 1;
-                selector[0] ^= 1;
-            }
-            5 => {
-                subject[8] ^= 1;
-                subject[2] ^= 0x80;
-            }
+            4 => selector[0] ^= 1,
+            5 => subject[8] ^= 1,
             _ => {}
         }
     } else {
@@ -49,7 +41,13 @@ fn key(seed: u64, i: u64) -> CellId {
             subject[16..24].copy_from_slice(&i.to_le_bytes());
         }
     }
-    CellId { of: Name::new(kind, ContentId(subject)), cell: Cell(selector) }
+    let mut id = CellId { of: Name::new(kind, ContentId(subject)), cell: Cell(selector) };
+    if i < 6 {
+        let prefix = !super::tag(&id);
+        id.of.subject.0[..8].copy_from_slice(&prefix.to_le_bytes());
+        assert_eq!(super::tag(&id), u64::MAX);
+    }
+    id
 }
 
 #[derive(Clone, Copy, Debug)]
