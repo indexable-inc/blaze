@@ -17786,7 +17786,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 return out;
             }
             if (e->rt_method == MB_RT_OPT_AS_SLICE || e->rt_method == MB_RT_RES_AS_REF) {
-                MbStr ptr = emit_mut_receiver_ptr(em, e->lhs, recv, e->lhs->resolved_ty);
+                MbStr ptr = emit_receiver_ptr(em, e->lhs, recv, e->lhs->resolved_ty, false);
                 const MbType *base = mut_receiver_value_type(e->lhs->resolved_ty);
                 const char *src = mb_arena_strdup(em->arena, em->prog->enums[base->resolved_sym_idx]->name);
                 MbStr out = em_fresh_tmp(em, "_mb_enum_view");

@@ -91,7 +91,18 @@ fn check_utf8_error(bytes: &[u8], expected: &str) {
     assert_eq!(render_error(&cause), expected);
 }
 
+struct SharedFields {
+    result: Result<u32, u32>,
+    option: Option<u32>,
+}
+
+fn check_shared_views(fields: &SharedFields) {
+    assert_eq!(*fields.result.as_ref().unwrap(), 42);
+    assert_eq!(fields.option.as_slice()[0], 42);
+}
+
 fn main() -> ExitCode {
+    check_shared_views(&SharedFields { result: Ok(42), option: Some(42) });
     let bytes = [1u8, 2, 3, 4];
     let encoded = bytes.encode();
     assert_eq!(encoded[1], 42);
