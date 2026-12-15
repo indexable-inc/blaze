@@ -98,6 +98,8 @@ typedef struct MbResultStorage {
     uint32_t indent;
 } MbResultStorage;
 
+typedef enum MbEnvUse { ENV_UNKNOWN, ENV_BORROW, ENV_CONSUME } MbEnvUse;
+
 typedef struct MbEmitter {
     MbArena *arena;
     const MbResolvedProgram *prog;
@@ -113,6 +115,8 @@ typedef struct MbEmitter {
     uint32_t next_tmp;
     const MbLocalAlias *local_aliases;
     const MbDropLocal *drop_locals;
+    MbEnvUse *env_use;
+    bool moved_capture;
     unsigned place_depth;
     unsigned drop_depth;
     bool retry_pattern_choices;
@@ -25524,6 +25528,9 @@ bool mb_emit_c99_shards(
             em_record_local_alias(&em, self, self, self);
             emit_param_local(&em, fn->self_kind == MB_SELF_VAL ? fn->impl_target_ty : NULL,
                              self, trap_fn, !fn->is_consumes, fn->resolved_self_drop_with);
+            if (!trap_fn && fn->is_closure_fn && closure_consumes_env(&em, i)) {
+                bind_owned_captures(&em, drop_type_item(&em, fn->impl_target_ty));
+            }
         }
         for (j = 0u; j < fn->param_count; j += 1u) {
             MbStr pname = emit_param_c_name(arena, fn->params[j].name, j);

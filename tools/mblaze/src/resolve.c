@@ -9489,6 +9489,7 @@ static bool resolve_closure_body(MbResolver *r, int32_t closure_id, MbType *cons
     rec.mod_id = cl->mod_id;
     rec.self_ty = make_named_ty(r, st->name, cl->struct_idx, false, false, ce->span);
     rec.self_ty->closure_id = closure_id;
+    fn->impl_target_ty = rec.self_ty;
     rec.outer_self_ty = cl->outer_self_ty;
     rec.block_imports = cl->block_imports;
     rec.body_resolved = false;

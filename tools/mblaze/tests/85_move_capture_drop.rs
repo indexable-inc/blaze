@@ -150,7 +150,60 @@ fn borrowed_callback() {
     assert_eq!(report(&mut closure), 82usize);
 }
 
+fn once(take: bool) {
+    let first = Cell::new(0u32);
+    let second = Cell::new(0u32);
+    let value = Tracker { drops: &first, last: 0 };
+    let mut other = Tracker { drops: &second, last: 0 };
+    let callback = move || {
+        assert!(other.changed(1));
+        if take {
+            drop(value);
+        }
+    };
+    callback();
+    assert_eq!(first.get(), 1u32);
+    assert_eq!(second.get(), 1u32);
+}
+
+fn transfer() {
+    let drops = Cell::new(0u32);
+    let value = Tracker { drops: &drops, last: 0 };
+    let callback = move || value;
+    let returned = callback();
+    assert_eq!(drops.get(), 0u32);
+    drop(returned);
+    assert_eq!(drops.get(), 1u32);
+}
+
+fn nested() {
+    let drops = Cell::new(0u32);
+    {
+        let value = Tracker { drops: &drops, last: 0 };
+        let inner = move || drop(value);
+        let outer = move || inner();
+        outer();
+    }
+    assert_eq!(drops.get(), 1u32);
+}
+
+fn try_call(drops: &Cell<u32>, arg: Option<u32>) -> Option<u32> {
+    let value = Tracker { drops, last: 0 };
+    let callback = move |n: u32| {
+        drop(value);
+        n
+    };
+    Some(callback(arg?))
+}
+
 fn main() {
+    let skipped = Cell::new(0u32);
+    assert_eq!(try_call(&skipped, None), None);
+    assert_eq!(skipped.get(), 1u32);
+    nested();
+    once(true);
+    once(false);
+    transfer();
     borrowed_callback();
     opaque_result();
     consume(false);
