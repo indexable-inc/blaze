@@ -4,7 +4,7 @@
   <a href="https://ix.dev/blaze/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
-      <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344" height="184">
+      <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344">
     </picture>
   </a>
 </p>
@@ -105,12 +105,12 @@ In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine
 
 ## <img src="docs/brand/fire/target.svg" width="24" height="24" alt=""> Platform support
 
-| Platform | Target | Status |
+| Platform | Status | Target |
 | :--- | :--- | :--- |
-| macOS (Apple Silicon) | `aarch64-apple-darwin` | Tier 1 · Supported |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | Tier 1 · Supported |
-| Linux x86-64 | `x86_64-unknown-linux-gnu` | Supported |
-| Windows x86-64 | `x86_64-pc-windows-msvc` | Experimental |
+| macOS (Apple Silicon) | Tier 1 · Supported | `aarch64-apple-darwin` |
+| Linux ARM64 | Tier 1 · Supported | `aarch64-unknown-linux-gnu` |
+| Linux x86-64 | Supported | `x86_64-unknown-linux-gnu` |
+| Windows x86-64 | Experimental | `x86_64-pc-windows-msvc` |
 
 <details>
 <summary>How Blaze compares with Flint and Forge</summary>
