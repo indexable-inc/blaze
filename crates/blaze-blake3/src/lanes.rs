@@ -14,7 +14,7 @@ use crate::{BLOCK_LEN, IV};
 /// `vprord` on AVX-512.
 #[inline(always)]
 pub(crate) fn rotate<const N: usize>(x: Simd<u32, N>, by: u32) -> Simd<u32, N> {
-    (x >> Simd::<u32, N>::splat(by)) | (x << Simd::<u32, N>::splat(32 - by))
+    (x >> Simd::<u32, N>::splat(by)) | (x << Simd::<u32, N>::splat(32u32.wrapping_sub(by)))
 }
 
 /// BLAKE3's compression of one block in each of `N` lanes: each lane its own chaining value,
@@ -53,7 +53,7 @@ pub fn compress_each<const N: usize>(
         let inputs = keys.iter().zip(&blocks);
         let lanes = inputs.zip(counters).zip(params.zip(digests.iter_mut()));
         for (((key, block), (low, high)), ((len, mode), digest)) in lanes {
-            let counter = u64::from(*low) | (u64::from(*high) << 32);
+            let counter = u64::from(*low) | u64::from(*high).wrapping_shl(32);
             *digest = crate::first_8(&crate::compress(key, block, counter, *len, *mode));
         }
         return scalar_transpose::<N, 8>(&digests);
@@ -101,38 +101,37 @@ pub(crate) fn compress_in_registers<const N: usize>(
     block_len: Simd<u32, N>,
     flags: Simd<u32, N>,
 ) -> [Simd<u32, N>; 8] {
-    let mut v: [Simd<u32, N>; 16] = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
-        Simd::<u32, N>::splat(IV[0]),
-        Simd::<u32, N>::splat(IV[1]),
-        Simd::<u32, N>::splat(IV[2]),
-        Simd::<u32, N>::splat(IV[3]),
-        counter_low,
-        counter_high,
-        block_len,
-        flags,
-    ];
+    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = cv;
+    let [i0, i1, i2, i3, ..] = IV;
+    let mut s8 = Simd::<u32, N>::splat(i0);
+    let mut s9 = Simd::<u32, N>::splat(i1);
+    let mut s10 = Simd::<u32, N>::splat(i2);
+    let mut s11 = Simd::<u32, N>::splat(i3);
+    let mut s12 = counter_low;
+    let mut s13 = counter_high;
+    let mut s14 = block_len;
+    let mut s15 = flags;
+    let [
+        mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
+        mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
+    ] = *m;
     macro_rules! lane_mix {
-        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
-            v[$a] = v[$a] + v[$b] + m[$x];
-            v[$d] = rotate::<N>(v[$d] ^ v[$a], 16);
-            v[$c] = v[$c] + v[$d];
-            v[$b] = rotate::<N>(v[$b] ^ v[$c], 12);
-            v[$a] = v[$a] + v[$b] + m[$y];
-            v[$d] = rotate::<N>(v[$d] ^ v[$a], 8);
-            v[$c] = v[$c] + v[$d];
-            v[$b] = rotate::<N>(v[$b] ^ v[$c], 7);
+        ($a:ident, $b:ident, $c:ident, $d:ident, $x:ident, $y:ident) => {{
+            $a = $a + $b + $x;
+            $d = rotate::<N>($d ^ $a, 16);
+            $c = $c + $d;
+            $b = rotate::<N>($b ^ $c, 12);
+            $a = $a + $b + $y;
+            $d = rotate::<N>($d ^ $a, 8);
+            $c = $c + $d;
+            $b = rotate::<N>($b ^ $c, 7);
         }};
     }
-    seven_rounds!(lane_mix);
-    feed_forward!(v)
+    word_rounds!(lane_mix,
+        [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15],
+        [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15]
+    );
+    [s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15]
 }
 
 /// Read up to one block in little-endian words, padding only the final partial word.
@@ -160,23 +159,29 @@ pub fn padded_words(bytes: &[u8]) -> [u32; 16] {
 /// A block's sixteen little-endian words.
 #[inline(always)]
 pub fn block_words(block: &[u8; BLOCK_LEN]) -> [u32; 16] {
+    let [
+        b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+        b16, b17, b18, b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
+        b32, b33, b34, b35, b36, b37, b38, b39, b40, b41, b42, b43, b44, b45, b46, b47,
+        b48, b49, b50, b51, b52, b53, b54, b55, b56, b57, b58, b59, b60, b61, b62, b63,
+    ] = *block;
     [
-        u32::from_le_bytes([block[0], block[1], block[2], block[3]]),
-        u32::from_le_bytes([block[4], block[5], block[6], block[7]]),
-        u32::from_le_bytes([block[8], block[9], block[10], block[11]]),
-        u32::from_le_bytes([block[12], block[13], block[14], block[15]]),
-        u32::from_le_bytes([block[16], block[17], block[18], block[19]]),
-        u32::from_le_bytes([block[20], block[21], block[22], block[23]]),
-        u32::from_le_bytes([block[24], block[25], block[26], block[27]]),
-        u32::from_le_bytes([block[28], block[29], block[30], block[31]]),
-        u32::from_le_bytes([block[32], block[33], block[34], block[35]]),
-        u32::from_le_bytes([block[36], block[37], block[38], block[39]]),
-        u32::from_le_bytes([block[40], block[41], block[42], block[43]]),
-        u32::from_le_bytes([block[44], block[45], block[46], block[47]]),
-        u32::from_le_bytes([block[48], block[49], block[50], block[51]]),
-        u32::from_le_bytes([block[52], block[53], block[54], block[55]]),
-        u32::from_le_bytes([block[56], block[57], block[58], block[59]]),
-        u32::from_le_bytes([block[60], block[61], block[62], block[63]]),
+        u32::from_le_bytes([b0, b1, b2, b3]),
+        u32::from_le_bytes([b4, b5, b6, b7]),
+        u32::from_le_bytes([b8, b9, b10, b11]),
+        u32::from_le_bytes([b12, b13, b14, b15]),
+        u32::from_le_bytes([b16, b17, b18, b19]),
+        u32::from_le_bytes([b20, b21, b22, b23]),
+        u32::from_le_bytes([b24, b25, b26, b27]),
+        u32::from_le_bytes([b28, b29, b30, b31]),
+        u32::from_le_bytes([b32, b33, b34, b35]),
+        u32::from_le_bytes([b36, b37, b38, b39]),
+        u32::from_le_bytes([b40, b41, b42, b43]),
+        u32::from_le_bytes([b44, b45, b46, b47]),
+        u32::from_le_bytes([b48, b49, b50, b51]),
+        u32::from_le_bytes([b52, b53, b54, b55]),
+        u32::from_le_bytes([b56, b57, b58, b59]),
+        u32::from_le_bytes([b60, b61, b62, b63]),
     ]
 }
 
