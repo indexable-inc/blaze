@@ -3,14 +3,14 @@
 //! Names and heads are item-indexed prefixes. AIR is a function-indexed prefix of
 //! checked bodies. This also represents a world stopped at any earlier stage.
 
+use core::alloc::Allocator;
 use core::marker::PhantomData;
-use std::alloc::Allocator;
 
 use blaze_typeck::ItemKey;
 
 use super::{
-    FRAME_LEN, WorldAdtId, WorldConstId, WorldFnId, WorldFormatError, WorldItemId, WorldOpaqueId,
-    WorldResult, key_hash, open_frame, seal_frame,
+    FRAME_LEN, LocalItemIdx, ShardPhase, WorldAdtId, WorldConstId, WorldFnId, WorldFormatError,
+    WorldItemId, WorldOpaqueId, WorldResult, key_hash, open_frame, seal_frame,
 };
 use WorldFormatError::{Invalid, Overflow};
 
@@ -26,7 +26,7 @@ pub struct TableView<'a, T> {
 
 #[doc(hidden)]
 pub mod wire {
-    use std::alloc::Allocator;
+    use core::alloc::Allocator;
 
     pub trait Wire: Copy {
         const NAME: &'static str;
@@ -600,6 +600,19 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
     pub fn checked_bytes(&self, id: WorldFnId) -> Option<&'a [u8]> {
         let row = self.checked_body(id)?;
         Some(self.payload(row.body_off, row.body_len))
+    }
+
+    /// Borrow the completed upstream phases for a dense shard. Function and
+    /// item ordinals differ when the crate also contains non-function items.
+    pub fn function_phases(&self, id: WorldFnId) -> Option<(LocalItemIdx, [(ShardPhase, &'a [u8]); 3])> {
+        let body = self.checked_body(id)?;
+        let air = self.air_body(id)?;
+        let head = self.head_bytes(WorldItemId(body.fn_item))?;
+        Some((LocalItemIdx(body.fn_item), [
+            (ShardPhase::Heads, head),
+            (ShardPhase::Bodies, self.payload(body.body_off, body.body_len)),
+            (ShardPhase::Lower, self.payload(air.air_off, air.air_len)),
+        ]))
     }
 
     pub fn fn_emit_view(&self, id: WorldFnId) -> Option<FnEmitView<'a>> {

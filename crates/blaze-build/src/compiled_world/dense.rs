@@ -1,0 +1,261 @@
+//! Session-local item ordinals index four independent columns. Only a changed shard
+//! allocates slice slots. A mounted shard keeps just its directory and payload borrows.
+//!
+//! BZEX01 InlineStream / StoreBundle, zero entries and no trailing bytes. The
+//! entire shard is the manifest contract, authenticated by its single root:
+//! - BZDENS01, LE u32 shard ordinal, LE u32 item count n (1..=256).
+//! - 4*n + 1 LE u32 byte offsets into the following payload, starting at zero
+//!   and ending at its length. Equal adjacent offsets encode an empty slot.
+//! - Concatenated phase bytes in ShardPhase order, then ascending local item
+//!   order within each phase. The caller binds the root to a crate, so session
+//!   crate numbering and the order of completion never enter the bytes.
+
+use core::alloc::Allocator;
+
+use blaze_ids::ContentId;
+use blaze_ids::extent::{
+    ExtentManifestMode, MANIFEST_HEADER_LEN, ManifestHeader, ManifestRole, UnifiedExtentManifest,
+};
+
+use super::WorldFormatError::{ChecksumMismatch, Invalid, Manifest, Overflow};
+use super::{SHARD_TARGET_ITEMS, ShardId, WorldResult};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CrateIdx(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LocalItemIdx(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DenseShardId {
+    pub krate: CrateIdx,
+    pub shard: ShardId,
+}
+
+/// Discriminants are column ordinals in the BZDENS01 contract.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum ShardPhase {
+    Heads = 0,
+    Bodies = 1,
+    Lower = 2,
+    Code = 3,
+}
+
+const PHASES: usize = ShardPhase::Code as usize + 1;
+const TAG: [u8; 8] = *b"BZDENS01";
+const HEADER: usize = TAG.len() + 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InsertError {
+    /// No mutation took place. Drain a queue entry and retry this same completion.
+    Full,
+    /// A previous flush failed. Consume the flusher with finish_and_sync for the error.
+    Failed,
+    InvalidIndex,
+    Occupied,
+}
+
+struct CrateRange {
+    first: usize,
+    items: usize,
+}
+
+struct Slot {
+    id: DenseShardId,
+    index: usize,
+    count: usize,
+    row: usize,
+}
+
+enum Storage<'a, A: Allocator + Copy> {
+    Vacant,
+    Hot { slots: Vec<Option<&'a [u8]>, A>, remaining: usize },
+    Mounted { offsets: &'a [u8], payload: &'a [u8] },
+}
+
+pub(super) struct DenseShardWorld<'a, A: Allocator + Copy> {
+    crates: Vec<CrateRange, A>,
+    shards: Vec<Storage<'a, A>, A>,
+    unfinished: usize,
+}
+
+impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
+    pub(super) fn new_in(counts: &[u32], alloc: A) -> WorldResult<Self> {
+        if counts.len() > u32::MAX as usize {
+            return Err(Overflow("dense crate count"));
+        }
+        if counts.len() > isize::MAX as usize / core::mem::size_of::<CrateRange>() {
+            return Err(Overflow("dense crate directory"));
+        }
+        let mut crates = Vec::with_capacity_in(counts.len(), alloc);
+        let mut total = 0usize;
+        for &count in counts {
+            let items = count as usize;
+            crates.push(CrateRange { first: total, items });
+            total = total.checked_add(items.div_ceil(SHARD_TARGET_ITEMS))
+                .ok_or(Overflow("dense shard count"))?;
+        }
+        if total > isize::MAX as usize / core::mem::size_of::<Storage<'a, A>>() {
+            return Err(Overflow("dense shard directory"));
+        }
+        let mut shards = Vec::with_capacity_in(total, alloc);
+        for _ in 0..total {
+            shards.push(Storage::Vacant);
+        }
+        Ok(Self { crates, shards, unfinished: total })
+    }
+
+    pub(super) fn unfinished(&self) -> usize {
+        self.unfinished
+    }
+
+    /// Check the crate-local bound before indexing the flat directory, including
+    /// when an empty crate shares its base with the next crate.
+    fn locate(&self, id: DenseShardId) -> Option<(usize, usize)> {
+        let range = self.crates.get(id.krate.0 as usize)?;
+        let ordinal = id.shard.0 as usize;
+        if ordinal >= range.items.div_ceil(SHARD_TARGET_ITEMS) {
+            return None;
+        }
+        let count = (range.items - ordinal * SHARD_TARGET_ITEMS).min(SHARD_TARGET_ITEMS);
+        Some((range.first + ordinal, count))
+    }
+
+    fn slot(&self, krate: CrateIdx, item: LocalItemIdx, phase: ShardPhase) -> Option<Slot> {
+        let id = DenseShardId { krate, shard: ShardId(item.0 / SHARD_TARGET_ITEMS as u32) };
+        let (index, count) = self.locate(id)?;
+        let local = item.0 as usize % SHARD_TARGET_ITEMS;
+        if local >= count {
+            return None;
+        }
+        Some(Slot { id, index, count, row: phase as usize * count + local })
+    }
+
+    pub(super) fn get(&self, krate: CrateIdx, item: LocalItemIdx, phase: ShardPhase) -> Option<&'a [u8]> {
+        let Slot { index, row, .. } = self.slot(krate, item, phase)?;
+        match &self.shards[index] {
+            Storage::Vacant => None,
+            Storage::Hot { slots, .. } => slots[row],
+            Storage::Mounted { offsets, payload } => {
+                let start = offset(offsets, row);
+                let end = offset(offsets, row + 1);
+                Some(&(*payload)[start..end])
+            }
+        }
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        krate: CrateIdx,
+        item: LocalItemIdx,
+        phase: ShardPhase,
+        bytes: &'a [u8],
+        queue_full: bool,
+    ) -> Result<Option<DenseShardId>, InsertError> {
+        let Slot { id, index, count, row } = self.slot(krate, item, phase).ok_or(InsertError::InvalidIndex)?;
+        let alloc = *self.shards.allocator();
+        let storage = &mut self.shards[index];
+        if matches!(storage, Storage::Vacant) {
+            let remaining = PHASES * count;
+            let mut slots = Vec::with_capacity_in(remaining, alloc);
+            slots.resize(remaining, None);
+            *storage = Storage::Hot { slots, remaining };
+        }
+        let Storage::Hot { slots, remaining } = storage else {
+            return Err(InsertError::Occupied);
+        };
+        if slots[row].is_some() {
+            return Err(InsertError::Occupied);
+        }
+        if *remaining == 1 && queue_full {
+            return Err(InsertError::Full);
+        }
+        slots[row] = Some(bytes);
+        *remaining -= 1;
+        if *remaining != 0 {
+            return Ok(None);
+        }
+        self.unfinished -= 1;
+        Ok(Some(id))
+    }
+
+    /// Seal in slot order and reuse the manifest root as the shard identity.
+    pub(super) fn encode(&self, id: DenseShardId) -> WorldResult<(ContentId, Vec<u8, A>)> {
+        let (index, count) = self.locate(id).ok_or(Invalid("dense shard id"))?;
+        let Storage::Hot { slots, remaining: 0 } = &self.shards[index] else {
+            return Err(Invalid("unsealed dense shard"));
+        };
+        let mut len = 0usize;
+        for slot in slots {
+            let bytes = slot.ok_or(Invalid("missing dense phase"))?;
+            len = len.checked_add(bytes.len()).ok_or(Overflow("dense payload"))?;
+        }
+        let prefix = MANIFEST_HEADER_LEN + HEADER + (slots.len() + 1) * 4;
+        let capacity = prefix.checked_add(len).ok_or(Overflow("dense frame"))?;
+        if len > u32::MAX as usize || capacity > isize::MAX as usize {
+            return Err(Overflow("dense frame"));
+        }
+        let mut bytes = Vec::with_capacity_in(capacity, *self.shards.allocator());
+        bytes.resize(MANIFEST_HEADER_LEN, 0);
+        bytes.extend_from_slice(&TAG);
+        bytes.extend_from_slice(&id.shard.0.to_le_bytes());
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        bytes.resize(prefix, 0);
+        for (i, slot) in slots.iter().enumerate() {
+            bytes.extend_from_slice(slot.ok_or(Invalid("missing dense phase"))?);
+            let end = (bytes.len() - prefix) as u32;
+            let at = MANIFEST_HEADER_LEN + HEADER + (i + 1) * 4;
+            bytes[at..at + 4].copy_from_slice(&end.to_le_bytes());
+        }
+        let header = UnifiedExtentManifest::encode(
+            ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, &bytes[MANIFEST_HEADER_LEN..], &[],
+        ).map_err(Manifest)?;
+        bytes[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
+        let root = ManifestHeader::parse(&header).map_err(Manifest)?.root;
+        Ok((ContentId(root), bytes))
+    }
+
+    pub(super) fn mount(&mut self, id: DenseShardId, expected: ContentId, bytes: &'a [u8]) -> WorldResult<()> {
+        let (index, count) = self.locate(id).ok_or(Invalid("dense shard id"))?;
+        if !matches!(self.shards[index], Storage::Vacant) {
+            return Err(Invalid("occupied dense shard"));
+        }
+        let manifest = UnifiedExtentManifest::decode(bytes).map_err(Manifest)?;
+        let header = manifest.header;
+        if ContentId(header.root) != expected {
+            return Err(ChecksumMismatch);
+        }
+        let contract = manifest.contract;
+        if header.mode != ExtentManifestMode::InlineStream
+            || header.role != ManifestRole::StoreBundle
+            || header.count != 0
+            || header.prefix_len != bytes.len()
+            || contract.len() < HEADER
+            || contract[..8] != TAG
+            || contract[8..12] != id.shard.0.to_le_bytes()
+            || contract[12..HEADER] != (count as u32).to_le_bytes()
+        {
+            return Err(Invalid("dense shard contract"));
+        }
+        let slots = PHASES * count;
+        let (offsets, payload) = contract[HEADER..].split_at_checked((slots + 1) * 4)
+            .ok_or(Invalid("dense offset table"))?;
+        if offset(offsets, 0) != 0 || offset(offsets, slots) != payload.len() {
+            return Err(Invalid("dense payload bounds"));
+        }
+        for i in 0..slots {
+            if offset(offsets, i) > offset(offsets, i + 1) {
+                return Err(Invalid("dense offset order"));
+            }
+        }
+        self.shards[index] = Storage::Mounted { offsets, payload };
+        self.unfinished -= 1;
+        Ok(())
+    }
+}
+
+fn offset(offsets: &[u8], i: usize) -> usize {
+    let at = i * 4;
+    u32::from_le_bytes(offsets[at..at + 4].try_into().expect("validated dense offset")) as usize
+}

@@ -83,6 +83,42 @@ fn command(lent: &Store<'_>, range: std::ops::Range<u32>) -> Result<(), super::l
     lent.commit().map(|_| ())
 }
 
+#[test]
+fn reused_store_keeps_fresh_dependencies_without_owing_a_flip() {
+    let root = test_root();
+    let store = process(Sim::new(31, Faults::default()), 1, LentPlant::None, &root);
+    command(&store, 0..1).expect("publish the initial root");
+    assert!(!store.needs_commit());
+    assert!(matches!(store.renew_root(ROOT, super::format::NEVER), super::Renewed::Fresh(_)));
+    assert!(store.has_pending_roots());
+    assert!(!store.needs_commit());
+
+    let generation = store.generation();
+    assert_eq!(store.commit().expect("empty commit").generation, generation);
+    let mut driven = store.into_store();
+    let mut duplicate = super::Batch::new(Namespace::LOCAL);
+    duplicate.put(key(0), TAG, &value(0)).expect("repeat an existing record");
+    assert_eq!(driven.commit_with(&[&duplicate]).expect("deduplicated commit").generation, generation);
+    let store = Lent::new(driven, &root);
+    assert!(store.has_pending_roots(), "the dependency must survive until a real flip");
+    assert!(!store.needs_commit());
+    store.root("another", &[key(0)]).expect("new root over existing records");
+    assert!(store.needs_commit());
+    store.commit().expect("publish with the retained dependency");
+    assert!(!store.has_pending_roots());
+    assert!(!store.needs_commit());
+
+    assert!(matches!(store.rely_root(ROOT, super::format::NEVER), super::Renewed::Fresh(_)));
+    store.put(&key(1), Namespace::LOCAL, TAG, &value(1)).expect("new payload");
+    assert!(store.needs_commit());
+    store.stage_payloads_par(&super::Serial).expect("stage payload");
+    assert!(store.has_pending_roots());
+    assert!(store.needs_commit(), "the staged segment still needs publication");
+    store.commit().expect("publish staged payload with the retained dependency");
+    assert!(!store.has_pending_roots());
+    assert!(!store.needs_commit());
+}
+
 /// The keys the root `last` names in the store `lent` opened, each read back: the keys whose
 /// bytes are absent, refused by the read path, or not their model's. `None`: no root `last`.
 fn unreadable(lent: &Store<'_>) -> Option<Vec<Key>> {

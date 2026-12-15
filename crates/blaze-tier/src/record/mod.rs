@@ -46,7 +46,10 @@ fn low_u32(value: usize) -> u32 {
 }
 
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
-pub use form::{FLAG_X86_64, FormError, MAGIC, RecordBytes, RecordView, Sealed, encode, encoded, read, seal, seal_x86_64};
+pub use form::{
+    AuthenticatedCode, FLAG_X86_64, FormError, MAGIC, RecordBytes, RecordView, Sealed,
+    VerifiedRecordBytes, admit_record, encode, encoded, read, read_preverified, seal, seal_x86_64,
+};
 pub use place::{calls, page_offset, place, place_resolved, trap_at};
 pub use stencil::{
     FunctionStencil, LOCAL_OWN_CODE, LOCAL_OWN_RELRO, RelocParam, RelocParams, RelocSlot,

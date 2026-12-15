@@ -10,7 +10,7 @@ use core::fmt;
 use blaze_ids::{
     ContentId,
     extent::{
-        EXTENT_ENTRY_LEN, ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN,
+        EXTENT_ENTRY_LEN, ExtentEntry, ExtentId, ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN,
         ManifestHeader, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
     },
 };
@@ -246,7 +246,8 @@ impl ExtentLoc {
             return Err(ExtentError::CorruptEnvelope);
         }
         let range = extent.checked_range(self.payload_at, map.len().widen_to::<u64>()).ok_or(ExtentError::CorruptEnvelope)?;
-        Ok(ExtentLend { spec: self.spec, bytes: &map[range], proof, file_offset: self.payload_at })
+        let verified = VerifiedExtentBytes(ExtentPayload { spec: self.spec, bytes: &map[range] });
+        Ok(ExtentLend { verified, proof, file_offset: self.payload_at })
     }
 }
 
@@ -267,17 +268,84 @@ impl AdmittedExtent {
     pub fn payload_len(&self) -> u64 { self.loc.payload_len }
 }
 
+/// Read-only field access through an extent lend. A detached payload is not a proof.
+#[derive(Clone, Copy, Debug)]
+pub struct ExtentPayload<'a> {
+    pub spec: ExtentSpec,
+    pub bytes: &'a [u8],
+}
+
+/// The authenticated extent and its original mapped range, inseparable outside this module.
+/// The extent ID covers the payload, not the semantics of an embedded record format.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedExtentBytes<'a>(ExtentPayload<'a>);
+
+impl<'a> VerifiedExtentBytes<'a> {
+    pub fn bytes(&self) -> &'a [u8] { self.0.bytes }
+    pub fn spec(&self) -> ExtentSpec { self.0.spec }
+    pub fn content_id(&self) -> ExtentId { self.0.spec.extent.id }
+
+    /// Narrow the extent before passing it to `admit_code_extent!`.
+    pub fn code_record(self) -> Result<CodeExtent<'a>, ExtentError> {
+        if self.0.spec.family != ExtentFamily::CodeRecord {
+            return Err(ExtentError::InvalidSpec);
+        }
+        Ok(CodeExtent(self))
+    }
+}
+
+/// An authenticated CodeRecord extent. The tier still validates the row format.
+pub struct CodeExtent<'a>(VerifiedExtentBytes<'a>);
+
+impl<'a> CodeExtent<'a> {
+    pub fn bytes(self) -> &'a [u8] { self.0.bytes() }
+}
+
+/// Bridge the sibling crates in a caller that depends on both. Pass the result
+/// of `lend.verified_bytes().code_record()?` once, then keep the returned
+/// `VerifiedRecordBytes` for repeated `blaze_tier::record::read_preverified` calls.
+/// With a renamed tier dependency use `admit_code_extent!(tier_alias, extent)`.
+#[macro_export]
+macro_rules! admit_code_extent {
+    ($extent:expr $(,)?) => {
+        $crate::admit_code_extent!(blaze_tier, $extent)
+    };
+    ($tier:ident, $extent:expr $(,)?) => {{
+        // Evaluate in the caller's scope, outside the adapter's item namespace.
+        let code_extent: $crate::plain::extent::CodeExtent<'_> = $extent;
+        {
+            struct StoreCode<'a>($crate::plain::extent::CodeExtent<'a>);
+            // SAFETY: only the store can construct CodeExtent. The family check
+            // preserves the exact authenticated slice and its mapping lifetime.
+            unsafe impl<'a> ::$tier::record::AuthenticatedCode<'a> for StoreCode<'a> {
+                fn into_bytes(self) -> &'a [::core::primitive::u8] {
+                    $crate::plain::extent::CodeExtent::bytes(self.0)
+                }
+            }
+            ::$tier::record::admit_record(StoreCode(code_extent))
+        }
+    }};
+}
+
 /// A direct borrow of immutable bytes covered by the segment proof.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ExtentLend<'a> {
-    pub spec: ExtentSpec,
-    pub bytes: &'a [u8],
+    verified: VerifiedExtentBytes<'a>,
     pub proof: Proof,
     pub file_offset: u64,
 }
 
-impl ExtentLend<'_> {
+// Keep field reads without allowing a caller to replace the proved slice or descriptor.
+impl<'a> core::ops::Deref for ExtentLend<'a> {
+    type Target = ExtentPayload<'a>;
+
+    fn deref(&self) -> &Self::Target { &self.verified.0 }
+}
+
+impl<'a> ExtentLend<'a> {
+    pub fn verified_bytes(&self) -> VerifiedExtentBytes<'a> { self.verified }
+
     /// Explicit scrub only. A repeat lookup never hashes the payload.
     pub fn verify_bytes(&self) -> bool {
         self.spec.extent.matches_bytes(self.bytes)
@@ -285,7 +353,8 @@ impl ExtentLend<'_> {
 
     pub(super) fn reborrow<'b>(self, bytes: &'b [u8]) -> ExtentLend<'b> {
         assert!(core::ptr::eq(self.bytes, bytes), "a lend must retain its mapped range");
-        ExtentLend { bytes, spec: self.spec, proof: self.proof, file_offset: self.file_offset }
+        let verified = VerifiedExtentBytes(ExtentPayload { spec: self.spec, bytes });
+        ExtentLend { verified, proof: self.proof, file_offset: self.file_offset }
     }
 }
 

@@ -60,7 +60,7 @@ impl Declares for BySymbol {
 /// poll, relro words of each kind and an `Abs64`, a pad and its unwind row, a loop with three
 /// live values, two inline frames, two positions, two reads, an outside name and one unused name.
 /// The targets come unsorted and with a duplicate (the call names the duplicate).
-fn every(alloc: Alloc<'static>) -> Emitted<'static> {
+pub(super) fn every(alloc: Alloc<'static>) -> Emitted<'static> {
     let mut e = Emitted::new_in(alloc);
     for inst in [STP_FRAME, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X0, ADD_X0, BL, ADRP_X16, LDR_XZR_X16, LDP_FRAME, RET] {
         e.code.extend_from_slice(&inst.to_le_bytes());
