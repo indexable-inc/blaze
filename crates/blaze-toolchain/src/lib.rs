@@ -57,7 +57,7 @@ pub fn target_extra_cfgs(_triple: &str) -> &'static [(&'static str, Option<&'sta
 pub fn target_cfg<'b>(
     view: &ToolchainView<'b>,
     triple: &str,
-) -> Option<impl Iterator<Item = (&'b str, Option<&'b str>)> + use<'b>> {
+) -> Option<impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b> {
     view.cfg(triple)
 }
 
@@ -70,13 +70,10 @@ pub fn target_desc<'a>(
     alloc: blaze_own::Alloc<'a>,
 ) -> Option<blaze_unit_graph::TargetDesc<'a>> {
     let atoms = target_cfg(view, triple)?;
-    let mut cfg = blaze_own::Vec::new_in(alloc);
-    for (name, value) in atoms {
-        cfg.push(match value {
-            Some(value) => blaze_unit_graph::CfgAtom::pair(name, value, alloc),
-            None => blaze_unit_graph::CfgAtom::flag(name, alloc),
-        });
-    }
+    let cfg = atoms.map(|(name, value)| match value {
+        Some(value) => blaze_unit_graph::CfgAtom::pair(name, value, alloc),
+        None => blaze_unit_graph::CfgAtom::flag(name, alloc),
+    });
     Some(blaze_unit_graph::TargetDesc::new(triple, cfg, alloc))
 }
 

@@ -25,8 +25,8 @@
 #![blaze::sans_io]
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_roots::{Checked, Digest, Full, ReadList, ReadListOpts, Refused, RelPath, RootId, RootKind, Seen, listing_digest};
 
 use crate::call::{Answer, Call, CallKind, ClockKind, FileKind, Stream, SysError, Want, Words};
@@ -207,27 +207,68 @@ pub enum HostError {
 }
 
 /// The output root's contents, as the run left them: files and directories by relative path.
-pub struct OutFile<'a> {
-    pub path: AVec<'a, u8>,
-    pub data: AVec<'a, u8>,
+#[blaze::linear]
+pub struct OutFile {
+    pub path: Vec<u8>,
+    pub data: Vec<u8>,
     pub dir: bool,
+}
+
+impl DropWith<Alloc<'_>> for OutFile {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { path, data, .. } = self;
+        (path, data).drop_with(alloc);
+    }
+}
+
+/// All output buffers share a single grant, transferred intact on successful completion.
+#[blaze::linear]
+pub struct RunOutput {
+    /// A proc macro's output stream (bridge wire), or a build script's standard output.
+    pub output: Vec<u8>,
+    /// The last bytes of standard error.
+    pub log: Vec<u8>,
+    /// The output root, sorted by path.
+    pub files: Vec<OutFile>,
+}
+
+impl DropWith<Alloc<'_>> for RunOutput {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { output, log, files } = self;
+        let _streams = LinearGuard::new((output, log), move |pair| pair.drop_with(alloc));
+        files.drop_with_each(alloc, alloc);
+    }
+}
+
+pub(crate) type Guard<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guard<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
+        value.drop_with(alloc);
+    }
+    LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
 }
 
 /// A finished run.
 pub struct Done<'a> {
-    /// A proc macro's output stream (bridge wire), or a build script's standard output.
-    pub output: AVec<'a, u8>,
-    /// The last bytes of standard error.
-    pub log: AVec<'a, u8>,
+    buffers: Guard<'a, RunOutput>,
     /// A build script's exit code.
     pub exit: Option<i32>,
-    /// The output root, sorted by path.
-    pub files: AVec<'a, OutFile<'a>>,
     /// The files read, checked under the roots: what keys the record with [`Done::facts`].
     pub reads: Checked<'a>,
     /// Sorted, each once.
     pub facts: Facts<'a>,
     pub findings: Findings<'a>,
+}
+
+impl core::ops::Deref for Done<'_> {
+    type Target = RunOutput;
+
+    fn deref(&self) -> &RunOutput {
+        &self.buffers.0
+    }
 }
 
 /// A run that did not finish.
@@ -254,20 +295,22 @@ struct Row<K> {
 // through early stops, failed read checks and transfer to Done.
 #[blaze::linear]
 struct Table<K> {
-    text: CapVec<u8>,
-    rows: CapVec<Row<K>>,
+    text: Vec<u8>,
+    rows: Vec<Row<K>>,
 }
 
-type TableGuard<'a, K> = LinearGuard<(Table<K>, Alloc<'a>), for<'b> fn((Table<K>, Alloc<'b>))>;
+type TableGuard<'a, K> = Guard<'a, Table<K>>;
+
+impl<K: Copy> DropWith<Alloc<'_>> for Table<K> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { text, rows } = self;
+        (text, rows).drop_with(alloc);
+    }
+}
 
 fn table<K: Copy>(alloc: Alloc<'_>) -> TableGuard<'_, K> {
-    fn release<K: Copy>(#[blaze::consumes] (table, alloc): (Table<K>, Alloc<'_>)) {
-        let Table { text, rows } = table;
-        let _text = LinearGuard::new(text, move |v: CapVec<u8>| v.drop_with(alloc));
-        rows.drop_with(alloc);
-    }
-    let table = Table { text: CapVec::new(), rows: CapVec::new() };
-    LinearGuard::new((table, alloc), release::<K> as for<'b> fn((Table<K>, Alloc<'b>)))
+    guard(Table { text: Vec::new(), rows: Vec::new() }, alloc)
 }
 
 /// Facts, as rows over one text buffer.
@@ -416,10 +459,27 @@ pub struct HostOpts<'g, 'a> {
     pub alloc: Alloc<'a>,
 }
 
+#[blaze::linear]
+struct Workspace {
+    /// The answer frame being sent.
+    send: Vec<u8>,
+    /// The relative path, bridge arguments or command of the call in flight.
+    scratch: Vec<u8>,
+    /// Built answers: listings, word lists, random bytes, a second path.
+    spare: Vec<u8>,
+}
+
+impl DropWith<Alloc<'_>> for Workspace {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { send, scratch, spare } = self;
+        (send, (scratch, spare)).drop_with(alloc);
+    }
+}
+
 pub struct Host<'g, 'a, P: Planted<HostPlant> = NoPlant> {
     grants: Grants<'g>,
     wire: WireLimits,
-    alloc: Alloc<'a>,
     plant: P,
     state: HostState,
     crash: Option<Crash>,
@@ -428,22 +488,14 @@ pub struct Host<'g, 'a, P: Planted<HostPlant> = NoPlant> {
     calls: u32,
     cpu_ns: u64,
     instructions: u64,
-    /// The answer frame being sent.
-    send: AVec<'a, u8>,
+    work: Guard<'a, Workspace>,
     out: Option<Out>,
-    /// The relative path, bridge arguments or command of the call in flight.
-    scratch: AVec<'a, u8>,
-    /// Built answers: listings, word lists, random bytes, a second path.
-    spare: AVec<'a, u8>,
     pending: Option<Pending>,
     reads: ReadList<'a>,
     facts: Facts<'a>,
     findings: Findings<'a>,
-    output: AVec<'a, u8>,
-    log: AVec<'a, u8>,
+    buffers: Guard<'a, RunOutput>,
     exit: Option<i32>,
-    /// Output files and directories, kept sorted bytewise by `path`.
-    files: AVec<'a, OutFile<'a>>,
     /// Running sum of `file.data.len() as u64` across `files`.
     out_bytes: u64,
     random_at: u64,
@@ -473,7 +525,6 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         Host {
             grants: opts.grants,
             wire: opts.wire,
-            alloc,
             plant,
             state: HostState::Starting,
             crash: None,
@@ -482,18 +533,14 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             calls: 0,
             cpu_ns: 0,
             instructions: 0,
-            send: Vec::new_in(alloc),
+            work: guard(Workspace { send: Vec::new(), scratch: Vec::new(), spare: Vec::new() }, alloc),
             out: None,
-            scratch: Vec::new_in(alloc),
-            spare: Vec::new_in(alloc),
             pending: None,
             reads: ReadList::new(ReadListOpts { limits: opts.grants.limits, alloc }),
             facts: Facts::new(alloc),
             findings: Findings::new(alloc),
-            output: Vec::new_in(alloc),
-            log: Vec::new_in(alloc),
+            buffers: guard(RunOutput { output: Vec::new(), log: Vec::new(), files: Vec::new() }, alloc),
             exit: None,
-            files: Vec::new_in(alloc),
             out_bytes: 0,
             random_at: 0,
         }
@@ -517,11 +564,11 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
 
     pub fn next_effect(&mut self) -> Option<Effect<'_>> {
         let out = self.out.take()?;
-        let slice = |(at, len): (u32, u32)| &self.scratch[wide(at)..wide(at) + wide(len)];
+        let slice = |(at, len): (u32, u32)| &self.work.0.scratch[wide(at)..wide(at) + wide(len)];
         Some(match out {
-            Out::Send => Effect::Send { frame: &self.send },
-            Out::Look { root } => Effect::Look { root, path: &self.scratch },
-            Out::Bridge { method } => Effect::Bridge { method, args: &self.scratch },
+            Out::Send => Effect::Send { frame: &self.work.0.send },
+            Out::Look { root } => Effect::Look { root, path: &self.work.0.scratch },
+            Out::Bridge { method } => Effect::Bridge { method, args: &self.work.0.scratch },
             Out::Spawn { parts } => Effect::Spawn {
                 program: slice(parts[0]),
                 args: Words(slice(parts[1])),
@@ -533,6 +580,10 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
     }
 
     pub fn step(&mut self, now: Nanos, event: Event<'_>) -> Result<(), HostError> {
+        with alloc = self.buffers.1 { self.advance(now, event) }
+    }
+
+    fn advance(&mut self, now: Nanos, event: Event<'_>) -> Result<(), HostError> using alloc: Alloc<'_> {
         if self.state.ended() {
             // Facts about a process already over: nothing is left to do with them.
             return match event {
@@ -605,8 +656,8 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             state => return Err(Ended::NotEnded { state }),
         }
         let reads = self.reads.under(&self.grants.roots).map_err(Ended::Reads)?;
-        debug_assert!(self.files.windows(2).all(|w| w[0].path.as_slice() < w[1].path.as_slice()));
-        Ok(Done { output: self.output, log: self.log, exit: self.exit, files: self.files, reads, facts: self.facts, findings: self.findings })
+        debug_assert!(self.buffers.0.files.windows(2).all(|w| w[0].path.as_slice() < w[1].path.as_slice()));
+        Ok(Done { buffers: self.buffers, exit: self.exit, reads, facts: self.facts, findings: self.findings })
     }
 
     fn stop(&mut self, state: HostState) {
@@ -627,18 +678,18 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
     }
 
     /// Queues `answer` as the next frame and waits for the next call.
-    fn reply(&mut self, answer: Answer<'_>) {
-        put(&mut self.send, self.wire, &answer);
+    fn reply(&mut self, answer: Answer<'_>) using alloc: Alloc<'_> {
+        put(&mut self.work.0.send, self.wire, &answer);
         self.out = Some(Out::Send);
         self.state = HostState::Running;
     }
 
-    fn refuse(&mut self, call: CallKind, name: &[u8], grant: Grant, error: SysError) {
+    fn refuse(&mut self, call: CallKind, name: &[u8], grant: Grant, error: SysError) using alloc: Alloc<'_> {
         self.findings.push(call, name, grant, self.grants.limits);
         self.reply(Answer::Error(error));
     }
 
-    fn frame(&mut self, body: &[u8]) {
+    fn frame(&mut self, body: &[u8]) using alloc: Alloc<'_> {
         self.calls = self.calls.saturating_add(1);
         if self.calls > self.grants.fuel.calls {
             self.stop(HostState::StoppedByFuel);
@@ -674,14 +725,14 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 }
             }
             Call::EnvAll => {
-                self.spare.clear();
+                self.work.0.spare.clear();
                 for grant in grants.env {
                     let digest = match grant.value {
                         EnvValue::Set(value) => {
-                            self.spare.extend_from_slice(grant.name);
-                            self.spare.push(b'=');
-                            self.spare.extend_from_slice(value);
-                            self.spare.push(0);
+                            self.work.0.spare.extend_from_slice(grant.name);
+                            self.work.0.spare.push(b'=');
+                            self.work.0.spare.extend_from_slice(value);
+                            self.work.0.spare.push(0);
                             Some(Digest(blaze_blake3::hash(value)))
                         }
                         EnvValue::Unset => None,
@@ -690,16 +741,18 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                         return self.crashed(Crash::Reads(full));
                     }
                 }
-                put(&mut self.send, self.wire, &Answer::Words { words: Words(&self.spare) });
+                let work = &mut self.work.0;
+                put(&mut work.send, self.wire, &Answer::Words { words: Words(&work.spare) });
                 self.sent();
             }
             Call::Args => {
-                self.spare.clear();
+                self.work.0.spare.clear();
                 for arg in grants.args {
-                    self.spare.extend_from_slice(arg);
-                    self.spare.push(0);
+                    self.work.0.spare.extend_from_slice(arg);
+                    self.work.0.spare.push(0);
                 }
-                put(&mut self.send, self.wire, &Answer::Words { words: Words(&self.spare) });
+                let work = &mut self.work.0;
+                put(&mut work.send, self.wire, &Answer::Words { words: Words(&work.spare) });
                 self.sent();
             }
             Call::Cwd => self.reply(Answer::Value { value: grants.mounts.cwd() }),
@@ -716,13 +769,14 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             }
             Call::Random { len } => {
                 // The stream: BLAKE3's extendable output keyed by the seed, over no input.
-                self.spare.clear();
-                self.spare.resize(wide(len), 0);
+                self.work.0.spare.clear();
+                self.work.0.spare.resize(wide(len), 0);
                 let mut xof = blaze_blake3::Hasher::new_keyed(&grants.seed.0).finalize_xof();
                 xof.set_position(self.random_at);
-                xof.fill(&mut self.spare);
+                xof.fill(&mut self.work.0.spare);
                 self.random_at = self.random_at.saturating_add(u64::from(len));
-                put(&mut self.send, self.wire, &Answer::Random { bytes: &self.spare });
+                let work = &mut self.work.0;
+                put(&mut work.send, self.wire, &Answer::Random { bytes: &work.spare });
                 self.sent();
             }
             Call::Write { stream, bytes } => self.write(stream, bytes),
@@ -739,11 +793,11 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             Call::Spawn { program, args, env, cwd } => match grants.spawns {
                 Spawns::None => self.refuse(kind, program, Grant::Spawn, SysError::NotFound),
                 Spawns::CMode => {
-                    self.scratch.clear();
+                    self.work.0.scratch.clear();
                     let mut parts = [(0, 0); 4];
                     for (at, part) in [program, args.as_bytes(), env.as_bytes(), cwd].into_iter().enumerate() {
-                        parts[at] = (len32(self.scratch.len()), len32(part.len()));
-                        self.scratch.extend_from_slice(part);
+                        parts[at] = (len32(self.work.0.scratch.len()), len32(part.len()));
+                        self.work.0.scratch.extend_from_slice(part);
                     }
                     self.pending = Some(Pending::Spawn { parts });
                     self.out = Some(Out::Spawn { parts });
@@ -752,8 +806,8 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             },
             // The two bridge methods that reach the world must come as `TrackEnv`/`TrackPath`.
             Call::Bridge { method, args } if is_macro && method > 1 => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(args);
+                self.work.0.scratch.clear();
+                self.work.0.scratch.extend_from_slice(args);
                 self.pending = Some(Pending::Bridge);
                 self.out = Some(Out::Bridge { method });
                 self.state = HostState::Answering;
@@ -762,8 +816,8 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 if output.len() > wide(grants.output.most_out) {
                     return self.crashed(Crash::Output { most: grants.output.most_out });
                 }
-                self.output.clear();
-                self.output.extend_from_slice(output);
+                self.buffers.0.output.clear();
+                self.buffers.0.output.extend_from_slice(output);
                 self.finished();
             }
             Call::Exit { code } if is_macro => self.crashed(Crash::Exited { code }),
@@ -805,8 +859,8 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
     }
 
     /// A lookup (`want`) or a tracked path (`None`).
-    fn look(&mut self, call: CallKind, path: &[u8], want: Option<Want>) {
-        let root = match self.grants.mounts.resolve(path, self.grants.limits.most_path, &mut self.scratch) {
+    fn look(&mut self, call: CallKind, path: &[u8], want: Option<Want>) using alloc: Alloc<'_> {
+        let root = match resolve(self.grants.mounts, path, self.grants.limits.most_path, &mut self.work.0.scratch) {
             Ok(root) => root,
             Err(blaze_roots::Unmounted::Path(_)) => return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound),
             Err(_) => return self.refuse(call, path, Grant::Mount, SysError::NotFound),
@@ -821,7 +875,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 None => self.reply(Answer::Done),
             };
         }
-        let admitted = match RelPath::from_bytes(&self.scratch, u32::MAX) {
+        let admitted = match RelPath::from_bytes(&self.work.0.scratch, u32::MAX) {
             Ok(rel) => r.admits_file(rel) || r.admits_dir(rel),
             Err(_) => return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound),
         };
@@ -841,7 +895,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         self.state = HostState::Answering;
     }
 
-    fn looked(&mut self, found: Found<'_>) {
+    fn looked(&mut self, found: Found<'_>) using alloc: Alloc<'_> {
         let (root, want, listed) = match self.pending.take() {
             Some(Pending::Look { root, want, listed }) => (root, Some(want), listed),
             Some(Pending::Track { root, listed }) => (root, None, listed),
@@ -851,7 +905,8 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             return self.crashed(Crash::Order { got: CallKind::Look });
         };
         let ignore_globs = self.plant.has(HostPlant::OutsideAnswered);
-        let Ok(rel) = RelPath::from_bytes(&self.scratch, u32::MAX) else {
+        let work = &mut self.work.0;
+        let Ok(rel) = RelPath::from_bytes(&work.scratch, u32::MAX) else {
             return self.crashed(Crash::Order { got: CallKind::Look });
         };
         // What the globs do not declare is absent to the run: a file at a path only a directory
@@ -867,19 +922,21 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             // A directory stat'ed or opened as a file is seen to exist, not listed: adding a
             // file under it moves nothing the run saw.
             Found::Dir { .. } if matches!(want, Some(Want::Stat | Want::Read)) => Ok(Seen::Dir),
-            Found::Dir { names } => with alloc = self.alloc {
+            Found::Dir { names } => {
                 // The names the root admits, sorted and each once, into `spare` as words.
-                let grant = self.alloc;
-                let mut kept = LinearGuard::new(CapVec::new(), move |v: CapVec<&str>| v.drop_with(grant));
+                let grant = alloc;
+                let mut kept = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(grant));
                 admitted_names(names, r, rel, ignore_globs, &mut kept);
                 kept.as_mut_slice().sort_unstable();
-                self.spare.clear();
+                work.spare.clear();
                 let unique = kept.iter().copied().enumerate().filter_map(|(i, name)| {
                     if i > 0 && kept[i - 1] == name {
                         return None;
                     }
-                    self.spare.extend_from_slice(name.as_bytes());
-                    self.spare.push(0);
+                    with alloc = grant {
+                        work.spare.extend_from_slice(name.as_bytes());
+                        work.spare.push(0);
+                    }
                     Some(name)
                 });
                 listing_digest(unique).map(|digest| Seen::Listing { digest }).map_err(|_| Crash::Listing)
@@ -900,58 +957,61 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             (Some(Want::List), Found::File { .. }) => Answer::Error(SysError::NotADir),
             (Some(Want::Read), Found::Dir { .. }) => Answer::Error(SysError::IsADir),
             (Some(Want::Stat), Found::Dir { .. }) => Answer::Stat { kind: FileKind::Dir, len: 0 },
-            (Some(Want::List), Found::Dir { .. }) => Answer::Listing { names: Words(&self.spare) },
+            (Some(Want::List), Found::Dir { .. }) => Answer::Listing { names: Words(&work.spare) },
             (Some(_), Found::Absent) => Answer::Error(SysError::NotFound),
         };
-        put(&mut self.send, self.wire, &answer);
+        put(&mut work.send, self.wire, &answer);
         self.sent();
     }
 
-    fn spawned(&mut self, status: i32, stdout: &[u8], stderr: &[u8]) {
+    fn spawned(&mut self, status: i32, stdout: &[u8], stderr: &[u8]) using alloc: Alloc<'_> {
         let Some(Pending::Spawn { parts }) = self.pending.take() else {
             return self.crashed(Crash::Order { got: CallKind::Spawn });
         };
         // Each of the four request parts is prefixed with its u32 LE byte length so embedded
         // NULs in `args`/`env` cannot collide across part boundaries.
-        self.spare.clear();
+        let work = &mut self.work.0;
+        work.spare.clear();
         for (at, len) in parts {
-            self.spare.extend_from_slice(&len.to_le_bytes());
-            self.spare.extend_from_slice(&self.scratch[wide(at)..wide(at) + wide(len)]);
+            work.spare.extend_from_slice(&len.to_le_bytes());
+            work.spare.extend_from_slice(&work.scratch[wide(at)..wide(at) + wide(len)]);
         }
         let mut h = blaze_blake3::Hasher::new_derive_key("blaze-comptime command answer 1");
         h.update(&status.to_le_bytes()).update(&len64(stdout.len()).to_le_bytes()).update(stdout).update(stderr);
         let digest = Digest(h.finalize());
-        if let Err(full) = self.facts.push(FactKind::Spawn, &self.spare, Some(digest), self.grants.limits) {
+        if let Err(full) = self.facts.push(FactKind::Spawn, &work.spare, Some(digest), self.grants.limits) {
             return self.crashed(Crash::Reads(full));
         }
         self.reply(Answer::Spawned { status, stdout, stderr });
     }
 
-    fn write(&mut self, stream: Stream, bytes: &[u8]) {
+    fn write(&mut self, stream: Stream, bytes: &[u8]) using alloc: Alloc<'_> {
         if self.grants.is_macro() {
             // A macro's prints go nowhere, as on the wasm path (sandbox.rs `fd_write`).
             return self.reply(Answer::Done);
         }
         match stream {
             Stream::Out => {
-                if self.output.len().saturating_add(bytes.len()) > wide(self.grants.output.most_out) {
+                if self.buffers.0.output.len().saturating_add(bytes.len()) > wide(self.grants.output.most_out) {
                     return self.crashed(Crash::Output { most: self.grants.output.most_out });
                 }
-                self.output.extend_from_slice(bytes);
+                self.buffers.0.output.extend_from_slice(bytes);
             }
             Stream::Err => {
+                let log = &mut self.buffers.0.log;
                 let most = wide(self.grants.output.most_log);
                 if most == 0 {
-                    self.log.clear();
+                    log.clear();
                 } else if bytes.len() >= most {
-                    self.log.clear();
-                    self.log.extend_from_slice(&bytes[bytes.len() - most..]);
+                    log.clear();
+                    log.extend_from_slice(&bytes[bytes.len() - most..]);
                 } else {
-                    let need = self.log.len().saturating_add(bytes.len());
+                    let need = log.len().saturating_add(bytes.len());
                     if need > most {
-                        self.log.drain(..need - most);
+                        log.copy_within(need - most.., 0);
+                        log.truncate(most - bytes.len());
                     }
-                    self.log.extend_from_slice(bytes);
+                    log.extend_from_slice(bytes);
                 }
             }
         }
@@ -960,62 +1020,64 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
 
     /// The output root's entry at `path`, binary-searched in the sorted `files` table.
     fn find(&self, path: &[u8]) -> Option<usize> {
-        self.files.binary_search_by(|file| file.path.as_slice().cmp(path)).ok()
+        self.buffers.0.files.binary_search_by(|file| file.path.as_slice().cmp(path)).ok()
     }
 
     fn parent_is_dir(&self, path: &[u8]) -> bool {
         match path.iter().rposition(|b| *b == b'/') {
             None => true,
-            Some(cut) => self.find(&path[..cut]).is_some_and(|at| self.files[at].dir),
+            Some(cut) => self.find(&path[..cut]).is_some_and(|at| self.buffers.0.files[at].dir),
         }
     }
 
-    fn look_output(&mut self, want: Want) {
-        let path = self.scratch.as_slice();
+    fn look_output(&mut self, want: Want) using alloc: Alloc<'_> {
+        let path = self.work.0.scratch.as_slice();
         let entry = if path.is_empty() { Some(None) } else { self.find(path).map(Some) };
+        let work = &mut self.work.0;
+        let path = work.scratch.as_slice();
         let answer = match (entry, want) {
             (None, _) => Answer::Error(SysError::NotFound),
-            (Some(Some(at)), Want::Read) if !self.files[at].dir => Answer::File { bytes: &self.files[at].data },
-            (Some(Some(at)), Want::Stat) if !self.files[at].dir => {
-                Answer::Stat { kind: FileKind::File, len: len64(self.files[at].data.len()) }
+            (Some(Some(at)), Want::Read) if !self.buffers.0.files[at].dir => Answer::File { bytes: &self.buffers.0.files[at].data },
+            (Some(Some(at)), Want::Stat) if !self.buffers.0.files[at].dir => {
+                Answer::Stat { kind: FileKind::File, len: len64(self.buffers.0.files[at].data.len()) }
             }
-            (Some(Some(at)), Want::List) if !self.files[at].dir => Answer::Error(SysError::NotADir),
+            (Some(Some(at)), Want::List) if !self.buffers.0.files[at].dir => Answer::Error(SysError::NotADir),
             (Some(_), Want::Read) => Answer::Error(SysError::IsADir),
             (Some(_), Want::Stat) => Answer::Stat { kind: FileKind::Dir, len: 0 },
             (Some(_), Want::List) => {
-                // `self.files` is kept sorted bytewise by `path`, so direct children arrive in
+                // `self.buffers.0.files` is kept sorted bytewise by `path`, so direct children arrive in
                 // sorted order already without allocating or sorting a scratch list.
-                self.spare.clear();
+                work.spare.clear();
                 if path.is_empty() {
-                    for file in self.files.iter() {
+                    for file in self.buffers.0.files.iter() {
                         let name = file.path.as_slice();
                         if !name.is_empty() && !name.contains(&b'/') {
-                            self.spare.extend_from_slice(name);
-                            self.spare.push(0);
+                            work.spare.extend_from_slice(name);
+                            work.spare.push(0);
                         }
                     }
                 } else {
-                    let start = self.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), path).is_lt());
-                    for file in &self.files[start..] {
+                    let start = self.buffers.0.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), path).is_lt());
+                    for file in &self.buffers.0.files[start..] {
                         let Some(rest) = file.path.strip_prefix(path).and_then(|rest| rest.strip_prefix(b"/")) else {
                             break;
                         };
                         if !rest.is_empty() && !rest.contains(&b'/') {
-                            self.spare.extend_from_slice(rest);
-                            self.spare.push(0);
+                            work.spare.extend_from_slice(rest);
+                            work.spare.push(0);
                         }
                     }
                 }
-                Answer::Listing { names: Words(&self.spare) }
+                Answer::Listing { names: Words(&work.spare) }
             }
         };
-        put(&mut self.send, self.wire, &answer);
+        put(&mut work.send, self.wire, &answer);
         self.sent();
     }
 
-    fn out_op(&mut self, call: CallKind, path: &[u8], op: OutOp<'_>) {
+    fn out_op(&mut self, call: CallKind, path: &[u8], op: OutOp<'_>) using alloc: Alloc<'_> {
         let output = self.grants.roots.output();
-        match self.grants.mounts.resolve(path, self.grants.limits.most_path, &mut self.scratch) {
+        match resolve(self.grants.mounts, path, self.grants.limits.most_path, &mut self.work.0.scratch) {
             Ok(root) if Some(root) == output => {}
             Ok(_) | Err(blaze_roots::Unmounted::Outside | blaze_roots::Unmounted::NoCwd) => {
                 return self.refuse(call, path, Grant::Write, SysError::ReadOnly);
@@ -1023,7 +1085,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             Err(blaze_roots::Unmounted::Path(_)) => return self.refuse(call, path, Grant::Unaddressable, SysError::NotFound),
         }
         let caps = self.grants.output;
-        let at = self.find(&self.scratch);
+        let at = self.find(&self.work.0.scratch);
         let result = match op {
             OutOp::Write { at: offset, bytes } => {
                 let Some(end) = offset.checked_add(len64(bytes.len())) else {
@@ -1033,7 +1095,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                     return self.reply(Answer::Error(SysError::NoSpace));
                 };
                 self.prepare_write(at, end, true, caps).map(|at| {
-                    let data = &mut self.files[at].data;
+                    let data = &mut self.buffers.0.files[at].data;
                     if data.len() < end_usize {
                         let growth = len64(end_usize - data.len());
                         data.resize(end_usize, 0);
@@ -1048,7 +1110,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                     return self.reply(Answer::Error(SysError::NoSpace));
                 };
                 self.prepare_write(at, len, false, caps).map(|at| {
-                    let data = &mut self.files[at].data;
+                    let data = &mut self.buffers.0.files[at].data;
                     let cur = len64(data.len());
                     data.resize(len_usize, 0);
                     if len >= cur {
@@ -1060,15 +1122,16 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             }
             OutOp::CreateDir => match at {
                 Some(_) => Err(SysError::Exists),
-                None if self.scratch.is_empty() => Err(SysError::Exists),
+                None if self.work.0.scratch.is_empty() => Err(SysError::Exists),
                 None => self.create(true, caps).map(|_| ()),
             },
             OutOp::Remove => match at {
                 None => Err(SysError::NotFound),
-                Some(at) if self.files[at].dir && self.has_children(at) => Err(SysError::NotEmpty),
+                Some(at) if self.buffers.0.files[at].dir && self.has_children(at) => Err(SysError::NotEmpty),
                 Some(at) => {
-                    let removed = self.files.remove_shift(at);
+                    let removed = self.buffers.0.files.remove_shift(at);
                     self.out_bytes -= len64(removed.data.len());
+                    removed.drop_with(alloc);
                     Ok(())
                 }
             },
@@ -1081,18 +1144,18 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
     }
 
     fn has_children(&self, at: usize) -> bool {
-        let dir = self.files[at].path.as_slice();
-        let start = self.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), dir).is_lt());
-        self.files.get(start).is_some_and(|file| file.path.strip_prefix(dir).is_some_and(|rest| rest.first() == Some(&b'/')))
+        let dir = self.buffers.0.files[at].path.as_slice();
+        let start = self.buffers.0.files.partition_point(|file| cmp_with_slash(file.path.as_slice(), dir).is_lt());
+        self.buffers.0.files.get(start).is_some_and(|file| file.path.strip_prefix(dir).is_some_and(|rest| rest.first() == Some(&b'/')))
     }
 
     /// Checks caps and returns the file at `at` (creating it only once every cap passes, so
     /// `NoSpace` never leaks a ghost 0-byte file).
-    fn prepare_write(&mut self, at: Option<usize>, target_len: u64, grow_only: bool, caps: crate::grant::OutputCaps) -> Result<usize, SysError> {
+    fn prepare_write(&mut self, at: Option<usize>, target_len: u64, grow_only: bool, caps: crate::grant::OutputCaps) -> Result<usize, SysError> using alloc: Alloc<'_> {
         match at {
-            Some(at) if self.files[at].dir => Err(SysError::IsADir),
+            Some(at) if self.buffers.0.files[at].dir => Err(SysError::IsADir),
             Some(at) => {
-                let cur = len64(self.files[at].data.len());
+                let cur = len64(self.buffers.0.files[at].data.len());
                 let next = if grow_only { target_len.max(cur) } else { target_len };
                 let growth = next.saturating_sub(cur);
                 if self.out_bytes.checked_add(growth).is_none_or(|total| total > caps.most_file_bytes) {
@@ -1100,12 +1163,12 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 }
                 Ok(at)
             }
-            None if self.scratch.is_empty() => Err(SysError::IsADir),
+            None if self.work.0.scratch.is_empty() => Err(SysError::IsADir),
             None => {
-                if !self.parent_is_dir(&self.scratch) {
+                if !self.parent_is_dir(&self.work.0.scratch) {
                     return Err(SysError::NotFound);
                 }
-                if len64(self.files.len()) >= u64::from(caps.most_files) {
+                if len64(self.buffers.0.files.len()) >= u64::from(caps.most_files) {
                     return Err(SysError::NoSpace);
                 }
                 if self.out_bytes.checked_add(target_len).is_none_or(|total| total > caps.most_file_bytes) {
@@ -1116,30 +1179,32 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         }
     }
 
-    fn create(&mut self, dir: bool, caps: crate::grant::OutputCaps) -> Result<usize, SysError> {
-        if !self.parent_is_dir(&self.scratch) {
+    fn create(&mut self, dir: bool, caps: crate::grant::OutputCaps) -> Result<usize, SysError> using alloc: Alloc<'_> {
+        if !self.parent_is_dir(&self.work.0.scratch) {
             return Err(SysError::NotFound);
         }
-        if len64(self.files.len()) >= u64::from(caps.most_files) {
+        if len64(self.buffers.0.files.len()) >= u64::from(caps.most_files) {
             return Err(SysError::NoSpace);
         }
         self.insert_sorted(dir)
     }
 
-    fn insert_sorted(&mut self, dir: bool) -> Result<usize, SysError> {
-        let pos = match self.files.binary_search_by(|file| file.path.as_slice().cmp(&self.scratch)) {
+    fn insert_sorted(&mut self, dir: bool) -> Result<usize, SysError> using alloc: Alloc<'_> {
+        let pos = match self.buffers.0.files.binary_search_by(|file| file.path.as_slice().cmp(&self.work.0.scratch)) {
             Ok(_) => return Err(SysError::Exists),
             Err(pos) => pos,
         };
-        let mut path = Vec::new_in(self.alloc);
-        path.extend_from_slice(&self.scratch);
-        self.files.insert_shift(pos, OutFile { path, data: Vec::new_in(self.alloc), dir });
+        // Reserve before transferring a linear path into the table. A failed
+        // insert cannot release the nested buffer on its own.
+        self.buffers.0.files.reserve(1);
+        let path = Vec::from_slice(&self.work.0.scratch);
+        self.buffers.0.files.insert_shift(pos, OutFile { path, data: Vec::new(), dir });
         Ok(pos)
     }
 
-    fn rename(&mut self, at: Option<usize>, to: &[u8]) -> Result<(), SysError> {
+    fn rename(&mut self, at: Option<usize>, to: &[u8]) -> Result<(), SysError> using alloc: Alloc<'_> {
         let output = self.grants.roots.output();
-        match self.grants.mounts.resolve(to, self.grants.limits.most_path, &mut self.spare) {
+        match resolve(self.grants.mounts, to, self.grants.limits.most_path, &mut self.work.0.spare) {
             Ok(root) if Some(root) == output => {}
             Ok(_) | Err(blaze_roots::Unmounted::Outside | blaze_roots::Unmounted::NoCwd) => {
                 self.findings.push(CallKind::Rename, to, Grant::Write, self.grants.limits);
@@ -1151,12 +1216,12 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             }
         }
         let Some(at) = at else { return Err(SysError::NotFound) };
-        let from = self.scratch.as_slice();
+        let from = self.work.0.scratch.as_slice();
         // Into itself (a directory moved beneath itself) or onto the root: refused, as `rename(2)`.
-        if self.spare.is_empty() || (self.spare.starts_with(from) && self.spare.get(from.len()) == Some(&b'/')) {
+        if self.work.0.spare.is_empty() || (self.work.0.spare.starts_with(from) && self.work.0.spare.get(from.len()) == Some(&b'/')) {
             return Err(SysError::Invalid);
         }
-        let target = self.spare.as_slice();
+        let target = self.work.0.spare.as_slice();
         if !self.parent_is_dir(target) {
             return Err(SysError::NotFound);
         }
@@ -1164,26 +1229,42 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             if existing == at {
                 return Ok(());
             }
-            if self.files[existing].dir != self.files[at].dir || (self.files[existing].dir && self.has_children(existing)) {
+            if self.buffers.0.files[existing].dir != self.buffers.0.files[at].dir || (self.buffers.0.files[existing].dir && self.has_children(existing)) {
                 return Err(SysError::Exists);
             }
-            let removed = self.files.remove_shift(existing);
+            let removed = self.buffers.0.files.remove_shift(existing);
             self.out_bytes -= len64(removed.data.len());
+            removed.drop_with(alloc);
         }
         // The entry and, for a directory, everything beneath it, moved to the new prefix.
-        for file in self.files.iter_mut() {
+        for file in self.buffers.0.files.iter_mut() {
             let rest = match file.path.strip_prefix(from) {
                 Some(rest) if rest.is_empty() || rest.first() == Some(&b'/') => rest,
                 _ => continue,
             };
-            let mut moved = Vec::new_in(self.alloc);
+            let mut moved = Vec::with_capacity(target.len().saturating_add(rest.len()));
             moved.extend_from_slice(target);
             moved.extend_from_slice(rest);
-            file.path = moved;
+            blaze_own::replace_linear(&mut file.path, moved).drop_with(alloc);
         }
-        self.files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
+        self.buffers.0.files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
         Ok(())
     }
+}
+
+// Mounts::resolve still requires its own allocator-backed workspace. Keep it local
+// to that call so no allocator-bearing vector escapes into the machine.
+fn resolve(
+    mounts: blaze_roots::Mounts<'_>,
+    path: &[u8],
+    most: u32,
+    out: &mut Vec<u8>,
+) -> Result<RootId, blaze_roots::Unmounted> using alloc: Alloc<'_> {
+    let mut relative = blaze_own::Vec::new_in(alloc);
+    let root = mounts.resolve(path, most, &mut relative)?;
+    out.clear();
+    out.extend_from_slice(&relative);
+    Ok(root)
 }
 
 fn admitted_names<'n>(
@@ -1191,9 +1272,9 @@ fn admitted_names<'n>(
     root: &blaze_roots::Root<'_>,
     rel: RelPath<'_>,
     ignore_globs: bool,
-    kept: &mut CapVec<&'n str>,
+    kept: &mut Vec<&'n str>,
 ) using alloc: Alloc<'_> {
-    let mut child = LinearGuard::new(CapVec::new(), move |v: CapVec<u8>| v.drop_with(alloc));
+    let mut child = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     for name in names.iter() {
         let Ok(name) = core::str::from_utf8(name) else { continue };
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
@@ -1241,7 +1322,7 @@ enum OutOp<'f> {
 
 /// `answer` into `send` as the one frame there; an answer past the frame cap is the real
 /// system's "file too large".
-fn put(send: &mut AVec<'_, u8>, wire: WireLimits, answer: &Answer<'_>) {
+fn put(send: &mut Vec<u8>, wire: WireLimits, answer: &Answer<'_>) using alloc: Alloc<'_> {
     send.clear();
     match write_answer(answer, send, wire) {
         Ok(()) => {}

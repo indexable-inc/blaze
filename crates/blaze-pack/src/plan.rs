@@ -11,7 +11,7 @@
 
 use blaze_ids::{ContentId, Hasher, git_oid::Oid};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Int as _, LinearGuard, String, UnmanagedVec, Vec, with_brand};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap, with_brand};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 /// The record key's domain of a registry crate's files. A change to the record's form
@@ -142,12 +142,13 @@ pub struct PlannedWithRegistries<'l, 'a, 'id> {
     pub plan: Plan<'l, 'a>,
     /// Parallel to `plan.units`: `Some(index_url)` for crates belonging to a configured sparse
     /// registry in `allowed_sparse_registries`.
-    pub unit_registries: UnmanagedVec<'id, Option<&'l str>>,
+    pub unit_registries: cap::Vec<Option<&'l str>>,
+    _registry_brand: Brand<'id>,
 }
 
-impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for PlannedWithRegistries<'_, '_, 'id> {
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.unit_registries.drop_with(alloc);
+impl<'id, 'mem> DropWith<&BrandedAlloc<'id, Alloc<'mem>>> for PlannedWithRegistries<'_, '_, 'id> {
+    fn drop_with(self, alloc: &BrandedAlloc<'id, Alloc<'mem>>) {
+        self.unit_registries.drop_with(*alloc.alloc());
     }
 }
 
@@ -155,8 +156,8 @@ impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for Planned
 pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>, PlanRefused<'l>> {
     with_brand(|brand| {
         let reg_alloc = BrandedAlloc::new(alloc, brand);
-        let PlannedWithRegistries { plan, unit_registries } = plan_with_registries(lock, &[], alloc, &reg_alloc)?;
-        unit_registries.drop_with(&reg_alloc);
+        let PlannedWithRegistries { plan, unit_registries, .. } = plan_with_registries(lock, &[], alloc, &reg_alloc)?;
+        unit_registries.drop_with(alloc);
         Ok(plan)
     })
 }
@@ -165,17 +166,18 @@ pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>
 /// index URL appears in `allowed_sparse_registries` (normalized without `sparse+` or trailing `/`).
 ///
 /// Store keys (`Unit::key()`) depend strictly on `(name, version, sha256)` — never on credentials.
-pub fn plan_with_registries<'l, 'a, 'id, A: core::alloc::Allocator>(
+pub fn plan_with_registries<'l, 'a, 'id>(
     lock: &'l Lock<'_>,
     allowed_sparse_registries: &[&str],
     alloc: Alloc<'a>,
-    reg_alloc: &BrandedAlloc<'id, A>,
+    reg_alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<PlannedWithRegistries<'l, 'a, 'id>, PlanRefused<'l>> {
     fn normalize(url: &str) -> &str {
         url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/')
     }
     let mut units = Vec::new_in(alloc);
-    let mut unit_registries = LinearGuard::new(UnmanagedVec::new(), |v| v.drop_with(reg_alloc));
+    let registry_alloc = *reg_alloc.alloc();
+    let mut unit_registries = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(registry_alloc));
     let mut skipped = Vec::new_in(alloc);
     let mut paths = 0u32;
     // Git units by commit, to count each commit's packages once: few, so searched in turn.
@@ -210,7 +212,7 @@ pub fn plan_with_registries<'l, 'a, 'id, A: core::alloc::Allocator>(
                 }
                 let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
                 units.push(Unit::Crate { package: LockId(at as u32), name, version, sha256 });
-                unit_registries.push(reg_alloc, registry_url);
+                with alloc = registry_alloc { unit_registries.push(registry_url); }
             }
             LockSource::Git { url, commit, .. } => {
                 let repo = url.as_str();
@@ -230,7 +232,7 @@ pub fn plan_with_registries<'l, 'a, 'id, A: core::alloc::Allocator>(
                     Some(packages) => *packages += 1,
                     None => {
                         units.push(Unit::Git { repo, commit, packages: 1 });
-                        unit_registries.push(reg_alloc, None);
+                        with alloc = registry_alloc { unit_registries.push(None); }
                     }
                 }
             }
@@ -239,6 +241,7 @@ pub fn plan_with_registries<'l, 'a, 'id, A: core::alloc::Allocator>(
     Ok(PlannedWithRegistries {
         plan: Plan { units, skipped, packages: lock.packages.len().saturate::<u32>(), paths },
         unit_registries: LinearGuard::dismiss(unit_registries),
+        _registry_brand: reg_alloc.brand(),
     })
 }
 

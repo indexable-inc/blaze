@@ -24,11 +24,10 @@
 #![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
-use core::cmp::Ordering;
 
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard};
 
 /// Target ABI, `.blzpgo` profile digest, and optimizer-tier epoch identifying a persisted warm image.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -202,9 +201,10 @@ pub enum WarmLaunchAction<'id> {
     },
     /// Incremental edit or PGO/epoch update: carry forward unchanged slots and compile/promote only deltas.
     PatchImage {
-        carry_forward: UnmanagedVec<'id, PlannedSlot>,
-        recompile: UnmanagedVec<'id, PlannedSlot>,
-        promote: UnmanagedVec<'id, PlannedSlot>,
+        brand: Brand<'id>,
+        carry_forward: CapVec<PlannedSlot>,
+        recompile: CapVec<PlannedSlot>,
+        promote: CapVec<PlannedSlot>,
     },
     /// Cold start or incompatible target ABI: build the image from scratch.
     ColdBuild,
@@ -217,10 +217,12 @@ impl<'id> WarmLaunchAction<'id> {
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         match self {
             WarmLaunchAction::DirectMmap { .. } | WarmLaunchAction::ColdBuild => {}
-            WarmLaunchAction::PatchImage { carry_forward, recompile, promote } => {
-                carry_forward.free(alloc);
-                recompile.free(alloc);
-                promote.free(alloc);
+            WarmLaunchAction::PatchImage { carry_forward, recompile, promote, .. } => {
+                let provider = Erased::new(alloc.alloc());
+                let grant = provider.handle();
+                carry_forward.drop_with(grant);
+                recompile.drop_with(grant);
+                promote.drop_with(grant);
             }
         }
     }
@@ -412,7 +414,7 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
     ensure_unique_current(cur_sorted.as_slice())?;
 
     // Only these three buffers escape to the caller's branded PatchImage.
-    let output = || LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, PlannedSlot>| v.free(alloc));
+    let output = || LinearGuard::new(CapVec::new(), move |v: CapVec<PlannedSlot>| v.drop_with(scratch));
     let mut carry_forward = output();
     let mut recompile = output();
     let mut promote = output();
@@ -441,95 +443,37 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
                 .filter(|p| p.symbol_digest == cur.symbol_digest)
         };
 
-        match matched_prev {
+        let (bucket, tier, disposition) = match matched_prev {
             Some(p) if p.code_key == cur.code_key => match (p.tier, cur.desired_tier) {
                 (PlacedTier::Sota, _) if epoch_matches => {
-                    carry_forward
-                        .try_push(
-                            alloc,
-                            PlannedSlot {
-                                symbol_digest: cur.symbol_digest,
-                                code_key: cur.code_key,
-                                tier: PlacedTier::Sota,
-                                disposition: SlotDisposition::CarryForwardFromPrevImage,
-                            },
-                        )
-                        .map_err(|_| WarmReuseError::AllocFailure)?;
+                    (&mut carry_forward, PlacedTier::Sota, SlotDisposition::CarryForwardFromPrevImage)
                 }
-                (PlacedTier::Sota, PlacedTier::Sota) => {
-                    // SOTA tier epoch changed: re-optimize under the new epoch.
-                    promote
-                        .try_push(
-                            alloc,
-                            PlannedSlot {
-                                symbol_digest: cur.symbol_digest,
-                                code_key: cur.code_key,
-                                tier: PlacedTier::Sota,
-                                disposition: SlotDisposition::PromoteToSota,
-                            },
-                        )
-                        .map_err(|_| WarmReuseError::AllocFailure)?;
+                (PlacedTier::Sota | PlacedTier::Fast, PlacedTier::Sota) => {
+                    (&mut promote, PlacedTier::Sota, SlotDisposition::PromoteToSota)
                 }
                 (PlacedTier::Sota, PlacedTier::Fast) => {
-                    // Stale-epoch SOTA slot downgraded to Fast: recompile cleanly at Fast.
-                    recompile
-                        .try_push(
-                            alloc,
-                            PlannedSlot {
-                                symbol_digest: cur.symbol_digest,
-                                code_key: cur.code_key,
-                                tier: PlacedTier::Fast,
-                                disposition: SlotDisposition::CompileAndPlace,
-                            },
-                        )
-                        .map_err(|_| WarmReuseError::AllocFailure)?;
+                    (&mut recompile, PlacedTier::Fast, SlotDisposition::CompileAndPlace)
                 }
                 (PlacedTier::Fast, PlacedTier::Fast) => {
-                    carry_forward
-                        .try_push(
-                            alloc,
-                            PlannedSlot {
-                                symbol_digest: cur.symbol_digest,
-                                code_key: cur.code_key,
-                                tier: PlacedTier::Fast,
-                                disposition: SlotDisposition::CarryForwardFromPrevImage,
-                            },
-                        )
-                        .map_err(|_| WarmReuseError::AllocFailure)?;
-                }
-                (PlacedTier::Fast, PlacedTier::Sota) => {
-                    promote
-                        .try_push(
-                            alloc,
-                            PlannedSlot {
-                                symbol_digest: cur.symbol_digest,
-                                code_key: cur.code_key,
-                                tier: PlacedTier::Sota,
-                                disposition: SlotDisposition::PromoteToSota,
-                            },
-                        )
-                        .map_err(|_| WarmReuseError::AllocFailure)?;
+                    (&mut carry_forward, PlacedTier::Fast, SlotDisposition::CarryForwardFromPrevImage)
                 }
             },
-            _ => {
-                recompile
-                    .try_push(
-                        alloc,
-                        PlannedSlot {
-                            symbol_digest: cur.symbol_digest,
-                            code_key: cur.code_key,
-                            tier: cur.desired_tier,
-                            disposition: SlotDisposition::CompileAndPlace,
-                        },
-                    )
-                    .map_err(|_| WarmReuseError::AllocFailure)?;
-            }
+            Some(_) | None => (&mut recompile, cur.desired_tier, SlotDisposition::CompileAndPlace),
+        };
+        with alloc = scratch {
+            bucket.try_push(PlannedSlot {
+                symbol_digest: cur.symbol_digest,
+                code_key: cur.code_key,
+                tier,
+                disposition,
+            }).map_err(|_| WarmReuseError::AllocFailure)?;
         }
     }
 
     Ok(WarmLaunchPlan {
         identity: current_identity,
         action: WarmLaunchAction::PatchImage {
+            brand: alloc.brand(),
             carry_forward: LinearGuard::dismiss(carry_forward),
             recompile: LinearGuard::dismiss(recompile),
             promote: LinearGuard::dismiss(promote),
@@ -551,9 +495,7 @@ fn sort_slots<T: Copy>(
 fn ensure_unique_prev(sorted: &[PlacedSlotRecord]) -> Result<(), WarmReuseError> {
     let mut prev_sym: Option<[u8; 32]> = None;
     for row in sorted {
-        if let Some(prev) = prev_sym
-            && prev.cmp(&row.symbol_digest) == Ordering::Equal
-        {
+        if prev_sym == Some(row.symbol_digest) {
             return Err(WarmReuseError::DuplicatePrevSymbol { symbol_digest: row.symbol_digest });
         }
         prev_sym = Some(row.symbol_digest);
@@ -564,9 +506,7 @@ fn ensure_unique_prev(sorted: &[PlacedSlotRecord]) -> Result<(), WarmReuseError>
 fn ensure_unique_current(sorted: &[CurrentSlotSpec]) -> Result<(), WarmReuseError> {
     let mut prev_sym: Option<[u8; 32]> = None;
     for row in sorted {
-        if let Some(prev) = prev_sym
-            && prev.cmp(&row.symbol_digest) == Ordering::Equal
-        {
+        if prev_sym == Some(row.symbol_digest) {
             return Err(WarmReuseError::DuplicateCurrentSymbol { symbol_digest: row.symbol_digest });
         }
         prev_sym = Some(row.symbol_digest);
@@ -833,7 +773,7 @@ mod tests {
             }
 
             // 4. PatchImage MUST match reference oracle exactly.
-            let WarmLaunchAction::PatchImage { carry_forward, recompile, promote } = &plan.action
+            let WarmLaunchAction::PatchImage { carry_forward, recompile, promote, .. } = &plan.action
             else {
                 return Err(Broken::Oracle(WarmReuseBroken::PatchSlotsDivergedFromOracle));
             };
@@ -869,6 +809,7 @@ mod tests {
                 carry_forward: cf2,
                 recompile: rc2,
                 promote: pr2,
+                ..
             } = &rev_plan.action
             else {
                 return Err(Broken::Oracle(WarmReuseBroken::InputOrderChangedPlan));

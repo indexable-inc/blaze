@@ -228,8 +228,7 @@ pub fn from_std_str(s: &str) -> Result<OwnString<StdHeap>, AllocFailure> {
 }
 
 /// Creates a bounded bump [`Frame`] with byte reserve `limit` for calling `bstd` APIs that take
-/// `&Frame` or `bstd::arena::Arena<'_>` (such as `bstd::mem::Bytes::new_in`, `FrameVec`,
-/// `FrameString`, or `FrameMap`) from ordinary `std` crates without a `bstd::cx::Cx`.
+/// `&Frame` or `bstd::arena::Arena<'_>` from ordinary `std` crates without a `bstd::cx::Cx`.
 #[inline]
 #[track_caller]
 pub fn scratch_frame(limit: usize) -> Result<Frame, MemError> {

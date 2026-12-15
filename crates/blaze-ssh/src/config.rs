@@ -2,7 +2,7 @@
 //! and effective host resolver (`Host`, `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump`,
 //! `ProxyCommand`, `ForwardAgent`, `Include`).
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::{List, Text};
 
@@ -95,11 +95,11 @@ pub struct ResolvedHost<'a> {
 /// Concise host entry for shell completion & connection pickers.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HostSummary<'a> {
-    pub alias: AString<'a>,
-    pub hostname: Option<AString<'a>>,
-    pub user: Option<AString<'a>>,
+    pub alias: Text<'a>,
+    pub hostname: Option<Text<'a>>,
+    pub user: Option<Text<'a>>,
     pub port: Option<u16>,
-    pub proxy_jump: Option<AString<'a>>,
+    pub proxy_jump: Option<Text<'a>>,
 }
 
 /// Parsed OpenSSH configuration (root file + any resolved `Include` fragments).
@@ -126,15 +126,15 @@ impl<'a> SshConfig<'a> {
             if !blk.matches(alias) {
                 continue;
             }
-            if out.hostname.is_none()
-                && let Some(h) = &blk.hostname
-            {
-                out.hostname = Some(expand_host_tokens(h.as_str(), alias));
+            if out.hostname.is_none() {
+                if let Some(h) = &blk.hostname {
+                    out.hostname = Some(expand_host_tokens(h.as_str(), alias));
+                }
             }
-            if out.user.is_none()
-                && let Some(u) = &blk.user
-            {
-                out.user = Some(Text::from_str(u.as_str()));
+            if out.user.is_none() {
+                if let Some(u) = &blk.user {
+                    out.user = Some(Text::from_str(u.as_str()));
+                }
             }
             if out.port.is_none() {
                 out.port = blk.port;
@@ -142,15 +142,15 @@ impl<'a> SshConfig<'a> {
             for id in blk.identity_files.iter() {
                 out.identity_files.push(Text::from_str(id.as_str()));
             }
-            if out.proxy_jump.is_none()
-                && let Some(pj) = &blk.proxy_jump
-            {
-                out.proxy_jump = Some(Text::from_str(pj.as_str()));
+            if out.proxy_jump.is_none() {
+                if let Some(pj) = &blk.proxy_jump {
+                    out.proxy_jump = Some(Text::from_str(pj.as_str()));
+                }
             }
-            if out.proxy_command.is_none()
-                && let Some(pc) = &blk.proxy_command
-            {
-                out.proxy_command = Some(Text::from_str(pc.as_str()));
+            if out.proxy_command.is_none() {
+                if let Some(pc) = &blk.proxy_command {
+                    out.proxy_command = Some(Text::from_str(pc.as_str()));
+                }
             }
             if out.forward_agent.is_none() {
                 out.forward_agent = blk.forward_agent;
@@ -161,9 +161,8 @@ impl<'a> SshConfig<'a> {
 
     /// Enumerate all concrete (non-wildcard, non-negated) host aliases defined across stanzas,
     /// each paired with its resolved `HostName`/`User`/`Port`/`ProxyJump`.
-    pub fn list_hosts(&self, limit: usize, alloc: Alloc<'a>) -> AVec<'a, HostSummary<'a>> {
-        let mut out = AVec::new_in(alloc);
-        let copy = |s: &Text<'a>| AString::from_str_in(s.as_str(), alloc);
+    pub fn list_hosts(&self, limit: usize, alloc: Alloc<'a>) -> List<'a, HostSummary<'a>> {
+        let mut out = with alloc = alloc { List::new() };
         for blk in self.blocks.iter() {
             for pat in blk.patterns.iter() {
                 if out.len() >= limit {
@@ -178,11 +177,11 @@ impl<'a> SshConfig<'a> {
                 }
                 let resolved = with alloc = alloc { self.resolve(raw) };
                 out.push(HostSummary {
-                    alias: copy(&resolved.alias),
-                    hostname: resolved.hostname.as_ref().map(copy),
-                    user: resolved.user.as_ref().map(copy),
+                    alias: resolved.alias,
+                    hostname: resolved.hostname,
+                    user: resolved.user,
                     port: resolved.port,
-                    proxy_jump: resolved.proxy_jump.as_ref().map(copy),
+                    proxy_jump: resolved.proxy_jump,
                 });
             }
         }
@@ -288,10 +287,8 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
                 blk.user = Some(Text::from_str(val));
             }
         } else if key_raw.eq_ignore_ascii_case("port") {
-            if blk.port.is_none()
-                && let Ok(p) = val.parse::<u16>()
-            {
-                blk.port = Some(p);
+            if blk.port.is_none() {
+                blk.port = val.parse::<u16>().ok();
             }
         } else if key_raw.eq_ignore_ascii_case("identityfile") {
             blk.identity_files.push(Text::from_str(val));
@@ -335,7 +332,7 @@ pub struct ConfigLoader<'a> {
 pub enum LoadStep<'a> {
     /// Driver should read the requested include glob/path (relative to `~/.ssh/` if not absolute)
     /// and pass all matching file texts via [`ConfigLoader::feed_files`].
-    NeedInclude(AString<'a>),
+    NeedInclude(Text<'a>),
     /// All config files have been parsed into a single merged [`SshConfig`].
     Done(SshConfig<'a>),
 }
@@ -362,8 +359,7 @@ impl<'a> ConfigLoader<'a> {
     pub fn poll(&mut self) -> LoadStep<'a> {
         while let Some((pattern, depth)) = self.queue.data_mut().pop() {
             if depth <= self.limits.max_include_depth && self.files_loaded < self.limits.max_files {
-                let path = AString::from_str_in(pattern.as_str(), self.queue.alloc());
-                return LoadStep::NeedInclude(path);
+                return LoadStep::NeedInclude(pattern);
             }
         }
         with alloc = self.queue.alloc() {

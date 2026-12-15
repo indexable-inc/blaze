@@ -13,7 +13,7 @@
 
 use blaze_git_fetch::{Oid, PackLimits, store as git_store};
 use blaze_own::cap::String;
-use blaze_own::{AVec, Alloc, Vec as OutputVec};
+use blaze_own::{Alloc, Vec as OutputVec};
 
 use crate::{
     ErrorKind, GitError, GitFile,
@@ -103,11 +103,12 @@ impl<'a> InfectBuilder<'a> {
             if line.is_empty() || line[0] == b'#' || line[0] == b'^' {
                 continue;
             }
-            if line.len() > 41 && line[40] == b' '
-                && let Some(oid) = Oid::parse_hex(&line[..40])
-                && let Ok(name) = core::str::from_utf8(&line[41..])
-                && ref_name_safe(name)
-            {
+            if line.len() <= 41 || line[40] != b' ' {
+                continue;
+            }
+            let Some(oid) = Oid::parse_hex(&line[..40]) else { continue };
+            let Ok(name) = core::str::from_utf8(&line[41..]) else { continue };
+            if ref_name_safe(name) {
                 self.store.set_ref(name, RefTarget::Direct(oid))?;
             }
         }
@@ -204,7 +205,7 @@ fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
 
 /// Standard `.git/` files emitted by [`disinfect_from_store`].
 pub struct DisinfectedGit<'a> {
-    pub pack_bytes: AVec<'a, u8>,
+    pub pack_bytes: Scratch<'a, u8>,
     pub idx_bytes: Scratch<'a, u8>,
     pub head_bytes: Text<'a>,
     pub packed_refs_bytes: Text<'a>,
@@ -282,7 +283,7 @@ fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
     let _ = build_commit_graph_from_store(store, &mut commit_graph_bytes)?;
 
     Ok(DisinfectedGit {
-        pack_bytes,
+        pack_bytes: Scratch::from_slice_in(&pack_bytes, alloc),
         idx_bytes,
         head_bytes: Text::from_guard(head),
         packed_refs_bytes: Text::from_guard(packed),

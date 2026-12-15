@@ -30,7 +30,7 @@ use core::ffi::{c_char, c_int};
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
-use blaze_own::{AVec, Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 use blaze_run::child::{Child, ChildError, Ending, SETUP, Spec, Step};
 use blaze_run::oscall::{Allowed, Observe, Op};
 use blaze_run::postings::FnName;
@@ -304,7 +304,7 @@ pub fn run<'s, S: Suite>(
     let wake = wake_guard.ends;
 
     let mut gate = Gate::new();
-    let mut effects: AVec<'_, Effect> = Vec::new_in(alloc);
+    let mut effects = guard(cap::Vec::<Effect>::new(), alloc);
     let mut pipes = guard(cap::Vec::new(), alloc);
     let mut polled = guard(cap::Vec::new(), alloc);
     let mut polled_fds = guard(cap::Vec::new(), alloc);

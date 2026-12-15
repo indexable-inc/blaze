@@ -18,7 +18,7 @@ doctest = false
 blaze-lir.workspace = true
 # `CodeRecord`, `Symbol`, `SiteKind`, `InstanceKey`, `CodeId`, `Read`: leaf code record types.
 blaze-code.workspace = true
-# `AVec` and `Alloc`: every list in the caller's allocator.
+# Capability-backed record buffers.
 blaze-own.workspace = true
 # The domain-separated BLAKE3 `Hasher`: the digest that ends every `bzcode03` record. By path,
 # as blaze-code takes it: the workspace entry turns on its `serde` adapter.

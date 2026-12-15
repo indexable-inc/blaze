@@ -1013,7 +1013,7 @@ impl<'a> Value<'a> {
     pub fn to_blaze_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
         // The data format owns map keys and payloads in its allocator-parameterized containers.
         use blaze_data::ToValue;
-        use blaze_own::{AString, AVec};
+        use blaze_own::{String as DataString, Vec as DataVec};
 
         match self {
             Value::Nothing => blaze_data::Value::Null,
@@ -1025,24 +1025,24 @@ impl<'a> Value<'a> {
             Value::Size(Bytes(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Duration(Nanos(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
-                let mut text = AString::new_in(alloc);
+                let mut text = DataString::new_in(alloc);
                 self.format_cell(&mut text).expect("formatting a data value failed");
                 blaze_data::Value::Text(text)
             }
-            Value::Binary(b) => blaze_data::Value::Bytes(AVec::from_slice_in(b.as_ref(), alloc)),
+            Value::Binary(b) => blaze_data::Value::Bytes(DataVec::from_slice_in(b.as_ref(), alloc)),
             Value::Output(o) => {
                 let mut map = blaze_data::Map::new_in(alloc);
-                map.insert(AString::from_str_in("exit_code", alloc), o.exit_code.to_value(alloc));
-                map.insert(AString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
+                map.insert(DataString::from_str_in("exit_code", alloc), o.exit_code.to_value(alloc));
+                map.insert(DataString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
-                    let mut text = AString::new_in(alloc);
+                    let mut text = DataString::new_in(alloc);
                     o.write_stream(stream, &mut text, alloc);
-                    map.insert(AString::from_str_in(key, alloc), blaze_data::Value::Text(text));
+                    map.insert(DataString::from_str_in(key, alloc), blaze_data::Value::Text(text));
                 }
                 blaze_data::Value::Map(map)
             }
             Value::List(items) => {
-                let mut out = AVec::with_capacity_in(items.len(), alloc);
+                let mut out = DataVec::with_capacity_in(items.len(), alloc);
                 for i in 0..items.len() {
                     out.push(items.get(i).unwrap().to_blaze_data(alloc));
                 }
@@ -1051,18 +1051,18 @@ impl<'a> Value<'a> {
             Value::Record(rec) => {
                 let mut map = blaze_data::Map::new_in(alloc);
                 for (k, v) in rec.iter() {
-                    map.insert(AString::from_str_in(k, alloc), v.to_blaze_data(alloc));
+                    map.insert(DataString::from_str_in(k, alloc), v.to_blaze_data(alloc));
                 }
                 blaze_data::Value::Map(map)
             }
             Value::Table(t) => {
-                let mut out = AVec::with_capacity_in(t.nrows(), alloc);
+                let mut out = DataVec::with_capacity_in(t.nrows(), alloc);
                 for r in 0..t.nrows() {
                     let mut map = blaze_data::Map::new_in(alloc);
                     for c in 0..t.ncols() {
                         let k = t.columns.get(c).unwrap().as_ref();
                         let v = t.cell(r, c).unwrap();
-                        map.insert(AString::from_str_in(k, alloc), v.to_blaze_data(alloc));
+                        map.insert(DataString::from_str_in(k, alloc), v.to_blaze_data(alloc));
                     }
                     out.push(blaze_data::Value::Map(map));
                 }

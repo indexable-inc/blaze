@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
-use blaze_own::{AVec, Alloc, DropWith, Erased, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec};
 
 use crate::child::{self, ChildFault, InstallError, Real, Transport, TransportError, TransportSlot};
 use crate::errno::Os;
@@ -717,7 +717,7 @@ impl Transport for Pipe {
         Ok(())
     }
 
-    fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError> {
+    fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
         let deadline = raw_os::mono_ns().map_err(|errno| TransportError::Io { errno })? + ANSWER_WITHIN_NS;
         loop {
@@ -835,7 +835,7 @@ impl Transport for InprocTransport {
         Ok(())
     }
 
-    fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError> {
+    fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
         match split_frame(&self.pending.bytes[self.pending.start..], WireLimits::SHIPPED) {
             Err(_) => {

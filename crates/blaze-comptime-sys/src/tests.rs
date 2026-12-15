@@ -16,7 +16,7 @@ use std::{format, string::String, vec, vec::Vec as StdVec};
 
 use blaze_comptime::wire::{read_call, split_frame, write_answer};
 use blaze_comptime::{Answer, Call, FileKind, GuestEffect, GuestEvent, Nanos, SysError, Want, WireLimits, Words};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_own::planted::Planted;
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
@@ -117,8 +117,8 @@ impl Host {
             }
             _ => Answer::Done,
         };
-        let mut out = blaze_own::Vec::new_in(heap());
-        write_answer(&answer, &mut out, WireLimits::SHIPPED).map_err(harness)?;
+        let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+        with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).map_err(harness)?; }
         let (body, _) = split_frame(&out, WireLimits::SHIPPED).map_err(harness)?.ok_or_else(|| harness("no frame"))?;
         Ok(body.to_vec())
     }
@@ -448,8 +448,8 @@ fn setenv_updates_in_place_respects_overwrite_false_and_invalidates_environ() {
                             }
                             _ => Answer::Done,
                         };
-                        let mut out = blaze_own::Vec::new_in(heap());
-                        write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap();
+                        let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+                        with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
                         let (reply, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
                         sys.step(Nanos(0), GuestEvent::Frame(reply)).unwrap();
                     }
@@ -524,8 +524,8 @@ fn readdir_is_o1_and_rewinddir_resets_cursor() {
                         Call::Look { want: Want::List, .. } => Answer::Listing { names: Words::new(&listing).unwrap() },
                         _ => Answer::Done,
                     };
-                    let mut out = blaze_own::Vec::new_in(heap());
-                    write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap();
+                    let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+                    with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
                     let (reply, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
                     sys.step(Nanos(0), GuestEvent::Frame(reply)).unwrap();
                 }
@@ -592,8 +592,8 @@ fn open_trunc_uses_stat_and_single_rtt_setlen() {
                         }
                         _ => Answer::Done,
                     };
-                    let mut out = blaze_own::Vec::new_in(heap());
-                    write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap();
+                    let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+                    with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).unwrap(); }
                     let (reply, _) = split_frame(&out, WireLimits::SHIPPED).unwrap().unwrap();
                     sys.step(Nanos(0), GuestEvent::Frame(reply)).unwrap();
                 }
@@ -775,7 +775,7 @@ mod child_transport_tests {
 
     use blaze_comptime::wire::split_frame;
     use blaze_comptime::{Nanos, WireLimits};
-    use blaze_own::{AVec, Box};
+    use blaze_own::{Alloc, Box, cap::Vec};
 
     use super::{Host, heap};
     use crate::child::{self, ChildFault, ChildOpts, Real, Transport, TransportError};
@@ -820,7 +820,7 @@ mod child_transport_tests {
             Ok(())
         }
 
-        fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError> {
+        fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
             into.clear();
             into.extend_from_slice(&self.pending);
             self.pending.clear();

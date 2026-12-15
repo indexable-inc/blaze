@@ -19,12 +19,14 @@ pub(super) struct Bytes(LinearGuard<Vec<u8>, fn(Vec<u8>)>);
 
 impl Bytes {
     pub(super) fn copy(bytes: &[u8]) -> Self {
+        with alloc = heap() { Self::own(Vec::from_slice(bytes)) }
+    }
+
+    pub(super) fn own(#[blaze::consumes] bytes: Vec<u8>) -> Self {
         fn release(#[blaze::consumes] v: Vec<u8>) {
             v.drop_with(heap());
         }
-        with alloc = heap() {
-            Self(LinearGuard::new(Vec::from_slice(bytes), release as fn(_)))
-        }
+        Self(LinearGuard::new(bytes, release as fn(_)))
     }
 }
 
@@ -100,7 +102,7 @@ fn sample() -> (Bytes, [Bytes; 2]) {
     let cfg = [("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
     let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &units, cfg: &cfg }];
     let bytes = record::write(&crates, &targets, heap()).expect("a record");
-    (Bytes::copy(&bytes), [library, workspace])
+    (Bytes::own(bytes), [library, workspace])
 }
 
 #[test]
@@ -123,7 +125,7 @@ fn a_record_reads_back_as_written() {
     // Atoms out of order are refused when written (control: the sorted ones above were taken).
     let unsorted = [("unix", None), ("panic", Some("unwind"))];
     let targets = [TargetIn { triple: "t", units: &[], cfg: &unsorted }];
-    assert!(matches!(record::write(&[], &targets, heap()), Err(RecordRefused::Form { .. })));
+    assert!(matches!(record::write(&[], &targets, heap()).map(Bytes::own), Err(RecordRefused::Form { .. })));
     // Two writers of one input write equal bytes (rule 25).
     assert_eq!(sample().0.as_ref(), bytes.as_ref());
 }
@@ -250,8 +252,8 @@ fn target_cfg_and_desc_preserve_recorded_atoms() {
 
     let host_cfg = [("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
     let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &host_cfg }];
-    let bytes = record::write(&[], &targets, alloc).expect("record");
-    let view = ToolchainView::open(bytes.as_slice(), ToolchainView::id_of_bytes(bytes.as_slice())).expect("view");
+    let bytes = Bytes::own(record::write(&[], &targets, alloc).expect("record"));
+    let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("view");
 
     let host_atoms = crate::target_cfg(&view, "aarch64-apple-darwin").expect("host cfg");
     assert!(host_atoms.eq(host_cfg));

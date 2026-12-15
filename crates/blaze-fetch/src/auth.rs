@@ -24,7 +24,7 @@
 
 use blaze_json::{Event as JsonEvent, Limits as JsonLimits, Reader as JsonReader};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String, UnmanagedVec, with_brand};
+use blaze_own::{Alloc, DropWith, FixedString, Full, LinearGuard, String};
 use blaze_text::{DebugForm, Put, Show, Writes as _};
 
 /// HTTP header name carrying registry credentials (`Authorization`).
@@ -399,21 +399,21 @@ impl EnvLookup for &[(&str, &str)] {
 ///
 /// [`DebugForm`] redacts `stdout` so tokens written by `cargo:token-from-stdout` or
 /// credential-process helpers are never exposed in logs or assertion messages.
-pub struct ProcessOutput<'id> {
+pub struct ProcessOutput {
     pub exit_code: i32,
-    pub stdout: UnmanagedVec<'id, u8>,
+    pub stdout: CapVec<u8>,
     pub stderr: FixedString<MAX_STDERR_SNIPPET_BYTES>,
 }
 
-impl<'id, A: core::alloc::Allocator> DropWith<&BrandedAlloc<'id, A>> for ProcessOutput<'id> {
-    fn drop_with(mut self, alloc: &BrandedAlloc<'id, A>) {
+impl DropWith<Alloc<'_>> for ProcessOutput {
+    fn drop_with(mut self, alloc: Alloc<'_>) {
         self.stdout.as_mut_slice().fill(0);
         core::hint::black_box(self.stdout.as_slice());
-        self.stdout.free(alloc);
+        self.stdout.drop_with(alloc);
     }
 }
 
-impl DebugForm for ProcessOutput<'_> {
+impl DebugForm for ProcessOutput {
     fn debug_form(&self, out: &mut dyn Put) {
         out.debug_struct("ProcessOutput", |s| {
             s.field("exit_code", &self.exit_code)
@@ -460,8 +460,7 @@ impl Show for ProcessFailure {
 /// Explicit driver seam for running external credential providers with a bounded timeout
 /// (rules 14, 18, and 75).
 pub trait CredentialProcess {
-    #[expect(clippy::too_many_arguments, reason = "explicit process invocation boundary with bounded timeout and byte cap")]
-    fn run<'id>(
+    fn run(
         &mut self,
         program: &str,
         args: &[&str],
@@ -469,8 +468,7 @@ pub trait CredentialProcess {
         extra_env: &[(&str, &str)],
         timeout_ms: u64,
         max_output_bytes: usize,
-        alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<ProcessOutput<'id>, ProcessFailure>;
+    ) -> Result<ProcessOutput, ProcessFailure> using alloc: Alloc<'_>;
 }
 
 /// Process runner that refuses external process execution cleanly (`ProcessFailure::Unsupported`).
@@ -478,7 +476,7 @@ pub trait CredentialProcess {
 pub struct NoCredentialProcess;
 
 impl CredentialProcess for NoCredentialProcess {
-    fn run<'id>(
+    fn run(
         &mut self,
         _program: &str,
         _args: &[&str],
@@ -486,8 +484,7 @@ impl CredentialProcess for NoCredentialProcess {
         _extra_env: &[(&str, &str)],
         _timeout_ms: u64,
         _max_output_bytes: usize,
-        _alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<ProcessOutput<'id>, ProcessFailure> {
+    ) -> Result<ProcessOutput, ProcessFailure> using alloc: Alloc<'_> {
         Err(ProcessFailure::Unsupported)
     }
 }
@@ -760,10 +757,10 @@ fn parse_toml_for_index_name<'a>(
         let entries = LinearGuard::new(parse_cargo_toml(file, text)?, |e| e.drop_with_alloc_elems(alloc));
         for entry in entries.iter() {
             // `[registries.<name>] index = "..."` -> path ["registries", name, "index"]
-            if let [a, b, c] = entry.path.as_slice()
-                && a.as_str() == "registries"
+            let [a, b, c] = entry.path.as_slice() else { continue };
+            let TomlVal::Str(idx) = &entry.value else { continue };
+            if a.as_str() == "registries"
                 && c.as_str() == "index"
-                && let TomlVal::Str(idx) = &entry.value
                 && normalize_index_url(idx.as_str()) == target
             {
                 return Ok(Some(String::from_str_in(b.as_str(), alloc)));
@@ -1045,10 +1042,8 @@ fn extract_global_providers(
     let entries = LinearGuard::new(parse_cargo_toml(file, text)?, |e| e.drop_with_alloc_elems(alloc));
     let mut out = LinearGuard::new(CapVec::<ProviderSpec>::new(), |v| v.drop_with_alloc_elems(alloc));
     for entry in entries.iter() {
-        if let [a, b] = entry.path.as_slice()
-            && a.as_str() == "registry"
-            && b.as_str() == "global-credential-providers"
-        {
+        let [a, b] = entry.path.as_slice() else { continue };
+        if a.as_str() == "registry" && b.as_str() == "global-credential-providers" {
             while let Some(spec) = out.pop() {
                 spec.drop_with(alloc);
             }
@@ -1177,45 +1172,41 @@ fn run_provider(
         encode_credential_request_in(input.index_url, Some(input.registry_name), &mut stdin);
     }
     let extra_env = build_provider_env(input);
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let output = process
-            .run(
-                program,
-                arg_refs.as_slice(),
-                stdin.as_str().as_bytes(),
-                &extra_env,
-                input.process_timeout_ms,
-                input.max_process_output_bytes,
-                &ba,
-            )
-            .map_err(|failure| AuthError::ProcessFailed {
-                registry: fixed_truncate(input.registry_name),
-                program: fixed_truncate(program),
-                failure,
-            })?;
-        let output = LinearGuard::new(output, |o| o.drop_with(&ba));
-        if output.exit_code != 0 {
-            return Err(AuthError::ProcessExitedNonZero {
-                registry: fixed_truncate(input.registry_name),
-                program: fixed_truncate(program),
-                exit_code: output.exit_code,
-                stderr: fixed_truncate(output.stderr.as_str().trim()),
-            });
-        }
-        if plugin {
-            return parse_credential_response_in(input.registry_name, program, output.stdout.as_slice(), alloc);
-        }
-        let text = core::str::from_utf8(output.stdout.as_slice()).map_err(|_| AuthError::ProcessNonUtf8 {
+    let output = process
+        .run(
+            program,
+            arg_refs.as_slice(),
+            stdin.as_str().as_bytes(),
+            &extra_env,
+            input.process_timeout_ms,
+            input.max_process_output_bytes,
+        )
+        .map_err(|failure| AuthError::ProcessFailed {
             registry: fixed_truncate(input.registry_name),
             program: fixed_truncate(program),
+            failure,
         })?;
-        let trimmed = text.trim_end_matches(['\r', '\n']);
-        AuthToken::new(trimmed).map_err(|why| AuthError::InvalidToken {
+    let output = LinearGuard::new(output, |o| o.drop_with(alloc));
+    if output.exit_code != 0 {
+        return Err(AuthError::ProcessExitedNonZero {
             registry: fixed_truncate(input.registry_name),
-            source: CredentialSource::token_from_stdout(program),
-            why,
-        })
+            program: fixed_truncate(program),
+            exit_code: output.exit_code,
+            stderr: fixed_truncate(output.stderr.as_str().trim()),
+        });
+    }
+    if plugin {
+        return parse_credential_response_in(input.registry_name, program, output.stdout.as_slice(), alloc);
+    }
+    let text = core::str::from_utf8(output.stdout.as_slice()).map_err(|_| AuthError::ProcessNonUtf8 {
+        registry: fixed_truncate(input.registry_name),
+        program: fixed_truncate(program),
+    })?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    AuthToken::new(trimmed).map_err(|why| AuthError::InvalidToken {
+        registry: fixed_truncate(input.registry_name),
+        source: CredentialSource::token_from_stdout(program),
+        why,
     })
 }
 
@@ -2003,7 +1994,7 @@ mod test_debug {
         }
     }
 
-    impl fmt::Debug for ProcessOutput<'_> {
+    impl fmt::Debug for ProcessOutput {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("ProcessOutput")
                 .field("exit_code", &self.exit_code)

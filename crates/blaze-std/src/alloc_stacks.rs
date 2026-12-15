@@ -1242,7 +1242,7 @@ impl<'buf> DualStackAlloc<'buf> {
         Bump::of(self)
     }
 
-    /// Branded [`FrameArena`] handle for the bottom output stack (`FrameVec`, `FrameString`, ...).
+    /// Branded [`FrameArena`] handle for the bottom output stack.
     #[inline]
     #[must_use]
     pub fn arena(&self) -> FrameArena<'_> {
@@ -1705,7 +1705,7 @@ impl<'s, 'buf> DualScratch<'s, 'buf> {
         Bump::of(self)
     }
 
-    /// Branded [`FrameArena`] handle borrowing this scratch scope (`FrameVec`, `FrameString`, ...).
+    /// Branded [`FrameArena`] handle borrowing this scratch scope.
     #[inline]
     #[must_use]
     pub fn arena(&self) -> FrameArena<'_> {
@@ -2444,7 +2444,7 @@ impl<D: VirtualPageDriver> VirtualStackAlloc<D> {
         Bump::of(self)
     }
 
-    /// Branded [`FrameArena`] handle borrowing `self` (`FrameVec`, `FrameString`, ...).
+    /// Branded [`FrameArena`] handle borrowing `self`.
     #[inline]
     #[must_use]
     pub fn arena(&self) -> FrameArena<'_> {
@@ -2637,7 +2637,7 @@ mod tests {
     use core::{mem::MaybeUninit, ptr::NonNull};
 
     use blaze_mem::Tag;
-    use blaze_own::{FrameVec, Vec as OwnVec, with_alloc};
+    use blaze_own::{Vec as OwnVec, cap::Vec, with_alloc};
 
     use super::{
         DualStackAlloc, MAX_SIZE_CLASS, SIZE_CLASS_BYTES, SIZE_CLASS_COUNT, SimVirtualConfig,
@@ -3077,21 +3077,21 @@ mod tests {
     }
 
     #[test]
-    fn virtual_stack_os_driver_smoke_and_branded_frame_vec() {
+    fn virtual_stack_os_driver_smoke_and_cap_vec() {
         let mut vstack =
             VirtualStackAlloc::reserve(1 << 20, Tag::Other).expect("1 MiB OS VA reserve");
         assert!(vstack.reserve_cap() >= (1 << 20));
         assert_eq!(vstack.committed_bytes(), 0, "fresh OS reservation commits 0 pages");
 
-        // Branded `FrameVec` works directly over `VirtualStackAlloc::arena()`.
-        {
-            let arena = vstack.arena();
-            let mut items = FrameVec::<u64>::new();
+        // Growth commits pages in the virtual stack. Reset reclaims them together.
+        with alloc = vstack.arena().alloc() {
+            let mut items = Vec::<u64>::new();
             for i in 0u64..128 {
-                items.push(&arena, i * 3);
+                items.push(i * 3);
             }
             assert_eq!(items.len(), 128);
             assert_eq!(items[127], 381);
+            items.drop_in_bump();
         }
         assert!(vstack.committed_bytes() > 0, "allocating commits OS pages on demand");
 

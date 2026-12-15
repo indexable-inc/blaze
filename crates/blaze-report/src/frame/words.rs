@@ -3,9 +3,10 @@
 //! marked code, each a template whose `{0}`, `{1}` .. are the finding's arguments. A finding
 //! carries its rule and arguments as data; the words are chosen here and nowhere else.
 
-use blaze_own::AString;
+use blaze_own::{Alloc, cap::String};
 use blaze_text::{Put, Writes};
 
+use super::text::Sink;
 use crate::Severity;
 
 /// Where a rule's number is defined: numbers are unique within an area.
@@ -785,8 +786,8 @@ pub const HELPS: &[HelpWording] = &[
 ];
 
 /// The words of help `kind` filled from `args` into `out`.
-pub fn help_words(out: &mut AString<'_>, kind: HelpKind, args: &[&str]) -> Result<(), WordsError> {
-    help_words_into(out, kind, args)
+pub fn help_words(out: &mut String, kind: HelpKind, args: &[&str]) -> Result<(), WordsError> using alloc: Alloc<'_> {
+    help_words_into(&mut Sink(out, alloc), kind, args)
 }
 
 /// [`help_words`] for a caller-supplied text sink.
@@ -836,10 +837,10 @@ pub fn say(
     area: Area,
     number: u16,
     args: &[&str],
-    headline: &mut AString<'_>,
-    label: &mut AString<'_>,
-) -> Result<&'static str, WordsError> {
-    say_into(area, number, args, headline, label)
+    headline: &mut String,
+    label: &mut String,
+) -> Result<&'static str, WordsError> using alloc: Alloc<'_> {
+    say_into(area, number, args, &mut Sink(headline, alloc), &mut Sink(label, alloc))
 }
 
 /// [`say`] for a caller-supplied text sink.

@@ -243,8 +243,10 @@ impl<'a> FirstCalls<'a> {
         }
         let (seen, alloc) = self.seen.get_mut();
         if let Err(at) = seen.binary_search(&symbol) {
-            with alloc = *alloc { seen.insert_shift(at, symbol); }
-            self.startup.order.push(symbol);
+            with alloc = *alloc {
+                seen.insert_shift(at, symbol);
+                self.startup.order.push(symbol);
+            }
         }
     }
 

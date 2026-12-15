@@ -2,7 +2,7 @@
 
 use blaze_export::Platform;
 use blaze_export::check::{self, CheckError};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_tier::record::{Emitted, FormError, Sealed, seal, seal_x86_64};
 use blaze_tier::{Arch, Machine, Os};
 use blaze_unit_graph::{CfgAtom, TargetDesc};
@@ -103,14 +103,10 @@ impl TargetSpec {
             Self::LinuxArm64 => LINUX_ARM64_CFG,
             Self::LinuxX86_64 => LINUX_X86_64_CFG,
         };
-        let mut cfg = AVec::with_capacity_in(atoms.len(), alloc);
-        for &(name, value) in atoms {
-            let atom = match value {
-                Some(v) => CfgAtom::pair(name, v, alloc),
-                None => CfgAtom::flag(name, alloc),
-            };
-            cfg.push(atom);
-        }
+        let cfg = atoms.iter().map(|&(name, value)| match value {
+            Some(v) => CfgAtom::pair(name, v, alloc),
+            None => CfgAtom::flag(name, alloc),
+        });
         TargetDesc::new(self.triple(), cfg, alloc)
     }
 

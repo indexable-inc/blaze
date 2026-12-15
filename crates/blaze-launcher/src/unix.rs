@@ -52,6 +52,7 @@ unsafe fn take_launch_var(name: &CStr) -> Option<OsString> {
 }
 
 fn report_error(why: &str) {
+    use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::String};
     use blaze_report::frame::{self, Caps, Choice};
 
     let caps = if std::io::stderr().is_terminal() {
@@ -66,8 +67,11 @@ fn report_error(why: &str) {
     } else {
         Caps::LINES
     };
-    let mut out = blaze_own::AString::new_in(blaze_own::SharedAlloc::global().local());
-    frame::message(&mut out, blaze_report::Severity::Error, why, &[], caps);
+    let alloc = SharedAlloc::global().local();
+    let mut out = LinearGuard::new(String::new(), |text| text.drop_with(alloc));
+    with alloc = alloc {
+        frame::message(&mut out, blaze_report::Severity::Error, why, &[], caps);
+    }
     say(&[out.as_bytes()]);
 }
 

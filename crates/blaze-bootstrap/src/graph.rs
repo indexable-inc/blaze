@@ -6,12 +6,12 @@ use core::fmt::Write as _;
 use blaze_build::compiled_world::{DagBuilder, NodeId, PriorityMode, SchedulerError};
 use blaze_manifest::layout::Units;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc, Bump, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec, cap};
 use crate::guarded::{Buffer, Text};
 use blaze_scope::units::{Member, Origin, UnitCrates, unit_crates};
 use blaze_toolchain::{Role, ToolchainView};
 use blaze_toolchain::record::{self, CrateIn, TargetIn, UnitIn};
-use blaze_unit_graph::{Ask, Unit, UnitGraph, UnitId, UnitKind, implicit};
+use blaze_unit_graph::{Ask, Scratch, Unit, UnitGraph, UnitId, UnitKind, implicit};
 use edition::{BlazeEdition, PackageEdition};
 
 use crate::error::{BootstrapError, fmt_msg};
@@ -126,8 +126,9 @@ fn syntax_view<'a>(
     let refused = |err: record::RecordRefused| BootstrapError::Toolchain(fmt_msg(
         format_args!("toolchain syntax view: {err}"), alloc,
     ));
-    let encoded = record::write(crates.as_slice(), targets.as_slice(), alloc).map_err(refused)?;
-    let bytes = bump.alloc_val(encoded).as_slice();
+    // The record and its owner live in the same bump as the returned view.
+    let encoded = record::write(crates.as_slice(), targets.as_slice(), bump.alloc()).map_err(refused)?;
+    let bytes = bump.alloc_val(Buffer::from_cap(encoded, bump.alloc())).as_slice();
     ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).map_err(refused)
 }
 
@@ -141,7 +142,7 @@ pub fn build_ask<'a>(
     package: Option<&str>,
     alloc: Alloc<'a>,
 ) -> Result<Ask<'a>, BootstrapError<'a>> {
-    let mut roots = AVec::new_in(alloc);
+    let mut roots = with alloc = alloc { Scratch::from_iter(core::iter::empty()) };
     for m in ws.members.iter() {
         if package.is_some_and(|wanted| m.name.as_str() != wanted) {
             continue;
@@ -174,7 +175,7 @@ pub fn build_ask<'a>(
     }
     Ok(Ask {
         roots,
-        features: AVec::new_in(alloc),
+        features: with alloc = alloc { Scratch::from_iter(core::iter::empty()) },
         all_features: false,
         no_default_features: false,
         tests: false,

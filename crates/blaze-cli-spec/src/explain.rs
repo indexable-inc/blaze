@@ -7,7 +7,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::cap::{BTreeMap, String, Vec};
-use blaze_own::{AVec, Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
 
 use crate::{CliSpec, FlagSpec, SpecSource};
 
@@ -162,13 +162,13 @@ struct RawSpan {
 /// escapes; splits pipeline/control operators (`|`, `&&`, `||`, `;`) and I/O redirections;
 /// tracks `KEY=VAL` prefixes, wrapper commands (`sudo`, `env`, `time`), subcommand CLIs,
 /// flags, and flag values.
-pub fn tokenize_command_spans<'a>(source: &str, alloc: Alloc<'a>) -> AVec<'a, CommandToken<'a>> {
+pub fn tokenize_command_spans<'a>(source: &str, alloc: Alloc<'a>) -> Vec<CommandToken<'a>> {
     with alloc = alloc { tokenize(source) }
 }
 
-fn tokenize<'a>(source: &str) -> AVec<'a, CommandToken<'a>> using alloc: Alloc<'a> {
+fn tokenize<'a>(source: &str) -> Vec<CommandToken<'a>> using alloc: Alloc<'a> {
     let raw_spans = LinearGuard::new(scan_raw_spans(source), move |v| v.drop_with(alloc));
-    let mut out = AVec::with_capacity_in(raw_spans.len(), alloc);
+    let mut out = Vec::with_capacity(raw_spans.len());
 
     let mut stage_has_cmd = false;
     let mut in_wrapper = false;
@@ -228,9 +228,7 @@ fn tokenize<'a>(source: &str) -> AVec<'a, CommandToken<'a>> using alloc: Alloc<'
 
                 if !stage_has_cmd {
                     if in_wrapper {
-                        if let Some(wf) = wrapper_prev_flag.take()
-                            && !raw.starts_with('-')
-                        {
+                        if let Some(wf) = wrapper_prev_flag.take().filter(|_| !raw.starts_with('-')) {
                             let base = wrapper_cmd.unwrap_or("");
                             emit(TokenRole::FlagValue, base, None, Some(wf));
                             continue;
@@ -297,9 +295,7 @@ fn tokenize<'a>(source: &str) -> AVec<'a, CommandToken<'a>> using alloc: Alloc<'
                 }
 
                 if expect_subcmd && !after_double_dash {
-                    if let Some(pf) = prev_flag
-                        && is_known_value_flag(pf)
-                    {
+                    if let Some(pf) = prev_flag.filter(|pf| is_known_value_flag(pf)) {
                         prev_flag = None;
                         emit(TokenRole::FlagValue, cmd_base, None, Some(pf));
                         continue;
@@ -786,12 +782,10 @@ fn explain_subcommand_in<'a>(
             .map(|s| (sp, s))
     });
 
-    if let Some((sp, s)) = spec_sub
-        && !s.description.as_str().is_empty()
-    {
+    if let Some((sp, s)) = spec_sub.filter(|(_, s)| !s.description.is_empty()) {
         let mut details = Vec::new();
-        if let Some(ms) = man_summary.map(str::trim).filter(|m| !m.is_empty())
-            && ms != s.description.as_str()
+        if let Some(ms) = man_summary.map(str::trim)
+            .filter(|m| !m.is_empty() && *m != s.description.as_str())
         {
             details.push(ExplainLine {
                 tag: String::from_str("man"),
@@ -861,9 +855,7 @@ fn explain_flag_in<'a>(
     let (flag_part, inline_val) = split_flag_eq(raw);
 
     // 1. Exact flag lookup in `spec.flags` (handles --long, --long=val, -s, and single-dash long flags).
-    if let Some(sp) = spec
-        && let Some(f) = find_flag(sp, flag_part)
-    {
+    if let Some((sp, f)) = spec.and_then(|sp| find_flag(sp, flag_part).map(|f| (sp, f))) {
         return Some(build_matched_flag_explanation(
             raw,
             flag_part,
@@ -875,12 +867,11 @@ fn explain_flag_in<'a>(
     }
 
     // 2. Combined short flags such as `-rf`, `-la`, `-xvf`.
-    if inline_val.is_none()
+    let combined = inline_val.is_none()
         && flag_part.starts_with('-')
         && !flag_part.starts_with("--")
-        && flag_part.len() > 2
-        && let Some(sp) = spec
-    {
+        && flag_part.len() > 2;
+    if let Some(sp) = spec.filter(|_| combined) {
         let mut details = Vec::new();
         let mut matched_count = 0usize;
         let mut total_count = 0usize;
@@ -1067,9 +1058,7 @@ fn explain_flag_value_in<'a>(
     }
 
     let mut details = Vec::new();
-    if let Some(f) = matched
-        && !f.description.as_str().is_empty()
-    {
+    if let Some(f) = matched.filter(|f| !f.description.is_empty()) {
         details.push(ExplainLine {
             tag: String::from_str(flag),
             text: String::from_str(f.description.as_str()),
@@ -1092,9 +1081,7 @@ fn explain_flag_value_in<'a>(
 }
 
 fn split_flag_eq(raw: &str) -> (&str, Option<&str>) {
-    if let Some(eq) = raw.find('=')
-        && eq >= 2
-    {
+    if let Some(eq) = raw.find('=').filter(|&eq| eq >= 2) {
         return (&raw[..eq], Some(&raw[eq + 1..]));
     }
     (raw, None)
@@ -1341,6 +1328,7 @@ mod tests {
         assert_eq!(flag_exp.title.as_str(), "--stat");
         assert_eq!(flag_exp.summary.as_str(), "Generate a diffstat");
         assert_eq!(flag_exp.source_note.as_str(), "man git-log");
+        toks.drop_with(alloc);
     }
 
     #[test]
@@ -1387,6 +1375,7 @@ mod tests {
 
         // Plain filename `foo` must return None (no noisy tooltip)
         assert!(explain_token_in(&toks[2], Some(&spec), None, None, alloc).is_none());
+        toks.drop_with(alloc);
     }
 
     #[test]
@@ -1443,6 +1432,7 @@ mod tests {
 
         // Plain positional URL returns None
         assert!(explain_token_in(&toks[5], Some(&spec), None, None, alloc).is_none());
+        toks.drop_with(alloc);
     }
 
     #[test]
@@ -1513,6 +1503,8 @@ mod tests {
         let var_exp = explain_token_in(&ctoks[11], None, None, None, alloc).expect("var");
         assert_eq!(var_exp.badge, "VAR");
         assert!(var_exp.summary.as_str().contains("home directory"));
+        ctoks.drop_with(alloc);
+        toks.drop_with(alloc);
     }
 
     #[test]
@@ -1554,6 +1546,8 @@ mod tests {
         assert_eq!(cmd_exp.badge, "COMMAND");
         assert_eq!(cmd_exp.summary.as_str(), "Command with 1 flags");
         assert_eq!(cmd_exp.source_note.as_str(), "fish completions");
+        custom_toks.drop_with(alloc);
+        toks.drop_with(alloc);
     }
 
     #[test]
@@ -1639,5 +1633,7 @@ mod tests {
             .summary
             .as_str()
             .contains("pipeline"));
+        wtoks.drop_with(alloc);
+        toks.drop_with(alloc);
     }
 }

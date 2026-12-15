@@ -744,7 +744,7 @@ mod tests {
 
     fn encode<'a>(
         ids: &[u64], universe: u64, alloc: Alloc<'a>,
-    ) -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + use<'a>>, Broke> {
+    ) -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>)>, Broke> {
         let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
         with alloc = alloc { encode_sorted_ids(ids, universe, &mut out) }
             .map_err(|e| oracle(format!("encode of {} ids refused: {e}", ids.len())))?;

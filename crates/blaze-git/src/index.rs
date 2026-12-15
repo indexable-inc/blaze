@@ -12,7 +12,7 @@
 
 use blaze_git_fetch::Oid;
 use blaze_memchr::memchr;
-use blaze_own::{AVec, Alloc, Vec, planted::Planted};
+use blaze_own::{Alloc, planted::Planted};
 
 use crate::guarded::Scratch;
 use crate::{ErrorKind, GitError, GitFile, GitStatusPlant, Limits};
@@ -144,9 +144,9 @@ pub struct ParsedIndex<'i, 'a> {
     v4_paths: Scratch<'a, u8>,
     is_v4: bool,
     /// Normal (stage 0) entries in sorted byte order.
-    pub entries: AVec<'a, IndexEntry>,
+    pub entries: Scratch<'a, IndexEntry>,
     /// Distinct conflicted paths (stages 1..=3) in sorted byte order.
-    pub conflicts: AVec<'a, ConflictEntry>,
+    pub conflicts: Scratch<'a, ConflictEntry>,
     /// Number of distinct paths that have at least one unmerged (stage 1..=3) entry.
     pub conflicted_count: u32,
     /// Optional recursive `TREE` cache-tree extension.
@@ -304,26 +304,9 @@ impl<'a> OwnedIndex<'a> {
         limits: Limits,
         plant: impl Planted<GitStatusPlant>,
     ) -> Result<OwnedIndex<'a>, GitError> using alloc: Alloc<'a> {
-        let (version, count) = index_header(&raw, limits)?;
-        let mut entries = Scratch::with_capacity(count as usize);
-        let mut conflicts = Scratch::new();
-        let IndexMetadata {
-            v4_paths,
-            cache_tree,
-            ..
-        } = parse_index_body(&raw, limits, version, count, plant, |entry| {
-            with alloc = alloc { entries.push(entry) }
-        }, |conflict| {
-            with alloc = alloc { conflicts.push(conflict) }
-        })?;
-        Ok(OwnedIndex {
-            raw,
-            v4_paths,
-            is_v4: version == 4,
-            entries,
-            conflicts,
-            cache_tree,
-        })
+        let ParsedIndex { v4_paths, is_v4, entries, conflicts, cache_tree, .. } =
+            parse_index_body(&raw, limits, plant)?;
+        Ok(OwnedIndex { raw, v4_paths, is_v4, entries, conflicts, cache_tree })
     }
 
     #[inline]
@@ -381,26 +364,7 @@ pub fn parse_index<'i, 'a>(
     alloc: Alloc<'a>,
     plant: impl Planted<GitStatusPlant>,
 ) -> Result<ParsedIndex<'i, 'a>, GitError> {
-    let (version, count) = index_header(bytes, limits)?;
-    let mut entries = Vec::with_capacity_in(count as usize, alloc);
-    let mut conflicts = Vec::new_in(alloc);
-    let metadata = with alloc = alloc {
-        parse_index_body(bytes, limits, version, count, plant, |entry| {
-            entries.push(entry);
-        }, |conflict| {
-            conflicts.push(conflict);
-        })
-    }?;
-    Ok(ParsedIndex {
-        raw: bytes,
-        v4_paths: metadata.v4_paths,
-        is_v4: version == 4,
-        entries,
-        conflicts,
-        conflicted_count: metadata.conflicted_count,
-        cache_tree: metadata.cache_tree,
-        version,
-    })
+    with alloc = alloc { parse_index_body(bytes, limits, plant) }
 }
 
 fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
@@ -419,21 +383,14 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
     Ok((version, count))
 }
 
-struct IndexMetadata<'a> {
-    v4_paths: Scratch<'a, u8>,
-    conflicted_count: u32,
-    cache_tree: Option<CacheTree<'a>>,
-}
-
-fn parse_index_body<'a>(
-    bytes: &[u8],
+fn parse_index_body<'i, 'a>(
+    bytes: &'i [u8],
     limits: Limits,
-    version: u32,
-    count: u32,
     plant: impl Planted<GitStatusPlant>,
-    mut entry_out: impl FnMut(IndexEntry),
-    mut conflict_out: impl FnMut(ConflictEntry),
-) -> Result<IndexMetadata<'a>, GitError> using alloc: Alloc<'a> {
+) -> Result<ParsedIndex<'i, 'a>, GitError> using alloc: Alloc<'a> {
+    let (version, count) = index_header(bytes, limits)?;
+    let mut entries = Scratch::with_capacity(count as usize);
+    let mut conflicts = Scratch::new();
     let end = bytes.len() - 20;
     let is_v4 = version == 4;
     let mut v4_paths = Scratch::new();
@@ -553,7 +510,7 @@ fn parse_index_body<'a>(
                     if let Some((start, len, mask)) =
                         pending_conflict.replace((path_start, path_len, stage_bit))
                     {
-                        conflict_out(ConflictEntry {
+                        conflicts.push(ConflictEntry {
                             path_start: start as u32,
                             path_len: len as u32,
                             stage_mask: mask,
@@ -564,7 +521,7 @@ fn parse_index_body<'a>(
             continue;
         }
 
-        entry_out(IndexEntry {
+        entries.push(IndexEntry {
             path_start: path_start as u32,
             path_len: path_len as u32,
             ctime_sec,
@@ -585,7 +542,7 @@ fn parse_index_body<'a>(
         });
     }
     if let Some((start, len, mask)) = pending_conflict {
-        conflict_out(ConflictEntry {
+        conflicts.push(ConflictEntry {
             path_start: start as u32,
             path_len: len as u32,
             stage_mask: mask,
@@ -617,7 +574,12 @@ fn parse_index_body<'a>(
         at = data_end;
     }
 
-    Ok(IndexMetadata {
+    Ok(ParsedIndex {
+        raw: bytes,
+        version,
+        is_v4,
+        entries,
+        conflicts,
         v4_paths,
         conflicted_count,
         cache_tree,

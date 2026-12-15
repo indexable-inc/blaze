@@ -61,7 +61,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec, VecDeque};
+use blaze_own::{Alloc, VecDeque};
 
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::plan::{Exit, Failure, NotKept, Ran};
@@ -236,11 +236,11 @@ pub struct Finished<'a> {
     /// is never kept).
     pub keep: Result<(), NotKept>,
     /// The functions the run entered, sorted, each once.
-    pub entered: AVec<'a, FnName>,
+    pub entered: GuardedVec<'a, FnName>,
     /// Its outside reads, sorted, each once.
-    pub reads: AVec<'a, ReadName>,
+    pub reads: GuardedVec<'a, ReadName>,
     /// A hung run's return addresses, innermost first (empty unless it answered `SIGQUIT`).
-    pub stacks: AVec<'a, u64>,
+    pub stacks: GuardedVec<'a, u64>,
     text: GuardedString<'a>,
     tail: GuardedVec<'a, u8>,
     total: u64,
@@ -474,7 +474,7 @@ impl<'a> Pool<'a> {
     }
 
     /// Starts what fits.
-    pub fn pump(&mut self, out: &mut AVec<'_, Effect>) {
+    pub fn pump(&mut self, out: &mut impl Extend<Effect>) {
         while self.running() < self.width as usize {
             let Some(next) = self.queue.pop_front() else { return };
             self.live.push(Live {
@@ -494,7 +494,7 @@ impl<'a> Pool<'a> {
                 leftover: None,
                 decided: false,
             });
-            out.push(Effect::Fork { row: next.row });
+            out.extend([Effect::Fork { row: next.row }]);
         }
     }
 
@@ -524,7 +524,7 @@ impl<'a> Pool<'a> {
         stream: Stream,
         bytes: &[u8],
         now: Nanos,
-        out: &mut AVec<'_, Effect>,
+        out: &mut impl Extend<Effect>,
     ) -> Result<(), PoolError> {
         let at = self.find(child)?;
         let live = &mut self.live[at];
@@ -546,7 +546,7 @@ impl<'a> Pool<'a> {
         // Asked for its stacks and they came whole: kill now rather than at the grace's end.
         if matches!(live.state, State::Dumping { .. }) && holds_stacks(live.report.as_slice()) {
             live.state = State::Killed { at: now };
-            out.push(Effect::Kill { child });
+            out.extend([Effect::Kill { child }]);
         }
         Ok(())
     }
@@ -568,7 +568,7 @@ impl<'a> Pool<'a> {
     }
 
     /// `child` was reaped with `status`.
-    pub fn exited(&mut self, child: ChildId, status: Status, now: Nanos, out: &mut AVec<'_, Effect>) -> Result<(), PoolError> {
+    pub fn exited(&mut self, child: ChildId, status: Status, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PoolError> {
         let at = self.find(child)?;
         let live = &mut self.live[at];
         if live.exited.is_some() {
@@ -583,7 +583,7 @@ impl<'a> Pool<'a> {
         if (live.report_open || live.output_open) && live.leftover.is_none() {
             // Something it started holds a pipe: kill the group; decide by the grace's end.
             live.leftover = Some(now.after(GRACE));
-            out.push(Effect::Kill { child });
+            out.extend([Effect::Kill { child }]);
         }
         self.settle_if_whole(at, now);
         Ok(())
@@ -591,7 +591,7 @@ impl<'a> Pool<'a> {
 
     /// Deadlines: asks a late child for its stacks, kills it after the grace, and decides a
     /// run whose pipes outlived it.
-    pub fn tick(&mut self, now: Nanos, out: &mut AVec<'_, Effect>) {
+    pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Effect>) {
         let mut at = 0;
         while at < self.live.len() {
             let live = &mut self.live[at];
@@ -602,11 +602,11 @@ impl<'a> Pool<'a> {
             match live.state {
                 State::Running if now >= live.deadline && live.exited.is_none() => {
                     live.state = State::Dumping { until: now.after(GRACE) };
-                    out.push(Effect::Stacks { child: live.child });
+                    out.extend([Effect::Stacks { child: live.child }]);
                 }
                 State::Dumping { until } if now >= until => {
                     live.state = State::Killed { at: now };
-                    out.push(Effect::Kill { child: live.child });
+                    out.extend([Effect::Kill { child: live.child }]);
                 }
                 _ => {}
             }
@@ -695,9 +695,9 @@ impl<'a> Pool<'a> {
             micros: now.0.saturating_sub(live.started.0) / 1_000,
             how: How::NoReport { code: 0, torn: report.len() as u64 },
             keep: Ok(()),
-            entered: Vec::new_in(alloc),
-            reads: Vec::new_in(alloc),
-            stacks: Vec::new_in(alloc),
+            entered: GuardedVec::new_in(alloc),
+            reads: GuardedVec::new_in(alloc),
+            stacks: GuardedVec::new_in(alloc),
             text: GuardedString::new_in(alloc),
             tail: GuardedVec::new_in(alloc),
             total: 0,

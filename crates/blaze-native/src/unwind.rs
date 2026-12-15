@@ -23,12 +23,11 @@
 //! `DW_EH_PE_datarel | DW_EH_PE_sdata4`, then the binary search table of (initial location, FDE
 //! address) pairs, both relative to the header's start, sorted by initial location.
 //!
-//! The writers append with `extend_from_slice`; the caller reserves [`unwind_info_len`] or
+//! The writers append to a byte sink. The caller reserves [`unwind_info_len`] or
 //! [`eh_frame_hdr_len`] bytes first (with `try_reserve`, as `layout::lay` does), so an
 //! allocation failure is the caller's typed error, not a panic here.
 
-use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
 /// One function's unwind row, at image-relative addresses (base 0 is the image's header).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,9 +153,7 @@ impl Iterator for Entries<'_> {
 
     fn next(&mut self) -> Option<(u32, Option<Row>)> {
         let row = *self.rows.get(self.next)?;
-        if let Some(end) = self.prev_end
-            && row.start > end
-        {
+        if let Some(end) = self.prev_end.filter(|&end| row.start > end) {
             self.prev_end = None;
             return Some((end as u32, None));
         }
@@ -178,11 +175,13 @@ pub fn unwind_info_len(rows: &[Row]) -> Result<usize, UnwindInfoError> {
 /// Appends Mach-O `__unwind_info` for `rows` (sorted by start, not overlapping) to `out`. A row's
 /// personality and LSDA bits are set here from its `personality` and `lsda`; the rest of its
 /// encoding is kept as given.
-pub fn unwind_info<'a>(rows: &[Row], out: &mut AVec<'a, u8>) -> Result<(), UnwindInfoError> {
-    write_unwind_info(rows, |word| out.extend_from_slice(&word.to_le_bytes()))
+pub fn unwind_info(rows: &[Row], out: &mut impl Extend<u8>) -> Result<(), UnwindInfoError> {
+    write_unwind_info(rows, |word| out.extend(word.to_le_bytes()))
 }
 
-pub(crate) fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(), UnwindInfoError> {
+/// Emits the same index one word at a time, allowing the caller to provide the
+/// allocation capability when appending each little-endian word.
+pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(), UnwindInfoError> {
     let s = shape(rows)?;
     let pages = s.pages();
     let lsda_base = s.lsda_base();

@@ -30,7 +30,7 @@ use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, VecDeque};
+use blaze_own::{Alloc, DropWith, LinearGuard, VecDeque};
 
 use crate::first_call::Symbol;
 use crate::guarded::GuardedVec;
@@ -730,7 +730,7 @@ impl<'a> JitScheduler<'a> {
     }
 
     /// Feeds one event into the scheduler and appends all resulting effects to `out` in order.
-    pub fn step(&mut self, event: JitEvent, out: &mut AVec<'_, JitEffect>) -> Result<(), JitSchedError> {
+    pub fn step(&mut self, event: JitEvent, out: &mut impl Extend<JitEffect>) -> Result<(), JitSchedError> {
         self.step_with_affinity(event, None, out)
     }
 
@@ -744,7 +744,7 @@ impl<'a> JitScheduler<'a> {
         &mut self,
         event: JitEvent,
         affinity: Option<u64>,
-        out: &mut AVec<'_, JitEffect>,
+        out: &mut impl Extend<JitEffect>,
     ) -> Result<(), JitSchedError> {
         self.feed(affinity, event, out)
     }
@@ -802,7 +802,7 @@ impl<'a> JitScheduler<'a> {
 
     /// Driver callback after [`JitEffect::ResumeBlockedDemand`]: `symbol` is now ready in `Lazy`
     /// and settled; emits [`JitEffect::WakeWaiter`] for every accumulated waiter.
-    pub fn settle_resumed_demand(&mut self, run: RunId, symbol: Symbol, out: &mut AVec<'_, JitEffect>) {
+    pub fn settle_resumed_demand(&mut self, run: RunId, symbol: Symbol, out: &mut impl Extend<JitEffect>) {
         self.wake_resumed(run, symbol, out);
     }
 
@@ -850,7 +850,7 @@ impl<'a> JitScheduler<'a> {
         run: RunId,
         symbol: Symbol,
         affinity: Option<u64>,
-        out: &mut AVec<'_, JitEffect>,
+        out: &mut impl Extend<JitEffect>,
     ) {
         self.queue_resumed(run, symbol, affinity, out);
     }
@@ -923,9 +923,7 @@ impl<'a> JitScheduler<'a> {
         // 2. Already queued or running in Tier-0 pool: singleflight attach + Speculative->Demand upgrade!
         if let Some(job) = self.jobs.get_mut(&key) {
             #[cfg(test)]
-            if dup_compile_plant
-                && let Some(dup_worker) = self.compile_idle.pop()
-            {
+            if let Some(dup_worker) = dup_compile_plant.then(|| self.compile_idle.pop()).flatten() {
                 self.compile_busy[dup_worker.0 as usize] = Some(key);
                 self.busy_demand_count += 1;
                 out.extend([JitEffect::DispatchCompile {
@@ -1102,9 +1100,7 @@ impl<'a> JitScheduler<'a> {
                     }
                 }
             }
-            if let Some(idx) = worst_idx
-                && weight > worst_score.0
-            {
+            if let Some(idx) = worst_idx.filter(|_| weight > worst_score.0) {
                 let evicted = self.spec_queue.remove_swap(idx);
                 self.jobs.remove(&evicted);
                 out.extend([JitEffect::EvictSpeculative { run: evicted.run, symbol: evicted.symbol }]);
@@ -1212,8 +1208,8 @@ impl<'a> JitScheduler<'a> {
             let mut best_weight = 0u64;
             let mut best_seq = u64::MAX;
             for (idx, cand) in self.spec_queue.iter().enumerate() {
-                if let Some(job) = self.jobs.get(cand)
-                    && job.status == CompileStatus::Queued
+                let Some(job) = self.jobs.get(cand) else { continue };
+                if job.status == CompileStatus::Queued
                     && (best_idx.is_none()
                         || job.weight > best_weight
                         || (job.weight == best_weight && job.seq < best_seq))
@@ -1299,9 +1295,7 @@ impl<'a> JitScheduler<'a> {
                     }]);
                 }
                 for dep_key in job.dependents.iter().copied() {
-                    if let Some(blk) = self.blocked.get_mut(&dep_key)
-                        && blk.waiting_on == Some(completed_key)
-                    {
+                    if let Some(blk) = self.blocked.get_mut(&dep_key).filter(|blk| blk.waiting_on == Some(completed_key)) {
                         blk.waiting_on = None;
                         out.extend([JitEffect::ResumeBlockedDemand {
                             run: dep_key.run,
@@ -1418,9 +1412,7 @@ impl<'a> JitScheduler<'a> {
             let mut best_priority = 0u64;
             let mut best_seq = u64::MAX;
             for (idx, cand) in self.tier_up_queue.iter().enumerate() {
-                if let Some(entry) = self.tier_up_jobs.get(cand)
-                    && entry.status == TierUpStatus::Queued
-                {
+                if let Some(entry) = self.tier_up_jobs.get(cand).filter(|entry| entry.status == TierUpStatus::Queued) {
                     let runtime = !entry.proactive;
                     let better = match best_idx {
                         None => true,
@@ -1646,9 +1638,7 @@ impl<'a> JitScheduler<'a> {
     }
 
     fn on_osr_finished(&mut self, osr_key: OsrJobKey, ok: bool, out: &mut impl Extend<JitEffect>) {
-        if let Some(entry) = self.osr_jobs.get_mut(&osr_key)
-            && entry.status == OsrJobStatus::InFlight
-        {
+        if let Some(entry) = self.osr_jobs.get_mut(&osr_key).filter(|entry| entry.status == OsrJobStatus::InFlight) {
             self.osr_inflight = self.osr_inflight.saturating_sub(1);
             if ok {
                 entry.status = OsrJobStatus::Ready;
@@ -1803,9 +1793,7 @@ impl<'a> JitScheduler<'a> {
         }
         self.tier_up_queue.truncate(keep_tu);
         for key in keys.as_slice().iter().copied() {
-            if let Some(entry) = self.tier_up_jobs.get_mut(&key)
-                && entry.status == TierUpStatus::Queued
-            {
+            if let Some(entry) = self.tier_up_jobs.get_mut(&key).filter(|entry| entry.status == TierUpStatus::Queued) {
                 entry.status = TierUpStatus::Skipped;
                 self.tier_up_inflight = self.tier_up_inflight.saturating_sub(1);
                 if !entry.proactive {
@@ -2309,9 +2297,7 @@ mod tests {
                             sym: wk.2,
                         }));
                     }
-                    if let DemandFailWhy::Overran { bound } = why
-                        && now.saturating_sub(waiter.asked_at.0) < bound.0
-                    {
+                    if matches!(why, DemandFailWhy::Overran { bound } if now.saturating_sub(waiter.asked_at.0) < bound.0) {
                         return Err(broke(JitBroken::InvalidDeadlineTimeout {
                             asked_at: waiter.asked_at.0,
                             failed_at: now,
@@ -3058,9 +3044,7 @@ mod tests {
                                 }
                             }
                         }
-                        if let Some(expected) = expected_worker
-                            && dispatched_worker != Some(expected)
-                        {
+                        if let Some(expected) = expected_worker.filter(|&worker| dispatched_worker != Some(worker)) {
                             return Err(harness(format!(
                                 "demand affinity {aff} (home {home}): expected worker {expected}, got {dispatched_worker:?}"
                             )));
@@ -3096,9 +3080,7 @@ mod tests {
                                 }
                             }
                         }
-                        if let Some(expected) = expected_worker
-                            && dispatched_worker != Some(expected)
-                        {
+                        if let Some(expected) = expected_worker.filter(|&worker| dispatched_worker != Some(worker)) {
                             return Err(harness(format!(
                                 "spec affinity {aff} (home {home}): expected worker {expected}, got {dispatched_worker:?}"
                             )));
@@ -3197,7 +3179,7 @@ mod tests {
         let cfg = JitConfig::new(14, 3, Nanos(180_000_000_000));
         let mut sched = JitScheduler::new(cfg, alloc).expect("scheduler");
         // Exercise the driver's public effect-buffer boundary, including both error paths.
-        let mut out = AVec::new_in(alloc);
+        let mut out = GuardedVec::new_in(alloc);
         let run = RunId(0);
         let w = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(7)), asked_at: Nanos(1) };
 

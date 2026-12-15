@@ -503,9 +503,7 @@ impl FetchIo for Io<'_> {
     }
 
     fn keep(&mut self, unit: u32) {
-        if let Some((of, body)) = self.last.take()
-            && of == unit
-        {
+        if let Some((_, body)) = self.last.take().filter(|(of, _)| *of == unit) {
             self.kept.insert(unit, body);
         }
     }

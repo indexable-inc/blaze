@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use blaze_own::cap::{BTreeSet, CompactString, CompactVec, String, Vec};
 use blaze_own::fixed::FixedString;
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 use blaze_repl::{CellValue, OutputFormat, StoreUsageQuery, TableValue};
 use blaze_tool_rt::cli_util::{EnvReadError, format_usage_text};
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
@@ -129,9 +129,8 @@ pub mod store {
         pub fn of_env(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Result<Self, CliError> {
             if let Some(explicit) = blaze_home(env)? {
                 let trimmed = explicit.trim_end_matches(['/', '\\']);
-                if let Some((parent, leaf)) = trimmed.rsplit_once(['/', '\\'])
-                    && !leaf.is_empty()
-                {
+                let parts = trimmed.rsplit_once(['/', '\\']).filter(|(_, leaf)| !leaf.is_empty());
+                if let Some((parent, leaf)) = parts {
                     let base = if parent.is_empty() { "/" } else { parent };
                     let dir = fs.home(cx, base, &Path::new(leaf)?)?;
                     return Ok(Self { dir });
@@ -156,8 +155,8 @@ pub mod store {
 /// The MCP tool consumes these strings outside the allocator scope of the capture.
 pub struct SiblingBlazeOutput<'a> {
     pub exit_code: i32,
-    pub stdout: AString<'a>,
-    pub stderr: AString<'a>,
+    pub stdout: Guarded<'a, String>,
+    pub stderr: Guarded<'a, String>,
 }
 
 /// Locates the sibling core `blaze` binary beside `current_exe()` or in `$BLAZE_HOME/bin`.
@@ -169,11 +168,11 @@ pub fn locate_sibling_blaze<'a>(
     let bh = blaze_home(env).ok().flatten();
     let uh = user_home(env).ok().flatten();
 
-    let candidates = candidate_paths(exe_str, bh, uh, "blaze", EXE_SUFFIX, alloc);
-    for cand in candidates.paths.as_slice() {
-        if std::path::Path::new(cand.as_str()).is_file() {
-            return Ok(guard(String::from_str(cand.as_str()), alloc));
-        }
+    let mut candidates = candidate_paths(exe_str, bh, uh, "blaze", EXE_SUFFIX, alloc);
+    let found = candidates.paths.as_slice().iter()
+        .position(|cand| std::path::Path::new(cand.as_str()).is_file());
+    if let Some(index) = found {
+        return Ok(candidates.paths.remove_swap(index));
     }
 
     let mut msg = String::from_str(
@@ -196,10 +195,9 @@ pub fn run_sibling_blaze_capture<'a>(
     argv: &[&str],
     stdin_bytes: Option<&[u8]>,
     alloc: Alloc<'a>,
-) -> Result<SiblingBlazeOutput<'a>, AString<'a>> {
-    let located = with alloc = alloc { locate_sibling_blaze(env) };
-    let exe = located.map_err(|msg| AString::from_str_in(msg.0.as_str(), alloc))?;
-    let mut cmd = Command::new(exe.0.as_str());
+) -> Result<SiblingBlazeOutput<'a>, Guarded<'a, String>> {
+    let exe = with alloc = alloc { locate_sibling_blaze(env) }?;
+    let mut cmd = Command::new(exe.as_str());
     cmd.args(argv);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -209,21 +207,30 @@ pub fn run_sibling_blaze_capture<'a>(
         cmd.stdin(Stdio::null());
     }
     let mut child = cmd.spawn().map_err(|err| {
-        blaze_own::format_in!(alloc, "failed to launch core `blaze` at `{}`: {err}", exe.0.as_str())
+        format_scratch(alloc, format_args!("failed to launch core `blaze` at `{}`: {err}", exe.as_str()))
     })?;
-    if let Some(input) = stdin_bytes
-        && let Some(mut child_stdin) = child.stdin.take()
-        && let Err(err) = child_stdin.write_all(input)
-    {
-        return Err(blaze_own::format_in!(alloc, "failed writing stdin to core `blaze`: {err}"));
+    if let (Some(input), Some(mut child_stdin)) = (stdin_bytes, child.stdin.take()) {
+        child_stdin.write_all(input).map_err(|err| {
+            format_scratch(alloc, format_args!("failed writing stdin to core `blaze`: {err}"))
+        })?;
     }
     let output = child.wait_with_output().map_err(|err| {
-        blaze_own::format_in!(alloc, "failed waiting on core `blaze`: {err}")
+        format_scratch(alloc, format_args!("failed waiting on core `blaze`: {err}"))
     })?;
     let exit_code = output.status.code().unwrap_or(1);
-    let stdout = AString::from_str_in(&std::string::String::from_utf8_lossy(&output.stdout), alloc);
-    let stderr = AString::from_str_in(&std::string::String::from_utf8_lossy(&output.stderr), alloc);
-    Ok(SiblingBlazeOutput { exit_code, stdout, stderr })
+    with alloc = alloc {
+        let capture = |bytes: &[u8]| {
+            let mut text = guard(String::with_capacity(bytes.len()), alloc);
+            for chunk in bytes.utf8_chunks() {
+                text.0.push_str(chunk.valid());
+                if !chunk.invalid().is_empty() {
+                    text.0.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            text
+        };
+        Ok(SiblingBlazeOutput { exit_code, stdout: capture(&output.stdout), stderr: capture(&output.stderr) })
+    }
 }
 
 /// Converts `blaze store --json` output into a typed [`blaze_repl::TableValue`].
@@ -386,28 +393,27 @@ pub mod pkg_selector {
                     continue;
                 }
                 // Single-level glob expansion (e.g. `crates/*`).
-                if let Some((parent, leaf_pat)) = clean.rsplit_once('/')
-                    && !parent.contains(['*', '?', '['])
-                    && let Ok(pat) = Pattern::new_in(leaf_pat, alloc)
-                    && let Ok(parent_path) = Path::new(parent)
-                    && let Ok(Some(entries)) = root.entries(cx, &parent_path)
-                {
-                    for idx in 0..entries.len() {
-                        if dirs.len() == MAX_WORKSPACE_MEMBERS {
-                            break;
-                        }
-                        if !matches!(entries.kind(idx), EntryKind::Dir) {
-                            continue;
-                        }
-                        let name = entries.name(idx);
-                        if !pat.matches(name) {
-                            continue;
-                        }
-                        let full = format_scratch(alloc, format_args!("{parent}/{name}"));
-                        let path = full.0.as_str();
-                        if !exclude_pats.iter().any(|p| p.matches(path)) {
-                            dirs.insert(full);
-                        }
+                let Some((parent, leaf_pat)) = clean.rsplit_once('/') else { continue };
+                if parent.contains(['*', '?', '[']) {
+                    continue;
+                }
+                let Ok(pat) = Pattern::new_in(leaf_pat, alloc) else { continue };
+                let Ok(parent_path) = Path::new(parent) else { continue };
+                let Ok(Some(entries)) = root.entries(cx, &parent_path) else { continue };
+                for idx in 0..entries.len() {
+                    if dirs.len() == MAX_WORKSPACE_MEMBERS {
+                        break;
+                    }
+                    if !matches!(entries.kind(idx), EntryKind::Dir) {
+                        continue;
+                    }
+                    let name = entries.name(idx);
+                    if !pat.matches(name) {
+                        continue;
+                    }
+                    let full = format_scratch(alloc, format_args!("{parent}/{name}"));
+                    if !exclude_pats.iter().any(|p| p.matches(full.as_str())) {
+                        dirs.insert(full);
                     }
                 }
             }

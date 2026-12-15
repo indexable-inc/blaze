@@ -87,7 +87,11 @@ use core::{
     ops::{Deref, DerefMut, Index},
 };
 
-use blaze_own::{FixedString, FrameVec};
+use blaze_own::{
+    FixedString,
+    cap::{String, VecDeque},
+    replace_linear,
+};
 use blaze_text::{DebugForm, Put, PutDisplay as _, Show, Writes as _};
 
 #[doc(hidden)]
@@ -267,15 +271,25 @@ fn arena() -> blaze_own::Arena<'static> {
 /// A vector in the test arena with `Vec`'s surface and no allocator at any call (the module's
 /// "test arena"). Its slice methods (`len`, `iter`, `sort`, `contains`, `first`, ..) come from
 /// `Deref<Target = [T]>`.
-pub struct List<T>(FrameVec<'static, T>);
+///
+/// A deque permits consuming iteration from either end without moving the elements.
+/// Only the back grows, and the front moves only after conversion to [`IntoIter`],
+/// so the live elements always occupy a single slice.
+pub struct List<T>(VecDeque<T>);
+
+impl<T> Drop for List<T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, VecDeque::new()).drop_in_bump();
+    }
+}
 
 impl<T> List<T> {
     pub const fn new() -> List<T> {
-        List(FrameVec::new())
+        List(VecDeque::new())
     }
 
     pub fn with_capacity(capacity: usize) -> List<T> {
-        List(FrameVec::with_capacity_in(&arena(), capacity))
+        with alloc = arena().alloc() { List(VecDeque::with_capacity(capacity)) }
     }
 
     /// The values of `items`, in order.
@@ -292,29 +306,36 @@ impl<T> List<T> {
     where
         T: Clone,
     {
-        List(FrameVec::from_elem_in(&arena(), value, n))
+        let mut list = List::<T>::with_capacity(n);
+        list.extend(core::iter::repeat_n(value, n));
+        list
     }
 
     pub fn push(&mut self, value: T) {
-        self.0.push(&arena(), value);
+        with alloc = arena().alloc() { self.0.push_back(value) }
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        self.0.pop()
+        self.0.pop_back()
     }
 
     /// `value` at `at`, the later ones moved up (linear).
     pub fn insert(&mut self, at: usize, value: T) {
-        self.0.insert_shift(&arena(), at, value);
+        assert!(at <= self.len(), "list insertion index out of bounds");
+        self.push(value);
+        self[at..].rotate_right(1);
     }
 
     /// The value at `at`, the later ones moved down (linear).
     pub fn remove(&mut self, at: usize) -> T {
-        self.0.remove_shift(at)
+        self[at..].rotate_left(1);
+        self.pop().expect("rotated a nonempty suffix")
     }
 
     pub fn swap_remove(&mut self, at: usize) -> T {
-        self.0.remove_swap(at)
+        let last = self.len().checked_sub(1).expect("swap_remove on empty list");
+        self.swap(at, last);
+        self.pop().expect("swapped a live item")
     }
 
     pub fn truncate(&mut self, len: usize) {
@@ -326,12 +347,23 @@ impl<T> List<T> {
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        self.0.reserve(&arena(), additional);
+        with alloc = arena().alloc() { self.0.reserve(additional) }
     }
 
     /// Keeps the values `keep` says yes to, in order.
-    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
-        self.0.retain(keep);
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.compact(|_, item| keep(item));
+    }
+
+    fn compact(&mut self, mut keep: impl FnMut(&[T], &T) -> bool) {
+        let mut kept = 0;
+        for read in 0..self.len() {
+            if keep(&self[..kept], &self[read]) {
+                self.swap(kept, read);
+                kept += 1;
+            }
+        }
+        self.truncate(kept);
     }
 
     /// Drops each value equal to the one before it.
@@ -339,22 +371,22 @@ impl<T> List<T> {
     where
         T: PartialEq,
     {
-        self.0.dedup();
+        self.compact(|kept, item| kept.last() != Some(item));
     }
 
     pub fn extend_from_slice(&mut self, items: &[T])
     where
         T: Clone,
     {
-        self.0.extend_from_slice(&arena(), items);
+        self.extend(items.iter().cloned());
     }
 
     pub fn as_slice(&self) -> &[T] {
-        self.0.as_slice()
+        self.0.as_slices().0
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.0.as_mut_slice()
+        self.0.as_mut_slices().0
     }
 }
 
@@ -372,13 +404,13 @@ impl<T> Default for List<T> {
 impl<T> Deref for List<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        self.0.as_slice()
+        self.as_slice()
     }
 }
 
 impl<T> DerefMut for List<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        self.0.as_mut_slice()
+        self.as_mut_slice()
     }
 }
 
@@ -400,28 +432,60 @@ impl<T> FromIterator<T> for List<T> {
 
 impl<T> Extend<T> for List<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
-        for item in items {
-            self.push(item);
-        }
+        with alloc = arena().alloc() { self.0.extend(items) }
     }
 }
 
 impl<'a, T: Copy + 'a> Extend<&'a T> for List<T> {
     fn extend<I: IntoIterator<Item = &'a T>>(&mut self, items: I) {
-        for item in items {
-            self.push(*item);
-        }
+        self.extend(items.into_iter().copied());
     }
 }
 
-/// A [`List`], [`Map`] or [`Set`] taken by value, front first: the arena vector's own.
-pub type IntoIter<T> = blaze_own::FrameIntoIter<'static, T>;
+/// A [`List`], [`Map`] or [`Set`] taken by value, front first.
+pub struct IntoIter<T>(List<T>);
+
+impl<T> IntoIter<T> {
+    /// Elements not yet taken.
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let List(items) = &mut self.0;
+        items.pop_front()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.0.len();
+        (left, Some(left))
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {}
+impl<T> core::iter::FusedIterator for IntoIter<T> {}
+
+impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+    }
+}
 
 impl<T> IntoIterator for List<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;
     fn into_iter(self) -> IntoIter<T> {
-        self.0.into_iter()
+        IntoIter(self)
     }
 }
 
@@ -429,7 +493,7 @@ impl<'a, T> IntoIterator for &'a List<T> {
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
     fn into_iter(self) -> core::slice::Iter<'a, T> {
-        self.0.as_slice().iter()
+        self.as_slice().iter()
     }
 }
 
@@ -437,7 +501,7 @@ impl<'a, T> IntoIterator for &'a mut List<T> {
     type Item = &'a mut T;
     type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> core::slice::IterMut<'a, T> {
-        self.0.as_mut_slice().iter_mut()
+        self.as_mut_slice().iter_mut()
     }
 }
 
@@ -523,11 +587,13 @@ macro_rules! __bstd_test_list {
 /// Text in the test arena: `String`'s surface for a test, no allocator at any call. Derefs to
 /// `str`; compares with `str`, `&str` and another `Text` both ways; is a [`Put`], so blaze-text's
 /// writers chain on it (`t.str("x = ").int(x)`).
-///
-/// Kept as bytes in a `FrameVec<u8>`; [`Text::as_str`] checks them as UTF-8 at each call (only
-/// whole `str`s are ever written in, so it never fails), the price of no `unsafe` here until
-/// blaze-own's `FrameString` (UNMANAGED-RULES, NEW) takes this field's place.
-pub struct Text(FrameVec<'static, u8>);
+pub struct Text(String);
+
+impl Drop for Text {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, String::new()).drop_in_bump();
+    }
+}
 
 impl Clone for Text {
     fn clone(&self) -> Text {
@@ -537,27 +603,23 @@ impl Clone for Text {
 
 impl Text {
     pub const fn new() -> Text {
-        Text(FrameVec::new())
+        Text(String::new())
     }
 
     pub fn with_capacity(bytes: usize) -> Text {
-        Text(FrameVec::with_capacity_in(&arena(), bytes))
+        with alloc = arena().alloc() { Text(String::with_capacity(bytes)) }
     }
 
     pub fn push_str(&mut self, text: &str) {
-        self.0.extend_from_slice(&arena(), text.as_bytes());
+        with alloc = arena().alloc() { self.0.push_str(text) }
     }
 
     pub fn push(&mut self, char: char) {
-        let mut utf8 = [0; 4];
-        self.push_str(char.encode_utf8(&mut utf8));
+        with alloc = arena().alloc() { self.0.push(char) }
     }
 
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(self.0.as_slice()) {
-            Ok(text) => text,
-            Err(_) => unreachable!("a Text is written whole characters at a time"),
-        }
+        self.0.as_str()
     }
 
     pub fn clear(&mut self) {
@@ -567,9 +629,7 @@ impl Text {
 
 /// `text` in a [`Text`] (`String::from(text)`, `text.to_owned()`).
 pub fn owned(text: &str) -> Text {
-    let mut owned = Text::with_capacity(text.len());
-    owned.push_str(text);
-    owned
+    with alloc = arena().alloc() { Text(String::from_str(text)) }
 }
 
 /// `text` with every match of `from` replaced by `to`, in a [`Text`] (`text.replace(from, to)`
@@ -765,7 +825,7 @@ impl<'a> Extend<&'a str> for Text {
 /// test (`K: Ord`), iterated in key order (deterministic: a `HashMap`'s order was arbitrary,
 /// a `BTreeMap`'s is this one). Insert and remove are linear (a test's maps are small);
 /// a lookup is a binary search.
-pub struct Map<K, V>(FrameVec<'static, (K, V)>);
+pub struct Map<K, V>(List<(K, V)>);
 
 /// A [`Map`]'s pairs, by reference, in key order.
 pub struct Pairs<'a, K, V>(core::slice::Iter<'a, (K, V)>);
@@ -785,7 +845,7 @@ pub struct Entry<'m, K, V> {
 
 impl<K: Ord, V> Map<K, V> {
     pub const fn new() -> Map<K, V> {
-        Map(FrameVec::new())
+        Map(List::new())
     }
 
     fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
@@ -800,7 +860,7 @@ impl<K: Ord, V> Map<K, V> {
         match self.find(&key) {
             Ok(at) => Some(core::mem::replace(&mut self.0.as_mut_slice()[at].1, value)),
             Err(at) => {
-                self.0.insert_shift(&arena(), at, (key, value));
+                self.0.insert(at, (key, value));
                 None
             }
         }
@@ -832,7 +892,7 @@ impl<K: Ord, V> Map<K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(self.0.remove_shift(at).1)
+        Some(self.0.remove(at).1)
     }
 
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
@@ -878,7 +938,7 @@ impl<'m, K: Ord, V> Entry<'m, K, V> {
         let at = match self.map.find(&self.key) {
             Ok(at) => at,
             Err(at) => {
-                self.map.0.insert_shift(&arena(), at, (self.key, make()));
+                self.map.0.insert(at, (self.key, make()));
                 at
             }
         };
@@ -901,9 +961,7 @@ impl<K: Ord, V> Default for Map<K, V> {
 
 impl<K: Ord + Clone, V: Clone> Clone for Map<K, V> {
     fn clone(&self) -> Map<K, V> {
-        let mut pairs = FrameVec::with_capacity_in(&arena(), self.0.len());
-        pairs.extend_from_slice(&arena(), self.0.as_slice());
-        Map(pairs)
+        Map(self.0.clone())
     }
 }
 
@@ -983,11 +1041,11 @@ macro_rules! __bstd_test_map {
 
 /// A set in the test arena, kept sorted: `HashSet`'s and `BTreeSet`'s surface for a test
 /// (`T: Ord`), iterated in order; derefs to its sorted slice.
-pub struct Set<T>(FrameVec<'static, T>);
+pub struct Set<T>(List<T>);
 
 impl<T: Ord> Set<T> {
     pub const fn new() -> Set<T> {
-        Set(FrameVec::new())
+        Set(List::new())
     }
 
     fn find<Q: Ord + ?Sized>(&self, value: &Q) -> Result<usize, usize>
@@ -1002,7 +1060,7 @@ impl<T: Ord> Set<T> {
         match self.find(&value) {
             Ok(_) => false,
             Err(at) => {
-                self.0.insert_shift(&arena(), at, value);
+                self.0.insert(at, value);
                 true
             }
         }
@@ -1022,7 +1080,7 @@ impl<T: Ord> Set<T> {
     {
         match self.find(value) {
             Ok(at) => {
-                drop(self.0.remove_shift(at));
+                drop(self.0.remove(at));
                 true
             }
             Err(_) => false,
@@ -1049,9 +1107,7 @@ impl<T: Ord> Default for Set<T> {
 
 impl<T: Ord + Clone> Clone for Set<T> {
     fn clone(&self) -> Set<T> {
-        let mut items = FrameVec::with_capacity_in(&arena(), self.0.len());
-        items.extend_from_slice(&arena(), self.0.as_slice());
-        Set(items)
+        Set(self.0.clone())
     }
 }
 
@@ -1239,6 +1295,30 @@ mod tests {
         let texts = list![owned("a"), owned("b")];
         let taken: List<Text> = texts.into_iter().collect();
         assert_eq!(taken, [owned("a"), owned("b")]);
+    }
+
+    #[test]
+    fn consuming_both_ends_leaves_a_single_slice_and_drops_the_rest() {
+        struct Item<'a>(usize, &'a core::cell::Cell<usize>);
+        impl Drop for Item<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+
+        let drops = core::cell::Cell::new(0);
+        let mut items = List::new();
+        for i in 0..17 {
+            items.push(Item(i, &drops));
+        }
+        let mut iter = items.into_iter();
+        assert_eq!(iter.next().unwrap().0, 0);
+        assert_eq!(iter.next_back().unwrap().0, 16);
+        assert_eq!(drops.get(), 2);
+        assert_eq!(iter.len(), 15);
+        assert!(iter.as_slice().iter().map(|item| item.0).eq(1..16));
+        drop(iter);
+        assert_eq!(drops.get(), 17);
     }
 
     /// The map keeps key order whatever the insertion order (the control: the same pairs given

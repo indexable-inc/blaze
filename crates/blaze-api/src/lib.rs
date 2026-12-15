@@ -36,7 +36,7 @@ use blaze_json::{
     FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, from_slice_in,
     to_string_of_in,
 };
-use blaze_own::{AString, Alloc, String, Vec};
+use blaze_own::{Alloc, String, Vec, cap};
 use blaze_tab::{FromTabError, Limits as TabLimits, read_typed, write_typed};
 
 mod build_spec;
@@ -1411,27 +1411,23 @@ pub fn decode_request_tab<'a>(
     read_typed::<Request<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc).map_err(Into::into)
 }
 
-/// Encode `request` as deterministic LLM-first `blaze-tab` text in `alloc`.
-pub fn encode_request_tab<'a, A: Allocator>(
-    request: &Request<A>,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    match write_typed(request, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("Request nesting depth is statically bounded below Limits::MOST_DEPTH"),
+// The TAB writer owns its allocator-bound scratch string. Copy only the finished text.
+fn encode_tab<'a, T: ToValue<Alloc<'a>>>(value: &T) -> cap::String using alloc: Alloc<'a> {
+    match write_typed(value, alloc) {
+        Ok(text) => cap::String::from_str(text.as_str()),
+        Err(_) => unreachable!("API message nesting depth is statically bounded below Limits::MOST_DEPTH"),
     }
+}
+
+/// Encode `request` as deterministic LLM-first `blaze-tab` text in `alloc`.
+pub fn encode_request_tab<A: Allocator>(request: &Request<A>) -> cap::String using alloc: Alloc<'_> {
+    encode_tab(request)
 }
 
 /// Encode `response` as deterministic LLM-first `blaze-tab` text in `alloc` (automatically
 /// compressing `diagnostics` into a sparse union-schema table).
-pub fn encode_response_tab<'a, A: Allocator>(
-    response: &Response<A>,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    match write_typed(response, alloc) {
-        Ok(text) => text,
-        Err(_) => unreachable!("Response nesting depth is statically bounded below Limits::MOST_DEPTH"),
-    }
+pub fn encode_response_tab<A: Allocator>(response: &Response<A>) -> cap::String using alloc: Alloc<'_> {
+    encode_tab(response)
 }
 
 // ---------------------------------------------------------------------------

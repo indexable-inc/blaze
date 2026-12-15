@@ -7,9 +7,15 @@ use std::vec::Vec as StdVec;
 
 use blaze_fetch::Mode;
 use blaze_fetch::pack::{Builder, Kind, Limits};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn};
 use blaze_toolchain::{ToolchainId, ToolchainView};
+
+pub(crate) fn manifest_bytes(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>) -> StdVec<u8> {
+    let bytes = record::write(crates, targets, alloc).expect("a toolchain record");
+    let bytes = LinearGuard::new(bytes, move |bytes| bytes.drop_with(alloc));
+    bytes.as_slice().to_vec()
+}
 
 /// A tree pack of `files` (path, text), built in `alloc` (a test's, from
 /// `blaze_own::testing::heap()`).
@@ -280,7 +286,7 @@ fn shelf_of(
         Shape::BstdNamesStd => &names_std,
     };
     let cut: StdVec<TargetIn<'_>> = targets.iter().map(|(triple, cfg)| TargetIn { triple, units, cfg }).collect();
-    let manifest = record::write(crates, &cut, alloc).expect("a record").to_vec();
+    let manifest = manifest_bytes(crates, &cut, alloc);
     let id = ToolchainView::id_of_bytes(&manifest);
     let mut files = StdVec::new();
     files.push((blaze_toolchain::Hex::of(&id.0).as_str().to_string(), manifest));

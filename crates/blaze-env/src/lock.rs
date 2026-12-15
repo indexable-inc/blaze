@@ -3,9 +3,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Arena, FrameString, FrameVec};
+use blaze_own::{Arena, LinearGuard, cap::String};
 use blaze_text::{Put, Writes};
 
+use crate::{ArenaGuard, Encoded};
 use crate::dsl::{EnvVar, RepoEnv};
 use crate::types::{
     ArtifactBlake3, ArtifactSha256, CapManifestDigest, EnvError, HostPlatform, LayerKind,
@@ -66,14 +67,32 @@ impl<'a> LockedPkg<'a> {
     }
 }
 
+impl<'a> ArenaGuard<'a, LockedPkg<'a>> {
+    /// Reserve the known package count before the host verifies individual artifacts.
+    pub fn try_reserve_exact(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), EnvError> {
+        with alloc = arena.alloc() {
+            self.rows
+                .as_mut()
+                .expect("live arena result")
+                .try_reserve_exact(additional)
+                .map_err(|_| EnvError::AllocFailed)
+        }
+    }
+
+    /// Add a package from the host's artifact verification loop.
+    pub fn try_push(&mut self, arena: &Arena<'a>, pkg: LockedPkg<'a>) -> Result<(), EnvError> {
+        with alloc = arena.alloc() { self.append(pkg) }
+    }
+}
+
 /// Canonical `BLZENV01` lockfile structure (zero stored allocators).
 #[derive(PartialEq, Eq, Debug)]
 pub struct EnvLock<'a> {
     pub layer: LayerKind,
     pub manifest_digest: ManifestDigest,
     pub blaze_pin: LockedPkg<'a>,
-    pub packages: FrameVec<'a, LockedPkg<'a>>,
-    pub vars: FrameVec<'a, EnvVar<'a>>,
+    pub packages: ArenaGuard<'a, LockedPkg<'a>>,
+    pub vars: ArenaGuard<'a, EnvVar<'a>>,
 }
 
 impl<'a> EnvLock<'a> {
@@ -212,7 +231,7 @@ fn unescape_field<'a>(raw: &'a str, line: u32, arena: Arena<'a>) -> Result<&'a s
     if !raw.contains('\\') {
         return Ok(raw);
     }
-    let mut out = FrameString::new();
+    let mut out = LinearGuard::new(String::new(), String::drop_in_bump);
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -232,27 +251,24 @@ fn unescape_field<'a>(raw: &'a str, line: u32, arena: Arena<'a>) -> Result<&'a s
                     });
                 }
             };
-            out.try_push(&arena, ch).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
             i += 1;
         } else {
             let tail = raw.get(i..).unwrap_or("");
             let Some(ch) = tail.chars().next() else { break };
-            out.try_push(&arena, ch).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
             i += ch.len_utf8();
         }
     }
-    Ok(out.into_str())
+    arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
 }
 
 /// Encodes a [`VerifiedEnvLock`] into canonical `BLZENV01` UTF-8 text with its trailing integrity seal.
-pub fn encode_lock<'a>(verified: &VerifiedEnvLock<'_>, arena: Arena<'a>) -> Result<FrameString<'a>, EnvError> {
-    let mut out = FrameString::new();
-    {
-        let mut s = out.sink(&arena);
-        write_lock_body(&verified.lock, &mut s);
-        s.str("lock_digest=").show(&verified.digest).byte(b'\n');
-    }
-    Ok(out)
+pub fn encode_lock<'a>(verified: &VerifiedEnvLock<'_>, arena: Arena<'a>) -> Result<Encoded<'a>, EnvError> {
+    Ok(Encoded(blaze_text::text_in_arena(&arena, |s| {
+        write_lock_body(&verified.lock, &mut *s);
+        s.str("lock_digest=").show(&verified.digest).byte(b'\n')
+    })))
 }
 
 /// Parses and verifies a `BLZENV01` lockfile once (Rule 74), refusing tampered digests,
@@ -298,8 +314,8 @@ pub fn verify_and_decode_lock<'a>(
     let mut layer: Option<LayerKind> = None;
     let mut manifest_digest: Option<ManifestDigest> = None;
     let mut blaze_pin: Option<LockedPkg<'a>> = None;
-    let mut packages = FrameVec::new();
-    let mut vars = FrameVec::new();
+    let mut packages = ArenaGuard::new();
+    let mut vars = ArenaGuard::new();
 
     for (idx, raw_line) in lines {
         let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
@@ -340,7 +356,7 @@ pub fn verify_and_decode_lock<'a>(
             }
             let pkg = parse_pkg_row(row, line_no)?;
             pkg.validate()?;
-            packages.try_push(&arena, pkg).map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { packages.append(pkg) }?;
         } else if let Some(rest) = raw_line.strip_prefix("var=") {
             if vars.len() >= MAX_LOCK_VARS {
                 return Err(EnvError::BoundsExceeded {
@@ -355,8 +371,7 @@ pub fn verify_and_decode_lock<'a>(
                 });
             };
             let v = unescape_field(raw_v, line_no, arena)?;
-            vars.try_push(&arena, EnvVar { key: k, value: v })
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() { vars.append(EnvVar { key: k, value: v }) }?;
         } else {
             return Err(EnvError::MalformedWireLine {
                 line: line_no,

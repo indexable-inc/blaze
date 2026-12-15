@@ -140,14 +140,14 @@ fn fake(descriptor: Descriptor, rows: &'static [PointerRow]) -> FakeNatives {
 fn send_down(mode: &mut RunMode<'static>, id: u64, down: Down<'_>, acts: &mut Vec<Act>) {
     let mut frame = test_vec();
     down.encode(id, &mut (&mut *frame, alloc())).expect("Down encodes");
-    mode.on_into(Event::Frame(&frame), &mut (acts, alloc())).expect("Down is read");
+    mode.on(Event::Frame(&frame), &mut (acts, alloc())).expect("Down is read");
 }
 
 /// A run mode with the entry numbered (slot 0) and the parent's `Native { LIBRARY, pairs }`
 /// read: the acts it gave.
 fn declared(mode: &mut RunMode<'static>, pairs: &[Declared]) -> TestVec<Act> {
     let mut acts = test_vec();
-    mode.start_into(ENTRY, &mut (&mut *acts, alloc())).expect("the entry is numbered");
+    mode.start(ENTRY, &mut (&mut *acts, alloc())).expect("the entry is numbered");
     send_down(mode, 1, Down::Native { library: LIBRARY, words: List::of(pairs) }, &mut acts);
     acts
 }
@@ -182,7 +182,7 @@ fn fills_words_with_thunks() {
     let mut again = test_vec();
     Down::Native { library: LIBRARY, words: List::of(&pairs) }.encode(2, &mut (&mut *again, alloc())).expect("Native encodes");
     let mut acts = test_vec();
-    let twice = mode.on_into(Event::Frame(&again), &mut (&mut *acts, alloc()));
+    let twice = mode.on(Event::Frame(&again), &mut (&mut *acts, alloc()));
     assert_eq!(twice, Err(RunModeError::Native(NativeError::Twice { record: LIBRARY })));
     println!(
         "native_lib: {} words and {} pointer cell hold their slots' thunks; {} init kept for the first thread; a second Native refused (Twice)",
@@ -293,7 +293,7 @@ fn ns_get_args_exist() {
 fn lazy_native_preserves_already_declared_slots_without_restubbing() {
     let mut mode = RunMode::new(alloc());
     let mut acts = test_vec();
-    mode.start_into(ENTRY, &mut (&mut *acts, alloc())).expect("entry numbered");
+    mode.start(ENTRY, &mut (&mut *acts, alloc())).expect("entry numbered");
 
     // Declare A ahead of `Down::Native` (simulating a pure Rust call to an exported fn).
     let pre = [Declared { symbol: A, slot: Slot(5) }];

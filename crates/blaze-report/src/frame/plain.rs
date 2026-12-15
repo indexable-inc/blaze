@@ -18,10 +18,11 @@
 //! A note is `{"note": ..}`; the closing object's fields are `errors`, `warnings`, `fixes`,
 //! `command`, `not_checked`.
 
-use blaze_own::AString;
+use blaze_own::{Alloc, cap::String};
 use blaze_text::{Put, Writes};
 
 use super::{Caps, Counts, Coverage, Edit, Output, edition_fix_box, fix_box_into, line_col};
+use super::text::Sink;
 use crate::Severity;
 
 /// Which view a command prints its findings in (`--view person|agent|json`).
@@ -119,8 +120,8 @@ fn at(out: &mut impl Put, (line, col): (u32, u32)) {
 /// fix, `fix: replace `x` with `y` (l:c-l:c): <reason>` under the code (`delete` and `insert`
 /// where one side is empty; a replaced text that ends a line is shown without its newline).
 /// An edition gate also lists its migration options as plain `fix` lines.
-pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> {
-    agent_into(out, plain)
+pub fn agent(out: &mut String, plain: &Plain<'_>) -> Result<(), PlainError> using alloc: Alloc<'_> {
+    agent_into(&mut Sink(out, alloc), plain)
 }
 
 /// [`agent`] for a caller-supplied text sink.
@@ -206,8 +207,8 @@ pub(crate) fn json_str(out: &mut impl Put, s: &str) {
 }
 
 /// One finding as one JSON object and a newline, fields in the module's stated order.
-pub fn json(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError> {
-    json_into(out, plain)
+pub fn json(out: &mut String, plain: &Plain<'_>) -> Result<(), PlainError> using alloc: Alloc<'_> {
+    json_into(&mut Sink(out, alloc), plain)
 }
 
 /// [`json`] for a caller-supplied text sink.
@@ -283,8 +284,8 @@ pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), Pla
 
 /// A note about the command in the JSON view: `{"note": ..}`. (The agent view's note is the
 /// line form's `note: words`, [`super::note`] off a terminal.)
-pub fn json_note(out: &mut AString<'_>, words: &str) {
-    json_note_into(out, words)
+pub fn json_note(out: &mut String, words: &str) using alloc: Alloc<'_> {
+    json_note_into(&mut Sink(out, alloc), words)
 }
 
 /// [`json_note`] for a caller-supplied text sink.
@@ -295,8 +296,8 @@ pub(crate) fn json_note_into(out: &mut impl Put, words: &str) {
 }
 
 /// `--fix` refused, in the JSON view: `{"refused": ..}`.
-pub fn json_refused(out: &mut AString<'_>, words: &str) {
-    json_refused_into(out, words)
+pub fn json_refused(out: &mut String, words: &str) using alloc: Alloc<'_> {
+    json_refused_into(&mut Sink(out, alloc), words)
 }
 
 /// [`json_refused`] for a caller-supplied text sink.
@@ -330,8 +331,8 @@ fn fix_command<'a>(fixes: &[&'a str]) -> Option<&'a str> {
 /// The agent view's end: the stages NOT checked, one line, when any (an agent must never read a
 /// pass that is not one), then `1 error, 1 fix: blaze check --fix e7k2q`, or `0 errors: blaze
 /// check`: the counts, and the command to run next.
-pub fn agent_closing(out: &mut AString<'_>, closing: &PlainClosing<'_>) {
-    agent_closing_into(out, closing)
+pub fn agent_closing(out: &mut String, closing: &PlainClosing<'_>) using alloc: Alloc<'_> {
+    agent_closing_into(&mut Sink(out, alloc), closing)
 }
 
 /// [`agent_closing`] for a caller-supplied text sink.
@@ -368,8 +369,8 @@ pub(crate) fn agent_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>)
 
 /// The JSON view's end: one object, `{"errors":1,"warnings":0,"fixes":1,"command":"blaze check
 /// --fix e7k2q","not_checked":["types","borrows"]}`.
-pub fn json_closing(out: &mut AString<'_>, closing: &PlainClosing<'_>) {
-    json_closing_into(out, closing)
+pub fn json_closing(out: &mut String, closing: &PlainClosing<'_>) using alloc: Alloc<'_> {
+    json_closing_into(&mut Sink(out, alloc), closing)
 }
 
 /// [`json_closing`] for a caller-supplied text sink.

@@ -2,7 +2,7 @@
 //! used across the AArch64 (`misel`), x86-64 (`x86_64`), and module (`mod`/`module`) backends.
 
 use blaze_code::record::{
-    MOST_PART_ALIGN, OWN_RELRO, PositionField, PositionPart, PositionRow, Space, Symbol, Target,
+    MOST_PART_ALIGN, OWN_RELRO, PositionField, PositionPart, PositionRow, Space, Target,
     Word,
 };
 use blaze_lir::func::{DataId, RefId, RefKind};
@@ -253,43 +253,12 @@ pub(super) fn resolve_outside_emitted<'a>(
     const TIER: TierName = TierName::Optimizer;
     let u32_of = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     match names.name(of) {
-        Some(Named::Symbol(symbol)) => {
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space, symbol });
-            Ok(idx)
+        Some(Named::Symbol(symbol)) => Ok(out.target(Target { space, symbol })),
+        Some(Named::C(_) | Named::WeakC(_)) if !allow_c_name => {
+            Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "C name for non-func/static" })
         }
-        Some(Named::C(name)) => {
-            if !allow_c_name {
-                return Err(TierError::Refused {
-                    tier: TIER,
-                    inst: Some(u32_of(inst)),
-                    what: "C name for non-func/static",
-                });
-            }
-            let sym = Symbol::of_name(name);
-            let start = u32_of(out.text.len());
-            out.text.extend_from_slice(name.as_bytes());
-            out.names.push((sym, start, u32_of(name.len())));
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space: Space::Outside, symbol: sym });
-            Ok(idx)
-        }
-        Some(Named::WeakC(name)) => {
-            if !allow_c_name {
-                return Err(TierError::Refused {
-                    tier: TIER,
-                    inst: Some(u32_of(inst)),
-                    what: "C name for non-func/static",
-                });
-            }
-            let sym = Symbol::of_name(name);
-            let start = u32_of(out.text.len());
-            out.text.extend_from_slice(name.as_bytes());
-            out.names.push((sym, start, u32_of(name.len())));
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space: Space::WeakOutside, symbol: sym });
-            Ok(idx)
-        }
+        Some(Named::C(name)) => Ok(out.outside(name)),
+        Some(Named::WeakC(name)) => Ok(out.weak_outside(name)),
         None => Err(TierError::NoName { tier: TIER, of }),
     }
 }
@@ -308,11 +277,11 @@ impl DataOutput<'_, '_> {
         tables: &blaze_lir::LirTablesView<'_>,
         row: DataId,
         start: u32,
-    ) -> Result<(), DataError> {
+    ) -> Result<(), DataError> using alloc: Alloc<'_> {
         let (bytes, positions, direct) = match self {
             Self::Emitted(o) => (&mut o.relro, &mut o.position_slots, false),
-            Self::Selected(o, _) => (&mut o.relro, &mut o.position_slots, false),
-            Self::Direct(o, _) => (&mut o.relro, &mut o.position_slots, true),
+            Self::Selected(o, _) => (&mut *o.relro, &mut *o.position_slots, false),
+            Self::Direct(o, _) => (&mut *o.relro, &mut *o.position_slots, true),
         };
         for p in tables.data_positions_of(row) {
             let field = match blaze_lir::PositionField::from_word(p.field) {
@@ -342,7 +311,7 @@ impl DataOutput<'_, '_> {
         Ok(())
     }
 
-    fn push_word(&mut self, word: Word) {
+    fn push_word(&mut self, word: Word) using alloc: Alloc<'_> {
         match self {
             Self::Emitted(out) => out.words.push(word),
             Self::Selected(out, _) | Self::Direct(out, _) => out.words.push(word),
@@ -422,7 +391,7 @@ pub(super) fn place_data_rows<'a>(
         };
         let (bytes, align_pow) = match &mut out {
             Emitted(o) => (&mut o.relro, &mut o.relro_align),
-            Selected(o, _) | Direct(o, _) => (&mut o.relro, &mut o.relro_align),
+            Selected(o, _) | Direct(o, _) => (&mut *o.relro, &mut o.relro_align),
         };
         let align = 1u32 << u32::from(pow);
         let align = if direct { align } else { align.max(8) };
@@ -440,20 +409,22 @@ pub(super) fn place_data_rows<'a>(
             }
             start = start.checked_add(padding).ok_or_else(|| data_too_large(size_error))?;
         }
-        for _ in cur..start {
-            bytes.push(0);
-        }
-        *align_pow = (*align_pow).max(pow);
-        let payload = tables.data_bytes_of(row);
-        if !direct && payload.is_empty() {
-            bytes.extend_from_slice(&[0; 8]);
-        } else {
-            bytes.extend_from_slice(payload);
+        with alloc = alloc {
+            for _ in cur..start {
+                bytes.push(0);
+            }
+            *align_pow = (*align_pow).max(pow);
+            let payload = tables.data_bytes_of(row);
+            if !direct && payload.is_empty() {
+                bytes.extend_from_slice(&[0; 8]);
+            } else {
+                bytes.extend_from_slice(payload);
+            }
         }
         *slot = Some(start);
 
         if !direct {
-            out.place_positions(tables, row, start)?;
+            with alloc = alloc { out.place_positions(tables, row, start)?; }
         }
         for r in relocs {
             let at = start.checked_add(r.offset).ok_or_else(|| data_too_large("relro word offset"))?;
@@ -464,7 +435,7 @@ pub(super) fn place_data_rows<'a>(
                 let begin = usize::try_from(at).map_err(|_| data_too_large("relro word offset"))?;
                 let bytes = match &mut out {
                     Emitted(o) => &mut o.relro,
-                    Selected(o, _) | Direct(o, _) => &mut o.relro,
+                    Selected(o, _) | Direct(o, _) => &mut *o.relro,
                 };
                 let slot = bytes.get_mut(begin..begin.saturating_add(8))
                     .ok_or(Unsupported("invalid data reloc offset"))?;
@@ -496,10 +467,10 @@ pub(super) fn place_data_rows<'a>(
                     targets.intern_outside(of, space, allow_c, names, inst)
                 }
             }.map_err(Tier)?;
-            out.push_word(Word { at, target, addend: r.addend });
+            with alloc = alloc { out.push_word(Word { at, target, addend: r.addend }); }
         }
         if direct {
-            out.place_positions(tables, row, start)?;
+            with alloc = alloc { out.place_positions(tables, row, start)?; }
         }
     }
     for &(at, row, addend) in pending.iter() {
@@ -507,7 +478,7 @@ pub(super) fn place_data_rows<'a>(
             .ok_or(Unsupported("missing data relro offset"))?;
         // Match the record placer's wrapping address arithmetic in every tier.
         let addend = i64::from(off).wrapping_add(addend);
-        out.push_word(Word { at, target: OWN_RELRO, addend });
+        with alloc = alloc { out.push_word(Word { at, target: OWN_RELRO, addend }); }
     }
     offsets.get(root.index()).copied().flatten().ok_or(Unsupported(
         if direct { "data placement failed" } else { "missing root data relro offset" },

@@ -75,6 +75,17 @@ pub use update::{
 use blaze_own::{Alloc, Brand, cap::CompactVec, replace_linear};
 use core::{marker::PhantomData, ops::Deref};
 
+/// Sealed wire text owned by the caller's arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Encoded<'a>(&'a str);
+
+impl<'a> Encoded<'a> {
+    /// Borrows the entire encoding, including the digest line.
+    pub const fn as_str(&self) -> &'a str {
+        self.0
+    }
+}
+
 /// Keeps an arena-backed result tied to the arena even when its reader has no
 /// allocator capability. Only the builders in this crate can grow these rows.
 /// The option uses the vector's pointer niche and is empty only during teardown.
@@ -89,6 +100,11 @@ impl<'a, T: Copy> ArenaGuard<'a, T> {
         Self { rows: Some(CompactVec::new()), lifetime: PhantomData }
     }
 
+    fn try_from_slice(items: &[T]) -> Result<Self, EnvError> using alloc: Alloc<'a> {
+        let rows = CompactVec::try_from_slice(items).map_err(|_| EnvError::AllocFailed)?;
+        Ok(Self { rows: Some(rows), lifetime: PhantomData })
+    }
+
     fn as_mut_slice(&mut self) -> &mut [T] {
         self.rows.as_mut().expect("live arena result").as_mut_slice()
     }
@@ -99,6 +115,12 @@ impl<'a, T: Copy> ArenaGuard<'a, T> {
             .expect("live arena result")
             .try_push(value)
             .map_err(|_| EnvError::AllocFailed)
+    }
+}
+
+impl<T: Copy> Default for ArenaGuard<'_, T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

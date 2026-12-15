@@ -11,8 +11,9 @@
 
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{
-    Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String as OwnString, UnmanagedVec,
+    Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String as OwnString,
     Vec as OwnVec, VecDeque, with_brand,
 };
 use blaze_sim::{Broke, Config, Tape};
@@ -111,7 +112,7 @@ impl ScriptedProcess {
 }
 
 impl CredentialProcess for ScriptedProcess {
-    fn run<'id>(
+    fn run(
         &mut self,
         program: &str,
         args: &[&str],
@@ -119,9 +120,8 @@ impl CredentialProcess for ScriptedProcess {
         extra_env: &[(&str, &str)],
         timeout_ms: u64,
         max_output_bytes: usize,
-        ba: &BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<ProcessOutput<'id>, ProcessFailure> {
-        let a = alloc();
+    ) -> Result<ProcessOutput, ProcessFailure> using alloc: Alloc<'_> {
+        let a = self::alloc();
         self.last_program = Some(OwnString::from_str_in(program, a));
         self.last_args.clear();
         for &s in args {
@@ -139,8 +139,7 @@ impl CredentialProcess for ScriptedProcess {
                 if out_bytes.len() > max_output_bytes {
                     return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
                 }
-                let mut stdout = UnmanagedVec::with_capacity_in(ba, out_bytes.len());
-                stdout.extend_from_slice(ba, out_bytes.as_slice());
+                let stdout = CapVec::from_slice(out_bytes.as_slice());
                 let mut stderr = FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
                 match stderr.try_push_str(err_str.as_str()) {
                     Ok(()) | Err(Full { value: _, cap: _ }) => {}
@@ -184,12 +183,11 @@ fn token_redaction_and_store_key_invariance() {
     assert!(matches!(AuthToken::new_in(huge.as_str(), a), Err(TokenRefused::TooLong { .. })));
 
     // ProcessOutput DebugForm redacts stdout.
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(a, brand);
+    with alloc = a {
         let output = ScriptedProcess::ok(SECRET_TOKEN.as_bytes())
-            .run("helper", &[], &[], &[], 1000, SECRET_TOKEN.len(), &ba)
+            .run("helper", &[], &[], &[], 1000, SECRET_TOKEN.len())
             .expect("scripted token");
-        let po = LinearGuard::new(output, |o| o.drop_with(&ba));
+        let po = LinearGuard::new(output, |o| o.drop_with(alloc));
         let po_dbg = debugged(&*po);
         assert!(
             po_dbg.as_str().contains("<redacted>"),
@@ -201,7 +199,7 @@ fn token_redaction_and_store_key_invariance() {
             "ProcessOutput debug leaked token: {}",
             po_dbg.as_str()
         );
-    });
+    }
 
     // ResolvedCredential, IndexEffect::Http, and fetch::Effect::Http DebugForm never leak token bytes.
     let input = ResolveInput::new("my-corp", PRIVATE_INDEX, CredentialsFiles::default());

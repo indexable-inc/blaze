@@ -727,7 +727,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
     let entry_symbol = entry;
-    let entry = match mode.start_into(entry_symbol, &mut acts) {
+    let entry = match mode.start(entry_symbol, &mut acts) {
         Ok(entry) => entry,
         Err(why) => return ready.send(Err(why)),
     };
@@ -794,12 +794,12 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         let told = match event {
             Queued::Need { slot, thread, row } => {
                 with alloc = alloc { waiting.get_mut().0.push((SlotId(slot.0), thread, row)); }
-                mode.on_into(Event::Tick(now), &mut acts)
-                    .and_then(|()| mode.on_into(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
+                mode.on(Event::Tick(now), &mut acts)
+                    .and_then(|()| mode.on(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
             }
-            Queued::Frame(bytes) if bytes.is_empty() => mode.on_into(Event::Tick(now), &mut acts),
-            Queued::Frame(bytes) => mode.on_into(Event::Frame(&bytes), &mut acts),
-            Queued::Closed(_) => mode.on_into(Event::Closed, &mut acts),
+            Queued::Frame(bytes) if bytes.is_empty() => mode.on(Event::Tick(now), &mut acts),
+            Queued::Frame(bytes) => mode.on(Event::Frame(&bytes), &mut acts),
+            Queued::Closed(_) => mode.on(Event::Closed, &mut acts),
             Queued::Thread(_) => {
                 super::THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -832,7 +832,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             let carried = match act {
                 Act::Stub { slot } => memory.stub(slot),
                 Act::Place { slot, record } => {
-                    mode.place_into(slot, record, source, &mut memory, Plant::None, &mut acts)
+                    mode.place(slot, record, source, &mut memory, Plant::None, &mut acts)
                 }
                 Act::Promote { slot, record } => {
                     let res = mode.promote(slot, record, source, &mut memory, Plant::None);

@@ -13,7 +13,7 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
-use blaze_own::{Alloc, String};
+use blaze_own::Alloc;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 
 use crate::{
@@ -608,7 +608,7 @@ impl<'a> LazyVfs<'a> {
         };
         let alloc = self.alloc;
         let mut buf = with alloc = alloc { Scratch::new() };
-        if !skip_read && let Some(oid) = base_oid {
+        if let Some(oid) = base_oid.filter(|_| !skip_read) {
             with alloc = alloc { store.read_object_into(&oid, &mut buf) }?;
             self.stats.blobs_read_from_store = self.stats.blobs_read_from_store.saturating_add(1);
         }
@@ -686,9 +686,7 @@ impl<'a> LazyVfs<'a> {
             }
         }
 
-        if let Some(m) = mode
-            && let NodeBody::File(ref mut f) = self.nodes[idx].body
-        {
+        if let (Some(m), NodeBody::File(f)) = (mode, &mut self.nodes[idx].body) {
             let norm = if m & 0o111 != 0 { 0o100755 } else { 0o100644 };
             if f.mode != norm {
                 f.mode = norm;
@@ -934,9 +932,7 @@ impl<'a> LazyVfs<'a> {
             }
             if dst_is_dir {
                 self.ensure_dir_loaded(dst_ino, store)?;
-                if let NodeBody::Dir(d) = &self.nodes[self.slot(dst_ino)?].body
-                    && !d.children.is_empty()
-                {
+                if matches!(&self.nodes[self.slot(dst_ino)?].body, NodeBody::Dir(d) if !d.children.is_empty()) {
                     return Err(VfsError::NotEmpty);
                 }
             }
@@ -998,7 +994,6 @@ impl<'a> LazyVfs<'a> {
         Ok((counts, entries))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_dir_status(
         &self,
         dir_ino: u64,
@@ -1050,7 +1045,7 @@ impl<'a> LazyVfs<'a> {
                     } else {
                         counts.deleted = counts.deleted.saturating_add(1);
                         emit(StatusEntry {
-                            path: String::from_str_in(path.0.as_str(), alloc),
+                            path: Text::from_guard(path),
                             index: FileStatus::Unmodified,
                             worktree: FileStatus::Deleted,
                             unmerged: false,
@@ -1072,7 +1067,7 @@ impl<'a> LazyVfs<'a> {
                                         with alloc = alloc { path.0.push('/'); }
                                         counts.untracked = counts.untracked.saturating_add(1);
                                         emit(StatusEntry {
-                                            path: String::from_str_in(path.0.as_str(), alloc),
+                                            path: Text::from_guard(path),
                                             index: FileStatus::Untracked,
                                             worktree: FileStatus::Untracked,
                                             unmerged: false,
@@ -1093,7 +1088,7 @@ impl<'a> LazyVfs<'a> {
                             _ => {
                                 counts.untracked = counts.untracked.saturating_add(1);
                                 emit(StatusEntry {
-                                    path: String::from_str_in(path.0.as_str(), alloc),
+                                    path: Text::from_guard(path),
                                     index: FileStatus::Untracked,
                                     worktree: FileStatus::Untracked,
                                     unmerged: false,
@@ -1137,7 +1132,7 @@ impl<'a> LazyVfs<'a> {
                             if modified {
                                 counts.modified = counts.modified.saturating_add(1);
                                 emit(StatusEntry {
-                                    path: String::from_str_in(path.0.as_str(), alloc),
+                                    path: Text::from_guard(path),
                                     index: FileStatus::Unmodified,
                                     worktree: FileStatus::Modified,
                                     unmerged: false,
@@ -1153,7 +1148,7 @@ impl<'a> LazyVfs<'a> {
                             if modified {
                                 counts.modified = counts.modified.saturating_add(1);
                                 emit(StatusEntry {
-                                    path: String::from_str_in(path.0.as_str(), alloc),
+                                    path: Text::from_guard(path),
                                     index: FileStatus::Unmodified,
                                     worktree: FileStatus::Modified,
                                     unmerged: false,
@@ -1164,7 +1159,7 @@ impl<'a> LazyVfs<'a> {
                             // Kind changed (e.g. file <-> symlink or file <-> dir).
                             counts.typechanged = counts.typechanged.saturating_add(1);
                             emit(StatusEntry {
-                                path: String::from_str_in(path.0.as_str(), alloc),
+                                path: Text::from_guard(path),
                                 index: FileStatus::Unmodified,
                                 worktree: FileStatus::TypeChanged,
                                 unmerged: false,
@@ -1179,7 +1174,6 @@ impl<'a> LazyVfs<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_base_tree(
         &self,
         tree_oid: Oid,
@@ -1218,7 +1212,7 @@ impl<'a> LazyVfs<'a> {
             } else {
                 *count = (*count).saturating_add(1);
                 emit(StatusEntry {
-                    path: String::from_str_in(path.0.as_str(), alloc),
+                    path: Text::from_guard(path),
                     index: status.0,
                     worktree: status.1,
                     unmerged: false,
@@ -1259,7 +1253,6 @@ impl<'a> LazyVfs<'a> {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_all_untracked(
         &self,
         dir_ino: u64,
@@ -1310,7 +1303,7 @@ impl<'a> LazyVfs<'a> {
                 _ => {
                     counts.untracked = counts.untracked.saturating_add(1);
                     emit(StatusEntry {
-                        path: String::from_str_in(path.0.as_str(), alloc),
+                        path: Text::from_guard(path),
                         index: FileStatus::Untracked,
                         worktree: FileStatus::Untracked,
                         unmerged: false,
@@ -1344,9 +1337,7 @@ impl<'a> LazyVfs<'a> {
         let NodeBody::Dir(d) = &self.nodes[idx].body else {
             return Err(VfsError::NotDir);
         };
-        if !d.subtree_dirty
-            && let Some(oid) = d.base_tree
-        {
+        if let Some(oid) = d.base_tree.filter(|_| !d.subtree_dirty) {
             return Ok(oid);
         }
         let mut inputs = with alloc = self.alloc { Scratch::with_capacity(d.children.len()) };
@@ -1573,7 +1564,7 @@ pub fn decode_overlay_status<'a>(
         }
         let p = core::str::from_utf8(&bytes[at..at + plen]).map_err(|_| mal(at))?;
         at += plen;
-        entries.push_in(StatusEntry { path: String::from_str_in(p, alloc), index, worktree, unmerged });
+        entries.push_in(StatusEntry { path: Text::from_str_in(p, alloc), index, worktree, unmerged });
     }
 
     Ok(OverlayStatusManifest { generation, branch, head_oid, counts, entries })

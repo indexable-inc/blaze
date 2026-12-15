@@ -5,7 +5,7 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Name};
 use blaze_id::ContentId;
-use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, cap::Vec, replace_linear, swap_linear};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
 use crate::answer::{AnswerView, SegmentRef, encode_root};
 use crate::bytes::{bits, pack, packed_bytes};
@@ -49,11 +49,12 @@ fn plan_of(file: TaskId, flags: Flags) -> Option<u32> {
 }
 
 /// One write of a commit, in the order [`Effects::writes`] lists it.
-pub enum Write<'m> {
+#[blaze::linear]
+pub enum Write {
     /// A new immutable segment, stored under `at.id`.
-    Segment { at: SegmentRef, bytes: AVec<'m, u8> },
+    Segment { at: SegmentRef, bytes: Vec<u8> },
     /// The root: the commit itself, written after every segment it names.
-    Root { bytes: AVec<'m, u8> },
+    Root { bytes: Vec<u8> },
 }
 
 /// What a commit asks of the store: the writes, in order. The root's write is the commit; a
@@ -68,7 +69,7 @@ pub struct Effects<'m> {
 // even when a commit fails before writing its root.
 #[blaze::linear]
 struct EffectBuffers<'m> {
-    writes: Vec<Write<'m>>,
+    writes: Vec<Write>,
     segments: Vec<SegmentRef>,
     records: RowRecords,
     alloc: Alloc<'m>,
@@ -78,34 +79,43 @@ impl<'m> Effects<'m> {
     fn new(serial: Serial, lines: LinesKey, alloc: Alloc<'m>) -> Self {
         fn release(#[blaze::consumes] buffers: EffectBuffers<'_>) {
             let EffectBuffers { writes, segments, records, alloc } = buffers;
-            // Write owns ordinary AVec bytes, dropped by the outer vector.
-            (writes, (segments, records)).drop_with(alloc);
+            writes.drop_with_fn(alloc, |write| match write {
+                Write::Segment { bytes, .. } | Write::Root { bytes } => bytes.drop_with(alloc),
+            });
+            (segments, records).drop_with(alloc);
         }
         let buffers = EffectBuffers { writes: Vec::new(), segments: Vec::new(), records: RowRecords::empty(), alloc };
         let release: for<'a> fn(EffectBuffers<'a>) = release;
         Self { serial, lines, buffers: LinearGuard::new(buffers, release) }
     }
 
-    fn push_segment(&mut self, kind: SegmentKind, bytes: AVec<'m, u8>) {
-        let at = SegmentRef::of(kind, &bytes);
+    fn push_segment(&mut self, kind: SegmentKind, #[blaze::consumes] bytes: Vec<u8>) {
         let buffers = &mut *self.buffers;
-        with alloc = buffers.alloc {
+        let alloc = buffers.alloc;
+        // Keep ownership until neither table can fail to grow.
+        let bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
+        let at = SegmentRef::of(kind, &bytes);
+        with (alloc = alloc) {
+            buffers.writes.reserve(1);
             buffers.segments.push(at);
-            buffers.writes.push(Write::Segment { at, bytes });
+            buffers.writes.push(Write::Segment { at, bytes: LinearGuard::dismiss(bytes) });
         }
     }
 
     fn finish(mut self, tree: &TreeDigest, summary: &[u8], plant: Plant) -> Self {
         let buffers = &mut *self.buffers;
-        let bytes = encode_root(self.serial, tree, &self.lines, summary, &buffers.segments, buffers.alloc);
-        with alloc = buffers.alloc { buffers.writes.push(Write::Root { bytes }); }
+        with (alloc = buffers.alloc) {
+            buffers.writes.reserve(1);
+            let bytes = encode_root(self.serial, tree, &self.lines, summary, &buffers.segments);
+            buffers.writes.push(Write::Root { bytes });
+        }
         if plant == Plant::RootFirst {
             buffers.writes.rotate_right(1);
         }
         self
     }
 
-    pub fn writes(&self) -> &[Write<'m>] {
+    pub fn writes(&self) -> &[Write] {
         &self.buffers.writes
     }
 
@@ -524,7 +534,8 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         swap_linear(&mut effects.buffers.records, &mut self.buffers.records);
         let buffers = &mut *self.buffers;
         for (kind, entries) in [(SegmentKind::Run, &mut buffers.entries), (SegmentKind::Plans, &mut buffers.plans), (SegmentKind::Findings, &mut buffers.findings)] {
-            if let Some(run) = encode_run(kind, entries, RunSums::Request, self.plant, serial, alloc)? {
+            let run = with (alloc = alloc) { encode_run(kind, entries, RunSums::Request, self.plant, serial)? };
+            if let Some(run) = run {
                 effects.push_segment(kind, run);
             }
         }
@@ -534,26 +545,26 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
                 |v: Vec<(u32, u64)>| v.drop_with(alloc),
             );
             with alloc = alloc { moved.extend_from_iter(self.moved.iter().map(|(cell, at)| (*cell, *at))); }
-            effects.push_segment(SegmentKind::Cells, encode_cells(SegmentKind::Cells, &moved, serial, alloc));
+            effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial) });
         }
         // The whole sets: written when they changed, the last's then dropped from the root; an
         // emptied set is an empty segment, so it shadows the last's.
         let owed = LinearGuard::new(with alloc = alloc { self.owed_after() }, |v: Vec<u32>| v.drop_with(alloc));
         if !owed.iter().copied().eq(self.last.owed().map(|task| task.0)) {
-            effects.push_segment(SegmentKind::Owed, encode_owed(&owed, serial, alloc));
+            effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial) });
         }
         if let Some(cells) = self.buffers.owed_cells.as_ref() {
             let changed = !cells.iter().copied().eq(self.last.owed_cells().map(|(cell, at)| (cell.0, at.0)));
             let dropped = self.plant == Plant::OwedCellsEmptyDropped && cells.is_empty();
             if changed && !dropped {
-                effects.push_segment(SegmentKind::OwedCells, encode_cells(SegmentKind::OwedCells, cells, serial, alloc));
+                effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, cells, serial) });
             }
         }
         if !self.buffers.rows.is_empty() {
-            effects.push_segment(SegmentKind::Rows, self.buffers.rows.encode(serial, alloc)?);
+            effects.push_segment(SegmentKind::Rows, with (alloc = alloc) { self.buffers.rows.encode(serial)? });
         }
         if self.buffers.dict.tasks() > 0 || self.buffers.dict.cells() > 0 {
-            effects.push_segment(SegmentKind::Dict, self.buffers.dict.encode(serial, alloc));
+            effects.push_segment(SegmentKind::Dict, with (alloc = alloc) { self.buffers.dict.encode(serial) });
         }
         let refs = &mut effects.buffers.segments;
         let replaced = refs.iter().filter(|one| one.kind.is_whole()).fold(0u16, |mask, one| mask | (1 << one.kind.as_u8()));
@@ -660,9 +671,13 @@ impl<'m> RunWriter<'m> {
     }
 
     /// The worker's run; `None` when it changed no reader.
-    pub fn finish(mut self) -> Result<Option<AVec<'m, u8>>, AnswerError> {
+    pub fn finish(mut self) -> Result<Option<impl core::ops::Deref<Target = Vec<u8>> + 'm>, AnswerError> {
         let run = &mut *self.run;
-        encode_run(SegmentKind::Run, &mut run.entries, RunSums::Request, Plant::None, self.serial, run.alloc)
+        let alloc = run.alloc;
+        let bytes = with (alloc = alloc) {
+            encode_run(SegmentKind::Run, &mut run.entries, RunSums::Request, Plant::None, self.serial)?
+        };
+        Ok(bytes.map(|v| LinearGuard::new(v, move |bytes: Vec<u8>| bytes.drop_with(alloc))))
     }
 }
 
@@ -715,28 +730,29 @@ pub fn compact<'m>(last: &AnswerView<'_>, plant: Plant, alloc: Alloc<'m>) -> Res
         for run in last.runs(kind) {
             with alloc = alloc { entries.extend_from_iter(run.all()); }
         }
-        if let Some(run) = encode_run(kind, &mut entries, RunSums::Whole, plant, serial, alloc)? {
+        let run = with (alloc = alloc) { encode_run(kind, &mut entries, RunSums::Whole, plant, serial)? };
+        if let Some(run) = run {
             effects.push_segment(kind, run);
         }
     }
     if !moved.is_empty() {
-        effects.push_segment(SegmentKind::Cells, encode_cells(SegmentKind::Cells, &moved, serial, alloc));
+        effects.push_segment(SegmentKind::Cells, with (alloc = alloc) { encode_cells(SegmentKind::Cells, &moved, serial) });
     }
     let mut owed = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
     with alloc = alloc { owed.extend_from_iter(last.owed().map(|task| task.0)); }
     if !owed.is_empty() {
-        effects.push_segment(SegmentKind::Owed, encode_owed(&owed, serial, alloc));
+        effects.push_segment(SegmentKind::Owed, with (alloc = alloc) { encode_owed(&owed, serial) });
     }
     let mut owed_cells = LinearGuard::new(Vec::new(), |v: Vec<(u32, u64)>| v.drop_with(alloc));
     with alloc = alloc { owed_cells.extend_from_iter(last.owed_cells().map(|(cell, at)| (cell.0, at.0))); }
     if !owed_cells.is_empty() {
-        effects.push_segment(SegmentKind::OwedCells, encode_cells(SegmentKind::OwedCells, &owed_cells, serial, alloc));
+        effects.push_segment(SegmentKind::OwedCells, with (alloc = alloc) { encode_cells(SegmentKind::OwedCells, &owed_cells, serial) });
     }
     if !rows.is_empty() {
-        effects.push_segment(SegmentKind::Rows, rows.encode(serial, alloc)?);
+        effects.push_segment(SegmentKind::Rows, with (alloc = alloc) { rows.encode(serial)? });
     }
     if dict.tasks() > 0 || dict.cells() > 0 {
-        effects.push_segment(SegmentKind::Dict, dict.encode(serial, alloc));
+        effects.push_segment(SegmentKind::Dict, with (alloc = alloc) { dict.encode(serial) });
     }
     Ok(effects.finish(&last.tree(), last.summary(), plant))
 }

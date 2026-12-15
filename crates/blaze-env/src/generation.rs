@@ -8,10 +8,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Arena, FrameString, FrameVec};
+use blaze_own::{Alloc, Arena};
 use blaze_text::Writes;
 
-use crate::ArenaGuard;
+use crate::{ArenaGuard, Encoded};
 use crate::dsl::{
     DotfileSpec, FirewallPortSpec, HomeSpec, ServiceSpec, SystemSpec,
 };
@@ -81,11 +81,11 @@ pub struct SwitchPlan<'a> {
     pub target_system_blake3: SystemDigest,
     pub target_services_hash: Digest32,
     pub target_dotfiles_hash: Digest32,
-    pub dotfiles: FrameVec<'a, DotfileChange<'a>>,
-    pub services: FrameVec<'a, ServiceChange<'a>>,
-    pub darwin_defaults: FrameVec<'a, DefaultChange<'a>>,
-    pub linux_sysctls: FrameVec<'a, SysctlChange<'a>>,
-    pub firewall: FrameVec<'a, FirewallChange>,
+    pub dotfiles: ArenaGuard<'a, DotfileChange<'a>>,
+    pub services: ArenaGuard<'a, ServiceChange<'a>>,
+    pub darwin_defaults: ArenaGuard<'a, DefaultChange<'a>>,
+    pub linux_sysctls: ArenaGuard<'a, SysctlChange<'a>>,
+    pub firewall: ArenaGuard<'a, FirewallChange>,
     pub bare_metal_changed: bool,
 }
 
@@ -105,11 +105,11 @@ impl SwitchPlan<'_> {
             target_system_blake3,
             target_services_hash,
             target_dotfiles_hash,
-            dotfiles: FrameVec::new(),
-            services: FrameVec::new(),
-            darwin_defaults: FrameVec::new(),
-            linux_sysctls: FrameVec::new(),
-            firewall: FrameVec::new(),
+            dotfiles: ArenaGuard::new(),
+            services: ArenaGuard::new(),
+            darwin_defaults: ArenaGuard::new(),
+            linux_sysctls: ArenaGuard::new(),
+            firewall: ArenaGuard::new(),
             bare_metal_changed: false,
         }
     }
@@ -128,28 +128,22 @@ impl SwitchPlan<'_> {
 fn diff_dotfiles<'a>(
     prev: &[DotfileSpec<'a>],
     next: &[DotfileSpec<'a>],
-    out: &mut FrameVec<'a, DotfileChange<'a>>,
-    arena: Arena<'a>,
-) -> Result<(), EnvError> {
+    out: &mut ArenaGuard<'a, DotfileChange<'a>>,
+) -> Result<(), EnvError> using alloc: Alloc<'a> {
     for &dot in next {
         let same = prev.iter().any(|old| *old == dot);
         if !same {
-            out.try_push(
-                &arena,
-                DotfileChange::Write {
-                    rel_path: dot.rel_path,
-                    content_blake3: dot.content_blake3,
-                    mode: dot.mode,
-                },
-            )
-            .map_err(|_| EnvError::AllocFailed)?;
+            out.append(DotfileChange::Write {
+                rel_path: dot.rel_path,
+                content_blake3: dot.content_blake3,
+                mode: dot.mode,
+            })?;
         }
     }
     for &old in prev {
         let kept = next.iter().any(|dot| dot.rel_path == old.rel_path);
         if !kept {
-            out.try_push(&arena, DotfileChange::Remove { rel_path: old.rel_path })
-                .map_err(|_| EnvError::AllocFailed)?;
+            out.append(DotfileChange::Remove { rel_path: old.rel_path })?;
         }
     }
     Ok(())
@@ -158,35 +152,25 @@ fn diff_dotfiles<'a>(
 fn diff_services<'a>(
     prev: &[ServiceSpec<'a>],
     next: &[ServiceSpec<'a>],
-    out: &mut FrameVec<'a, ServiceChange<'a>>,
-    arena: Arena<'a>,
-) -> Result<(), EnvError> {
+    out: &mut ArenaGuard<'a, ServiceChange<'a>>,
+) -> Result<(), EnvError> using alloc: Alloc<'a> {
     for &svc in next {
         match prev.iter().find(|old| old.name == svc.name) {
             None => {
-                out.try_push(
-                    &arena,
-                    ServiceChange::Start { name: svc.name, exec_path: svc.exec_path },
-                )
-                .map_err(|_| EnvError::AllocFailed)?;
+                out.append(ServiceChange::Start { name: svc.name, exec_path: svc.exec_path })?;
             }
             Some(old) if *old == svc => {
                 // Zero unnecessary restarts for unchanged services!
             }
             Some(_) => {
-                out.try_push(
-                    &arena,
-                    ServiceChange::Reload { name: svc.name, exec_path: svc.exec_path },
-                )
-                .map_err(|_| EnvError::AllocFailed)?;
+                out.append(ServiceChange::Reload { name: svc.name, exec_path: svc.exec_path })?;
             }
         }
     }
     for &old in prev {
         let kept = next.iter().any(|svc| svc.name == old.name);
         if !kept {
-            out.try_push(&arena, ServiceChange::Stop { name: old.name })
-                .map_err(|_| EnvError::AllocFailed)?;
+            out.append(ServiceChange::Stop { name: old.name })?;
         }
     }
     Ok(())
@@ -208,8 +192,8 @@ pub fn diff_home_specs<'a>(
     );
     let prev_dots = prev.map_or(&[][..], |h| h.dotfiles.as_slice());
     let prev_svcs = prev.map_or(&[][..], |h| h.services.as_slice());
-    diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.dotfiles, arena)?;
-    diff_services(prev_svcs, next.services.as_slice(), &mut plan.services, arena)?;
+    with alloc = arena.alloc() { diff_dotfiles(prev_dots, next.dotfiles.as_slice(), &mut plan.dotfiles) }?;
+    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.services) }?;
 
     Ok(plan)
 }
@@ -232,7 +216,7 @@ pub fn diff_system_specs<'a>(
 
     // 1. System services.
     let prev_svcs = prev.map_or(&[][..], |s| s.services.as_slice());
-    diff_services(prev_svcs, next.services.as_slice(), &mut plan.services, arena)?;
+    with alloc = arena.alloc() { diff_services(prev_svcs, next.services.as_slice(), &mut plan.services) }?;
 
     // 2. Composable embedded `HomeSpec` dotfiles + user services.
     let prev_home_dots = prev
@@ -242,7 +226,7 @@ pub fn diff_system_specs<'a>(
         .embedded_home
         .as_ref()
         .map_or(&[][..], |h| h.dotfiles.as_slice());
-    diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.dotfiles, arena)?;
+    with alloc = arena.alloc() { diff_dotfiles(prev_home_dots, next_home_dots, &mut plan.dotfiles) }?;
 
     let prev_home_svcs = prev
         .and_then(|s| s.embedded_home.as_ref())
@@ -251,23 +235,20 @@ pub fn diff_system_specs<'a>(
         .embedded_home
         .as_ref()
         .map_or(&[][..], |h| h.services.as_slice());
-    diff_services(prev_home_svcs, next_home_svcs, &mut plan.services, arena)?;
+    with alloc = arena.alloc() { diff_services(prev_home_svcs, next_home_svcs, &mut plan.services) }?;
 
     // 3. macOS `defaults` (DarwinAarch64).
     let prev_defaults = prev.map_or(&[][..], |s| s.darwin_defaults.as_slice());
     for &entry in next.darwin_defaults.as_slice() {
         let same = prev_defaults.iter().any(|old| *old == entry);
         if !same {
-            plan.darwin_defaults
-                .try_push(
-                    &arena,
-                    DefaultChange::Set {
-                        domain: entry.domain,
-                        key: entry.key,
-                        value: entry.value,
-                    },
-                )
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() {
+                plan.darwin_defaults.append(DefaultChange::Set {
+                    domain: entry.domain,
+                    key: entry.key,
+                    value: entry.value,
+                })
+            }?;
         }
     }
     for &old in prev_defaults {
@@ -277,9 +258,9 @@ pub fn diff_system_specs<'a>(
             .iter()
             .any(|e| e.domain == old.domain && e.key == old.key);
         if !kept {
-            plan.darwin_defaults
-                .try_push(&arena, DefaultChange::Delete { domain: old.domain, key: old.key })
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() {
+                plan.darwin_defaults.append(DefaultChange::Delete { domain: old.domain, key: old.key })
+            }?;
         }
     }
 
@@ -288,9 +269,9 @@ pub fn diff_system_specs<'a>(
     for &entry in next.linux_sysctls.as_slice() {
         let same = prev_sysctls.iter().any(|old| *old == entry);
         if !same {
-            plan.linux_sysctls
-                .try_push(&arena, SysctlChange::Set { key: entry.key, value: entry.value })
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() {
+                plan.linux_sysctls.append(SysctlChange::Set { key: entry.key, value: entry.value })
+            }?;
         }
     }
 
@@ -298,16 +279,16 @@ pub fn diff_system_specs<'a>(
     let prev_fw = prev.map_or(&[][..], |s| s.firewall_ports.as_slice());
     for &entry in next.firewall_ports.as_slice() {
         if !prev_fw.contains(&entry) {
-            plan.firewall
-                .try_push(&arena, FirewallChange::Allow(entry))
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() {
+                plan.firewall.append(FirewallChange::Allow(entry))
+            }?;
         }
     }
     for &old in prev_fw {
         if !next.firewall_ports.as_slice().contains(&old) {
-            plan.firewall
-                .try_push(&arena, FirewallChange::Revoke(old))
-                .map_err(|_| EnvError::AllocFailed)?;
+            with alloc = arena.alloc() {
+                plan.firewall.append(FirewallChange::Revoke(old))
+            }?;
         }
     }
 
@@ -480,10 +461,8 @@ fn ledger_seal(body: &str) -> Digest32 {
 pub fn encode_ledger<'a>(
     ledger: &GenerationLedger<'_>,
     arena: Arena<'a>,
-) -> Result<FrameString<'a>, EnvError> {
-    let mut out = FrameString::new();
-    {
-        let mut s = out.sink(&arena);
+) -> Result<Encoded<'a>, EnvError> {
+    Ok(Encoded(blaze_text::text_in_arena(&arena, |s| {
         s.str(GENERATION_MAGIC).byte(b'\n');
         match ledger.current {
             Some(id) => {
@@ -512,13 +491,9 @@ pub fn encode_ledger<'a>(
                 .show(&rec.dotfiles_hash)
                 .byte(b'\n');
         }
-    }
-    let seal = ledger_seal(out.as_str());
-    {
-        let mut s = out.sink(&arena);
-        s.str("ledger_digest=").show(&seal).byte(b'\n');
-    }
-    Ok(out)
+        let seal = ledger_seal(s.as_str());
+        s.str("ledger_digest=").show(&seal).byte(b'\n')
+    })))
 }
 
 /// Decodes and verifies a sealed `BLZGEN01` generation ledger (Rule 74).

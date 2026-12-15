@@ -5,7 +5,7 @@
 //! are asked ([`crate::Ask::tests`]), as the library's test unit is.
 
 use blaze_manifest::layout::ExtraKind;
-use blaze_own::{AVec, Alloc, String, Vec};
+use blaze_own::{Alloc, String};
 
 use crate::{Scratch, Text, UnitKind, scratch_capacity};
 
@@ -49,7 +49,7 @@ impl<'a> Extra<'a> {
             name: self.name.clone(),
             harness: self.harness,
             test: self.test,
-            required_features: Vec::from_slice_in(self.required_features.as_slice(), self.required_features.alloc()),
+            required_features: self.required_features.clone(),
         };
         match self.kind {
             ExtraKind::Test => UnitKind::IntegrationTest(unit),
@@ -68,7 +68,7 @@ pub struct ExtraUnit<'a> {
     pub harness: bool,
     pub test: bool,
     /// Sorted.
-    pub required_features: AVec<'a, Text<'a>>,
+    pub required_features: Scratch<'a, Text<'a>>,
 }
 
 /// Whether a unit of `kind` is compiled with `test` in its cfg: the library's and a binary's

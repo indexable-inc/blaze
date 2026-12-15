@@ -14,7 +14,7 @@ use blaze_git_fetch::{
 };
 use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_memchr::memchr;
-use blaze_own::{AString, AVec, Alloc, String, Vec, cap, planted::Planted};
+use blaze_own::{Alloc, Vec as StoreVec, cap, planted::Planted};
 
 use crate::{
     AheadBehindMode, ChangeKind, ChangedSample, Detail, Divergence, ErrorKind, FileKind, FileStat,
@@ -22,7 +22,7 @@ use crate::{
     StatusCounts, StatusEntry, StatusOpts, TagMode, Truncated, UntrackedMode, Upstream,
     WorktreeKind,
     commit_graph::{CommitGraph, parse_graph_chain},
-    guarded::{Guarded, Scratch, guard},
+    guarded::{Guarded, Scratch, Text, guard},
     ignore::IgnoreStack,
     index::{IndexEntry, IndexView, OwnedIndex},
     objects::{AheadBehindWalker, CommitInfo, StagedDiff, WalkStep},
@@ -53,12 +53,12 @@ pub enum PathScope {
 #[derive(PartialEq, Eq, Debug)]
 pub struct ScopedPath<'a> {
     pub scope: PathScope,
-    pub path: AString<'a>,
+    pub path: Text<'a>,
 }
 
 impl<'a> ScopedPath<'a> {
     pub fn new(scope: PathScope, path: &str, alloc: Alloc<'a>) -> ScopedPath<'a> {
-        ScopedPath { scope, path: String::from_str_in(path, alloc) }
+        ScopedPath { scope, path: Text::from_str_in(path, alloc) }
     }
 }
 
@@ -66,7 +66,7 @@ impl<'a> ScopedPath<'a> {
 #[derive(PartialEq, Eq, Debug)]
 pub struct RangeRead<'a> {
     pub scope: PathScope,
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     pub offset: u64,
     pub len: u64,
 }
@@ -75,17 +75,17 @@ pub struct RangeRead<'a> {
 #[derive(Debug)]
 pub enum Want<'a> {
     /// Read small files whole (each missing file answered as `None`).
-    ReadFiles(AVec<'a, ScopedPath<'a>>),
+    ReadFiles(Scratch<'a, ScopedPath<'a>>),
     /// Read/map binary files along with their `FileStat` (`.git/index`, `commit-graph`, pack `.idx`).
-    ReadWithStat(AVec<'a, ScopedPath<'a>>),
+    ReadWithStat(Scratch<'a, ScopedPath<'a>>),
     /// List directories (each returning sorted entries with full `FileStat`, e.g. `getattrlistbulk`).
-    ListDirs(AVec<'a, ScopedPath<'a>>),
+    ListDirs(Scratch<'a, ScopedPath<'a>>),
     /// Batch `lstat` paths without following symlinks.
-    StatPaths(AVec<'a, ScopedPath<'a>>),
+    StatPaths(Scratch<'a, ScopedPath<'a>>),
     /// Batch `readlink` targets without following symlinks.
-    ReadLinks(AVec<'a, ScopedPath<'a>>),
+    ReadLinks(Scratch<'a, ScopedPath<'a>>),
     /// Batch byte-range reads from files.
-    ReadRanges(AVec<'a, RangeRead<'a>>),
+    ReadRanges(Scratch<'a, RangeRead<'a>>),
 }
 
 /// One entry span inside a flat packed [`DirListing`].
@@ -100,23 +100,23 @@ pub struct DirEntry {
 /// sorted by entry name bytes): zero per-entry heap allocations.
 #[derive(Debug)]
 pub struct DirListing<'a> {
-    pub names: AVec<'a, u8>,
-    pub entries: AVec<'a, DirEntry>,
+    pub names: Scratch<'a, u8>,
+    pub entries: Scratch<'a, DirEntry>,
 }
 
 impl<'a> DirListing<'a> {
     pub fn with_capacity(entry_cap: usize, name_bytes_cap: usize, alloc: Alloc<'a>) -> DirListing<'a> {
         DirListing {
-            names: Vec::with_capacity_in(name_bytes_cap, alloc),
-            entries: Vec::with_capacity_in(entry_cap, alloc),
+            names: Scratch::with_capacity_in(name_bytes_cap, alloc),
+            entries: Scratch::with_capacity_in(entry_cap, alloc),
         }
     }
 
     pub fn push(&mut self, name: &str, stat: FileStat) {
         let name_start = self.names.len() as u32;
-        self.names.extend_from_slice(name.as_bytes());
+        with alloc = self.names.alloc() { self.names.extend_from_slice(name.as_bytes()) }
         let name_len = name.len() as u32;
-        self.entries.push(DirEntry { name_start, name_len, stat });
+        self.entries.push_in(DirEntry { name_start, name_len, stat });
     }
 
     #[inline]
@@ -139,7 +139,7 @@ impl<'a> DirListing<'a> {
 /// One file's bytes (if present) and optional stat.
 #[derive(Debug)]
 pub struct FileData<'a> {
-    pub bytes: Option<AVec<'a, u8>>,
+    pub bytes: Option<Scratch<'a, u8>>,
     pub stat: Option<FileStat>,
 }
 
@@ -152,18 +152,18 @@ pub struct StatEntry {
 /// One byte-range reply.
 #[derive(Debug)]
 pub struct RangeData<'a> {
-    pub bytes: Option<AVec<'a, u8>>,
+    pub bytes: Option<Scratch<'a, u8>>,
 }
 
 /// Driver reply matching the last [`Want`] emitted by [`StatusMachine::poll`].
 #[derive(Debug)]
 pub enum Got<'a> {
-    Files(AVec<'a, Option<AVec<'a, u8>>>),
-    FilesWithStat(AVec<'a, FileData<'a>>),
-    Dirs(AVec<'a, Option<DirListing<'a>>>),
-    Stats(AVec<'a, StatEntry>),
-    Links(AVec<'a, Option<AVec<'a, u8>>>),
-    Ranges(AVec<'a, RangeData<'a>>),
+    Files(Scratch<'a, Option<Scratch<'a, u8>>>),
+    FilesWithStat(Scratch<'a, FileData<'a>>),
+    Dirs(Scratch<'a, Option<DirListing<'a>>>),
+    Stats(Scratch<'a, StatEntry>),
+    Links(Scratch<'a, Option<Scratch<'a, u8>>>),
+    Ranges(Scratch<'a, RangeData<'a>>),
 }
 
 /// Result of one [`StatusMachine::poll`] call.
@@ -287,7 +287,7 @@ pub struct StatusMachine<'a, P: Planted<GitStatusPlant>> {
     phase: Phase,
 
     // Packed refs are reused after the initial control-file batch.
-    packed_refs_raw: Option<Guarded<'a, cap::Vec<u8>>>,
+    packed_refs_raw: Option<Scratch<'a, u8>>,
     repo_state: RepoState,
 
     // Resolved repo metadata.
@@ -303,7 +303,7 @@ pub struct StatusMachine<'a, P: Planted<GitStatusPlant>> {
     // Binary metadata kept in memory for the duration of the run (index parsed ONCE!).
     index: Option<OwnedIndex<'a>>,
     index_mtime: (i64, u32),
-    graph_layers_raw: Scratch<'a, Guarded<'a, cap::Vec<u8>>>,
+    graph_layers_raw: Scratch<'a, Scratch<'a, u8>>,
     graph_layer_oids: Guarded<'a, cap::Vec<Oid>>,
 
     // Working-tree status tracking.
@@ -352,7 +352,7 @@ pub struct StatusMachine<'a, P: Planted<GitStatusPlant>> {
     /// Discovered packfile OIDs in `objects/pack`.
     packs_listed: bool,
     pack_oids: Scratch<'a, Oid>,
-    pack_idx_bytes: Scratch<'a, Guarded<'a, cap::Vec<u8>>>,
+    pack_idx_bytes: Scratch<'a, Scratch<'a, u8>>,
     pack_sizes: Scratch<'a, u64>,
     pending_pack_objs: Scratch<'a, PendingPackObj<'a>>,
     /// Pending pack range reads corresponding 1-to-1 with `pending_pack_objs`.
@@ -468,25 +468,24 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             match self.phase {
                 Phase::Boot => {
                     let count = if self.worktree_kind == WorktreeKind::Bare { 17 } else { 18 };
-                    let mut paths = Vec::with_capacity_in(count, self.alloc);
+                    let mut paths = Scratch::with_capacity(count);
                     for &(scope, rel) in &CONTROL_FILES[..count] {
                         paths.push(ScopedPath::new(scope, rel, self.alloc));
                     }
                     return Ok(Step::Need(Want::ReadFiles(paths)));
                 }
                 Phase::ReadBinaryMeta => {
-                    let mut paths = Vec::new_in(self.alloc);
+                    let mut paths = Scratch::new();
                     if self.worktree_kind != WorktreeKind::Bare {
                         paths.push(ScopedPath::new(PathScope::GitDir, "index", self.alloc));
                     }
                     if !self.graph_layer_oids.0.is_empty() {
                         for oid in self.graph_layer_oids.0.iter() {
                             let hex = oid.hex();
-                            let mut p =
-                                String::from_str_in("objects/info/commit-graphs/graph-", self.alloc);
-                            p.push_str(core::str::from_utf8(&hex).expect("hex"));
-                            p.push_str(".graph");
-                            paths.push(ScopedPath { scope: PathScope::CommonDir, path: p });
+                            let mut p = guard(cap::String::from_str("objects/info/commit-graphs/graph-"), alloc);
+                            p.0.push_str(core::str::from_utf8(&hex).expect("hex"));
+                            p.0.push_str(".graph");
+                            paths.push(ScopedPath { scope: PathScope::CommonDir, path: Text::from_guard(p) });
                         }
                     } else {
                         paths.push(ScopedPath::new(
@@ -498,13 +497,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     return Ok(Step::Need(Want::ReadWithStat(paths)));
                 }
                 Phase::ResolveRefs => {
-                    let mut paths = Vec::new_in(self.alloc);
+                    let mut paths = Scratch::new();
                     if let Some(sym) = &self.head_sym_ref {
                         paths.push(ScopedPath::new(PathScope::CommonDir, sym.0.as_str(), self.alloc));
                     }
-                    if self.upstream_oid.is_none()
-                        && let Some(up) = &self.upstream_ref
-                    {
+                    if let (None, Some(up)) = (self.upstream_oid, &self.upstream_ref) {
                         paths.push(ScopedPath::new(
                             PathScope::CommonDir,
                             up.ref_path.0.as_str(),
@@ -523,12 +520,10 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         TagMode::DetachedOnly => self.branch_name.is_none(),
                         TagMode::Skipped => false,
                     };
-                    if want_tag
-                        && let Some(oid) = self.head_oid
-                        && let Some(packed) = &self.packed_refs_raw
-                        && let Some(found) = find_packed_tag_for_oid(&packed.0, oid)
-                    {
-                        self.tag = Some(guard(cap::String::from_str(found), alloc));
+                    if let (true, Some(oid), Some(packed)) = (want_tag, self.head_oid, &self.packed_refs_raw) {
+                        if let Some(found) = find_packed_tag_for_oid(packed, oid) {
+                            self.tag = Some(guard(cap::String::from_str(found), alloc));
+                        }
                     }
                     self.phase = Phase::WorktreeStart;
                 }
@@ -586,21 +581,21 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         self.phase = Phase::StatRemaining;
                         continue;
                     }
-                    let mut dirs = Vec::with_capacity_in(self.walk_queue.len(), self.alloc);
+                    let mut dirs = Scratch::with_capacity(self.walk_queue.len());
                     for wd in self.walk_queue.iter() {
                         dirs.push(ScopedPath::new(PathScope::Worktree, wd.path.0.as_str(), self.alloc));
                     }
                     return Ok(Step::Need(Want::ListDirs(dirs)));
                 }
                 Phase::WalkReadIgnores => {
-                    let mut files = Vec::with_capacity_in(self.pending_ignore_dirs.len(), self.alloc);
+                    let mut files = Scratch::with_capacity(self.pending_ignore_dirs.len());
                     for dir in self.pending_ignore_dirs.iter() {
-                        let mut p = String::from_str_in(dir.0.as_str(), self.alloc);
-                        if !p.is_empty() {
-                            p.push('/');
+                        let mut p = guard(cap::String::from_str(dir.0.as_str()), alloc);
+                        if !p.0.is_empty() {
+                            p.0.push('/');
                         }
-                        p.push_str(".gitignore");
-                        files.push(ScopedPath { scope: PathScope::Worktree, path: p });
+                        p.0.push_str(".gitignore");
+                        files.push(ScopedPath { scope: PathScope::Worktree, path: Text::from_guard(p) });
                     }
                     return Ok(Step::Need(Want::ReadFiles(files)));
                 }
@@ -610,7 +605,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     }
                     let idx_view = self.index.as_ref().expect("index present").view();
-                    let mut paths = Vec::with_capacity_in(self.stat_pending_indices.len(), self.alloc);
+                    let mut paths = Scratch::with_capacity(self.stat_pending_indices.len());
                     for &idx in self.stat_pending_indices.iter() {
                         let p = idx_view.path_str(&idx_view.entries[idx]).unwrap_or("");
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
@@ -626,7 +621,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     }
                     let idx_view = self.index.as_ref().expect("index present").view();
-                    let mut paths = Vec::with_capacity_in(self.hash_file_indices.len(), self.alloc);
+                    let mut paths = Scratch::with_capacity(self.hash_file_indices.len());
                     for &idx in self.hash_file_indices.iter() {
                         let p = idx_view.path_str(&idx_view.entries[idx]).unwrap_or("");
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
@@ -642,7 +637,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     }
                     let idx_view = self.index.as_ref().expect("index present").view();
-                    let mut paths = Vec::with_capacity_in(self.hash_link_indices.len(), self.alloc);
+                    let mut paths = Scratch::with_capacity(self.hash_link_indices.len());
                     for &idx in self.hash_link_indices.iter() {
                         let p = idx_view.path_str(&idx_view.entries[idx]).unwrap_or("");
                         paths.push(ScopedPath::new(PathScope::Worktree, p, self.alloc));
@@ -657,29 +652,29 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
                 Phase::ObjectsReadLoose => return Ok(Step::Need(self.loose_files())),
                 Phase::ObjectsListPacks => {
-                    let mut dirs = Vec::with_capacity_in(1, self.alloc);
+                    let mut dirs = Scratch::with_capacity(1);
                     dirs.push(ScopedPath::new(PathScope::CommonDir, "objects/pack", self.alloc));
                     return Ok(Step::Need(Want::ListDirs(dirs)));
                 }
                 Phase::ObjectsReadPackIdx => {
-                    let mut paths = Vec::with_capacity_in(self.pack_oids.len() * 2, self.alloc);
+                    let mut paths = Scratch::with_capacity(self.pack_oids.len() * 2);
                     for oid in self.pack_oids.iter() {
                         let hex = oid.hex();
                         let hex_s = core::str::from_utf8(&hex).expect("hex");
-                        let mut idx_p = String::from_str_in("objects/pack/pack-", self.alloc);
-                        idx_p.push_str(hex_s);
-                        idx_p.push_str(".idx");
-                        paths.push(ScopedPath { scope: PathScope::CommonDir, path: idx_p });
+                        let mut idx_p = guard(cap::String::from_str("objects/pack/pack-"), alloc);
+                        idx_p.0.push_str(hex_s);
+                        idx_p.0.push_str(".idx");
+                        paths.push(ScopedPath { scope: PathScope::CommonDir, path: Text::from_guard(idx_p) });
                     }
                     return Ok(Step::Need(Want::ReadWithStat(paths)));
                 }
                 Phase::ObjectsReadPackRanges => {
-                    let mut reads = Vec::new_in(self.alloc);
+                    let mut reads = Scratch::new();
                     self.pack_range_map.clear();
                     for (slot, pending) in self.pending_pack_objs.iter().enumerate() {
                         let pack_oid = self.pack_oids[pending.pack_idx];
                         let pack_end = self.pack_sizes[pending.pack_idx].saturating_sub(20);
-                        let idx = Idx::parse(&self.pack_idx_bytes[pending.pack_idx].0, u32::MAX)
+                        let idx = Idx::parse(&self.pack_idx_bytes[pending.pack_idx], u32::MAX)
                             .map_err(|(at, why)| GitError {
                                 file: GitFile::PackIndex(pack_oid),
                                 at,
@@ -692,12 +687,12 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         })?;
                         let len = end.saturating_sub(pending.offset);
                         let hex = pack_oid.hex();
-                        let mut p = String::from_str_in("objects/pack/pack-", self.alloc);
-                        p.push_str(core::str::from_utf8(&hex).expect("hex"));
-                        p.push_str(".pack");
+                        let mut p = guard(cap::String::from_str("objects/pack/pack-"), alloc);
+                        p.0.push_str(core::str::from_utf8(&hex).expect("hex"));
+                        p.0.push_str(".pack");
                         reads.push(RangeRead {
                             scope: PathScope::CommonDir,
-                            path: p,
+                            path: Text::from_guard(p),
                             offset: pending.offset,
                             len,
                         });
@@ -730,25 +725,21 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
     fn feed_with_alloc(&mut self, got: Got<'a>) -> Result<(), GitError> using alloc: Alloc<'a> {
         match (self.phase, got) {
-            (Phase::Boot, Got::Files(files)) => {
+            (Phase::Boot, Got::Files(mut files)) => {
                 let want_len = if self.worktree_kind == WorktreeKind::Bare { 17 } else { 18 };
                 if files.len() != want_len {
                     return Err(unexpected_reply(GitFile::Head));
                 }
-                self.packed_refs_raw = files[2].as_deref().map(|packed| {
-                    with alloc = alloc {
-                        guard(cap::Vec::from_slice(packed), alloc)
-                    }
-                });
+                self.packed_refs_raw = files[2].take();
 
                 let state_files = StateFiles {
-                    rebase_merge_msgnum: files[6].as_deref(),
-                    rebase_merge_end: files[7].as_deref(),
+                    rebase_merge_msgnum: files[6].as_ref().map(|bytes| bytes.as_slice()),
+                    rebase_merge_end: files[7].as_ref().map(|bytes| bytes.as_slice()),
                     rebase_merge_interactive: files[8].is_some(),
                     rebase_apply_rebasing: files[9].is_some(),
                     rebase_apply_applying: files[10].is_some(),
-                    rebase_apply_next: files[11].as_deref(),
-                    rebase_apply_last: files[12].as_deref(),
+                    rebase_apply_next: files[11].as_ref().map(|bytes| bytes.as_slice()),
+                    rebase_apply_last: files[12].as_ref().map(|bytes| bytes.as_slice()),
                     merge_head: files[13].is_some(),
                     cherry_pick_head: files[14].is_some(),
                     revert_head: files[15].is_some(),
@@ -795,10 +786,10 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 self.upstream_ref = self.config.upstream_ref(self.alloc);
 
                 // Parse optional commit-graph-chain.
-                if let Some(chain_bytes) = files[5].as_deref()
-                    && let Ok(oids) = parse_graph_chain(chain_bytes)
-                {
-                    self.graph_layer_oids = oids;
+                if let Some(chain_bytes) = files[5].as_deref() {
+                    if let Ok(oids) = parse_graph_chain(chain_bytes) {
+                        self.graph_layer_oids = oids;
+                    }
                 }
 
                 self.phase = Phase::ReadBinaryMeta;
@@ -812,9 +803,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         return Err(unexpected_reply(GitFile::Index));
                     }
                     let idx_data = &mut items[0];
-                    if let Some(raw) = idx_data.bytes.take() {
-                        let mut bytes = Scratch::with_capacity(raw.len());
-                        bytes.extend_from_slice(&raw);
+                    if let Some(bytes) = idx_data.bytes.take() {
                         self.index = Some(OwnedIndex::parse(bytes, self.opts.limits, self.plant)?);
                     }
                     if let Some(st) = idx_data.stat {
@@ -827,7 +816,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         // Validate layer; ignore malformed optional commit-graph rather than failing whole status?
                         // Rule `no-fallback`: if a commit-graph file exists on disk and is corrupt, refuse loudly!
                         let _ = crate::commit_graph::CommitGraphLayer::parse(&bytes, 0)?;
-                        self.graph_layers_raw.push(guard(cap::Vec::from_slice(&bytes), alloc));
+                        self.graph_layers_raw.push(bytes);
                     }
                 }
                 self.phase = Phase::ResolveRefs;
@@ -858,21 +847,18 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             }
                         }
                     } else if let Some(packed) = &self.packed_refs_raw {
-                        self.head_oid = lookup_packed_ref(&packed.0, sym.0.as_str());
+                        self.head_oid = lookup_packed_ref(packed, sym.0.as_str());
                     }
                 }
 
-                if self.upstream_oid.is_none()
-                    && let Some(up) = &self.upstream_ref
-                    && idx < files.len()
-                {
-                    let loose = files[idx].as_deref();
+                if let (None, Some(up), Some(file)) = (self.upstream_oid, &self.upstream_ref, files.get(idx)) {
+                    let loose = file.as_deref();
                     if let Some(bytes) = loose {
                         if let HeadFile::Detached(oid) = parse_loose_ref(bytes)? {
                             self.upstream_oid = Some(oid);
                         }
                     } else if let Some(packed) = &self.packed_refs_raw {
-                        self.upstream_oid = lookup_packed_ref(&packed.0, up.ref_path.0.as_str());
+                        self.upstream_oid = lookup_packed_ref(packed, up.ref_path.0.as_str());
                     }
                 }
 
@@ -1016,7 +1002,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
                 let mut still_missing = Scratch::new();
                 let oids = core::mem::replace(&mut self.fetching_oids, Scratch::new());
-                let mut whole = Vec::new_in(self.alloc);
+                let mut whole = StoreVec::new_in(self.alloc);
                 for (&oid, maybe_bytes) in oids.iter().zip(files.iter()) {
                     if let Some(compressed) = maybe_bytes.as_deref() {
                         whole.clear();
@@ -1056,20 +1042,20 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 if let Some(Some(listing)) = dirs.first() {
                     for entry in listing.entries.iter() {
                         let name = listing.name_str(entry);
-                        if let Some(hex) =
-                            name.strip_prefix("pack-").and_then(|s| s.strip_suffix(".pack"))
-                            && let Some(oid) = Oid::parse_hex(hex.as_bytes())
+                        if let Some(oid) = name.strip_prefix("pack-")
+                            .and_then(|s| s.strip_suffix(".pack"))
+                            .and_then(|hex| Oid::parse_hex(hex.as_bytes()))
                         {
                             pack_sizes_map.0.insert(oid, entry.stat.size);
                         }
                     }
                     for entry in listing.entries.iter() {
                         let name = listing.name_str(entry);
-                        if let Some(hex) =
-                            name.strip_prefix("pack-").and_then(|s| s.strip_suffix(".idx"))
-                            && let Some(oid) = Oid::parse_hex(hex.as_bytes())
-                            && let Some(&pack_size) = pack_sizes_map.0.get(&oid)
-                        {
+                        let Some(oid) = name.strip_prefix("pack-")
+                            .and_then(|s| s.strip_suffix(".idx"))
+                            .and_then(|hex| Oid::parse_hex(hex.as_bytes()))
+                        else { continue };
+                        if let Some(&pack_size) = pack_sizes_map.0.get(&oid) {
                             if self.pack_oids.len() >= self.opts.limits.most_packs {
                                 break;
                             }
@@ -1107,7 +1093,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         at,
                         kind: ErrorKind::ObjectStore(why),
                     })?;
-                    self.pack_idx_bytes.push(guard(cap::Vec::from_slice(&bytes), alloc));
+                    self.pack_idx_bytes.push(bytes);
                 }
                 self.locate_in_packs()?;
                 Ok(())
@@ -1178,9 +1164,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
         for slot in 0..buffered.len() {
             let (wd, listing) = &buffered[slot];
-            if let Some(group_id) = wd.collapse_group
-                && self.collapse_found[group_id as usize]
-            {
+            if wd.collapse_group.is_some_and(|id| self.collapse_found[id as usize]) {
                 continue;
             }
 
@@ -1238,11 +1222,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
                 // Scoped binary search ONLY inside this directory's `[index_start..index_end)`,
                 // comparing local suffix `&path[prefix_len..]` with zero allocations!
-                if let Some(idx) = parsed
-                    && !idx_slice.is_empty()
-                    && let Ok(rel_pos) = idx_slice
-                        .binary_search_by(|ie| idx.path_bytes(ie)[prefix_len..].cmp(name_bytes))
-                {
+                let tracked = parsed.and_then(|idx| {
+                    idx_slice.binary_search_by(|ie| idx.path_bytes(ie)[prefix_len..].cmp(name_bytes))
+                        .ok().map(|pos| (idx, pos))
+                });
+                if let Some((idx, rel_pos)) = tracked {
                     let idx_pos = wd.index_start + rel_pos;
                     self.verified_entries[idx_pos] = true;
                     let idx_entry = &idx.entries[idx_pos];
@@ -1272,9 +1256,8 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
                 // Check for a tracked subtree even under a non-directory when its
                 // listing may have been prequeued before seeing this entry.
-                let (sub_start, sub_end) = if (is_dir || prequeued)
-                    && let Some(idx) = parsed
-                    && !idx_slice.is_empty()
+                let (sub_start, sub_end) = if let Some(idx) = parsed
+                    .filter(|_| (is_dir || prequeued) && !idx_slice.is_empty())
                 {
                     let lo = idx_slice.partition_point(|ie| {
                         let rel = &idx.path_bytes(ie)[prefix_len..];
@@ -1370,9 +1353,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     }
                     // Skip unmerged conflicted paths (present at index stage 1..=3): never untracked.
-                    if let Some(idx) = parsed
-                        && idx.has_conflict(self.child_scratch.0.as_bytes())
-                    {
+                    if parsed.is_some_and(|idx| idx.has_conflict(self.child_scratch.0.as_bytes())) {
                         continue;
                     }
                     if presence_untracked_done {
@@ -1386,11 +1367,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                             self.collapse_found[group_id as usize] = true;
                             self.counts.untracked = self.counts.untracked.saturating_add(1);
                             self.record_child_scratch(ChangeKind::Untracked);
-                            if self.opts.detail == Detail::Full
-                                && let Some(root) = self.collapse_roots.get(group_id as usize)
+                            if let Some(root) = self.collapse_roots.get(group_id as usize)
+                                .filter(|_| self.opts.detail == Detail::Full)
                             {
                                 self.entries.push(StatusEntry {
-                                    path: String::from_str_in(root.0.as_str(), self.alloc),
+                                    path: Text::new(root.0.as_str()),
                                     index: FileStatus::Untracked,
                                     worktree: FileStatus::Untracked,
                                     unmerged: false,
@@ -1403,7 +1384,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         self.record_child_scratch(ChangeKind::Untracked);
                         if self.opts.detail == Detail::Full && !self.child_scratch.0.is_empty() {
                             self.entries.push(StatusEntry {
-                                path: String::from_str_in(self.child_scratch.0.as_str(), self.alloc),
+                                path: Text::new(self.child_scratch.0.as_str()),
                                 index: FileStatus::Untracked,
                                 worktree: FileStatus::Untracked,
                                 unmerged: false,
@@ -1414,9 +1395,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             }
 
             // Detect direct tracked files deleted from this listed directory without any `lstat`!
-            if wd.collapse_group.is_none()
-                && let Some(idx) = parsed
-            {
+            if let (None, Some(idx)) = (wd.collapse_group, parsed) {
                 let mut i = wd.index_start;
                 while i < wd.index_end {
                     let entry = &idx.entries[i];
@@ -1475,7 +1454,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         }
         if let Ok(s) = core::str::from_utf8(path) {
             self.entries.push(StatusEntry {
-                path: String::from_str_in(s, self.alloc),
+                path: Text::new(s),
                 index: FileStatus::Unmodified,
                 worktree: status,
                 unmerged: false,
@@ -1488,7 +1467,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             return;
         }
         self.changed_samples.push(ChangedSample {
-            path: String::from_str_in(self.child_scratch.0.as_str(), self.alloc),
+            path: Text::new(self.child_scratch.0.as_str()),
             kind,
         });
     }
@@ -1499,7 +1478,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         }
         if let Ok(s) = core::str::from_utf8(path) {
             self.changed_samples.push(ChangedSample {
-                path: String::from_str_in(s, self.alloc),
+                path: Text::new(s),
                 kind,
             });
         }
@@ -1603,7 +1582,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         }
         let mut slices = Scratch::with_capacity(self.graph_layers_raw.len());
         for raw in self.graph_layers_raw.iter() {
-            slices.push(raw.0.as_slice());
+            slices.push(raw.as_slice());
         }
         Ok(Some(CommitGraph::from_layers(&slices, self.alloc)?))
     }
@@ -1616,30 +1595,26 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             if let Some(head_oid) = self.head_oid {
                 if self.head_tree_oid.is_none() {
                     // Try commit-graph first (O(log N), 0 object reads!).
-                    if let Some(cg) = self.build_commit_graph()?
-                        && let Some(gc) = cg.lookup(&head_oid)
-                    {
-                        self.head_tree_oid = Some(gc.tree);
-                    }
+                    self.head_tree_oid = self.build_commit_graph()?
+                        .and_then(|cg| cg.lookup(&head_oid).map(|gc| gc.tree));
                     // Else check already-fetched commit object.
-                    if self.head_tree_oid.is_none()
-                        && let Some((kind, body)) = self.objects.0.get(&head_oid)
-                    {
-                        if *kind != ObjectKind::Commit {
-                            return Err(GitError {
-                                file: GitFile::CommitObject(head_oid),
-                                at: 0,
-                                kind: ErrorKind::WrongObjectKind {
-                                    want: ObjectKind::Commit,
-                                    got: *kind,
-                                },
-                            });
-                        }
-                        let commit = crate::objects::parse_commit(head_oid, &body.0)?;
-                        self.head_tree_oid = Some(commit.tree);
-                    }
                     if self.head_tree_oid.is_none() {
-                        needed.push(head_oid);
+                        if let Some((kind, body)) = self.objects.0.get(&head_oid) {
+                            if *kind != ObjectKind::Commit {
+                                return Err(GitError {
+                                    file: GitFile::CommitObject(head_oid),
+                                    at: 0,
+                                    kind: ErrorKind::WrongObjectKind {
+                                        want: ObjectKind::Commit,
+                                        got: *kind,
+                                    },
+                                });
+                            }
+                            let commit = crate::objects::parse_commit(head_oid, &body.0)?;
+                            self.head_tree_oid = Some(commit.tree);
+                        } else {
+                            needed.push(head_oid);
+                        }
                     }
                 }
                 if let Some(head_tree) = self.head_tree_oid {
@@ -1684,7 +1659,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         diff.staged_entries.0.reverse();
                         while let Some((path, st)) = diff.staged_entries.0.pop() {
                             self.entries.push(StatusEntry {
-                                path: String::from_str_in(path.0.as_str(), alloc),
+                                path: Text::from_guard(path),
                                 index: st,
                                 worktree: FileStatus::Unmodified,
                                 unmerged: false,
@@ -1783,16 +1758,16 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         }
     }
 
-    fn loose_files(&self) -> Want<'a> {
-        let mut paths = Vec::with_capacity_in(self.fetching_oids.len(), self.alloc);
+    fn loose_files(&self) -> Want<'a> using alloc: Alloc<'a> {
+        let mut paths = Scratch::with_capacity(self.fetching_oids.len());
         for oid in self.fetching_oids.iter() {
             let hex = oid.hex();
             let hex_s = core::str::from_utf8(&hex).expect("hex");
-            let mut p = String::from_str_in("objects/", self.alloc);
-            p.push_str(&hex_s[..2]);
-            p.push('/');
-            p.push_str(&hex_s[2..]);
-            paths.push(ScopedPath { scope: PathScope::CommonDir, path: p });
+            let mut p = guard(cap::String::from_str("objects/"), alloc);
+            p.0.push_str(&hex_s[..2]);
+            p.0.push('/');
+            p.0.push_str(&hex_s[2..]);
+            paths.push(ScopedPath { scope: PathScope::CommonDir, path: Text::from_guard(p) });
         }
         Want::ReadFiles(paths)
     }
@@ -1801,7 +1776,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         for (p_idx, idx_raw) in self.pack_idx_bytes.iter().enumerate() {
             let file = GitFile::PackIndex(self.pack_oids[p_idx]);
             let error = |(at, why)| GitError { file, at, kind: ErrorKind::ObjectStore(why) };
-            let idx = Idx::parse(&idx_raw.0, u32::MAX).map_err(error)?;
+            let idx = Idx::parse(idx_raw, u32::MAX).map_err(error)?;
             if let Ok(pos) = idx.search(oid) {
                 let end = self.pack_sizes[p_idx].saturating_sub(20);
                 return Ok(Some((p_idx, idx.offset(pos, end).map_err(error)?)));
@@ -1838,7 +1813,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
     using alloc: Alloc<'a> {
         let mut prev = core::mem::replace(&mut self.pending_pack_objs, Scratch::new());
         let mut next_pending = Scratch::new();
-        let mut buf = Vec::new_in(self.alloc);
+        let mut buf = StoreVec::new_in(self.alloc);
 
         prev.reverse();
         for range in ranges {
@@ -1877,7 +1852,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
             }
             let (kind, mut current) = match head.base {
-                Base::Whole(kind) => (kind, Vec::from_slice_in(&buf, self.alloc)),
+                Base::Whole(kind) => (kind, StoreVec::from_slice_in(&buf, self.alloc)),
                 Base::Ofs { back } => {
                     let base_offset = pending.offset.checked_sub(back).ok_or(GitError {
                         file: GitFile::PackData(pack_oid),
@@ -1891,7 +1866,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
                 Base::Ref { base } => {
                     if let Some((kind, body)) = self.objects.0.get(&base) {
-                        let current = Vec::from_slice_in(&body.0, self.alloc);
+                        let current = StoreVec::from_slice_in(&body.0, self.alloc);
                         pending.deltas.push(guard(cap::Vec::from_slice(&buf), alloc));
                         (*kind, current)
                     } else {
@@ -1911,7 +1886,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 }
             };
 
-            let mut scratch = Vec::new_in(self.alloc);
+            let mut scratch = StoreVec::new_in(self.alloc);
             // Apply accumulated deltas in reverse (deepest base first).
             for delta in pending.deltas.iter().rev() {
                 scratch.clear();
@@ -1953,7 +1928,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
     fn build_result(&mut self) -> PromptStatus<'a> using alloc: Alloc<'a> {
         let head = match self.branch_name.take() {
             Some(name) => Head::Branch {
-                name: String::from_str_in(name.0.as_str(), alloc),
+                name: Text::from_guard(name),
                 oid: self.head_oid,
                 short: self.head_oid.map(|o| ShortOid::from_oid(o, self.opts.short_oid_len)),
             },
@@ -1964,8 +1939,8 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
         };
 
         let upstream = self.upstream_ref.take().map(|up| Upstream {
-            remote: String::from_str_in(up.remote.0.as_str(), alloc),
-            branch: String::from_str_in(up.branch.0.as_str(), alloc),
+            remote: Text::from_guard(up.remote),
+            branch: Text::from_guard(up.branch),
             oid: self.upstream_oid,
             divergence: self.divergence,
         });
@@ -1978,7 +1953,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     if let Ok(s) = core::str::from_utf8(view.conflict_path_bytes(c)) {
                         let (x, y) = conflict_xy(c.stage_mask);
                         entries.push(StatusEntry {
-                            path: String::from_str_in(s, self.alloc),
+                            path: Text::new(s),
                             index: x,
                             worktree: y,
                             unmerged: true,
@@ -1992,9 +1967,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                 let mut merged: Scratch<'_, StatusEntry<'a>> = Scratch::with_capacity(entries.len());
                 entries.reverse();
                 while let Some(e) = entries.pop() {
-                    if let Some(prev) = merged.last_mut()
-                        && prev.path.as_str() == e.path.as_str()
-                    {
+                    if let Some(prev) = merged.last_mut().filter(|prev| prev.path == e.path) {
                         if e.unmerged {
                             prev.index = e.index;
                             prev.worktree = e.worktree;
@@ -2019,19 +1992,16 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
             }
         }
 
-        let mut samples = core::mem::replace(&mut self.changed_samples, Scratch::new());
-        samples.reverse();
-        entries.reverse();
         PromptStatus {
             head,
-            tag: self.tag.take().map(|tag| String::from_str_in(tag.0.as_str(), alloc)),
+            tag: self.tag.take().map(Text::from_guard),
             state: self.repo_state,
             upstream,
             counts: self.counts,
             worktree: self.worktree_kind,
             truncated: self.truncated,
-            changed_samples: Vec::from_iter_in(core::iter::from_fn(|| samples.pop()), alloc),
-            entries: Vec::from_iter_in(core::iter::from_fn(|| entries.pop()), alloc),
+            changed_samples: core::mem::replace(&mut self.changed_samples, Scratch::new()),
+            entries,
         }
     }
 }

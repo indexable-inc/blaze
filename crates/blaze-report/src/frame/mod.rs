@@ -50,12 +50,12 @@ mod tests;
 pub(crate) mod text;
 pub mod words;
 
-use blaze_own::cap::Vec;
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 use blaze_text::Writes;
 
 use crate::Severity;
-use text::{Ink, Pen, Plant, Style};
+use text::{Ink, Pen, Plant, Sink, Style};
 pub use text::{Buffer, Output};
 
 /// How many colours the terminal draws.
@@ -374,8 +374,8 @@ impl Counts {
 }
 
 /// `input` drawn for `caps` at the end of `out`; scratch space from `alloc`.
-pub fn render(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) -> Result<(), FrameError> {
-    render_into(out, input, caps, alloc)
+pub fn render(out: &mut String, input: &Input<'_>, caps: Caps) -> Result<(), FrameError> using alloc: Alloc<'_> {
+    render_into(&mut Sink(out, alloc), input, caps, alloc)
 }
 
 /// [`render`] for a caller-supplied text sink.
@@ -419,11 +419,10 @@ fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant
                 };
                 lines_into(out, input, finding);
                 // The id where a fix can be applied by it (D70), on its own line.
-                if input.fixes == Fixes::Command
-                    && !finding.fix.is_empty()
-                    && let Some(id) = input.ids.get(finding_idx).filter(|id| !id.is_empty())
-                {
-                    out.str("  fix: blaze check --fix ").str(id).str("\n");
+                if input.fixes == Fixes::Command && !finding.fix.is_empty() {
+                    if let Some(id) = input.ids.get(finding_idx).filter(|id| !id.is_empty()) {
+                        out.str("  fix: blaze check --fix ").str(id).str("\n");
+                    }
                 }
                 if let Some(callout) = lint_fix_box(finding.rule) {
                     fix_box_into(out, &callout, Caps::LINES);
@@ -532,8 +531,8 @@ pub enum Fixes {
 /// `· 1 fixable: blaze check --fix` when a fix is offered and the command applies it. Parts that do not fit the width are
 /// left off from the right. No escapes in the [`Form::Lines`] form. A `run` whose program ran
 /// prints none: the program's output is the output.
-pub fn closing(out: &mut AString<'_>, closing: &Closing<'_>, caps: Caps) {
-    closing_into(out, closing, caps)
+pub fn closing(out: &mut String, closing: &Closing<'_>, caps: Caps) using alloc: Alloc<'_> {
+    closing_into(&mut Sink(out, alloc), closing, caps)
 }
 
 /// [`closing`] for a caller-supplied text sink.
@@ -628,9 +627,7 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
     let mut time = [0u8; 24];
     let time = duration(&mut time, closing.nanos);
     fits = fits && part(&mut pen, time.len() as u32, &|pen| pen.put(Style::DIM, time, time.len() as u32));
-    if let Some(changed) = closing.changed
-        && fits
-    {
+    if let Some(changed) = closing.changed.filter(|_| fits) {
         match changed {
             0 => part(&mut pen, 15, &|pen| pen.put(Style::DIM, "nothing changed", 15)),
             n => part(&mut pen, digits(n) + 8, &|pen| {
@@ -644,8 +641,8 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
 }
 
 /// One inline code span, with no newline or trailing style.
-pub fn code(out: &mut AString<'_>, word: &str, caps: Caps) {
-    code_into(out, word, caps)
+pub fn code(out: &mut String, word: &str, caps: Caps) using alloc: Alloc<'_> {
+    code_into(&mut Sink(out, alloc), word, caps)
 }
 
 /// [`code`] for a caller-supplied text sink.
@@ -678,8 +675,8 @@ fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: 
 /// A note about the command, not about a place in a file (an old home rebuilt, what this build
 /// runs): one quiet line, `note: words`, the words dim. Drawn after the findings and before the
 /// closing line. No escapes in the [`Form::Lines`] form.
-pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
-    note_into(out, words, caps)
+pub fn note(out: &mut String, words: &str, caps: Caps) using alloc: Alloc<'_> {
+    note_into(&mut Sink(out, alloc), words, caps)
 }
 
 /// [`note`] for a caller-supplied text sink.
@@ -701,8 +698,8 @@ pub(crate) fn note_into(out: &mut dyn Output<'_>, words: &str, caps: Caps) {
 /// error: no attested prebuilt of `ripgrep`
 ///   Run without `--require-attested` to build from source.
 /// ```
-pub fn message(out: &mut AString<'_>, severity: Severity, headline: &str, details: &[&str], caps: Caps) {
-    message_into(out, severity, headline, details, caps)
+pub fn message(out: &mut String, severity: Severity, headline: &str, details: &[&str], caps: Caps) using alloc: Alloc<'_> {
+    message_into(&mut Sink(out, alloc), severity, headline, details, caps)
 }
 
 /// [`message`] for a caller-supplied text sink.
@@ -736,8 +733,8 @@ pub enum HelpError {
 /// 1 - fn add(a: u32, b: u32) -> u32 { a + c }
 /// 1 + fn add(a: u32, b: u32) -> u32 { a + b }
 /// ```
-pub fn help(out: &mut AString<'_>, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError> {
-    help_into(out, words, text, fix, caps)
+pub fn help(out: &mut String, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError> using alloc: Alloc<'_> {
+    help_into(&mut Sink(out, alloc), words, text, fix, caps)
 }
 
 /// [`help`] for a caller-supplied text sink.
@@ -1147,8 +1144,8 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
 /// Draws a prominent rounded green/teal-accented `fix` callout box (`╭─ fix ───...─╮`) in
 /// `Form::Frames` (with crisp ASCII fallback when `!caps.unicode`), or clean escape-free plain
 /// `fix:` lines in `Form::Lines`.
-pub fn fix_box(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
-    fix_box_into(out, fix, caps)
+pub fn fix_box(out: &mut String, fix: &FixBox<'_>, caps: Caps) using alloc: Alloc<'_> {
+    fix_box_into(&mut Sink(out, alloc), fix, caps)
 }
 
 /// [`fix_box`] for a caller-supplied text sink.

@@ -8,7 +8,8 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec as OwnVec, planted::NoPlant};
+use blaze_git::guarded::Scratch;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::NoPlant};
 
 pub use blaze_git::{
     AheadBehindMode, Detail, Divergence, ErrorKind, FileKind, FileStat, GitError, GitFile, Head,
@@ -199,7 +200,7 @@ impl Repo {
                         Want::ReadRanges(v) => (5, v.len() as u32),
                     };
                     let io0 = clock.now();
-                    let got = self.execute(cx, &scratch, want, alloc)?;
+                    let got = with alloc = alloc { self.execute(cx, &scratch, want) }?;
                     scratch.reset();
                     let io1 = clock.now();
                     let us = io1.since(io0).unwrap_or_default().as_micros() as u64;
@@ -250,7 +251,7 @@ impl Repo {
             match machine.poll()? {
                 Step::Done(status) => return Ok(status),
                 Step::Need(want) => {
-                    let got = self.execute(cx, &scratch, want, alloc)?;
+                    let got = with alloc = alloc { self.execute(cx, &scratch, want) }?;
                     scratch.reset();
                     machine.feed(got)?;
                 }
@@ -271,15 +272,14 @@ impl Repo {
         cx: &Cx,
         scratch: &Frame,
         want: Want<'a>,
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
         match want {
-            Want::ReadFiles(paths) => self.exec_read_files(cx, scratch, &paths, alloc),
-            Want::ReadWithStat(paths) => self.exec_read_with_stat(cx, &paths, alloc),
-            Want::ListDirs(dirs) => self.exec_list_dirs(cx, scratch, &dirs, alloc),
-            Want::StatPaths(paths) => self.exec_stat_paths(cx, scratch, &paths, alloc),
-            Want::ReadLinks(paths) => self.exec_read_links(cx, scratch, &paths, alloc),
-            Want::ReadRanges(reads) => self.exec_read_ranges(cx, scratch, &reads, alloc),
+            Want::ReadFiles(paths) => self.exec_read_files(cx, scratch, &paths),
+            Want::ReadWithStat(paths) => self.exec_read_with_stat(cx, &paths),
+            Want::ListDirs(dirs) => self.exec_list_dirs(cx, scratch, &dirs),
+            Want::StatPaths(paths) => self.exec_stat_paths(cx, scratch, &paths),
+            Want::ReadLinks(paths) => self.exec_read_links(cx, scratch, &paths),
+            Want::ReadRanges(reads) => self.exec_read_ranges(cx, scratch, &reads),
         }
     }
 
@@ -288,9 +288,8 @@ impl Repo {
         cx: &Cx,
         scratch: &Frame,
         paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
-        let mut out: AVec<'a, Option<AVec<'a, u8>>> = OwnVec::with_capacity_in(paths.len(), alloc);
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in 0..paths.len() {
             out.push(None);
         }
@@ -299,23 +298,16 @@ impl Repo {
             let Some(dir) = self.dir_for(scope) else {
                 continue;
             };
-            let mut slot_indices = OwnVec::new_in(alloc);
-            let mut parsed_paths = OwnVec::new_in(alloc);
-            for (i, sp) in paths.iter().enumerate() {
-                if sp.scope == scope
-                    && let Ok(p) = Path::new(sp.path.as_str())
-                {
-                    slot_indices.push(i);
-                    parsed_paths.push(p);
-                }
-            }
+            let mut slot_indices = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut parsed_paths = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            collect_paths(paths, scope, &mut slot_indices, &mut parsed_paths);
             if parsed_paths.is_empty() {
                 continue;
             }
             // Batch stat first so missing optional files (MERGE_HEAD, rebase-*, etc.) are skipped cleanly.
             let looks = dir.looks(cx, parsed_paths.iter())?;
-            let mut present_slots = OwnVec::new_in(alloc);
-            let mut present_paths = OwnVec::new_in(alloc);
+            let mut present_slots = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut present_paths = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             for (k, p) in parsed_paths.iter().enumerate() {
                 if looks.get(k).map(|l| l.kind) == Some(EntryKind::File) {
                     present_slots.push(slot_indices[k]);
@@ -325,15 +317,16 @@ impl Repo {
             if present_paths.is_empty() {
                 continue;
             }
-            let mut bufs: AVec<'a, Bytes<'_>> = OwnVec::with_capacity_in(present_paths.len(), alloc);
+            let mut bufs = LinearGuard::new(
+                Vec::with_capacity(present_paths.len()), move |v| v.drop_with(alloc),
+            );
             for _ in 0..present_paths.len() {
                 bufs.push(Bytes::new_in(scratch, "bstd::git"));
             }
             dir.read_all_many(cx, &present_paths, &mut bufs)?;
             for (k, &slot) in present_slots.iter().enumerate() {
                 let slice = bufs[k].as_slice();
-                let mut v = OwnVec::with_capacity_in(slice.len(), alloc);
-                v.extend_from_slice(slice);
+                let v = Scratch::from_slice_in(slice, alloc);
                 out[slot] = Some(v);
             }
         }
@@ -344,9 +337,8 @@ impl Repo {
         &self,
         cx: &Cx,
         paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
-        let mut out: AVec<'a, FileData<'a>> = OwnVec::with_capacity_in(paths.len(), alloc);
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in 0..paths.len() {
             out.push(FileData { bytes: None, stat: None });
         }
@@ -354,16 +346,9 @@ impl Repo {
             let Some(dir) = self.dir_for(scope) else {
                 continue;
             };
-            let mut slot_indices = OwnVec::new_in(alloc);
-            let mut parsed_paths = OwnVec::new_in(alloc);
-            for (i, sp) in paths.iter().enumerate() {
-                if sp.scope == scope
-                    && let Ok(p) = Path::new(sp.path.as_str())
-                {
-                    slot_indices.push(i);
-                    parsed_paths.push(p);
-                }
-            }
+            let mut slot_indices = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut parsed_paths = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            collect_paths(paths, scope, &mut slot_indices, &mut parsed_paths);
             if parsed_paths.is_empty() {
                 continue;
             }
@@ -379,8 +364,7 @@ impl Repo {
                 // Map large binary files read-only (zero intermediate heap buffer).
                 let mapped = dir.map_read(cx, p)?;
                 let slice = mapped.bytes();
-                let mut v = OwnVec::with_capacity_in(slice.len(), alloc);
-                v.extend_from_slice(slice);
+                let v = Scratch::from_slice_in(slice, alloc);
                 out[slot_indices[k]] = FileData { bytes: Some(v), stat: Some(stat) };
             }
         }
@@ -392,9 +376,8 @@ impl Repo {
         cx: &Cx,
         scratch: &Frame,
         dirs: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
-        let mut out: AVec<'a, Option<DirListing<'a>>> = OwnVec::with_capacity_in(dirs.len(), alloc);
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+        let mut out = Scratch::with_capacity_in(dirs.len(), alloc);
         for _ in 0..dirs.len() {
             out.push(None);
         }
@@ -403,8 +386,8 @@ impl Repo {
             let Some(base) = self.dir_for(scope) else {
                 continue;
             };
-            let mut slots = OwnVec::new_in(alloc);
-            let mut owned_paths: AVec<'a, Option<Path>> = OwnVec::new_in(alloc);
+            let mut slots = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut owned_paths = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             for (i, sp) in dirs.iter().enumerate() {
                 if sp.scope != scope {
                     continue;
@@ -420,7 +403,9 @@ impl Repo {
             if slots.is_empty() {
                 continue;
             }
-            let mut refs: AVec<'a, Option<&Path>> = OwnVec::with_capacity_in(owned_paths.len(), alloc);
+            let mut refs = LinearGuard::new(
+                Vec::with_capacity(owned_paths.len()), move |v| v.drop_with(alloc),
+            );
             for opt in owned_paths.iter() {
                 refs.push(opt.as_ref());
             }
@@ -447,9 +432,8 @@ impl Repo {
         cx: &Cx,
         scratch: &Frame,
         paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
-        let mut out: AVec<'a, StatEntry> = OwnVec::with_capacity_in(paths.len(), alloc);
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for _ in 0..paths.len() {
             out.push(StatEntry { stat: FileStat::GONE });
         }
@@ -457,16 +441,9 @@ impl Repo {
             let Some(dir) = self.dir_for(scope) else {
                 continue;
             };
-            let mut slot_indices = OwnVec::new_in(alloc);
-            let mut parsed_paths = OwnVec::new_in(alloc);
-            for (i, sp) in paths.iter().enumerate() {
-                if sp.scope == scope
-                    && let Ok(p) = Path::new(sp.path.as_str())
-                {
-                    slot_indices.push(i);
-                    parsed_paths.push(p);
-                }
-            }
+            let mut slot_indices = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut parsed_paths = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            collect_paths(paths, scope, &mut slot_indices, &mut parsed_paths);
             if parsed_paths.is_empty() {
                 continue;
             }
@@ -502,9 +479,8 @@ impl Repo {
         cx: &Cx,
         scratch: &Frame,
         paths: &[ScopedPath<'a>],
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
-        let mut out: AVec<'a, Option<AVec<'a, u8>>> = OwnVec::with_capacity_in(paths.len(), alloc);
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+        let mut out = Scratch::with_capacity_in(paths.len(), alloc);
         for sp in paths.iter() {
             let Some(dir) = self.dir_for(sp.scope) else {
                 out.push(None);
@@ -518,8 +494,7 @@ impl Repo {
             match dir.read_link(cx, &p, &mut buf) {
                 Ok(_) => {
                     let slice = buf.as_slice();
-                    let mut v = OwnVec::with_capacity_in(slice.len(), alloc);
-                    v.extend_from_slice(slice);
+                    let v = Scratch::from_slice_in(slice, alloc);
                     out.push(Some(v));
                 }
                 Err(e) if matches!(e.kind, FsKind::NotFound) => out.push(None),
@@ -534,9 +509,8 @@ impl Repo {
         cx: &Cx,
         scratch: &Frame,
         reads: &[RangeRead<'a>],
-        alloc: Alloc<'a>,
-    ) -> Result<Got<'a>, RepoError> {
-        let mut out: AVec<'a, RangeData<'a>> = OwnVec::with_capacity_in(reads.len(), alloc);
+    ) -> Result<Got<'a>, RepoError> using alloc: Alloc<'a> {
+        let mut out = Scratch::with_capacity_in(reads.len(), alloc);
         for rr in reads.iter() {
             let Some(dir) = self.dir_for(rr.scope) else {
                 out.push(RangeData { bytes: None });
@@ -552,8 +526,7 @@ impl Repo {
                     let mut buf = Bytes::new_in(scratch, "bstd::git");
                     file.read_at(cx, rr.offset, len, &mut buf)?;
                     let slice = buf.as_slice();
-                    let mut v = OwnVec::with_capacity_in(slice.len(), alloc);
-                    v.extend_from_slice(slice);
+                    let v = Scratch::from_slice_in(slice, alloc);
                     out.push(RangeData { bytes: Some(v) });
                 }
                 Err(e) if matches!(e.kind, FsKind::NotFound) => {
@@ -563,6 +536,23 @@ impl Repo {
             }
         }
         Ok(Got::Ranges(out))
+    }
+}
+
+fn collect_paths(
+    paths: &[ScopedPath<'_>],
+    scope: PathScope,
+    slots: &mut Vec<usize>,
+    parsed: &mut Vec<Path>,
+) using alloc: Alloc<'_> {
+    for (i, sp) in paths.iter().enumerate() {
+        if sp.scope != scope {
+            continue;
+        }
+        if let Ok(path) = Path::new(sp.path.as_str()) {
+            slots.push(i);
+            parsed.push(path);
+        }
     }
 }
 

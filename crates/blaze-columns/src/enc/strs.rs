@@ -26,12 +26,12 @@
 //! tie going to the earlier of [`StrScheme::ALL`]; then only the winner is encoded.
 
 use blaze_kit::Dict;
-use blaze_own::{AVec, Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::block::GetCost;
 use super::fsst::{self, Decoder, Table};
-use super::ints::{DictUse, IntPolicy, write_ints, ints_size};
-use super::{EncError, IntView, len32, patch32, read8, read32};
+use super::ints::{DictUse, IntPolicy, encode_ints, ints_size};
+use super::{EncError, Output, IntView, len32, patch32, read8, read32};
 
 const KIND_PLAIN: u8 = 0;
 const KIND_FSST: u8 = 1;
@@ -85,7 +85,7 @@ pub struct StrChoice {
 }
 
 /// Each string's end, from a 0 before the first.
-fn ends<'a>(strs: &[&[u8]]) -> Result<LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>) + use<'a>>, EncError>
+fn ends<'a>(strs: &[&[u8]]) -> Result<LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>, EncError>
 using alloc: Alloc<'a> {
     let mut ends = super::scratch(strs.len() + 1)?;
     let mut at = 0u64;
@@ -130,14 +130,14 @@ fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc
 
 fn write_plain(
     strs: &[&[u8]],
-    #[blaze::consumes] out: &mut impl super::Output,
+    #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<(), EncError> using alloc: Alloc<'_> {
     out.put(&[KIND_PLAIN])?;
     out.put(&len32(strs.len(), "a string column")?.to_le_bytes())?;
     let size_at = out.len();
     out.put(&[0; 4])?;
     let ends = ends(strs)?;
-    let offsets = write_ints(&ends, IntPolicy::CONSTANT, out)?;
+    let offsets = encode_ints(&ends, IntPolicy::CONSTANT, out)?;
     patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?);
     for s in strs {
         out.put(s)?;
@@ -148,7 +148,7 @@ fn write_plain(
 fn write_fsst(
     strs: &[&[u8]],
     table: &Table,
-    #[blaze::consumes] out: &mut impl super::Output,
+    #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<(), EncError> using alloc: Alloc<'_> {
     let mut codes = super::scratch(0)?;
     let mut ends = super::scratch(strs.len() + 1)?;
@@ -163,25 +163,17 @@ fn write_fsst(
     let size_at = out.len();
     out.put(&[0; 4])?;
     table.write(out.zeros(table.size())?);
-    let offsets = write_ints(&ends, IntPolicy::CONSTANT, out)?;
+    let offsets = encode_ints(&ends, IntPolicy::CONSTANT, out)?;
     patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?);
     out.put(&codes)
 }
 
-/// Appends `strs` as a column under `policy`; scratch in `alloc`.
+/// Appends `strs` as a column under `policy`. Supply the allocator of `out` for both
+/// growth and scratch.
 pub fn encode_strs(
     strs: &[&[u8]],
     policy: StrPolicy,
-    alloc: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<StrChoice, EncError> {
-    with alloc = alloc { write_strs(strs, policy, out) }
-}
-
-pub(super) fn write_strs(
-    strs: &[&[u8]],
-    policy: StrPolicy,
-    #[blaze::consumes] out: &mut impl super::Output,
+    #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<StrChoice, EncError>
 using alloc: Alloc<'_> {
     let start = out.len();
@@ -255,7 +247,7 @@ using alloc: Alloc<'_> {
             for &c in dict.codes() {
                 codes.push(u64::from(c));
             }
-            write_ints(&codes, codes_policy, out)?;
+            encode_ints(&codes, codes_policy, out)?;
         }
     }
     Ok(StrChoice { scheme, bytes: out.len() - start, symbols })

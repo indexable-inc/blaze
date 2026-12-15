@@ -2,7 +2,7 @@
 
 use blaze_bootstrap::guarded::Buffer;
 use blaze_export::ExportRunner;
-use blaze_own::{AVec, Alloc, Heap};
+use blaze_own::{Alloc, Heap, Vec};
 use blaze_scope::resolve::{NamesError, SharedOutline};
 use blaze_scope::task::{Par, Serial};
 use blaze_surface::Edition;
@@ -16,7 +16,8 @@ pub struct BootstrapPar<'h> {
 }
 
 impl Par for BootstrapPar<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // Both output buffers belong to the scope caller and must match Par's concrete types.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut Vec<T, Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 
@@ -27,7 +28,7 @@ impl Par for BootstrapPar<'_> {
         edition: Edition,
         defaults: Extensions,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, Outline<'a>>,
+        out: &mut Vec<Outline<'a>, Alloc<'a>>,
     ) -> Result<(), NamesError<'a>> {
         if files.len() < 2 || self.jobs <= 1 {
             return Serial.outline_files(krate, files, edition, defaults, alloc, out);

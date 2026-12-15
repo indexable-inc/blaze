@@ -6,7 +6,7 @@
 use core::fmt;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{ABTreeMap, AVec, Alloc};
+use blaze_own::{ABTreeMap, Alloc, Vec as DataVec};
 use blaze_tool_rt::guarded::Scratch;
 
 use crate::Text;
@@ -167,7 +167,7 @@ impl<'a> EmbeddingStore<'a> {
         root.field("dim", Value::Int(Int::from_u64(self.dim as u64)), alloc);
         let mut vecs = Map::with_capacity_in(self.vectors.len(), alloc);
         for (k, v) in self.vectors.iter() {
-            let mut bytes = AVec::with_capacity_in(v.len() * 4, alloc);
+            let mut bytes = DataVec::with_capacity_in(v.len() * 4, alloc);
             for &f in v.as_slice() {
                 bytes.extend_from_slice(&f.to_le_bytes());
             }

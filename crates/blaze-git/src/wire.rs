@@ -16,15 +16,17 @@
 
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
+
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits,
     pkt::{self, Lines, Pkt},
 };
 use blaze_hash::BuildKeyHasher;
 use blaze_hash::cap::{Map, Set};
-use blaze_own::cap::Vec as CapVec;
+// Packet framing and pack compression write directly to allocator-generic codec buffers.
 use blaze_own::{
-    AVec, Alloc, Vec,
+    Alloc, Vec as CodecVec, cap::Vec,
     planted::{NoPlant, Planted},
 };
 
@@ -86,7 +88,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
     haves: &[Oid],
     deepen: Option<u32>,
     limits: WireLimits,
-    out: &mut CapVec<Oid>,
+    out: &mut Vec<Oid>,
 ) -> Result<(), GitError> using alloc: Alloc<'a> {
     out.clear();
     let mut excluded = guard(Map::with_capacity_and_hasher(haves.len(), BuildKeyHasher::default()), alloc);
@@ -269,7 +271,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
 // Sideband helper (band 1 = pack/data, band 2 = progress, band 3 = error)
 // ---------------------------------------------------------------------------
 
-fn write_sideband<'a>(band: u8, payload: &[u8], out: &mut AVec<'a, u8>) -> Result<(), GitError> {
+fn write_sideband(band: u8, payload: &[u8], out: &mut CodecVec<u8, impl Allocator>) -> Result<(), GitError> {
     // Max pkt-line payload is 65516; reserve 1 byte for band prefix.
     const CHUNK: usize = 65_500;
     let mut pos = 0usize;
@@ -298,7 +300,7 @@ pub struct UploadPackServer;
 
 impl UploadPackServer {
     /// Writes the Protocol v2 capability advertisement into `out` (cleared first).
-    pub fn advertise<'a>(transport: Transport, out: &mut AVec<'a, u8>) -> Result<(), GitError> {
+    pub fn advertise(transport: Transport, out: &mut CodecVec<u8, impl Allocator>) -> Result<(), GitError> {
         out.clear();
         if transport == Transport::Http {
             pkt::data(b"# service=git-upload-pack\n", out).map_err(|_| pkt_err(0))?;
@@ -321,7 +323,7 @@ impl UploadPackServer {
         limits: WireLimits,
         pack_opts: PackWriteOpts,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         Self::handle_request_planted(request, store, limits, pack_opts, alloc, out, NoPlant)
     }
@@ -332,7 +334,7 @@ impl UploadPackServer {
         limits: WireLimits,
         pack_opts: PackWriteOpts,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
         plant: P,
     ) -> Result<(), GitError> {
         out.clear();
@@ -355,7 +357,7 @@ impl UploadPackServer {
                         Some(b"ls-refs") => {
                             Self::exec_ls_refs(store, false, false, false, &[], alloc, out)
                         }
-                        _ => Err(pkt_err(lines.offset())),
+                        Some(_) | None => Err(pkt_err(lines.offset())),
                     };
                 }
                 Pkt::End => return Err(pkt_err(lines.offset())),
@@ -380,10 +382,10 @@ impl UploadPackServer {
                                     peel = true;
                                 } else if t == b"unborn" {
                                     unborn = true;
-                                } else if let Some(pfx) = t.strip_prefix(b"ref-prefix ")
-                                    && let Ok(s) = core::str::from_utf8(pfx)
-                                {
-                                    prefixes.push(s);
+                                } else if let Some(pfx) = t.strip_prefix(b"ref-prefix ") {
+                                    if let Ok(s) = core::str::from_utf8(pfx) {
+                                        prefixes.push(s);
+                                    }
                                 }
                             }
                             Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
@@ -422,9 +424,9 @@ impl UploadPackServer {
                                     wait_for_done = true;
                                 } else if t == b"ofs-delta" {
                                     ofs_delta = true;
-                                } else if let Some(d_bytes) = t.strip_prefix(b"deepen ")
-                                    && let Ok(s) = core::str::from_utf8(d_bytes)
-                                    && let Ok(d) = s.parse::<u32>()
+                                } else if let Some(d) = t.strip_prefix(b"deepen ")
+                                    .and_then(|bytes| core::str::from_utf8(bytes).ok())
+                                    .and_then(|s| s.parse::<u32>().ok())
                                 {
                                     deepen = Some(d.max(1));
                                 }
@@ -463,7 +465,7 @@ impl UploadPackServer {
 
                     let mut effective_opts = pack_opts;
                     effective_opts.use_ofs_delta = pack_opts.use_ofs_delta && ofs_delta;
-                    let mut pack_bytes = Vec::new_in(alloc);
+                    let mut pack_bytes = CodecVec::new_in(alloc);
                     write_pack_from_store_planted(
                         store,
                         &closure,
@@ -492,7 +494,7 @@ impl UploadPackServer {
                     pkt::flush(out).map_err(|_| pkt_err(0))?;
                     Ok(())
                 }
-                _ => Err(pkt_err(lines.offset())),
+                Some(_) | None => Err(pkt_err(lines.offset())),
             }
         }
     }
@@ -504,16 +506,15 @@ impl UploadPackServer {
         unborn: bool,
         prefixes: &[&str],
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         let matches_prefix = |name: &str| -> bool {
             prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p))
         };
 
         // Emit HEAD first if it matches prefixes.
-        if matches_prefix("HEAD")
-            && let Some(head) = store.read_head(alloc)?
-        {
+        let head = if matches_prefix("HEAD") { store.read_head(alloc)? } else { None };
+        if let Some(head) = head {
             match &head {
                 RefTarget::Direct(oid) => {
                     pkt::line(&[&oid.hex(), b" HEAD\n"], out).map_err(|_| pkt_err(0))?;
@@ -566,11 +567,11 @@ impl UploadPackServer {
                 line.extend_from_slice(&oid.hex());
                 line.push(b' ');
                 line.extend_from_slice(r.name.as_str().as_bytes());
-                if symrefs
-                    && let RefTarget::Symbolic(sym) = &r.target
-                {
-                    line.extend_from_slice(b" symref-target:");
-                    line.extend_from_slice(sym.as_str().as_bytes());
+                if symrefs {
+                    if let RefTarget::Symbolic(sym) = &r.target {
+                        line.extend_from_slice(b" symref-target:");
+                        line.extend_from_slice(sym.as_str().as_bytes());
+                    }
                 }
                 if peel {
                     let peeled = match r.peeled {
@@ -596,7 +597,7 @@ fn collect_shallow_boundary<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
     wants: &[Oid],
     deepen: u32,
-    out: &mut CapVec<Oid>,
+    out: &mut Vec<Oid>,
 ) -> Result<(), GitError> using alloc: Alloc<'a> {
     let mut visited = guard(Map::with_capacity_and_hasher(16, BuildKeyHasher::default()), alloc);
     let mut stack = Scratch::new();
@@ -653,7 +654,7 @@ impl ReceivePackServer {
         transport: Transport,
         store: &S,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         out.clear();
         if transport == Transport::Http {
@@ -702,7 +703,7 @@ impl ReceivePackServer {
         store: &mut S,
         limits: WireLimits,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<PushHandled, GitError> {
         Self::handle_push_planted(request, store, limits, alloc, out, NoPlant)
     }
@@ -712,7 +713,7 @@ impl ReceivePackServer {
         store: &mut S,
         limits: WireLimits,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
         plant: P,
     ) -> Result<PushHandled, GitError> {
         out.clear();
@@ -802,7 +803,7 @@ impl ReceivePackServer {
                 }
             }
 
-            let mut report_raw = Vec::new_in(alloc);
+            let mut report_raw = CodecVec::new_in(alloc);
             if unpack_ok {
                 pkt::data(b"unpack ok\n", &mut report_raw).map_err(|_| pkt_err(0))?;
                 let statuses = store.apply_ref_updates(&updates, want_atomic, alloc)?;
@@ -931,7 +932,7 @@ impl WireClient {
     }
 
     /// Builds a Protocol v2 `ls-refs` request body.
-    pub fn encode_ls_refs<'a>(prefixes: &[&str], out: &mut AVec<'a, u8>) -> Result<(), GitError> {
+    pub fn encode_ls_refs(prefixes: &[&str], out: &mut CodecVec<u8, impl Allocator>) -> Result<(), GitError> {
         out.clear();
         pkt::data(b"command=ls-refs\n", out).map_err(|_| pkt_err(0))?;
         pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|_| pkt_err(0))?;
@@ -969,14 +970,14 @@ impl WireClient {
                     let mut symref_target = None;
                     let mut peeled = None;
                     for attr in parts {
-                        if let Some(sym) = attr.strip_prefix(b"symref-target:")
-                            && let Ok(s) = core::str::from_utf8(sym)
-                        {
-                            symref_target = Some(Text::from_str_in(s, alloc));
-                        } else if let Some(hex) = attr.strip_prefix(b"peeled:")
-                            && let Some(p) = Oid::parse_hex(hex)
-                        {
-                            peeled = Some(p);
+                        if let Some(sym) = attr.strip_prefix(b"symref-target:") {
+                            if let Ok(s) = core::str::from_utf8(sym) {
+                                symref_target = Some(Text::from_str_in(s, alloc));
+                            }
+                        } else if let Some(hex) = attr.strip_prefix(b"peeled:") {
+                            if let Some(p) = Oid::parse_hex(hex) {
+                                peeled = Some(p);
+                            }
                         }
                     }
                     out.push(RemoteRef {
@@ -993,13 +994,13 @@ impl WireClient {
     }
 
     /// Options for Protocol v2 `fetch` requests (`deepen`, partial-clone `filter`, `thin-pack`).
-    pub fn encode_fetch_with_opts<'a>(
+    pub fn encode_fetch_with_opts(
         wants: &[Oid],
         haves: &[Oid],
         deepen: Option<u32>,
         filter: Option<&str>,
         thin_pack: bool,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         out.clear();
         pkt::data(b"command=fetch\n", out).map_err(|_| pkt_err(0))?;
@@ -1011,9 +1012,7 @@ impl WireClient {
         }
         pkt::data(b"ofs-delta\n", out).map_err(|_| pkt_err(0))?;
         pkt::data(b"no-progress\n", out).map_err(|_| pkt_err(0))?;
-        if let Some(spec) = filter
-            && !spec.is_empty()
-        {
+        if let Some(spec) = filter.filter(|s| !s.is_empty()) {
             pkt::line(&[b"filter ", spec.as_bytes(), b"\n"], out).map_err(|_| pkt_err(0))?;
         }
         for w in wants {
@@ -1042,11 +1041,11 @@ impl WireClient {
     }
 
     /// Builds a Protocol v2 `fetch` request body for `wants` with optional `haves` and `deepen`.
-    pub fn encode_fetch<'a>(
+    pub fn encode_fetch(
         wants: &[Oid],
         haves: &[Oid],
         deepen: Option<u32>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         Self::encode_fetch_with_opts(wants, haves, deepen, None, false, out)
     }
@@ -1058,7 +1057,7 @@ impl WireClient {
         limits: WireLimits,
         alloc: Alloc<'a>,
     ) -> Result<UnpackStats, GitError> {
-        let mut pack = Vec::new_in(alloc);
+        let mut pack = CodecVec::new_in(alloc);
         blaze_git_fetch::fetched_pack(body, limits.most_pack_bytes, &mut pack)
             .map_err(|_| pkt_err(0))?;
         unpack_pack_into_store_planted(&pack, store, limits.pack, alloc, NoPlant)
@@ -1070,9 +1069,7 @@ impl WireClient {
     ) -> Result<ReceivePackAdvert<'a>, GitError> using alloc: Alloc<'a> {
         let mut lines = Lines::new(body);
         let mut first = lines.expect_line().map_err(|_| pkt_err(lines.offset()))?;
-        if let Pkt::Data(line) = first
-            && pkt::text(line) == b"# service=git-receive-pack"
-        {
+        if matches!(first, Pkt::Data(line) if pkt::text(line) == b"# service=git-receive-pack") {
             if lines.expect_line().map_err(|_| pkt_err(lines.offset()))? != Pkt::Flush {
                 return Err(pkt_err(lines.offset()));
             }
@@ -1146,7 +1143,7 @@ impl WireClient {
         limits: WireLimits,
         pack_opts: PackWriteOpts,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut CodecVec<u8, impl Allocator>,
     ) -> Result<(), GitError> {
         out.clear();
         with alloc = alloc {
@@ -1211,7 +1208,7 @@ impl WireClient {
                 }
                 let mut closure = Scratch::new();
                 collect_closure(store, &wants, &haves, None, limits, &mut closure)?;
-                let mut pack_bytes = Vec::new_in(alloc);
+                let mut pack_bytes = CodecVec::new_in(alloc);
                 let mut opts = pack_opts;
                 opts.use_ofs_delta = pack_opts.use_ofs_delta && advert.ofs_delta;
                 write_pack_from_store_planted(store, &closure, opts, alloc, &mut pack_bytes, NoPlant)?;
@@ -1226,7 +1223,7 @@ impl WireClient {
         body: &[u8],
         sideband: bool,
     ) -> Result<PushReport<'a>, GitError> using alloc: Alloc<'a> {
-        let mut inner = Vec::new_in(alloc);
+        let mut inner = CodecVec::new_in(alloc);
         let raw = if sideband {
             let mut lines = Lines::new(body);
             pkt::sideband(&mut lines, 1 << 20, &mut inner).map_err(|_| pkt_err(0))?;
@@ -1258,9 +1255,8 @@ impl WireClient {
                                 message: None,
                             });
                         }
-                    } else if let Some(rest) = t.strip_prefix(b"ng ")
-                        && let Ok(s) = core::str::from_utf8(rest)
-                    {
+                    } else if let Some(rest) = t.strip_prefix(b"ng ") {
+                        let Ok(s) = core::str::from_utf8(rest) else { continue };
                         let (name, msg) = match s.split_once(' ') {
                             Some((n, m)) => (n, Some(Text::from_str_in(m, alloc))),
                             None => (s, None),
@@ -1400,9 +1396,9 @@ pub fn handle_smart_http<'a, S: RepoStore<'a> + ?Sized>(
     store: &mut S,
     limits: WireLimits,
     pack_opts: PackWriteOpts,
-    out: &mut CapVec<u8>,
+    out: &mut Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'a> {
-    let mut payload = Vec::new_in(alloc);
+    let mut payload = CodecVec::new_in(alloc);
     let target = req.target.as_str();
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
@@ -1464,7 +1460,7 @@ fn write_http_response(
     reason: &str,
     content_type: &str,
     body: &[u8],
-    out: &mut CapVec<u8>,
+    out: &mut Vec<u8>,
 ) using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(b"HTTP/1.1 ");

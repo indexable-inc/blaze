@@ -2,7 +2,9 @@
 
 use blaze_id::ContentId;
 
-use super::{by_cause, Cause, NotRunError};
+use blaze_own::{LinearGuard, cap::Vec};
+
+use super::{by_cause, Cause, NotRun, NotRunError};
 use crate::key::{Kind, Name};
 use crate::task::{TaskFailure, Why};
 
@@ -33,7 +35,9 @@ fn a_waited_task_comes_under_the_failure_its_chain_ends_at() {
         waited(scope, script),
         waited(reader, scope),
     ];
-    let groups = by_cause(&failures, blaze_own::testing::heap().alloc()).expect("no ring");
+    let alloc = blaze_own::testing::heap().alloc();
+    let owned = LinearGuard::new(by_cause(&failures, alloc).expect("no ring"), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
+    let groups = owned.as_slice();
     let mut under_script = [scope, reader];
     under_script.sort_unstable();
     assert_eq!(groups.len(), 2, "groups by cause: {groups:?}");
@@ -49,6 +53,7 @@ fn a_ring_of_waits_is_refused() {
     let a = name(Kind::CrateScope, 1);
     let b = name(Kind::CrateScope, 2);
     let failures = [waited(a, b), waited(b, a)];
-    let refused = by_cause(&failures, blaze_own::testing::heap().alloc()).map(|_| ()).expect_err("a ring");
+    let alloc = blaze_own::testing::heap().alloc();
+    let refused = by_cause(&failures, alloc).map(|v| v.drop_with_alloc_elems(alloc)).expect_err("a ring");
     assert!(matches!(refused, NotRunError::Cycle { .. }), "{refused}");
 }

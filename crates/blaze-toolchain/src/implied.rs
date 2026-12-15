@@ -1352,7 +1352,7 @@ mod tests {
         let crates = [CrateIn { name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core", role: Role::Core, pack_kind: 3, pack_len: 0, pack: [0; 32] }];
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot }];
         let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &units, cfg: &[] }];
-        crate::tests::Bytes::copy(&record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
+        crate::tests::Bytes::own(record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
     }
 
     /// The unit row carries its sysroot; a manifest of the form before it (`BLZTCH02`, cut

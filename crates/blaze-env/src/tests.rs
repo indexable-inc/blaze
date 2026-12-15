@@ -4,7 +4,7 @@
 #![blaze::sans_io]
 
 use blaze_mem::{Frame, Tag};
-use blaze_own::{Arena, FrameVec, LinearGuard, cap::String};
+use blaze_own::{Arena, LinearGuard, cap::String};
 use blaze_sim::{Broke, Config, Tape, broke, check};
 use blaze_text::{Put, Show};
 
@@ -85,8 +85,8 @@ fn make_lock_for_manifest<'a>(
             layer,
             manifest_digest,
             blaze_pin: blaze_art.as_locked(),
-            packages: FrameVec::from_slice_in(&arena, pkgs),
-            vars: FrameVec::from_slice_in(&arena, vars),
+            packages: with alloc = arena.alloc() { ArenaGuard::try_from_slice(pkgs) }.expect("copy arena rows"),
+            vars: with alloc = arena.alloc() { ArenaGuard::try_from_slice(vars) }.expect("copy arena rows"),
         },
         arena,
     )
@@ -345,8 +345,12 @@ fn direnv_entering_and_leaving_repo_switches_path_and_restores_global_env() {
     // Build applied state after entering repo.
     let in_repo_state = AppliedEnvState {
         active_env_key: Some(enter_delta.cache_key),
-        applied_path_entries: FrameVec::from_slice_in(&arena, enter_delta.path_prepend.as_slice()),
-        applied_vars: FrameVec::from_slice_in(&arena, enter_delta.exports.as_slice()),
+        applied_path_entries: with alloc = arena.alloc() {
+            ArenaGuard::try_from_slice(enter_delta.path_prepend.as_slice()).expect("copy arena rows")
+        },
+        applied_vars: with alloc = arena.alloc() {
+            ArenaGuard::try_from_slice(enter_delta.exports.as_slice()).expect("copy arena rows")
+        },
     };
 
     // Step 2: Repeated prompt hook inside same repo -> O(1) cache-key short-circuit `no_op`.
@@ -549,7 +553,7 @@ fn lockfile_canonical_round_trip_and_tampered_digest_refusal() {
         arena,
     );
 
-    let encoded = encode_lock(&sealed, arena).expect("encode lock").into_str();
+    let encoded = encode_lock(&sealed, arena).expect("encode lock").as_str();
     let decoded = verify_and_decode_lock(encoded, arena).expect("decode lock");
     assert_eq!(decoded.lock_digest(), sealed.lock_digest());
     assert_eq!(decoded.lock(), sealed.lock());
@@ -986,7 +990,7 @@ fn run_env_dst_case(tape: &Tape) -> Result<(), Broke> {
                 // Lockfile encode/decode round-trip invariant.
                 let encoded_lock = encode_lock(&lock, arena)
                     .map_err(|_| broke!(oracle: "encode lock failed"))?
-                    .into_str();
+                    .as_str();
                 let decoded_lock = verify_and_decode_lock(encoded_lock, arena)
                     .map_err(|_| broke!(oracle: "decode lock failed"))?;
                 if decoded_lock.lock_digest() != lock.lock_digest() {

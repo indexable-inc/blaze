@@ -24,7 +24,7 @@
 //! - [`format`]: zero-allocation Starship-style prompt formatter over `core::fmt::Write`.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -83,7 +83,7 @@ mod tests;
 use core::fmt;
 
 pub use blaze_git_fetch::{Kind as ObjectKind, Oid};
-use blaze_own::AString;
+use guarded::{Scratch, Text};
 
 pub use crate::{
     format::{
@@ -337,7 +337,7 @@ impl fmt::Debug for ShortOid {
 #[derive(PartialEq, Eq, Debug)]
 pub enum Head<'a> {
     /// Attached to a local branch (`refs/heads/<name>`). `oid` is `None` for an unborn branch.
-    Branch { name: AString<'a>, oid: Option<Oid>, short: Option<ShortOid> },
+    Branch { name: Text<'a>, oid: Option<Oid>, short: Option<ShortOid> },
     /// Detached at a concrete commit.
     Detached { oid: Oid, short: ShortOid },
 }
@@ -425,8 +425,8 @@ impl Divergence {
 /// Configured upstream tracking branch and its divergence from `HEAD`.
 #[derive(PartialEq, Eq, Debug)]
 pub struct Upstream<'a> {
-    pub remote: AString<'a>,
-    pub branch: AString<'a>,
+    pub remote: Text<'a>,
+    pub branch: Text<'a>,
     pub oid: Option<Oid>,
     pub divergence: Divergence,
 }
@@ -496,7 +496,7 @@ pub enum ChangeKind {
 /// One bounded sample of an uncommitted file in the working tree or index.
 #[derive(PartialEq, Eq, Debug)]
 pub struct ChangedSample<'a> {
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     pub kind: ChangeKind,
 }
 
@@ -531,7 +531,7 @@ impl FileStatus {
 /// One per-path working-tree / index status record (Git porcelain v1 `XY path`).
 #[derive(PartialEq, Eq, Debug)]
 pub struct StatusEntry<'a> {
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     /// Index vs `HEAD` status (`X`), or `Untracked` (`?`) / unmerged conflict code.
     pub index: FileStatus,
     /// Working-tree vs index status (`Y`), or `Untracked` (`?`) / unmerged conflict code.
@@ -561,16 +561,16 @@ impl StatusEntry<'_> {
 #[derive(PartialEq, Eq, Debug)]
 pub struct PromptStatus<'a> {
     pub head: Head<'a>,
-    pub tag: Option<AString<'a>>,
+    pub tag: Option<Text<'a>>,
     pub state: RepoState,
     pub upstream: Option<Upstream<'a>>,
     pub counts: StatusCounts,
     pub worktree: WorktreeKind,
     pub truncated: Truncated,
     /// Up to 24 representative uncommitted file paths (modified, untracked, deleted, conflicted).
-    pub changed_samples: blaze_own::AVec<'a, ChangedSample<'a>>,
+    pub changed_samples: Scratch<'a, ChangedSample<'a>>,
     /// Complete sorted per-path status list (populated when [`StatusOpts::detail`] is [`Detail::Full`]).
-    pub entries: blaze_own::AVec<'a, StatusEntry<'a>>,
+    pub entries: Scratch<'a, StatusEntry<'a>>,
 }
 
 /// A typed refusal naming the git file, byte offset (when applicable), and rule violated.

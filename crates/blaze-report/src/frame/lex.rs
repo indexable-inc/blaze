@@ -215,9 +215,8 @@ impl Highlighter for Toml {
         loop {
             let start = text[..end].iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
             let line = &text[start..end];
-            if let Some(first) = line.iter().position(|&b| b != b' ' && b != b'\t')
-                && line[first] == b'['
-            {
+            let first = line.iter().position(|&b| b != b' ' && b != b'\t');
+            if let Some(first) = first.filter(|&at| line[at] == b'[') {
                 return Some((start + first) as u32);
             }
             if start == 0 {

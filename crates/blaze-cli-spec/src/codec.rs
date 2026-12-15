@@ -20,7 +20,7 @@ pub fn encode_cache_in<'a>(
     bin_mtime: u128,
     bin_len: u64,
     alloc: Alloc<'a>,
-) -> LinearGuard<String, impl FnOnce(String) + use<'a>> {
+) -> LinearGuard<String, impl FnOnce(String) + 'a> {
     let mut out = LinearGuard::new(String::new(), move |s| s.drop_with(alloc));
     with alloc = alloc {
         out.push_str(cache_header(bin_mtime, bin_len).as_str());

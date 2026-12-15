@@ -33,8 +33,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
+use crate::guarded::GuardedVec;
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
 use crate::{CheckoutKey, Hex, Nanos, TestId};
@@ -340,13 +341,11 @@ fn check_output(tail: usize, total: u64) -> Result<(), ResultError> {
 impl<'r> Verdict<'r> {
     /// The record's bytes, in `alloc`. Refuses a text over [`TEXT_CAP`] (see [`capped`]) and a
     /// tail that is not the last `min(total, OUTPUT_CAP)` bytes (see [`Captured::of`]).
-    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, ResultError> {
+    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, ResultError> {
         match self {
             Verdict::Pass(pass) => {
-                let mut out = Vec::with_capacity_in(
-                    if pass.output.is_some() { PASS_OUTPUT_LEN } else { PASS_LEN },
-                    alloc,
-                );
+                let len = if pass.output.is_some() { PASS_OUTPUT_LEN } else { PASS_LEN };
+                let mut out = with alloc = alloc { GuardedVec::with_capacity(len) };
                 out.extend_from_slice(&MAGIC);
                 out.extend_from_slice(&VERSION.to_le_bytes());
                 out.push(PASS);
@@ -367,7 +366,8 @@ impl<'r> Verdict<'r> {
                     return Err(ResultError::TooLong { field: Capped::Text, len: w.text.len(), cap: TEXT_CAP });
                 }
                 check_output(fail.output.tail.len(), fail.output.total)?;
-                let mut out = Vec::with_capacity_in(FAIL_FIXED + w.text.len() + fail.output.tail.len(), alloc);
+                let len = FAIL_FIXED + w.text.len() + fail.output.tail.len();
+                let mut out = with alloc = alloc { GuardedVec::with_capacity(len) };
                 out.extend_from_slice(&MAGIC);
                 out.extend_from_slice(&VERSION.to_le_bytes());
                 out.push(FAIL);

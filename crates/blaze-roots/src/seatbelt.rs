@@ -7,7 +7,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc};
+use core::ops::Deref;
+
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 /// The loader and the system libraries, read whole (found by narrowing a `(deny default)` profile
 /// on macOS 27, arm64). `/usr/lib` holds dyld and libSystem; `/System/Library` the frameworks and
@@ -83,10 +85,28 @@ const BASH_HEREDOC_RULES: &[u8] = b"\
 (allow file-write-data (literal \"/private/var/tmp\"))\n\
 (allow file-read* file-write* (regex #\"^/private/var/tmp/sh-thd(\\.|-)[^/]+$\"))\n";
 
+/// A NUL-terminated profile, released when the driver finishes with its bytes.
+pub struct SbplProfile<'a> {
+    bytes: LinearGuard<(Vec<u8>, Alloc<'a>), for<'b> fn((Vec<u8>, Alloc<'b>))>,
+}
+
+impl Deref for SbplProfile<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.bytes.0.as_slice()
+    }
+}
+
 /// Renders `rules` into a NUL-terminated SBPL profile in `alloc`.
-pub fn render_sbpl<'a, 'r>(rules: impl Iterator<Item = SbplRule<'r>>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, SbplError> {
-    let mut out = AVec::new_in(alloc);
-    let mut put = |bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(|_| SbplError::OutOfMemory);
+pub fn render_sbpl<'a, 'r>(rules: impl Iterator<Item = SbplRule<'r>>, alloc: Alloc<'a>) -> Result<SbplProfile<'a>, SbplError> {
+    fn release(#[blaze::consumes] (bytes, alloc): (Vec<u8>, Alloc<'_>)) {
+        bytes.drop_with(alloc);
+    }
+    let mut out = SbplProfile { bytes: LinearGuard::new((Vec::new(), alloc), release) };
+    let mut put = |bytes: &[u8]| {
+        with alloc = alloc { out.bytes.0.try_extend_from_slice(bytes) }.map_err(|_| SbplError::OutOfMemory)
+    };
     let mut allows_posix_shell = false;
     put(PREAMBLE)?;
     for (idx, rule) in rules.enumerate() {

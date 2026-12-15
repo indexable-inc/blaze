@@ -41,7 +41,7 @@ use core::cmp::Ordering;
 use core::marker::PhantomData;
 
 use blaze_own::cap::{CompactVec, Vec as CapVec};
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard};
 use blaze_text::{Put, Show, Writes};
 
 use crate::digest::ct_eq_32;
@@ -161,11 +161,11 @@ impl VerifiedChunk {
         if !ct_eq_32(&blaze_ids::b3::hash(bytes), &desc.digest) {
             return Err(BanReason::ChunkDigestMismatch);
         }
-        if let Some(proof) = proof
-            && !verify_merkle_proof(
+        if proof.is_some_and(|proof| {
+            !verify_merkle_proof(
                 desc.chunk_id, &desc.digest, proof, &header.merkle_root(), header.chunk_count(),
             )
-        {
+        }) {
             return Err(BanReason::InvalidMerkleProof);
         }
         Ok(Self(desc))
@@ -2532,8 +2532,7 @@ fn verify_stream_header_inner<'id>(
     })
 }
 
-/// The swarm driver supplies a branded output buffer. Direct machine users can emit
-/// into a capability vector without allocating or copying a second action list.
+/// Emit swarm and machine actions directly into the caller's output queue.
 pub trait ActionSink<'id, A: Allocator> {
     fn emit(
         &mut self,
@@ -2552,16 +2551,6 @@ impl<'id, A: Allocator> ActionSink<'id, A> for CapVec<StreamAction> {
         with alloc = erased.handle() {
             self.try_push(action).map_err(|_| StreamExecError::AllocFailure)
         }
-    }
-}
-
-impl<'id, A: Allocator> ActionSink<'id, A> for UnmanagedVec<'id, StreamAction> {
-    fn emit(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        action: StreamAction,
-    ) -> Result<(), StreamExecError> {
-        self.try_push(alloc, action).map_err(|_| StreamExecError::AllocFailure)
     }
 }
 
@@ -3126,11 +3115,10 @@ pub fn decode_merkle_proof(bytes: &[u8]) -> Result<MerkleProof, StreamExecError>
 /// Encodes a packed [`StreamBundle`] + optional GitHub OIDC SLSA attestation JSON into a single
 /// canonical `BZBT01` framed boot stream (`StartupSpine -> HotCore -> ColdTail -> u32::MAX`)
 /// suitable for 0-RTT HTTP/3 streaming (`GET /v1/stream/{owner}/{repo}/{bin}-{target}.bzst01.boot`).
-pub fn encode_boot_stream<'id, A: Allocator>(
+pub fn encode_boot_stream(
     bundle: &StreamBundle<'_>,
     attestation_json: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, StreamExecError> {
+) -> Result<CapVec<u8>, StreamExecError> using alloc: Alloc<'_> {
     let hdr = bundle.header_bytes();
     if hdr.len() > MAX_BOOT_HEADER_BYTES || attestation_json.len() > MAX_BOOT_ATTESTATION_BYTES {
         return Err(StreamExecError::InvalidHeader);
@@ -3140,33 +3128,26 @@ pub fn encode_boot_stream<'id, A: Allocator>(
         u32::try_from(attestation_json.len()).map_err(|_| StreamExecError::InvalidHeader)?;
 
     let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(
-            alloc,
+        CapVec::try_with_capacity(
             14usize
                 .saturating_add(hdr.len())
                 .saturating_add(attestation_json.len())
                 .saturating_add(bundle.payload_bytes().len()),
         )
         .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        move |v: CapVec<u8>| v.drop_with(alloc),
     );
 
-    out.try_extend_from_slice(alloc, &BOOT_STREAM_MAGIC)
-        .map_err(|_| StreamExecError::AllocFailure)?;
-    out.try_extend_from_slice(alloc, &hdr_len.to_le_bytes())
-        .map_err(|_| StreamExecError::AllocFailure)?;
-    out.try_extend_from_slice(alloc, hdr)
-        .map_err(|_| StreamExecError::AllocFailure)?;
-    out.try_extend_from_slice(alloc, &att_len.to_le_bytes())
-        .map_err(|_| StreamExecError::AllocFailure)?;
-    out.try_extend_from_slice(alloc, attestation_json)
-        .map_err(|_| StreamExecError::AllocFailure)?;
+    push_bytes(&mut out, &BOOT_STREAM_MAGIC)?;
+    push_bytes(&mut out, &hdr_len.to_le_bytes())?;
+    push_bytes(&mut out, hdr)?;
+    push_bytes(&mut out, &att_len.to_le_bytes())?;
+    push_bytes(&mut out, attestation_json)?;
 
-    let erased = Erased::new(alloc.alloc());
     let mut proof_scratch = LinearGuard::new(
-        with alloc = erased.handle() { CapVec::try_with_capacity(MAX_BOOT_PROOF_BYTES) }
+        CapVec::try_with_capacity(MAX_BOOT_PROOF_BYTES)
             .map_err(|_| StreamExecError::AllocFailure)?,
-        |v| v.drop_with(erased.handle()),
+        |v| v.drop_with(alloc),
     );
 
     // `bundle.chunks()` is already canonically ordered StartupSpine -> HotCore -> ColdTail.
@@ -3187,24 +3168,16 @@ pub fn encode_boot_stream<'id, A: Allocator>(
             u32::try_from(payload.len()).map_err(|_| StreamExecError::InvalidHeader)?;
 
         proof_scratch.clear();
-        let proof_len = with alloc = erased.handle() {
-            encode_merkle_proof(proof, &mut proof_scratch)?
-        };
+        let proof_len = encode_merkle_proof(proof, &mut proof_scratch)?;
 
-        out.try_extend_from_slice(alloc, &desc.chunk_id.to_le_bytes())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        out.try_extend_from_slice(alloc, &proof_len.to_le_bytes())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        out.try_extend_from_slice(alloc, proof_scratch.as_slice())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        out.try_extend_from_slice(alloc, &payload_len.to_le_bytes())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        out.try_extend_from_slice(alloc, payload)
-            .map_err(|_| StreamExecError::AllocFailure)?;
+        push_bytes(&mut out, &desc.chunk_id.to_le_bytes())?;
+        push_bytes(&mut out, &proof_len.to_le_bytes())?;
+        push_bytes(&mut out, proof_scratch.as_slice())?;
+        push_bytes(&mut out, &payload_len.to_le_bytes())?;
+        push_bytes(&mut out, payload)?;
     }
 
-    out.try_extend_from_slice(alloc, &BOOT_STREAM_EOF_CHUNK_ID.to_le_bytes())
-        .map_err(|_| StreamExecError::AllocFailure)?;
+    push_bytes(&mut out, &BOOT_STREAM_EOF_CHUNK_ID.to_le_bytes())?;
 
     Ok(LinearGuard::dismiss(out))
 }
@@ -5119,8 +5092,8 @@ mod tests {
             );
             let att_json = br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#;
             let wire = LinearGuard::new(
-                must_ok(encode_boot_stream(&bundle, att_json, &alloc), "encode bzbt01"),
-                |v| v.free(&alloc),
+                must_ok(with alloc = erased.handle() { encode_boot_stream(&bundle, att_json) }, "encode bzbt01"),
+                |v| v.drop_with(erased.handle()),
             );
             assert!(wire.as_slice().starts_with(&BOOT_STREAM_MAGIC));
 

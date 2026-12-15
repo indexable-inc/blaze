@@ -669,19 +669,18 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         // Emit a fire-and-forget LAN UDP `HAVE` probe batch (at most 32 hashes) at `t = 0`
         // before draining `ready`, so LAN discovery runs strictly in parallel with WAN and
         // never delays `static.crates.io`.
-        if self.limits.peer_race
-            && let Some(probe) = self.next_peer_probe()
-        {
-            return Some(probe);
+        if self.limits.peer_race {
+            if let Some(probe) = self.next_peer_probe() {
+                return Some(probe);
+            }
         }
         // Launch queued LAN peer HTTP races while a peer slot and byte budget permit.
         if let Some(effect) = self.next_peer_http(now) {
             return Some(effect);
         }
         // In order: the first ready unit waits for its bytes to fit, and none passes it.
-        if self.asked.len() < self.limits.in_flight_most as usize
-            && let Some(&unit) = self.ready.front()
-        {
+        if self.asked.len() < self.limits.in_flight_most as usize {
+            let &unit = self.ready.front()?;
             let alone = self.in_flight == 0;
             if alone || self.in_flight.saturating_add(self.next_most(unit)) <= self.limits.bytes_most {
                 self.ready.pop_front();
@@ -860,11 +859,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 at += 1;
                 continue;
             };
-            if let Some(st) = self.states.get_mut(idx)
-                && let Some(pf) = st.peer
-                && pf.peer.ip() == ip
-            {
-                st.peer = None;
+            let flight = self.states.get_mut(idx).and_then(|st| st.peer.take_if(|pf| pf.peer.ip() == ip));
+            if let Some(pf) = flight {
                 self.peer_asked.remove_swap(at);
                 self.in_flight -= pf.most;
                 self.cancels.push_back(Ask { unit, seq: pf.seq });
@@ -878,9 +874,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     fn cancel_peer_flight(&mut self, unit: u32) {
         let Ok(idx) = usize::try_from(unit) else { return };
         self.peer_ready.retain(|p| p.unit != unit);
-        if let Some(st) = self.states.get_mut(idx)
-            && let Some(pf) = st.peer.take()
-        {
+        if let Some(pf) = self.states.get_mut(idx).and_then(|st| st.peer.take()) {
             self.peer_asked.retain(|&u| u != unit);
             self.in_flight -= pf.most;
             self.cancels.push_back(Ask { unit, seq: pf.seq });
@@ -905,9 +899,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
 
     fn wan_fail_or_wait(&mut self, unit: u32, why: Why) {
         let Ok(idx) = usize::try_from(unit) else { return };
-        if let Some(st) = self.states.get_mut(idx)
-            && st.peer.is_some()
-        {
+        if let Some(st) = self.states.get_mut(idx).filter(|st| st.peer.is_some()) {
             if let Some(slot) = self.wan_deferred.get_mut(idx) {
                 *slot = Some(why);
             }
@@ -1121,9 +1113,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     pub fn answered(&mut self, ask: Ask, reply: Reply<'_>) {
         let Ok(idx) = usize::try_from(ask.unit) else { return };
         let Some(state) = self.states.get(idx).copied() else { return };
-        if let Some(pf) = state.peer
-            && pf.seq == ask.seq
-        {
+        if let Some(pf) = state.peer.filter(|pf| pf.seq == ask.seq) {
             self.peer_answered(ask.unit, pf, reply);
             return;
         }
@@ -1373,11 +1363,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                 pat += 1;
                 continue;
             };
-            if let Some(st) = self.states.get_mut(idx)
-                && let Some(pf) = st.peer
-                && pf.deadline <= now
-            {
-                st.peer = None;
+            let expired = self.states.get_mut(idx).and_then(|st| st.peer.take_if(|pf| pf.deadline <= now));
+            if let Some(pf) = expired {
                 self.peer_asked.remove_swap(pat);
                 self.in_flight -= pf.most;
                 self.cancels.push_back(Ask { unit, seq: pf.seq });
@@ -1410,9 +1397,8 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                             origin.auth_required,
                             origin.credential.is_some(),
                         )
-                        && let Some(cred) = origin.credential.as_ref()
                     {
-                        authorization = Some(Box::new_in(cred.token.clone_in(alloc), alloc));
+                        authorization = origin.credential.as_ref().map(|cred| Box::new_in(cred.token.clone_in(alloc), alloc));
                     }
                 } else {
                     url.str(CRATES).str(name).str("/").str(name).str("-").str(version).str(".crate");

@@ -5,7 +5,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::AVec;
+use core::alloc::Allocator;
+
+use blaze_own::Vec;
 
 use crate::path::{PathError, push_segments};
 use crate::roots::{RootId, Roots};
@@ -86,7 +88,7 @@ impl<'g> Mounts<'g> {
     /// The root `path` is under, its relative path left in `out` (cleared first, canonical, at
     /// most `most` bytes). A relative `path` is read from the working directory; `.` and `..`
     /// are taken lexically (lib.rs); the longest mount covering the result wins.
-    pub fn resolve(&self, path: &[u8], most: u32, out: &mut AVec<'_, u8>) -> Result<RootId, Unmounted> {
+    pub fn resolve<A: Allocator>(&self, path: &[u8], most: u32, out: &mut Vec<u8, A>) -> Result<RootId, Unmounted> {
         out.clear();
         if core::str::from_utf8(path).is_err() {
             return Err(Unmounted::Path(PathError::NotUtf8));

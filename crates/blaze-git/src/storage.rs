@@ -7,15 +7,12 @@
 
 #![blaze::sans_io]
 
-use core::cmp::Ordering;
+use core::{alloc::Allocator, cmp::Ordering};
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_memchr::memchr;
-use blaze_own::{
-    AVec, Alloc,
-    cap::Vec as CapVec,
-};
+use blaze_own::{Alloc, Vec as OutputVec, cap::Vec as CapVec};
 
 use crate::{
     ErrorKind, GitError, GitFile,
@@ -190,7 +187,7 @@ pub struct TreeBuildEntry<'b> {
 pub fn encode_tree<'a>(
     entries: &[TreeBuildEntry<'_>],
     alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut OutputVec<u8, impl Allocator>,
 ) -> Result<(), GitError> {
     out.clear();
     with alloc = alloc {
@@ -257,13 +254,13 @@ pub struct Signature<'b> {
 }
 
 /// Encodes a canonical Git commit object body into `out` (cleared first).
-pub fn encode_commit<'a>(
+pub fn encode_commit(
     tree: Oid,
     parents: &[Oid],
     author: Signature<'_>,
     committer: Signature<'_>,
     message: &str,
-    out: &mut AVec<'a, u8>,
+    out: &mut OutputVec<u8, impl Allocator>,
 ) {
     out.clear();
     write_commit(tree, parents, author, committer, message, |bytes| out.extend_from_slice(bytes));

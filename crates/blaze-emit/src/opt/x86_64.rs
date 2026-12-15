@@ -21,14 +21,15 @@ use crate::scalar::{
     at_bool, at_i32, at_opt, at_u8, at_u32, at_usize, has_flag, set_at, set_flag, to_idx,
     trunc_u32, u8_or_max as u8_of, u32_or_max as u32_of,
 };
-use blaze_code::record::{Held, OWN_RELRO, Space, Symbol, Target, TrapKind, TrapRow};
+use blaze_code::record::{Held, OWN_RELRO, Space, Symbol, TrapKind, TrapRow};
 use blaze_code::unwind::Frame;
 use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{BlockKind, Conv, IntrinsicId, ParamKind, ParamRec, RefId, RefKind, SigId},
 };
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
-use blaze_tier::{Emitted, Named, Names, Outside, Reloc, RelocKind, TierError, TierName};
+use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError, TierName};
+use super::lir_helpers::resolve_outside_emitted as resolve_x64_outside;
 
 use super::CallMode;
 use super::bolt::{Bpg2BodyKey, Bpg2View};
@@ -1499,39 +1500,7 @@ fn resolve_x64_c_routine<'a>(name: &str, out: &mut Emitted<'a>) -> u32 {
             return u32_of(idx);
         }
     }
-    push_c_target(name, sym, Space::Outside, out)
-}
-
-fn push_c_target(name: &str, sym: Symbol, space: Space, out: &mut Emitted<'_>) -> u32 {
-    let start = u32_of(out.text.len());
-    out.text.extend_from_slice(name.as_bytes());
-    out.names.push((sym, start, u32_of(name.len())));
-    let idx = u32_of(out.targets.len());
-    out.targets.push(Target { space, symbol: sym });
-    idx
-}
-
-fn resolve_x64_outside<'a>(
-    names: &dyn Names,
-    of: Outside,
-    space: Space,
-    allow_c_name: bool,
-    out: &mut Emitted<'a>,
-    inst: usize,
-) -> Result<u32, TierError> {
-    match names.name(of) {
-        Some(Named::Symbol(symbol)) => {
-            let idx = u32_of(out.targets.len());
-            out.targets.push(Target { space, symbol });
-            Ok(idx)
-        }
-        Some(Named::C(_) | Named::WeakC(_)) if !allow_c_name => {
-            Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "C name for non-func/static" })
-        }
-        Some(Named::C(name)) => Ok(push_c_target(name, Symbol::of_name(name), Space::Outside, out)),
-        Some(Named::WeakC(name)) => Ok(push_c_target(name, Symbol::of_name(name), Space::WeakOutside, out)),
-        None => Err(TierError::NoName { tier: TIER, of }),
-    }
+    out.outside(name)
 }
 
 /// Queue halves low first. A spill-to-spill edge uses GPR copies unless an
@@ -1782,7 +1751,7 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
             CallMode::DirectBl => (x64::call_rel32(buf), RelocKind::Pc32),
             CallMode::GotSlot => (x64::call_rip_got(buf), RelocKind::GotPc32),
         };
-        out.relocs.push(Reloc { at: u32_of(disp), in_relro: false, kind, target, addend: -4 });
+        with alloc = out.allocator() { out.relocs.push(Reloc { at: u32_of(disp), in_relro: false, kind, target, addend: -4 }); }
     }
 
     fn emit_runtime_call(
@@ -1796,12 +1765,14 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
         let start = u32_of(buf.len());
         self.emit_relocated_call(buf, out, target);
         if record_unwind {
-            out.unwind.push(blaze_code::unwind::Row {
-                start,
-                len: u32_of(buf.len()) - start,
-                landing: 0,
-                action: blaze_code::unwind::Action::Continue,
-            });
+            with alloc = out.allocator() {
+                out.unwind.push(blaze_code::unwind::Row {
+                    start,
+                    len: u32_of(buf.len()) - start,
+                    landing: 0,
+                    action: blaze_code::unwind::Action::Continue,
+                });
+            }
         }
     }
 
@@ -2385,7 +2356,7 @@ fn emit_opt_x64_inner<'a>(
                 });
             }
         }
-        out.code = code;
+        with alloc = alloc { out.code.extend_from_slice(&code); }
         return Ok((
             out,
             X64EmitStats {
@@ -4054,10 +4025,12 @@ fn emit_x64_body<'a>(
             row.landing = u32_of(at_usize(block_byte_off, to_idx(row.landing)));
         }
     }
-    out.pads.reserve(out.unwind.len());
-    for i in 0..out.unwind.len() {
-        let pad = out.unwind[i].pad();
-        out.pads.push(pad);
+    with alloc = alloc {
+        out.pads.reserve(out.unwind.len());
+        for i in 0..out.unwind.len() {
+            let pad = out.unwind[i].pad();
+            out.pads.push(pad);
+        }
     }
 
     if !guard_patches.is_empty() {
@@ -4066,7 +4039,7 @@ fn emit_x64_body<'a>(
         let at = stack_protect::emit_x86_64_fail_block(&mut code, got);
         let target = resolve_x64_c_routine(stack_protect::STACK_CHK_FAIL, &mut out);
         let kind = if got { RelocKind::GotPc32 } else { RelocKind::Pc32 };
-        out.relocs.push(Reloc { at: u32_of(at), in_relro: false, kind, target, addend: -4 });
+        with alloc = alloc { out.relocs.push(Reloc { at: u32_of(at), in_relro: false, kind, target, addend: -4 }); }
         for &disp_at in guard_patches.iter() {
             if i32::try_from(cold_offset - (disp_at + 4)).is_err() {
                 return Err(TierError::TooLarge { tier: TIER, what: "stack protector failure branch" });
@@ -4074,7 +4047,7 @@ fn emit_x64_body<'a>(
             patch_rel32(&mut code, disp_at, cold_offset);
         }
     }
-    out.code = code;
+    with alloc = alloc { out.code.extend_from_slice(&code); }
     Ok(out)
 }
 
@@ -5102,13 +5075,15 @@ fn emit_x64_intrinsic_trap<'a>(
 ) -> Result<(), TierError> {
     let at = u32::try_from(buf.len())
         .map_err(|_| TierError::TooLarge { tier: TIER, what: "x86-64 trap offset" })?;
-    out.traps.push(TrapRow {
-        at,
-        kind: TrapKind::Intrinsic,
-        site: ordinal.map(|ord| (0, ord)),
-        held: Held::Unknown,
-        subject: None,
-    });
+    with alloc = out.allocator() {
+        out.traps.push(TrapRow {
+            at,
+            kind: TrapKind::Intrinsic,
+            site: ordinal.map(|ord| (0, ord)),
+            held: Held::Unknown,
+            subject: None,
+        });
+    }
     x64::ud2(buf);
     Ok(())
 }
@@ -6672,12 +6647,12 @@ fn emit_x64_alu_mem_inst<'a>(
                         Some(RefKind::Static) => {
                             let target = resolve_x64_outside(names, Outside::Static(rec.place), Space::Static, true, out, inst)?;
                             let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
-                            out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                            with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 }); }
                         }
                         Some(RefKind::Vtable) => {
                             let target = resolve_x64_outside(names, Outside::Vtable(rec.place), Space::Vtable, false, out, inst)?;
                             let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
-                            out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                            with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 }); }
                         }
                         Some(RefKind::Data) => {
                             // The row and every row it points to, with their words and position
@@ -6686,7 +6661,7 @@ fn emit_x64_alu_mem_inst<'a>(
                             rows.resize(view.datas.len(), None);
                             let off = i64::from(super::lir_helpers::place_data_row(rec.place, &view, names, &mut rows, out, inst, alloc)?);
                             let disp_at = u32_of(x64::lea_rip_rel(&mut code, rd));
-                            out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: off - 4 });
+                            with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: off - 4 }); }
                         }
                         _ => return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x64 data_addr" }),
                     }
@@ -6697,7 +6672,7 @@ fn emit_x64_alu_mem_inst<'a>(
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
                     let target = resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?;
                     let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
-                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                    with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 }); }
                     ctx.store_gpr_spill(&mut code, rd, sp);
                 }
                 Op::TlsAddr => {
@@ -6712,7 +6687,7 @@ fn emit_x64_alu_mem_inst<'a>(
                     let idx_t = resolve_x64_outside(names, Outside::Tls(rec.place), Space::Tls, false, out, inst)?;
                     let getter_t = resolve_x64_outside(names, Outside::TlsGetter, Space::Func, false, out, inst)?;
                     let d_desc = u32_of(x64::mov_rip_got(&mut code, RDI));
-                    out.relocs.push(Reloc { at: d_desc, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 });
+                    with alloc = alloc { out.relocs.push(Reloc { at: d_desc, in_relro: false, kind: RelocKind::GotPc32, target: desc_t, addend: -4 }); }
                     x64::load_disp(&mut code, 8, R10, RDI, blaze_code::tls::DESC_ROOT);
                     // Sign-extend bit 62 over the `ROOT_OWN` flag bit (bit 63).
                     x64::shift_ri(&mut code, true, 4, R10, 1);
@@ -6721,7 +6696,7 @@ fn emit_x64_alu_mem_inst<'a>(
                     x64::alu_rr(&mut code, true, 0x01, RDX, R10);
                     x64::load_disp(&mut code, 8, R11, RDX, 0);
                     let d_idx = u32_of(x64::mov_rip_got(&mut code, RSI));
-                    out.relocs.push(Reloc { at: d_idx, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 });
+                    with alloc = alloc { out.relocs.push(Reloc { at: d_idx, in_relro: false, kind: RelocKind::GotPc32, target: idx_t, addend: -4 }); }
                     x64::test_rr(&mut code, true, R11, R11);
                     let no_table = x64::jcc_rel32(&mut code, Cc::E);
                     x64::load_disp(&mut code, 8, R10, R11, blaze_code::tls::TABLE_LEN);
@@ -8041,11 +8016,11 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             match call_mode {
                                 CallMode::DirectBl => {
                                     let disp_at = u32_of(x64::jmp_rel32(&mut code));
-                                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target, addend: -4 });
+                                    with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::Pc32, target, addend: -4 }); }
                                 }
                                 CallMode::GotSlot => {
                                     let disp_at = u32_of(x64::jmp_rip_got(&mut code));
-                                    out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
+                                    with alloc = alloc { out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 }); }
                                 }
                             }
                         } else {
@@ -8065,16 +8040,18 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         // offsets are known (`emit_x64_body` step 6).
                         let unwind_b = at_u32(view.extra, at + 3);
                         let action = landing_action(view.block_kind(Block(unwind_b)))?;
-                        out.unwind.push(blaze_code::unwind::Row { start: call_start, len: call_len, landing: unwind_b, action });
+                        with alloc = alloc { out.unwind.push(blaze_code::unwind::Row { start: call_start, len: call_len, landing: unwind_b, action }); }
                     } else if ctx.has_landing {
                         // In a function with landing pads, the personality reads a call no row
                         // covers as "terminate": an ordinary call unwinds on.
-                        out.unwind.push(blaze_code::unwind::Row {
-                            start: call_start,
-                            len: call_len,
-                            landing: 0,
-                            action: blaze_code::unwind::Action::Continue,
-                        });
+                        with alloc = alloc {
+                            out.unwind.push(blaze_code::unwind::Row {
+                                start: call_start,
+                                len: call_len,
+                                landing: 0,
+                                action: blaze_code::unwind::Action::Continue,
+                            });
+                        }
                     }
                     if loc != X64Loc::None && ty != Ty::NONE {
                         if ty == Ty::F128 {
@@ -9137,7 +9114,7 @@ mod tests {
                 "{op:?} ({ty:?}) expected {expected_traps} trap rows, got {}",
                 emitted.traps.len()
             );
-            for trap in &emitted.traps {
+            for trap in emitted.traps.iter() {
                 let off = usize::try_from(trap.at).expect("trap offset fits usize");
                 assert_eq!(
                     emitted.code.get(off..off + 2),

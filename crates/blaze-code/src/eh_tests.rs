@@ -6,7 +6,7 @@
 //! nightly-2026-10-27), quoted in eh.rs. A planted bug, a pad one instruction late, is caught.
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, FixedVec, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, FixedVec, LinearGuard};
 
 use crate::eh::{self, EhError, Placed};
 use crate::record::Pad;
@@ -278,9 +278,9 @@ fn expected(row: Row) -> Found {
 fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u32]) -> Result<Unwound, (u32, Found, Found)> {
     let alloc = blaze_own::testing::heap().alloc();
     let read = unwind::of_rows(Some(frame), planted, insts * 4).unwrap();
-    let mut out = Vec::new_in(alloc);
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
-    let made = eh::entry(&read, placed, &mut out).unwrap();
+    let made = eh::entry(&read, placed, &mut (&mut *out, alloc)).unwrap();
     let b = out;
     let body = unwind_at(&b, CODE_AT + u64::from(frame.prologue()));
     assert_eq!((body.pc_begin, body.pc_range), (CODE_AT, u64::from(insts) * 4));
@@ -309,9 +309,9 @@ fn three_functions_read_back() {
     let alloc = blaze_own::testing::heap().alloc();
     // One: a frame and no pads: `zR`, no personality, no LSDA.
     let read = unwind::of_rows(Some(Frame::PLAIN), &[], 8 * 4).unwrap();
-    let mut out = Vec::new_in(alloc);
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: None };
-    let made = eh::entry(&read, placed, &mut out).unwrap();
+    let made = eh::entry(&read, placed, &mut (&mut *out, alloc)).unwrap();
     assert_eq!(made.lsda, None);
     let at0 = unwind_at(&out, CODE_AT);
     assert_eq!((at0.cfa, at0.saved.len(), at0.personality, at0.lsda), ((31, 0), 0, None, None));
@@ -334,10 +334,10 @@ fn three_functions_read_back() {
 
     // No frame, no entry; a landing with no routine, refused.
     let read = unwind::of_rows(None, &[], 4 * 4).unwrap();
-    assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoFrame));
+    assert_eq!(eh::entry(&read, placed, &mut (&mut *out, alloc)), Err(EhError::NoFrame));
     let one_row = [row(20, 40, Action::Cleanup)];
     let read = unwind::of_rows(Some(Frame::PLAIN), &one_row, 16 * 4).unwrap();
-    assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoPersonality));
+    assert_eq!(eh::entry(&read, placed, &mut (&mut *out, alloc)), Err(EhError::NoPersonality));
 }
 
 #[test]
@@ -348,9 +348,9 @@ fn x86_64_eh_entry_encodes_sysv_amd64_cfa_and_lsda() {
     assert_eq!(frame.x64_prologue(), 7);
     let rows = [Row { start: 7, len: 5, landing: 19, action: Action::Cleanup }];
     let u = unwind::of_rows_x86_64(Some(frame), &rows, 32).unwrap();
-    let mut out = Vec::new_in(alloc);
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
-    let made = eh::entry(&u, placed, &mut out).unwrap();
+    let made = eh::entry(&u, placed, &mut (&mut *out, alloc)).unwrap();
     let entry_state = unwind_at(&out, CODE_AT);
     assert_eq!((entry_state.cfa, &entry_state.saved[..]), ((7, 8), &[(16, -8)][..]));
     let after_push_rbp = unwind_at(&out, CODE_AT + 1);

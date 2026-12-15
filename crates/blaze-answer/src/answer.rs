@@ -6,7 +6,7 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::Name;
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
 
 /// A view's own table: on [`SharedAlloc`], so an [`AnswerView`] is `Sync` and a phase's workers
 /// read it at once.
@@ -173,8 +173,8 @@ fn root_limits_are_checked_before_following_children() {
 }
 
 /// The root's bytes: the commit record of one answer.
-pub(crate) fn encode_root<'m>(serial: Serial, tree: &TreeDigest, lines: &LinesKey, summary: &[u8], segments: &[SegmentRef], alloc: Alloc<'m>) -> AVec<'m, u8> {
-    let mut out = Vec::with_capacity_in(ROOT_HEAD + summary.len() + 4 + ROOT_ENTRY * segments.len(), alloc);
+pub(crate) fn encode_root(serial: Serial, tree: &TreeDigest, lines: &LinesKey, summary: &[u8], segments: &[SegmentRef]) -> CapVec<u8> using alloc: Alloc<'_> {
+    let mut out = CapVec::with_capacity(ROOT_HEAD + summary.len() + 4 + ROOT_ENTRY * segments.len());
     out.extend_from_slice(&ROOT_MAGIC);
     put_u32(&mut out, FORMAT);
     put_u64(&mut out, serial.0);
@@ -405,13 +405,13 @@ impl<'a> AnswerView<'a> {
     }
 
     /// The tasks `file`'s plan lists, ascending: every plans run's entries for the file, summed.
-    pub fn file_tasks<'m>(&self, file: TaskId, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
-        summed(SegmentKind::Plans, &self.plans, file.0, alloc)
+    pub fn file_tasks<'m>(&self, file: TaskId, alloc: Alloc<'m>) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> {
+        with (alloc = alloc) { summed(SegmentKind::Plans, &self.plans, file.0) }
     }
 
     /// The tasks whose row made findings or failed, ascending: every findings run, summed.
-    pub fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
-        summed(SegmentKind::Findings, &self.findings, 0, alloc)
+    pub fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> {
+        with (alloc = alloc) { summed(SegmentKind::Findings, &self.findings, 0) }
     }
 
     /// The id of the task `name`.
@@ -487,8 +487,8 @@ impl<'a> AnswerView<'a> {
     /// The tasks whose rows read `cell`, ascending: the signed entries of every run for the
     /// cell, summed per task (at most [`MAX_RUNS`] runs, each a binary search). A sum other than
     /// 0 or 1 is [`AnswerError::ReadersSum`].
-    pub fn readers<'m>(&self, cell: CellNo, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
-        summed(SegmentKind::Run, &self.runs, cell.0, alloc)
+    pub fn readers<'m>(&self, cell: CellNo, alloc: Alloc<'m>) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> {
+        with (alloc = alloc) { summed(SegmentKind::Run, &self.runs, cell.0) }
     }
 
     /// Whether `task`'s row reads `cell`, and the fields compared: the task's signed entries under
@@ -564,11 +564,11 @@ impl<'a> AnswerView<'a> {
 /// binary search a run), summed per task. Keep one cursor per matching run. The leaves of the
 /// tournament hold their current postings, and each internal node holds its smallest child.
 /// Advancing one cursor updates only its path to the root.
-fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
+fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32) -> Result<Vec<TaskId, Alloc<'m>>, AnswerError> using alloc: Alloc<'m> {
     // A posting uses bit 31 for its sign, so no decoded TaskId can be u32::MAX.
     const END: (u32, usize, i32) = (u32::MAX, 0, 0);
     let mut cursors = LinearGuard::new(
-        with alloc = alloc { CapVec::with_capacity(runs.len()) },
+        CapVec::with_capacity(runs.len()),
         |v: CapVec<_>| v.drop_with(alloc),
     );
     let mut tree = [END; 2 * MAX_RUNS];
@@ -579,7 +579,7 @@ fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, alloc: A
         if let Some((_, (task, sign))) = cursor.next() {
             let slot = cursors.len();
             tree[leaves + slot] = (task.0, slot, sign);
-            with alloc = alloc { cursors.push((*segment, cursor)); }
+            cursors.push((*segment, cursor));
         }
     }
     for parent in (1..leaves).rev() {
@@ -620,12 +620,13 @@ fn a_disordered_posting_slice_names_its_segment() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut entries = [(7, 1, 1), (7, 3, 1)];
-    let mut bytes = encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1), alloc).unwrap().unwrap();
+    let bytes = with (alloc = alloc) { encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1)) }.unwrap().unwrap();
+    let mut bytes = LinearGuard::new(bytes, |v: CapVec<u8>| v.drop_with(alloc));
     let last = bytes.len() - 4;
     bytes[last..].copy_from_slice(&0u32.to_le_bytes());
     let run = RunView::open(&bytes, SegmentKind::Run, 5).unwrap();
     assert_eq!(
-        summed(SegmentKind::Run, &[(5, run)], 7, alloc).unwrap_err(),
+        with (alloc = alloc) { summed(SegmentKind::Run, &[(5, run)], 7) }.unwrap_err(),
         AnswerError::Unsorted { segment: 5, section: "matched run slice", at: 1 }
     );
 }

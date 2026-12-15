@@ -9,7 +9,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, cap::CompactVec};
+use blaze_own::{
+    Alloc, AllocFailure, Brand, BrandedAlloc, DropWith, Erased, LinearGuard,
+    cap::{CompactVec, Vec},
+};
 use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
@@ -191,23 +194,58 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for VerifiedCapMa
     }
 }
 
+/// Canonical manifest bytes owned by the caller's branded allocator.
+#[blaze::linear]
+pub struct EncodedManifest<'id> {
+    bytes: Vec<u8>,
+    _brand: Brand<'id>,
+}
+
+impl<'id> EncodedManifest<'id> {
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.bytes.as_mut_slice()
+    }
+
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        self.bytes.drop_with(erased.handle());
+    }
+}
+
+impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EncodedManifest<'id> {
+    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
+        self.free(alloc);
+    }
+}
+
 /// Encodes `policy` into a deterministic canonical `.blzcap` byte vector (`BLZCAP01` + v1 +
 /// sorted deduplicated rule tables + 32-byte BLAKE3 trailer).
 pub fn encode_blzcap<'id, A: Allocator>(
     policy: &CapabilityPolicy<'id>,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, ManifestError> {
-    // Keep the CLI's branded output buffer, but sort each section in capability-owned scratch.
-    let scratch = Erased::new(alloc.alloc());
-    let fs_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.fs_allow.as_slice()) }?;
-    let fs_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.fs_deny.as_slice()) }?;
-    let net_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.net_allow.as_slice()) }?;
-    let net_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.net_deny.as_slice()) }?;
-    let env_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.env_allow.as_slice()) }?;
-    let env_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.env_deny.as_slice()) }?;
-    let proc_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.proc_allow.as_slice()) }?;
-    let proc_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.proc_deny.as_slice()) }?;
-    let mut out = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+) -> Result<EncodedManifest<'id>, ManifestError> {
+    let erased = Erased::new(alloc.alloc());
+    let bytes = with alloc = erased.handle() { encode_bytes(policy)? };
+    Ok(EncodedManifest { bytes, _brand: alloc.brand() })
+}
+
+fn encode_bytes(policy: &CapabilityPolicy<'_>) -> Result<Vec<u8>, ManifestError>
+using alloc: Alloc<'_> {
+    let fs_allow = sort_dedup_copy(policy.fs_allow.as_slice())?;
+    let fs_deny = sort_dedup_copy(policy.fs_deny.as_slice())?;
+    let net_allow = sort_dedup_copy(policy.net_allow.as_slice())?;
+    let net_deny = sort_dedup_copy(policy.net_deny.as_slice())?;
+    let env_allow = sort_dedup_copy(policy.env_allow.as_slice())?;
+    let env_deny = sort_dedup_copy(policy.env_deny.as_slice())?;
+    let proc_allow = sort_dedup_copy(policy.proc_allow.as_slice())?;
+    let proc_deny = sort_dedup_copy(policy.proc_deny.as_slice())?;
+    let mut out = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.drop_with(alloc));
 
     let mut flags: u16 = 0;
     if policy.allow_all {
@@ -230,7 +268,7 @@ pub fn encode_blzcap<'id, A: Allocator>(
         if out.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
         }
-        out.try_extend_from_slice(alloc, bytes)?;
+        out.try_extend_from_slice(bytes)?;
         Ok(())
     };
     emit(&BLZCAP_MAGIC)?;
@@ -266,7 +304,7 @@ pub fn encode_blzcap<'id, A: Allocator>(
         return Err(ManifestError::TooLarge);
     }
     let digest = blaze_blake3::hash(out.as_slice());
-    out.try_extend_from_slice(alloc, &digest)?;
+    out.try_extend_from_slice(&digest)?;
     Ok(LinearGuard::dismiss(out))
 }
 

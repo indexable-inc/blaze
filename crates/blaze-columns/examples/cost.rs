@@ -25,7 +25,7 @@ use blaze_columns::enc::{
     DictUse, GetCost, IdView, IntPolicy, IntView, Scheme, StrPolicy, StrScheme, StrView, encode_ids, encode_ints,
     encode_strs,
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{DropWith, LinearGuard, Vec, cap};
 use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 
 /// Random gets a row times.
@@ -119,9 +119,10 @@ fn ints_column(name: &str, values: &[u64], heap: &'static blaze_own::Heap) {
     rows.push(("chosen".to_owned(), IntPolicy::RECORD));
     rows.push(("chosen const".to_owned(), IntPolicy::CONSTANT));
     for (label, policy) in rows {
-        let mut bytes = Vec::new_in(heap.alloc());
+        let mut bytes = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap.alloc()));
         let start = Instant::now();
-        let choice = match encode_ints(values, policy, heap.alloc(), &mut bytes) {
+        let result = with alloc = heap.alloc() { encode_ints(values, policy, &mut bytes) };
+        let choice = match result {
             Ok(choice) => choice,
             Err(e) => {
                 println!("  {label:<14} refused: {e}");
@@ -206,9 +207,10 @@ fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
     rows.push(("chosen".to_owned(), StrPolicy::RECORD));
     let mut buf = std::vec![0u8; 1 << 16];
     for (label, policy) in rows {
-        let mut bytes = Vec::new_in(heap.alloc());
+        let mut bytes = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap.alloc()));
         let start = Instant::now();
-        let choice = match encode_strs(strs, policy, heap.alloc(), &mut bytes) {
+        let result = with alloc = heap.alloc() { encode_strs(strs, policy, &mut bytes) };
+        let choice = match result {
             Ok(choice) => choice,
             Err(e) => {
                 println!("  {label:<14} refused: {e}");
@@ -293,12 +295,13 @@ fn scope_ids(heap: &'static blaze_own::Heap) {
     );
     println!("  {:<14} {:>10} {:>10} {:>7} {:>9}", "column", "plain", "dict", "ratio", "get ns");
     for (label, pick) in [("def", 0usize), ("vis_key", 1)] {
-        let mut encoded: std::vec::Vec<Vec<u8, Alloc<'static>>> = std::vec::Vec::new();
+        let mut encoded = std::vec::Vec::new();
         let (mut plain, mut dict) = (0usize, 0usize);
         for (defs, vis) in &records {
             let rows = if pick == 0 { defs } else { vis };
-            let mut bytes = Vec::new_in(heap.alloc());
-            if let Err(e) = encode_ids(rows, heap.alloc(), &mut bytes) {
+            let mut bytes = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap.alloc()));
+            let result = with alloc = heap.alloc() { encode_ids(rows, &mut bytes) };
+            if let Err(e) = result {
                 println!("  {label:<14} refused: {e}");
                 return;
             }

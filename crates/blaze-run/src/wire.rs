@@ -35,8 +35,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 
+use crate::guarded::GuardedVec;
 use crate::head::{le32, word};
 use crate::plan::NotKept;
 use crate::postings::{FnName, ReadName};
@@ -239,7 +240,7 @@ fn sorted<T: Ord>(items: &[T], what: &'static str) -> Result<(), WireError> {
 
 /// The report's bytes, in `alloc`. Refuses a list or a text over its cap and a list not sorted
 /// or with a name twice (the child sorts them first: `child::Asks`).
-pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, WireError> {
+pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, WireError> {
     let (outcome, place, refusal, text) = match report.outcome {
         Outcome::Returned => (RETURNED, None, 0, ""),
         Outcome::Panicked { message, at } => (PANICKED, at, 0, message),
@@ -257,7 +258,7 @@ pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<AVec<'b, u8>,
     sorted(report.entered, "entered function")?;
     sorted(report.reads, "outside read")?;
     let body_len = ENDED_FIXED + NAME * (report.entered.len() + report.reads.len()) + text.len();
-    let mut body = Vec::with_capacity_in(HEADER + body_len, alloc);
+    let mut body = with alloc = alloc { GuardedVec::with_capacity(HEADER + body_len) };
     // The header first, its digest filled in once the body is written.
     let first = head(KIND_ENDED, report.row, body_len);
     body.extend_from_slice(&first);

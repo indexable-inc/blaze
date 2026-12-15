@@ -19,7 +19,7 @@ use std::{
 };
 
 use blaze_core::wait::Deadline;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_roots::{Digest, Mount, RelPath, Root, RootId, RootKind, Roots, Seen};
 use core::time::Duration;
 
@@ -44,7 +44,7 @@ impl RootFiles for NoPackages {
     fn seen(&self, _: RootId, _: RelPath<'_>) -> Result<Seen, Fault> {
         Ok(Seen::Absent)
     }
-    fn read_output(&self, _: RelPath<'_>, _: u32, _: &mut AVec<'_, u8>) -> Result<(), Fault> {
+    fn read_output(&self, _: RelPath<'_>, _: u32, _: &mut Vec<u8>) -> Result<(), Fault> using alloc: Alloc<'_> {
         Ok(())
     }
     fn list_output(&self, _: &mut dyn FnMut(RelPath<'_>, Digest, u64) -> Result<(), Fault>) -> Result<(), Fault> {
@@ -130,7 +130,7 @@ fn this_binary() -> String {
 const CHILD_ARGS: [&str; 4] = ["--exact", "procs::hermetic::process_tests::hostile_child", "--nocapture", "--test-threads=1"];
 
 /// The plan of a spec over `folder`, as the backend makes it, with `system` the backend's set.
-fn with_plan<R>(folder: &Folder, exe: &str, system: &[&str], body: impl FnOnce(&HermeticSpec<'_>, &Plan<'_>) -> R) -> R {
+fn with_plan<R>(folder: &Folder, exe: &str, system: &[&str], body: impl FnOnce(&HermeticSpec<'_>, &Plan) -> R) -> R {
     let inside = folder.path("inside");
     let out = folder.path("out");
     let list = [Root { name: "inside", kind: RootKind::Tree { tree: Digest([4; 32]) } }, Root { name: "out", kind: RootKind::Output }];
@@ -156,6 +156,7 @@ fn with_plan<R>(folder: &Folder, exe: &str, system: &[&str], body: impl FnOnce(&
     })
     .unwrap();
     let plan = Plan::new(PlanOpts { spec: &spec, system, files: &NoPackages, alloc: heap() }, blaze_own::planted::NoPlant).unwrap();
+    let plan = LinearGuard::new(plan, |p| p.drop_with(heap()));
     body(&spec, &plan)
 }
 
@@ -236,10 +237,11 @@ fn run_shipped(folder: &Folder, program: &str, args: &[&str], env: &[(&str, &str
     })
     .unwrap_or_else(|error| panic!("{program}: the spec was refused: {error}"));
     let confinement = super::confinement(&spec, &NoPackages, heap()).unwrap();
+    let confinement = LinearGuard::new(confinement, |v| v.drop_with(heap()));
     let confinement = String::from_utf8_lossy(&confinement).into_owned();
     let hermetic = super::Hermetic::new(super::HermeticCapOpts { spawner, clock });
     let ran = match hermetic.run(&cx, &spec, &NoPackages, heap()) {
-        Ok(ran) => ran,
+        Ok(ran) => LinearGuard::new(ran, |run| run.drop_with(heap())),
         Err(error) => panic!("{program}: the run was refused: {error}; it was to run under:\n{confinement}"),
     };
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
@@ -315,7 +317,13 @@ blaze_sim::kind_test! {
             report: ReportSpec::WholeRoots,
         })
         .unwrap();
-        let err = hermetic.run(&cx, &burn_spec, &NoPackages, heap()).err().expect("CPU-burning child must hit budget");
+        let err = match hermetic.run(&cx, &burn_spec, &NoPackages, heap()) {
+            Err(error) => error,
+            Ok(run) => {
+                run.drop_with(heap());
+                panic!("CPU-burning child must hit budget");
+            }
+        };
         assert!(
             matches!(err.fault, Fault::Stopped(super::Stop::Budget(super::Over::Cpu { .. }))),
             "expected Over::Cpu from child CPU metering, got {err}"
@@ -346,6 +354,7 @@ blaze_sim::kind_test! {
         let ran = hermetic
             .run(&cx, &rapid_spec, &NoPackages, heap())
             .unwrap_or_else(|error| panic!("rapid child exit must not fail metering: {error}"));
+        let ran = LinearGuard::new(ran, |run| run.drop_with(heap()));
         assert_eq!(ran.exit, crate::procs::Exit::Exited(0));
     }
 }
@@ -385,7 +394,8 @@ blaze_sim::kind_test! {
         let exe = this_binary();
         with_plan(&folder, &exe, &super::landlock::SYSTEM, |spec, plan| {
             let prepared = super::landlock::prepare(plan, spec.budget(), false).unwrap();
-            let rendered = String::from_utf8_lossy(&super::confinement(spec, &NoPackages, heap()).unwrap()).into_owned();
+            let text = LinearGuard::new(super::confinement(spec, &NoPackages, heap()).unwrap(), |v| v.drop_with(heap()));
+            let rendered = String::from_utf8_lossy(&text).into_owned();
             let attempt = |path: &str| {
                 let mut command = Command::new(&exe);
                 command.args(spec.args()).env_clear().env(ATTEMPT, path).current_dir(Path::new(spec.cwd()));

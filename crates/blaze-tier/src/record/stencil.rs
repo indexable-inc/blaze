@@ -376,20 +376,22 @@ mod tests {
         span_hi: u32,
         alloc: Alloc<'a>,
     ) -> crate::record::RecordBytes<'a> {
-        let mut e = Emitted::new_in(alloc);
-        for &w in insts {
-            e.code.extend_from_slice(&w.to_le_bytes());
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            for &w in insts {
+                e.code.extend_from_slice(&w.to_le_bytes());
+            }
+            let t_out = e.outside(first_outside);
+            let t_fn = e.target(Target { space: Space::Func, symbol: Symbol::of_name(second_func) });
+            e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: t_out, addend: 0 });
+            e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_out, addend: 0 });
+            e.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: t_fn, addend: 0 });
+            // Different source positions must be stripped from StencilDigest.
+            e.positions.push(Position { at: 0, frame: OUTERMOST, span_lo: 0, span_hi });
+            declare(&mut e, &BasicDeclares).unwrap();
+            let sealed = seal(e).unwrap();
+            encoded(&sealed, alloc)
         }
-        let t_out = e.outside(first_outside);
-        let t_fn = e.target(Target { space: Space::Func, symbol: Symbol::of_name(second_func) });
-        e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: t_out, addend: 0 });
-        e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_out, addend: 0 });
-        e.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::Branch26, target: t_fn, addend: 0 });
-        // Different source positions must be stripped from StencilDigest.
-        e.positions.push(Position { at: 0, frame: OUTERMOST, span_lo: 0, span_hi });
-        declare(&mut e, &BasicDeclares).unwrap();
-        let sealed = seal(e).unwrap();
-        encoded(&sealed, alloc)
     }
 
     #[test]
@@ -503,15 +505,17 @@ mod tests {
 
         // Unresolved `PositionPart::Code` slot mutates `.text` bytes per instantiation -> rejected.
         let mut e = Emitted::new_in(alloc);
-        e.code.extend_from_slice(&RET.to_le_bytes());
-        e.code.extend_from_slice(&[0u8; 4]);
-        e.position_slots.push(PositionRow {
-            part: PositionPart::Code,
-            at: 4,
-            item: 0x42,
-            site: 1,
-            field: PositionField::Line,
-        });
+        with alloc = alloc {
+            e.code.extend_from_slice(&RET.to_le_bytes());
+            e.code.extend_from_slice(&[0u8; 4]);
+            e.position_slots.push(PositionRow {
+                part: PositionPart::Code,
+                at: 4,
+                item: 0x42,
+                site: 1,
+                field: PositionField::Line,
+            });
+        }
         let sealed = seal(e).unwrap();
         let pos_bytes = encoded(&sealed, alloc);
         let pos_view = read(&pos_bytes).unwrap();

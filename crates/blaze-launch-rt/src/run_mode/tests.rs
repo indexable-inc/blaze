@@ -10,7 +10,7 @@ use blaze_launch::{Slot, Thread, Tier};
 use blaze_own::{Alloc, cap};
 use crate::guarded::{Guarded, guard};
 use blaze_run::{Nanos, SlotId};
-use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, Sealed, declare, encode, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, Sealed, declare, encoded, seal};
 
 use super::{Act, Event, Memory, Outside, Placing, Plant, RecordSource, RunMode, RunModeError, ThreadKey};
 use crate::code_unwind::Step;
@@ -29,23 +29,22 @@ const AREA: u64 = WORDS + 0x4000_0000;
 const F: Symbol = Symbol([1; 32]);
 const G: Symbol = Symbol([2; 32]);
 
-// blaze-tier's encoder requires its allocator-backed output buffer.
 pub(super) fn encoded_record<'a>(sealed: &Sealed<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
-    let mut out = blaze_own::Vec::new_in(alloc);
-    encode(sealed, &mut out);
-    guard(cap::Vec::from_slice(&out), alloc)
+    guard(encoded(sealed, alloc).into_vec(), alloc)
 }
 
 /// `f`: `call g; ret`, with a standard frame, so it has an unwind entry to register.
 fn record(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
     let mut r = Emitted::new_in(alloc);
-    for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
-        r.code.extend_from_slice(&inst.to_le_bytes());
+    with alloc = alloc {
+        for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        let g = r.target(Target { space: Space::Func, symbol: G });
+        r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: g, addend: 0 });
+        r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: g, addend: 0 });
+        r.unwind_frame = Some(Frame::PLAIN);
     }
-    let g = r.target(Target { space: Space::Func, symbol: G });
-    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: g, addend: 0 });
-    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: g, addend: 0 });
-    r.unwind_frame = Some(Frame::PLAIN);
     declare(&mut r, &BasicDeclares).expect("the record declares");
     let sealed = seal(r).expect("the record seals");
     with alloc = alloc { encoded_record(&sealed) }
@@ -202,7 +201,7 @@ fn carry(
         next += 1;
         match act {
             Act::Stub { slot } => memory.stub(slot).expect("a stub"),
-            Act::Place { slot, record } => mode.place_into(slot, record, source, memory, plant, acts).expect("the record places"),
+            Act::Place { slot, record } => mode.place(slot, record, source, memory, plant, acts).expect("the record places"),
             Act::Promote { slot, record } => mode.promote(slot, record, source, memory, plant).expect("the record promotes"),
             Act::InstallOsr { slot, header, record } => {
                 mode.install_osr(slot, header, record, source, memory).expect("the OSR record installs")
@@ -237,12 +236,12 @@ fn scenario(plant: Plant) -> Seen {
     let mut acts = guard(cap::Vec::new(), alloc);
     let mut woken = guard(cap::Vec::new(), alloc);
 
-    let entry = mode.start_into(F, &mut acts).expect("the entry is numbered");
+    let entry = mode.start(F, &mut acts).expect("the entry is numbered");
     assert_eq!(entry, SlotId(0), "the entry is slot 0");
     carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
-    mode.on_into(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
+    mode.on(Event::Tick(Nanos(1)), &mut acts).expect("a tick");
     for thread in [Thread(1), Thread(2)] {
-        mode.on_into(Event::Fired { thread, slot: entry }, &mut acts).expect("a stub fires");
+        mode.on(Event::Fired { thread, slot: entry }, &mut acts).expect("a stub fires");
         carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
     }
 
@@ -261,8 +260,8 @@ fn scenario(plant: Plant) -> Seen {
     Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare encodes");
     Down::Publish { slot: Slot(7), tier: Tier::Zero, record: source.id }.encode(2, &mut down).expect("Publish encodes");
     let half = down.len() / 2;
-    mode.on_into(Event::Frame(&down[..half]), &mut acts).expect("the first half");
-    mode.on_into(Event::Frame(&down[half..]), &mut acts).expect("the second half");
+    mode.on(Event::Frame(&down[..half]), &mut acts).expect("the first half");
+    mode.on(Event::Frame(&down[half..]), &mut acts).expect("the second half");
     carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
 
     let copies = memory.log.get().0.iter().filter(|&&(slot, step)| slot == entry && step == Step::Copy).count();
@@ -372,20 +371,22 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
     // relro (8 bytes): Abs64 pointing to G's entry thunk.
     let mut e = Emitted::new_in(alloc);
     e.is_x86_64 = true;
-    e.code.extend_from_slice(&[
-        0x55, 0x48, 0x89, 0xE5,
-        0xFF, 0x15, 0, 0, 0, 0,
-        0x48, 0x8B, 0x05, 0, 0, 0, 0,
-        0x48, 0x8D, 0x0D, 0, 0, 0, 0,
-        0x5D, 0xC3,
-    ]);
-    e.relro.resize(8, 0);
-    let g = e.target(Target { space: Space::Func, symbol: G });
-    e.relocs.push(Reloc { at: 6, in_relro: false, kind: RelocKind::GotPc32, target: g, addend: -4 });
-    e.relocs.push(Reloc { at: 13, in_relro: false, kind: RelocKind::GotPc32, target: g, addend: -4 });
-    e.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: -4 });
-    e.words.push(Word { at: 0, target: g, addend: 0 });
-    e.unwind_frame = Some(Frame::PLAIN);
+    with alloc = alloc {
+        e.code.extend_from_slice(&[
+            0x55, 0x48, 0x89, 0xE5,
+            0xFF, 0x15, 0, 0, 0, 0,
+            0x48, 0x8B, 0x05, 0, 0, 0, 0,
+            0x48, 0x8D, 0x0D, 0, 0, 0, 0,
+            0x5D, 0xC3,
+        ]);
+        e.relro.resize(8, 0);
+        let g = e.target(Target { space: Space::Func, symbol: G });
+        e.relocs.push(Reloc { at: 6, in_relro: false, kind: RelocKind::GotPc32, target: g, addend: -4 });
+        e.relocs.push(Reloc { at: 13, in_relro: false, kind: RelocKind::GotPc32, target: g, addend: -4 });
+        e.relocs.push(Reloc { at: 20, in_relro: false, kind: RelocKind::Pc32, target: OWN_RELRO, addend: -4 });
+        e.words.push(Word { at: 0, target: g, addend: 0 });
+        e.unwind_frame = Some(Frame::PLAIN);
+    }
     declare(&mut e, &BasicDeclares).expect("declare x86_64 record");
     let bytes = with alloc = alloc { encoded_record(&seal(e).expect("seal x86_64 record")) };
     let id = RecordId(blaze_blake3::hash(&bytes));
@@ -398,24 +399,24 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
         let mut mode = RunMode::new(alloc);
         let mut acts = guard(cap::Vec::new(), alloc);
         let mut mem = CaptureMem::new(base);
-        let entry = mode.start_into(F, &mut acts)?;
+        let entry = mode.start(F, &mut acts)?;
         for &act in &acts[..] {
             if let Act::Stub { slot } = act { mem.stub(slot)?; }
         }
         acts.clear();
-        mode.on_into(Event::Fired { thread: Thread(1), slot: entry }, &mut acts)?;
+        mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts)?;
         acts.clear();
         let mut down = std::vec::Vec::new();
         let pairs = [Declared { symbol: WireSymbol(F.0), slot: Slot(7) }];
         Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare");
         Down::Publish { slot: Slot(7), tier: Tier::Zero, record: id }.encode(2, &mut down).expect("Publish");
-        mode.on_into(Event::Frame(&down), &mut acts)?;
+        mode.on(Event::Frame(&down), &mut acts)?;
         let mut next = 0;
         while next < acts.len() {
             let act = acts[next];
             next += 1;
             if let Act::Place { slot, record } = act {
-                mode.place_into(slot, record, &source, &mut mem, Plant::None, &mut acts)?;
+                mode.place(slot, record, &source, &mut mem, Plant::None, &mut acts)?;
             }
         }
         Ok(mem)

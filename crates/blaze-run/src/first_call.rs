@@ -34,7 +34,7 @@
 use core::fmt;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
 use crate::{CodeRef, Nanos, SlotId, ThreadId, Why};
@@ -221,7 +221,7 @@ impl<'a> FirstCall<'a> {
 
     /// The slot of `symbol`; a symbol seen for the first time is numbered next, and its words
     /// are made to name its stub ([`Do::Stub`]) before anything that names it is published.
-    pub fn slot_of(&mut self, symbol: Symbol, out: &mut AVec<'_, Do>) -> Result<SlotId, Error> {
+    pub fn slot_of(&mut self, symbol: Symbol, out: &mut impl Extend<Do>) -> Result<SlotId, Error> {
         if let Some(&slot) = self.by_symbol.get(&symbol) {
             return Ok(slot);
         }
@@ -231,7 +231,7 @@ impl<'a> FirstCall<'a> {
         let slot = SlotId(self.slots());
         self.rows.push(Row { symbol, state: State::Stub });
         self.by_symbol.insert(symbol, slot);
-        out.push(Do::Stub { slot });
+        out.extend([Do::Stub { slot }]);
         Ok(slot)
     }
 
@@ -239,7 +239,7 @@ impl<'a> FirstCall<'a> {
     /// parent sent unasked (a callee it compiled behind a publish). Placed at once when a thread
     /// already waits for it; else kept for the first call. Speculation places offers at once:
     /// `place_now` (an offer compiled behind a call, likely to run next) publishes it now.
-    pub fn know(&mut self, symbol: Symbol, code: CodeRef, place_now: bool, out: &mut AVec<'_, Do>) -> Result<SlotId, Error> {
+    pub fn know(&mut self, symbol: Symbol, code: CodeRef, place_now: bool, out: &mut impl Extend<Do>) -> Result<SlotId, Error> {
         let slot = self.slot_of(symbol, out)?;
         let state = self.row(slot)?.state;
         match state {
@@ -259,16 +259,16 @@ impl<'a> FirstCall<'a> {
     }
 
     /// `thread` called `slot` and found its stub. It waits until a [`Do::Wake`] names it.
-    pub fn fired(&mut self, thread: ThreadId, slot: SlotId, now: Nanos, out: &mut AVec<'_, Do>) -> Result<(), Error> {
+    pub fn fired(&mut self, thread: ThreadId, slot: SlotId, now: Nanos, out: &mut impl Extend<Do>) -> Result<(), Error> {
         let row = *self.row(slot)?;
         match row.state {
             // It loaded the word before the store: the word names the body now.
             State::Bound(_) => {
-                out.push(Do::Wake { thread, slot, woken: Woken::Again });
+                out.extend([Do::Wake { thread, slot, woken: Woken::Again }]);
                 return Ok(());
             }
             State::Failed(why) => {
-                out.push(Do::Wake { thread, slot, woken: Woken::Fail(why) });
+                out.extend([Do::Wake { thread, slot, woken: Woken::Fail(why) }]);
                 return Ok(());
             }
             State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_) => {}
@@ -280,11 +280,11 @@ impl<'a> FirstCall<'a> {
         match row.state {
             State::Stub => {
                 self.row_mut(slot)?.state = State::Asked { since: now };
-                out.push(Do::Ask { slot, symbol: row.symbol });
+                out.extend([Do::Ask { slot, symbol: row.symbol }]);
             }
             State::Known(code) => self.publish(slot, code, out)?,
             #[cfg(test)]
-            State::Asked { .. } if self.slip == Slip::AskTwice => out.push(Do::Ask { slot, symbol: row.symbol }),
+            State::Asked { .. } if self.slip == Slip::AskTwice => out.extend([Do::Ask { slot, symbol: row.symbol }]),
             // Single flight: the ask or the publish under way answers this thread too.
             State::Asked { .. } | State::Publishing(_) => {}
             State::Bound(_) | State::Failed(_) => unreachable!("answered above"),
@@ -294,7 +294,7 @@ impl<'a> FirstCall<'a> {
 
     /// The parent's answer to [`Do::Ask`] for `slot`: the record (found by key, or made then), or
     /// why the function has no code.
-    pub fn answered(&mut self, slot: SlotId, answer: Result<CodeRef, Why>, out: &mut AVec<'_, Do>) -> Result<(), Error> {
+    pub fn answered(&mut self, slot: SlotId, answer: Result<CodeRef, Why>, out: &mut impl Extend<Do>) -> Result<(), Error> {
         let state = self.row(slot)?.state;
         match (state, answer) {
             (State::Asked { .. }, Ok(code)) => self.publish(slot, code, out),
@@ -320,7 +320,7 @@ impl<'a> FirstCall<'a> {
 
     /// The driver carried [`Do::Publish`] for `slot`: the word names the body. Every thread
     /// waiting in its stub goes again.
-    pub fn published(&mut self, slot: SlotId, out: &mut AVec<'_, Do>) -> Result<(), Error> {
+    pub fn published(&mut self, slot: SlotId, out: &mut impl Extend<Do>) -> Result<(), Error> {
         let state = self.row(slot)?.state;
         let State::Publishing(code) = state else {
             return Err(Error::NotPublishing { slot, state });
@@ -338,7 +338,7 @@ impl<'a> FirstCall<'a> {
 
     /// The driver's clock reads `now`: each ask unanswered past [`Config::ask_bound`] fails its
     /// waiters with [`Why::Overran`].
-    pub fn tick(&mut self, now: Nanos, out: &mut AVec<'_, Do>) {
+    pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Do>) {
         let bound = self.config.ask_bound;
         for index in 0..self.rows.len() {
             let State::Asked { since } = self.rows[index].state else { continue };

@@ -562,7 +562,7 @@ mod tests {
         RecordFunction, RecordsProgramIn, SequentialExportRunner, Tier, encode_overlay,
         export_records_par_into_sink_with_slots,
     };
-    use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, read, seal, seal_x86_64};
+    use blaze_tier::record::{BasicDeclares, Emitted, declare, encoded, read, seal, seal_x86_64};
 
     #[derive(Default)]
     struct VecSink(std::vec::Vec<u8>);
@@ -589,23 +589,23 @@ mod tests {
         { Platform::LinuxX86_64 }
     }
 
-    fn make_const_fn(platform: Platform, val: u16) -> blaze_own::AVec<'static, u8> {
+    fn make_const_fn(platform: Platform, val: u16) -> blaze_tier::record::RecordBytes<'static> {
         let alloc = blaze_own::SharedAlloc::global().local();
         let mut rec = Emitted::new_in(alloc);
-        if platform.is_x86_64() {
-            rec.code.push(0xB8); // mov eax, imm32
-            rec.code.extend_from_slice(&u32::from(val).to_le_bytes());
-            rec.code.push(0xC3); // ret
-        } else {
-            let mov = 0x5280_0000u32 | (u32::from(val) << 5); // mov w0, #imm16
-            rec.code.extend_from_slice(&mov.to_le_bytes());
-            rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        with alloc = alloc {
+            if platform.is_x86_64() {
+                rec.code.push(0xB8); // mov eax, imm32
+                rec.code.extend_from_slice(&u32::from(val).to_le_bytes());
+                rec.code.push(0xC3); // ret
+            } else {
+                let mov = 0x5280_0000u32 | (u32::from(val) << 5); // mov w0, #imm16
+                rec.code.extend_from_slice(&mov.to_le_bytes());
+                rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+            }
         }
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = if platform.is_x86_64() { seal_x86_64(rec) } else { seal(rec) }.expect("seal");
-        let mut out = blaze_own::AVec::new_in(alloc);
-        encode(&sealed, &mut out);
-        out
+        encoded(&sealed, alloc)
     }
 
     #[test]

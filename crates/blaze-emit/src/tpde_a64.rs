@@ -1392,15 +1392,15 @@ impl<'a> DirectEncodeSink<'a> {
                     enc::sub_imm(VAL_TMP, VAL_TMP, 1, false),
                     enc::cbnz(VAL_TMP, -3),
                 ] {
-                    out.code.extend_from_slice(&word.to_le_bytes());
+                    with alloc = out.allocator() { out.code.extend_from_slice(&word.to_le_bytes()); }
                 }
                 if lo != 0 {
-                    out.code.extend_from_slice(&enc::sub_imm(SP, SP, lo, false).to_le_bytes());
+                    with alloc = out.allocator() { out.code.extend_from_slice(&enc::sub_imm(SP, SP, lo, false).to_le_bytes()); }
                     write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0));
                 }
                 let resume = i64::from(self.frame_patch_at) + 4 - i64::try_from(out.code.len()).map_err(|_| error)?;
                 let back = Field::Imm26.patch(enc::b(0), resume).ok_or(error)?;
-                out.code.extend_from_slice(&back.to_le_bytes());
+                with alloc = out.allocator() { out.code.extend_from_slice(&back.to_le_bytes()); }
             } else if lo != 0 {
                 write_word(
                     out.code.as_mut_slice(),
@@ -1446,7 +1446,7 @@ impl<'a> DirectEncodeSink<'a> {
         })?;
         let stack_slots = self.spill_count.saturating_add(self.stack_bytes.div_ceil(8));
         let stats = TpdeStats { pinned_loop_phis: self.pinned_loop_phis, stack_slots, code_words };
-        let alloc = *out.code.allocator();
+        let alloc = out.allocator();
         let out = core::mem::replace(out, Emitted::new_in(alloc));
         Ok((out, stats))
     }
@@ -1462,7 +1462,7 @@ impl<'a> DirectEncodeSink<'a> {
 
     #[inline]
     fn put(&mut self, word: u32) {
-        self.out.code.extend_from_slice(&word.to_le_bytes());
+        with alloc = self.out.allocator() { self.out.code.extend_from_slice(&word.to_le_bytes()); }
     }
 
     fn emit_prologue(&mut self) {
@@ -1505,7 +1505,7 @@ impl<'a> DirectEncodeSink<'a> {
             self.rem_uses.0.push(u32::MAX);
             self.pinned_reg.0.push(NONE_REG);
         };
-        with alloc = *self.out.code.allocator() {
+        with alloc = self.out.allocator() {
             self.val_reg.0.push(NONE_REG);
             self.spill_off.0.push(NONE);
         };
@@ -1873,14 +1873,14 @@ impl<'a> DirectEncodeSink<'a> {
     fn record_notes(&mut self, at: u32, notes: &[MNoteKind]) {
         for &note in notes {
             if let MNoteKind::Reloc { kind, target, addend } = note {
-                self.out.relocs.push(Reloc { at, in_relro: false, kind, target, addend });
+                with alloc = self.out.allocator() { self.out.relocs.push(Reloc { at, in_relro: false, kind, target, addend }); }
             }
         }
     }
 
     fn emit_branch_to(&mut self, word: u32, field: Field, target: MBlock) {
         let at = self.here();
-        with alloc = *self.out.code.allocator() {
+        with alloc = self.out.allocator() {
             self.fixups.0.push(BranchFixup { at, field, target_block: target.0 });
         };
         self.put(word);
@@ -2043,7 +2043,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
             self.rem_uses.0.push(uses);
             self.pinned_reg.0.push(NONE_REG);
         };
-        with alloc = *self.out.code.allocator() {
+        with alloc = self.out.allocator() {
             self.val_reg.0.push(NONE_REG);
             self.spill_off.0.push(NONE);
         };
@@ -2068,7 +2068,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
     #[inline]
     fn new_block(&mut self, _align16: bool) -> MBlock {
         let id = u32::try_from(self.block_at.0.len()).unwrap_or(u32::MAX);
-        with alloc = *self.out.code.allocator() {
+        with alloc = self.out.allocator() {
             self.block_at.0.push(NONE);
         };
         MBlock(id)
@@ -2079,7 +2079,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
             self.end_block()?;
         }
         let bi = to_idx(block.0);
-        with alloc = *self.out.code.allocator() {
+        with alloc = self.out.allocator() {
             while self.block_at.0.len() <= bi {
                 self.block_at.0.push(NONE);
             }
@@ -2149,7 +2149,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                     tier: TierName::Fast, inst: None, what: "parallel copy uses reserved register",
                 });
             }
-            with alloc = *self.out.code.allocator() {
+            with alloc = self.out.allocator() {
                 while self.copy_locations.0.len() <= di.max(si) {
                     self.copy_locations.0.push(CopyLocation::default());
                 }
@@ -3217,7 +3217,7 @@ mod tests {
                     MOp::BCond { cond: MCond::Eq, target }
                 };
                 sink.emit_inst(branch, MInstFlags::TERMINATOR, &[]).unwrap();
-                sink.emitted_mut().code.resize(distance, 0);
+                with alloc = alloc { sink.emitted_mut().code.resize(distance, 0); }
                 sink.begin_block(target, false).unwrap();
                 sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
                 let result = sink.finish_emitted();

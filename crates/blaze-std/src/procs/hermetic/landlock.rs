@@ -114,12 +114,12 @@ impl Prepared {
 /// spec's helpers. When `exec_fd` is `Some`, the primary program's Landlock rule and NixOS ELF
 /// closure use that exact opened descriptor and the child executes it via `execveat(...,
 /// AT_EMPTY_PATH)`.
-pub fn prepare(plan: &Plan<'_>, budget: Budget, processes: bool) -> Result<Prepared, Fault> {
+pub fn prepare(plan: &Plan, budget: Budget, processes: bool) -> Result<Prepared, Fault> {
     prepare_with_exec(plan, budget, processes, None, None)
 }
 
 pub(super) fn prepare_with_exec(
-    plan: &Plan<'_>,
+    plan: &Plan,
     budget: Budget,
     processes: bool,
     exec_fd: Option<Fd>,
@@ -385,7 +385,7 @@ fn grant_nix_elf_closure(
     ruleset: Fd,
     program: &CStr,
     verified_exec_fd: Option<Fd>,
-    plan: &Plan<'_>,
+    plan: &Plan,
     has_helper_folder: bool,
     alloc: Option<Alloc<'_>>,
 ) -> Result<(), Fault> {
@@ -498,7 +498,7 @@ fn walk_nix_elf_closure(
     extra_dsos: &[&str],
     verified_exec_fd: Option<Fd>,
     memfd_origin: bool,
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan>,
     has_helper_folder: bool,
     feed: &mut Option<&mut dyn FnMut(&[u8])>,
 ) -> Result<bool, Fault> {
@@ -1352,7 +1352,7 @@ fn is_authorized_system_dep_path(path: &[u8], nix_ld_dir: &[u8]) -> bool {
 
 /// Whether resolved path `path` is within an explicitly authorized root (`/nix/store/`,
 /// `nix_ld_dir`, or a declared `plan` rule) and contains no `..` traversal components.
-fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan<'_>) -> bool {
+fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan) -> bool {
     if !path_is_clean_abs(path) {
         return false;
     }
@@ -1782,7 +1782,7 @@ fn enqueue_nix_soname<const N: usize>(
     is_nix_ld: bool,
     ld_cache: Option<&[u8]>,
     host_caps: &HostLdCaps,
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan>,
     queue: &mut [([u8; 320], usize, RpathChain); N],
     q_len: &mut usize,
     feed: &mut Option<&mut dyn FnMut(&[u8])>,
@@ -1960,7 +1960,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     nix_ld_dir: &[u8],
     is_nix: bool,
     from_ld_cache: bool,
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan>,
     queue: &mut [([u8; 320], usize, RpathChain); N],
     q_len: &mut usize,
     feed: &mut Option<&mut dyn FnMut(&[u8])>,

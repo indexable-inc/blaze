@@ -14,16 +14,17 @@
 
 use blaze_int::Int;
 use blaze_kit::Dict;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
-use super::ints::{IntPolicy, IntView, write_ints};
+use super::ints::{IntPolicy, IntView, encode_ints};
 use super::plant::{self, Plant};
 use super::{EncError, len32, read8, read32};
 
 const KIND_IDS: u8 = 3;
 
-/// Appends `rows` as a column of ids; scratch in `alloc`. The bytes written.
-pub fn encode_ids<const W: usize>(rows: &[[u8; W]], alloc: Alloc<'_>, out: &mut AVec<'_, u8>) -> Result<usize, EncError> {
+/// Appends `rows` as a column of ids and returns the bytes written.
+/// Supply the allocator of `out` for both growth and scratch.
+pub fn encode_ids<const W: usize>(rows: &[[u8; W]], #[blaze::consumes] out: &mut Vec<u8>) -> Result<usize, EncError> using alloc: Alloc<'_> {
     let start = out.len();
     let width = u8::try_from(W).map_err(|_| EncError::TooLong { what: "an id's width", len: W })?;
     let mut dict = Dict::<u32, [u8; W], Alloc<'_>>::new_in(alloc);
@@ -36,14 +37,12 @@ pub fn encode_ids<const W: usize>(rows: &[[u8; W]], alloc: Alloc<'_>, out: &mut 
     for id in dict.values() {
         out.try_extend_from_slice(id)?;
     }
-    with alloc = alloc {
-        let mut codes = super::scratch(rows.len())?;
-        for (row, &code) in dict.codes().iter().enumerate() {
-            let code = u64::from(code);
-            codes.push(if plant::on(Plant::DictCodePlusOne) && row > 0 { code + 1 } else { code });
-        }
-        write_ints(&codes, IntPolicy::CONSTANT, out)?;
+    let mut codes = super::scratch(rows.len())?;
+    for (row, &code) in dict.codes().iter().enumerate() {
+        let code = u64::from(code);
+        codes.push(if plant::on(Plant::DictCodePlusOne) && row > 0 { code + 1 } else { code });
     }
+    encode_ints(&codes, IntPolicy::CONSTANT, out)?;
     Ok(out.len() - start)
 }
 

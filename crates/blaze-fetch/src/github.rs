@@ -234,10 +234,10 @@ fn is_valid_segment(segment: &str) -> bool {
 }
 
 fn parse_rev(rev: &str) -> Result<RemoteRev<'_>, RemoteSpecError<'_>> {
-    if rev.len() == 40
-        && let Some(oid) = Oid::parse_hex(rev.as_bytes())
-    {
-        return Ok(RemoteRev::Commit(oid));
+    if rev.len() == 40 {
+        if let Some(oid) = Oid::parse_hex(rev.as_bytes()) {
+            return Ok(RemoteRev::Commit(oid));
+        }
     }
     if rev.is_empty()
         || rev.starts_with('-')
