@@ -12,8 +12,24 @@
 use crate::ids::ItemKey;
 use crate::instance::ResolveError;
 use crate::portable::PNode;
-use crate::world::{ImplPolarity, Question, Reads, Shape, World};
+use crate::world::{ImplHeader, ImplPolarity, Question, Reads, Shape, World};
 use blaze_own::Alloc;
+
+/// A header can be present even when its trait's arity check met a hole.
+pub(crate) fn checked_header<'w, W: World>(
+    reads: &mut Reads<'w, '_, W>, imp: ItemKey,
+) -> Result<ImplHeader<'w>, ResolveError> {
+    let header = reads.impl_header(imp)?;
+    if let Some(q) = reads.first_hole() {
+        return Err(ResolveError::Missing(q));
+    }
+    header.ok_or(ResolveError::Missing(Question::ImplHeader(imp)))
+}
+
+pub(crate) fn matches_drop(h: &ImplHeader<'_>, tr: ItemKey, adt: ItemKey) -> Result<bool, ResolveError> {
+    Ok(h.trait_ == Some(tr) && h.polarity == ImplPolarity::Positive
+        && matches!(h.types.node(h.self_ty)?, PNode::Adt(k, _) if k == adt))
+}
 
 /// The one positive impl of the `drop` lang trait `drop_trait` whose self type is the ADT
 /// `adt` (any arguments), from the impls in the bucket `Shape::Adt(adt)`; `Ok(None)` when the
@@ -27,14 +43,15 @@ pub fn adt_drop_impl<W: World>(world: &W, drop_trait: ItemKey, adt: ItemKey, all
     if let Some(q) = reads.first_hole() {
         return Err(ResolveError::Missing(q));
     }
+    if let [imp] = impls {
+        if let (Some(cache), Some(scope)) = (world.obligation_cache(), world.impl_scope_fingerprint()) {
+            return cache.drop_header(&mut reads, scope, drop_trait, adt, *imp);
+        }
+    }
     let mut found: Option<ItemKey> = None;
     for &imp in impls {
-        let Some(h) = reads.impl_header(imp)? else { return Err(ResolveError::Missing(Question::ImplHeader(imp))) };
-        if h.trait_ != Some(drop_trait) || h.polarity != ImplPolarity::Positive {
-            continue;
-        }
-        let PNode::Adt(k, _) = h.types.node(h.self_ty)? else { continue };
-        if k != adt {
+        let h = checked_header(&mut reads, imp)?;
+        if !matches_drop(&h, drop_trait, adt)? {
             continue;
         }
         if let Some(first) = found {
@@ -61,9 +78,7 @@ pub fn drop_with_impls<'a, W: World>(
     }
     let mut out = blaze_own::Vec::with_capacity_in(impls.len(), alloc);
     for &imp in impls {
-        let Some(h) = reads.impl_header(imp)? else {
-            return Err(ResolveError::Missing(Question::ImplHeader(imp)));
-        };
+        let h = checked_header(&mut reads, imp)?;
         if h.trait_ != Some(drop_with_trait) || h.polarity != ImplPolarity::Positive {
             continue;
         }

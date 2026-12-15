@@ -84,6 +84,10 @@ struct ImplRow {
 
 /// A hand-written world (see the module).
 pub struct Fx {
+    #[cfg(test)]
+    pub(crate) obligation_cache: Option<crate::SharedObligationCache<'static>>,
+    #[cfg(test)]
+    pub(crate) impl_scope: Option<u128>,
     pub t: PortableTys<'static>,
     next: u128,
     names: Vec<(ItemKey, String)>,
@@ -301,6 +305,10 @@ impl Fx {
     pub fn new() -> Fx {
         let alloc = blaze_own::testing::heap().alloc();
         Fx {
+            #[cfg(test)]
+            obligation_cache: None,
+            #[cfg(test)]
+            impl_scope: None,
             t: PortableTys::new_in(alloc),
             next: 0x5157_0000,
             names: Vec::new(),
@@ -367,8 +375,8 @@ impl Fx {
         self.hidden_members.push((container, Name::of(name)));
     }
 
-    /// Answers `q` with `Missing` (`Question::Attrs`, `Question::Predicates`, and `Question::Adt`
-    /// read this list): the world has not computed it yet, so the checker must ask and come back.
+    /// Simulates a pending answer for attributes, predicates, trait definitions, ADTs,
+    /// field defaults and const calls. The checker must ask again after the gap clears.
     pub fn withhold(&mut self, q: crate::world::Question) {
         self.withheld.push(q);
     }
@@ -1325,6 +1333,16 @@ impl Fx {
 }
 
 impl World for Fx {
+    #[cfg(test)]
+    fn obligation_cache(&self) -> Option<&crate::SharedObligationCache<'_>> {
+        self.obligation_cache.as_ref()
+    }
+
+    #[cfg(test)]
+    fn impl_scope_fingerprint(&self) -> Option<u128> {
+        self.impl_scope
+    }
+
     fn fn_sig(&self, _: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
         Ok(self.fn_row(item).map(|f| FnSig { parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
         header: f.header,
@@ -1510,6 +1528,9 @@ impl World for Fx {
     }
 
     fn trait_def(&self, _: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
+        if self.withheld.contains(&crate::world::Question::TraitDef(trait_)) {
+            return Err(Missing);
+        }
         Ok(self.trait_row(trait_).map(|t| TraitDef {
             generics: t.generics,
             flags: TraitFlags(t.flags.0 | if t.auto { TraitFlags::AUTO } else { 0 }),

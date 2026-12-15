@@ -86,7 +86,10 @@ pub struct InferCtxIn<'a, 'f> {
     alloc: Alloc<'a>,
     pub terms: Terms<'a>,
     pub facts: FactCache<'f>,
+    pub(crate) obligations: crate::obligation_cache::ObligationCache<'a>,
+    pub(crate) shared_obligations: Option<&'a crate::SharedObligationCache<'a>>,
     solver: Solver<'a>,
+    observe_roots: bool,
     env_clauses: Vec<Clause, Alloc<'a>>,
     env: Option<EnvId>,
     /// Obligations, in columns.
@@ -789,14 +792,32 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         self.facts
     }
 
+    /// Attach a request table to this checker when the world does not own
+    /// one. Scope identity still comes from World::impl_scope_fingerprint.
+    /// Without it, proofs stay local to the checker or its recorder.
+    pub fn with_obligation_cache(mut self, cache: &'a crate::SharedObligationCache<'a>) -> Self {
+        self.shared_obligations = Some(cache);
+        self
+    }
+
+    /// A cached impl must not skip pending work that try_impl's select_all
+    /// would otherwise have performed, or consume another probe's errors.
+    pub(crate) fn isolated_selection(&self) -> bool {
+        self.env_clauses.is_empty() && self.obs_floor == self.obs.len()
+            && self.error_at == self.errors.len() && self.rows.malformed.get().is_none() && !self.observe_roots
+    }
+
     fn in_mode(alloc: Alloc<'a>, facts: FactCache<'f>, mode: TypingMode) -> InferCtxIn<'a, 'f> {
         InferCtxIn {
             mode,
             norm_memo: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             alloc,
             terms: Terms::new_in(alloc),
+            obligations: crate::obligation_cache::ObligationCache::new_in(alloc),
+            shared_obligations: None,
             facts,
             solver: Solver::new_in(alloc),
+            observe_roots: false,
             env_clauses: Vec::new_in(alloc),
             env: None,
             obs: Vec::new_in(alloc),
@@ -889,6 +910,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// Keeps a digest of each ground root goal the solver searches from now on (blaze-solve
     /// `Solver::keep_root_keys`: a measurement of goals shared across bodies).
     pub fn keep_root_keys(&mut self) {
+        self.observe_roots = true;
         self.solver.keep_root_keys();
     }
 
@@ -906,6 +928,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// Traces the trait goals `ask` names from now on (blaze-solve witness.rs, "the trait-goal
     /// trace"): a measurement for tests, off by default.
     pub fn trace_trait_goals(&mut self, ask: blaze_solve::witness::TraceAsk) {
+        self.observe_roots = true;
         self.solver.trace_on(ask);
     }
 
@@ -1891,7 +1914,68 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         self.fulfill_dirty = true;
     }
 
+    /// One newly registered structural root. A batch, a woken goal or a
+    /// solver with another source of reads must retain its normal wake
+    /// order and trace. Inspect raw terms, never a variable's current binding.
+    fn structural_root<W: World>(&self, i: usize, reads: &Reads<'_, '_, W>) -> Option<crate::obligation_cache::Structural> {
+        use crate::portable::PNode;
+        // Older roots can still have wake entries even after an ambiguity
+        // diagnostic. Only bypass fulfillment for the sole obligation.
+        if i != 0 || self.obs.len() != 1 || self.state[i] != State::Pending || i < self.fulfill_registered
+            || self.observe_roots || self.obs_floor != 0
+            || !self.env_clauses.is_empty() || self.spec_depth != 0 || !matches!(self.mode, TypingMode::Analysis)
+            || self.rows.malformed.get().is_some() || reads.holed() || reads.structural_reads.is_some()
+            || reads.goal_share().is_some()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if self.plant != InferPlant::None || self.stop_for_facts {
+            return None;
+        }
+        let Goal::Trait { trait_, args } = self.obs[i].goal else { return None };
+        if self.list_len(args) != 1 {
+            return None;
+        }
+        let ty = self.node(self.list_get(args, 0).0).as_ty()?;
+        let kind = self.terms.cx.tys.ty_kind(ty);
+        let node = if let TyKind::Int(k) = kind {
+            PNode::Int(typeck_int(k))
+        } else if let TyKind::Uint(k) = kind {
+            PNode::Uint(typeck_uint(k))
+        } else if let TyKind::Float(k) = kind {
+            PNode::Float(typeck_float(k))
+        } else if matches!(kind, TyKind::Bool) {
+            PNode::Bool
+        } else if matches!(kind, TyKind::Char) {
+            PNode::Char
+        } else if matches!(kind, TyKind::Tuple(l) if self.terms.cx.tys.list_len(l) == 0) {
+            PNode::Tuple(crate::List::EMPTY)
+        } else {
+            return None;
+        };
+        crate::obligation_cache::Structural::new(reads, trait_, args, node)
+    }
+
     fn select<W: World>(&mut self, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
+        let i = self.first_pending_ob.max(self.obs_floor);
+        let Some(root) = self.structural_root(i, reads) else { return self.fulfill_pending(reads) };
+        let cold = self.facts.cold_structural_facts();
+        let shared = self.shared_obligations.or_else(|| reads.obligation_cache());
+        if let Some(state) = root.lookup(reads, cold, shared)? {
+            self.set_state(i, state);
+            return Ok(());
+        }
+        if !cold {
+            return self.fulfill_pending(reads);
+        }
+        reads.structural_reads = Some(blaze_own::Box::new_in(crate::obligation_cache::Witness::new(), reads.alloc()));
+        let result = self.fulfill_pending(reads);
+        root.finish(reads, self.state[i], result.is_ok() && self.rows.malformed.get().is_none(), shared);
+        result
+    }
+
+    fn fulfill_pending<W: World>(&mut self, reads: &mut Reads<'_, '_, W>) -> Result<(), Stop> {
         let env = self.env(reads)?;
         let mode = self.mode;
         if self.fulfill_env != Some(env) {

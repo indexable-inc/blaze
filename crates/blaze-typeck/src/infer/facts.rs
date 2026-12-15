@@ -279,6 +279,7 @@ pub(crate) struct HiddenBody {
 
 /// The solver's facts, read through the body's `Reads` (see the module).
 pub struct FactCache<'a> {
+    obligations: crate::obligation_cache::ObligationCache<'a>,
     alloc: Alloc<'a>,
     nodes: Vec<K, Alloc<'a>>,
     lists: Vec<STy, Alloc<'a>>,
@@ -870,8 +871,21 @@ fn solver_lang(l: LangItem) -> Option<Lang> {
 }
 
 impl<'a> FactCache<'a> {
+    /// A structural solve starting here must pull every trait, lang and
+    /// bucket through the active recorder. No warm header may be hidden.
+    pub(super) fn cold_structural_facts(&self) -> bool {
+        !self.reuse_mode && self.traits.is_empty() && self.impls.is_empty() && self.headers.is_empty() && self.lang.is_empty()
+    }
+
+    /// Only closed selection witnesses survive a round. They contain no
+    /// spans into rollback storage and recheck the whole scope on every use.
+    pub(crate) fn stretch_obligations(&mut self) -> Option<&mut crate::obligation_cache::ObligationCache<'a>> {
+        self.reuse_mode.then_some(&mut self.obligations)
+    }
+
     pub fn new_in(alloc: Alloc<'a>) -> FactCache<'a> {
         FactCache {
+            obligations: crate::obligation_cache::ObligationCache::new_in(alloc),
             alloc,
             nodes: Vec::new_in(alloc),
             lists: Vec::new_in(alloc),
@@ -2150,6 +2164,15 @@ impl<'a> FactCache<'a> {
         // solver goal that needs the verdict stops naming the trait (blaze-solve builtin.rs
         // `dyn_compatible`, rule 3) instead of answering No for every `dyn Tr + Send: Send`.
         let dyn_verdict = crate::dyn_compat::verdict(reads, k)?;
+        // Only lang traits whose builtin proof descends through the
+        // structural input. Never promote provisional trait information.
+        if reads.structural_reads.is_some()
+            && (t.generics != 1 || !matches!(t.lang, Some(LangItem::Copy | LangItem::Clone | LangItem::Sized
+                | LangItem::Send | LangItem::Sync | LangItem::Unpin))
+                || matches!(dyn_verdict, crate::dyn_compat::Verdict::Gap { .. }))
+        {
+            reads.structural_reads = None;
+        }
         match dyn_verdict {
             crate::dyn_compat::Verdict::Compatible => flags |= STraitFlags::DYN_COMPATIBLE,
             crate::dyn_compat::Verdict::Gap { .. } => {

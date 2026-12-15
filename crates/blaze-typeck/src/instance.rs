@@ -20,6 +20,7 @@ use blaze_own::{Alloc, Vec};
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ItemKey, List};
 use crate::infer::{Exporter, InferCtx, InferCtxIn};
+use crate::obligation_cache::Probe;
 use crate::portable::{PNode, PTy, PTys, PortableTys};
 use crate::ty::{Cause, Goal, Obligation, Ty, TyView, TypeCtx};
 use crate::world::{ImplHeader, PClause, Question, Reads, Shape, World};
@@ -913,6 +914,7 @@ fn try_impl<W: World>(
     imp: ItemKey,
     trait_: ItemKey,
     args: crate::ty::TyList,
+    proof: &mut Option<Probe>,
 ) -> Result<Option<crate::ty::TyList>, ResolveError> {
     let Some(h) = reads.impl_header(imp)? else { return Err(ResolveError::Missing(Question::ImplHeader(imp))) };
     if h.trait_ != Some(trait_) || h.polarity != crate::world::ImplPolarity::Positive {
@@ -926,6 +928,9 @@ fn try_impl<W: World>(
     let mut ok = true;
     {
         let wc = reads.predicates(imp)?;
+        if wc.regions.is_some() || !wc.clauses.is_empty() || proof.as_ref().is_some_and(|p| !p.matches(&h)) {
+            *proof = None;
+        }
         for c in wc.clauses {
             let goal = match *c {
                 PClause::Trait { trait_, args } => Goal::Trait { trait_, args: import_list(cx, &mut NoClosures, wc.types,args, &fresh, 0)? },
@@ -982,8 +987,21 @@ pub fn select_impl<W: World>(
     alloc: Alloc<'_>,
 ) -> Result<Option<(ItemKey, List)>, ResolveError> {
     let mut reads = Reads::new_in(world, alloc);
+    // Probe before allocating the one-shot inference context. Without a
+    // shared table this context cannot get a second request.
+    let proof = if let (Some(cache), Some(_)) = (reads.obligation_cache(), reads.impl_scope_fingerprint()) {
+        let proof = Probe::selection(&reads, trait_, ground.view(), args);
+        if let Some(p) = &proof {
+            if let Some(hit) = p.shared_hit(cache, &mut reads)? {
+                return Ok(hit.result());
+            }
+        }
+        proof
+    } else {
+        None
+    };
     let mut cx = InferCtx::post_analysis_in(alloc);
-    let out = select_in(&mut cx, &mut reads, trait_, args, ground);
+    let out = select_in(&mut cx, &mut reads, None, trait_, args, ground, proof);
     unholed(&reads, out)
 }
 
@@ -1000,16 +1018,6 @@ fn unholed<W: World, T>(reads: &Reads<'_, '_, W>, out: Result<T, ResolveError>) 
     }
 }
 
-pub(crate) fn select_in<W: World>(
-    cx: &mut InferCtx<'_>,
-    reads: &mut Reads<'_, '_, W>,
-    trait_: ItemKey,
-    args: &[PTy],
-    ground: &mut PortableTys<'_>,
-) -> Result<Option<(ItemKey, List)>, ResolveError> {
-    select_owning(cx, reads, None, trait_, args, ground)
-}
-
 /// [`select_in`] at a call of a body whose check is being written back: a closure of that body
 /// among the arguments takes its facts from `own` (its signature a type of `ground`).
 pub(crate) fn select_owning<W: World>(
@@ -1020,7 +1028,29 @@ pub(crate) fn select_owning<W: World>(
     args: &[PTy],
     ground: &mut PortableTys<'_>,
 ) -> Result<Option<(ItemKey, List)>, ResolveError> {
-    let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, false)? else { return Ok(None) };
+    let proof = if cx.isolated_selection() {
+        Probe::selection(reads, trait_, ground.view(), args)
+    } else {
+        None
+    };
+    if let Some(p) = &proof {
+        if let Some(hit) = p.lookup(cx, reads)? {
+            return Ok(hit.result());
+        }
+    }
+    select_in(cx, reads, own, trait_, args, ground, proof)
+}
+
+fn select_in<W: World>(
+    cx: &mut InferCtxIn<'_, '_>,
+    reads: &mut Reads<'_, '_, W>,
+    own: Option<OwnClosures<'_>>,
+    trait_: ItemKey,
+    args: &[PTy],
+    ground: &mut PortableTys<'_>,
+    proof: Option<Probe>,
+) -> Result<Option<(ItemKey, List)>, ResolveError> {
+    let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, false, proof)? else { return Ok(None) };
     let (imp, impl_args) = (h.impls[h.chosen], h.args[h.chosen]);
     match export_list(&mut cx.exporter(), impl_args, ground, 0)? {
         Some(l) => Ok(Some((imp, l))),
@@ -1071,7 +1101,7 @@ pub(crate) fn select_owning_owner<W: World>(
             cx.assume(goal)?;
         }
     }
-    let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, true)? else { return Ok(None) };
+    let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, true, None)? else { return Ok(None) };
     let (imp, impl_args) = (h.impls[h.chosen], h.args[h.chosen]);
     match export_list_as(&mut cx.exporter(), impl_args, ground, Keep::Owner, 0)? {
         Some(l) => Ok(Some((imp, l))),
@@ -1100,6 +1130,7 @@ fn holding_owning<'x, W: World>(
     args: &[PTy],
     ground: &mut PortableTys<'_>,
     allow_param: bool,
+    mut proof: Option<Probe>,
 ) -> Result<Option<Holding<'x>>, ResolveError> {
     if args.is_empty() {
         return Err(ResolveError::NotGround { item: trait_ });
@@ -1125,20 +1156,33 @@ fn holding_owning<'x, W: World>(
     let mut holding: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
     let mut holding_args: Vec<crate::ty::TyList, Alloc<'_>> = Vec::new_in(cx.alloc());
     let mut candidates: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
+    let mut empty = true;
     for b in impl_buckets(shape) {
         let bucket = reads.impls_of(trait_, b)?;
+        // A selection proof covers at most one exact candidate and no
+        // blankets. Count before filtering, including negative impls.
+        empty &= bucket.is_empty();
+        if bucket.len() > usize::from(b != Shape::Param) {
+            proof = None;
+        }
         cx.prefilter_impls(trait_, b, bucket, goal_args, reads, &mut candidates)?;
     }
     for imp in unique_impls(&candidates, &[], cx.alloc()) {
-        if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args)? {
+        if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args, &mut proof)? {
             holding.push(imp);
             holding_args.push(impl_args);
         }
     }
     if holding.is_empty() {
+        if let (true, Some(proof)) = (empty, proof) {
+            proof.publish(cx, reads, shape, None);
+        }
         return Ok(None);
     }
     let chosen = crate::specialize::most_specific(cx, reads, trait_, &holding)?;
+    if let Some(proof) = proof {
+        proof.publish(cx, reads, shape, Some(holding[chosen]));
+    }
     Ok(Some(Holding { impls: holding, args: holding_args, chosen }))
 }
 
@@ -1198,7 +1242,11 @@ fn normalize_in<W: World>(
 /// A goal still ambiguous at ground arguments is no answer: `NotGround`, never a guessed `false`.
 pub fn holds<W: World>(world: &W, trait_: ItemKey, args: &[PTy], ground: &PortableTys<'_>, alloc: Alloc<'_>) -> Result<bool, ResolveError> {
     let mut reads = Reads::new_in(world, alloc);
-    let out = holds_in(&mut reads, trait_, args, ground, alloc);
+    let out = if let Some(cache) = world.obligation_cache() {
+        cache.holds(&mut reads, trait_, ground.view(), args, alloc, |r| holds_in(r, trait_, args, ground, alloc))
+    } else {
+        holds_in(&mut reads, trait_, args, ground, alloc)
+    };
     unholed(&reads, out)
 }
 
@@ -1258,7 +1306,7 @@ fn resolve_in<W: World>(
         return Err(ResolveError::NotGround { item });
     }
     let mut cx = InferCtx::post_analysis_in(alloc);
-    let Some(h) = holding_owning(&mut cx, reads, None, trait_, &all[..n], ground, false)? else {
+    let Some(h) = holding_owning(&mut cx, reads, None, trait_, &all[..n], ground, false, None)? else {
         return Err(ResolveError::NoImpl { trait_, item });
     };
     // The item's definition: the selected impl's, else the nearest specialization ancestor's
