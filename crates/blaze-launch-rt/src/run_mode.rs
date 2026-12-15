@@ -6703,10 +6703,14 @@ mod boot_image_rt {
                     return Err(err("bundled BZEX01 contains an empty function body"));
                 }
                 #[cfg(target_arch = "aarch64")]
-                if image_mode != ImageLoadMode::ParentDriven
-                    && (!code_off_usize.is_multiple_of(4) || !code_len_usize.is_multiple_of(4))
                 {
-                    return Err(err("bundled BZEX01 function body is not instruction-aligned"));
+                    // A CodeRecord can end in byte-granular inline data after its instructions.
+                    if !code_off_usize.is_multiple_of(4) {
+                        return Err(err("BZEX01 function entry is not instruction-aligned"));
+                    }
+                    if code_len_usize < 4 {
+                        return Err(err("BZEX01 function body is shorter than one instruction"));
+                    }
                 }
                 if code_off_usize.checked_add(code_len_usize).is_none_or(|end| end > img.code_exec_len) {
                     return Err(err("slot code range past code_exec_len"));
@@ -7597,10 +7601,73 @@ mod boot_image_native_tests {
     }
 
     fn make_memory(shared_alloc: SharedAlloc<'static>) -> NativeMemory<'static, EmptyBind> {
+        make_memory_for_mode(shared_alloc, super::ImageLoadMode::ParentDriven)
+    }
+
+    fn make_memory_for_mode(
+        shared_alloc: SharedAlloc<'static>,
+        image_mode: super::ImageLoadMode,
+    ) -> NativeMemory<'static, EmptyBind> {
         let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
         let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
         let unwind = reg.writer().expect("unwind writer");
-        NativeMemory::new(EmptyBind, shared_alloc.local(), shared_alloc, unwind).expect("NativeMemory::new")
+        NativeMemory::new_with_image_mode(EmptyBind, shared_alloc.local(), shared_alloc, unwind, image_mode)
+            .expect("NativeMemory::new_with_image_mode")
+    }
+
+    #[test]
+    fn bundled_aarch64_entry_alignment_allows_inline_data() {
+        use blaze_ids::extent::MANIFEST_HEADER_LEN;
+        use crate::bzex::{BzexView, Geometry, HEADER_LEN, NONE_U32, SLOT_ROW_LEN, seal_image};
+        use super::ImageLoadMode::BundleAll;
+
+        let heap = blaze_own::testing::heap();
+        let g = Geometry::for_host().expect("host geometry");
+        // NativeMemory installs process-wide fault handlers once. Both rejected
+        // images stop before publishing slot 0, and each load rewrites the whole slab.
+        let mut memory = make_memory_for_mode(heap.shared(), BundleAll);
+        let mut load = |code_off: u32, code_len: u32| {
+            // One 19-byte body in the builder's 16-byte-aligned executable slab.
+            let mut bytes = [0u8; HEADER_LEN + 32 + SLOT_ROW_LEN];
+            let contract = &mut bytes[MANIFEST_HEADER_LEN..HEADER_LEN];
+            contract[4..36].copy_from_slice(&ENTRY_SYM.0);
+            for (off, word) in [
+                (36, g.page_size), (40, g.area_start),
+                (44, NONE_U32), (48, NONE_U32), (52, NONE_U32),
+                (60, 32), (64, 32), (68, 32), (80, 1),
+                (108, g.words), (112, g.address_words), (116, g.outside), (120, g.statics),
+                (124, g.stubs), (128, g.thunks),
+            ] {
+                contract[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let (area, slot) = bytes[HEADER_LEN..].split_at_mut(32);
+            area[..4].copy_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
+            area[4..8].copy_from_slice(&RET.to_le_bytes());
+            area[8..19].copy_from_slice(b"src/lib.rs\0");
+            slot[..32].copy_from_slice(&ENTRY_SYM.0);
+            slot[64..68].copy_from_slice(&code_off.to_le_bytes());
+            slot[68..72].copy_from_slice(&code_len.to_le_bytes());
+            seal_image(&mut bytes).expect("seal bundle");
+            let view = BzexView::verify(&bytes).expect("verify bundle");
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            boot_image_rt::load_image(
+                crate::embed::BootImage::Bytes(view), ENTRY_SYM, &mut mode, &mut memory, BundleAll, |_| Ok(()),
+            )
+        };
+
+        assert!(matches!(load(2, 8), Err(RunModeError::BootImage {
+            why: "BZEX01 function entry is not instruction-aligned",
+        })));
+        assert!(matches!(load(0, 3), Err(RunModeError::BootImage {
+            why: "BZEX01 function body is shorter than one instruction",
+        })));
+        load(0, 19).expect("load instructions with trailing inline data");
+        let thunk = usize::try_from(memory.thunk(SlotId(0))).expect("thunk address");
+        // SAFETY: the live mapping's flushed slot 0 thunk jumps to `mov x0, #42; ret`.
+        let entry: extern "C" fn() -> u64 = unsafe { core::mem::transmute(thunk) };
+        assert_eq!(entry(), 42);
     }
 
     fn verify_loaded_image_and_words(

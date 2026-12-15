@@ -443,10 +443,62 @@ fn entry(contract: &[u8]) -> Result<(u32, [u8; 32]), BzexError> {
 /// Finalize a freshly written boot contract and its inline, padded sections.
 /// Derive all edges from exactly the same checked slices the loader will consume.
 pub fn seal_image(bytes: &mut [u8]) -> Result<(), BzexError> {
+    seal_image_with(bytes, |jobs| {
+        for job in jobs {
+            job.hash();
+        }
+    })
+}
+
+/// One checked inline extent paired with its destination in manifest order.
+pub struct ExtentJob<'a> {
+    input: InlineExtent<'a>,
+    output: &'a mut Option<ExtentEntry>,
+}
+
+impl ExtentJob<'_> {
+    /// Hash the complete typed, aligned extent, including its canonical framing.
+    pub fn hash(&mut self) {
+        *self.output = Some(self.input.entry());
+    }
+}
+
+struct InlineExtent<'a> {
+    kind: ExtentKind,
+    alignment: u64,
+    bytes: &'a [u8],
+}
+
+impl InlineExtent<'_> {
+    fn entry(&self) -> ExtentEntry {
+        ExtentEntry {
+            extent: ExtentRef::new(self.kind, self.alignment, self.bytes),
+            startup: true,
+        }
+    }
+}
+
+/// Schedule independent hashes in any order. Each job owns its table position,
+/// so the scheduler can reorder work without changing the sealed image.
+/// An incomplete schedule fails before writing any part of the manifest.
+pub fn seal_image_with(
+    bytes: &mut [u8],
+    hash: impl FnOnce(&mut [ExtentJob<'_>]),
+) -> Result<(), BzexError> {
     check_size(bytes.len())?;
     let (view, _) = BzexView::parse_sections(bytes, [0; 32])?;
-    let entries = view.extents();
-    for (row, edge) in bytes[TABLE_START..HEADER_LEN].chunks_exact_mut(EXTENT_ENTRY_LEN).zip(entries) {
+    let mut entries = [None; EXTENT_COUNT];
+    let mut outputs = entries.iter_mut();
+    let mut jobs = view.extents().map(|input| ExtentJob {
+        input,
+        output: outputs.next().expect("one output per inline extent"),
+    });
+    hash(&mut jobs);
+    if entries.contains(&None) {
+        return Err(BzexError::BadSection { what: "missing inline extent hash" });
+    }
+    let rows = bytes[TABLE_START..HEADER_LEN].chunks_exact_mut(EXTENT_ENTRY_LEN);
+    for (row, edge) in rows.zip(entries.into_iter().flatten()) {
         row.copy_from_slice(&edge.encode());
     }
     seal_prefix(bytes)
@@ -911,19 +963,16 @@ impl<'b> BzexView<'b> {
     pub fn verify(bytes: &'b [u8]) -> Result<BzexView<'b>, BzexError> {
         let graph = manifest(bytes)?;
         let (view, tls_desc_end) = Self::parse_sections(bytes, graph.header.root)?;
-        if !graph.entries().eq(view.extents()) {
+        if !graph.entries().eq(view.extents().iter().map(InlineExtent::entry)) {
             return Err(BzexError::DigestMismatch);
         }
         view.validate_rows(tls_desc_end)?;
         Ok(view)
     }
 
-    fn extents(&self) -> [ExtentEntry; EXTENT_COUNT] {
+    fn extents(&self) -> [InlineExtent<'b>; EXTENT_COUNT] {
         let (code, ro) = self.area_bytes.split_at(self.header.code_exec_len as usize);
-        let startup = |kind, alignment, bytes: &[u8]| ExtentEntry {
-            extent: ExtentRef::new(kind, alignment, bytes),
-            startup: true,
-        };
+        let startup = |kind, alignment, bytes: &'b [u8]| InlineExtent { kind, alignment, bytes };
         // Alignment describes the installed address, independent of transport
         // padding. Code starts after the veneers (4 KiB into a 16 KiB page on
         // macOS), RO follows code, and private data starts at a fresh page.
@@ -1575,6 +1624,26 @@ mod extent_tests {
         }
         seal_image(&mut bytes).expect("seal test image");
         bytes
+    }
+
+    #[test]
+    fn sealing_preserves_manifest_order_and_requires_every_hash() {
+        let original = image(4096);
+        let mut bytes = original.clone();
+        bytes[TABLE_START..HEADER_LEN].fill(0);
+        seal_image_with(&mut bytes, |jobs| {
+            jobs.reverse();
+            for job in jobs {
+                job.hash();
+            }
+        }).expect("reverse schedule");
+        assert_eq!(bytes, original);
+        bytes[TABLE_START..HEADER_LEN].fill(0);
+        assert!(matches!(
+            seal_image_with(&mut bytes, |jobs| jobs[0].hash()),
+            Err(BzexError::BadSection { what: "missing inline extent hash" })
+        ));
+        assert_eq!(bytes[TABLE_START..HEADER_LEN], [0; HEADER_LEN - TABLE_START]);
     }
 
     #[test]
