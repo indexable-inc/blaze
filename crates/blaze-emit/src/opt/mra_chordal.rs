@@ -21,7 +21,8 @@ use crate::pass::scratch_vec;
 pub struct ChordalRaStats {
     /// One when both banks had a verified perfect elimination order.
     pub chordal_fns: u32,
-    /// Sum of the clique numbers for banks with verified elimination orders.
+    /// Sum of verified clique numbers after pointwise pressure capping,
+    /// before additional spills for incompatible register palettes.
     pub max_clique_width: u32,
     pub colors_used: u32,
     pub spills_inserted: u32,
@@ -35,28 +36,47 @@ const MAX_HINT_PROP_ITERS: usize = 4;
 // At most 29 allocatable registers plus the incoming vertex during pressure capping.
 const ACTIVE_CAPACITY: usize = 30;
 
-struct Bank<'a> {
-    scratch: &'a [u8],
-    callee: &'a [u8],
+struct Bank {
     mask: u32,
     shift: u32,
+    // Ascending runs preserve the caller's exact scratch preference.
+    // Each run is one mask, including sparse runs with reserved holes.
+    runs: [u32; 32],
+    count: usize,
 }
 
-impl Bank<'_> {
+impl Bank {
+    fn new(pools: &RegPools, kind: RegBank) -> Self {
+        let mut bank = Self {
+            mask: 0,
+            shift: if kind == RegBank::Gpr { 0 } else { 32 },
+            runs: [0; 32],
+            count: 0,
+        };
+        let mut previous = 32;
+        for &hw in pools.scratch_slice(kind).iter().chain(pools.callee_slice(kind)) {
+            if hw <= previous {
+                bank.count += 1;
+            }
+            bank.runs[bank.count - 1] |= reg_bit(hw);
+            bank.mask |= reg_bit(hw);
+            previous = hw;
+        }
+        bank
+    }
+
     fn allowed(&self, meta: VRegMeta) -> u32 {
         let forbidden = meta.forbidden_phys.0 >> self.shift;
-        // The bank is represented by the low 32 bits after shifting.
-        self.mask & !u32::try_from(forbidden & u64::from(u32::MAX)).unwrap_or(0)
+        self.mask & !u32::try_from(forbidden & u64::from(u32::MAX)).expect("masked bank")
     }
 
     fn preferred(&self, available: u32, used: u32) -> Option<u8> {
-        // IPRA-preserved scratch registers remain preferable across a call. Exact
-        // call exclusions already remove the registers the callee actually clobbers.
-        for mask in [available & used, available] {
-            if let Some(hw) = self.scratch.iter().chain(self.callee).copied()
-                .find(|&hw| mask & reg_bit(hw) != 0)
-            {
-                return Some(hw);
+        let reuse = available & used;
+        let candidates = if reuse != 0 { reuse } else { available };
+        for &run in &self.runs[..self.count] {
+            let choices = run & candidates;
+            if choices != 0 {
+                return Some(u8::try_from(choices.trailing_zeros()).expect("bank fits u32"));
             }
         }
         None
@@ -70,7 +90,7 @@ fn reg_bit(hw: u8) -> u32 {
 fn reg_hw(loc: AllocLoc) -> Option<u8> {
     match loc {
         AllocLoc::Reg(PReg::Gpr(hw) | PReg::V(hw)) => Some(hw),
-        AllocLoc::Unassigned | AllocLoc::Reg(_) | AllocLoc::Spill { .. } | AllocLoc::Remat { .. } => None,
+        AllocLoc::Unassigned | AllocLoc::Reg(PReg::Sp | PReg::Xzr | PReg::Nzcv) | AllocLoc::Spill { .. } | AllocLoc::Remat { .. } => None,
     }
 }
 
@@ -123,7 +143,7 @@ impl Active {
 fn sweep(
     heads: &[u32],
     events: &[Event],
-    mut start: impl FnMut(&mut Active, usize) -> Result<(), MRaError>,
+    mut start: impl FnMut(&mut Active, usize, u32) -> Result<(), MRaError>,
 ) -> Result<(), MRaError> {
     let mut active = Active { vertices: [NONE; ACTIVE_CAPACITY], len: 0 };
     for (bucket, &head) in heads.iter().enumerate() {
@@ -133,7 +153,7 @@ fn sweep(
                 active.remove(to_idx(event.vertex));
                 next = event.next_end;
             } else {
-                start(&mut active, to_idx(event.vertex))?;
+                start(&mut active, to_idx(event.vertex), list_index(bucket / 2)?)?;
                 next = event.next_start;
             }
         }
@@ -206,10 +226,11 @@ pub(super) fn spill(meta: VRegMeta, slot: &mut AllocLoc, spills: &mut SpillSlots
     Ok(())
 }
 
-fn spill_priority(meta: VRegMeta) -> (bool, bool, u64, Reverse<u32>) {
+fn spill_priority(meta: VRegMeta, next: u32) -> (bool, bool, Reverse<u32>, u64, Reverse<u32>) {
     (
         !meta.has(VRegMeta::REMAT),
         meta.has(VRegMeta::USED_IN_HOT) || (!meta.has(VRegMeta::REMAT) && meta.has(VRegMeta::DEF_IN_HOT)),
+        Reverse(next),
         meta.spill_density(),
         Reverse(meta.last_end),
     )
@@ -421,9 +442,8 @@ fn lex_bfs(
     }
     slice_set(&mut classes, 0, Class { head: next, ..EMPTY_CLASS });
     let mut partition = Partition { vertices: &mut links, classes: &mut classes, first: 0, free };
-    while let Some(class) = partition.classes.get(to_idx(partition.first))
-        && let Some(&entry) = partition.vertices.get(to_idx(class.head))
-    {
+    while let Some(class) = partition.classes.get(to_idx(partition.first)) {
+        let &entry = partition.vertices.get(to_idx(class.head)).ok_or(MRaError::FunctionTooLarge)?;
         let pivot = class.head;
         let v = to_idx(pivot);
         let step = order.len();
@@ -437,14 +457,18 @@ fn lex_bfs(
     Ok(())
 }
 
-/// Rose–Tarjan–Lueker test on the reverse of the LexBFS order. Bucket vertices
-/// by their nearest later neighbor in PEO, so each parent's marks are built once.
+/// Rose–Tarjan–Lueker test and preorder of the live definition forest.
+/// In strict SSA, the last preceding neighbor is the nearest dominating
+/// definition still live at this definition. Projecting out dead ancestors
+/// suffices: every conflict joins an ancestor and descendant in this forest.
+/// For edge-defined values verify this property before using the order.
 fn verify_peo_chordal(
-    graph: &Csr<'_, ()>, order: &[usize], pos: &[usize],
+    graph: &Csr<'_, ()>, order: &[usize], pos: &[usize], preorder: &mut Vec<usize>,
 ) -> Option<usize> using alloc: Alloc<'_> {
     let mut head = scratch_vec(Vec::from_elem(NONE, pos.len()));
     let mut next = scratch_vec(Vec::from_elem(NONE, pos.len()));
     let mut mark = scratch_vec(Vec::from_elem(NONE, pos.len()));
+    let mut root = NONE;
     let mut width = 0;
     for (step, &v) in order.iter().enumerate().rev() {
         let mut parent = NONE;
@@ -464,6 +488,9 @@ fn verify_peo_chordal(
         if let Some(bucket) = head.get_mut(parent) {
             slice_set(&mut next, v, *bucket);
             *bucket = v;
+        } else {
+            next[v] = root;
+            root = v;
         }
     }
     for (step, &v) in order.iter().enumerate() {
@@ -483,20 +510,64 @@ fn verify_peo_chordal(
             child = slice_at(&next, child, NONE);
         }
     }
+    // Reuse marks as a stack of deferred siblings. This also handles
+    // a deep chain without recursion or repeated scans of ancestor rows.
+    let mut depth = 0;
+    let mut v = root;
+    while v != NONE {
+        preorder.push(v);
+        if head[v] != NONE {
+            mark[depth] = next[v];
+            depth += 1;
+            v = head[v];
+        } else {
+            v = next[v];
+        }
+        while v == NONE && depth != 0 {
+            depth -= 1;
+            v = mark[depth];
+        }
+    }
     Some(width)
 }
 
+/// Uses are stable CSR rows in dominance order. Each cursor passes each
+/// operand once, including repeated operands in a single parallel copy.
+/// The next use is in this static traversal, not a prediction of branch
+/// outcomes. Within a spill-cost tier evict the furthest next use (MIN).
+struct NextUses<'a> {
+    offsets: &'a [u32],
+    points: &'a [u32],
+    cursors: &'a mut [u32],
+}
+
+impl NextUses<'_> {
+    fn at(&mut self, v: usize, point: u32) -> u32 {
+        let end = self.offsets[v + 1];
+        let cursor = &mut self.cursors[v];
+        while *cursor < end {
+            let next = self.points[to_idx(*cursor)];
+            if next >= point {
+                return next;
+            }
+            *cursor += 1;
+        }
+        u32::MAX
+    }
+}
+
 fn cap_pressure(
+    uses: &mut NextUses<'_>,
     heads: &[u32],
     events: &[Event],
-    bank: &Bank<'_>,
+    bank: &Bank,
     meta: &[VRegMeta],
     loc: &mut [AllocLoc],
     spills: &mut SpillSlots,
     stats: &mut ChordalRaStats,
 ) -> Result<(), MRaError> {
     let mut masks = [0; ACTIVE_CAPACITY];
-    sweep(heads, events, |active, v| {
+    sweep(heads, events, |active, v, point| {
         if slice_at(loc, v, AllocLoc::Unassigned) != AllocLoc::Unassigned {
             return Ok(());
         }
@@ -509,7 +580,7 @@ fn cap_pressure(
             let (victim, info) = active.vertices().iter().copied().enumerate()
                 .filter(|&(i, _)| witness & (1u32 << i) != 0)
                 .filter_map(|(_, u)| meta.get(u).map(|&m| (u, m)))
-                .min_by_key(|&(u, m)| (spill_priority(m), u))
+                .min_by_key(|&(u, m)| (spill_priority(m, uses.at(u, point)), u))
                 .ok_or(MRaError::FunctionTooLarge)?;
             spill(info, loc.get_mut(victim).ok_or(MRaError::FunctionTooLarge)?, spills)?;
             active.remove(victim);
@@ -523,7 +594,7 @@ fn interference<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     heads: &[u32], events: &[Event], loc: &[AllocLoc], out: &mut Vec<Edge<()>>, planted_any: &mut bool,
 ) -> Result<(), MRaError> using alloc: Alloc<'_> {
     let mut planted = None;
-    sweep(heads, events, |active, v| {
+    sweep(heads, events, |active, v, _point| {
         if slice_at(loc, v, AllocLoc::Unassigned) != AllocLoc::Unassigned {
             return Ok(());
         }
@@ -569,9 +640,8 @@ fn filter_and_rank_copies(
             slice_set(blocked, u, v);
         }
         for at in read..end {
-            if let Some(&(u, w)) = data.get(at)
-                && slice_at(blocked, u, NONE) != v
-            {
+            if let Some(&(u, w)) = data.get(at) {
+                if slice_at(blocked, u, NONE) == v { continue; }
                 slice_set(data, write, (u, w));
                 write += 1;
             }
@@ -594,7 +664,7 @@ fn filter_and_rank_copies(
     slice_set(off, blocked.len(), write);
 }
 
-fn propagate_hints(meta: &mut [VRegMeta], bank: &Bank<'_>, vertices: &[usize], copies: &Csr<'_, u64>) {
+fn propagate_hints(meta: &mut [VRegMeta], bank: &Bank, vertices: &[usize], copies: &Csr<'_, u64>) {
     for _ in 0..MAX_HINT_PROP_ITERS {
         let mut changed = false;
         for &v in vertices {
@@ -606,7 +676,8 @@ fn propagate_hints(meta: &mut [VRegMeta], bank: &Bank<'_>, vertices: &[usize], c
                     (partner.fixed_hint_reg, partner.fixed_hint_weight),
                     (partner.fixed_hint2_reg, partner.fixed_hint2_weight),
                 ] {
-                    if allowed & reg_bit(hw) != 0 && let Some(dst) = meta.get_mut(v) {
+                    if allowed & reg_bit(hw) != 0 {
+                        let dst = meta.get_mut(v).expect("vertex was just read");
                         changed |= dst.propagate_fixed_hint(hw, weight.min(edge_weight));
                     }
                 }
@@ -629,9 +700,8 @@ fn hinted_register(
     }
     let mut weights = [0u64; 32];
     let mut add = |hw, weight| {
-        if available & reg_bit(hw) != 0
-            && let Some(score) = weights.get_mut(usize::from(hw))
-        {
+        if available & reg_bit(hw) != 0 {
+            let score = weights.get_mut(usize::from(hw)).expect("available register");
             *score = score.saturating_add(weight);
         }
     };
@@ -642,60 +712,92 @@ fn hinted_register(
             add(hw, weight);
         }
     }
-    let mut best = None;
+    let mut best = 0u32;
     let mut best_weight = 0;
     for (hw, weight) in (0u8..32).zip(weights) {
         if weight > best_weight {
-            best = Some(hw);
+            best = reg_bit(hw);
             best_weight = weight;
+        } else if weight != 0 && weight == best_weight {
+            best |= reg_bit(hw);
         }
     }
-    best
+    (best != 0).then(|| u8::try_from(best.trailing_zeros()).expect("bank fits u32"))
 }
 
-/// On a chordal graph with a common palette, reusing colors in reverse PEO
-/// attains the clique bound when fixed hints and physical exclusions do not
-/// force extra colors. A feasible matching at every program point can still
-/// leave a vertex with no available register in this order; spill in that case.
+/// Pointwise Hall feasibility alone cannot guarantee list coloring:
+/// separate calls may leave different palettes for intersecting subtrees.
+/// Bound the number of earlier neighbors that can consume a color here.
+/// On ordinary SSA with a common palette this removes nothing. On general
+/// machine edge copies it also bounds the number of colored predecessors
+/// even if the contracted graph contains an induced cycle.
+fn cap_palettes(
+    order: &[usize], graph: &Csr<'_, ()>, bank: &Bank, meta: &[VRegMeta],
+    loc: &mut [AllocLoc], spills: &mut SpillSlots, stats: &mut ChordalRaStats,
+    positions: &mut [usize],
+) -> Result<(), MRaError> {
+    for (i, &v) in order.iter().enumerate() {
+        positions[v] = i;
+    }
+    for (i, &v) in order.iter().enumerate() {
+        let palette = bank.allowed(meta[v]);
+        let mut competitors = 0;
+        for &(u, ()) in graph.row(v) {
+            if positions[u] < i && loc[u] == AllocLoc::Unassigned
+                && bank.allowed(meta[u]) & palette != 0
+            {
+                competitors += 1;
+            }
+        }
+        if competitors >= palette.count_ones() {
+            spill(meta[v], &mut loc[v], spills)?;
+            stats.spills_inserted += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Each surviving definition has a free color regardless of affinity
+/// decisions. Accumulate forbidden colors once per edge, then select once.
 fn color(
     order: &[usize],
     graph: &Csr<'_, ()>,
     copies: &Csr<'_, u64>,
-    bank: &Bank<'_>,
+    bank: &Bank,
     meta: &[VRegMeta],
     loc: &mut [AllocLoc],
-    spills: &mut SpillSlots,
     stats: &mut MRaStats,
 ) -> Result<(), MRaError> {
     let mut used = 0;
     for &v in order {
+        if loc[v] != AllocLoc::Unassigned {
+            continue;
+        }
         let m = *meta.get(v).ok_or(MRaError::FunctionTooLarge)?;
-        let mut available = bank.allowed(m);
+        let mut live_colors = 0u32;
         for &(u, ()) in graph.row(v) {
             if let Some(hw) = reg_hw(slice_at(loc, u, AllocLoc::Unassigned)) {
-                available &= !reg_bit(hw);
+                live_colors |= reg_bit(hw);
             }
         }
+        let available = bank.allowed(m) & !live_colors;
         let row = copies.row(v);
         let coalesced = hinted_register(m, row, loc, available);
         let slot = loc.get_mut(v).ok_or(MRaError::FunctionTooLarge)?;
-        if let Some(hw) = coalesced.or_else(|| bank.preferred(available, used)) {
-            let preg = if m.bank == RegBank::Gpr { PReg::Gpr(hw) } else { PReg::V(hw) };
-            *slot = AllocLoc::Reg(preg);
-            used |= reg_bit(hw);
-            if coalesced.is_some() {
-                stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
+        let hw = coalesced.or_else(|| bank.preferred(available, used))
+            .expect("palette bound guarantees a free register");
+        let preg = if m.bank == RegBank::Gpr { PReg::Gpr(hw) } else { PReg::V(hw) };
+        *slot = AllocLoc::Reg(preg);
+        used |= reg_bit(hw);
+        if coalesced.is_some() {
+            stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
+        }
+        // Copy rows are symmetric and deduplicated. Only the second endpoint
+        // colored sees an assigned partner, including copies beyond the hint cap.
+        for &(u, _) in row {
+            if reg_hw(slice_at(loc, u, AllocLoc::Unassigned)) == Some(hw) {
+                stats.chordal.coalesced_copies = stats.chordal.coalesced_copies.saturating_add(1);
             }
-            // Copy rows are symmetric and deduplicated. Only the second endpoint
-            // colored sees an assigned partner, including copies beyond the hint cap.
-            for &(u, _) in row {
-                if reg_hw(slice_at(loc, u, AllocLoc::Unassigned)) == Some(hw) {
-                    stats.chordal.coalesced_copies = stats.chordal.coalesced_copies.saturating_add(1);
-                }
-            }
-        } else {
-            spill(m, slot, spills)?;
-            stats.chordal.spills_inserted += 1;
         }
     }
     stats.chordal.colors_used += used.count_ones();
@@ -704,6 +806,7 @@ fn color(
 
 fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     kind: RegBank,
+    uses: &mut NextUses<'_>,
     raw_copies: &[(u32, u32, u64)],
     meta: &mut [VRegMeta],
     ranges: &[(u32, u32)],
@@ -715,33 +818,38 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     planted: &mut bool,
 ) -> Result<(), MRaError> using alloc: Alloc<'_> {
     let eligible = |m: &VRegMeta| m.bank == kind && m.range_len != 0 && !m.has(VRegMeta::COLD_SPLIT);
-    if !meta.iter().any(eligible) {
+    if !meta.iter().zip(loc.iter()).any(|(m, slot)| eligible(m) && *slot == AllocLoc::Unassigned) {
         return Ok(());
     }
-    let scratch = pools.scratch_slice(kind);
-    let callee = pools.callee_slice(kind);
-    let bank = Bank {
-        scratch,
-        callee,
-        mask: scratch.iter().chain(callee).fold(0, |mask, &hw| mask | reg_bit(hw)),
-        shift: if kind == RegBank::Gpr { 0 } else { 32 },
-    };
+    let bank = Bank::new(pools, kind);
     let n = meta.len();
     let mut edges = scratch_vec(Vec::new());
+    let mut vertices = scratch_vec(Vec::new());
     {
         let buckets = points.checked_mul(2).and_then(|n| n.checked_add(1))
             .ok_or(MRaError::FunctionTooLarge)?;
         let mut heads = scratch_vec(Vec::from_elem(u32::MAX, buckets));
         let mut events = scratch_vec(Vec::new());
         for (v, &m) in meta.iter().enumerate().rev().filter(|(_, m)| eligible(m)) {
+            // A budget-limited walk may leave a partial range row. Its home
+            // is already fixed, so it must never enter either sweep.
+            if loc[v] != AllocLoc::Unassigned {
+                continue;
+            }
             let vertex = list_index(v)?;
-            for &(lo, hi) in meta_ranges(ranges, m) {
+            let segments = meta_ranges(ranges, m);
+            if segments.len() != to_idx(m.range_len) {
+                return Err(MRaError::FunctionTooLarge);
+            }
+            let mut next_start_min = 0;
+            for &(lo, hi) in segments {
                 // Phase 3 stores inclusive endpoints. Convert [lo, hi] to [lo, hi + 1),
                 // including a dead definition's single half-instruction point.
                 let last = to_idx(hi);
-                if lo > hi || last >= points {
+                if to_idx(lo) < next_start_min || lo > hi || last >= points {
                     return Err(MRaError::FunctionTooLarge);
                 }
+                next_start_min = last + 1;
                 let start = to_idx(lo) * 2 + 1;
                 let end = (last + 1) * 2;
                 let at = list_index(events.len())?;
@@ -750,21 +858,29 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 events.push(Event { vertex, next_start, next_end });
             }
         }
-        cap_pressure(&heads, &events, &bank, meta, loc, spills, &mut stats.chordal)?;
-        interference::<PLANT_SKIP_CONFLICT_EDGE>(&heads, &events, loc, &mut edges, planted)?;
-    }
-    let mut vertices = scratch_vec(Vec::new());
-    for (v, m) in meta.iter().enumerate() {
-        if eligible(m) && slice_at(loc, v, AllocLoc::Unassigned) == AllocLoc::Unassigned {
-            vertices.push(v);
+        cap_pressure(uses, &heads, &events, &bank, meta, loc, spills, &mut stats.chordal)?;
+        // The first segment of a strict SSA value starts at its
+        // definition. Discovery order therefore extends dominance. Each
+        // earlier interfering definition dominates this definition and
+        // is live here, so those neighbors form a clique. Multi-def edge
+        // copies are checked explicitly below.
+        for (point, &head) in heads.iter().skip(1).step_by(2).enumerate() {
+            let mut next = head;
+            while let Some(event) = events.get(to_idx(next)) {
+                let v = to_idx(event.vertex);
+                if loc[v] == AllocLoc::Unassigned && to_idx(meta_ranges(ranges, meta[v])[0].0) == point {
+                    vertices.push(v);
+                }
+                next = event.next_start;
+            }
         }
+        interference::<PLANT_SKIP_CONFLICT_EDGE>(&heads, &events, loc, &mut edges, planted)?;
     }
     if vertices.is_empty() {
         return Ok(());
     }
     let directed = edges.len().checked_mul(2).ok_or(MRaError::FunctionTooLarge)?;
-    // Reuse the LexBFS positions as CSR locations and then interference marks.
-    // LexBFS overwrites every surviving vertex before the PEO check reads it.
+    // Reuse the CSR compaction scratch for copy filtering and order positions.
     let mut pos = scratch_vec(Vec::new());
     let mut off = scratch_vec(Vec::from_elem(0, if directed == 0 { 0 } else { n + 1 }));
     let mut adj = scratch_vec(Vec::from_elem((NONE, ()), directed));
@@ -802,27 +918,42 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     };
     drop(copy_edges);
 
-    // With no neighbors LexBFS leaves the nonempty vertex list in input order.
     if adj.is_empty() {
         stats.chordal.max_clique_width += 1;
-        return color(&vertices, &graph, &copies, &bank, meta, loc, spills, stats);
+        return color(&vertices, &graph, &copies, &bank, meta, loc, stats);
     }
     let mut order = scratch_vec(Vec::with_capacity(vertices.len()));
-    lex_bfs(&graph, &vertices, &mut order, &mut pos)?;
+    for (i, &v) in vertices.iter().enumerate() {
+        pos[v] = i;
+    }
+    let mut width = verify_peo_chordal(&graph, &vertices, &pos, &mut order);
+    if width.is_none() {
+        // Edge copies can give one machine register multiple definitions.
+        // LexBFS recovers a simplicial order when one exists. Both paths
+        // use the same sparse graph, palette bound and single color pass.
+        let mut lex = scratch_vec(Vec::with_capacity(vertices.len()));
+        lex_bfs(&graph, &vertices, &mut lex, &mut pos)?;
+        width = verify_peo_chordal(&graph, &lex, &pos, &mut order);
+        if width.is_none() {
+            stats.chordal.chordal_fns = 0;
+            for &v in lex.iter() {
+                order.push(v);
+            }
+        }
+    }
     if order.len() != vertices.len() {
         return Err(MRaError::FunctionTooLarge);
     }
-    if let Some(width) = verify_peo_chordal(&graph, &order, &pos) {
-        stats.chordal.max_clique_width += u32::try_from(width).map_err(|_| MRaError::FunctionTooLarge)?;
-    } else {
-        // Edge-based ParallelCopy definitions can leave machine-SSA lifetimes that
-        // do not have a simplicial order. Greedy coloring still checks every edge.
-        stats.chordal.chordal_fns = 0;
+    if let Some(width) = width {
+        stats.chordal.max_clique_width += list_index(width)?;
     }
-    color(&order, &graph, &copies, &bank, meta, loc, spills, stats)
+    cap_palettes(&order, &graph, &bank, meta, loc, spills, &mut stats.chordal, &mut pos)?;
+    color(&order, &graph, &copies, &bank, meta, loc, stats)
 }
 
 pub(super) fn allocate<const PLANT_SKIP_CONFLICT_EDGE: bool>(
+    use_offsets: &[u32],
+    use_points: &[u32],
     raw_copies: &[(u32, u32, u64)],
     meta: &mut [VRegMeta],
     ranges: &[(u32, u32)],
@@ -833,14 +964,17 @@ pub(super) fn allocate<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     stats: &mut MRaStats,
     alloc: Alloc<'_>,
 ) -> Result<(), MRaError> {
-    stats.chordal = ChordalRaStats { chordal_fns: 1, ..ChordalRaStats::default() };
+    stats.chordal.chordal_fns = 1;
     let mut planted = false;
-    for kind in [RegBank::Gpr, RegBank::Fp] {
-        with alloc = alloc {
+    with alloc = alloc {
+        let mut cursors = scratch_vec(Vec::from_elem(0, use_offsets.len()));
+        cursors.copy_from_slice(use_offsets);
+        let mut uses = NextUses { offsets: use_offsets, points: use_points, cursors: &mut cursors };
+        for kind in [RegBank::Gpr, RegBank::Fp] {
             allocate_bank::<PLANT_SKIP_CONFLICT_EDGE>(
-                kind, raw_copies, meta, ranges, points, pools, loc, spills, stats, &mut planted,
-            )
-        }?;
+                kind, &mut uses, raw_copies, meta, ranges, points, pools, loc, spills, stats, &mut planted,
+            )?;
+        }
     }
     Ok(())
 }
@@ -854,9 +988,9 @@ mod tests {
     use super::{AllocLoc, Csr, NONE, PReg, RegBank, Vec, VRegMeta, fill_csr, lex_bfs, pressure_witness};
     use super::{meta_ranges, reg_hw, scratch_vec, to_idx, verify_peo_chordal};
     use crate::opt::mfunc::{
-        FpAluOp, MBlock, MFunc, MFuncOpts, MInstFlags, MOp, MReg, VRegClass, mverify,
+        AddrMode, FpAluOp, MBlock, MFunc, MFuncOpts, MInstFlags, MOp, MReg, MemSize, VRegClass, VecAluOp, mverify,
     };
-    use crate::opt::mra::{MRaOpts, MRaOut, allocate_mfunc, allocate_mfunc_with};
+    use crate::opt::mra::{MRaOpts, MRaOut, allocate_mfunc, allocate_mfunc_with, visit_op_defs, visit_op_uses};
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -880,11 +1014,13 @@ mod tests {
             let mut order = scratch_vec(Vec::with_capacity(n));
             lex_bfs(&graph, &vertices, &mut order, &mut pos).expect("small graph");
             assert_eq!(order.len(), n);
-            assert_eq!(verify_peo_chordal(&graph, &order, &pos), want);
+            let mut preorder = scratch_vec(Vec::with_capacity(n));
+            assert_eq!(verify_peo_chordal(&graph, &order, &pos, &mut preorder), want);
             if let Some(width) = want {
                 let mut colors = scratch_vec(Vec::from_elem(0u32, n));
                 let mut used = 0u32;
-                for &v in order.iter() {
+                assert_eq!(preorder.len(), n);
+                for &v in preorder.iter() {
                     let conflict = graph.row(v).iter().fold(0, |mask, &(u, ())| {
                         mask | colors.get(u).copied().unwrap_or(0)
                     });
@@ -909,7 +1045,7 @@ mod tests {
             super::Event { vertex: 3, next_start: nil, next_end: nil },
         ];
         let mut seen = 0;
-        super::sweep(&heads, &events, |active, v| {
+        super::sweep(&heads, &events, |active, v, _point| {
             assert_eq!(v, seen);
             if v == 2 {
                 assert_eq!(active.vertices(), &[1]);
@@ -1000,36 +1136,185 @@ mod tests {
         assert_eq!(pressure_witness(&[0b0011, 0]), 0b10);
     }
 
-    fn oracle(meta: &[VRegMeta], ranges: &[(u32, u32)], loc: &[AllocLoc]) -> Result<(), &'static str> {
-        if meta.len() != loc.len() {
+    fn phys_bit(reg: PReg) -> u64 {
+        match reg {
+            PReg::Gpr(hw) => 1u64 << hw,
+            PReg::V(hw) => 1u64 << (32 + hw),
+            PReg::Sp | PReg::Xzr | PReg::Nzcv => 0,
+        }
+    }
+
+    // Check the range certificate directly against the original machine instructions.
+    // Uses precede all definitions of a parallel copy. A segment can start only at a
+    // definition or at an entry reached with this exact value on every incoming edge.
+    // One mask per half-point suffices for interference, even on long functions.
+    fn oracle(
+        f: &MFunc<'_>, opts: MRaOpts<'_>, meta: &[VRegMeta], ranges: &[(u32, u32)], loc: &[AllocLoc],
+        linear: &[(u32, u32)],
+    ) -> Result<u32, &'static str> {
+        if meta.len() != loc.len() || meta.len() != f.vreg_class.len() {
             return Err("allocation has the wrong number of virtual registers");
         }
-        for (v, (&m, &allocation)) in meta.iter().zip(loc).enumerate() {
-            let AllocLoc::Reg(preg) = allocation else {
-                if m.range_len != 0 && allocation == AllocLoc::Unassigned {
-                    return Err("live virtual register is unassigned");
-                }
-                continue;
-            };
-            // These fixtures use the default bank options, with no leaf FP/LR allocation.
-            let bit = match preg {
-                PReg::Gpr(hw @ (0..=15 | 19..=28)) if m.bank == RegBank::Gpr => hw,
-                PReg::V(hw @ 0..=28) if m.bank == RegBank::Fp => 32 + hw,
-                _ => return Err("illegal allocated register"),
-            };
-            if m.forbidden_phys.0 & (1u64 << bit) != 0 {
-                return Err("forbidden register");
+        with alloc = test_alloc() {
+            let mut busy = scratch_vec(Vec::from_elem(0u64, 2 * f.ops.len()));
+            let mut calls = scratch_vec(Vec::from_elem(None, f.ops.len()));
+            for &(inst, call) in opts.call_clobbers {
+                *calls.get_mut(to_idx(inst)).ok_or("invalid call index")? = Some(call);
             }
-            // Compare segments directly, independently of event buckets, CSR or PEO.
-            for (&other, &other_loc) in meta.iter().zip(loc).take(v) {
-                if other_loc == allocation && meta_ranges(ranges, m).iter().any(|&(lo, hi)| {
-                    meta_ranges(ranges, other).iter().any(|&(start, end)| lo.max(start) <= hi.min(end))
-                }) {
-                    return Err("overlapping live virtual registers share a physical register");
+            let mut cursor = scratch_vec(Vec::from_elem(0usize, meta.len()));
+            let mut first = scratch_vec(Vec::from_elem(0usize, meta.len()));
+            let mut count = 0;
+            for (v, &m) in meta.iter().enumerate() {
+                first[v] = count;
+                count += meta_ranges(ranges, m).len();
+            }
+            assert_eq!(count, ranges.len());
+            let mut defined = scratch_vec(Vec::from_elem(false, count));
+            let mut block_at = scratch_vec(Vec::from_elem(NONE, f.ops.len()));
+            let mut bounds = scratch_vec(Vec::from_elem((0usize, 0usize), f.block_order.len()));
+            let mut starts = scratch_vec(Vec::from_elem(None, f.ops.len()));
+            for &block in f.block_order.iter() {
+                let (lo, hi) = linear[to_idx(block.0)];
+                if lo >= hi || to_idx(hi - lo) != f.block_inst_range(block).len()
+                    || starts.get_mut(to_idx(lo)).ok_or("bad block start")?.replace(block).is_some()
+                {
+                    return Err("invalid linear block range");
                 }
             }
+            let mut order = scratch_vec(Vec::with_capacity(f.block_order.len()));
+            let mut point = 0;
+            for (ord, &block) in starts.iter().flatten().enumerate() {
+                if point / 2 != to_idx(linear[to_idx(block.0)].0) {
+                    return Err("gap or overlap in linear block ranges");
+                }
+                order.push(block);
+                let start = point;
+                for inst in f.block_inst_range(block) {
+                    block_at[point / 2] = ord;
+                    let op = &f.ops[inst];
+                    let mut check = |operand: MReg, at: usize, def: bool| {
+                        let v = match operand {
+                            MReg::P(reg) => {
+                                busy[at] |= phys_bit(reg);
+                                return;
+                            }
+                            MReg::V(id) => to_idx(id.0),
+                        };
+                        let spans = meta_ranges(ranges, meta[v]);
+                        while spans.get(cursor[v]).is_some_and(|&(_, hi)| to_idx(hi) < at) {
+                            cursor[v] += 1;
+                        }
+                        let &(lo, hi) = spans.get(cursor[v]).expect("operand has a live range");
+                        assert!(to_idx(lo) <= at && at <= to_idx(hi), "operand outside live range");
+                        if def && to_idx(lo) == at {
+                            defined[first[v] + cursor[v]] = true;
+                        }
+                    };
+                    visit_op_uses(op, &f.copy_pairs, |r| check(r, point, false));
+                    let def = if matches!(op, MOp::Stxr { .. }) { point } else { point + 1 };
+                    visit_op_defs(op, &f.copy_pairs, |r| check(r, def, true));
+                    if f.flags[inst].contains(MInstFlags::CALL) || matches!(op, MOp::Bl | MOp::Blr { .. } | MOp::BExt) {
+                        busy[point + 1] |= calls[inst].ok_or("missing clobbers")?.clobbered.0 | (1 << 30);
+                    }
+                    point += 2;
+                }
+                bounds[ord] = (start, point);
+            }
+            if point != busy.len() {
+                return Err("linear order does not cover the fixture");
+            }
+            let mut live_out = scratch_vec(Vec::from_elem(NONE, f.block_insts.len()));
+            let mut slots = scratch_vec(Vec::from_elem(false, 2 * meta.len()));
+            let mut frame = 0;
+            for (v, (&m, &allocation)) in meta.iter().zip(loc).enumerate() {
+                // Derive the required bank and slot width from the input, independently
+                // of the allocator's metadata and spill_mem_size implementation.
+                let (bank, expected_size) = match f.vreg_class[v] {
+                    VRegClass::Gpr32 | VRegClass::Gpr64 => (RegBank::Gpr, MemSize::X64),
+                    VRegClass::Fp32 => (RegBank::Fp, MemSize::S32),
+                    VRegClass::Fp64 => (RegBank::Fp, MemSize::D64),
+                    VRegClass::Vec128 => (RegBank::Fp, MemSize::Q128),
+                    VRegClass::Nzcv => return Err("unexpected virtual flags"),
+                };
+                if bank != m.bank {
+                    return Err("wrong register bank");
+                }
+                let bit = match allocation {
+                    AllocLoc::Unassigned if m.range_len == 0 => continue,
+                    AllocLoc::Unassigned => return Err("live virtual register is unassigned"),
+                    AllocLoc::Remat { def_inst } => {
+                        if !m.has(VRegMeta::REMAT) || def_inst != m.def_inst
+                            || !matches!(f.ops.get(to_idx(def_inst)), Some(MOp::MovImm { dst: MReg::V(id), .. })
+                                if to_idx(id.0) == v)
+                        {
+                            return Err("wrong rematerialization source");
+                        }
+                        0
+                    }
+                    AllocLoc::Spill { off, size } => {
+                        let bytes = if size == MemSize::Q128 { 16 } else { 8 };
+                        let rel = off.checked_sub(opts.spill_base_off).ok_or("spill before frame")?;
+                        if off % bytes != 0 || size != expected_size {
+                            return Err("wrong spill size or alignment");
+                        }
+                        let end = rel.checked_add(bytes).ok_or("spill offset overflow")?;
+                        for slot in slots.get_mut(to_idx(rel / 8)..to_idx(end / 8)).ok_or("oversized frame")? {
+                            if *slot {
+                                return Err("overlapping spill slots");
+                            }
+                            *slot = true;
+                        }
+                        frame = frame.max(end);
+                        0
+                    }
+                    AllocLoc::Reg(reg) => {
+                        let legal = match reg {
+                            PReg::Gpr(hw) => m.bank == RegBank::Gpr && matches!(hw, 0..=15 | 19..=28)
+                                && opts.reserved_gprs & (1 << hw) == 0,
+                            PReg::V(hw) => m.bank == RegBank::Fp && hw <= 28,
+                            PReg::Sp | PReg::Xzr | PReg::Nzcv => false,
+                        };
+                        if !legal || m.forbidden_phys.0 & phys_bit(reg) != 0 {
+                            return Err("illegal allocated register");
+                        }
+                        phys_bit(reg)
+                    }
+                };
+                let spans = meta_ranges(ranges, m);
+                for &(lo, hi) in spans {
+                    let (lo, hi) = (to_idx(lo), to_idx(hi));
+                    if bit != 0 {
+                        for used in busy.get_mut(lo..=hi).ok_or("invalid segment")? {
+                            if *used & bit != 0 {
+                                return Err("overlapping live virtual registers share a physical register");
+                            }
+                            *used |= bit;
+                        }
+                    }
+                    for ord in block_at[lo / 2]..=block_at[hi / 2] {
+                        if bounds[ord].1 <= hi + 1 {
+                            live_out[to_idx(order[ord].0)] = v;
+                        }
+                    }
+                }
+                for (i, &(lo, hi)) in spans.iter().enumerate() {
+                    let (lo, hi) = (to_idx(lo), to_idx(hi));
+                    if lo != bounds[block_at[lo / 2]].0 && !defined[first[v] + i] {
+                        return Err("live segment begins without definition");
+                    }
+                    for ord in block_at[lo / 2]..=block_at[hi / 2] {
+                        if bounds[ord].0 < lo {
+                            continue;
+                        }
+                        let preds = f.block_preds(order[ord]);
+                        if preds.is_empty() || preds.iter().any(|p| live_out[to_idx(p.0)] != v) {
+                            return Err("missing value on incoming edge");
+                        }
+                    }
+                }
+            }
+            Ok(frame.checked_add(15).ok_or("frame size overflow")? & !15)
         }
-        Ok(())
     }
 
     fn gpr(f: &mut MFunc<'_>) -> MReg {
@@ -1088,8 +1373,8 @@ mod tests {
             finish(&mut f, b, result, false);
             assert_eq!(mverify(&f), Ok(()));
             let mut collision = Ok(());
-            allocate_mfunc_with::<PLANT>(&mut f, MRaOpts::default(), test_alloc(), |m, r, a| {
-                collision = oracle(m, r, a);
+            allocate_mfunc_with::<PLANT>(&mut f, MRaOpts::default(), test_alloc(), |input, m, r, a, linear| {
+                collision = oracle(input, MRaOpts::default(), m, r, a, linear).map(|_| ());
             }).expect("allocation");
             assert_eq!(mverify(&f), Ok(()));
             collision
@@ -1113,8 +1398,8 @@ mod tests {
     struct Fixture {
         func: MFunc<'static>,
         calls: Option<(u32, CallClobbers)>,
-        gprs: std::vec::Vec<MReg>,
-        fps: std::vec::Vec<MReg>,
+        gprs: crate::ScratchVecGuard<'static, MReg>,
+        fps: crate::ScratchVecGuard<'static, MReg>,
     }
 
     fn fixture(shape: Shape) -> Fixture {
@@ -1130,7 +1415,7 @@ mod tests {
             add_imm(&mut f, target, MReg::gpr(1), 0);
             target
         });
-        let mut gprs = std::vec::Vec::new();
+        let mut gprs = with alloc = test_alloc() { scratch_vec(Vec::with_capacity(usize::from(shape.gprs))) };
         for i in 1..=shape.gprs {
             let v = gpr(&mut f);
             if i.is_multiple_of(4) {
@@ -1138,9 +1423,9 @@ mod tests {
             } else {
                 add_imm(&mut f, v, base, i);
             }
-            gprs.push(v);
+            with alloc = test_alloc() { gprs.push(v); }
         }
-        let mut fps = std::vec::Vec::new();
+        let mut fps = with alloc = test_alloc() { scratch_vec(Vec::with_capacity(usize::from(shape.fps))) };
         for i in 1..=shape.fps {
             let int = gpr(&mut f);
             add_imm(&mut f, int, base, i);
@@ -1148,7 +1433,7 @@ mod tests {
             f.push_inst(MOp::FpAlu {
                 op: FpAluOp::Ucvtf { int_wide: true }, dst: v, rn: int, rm: None, ra: None, double: true,
             }, MInstFlags::NONE);
-            fps.push(v);
+            with alloc = test_alloc() { fps.push(v); }
         }
 
         let a_init = gpr(&mut f);
@@ -1215,10 +1500,10 @@ mod tests {
         f.begin_block(exit);
         let mut result = sum(&mut f, a, a);
         result = sum(&mut f, result, b);
-        for &v in &gprs {
+        for &v in gprs.iter() {
             result = sum(&mut f, result, v);
         }
-        for &v in &fps {
+        for &v in fps.iter() {
             let int = gpr(&mut f);
             f.push_inst(MOp::FpAlu {
                 op: FpAluOp::Fcvtzu { int_wide: true }, dst: int, rn: v, rm: None, ra: None, double: true,
@@ -1229,28 +1514,60 @@ mod tests {
         Fixture { func: f, calls, gprs, fps }
     }
 
+    // These fixtures have no memory operations before allocation. Every access
+    // therefore belongs to a spill slot in a small, directly addressed SP frame.
+    fn check_rewrite(f: &MFunc<'_>, out: &MRaOut, frame: u32, call: Option<CallClobbers>) {
+        assert_eq!(out.stats.fast_ra_hits, 0);
+        assert_eq!(out.spill_bytes, frame);
+        let mut writes = 0u64;
+        let mut stores = with alloc = test_alloc() { scratch_vec(Vec::from_elem(None, to_idx(frame / 8))) };
+        for op in f.ops.iter() {
+            visit_op_uses(op, &f.copy_pairs, |r| assert!(matches!(r, MReg::P(_))));
+            visit_op_defs(op, &f.copy_pairs, |r| {
+                let MReg::P(reg) = r else { panic!("virtual definition left after rewrite") };
+                writes |= phys_bit(reg);
+            });
+            if let MOp::Ldr { addr, size, .. } | MOp::Str { addr, size, .. } = *op {
+                let AddrMode::BaseOff { base: MReg::SP, off } = addr else { panic!("unexpected spill base") };
+                let offset = u32::try_from(off).expect("nonnegative spill offset");
+                assert_eq!(offset % size.byte_size(), 0);
+                assert!(offset + size.byte_size() <= frame);
+                let slot = &mut stores[to_idx(offset / 8)];
+                if matches!(op, MOp::Str { .. }) {
+                    if let Some(previous) = slot.replace(size) {
+                        assert_eq!(previous, size);
+                    }
+                } else {
+                    assert_eq!(*slot, Some(size), "reload without matching store");
+                }
+            }
+        }
+        assert_eq!(out.used_callee_saved_gprs, u32::try_from(writes & 0x3ff8_0000).expect("GPR mask"));
+        assert_eq!(out.used_callee_saved_fps, u32::try_from(writes >> 32).expect("FP mask") & 0xff00);
+        assert_eq!(out.clobbers.clobbered.0, writes | call.map_or(0, |c| c.clobbered.0 | (1 << 30)));
+    }
+
     fn check_fixture(input: &mut Fixture, shape: Shape) -> Result<MRaOut, Broke> {
         assert!(input.func.is_ssa);
         mverify(&input.func).map_err(|why| Broke::Harness(format!("input verification: {why:?}")))?;
-        let mut valid = Ok(());
+        let mut valid = Err("allocation bypassed observation");
         let opts = MRaOpts {
             call_clobbers: input.calls.as_slice(),
             reserved_gprs: shape.reserved,
             ..MRaOpts::default()
         };
         let (gprs, fps) = (&input.gprs, &input.fps);
-        let out = allocate_mfunc_with::<false>(&mut input.func, opts, test_alloc(), |m, r, loc| {
-            valid = oracle(m, r, loc);
+        let out = allocate_mfunc_with::<false>(&mut input.func, opts, test_alloc(), |f, m, r, loc, linear| {
+            valid = oracle(f, opts, m, r, loc, linear);
             if loc.iter().any(|&a| matches!(a, AllocLoc::Reg(PReg::Gpr(hw))
                 if (shape.reserved >> hw) & 1 != 0))
             {
                 valid = Err("reserved GPR allocated");
             }
             for (shift, regs) in [(0, gprs), (32, fps)] {
-                for &operand in regs {
-                    if let MReg::V(v) = operand
-                        && let Some(hw) = loc.get(to_idx(v.0)).copied().and_then(reg_hw)
-                    {
+                for &operand in regs.iter() {
+                    let MReg::V(v) = operand else { panic!("expected a virtual register") };
+                    if let Some(hw) = loc.get(to_idx(v.0)).copied().and_then(reg_hw) {
                         let fixed_mask = if shape.fixed { 1 << 10 } else { 0 };
                         let excluded = shape.call.map_or(0, |call| call.clobbered.0) | fixed_mask;
                         if excluded & (1u64 << (shift + u32::from(hw))) != 0 {
@@ -1260,7 +1577,8 @@ mod tests {
                 }
             }
         }).map_err(|why| Broke::Oracle(format!("allocation: {why:?}")))?;
-        valid.map_err(|why| Broke::Oracle(why.into()))?;
+        let frame = valid.map_err(|why| Broke::Oracle(why.into()))?;
+        check_rewrite(&input.func, &out, frame, shape.call);
         mverify(&input.func).map_err(|why| Broke::Oracle(format!("output verification: {why:?}")))?;
         if input.func.is_ssa || !input.func.copy_pairs.is_empty()
             || input.func.ops.iter().any(|op| matches!(op, MOp::ParallelCopy { .. }))
@@ -1350,6 +1668,250 @@ mod tests {
             Some(MOp::Mov { dst, src, wide: true })
                 if *dst == MReg::gpr(1) && *src == MReg::gpr(0)
         ));
+    }
+
+    #[test]
+    fn evicts_furthest_next_use_even_when_another_value_dies_later() {
+        let mut f = new_ssa();
+        let entry = f.new_block(false);
+        f.begin_block(entry);
+        let a = gpr(&mut f);
+        let b = gpr(&mut f);
+        let c = gpr(&mut f);
+        add_imm(&mut f, a, MReg::gpr(0), 1);
+        add_imm(&mut f, b, MReg::gpr(0), 2);
+        add_imm(&mut f, c, MReg::gpr(0), 3);
+        // At c's definition a and c are needed immediately. b dies before a
+        // but is the only one that can be evicted without an immediate reload.
+        f.push_inst(MOp::AddReg {
+            dst: MReg::gpr(0), rn: a, rm: c, shift: None, wide: true, sets_flags: false,
+        }, MInstFlags::NONE);
+        add_imm(&mut f, MReg::gpr(1), b, 1);
+        finish(&mut f, entry, a, false);
+        let opts = MRaOpts { reserved_gprs: 0x1ff8_ffff & !(3 << 8), ..MRaOpts::default() };
+        let out = allocate_mfunc_with::<false>(&mut f, opts, test_alloc(), |input, m, r, loc, linear| {
+            assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(16));
+            assert!(matches!(loc, [AllocLoc::Reg(_), AllocLoc::Spill { .. }, AllocLoc::Reg(_)]));
+        }).expect("two-register bank");
+        assert_eq!(out.stats.spill_slots_used, 1);
+        check_rewrite(&f, &out, 16, None);
+    }
+
+    #[test]
+    fn high_pressure_in_both_banks_across_nested_loop_call() {
+        let shape = Shape {
+            gprs: 42, fps: 36, rounds: 5, arms: 3, nested: true, fixed: true,
+            call: Some(CallClobbers::C_ABI_ARM64), reserved: 1 << 23,
+        };
+        let mut input = fixture(shape);
+        let out = check_fixture(&mut input, shape).expect("verified high-pressure allocation");
+        // Thirty-two nonconstant GPR inputs and 36 doubles survive the call.
+        // Nine nonvolatile GPRs remain after reserving x23, plus eight D regs.
+        assert!(out.stats.spill_slots_used >= (32 - 9) + (36 - 8));
+        for size in [MemSize::X64, MemSize::D64] {
+            assert!(input.func.ops.iter().any(|op| matches!(op, MOp::Str { size: s, .. } if *s == size)));
+            assert!(input.func.ops.iter().any(|op| matches!(op, MOp::Ldr { size: s, .. } if *s == size)));
+        }
+    }
+
+    #[test]
+    fn full_vectors_cannot_survive_a_call_in_the_preserved_low_halves() {
+        let mut f = new_ssa();
+        let entry = f.new_block(false);
+        f.begin_block(entry);
+        let value = MReg::V(f.alloc_vreg(VRegClass::Vec128));
+        f.push_parallel_copy(&[(value, MReg::vec(0))], MInstFlags::NONE);
+        let call = f.push_inst(MOp::Blr { target: MReg::gpr(0) }, MInstFlags::CALL);
+        f.push_parallel_copy(&[(MReg::vec(0), value)], MInstFlags::NONE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(entry);
+        f.rebuild_cfg(test_alloc());
+        let calls = [(call.0, CallClobbers::C_ABI_ARM64)];
+        let opts = MRaOpts { call_clobbers: &calls, ..MRaOpts::default() };
+        let out = allocate_mfunc_with::<false>(&mut f, opts, test_alloc(), |input, m, r, loc, linear| {
+            assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(16));
+            assert_eq!(loc, &[AllocLoc::Spill { off: 0, size: MemSize::Q128 }]);
+        }).expect("vector across call");
+        check_rewrite(&f, &out, 16, Some(CallClobbers::C_ABI_ARM64));
+        assert!(f.ops.iter().any(|op| matches!(op, MOp::Ldr { size: MemSize::Q128, .. })));
+        assert_eq!(mverify(&f), Ok(()));
+    }
+
+    #[test]
+    fn abi_swaps_rotations_chains_and_identities_preserve_simultaneous_sources() {
+        // Exercise both the small scheduler and the indexed (>16 pairs) path.
+        for (len, rotate) in [(2usize, true), (3, true), (3, false), (10, true), (10, false)] {
+            let mut f = new_ssa();
+            let entry = f.new_block(false);
+            f.begin_block(entry);
+            let mut pairs = [(MReg::XZR, MReg::XZR); 20];
+            for i in 0..len {
+                let dst = u8::try_from(i).expect("argument");
+                // A chain leaves its first register untouched with a self-copy.
+                let src = if i == 0 && !rotate { 0 } else {
+                    u8::try_from((i + len - 1) % len).expect("previous argument")
+                };
+                pairs[i] = (MReg::gpr(dst), MReg::gpr(src));
+                pairs[len + i] = (MReg::vec(dst), MReg::vec(src));
+            }
+            f.push_parallel_copy(&pairs[..2 * len], MInstFlags::NONE);
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(entry);
+            f.rebuild_cfg(test_alloc());
+            let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("cyclic arguments");
+            check_rewrite(&f, &out, 0, None);
+            assert_eq!(mverify(&f), Ok(()));
+            let mut values: [usize; 64] = core::array::from_fn(|i| i);
+            for &op in f.ops.iter() {
+                if matches!(op, MOp::Ret) {
+                    continue;
+                }
+                let (dst, src) = if let MOp::Mov { dst, src, wide: true }
+                    | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. } = op
+                {
+                    (dst, src)
+                } else {
+                    panic!("non-move in cycle resolution: {op:?}");
+                };
+                let (MReg::P(dst), MReg::P(src)) = (dst, src) else { panic!("unallocated cycle") };
+                let d = to_idx(phys_bit(dst).trailing_zeros());
+                let s = to_idx(phys_bit(src).trailing_zeros());
+                assert!(d % 32 < len || matches!(d, 16 | 17 | 61..=63));
+                assert_ne!(d, s, "identity must be elided");
+                values[d] = values[s];
+            }
+            for bank in [0, 32] {
+                assert_eq!(values[bank], if rotate { bank + len - 1 } else { bank });
+                for i in 1..len {
+                    assert_eq!(values[bank + i], bank + i - 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_globals_crossing_a_long_chain_keep_exact_spill_values() {
+        // Without bounded predecessor expansion this shape visits the
+        // Cartesian product of the input values and the intervening blocks.
+        let mut f = new_ssa();
+        let mut block = f.new_block(false);
+        f.begin_block(block);
+        let mut values = [MReg::XZR; 512];
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = gpr(&mut f);
+            add_imm(&mut f, *v, MReg::gpr(0), u16::try_from(i + 1).unwrap());
+        }
+        for _ in 0..1024 {
+            let next = f.new_block(false);
+            branch(&mut f, next);
+            f.end_block(block);
+            block = next;
+            f.begin_block(block);
+        }
+        let mut result = values[0];
+        for &v in &values[1..] {
+            result = sum(&mut f, result, v);
+        }
+        finish(&mut f, block, result, false);
+        let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("long live-through chain");
+        assert_eq!(mverify(&f), Ok(()));
+        assert_eq!(out.stats.fast_ra_hits, 0);
+        assert!(out.stats.spill_slots_used >= 512 - 26);
+        assert_eq!(out.stats.chordal.spills_inserted, out.stats.spill_slots_used);
+
+        // Replay the emitted straight-line machine code independently of
+        // the range certificate, including homes chosen before the sweep.
+        let reg = |r| {
+            let MReg::P(PReg::Gpr(hw)) = r else { panic!("expected physical GPR") };
+            usize::from(hw)
+        };
+        let mut regs = [None; 31];
+        let mut slots = [None; 512];
+        regs[0] = Some(17u64);
+        for &op in f.ops.iter() {
+            if let MOp::AddImm { dst, rn, imm12, shift12: false, wide: true, .. } = op {
+                regs[reg(dst)] = Some(regs[reg(rn)].expect("input") + u64::from(imm12));
+            } else if let MOp::AddReg { dst, rn, rm, shift: None, wide: true, .. } = op {
+                regs[reg(dst)] = Some(regs[reg(rn)].expect("lhs") + regs[reg(rm)].expect("rhs"));
+            } else if let MOp::Str { src, addr: AddrMode::BaseOff { base: MReg::SP, off }, size: MemSize::X64 } = op {
+                slots[usize::try_from(off).unwrap() / 8] = Some(regs[reg(src)].expect("store source"));
+            } else if let MOp::Ldr { dst, addr: AddrMode::BaseOff { base: MReg::SP, off }, size: MemSize::X64, signed: false } = op {
+                regs[reg(dst)] = Some(slots[usize::try_from(off).unwrap() / 8].expect("stored slot"));
+            } else {
+                assert!(matches!(op, MOp::B { .. } | MOp::Ret), "unexpected instruction {op:?}");
+            }
+        }
+        assert_eq!(regs[0], Some(512 * 17 + 512 * 513 / 2));
+    }
+
+    #[test]
+    fn up_to_ten_thousand_instructions_have_linear_ranges_and_rewrite_size() {
+        // Keep the first value live for the whole chain. Each subsequent
+        // definition interferes with it and dies at the next instruction.
+        use core::alloc::{AllocError, Allocator, Layout};
+        use core::cell::Cell;
+        use core::ptr::NonNull;
+        use blaze_own::{Erased, testing::TestHeap};
+
+        // Count cumulative allocation traffic, including all growth and temporary
+        // graph storage. Default Allocator::grow also goes through allocate.
+        struct Traffic(Cell<usize>);
+
+        // SAFETY: All allocations and deallocations use the same TestHeap and
+        // unmodified layout. The counter is private to this single-threaded test.
+        unsafe impl Allocator for Traffic {
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                self.0.set(self.0.get() + layout.size());
+                TestHeap.allocate(layout)
+            }
+
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                // SAFETY: The caller supplies a live block returned by TestHeap.
+                unsafe { TestHeap.deallocate(ptr, layout); }
+            }
+        }
+
+        let mut baseline = 0;
+        for n in [1_000usize, 2_000, 4_000, 8_000, 10_000] {
+            let traffic = Erased::new(Traffic(Cell::new(0)));
+            let alloc = traffic.handle();
+            let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: true, ret_live_gprs: 1, alloc });
+            let entry = f.new_block(false);
+            f.begin_block(entry);
+            let base = gpr(&mut f);
+            add_imm(&mut f, base, MReg::gpr(0), 1);
+            let mut last = base;
+            for _ in 0..n - 3 {
+                last = sum(&mut f, last, base);
+            }
+            finish(&mut f, entry, last, false);
+            assert_eq!(f.ops.len(), n);
+            let opts = MRaOpts::default();
+            traffic.inner().0.set(0);
+            let out = allocate_mfunc_with::<false>(&mut f, opts, alloc, |input, m, r, loc, linear| {
+                assert_eq!(m.len(), n - 2);
+                assert_eq!(r.len(), m.len());
+                assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(0));
+            }).expect("large sparse interference graph");
+            let bytes = traffic.inner().0.get();
+            assert!(bytes > 0);
+            if n == 1_000 {
+                baseline = bytes;
+            } else {
+                // Doublings keep geometric buffers at matching fill ratios.
+                // The final 10k case straddles an extra capacity boundary.
+                let factor = if n == 10_000 { 2 } else { 1 };
+                let budget = baseline * (n / 1_000) * factor * 115 / 100;
+                assert!(bytes <= budget, "{n} instructions allocated {bytes} bytes (limit {budget})");
+            }
+            check_rewrite(&f, &out, 0, None);
+            assert_eq!(f.ops.len(), n);
+            assert_eq!(to_idx(out.stats.vregs_allocated), n - 2);
+            assert_eq!(out.stats.chordal.chordal_fns, 1);
+            assert_eq!(out.stats.chordal.max_clique_width, 2);
+            assert_eq!(out.stats.chordal.colors_used, 2);
+            assert_eq!(mverify(&f), Ok(()));
+        }
     }
 
     #[test]

@@ -7,10 +7,10 @@
 //!    identities + constant folding + associative constant reassociation + strength reduction +
 //!    integrated DCE) + materialized LICM + BCE + optional bounded AArch64 e-graph superoptimization
 //!    (`blaze_lir::superopt::superopt_a64`) for PGO-hot loops / `--opt-all` export.
-//! 2. **Loop-Weighted, Coalescing Chordal-SSA Register Allocation (`regalloc`)**: allocates GPRs,
-//!    2-word GPR pairs (`{i64, i1}`, 2-reg returns), and scalar FPs with Belady loop-weighted
-//!    eviction, phi back-edge & return-value coalescing, `sret` (`X8`), and frameless leaves.
-//! 3. **ISLE-Style Pattern-Fusing AArch64 Emitter (`isel`)**:
+//! 2. **AArch64 machine SSA (`misel`) and register allocation (`mra`)**. Both optimizing
+//!    profiles use chordal allocation for GPR and FP/SIMD values at every function size.
+//!    The mid-end work budget is independent of this choice.
+//! 3. **Pattern-fusing AArch64 emission**:
 //!    - Fused `madd`/`msub`/`fmadd`/`fmsub`, `add/sub lsl/lsr`, `bic`/`orn`/`eon`, `csneg`/`csinc`/`csinv`
 //!    - Native 32-bit `W` ALU ops (zero redundant `zext`), general 13-bit logical immediates
 //!    - `tbz`/`tbnz` & `tst` branch fusion, scaled register-index `[base, idx, lsl #size]` loads/stores,
@@ -643,7 +643,7 @@ impl Optimizer {
 /// Mega-function mid-end bound (rule 18, matching `value_info::MAX_BLOCKS` and
 /// `layout::EXACT_LOOP_MAX_BLOCKS`): above this size (e.g. generated `cranelift-isle` decision
 /// trees or functions expanded past the threshold by inlining/threading), skip expensive
-/// mid-end / late loop passes so compilation stays strictly linear end-to-end.
+/// mid-end / late loop passes. AArch64 register allocation still follows the requested profile.
 const OPT_MIDEND_MAX_BLOCKS: usize = 4096;
 const OPT_MIDEND_MAX_INSTS: usize = 65_536;
 
@@ -749,8 +749,8 @@ fn views_equal(a: blaze_lir::View<'_>, b: blaze_lir::View<'_>) -> bool {
         && a.block_kinds == b.block_kinds
 }
 
-/// Returns `true` iff `view` is a tiny, loop-free scalar function eligible for fast `misel`
-/// backend emission (`O(V + E)` RPO layout, zero `mopt`/`msched`, single-pass bitmask `mra`).
+/// Tiny loop-free scalar bodies qualify for abbreviated mid-end processing.
+/// The optimizing profiles still run coalescing allocation on these bodies.
 #[inline]
 pub(crate) fn is_tiny_backend_fast_fn(view: blaze_lir::View<'_>) -> bool {
     is_tiny_loop_free_fn(view) && !has_vector_ty(view)
@@ -1757,8 +1757,7 @@ pub(crate) fn optimize_midopt_midend_with_verify<'i, 'a>(
 
     // Structural fast-path for tiny, loop-free scalar functions (skip all mid-end passes when clean).
     if plant == Plant::None
-        && is_tiny_loop_free_fn(st.view())
-        && !has_vector_ty(st.view())
+        && is_tiny_backend_fast_fn(st.view())
         && !has_assume_or_pure_call(st.view())
         && store_count(st.view()) < 2
     {
@@ -1981,12 +1980,11 @@ fn optimize_opt_midend_inner<'i, 'a>(
     // insts, zero CFG cycles, no vectors/assumes/pure-calls/multi-stores — covering ~67% of all
     // functions such as getters, `ret` stubs, small wrappers, and enum tag checks):
     // - If already slot-free and bulk-memop-free (e.g. post-LTO Phase 1 bodies), skip ALL mid-end
-    //   passes and intermediate verifications completely (`AtInput` straight to fast `misel`).
+    //   passes and intermediate verifications completely (`AtInput` straight to selection).
     // - If it holds a local stack slot or bulk memop, run only minimal SROA/cleanup and return,
     //   skipping all 28+ heavy loop/vector/GEMM/AoS->SoA/e-graph/superopt/SMS/DAG passes.
     if plant == Plant::None
-        && is_tiny_loop_free_fn(st.view())
-        && !has_vector_ty(st.view())
+        && is_tiny_backend_fast_fn(st.view())
         && !has_assume_or_pure_call(st.view())
         && store_count(st.view()) < 2
     {
@@ -2222,7 +2220,7 @@ fn x64_legalized<'a>(
     Ok((VerifiedFunc::new(owned).map_err(LegalizeError::Verify)?, called))
 }
 
-/// Try only for an explicitly cold profile. Tiny/mega backend heuristics must never opt
+/// Try only for an explicitly cold profile. Mid-end size heuristics must never opt
 /// an optimizing request into streaming. SFI has a separate entry point. The caller owns
 /// trap sources, declarations and sealing, just as for the MFunc sink.
 pub(crate) fn try_tpde_stream_a64<'a>(
@@ -2339,9 +2337,8 @@ impl Optimizer {
         };
         let input = x64_legal.as_ref().map_or(func, VerifiedFunc::verified);
         let is_naked = (input.view().head.attrs & FnAttrs::NAKED) != 0;
-        let effective_profile = if is_naked || is_mega_fn(input.view()) { EmitProfile::Fast } else { self.profile };
-        let fast_mode = effective_profile == EmitProfile::Fast;
-        let staged = match effective_profile {
+        let midend_profile = if is_naked || is_mega_fn(input.view()) { EmitProfile::Fast } else { self.profile };
+        let staged = match midend_profile {
             EmitProfile::Fast => Staged::new(input, Plant::None),
             EmitProfile::MidOpt => optimize_midopt_midend(input, machine, Plant::None, alloc)
                 .map_err(MidendError::into_tier)?,
@@ -2359,15 +2356,13 @@ impl Optimizer {
         };
         let counters = staged.counters;
         let opt_verified = staged.verified();
-        let backend_fast_mode =
-            fast_mode || is_mega_fn(opt_verified.view()) || is_tiny_backend_fast_fn(opt_verified.view());
-        let x64_fast_mode = fast_mode || is_mega_fn(opt_verified.view());
 
         // Stage 2 + 3: Register allocation + AArch64 or x86-64 emission using all enabled
         // target-CPU hardware intrinsics (`LSE`/`CSSC` on AArch64; `BMI2`/`FMA`/`AVX2` on x86-64).
         // The selector is the target's one; its refusal is the tier's answer, no other tier runs.
         match machine.arch {
             Arch::Arm64 => {
+                let fast_mode = is_naked || self.profile == EmitProfile::Fast;
                 let opts = misel::MIseOpts {
                     machine,
                     call_mode: self.call_mode,
@@ -2376,13 +2371,14 @@ impl Optimizer {
                     call_clobbers: &[],
                     internal_fast: false,
                     internal_fast_calls: &[],
-                    fast_mode: backend_fast_mode,
+                    fast_mode,
                     sfi: None,
                 };
                 let (emitted, _, _) = misel::emit_mfunc_ssa_a64(opt_verified, names, opts, alloc)?;
-                Ok((emitted, counters, if backend_fast_mode { BackendMode::Fast } else { BackendMode::Optimizing }))
+                Ok((emitted, counters, if fast_mode { BackendMode::Fast } else { BackendMode::Optimizing }))
             }
             Arch::X86_64 => {
+                let x64_fast_mode = midend_profile == EmitProfile::Fast || is_mega_fn(opt_verified.view());
                 let emitted = x86_64::emit_opt_x64(
                     opt_verified.view(),
                     names,
@@ -2999,12 +2995,6 @@ fn selector_refused(selector: Selector, checked: Option<View<'_>>, error: TierEr
 const PLANTED_SELECTOR: TierError =
     TierError::Refused { tier: TierName::Optimizer, inst: None, what: "a failure a test planted" };
 
-/// Explicit-`Machine` + Zero-ABI / IPRA / 2-tier hot-cold AArch64 record emitter:
-/// - Under [`EmitProfile::Fast`] (`!opts.is_hot`, or mega-functions past the mid-end bound):
-///   skips all LIR mid-end opt passes (SROA/jump-threading, `aegraph` GVN/LICM/strength
-///   reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling, modulo scheduling, mach-egraph,
-///   superopt, DAG scheduling, cold splitting) and emits directly through `misel` / `isel` in
-///   fast mode (`O(V + E)` RPO layout, zero `mopt`/`msched`, single-pass bitmask `mra`).
 /// Returns `true` iff `view` contains any scalar (`f16`/`f128`) or non-128-bit vector type
 /// that neither AArch64 `misel` nor `isel` lowers natively, so it is legalized BEFORE the opt
 /// mid-end (decided once, from this fact) and SROA + GVN + `misel` optimize the scalarized form.
@@ -3059,14 +3049,13 @@ fn try_emit_opt_a64_core<'a>(
     let (traps, origins) = sources;
     let machine = opts.machine;
 
-    let effective_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
-    let fast_mode = effective_profile == EmitProfile::Fast;
+    let midend_profile = if is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
 
     // Mid-end: off in `EmitProfile::Fast`, lean (`aegraph` + LICM + BCE) in `EmitProfile::MidOpt`,
     // and full 25-pass stack (`optimize_opt_midend_with_bpg2`) in `EmitProfile::Opt`. Vectorized code
     // `misel` cannot select under `InternalFast` is that selector's refusal below, never a second
     // mid-end run without vectorization.
-    let mut st = match effective_profile {
+    let mut st = match midend_profile {
         EmitProfile::Fast => Staged::new(func, plant),
         EmitProfile::MidOpt => optimize_midopt_midend(func, machine, plant, alloc)
             .map_err(MidendError::into_record)?,
@@ -3104,8 +3093,7 @@ fn try_emit_opt_a64_core<'a>(
     let lookup_clobbers = |inst: usize| -> Option<CallClobbers> {
         lookup_direct_callee_clobbers(full_view, inst, opts.callee_clobbers)
     };
-    // Canonical V3 AArch64 pure-SSA `MFunc` pipeline (`fast_mode` skips Ext-TSP, `mopt`,
-    // `msched`, and multi-pass coalescing; opt runs the full backend optimization stack).
+    // Bind IPRA summaries to the final LIR instruction numbering before selection.
     let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
         blaze_own::Vec::new_in(alloc);
     if !opts.callee_clobbers.is_empty() {
@@ -3117,10 +3105,6 @@ fn try_emit_opt_a64_core<'a>(
     }
     let misel_fast_calls = collect_misel_fast_calls(full_view, opts.internal_fast_callees, alloc);
     let must_use_misel = opts.internal_fast || !misel_fast_calls.is_empty();
-    let has_bpg2_branches = bpg2.is_some_and(|(prof, key)| !prof.body_branches(key).is_empty());
-    let backend_fast_mode = fast_mode
-        || is_mega_fn(full_view)
-        || (!has_bpg2_branches && is_tiny_backend_fast_fn(full_view));
     let misel_opts = misel::MIseOpts {
         machine,
         call_mode: CallMode::GotSlot,
@@ -3129,7 +3113,7 @@ fn try_emit_opt_a64_core<'a>(
         call_clobbers: misel_call_clobs.as_slice(),
         internal_fast: opts.internal_fast,
         internal_fast_calls: misel_fast_calls.as_slice(),
-        fast_mode: backend_fast_mode,
+        fast_mode: profile == EmitProfile::Fast,
         sfi: None,
     };
     // The one selector, chosen before any runs (rule 78); none covering the function is the
@@ -3175,8 +3159,8 @@ fn try_emit_opt_a64_core<'a>(
     Ok(CoreOut::Made { record: emitted, insts, clobbers, choice })
 }
 
-/// - Under [`EmitProfile::Opt`] (`opts.is_hot` below the mega-function bound): runs the full
-///   opt LIR mid-end + full `misel` / `x86_64` backend (`mopt`, `msched`, coalescing `mra`).
+/// Emits a record using the ABI options and the profile selected by `opts.is_hot`.
+/// On AArch64 hot bodies retain coalescing allocation even above the mid-end bound.
 ///
 /// Both profiles preserve 100% identical runtime semantics, AAPCS64 / SysV64 / `InternalFast` /
 /// `ColdPreserveAll` ABI, IPRA `CallClobbers`, unwind frames, import sites, and trap rows.
