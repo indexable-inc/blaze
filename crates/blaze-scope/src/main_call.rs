@@ -69,13 +69,20 @@ impl<'n> MainCall<'n> {
             }
         }
         let (call, src) = found?;
-        let errors = c.done.get(&c.root).map_or(&[][..], |r| &r.scope.errors[..]);
+        let errors = c.done.get(&c.root).map_or(&[][..], |r| &r.scope.0.errors[..]);
         let why = errors
             .iter()
             .find_map(|error| match error {
-                ScopeError::Macro { call: k, segment, why, .. } if *k == call => Some(MainCallWhy::Unresolved { segment: *segment, why: *why }),
-                ScopeError::Refused { call: k, why, .. } if *k == call => Some(MainCallWhy::Refused(*why)),
-                _ => None,
+                ScopeError::Macro { call: k, segment, why, .. } => (*k == call).then_some(MainCallWhy::Unresolved { segment: *segment, why: *why }),
+                ScopeError::Refused { call: k, why, .. } => (*k == call).then_some(MainCallWhy::Refused(*why)),
+                ScopeError::Import { .. }
+                | ScopeError::ExternCrate { .. }
+                | ScopeError::RestrictedNotAncestor { .. }
+                | ScopeError::Duplicate { .. }
+                | ScopeError::WiderReexport { .. }
+                | ScopeError::Ambiguous { .. }
+                | ScopeError::Inconsistent { .. }
+                | ScopeError::RecursionLimit { .. } => None,
             })
             .unwrap_or(MainCallWhy::WroteNoMain);
         Some(MainCall { call, path: src.name, implicit: src.implicit, at: Some(src.loc), why })

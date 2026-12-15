@@ -12,8 +12,8 @@ use blaze_git_fetch::{
     Kind, Oid, oid_of,
     store::{self, Base, Commit, Idx},
 };
-use blaze_own::{AString, AVec, Alloc, String, Vec};
-use blaze_own::cap::String as CapString;
+use blaze_own::Alloc;
+use blaze_own::cap::{String as CapString, Vec};
 
 use crate::git::{FileKind, GitFile, GitFiles, LinkUnread, Refused, StoreFile};
 use crate::guarded::{Guarded, GuardedString, Scratch, dedup_sorted, guard};
@@ -42,18 +42,14 @@ fn hex_str(oid: &Oid) -> [u8; 40] {
 impl<'a> Store<'a> {
     /// `common/objects` and its `info/alternates` (one level; an alternate with its own
     /// alternates is refused rather than followed).
-    pub(crate) fn open(common: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<Store<'a>, Refused> {
-        with alloc = alloc { Self::open_dirs(common, files) }
-    }
-
-    fn open_dirs(common: &str, files: &mut impl GitFiles) -> Result<Self, Refused> using alloc: Alloc<'a> {
+    pub(crate) fn open(common: &str, files: &mut impl GitFiles) -> Result<Self, Refused> using alloc: Alloc<'a> {
         let mut objects = guard(CapString::from_str(common), alloc);
         if !common.is_empty() {
             objects.0.push('/');
         }
         objects.0.push_str("objects");
         let mut dirs = Scratch::new();
-        let mut bytes = Vec::new_in(alloc);
+        let mut bytes = Scratch::new();
         if files.read(&crate::git::join(&objects.0, "info/alternates").0, &mut bytes) {
             let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Alternates))?;
             for line in text.lines() {
@@ -64,7 +60,7 @@ impl<'a> Store<'a> {
                     return Err(Refused::Malformed(GitFile::Alternates));
                 }
                 let dir = crate::git::locate(&objects.0, line, GitFile::Alternates, files)?;
-                let mut nested = Vec::new_in(alloc);
+                let mut nested = Scratch::new();
                 if files.read(&crate::git::join(&dir.0, "info/alternates").0, &mut nested) {
                     return Err(Refused::NestedAlternates);
                 }
@@ -84,8 +80,8 @@ impl<'a> Store<'a> {
     fn packs(&self, files: &mut impl GitFiles) -> Result<Scratch<'a, (usize, Oid)>, Refused> using alloc: Alloc<'a> {
         let mut out = Scratch::new();
         for (at, dir) in self.dirs.iter().enumerate() {
-            let mut names = Vec::new_in(alloc);
-            files.list(&crate::git::join(&dir.0, "pack").0, alloc, &mut names);
+            let mut names = Scratch::new();
+            files.list(&crate::git::join(&dir.0, "pack").0, &mut names);
             for name in names.iter() {
                 let Some(id) = name.strip_prefix("pack-").and_then(|rest| rest.strip_suffix(".idx")) else { continue };
                 let id = Oid::parse_hex(id.as_bytes()).ok_or(Refused::Malformed(GitFile::PackName))?;
@@ -105,39 +101,36 @@ impl<'a> Store<'a> {
         out
     }
 
-    /// The object `oid`'s body into `out`, and its kind: loose first, then each pack. The bytes
-    /// are checked to hash to `oid`.
-    pub(crate) fn read(&self, oid: &Oid, files: &mut impl GitFiles, alloc: Alloc<'a>, out: &mut AVec<'a, u8>) -> Result<Kind, Refused> {
-        out.clear();
+    /// Borrow the verified body while the decoder's output is live. The git fetch
+    /// decoder owns its output format, so neither loose nor packed bytes need a copy.
+    pub(crate) fn read<R>(
+        &self, oid: &Oid, files: &mut impl GitFiles, inspect: impl FnOnce(Kind, &[u8]) -> R,
+    ) -> Result<R, Refused> using alloc: Alloc<'a> {
         let hex = hex_str(oid);
         let hex = core::str::from_utf8(&hex).expect("hex");
-        let mut file = Vec::new_in(alloc);
+        let mut file = Scratch::new();
         for dir in self.dirs.iter() {
-            let path = with alloc = alloc {
-                let mut path = crate::git::join(&dir.0, &hex[..2]);
-                path.0.push('/');
-                path.0.push_str(&hex[2..]);
-                path
-            };
+            let mut path = crate::git::join(&dir.0, &hex[..2]);
+            path.0.push('/');
+            path.0.push_str(&hex[2..]);
             if files.read(&path.0, &mut file) {
-                let mut whole = Vec::new_in(alloc);
+                let mut whole = blaze_own::Vec::new_in(alloc);
                 let (kind, body) = store::loose(&file, oid, MOST_OBJECT, alloc, &mut whole)
                     .map_err(|(at, why)| Refused::Store { file: StoreFile::Loose(*oid), at, why })?;
-                out.extend_from_slice(&whole[body..]);
-                return Ok(kind);
+                return Ok(inspect(kind, &whole[body..]));
             }
         }
-        let packs = with alloc = alloc { self.packs(files) }?;
+        let packs = self.packs(files)?;
         for (dir, pack) in packs.iter() {
             file.clear();
-            let idx_path = with alloc = alloc { self.pack_path(*dir, pack, ".idx") };
+            let idx_path = self.pack_path(*dir, pack, ".idx");
             if !files.read(&idx_path.0, &mut file) {
                 return Err(Refused::Store { file: StoreFile::Idx(*pack), at: 0, why: store::StoreWhy::IdxShort });
             }
             let idx = Idx::parse(&file, MOST_IDX_OBJECTS).map_err(|(at, why)| Refused::Store { file: StoreFile::Idx(*pack), at, why })?;
             let Ok(found) = idx.search(oid) else { continue };
-            let pack_path = with alloc = alloc { self.pack_path(*dir, pack, ".pack") };
-            return read_packed(&idx, found, *pack, &pack_path.0, oid, files, alloc, out);
+            let pack_path = self.pack_path(*dir, pack, ".pack");
+            return read_packed(&idx, found, *pack, &pack_path.0, oid, files, inspect);
         }
         Err(Refused::ObjectMissing(*oid))
     }
@@ -145,21 +138,21 @@ impl<'a> Store<'a> {
     /// git's abbreviation of `oid` (`find_unique_abbrev` in git 2.51's object-name.c): at least
     /// `ceil((msb(n) + 1) / 2)` and at least 7 hex digits, `n` the objects of every pack index,
     /// then lengthened until no other object (packed or loose) shares the prefix.
-    pub(crate) fn abbrev(&self, oid: &Oid, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<usize, Refused> {
-        self.abbrev_min(oid, None, files, alloc)
+    pub(crate) fn abbrev(&self, oid: &Oid, files: &mut impl GitFiles) -> Result<usize, Refused> using alloc: Alloc<'a> {
+        self.abbrev_min(oid, None, files)
     }
 
     /// git's abbreviation of `oid` with an optional explicit minimum length (`--short=N` clamps
     /// `N` to `4..=40`; `None` uses git's auto length `max(7, ceil((msb(n) + 1) / 2))`), lengthened
     /// until unique across every pack index and loose object in the object store.
-    pub(crate) fn abbrev_min(&self, oid: &Oid, min_len: Option<usize>, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<usize, Refused> {
+    pub(crate) fn abbrev_min(&self, oid: &Oid, min_len: Option<usize>, files: &mut impl GitFiles) -> Result<usize, Refused> using alloc: Alloc<'a> {
         let mut count: u64 = 0;
         let mut shared = 0;
-        let mut file = Vec::new_in(alloc);
-        let packs = with alloc = alloc { self.packs(files) }?;
+        let mut file = Scratch::new();
+        let packs = self.packs(files)?;
         for (dir, pack) in packs.iter() {
             file.clear();
-            let idx_path = with alloc = alloc { self.pack_path(*dir, pack, ".idx") };
+            let idx_path = self.pack_path(*dir, pack, ".idx");
             if !files.read(&idx_path.0, &mut file) {
                 return Err(Refused::Store { file: StoreFile::Idx(*pack), at: 0, why: store::StoreWhy::IdxShort });
             }
@@ -170,9 +163,9 @@ impl<'a> Store<'a> {
         let hex = hex_str(oid);
         let hex_text = core::str::from_utf8(&hex).expect("hex");
         for dir in self.dirs.iter() {
-            let mut names = Vec::new_in(alloc);
-            let path = with alloc = alloc { crate::git::join(&dir.0, &hex_text[..2]) };
-            files.list(&path.0, alloc, &mut names);
+            let mut names = Scratch::new();
+            let path = crate::git::join(&dir.0, &hex_text[..2]);
+            files.list(&path.0, &mut names);
             for name in names.iter() {
                 if name.len() == 38 && name.as_bytes() != &hex[2..] {
                     let same = name.bytes().zip(hex[2..].iter()).take_while(|(a, b)| a == *b).count();
@@ -194,8 +187,11 @@ impl<'a> Store<'a> {
 /// The packed object at `found` in `idx`: its chain of deltas walked back to a whole object
 /// (each step a ranged read of the entry), then applied forward. Iterative, capped at
 /// [`MOST_DEPTH`].
-#[allow(clippy::too_many_arguments)]
-fn read_packed<'a>(idx: &Idx<'_>, found: u32, pack: Oid, path: &str, oid: &Oid, files: &mut impl GitFiles, alloc: Alloc<'a>, out: &mut AVec<'a, u8>) -> Result<Kind, Refused> {
+fn read_packed<R>(
+    idx: &Idx<'_>, found: u32, pack: Oid, path: &str, oid: &Oid,
+    files: &mut impl GitFiles, inspect: impl FnOnce(Kind, &[u8]) -> R,
+) -> Result<R, Refused> using alloc: Alloc<'_> {
+    let mut out = blaze_own::Vec::new_in(alloc);
     let refuse = |at: u64, why| Refused::Store { file: StoreFile::Pack(pack), at, why };
     let idx_refuse = |(at, why)| Refused::Store { file: StoreFile::Idx(pack), at, why };
     let size = match files.stat(path) {
@@ -203,19 +199,20 @@ fn read_packed<'a>(idx: &Idx<'_>, found: u32, pack: Oid, path: &str, oid: &Oid, 
         _ => return Err(refuse(0, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Short))),
     };
     let pack_end = size - 20;
-    let mut window = Vec::new_in(alloc);
-    let mut read_entry = |at: u64, window: &mut AVec<'a, u8>| -> Result<store::EntryHead, Refused> {
+    let mut window = Scratch::new();
+    let mut read_entry = |at: u64, window: &mut Vec<u8>| -> Result<store::EntryHead, Refused> {
         let end = idx.entry_end(at, pack_end).map_err(idx_refuse)?;
         if end - at > MOST_OBJECT * 2 + 64 {
             return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::ObjectOver { size: end - at, most: MOST_OBJECT * 2 + 64 })));
         }
         window.clear();
-        if !files.read_range(path, at, end - at, window) {
+        let read = with alloc = alloc { files.read_range(path, at, end - at, window) };
+        if !read {
             return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::Header)));
         }
         store::entry_head(window).map_err(|why| refuse(at, why))
     };
-    let mut chain = with alloc = alloc { Scratch::new() };
+    let mut chain = Scratch::new();
     let mut at = idx.offset(found, pack_end).map_err(idx_refuse)?;
     let kind = loop {
         if chain.len() > MOST_DEPTH {
@@ -224,43 +221,48 @@ fn read_packed<'a>(idx: &Idx<'_>, found: u32, pack: Oid, path: &str, oid: &Oid, 
         let head = read_entry(at, &mut window)?;
         match head.base {
             Base::Whole(kind) => {
-                store::inflate_entry(&window, &head, MOST_OBJECT, out).map_err(|why| refuse(at, why))?;
+                store::inflate_entry(&window, &head, MOST_OBJECT, &mut out).map_err(|why| refuse(at, why))?;
                 break kind;
             }
             Base::Ofs { back } => {
-                with alloc = alloc { chain.push(at) };
+                chain.push(at);
                 at = match at.checked_sub(back) {
                     Some(base) if base >= 12 => base,
                     _ => return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::BaseOffset { back }))),
                 };
             }
             Base::Ref { base } => {
-                with alloc = alloc { chain.push(at) };
+                chain.push(at);
                 let Ok(base_at) = idx.search(&base) else { return Err(refuse(at, store::StoreWhy::Entry(blaze_git_fetch::PackWhy::MissingBase { base }))) };
                 at = idx.offset(base_at, pack_end).map_err(idx_refuse)?;
             }
         }
     };
-    let mut delta = Vec::new_in(alloc);
-    let mut next = Vec::new_in(alloc);
+    let mut delta = blaze_own::Vec::new_in(alloc);
+    let mut next = blaze_own::Vec::new_in(alloc);
     while let Some(delta_at) = chain.pop() {
         let head = read_entry(delta_at, &mut window)?;
         store::inflate_entry(&window, &head, MOST_OBJECT, &mut delta).map_err(|why| refuse(delta_at, why))?;
-        store::apply_delta(out, &delta, MOST_OBJECT, &mut next).map_err(|why| refuse(delta_at, why))?;
-        core::mem::swap(out, &mut next);
+        store::apply_delta(&out, &delta, MOST_OBJECT, &mut next).map_err(|why| refuse(delta_at, why))?;
+        core::mem::swap(&mut out, &mut next);
     }
-    if oid_of(kind, out) != *oid && !planted(Plant::NoObjectHashCheck) {
+    if oid_of(kind, &out) != *oid && !planted(Plant::NoObjectHashCheck) {
         return Err(refuse(0, store::StoreWhy::Id { want: *oid }));
     }
-    Ok(kind)
+    Ok(inspect(kind, &out))
 }
 
-/// The commit `oid`, read.
-pub(crate) fn read_commit<'a>(store: &Store<'a>, oid: &Oid, files: &mut impl GitFiles, alloc: Alloc<'a>, out: &mut AVec<'a, u8>) -> Result<(), Refused> {
-    match store.read(oid, files, alloc, out)? {
-        Kind::Commit => Ok(()),
-        _ => Err(Refused::NotCommit(*oid)),
-    }
+pub(crate) fn read_commit<'a, R>(
+    store: &Store<'a>, oid: &Oid, files: &mut impl GitFiles,
+    inspect: impl FnOnce(&Commit<'_>) -> Result<R, Refused>,
+) -> Result<R, Refused> using alloc: Alloc<'a> {
+    store.read(oid, files, |kind, body| {
+        if kind != Kind::Commit {
+            return Err(Refused::NotCommit(*oid));
+        }
+        let parsed = Commit::parse(body).map_err(|(at, why)| Refused::Commit { commit: *oid, at, why })?;
+        inspect(&parsed)
+    })?
 }
 
 /// Days since 1970-01-01 as (year, month, day) in the proleptic Gregorian calendar (the
@@ -702,7 +704,6 @@ pub(crate) fn status<'a>(gitdir: &str, common: &str, work: &str, untracked: bool
 }
 
 /// [`status`] whole, with what a record keeps of it for [`status_after`].
-#[allow(clippy::too_many_arguments, reason = "the repository's three folders, the question, HEAD's tree, the reader and the allocator")]
 pub(crate) fn whole<'a>(gitdir: &str, common: &str, work: &str, untracked: bool, all: bool, head_tree: Oid, files: &mut impl GitFiles) -> Result<Computed<'a>, Refused> using alloc: Alloc<'a> {
     let prepared = prepare(gitdir, common, work, head_tree, files)?;
     let mut store: Option<Store<'a>> = None;
@@ -750,7 +751,7 @@ fn push_line(out: &mut CapString, prefix: &str, path: &str) -> Result<(), Refuse
 /// `text=auto`: what [`status`] reads before its first entry.
 fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &mut impl GitFiles) -> Result<Prepared<'a>, Refused> using alloc: Alloc<'a> {
     let index_path = crate::git::join(gitdir, "index");
-    let mut bytes = Vec::new_in(alloc);
+    let mut bytes = Scratch::new();
     if !files.read(&index_path.0, &mut bytes) {
         return Err(Refused::Malformed(GitFile::Index));
     }
@@ -759,13 +760,13 @@ fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &m
     if index.root_tree != Some(head_tree) {
         return Err(Refused::StagedUnproven);
     }
-    let mut config = Vec::new_in(alloc);
+    let mut config = Scratch::new();
     if files.read(&crate::git::join(common, "config").0, &mut config) && config_changes_status(&config) {
         return Err(Refused::ConfigNotRead);
     }
     // Every attributes file is read; any byte-changing form but `* text=auto` at the top is
     // refused by name, so `text_auto` is the one rule in force, on every path or on none.
-    let mut attributes = Vec::new_in(alloc);
+    let mut attributes = Scratch::new();
     // The top files first, so that a nested file is read knowing whether `text=auto` is already
     // on every path. (The index's byte order puts `.config/.gitattributes` before the top
     // `.gitattributes`, so one pass would not do.)
@@ -794,7 +795,6 @@ fn prepare<'a>(gitdir: &str, common: &str, work: &str, head_tree: Oid, files: &m
 /// One tracked entry's line of the status, appended to `out` (none when it is clean): ` D` for
 /// a file gone, ` M` for one whose bytes or mode differ. The object store is opened at the first
 /// file whose clean asks its index blob, and kept in `store` for the next.
-#[allow(clippy::too_many_arguments, reason = "the entry, the worktree, the store's folder, what was prepared, the reader, the store, the allocator and the output")]
 fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prepared<'_>, files: &mut impl GitFiles, store: &mut Option<Store<'a>>, out: &mut CapString) -> Result<(), Refused> using alloc: Alloc<'a> {
     let path = crate::git::join(work, &entry.path);
     let path = path.0.as_str();
@@ -802,8 +802,8 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
     match entry.mode & 0o170000 {
         0o160000 => {
             // A submodule: clean only when not checked out (an empty folder or none).
-            let mut names = Vec::new_in(alloc);
-            files.list(path, alloc, &mut names);
+            let mut names = Scratch::new();
+            files.list(path, &mut names);
             if !names.is_empty() {
                 return Err(Refused::Submodule);
             }
@@ -837,7 +837,7 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
     let changed = if mode_differs {
         true
     } else {
-        let mut content = Vec::new_in(alloc);
+        let mut content = Scratch::new();
         if want_kind == FileKind::Symlink {
             // A link's blob is its target text (git's `ce_compare_link`); no attribute applies
             // to it, and it is never followed.
@@ -855,15 +855,24 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
                 if crate::git_attributes::auto_may_convert(&content) {
                     let opened = match store.take() {
                         Some(opened) => opened,
-                        None => Store::open(common, files, alloc)?,
+                        None => Store::open(common, files)?,
                     };
-                    let mut blob = Vec::new_in(alloc);
-                    let kind = opened.read(&entry.id, files, alloc, &mut blob)?;
-                    *store = Some(opened);
                     // `has_crlf_in_index` reads a blob; another kind reads as none.
-                    if kind != Kind::Blob || !crate::git_attributes::blob_has_crlf(&blob) {
+                    let has_crlf = opened.read(&entry.id, files, |kind, blob| {
+                        kind == Kind::Blob && crate::git_attributes::blob_has_crlf(blob)
+                    })?;
+                    *store = Some(opened);
+                    if !has_crlf {
                         // Text under `auto` has no lone CR: every CR starts a CR LF pair.
-                        content.retain(|b| *b != b'\r');
+                        let mut kept = 0;
+                        for i in 0..content.len() {
+                            let byte = content[i];
+                            if byte != b'\r' {
+                                content[kept] = byte;
+                                kept += 1;
+                            }
+                        }
+                        content.truncate(kept);
                     }
                 }
             } else if content.contains(&b'\r') {
@@ -926,10 +935,9 @@ impl<'a> Walk<'_, 'a> {
     /// such folder, never one with a tracked file below). With `first`, nothing is pushed and
     /// the walk ends at the first such file: whether there is one. Bounded by [`MOST_ENTRIES`]
     /// names; ignore files are read once each per walk (`ignores`).
-    #[allow(clippy::too_many_arguments, reason = "the walk's bounded state")]
     fn untracked(&self, rel: &str, first: bool, files: &mut impl GitFiles, ignores: &mut crate::git_ignore::Ignores<'a>, found: &mut Scratch<'a, Guarded<'a, CapString>>, seen: &mut u32) -> Result<bool, Refused> using alloc: Alloc<'a> {
-        let mut names = Vec::new_in(alloc);
-        files.list(&crate::git::join(self.work, rel).0, alloc, &mut names);
+        let mut names = Scratch::new();
+        files.list(&crate::git::join(self.work, rel).0, &mut names);
         let mut any = false;
         for name in names.iter() {
             *seen += 1;
@@ -955,7 +963,6 @@ impl<'a> Walk<'_, 'a> {
 
     /// One untracked name `child` (not tracked itself): a folder walked (or collapsed), a file
     /// kept unless a rule ignores it. Whether it holds or is an untracked file.
-    #[allow(clippy::too_many_arguments, reason = "the walk's bounded state")]
     fn one(&self, child: &str, first: bool, files: &mut impl GitFiles, ignores: &mut crate::git_ignore::Ignores<'a>, found: &mut Scratch<'a, Guarded<'a, CapString>>, seen: &mut u32) -> Result<bool, Refused> using alloc: Alloc<'a> {
         match files.stat(&crate::git::join(self.work, child).0).map(|stat| stat.kind) {
             Some(FileKind::Dir) => {
@@ -1089,7 +1096,7 @@ impl<'c> CoveredSince<'c> {
 ///   cell.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StatusAnswer<'a> {
-    pub text: AString<'a>,
+    pub text: GuardedString<'a>,
     pub untracked: bool,
     pub all: bool,
     pub text_auto: bool,
@@ -1153,7 +1160,6 @@ pub struct After<'a> {
 
 /// The decision [`status_after`] makes before any fact is read: the regions to recompute (each
 /// worktree-relative, none under another, sorted), or why the status is computed whole.
-#[allow(clippy::too_many_arguments, reason = "the previous answer, its proof, the question, the repository's folders, the place now, the allocator and the plant")]
 fn decide<'a>(
     previous: &StatusAnswer<'_>,
     covered: Option<&CoveredSince<'_>>,
@@ -1237,7 +1243,6 @@ fn line_path(line: &str) -> &str {
 /// and no read of HEAD or the commit: `head_tree` (which may read a pack) is asked only for a
 /// whole computation; after a change the previous answer's tree stands, as no path under the
 /// git folder changed since it (else the decision is [`WholeWhy::GitFolder`]).
-#[allow(clippy::too_many_arguments, reason = "the previous answer, its proof, the question, the repository's folders, HEAD's tree, the place now, the reader and the allocator")]
 pub(crate) fn status_after<'a, F: GitFiles>(
     previous: Option<&StatusAnswer<'_>>,
     covered: Option<&CoveredSince<'_>>,
@@ -1263,7 +1268,7 @@ pub(crate) fn status_after<'a, F: GitFiles>(
         Err(why) => {
             let tree = head_tree(files, alloc)?;
             let computed = whole(gitdir, common, work, untracked, all, tree, files)?;
-            let text = String::from_str_in(&computed.text.0, alloc);
+            let text = GuardedString::from_guarded(computed.text);
             return Ok(After { answer: StatusAnswer { text, untracked, all, text_auto: computed.text_auto, tree, place: now }, made: Made::Whole(why) });
         }
     };
@@ -1271,7 +1276,7 @@ pub(crate) fn status_after<'a, F: GitFiles>(
     // The index and its time: the racy rule's. Config and attributes are as the previous
     // answer read them (a change to any is a whole computation, above).
     let index_path = crate::git::join(gitdir, "index");
-    let mut bytes = Vec::new_in(alloc);
+    let mut bytes = Scratch::new();
     if !files.read(&index_path.0, &mut bytes) {
         return Err(Refused::Malformed(GitFile::Index));
     }
@@ -1379,7 +1384,7 @@ pub(crate) fn status_after<'a, F: GitFiles>(
         push_line(&mut out.0, "?? ", path)?;
     }
     let regions = u32::try_from(regions.len()).unwrap_or(u32::MAX);
-    let text = String::from_str_in(&out.0, alloc);
+    let text = GuardedString::from_guarded(out);
     Ok(After { answer: StatusAnswer { text, untracked, all, text_auto: prepared.text_auto, tree: head_tree, place: now }, made: Made::Incremental { regions } })
 }
 
@@ -1408,12 +1413,12 @@ impl blaze_own::planted::Plants for StatusPlant {}
 /// Whether the repository has any tag: a name under `refs/tags/` or a `refs/tags/` line of
 /// `packed-refs`.
 pub(crate) fn has_tags(common: &str, files: &mut impl GitFiles) -> Result<bool, Refused> using alloc: Alloc<'_> {
-    let mut names = Vec::new_in(alloc);
-    files.list(&crate::git::join(common, "refs/tags").0, alloc, &mut names);
+    let mut names = Scratch::new();
+    files.list(&crate::git::join(common, "refs/tags").0, &mut names);
     if !names.is_empty() {
         return Ok(true);
     }
-    let mut packed = Vec::new_in(alloc);
+    let mut packed = Scratch::new();
     if files.read(&crate::git::join(common, "packed-refs").0, &mut packed) {
         let text = core::str::from_utf8(&packed).map_err(|_| Refused::Malformed(GitFile::PackedRefs))?;
         return Ok(text.lines().any(|line| line.split_once(' ').is_some_and(|(_, name)| name.starts_with("refs/tags/"))));

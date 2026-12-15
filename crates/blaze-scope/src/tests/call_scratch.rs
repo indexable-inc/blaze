@@ -18,7 +18,7 @@ use core::fmt::Write as _;
 use blaze_id::ItemKey;
 use blaze_mem::{Frame, Tag};
 use crate::guarded::{GuardedString, GuardedVec};
-use blaze_own::{AVec, Alloc, Erased};
+use blaze_own::{Alloc, Erased};
 
 use super::entry::input;
 use crate::graph::Sysroot;
@@ -49,7 +49,7 @@ struct ScratchPar {
 }
 
 impl Par for ScratchPar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::guarded::GuardedVec<'_, T>) {
         for at in 0..n {
             out.push(f(at));
         }

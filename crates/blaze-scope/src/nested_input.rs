@@ -15,7 +15,7 @@
 use core::fmt;
 
 use blaze_expand::{Delim, TokenKind, TokenStream};
-use blaze_own::{Alloc, BVec, Bump};
+use blaze_own::{Alloc, Bump};
 
 use crate::expansion_origins::offset_in;
 use crate::guarded::GuardedVec;
@@ -172,7 +172,7 @@ impl<'t> ExpansionTokens<'t> {
     /// The Reference, "Macros By Example", "Hygiene": `$crate` names the crate of the macro that
     /// wrote it wherever its tokens end up.
     pub fn moved(&self, text: &'t str, copies: &[crate::crate_roots::Copied], alloc: Bump<'t>) -> ExpansionTokens<'t> {
-        let mut places: BVec<'t, (u32, u32, u32)> = BVec::new_in(alloc);
+        let mut places = GuardedVec::new_in(alloc.alloc());
         for copy in copies {
             let end = copy.from.saturating_add(copy.len);
             let first = self.places.partition_point(|p| p.0 < copy.from);
@@ -182,7 +182,9 @@ impl<'t> ExpansionTokens<'t> {
                 }
             }
         }
-        ExpansionTokens { stream: self.stream, text, places: places.into_bump_slice(), words: self.words }
+        // Both the column and its copy-only elements live until the bump resets.
+        let places = alloc.alloc_val(places).as_slice();
+        ExpansionTokens { stream: self.stream, text, places, words: self.words }
     }
 }
 

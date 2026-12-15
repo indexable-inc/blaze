@@ -16,7 +16,8 @@
 //! `allows` [`CicFn`] predicate used for symbolic verification.
 
 use blaze_int::len32;
-use blaze_own::{AString, Alloc, format_in};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 
 use crate::cic_ir::{
     CicFn, EvalVal, check_vacuity, cic_nat, cic_word_lit, eval_fn, falsify_fn,
@@ -27,13 +28,13 @@ use crate::cic_solver::{
     InternalProve, ProveOpts, ProveVerdict, finalize_verified_theorem, prove_goal_in_env,
     sanitize_ident,
 };
-use crate::guarded::format_scratch;
+use crate::guarded::{Guarded, format_scratch};
 use crate::lean_kernel::{DEFAULT_ALLOWED_AXIOMS, Decl, ExprId, KernelEnv, NameId};
 
 /// Inductive state-machine specification over three IR-agnostic [`CicFn`] obligations.
 #[derive(Debug)]
 pub struct WorldMachineSpec<'a> {
-    pub name: AString<'a>,
+    pub name: Guarded<'a, String>,
     pub init_holds_wf: CicFn<'a>,
     pub step_preserves_wf: CicFn<'a>,
     pub wf_implies_prop: CicFn<'a>,
@@ -87,11 +88,13 @@ pub fn prove_world_machine<'a>(
     for (label, obl) in obligations {
         if opts.check_vacuity && !(with alloc = alloc { check_vacuity(obl, opts.falsify_samples, opts.seed) }) {
             return ProveVerdict::Vacuous {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "world machine `{}` obligation `{}` has unsatisfiable preconditions",
-                    spec.name.as_str(),
-                    label
+                    format_args!(
+                        "world machine `{}` obligation `{}` has unsatisfiable preconditions",
+                        spec.name.as_str(),
+                        label
+                    ),
                 ),
             };
         }
@@ -107,7 +110,7 @@ pub fn prove_world_machine<'a>(
         Ok(p) => p,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to install CIC prelude: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to install CIC prelude: {e}")),
             };
         }
     };
@@ -125,11 +128,13 @@ pub fn prove_world_machine<'a>(
             Ok(g) => g,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(
+                    reason: format_scratch(
                         alloc,
-                        "world machine `{}` failed to lower `{}`: {e}",
-                        spec.name.as_str(),
-                        label
+                        format_args!(
+                            "world machine `{}` failed to lower `{}`: {e}",
+                            spec.name.as_str(),
+                            label
+                        ),
                     ),
                 };
             }
@@ -139,11 +144,13 @@ pub fn prove_world_machine<'a>(
             InternalProve::Proved { proof, steps, fuel_used } => (proof, steps, fuel_used),
             InternalProve::Open(remaining) => {
                 return ProveVerdict::Open {
-                    remaining_goals: format_in!(
+                    remaining_goals: format_scratch(
                         alloc,
-                        "world machine `{}` obligation `{}` remained open: {remaining}",
-                        spec.name.as_str(),
-                        label
+                        format_args!(
+                            "world machine `{}` obligation `{}` remained open: {remaining}",
+                            spec.name.as_str(),
+                            label
+                        ),
                     ),
                     fuel_used: total_fuel.saturating_add(remaining.fuel_used),
                 };
@@ -164,19 +171,23 @@ pub fn prove_world_machine<'a>(
             is_theorem: true,
         }) {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "kernel rejected world obligation `{}`: {e}",
-                    thm_str.0.as_str()
+                    format_args!(
+                        "kernel rejected world obligation `{}`: {e}",
+                        thm_str.0.as_str()
+                    ),
                 ),
             };
         }
         if let Err(e) = env.verify_theorem(thm_name, &DEFAULT_ALLOWED_AXIOMS) {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "axiom audit rejected world obligation `{}`: {e}",
-                    thm_str.0.as_str()
+                    format_args!(
+                        "axiom audit rejected world obligation `{}`: {e}",
+                        thm_str.0.as_str()
+                    ),
                 ),
             };
         }
@@ -203,10 +214,12 @@ pub fn prove_world_machine<'a>(
         Some(pair) => pair,
         None => {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "failed to compose `{}` with prelude `machine_invariant_all_runs`",
-                    spec.name.as_str()
+                    format_args!(
+                        "failed to compose `{}` with prelude `machine_invariant_all_runs`",
+                        spec.name.as_str()
+                    ),
                 ),
             };
         }
@@ -435,7 +448,7 @@ mod tests {
         prop_fn.set_theorem(true);
 
         let spec = WorldMachineSpec {
-            name: AString::from_str_in("bounded_counter", a),
+            name: with alloc = a { Guarded::from_str("bounded_counter") },
             init_holds_wf: init_fn,
             step_preserves_wf: step_fn,
             wf_implies_prop: prop_fn,

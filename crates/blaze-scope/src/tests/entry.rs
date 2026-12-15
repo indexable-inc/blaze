@@ -117,7 +117,7 @@ fn libc_shape_macro_written_extern_crate_and_modules() {
     let u = at(Namespace::Values, &["unix", "u"]).unwrap_or_else(|e| panic!("`unix::u`, written by `cfg_if!` in a macro-written module: {e}"));
     assert_eq!(u.krate, 0, "`unix::u` is user's");
     let kept = at(Namespace::Types, &["unix", "Kept"]).unwrap_or_else(|e| {
-        let errors: std::vec::Vec<_> = names.krate(0).done.values().map(|d| &d.scope.errors).collect();
+        let errors: std::vec::Vec<_> = names.krate(0).done.values().map(|d| &d.scope.0.errors).collect();
         panic!("`unix::Kept`, imported in the macro-written module through `core`: {e}; errors {errors:?}; notes {:?}", names.notes(0))
     });
     assert_eq!(kept.krate, 1, "`Kept` is dep's");
@@ -363,7 +363,7 @@ fn a_pub_use_of_a_crate_renamed_is_a_public_re_export() {
     let plain = at(&["uint", "base_", "ops", "Mul"]).unwrap_or_else(|e| panic!("`uint::base_::ops::Mul`: {e}"));
     assert_eq!(plain.krate, 2, "`uint::base_::ops::Mul` is base's");
     let made = at(&["Made"]).unwrap_or_else(|e| {
-        let errors: Vec<_> = names.krate(0).done.values().map(|d| &d.scope.errors).collect();
+        let errors: Vec<_> = names.krate(0).done.values().map(|d| &d.scope.0.errors).collect();
         panic!("`Made`, imported by uint's macro through `$crate::base_`: {e}; errors {errors:?}")
     });
     assert_eq!(made.krate, 2, "`Made` is base's `Mul`");

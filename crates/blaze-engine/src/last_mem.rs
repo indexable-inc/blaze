@@ -11,10 +11,11 @@ use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Key, Name};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, LinearGuard, SharedAlloc};
 
 use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column};
 use crate::overlay::{RowFacts, Work};
 use crate::pages::{Header, PagesError, StoredDefines, StoredGenReads, StoredReads, StoredRow, VerifiedPage};
 
@@ -489,11 +490,10 @@ impl<'a> LastAnswer for Answer<'a> {
         }))
     }
 
-    fn take_row_fast<'m>(
+    fn take_row_fast(
         &self,
         task: Name,
-        alloc: Alloc<'m>,
-    ) -> Result<Option<Option<(RowFacts, AVec<'m, CellId>, AVec<'m, (Cell, CellDigest)>, bool)>>, LastError> {
+    ) -> Result<Option<Option<(RowFacts, Vec<CellId>, Vec<(Cell, CellDigest)>, bool)>>, LastError> using alloc: Alloc<'_> {
         if self.work.as_ref().is_some_and(|w| w.rows.contains_key(&task)) || self.rows.contains_key(&task) {
             return Ok(None);
         }
@@ -521,17 +521,17 @@ impl<'a> LastAnswer for Answer<'a> {
             facts.file = planned.file;
             facts.source = planned.source;
         }
-        let mut reads = Vec::with_capacity_in(stored.reads_len(), alloc);
-        reads.extend(MemReads::stored(&stored, tasks));
+        let mut reads = guarded_column(stored.reads_len(), alloc);
+        reads.extend_from_iter(MemReads::stored(&stored, tasks));
         let defs = stored.defines();
-        let mut defines = Vec::with_capacity_in(defs.len(), alloc);
+        let mut defines = guarded_column(defs.len(), alloc);
         for (cell, digest) in defs {
             defines.push((cell, CellDigest::of(&digest)));
         }
         let has_grown = self.work.as_ref().is_some_and(|w| w.by_file.contains_key(&task))
             || self.by_file.contains_key(&task)
             || page.has_file_with_tasks(task, tasks);
-        Ok(Some(Some((facts, reads, defines, has_grown))))
+        Ok(Some(Some((facts, LinearGuard::dismiss(reads), LinearGuard::dismiss(defines), has_grown))))
     }
 
     fn reads(&self, task: Name) -> Option<MemReads<'_>> {
@@ -716,12 +716,12 @@ impl<'a> LastAnswer for Answer<'a> {
         }
     }
 
-    fn readers<'m>(&self, cell: CellId, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let mut out = Vec::new_in(alloc);
+    fn readers(&self, cell: CellId) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(0, alloc);
         // A page-backed answer can also carry an eager in-memory index from an earlier fold.
         // Both describe the same base, so combine them before applying the request's delta.
         if let Some(readers) = self.readers.get(&cell) {
-            out.extend(readers.iter().copied());
+            out.extend_from_iter(readers.iter().copied());
         }
         if let Some(stored) = self.stored {
             // On its cell's own page (pages.rs `readers_slot`), not its task's.
@@ -735,18 +735,16 @@ impl<'a> LastAnswer for Answer<'a> {
                         }
                     }
                 } else {
-                    out.extend(page.readers(&cell));
+                    out.extend_from_iter(page.readers(&cell));
                 }
             }
         }
         crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
-        out.dedup();
-        if let Some(work) = &self.work
-            && let Some(delta) = work.readers.edits_of(cell)
-        {
-            crate::readers::merge_readers(&mut out, delta.iter());
+        crate::readers::dedup_sorted_copy(&mut out);
+        if let Some(delta) = self.work.as_ref().and_then(|work| work.readers.edits_of(cell)) {
+            crate::readers::merge_readers(&mut *out, delta.iter(), |v, len, value| v.resize(len, value));
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     fn reader_bloom(&self, cell: CellId, task: Name) -> Option<crate::overlay::ModBloom> {
@@ -824,28 +822,28 @@ impl<'a> LastAnswer for Answer<'a> {
         });
     }
 
-    fn file_tasks<'m>(&self, file: Name, alloc: Alloc<'m>) -> Result<AVec<'m, Name>, LastError> {
-        let mut out = Vec::new_in(alloc);
+    fn file_tasks(&self, file: Name) -> Result<Vec<Name>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(0, alloc);
         if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
             if let Some(names) = slot {
-                out.extend(names.iter().copied());
+                out.extend_from_iter(names.iter().copied());
             }
         } else if let Some(names) = self.by_file.get(&file) {
-            out.extend(names.iter().copied());
+            out.extend_from_iter(names.iter().copied());
         } else if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
                 if let Some(tasks) = self.task_table()? {
-                    out.extend(page.file_tasks_with_tasks(file, tasks));
+                    out.extend_from_iter(page.file_tasks_with_tasks(file, tasks));
                     crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name));
                 }
             } else {
-                out.extend(page.file_tasks(file));
+                out.extend_from_iter(page.file_tasks(file));
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn file_member_keys<'m>(&self, file: Name, alloc: Alloc<'m>) -> Result<Option<AVec<'m, (Name, Option<Key>)>>, LastError> {
+    fn file_member_keys(&self, file: Name) -> Result<Option<Vec<(Name, Option<Key>)>>, LastError> using alloc: Alloc<'_> {
         let row_key = |name: Name| -> Option<Option<Key>> {
             if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
                 return Some(slot.as_ref().map(|row| row.key));
@@ -856,23 +854,23 @@ impl<'a> LastAnswer for Answer<'a> {
             None
         };
         if let Some(slot) = self.work.as_ref().and_then(|work| work.by_file.get(&file)) {
-            let mut out = Vec::new_in(alloc);
+            let mut out = guarded_column(0, alloc);
             if let Some(names) = slot {
                 out.reserve(names.len());
                 for &name in names.iter() {
                     out.push((name, row_key(name).flatten()));
                 }
             }
-            return Ok(Some(out));
+            return Ok(Some(LinearGuard::dismiss(out)));
         }
         if let Some(names) = self.by_file.get(&file) {
-            let mut out = Vec::with_capacity_in(names.len(), alloc);
+            let mut out = guarded_column(names.len(), alloc);
             for &name in names.iter() {
                 out.push((name, row_key(name).flatten()));
             }
-            return Ok(Some(out));
+            return Ok(Some(LinearGuard::dismiss(out)));
         }
-        let mut out = Vec::new_in(alloc);
+        let mut out = guarded_column(0, alloc);
         if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
                 if let Some(tasks) = self.task_table()? {
@@ -899,7 +897,7 @@ impl<'a> LastAnswer for Answer<'a> {
                 }
             }
         }
-        Ok(Some(out))
+        Ok(Some(LinearGuard::dismiss(out)))
     }
 
     fn planned_key(&self, file: Name, name: Name) -> Result<Option<Key>, LastError> {
@@ -921,16 +919,20 @@ impl<'a> LastAnswer for Answer<'a> {
         Ok(page.planned_key(file, name))
     }
 
-    fn owed<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, Planned>, LastError> {
-        Ok(Vec::from_iter_in(self.current_owed_tasks().values().copied(), alloc))
+    fn owed(&self) -> Result<Vec<Planned>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(0, alloc);
+        out.extend_from_iter(self.current_owed_tasks().values().copied());
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn owed_cells<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (CellId, Serial)>, LastError> {
-        Ok(Vec::from_iter_in(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))), alloc))
+    fn owed_cells(&self) -> Result<Vec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
+        let mut out = guarded_column(0, alloc);
+        out.extend_from_iter(self.current_owed_cells().iter().map(|(id, at)| (*id, Serial(at.0))));
+        Ok(LinearGuard::dismiss(out))
     }
 
-    fn with_findings<'m>(&self, alloc: Alloc<'m>) -> Result<AVec<'m, (Name, u32)>, LastError> {
-        let mut rows = Vec::with_capacity_in(self.with_findings.len(), alloc);
+    fn with_findings(&self) -> Result<Vec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
+        let mut rows = guarded_column(self.with_findings.len(), alloc);
         for &name in self.with_findings.iter() {
             let count = match self.work.as_ref().and_then(|work| work.rows.get(&name)) {
                 Some(slot) => slot.as_ref().map(|row| row.findings),
@@ -942,7 +944,7 @@ impl<'a> LastAnswer for Answer<'a> {
             let count = count.ok_or(LastError::FindingRow { task: name })?;
             rows.push((name, count));
         }
-        Ok(rows)
+        Ok(LinearGuard::dismiss(rows))
     }
 
     fn touched(&self) -> Touched {

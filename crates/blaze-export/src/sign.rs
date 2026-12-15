@@ -9,10 +9,9 @@
 //! No special slots: a linker's signature has no Info.plist, requirements or entitlements
 //! (to verify by the run test: macOS starts the file with exactly this directory).
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::layout::PatchSpan;
-use blaze_own::Alloc;
 use crate::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
 
 pub const SUPER_BLOB: u32 = 0xFADE_0CC0;
@@ -59,13 +58,13 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
 
 /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
 /// `text_len` is `__TEXT`'s file size (it starts at offset 0); `main` marks an executable.
-pub fn sign(file: &mut AVec<'_, u8>, identifier: &str, text_len: u64, main: bool) {
+pub fn sign(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool) using alloc: Alloc<'_> {
     sign_par(file, identifier, text_len, main, &SequentialExportRunner);
 }
 
 /// Parallel [`sign`]: hashes every 4 KiB code page in `file[..limit]` across `runner` directly
 /// into the pre-allocated `CS_CodeDirectory` hash slots (bit-for-bit identical to [`sign`], Rule 25).
-pub fn sign_par<R: ExportRunner>(file: &mut AVec<'_, u8>, identifier: &str, text_len: u64, main: bool, runner: &R) {
+pub fn sign_par<R: ExportRunner>(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R) using alloc: Alloc<'_> {
     let limit = file.len();
     file.resize(limit + len(identifier, limit as u64) as usize, 0);
     write_signature(file, limit, identifier, text_len, main, runner);

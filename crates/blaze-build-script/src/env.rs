@@ -44,7 +44,7 @@
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::Hasher;
 use blaze_own::cap::String as CapString;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_unit_graph::{CfgAtom, PackageMetaVars, Text};
 
 use crate::guarded::{GuardedString, GuardedVec, guard};
@@ -91,7 +91,7 @@ pub struct Given<'s, 'u> {
 pub struct Env<'a> {
     // KeyInputs and script runners shorten the allocator lifetime to the
     // borrow of Env. The outer vector must be covariant in its elements.
-    pub vars: AVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
+    pub vars: GuardedVec<'a, (GuardedString<'a>, GuardedString<'a>)>,
 }
 
 /// A native input's variable that is already set (by blaze, or by another input): refused, never
@@ -249,9 +249,10 @@ pub fn env<'a>(given: &Given<'_, '_>, alloc: Alloc<'a>) -> Env<'a> {
 }
 
 fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
-    let mut vars = Vec::new_in(alloc);
-    let mut set = |name: &str, value: &str| {
-        vars.push((GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(value, alloc)));
+    let mut entries = GuardedVec::new();
+    let mut set = |name: &str, value: &str| with alloc = alloc {
+        let order = entries.len();
+        entries.push((GuardedString::from_str(name), order, GuardedString::from_str(value)));
     };
     let mut text = guard(CapString::from_str(given.seen.mount()), alloc);
     let mut name = guard(CapString::new(), alloc);
@@ -351,8 +352,7 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
 
     // Sorted by name; a later value of one name (a `DEP_` pair printed twice) wins, as the
     // last `export` would.
-    vars.reverse();
-    vars.sort_stable_by(|a, b| a.0.cmp(&b.0), alloc);
-    vars.dedup_by(|a, b| a.0 == b.0);
-    Env { vars }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    Env { vars: GuardedVec::from_iter(entries.into_iter().map(|(name, _, value)| (name, value))) }
 }

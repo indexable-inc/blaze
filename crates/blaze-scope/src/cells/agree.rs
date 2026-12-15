@@ -25,7 +25,7 @@ use blaze_surface::{
 
 use super::{CellError, Cells, FragId, TablesError};
 use crate::cell_key::{CellKey, cell_key};
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guarded, GuardedVec};
 use crate::links::{CellRead, Hop, LinkTables, LookupError, ModuleRecords, TextualHop, Unfollowed, lookup, lookup_textual, write_tables};
 use crate::{Def, DefKind, Namespace, Visibility};
 
@@ -239,7 +239,7 @@ fn open_opt<'h>(module: ItemKey, bytes: &'h Option<blaze_surface::RecordBytes<'_
 /// written module of this crate (another crate's, an enum) stops the walk: `Outside`.
 struct OldScopes<'h, 'a, N> {
     cells: &'h Cells<'a, N>,
-    old: &'h ABTreeMap<'a, ItemKey, ScopeBuilder<'a, N>>,
+    old: &'h ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<N>>>,
     ns: Namespace,
     name: N,
 }
@@ -248,7 +248,7 @@ impl<'h, 'a, N: crate::Name> Sources<'h> for OldScopes<'h, 'a, N> {
     type Stop = ();
 
     fn node(&mut self, source: Def) -> Result<Node<'h>, ()> {
-        let (cells, old): (&'h Cells<'a, N>, &'h ABTreeMap<'a, ItemKey, ScopeBuilder<'a, N>>) = (self.cells, self.old);
+        let (cells, old) = (self.cells, self.old);
         // An enum source (`use self::Location::*;` in a block, aquamarine attrs.rs:295; `use
         // self::Cursor::*;`, http header/map.rs:1109) is read by its variants, as the core
         // reads it ([`super::EnumNames`]): a name that is no variant is not there, and the walk
@@ -269,6 +269,7 @@ impl<'h, 'a, N: crate::Name> Sources<'h> for OldScopes<'h, 'a, N> {
             return Err(());
         }
         let Some(s) = old.get(&source.key) else { return Err(()) };
+        let s = &s.0;
         if let Some(b) = s.get(self.ns, self.name) {
             return Ok(Node::Value(Some(Passed { def: b.def, vis: b.vis, state: b.state })));
         }
@@ -285,17 +286,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     pub(crate) fn links_agree<'o>(&self, alloc: Alloc<'a>, report: Alloc<'o>) -> Result<Agreed, Disagreement<'o, N>> {
         let mut totals = Agreed::default();
         let ix = self.write_index(self.alloc);
-        let mut old: ABTreeMap<'a, ItemKey, ScopeBuilder<'a, N>> = ABTreeMap::new_in(alloc);
+        let mut old = ABTreeMap::new_in(alloc);
         for (&key, &m) in self.by_key.iter() {
             let md = &self.modules[m as usize];
             if md.foreign || md.unread || md.text == FragId::MAX {
                 continue;
             }
-            let Some((scope, unknown)) = self.scope(&ix, key, alloc) else { continue };
+            let Some((scope, unknown)) = (with alloc = alloc { self.scope(&ix, key) }) else { continue };
             if unknown > 0 {
                 return Err(Disagreement::Unknown { module: key, count: unknown });
             }
-            let bytes = scope.write(alloc).map_err(|error| Disagreement::Unwritten(TablesError { module: key, error }))?;
+            let bytes = scope.0.write(alloc).map_err(|error| Disagreement::Unwritten(TablesError { module: key, error }))?;
             totals.old_bytes += bytes.len() as u64;
             old.insert(key, scope);
         }
@@ -339,7 +340,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
         };
         for s in old.values() {
-            for t in s.macro_exports.iter() {
+            for t in s.0.macro_exports.iter() {
                 publish(t.name, Def { key: t.def, kind: DefKind::Macro(t.shapes) });
             }
         }
@@ -357,6 +358,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut log: GuardedVec<'a, CellRead> = GuardedVec::new_in(alloc);
         let mut stack: GuardedVec<'a, (ItemKey, CellKey)> = GuardedVec::new_in(alloc);
         for (&key, s) in old.iter() {
+            let s = &s.0;
             if !held.opened.contains_key(&key) {
                 continue;
             }
@@ -431,7 +433,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let mut textual: ABTreeSet<'a, N> = ABTreeSet::new_in(alloc);
             for &k in md.chain.iter() {
                 if let Some(a) = old.get(&k) {
-                    for t in a.textual.iter() {
+                    for t in a.0.textual.iter() {
                         textual.insert(t.name);
                     }
                 }
@@ -507,8 +509,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// first; returns how many were left out past the caps.
     fn glob_names(
         &self,
-        scope: &ScopeBuilder<'_, N>,
-        old: &ABTreeMap<'a, ItemKey, ScopeBuilder<'a, N>>,
+        scope: &ScopeBuilder<N>,
+        old: &ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<N>>>,
         asked: &mut ABTreeSet<'a, (Namespace, N)>,
         alloc: Alloc<'a>,
     ) -> u64 {
@@ -524,6 +526,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let k = queue[at];
             at += 1;
             let Some(s) = old.get(&k) else { continue };
+            let s = &s.0;
             if at > MAX_GLOB_SOURCES {
                 capped += s.bindings.len() as u64;
                 continue;
@@ -547,9 +550,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
 /// The old textual answer: the last `macro_rules!` of `name` in the module's own sequence,
 /// else in each ancestor's sequence cut at the child's mark (write.rs's `textual` and `marks`).
-fn old_textual<N: crate::Name>(old: &ABTreeMap<'_, ItemKey, ScopeBuilder<'_, N>>, chain: &[ItemKey], name: N) -> Answer {
+fn old_textual<N: crate::Name>(old: &ABTreeMap<'_, ItemKey, Guarded<'_, ScopeBuilder<N>>>, chain: &[ItemKey], name: N) -> Answer {
     for (i, &m) in chain.iter().enumerate() {
         let Some(s) = old.get(&m) else { continue };
+        let s = &s.0;
         let len = match i {
             0 => s.textual.len(),
             _ => match s.mark(chain[i - 1]) {

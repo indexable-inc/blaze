@@ -19,7 +19,7 @@ use core::fmt::{self, Write};
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::Alloc;
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert,
@@ -249,7 +249,7 @@ pub enum CoindVerdict<'a> {
     /// Both initiation and consecution were proved with fresh-verified LRAT certificates,
     /// sealed into a canonical [`PccEnvelope`], and audited into a [`VerifiedArtifact`].
     Proved {
-        name: AString<'a>,
+        name: Guarded<'a, String>,
         init_cert: LratCert<'a>,
         step_cert: LratCert<'a>,
         envelope: PccEnvelope<'a>,
@@ -266,7 +266,7 @@ pub enum CoindVerdict<'a> {
     },
     /// Invalid machine specification or PCC verification refusal.
     Refused {
-        reason: AString<'a>,
+        reason: Guarded<'a, String>,
     },
 }
 
@@ -299,14 +299,14 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
 
     if state_widths.is_empty() {
         return CoindVerdict::Refused {
-            reason: format_in!(alloc, "coind `{sys_name}` has no state variables"),
+            reason: format_scratch(alloc, format_args!("coind `{sys_name}` has no state variables")),
         };
     }
     if let Err(reason) = validate_widths(
         sys_name,
         &[("state", state_widths), ("event", event_widths)],
     ) {
-        return CoindVerdict::Refused { reason: format_in!(alloc, "{reason}") };
+        return CoindVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
     // Phase 1: Initiation (`Init(s) => Inv(s)`).
@@ -370,17 +370,19 @@ fn seal_coinduction<'a>(
         Ok(v) => v,
         Err(err) => {
             return CoindVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "{kind} `{name}` failed PCC envelope audit: {}",
-                    err.as_str()
+                    format_args!(
+                        "{kind} `{name}` failed PCC envelope audit: {}",
+                        err.as_str()
+                    ),
                 ),
             };
         }
     };
 
     CoindVerdict::Proved {
-        name: AString::from_str_in(name, alloc),
+        name: with alloc = alloc { Guarded::from_str(name) },
         init_cert,
         step_cert,
         envelope,
@@ -404,9 +406,11 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
 
     if impl_widths.is_empty() || spec_widths.is_empty() {
         return CoindVerdict::Refused {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "refinement `{ref_name}` requires non-empty impl and spec state variables"
+                format_args!(
+                    "refinement `{ref_name}` requires non-empty impl and spec state variables"
+                ),
             ),
         };
     }
@@ -414,7 +418,7 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
         ref_name,
         &[("impl_state", impl_widths), ("spec_state", spec_widths), ("event", event_widths)],
     ) {
-        return CoindVerdict::Refused { reason: format_in!(alloc, "{reason}") };
+        return CoindVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
     // Phase 1: Initial relation (`Init_impl(s_i) && Init_spec(s_s) => Rel(s_i, s_s)`).
@@ -695,9 +699,9 @@ impl TransitionSystem for BoundedRetryMachine {
 #[derive(Debug)]
 pub enum KIndVerdict<'a> {
     Proved {
-        name: AString<'a>,
+        name: Guarded<'a, String>,
         k: u32,
-        base_certs: AVec<'a, LratCert<'a>>,
+        base_certs: Guarded<'a, Vec<LratCert<'a>>>,
         step_cert: LratCert<'a>,
         envelope: PccEnvelope<'a>,
         verified: VerifiedArtifact<'a>,
@@ -712,7 +716,7 @@ pub enum KIndVerdict<'a> {
         conflicts: u32,
     },
     Refused {
-        reason: AString<'a>,
+        reason: Guarded<'a, String>,
     },
 }
 
@@ -741,25 +745,27 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
 
     if max_k == 0 || max_k == u32::MAX {
         return KIndVerdict::Refused {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "k-induction `{sys_name}` requires 1 <= max_k < u32::MAX, got {max_k}"
+                format_args!(
+                    "k-induction `{sys_name}` requires 1 <= max_k < u32::MAX, got {max_k}"
+                ),
             ),
         };
     }
     if state_widths.is_empty() {
         return KIndVerdict::Refused {
-            reason: format_in!(alloc, "k-induction `{sys_name}` has no state variables"),
+            reason: format_scratch(alloc, format_args!("k-induction `{sys_name}` has no state variables")),
         };
     }
     if let Err(reason) = validate_widths(
         sys_name,
         &[("state", state_widths), ("event", event_widths)],
     ) {
-        return KIndVerdict::Refused { reason: format_in!(alloc, "{reason}") };
+        return KIndVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
-    let mut base_certs = AVec::with_capacity_in(idx(max_k), alloc);
+    let mut base_certs = with alloc = alloc { guard(Vec::with_capacity(idx(max_k)), alloc) };
     let mut k: u32 = 1;
     while k <= max_k {
         let base_depth = k - 1;
@@ -797,7 +803,9 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
 
         match prove_bv(&base_b, opts, alloc) {
             BvVerdict::Proved(cert) => {
-                base_certs.push(cert);
+                with alloc = alloc {
+                    base_certs.0.push(cert);
+                }
             }
             BvVerdict::Refuted(counterexample) => {
                 return KIndVerdict::ReachableViolation {
@@ -863,16 +871,18 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
                     Ok(v) => v,
                     Err(err) => {
                         return KIndVerdict::Refused {
-                            reason: format_in!(
+                            reason: format_scratch(
                                 alloc,
-                                "k-induction `{sys_name}` (k={k}) failed PCC envelope audit: {}",
-                                err.as_str()
+                                format_args!(
+                                    "k-induction `{sys_name}` (k={k}) failed PCC envelope audit: {}",
+                                    err.as_str()
+                                ),
                             ),
                         };
                     }
                 };
                 return KIndVerdict::Proved {
-                    name: AString::from_str_in(sys_name, alloc),
+                    name: with alloc = alloc { Guarded::from_str(sys_name) },
                     k,
                     base_certs,
                     step_cert,
@@ -995,7 +1005,7 @@ pub trait LivenessSpec: TransitionSystem {
 #[derive(Debug)]
 pub enum LivenessVerdict<'a> {
     Proved {
-        name: AString<'a>,
+        name: Guarded<'a, String>,
         rank_cert: LratCert<'a>,
         envelope: PccEnvelope<'a>,
         verified: VerifiedArtifact<'a>,
@@ -1007,7 +1017,7 @@ pub enum LivenessVerdict<'a> {
         conflicts: u32,
     },
     Refused {
-        reason: AString<'a>,
+        reason: Guarded<'a, String>,
     },
 }
 
@@ -1026,14 +1036,14 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
 
     if state_widths.is_empty() {
         return LivenessVerdict::Refused {
-            reason: format_in!(alloc, "liveness `{sys_name}` has no state variables"),
+            reason: format_scratch(alloc, format_args!("liveness `{sys_name}` has no state variables")),
         };
     }
     if let Err(reason) = validate_widths(
         sys_name,
         &[("state", state_widths), ("event", event_widths)],
     ) {
-        return LivenessVerdict::Refused { reason: format_in!(alloc, "{reason}") };
+        return LivenessVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
     let mut b = BvBuilder::new_in(alloc);
@@ -1052,9 +1062,11 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
     let w_nxt = b.term_width(rank_next);
     if w_cur == 0 || w_cur > 64 || w_cur != w_nxt {
         return LivenessVerdict::Refused {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "liveness `{sys_name}` rank bit-widths mismatch or invalid ({w_cur} vs {w_nxt})"
+                format_args!(
+                    "liveness `{sys_name}` rank bit-widths mismatch or invalid ({w_cur} vs {w_nxt})"
+                ),
             ),
         };
     }
@@ -1092,17 +1104,19 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
         Ok(v) => v,
         Err(err) => {
             return LivenessVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "liveness `{sys_name}` failed PCC envelope audit: {}",
-                    err.as_str()
+                    format_args!(
+                        "liveness `{sys_name}` failed PCC envelope audit: {}",
+                        err.as_str()
+                    ),
                 ),
             };
         }
     };
 
     LivenessVerdict::Proved {
-        name: AString::from_str_in(sys_name, alloc),
+        name: with alloc = alloc { Guarded::from_str(sys_name) },
         rank_cert,
         envelope,
         verified,
@@ -1412,9 +1426,9 @@ impl Default for CegisOpts {
 #[derive(Debug)]
 pub enum SynthVerdict<'a> {
     Synthesized {
-        name: AString<'a>,
+        name: Guarded<'a, String>,
         program: SynthProgram<'a>,
-        rust_source: AString<'a>,
+        rust_source: Guarded<'a, String>,
         cert: LratCert<'a>,
         envelope: PccEnvelope<'a>,
         verified: VerifiedArtifact<'a>,
@@ -2061,7 +2075,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
 
         match prove_bv(&verify_b, opts.bv_opts, alloc) {
             BvVerdict::Proved(cert) => {
-                let mut rust_source = AString::new_in(alloc);
+                let mut rust_source = guard(String::new(), alloc);
                 program.format_rust(param_names.0.as_slice(), &mut rust_source)
                     .expect("formatting into an owned string is infallible");
                 let spec_desc =
@@ -2080,7 +2094,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
                 match verify_pcc_envelope(&envelope, &manifest, alloc) {
                     Ok(verified) => {
                         return SynthVerdict::Synthesized {
-                            name: AString::from_str_in(spec_name, alloc),
+                            name: with alloc = alloc { Guarded::from_str(spec_name) },
                             program,
                             rust_source,
                             cert,
@@ -2238,12 +2252,12 @@ impl SynthSpec for XorSwapCancelU16Spec {
 /// Run Blaze's built-in proof-carrying CEGIS synthesis demos (`max_u8`, `double_u16`, and
 /// `branchless_xor_swap_cancel_u16`), returning each synthesized implementation together with
 /// its independently verified LRAT certificate and Rule-74 [`VerifiedArtifact`].
-pub fn run_builtin_cegis_demos<'a>(alloc: Alloc<'a>) -> AVec<'a, SynthVerdict<'a>> {
+pub fn run_builtin_cegis_demos<'a>() -> Guarded<'a, Vec<SynthVerdict<'a>>> using alloc: Alloc<'a> {
     let opts = CegisOpts::default_fast();
-    let mut out = AVec::with_capacity_in(3, alloc);
-    out.push(synthesize_verified_impl(&MaxU8Spec, opts, alloc));
-    out.push(synthesize_verified_impl(&DoubleU16Spec, opts, alloc));
-    out.push(synthesize_verified_impl(&XorSwapCancelU16Spec, opts, alloc));
+    let mut out = guard(Vec::with_capacity(3), alloc);
+    out.0.push(synthesize_verified_impl(&MaxU8Spec, opts, alloc));
+    out.0.push(synthesize_verified_impl(&DoubleU16Spec, opts, alloc));
+    out.0.push(synthesize_verified_impl(&XorSwapCancelU16Spec, opts, alloc));
     out
 }
 
@@ -2477,12 +2491,12 @@ fn lower_cic_pred(
             Some(b.pred_and(ct, nce))
         }
         CicExpr::BinOp { op, lhs, rhs } => match op {
-            CicBinOp::And => {
+            CicBinOp::And | CicBinOp::BitAnd => {
                 let lp = lower_cic_pred(spec_fn, lhs, b, params, result, depth + 1)?;
                 let rp = lower_cic_pred(spec_fn, rhs, b, params, result, depth + 1)?;
                 Some(b.pred_and(lp, rp))
             }
-            CicBinOp::Or => {
+            CicBinOp::Or | CicBinOp::BitOr => {
                 let lp = lower_cic_pred(spec_fn, lhs, b, params, result, depth + 1)?;
                 let rp = lower_cic_pred(spec_fn, rhs, b, params, result, depth + 1)?;
                 Some(b.pred_or(lp, rp))
@@ -2492,16 +2506,10 @@ fn lower_cic_pred(
                 let rp = lower_cic_pred(spec_fn, rhs, b, params, result, depth + 1)?;
                 Some(b.pred_implies(lp, rp))
             }
-            CicBinOp::BitAnd | CicBinOp::BitOr | CicBinOp::BitXor => {
+            CicBinOp::BitXor => {
                 let lp = lower_cic_pred(spec_fn, lhs, b, params, result, depth + 1)?;
                 let rp = lower_cic_pred(spec_fn, rhs, b, params, result, depth + 1)?;
-                let out = match op {
-                    CicBinOp::BitAnd => b.pred_and(lp, rp),
-                    CicBinOp::BitOr => b.pred_or(lp, rp),
-                    CicBinOp::BitXor => b.pred_xor(lp, rp),
-                    _ => return None,
-                };
-                Some(out)
+                Some(b.pred_xor(lp, rp))
             }
             CicBinOp::Eq
             | CicBinOp::Ne
@@ -2527,7 +2535,10 @@ fn lower_cic_pred(
                             let not_r = b.pred_not(rp);
                             b.pred_and(lp, not_r)
                         }
-                        _ => return None,
+                        CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
+                        | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::BitAnd
+                        | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::And | CicBinOp::Or
+                        | CicBinOp::Implies => return None,
                     };
                     return Some(out);
                 }
@@ -2557,13 +2568,18 @@ fn lower_cic_pred(
                     CicBinOp::Ge => {
                         if is_signed { BvCmp::Sge } else { BvCmp::Uge }
                     }
-                    _ => return None,
+                    CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
+                    | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::BitAnd
+                    | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::And | CicBinOp::Or
+                    | CicBinOp::Implies => return None,
                 };
                 Some(b.cmp(cmp, lv, rv))
             }
-            _ => None,
+            CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div
+            | CicBinOp::Rem | CicBinOp::Shl | CicBinOp::Shr => None,
         },
-        _ => None,
+        CicExpr::Param(_) | CicExpr::Result | CicExpr::IntLit(_) | CicExpr::UintLit(_)
+        | CicExpr::UnOp { op: CicUnOp::Neg, .. } | CicExpr::Trap | CicExpr::Ub => None,
     }
 }
 

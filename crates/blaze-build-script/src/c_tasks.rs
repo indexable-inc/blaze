@@ -48,7 +48,7 @@
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec, Scratch, dedup_sorted};
 use crate::instr::SearchKind;
@@ -104,9 +104,9 @@ pub struct Compile<'a, 'b> {
     pub source: &'b str,
     /// The object's guest path, under the guest `OUT_DIR`.
     pub output: &'b str,
-    pub args: AVec<'a, &'b str>,
+    pub args: GuardedVec<'a, &'b str>,
     /// The folders the compile searches (`-I`, `-isystem`, `-iquote`, `-idirafter`), guest paths.
-    pub searched: AVec<'a, &'b str>,
+    pub searched: GuardedVec<'a, &'b str>,
 }
 
 /// One `ar` append: the archive's guest path and the members' guest paths, in order.
@@ -291,8 +291,8 @@ impl<'g> GuestRoots<'g> {
 /// an argument (whole, after a flag's letters `-I/..`, or after `=`, `:` or `,`) or in a process
 /// tree's folder or environment: what the runner must lay before any of them runs. Sorted,
 /// each once.
-pub fn dep_roots<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> AVec<'a, &'b str> {
-    let mut found = Vec::new_in(alloc);
+pub fn dep_roots<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, &'b str> {
+    let mut found = GuardedVec::new_in(alloc);
     let mut scan = |text: &'b str| {
         for piece in text.split(['\0', ' ', '\t', '\n', '=', ':', ',', '"', '\'']) {
             let path = match piece.find('/') {
@@ -492,8 +492,8 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
     let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
     let path = |at: usize, text: &'b str| -> Result<GuestRoot<'b>, RequestError> { roots.root_of(text).ok_or(refuse(at, RequestWhy::HostPath)) };
     let (mut object, mut output, mut source, mut lang) = (false, None, None, None);
-    let mut args = Vec::new_in(alloc);
-    let mut searched = Vec::new_in(alloc);
+    let mut args = GuardedVec::new_in(alloc);
+    let mut searched = GuardedVec::new_in(alloc);
     let mut at = 1;
     let mut positional_only = false;
     while at < argv.len() {
@@ -708,11 +708,11 @@ pub enum PlanError<'b> {
 /// native search folders under the guest `OUT_DIR`, `lib<NAME>.a` (or `NAME` with
 /// `+verbatim`) there, relative to `OUT_DIR`. The caller adds what a crate's `#[link]`
 /// declarations ask for the same way.
-pub fn script_demand<'a, 'b>(outputs: &OutputsRef<'b>, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
-    let mut demand = Vec::new_in(alloc);
+pub fn script_demand<'a, 'b>(outputs: &OutputsRef<'b>, alloc: Alloc<'a>) -> GuardedVec<'a, GuardedString<'a>> {
+    let mut demand = GuardedVec::new_in(alloc);
     with alloc = alloc {
         link_demand(outputs, &mut outputs.link_libs(), |file| {
-            demand.push(String::from_str_in(file, alloc));
+            demand.push(GuardedString::from_str_in(file, alloc));
         });
     }
     demand
@@ -998,18 +998,18 @@ impl<'p> PathSet<'p> {
         (set.paths().count() == (reads + listed) as usize && text.last().is_none_or(|b| *b == 0)).then_some(set)
     }
 
-    fn paths(&self) -> impl Iterator<Item = &'p str> + use<'p> {
+    fn paths(&self) -> impl Iterator<Item = &'p str> {
         let text = self.text;
         text.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| core::str::from_utf8(p).unwrap_or("\u{fffd}"))
     }
 
     /// The files read.
-    pub fn reads(&self) -> impl Iterator<Item = &'p str> + use<'p> {
+    pub fn reads(&self) -> impl Iterator<Item = &'p str> {
         self.paths().take(self.reads as usize)
     }
 
     /// The folders listed.
-    pub fn listed(&self) -> impl Iterator<Item = &'p str> + use<'p> {
+    pub fn listed(&self) -> impl Iterator<Item = &'p str> {
         self.paths().skip(self.reads as usize).take(self.listed as usize)
     }
 }
@@ -1221,7 +1221,7 @@ pub trait CCompiler {
 /// What a compile came to.
 #[derive(Debug)]
 pub enum Compiled<'a> {
-    Made { object: FileRef, reads: AVec<'a, AString<'a>> },
+    Made { object: FileRef, reads: GuardedVec<'a, GuardedString<'a>> },
     /// The compiler said no: its status and the first [`ERROR_LINES`] lines of its standard
     /// error, its paths shown as the guest's.
     Failed { status: i32, first_lines: GuardedString<'a> },
@@ -1237,7 +1237,7 @@ pub struct Refused<'a> {
 /// The records' store: a key's bytes, written once (other bytes at a held key are refused).
 pub trait CStore {
     /// The bytes at `key` into `into` (cleared first); `false` when there are none.
-    fn get(&mut self, key: ContentId, into: &mut AVec<'_, u8>) -> Result<bool, StoreFailed>;
+    fn get(&mut self, key: ContentId, into: &mut blaze_own::cap::Vec<u8>) -> Result<bool, StoreFailed> using alloc: Alloc<'_>;
     fn put(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), StoreFailed>;
 }
 
@@ -1248,7 +1248,7 @@ pub struct StoreFailed;
 /// The file area: bytes by sha256.
 pub trait Area {
     fn put(&mut self, bytes: &[u8]) -> Result<FileRef, StoreFailed>;
-    fn read(&self, file: FileRef, into: &mut AVec<'_, u8>) -> Result<(), StoreFailed>;
+    fn read(&self, file: FileRef, into: &mut blaze_own::cap::Vec<u8>) -> Result<(), StoreFailed> using alloc: Alloc<'_>;
     /// Whether `file` is still present in the area with its expected byte length.
     /// Auxiliary GC (`v2/build-script/files`) can evict blobs independently of the key-value
     /// store, so a store hit is only valid while its referenced file still exists in the area.
@@ -1312,32 +1312,34 @@ pub fn look<'a, 'b>(
         Err(error) => return Err(TaskError::Fact { package, path: unit.source, error }),
     };
     let pre = pre_key(unit, source, toolchain);
-    let mut held = Vec::new_in(alloc);
-    let mut object = Vec::new_in(alloc);
-    let mut saw_evicted = false;
-    for slot in 0..PATH_SETS {
-        let set_key = path_set_key(pre, slot);
-        if !store.get(set_key, &mut held).map_err(|_| TaskError::Store { package, what: "a path set" })? {
-            return Ok(Looked::Miss { pre, free_slot: slot });
-        }
-        let Some(set) = PathSet::open(&held) else { return Err(TaskError::Damaged { package, key: set_key }) };
-        let key = object_key(pre, &set, today).map_err(|error| TaskError::Fact { package, path: unit.source, error })?;
-        if store.get(key, &mut object).map_err(|_| TaskError::Store { package, what: "an object" })? {
-            match decode_verified_file_record(&object, area) {
-                VerifiedRecord::Present(file) => return Ok(Looked::Hit(file)),
-                VerifiedRecord::Evicted => saw_evicted = true,
-                VerifiedRecord::Damaged => return Err(TaskError::Damaged { package, key }),
+    with alloc = alloc {
+        let mut held = Scratch::new();
+        let mut object = Scratch::new();
+        let mut saw_evicted = false;
+        for slot in 0..PATH_SETS {
+            let set_key = path_set_key(pre, slot);
+            if !store.get(set_key, &mut held).map_err(|_| TaskError::Store { package, what: "a path set" })? {
+                return Ok(Looked::Miss { pre, free_slot: slot });
+            }
+            let Some(set) = PathSet::open(&held) else { return Err(TaskError::Damaged { package, key: set_key }) };
+            let key = object_key(pre, &set, today).map_err(|error| TaskError::Fact { package, path: unit.source, error })?;
+            if store.get(key, &mut object).map_err(|_| TaskError::Store { package, what: "an object" })? {
+                match decode_verified_file_record(&object, area) {
+                    VerifiedRecord::Present(file) => return Ok(Looked::Hit(file)),
+                    VerifiedRecord::Evicted => saw_evicted = true,
+                    VerifiedRecord::Damaged => return Err(TaskError::Damaged { package, key }),
+                }
             }
         }
+        if saw_evicted {
+            // Every path-set slot is already occupied, and at least one matched an evicted blob.
+            // Hand `free_slot = PATH_SETS` to `admit`: it scans `0..PATH_SETS` for an equal path set
+            // (reusing the existing slot without overwriting any slot) and refuses only if the
+            // recompile reads a genuinely new path set.
+            return Ok(Looked::Miss { pre, free_slot: PATH_SETS });
+        }
+        Err(TaskError::PathSets { package, source: unit.source })
     }
-    if saw_evicted {
-        // Every path-set slot is already occupied, and at least one matched an evicted blob.
-        // Hand `free_slot = PATH_SETS` to `admit`: it scans `0..PATH_SETS` for an equal path set
-        // (reusing the existing slot without overwriting any slot) and refuses only if the
-        // recompile reads a genuinely new path set.
-        return Ok(Looked::Miss { pre, free_slot: PATH_SETS });
-    }
-    Err(TaskError::PathSets { package, source: unit.source })
 }
 
 /// Records a compile of `unit` that looked `Miss { pre, free_slot }`: its path set (its reads
@@ -1384,7 +1386,7 @@ pub fn admit<'a, 'b, 'r>(
         dedup_sorted(&mut folders);
         let mut bytes = Scratch::new();
         encode_path_set(&files, &folders, &mut bytes);
-        let mut held = Vec::new_in(alloc);
+        let mut held = Scratch::new();
         let mut slot = free_slot;
         for at in 0..free_slot {
             if store.get(path_set_key(pre, at), &mut held).map_err(|_| TaskError::Store { package, what: "a path set" })? && held.as_slice() == bytes.as_slice() {
@@ -1434,7 +1436,7 @@ pub fn archive<'a, 'b>(
             members.push((file_name(units[unit].output), objects[unit]));
         }
         let key = archive_key(plan.name, &members);
-        let mut held = Vec::new_in(alloc);
+        let mut held = Scratch::new();
         if store.get(key, &mut held).map_err(|_| TaskError::Store { package, what: "an archive" })? {
             match decode_verified_file_record(&held, area) {
                 VerifiedRecord::Present(file) => return Ok((Made { name: plan.name, file: file.file() }, false)),
@@ -1444,7 +1446,7 @@ pub fn archive<'a, 'b>(
         }
         let mut bodies = Scratch::with_capacity(members.len());
         for (_, file) in members.iter() {
-            let mut body = Vec::new_in(alloc);
+            let mut body = Scratch::new();
             area.read(*file, &mut body).map_err(|_| TaskError::Store { package, what: "an object's bytes" })?;
             bodies.push(body);
         }

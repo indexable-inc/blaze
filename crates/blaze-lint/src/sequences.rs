@@ -83,7 +83,7 @@ pub(crate) const WORDS: &[&str] = &[
     "get", "starts_with", "Some", "is_some_and", "try_into", "len", "find", "in", "crate", "true",
     "false",
     // Unified `saw`-pass triggers
-    "Io", "leak", "AVec", "while", "StdVec",
+    "Io", "leak", "while", "StdVec",
     // Unified formerly-`NO_WORD` dispatch checks in `Pass::on_word`
     "match", "proc_macro", "proc_macro_derive", "proc_macro_attribute", "blaze_sys", "no_mangle",
     "export_name", "link_section", "asm", "global_asm", "naked_asm",
@@ -110,7 +110,7 @@ pub(crate) const WORDS: &[&str] = &[
     // `parallel_maps`
     "UnmanagedMap", "FrameMap", "UnmanagedSet", "FrameSet",
     // `parallel_buckets`
-    "UnmanagedVec", "FrameVec", "SVec",
+    "SVec",
     // `no_expect_many_args`
     "too_many_arguments",
     // `path_by_spelling`
@@ -544,6 +544,7 @@ pub(crate) const SAW_DURATION: u64 = 1 << 18;
 pub(crate) const SAW_DIGEST: u64 = 1 << 19;
 pub(crate) const SAW_MAP_SET: u64 = 1 << 20;
 pub(crate) const SAW_BUCKET_VEC: u64 = 1 << 21;
+pub(crate) const BUCKET_VEC_TYPES: &[&str] = &["Vec", "SVec"];
 pub(crate) const SAW_TOO_MANY_ARGS: u64 = 1 << 22;
 pub(crate) const SAW_LINEAR_OP: u64 = 1 << 23;
 pub(crate) const SAW_FMT_MAGIC: u64 = 1 << 24;
@@ -587,7 +588,6 @@ pub(crate) const W_ORDERING: u16 = word("Ordering");
 pub(crate) const W_SEQCST: u16 = word("SeqCst");
 pub(crate) const W_STRING: u16 = word("String");
 pub(crate) const W_VEC: u16 = word("Vec");
-pub(crate) const W_AVEC: u16 = word("AVec");
 pub(crate) const W_STD_VEC: u16 = word("StdVec");
 pub(crate) const W_ARC: u16 = word("Arc");
 pub(crate) const W_STATIC: u16 = word("static");
@@ -766,7 +766,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
     mark_all(&mut table, &["use"], SAW_USE);
     mark_all(&mut table, &["mut"], SAW_MUT);
     mark_all(&mut table, &["leak"], SAW_LEAK);
-    mark_all(&mut table, &["Vec", "AVec", "StdVec"], SAW_VEC);
+    mark_all(&mut table, &["Vec", "StdVec"], SAW_VEC);
     mark_all(&mut table, &["for", "while", "loop"], SAW_LOOP);
     mark_all(&mut table, &["fn"], SAW_FN);
     mark_all(&mut table, &["struct"], SAW_STRUCT);
@@ -789,7 +789,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
         &["ByHash", "HashMap", "BTreeMap", "UnmanagedMap", "FrameMap", "HashSet", "UnmanagedSet", "FrameSet"],
         SAW_MAP_SET,
     );
-    mark_all(&mut table, &["Vec", "AVec", "UnmanagedVec", "FrameVec", "SVec"], SAW_BUCKET_VEC);
+    mark_all(&mut table, BUCKET_VEC_TYPES, SAW_BUCKET_VEC);
     mark_all(&mut table, &["too_many_arguments"], SAW_TOO_MANY_ARGS);
     mark_all(
         &mut table,

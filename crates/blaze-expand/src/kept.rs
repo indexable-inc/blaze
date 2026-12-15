@@ -22,9 +22,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Arena, Vec};
+use blaze_own::{Alloc, Arena};
 use blaze_own::cap::Vec as CapVec;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 
 use blaze_tokens::{OpenError, Tokens};
 
@@ -326,7 +326,7 @@ impl<'e> KeptEntry<'e> {
 /// fallible), its token record made with the origin maps `maps` of the call's sources
 /// ([`crate::SourceIndexes::of`]`(def, call, alloc).maps()`). Equal values give equal bytes. No
 /// record root is built: the set keeps columns.
-pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansion<'_>, maps: &OriginMaps<'_>) -> Result<AVec<'b, u8>, KeptError> {
+pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansion<'_>, maps: &OriginMaps<'_>) -> Result<GuardedVec<'b, u8>, KeptError> {
     let alloc = arena.alloc();
     let columns = with alloc = alloc {
         expansion.write_columns()
@@ -340,20 +340,23 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
     }
     let tokens_at = end.checked_next_multiple_of(TOKENS_ALIGN).ok_or(KeptError::TooLarge)?;
     let total = tokens_at.checked_add(tokens.len()).ok_or(KeptError::TooLarge)?;
-    let mut out = Vec::try_with_capacity_in(total, alloc).map_err(|_| KeptError::OutOfMemory)?;
-    out.extend_from_slice(&asked.count.to_le_bytes());
-    out.extend_from_slice(&asked_len.to_le_bytes());
-    out.extend_from_slice(&asked.bytes.0);
-    for column in &columns {
-        let len = u32::try_from(column.0.len()).map_err(|_| KeptError::TooLarge)?;
-        out.extend_from_slice(&len.to_le_bytes());
+    with alloc = alloc {
+        let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(|_| KeptError::OutOfMemory)?, alloc);
+        let out = &mut storage.0;
+        out.extend_from_slice(&asked.count.to_le_bytes());
+        out.extend_from_slice(&asked_len.to_le_bytes());
+        out.extend_from_slice(&asked.bytes.0);
+        for column in &columns {
+            let len = u32::try_from(column.0.len()).map_err(|_| KeptError::TooLarge)?;
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        out.extend_from_slice(&tokens_len.to_le_bytes());
+        for column in &columns {
+            out.extend_from_slice(&column.0);
+        }
+        out.resize(tokens_at, 0);
+        out.extend_from_slice(tokens);
+        Ok(GuardedVec::new(storage))
     }
-    out.extend_from_slice(&tokens_len.to_le_bytes());
-    for column in &columns {
-        out.extend_from_slice(&column.0);
-    }
-    out.resize(tokens_at, 0);
-    out.extend_from_slice(tokens);
-    Ok(out)
 }
 

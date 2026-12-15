@@ -1,4 +1,4 @@
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{Edition, Range};
 
 use super::{Assembled, Bodies, ByTokens, Extensions, Outline, OutlineScratch, SideBySide, walk};
@@ -35,16 +35,10 @@ pub fn outline_parallel_with_ranges<'a>(
     extensions: Extensions,
     chunks: usize,
     par: &impl OutlinePar,
-    alloc: Alloc<'a>,
-) -> (Outline<'a>, AVec<'a, Range>) {
+) -> (Outline<'a>, crate::Guarded<'a, Vec<Range>>) using alloc: Alloc<'a> {
     // The CLI retains these ranges alongside its outline through this boundary.
-    let ranges = match crate::split::parallel_cuts(text, chunks, par) {
-        Some(cuts) => AVec::from_iter_in(crate::split::ranges(&cuts, text.len()), alloc),
-        None => crate::split_top_level(text, alloc),
-    };
-    let outline = with alloc = alloc {
-        outline_parts(text, edition, bodies, extensions, chunks, par, &ranges)
-    };
+    let ranges = split_top_level_par(text, chunks, par);
+    let outline = outline_parts(text, edition, bodies, extensions, chunks, par, &ranges);
     (outline, ranges)
 }
 

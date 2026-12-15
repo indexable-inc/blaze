@@ -42,9 +42,9 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, LinearGuard, Vec};
+use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::Vec as CapVec;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::{
     error::StreamError,
@@ -318,11 +318,11 @@ pub struct AtomsBuilder<'b> {
 /// What a builder wrote.
 pub struct Built<'b> {
     /// The atom table: [`ATOM`] bytes an atom.
-    pub atoms: AVec<'b, u8>,
+    pub atoms: GuardedVec<'b, u8>,
     /// The atoms' texts.
-    pub text: AVec<'b, u8>,
+    pub text: GuardedVec<'b, u8>,
     /// For each id [`AtomsBuilder::intern`] gave, the atom's id in `atoms`.
-    pub ids: AVec<'b, u32>,
+    pub ids: GuardedVec<'b, u32>,
 }
 
 impl Built<'_> {
@@ -518,23 +518,24 @@ impl<'b> AtomsBuilder<'b> {
     /// The table with atom `order[i]` (an interning id) at place `i`.
     fn built(&self, order: &[u32]) -> Built<'b> {
         let alloc = self.made.1;
-        let mut atoms: AVec<'b, u8> = Vec::new_in(alloc);
-        let mut text: AVec<'b, u8> = Vec::new_in(alloc);
-        let mut ids: AVec<'b, u32> = Vec::new_in(alloc);
-        atoms.reserve(order.len() * ATOM);
-        text.reserve(self.text.0.len());
-        ids.resize(order.len(), 0);
-        for (place, &index) in order.iter().enumerate() {
-            let made = self.made.0[wide(index)];
-            text.extend_from_slice(self.text_of(made));
-            // The whole text is the builder's, which `intern` kept within 32 bits.
-            let end = u32::try_from(text.len()).expect("`intern` refused text past 32 bits");
-            atoms.extend_from_slice(&made.word.to_le_bytes());
-            atoms.extend_from_slice(&end.to_le_bytes());
-            atoms.extend_from_slice(&made.suffix_len.to_le_bytes());
-            ids[wide(index)] = u32::try_from(place).expect("`intern` refused an atom past 32 bits");
+        with alloc = alloc {
+            let mut atoms = GuardedVec::<u8>::empty();
+            let mut text = GuardedVec::<u8>::empty();
+            let mut ids = GuardedVec::new(guard(CapVec::<u32>::from_elem(0, order.len()), alloc));
+            atoms.reserve(order.len() * ATOM);
+            text.reserve(self.text.0.len());
+            for (place, &index) in order.iter().enumerate() {
+                let made = self.made.0[wide(index)];
+                text.extend_from_slice(self.text_of(made));
+                // The whole text is the builder's, which `intern` kept within 32 bits.
+                let end = u32::try_from(text.len()).expect("`intern` refused text past 32 bits");
+                atoms.extend_from_slice(&made.word.to_le_bytes());
+                atoms.extend_from_slice(&end.to_le_bytes());
+                atoms.extend_from_slice(&made.suffix_len.to_le_bytes());
+                ids[wide(index)] = u32::try_from(place).expect("`intern` refused an atom past 32 bits");
+            }
+            Built { atoms, text, ids }
         }
-        Built { atoms, text, ids }
     }
 }
 

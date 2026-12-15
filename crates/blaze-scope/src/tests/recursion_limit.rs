@@ -59,7 +59,7 @@ fn recursion_limit_errors(names: &CrateNames<'_>) -> usize {
     names
         .done
         .values()
-        .flat_map(|d| d.scope.errors.iter())
+        .flat_map(|d| d.scope.0.errors.iter())
         .filter(|e| matches!(e, ScopeError::RecursionLimit { .. }))
         .count()
 }
@@ -90,12 +90,12 @@ fn crate_root_recursion_limit_unblocks_deep_macro_chain() {
     let default_files = [("/k/lib.rs", default_root), ("/k/decoder.rs", peel.as_str())];
     let names_default = solve_one(&default_files, erased_default.bump());
     assert_eq!(names_default.root_attrs.recursion_limit, u32::from(crate::RECURSION_LIMIT));
-    assert_eq!(names_default.crate_root.head.recursion_limit, u32::from(crate::RECURSION_LIMIT));
+    assert_eq!(names_default.crate_root.0.head.recursion_limit, u32::from(crate::RECURSION_LIMIT));
     assert!(
         recursion_limit_errors(names_default) >= 1,
         "depth-135 chain must hit RecursionLimit at default 128"
     );
-    let default_root_scope = &names_default.done.get(&names_default.root).expect("root done").scope;
+    let default_root_scope = &names_default.done.get(&names_default.root).expect("root done").scope.0;
     assert!(
         !default_root_scope.bindings.iter().any(|b| b.ns == Namespace::Types && b.name == "DecodingError"),
         "DecodingError must not resolve when macro expansion hits RecursionLimit"
@@ -108,10 +108,10 @@ fn crate_root_recursion_limit_unblocks_deep_macro_chain() {
     let raised_files = [("/k/lib.rs", raised_root), ("/k/decoder.rs", peel.as_str())];
     let names_raised = solve_one(&raised_files, bump);
     assert_eq!(names_raised.root_attrs.recursion_limit, 256);
-    assert_eq!(names_raised.crate_root.head.recursion_limit, 256);
+    assert_eq!(names_raised.crate_root.0.head.recursion_limit, 256);
     assert_eq!(recursion_limit_errors(names_raised), 0, "no RecursionLimit errors with #![recursion_limit = \"256\"]");
 
-    let raised_root_scope = &names_raised.done.get(&names_raised.root).expect("root done").scope;
+    let raised_root_scope = &names_raised.done.get(&names_raised.root).expect("root done").scope.0;
     let decoding_err = raised_root_scope
         .bindings
         .iter()
@@ -206,7 +206,7 @@ fn recursion_limit_accepts_comments_escapes_and_raw_strings() {
         let files = [("/k/lib.rs", root.as_str())];
         let names = solve_one(&files, erased.bump());
         assert_eq!(names.root_attrs.recursion_limit, 256, "attr `{attr}` must parse to 256");
-        assert_eq!(names.crate_root.head.recursion_limit, 256, "attr `{attr}` must set head limit to 256");
+        assert_eq!(names.crate_root.0.head.recursion_limit, 256, "attr `{attr}` must set head limit to 256");
     }
 
     // Suffixed, byte, c-string, and invalid-escape string literals must be rejected.
@@ -239,7 +239,7 @@ fn large_recursion_limit_above_4096_is_preserved() {
     let files = [("/k/lib.rs", root)];
     let names = solve_one(&files, bump);
     assert_eq!(names.root_attrs.recursion_limit, 5000, "limit 5000 must not be clamped to 4096");
-    assert_eq!(names.crate_root.head.recursion_limit, 5000);
+    assert_eq!(names.crate_root.0.head.recursion_limit, 5000);
 
     let encoded = encode(blaze_own::Arena::of(bump), names).expect("encode NamesRecord");
     let verified = Verified::check(aligned(&encoded, bump)).expect("verify NamesRecord");
@@ -257,7 +257,7 @@ fn duplicate_recursion_limit_preserves_first_valid_and_rejects_malformed() {
     let files = [("/k/lib.rs", dup_valid.as_str())];
     let names = solve_one(&files, erased.bump());
     assert_eq!(names.root_attrs.recursion_limit, 256, "first valid recursion_limit must win");
-    assert_eq!(names.crate_root.head.recursion_limit, 256);
+    assert_eq!(names.crate_root.0.head.recursion_limit, 256);
     assert_eq!(recursion_limit_errors(names), 0, "depth-135 chain must use first limit 256, not 64");
 
     // A malformed duplicate after a valid attribute is still rejected with a typed error.
@@ -370,9 +370,9 @@ fn lowering_depth_propagates_u32_past_u16_max() {
     let module = ItemKey(ContentId([2; 32]));
     let cfg = Cfg::from_atoms(&[], alloc);
     let tree = Tree {
-        modules: blaze_own::AVec::new_in(alloc),
+        modules: crate::guarded::GuardedVec::new_in(alloc),
         by_key: blaze_hash::HashMap::new_in(alloc),
-        notes: blaze_own::AVec::new_in(alloc),
+        notes: crate::guarded::GuardedVec::new_in(alloc),
         missing: crate::guarded::GuardedVec::new_in(alloc),
     };
     let cx = LowerCx {

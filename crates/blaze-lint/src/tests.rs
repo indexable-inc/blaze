@@ -166,7 +166,8 @@ fn allocs() {
     none(rule, &[
         "fn f(v: Vec<u8, A>) {}",
         "fn main() -> String { g() }",
-        "fn f(s: AString<'_>) {}",
+        "fn f(s: blaze_own::cap::String) {}",
+        "fn f(s: blaze_own::cap::Vec<u8>) {}",
         "use std::alloc::Global;",
         "fn f() {\n    // alloc:\n}",
         "fn f() { let s = \"Global // alloc: x\"; }",
@@ -1653,23 +1654,27 @@ fn copy_fixed_text(text: String, alloc: Alloc<'_>) -> FixedString<4096> {
 fn renamed() {
     let rule = Rule::Renamed;
     let only = RuleSet::only(&[rule]);
-    let typed = "fn f(al: A) {\n    let mut v: AVec<'_, u8> = AVec::new_in(al);\n    v.insert(0, 1);\n}";
+    let typed = "fn f() using alloc: Alloc<'_> {\n    let mut v: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::new();\n    v.insert(0, 1);\n}";
     assert_eq!(kinds(rule, typed), ["fixed"]);
-    assert_eq!(fixed(typed).as_str(), "fn f(al: A) {\n    let mut v: AVec<'_, u8> = AVec::new_in(al);\n    v.insert_shift(0, 1);\n}");
-    let param = "fn f(v: &mut AVec<'_, u8>) -> bool {\n    v.contains(&1)\n}";
-    assert_eq!(fixed_rules(&only, param).as_str(), "fn f(v: &mut AVec<'_, u8>) -> bool {\n    v.scan_for(&1).is_some()\n}");
-    assert_eq!(fixed(param).as_str(), "fn f(v: &uniq AVec<'_, u8>) -> bool {\n    v.scan_for(&1).is_some()\n}");
+    assert_eq!(fixed(typed).as_str(), "fn f() using alloc: Alloc<'_> {\n    let mut v: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::new();\n    v.insert_shift(0, 1);\n}");
+    let param = "fn f(v: &mut blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove(0)\n}";
+    assert_eq!(fixed_rules(&only, param).as_str(), "fn f(v: &mut blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove_shift(0)\n}");
+    assert_eq!(fixed(param).as_str(), "fn f(v: &uniq blaze_own::cap::Vec<u8>) -> u8 {\n    v.remove_shift(0)\n}");
     let init = "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove(0);\n}";
     assert_eq!(fixed(init).as_str(), "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove_shift(0);\n}");
-    assert_eq!(fixed_rules(&only, "fn f() { AVec::swap_remove(&mut v, 0); }").as_str(), "fn f() { AVec::remove_swap(&mut v, 0); }");
-    assert_eq!(fixed("fn f() { AVec::swap_remove(&mut v, 0); }").as_str(), "fn f() { AVec::remove_swap(&uniq v, 0); }");
+    assert_eq!(fixed_rules(&only, "fn f() { blaze_own::cap::Vec::swap_remove(&mut v, 0); }").as_str(), "fn f() { blaze_own::cap::Vec::remove_swap(&mut v, 0); }");
+    assert_eq!(fixed("fn f() { blaze_own::cap::Vec::swap_remove(&mut v, 0); }").as_str(), "fn f() { blaze_own::cap::Vec::remove_swap(&uniq v, 0); }");
     assert_eq!(kinds(rule, "fn f(x: &mut X) {\n    x.insert_many(0, &[1]);\n}"), ["for-a-person"]);
+    let scan = "fn f(al: A) { let v = vec_in![al; 1]; v.contains(&1); }";
+    assert_eq!(fixed_rules(&only, scan).as_str(), "fn f(al: A) { let v = vec_in![al; 1]; v.scan_for(&1).is_some(); }");
     none(rule, &[
+        "fn f(v: &mut Vec<u8>) { v.remove(0); }",
+        "fn f(v: &blaze_own::cap::Vec<u8>) { v.contains(&1); }",
         "fn f(m: &mut HashMap<u8, u8>) {\n    m.insert(1, 2);\n}",
-        "fn f(al: A) {\n    let v = AVec::new_in(al);\n    let v = HashMap::new();\n    v.insert(1, 2);\n}",
-        "fn f(v: &mut AVec<'_, u8>) {\n    v.items.insert(1);\n}",
-        "fn f(v: &mut AVec<'_, u8>) {\n    let s = \"v.insert(0)\";\n}",
-        "fn f(v: &mut AVec<'_, u8>) {\n    v.insert_shift(0, 1);\n}",
+        "fn f() using alloc: Alloc<'_> {\n    let v = blaze_own::cap::Vec::new();\n    let v = HashMap::new();\n    v.insert(1, 2);\n}",
+        "fn f(v: &mut blaze_own::cap::Vec<u8>) {\n    v.items.insert(1);\n}",
+        "fn f(v: &mut blaze_own::cap::Vec<u8>) {\n    let s = \"v.insert(0)\";\n}",
+        "fn f(v: &mut blaze_own::cap::Vec<u8>) {\n    v.insert_shift(0, 1);\n}",
     ]);
 }
 
@@ -1716,7 +1721,7 @@ fn rule_set_identity() {
 #[test]
 fn messages() {
     let alloc = blaze_own::testing::heap().alloc();
-    let text = "fn f(v: &mut AVec<'_, u8>) -> u32 {\n    v.contains(&1) as u32\n}";
+    let text = "fn f(al: A) -> u32 {\n    let v = vec_in![al; 1]; v.contains(&1) as u32\n}";
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
@@ -1846,9 +1851,9 @@ const STATEMENTS: [&str; 40] = [
     "let x = 1; // alloc: the root's",
     "let z = std::mem::take(&mut a);",
     "let b: std::vec::Vec<u8> = make();",
-    "let mut v: AVec<'_, u8> = AVec::new_in(al);\nv.insert(0, 1);",
+    "let mut v: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::new();\nv.insert(0, 1);",
     "let mut d = ADeque::new_in(al);\nd.remove(0);",
-    "let mut e: AVec<'_, u8> = vec_in![al; 1];\nlet has = e.contains(&1);",
+    "let mut e: blaze_own::cap::Vec<u8> = blaze_own::cap::Vec::from_slice(&[1]);\nlet has = e.contains(&1);",
     "items.insert_many(0, &[1]);",
     "map.insert(1, 2);",
     "NAME(1);",
@@ -3388,7 +3393,7 @@ fn heap_leak_flags_leak_and_allows_root_and_bump() {
 }
 
 #[test]
-fn parallel_vecs_flags_adjacent_avecs_and_struct_fields() {
+fn parallel_vecs_flags_adjacent_vecs_and_struct_fields() {
     let rule = Rule::ParallelVecs;
     let only = RuleSet::only(&[rule]);
     assert_eq!(rule.name(), "parallel-vecs");
@@ -3398,11 +3403,11 @@ fn parallel_vecs_flags_adjacent_avecs_and_struct_fields() {
     assert_eq!(Template::ParallelVecs.rule(), rule);
 
     let locals = "\
-fn build<'b>(alloc: Alloc<'b>) {
-    let mut m_code: AVec<'b, u64> = AVec::new_in(alloc);
-    let mut m_outline: AVec<'b, u64> = AVec::new_in(alloc);
-    let mut m_name_at: AVec<'b, u64> = AVec::new_in(alloc);
-    let mut m_meta: AVec<'b, u64> = AVec::new_in(alloc);
+fn build() using alloc: Alloc<'_> {
+    let mut m_code: Vec<u64> = Vec::new();
+    let mut m_outline: Vec<u64> = Vec::new();
+    let mut m_name_at: Vec<u64> = Vec::new();
+    let mut m_meta: Vec<u64> = Vec::new();
 }";
     let hits = found(&only, locals, FILE);
     assert_eq!(hits.len(), 1);
@@ -3410,19 +3415,19 @@ fn build<'b>(alloc: Alloc<'b>) {
     assert!(hits[0].1.contains("m_code") && hits[0].1.contains("m_meta"));
 
     let fields = "\
-struct Columns<'a> {
-    pub code: AVec<'a, u64>,
-    pub outline: AVec<'a, u64>,
-    pub name_at: blaze_own::Vec<u64, Alloc<'a>>,
+struct Columns {
+    pub code: Vec<u64>,
+    pub outline: Vec<u64>,
+    pub name_at: blaze_own::cap::Vec<u64>,
 }";
     let field_hits = found(&only, fields, FILE);
     assert_eq!(field_hits.len(), 1);
     assert_eq!(field_hits[0].0, "parallel-vecs");
 
     none(rule, &[
-        "fn f(alloc: Alloc<'_>) { let mut a: AVec<'_, u64> = AVec::new_in(alloc); let mut b: AVec<'_, u64> = AVec::new_in(alloc); }",
-        "struct Two<'a> { a: AVec<'a, u64>, b: AVec<'a, u64>, c: u64 }",
-        "fn f(alloc: Alloc<'_>) { let a = AVec::new_in(alloc); let x = 1; let b = AVec::new_in(alloc); let y = 2; let c = AVec::new_in(alloc); }",
+        "fn f() using alloc: Alloc<'_> { let mut a: Vec<u64> = Vec::new(); let mut b: Vec<u64> = Vec::new(); }",
+        "struct Two { a: Vec<u64>, b: Vec<u64>, c: u64 }",
+        "fn f() using alloc: Alloc<'_> { let a = Vec::new(); let x = 1; let b = Vec::new(); let y = 2; let c = Vec::new(); }",
     ]);
 }
 
@@ -3542,15 +3547,15 @@ fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
 
     // 1. O(N) shifts in `for`, `while`, and `loop`.
     assert_eq!(
-        found(&only, "fn f(v: &mut AVec<'_, u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", FILE),
+        found(&only, "fn f(v: &mut Vec<u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", FILE),
         [("linear-shift-in-loop", ".insert_shift")]
     );
     assert_eq!(
-        found(&only, "fn f(v: &mut AVec<'_, u32>) { while !v.is_empty() { v.remove_shift(0); } }", FILE),
+        found(&only, "fn f(v: &mut Vec<u32>) { while !v.is_empty() { v.remove_shift(0); } }", FILE),
         [("linear-shift-in-loop", ".remove_shift")]
     );
     assert_eq!(
-        found(&only, "fn f(v: &mut AVec<'_, u32>, s: &[u32]) { loop { v.insert_slice_shift(0, s); break; } }", FILE),
+        found(&only, "fn f(v: &mut Vec<u32>, s: &[u32]) { loop { v.insert_slice_shift(0, s); break; } }", FILE),
         [("linear-shift-in-loop", ".insert_slice_shift")]
     );
     assert_eq!(
@@ -3593,28 +3598,28 @@ fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
     );
     // `while` condition executes on every iteration.
     assert_eq!(
-        found(&only, "fn f(xs: &mut AVec<'_, u32>) { while let Some(i) = xs.iter().position(|x| *x == 0) { xs.remove_swap(i); } }", FILE),
+        found(&only, "fn f(xs: &mut Vec<u32>) { while let Some(i) = xs.iter().position(|x| *x == 0) { xs.remove_swap(i); } }", FILE),
         [("linear-scan-in-loop", ".iter().position")]
     );
     // Explicit blaze-own `.scan_for(..)` inside loop.
     assert_eq!(
-        found(&only, "fn f(xs: &[u32], seen: &AVec<'_, u32>) { for x in xs { if seen.scan_for(x).is_none() {} } }", FILE),
+        found(&only, "fn f(xs: &[u32], seen: &Vec<u32>) { for x in xs { if seen.scan_for(x).is_none() {} } }", FILE),
         [("linear-scan-in-loop", ".scan_for")]
     );
-    // `.contains(..)` on provably local slice/Vec/AVec inside loop.
+    // `.contains(..)` on provably local slice/Vec inside loop.
     assert_eq!(
         found(&only, "fn f(xs: &[u32], haystack: &[u32]) { for x in xs { if haystack.contains(x) {} } }", FILE),
         [("linear-scan-in-loop", ".contains")]
     );
     assert_eq!(
-        found(&only, "fn f(xs: &[u32], alloc: Alloc<'_>) { let mut seen = AVec::new_in(alloc); for &x in xs { if !seen.contains(&x) { seen.push(x); } } }", FILE),
+        found(&only, "fn f(xs: &[u32]) using alloc: Alloc<'_> { let mut seen = Vec::new(); for &x in xs { if !seen.contains(&x) { seen.push(x); } } }", FILE),
         [("linear-scan-in-loop", ".contains")]
     );
 
     // 3. Diagnostic messages explain O(N²) risk and name concrete replacements + allow hatch.
     let alloc = blaze_own::testing::heap().alloc();
     for (src, expected_sub) in [
-        ("fn f(v: &mut AVec<'_, u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", "O(N²)"),
+        ("fn f(v: &mut Vec<u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", "O(N²)"),
         ("fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } }", "O(N²)"),
     ] {
         let mut out = Findings::new_in(alloc);
@@ -3638,13 +3643,13 @@ fn linear_in_loop_true_negatives_and_allow_attributes() {
 
     none(rule, &[
         // Outside any loop: O(N) once is fine.
-        "fn f(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); v.remove_shift(0); v.insert(0, 1); let _ = v.remove(0); let _ = ys.iter().any(|y| *y == 1); let _ = ys.iter().find(|y| **y == 1); let _ = ys.iter().position(|y| *y == 1); let _ = ys.iter().rposition(|y| *y == 1); let _ = ys.iter().rev().find(|y| **y == 1); let _ = v.scan_for(&1); let _ = ys.contains(&1); }",
+        "fn f(v: &mut Vec<u32>, ys: &[u32]) { v.insert_shift(0, 1); v.remove_shift(0); v.insert(0, 1); let _ = v.remove(0); let _ = ys.iter().any(|y| *y == 1); let _ = ys.iter().find(|y| **y == 1); let _ = ys.iter().position(|y| *y == 1); let _ = ys.iter().rposition(|y| *y == 1); let _ = ys.iter().rev().find(|y| **y == 1); let _ = v.scan_for(&1); let _ = ys.contains(&1); }",
         // `for` iterator expression runs once before the loop body.
         "fn f(xs: &[Option<u32>]) { for x in xs.iter().find(|o| o.is_some()).into_iter() { let _ = x; } }",
         // `impl Trait for Type` is NOT a `for` loop.
-        "impl Foo for Bar { fn f(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().find(|y| **y == 1); } }",
+        "impl Foo for Bar { fn f(v: &mut Vec<u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().find(|y| **y == 1); } }",
         // `for<'a>` HRTB lifetime binder is NOT a `for` loop.
-        "fn f<F: for<'a> Fn(&'a u32)>(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().any(|y| *y == 1); }",
+        "fn f<F: for<'a> Fn(&'a u32)>(v: &mut Vec<u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().any(|y| *y == 1); }",
         // Comptime reflection `for const` loop is unrolled at compile time.
         "fn f(ys: &[u32]) { for const field in fields_of::<T>() { let _ = ys.iter().any(|y| *y == 1); } }",
         // O(1) / O(log N) Map & Set lookups inside loops must NEVER fire.
@@ -3654,7 +3659,7 @@ fn linear_in_loop_true_negatives_and_allow_attributes() {
         // Small fixed inline array literals and fixed-size array params are O(1).
         "fn f(xs: &[u32], fixed: &[u32; 4]) { for x in xs { let _ = [1, 2, 3].iter().any(|y| y == x); let _ = fixed.contains(x); } }",
         // O(1) collection operations inside loops.
-        "fn f(xs: &[u32], v: &mut AVec<'_, u32>, d: &mut VecDeque<u32>) { for &x in xs { v.push(x); let _ = v.pop(); let _ = v.remove_swap(0); d.push_front(x); let _ = d.pop_front(); } }",
+        "fn f(xs: &[u32], v: &mut Vec<u32>, d: &mut VecDeque<u32>) { for &x in xs { v.push(x); let _ = v.pop(); let _ = v.remove_swap(0); d.push_front(x); let _ = d.pop_front(); } }",
         // Nested `fn` inside a loop does not inherit the outer loop (`whole == split` invariant).
         "fn f(xs: &[u32]) { for _ in xs { fn inner(ys: &[u32]) { let _ = ys.iter().find(|y| **y == 1); } inner(xs); } }",
         // Test code is exempt.
@@ -3662,9 +3667,9 @@ fn linear_in_loop_true_negatives_and_allow_attributes() {
         "#[cfg(test)]\nmod t { fn helper(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } } }",
         // `#[allow(blaze::linear_in_loop)]` on enclosing `fn`.
         "#[allow(blaze::linear_in_loop)]\nfn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().any(|y| y == x); } }",
-        // `#[allow(blaze::linear_in_loop)]` on `for` / `while` / labeled `loop`.
-        "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { #[allow(blaze::linear_in_loop)] for &x in xs { v.insert_shift(0, x); } }",
-        "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { #[expect(blaze::linear_in_loop, reason = \"N <= 8\")] 'outer: loop { v.remove_shift(0); break 'outer; } }",
+        // `#[expect(blaze::linear_in_loop)]` on `for` / `while` / labeled `loop`.
+        "fn f(xs: &[u32], v: &mut Vec<u32>) { #[expect(blaze::linear_in_loop, reason = \"N <= 8\")] for &x in xs { v.insert_shift(0, x); } }",
+        "fn f(xs: &[u32], v: &mut Vec<u32>) { #[expect(blaze::linear_in_loop, reason = \"N <= 8\")] 'outer: loop { v.remove_shift(0); break 'outer; } }",
         // `#[allow(blaze::linear_in_loop)]` on an `if` / `let` statement inside a loop.
         "fn f(xs: &[u32], ys: &[u32]) { for x in xs { #[allow(blaze::linear_in_loop)] if ys.iter().any(|y| y == x) { break; } } }",
         // Inner `#![allow(blaze::linear_in_loop)]` inside a function or at unit top.
@@ -3672,9 +3677,9 @@ fn linear_in_loop_true_negatives_and_allow_attributes() {
         "#![allow(blaze::linear_in_loop)]\nfn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().rposition(|y| y == x); } }",
     ]);
 
-    // Statement-scoped `#[allow(blaze::linear_in_loop)]` suppresses only the annotated statement,
+    // Statement-scoped `#[expect(blaze::linear_in_loop)]` suppresses only the annotated statement,
     // leaving a sibling linear call in the same loop flagged.
-    let partial = "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { for &x in xs { #[allow(blaze::linear_in_loop)] v.insert_shift(0, x); v.remove_shift(0); } }";
+    let partial = "fn f(xs: &[u32], v: &mut Vec<u32>) { for &x in xs { #[expect(blaze::linear_in_loop, reason = \"N <= 8\")] v.insert_shift(0, x); v.remove_shift(0); } }";
     assert_eq!(found(&only, partial, FILE), [("linear-shift-in-loop", ".remove_shift")]);
 }
 

@@ -38,7 +38,7 @@ use blaze_zir::body_paths::{InputMark, UseBinding, WrittenPath, call_path, input
 use blaze_zir::nested::{Block, MacroEffect, Nested, NestedCall, NestedKind, scan};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{Namespace, PathKind, Range};
 
 use crate::guarded::GuardedVec;
@@ -143,8 +143,8 @@ pub struct SurfaceRead {
 /// decided it, sorted and without repeats.
 #[derive(Debug)]
 pub struct FileSurface<'o> {
-    pub rows: AVec<'o, SurfaceRow>,
-    pub reads: AVec<'o, SurfaceRead>,
+    pub rows: GuardedVec<'o, SurfaceRow>,
+    pub reads: GuardedVec<'o, SurfaceRead>,
 }
 
 impl FileSurface<'_> {
@@ -201,8 +201,8 @@ pub const MAX_USE_DEPTH: u32 = 16;
 /// root module of the text's crate (what a body `macro_rules!`'s `$crate` names). Scratch and
 /// the record are in `alloc`.
 pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[BodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
-    let logged = Logged { names, reads: RefCell::new(AVec::new_in(alloc)) };
-    let mut rows: AVec<'o, SurfaceRow> = AVec::new_in(alloc);
+    let logged = Logged { names, reads: RefCell::new(GuardedVec::new_in(alloc)) };
+    let mut rows: GuardedVec<'o, SurfaceRow> = GuardedVec::new_in(alloc);
     {
         let mut pass = Pass { names: &logged, root, effects: Effects::new_in(alloc), plant, alloc, module: root };
         for (i, b) in bodies.iter().enumerate() {
@@ -226,7 +226,7 @@ pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'
 /// The names read, each read noted.
 struct Logged<'r, 'o, N> {
     names: &'r N,
-    reads: RefCell<AVec<'o, SurfaceRead>>,
+    reads: RefCell<GuardedVec<'o, SurfaceRead>>,
 }
 
 const NONE: [u8; 32] = [0; 32];
@@ -395,7 +395,7 @@ struct Pass<'p, 'r, 'o, N> {
 impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
     /// Why the body `text` is a surface body, or `None`.
     fn body(&mut self, text: &'a str) -> Option<SurfaceWhy> {
-        let nested = scan(text, self.alloc);
+        let nested = with alloc = self.alloc { scan(text) };
         if nested.surface_by_text {
             return Some(SurfaceWhy::Text);
         }
@@ -452,7 +452,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                     if owned_len >= MAX_FRAMES {
                         return Some(SurfaceWhy::Deep { call: at });
                     }
-                    let inner = scan(own, self.alloc);
+                    let inner = with alloc = self.alloc { scan(own) };
                     if inner.surface_by_text {
                         return Some(SurfaceWhy::Text);
                     }

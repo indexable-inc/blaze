@@ -41,18 +41,18 @@ impl<'r, 'a> BodyWorld<'r, 'a> {
 
 impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
     type Scope<'w>
-        = &'w ScopeBuilder<'w, &'a str>
+        = &'w ScopeBuilder<&'a str>
     where
         Self: 'w;
     type Root<'w>
-        = &'w CrateRootBuilder<'w, &'a str>
+        = &'w CrateRootBuilder<&'a str>
     where
         Self: 'w;
 
-    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'_, &'a str>> {
+    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
         match self.body.scope(module) {
             Some(s) => Some(s),
-            None => self.krate.done.get(&module).map(|r| &r.scope),
+            None => self.krate.done.get(&module).map(|r| &r.scope.0),
         }
     }
 
@@ -63,12 +63,12 @@ impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
         }
     }
 
-    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<'_, &'a str>> {
-        self.own(key).then_some(&self.krate.crate_root)
+    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+        self.own(key).then_some(&self.krate.crate_root.0)
     }
 
-    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<'_, &'a str>> {
-        (krate == self.krate.key).then_some(&self.krate.crate_root)
+    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+        (krate == self.krate.key).then_some(&self.krate.crate_root.0)
     }
 
     fn variant(&self, owner: ItemKey, name: &'a str) -> Option<Option<VariantHit>> {
@@ -119,7 +119,7 @@ impl HeadNames for BodyWorld<'_, '_> {
 /// `NamesRecord`'s `ScopeView` (D189 Step 2).
 #[derive(Clone, Copy)]
 pub enum RecordBodyScopeRead<'w, 'a> {
-    Built(&'w ScopeBuilder<'w, &'a str>),
+    Built(&'w ScopeBuilder<&'a str>),
     View(blaze_surface::ScopeView<'a>),
 }
 
@@ -144,7 +144,7 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
 
     fn refused(self) -> Option<(ItemKey, blaze_surface::RefusedWhy)> {
         match self {
-            RecordBodyScopeRead::Built(s) => <&ScopeBuilder<'w, &'a str> as crate::names::ScopeRead<'w, &'a str>>::refused(s),
+            RecordBodyScopeRead::Built(s) => <&ScopeBuilder<&'a str> as crate::names::ScopeRead<'w, &'a str>>::refused(s),
             RecordBodyScopeRead::View(v) => blaze_surface::ScopeView::refused(&v),
         }
     }
@@ -171,7 +171,7 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
 
     fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
         match self {
-            RecordBodyScopeRead::Built(s) => <&ScopeBuilder<'w, &'a str> as crate::names::ScopeRead<'w, &'a str>>::each_trait(s, each),
+            RecordBodyScopeRead::Built(s) => <&ScopeBuilder<&'a str> as crate::names::ScopeRead<'w, &'a str>>::each_trait(s, each),
             RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::each_trait(v, each),
         }
     }

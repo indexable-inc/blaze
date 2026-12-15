@@ -9,9 +9,11 @@
 //! `FnOnce`): what it captures by shared reference and mutates is `state` the same way.
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, LinearGuard};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet, check_exact_effects};
 
+use crate::guard;
 use crate::facts::{Mode, Target};
 use crate::scan::{BoundArg, Cause, Witness};
 use crate::solve::Summary;
@@ -28,7 +30,7 @@ pub struct Judged<I> {
 const STATE_AT: usize = 4;
 
 /// Judges `summary` at its root.
-pub fn judge<I: Copy>(summary: &Summary<'_, I>) -> Judged<I> {
+pub fn judge<I: Copy>(summary: &Summary<I>) -> Judged<I> {
     let mut row = summary.row;
     let mut witness = summary.witness;
     if !row.contains(EffectSet::STATE) {
@@ -150,14 +152,13 @@ pub struct Step<I> {
 /// The chain of `word` from `root`'s witness down to the primitive, through each callee's
 /// summary (`summary` looks one up); ends at a site the body has itself, at a row, at an unseen
 /// call, at recursion, or at a body met twice.
-pub fn chain<'a, 's, 'h: 's, I: Copy + Eq + 'h>(
+pub fn chain<'s, I: Copy + Eq + 's>(
     root: I,
     first: Witness<I>,
     word: usize,
-    summary: impl Fn(I) -> Option<&'s Summary<'h, I>>,
-    alloc: Alloc<'a>,
-) -> AVec<'a, Step<I>> {
-    let mut steps: AVec<'a, Step<I>> = Vec::new_in(alloc);
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Vec<Step<I>> using alloc: Alloc<'_> {
+    let mut steps = guard(Vec::<Step<I>>::new(), alloc);
     let mut body = root;
     let mut at = first;
     loop {
@@ -175,7 +176,7 @@ pub fn chain<'a, 's, 'h: 's, I: Copy + Eq + 'h>(
         body = callee;
         at = next;
     }
-    steps
+    LinearGuard::dismiss(steps)
 }
 
 /// A value passed to a bounded parameter that does more than the bound allows.
@@ -192,12 +193,11 @@ pub struct ArgViolation<I> {
 /// summary, its row, or every word when it is unseen, against the bound. `summary` looks up a
 /// settled summary; a body with none yet is an error of the driver's order (it solves the
 /// values first), returned as `Err(inst)`.
-pub fn check_bound_args<'a, 's, 'h: 's, I: Copy + 'h>(
+pub fn check_bound_args<'s, I: Copy + 's>(
     args: &[BoundArg<I>],
-    summary: impl Fn(I) -> Option<&'s Summary<'h, I>>,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, ArgViolation<I>>, I> {
-    let mut out = Vec::new_in(alloc);
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<Vec<ArgViolation<I>>, I> using alloc: Alloc<'_> {
+    let mut out = guard(Vec::new(), alloc);
     for a in args {
         let (row, witness) = match a.value {
             Target::Body(i) | Target::Allocator(i) => {
@@ -214,9 +214,9 @@ pub fn check_bound_args<'a, 's, 'h: 's, I: Copy + 'h>(
         }
         let w = match (witness, extra.first()) {
             (Some(ws), Some(i)) => ws[i],
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
         out.push(ArgViolation { arg: *a, extra, witness: w });
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }

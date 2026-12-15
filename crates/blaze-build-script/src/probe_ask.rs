@@ -40,7 +40,7 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_pins::{COMMIT_HASH, RUSTC_V};
 use blaze_surface::lang_features::Lang;
 
@@ -239,12 +239,12 @@ pub struct Compile<'a, 's> {
     pub edition: Option<&'s str>,
     pub cap_lints: Option<&'s str>,
     /// The crate types, sorted, each once (none given: rustc's `bin`).
-    pub crate_types: AVec<'a, &'s str>,
+    pub crate_types: GuardedVec<'a, &'s str>,
     /// `--cfg` and `--check-cfg` values, sorted, each once.
-    pub cfgs: AVec<'a, &'s str>,
+    pub cfgs: GuardedVec<'a, &'s str>,
     pub check_cfgs: GuardedVec<'a, &'s str>,
     /// Every other flag that can move the verdict, in order: (its letter, its value).
-    pub flags: AVec<'a, (u8, &'s str)>,
+    pub flags: GuardedVec<'a, (u8, &'s str)>,
     /// Code is generated: an `--emit` kind past `metadata` and `dep-info`, or no `--emit`.
     pub codegen: bool,
     /// `--test`: the test harness's crate.
@@ -451,10 +451,10 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
         target,
         edition,
         cap_lints,
-        crate_types: Vec::from_slice_in(crate_types.as_slice(), alloc),
-        cfgs: Vec::from_slice_in(cfgs.as_slice(), alloc),
+        crate_types,
+        cfgs,
         check_cfgs,
-        flags: Vec::from_slice_in(flags.as_slice(), alloc),
+        flags,
         codegen: codegen || !emitted,
         test,
         emits: if emitted { emits } else { Emits::LINK_ONLY },
@@ -511,8 +511,8 @@ pub fn ships_key(target: &str, krate: &str) -> ContentId {
 
 /// The [`ships_key`] rows of `target` for each crate of `crates` (unsorted: the caller sorts
 /// the whole table).
-pub fn ships_rows<'a, 'c>(target: &str, crates: impl IntoIterator<Item = &'c str>, alloc: Alloc<'a>) -> AVec<'a, Row> {
-    Vec::from_iter_in(crates.into_iter().map(|krate| Row { key: ships_key(target, krate), accepted: true }), alloc)
+pub fn ships_rows<'a, 'c>(target: &str, crates: impl IntoIterator<Item = &'c str>) -> GuardedVec<'a, Row> using alloc: Alloc<'a> {
+    GuardedVec::from_iter(crates.into_iter().map(|krate| Row { key: ships_key(target, krate), accepted: true }))
 }
 
 /// The key of the fact "the crates a probe of `needs` loads for `target` declare the library
@@ -536,11 +536,11 @@ pub fn features_listed_key(target: &str, needs: Needs) -> ContentId {
 
 /// The rows of one listing (unsorted: the caller sorts the whole table): the listed fact, each
 /// `declared` name accepted, each `mentioned` one (never declared) rejected.
-pub fn feature_rows<'a, 'n>(target: &str, needs: Needs, declared: &[&'n str], mentioned: &[&'n str], alloc: Alloc<'a>) -> AVec<'a, Row> {
+pub fn feature_rows<'a, 'n>(target: &str, needs: Needs, declared: &[&'n str], mentioned: &[&'n str]) -> GuardedVec<'a, Row> using alloc: Alloc<'a> {
     let listed = Row { key: features_listed_key(target, needs), accepted: true };
     let declared = declared.iter().map(|name| Row { key: feature_key(target, needs, name), accepted: true });
     let mentioned = mentioned.iter().map(|name| Row { key: feature_key(target, needs, name), accepted: false });
-    Vec::from_iter_in(core::iter::once(listed).chain(declared).chain(mentioned), alloc)
+    GuardedVec::from_iter(core::iter::once(listed).chain(declared).chain(mentioned))
 }
 
 /// The crate a snippet with no items needs from the toolchain.

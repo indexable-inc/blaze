@@ -22,7 +22,7 @@ mod tests {
 
     /// (kind, block, text) of each item found.
     fn items(text: &str) -> std::vec::Vec<(NestedKind, u32, &str)> {
-        let n = scan(text, blaze_own::testing::heap().alloc());
+        let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         assert_eq!(n.end, NestedEnd::Whole, "{text}");
         n.items
             .iter()
@@ -44,7 +44,7 @@ mod tests {
             "{}",
             got[2].2
         );
-        let n = scan(text, blaze_own::testing::heap().alloc());
+        let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         assert_eq!(n.blocks.len(), 2);
         assert_eq!((n.blocks[0].parent, n.blocks[1].parent), (None, Some(0)));
         assert_eq!(
@@ -78,12 +78,9 @@ mod tests {
         );
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].2, "impl L for M {}");
-        let n = scan(
-            "fn f() { a::b!{ impl G for H {} } c!(); let x = d!(); if !(x) { e! { } } }",
-            blaze_own::testing::heap().alloc(),
-        );
-        assert!(n.items.is_empty());
         let text = "fn f() { a::b!{ impl G for H {} } c!(); let x = d!(); if !(x) { e! { } } }";
+        let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
+        assert!(n.items.is_empty());
         let calls: std::vec::Vec<&str> =
             n.calls.iter().map(|c| &text[c.path.start as usize..c.path.end as usize]).collect();
         assert_eq!(
@@ -140,7 +137,7 @@ mod tests {
             got[0].2,
             "#[allow(unused_extern_crates, clippy::useless_attribute)]\n    extern crate serde as _serde;"
         );
-        let n = scan(text, blaze_own::testing::heap().alloc());
+        let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         assert_eq!(
             n.blocks.len(),
             1,
@@ -215,7 +212,7 @@ mod tests {
     #[test]
     fn a_statement_call_has_its_whole_range() {
         let text = "fn f() { a::b!{ impl G for H {} } c!(1, (2)); let x = d!(); e![x]; }";
-        let n = scan(text, blaze_own::testing::heap().alloc());
+        let n = with alloc = blaze_own::testing::heap().alloc() { scan(text) };
         let calls: std::vec::Vec<&str> =
             n.calls.iter().map(|c| &text[c.range.start as usize..c.range.end as usize]).collect();
         assert_eq!(calls, ["a::b!{ impl G for H {} }", "c!(1, (2))", "d!()", "e![x]"]);
@@ -237,7 +234,7 @@ mod tests {
     fn a_call_in_an_expression_is_listed_under_its_block() {
         let heap = blaze_own::testing::heap();
         let paths = |text: &str| -> std::vec::Vec<(u32, std::string::String)> {
-            let n = scan(text, heap.alloc());
+            let n = with alloc = heap.alloc() { scan(text) };
             assert_eq!(n.end, NestedEnd::Whole, "{text}");
             n.calls
                 .iter()
@@ -284,7 +281,7 @@ mod tests {
     fn an_expression_call_carries_its_statements_outer_attributes() {
         let heap = blaze_own::testing::heap();
         let attrs = |text: &str| -> std::vec::Vec<(std::string::String, std::string::String)> {
-            let n = scan(text, heap.alloc());
+            let n = with alloc = heap.alloc() { scan(text) };
             assert_eq!(n.end, NestedEnd::Whole, "{text}");
             n.calls
                 .iter()
@@ -321,7 +318,7 @@ mod tests {
         );
         // A statement call's own outer attributes stay in `range` while `path` starts at the path.
         let stmt_attr = "fn f() { #[cfg(x)] s!(); }";
-        let n = scan(stmt_attr, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(stmt_attr) };
         assert_eq!(&stmt_attr[n.calls[0].path.start as usize..n.calls[0].path.end as usize], "s");
         assert_eq!(
             &stmt_attr[n.calls[0].range.start as usize..n.calls[0].range.end as usize],
@@ -342,7 +339,7 @@ mod tests {
         let lowered = "{ $crate :: select ! (@ { start = 0 ; () } _ = f => {}) \n}";
         let rendered = "{ crate :: select ! (@ { start = 0 ; () } _ = f => {}) \n}";
         let paths = |text: &str| -> std::vec::Vec<(u32, u32, u32)> {
-            let n = scan(text, heap.alloc());
+            let n = with alloc = heap.alloc() { scan(text) };
             assert_eq!(n.end, NestedEnd::Whole, "{text}");
             n.calls.iter().map(|c| (c.block, c.range.start, c.range.end - c.range.start)).collect()
         };
@@ -357,7 +354,7 @@ mod tests {
         // The same call at the same block and ordinal in the library's spelling.
         assert_eq!(paths(rendered).len(), 1);
         let attr = "{ #[allow(unreachable_code)] $crate::count!(_ _) ; let x = $crate::m!(); $crater!(); }";
-        let n = scan(attr, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(attr) };
         let paths: std::vec::Vec<&str> =
             n.calls.iter().map(|c| &attr[c.path.start as usize..c.path.end as usize]).collect();
         assert_eq!(
@@ -452,14 +449,10 @@ mod tests {
 
     #[test]
     fn an_unclosed_body_is_not_used() {
-        assert_eq!(
-            scan("fn f() { impl A for B {", blaze_own::testing::heap().alloc()).end,
-            NestedEnd::Unbalanced
-        );
-        assert_eq!(
-            scan("fn f() { } }", blaze_own::testing::heap().alloc()).end,
-            NestedEnd::Unbalanced
-        );
+        with alloc = blaze_own::testing::heap().alloc() {
+            assert_eq!(scan("fn f() { impl A for B {").end, NestedEnd::Unbalanced);
+            assert_eq!(scan("fn f() { } }").end, NestedEnd::Unbalanced);
+        }
     }
 
     /// A trait declared in a block makes its block a module of the names library, alone (no
@@ -474,7 +467,7 @@ mod tests {
         let got = items(alone);
         assert_eq!(got, [(NestedKind::Trait, 0, "trait T { fn m(&self) -> u8 { 1 } }")]);
         assert!(
-            scan(alone, blaze_own::testing::heap().alloc()).makes_module(),
+            with alloc = blaze_own::testing::heap().alloc() { scan(alone).makes_module() },
             "a block's trait makes no module"
         );
         let write_fmt = "fn write_fmt(&mut self, args: Arguments<'_>) -> Result { trait SpecWriteFmt { fn spec_write_fmt(self, args: Arguments<'_>) -> Result; } impl<W: Write + ?Sized> SpecWriteFmt for &mut W { fn spec_write_fmt(self, args: Arguments<'_>) -> Result { write(self, args) } } self.spec_write_fmt(args) }";
@@ -489,11 +482,11 @@ mod tests {
             NestedKind::Trait
         ]));
         assert!(
-            scan(advance_by, blaze_own::testing::heap().alloc()).makes_module(),
+            with alloc = blaze_own::testing::heap().alloc() { scan(advance_by).makes_module() },
             "a block's const trait makes no module"
         );
         assert!(
-            !scan("fn f() { fn g() {} g() }", blaze_own::testing::heap().alloc()).makes_module()
+            with alloc = blaze_own::testing::heap().alloc() { !scan("fn f() { fn g() {} g() }").makes_module() }
         );
     }
 
@@ -505,7 +498,7 @@ mod tests {
     fn a_local_fn_whose_body_writes_writes_its_block() {
         let heap = blaze_own::testing::heap();
         let init = "unsafe fn init(s: u8) { reset(s); unsafe fn reset(s: u8) { #[cfg(all())] { mod sigpipe { pub const DEFAULT: u8 = 0; } match s { sigpipe::DEFAULT => {} _ => {} } } } }";
-        let n = scan(init, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(init) };
         assert_eq!(n.end, NestedEnd::Whole);
         assert!(!n.makes_module(), "the mod is the local fn's, not init's");
         assert_eq!(n.items.len(), 1);
@@ -516,11 +509,11 @@ mod tests {
         assert!(n.writes());
         let deep = "fn a() { fn b() { fn c() { m!(); } } }";
         assert!(
-            scan(deep, heap.alloc()).writes(),
+            with alloc = heap.alloc() { scan(deep).writes() },
             "a statement call two bodies deep writes nothing"
         );
         let plain = "fn a() { fn b() -> u8 { 1 } const K: u8 = 1; b() + K }";
-        let n = scan(plain, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(plain) };
         assert!(!n.writes() && n.items.iter().all(|i| !i.body_writes));
     }
 
@@ -582,7 +575,7 @@ mod tests {
     fn a_body_is_surface_by_its_text_only_for_what_leaves_it() {
         let heap = blaze_own::testing::heap();
         let surface = |text: &str| {
-            let n = scan(text, heap.alloc());
+            let n = with alloc = heap.alloc() { scan(text) };
             n.surface_by_text
         };
         assert!(surface("fn f() { impl Tr for X {} }"), "an impl in item position");
@@ -649,13 +642,13 @@ mod tests {
         ] {
             assert!(!surface(twin), "a plain item inside: {twin}");
         }
-        let n = scan("fn f() { impl Tr for X {} struct S; }", heap.alloc());
+        let n = with alloc = heap.alloc() { scan("fn f() { impl Tr for X {} struct S; }") };
         assert_eq!(
             n.items.iter().map(|i| i.surface).collect::<std::vec::Vec<_>>(),
             [true, false],
             "the bit is the item's own"
         );
-        let open = scan("fn f() { struct S; ", heap.alloc());
+        let open = with alloc = heap.alloc() { scan("fn f() { struct S; ") };
         assert!(
             open.end == NestedEnd::Unbalanced && open.surface_by_text,
             "a body that does not parse"
@@ -784,7 +777,7 @@ mod tests {
     fn match_arm_and_struct_field_commas_reset_outer_attributes() {
         let heap = blaze_own::testing::heap();
         let block_attrs = |text: &str| -> std::vec::Vec<std::string::String> {
-            let n = scan(text, heap.alloc());
+            let n = with alloc = heap.alloc() { scan(text) };
             assert_eq!(n.end, NestedEnd::Whole, "{text}");
             n.blocks
                 .iter()
@@ -860,7 +853,7 @@ fn h() {
         true => unreachable!(),
     };
 }";
-        let n = scan(match_call, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(match_call) };
         assert_eq!(n.calls.len(), 1);
         assert_eq!(
             &match_call[n.calls[0].attrs.start as usize..n.calls[0].attrs.end as usize],
@@ -931,7 +924,7 @@ fn h() {
         // `scan` records unbraced head calls in `head_calls` and marks `writes() == true`, while
         // ignoring attributes.
         let text = "#[doc = concat!(\"a\", \"b\")] type A = [u8; make_len!()];";
-        let n = scan(text, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(text) };
         assert_eq!(n.end, NestedEnd::Whole);
         assert!(n.blocks.is_empty());
         assert!(n.calls.is_empty());
@@ -959,7 +952,7 @@ fn h() {
 
         // Fn params: cfg(any()) stays on param 0 and clears before param 1.
         let fn_src = "fn f(#[allow(unused)] #[cfg(any())] _: [u8; missing!()], #[cfg(all())] _ok: [u8; make_len!()]) {}";
-        let n = scan(fn_src, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(fn_src) };
         assert_eq!(n.head_calls.len(), 2);
         assert_eq!(
             &fn_src[n.head_calls[0].attrs.start as usize..n.head_calls[0].attrs.end as usize],
@@ -1061,7 +1054,7 @@ fn h() {
 
         // Tuple struct fields: cfg(any()) stays on field 0 and clears on `,`.
         let tup_src = "struct T(#[cfg(any())] pub [u8; missing!()], [u8; make_len!()]);";
-        let n = scan(tup_src, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(tup_src) };
         assert_eq!(n.head_calls.len(), 2);
         assert_eq!(
             &tup_src[n.head_calls[0].attrs.start as usize..n.head_calls[0].attrs.end as usize],
@@ -1071,7 +1064,7 @@ fn h() {
 
         // Record struct fields: cfg(any()) on field 0 clears on `,`, and cfg(any()) on field 1 after a plain field is captured.
         let rec_src = "pub struct S { #[cfg(any())] pub a: Foo<u8, [u8; missing!()]>, b: [u8; make_len!()], #[cfg(any())] pub c: [u8; gone!()] }";
-        let n = scan(rec_src, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(rec_src) };
         assert_eq!(n.calls.len(), 3);
         assert_eq!(
             &rec_src[n.calls[0].attrs.start as usize..n.calls[0].attrs.end as usize],
@@ -1086,7 +1079,7 @@ fn h() {
         // Enum tuple variant with nested cfg on both variant and field.
         let enum_src =
             "pub enum E { #[cfg(any())] V(#[cfg(all())] [u8; missing!()]), B([u8; make_len!()]) }";
-        let n = scan(enum_src, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(enum_src) };
         assert_eq!(n.calls.len(), 2);
         assert_eq!(
             &enum_src[n.calls[0].attrs.start as usize..n.calls[0].attrs.end as usize],
@@ -1102,7 +1095,7 @@ fn h() {
         // Generic param with cfg(any()).
         let gen_src =
             "struct G<#[cfg(any())] const N: usize = missing!(), const M: usize = make_len!()>;";
-        let n = scan(gen_src, heap.alloc());
+        let n = with alloc = heap.alloc() { scan(gen_src) };
         assert_eq!(n.head_calls.len(), 2);
         assert_eq!(
             &gen_src[n.head_calls[0].attrs.start as usize..n.head_calls[0].attrs.end as usize],

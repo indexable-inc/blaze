@@ -1,5 +1,8 @@
 //! Exercises full and incremental image emission with sealed AOT records.
 
+mod common;
+
+use common::guard_bytes;
 use core::convert::Infallible;
 
 use blaze_code::record::{Space, Symbol, Target};
@@ -372,7 +375,7 @@ fn incremental_refuses_invalid_baselines_and_exhausted_arena() {
         slots.set_file_stamp(FileStamp {
             dev: 1, ino: 2, len: slots.image_len(), mtime: -3, mtime_nsec: 4, ctime: 5, ctime_nsec: 6,
         });
-        let mut encoded = slots.encode(alloc()).unwrap();
+        let mut encoded = guard_bytes(with alloc = alloc() { slots.encode().unwrap() });
         let restored = SlotTable::decode(&encoded, alloc()).unwrap();
         assert_eq!(restored, slots);
         assert!(matches!(plan(&image, &restored), IncrementalPatchResult::RequiresFullLink(_)));

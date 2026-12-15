@@ -227,7 +227,7 @@ impl BodyScope<'_> {
         }
         for b in self.blocks.iter() {
             for &(ns, name, _) in b.declared.iter() {
-                let built = b.scope.get(ns, name).copied();
+                let built = b.scope.0.get(ns, name).copied();
                 if view.binding(b.module, ns, name) != Some(built) {
                     return Some(RoundTripDiff::Binding { module: b.module });
                 }

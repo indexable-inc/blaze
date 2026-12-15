@@ -25,11 +25,11 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync_shim::Lock;
-use blaze_expand::{Call, CallKey, ExpandCx, Expansion, Held, MacroDefinition, SourceIndexes};
+use blaze_expand::{Call, CallKey, Expansion, MacroDefinition, SourceIndexes};
 use blaze_expand::kept::{KeptError, KeptSet, SetEntry, SetSource, write_set};
 use blaze_id::ContentId;
 use blaze_ids::producer::{Expander, ProducerId};
-use blaze_own::{AVec, Alloc, Arena, Bump};
+use blaze_own::{Alloc, Arena, Bump};
 use crate::guarded::GuardedVec;
 
 /// One of this solve's expansions: found in the earlier set (its index there), or made now
@@ -275,7 +275,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     /// This solve's set, in `alloc`: every expansion it found again or made, sorted by key, so
     /// the bytes are the same whatever order the fill's threads expanded in (rule 25). Two
     /// expansions under one key with different bytes are refused ([`KeptError::TwoValues`]).
-    pub fn record<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, KeptError> {
+    pub fn record<'b>(&self, alloc: Alloc<'b>) -> Result<blaze_expand::GuardedVec<'b, u8>, KeptError> {
         let list = self.now.lock();
         let mut entries: GuardedVec<'b, (CallKey, SetSource<'_>)> = GuardedVec::with_capacity_in(list.len(), alloc);
         for &(key, now) in list.iter() {

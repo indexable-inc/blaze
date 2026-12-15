@@ -11,7 +11,7 @@
 //! places of the unit's text today by giving each child before them its length again
 //! ([`real_place`], from today's outline), so a child that grows moves no stored place (rule 71).
 
-use blaze_own::{AVec, Alloc, DropWith, cap::{String, Vec}};
+use blaze_own::{Alloc, DropWith, cap::{String, Vec}};
 use blaze_surface::Item;
 use blaze_zir::{ItemKind, ZirView};
 
@@ -165,7 +165,7 @@ pub struct Units<'a> {
     pub list: LintOutput<'a, Vec<UnitPlan>>,
     /// Each unit's children's ranges, relative to the unit's `base`, in order.
     // blaze-cli moves this column into PreparedUnits independently of the plan.
-    pub holes: AVec<'a, Span>,
+    pub holes: LintOutput<'a, Vec<Span>>,
     /// Each unit's children's unit numbers, beside [`Units::holes`].
     pub children: LintOutput<'a, Vec<u32>>,
 }
@@ -185,7 +185,7 @@ impl<'a> Units<'a> {
     fn with_capacity(items: usize) -> Self using alloc: Alloc<'a> {
         Self {
             list: LintOutput::keep(Vec::with_capacity(items + 1), alloc),
-            holes: AVec::with_capacity_in(items, alloc),
+            holes: LintOutput::keep(Vec::with_capacity(items), alloc),
             children: LintOutput::keep(Vec::with_capacity(items), alloc),
         }
     }
@@ -207,7 +207,7 @@ impl<'a> Units<'a> {
                 let from = count(units.holes.len())?;
                 let mut children = ChildHoles::of(items, unit);
                 for (entry, hole) in children.by_ref() {
-                    units.holes.push(hole);
+                    units.holes.columns_mut().push(hole);
                     units.children.columns_mut().push(count(entry + 1)?);
                 }
                 if let Some(bad) = children.bad {
@@ -240,7 +240,7 @@ impl<'a> Units<'a> {
                     if hole.start < previous_end || hole.end > range.end {
                         return Err(LintError::BadHole { index: child_unit, hole });
                     }
-                    units.holes.push(Span::new(hole.start - range.start, hole.end - range.start));
+                    units.holes.columns_mut().push(Span::new(hole.start - range.start, hole.end - range.start));
                     units.children.columns_mut().push(count(child_unit)?);
                     previous_end = hole.end;
                     child = tree.next_sibling(item);

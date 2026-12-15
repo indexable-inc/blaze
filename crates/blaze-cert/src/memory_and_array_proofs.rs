@@ -20,7 +20,7 @@
 
 use blaze_int::idx;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, format_in};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::report::{
     and_all, failed_report, format_counterexample, lookup_bv, seal_and_audit_bv_proof,
@@ -255,13 +255,13 @@ pub enum MemoryArrayKind {
 /// Outcome of verifying one `QF_ABV` memory/array theorem or planted OOB control.
 #[derive(Debug)]
 pub struct MemoryArrayReport<'a> {
-    pub name: AString<'a>,
+    pub name: Guarded<'a, String>,
     pub kind: MemoryArrayKind,
     pub passed: bool,
-    pub summary: AString<'a>,
+    pub summary: Guarded<'a, String>,
     pub verified: Option<VerifiedArtifact<'a>>,
-    pub pcc_wire: Option<AString<'a>>,
-    pub counterexample: Option<AString<'a>>,
+    pub pcc_wire: Option<Guarded<'a, String>>,
+    pub counterexample: Option<Guarded<'a, String>>,
 }
 
 // =================================================================================================
@@ -532,13 +532,15 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
             let i_val = lookup_bv(&ce, "i");
             match (len_val, i_val) {
                 (Some(lv), Some(iv)) if lv > 0 && iv == lv => MemoryArrayReport {
-                    name: AString::from_str_in(NAME, alloc),
+                    name: guard(String::from_str(NAME), alloc),
                     kind: MemoryArrayKind::PlantedOobControl,
                     passed: true,
-                    summary: format_in!(
+                    summary: format_scratch(
                         alloc,
-                        "refuted planted off-by-one `i <= len` guard with exact boundary witness i == len == {lv} ({})",
-                        ce_str.as_str()
+                        format_args!(
+                            "refuted planted off-by-one `i <= len` guard with exact boundary witness i == len == {lv} ({})",
+                            ce_str.as_str()
+                        ),
                     ),
                     verified: None,
                     pcc_wire: None,
@@ -547,10 +549,12 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
                 _ => failed_report(
                     NAME,
                     MemoryArrayKind::PlantedOobControl,
-                    format_in!(
+                    format_scratch(
                         alloc,
-                        "planted OOB counterexample did not satisfy len > 0 && i == len: {}",
-                        ce_str.as_str()
+                        format_args!(
+                            "planted OOB counterexample did not satisfy len > 0 && i == len: {}",
+                            ce_str.as_str()
+                        ),
                     ),
                     Some(ce_str),
                 ),
@@ -559,13 +563,19 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
         BvVerdict::Proved(_) => failed_report(
             NAME,
             MemoryArrayKind::PlantedOobControl,
-            format_in!(alloc, "SOUNDNESS ERROR: planted off-by-one `i <= len` was erroneously proved"),
+            format_scratch(
+                alloc,
+                format_args!("SOUNDNESS ERROR: planted off-by-one `i <= len` was erroneously proved"),
+            ),
             None,
         ),
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
             MemoryArrayKind::PlantedOobControl,
-            format_in!(alloc, "planted OOB control exceeded budget ({conflicts} conflicts)"),
+            format_scratch(
+                alloc,
+                format_args!("planted OOB control exceeded budget ({conflicts} conflicts)"),
+            ),
             None,
         ),
         BvVerdict::Refused { reason } => {
@@ -580,15 +590,15 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
 
 /// Execute all 4 `QF_ABV` memory/array proofs and the planted out-of-bounds off-by-one control,
 /// returning a structured [`MemoryArrayReport`] for each item.
-pub fn verify_memory_and_array_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, MemoryArrayReport<'a>> {
-    let mut reports = AVec::with_capacity_in(5, alloc);
-    with alloc = alloc {
-        reports.push(prove_mccarthy_read_over_write());
-        reports.push(prove_swap_involution_with_aliasing());
-        reports.push(prove_zip_exact_bounds_elimination());
-        reports.push(prove_frame_slice_subslice_bounds());
-        reports.push(verify_planted_oob_control());
-    }
+pub fn verify_memory_and_array_suite<'a>() -> Guarded<'a, Vec<MemoryArrayReport<'a>>>
+    using alloc: Alloc<'a>
+{
+    let mut reports = guard(Vec::with_capacity(5), alloc);
+    reports.0.push(prove_mccarthy_read_over_write());
+    reports.0.push(prove_swap_involution_with_aliasing());
+    reports.0.push(prove_zip_exact_bounds_elimination());
+    reports.0.push(prove_frame_slice_subslice_bounds());
+    reports.0.push(verify_planted_oob_control());
     reports
 }
 
@@ -613,7 +623,7 @@ mod tests {
     #[test]
     fn memory_and_array_suite_all_proofs_and_control_pass() {
         let alloc = test_alloc();
-        let reports = verify_memory_and_array_suite(alloc);
+        let reports = with alloc = alloc { verify_memory_and_array_suite() };
         assert_eq!(reports.len(), 5, "expected 4 QF_ABV positive proofs + 1 planted OOB control");
 
         let manifest = EffectManifest::pure_total();

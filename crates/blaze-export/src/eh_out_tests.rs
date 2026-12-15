@@ -26,6 +26,7 @@
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_code::unwind::{Action, Frame, Row};
 use blaze_own::{Alloc, cap::Vec};
+use crate::tests::guard_bytes;
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read as read_v2,
     seal,
@@ -466,8 +467,8 @@ fn eh_out_a_landing_row_without_personality_is_refused() {
     with alloc = alloc {
         let records = records();
         let functions = functions_of(&records);
-        let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-        let Err(error) = export_records(&program(&functions, None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
+        let mut out = guard_bytes(Vec::new());
+        let Err(error) = export_records(&program(&functions, None), Platform::MacosArm64, &mut out) else {
             panic!("a landing row was exported with no personality routine");
         };
         assert_eq!(error, ExportError::NoPersonality { symbol: sym("main") });
@@ -484,8 +485,8 @@ fn eh_out_export_reports_and_checks() {
         let records = records();
         let functions = functions_of(&records);
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
-            let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-            let exported = export_records(&program(&functions, Some(sym("personality"))), platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+            let mut out = guard_bytes(Vec::new());
+            let exported = export_records(&program(&functions, Some(sym("personality"))), platform, &mut out).unwrap();
             assert_eq!(exported.panics, Panics::Unwind { functions: 2 });
             let checked = match platform {
                 Platform::MacosArm64 => check::macho(&out).map(|_| ()),

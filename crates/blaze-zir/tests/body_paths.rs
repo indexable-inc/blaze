@@ -57,7 +57,7 @@ mod tests {
     fn a_call_s_path_and_input() {
         let text = "fn f() { #[cfg(x)] a::m!(1); n!(g!(2) + 3); p!(impl X for Y {}); q!(h!(4)); r!(x.union(y)); }";
         let heap = alloc();
-        let nested = scan(text, heap);
+        let nested = with alloc = heap { scan(text) };
         let calls = &nested.calls;
         let (path, inert) = call_path(text, &calls[0], heap).expect("a path");
         assert_eq!((path.kind, path.segments()), (PathKind::Plain, &["a", "m"][..]));

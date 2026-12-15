@@ -37,7 +37,8 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -341,13 +342,21 @@ pub struct Bucket<'a> {
 
 /// A Crate's impl index as [`build_impl_index`] writes it: three kinds of record, each a
 /// buffer of its own. The buckets are in the directory's order.
-#[derive(Clone, Debug)]
+#[blaze::linear]
+#[derive(Debug)]
 pub struct CrateImpls<'a> {
     pub directory: RecordBytes<'a>,
     pub no_impls_of: RecordBytes<'a>,
-    pub buckets: AVec<'a, Bucket<'a>>,
+    pub buckets: Vec<Bucket<'a>>,
     /// The rows left out, each a finding on its impl, by impl key: the index holds the rest.
-    pub refused: AVec<'a, ImplIndexError>,
+    pub refused: Vec<ImplIndexError>,
+}
+
+impl DropWith<Alloc<'_>> for CrateImpls<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.buckets.drop_with(alloc);
+        self.refused.drop_with(alloc);
+    }
 }
 
 /// A previously encoded, untouched impl bucket passed to [`build_impl_index_with_reuse`].
@@ -530,7 +539,7 @@ fn build_impl_records<'a, 'b>(
     sorted.extend_from_iter(dirty_rows.iter().copied());
     sorted.sort_unstable();
     let mut kept: ScratchVec<'a, ImplRow> = ScratchVec::with_capacity_in(dirty_rows.len(), alloc);
-    let mut refused: AVec<'a, ImplIndexError> = AVec::new_in(alloc);
+    let mut refused = LinearGuard::new(Vec::new(), |v: Vec<ImplIndexError>| v.drop_with(alloc));
     for group in sorted.chunk_by(|a, b| a.impl_ == b.impl_) {
         match group {
             [row] => match check_row(krate, row) {
@@ -572,7 +581,7 @@ fn build_impl_records<'a, 'b>(
     }
 
     let est_buckets = groups.len().saturating_add(kept_reused.len());
-    let mut buckets: AVec<'a, Bucket<'a>> = AVec::with_capacity_in(est_buckets, alloc);
+    let mut buckets = LinearGuard::new(Vec::with_capacity(est_buckets), |v: Vec<Bucket<'a>>| v.drop_with(alloc));
     let mut entries: ScratchVec<'a, DirEntry> = ScratchVec::with_capacity_in(est_buckets, alloc);
     let mut stored: ScratchVec<'a, StoredRow> = ScratchVec::new_in(alloc);
     let mut traits: ScratchVec<'a, u64> = ScratchVec::with_capacity_in(est_buckets, alloc);
@@ -580,7 +589,7 @@ fn build_impl_records<'a, 'b>(
     let mut total_rows = 0usize;
 
     let emit_reused = |rb: ReuseBucket<'b>,
-                           buckets: &mut AVec<'a, Bucket<'a>>,
+                           buckets: &mut Vec<Bucket<'a>>,
                            entries: &mut ScratchVec<'a, DirEntry>,
                            traits: &mut ScratchVec<'a, u64>,
                            unread: &mut Unread,
@@ -593,8 +602,8 @@ fn build_impl_records<'a, 'b>(
             if let Some(trait_) = rb.key.trait_() {
                 traits.push(trait_mark(trait_));
             }
+            buckets.push(Bucket { id: rb.id, hash: rb.hash, key: rb.key, bytes });
         }
-        buckets.push(Bucket { id: rb.id, hash: rb.hash, key: rb.key, bytes });
         match rb.key {
             BucketKey::UnreadTrait { .. } => unread.trait_ = unread.trait_.saturating_add(rb.rows),
             BucketKey::Blind => unread.blind = unread.blind.saturating_add(rb.rows),
@@ -679,8 +688,8 @@ fn build_impl_records<'a, 'b>(
     Ok(CrateImpls {
         directory: write_directory(krate, &entries, alloc),
         no_impls_of: write_no_impls(krate, &traits, &marks, unread, alloc),
-        buckets,
-        refused,
+        buckets: LinearGuard::dismiss(buckets),
+        refused: LinearGuard::dismiss(refused),
     })
 }
 
@@ -795,7 +804,7 @@ impl<'a> DirectoryView<'a> {
     }
 
     /// Every bucket, by hash.
-    pub fn hits(&self) -> impl Iterator<Item = DirHit> + use<'a> {
+    pub fn hits(&self) -> impl Iterator<Item = DirHit> + 'a {
         let entries: &'a [DirEntry] = self.entries;
         entries.iter().map(|entry| DirHit {
             hash: BucketHash(entry.hash),
@@ -1030,6 +1039,7 @@ mod reuse_tests {
             before.push(draw_row(tape, krate, (i + 1) as u8));
         }
         let base = build_impl_index(krate, &before, alloc).map_err(|e| Broke::Oracle(std::format!("base: {e}")))?;
+        let base = LinearGuard::new(base, |index: CrateImpls<'_>| index.drop_with(alloc));
 
         // Apply a random edit: mutate at least one row (or delete/add) so dirty_buckets is non-empty.
         let mut after = ScratchVec::with_capacity_in(n + 2, alloc);
@@ -1057,6 +1067,7 @@ mod reuse_tests {
 
         // Build full reference and incremental reuse from only dirty rows + previous buckets.
         let full = build_impl_index(krate, &after, alloc).map_err(|e| Broke::Oracle(std::format!("full: {e}")))?;
+        let full = LinearGuard::new(full, |index: CrateImpls<'_>| index.drop_with(alloc));
         let mut dirty_rows = ScratchVec::new_in(alloc);
         for &row in after.iter() {
             let h = BucketKey::of(&row).hash();
@@ -1073,6 +1084,7 @@ mod reuse_tests {
 
         let inc = build_impl_index_with_reuse_planted(krate, &dirty_rows, &reused, &dirty, alloc, plant)
             .map_err(|e| Broke::Oracle(std::format!("inc: {e}")))?;
+        let inc = LinearGuard::new(inc, |index: CrateImpls<'_>| index.drop_with(alloc));
 
         if inc.directory != full.directory {
             return Err(Broke::Oracle(std::string::String::from("directory differs from full build")));

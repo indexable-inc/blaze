@@ -49,6 +49,13 @@ fn cap_str_writer<'a>(alloc: Alloc<'a>, capacity: usize) -> CapStrWriter<'a> {
     CapStrWriter(buf, alloc)
 }
 
+#[cfg(any(test, feature = "cert"))]
+fn cert_text<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> blaze_cert::Guarded<'a, cap::String> {
+    let mut text = with alloc = alloc { blaze_cert::Guarded::from_str("") };
+    blaze_own::text::format_into(&mut text, args);
+    text
+}
+
 pub mod aegraph;
 pub mod alias;
 pub mod amac;

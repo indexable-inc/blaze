@@ -23,7 +23,7 @@ use core::fmt;
 
 use blaze_int::{Int, idx};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 
 use crate::bv_lrat::{
     count32, width_mask as bv_mask, sign_extend_u64 as bv_sign_extend,
@@ -375,7 +375,7 @@ pub enum OptGateReject<'a> {
     FormalBudgetExceeded { conflicts: u32 },
     /// Gate 2: bit-blaster or PCC verifier refused the rule.
     /// Forward the verifier's owned error buffer without copying its text.
-    FormalRefused { reason: AString<'a> },
+    FormalRefused { reason: Guarded<'a, String> },
     /// Gate 3a: Menendez–Nagarakatte 1-step or 2-step DAG cycle detected with looping term witness.
     NonTerminatingCycle { cycle_len: u8, witness: Guarded<'a, String> },
     /// Gate 3b: directed canonical rule violates static Knuth-Bendix Order (`LHS ≻_KBO RHS`).
@@ -433,10 +433,10 @@ fn collect_vars(arena: &RuleArena<'_>, id: RuleExprId, out: &mut Vec<u16>, depth
     let Some(expr) = arena.get(id) else {
         return;
     };
-    if let RuleExpr::Var(v) = expr
-        && !out.as_slice().contains(&v)
-    {
-        out.push(v);
+    if let RuleExpr::Var(v) = expr {
+        if !out.as_slice().contains(&v) {
+            out.push(v);
+        }
     }
     for child in expr.children() {
         collect_vars(arena, child, out, depth + 1);
@@ -1466,7 +1466,7 @@ mod tests {
         assert!(cert.trim_stats.trimmed_steps <= cert.trim_stats.original_steps);
 
         // Round-trip wire verification through unmodified zero-TCB checker.
-        let wire = serialize_envelope(&cert.envelope, alloc);
+        let wire = with alloc = alloc { serialize_envelope(&cert.envelope) };
         let re_verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("sealed BLAZE-PCC-V1 envelope must pass independent wire verification");
         assert_eq!(re_verified.envelope_blake3(), cert.verified.envelope_blake3());

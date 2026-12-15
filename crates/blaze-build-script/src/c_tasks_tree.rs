@@ -34,7 +34,7 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::c_tasks::{Area, CStore, FORM, FileRef, GuestRoot, GuestRoots, LayError, Refused, Toolchain};
 use crate::guarded::{GuardedString, GuardedVec, Scratch};
@@ -69,7 +69,7 @@ pub struct TreeStep<'b> {
 
 impl<'b> TreeStep<'b> {
     /// Its argv, program first.
-    pub fn argv(&self) -> impl Iterator<Item = &'b str> + use<'b> {
+    pub fn argv(&self) -> impl Iterator<Item = &'b str> {
         self.text.split('\0')
     }
 }
@@ -415,11 +415,13 @@ pub fn run_tree<'a, 'b>(
     let job = tree_job(package, outputs, roots, trees, alloc)?;
     let state = state_digest(outputs, job.state).map_err(|why| TreeError::State { package, why })?;
     let key = tree_key(&job, outputs, inputs, state);
-    let mut held = Vec::new_in(alloc);
-    if store.get(key, &mut held).map_err(|_| TreeError::Store { package })? {
-        let files = decode_tree(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
-        if files.iter().all(|f| area.verify(FileRef { sha256: f.sha256, len: f.len }).is_some()) {
-            return Ok(TreeDone { key, files, ran: false, left_out: 0 });
+    with alloc = alloc {
+        let mut held = Scratch::new();
+        if store.get(key, &mut held).map_err(|_| TreeError::Store { package })? {
+            let files = decode_tree(&held, alloc).ok_or(TreeError::Damaged { package, key })?;
+            if files.iter().all(|f| area.verify(FileRef { sha256: f.sha256, len: f.len }).is_some()) {
+                return Ok(TreeDone { key, files, ran: false, left_out: 0 });
+            }
         }
     }
     let (mut files, left_out) = match runner.run(&job, outputs, key, alloc) {

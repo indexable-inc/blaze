@@ -33,6 +33,9 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod common;
+
+use common::guard_bytes;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -50,7 +53,7 @@ use blaze_native::image::{Image, Region};
 use blaze_native::layout::{Layout, lay};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
 use blaze_native::resolve::{Input, InputKind, Origin, Wanted, plan};
-use blaze_own::{Alloc, FixedString, Vec, cap};
+use blaze_own::{Alloc, FixedString, cap};
 use core::fmt::{Display, Write as _};
 use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read, seal};
 
@@ -214,8 +217,8 @@ fn native<'a>(object: &'a [u8], file: &'a str, wanted: Wanted<'a>) -> Image<'a> 
 /// `program` exported for this Mac, written to `dir`, marked executable and run: its status.
 fn export_and_run(program: &RecordsProgramIn<'_>, dir: &Path) -> ExitStatus {
     let a = alloc();
-    let mut file = Vec::new_in(a);
-    export_records(program, Platform::MacosArm64, &mut file, a).unwrap_or_else(|e| panic!("export {}: {e}", program.name));
+    let mut file = guard_bytes(cap::Vec::new());
+    with alloc = a { export_records(program, Platform::MacosArm64, &mut file) }.unwrap_or_else(|e| panic!("export {}: {e}", program.name));
     let path = dir.join(program.name);
     std::fs::write(&path, &file[..]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();

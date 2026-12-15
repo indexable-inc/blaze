@@ -138,7 +138,9 @@ pub(crate) fn write_refused<'a>(
     for (call, r) in refused.0.iter() {
         let Some(module) = r.module else { continue };
         if let Some(scope) = done.get_mut(&module) {
-            scope.scope.errors.push(ScopeError::Refused { call: *call, name: r.name, why: r.why });
+            with alloc = scope.scope.1 {
+                scope.scope.0.errors.push(ScopeError::Refused { call: *call, name: r.name, why: r.why });
+            }
         }
     }
 }

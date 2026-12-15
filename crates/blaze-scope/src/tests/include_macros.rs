@@ -77,7 +77,7 @@ fn binds(names: &Names<'static>, krate: usize, name: &'static str) -> bool {
 
 /// Every scope error of crate `krate`, rendered.
 fn errors(names: &Names<'static>, krate: usize) -> Vec<std::string::String> {
-    names.krate(krate).done.values().flat_map(|done| done.scope.errors.iter().map(|e| format!("{e:?}"))).collect()
+    names.krate(krate).done.values().flat_map(|done| done.scope.0.errors.iter().map(|e| format!("{e:?}"))).collect()
 }
 
 /// The control: one `include!` of the `.rs.data` file from `src/lib.rs` binds `__m` (the

@@ -340,6 +340,7 @@ fn drawn(w: &World) -> std::string::String {
     let id = |k: ItemKey| u16::from_be_bytes([k.0.0[9], k.0.0[10]]);
     let mut out = std::string::String::new();
     for (&k, d) in w.decls.iter().filter(|(k, _)| k.0.0[0] == 1) {
+        let d = &d.0;
         let what = match (w.modules.get(&k), w.owner.get(&k)) {
             (Some(m), _) => format!("mod {} (parent {:?})", m.name.unwrap_or("crate"), m.parent.map(id)),
             (None, Some(&o)) => format!("call in {}", id(o)),

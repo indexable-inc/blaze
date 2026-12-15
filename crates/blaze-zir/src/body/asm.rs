@@ -745,7 +745,9 @@ impl Machine<'_, '_, '_, '_> {
                 let e = self.path_expr(p);
                 Some((AsmKind::Sym, self.put_expr(e, pr), None))
             }
-            _ => None,
+            (None, ..)
+            | (Some(AsmKind::In | AsmKind::Out | AsmKind::LateOut | AsmKind::InOut
+                | AsmKind::InLateOut | AsmKind::Const | AsmKind::Label | AsmKind::Sym), ..) => None,
         };
         match (shape, rule) {
             (Some((kind, expr, out_expr)), None) => {
@@ -802,10 +804,13 @@ impl Machine<'_, '_, '_, '_> {
         // hole the checker and the writeback skip (as `fmt.rs` does for `format_args!`).
         let mut kinds = LinearGuard::new(Vec::new(), move |v: Vec<TemplateKind>| with alloc = alloc { v.free() });
         for &(t, _) in templates.iter() {
-            let kind = match Expr::decode(self.out.buffers.0.exprs[t.0 as usize]) {
-                Ok(Expr::Lit(_)) => TemplateKind::Lit,
-                Ok(Expr::MacroCall { .. }) => TemplateKind::Macro,
-                _ => TemplateKind::Other,
+            let expr = Expr::decode(self.out.buffers.0.exprs[t.0 as usize]);
+            let kind = if let Ok(Expr::Lit(_)) = expr {
+                TemplateKind::Lit
+            } else if let Ok(Expr::MacroCall { .. }) = expr {
+                TemplateKind::Macro
+            } else {
+                TemplateKind::Other
             };
             kinds.push(kind);
             self.out.buffers.0.exprs[t.0 as usize] = Expr::Missing.encode();
@@ -908,9 +913,10 @@ impl Machine<'_, '_, '_, '_> {
                 if !clobbers.is_empty() && !explicit {
                     return Err(Refusal::Rule(AsmRule::ClassOutputWithClobberAbi, range));
                 }
-                let place = match (op.kind, op.out_expr) {
-                    (AsmKind::InOut | AsmKind::InLateOut, Some(out)) => out,
-                    _ => op.expr,
+                let place = match op.kind {
+                    AsmKind::InOut | AsmKind::InLateOut => op.out_expr.unwrap_or(op.expr),
+                    AsmKind::In | AsmKind::Out | AsmKind::LateOut | AsmKind::Const
+                    | AsmKind::Label | AsmKind::Sym => op.expr,
                 };
                 if !matches!(Expr::decode(self.out.buffers.0.exprs[place.0 as usize]), Ok(Expr::Underscore)) {
                     kept_outputs += 1;

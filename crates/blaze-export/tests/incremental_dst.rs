@@ -1,5 +1,8 @@
 //! Exercises cold slice emission and incremental patching against a two-file crash model.
 
+mod common;
+
+use common::guard_bytes;
 use core::fmt;
 use std::sync::Mutex;
 
@@ -134,7 +137,7 @@ struct Files {
 }
 
 fn encode_slots(slots: &SlotTable<'_>) -> Vec<u8> {
-    slots.encode(alloc()).unwrap().as_slice().to_vec()
+    guard_bytes(with alloc = alloc() { slots.encode().unwrap() }).as_slice().to_vec()
 }
 
 impl Files {

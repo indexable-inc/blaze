@@ -1058,7 +1058,7 @@ impl<'a> FileItemsView<'a> {
 
     /// Each entry with a flag set, in order, with its flags; nothing, without a row read, when
     /// the file sets none.
-    pub fn flagged(&self) -> impl Iterator<Item = (ItemIndex, ItemFlags)> + use<'a> {
+    pub fn flagged(&self) -> impl Iterator<Item = (ItemIndex, ItemFlags)> + 'a {
         let rows: &'a [ItemRow] = if self.flags.is_empty() { &[] } else { self.items };
         rows.iter().enumerate().filter(|(_, row)| !row.flags.is_empty()).map(|(at, row)| {
             (ItemIndex(u32::try_from(at).expect("a record's entries are counted in u32")), row.flags)
@@ -1086,7 +1086,7 @@ impl<'a> FileItemsView<'a> {
     }
 
     /// Every entry, in the file's order: an entry comes before the entries written inside it.
-    pub fn items(&self) -> impl ExactSizeIterator<Item = FileItem<'a>> + use<'a> {
+    pub fn items(&self) -> impl ExactSizeIterator<Item = FileItem<'a>> + 'a {
         let view = *self;
         (0..self.items.len()).map(move |at| view.entry(at))
     }
@@ -1101,14 +1101,14 @@ impl<'a> FileItemsView<'a> {
         ChildItems { view: *self, at, end }
     }
 
-    fn span(&self, span: AttrSpan) -> impl ExactSizeIterator<Item = Attr> + use<'a> {
+    fn span(&self, span: AttrSpan) -> impl ExactSizeIterator<Item = Attr> + 'a {
         let attrs: &'a [AttrRow] = self.attrs;
         attrs[span.to_usize()].iter().map(attr_of)
     }
 
     /// The attributes and doc comments of `item`, an entry of this file. Panics when its span
     /// is past this file's attributes, as it is for no entry of this view.
-    pub fn attrs(&self, item: &Item) -> impl ExactSizeIterator<Item = Attr> + use<'a> {
+    pub fn attrs(&self, item: &Item) -> impl ExactSizeIterator<Item = Attr> + 'a {
         self.span(item.attrs)
     }
 
@@ -1123,14 +1123,14 @@ impl<'a> FileItemsView<'a> {
     }
 
     /// The file's own inner attributes and doc comments (`#![..]`, `//!`).
-    pub fn file_attrs(&self) -> impl ExactSizeIterator<Item = Attr> + use<'a> {
+    pub fn file_attrs(&self) -> impl ExactSizeIterator<Item = Attr> + 'a {
         self.span(self.file_attrs)
     }
 
     /// Each `#[cfg(..)]` and `#[cfg_attr(..)]` of `item` (of the file itself, its `#![..]`, for
     /// `None`), in order: its kind and its own bytes as written, `#[` to `]`. What plan time
     /// reads a unit's `test` against (blaze-cli engine_plan_cfg.rs), with no text of the file.
-    pub fn cfgs(&self, item: Option<&Item>) -> impl Iterator<Item = (AttrKind, &'a str)> + use<'a> {
+    pub fn cfgs(&self, item: Option<&Item>) -> impl Iterator<Item = (AttrKind, &'a str)> + 'a {
         let span = item.map_or(self.file_attrs, |item| item.attrs);
         let names = self.names;
         let attrs: &'a [AttrRow] = self.attrs;
@@ -1150,7 +1150,7 @@ impl<'a> FileItemsView<'a> {
     }
 
     /// The syntax errors: the parser's, in the order it found them, then the lexer's.
-    pub fn errors(&self) -> impl ExactSizeIterator<Item = SyntaxError> + use<'a> {
+    pub fn errors(&self) -> impl ExactSizeIterator<Item = SyntaxError> + 'a {
         let errors: &'a [ErrorRow] = self.errors;
         errors.iter().map(error_of)
     }

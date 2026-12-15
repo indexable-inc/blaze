@@ -6,6 +6,9 @@
 //! -> `blaze_export::export_records_par(..., Platform::LinuxX86_64, ...)`
 //! -> `blaze_export::check::elf_x86_64` structural verification + determinism.
 
+mod common;
+
+use common::guard_bytes;
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_emit::opt::Optimizer;
 use blaze_export::{
@@ -18,7 +21,7 @@ use blaze_lir::func::{BlockKind, Conv, RefKind};
 use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
 use blaze_lir::verify::verify;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, RelocKind, declare, encoded, read, seal};
 use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces, Tier as TierTrait};
 
@@ -147,12 +150,12 @@ fn x86_64_lir_optimizer_to_elf64_export_end_to_end() {
         };
         let prog_rev = RecordsProgramIn { functions: &funcs_rev, ..prog };
 
-        let mut elf_a = Vec::new_in(alloc);
-        let mut elf_b = Vec::new_in(alloc);
-        let mut elf_c = Vec::new_in(alloc);
-        let (summary, _) = export_records_par(&prog, Platform::LinuxX86_64, &mut elf_a, alloc, &SequentialExportRunner).expect("export x86-64 ELF64");
-        export_records_par(&prog, Platform::LinuxX86_64, &mut elf_b, alloc, &SequentialExportRunner).expect("repeat export x86-64 ELF64");
-        export_records_par(&prog_rev, Platform::LinuxX86_64, &mut elf_c, alloc, &SequentialExportRunner).expect("reversed export x86-64 ELF64");
+        let mut elf_a = guard_bytes(Vec::new());
+        let mut elf_b = guard_bytes(Vec::new());
+        let mut elf_c = guard_bytes(Vec::new());
+        let (summary, _) = with alloc = alloc { export_records_par(&prog, Platform::LinuxX86_64, &mut elf_a, &SequentialExportRunner) }.expect("export x86-64 ELF64");
+        with alloc = alloc { export_records_par(&prog, Platform::LinuxX86_64, &mut elf_b, &SequentialExportRunner) }.expect("repeat export x86-64 ELF64");
+        with alloc = alloc { export_records_par(&prog_rev, Platform::LinuxX86_64, &mut elf_c, &SequentialExportRunner) }.expect("reversed export x86-64 ELF64");
 
         assert_eq!(elf_a.as_slice(), elf_b.as_slice(), "{mode}: x86-64 ELF64 export must be deterministic");
         assert_eq!(elf_a.as_slice(), elf_c.as_slice(), "{mode}: x86-64 ELF64 export must be order-independent");

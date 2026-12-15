@@ -21,16 +21,16 @@
 use std::format;
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use super::entry::input;
 use crate::graph::Sysroot;
 use crate::names::Written;
-use crate::resolve::{CrateInput, ExpandNote, Names, NamesNote, SourceTexts, resolve_crates};
+use crate::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
 use crate::task::Serial;
 
 const CORE: &str = "#![no_core]
@@ -128,14 +128,12 @@ impl SourceTexts<'static> for WorldSources {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
 fn errors(names: &Names<'static>, krate: usize) -> Vec<std::string::String> {
-    names.krate(krate).done.values().flat_map(|done| done.scope.errors.iter().map(|e| format!("{e:?}"))).collect()
+    names.krate(krate).done.values().flat_map(|done| done.scope.0.errors.iter().map(|e| format!("{e:?}"))).collect()
 }
 
 #[test]

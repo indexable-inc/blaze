@@ -12,11 +12,11 @@
 //! the answers, to [`EAGER_DEPTH`] deep.
 
 use blaze_expand::{
-    BuiltinDerive, BuiltinFn, Call, CallSite, DefAt, DefSite, Delim, Eager, ExpandCx, Expanded, Export, Hole, HoleOf, Inside, LitKind, LocalInner,
-    LexError, MacroDefinition, NestedCall, NestedKind, Place, PlaceOf, Prepared, ProcKind, Raw, ReadAnswer, ReadKind, Reads, Spacing, StreamError, TokenKind, TokenStream, call_key, expand, expand_prepared, lex, prepare,
+    BuiltinDerive, BuiltinFn, Call, CallSite, DefAt, DefSite, Delim, Eager, ExpandCx, Expanded, Export, GuardedVec, Hole, HoleOf, Inside, LitKind, LocalInner,
+    LexError, MacroDefinition, NestedCall, NestedKind, Place, PlaceOf, Prepared, ProcKind, Raw, ReadAnswer, ReadKind, Reads, Spacing, StreamError, TokenKind, TokenStream, call_key, expand, expand_prepared, lex,
 };
 use blaze_ids::ContentId;
-use blaze_own::{AString, Alloc, DropWith, FixedString, cap};
+use blaze_own::{Alloc, DropWith, FixedString, cap};
 use blaze_surface::Edition;
 
 use crate::body::expand::{BodyCall, BodyOut, CallInput, Expand, Expansion, InputMarks, LocalForm, LocalMacro, MacroLookupError};
@@ -131,7 +131,7 @@ impl core::fmt::Display for NoMacro<'_> {
 #[derive(Debug)]
 pub struct MacroFinding<'a> {
     pub at: blaze_surface::Range,
-    pub path: AString<'a>,
+    pub path: crate::Guarded<'a, cap::String>,
     pub why: NotExpanded<'a>,
 }
 
@@ -155,7 +155,7 @@ pub enum Failure<'a> {
     /// The expansion's first error ([`blaze_expand::Diagnostic::is_error`]), and the text that
     /// error names (its message, its expected token, its variable or path) from the
     /// expansion's notes.
-    Diagnostic { diagnostic: blaze_expand::Diagnostic, text: Guarded<'a, cap::String> },
+    Diagnostic { diagnostic: blaze_expand::Diagnostic, text: crate::Guarded<'a, cap::String> },
     /// The expander stopped ([`blaze_expand::ExpandError`]).
     Expand(blaze_expand::ExpandError),
     /// The call's input, or a `macro_rules!` of the body, does not lex.
@@ -224,7 +224,7 @@ fn diagnostic_name(d: &blaze_expand::Diagnostic) -> &'static str {
 }
 
 /// The text a diagnostic names, from its expansion's `notes`.
-fn diagnostic_text<'a>(d: &blaze_expand::Diagnostic, notes: &[u8]) -> Guarded<'a, cap::String> using alloc: Alloc<'a> {
+fn diagnostic_text<'a>(d: &blaze_expand::Diagnostic, notes: &[u8]) -> crate::Guarded<'a, cap::String> using alloc: Alloc<'a> {
     use blaze_expand::Diagnostic as D;
     let t = match *d {
         D::NoRuleMatched { expected, .. } => expected,
@@ -248,7 +248,7 @@ fn diagnostic_text<'a>(d: &blaze_expand::Diagnostic, notes: &[u8]) -> Guarded<'a
         Some(Ok(text)) => text,
         Some(Err(_)) | None => "(a range off the expansion's notes)",
     };
-    guard(cap::String::from_str(text), alloc)
+    crate::Guarded::from_str(text)
 }
 
 /// The bound a body's read list met.
@@ -511,7 +511,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         if after > before {
             with alloc = self.alloc {
                 self.buffers.call_reads.reserve(1);
-                let path = AString::from_str_in(path, self.alloc);
+                let path = crate::Guarded::from_str(path);
                 self.buffers.call_reads.push(crate::body::call_reads::CallReads { at, path, shape, reads: before..after });
             }
         }
@@ -520,7 +520,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     fn note_finding(&mut self, at: blaze_surface::Range, path: &str, why: NotExpanded<'a>) {
         with alloc = self.alloc {
             self.buffers.findings.reserve(1);
-            let path = AString::from_str_in(path, self.alloc);
+            let path = crate::Guarded::from_str(path);
             self.buffers.findings.push(MacroFinding { at, path, why });
         }
     }
@@ -683,7 +683,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             written_range: at.written,
             block: at.block,
             answers: vector(self.alloc),
-            pending: vector(self.alloc),
+            pending: with alloc = self.alloc { GuardedVec::empty() },
         })
     }
 
@@ -707,7 +707,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         let mut parents = vector::<CallFrame<'d, 'a>>(alloc);
         let mut current = self.call_frame(path, at, input, site, edition, inside, depth, locals, written)?;
         loop {
-            if let Some(n) = current.pending.pop() {
+            // Each completed child contributes one answer in the expander's order.
+            if let Some(&n) = current.pending.get(current.answers.len()) {
                 if n.kind != NestedKind::FnLike {
                     return Err(Refused::Failed(Failure::EagerNotFnLike { kind: n.kind }));
                 }
@@ -843,9 +844,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     }
                 }
                 Ok(Expanded::NeedsExpanded(nested)) if current.answers.is_empty() && current.depth < EAGER_DEPTH => {
-                    with alloc = alloc {
-                        current.pending.extend_from_iter(nested.iter().rev().copied());
-                    }
+                    current.pending = nested;
                 }
                 Ok(Expanded::NeedsExpanded(_)) => return Err(Refused::Failed(Failure::EagerAgain { depth: current.depth })),
                 Err(e) => return Err(Refused::Failed(Failure::Expand(e))),
@@ -941,7 +940,7 @@ struct CallFrame<'d, 'a> {
     written_range: Option<blaze_surface::Range>,
     block: Option<blaze_surface::ItemKey>,
     answers: Guarded<'a, cap::Vec<TokenStream<'a>>>,
-    pending: Guarded<'a, cap::Vec<NestedCall>>,
+    pending: GuardedVec<'a, NestedCall>,
 }
 
 /// The body's `macro` whose trees after its name are `stream`, defined `at`: `(params) { body }`
@@ -1168,7 +1167,9 @@ fn last_name(path: &str) -> Option<&str> {
 
 impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
 
-    fn expand_body(&mut self, call: BodyCall<'_>, cfg: &mut dyn crate::body::Cfg, out: &mut BodyOut<'_>) -> Expansion {
+    fn expand_body<'out>(
+        &mut self, call: BodyCall<'_>, cfg: &mut dyn crate::body::Cfg, out: &mut BodyOut<'out>,
+    ) -> Expansion using alloc: Alloc<'out> {
         let mut at = self.path_at(&call);
         // A call an expansion wrote, with a path read at the call site: read in the innermost
         // block around it, which may be a block that expansion wrote (`PathAt::block`).
@@ -1199,7 +1200,7 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         match result {
             Ok((key, tokens, non_local)) => {
                 out.key = key;
-                out.words = blaze_expand::body_words(&tokens, key, *out.words.words.allocator());
+                out.words = blaze_expand::body_words(&tokens, key, alloc);
                 out.non_local = non_local;
                 with alloc = self.alloc {
                     self.buffers.expansions.reserve(1);

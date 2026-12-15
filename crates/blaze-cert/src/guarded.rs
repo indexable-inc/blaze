@@ -13,6 +13,13 @@ pub struct Guarded<'a, T> {
 /// External callers can inspect the buffer but cannot separate it from its allocator.
 pub struct Buffer<'a, T>(pub(crate) T, pub(crate) Alloc<'a>);
 
+impl<'a> Guarded<'a, String> {
+    /// Copy text into a certificate field and release it with the same allocator.
+    pub fn from_str(text: &str) -> Self using alloc: Alloc<'a> {
+        guard(String::from_str(text), alloc)
+    }
+}
+
 impl<T> Deref for Buffer<'_, T> {
     type Target = T;
 

@@ -31,8 +31,15 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+/// Release temporary columns on every exit, including a suspended scan or solve.
+fn guard<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T)> {
+    LinearGuard::new(value, move |value| value.drop_with(alloc))
+}
 
 pub mod check;
 pub mod facts;

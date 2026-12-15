@@ -26,7 +26,7 @@ use core::fmt;
 
 use blaze_int::idx;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::Alloc;
 
 use crate::cic_ir::{
     CicBinOp, CicExpr, CicFn, Counterexample, bool_expr_to_prop, check_vacuity,
@@ -81,9 +81,9 @@ impl Default for ProveOpts {
 /// Kernel-verified proof certificate backed by a checked CIC theorem and portable `.export` text.
 #[derive(Debug)]
 pub struct ProofCertificate<'a> {
-    pub theorem_name: AString<'a>,
-    pub export_text: AString<'a>,
-    pub axioms: AVec<'a, AString<'a>>,
+    pub theorem_name: Guarded<'a, String>,
+    pub export_text: Guarded<'a, String>,
+    pub axioms: Guarded<'a, Vec<Guarded<'a, String>>>,
     pub proof_steps: u32,
     pub fuel_used: u32,
     pub round_trip_verified: bool,
@@ -95,9 +95,9 @@ pub struct ProofCertificate<'a> {
 pub enum ProveVerdict<'a> {
     Proved(ProofCertificate<'a>),
     Refuted(Counterexample<'a>),
-    Vacuous { reason: AString<'a> },
-    Open { remaining_goals: AString<'a>, fuel_used: u32 },
-    Refused { reason: AString<'a> },
+    Vacuous { reason: Guarded<'a, String> },
+    Open { remaining_goals: Guarded<'a, String>, fuel_used: u32 },
+    Refused { reason: Guarded<'a, String> },
 }
 
 /// Refinement fact kind certified for optimizer consumption (e.g. `semproof`).
@@ -116,11 +116,13 @@ pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> Prov
     // 1. Vacuity control (before spending proof fuel).
     if opts.check_vacuity && !(with alloc = alloc { check_vacuity(func, opts.falsify_samples, opts.seed) }) {
         return ProveVerdict::Vacuous {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "preconditions of `{}` appear unsatisfiable across {} samples",
-                func.name.as_str(),
-                opts.falsify_samples.max(256)
+                format_args!(
+                    "preconditions of `{}` appear unsatisfiable across {} samples",
+                    func.name.as_str(),
+                    opts.falsify_samples.max(256)
+                ),
             ),
         };
     }
@@ -137,7 +139,7 @@ pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> Prov
         Ok(p) => p,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to install CIC prelude: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to install CIC prelude: {e}")),
             };
         }
     };
@@ -146,7 +148,7 @@ pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> Prov
         Ok(g) => g,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to lower `{}` to CIC: {e}", func.name.as_str()),
+                reason: format_scratch(alloc, format_args!("failed to lower `{}` to CIC: {e}", func.name.as_str())),
             };
         }
     };
@@ -162,7 +164,7 @@ pub fn prove_fn<'a>(func: &CicFn<'a>, opts: ProveOpts, alloc: Alloc<'a>) -> Prov
             finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
         InternalProve::Open(remaining) => ProveVerdict::Open {
-            remaining_goals: format_in!(alloc, "{remaining}"),
+            remaining_goals: format_scratch(alloc, format_args!("{remaining}")),
             fuel_used: remaining.fuel_used,
         },
     }
@@ -179,12 +181,14 @@ pub fn prove_refinement<'a>(
 ) -> ProveVerdict<'a> {
     if before.params.len() != after.params.len() {
         return ProveVerdict::Refused {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "refinement `{}` arity mismatch: before has {}, after has {}",
-                name,
-                before.params.len(),
-                after.params.len()
+                format_args!(
+                    "refinement `{}` arity mismatch: before has {}, after has {}",
+                    name,
+                    before.params.len(),
+                    after.params.len()
+                ),
             ),
         };
     }
@@ -195,10 +199,12 @@ pub fn prove_refinement<'a>(
         && !(with alloc = alloc { check_vacuity(before, opts.falsify_samples, opts.seed) })
     {
         return ProveVerdict::Vacuous {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "preconditions of refinement `{}` appear unsatisfiable",
-                name
+                format_args!(
+                    "preconditions of refinement `{}` appear unsatisfiable",
+                    name
+                ),
             ),
         };
     }
@@ -215,7 +221,7 @@ pub fn prove_refinement<'a>(
         Ok(p) => p,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to install CIC prelude: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to install CIC prelude: {e}")),
             };
         }
     };
@@ -230,7 +236,7 @@ pub fn prove_refinement<'a>(
         Ok(o) => o,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to lower `before` outcome: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to lower `before` outcome: {e}")),
             };
         }
     };
@@ -238,7 +244,7 @@ pub fn prove_refinement<'a>(
         Ok(o) => o,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to lower `after` outcome: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to lower `after` outcome: {e}")),
             };
         }
     };
@@ -247,7 +253,7 @@ pub fn prove_refinement<'a>(
             Ok(r) => r,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to construct Outcome.Refines: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to construct Outcome.Refines: {e}")),
                 };
             }
         };
@@ -264,7 +270,7 @@ pub fn prove_refinement<'a>(
             Ok(b) => b,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to lower refinement precondition: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to lower refinement precondition: {e}")),
                 };
             }
         };
@@ -272,7 +278,7 @@ pub fn prove_refinement<'a>(
             Ok(p) => p,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to construct precondition Prop: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to construct precondition Prop: {e}")),
                 };
             }
         };
@@ -285,7 +291,7 @@ pub fn prove_refinement<'a>(
             Ok(a) => a,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to wrap refinement precondition: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to wrap refinement precondition: {e}")),
                 };
             }
         };
@@ -298,7 +304,7 @@ pub fn prove_refinement<'a>(
             Ok(a) => a,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to abstract parameter: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to abstract parameter: {e}")),
                 };
             }
         };
@@ -338,7 +344,7 @@ pub fn prove_refinement<'a>(
             finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
         InternalProve::Open(remaining) => ProveVerdict::Open {
-            remaining_goals: format_in!(alloc, "{remaining}"),
+            remaining_goals: format_scratch(alloc, format_args!("{remaining}")),
             fuel_used: remaining.fuel_used,
         },
     }
@@ -355,12 +361,14 @@ pub fn prove_param_refinement<'a>(
 ) -> ProveVerdict<'a> {
     if idx(param_idx) >= func.params.len() {
         return ProveVerdict::Refused {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "param_idx {} out of range for `{}` (arity {})",
-                param_idx,
-                func.name.as_str(),
-                func.params.len()
+                format_args!(
+                    "param_idx {} out of range for `{}` (arity {})",
+                    param_idx,
+                    func.name.as_str(),
+                    func.params.len()
+                ),
             ),
         };
     }
@@ -368,10 +376,12 @@ pub fn prove_param_refinement<'a>(
     // 1. Vacuity check.
     if opts.check_vacuity && !(with alloc = alloc { check_vacuity(func, opts.falsify_samples, opts.seed) }) {
         return ProveVerdict::Vacuous {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "preconditions of `{}` appear unsatisfiable",
-                func.name.as_str()
+                format_args!(
+                    "preconditions of `{}` appear unsatisfiable",
+                    func.name.as_str()
+                ),
             ),
         };
     }
@@ -391,7 +401,7 @@ pub fn prove_param_refinement<'a>(
         Ok(p) => p,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to install CIC prelude: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to install CIC prelude: {e}")),
             };
         }
     };
@@ -403,7 +413,7 @@ pub fn prove_param_refinement<'a>(
         Ok(c) => c,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to build parameter predicate: {e}"),
+                reason: format_scratch(alloc, format_args!("failed to build parameter predicate: {e}")),
             };
         }
     };
@@ -415,7 +425,7 @@ pub fn prove_param_refinement<'a>(
             Ok(b) => b,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to lower precondition: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to lower precondition: {e}")),
                 };
             }
         };
@@ -423,7 +433,7 @@ pub fn prove_param_refinement<'a>(
             Ok(p) => p,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to build precondition Prop: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to build precondition Prop: {e}")),
                 };
             }
         };
@@ -431,7 +441,7 @@ pub fn prove_param_refinement<'a>(
             Ok(a) => a,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to build arrow: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to build arrow: {e}")),
                 };
             }
         };
@@ -442,7 +452,7 @@ pub fn prove_param_refinement<'a>(
             Ok(a) => a,
             Err(e) => {
                 return ProveVerdict::Refused {
-                    reason: format_in!(alloc, "failed to abstract parameter: {e}"),
+                    reason: format_scratch(alloc, format_args!("failed to abstract parameter: {e}")),
                 };
             }
         };
@@ -469,7 +479,7 @@ pub fn prove_param_refinement<'a>(
             finalize_verified_theorem(&mut env, thm_name, goal_ty, proof, steps, fuel_used, opts)
         }
         InternalProve::Open(remaining) => ProveVerdict::Open {
-            remaining_goals: format_in!(alloc, "{remaining}"),
+            remaining_goals: format_scratch(alloc, format_args!("{remaining}")),
             fuel_used: remaining.fuel_used,
         },
     }
@@ -589,7 +599,7 @@ pub(crate) fn finalize_verified_theorem<'a>(
         is_theorem: true,
     }) {
         return ProveVerdict::Refused {
-            reason: format_in!(alloc, "kernel rejected proof term for `{}`: {e}", env.name_str(thm_name)),
+            reason: format_scratch(alloc, format_args!("kernel rejected proof term for `{}`: {e}", env.name_str(thm_name))),
         };
     }
 
@@ -597,10 +607,12 @@ pub(crate) fn finalize_verified_theorem<'a>(
         Ok(v) => v,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "kernel theorem/axiom audit failed for `{}`: {e}",
-                    env.name_str(thm_name)
+                    format_args!(
+                        "kernel theorem/axiom audit failed for `{}`: {e}",
+                        env.name_str(thm_name)
+                    ),
                 ),
             };
         }
@@ -610,7 +622,7 @@ pub(crate) fn finalize_verified_theorem<'a>(
         Ok(txt) => txt,
         Err(e) => {
             return ProveVerdict::Refused {
-                reason: format_in!(alloc, "failed to export certificate for `{}`: {e}", env.name_str(thm_name)),
+                reason: format_scratch(alloc, format_args!("failed to export certificate for `{}`: {e}", env.name_str(thm_name))),
             };
         }
     };
@@ -621,28 +633,34 @@ pub(crate) fn finalize_verified_theorem<'a>(
         let mut fresh = KernelEnv::new_in(alloc);
         if let Err(e) = fresh.load_export(export_text.as_str()) {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "fresh-kernel .export load failed for `{}`: {e}",
-                    thm_str
+                    format_args!(
+                        "fresh-kernel .export load failed for `{}`: {e}",
+                        thm_str
+                    ),
                 ),
             };
         }
         let Some(fresh_name) = fresh.lookup_name(thm_str) else {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "fresh-kernel .export did not define theorem `{}`",
-                    thm_str
+                    format_args!(
+                        "fresh-kernel .export did not define theorem `{}`",
+                        thm_str
+                    ),
                 ),
             };
         };
         if let Err(e) = fresh.verify_theorem(fresh_name, &DEFAULT_ALLOWED_AXIOMS) {
             return ProveVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "fresh-kernel .export verification failed for `{}`: {e}",
-                    thm_str
+                    format_args!(
+                        "fresh-kernel .export verification failed for `{}`: {e}",
+                        thm_str
+                    ),
                 ),
             };
         }
@@ -650,13 +668,16 @@ pub(crate) fn finalize_verified_theorem<'a>(
     }
 
     let fingerprint = compute_cert_fingerprint(thm_str, export_text.as_str());
-    let mut axioms = AVec::with_capacity_in(vt.used_axioms.0.len(), alloc);
-    for &ax in vt.used_axioms.0.as_slice() {
-        axioms.push(AString::from_str_in(env.name_str(ax), alloc));
-    }
+    let (theorem_name, axioms) = with alloc = alloc {
+        let mut axioms = guard(Vec::with_capacity(vt.used_axioms.0.len()), alloc);
+        for &ax in vt.used_axioms.0.as_slice() {
+            axioms.0.push(Guarded::from_str(env.name_str(ax)));
+        }
+        (Guarded::from_str(thm_str), axioms)
+    };
 
     ProveVerdict::Proved(ProofCertificate {
-        theorem_name: AString::from_str_in(thm_str, alloc),
+        theorem_name,
         export_text,
         axioms,
         proof_steps,
@@ -743,7 +764,9 @@ fn cmp_expr(env: &KernelEnv<'_>, a: ExprId, b: ExprId, depth: u32) -> Ordering {
         (Expr::Lit(l1), Expr::Lit(l2)) => l1.cmp(&l2),
         (Expr::App(f1, a1), Expr::App(f2, a2)) => cmp_expr(env, f1, f2, depth + 1)
             .then_with(|| cmp_expr(env, a1, a2, depth + 1)),
-        _ => a.0.cmp(&b.0),
+        (Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::App(..)
+        | Expr::Lam { .. } | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Lit(_)
+        | Expr::Proj { .. }, _) => a.0.cmp(&b.0),
     }
 }
 
@@ -812,13 +835,12 @@ fn normalize_with_proof<'a>(
 
     // 1. Constant folding for closed subexpressions (definitional via `Eq.refl`).
     if !env.contains_fvar(expr, None, 0) {
-        if let Ok(w) = env.whnf(expr)
-            && w != expr
-            && env.is_def_eq(expr, w).unwrap_or(false)
-        {
-            let rfl = cic_eq_refl(env, prelude, orig_ty, expr).ok()?;
-            budget.steps = budget.steps.saturating_add(1);
-            return Some((w, rfl));
+        if let Ok(w) = env.whnf(expr) {
+            if w != expr && env.is_def_eq(expr, w).unwrap_or(false) {
+                let rfl = cic_eq_refl(env, prelude, orig_ty, expr).ok()?;
+                budget.steps = budget.steps.saturating_add(1);
+                return Some((w, rfl));
+            }
         }
     }
 
@@ -872,14 +894,14 @@ fn normalize_with_proof<'a>(
             break;
         }
         // Closed constant folding after subterms normalized.
-        if !env.contains_fvar(cur, None, 0)
-            && let Ok(w) = env.whnf(cur)
-            && w != cur
-            && env.is_def_eq(cur, w).unwrap_or(false)
-        {
-            cur = w;
-            budget.steps = budget.steps.saturating_add(1);
-            continue;
+        if !env.contains_fvar(cur, None, 0) {
+            if let Ok(w) = env.whnf(cur) {
+                if w != cur && env.is_def_eq(cur, w).unwrap_or(false) {
+                    cur = w;
+                    budget.steps = budget.steps.saturating_add(1);
+                    continue;
+                }
+            }
         }
 
         let Some((next, step_pf)) = try_single_root_rewrite(env, prelude, cur) else {
@@ -1164,7 +1186,9 @@ fn try_prove_refinement_direct<'a>(
             budget.steps = 1;
             cic_refines_refl(env, prelude, val_ty, before_out).ok()?
         }
-        _ => {
+        (Some(CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
+            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::IntLit(_) | CicExpr::UintLit(_)
+            | CicExpr::Trap) | None, _) => {
             if env.is_def_eq(after_out, before_out).unwrap_or(false) {
                 budget.steps = 1;
                 cic_refines_refl(env, prelude, val_ty, after_out).ok()?
@@ -1401,13 +1425,11 @@ fn prove_open_goal<'a>(
     }
 
     // 6. Finite `Bool.rec` case-splitting on `Bool`-typed local variables.
-    if bool_splits < MAX_BOOL_SPLIT_DEPTH
-        && let Some(pf) = try_bool_case_split(env, prelude, hyps, goal, budget, depth, bool_splits)
-    {
-        return Some(pf);
+    if bool_splits < MAX_BOOL_SPLIT_DEPTH {
+        try_bool_case_split(env, prelude, hyps, goal, budget, depth, bool_splits)
+    } else {
+        None
     }
-
-    None
 }
 
 fn try_close_directly<'a>(
@@ -1478,8 +1500,10 @@ fn try_close_directly<'a>(
         if let (Some((nl, pf_l)), Some((nr, pf_r))) = (
             normalize_with_proof(env, prelude, lhs, budget, 0),
             normalize_with_proof(env, prelude, rhs, budget, 0),
-        ) && env.is_def_eq(nl, nr).unwrap_or(false)
-        {
+        ) {
+            if !env.is_def_eq(nl, nr).unwrap_or(false) {
+                return None;
+            }
             let pf_r_sym = cic_eq_symm(env, prelude, eq_ty, rhs, nr, pf_r).ok()?;
             if let Ok(full) = cic_eq_trans(env, prelude, eq_ty, lhs, nl, rhs, pf_l, pf_r_sym) {
                 budget.steps = budget.steps.saturating_add(2);
@@ -1629,9 +1653,8 @@ fn try_bool_case_split<'a>(
     // Find a `Bool`-typed local FVar occurring in `goal` or a hypothesis.
     let mut candidate: Option<(usize, u32, ExprId)> = None;
     for (i, h) in hyps.as_slice().iter().enumerate() {
-        if let Some(fv_id) = h.fvar_id
-            && env.is_def_eq(h.ty, bool_ty).unwrap_or(false)
-        {
+        let Some(fv_id) = h.fvar_id else { continue };
+        if env.is_def_eq(h.ty, bool_ty).unwrap_or(false) {
             candidate = Some((i, fv_id, h.expr));
             break;
         }
@@ -1680,9 +1703,7 @@ fn try_bool_case_split<'a>(
 
 fn find_recursor_for(env: &KernelEnv<'_>, ind_target: NameId) -> Option<NameId> {
     for n in env.decl_names() {
-        if let Some(DeclKind::Recursor { ind_name, .. }) = env.decl_kind(n)
-            && ind_name == ind_target
-        {
+        if matches!(env.decl_kind(n), Some(DeclKind::Recursor { ind_name, .. }) if ind_name == ind_target) {
             return Some(n);
         }
     }
@@ -1710,9 +1731,8 @@ fn try_unpack_word_var<'a>(
 
     let mut candidate: Option<(usize, u32, ExprId)> = None;
     for (i, h) in hyps.as_slice().iter().enumerate() {
-        if let Some(fv_id) = h.fvar_id
-            && env.is_def_eq(h.ty, word_ty).unwrap_or(false)
-        {
+        let Some(fv_id) = h.fvar_id else { continue };
+        if env.is_def_eq(h.ty, word_ty).unwrap_or(false) {
             candidate = Some((i, fv_id, h.expr));
             break;
         }
@@ -1767,9 +1787,8 @@ fn try_nat_peel_or_induction<'a>(
     // Find a `Nat`-typed local FVar.
     let mut candidate: Option<(usize, u32, ExprId)> = None;
     for (i, h) in hyps.as_slice().iter().enumerate() {
-        if let Some(fv_id) = h.fvar_id
-            && env.is_def_eq(h.ty, nat_ty).unwrap_or(false)
-        {
+        let Some(fv_id) = h.fvar_id else { continue };
+        if env.is_def_eq(h.ty, nat_ty).unwrap_or(false) {
             candidate = Some((i, fv_id, h.expr));
             break;
         }
@@ -1791,9 +1810,7 @@ fn try_nat_peel_or_induction<'a>(
         bound = detect_nat_peel_bound_in_expr(env, prelude, goal, fv_id);
     }
 
-    if let Some(peel_k) = bound
-        && peel_k <= MAX_PEEL_BOUND
-    {
+    if let Some(peel_k) = bound.filter(|&k| k <= MAX_PEEL_BOUND) {
         if let Some(peel_fn_pf) =
             peel_nat_proof(env, prelude, &mut base_hyps.0, abs_goal, peel_k, budget, depth + 1, bool_splits)
         {
@@ -1995,9 +2012,13 @@ fn extract_concrete_nat(env: &KernelEnv<'_>, mut e: ExprId, prelude: &Prelude) -
                 Expr::Const { name, .. } if name == prelude.word_mk => {
                     e = a;
                 }
-                _ => return None,
+                Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. } | Expr::App(..)
+                | Expr::Lam { .. } | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Lit(_)
+                | Expr::Proj { .. } => return None,
             },
-            _ => return None,
+            Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. } | Expr::Lam { .. }
+            | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Lit(Literal::Str(_))
+            | Expr::Proj { .. } => return None,
         }
     }
 }
@@ -2009,7 +2030,8 @@ fn is_var_or_word_of(env: &KernelEnv<'_>, e: ExprId, fv_id: u32, prelude: &Prelu
             matches!(env.expr(f), Expr::Const { name, .. } if name == prelude.word_mk || name == prelude.word_val)
                 && is_var_or_word_of(env, a, fv_id, prelude)
         }
-        _ => false,
+        Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lam { .. } | Expr::ForallE { .. }
+        | Expr::LetE { .. } | Expr::Lit(_) | Expr::Proj { .. } => false,
     }
 }
 
@@ -2026,81 +2048,30 @@ fn scan_bound_expr<'a>(
     }
     let (head, args) = env.unpack_app_spine(e);
     let args = args.0.as_slice();
-    if args.len() == 2
-        && let Expr::Const { name, .. } = env.expr(head)
-    {
-        let a = args[0];
-        let b = args[1];
-        let mut record = |k: u32| {
+    if let ([a, b], Expr::Const { name, .. }) = (args, env.expr(head)) {
+        let mut record = |variable, constant, increment| {
+            if !is_var_or_word_of(env, variable, fv_id, prelude) {
+                return;
+            }
+            let Some(value) = extract_concrete_nat(env, constant, prelude) else { return };
+            let k = value.saturating_add(increment);
             if k <= MAX_PEEL_BOUND {
                 *best = Some(best.map_or(k, |prev| prev.max(k)));
             }
         };
 
-        // `x < K` or `K > x` -> peel `K`
-        if name == prelude.nat_blt || name == prelude.word_lt {
-            if is_var_or_word_of(env, a, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, b, prelude)
-            {
-                record(k);
-            }
-            if is_var_or_word_of(env, b, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, a, prelude)
-            {
-                record(k.saturating_add(1));
-            }
+        // Normalize opposite comparisons so each orientation has one peel bound.
+        if name == prelude.nat_blt || name == prelude.word_lt || name == prelude.word_ge {
+            record(*a, *b, 0);
+            record(*b, *a, 1);
         }
-        // `x <= K` or `K >= x` -> peel `K + 1`; `L <= x` -> peel `L`
-        if name == prelude.nat_ble || name == prelude.word_le {
-            if is_var_or_word_of(env, a, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, b, prelude)
-            {
-                record(k.saturating_add(1));
-            }
-            if is_var_or_word_of(env, b, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, a, prelude)
-            {
-                record(k);
-            }
+        if name == prelude.nat_ble || name == prelude.word_le || name == prelude.word_gt {
+            record(*a, *b, 1);
+            record(*b, *a, 0);
         }
-        // `x > L` -> peel `L + 1`; `K > x` -> peel `K`
-        if name == prelude.word_gt {
-            if is_var_or_word_of(env, a, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, b, prelude)
-            {
-                record(k.saturating_add(1));
-            }
-            if is_var_or_word_of(env, b, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, a, prelude)
-            {
-                record(k);
-            }
-        }
-        // `x >= L` -> peel `L`; `K >= x` -> peel `K + 1`
-        if name == prelude.word_ge {
-            if is_var_or_word_of(env, a, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, b, prelude)
-            {
-                record(k);
-            }
-            if is_var_or_word_of(env, b, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, a, prelude)
-            {
-                record(k.saturating_add(1));
-            }
-        }
-        // `x == K` / `x != K` -> peel `K + 1`
         if name == prelude.nat_beq || name == prelude.word_eq || name == prelude.word_ne {
-            if is_var_or_word_of(env, a, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, b, prelude)
-            {
-                record(k.saturating_add(1));
-            }
-            if is_var_or_word_of(env, b, fv_id, prelude)
-                && let Some(k) = extract_concrete_nat(env, a, prelude)
-            {
-                record(k.saturating_add(1));
-            }
+            record(*a, *b, 1);
+            record(*b, *a, 1);
         }
     }
 
@@ -2113,7 +2084,8 @@ fn scan_bound_expr<'a>(
             scan_bound_expr(env, prelude, binder_ty, fv_id, best, depth + 1);
             scan_bound_expr(env, prelude, body, fv_id, best, depth + 1);
         }
-        _ => {}
+        Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. } | Expr::LetE { .. }
+        | Expr::Lit(_) | Expr::Proj { .. } => {}
     }
 }
 

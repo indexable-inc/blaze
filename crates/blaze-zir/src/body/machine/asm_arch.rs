@@ -25,7 +25,7 @@ impl Machine<'_, '_, '_, '_> {
             let answer = cfg.atom("target_arch", Some(value));
             match answer {
                 CfgAnswer::Need => {
-                    self.needs.atoms.push(r);
+                    with alloc = self.alloc { self.needs.atoms.value_mut().push(r) };
                     return None;
                 }
                 CfgAnswer::Yes | CfgAnswer::No => {

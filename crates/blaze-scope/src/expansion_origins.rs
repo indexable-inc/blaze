@@ -19,8 +19,9 @@
 
 use blaze_expand::origin_column::{ColumnError, InputShape, OriginColumn, OriginsRef, TextMark, input_places};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc, Bump};
-use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, Bump};
+use blaze_own::cap::Vec;
+use crate::guarded::{GuardedVec, guard};
 use blaze_surface::{Edition, ItemIndex};
 
 use crate::resolve::At;
@@ -113,7 +114,7 @@ pub fn write_bytes<'a>(
     implicit: bool,
     column: &OriginColumn<'_>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, OriginsError> {
+) -> Result<GuardedVec<'a, u8>, OriginsError> {
     // `None`: a check call (never expanded) or an input that is no slice of its text.
     let place = place.ok_or(OriginsError::InputNotInText { call })?;
     let text = place.text.ok_or(OriginsError::Unplaced { call })?;
@@ -122,18 +123,20 @@ pub fn write_bytes<'a>(
         At::Expansion(parent) => (1, 0, parent.0.0),
     };
     let name_len = u32::try_from(macro_name.len()).map_err(|_| OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: macro_name.len() } })?;
-    let mut out: AVec<'a, u8> = AVec::new_in(alloc);
-    out.reserve(FIXED + pad4(macro_name.len()) + 4 + column.rows().len() * blaze_expand::origin_column::ROW);
-    out.extend_from_slice(&tag.to_le_bytes());
-    out.extend_from_slice(&file.to_le_bytes());
-    out.extend_from_slice(&parent);
-    for word in [place.item.0, place.input_start, place.input_len, shape.word(), u32::from(implicit), name_len] {
-        out.extend_from_slice(&word.to_le_bytes());
+    with alloc = alloc {
+        let capacity = FIXED + pad4(macro_name.len()) + 4 + column.rows().len() * blaze_expand::origin_column::ROW;
+        let mut out = guard(Vec::with_capacity(capacity), alloc);
+        out.0.extend_from_slice(&tag.to_le_bytes());
+        out.0.extend_from_slice(&file.to_le_bytes());
+        out.0.extend_from_slice(&parent);
+        for word in [place.item.0, place.input_start, place.input_len, shape.word(), u32::from(implicit), name_len] {
+            out.0.extend_from_slice(&word.to_le_bytes());
+        }
+        out.0.extend_from_slice(macro_name.as_bytes());
+        out.0.resize(FIXED + pad4(macro_name.len()), 0);
+        column.write(&mut out.0).map_err(|error| OriginsError::Column { call: Some(call), error })?;
+        Ok(GuardedVec::from_guard(out))
     }
-    out.extend_from_slice(macro_name.as_bytes());
-    out.resize(FIXED + pad4(macro_name.len()), 0);
-    column.write(&mut out).map_err(|error| OriginsError::Column { call: Some(call), error })?;
-    Ok(out)
 }
 
 /// The origins' bytes for `call`'s expansion, in `alloc`, frozen into the bump arena as the text beside them is.

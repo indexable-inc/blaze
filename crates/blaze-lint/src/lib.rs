@@ -327,7 +327,7 @@ pub enum Rule {
     /// `blaze_own::ArenaBase`/`Ref32` or `const`.
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
-    /// Three or more adjacent `Vec`/`AVec`/`StdVec` local declarations or struct fields where a
+    /// Three or more adjacent `Vec`/`StdVec` local declarations or struct fields where a
     /// single-allocation `blaze_own::cap::Soa<Cols>`
     /// shares one length, capacity, and backing block. The lint `blaze::parallel_vecs`.
     ParallelVecs = 46,
@@ -410,8 +410,8 @@ pub enum Rule {
     /// `FrameSet`) sharing the exact same normalized key type: `blaze::parallel_same_key_maps`,
     /// rules/parallel_maps.rs.
     ParallelSameKeyMaps = 65,
-    /// Non-test struct holding `>= 3` vector fields (`Vec`, `AVec`, `UnmanagedVec`, `FrameVec`,
-    /// `SVec`) with the exact same normalized element type: `blaze::parallel_buckets`,
+    /// Non-test struct holding `>= 3` vector fields (`Vec`, `SVec`) with the exact same
+    /// normalized element type: `blaze::parallel_buckets`,
     /// rules/parallel_buckets.rs.
     ParallelBuckets = 66,
     /// `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` /
@@ -518,7 +518,7 @@ pub enum Rule {
     /// or `let mut res = None; ...`) where `.iter().any(...)` / `.all(...)` / `.find(...)` belongs:
     /// `blaze::manual_any_all_find`, rules/manual_any_all_find.rs.
     ManualAnyAllFind = 92,
-    /// Imperative map/filter-push loops (`let mut out = Vec/AVec/FrameVec::new...; for x in xs { ... out.push(...); }`)
+    /// Imperative map/filter-push loops (`let mut out = Vec::new(); for x in xs { ... out.push(...); }`)
     /// where `.iter().filter(...).map(...).collect_in(...)` belongs:
     /// `blaze::manual_map_filter_push`, rules/manual_map_filter_push.rs.
     ManualMapFilterPush = 93,
@@ -526,7 +526,7 @@ pub enum Rule {
     /// where `.iter().fold(...)` / `.sum()` / associative `reduce` belongs:
     /// `blaze::manual_fold_reduce`, rules/manual_fold_reduce.rs.
     ManualFoldReduce = 94,
-    /// Temporary `Vec`/`AVec`/`FrameVec` populated in one `for` loop and immediately consumed linearly
+    /// Temporary `Vec` populated in one `for` loop and immediately consumed linearly
     /// in the next `for` loop without later use, where fusing into a lazy iterator pipeline avoids
     /// intermediate allocation: `blaze::temp_vec_between_loops`, rules/temp_vec_between_loops.rs.
     TempVecBetweenLoops = 95,
@@ -900,9 +900,10 @@ impl Rule {
         }
         match self {
             Rule::AmbientHeap | Rule::AmbientHasher | Rule::UnusedMut | Rule::UnusedImport | Rule::HeapLeak => 2,
-            // Repeat-array bounds affect every consumer of the complexity loop frames.
-            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 2,
-            Rule::MaxComplexityAttr => 3,
+            Rule::Allocs | Rule::Renamed | Rule::ParallelVecs => 2,
+            // Collection classification affects every consumer of the complexity loop frames.
+            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 3,
+            Rule::MaxComplexityAttr => 4,
             _ => 1,
         }
     }
@@ -1135,7 +1136,7 @@ pub enum Template {
     UnusedMut = 400,
     /// `.leak()` / `Box::leak` / `Vec::leak` call outside `Root::leak` and tests.
     HeapLeak = 410,
-    /// 3+ adjacent `Vec`/`AVec`/`StdVec` local bindings or struct fields; argument: count.
+    /// 3+ adjacent `Vec`/`StdVec` local bindings or struct fields; argument: count.
     ParallelVecs = 420,
     /// An `O(N)` collection shift (`insert_shift`, `remove_shift`, `insert(0, ..)`, `remove(0)`)
     /// inside a loop body (`O(N²)` total).
@@ -1961,13 +1962,13 @@ pub enum Input {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Owner {
-    /// `blaze_own::Vec`, `AVec`.
+    /// `blaze_own::cap::Vec`.
     Vec = 0,
     /// `blaze_own::VecDeque`, `ADeque`.
     Deque = 1,
     /// `blaze_own::FixedVec`.
     Fixed = 2,
-    /// `blaze_own::UnmanagedSoa`, `blaze_own::FrameSoa`.
+    /// `blaze_own::Soa`, `blaze_own::FrameSoa`.
     Soa = 3,
 }
 

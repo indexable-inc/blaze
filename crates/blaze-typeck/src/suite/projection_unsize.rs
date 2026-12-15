@@ -108,7 +108,7 @@ fn control_without_the_bound_the_projection_is_refused() {
     assert!(c.diags.iter().any(|d| d.code == DiagCode::Mismatch), "no E0308 without the bound: {:?}", c.diags);
 }
 
-/// Indexing a container whose `Index::Output` is `[u8; 32]` or `[u8; 16]` (as `AVec<[u8; 32]>` in
+/// Indexing a container whose `Index::Output` is `[u8; 32]` or `[u8; 16]` (as `Vec<[u8; 32]>` in
 /// `blaze-answer/src/segment.rs:178,196` and `blaze-expand/src/kept_set.rs:688`) yields an
 /// unnormalized projection variable `?v`, so `&h[i]` has type `&?v`. `coerce_unsized` must
 /// structurally resolve `pointee_a` before matching `(Array, Slice)` so `&[u8; N]` unsizes to

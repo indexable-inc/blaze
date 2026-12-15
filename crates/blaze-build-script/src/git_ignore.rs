@@ -49,7 +49,7 @@ impl<'a> Ignores<'a> {
 
     /// The rules of the file `path`, read and parsed.
     fn parse(&mut self, path: &str, files: &mut impl GitFiles) -> Scratch<'a, Rule<'a>> using alloc: Alloc<'a> {
-        let mut bytes = blaze_own::Vec::new_in(alloc);
+        let mut bytes = Scratch::new();
         let mut rules = Scratch::new();
         self.files_read = self.files_read.saturating_add(1);
         if files.read(path, &mut bytes) {

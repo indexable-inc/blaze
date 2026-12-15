@@ -21,7 +21,8 @@
 
 use blaze_id::ContentId;
 use blaze_ids::Hasher;
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::{String, Vec}};
+use crate::guarded::{GuardedVec, guard};
 
 use crate::origin_column::TextMark;
 use crate::tokens::{Ctx, Delim, LitKind, MarkOf, Raw, Token, TokenKind, Transparency, TokenStream};
@@ -59,10 +60,10 @@ impl Fragment {
 pub struct ParserWords<'a> {
     /// One word per parser token, then [`parser::Tokens::PAD`] words of `EOF`: read with
     /// `parser::Tokens::new(&words, true)`.
-    pub words: AVec<'a, u32>,
+    pub words: GuardedVec<'a, u32>,
     /// For each token of the stream, the word it starts (a lifetime's name and an invisible
     /// group's delimiters start none of their own); one past the last at the stream's length.
-    pub word_at: AVec<'a, u32>,
+    pub word_at: GuardedVec<'a, u32>,
 }
 
 impl ParserWords<'_> {
@@ -88,10 +89,12 @@ impl ParserWords<'_> {
 
 /// The parser's words for `stream`, in `alloc`.
 pub fn parser_words<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> ParserWords<'a> {
-    let mut words = Vec::with_capacity_in(stream.len() + parser::Tokens::PAD, alloc);
-    let mut word_at = Vec::with_capacity_in(stream.len() + 1, alloc);
-    emit_words(stream, |word| words.push(word), |at| word_at.push(at));
-    ParserWords { words, word_at }
+    with alloc = alloc {
+        let mut words = GuardedVec::new(guard(Vec::with_capacity(stream.len() + parser::Tokens::PAD), alloc));
+        let mut word_at = GuardedVec::new(guard(Vec::with_capacity(stream.len() + 1), alloc));
+        emit_words(stream, |word| words.push(word), |at| word_at.push(at));
+        ParserWords { words, word_at }
+    }
 }
 
 /// Emit the padded words and source indexes independently. The count excludes padding.
@@ -185,16 +188,18 @@ pub struct BodyWord {
 /// them (in order, one each) its source text and local hygiene.
 pub struct BodyWords<'a> {
     pub parser: ParserWords<'a>,
-    pub words: AVec<'a, BodyWord>,
-    pub text: AString<'a>,
+    pub words: GuardedVec<'a, BodyWord>,
+    pub text: crate::GuardedString<'a>,
 }
 
 impl<'a> BodyWords<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> BodyWords<'a> {
-        BodyWords {
-            parser: ParserWords { words: Vec::new_in(alloc), word_at: Vec::new_in(alloc) },
-            words: Vec::new_in(alloc),
-            text: AString::new_in(alloc),
+        with alloc = alloc {
+            BodyWords {
+                parser: ParserWords { words: GuardedVec::empty(), word_at: GuardedVec::empty() },
+                words: GuardedVec::empty(),
+                text: crate::GuardedString::new_in(alloc),
+            }
         }
     }
 }
@@ -203,32 +208,34 @@ impl<'a> BodyWords<'a> {
 pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a>) -> BodyWords<'a> {
     let parser = parser_words(stream, alloc);
     let tokens = stream.tokens();
-    let mut words: AVec<'a, BodyWord> = Vec::with_capacity_in(tokens.len(), alloc);
-    let mut text = AString::new_in(alloc);
-    let mut glued = false;
-    for range in parser.source_tokens(stream) {
-        let start = crate::tokens::index(text.len());
-        let last = tokens[range.end - 1];
-        let ctx = last.ctx;
-        let mark = stream.text_mark_of(ctx, this);
-        // `$crate` "refers to the crate defining the macro" (the Reference, "Macros By
-        // Example", Hygiene): written as `$crate`; its crate is its word's mark
-        // (`BodyWord::mark`), which the lowering keeps beside the text.
-        for token in &tokens[range.clone()] {
-            write_token(stream, token, &mut text);
+    with alloc = alloc {
+        let mut words: GuardedVec<'a, BodyWord> = GuardedVec::new(guard(Vec::with_capacity(tokens.len()), alloc));
+        let mut text = crate::GuardedString::new_in(alloc);
+        let mut glued = false;
+        for range in parser.source_tokens(stream) {
+            let start = crate::tokens::index(text.len());
+            let last = tokens[range.end - 1];
+            let ctx = last.ctx;
+            let mark = stream.text_mark_of(ctx, this);
+            // `$crate` "refers to the crate defining the macro" (the Reference, "Macros By
+            // Example", Hygiene): written as `$crate`; its crate is its word's mark
+            // (`BodyWord::mark`), which the lowering keeps beside the text.
+            for token in &tokens[range.clone()] {
+                spell_token(stream, token, &mut |piece| text.push_str(piece));
+            }
+            words.push(BodyWord {
+                text: (start, crate::tokens::index(text.len())),
+                token: crate::tokens::index(range.start),
+                end: crate::tokens::index(range.end),
+                hygiene: mark.map_or(0, |m| m.hygiene),
+                parent_hygiene: template_parent_hygiene(stream, ctx, this),
+                mark,
+                space_before: !glued,
+            });
+            glued = glues(last.kind);
         }
-        words.push(BodyWord {
-            text: (start, crate::tokens::index(text.len())),
-            token: crate::tokens::index(range.start),
-            end: crate::tokens::index(range.end),
-            hygiene: mark.map_or(0, |m| m.hygiene),
-            parent_hygiene: template_parent_hygiene(stream, ctx, this),
-            mark,
-            space_before: !glued,
-        });
-        glued = glues(last.kind);
+        BodyWords { parser, words, text }
     }
-    BodyWords { parser, words, text }
 }
 
 /// Whether a renderer that keeps the stream's spacing writes no space between `written` and
@@ -262,7 +269,7 @@ fn is_invisible(kind: TokenKind) -> bool {
 
 /// Writes `stream` as source text to `out`: what lexes back to its tokens, a space between
 /// two tokens unless the first is a joint punctuation.
-pub fn write_tokens(stream: &TokenStream<'_>, out: &mut AString<'_>) {
+pub fn write_tokens(stream: &TokenStream<'_>, out: &mut String) using alloc: Alloc<'_> {
     let mut glued = true;
     for token in stream.tokens() {
         if is_invisible(token.kind) {
@@ -300,13 +307,13 @@ pub fn raw_str_fits(hashes: u8, body: &str) -> bool {
 
 /// Writes the source text of `token`, one of `stream`'s, to `out`: what lexes back to it
 /// ([`spell_token`]'s pieces, in order).
-pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut AString<'_>) {
+pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut String) using alloc: Alloc<'_> {
     spell_token(stream, token, &mut |piece| out.push_str(piece));
 }
 
 /// The source text of `token`, one of `stream`'s, handed to `put` piece by piece: what lexes
-/// back to it. The one home of a token's spelling; [`write_token`] puts the pieces in an
-/// [`AString`], and blaze-expand's token record buffers them in its arena.
+/// back to it. The one home of a token's spelling; [`write_token`] puts the pieces in a
+/// [`String`], and blaze-expand's token record buffers them in its arena.
 pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut(&str)) {
     let text = stream.text_of(token);
     match token.kind {

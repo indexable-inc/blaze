@@ -18,7 +18,7 @@ use core::fmt;
 
 use blaze_int::Int;
 use blaze_own::cap::String;
-use blaze_own::{AString, Alloc, format_in};
+use blaze_own::Alloc;
 
 pub use crate::bv_lrat::LratTrimStats;
 use crate::bv_lrat::{trim_lrat_for_cnf, verify_lrat_text};
@@ -127,15 +127,15 @@ impl CertKind {
 #[derive(Debug)]
 pub struct PccEnvelope<'a> {
     pub version: u32,
-    pub item: AString<'a>,
+    pub item: Guarded<'a, String>,
     pub kind: CertKind,
     pub effects: EffectManifest,
     pub spec_blake3: [u8; 32],
     pub impl_blake3: [u8; 32],
     pub cert_blake3: [u8; 32],
     pub envelope_blake3: [u8; 32],
-    pub payload_a: AString<'a>,
-    pub payload_b: AString<'a>,
+    pub payload_a: Guarded<'a, String>,
+    pub payload_b: Guarded<'a, String>,
 }
 
 /// Rule-74 proof token minted ONLY by [`verify_pcc_envelope`] after full BLAKE3 integrity,
@@ -194,8 +194,8 @@ impl<'a> VerifiedArtifact<'a> {
         self.checked_steps
     }
 
-    pub fn envelope_hex<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        AString::from_str_in(hex_str(&hex_encode_32(&self.envelope_blake3)), alloc)
+    pub fn envelope_hex<'b>(&self) -> Guarded<'b, String> using alloc: Alloc<'b> {
+        Guarded::from_str(hex_str(&hex_encode_32(&self.envelope_blake3)))
     }
 }
 
@@ -293,8 +293,8 @@ fn seal_inner<'a>(
     effects: EffectManifest,
     spec_bytes: &[u8],
     impl_bytes: &[u8],
-    payload_a: AString<'a>,
-    payload_b: AString<'a>,
+    payload_a: Guarded<'a, String>,
+    payload_b: Guarded<'a, String>,
 ) -> PccEnvelope<'a> using alloc: Alloc<'a> {
     let spec_blake3 = blake3_bytes(spec_bytes);
     let impl_blake3 = blake3_bytes(impl_bytes);
@@ -310,7 +310,7 @@ fn seal_inner<'a>(
         payload_a.as_str(),
         payload_b.as_str(),
     );
-    let item_owned = AString::from_str_in(item, alloc);
+    let item_owned = Guarded::from_str(item);
     PccEnvelope {
         version: PCC_FORMAT_VERSION,
         item: item_owned,
@@ -325,7 +325,7 @@ fn seal_inner<'a>(
     }
 }
 
-fn pack_cnf_lrat<'a>(cnf: &str, raw_lrat: &str) -> (AString<'a>, LratTrimStats)
+fn pack_cnf_lrat<'a>(cnf: &str, raw_lrat: &str) -> (Guarded<'a, String>, LratTrimStats)
 using alloc: Alloc<'a>
 {
     let mut trimmed = guard(String::with_capacity(raw_lrat.len()), alloc);
@@ -339,13 +339,13 @@ using alloc: Alloc<'a>
     let header_a = header_a.0.as_str();
     let header_b = header_b.0.as_str();
     let total = header_a.len() + cnf.len() + 1 + header_b.len() + lrat.len() + 1;
-    let mut out = AString::with_capacity_in(total, alloc);
-    out.push_str(header_a);
-    out.push_str(cnf);
-    out.push('\n');
-    out.push_str(header_b);
-    out.push_str(lrat);
-    out.push('\n');
+    let mut out = guard(String::with_capacity(total), alloc);
+    out.0.push_str(header_a);
+    out.0.push_str(cnf);
+    out.0.push('\n');
+    out.0.push_str(header_b);
+    out.0.push_str(lrat);
+    out.0.push('\n');
     (out, stats)
 }
 
@@ -444,14 +444,14 @@ pub fn seal_bitvec_lrat_with_stats<'a>(
     alloc: Alloc<'a>,
 ) -> (PccEnvelope<'a>, LratTrimStats) {
     with alloc = alloc {
-        let payload_a = AString::from_str_in(cnf_text, alloc);
-        let mut payload_b = AString::with_capacity_in(lrat_text.len(), alloc);
-        let trim_stats = match trim_lrat_for_cnf(cnf_text, lrat_text, |ch| payload_b.push(ch)) {
+        let payload_a = Guarded::from_str(cnf_text);
+        let mut payload_b = guard(String::with_capacity(lrat_text.len()), alloc);
+        let trim_stats = match trim_lrat_for_cnf(cnf_text, lrat_text, |ch| payload_b.0.push(ch)) {
             Ok(stats) => stats,
             Err(_) => {
                 // The verifier must see the original input even if trimming emitted a prefix.
-                payload_b.truncate(0);
-                payload_b.push_str(lrat_text);
+                payload_b.0.truncate(0);
+                payload_b.0.push_str(lrat_text);
                 LratTrimStats::default()
             }
         };
@@ -542,8 +542,8 @@ pub fn seal_cic_export<'a>(
     alloc: Alloc<'a>,
 ) -> PccEnvelope<'a> {
     with alloc = alloc {
-        let payload_a = AString::from_str_in(theorem_name, alloc);
-        let payload_b = AString::from_str_in(export_text, alloc);
+        let payload_a = Guarded::from_str(theorem_name);
+        let payload_b = Guarded::from_str(export_text);
         seal_inner(
             item,
             CertKind::CicExport,
@@ -558,7 +558,7 @@ pub fn seal_cic_export<'a>(
 
 /// Deterministic canonical text wire format (`BLAZE-PCC-V1`) with length-prefixed payloads so
 /// arbitrary newlines/symbols round-trip losslessly.
-pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AString<'a> {
+pub fn serialize_envelope<'a>(env: &PccEnvelope<'_>) -> Guarded<'a, String> using alloc: Alloc<'a> {
     let effect_bits = env.effects.encode_flags();
     let kind_tag = env.kind.as_tag();
 
@@ -584,9 +584,9 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AStrin
         WIRE_END, "\n",
     ];
     let total = parts.iter().map(|part| part.len()).sum();
-    let mut out = AString::with_capacity_in(total, alloc);
+    let mut out = guard(String::with_capacity(total), alloc);
     for part in parts {
-        out.push_str(part);
+        out.0.push_str(part);
     }
     out
 }
@@ -666,9 +666,9 @@ pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, Str
         ));
     }
 
-    let item = AString::from_str_in(item_str, alloc);
-    let payload_a = AString::from_str_in(pa_str, alloc);
-    let payload_b = AString::from_str_in(pb_str, alloc);
+    let item = Guarded::from_str(item_str);
+    let payload_a = Guarded::from_str(pa_str);
+    let payload_b = Guarded::from_str(pb_str);
 
     Ok(PccEnvelope {
         version,
@@ -695,22 +695,19 @@ pub fn verify_pcc_envelope<'a>(
     env: &PccEnvelope<'a>,
     required_effects: &EffectManifest,
     alloc: Alloc<'a>,
-) -> Result<VerifiedArtifact<'a>, AString<'a>> {
+) -> Result<VerifiedArtifact<'a>, Guarded<'a, String>> {
     if env.version != PCC_FORMAT_VERSION {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: unsupported envelope version {} (expected {})",
-            env.version,
-            PCC_FORMAT_VERSION
+            format_args!("pcc: unsupported envelope version {} (expected {})", env.version, PCC_FORMAT_VERSION),
         ));
     }
 
     let expected_cert = compute_cert_blake3(env.payload_a.as_str(), env.payload_b.as_str());
     if expected_cert != env.cert_blake3 {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: cert_blake3 integrity check failed for item `{}`",
-            env.item.as_str()
+            format_args!("pcc: cert_blake3 integrity check failed for item `{}`", env.item.as_str()),
         ));
     }
 
@@ -726,73 +723,74 @@ pub fn verify_pcc_envelope<'a>(
         env.payload_b.as_str(),
     );
     if expected_env != env.envelope_blake3 {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: envelope_blake3 integrity check failed for item `{}`",
-            env.item.as_str()
+            format_args!("pcc: envelope_blake3 integrity check failed for item `{}`", env.item.as_str()),
         ));
     }
 
     if !env.effects.satisfies(required_effects) {
         let env_bits = env.effects.encode_flags();
         let req_bits = required_effects.encode_flags();
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: effect policy rejected item `{}` (envelope={env_bits:#04x}, required={req_bits:#04x})",
-            env.item.as_str()
+            format_args!(
+                "pcc: effect policy rejected item `{}` (envelope={env_bits:#04x}, required={req_bits:#04x})",
+                env.item.as_str(),
+            ),
         ));
     }
 
-    // The external verifier returns an allocator-owning diagnostic. Keep scratch
-    // errors guarded until that conversion, including if the output allocation fails.
-    let diagnostic = |err: Guarded<'_, String>| AString::from_str_in(err.0.as_str(), alloc);
     let checked_steps = match env.kind {
         CertKind::BitVecLrat => with alloc = alloc {
-            verify_lrat_text(env.payload_a.as_str(), env.payload_b.as_str()).map_err(diagnostic)?
+            verify_lrat_text(env.payload_a.as_str(), env.payload_b.as_str())?
         },
         CertKind::CoinductiveLrat => with alloc = alloc {
-            let (init_cnf, init_lrat) =
-                unpack_cnf_lrat(env.payload_a.as_str(), "init").map_err(diagnostic)?;
-            let (step_cnf, step_lrat) =
-                unpack_cnf_lrat(env.payload_b.as_str(), "step").map_err(diagnostic)?;
-            let init_steps = verify_lrat_text(init_cnf, init_lrat).map_err(diagnostic)?;
-            let step_steps = verify_lrat_text(step_cnf, step_lrat).map_err(diagnostic)?;
+            let (init_cnf, init_lrat) = unpack_cnf_lrat(env.payload_a.as_str(), "init")?;
+            let (step_cnf, step_lrat) = unpack_cnf_lrat(env.payload_b.as_str(), "step")?;
+            let init_steps = verify_lrat_text(init_cnf, init_lrat)?;
+            let step_steps = verify_lrat_text(step_cnf, step_lrat)?;
             init_steps.saturating_add(step_steps)
         },
         CertKind::CicExport => {
             let theorem_name = env.payload_a.as_str();
             if theorem_name.is_empty() {
-                return Err(format_in!(
+                return Err(format_scratch(
                     alloc,
-                    "pcc: CicExport envelope for `{}` has an empty theorem name",
-                    env.item.as_str()
+                    format_args!("pcc: CicExport envelope for `{}` has an empty theorem name", env.item.as_str()),
                 ));
             }
             let mut kernel = KernelEnv::new_in(alloc);
             let summary = match kernel.load_export(env.payload_b.as_str()) {
                 Ok(s) => s,
                 Err(err) => {
-                    return Err(format_in!(
+                    return Err(format_scratch(
                         alloc,
-                        "pcc: CicExport load_export failed for `{}` (theorem `{theorem_name}`): {err}",
-                        env.item.as_str()
+                        format_args!(
+                            "pcc: CicExport load_export failed for `{}` (theorem `{theorem_name}`): {err}",
+                            env.item.as_str(),
+                        ),
                     ));
                 }
             };
             let Some(thm_id) = kernel.lookup_name(theorem_name) else {
-                return Err(format_in!(
+                return Err(format_scratch(
                     alloc,
-                    "pcc: CicExport theorem `{theorem_name}` missing from export for `{}`",
-                    env.item.as_str()
+                    format_args!(
+                        "pcc: CicExport theorem `{theorem_name}` missing from export for `{}`",
+                        env.item.as_str(),
+                    ),
                 ));
             };
             match kernel.verify_theorem(thm_id, &DEFAULT_ALLOWED_AXIOMS) {
                 Ok(_verified) => summary.decls,
                 Err(err) => {
-                    return Err(format_in!(
+                    return Err(format_scratch(
                         alloc,
-                        "pcc: CicExport verify_theorem failed for `{}` (theorem `{theorem_name}`): {err}",
-                        env.item.as_str()
+                        format_args!(
+                            "pcc: CicExport verify_theorem failed for `{}` (theorem `{theorem_name}`): {err}",
+                            env.item.as_str(),
+                        ),
                     ));
                 }
             }
@@ -800,7 +798,7 @@ pub fn verify_pcc_envelope<'a>(
     };
 
     let item_owned = with alloc = alloc {
-        guard(String::from_str(env.item.as_str()), alloc)
+        Guarded::from_str(env.item.as_str())
     };
     Ok(VerifiedArtifact {
         item: item_owned,
@@ -818,9 +816,8 @@ pub fn verify_pcc_wire<'a>(
     wire: &str,
     required_effects: &EffectManifest,
     alloc: Alloc<'a>,
-) -> Result<VerifiedArtifact<'a>, AString<'a>> {
-    let env = with alloc = alloc { parse_envelope(wire) }
-        .map_err(|err| AString::from_str_in(err.0.as_str(), alloc))?;
+) -> Result<VerifiedArtifact<'a>, Guarded<'a, String>> {
+    let env = with alloc = alloc { parse_envelope(wire)? };
     verify_pcc_envelope(&env, required_effects, alloc)
 }
 
@@ -879,7 +876,7 @@ mod tests {
         );
         assert_eq!(env.version, PCC_FORMAT_VERSION);
 
-        let wire = serialize_envelope(&env, alloc);
+        let wire = with alloc = alloc { serialize_envelope(&env) };
         let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("valid BitVecLrat envelope must verify");
 
@@ -893,7 +890,7 @@ mod tests {
 
         let digest = hex_encode_32(&env.envelope_blake3);
         let expected_hex = super::hex_str(&digest);
-        let verified_hex = verified.envelope_hex(alloc);
+        let verified_hex = with alloc = alloc { verified.envelope_hex() };
         assert_eq!(verified_hex.as_str(), expected_hex);
         assert_eq!(verified_hex.len(), 64);
 
@@ -912,9 +909,9 @@ mod tests {
         let first_ch = expected_hex.as_bytes()[0];
         let alt_ch = if first_ch == b'0' { '1' } else { '0' };
         let (env_line, flipped_hex) = with alloc = alloc {
-            let mut env_line = guard(String::from_str("envelope_blake3: "), alloc);
+            let mut env_line = Guarded::from_str("envelope_blake3: ");
             env_line.0.push_str(expected_hex);
-            let mut flipped_hex = guard(String::from_str("envelope_blake3: "), alloc);
+            let mut flipped_hex = Guarded::from_str("envelope_blake3: ");
             flipped_hex.0.push(alt_ch);
             flipped_hex.0.push_str(&expected_hex[1..]);
             (env_line, flipped_hex)
@@ -946,7 +943,7 @@ mod tests {
             lrat,
             alloc,
         );
-        let non_pure_wire = serialize_envelope(&non_pure_env, alloc);
+        let non_pure_wire = with alloc = alloc { serialize_envelope(&non_pure_env) };
         let policy_err = verify_pcc_wire(
             non_pure_wire.as_str(),
             &EffectManifest::pure_total(),
@@ -982,7 +979,7 @@ mod tests {
             alloc,
         );
 
-        let wire = serialize_envelope(&env, alloc);
+        let wire = with alloc = alloc { serialize_envelope(&env) };
         let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("valid CoinductiveLrat envelope must verify");
 
@@ -1030,7 +1027,7 @@ mod tests {
             alloc,
         );
 
-        let wire = serialize_envelope(&env, alloc);
+        let wire = with alloc = alloc { serialize_envelope(&env) };
         let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("valid CicExport envelope must verify");
 
@@ -1077,7 +1074,7 @@ mod tests {
             redundant_lrat.len()
         );
 
-        let wire = serialize_envelope(&env, alloc);
+        let wire = with alloc = alloc { serialize_envelope(&env) };
         let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("trimmed BLAZE-PCC-V1 envelope must pass unmodified zero-TCB checker");
         assert_eq!(verified.kind(), CertKind::BitVecLrat);

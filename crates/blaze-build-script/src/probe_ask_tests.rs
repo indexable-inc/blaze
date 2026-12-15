@@ -18,8 +18,8 @@ const SYSROOT: &[&str] = &["alloc", "core", "proc_macro", "std"];
 /// ships facts, sorted.
 fn table_for<'a>(target: &str, sysroot: &[&str]) -> Scratch<'a, Row> using alloc: Alloc<'a> {
     let mut rows = Scratch::with_capacity(TEMPO.len() + sysroot.len());
-    rows.extend_from_slice(&pinned_rows(target, TEMPO, alloc));
-    rows.extend_from_slice(&ships_rows(target, sysroot.iter().copied(), alloc));
+    rows.extend_from_slice(&pinned_rows(target, TEMPO));
+    rows.extend_from_slice(&ships_rows(target, sysroot.iter().copied()));
     rows.sort_unstable_by_key(|row| row.key);
     rows
 }
@@ -232,7 +232,7 @@ const RUSTIX_FEATURE: &str = "#![allow(stable_features)]\n#![feature(wasi_ext)]\
 /// blaze-scope's `lib_features` lists them (its tests read std's `os::wasi` under each cfg).
 fn listed_table<'a>(target: &str, declared: &[&str], mentioned: &[&str]) -> Scratch<'a, Row> using alloc: Alloc<'a> {
     let mut rows = table_for(target, SYSROOT);
-    rows.extend_from_slice(&feature_rows(target, Needs::Std, declared, mentioned, alloc));
+    rows.extend_from_slice(&feature_rows(target, Needs::Std, declared, mentioned));
     rows.sort_unstable_by_key(|row| row.key);
     rows
 }

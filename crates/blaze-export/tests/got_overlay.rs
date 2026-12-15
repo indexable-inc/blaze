@@ -5,6 +5,9 @@
 //!   64-bit veneer synthesis for far W^X slabs, and compact `--release` refusal.
 //! - Crash / torn-write fault-injection DST with planted-bug controls (`blaze-sim`).
 
+mod common;
+
+use common::guard_bytes;
 use core::convert::Infallible;
 use core::fmt;
 
@@ -169,7 +172,7 @@ fn abi_hash_round_trip_and_strict_in_place_refusal() {
 
         let explicit_abi = [0xA5; 32];
         assert!(slots.set_slot_abi_hash(helper, explicit_abi));
-        let encoded = slots.encode(alloc()).expect("encode BLZSLT01");
+        let encoded = guard_bytes(with alloc = alloc() { slots.encode().expect("encode BLZSLT01") });
         let decoded = SlotTable::decode(encoded.as_slice(), alloc()).expect("decode BLZSLT01");
         assert_eq!(decoded.slot_of(helper).unwrap().abi_hash, explicit_abi);
 
@@ -248,14 +251,14 @@ fn activate_got_stubs_promotes_in_slot_functions_for_zero_disk_overlays() {
         // Now plan a BZOV01 overlay on top: `has_live_got_stub` must be true!
         let v3 = make_tail_call(platform, leaf, 99, 2);
         let v3_view = read(&v3).unwrap();
-        let ov_bytes = encode_overlay(
-            platform,
-            batch.updated_slots.binary_uuid(),
-            batch.updated_slots.generation(),
-            &[OverlayEntryIn::from_record(helper, v3_view)],
-            alloc(),
-        )
-        .unwrap();
+        let ov_bytes = guard_bytes(with alloc = alloc() {
+            encode_overlay(
+                platform,
+                batch.updated_slots.binary_uuid(),
+                batch.updated_slots.generation(),
+                &[OverlayEntryIn::from_record(helper, v3_view)],
+            ).unwrap()
+        });
         assert!(executable_matches_slots_identity(&image, &batch.updated_slots));
         let manifest = OverlayManifest::decode(&ov_bytes, alloc()).unwrap();
         let image_base = batch.updated_slots.runtime_vaddr(0, 0x0010_0000);
@@ -286,7 +289,7 @@ fn bzov01_codec_rejects_corrupt_truncated_and_malformed_inputs() {
         OverlayEntryIn::from_record(sym_b, read(&rec_b).unwrap()),
         OverlayEntryIn::from_record(sym_a, read(&rec_a).unwrap()),
     ];
-    let encoded = encode_overlay(platform, uuid, 7, &entries, alloc()).expect("encode BZOV01");
+    let encoded = guard_bytes(with alloc = alloc() { encode_overlay(platform, uuid, 7, &entries).expect("encode BZOV01") });
     assert_eq!(encoded.get(..6), Some(OVERLAY_MAGIC.as_slice()));
 
     let decoded = OverlayManifest::decode(&encoded, alloc()).expect("decode BZOV01");
@@ -302,21 +305,22 @@ fn bzov01_codec_rejects_corrupt_truncated_and_malformed_inputs() {
         OverlayEntryIn::from_record(sym_a, read(&rec_a).unwrap()),
     ];
     assert_eq!(
-        encode_overlay(platform, uuid, 1, &dup, alloc()),
-        Err(OverlayCodecError::UnsortedOrDuplicate { symbol: sym_a })
+        with alloc = alloc() { encode_overlay(platform, uuid, 1, &dup) }.map(guard_bytes).err(),
+        Some(OverlayCodecError::UnsortedOrDuplicate { symbol: sym_a })
     );
 
     // Arch mismatch refused at encode.
     let x64_rec = make_leaf(Platform::LinuxX86_64, 1);
     assert_eq!(
-        encode_overlay(
-            Platform::MacosArm64,
-            uuid,
-            1,
-            &[OverlayEntryIn::from_record(sym_a, read(&x64_rec).unwrap())],
-            alloc(),
-        ),
-        Err(OverlayCodecError::ArchMismatch { symbol: sym_a })
+        with alloc = alloc() {
+            encode_overlay(
+                Platform::MacosArm64,
+                uuid,
+                1,
+                &[OverlayEntryIn::from_record(sym_a, read(&x64_rec).unwrap())],
+            )
+        }.map(guard_bytes).err(),
+        Some(OverlayCodecError::ArchMismatch { symbol: sym_a })
     );
 
     // Truncated / empty / bad magic / checksum mismatch.
@@ -388,14 +392,14 @@ fn bzov01_overlay_refuses_abi_mismatch_uuid_mismatch_and_compact_release_baselin
         assert!(!compact_slots.is_incremental_padded());
         assert_eq!(compact_slots.fn_got_at(), 0);
         let v2 = make_tail_call(platform, leaf, 7, 0);
-        let compact_ov = encode_overlay(
-            platform,
-            compact_slots.binary_uuid(),
-            compact_slots.generation(),
-            &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
-            alloc(),
-        )
-        .unwrap();
+        let compact_ov = guard_bytes(with alloc = alloc() {
+            encode_overlay(
+                platform,
+                compact_slots.binary_uuid(),
+                compact_slots.generation(),
+                &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
+            ).unwrap()
+        });
         let compact_manifest = OverlayManifest::decode(&compact_ov, alloc()).unwrap();
         assert_eq!(
             measure_overlay_slab(&compact_manifest, &compact_slots),
@@ -408,14 +412,14 @@ fn bzov01_overlay_refuses_abi_mismatch_uuid_mismatch_and_compact_release_baselin
 
         let mut wrong_uuid = padded_slots.binary_uuid();
         wrong_uuid[0] ^= 0xFF;
-        let bad_uuid_ov = encode_overlay(
-            platform,
-            wrong_uuid,
-            padded_slots.generation(),
-            &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
-            alloc(),
-        )
-        .unwrap();
+        let bad_uuid_ov = guard_bytes(with alloc = alloc() {
+            encode_overlay(
+                platform,
+                wrong_uuid,
+                padded_slots.generation(),
+                &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
+            ).unwrap()
+        });
         let bad_uuid_manifest = OverlayManifest::decode(&bad_uuid_ov, alloc()).unwrap();
         assert!(matches!(
             measure_overlay_slab(&bad_uuid_manifest, &padded_slots),
@@ -424,18 +428,18 @@ fn bzov01_overlay_refuses_abi_mismatch_uuid_mismatch_and_compact_release_baselin
 
         let mut wrong_abi = slot.abi_hash;
         wrong_abi[7] ^= 0x42;
-        let bad_abi_ov = encode_overlay(
-            platform,
-            padded_slots.binary_uuid(),
-            padded_slots.generation(),
-            &[OverlayEntryIn {
-                symbol: helper,
-                expected_abi_hash: wrong_abi,
-                record: read(&v2).unwrap(),
-            }],
-            alloc(),
-        )
-        .unwrap();
+        let bad_abi_ov = guard_bytes(with alloc = alloc() {
+            encode_overlay(
+                platform,
+                padded_slots.binary_uuid(),
+                padded_slots.generation(),
+                &[OverlayEntryIn {
+                    symbol: helper,
+                    expected_abi_hash: wrong_abi,
+                    record: read(&v2).unwrap(),
+                }],
+            ).unwrap()
+        });
         let bad_abi_manifest = OverlayManifest::decode(&bad_abi_ov, alloc()).unwrap();
         assert_eq!(
             measure_overlay_slab(&bad_abi_manifest, &padded_slots),
@@ -455,14 +459,14 @@ fn bzov01_overlay_synthesizes_abs64_veneers_for_far_exec_slabs() {
         let [_, helper, leaf] = symbols;
         let (_, slots) = link_three(platform, symbols, IncrementalLayoutConfig::PADDED);
         let v2 = make_tail_call(platform, leaf, 88, 1);
-        let ov_bytes = encode_overlay(
-            platform,
-            slots.binary_uuid(),
-            slots.generation(),
-            &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
-            alloc(),
-        )
-        .unwrap();
+        let ov_bytes = guard_bytes(with alloc = alloc() {
+            encode_overlay(
+                platform,
+                slots.binary_uuid(),
+                slots.generation(),
+                &[OverlayEntryIn::from_record(helper, read(&v2).unwrap())],
+            ).unwrap()
+        });
         let manifest = OverlayManifest::decode(&ov_bytes, alloc()).unwrap();
 
         // Place overlay slab 8 GiB away (exceeding both ARM64 ±128 MiB and x86-64 ±2 GiB direct
@@ -523,7 +527,7 @@ fn run_overlay_crash_dst(
         ..IncrementalLayoutConfig::PADDED
     };
     let (mut disk_image, mut disk_slots) = link_three(platform, symbols, config);
-    let mut disk_slots_bytes = disk_slots.encode(alloc()).unwrap();
+    let mut disk_slots_bytes = guard_bytes(with alloc = alloc() { disk_slots.encode().unwrap() });
     let mut next_val: u8 = 2;
 
     let steps = tape.int_in::<usize>(2..=5, "steps");
@@ -559,7 +563,7 @@ fn run_overlay_crash_dst(
                     if !plant.has(OverlayPlant::SkipInProgressSeal) {
                         in_prog.set_commit_state(PatchCommitState::InProgress);
                     }
-                    let sealed_sidecar = in_prog.encode(alloc()).unwrap();
+                    let sealed_sidecar = guard_bytes(with alloc = alloc() { in_prog.encode().unwrap() });
                     let mut torn_image = disk_image.clone();
                     if let Some(first_span) = batch.spans().first() {
                         let off = usize::try_from(first_span.file_offset).unwrap();
@@ -598,21 +602,21 @@ fn run_overlay_crash_dst(
                     apply_patch_batch_to_slice(&mut disk_image, &batch).unwrap();
                     batch.updated_slots.set_commit_state(PatchCommitState::Clean);
                     disk_slots = batch.updated_slots;
-                    disk_slots_bytes = disk_slots.encode(alloc()).unwrap();
+                    disk_slots_bytes = guard_bytes(with alloc = alloc() { disk_slots.encode().unwrap() });
                 }
             }
             // 1: Corrupt or torn BZOV01 file must always be refused.
             1 => {
                 let rec = make_tail_call(platform, leaf, next_val, 0);
                 next_val = next_val.wrapping_add(1);
-                let ov = encode_overlay(
-                    platform,
-                    disk_slots.binary_uuid(),
-                    disk_slots.generation(),
-                    &[OverlayEntryIn::from_record(helper, read(&rec).unwrap())],
-                    alloc(),
-                )
-                .unwrap();
+                let ov = guard_bytes(with alloc = alloc() {
+                    encode_overlay(
+                        platform,
+                        disk_slots.binary_uuid(),
+                        disk_slots.generation(),
+                        &[OverlayEntryIn::from_record(helper, read(&rec).unwrap())],
+                    ).unwrap()
+                });
                 let mut torn = ov.as_slice().to_vec();
                 let flip_at = tape.int_in::<usize>(0..=torn.len() - 1, "flip_at");
                 torn[flip_at] ^= 0x01;
@@ -641,14 +645,14 @@ fn run_overlay_crash_dst(
                 } else {
                     bad_abi
                 };
-                let ov = encode_overlay(
-                    platform,
-                    disk_slots.binary_uuid(),
-                    disk_slots.generation(),
-                    &[OverlayEntryIn { symbol: helper, expected_abi_hash: abi_checked, record: rec_view }],
-                    alloc(),
-                )
-                .unwrap();
+                let ov = guard_bytes(with alloc = alloc() {
+                    encode_overlay(
+                        platform,
+                        disk_slots.binary_uuid(),
+                        disk_slots.generation(),
+                        &[OverlayEntryIn { symbol: helper, expected_abi_hash: abi_checked, record: rec_view }],
+                    ).unwrap()
+                });
                 let manifest = OverlayManifest::decode(&ov, alloc()).unwrap();
                 if measure_overlay_slab(&manifest, &disk_slots).is_ok() {
                     return Err(DstViolation::AcceptedAbiMismatch);
@@ -658,14 +662,14 @@ fn run_overlay_crash_dst(
             _ => {
                 let rec = make_tail_call(platform, leaf, next_val, tape.int_in::<usize>(0..=3, "nops"));
                 next_val = next_val.wrapping_add(1);
-                let ov = encode_overlay(
-                    platform,
-                    disk_slots.binary_uuid(),
-                    disk_slots.generation(),
-                    &[OverlayEntryIn::from_record(helper, read(&rec).unwrap())],
-                    alloc(),
-                )
-                .unwrap();
+                let ov = guard_bytes(with alloc = alloc() {
+                    encode_overlay(
+                        platform,
+                        disk_slots.binary_uuid(),
+                        disk_slots.generation(),
+                        &[OverlayEntryIn::from_record(helper, read(&rec).unwrap())],
+                    ).unwrap()
+                });
                 let manifest = OverlayManifest::decode(&ov, alloc()).unwrap();
                 let slide = tape.int_in::<u64>(1..=63, "slide") * 0x10_0000;
                 let far = tape.bool("far_slab");

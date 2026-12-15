@@ -293,7 +293,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `blaze_own::ArenaBase`/`Ref32` for intentional long-lived arena state");
         }
         Template::ParallelVecs => {
-            out.str("3+ adjacent `Vec`/`AVec` columns in `").str(range)
+            out.str("3+ adjacent `Vec` columns in `").str(range)
                 .str("`: prefer `blaze_own::cap::Soa<Cols>` so all columns share one length, capacity and backing allocation");
         }
         Template::LinearShiftInLoop => {

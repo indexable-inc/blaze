@@ -22,7 +22,7 @@ use blaze_zir::nested::{MacroEffect, effect_through};
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{BindingState, Namespace};
 
 use crate::guarded::{GuardedVec, guard};
@@ -220,7 +220,7 @@ impl<'a> EffectNames<'a> for CrateEffectNames<'_, 'a> {
             let binding = crate::attr_values::dep_lookup(self.built?, module, ns, name, self.alloc)?;
             return (binding.state == BindingState::Determined).then_some(binding.def.key);
         }
-        let scope = &self.names.done.get(&module)?.scope;
+        let scope = &self.names.done.get(&module)?.scope.0;
         if let Some(binding) = scope.get(ns, name) {
             return (binding.state == BindingState::Determined).then_some(binding.def.key);
         }
@@ -265,13 +265,11 @@ pub fn compute_crate_effects<'a, 'b>(
     names: &crate::resolve::CrateNames<'a>,
     built: Option<&crate::resolve::Built<'_, 'a>>,
     alloc: Alloc<'b>,
-) -> AVec<'b, (ItemKey, MacroEffect)> {
+) -> GuardedVec<'b, (ItemKey, MacroEffect)> {
     with alloc = alloc {
         let mut keys = guard(Vec::with_capacity(names.tables.macros.len()), alloc);
         keys.0.extend_from_iter(names.tables.macros.keys().copied());
-        let mut out = AVec::with_capacity_in(keys.0.len(), alloc);
-        emit_effects(names, built, &mut keys.0, |row| out.push(row));
-        out
+        effects_for(names, built, &mut keys.0, alloc)
     }
 }
 

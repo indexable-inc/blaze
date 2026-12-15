@@ -36,10 +36,36 @@ impl<'a, T: DropWith<Alloc<'a>>> core::ops::DerefMut for Guarded<'a, T> {
     }
 }
 
-/// A completed column. Readers can borrow the slice and discard the result on any exit.
+/// An owned column released through its original capability on every exit.
+/// Slice access keeps callers from reallocating it through a different capability.
 pub struct GuardedVec<'a, T>(Guarded<'a, Vec<T>>);
 
 impl<'a, T> GuardedVec<'a, T> {
+    /// Start a column whose storage lasts until this guard is dropped.
+    pub fn empty() -> Self using alloc: Alloc<'a> {
+        Self::new(guard(Vec::new(), alloc))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.0.0.as_slice()
+    }
+
+    pub fn push(&mut self, #[blaze::consumes] value: T) {
+        with alloc = self.0.1 {
+            self.0.0.push(value);
+        }
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.0.0.truncate(len);
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        with alloc = self.0.1 {
+            self.0.0.reserve(additional);
+        }
+    }
+
     pub(crate) fn new(inner: Guarded<'a, Vec<T>>) -> Self {
         Self(inner)
     }
@@ -48,8 +74,30 @@ impl<'a, T> GuardedVec<'a, T> {
 impl<T> core::ops::Deref for GuardedVec<'_, T> {
     type Target = [T];
 
-    fn deref(&self) -> &[T] {
-        self.0.0.as_slice()
+    fn deref(&self) -> &Self::Target {
+        &self.0.0
+    }
+}
+
+impl<T> core::ops::DerefMut for GuardedVec<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.0
+    }
+}
+
+impl GuardedVec<'_, u8> {
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with alloc = self.0.1 {
+            self.0.0.extend_from_slice(bytes);
+        }
+    }
+}
+
+impl<'a, T: Clone> Clone for GuardedVec<'a, T> {
+    fn clone(&self) -> Self {
+        with alloc = self.0.1 {
+            Self::new(guard(Vec::from_slice(self.as_slice()), self.0.1))
+        }
     }
 }
 

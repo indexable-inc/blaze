@@ -29,7 +29,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_sim::Broke;
 
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Finished, Phase, Plant, Planned, SVec, Scope, Stage, Task, Tools, View, drive};
-use crate::last::LastAnswer;
+use crate::last::{LastAnswer, guard_column};
 use crate::last_gen_sim::{Bug, GenLast};
 use crate::overlay::Fold;
 use crate::sim::{Pools, alloc, oracle};
@@ -92,7 +92,9 @@ fn one<L: Fold<'static> + Sync>(last: L, text: u8, reader: bool, plant: Plant) -
 }
 
 fn owed<L: LastAnswer>(form: &L) -> Result<StdVec<CellId>, Broke> {
-    let cells = form.owed_cells(Alloc::from(alloc())).map_err(|error| Broke::Harness(format!("the owed cells: {error}")))?;
+    let cap = Alloc::from(alloc());
+    let cells = with alloc = cap { form.owed_cells() }.map_err(|error| Broke::Harness(format!("the owed cells: {error}")))?;
+    let cells = guard_column(cells, cap);
     let mut out: StdVec<CellId> = cells.iter().filter_map(|(cell, _)| form.cell_id(*cell)).collect();
     out.sort_unstable();
     Ok(out)
@@ -101,7 +103,9 @@ fn owed<L: LastAnswer>(form: &L) -> Result<StdVec<CellId>, Broke> {
 /// Whether each reader of `id` saw today's digest of it, as the form judges.
 fn saws<L: LastAnswer>(form: &L, id: &CellId) -> Result<StdVec<bool>, Broke> {
     let Some(cell) = form.cell(id) else { return Ok(StdVec::new()) };
-    let readers = form.readers(cell, Alloc::from(alloc())).map_err(|error| Broke::Harness(format!("the readers: {error}")))?;
+    let cap = Alloc::from(alloc());
+    let readers = with alloc = cap { form.readers(cell) }.map_err(|error| Broke::Harness(format!("the readers: {error}")))?;
+    let readers = guard_column(readers, cap);
     let mut out = StdVec::new();
     for reader in readers.iter() {
         out.push(form.saw(*reader, cell).map_err(|error| Broke::Harness(format!("a read: {error}")))?);

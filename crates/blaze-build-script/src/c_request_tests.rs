@@ -3,38 +3,53 @@
 //! from the prompt's rules: the program replaced by the pinned tool, the arguments kept in order,
 //! the environment `fixed_env` and nothing else, host paths refused by name.
 
+use core::ops::Deref;
+
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_spawn::{Input, SpawnRequest, Tool, fixed_env};
 
 use crate::c_request::{CContext, CRequestError, to_spawn};
 
-fn tool(name: &str, byte: u8, guest_path: &str) -> Tool<'static> {
-    let alloc = Alloc::global();
-    Tool { name: String::from_str_in(name, alloc), digest: [byte; 32], guest_path: String::from_str_in(guest_path, alloc) }
+fn tool(name: &str, byte: u8, guest_path: &str) -> Tool using alloc: Alloc<'_> {
+    Tool { name: String::from_str(name), digest: [byte; 32], guest_path: String::from_str(guest_path) }
 }
 
 /// The pinned tools besides `clang`, sorted by name.
-fn others() -> [Tool<'static>; 2] {
-    [tool("clang++", 2, "/toolchain/bin/clang++"), tool("llvm-ar", 3, "/toolchain/bin/llvm-ar")]
+fn others() -> impl Deref<Target = [Tool; 2]> {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        LinearGuard::new(
+            [tool("clang++", 2, "/toolchain/bin/clang++"), tool("llvm-ar", 3, "/toolchain/bin/llvm-ar")],
+            move |[cpp, ar]| {
+                cpp.drop_with(alloc);
+                ar.drop_with(alloc);
+            },
+        )
+    }
 }
 
-fn context<'c>(tools: &'c [Tool<'c>], present: &'c [(&'c str, ContentId)]) -> CContext<'c> {
-    CContext {
-        step: ContentId::of("c_request test step", b"zstd-sys build script"),
-        clang: tool("clang", 1, "/toolchain/bin/clang"),
-        tools,
-        seen: SeenRoot::Package,
-        package_tree: ContentId::of("c_request test tree", b"zstd-sys 2.0.16"),
-        sysroot: Input::Tree {
-            path: String::from_str_in("/sdk", Alloc::global()),
-            digest: ContentId::of("c_request test sdk", b"MacOSX26.1.sdk"),
-        },
-        out_present: present,
-        cwd: "/package",
-        userland: ContentId::of("c_request test userland", b"25B78"),
-    }
+fn context<'c>(tools: &'c [Tool], present: &'c [(&'c str, ContentId)]) -> impl Deref<Target = CContext<'c>> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let at = with alloc = alloc {
+        CContext {
+            step: ContentId::of("c_request test step", b"zstd-sys build script"),
+            clang: tool("clang", 1, "/toolchain/bin/clang"),
+            tools,
+            seen: SeenRoot::Package,
+            package_tree: ContentId::of("c_request test tree", b"zstd-sys 2.0.16"),
+            sysroot: Input::Tree {
+                path: String::from_str("/sdk"),
+                digest: ContentId::of("c_request test sdk", b"MacOSX26.1.sdk"),
+            },
+            out_present: present,
+            cwd: "/package",
+            userland: ContentId::of("c_request test userland", b"25B78"),
+        }
+    };
+    LinearGuard::new(at, move |at| at.drop_with(alloc))
 }
 
 /// One object compile of zstd-sys as cc-rs spawns it, with the guest's paths (the
@@ -62,10 +77,24 @@ fn joined(argv: &[&str]) -> std::string::String {
     argv.join("\0")
 }
 
-fn request(argv: &str, at: &CContext<'_>) -> SpawnRequest<'static> {
-    match to_spawn(argv, at, Alloc::global()) {
-        Ok(request) => request,
+fn request(argv: &str, at: &CContext<'_>) -> impl Deref<Target = SpawnRequest> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let result = with alloc = alloc { to_spawn(argv, at) };
+    match result {
+        Ok(request) => LinearGuard::new(request, move |request| request.drop_with(alloc)),
         Err(error) => panic!("{}", error.show(argv)),
+    }
+}
+
+fn refused(argv: &str, at: &CContext<'_>) -> CRequestError {
+    let alloc = blaze_own::testing::heap().alloc();
+    let result = with alloc = alloc { to_spawn(argv, at) };
+    match result {
+        Err(error) => error,
+        Ok(request) => {
+            request.drop_with(alloc);
+            panic!("{argv:?}: a forbidden request was accepted");
+        }
     }
 }
 
@@ -76,8 +105,9 @@ fn request(argv: &str, at: &CContext<'_>) -> SpawnRequest<'static> {
 fn a_zstd_request_pins_clang_and_keeps_its_arguments() {
     let tools = others();
     let present = [("/out/zstd.h", ContentId::of("c_request test file", b"zstd.h"))];
-    let at = context(&tools, &present);
-    let req = request(&joined(ZSTD), &at);
+    let at = context(tools.as_slice(), &present);
+    let argv = joined(ZSTD);
+    let req = request(&argv, &at);
     assert_eq!(req.program.name.as_str(), "clang");
     assert_eq!(req.program.digest, [1; 32]);
     assert_eq!(req.program.guest_path.as_str(), "/toolchain/bin/clang");
@@ -101,14 +131,15 @@ fn a_zstd_request_pins_clang_and_keeps_its_arguments() {
 #[test]
 fn two_runs_give_one_key() {
     let tools = others();
-    let at = context(&tools, &[]);
+    let at = context(tools.as_slice(), &[]);
     let text = joined(ZSTD);
-    let first = request(&text, &at).key(Alloc::global());
-    let second = request(&text, &at).key(Alloc::global());
+    let alloc = blaze_own::testing::heap().alloc();
+    let first = request(&text, &at).key(alloc);
+    let second = request(&text, &at).key(alloc);
     assert_eq!(first, second);
     let mut changed: std::vec::Vec<&str> = ZSTD.to_vec();
     changed[1] = "-O2";
-    let control = request(&joined(&changed), &at).key(Alloc::global());
+    let control = request(&joined(&changed), &at).key(alloc);
     assert_ne!(first, control, "PLANTED: a different argument must give another key");
 }
 
@@ -118,7 +149,7 @@ fn two_runs_give_one_key() {
 #[test]
 fn gcc_is_renamed_and_python_is_refused() {
     let tools = others();
-    let at = context(&tools, &[]);
+    let at = context(tools.as_slice(), &[]);
     for (argv, pinned) in [
         ("gcc\0-c\0/package/a.c\0-o\0/out/a.o", "clang"),
         ("/usr/bin/g++\0-c\0/package/a.cc", "clang++"),
@@ -127,14 +158,12 @@ fn gcc_is_renamed_and_python_is_refused() {
         assert_eq!(request(argv, &at).program.name.as_str(), pinned, "{argv:?}");
     }
     let python = "python3\0-c\0print(1)";
-    match to_spawn(python, &at, Alloc::global()) {
-        Err(CRequestError::NotCTool { program }) => assert_eq!(program.text(python), Some("python3")),
-        Err(other) => panic!("python3: wrong refusal: {}", other.show(python)),
-        Ok(_) => panic!("python3 was made a C request"),
+    match refused(python, &at) {
+        CRequestError::NotCTool { program } => assert_eq!(program.text(python), Some("python3")),
+        other => panic!("python3: wrong refusal: {}", other.show(python)),
     }
-    let no_tools: [Tool<'static>; 0] = [];
-    let bare = context(&no_tools, &[]);
-    assert!(matches!(to_spawn("g++\0-c\0/package/a.cc", &bare, Alloc::global()), Err(CRequestError::ToolNotPinned { .. })));
+    let bare = context(&[], &[]);
+    assert!(matches!(refused("g++\0-c\0/package/a.cc", &bare), CRequestError::ToolNotPinned { .. }));
 }
 
 /// An argument naming a host path is refused naming that argument: `-I/Users/x` joined, a path
@@ -145,7 +174,7 @@ fn gcc_is_renamed_and_python_is_refused() {
 #[test]
 fn a_host_include_is_refused() {
     let tools = others();
-    let at = context(&tools, &[]);
+    let at = context(tools.as_slice(), &[]);
     for (argv, bad) in [
         ("cc\0-I/Users/x\0-c\0/package/a.c", "-I/Users/x"),
         ("cc\0-c\0/package/../Users/x/a.c", "/package/../Users/x/a.c"),
@@ -153,11 +182,10 @@ fn a_host_include_is_refused() {
         ("cc\0-c\0/packagex/a.c", "/packagex/a.c"),
         ("cc\0-c\0/workspace/a.c", "/workspace/a.c"),
     ] {
-        match to_spawn(argv, &at, Alloc::global()) {
-            Err(CRequestError::HostPath { arg }) => assert_eq!(arg.text(argv), Some(bad), "{argv:?}"),
-            Err(other) => panic!("{argv:?}: wrong refusal: {}", other.show(argv)),
-            Ok(_) => panic!("{argv:?}: a host path was accepted"),
+        match refused(argv, &at) {
+            CRequestError::HostPath { arg } => assert_eq!(arg.text(argv), Some(bad), "{argv:?}"),
+            other => panic!("{argv:?}: wrong refusal: {}", other.show(argv)),
         }
     }
-    assert!(to_spawn("cc\0-I/package/inc\0-isysroot\0/sdk\0-c\0/package/a.c", &at, Alloc::global()).is_ok());
+    drop(request("cc\0-I/package/inc\0-isysroot\0/sdk\0-c\0/package/a.c", &at));
 }

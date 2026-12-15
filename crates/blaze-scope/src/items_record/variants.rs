@@ -17,7 +17,7 @@
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::{Soa, Vec};
 use crate::guarded::guard;
 use blaze_surface::RecordBytes;
@@ -105,7 +105,7 @@ where
             buf.0.push((owner.0.0, u64::from(*index)));
         }
         let (owners, indices) = buf.0.columns();
-        let mut scratch = AVec::with_capacity_in(id_col_bound(rows.len()), alloc);
+        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(rows.len()), alloc);
         let enum_len = encode_opt_id(owners, "the variant table's enum keys", alloc, &mut scratch, out)?;
         let idx_len = encode_opt_u64(indices, 0, "the variant table's indices", alloc, &mut scratch, out)?;
         patch_dir(out, dir_at, [enum_len, idx_len]);
@@ -185,7 +185,7 @@ mod tests {
         for i in 0..COUNT {
             distinct_ids.push(ContentId::of("distinct enum owner", &i.to_le_bytes()).0);
         }
-        let mut scratch: AVec<'_, u8> = AVec::with_capacity_in(id_col_bound(COUNT), alloc);
+        let mut scratch = blaze_own::Vec::with_capacity_in(id_col_bound(COUNT), alloc);
         let scratch_ptr = scratch.as_ptr();
         let scratch_cap = scratch.capacity();
         let mut col_out: RecordBytes<'_> = RecordBytes::with_capacity_in(id_col_bound(COUNT), alloc);

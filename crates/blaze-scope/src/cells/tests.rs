@@ -11,7 +11,7 @@ use blaze_sim::{Broke, Config, Tape};
 use blaze_surface::ScopeBuilder;
 
 use super::{CellPlant, CellStats, Cells, Outcome, Value};
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guarded, GuardedVec, guard};
 use crate::tests::{B, Imp, N, V, World, reference_imports, reference_world};
 use crate::{Edition, Namespace, Unresolved};
 
@@ -359,7 +359,7 @@ fn compare(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64; 3], 
     // Imports compared: bound by name, globs, failed.
     let mut seen = [0u64; 3];
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.uses.len() as u32 {
+        for i in 0..d.0.uses.len() as u32 {
             let want = reference.get(&(m, i)).copied();
             let got = c.outcome(m, i);
             let ok = match (got, want) {
@@ -371,7 +371,7 @@ fn compare(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64; 3], 
                 _ => false,
             };
             if !ok {
-                let u = &d.uses[i as usize];
+                let u = &d.0.uses[i as usize];
                 let parent = w.modules[&m].parent;
                 return Err(format!(
                     "the reference says {want:?}, the cells {got:?}: import {i} ({:?} {:?} {:?}) of {m:x} (parent {parent:?})",
@@ -403,7 +403,7 @@ fn case_in(tape: &Tape, calls: bool) -> Result<(CellStats, [u64; 3]), Broke> {
         return Err(Broke::Oracle(format!("counters differ by push order: {:?} then {:?}", first.stats, second.stats)));
     }
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.uses.len() as u32 {
+        for i in 0..d.0.uses.len() as u32 {
             if first.outcome(m, i) != second.outcome(m, i) {
                 return Err(Broke::Oracle(format!("import {i} of {m:x} differs by push order")));
             }
@@ -622,7 +622,7 @@ fn a_stalled_outside_call_is_marked_before_the_stall() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
     let other = w.root(5, Edition::E2021);
-    w.cr(root).macro_use.push(crate::MacroUseCrate::all(other));
+    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(other)); };
     let m = w.module(root, "m", V::Pub);
     w.glob(m, "self::k", V::Priv);
     let call = w.call(m, "mx", crate::CallShape::FnLike);
@@ -706,7 +706,7 @@ fn compare_wide(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64;
     // equal, outside, R6 errors
     let mut seen = [0u64; 3];
     for (&m, d) in w.decls.iter() {
-        for i in 0..d.uses.len() as u32 {
+        for i in 0..d.0.uses.len() as u32 {
             let got = c.outcome(m, i);
             if got == Some(Outcome::Outside) {
                 seen[1] += 1;
@@ -724,7 +724,7 @@ fn compare_wide(w: &World, root: ItemKey, c: &Cells<'static, N>) -> Result<[u64;
                 _ => false,
             };
             if !ok {
-                let u = &d.uses[i as usize];
+                let u = &d.0.uses[i as usize];
                 return Err(format!("the reference says {want:?}, the cells {got:?}: import {i} ({:?} {:?} {:?}) of {m:x}", u.path.kind, u.path.segments, u.leaf));
             }
             seen[0] += 1;
@@ -757,10 +757,10 @@ fn program(w: &World) -> String {
         out.push_str(&format!("module {k:x}: {info:?}\n"));
     }
     for (k, root) in w.roots.iter() {
-        out.push_str(&format!("crate {k:?}: {root:?}\n"));
+        out.push_str(&format!("crate {k:?}: {:?}\n", root.0));
     }
     for (k, d) in w.decls.iter() {
-        out.push_str(&format!("text of {k:x}: {d:?}\n"));
+        out.push_str(&format!("text of {k:x}: {:?}\n", d.0));
     }
     out
 }
@@ -893,8 +893,9 @@ fn a_path_through_an_enum_reads_its_variants() {
     assert!(matches!(ok.call_outcome(call), Some(Outcome::Called(d)) if d.key == cl), "{:?}", ok.call_outcome(call));
     // The edge as the record's list holds it: the enum under its own kind (c10-r12-zc2 wrote
     // it as a module: "globs_differ 21"), narrowed to the enum's visibility.
-    let mut written = ScopeBuilder::new_in(g, Alloc::global());
-    ok.written(&mut written).expect("`g` is written");
+    let mut storage = guard(ScopeBuilder::new(g), Alloc::global());
+    let written = &mut storage.0;
+    with alloc = Alloc::global() { ok.written(written) }.expect("`g` is written");
     assert_eq!(written.globs.len(), 1);
     assert_eq!((written.globs[0].source, written.globs[0].vis), (crate::Def { key: e, kind: crate::DefKind::Enum }, krate));
     let mut bad = with_enums(&w, root, enums, CellPlant::EnumIsOutside);
@@ -946,7 +947,7 @@ fn a_path_into_a_dependency_reads_its_decided_names() {
     w.glob(b, "e::m", V::Pub);
     w.use_as(b, "self::T", "T2", V::Pub);
     w.use_as(b, "x::m::S", "S3", V::Pub);
-    let u = w.decls.get_mut(&b).and_then(|d| d.uses.last_mut()).expect("the use just written");
+    let u = w.decls.get_mut(&b).and_then(|d| d.0.uses.last_mut()).expect("the use just written");
     u.path.kind = crate::PathKind::DollarCrate(crate::tests::crate_key(2));
     u.path.segments.remove_shift(0);
     let ok = with_dep(&w, root, dep, CellPlant::None);
@@ -975,9 +976,9 @@ fn the_macro_use_prelude_reads_the_dependencys_exports() {
     let root = w.root(1, Edition::E2021);
     let dep = w.root(2, Edition::E2021);
     let mac = w.rules_with(dep, "mac", true);
-    w.cr(dep).macro_exports.push(("mac", mac, crate::MacroShapes::FN_LIKE));
+    with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("mac", mac, crate::MacroShapes::FN_LIKE)); };
     w.dep(root, "e", dep);
-    w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
     let call = w.call(root, "mac", crate::CallShape::FnLike);
     let nope = w.call(root, "nope", crate::CallShape::FnLike);
     let ok = with_dep(&w, root, dep, CellPlant::None);
@@ -1085,10 +1086,12 @@ fn a_mod_line_without_a_text_is_bound_and_unknown_inside() {
     assert_eq!(named_def(outcome(&ok, root, 0), Namespace::Types), Some(c), "`d`: {:?}", outcome(&ok, root, 0));
     assert_eq!(outcome(&ok, root, 1), Outcome::Outside, "`u` is unknown");
     assert_eq!(&ok.unread[..], &[c][..]);
-    let mut written = ScopeBuilder::new_in(root, Alloc::global());
-    let (_, unknown) = ok.written(&mut written).expect("the root is a module");
+    let mut written = guard(ScopeBuilder::new(root), Alloc::global());
+    let (_, unknown) = with alloc = Alloc::global() { ok.written(&mut written.0) }.expect("the root is a module");
     assert_eq!(unknown, 1, "the root holds one import that is unknown");
-    assert!(ok.written(&mut ScopeBuilder::new_in(c, Alloc::global())).is_none(), "an unread module has no lists");
+    let mut unread = guard(ScopeBuilder::new(c), Alloc::global());
+    let lists = with alloc = Alloc::global() { ok.written(&mut unread.0) };
+    assert!(lists.is_none(), "an unread module has no lists");
     let refused = Cells::load_planted(&w, root, None, CellPlant::UnreadModuleRefuses, Alloc::global());
     assert!(matches!(refused, Err(super::CellError::Facts { module, .. }) if module == c), "the control UnreadModuleRefuses");
 }
@@ -1107,7 +1110,7 @@ fn a_self_import_binds_the_type_namespace_alone() {
     let k = w.module(b, "k", V::Pub);
     w.fun(b, "k", V::Pub);
     w.use_as(root, "self::b::k", "u", V::Priv);
-    let last = w.decls.get_mut(&root).expect("the root's text").uses.last_mut().expect("the import");
+    let last = w.decls.get_mut(&root).expect("the root's text").0.uses.last_mut().expect("the import");
     last.leaf = crate::UseForm::Named { rename: crate::Rename::To("u"), types_only: true };
     let ok = cells_of(&w, root, CellPlant::None);
     assert_eq!(named_def(outcome(&ok, root, 0), Namespace::Types), Some(k));
@@ -1131,15 +1134,17 @@ fn a_module_no_mod_line_names_is_loaded_later_and_written() {
     let root = w.root(1, Edition::E2021);
     let s = w.item(root, "S", Namespace::Types, crate::DefKind::Other, V::Pub);
     let blk = w.module(root, "blk", V::Priv);
-    w.decls.get_mut(&root).expect("the root's text").mods.retain(|c| c.module != blk);
+    assert_eq!(w.decls.get_mut(&root).expect("the root's text").0.mods.pop().expect("private child").module, blk);
     let q = w.item(blk, "Q", Namespace::Types, crate::DefKind::Other, V::Priv);
     w.use_as(blk, "super::S", "T", V::Priv);
     let mut c = cells_of(&w, root, CellPlant::None);
-    let mut written = ScopeBuilder::new_in(blk, Alloc::global());
-    assert!(c.written(&mut written).is_none(), "the control: not told of, no lists");
+    let mut storage = guard(ScopeBuilder::new(blk), Alloc::global());
+    let written = &mut storage.0;
+    let lists = with alloc = Alloc::global() { c.written(written) };
+    assert!(lists.is_none(), "the control: not told of, no lists");
     assert_eq!(c.load_more(&w, &[blk]).map_err(|e| format!("{e}")), Ok(1));
     c.run(&w, &|_, _| {}, &[]).unwrap_or_else(|e| panic!("the core runs: {e}"));
-    let (_, unknown) = c.written(&mut written).expect("told of, it is a module");
+    let (_, unknown) = with alloc = Alloc::global() { c.written(written) }.expect("told of, it is a module");
     assert_eq!(unknown, 0);
     let got: Vec<(N, ItemKey, crate::Origin)> = written.bindings.iter().map(|e| (e.name, e.binding.def.key, e.binding.origin)).collect();
     assert_eq!(got, [("Q", q, crate::Origin::Declared), ("T", s, crate::Origin::Import)]);
@@ -1273,7 +1278,7 @@ fn a_use_of_crate_alone_binds_the_root() {
 fn a_tool_attribute_is_inert() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
-    w.cr(root).tools.push("rustfmt");
+    with alloc = Alloc::global() { w.cr(root).tools.push("rustfmt"); };
     w.call_on(root, "rustfmt::skip", crate::CallShape::Attr, Some(0));
     assert_eq!(written_errors(&w, root, CellPlant::None), "[]", "a tool attribute is no call");
     let bad = written_errors(&w, root, CellPlant::ToolAttrIsACall);
@@ -1289,9 +1294,9 @@ fn written_errors(w: &World, root: ItemKey, plant: CellPlant) -> String {
     };
     c.run(w, &expand, &[]).expect("the core runs");
     let ix = c.write_index(Alloc::global());
-    let (scope, unknown) = c.scope(&ix, root, Alloc::global()).expect("the root is written");
-    assert_eq!(unknown, 0, "{:?}", scope.errors);
-    format!("{:?}", scope.errors)
+    let (scope, unknown) = with alloc = Alloc::global() { c.scope(&ix, root) }.expect("the root is written");
+    assert_eq!(unknown, 0, "{:?}", scope.0.errors);
+    format!("{:?}", scope.0.errors)
 }
 
 /// evm2 and reth_engine_tree (c10-r17a: "scope errors old 9 cells 2; error old
@@ -1416,25 +1421,27 @@ fn u32_depth_does_not_saturate_at_u16_max() {
     }
     assert_eq!(c.frags[parent as usize].depth, 65_535);
 
-    let mut decls = crate::DeclsBuilder::new_in(alloc);
+    let mut decls = guard(crate::DeclsBuilder::new(), alloc);
     let call_key = ItemKey(blaze_id::ContentId([9; 32]));
-    decls.calls.push(crate::MacroCallDecl {
-        call: call_key,
-        path: crate::Path { kind: crate::PathKind::Plain, segments: blaze_own::AVec::from_slice_in(&["m"], alloc) },
-        kind: crate::CallShape::FnLike,
-        role: blaze_surface::CallRole::Call,
-        item: None,
-        pos: 0,
-    });
+    with alloc = alloc {
+        decls.0.calls.push(crate::MacroCallDecl {
+            call: call_key,
+            path: crate::Path { kind: crate::PathKind::Plain, segments: blaze_own::cap::Vec::from_slice(&["m"]) },
+            kind: crate::CallShape::FnLike,
+            role: blaze_surface::CallRole::Call,
+            item: None,
+            pos: 0,
+        });
+    }
 
     // At parent depth 65_535, the new fragment's depth is 65_536 -> deep under limit 65_536.
-    let deep_frag = c.read_fragment(c.root, &decls, Some((parent, 0))).expect("read_fragment at 65536");
+    let deep_frag = c.read_fragment(c.root, &decls.0, Some((parent, 0))).expect("read_fragment at 65536");
     assert_eq!(c.frags[deep_frag as usize].depth, 65_536);
     assert!(c.items.last().expect("call pushed").deep, "depth 65_536 must be TooDeep under limit 65_536");
 
     // Under limit 65_537, the exact same depth 65_536 is allowed (`deep == false`).
     c.recursion_limit = 65_537;
-    let ok_frag = c.read_fragment(c.root, &decls, Some((parent, 0))).expect("read_fragment allowed at 65536");
+    let ok_frag = c.read_fragment(c.root, &decls.0, Some((parent, 0))).expect("read_fragment allowed at 65536");
     assert_eq!(c.frags[ok_frag as usize].depth, 65_536);
     assert!(!c.items.last().expect("call pushed").deep, "depth 65_536 must be allowed under limit 65_537");
 }
@@ -1490,11 +1497,13 @@ fn a_2015_use_path_starts_at_the_crate_root() {
     let alloc = blaze_own::testing::heap().alloc();
     let good = with_dep(&w, root, dep, CellPlant::None);
     let gix = good.write_index(alloc);
-    let (gscope, _) = good.scope(&gix, ti, alloc).expect("`task_info` is written");
+    let (gscope, _) = with alloc = alloc { good.scope(&gix, ti) }.expect("`task_info` is written");
+    let gscope = &gscope.0;
     assert!(!gscope.errors.iter().any(|e| matches!(e, blaze_surface::ScopeError::RestrictedNotAncestor { .. })), "`pub(in task_info)`: {:?}", gscope.errors);
     let bad = with_dep(&w, root, dep, CellPlant::Use2015Lexical);
     let ix = bad.write_index(alloc);
-    let (scope, _) = bad.scope(&ix, ti, alloc).expect("`task_info` is written");
+    let (scope, _) = with alloc = alloc { bad.scope(&ix, ti) }.expect("`task_info` is written");
+    let scope = &scope.0;
     assert!(
         scope.errors.iter().any(|e| matches!(e, blaze_surface::ScopeError::RestrictedNotAncestor { .. })),
         "the control, `pub(in task_info)`: {:?}",
@@ -1613,13 +1622,13 @@ fn a_blocks_module_reads_the_textual_scope_around_its_body() {
     let before = w.rules(b, "before");
     w.rules(b, "after");
     let blk = w.module(b, "blk", V::Priv);
-    w.decls.get_mut(&b).expect("b's text").mods.retain(|c| c.module != blk);
+    assert_eq!(w.decls.get_mut(&b).expect("b's text").0.mods.pop().expect("private child").module, blk);
     let (c_far, c_before, c_after) = (w.call(blk, "far", fn_like), w.call(blk, "before", fn_like), w.call(blk, "after", fn_like));
     let e = w.module(root, "e", V::Pub);
     let mk = w.call(e, "mk", fn_like);
     let inner = w.rules(mk, "inner");
     let blk2 = w.module(e, "blk2", V::Priv);
-    w.decls.get_mut(&e).expect("e's text").mods.retain(|c| c.module != blk2);
+    assert_eq!(w.decls.get_mut(&e).expect("e's text").0.mods.pop().expect("private child").module, blk2);
     let (c_inner, c_far2) = (w.call(blk2, "inner", fn_like), w.call(blk2, "far", fn_like));
     // `before` is `b`'s first ordered entry, `inner` the expansion's first: each body follows it.
     let place = |m: ItemKey| if m == blk { Some((b, 1)) } else if m == blk2 { Some((mk, 1)) } else { None };
@@ -1837,7 +1846,7 @@ fn a_call_reads_only_its_own_sub_namespace() {
 /// The written scope of module `m` of the crate `root` is the root of, the core planted with
 /// `plant` and run forward or `backward` (items evaluated, and so calls expanded, from the last
 /// id first).
-fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backward: bool) -> blaze_surface::ScopeBuilder<'static, N> {
+fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backward: bool) -> Guarded<'static, ScopeBuilder<N>> {
     w.expanded.borrow_mut().clear();
     let mut c = Cells::load_planted(w, root, None, plant, Alloc::global()).expect("the load");
     c.backward = backward;
@@ -1846,13 +1855,13 @@ fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backwar
     };
     c.run(w, &expand, &[]).expect("the core runs");
     let ix = c.write_index(Alloc::global());
-    let (scope, unknown) = c.scope(&ix, m, Alloc::global()).expect("the module is written");
-    assert_eq!(unknown, 0, "{:?}", scope.errors);
+    let (scope, unknown) = with alloc = Alloc::global() { c.scope(&ix, m) }.expect("the module is written");
+    assert_eq!(unknown, 0, "{:?}", scope.0.errors);
     scope
 }
 
 /// The names of the `WiderReexport` errors among `errors`, in their order.
-fn wider_names(errors: &[blaze_surface::ScopeError<N, blaze_surface::Path<'static, N>>]) -> Vec<N> {
+fn wider_names(errors: &[blaze_surface::ScopeError<N, blaze_surface::Path<N>>]) -> Vec<N> {
     errors
         .iter()
         .filter_map(|e| match e {
@@ -1885,17 +1894,19 @@ fn a_use_wider_than_its_target_is_an_error() {
     w.use_as(a, "self::s", "u", V::Crate);
     w.use_as(a, "self::p", "q", V::Pub);
     let r = written_scope(&w, root, root, CellPlant::None, false);
+    let r = &r.0;
     assert_eq!(wider_names(&r.errors), ["foo"], "the root: {:?}", r.errors);
     assert!(r.errors.iter().all(|e| matches!(e, blaze_surface::ScopeError::WiderReexport { ns: Namespace::Types, def, .. } if def.key == foo)), "{:?}", r.errors);
     assert!(r.bindings.iter().any(|e| e.name == "foo2" && e.binding.def.key == foo), "`foo2` is bound: {:?}", r.bindings);
     let sa = written_scope(&w, root, a, CellPlant::None, false);
+    let sa = &sa.0;
     assert_eq!(wider_names(&sa.errors), ["s"], "`a`: {:?}", sa.errors);
     assert_eq!(sa.errors.len(), 1, "`a`: {:?}", sa.errors);
     for (name, def) in [("t", s), ("u", s), ("q", p)] {
         assert!(sa.bindings.iter().any(|e| e.name == name && e.binding.def.key == def), "`{name}` is bound: {:?}", sa.bindings);
     }
-    assert!(written_scope(&w, root, root, CellPlant::NoWiderReexport, false).errors.is_empty(), "the control, the root");
-    assert!(written_scope(&w, root, a, CellPlant::NoWiderReexport, false).errors.is_empty(), "the control, `a`");
+    assert!(written_scope(&w, root, root, CellPlant::NoWiderReexport, false).0.errors.is_empty(), "the control, the root");
+    assert!(written_scope(&w, root, a, CellPlant::NoWiderReexport, false).0.errors.is_empty(), "the control, `a`");
 }
 
 /// futures_util (c10-r17c: the root's `macro_exports` in another order than the old core's).
@@ -1927,11 +1938,11 @@ fn macro_exports_are_in_text_order_whatever_the_expansion_order() {
     w.rules_with(c1, "p", true);
     let c2 = w.call(root, "x::m", crate::CallShape::FnLike);
     w.rules_with(c2, "q", true);
-    let names = |s: &blaze_surface::ScopeBuilder<'static, N>| s.macro_exports.iter().map(|d| d.name).collect::<Vec<N>>();
+    let names = |s: &Guarded<'static, ScopeBuilder<N>>| s.0.macro_exports.iter().map(|d| d.name).collect::<Vec<N>>();
     let fwd = written_scope(&w, root, root, CellPlant::None, false);
     let bwd = written_scope(&w, root, root, CellPlant::None, true);
     assert_eq!(names(&fwd), ["s", "sb", "p", "q"], "forward");
-    assert_eq!(format!("{fwd:?}"), format!("{bwd:?}"), "the whole scope, forward and backward");
+    assert_eq!(format!("{:?}", fwd.0), format!("{:?}", bwd.0), "the whole scope, forward and backward");
     let pf = written_scope(&w, root, root, CellPlant::ExportsByExpansionTime, false);
     let pb = written_scope(&w, root, root, CellPlant::ExportsByExpansionTime, true);
     assert_ne!(names(&pf), names(&pb), "the control: the schedules differ: {:?} {:?}", names(&pf), names(&pb));
@@ -1959,10 +1970,10 @@ fn a_blocks_call_reads_its_modules_named_import_before_the_prelude() {
         let dep = w.root(2, Edition::E2021);
         let format = w.rules_with(dep, "format", true);
         let other = w.rules_with(dep, "other", true);
-        w.cr(dep).macro_exports.push(("format", format, crate::MacroShapes::FN_LIKE));
-        w.cr(dep).macro_exports.push(("other", other, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("format", format, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("other", other, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
         if renamed {
             w.use_as(root, "e::other", "format", V::Priv);
         }
@@ -2073,10 +2084,10 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         let dep = w.root(2, Edition::E2021);
         let std_assert = w.rules_with(dep, "assert_eq", true);
         let pretty_assert = w.rules_with(dep, "pretty_assert_eq", true);
-        w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE));
-        w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
         w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
 
         let unrelated = w.module(root, "unrelated", V::Pub);
@@ -2099,10 +2110,10 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         let dep = w.root(2, Edition::E2021);
         let std_assert = w.rules_with(dep, "assert_eq", true);
         let pretty_assert = w.rules_with(dep, "pretty_assert_eq", true);
-        w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE));
-        w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
         w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
         w.item(root, "MyEnum", Namespace::Types, crate::DefKind::Enum, V::Pub);
 
@@ -2122,10 +2133,10 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         let dep = w.root(2, Edition::E2021);
         let std_assert = w.rules_with(dep, "assert_eq", true);
         let pretty_assert = w.rules_with(dep, "pretty_assert_eq", true);
-        w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE));
-        w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep));
+        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
 
         let bar = w.module(root, "bar", V::Pub);
         w.use_as(bar, "e::pretty_assert_eq", "assert_eq", V::Pub);
@@ -2164,7 +2175,7 @@ fn macro2_at_dep_root_is_excluded_from_macro_use_prelude() {
         V::Pub,
     );
     let std_legacy = w.rules_with(std_like, "legacy_mac", true);
-    w.cr(std_like).macro_exports.push(("legacy_mac", std_legacy, crate::MacroShapes::FN_LIKE));
+    with alloc = Alloc::global() { w.cr(std_like).macro_exports.push(("legacy_mac", std_legacy, crate::MacroShapes::FN_LIKE)); };
     let std_prelude = w.module(std_like, "prelude", V::Pub);
     let std_cfg_select = w.item(
         std_prelude,
@@ -2177,12 +2188,12 @@ fn macro2_at_dep_root_is_excluded_from_macro_use_prelude() {
     // other crate: legacy `assert_matches` and `legacy_mac`.
     let other_assert_matches = w.rules_with(other, "assert_matches", true);
     let other_legacy = w.rules_with(other, "legacy_mac", true);
-    w.cr(other).macro_exports.push(("assert_matches", other_assert_matches, crate::MacroShapes::FN_LIKE));
-    w.cr(other).macro_exports.push(("legacy_mac", other_legacy, crate::MacroShapes::FN_LIKE));
+    with alloc = Alloc::global() { w.cr(other).macro_exports.push(("assert_matches", other_assert_matches, crate::MacroShapes::FN_LIKE)); };
+    with alloc = Alloc::global() { w.cr(other).macro_exports.push(("legacy_mac", other_legacy, crate::MacroShapes::FN_LIKE)); };
 
     w.dep(root, "other", other);
     w.dep(root, "std_like", std_like);
-    w.cr(root).macro_use.push(crate::MacroUseCrate::all(std_like));
+    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(std_like)); };
     w.cr(root).head.prelude = Some(std_prelude);
 
     let parent = w.module(root, "parent", V::Priv);
@@ -2252,7 +2263,6 @@ fn macro2_at_dep_root_is_excluded_from_macro_use_prelude() {
 fn an_edit_refusal_is_named_never_solved_whole() {
     use super::{Edit, EditError, GroupRecords, GroupSolver, MemberRefusal, MemberRefusalOf, NameGroup, NotIncremental, OneGroupRefusal, re_solve};
     use blaze_id::ContentId;
-    use blaze_own::AVec;
 
     #[derive(Clone, Copy, Debug)]
     enum Fake {
@@ -2274,12 +2284,12 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     }
     impl GroupSolver<'static> for Refusing {
         type Refusal = OneGroupRefusal<Fake>;
-        fn solve(&mut self, _: &[ItemKey], _: &dyn GroupRecords) -> Result<AVec<'static, NameGroup<'static>>, Self::Refusal> {
+        fn solve(&mut self, _: &[ItemKey], _: &dyn GroupRecords) -> Result<GuardedVec<'static, NameGroup<'static>>, Self::Refusal> {
             self.asked += 1;
             match self.refusal {
                 Some(Fake::Widened) => Err(OneGroupRefusal::Widened { most: super::edit::MOST_WIDENINGS }),
                 Some(r) => Err(OneGroupRefusal::Crate(r)),
-                None => Ok(AVec::new_in(blaze_own::testing::heap().alloc())),
+                None => Ok(GuardedVec::new_in(blaze_own::testing::heap().alloc())),
             }
         }
     }
@@ -2343,7 +2353,7 @@ fn macro_expanded_macro_use_extern_crate_wakes_calls_forward_and_backward() {
     let root = w.root(1, Edition::E2021);
     let dep = w.root(2, Edition::E2021);
     let mac = w.rules_with(dep, "doctest", true);
-    w.cr(dep).macro_exports.push(("doctest", mac, crate::MacroShapes::FN_LIKE));
+    with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("doctest", mac, crate::MacroShapes::FN_LIKE)); };
     w.dep(root, "doc_comment", dep);
 
     let sub = w.module(root, "sub", V::Pub);
@@ -2426,8 +2436,8 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
         let prelude_dup = w.item(prelude, "dup", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
         let dep2_dup = w.rules_with(dep2, "dup", true);
         let dep2_excluded = w.rules_with(dep2, "excluded", true);
-        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
-        w.cr(dep2).macro_exports.push(("excluded", dep2_excluded, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep2).macro_exports.push(("excluded", dep2_excluded, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "dep2", dep2);
         w.cr(root).head.prelude = Some(prelude);
 
@@ -2468,12 +2478,12 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
         let dep2 = w.root(3, Edition::E2021);
         let dep1_dup = w.rules_with(dep1, "dup", true);
         let dep2_dup = w.rules_with(dep2, "dup", true);
-        w.cr(dep1).macro_exports.push(("dup", dep1_dup, crate::MacroShapes::FN_LIKE));
-        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep1).macro_exports.push(("dup", dep1_dup, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "dep1", dep1);
         w.dep(root, "dep2", dep2);
         // Root-text `#[macro_use] extern crate dep2;` is preloaded in `CrateRoot` AND present in root decls after `emit_dep1!`.
-        w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep2));
+        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep2)); };
 
         w.rules(root, "emit_dep1");
         let emit1 = w.call(root, "emit_dep1", crate::CallShape::FnLike);
@@ -2508,8 +2518,8 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
         let dep2 = w.root(3, Edition::E2021);
         let dep1_dup = w.rules_with(dep1, "dup", true);
         let dep2_dup = w.rules_with(dep2, "dup", true);
-        w.cr(dep1).macro_exports.push(("dup", dep1_dup, crate::MacroShapes::FN_LIKE));
-        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep1).macro_exports.push(("dup", dep1_dup, crate::MacroShapes::FN_LIKE)); };
+        with alloc = Alloc::global() { w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "dep1", dep1);
         w.dep(root, "dep2", dep2);
 
@@ -2554,7 +2564,7 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
         let prelude_emit = w.item(prelude, "emit", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
         let prelude_dup = w.item(prelude, "dup", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
         let dep2_dup = w.rules_with(dep2, "dup", true);
-        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "dep2", dep2);
         w.cr(root).head.prelude = Some(prelude);
 
@@ -2589,7 +2599,7 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
         let _prelude_emit = w.item(prelude, "emit", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
         let _prelude_dup = w.item(prelude, "dup", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
         let dep2_dup = w.rules_with(dep2, "dup", true);
-        w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE));
+        with alloc = Alloc::global() { w.cr(dep2).macro_exports.push(("dup", dep2_dup, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "dep2", dep2);
         w.cr(root).head.prelude = Some(prelude);
 

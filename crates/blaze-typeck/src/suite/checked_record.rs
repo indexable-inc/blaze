@@ -6,13 +6,10 @@
 //! has equal bytes (two checks of one body encode equal). The tests here are the controls:
 //! each removes what the property depends on and watches it fail.
 
-use std::format;
-use std::string::String;
-
 use blaze_own::Alloc;
 
 use super::prim_case;
-use crate::checked_record::{COLS, CheckedRecord, CheckedRecordError, Col, decode, encode};
+use crate::checked_record::{CheckedRecord, CheckedRecordError, Col, decode, encode};
 use crate::columns::Checked;
 use crate::ids::{ExprId, LangItem};
 use crate::portable::PTy;
@@ -224,14 +221,12 @@ fn the_record_is_read_in_place() {
 /// past the list decodes to none.
 #[test]
 fn every_lang_tag_decodes_to_its_item() {
-    let mut seen = String::new();
-    for (i, &l) in LangItem::ALL.iter().enumerate() {
-        assert_eq!(l as usize, i, "LangItem::ALL is not in declaration order at {i} ({l:?})");
-        assert_eq!(LangItem::of_tag(i as u8), Some(l));
-        seen = format!("{l:?}");
+    for &item in &LangItem::ALL {
+        assert_eq!(LangItem::of_tag(item as u8), Some(item));
     }
-    assert_eq!(seen, "Provide", "the list ends at the last variant");
-    assert_eq!(LangItem::of_tag(LangItem::ALL.len() as u8), None, "control: a tag past the list");
+    assert_eq!(LangItem::of_tag(108), None, "retired tag");
+    assert_eq!(LangItem::DropWith as u8, 109);
+    assert_eq!(LangItem::of_tag(LangItem::Hash as u8 + 1), None, "past the list");
 }
 
 /// A record written with the previous layout magic (`bzchkd06`) is rejected cleanly.

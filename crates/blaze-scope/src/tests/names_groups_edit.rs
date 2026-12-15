@@ -18,7 +18,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::AVec;
+use crate::GuardedVec;
 
 use super::entry::{Texts, input};
 use super::names_groups::{CUT_T, CYCLE_EDIT_T, CYCLE_T, Groups, PLAIN_FN_T, PLAIN_T, RECUT_T, RULES_ABOVE_T, RULES_BELOW_T, USE_ADDED_T, USE_T};
@@ -56,7 +56,7 @@ struct Only<'r> {
 }
 
 impl Par for Only<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

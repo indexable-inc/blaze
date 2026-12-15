@@ -39,6 +39,13 @@ use crate::{
     Template, TestBits, Unit, Walk, count,
 };
 
+/// The capability vector supports only the shift and swap entries in the vector rename table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameReceiver {
+    Named(Owner),
+    CapabilityVector,
+}
+
 /// The rules that have sequences in `sequences::SEQS`: when none of them runs, the matcher's
 /// pass is not made.
 const SEQUENCE_RULES: [Rule; 11] = [
@@ -3668,6 +3675,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: one turn per token of the signature.
         while k < to {
             if let Some(word) = self.word(self.tok(k)) {
+                // Capability containers leave the allocator to the caller.
+                if matches!(word, "Vec" | "String" | "Box") && self.cap_path_before(k) {
+                    k += 1;
+                    continue;
+                }
                 let next_open = k + 1 < to && matches!(self.tok(k + 1), Some(n) if n.k == K::P(b'<'));
                 let t = self.toks[k];
                 if word == "String" && !next_open {
@@ -5375,7 +5387,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// An old name of blaze-own's collections. Fixed where the receiver is known to be
     /// blaze-own's: a local whose every binding in this item is a typed `let` or parameter of a
     /// blaze-own type, or a `let` from a blaze-own constructor; or a path call through a
-    /// blaze-own type (`AVec::insert(..)`). Reported for a person, not fixed, where the name is
+    /// blaze-own type (`blaze_own::cap::Vec::insert(..)`). Reported for a person where the name is
     /// one only blaze-own has (`insert_many`, `try_insert_many`) and the receiver is unknown.
     /// Not reported otherwise: `insert`, `remove`, `contains` and `position` are also std's
     /// maps', sets', slices' and iterators'.
@@ -5400,7 +5412,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         };
         let renames = self.rules.renames();
-        let row = owner.and_then(|o| renames.iter().position(|r| r.owner == o && r.old == w));
+        let row = owner.and_then(|receiver| {
+            renames.iter().position(|r| {
+                r.old == w && match receiver {
+                    RenameReceiver::Named(owner) => r.owner == owner,
+                    RenameReceiver::CapabilityVector => r.owner == Owner::Vec && matches!(r.new, "insert_shift" | "remove_shift" | "remove_swap"),
+                }
+            })
+        });
         match row {
             Some(row) => {
                 let rename = renames[row];
@@ -5430,8 +5449,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// The owner every binding of `name` in tokens `from..to` agrees on, if one says one and
     /// none says otherwise or is a pattern this cannot read.
-    fn owner_of_local(&self, name: &str, from: usize, to: usize) -> Option<Owner> {
-        let mut agreed: Option<Owner> = None;
+    fn owner_of_local(&self, name: &str, from: usize, to: usize) -> Option<RenameReceiver> {
+        let mut agreed: Option<RenameReceiver> = None;
         let mut k = from;
         // Bounded: one turn per token of the range.
         while k < to {
@@ -5480,7 +5499,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         agreed
     }
 
-    fn owner_of_type(&self, mut k: usize) -> Option<Owner> {
+    fn owner_of_type(&self, mut k: usize) -> Option<RenameReceiver> {
         // Bounded: each turn moves `k` past one `&`, lifetime or `mut`.
         while matches!(self.tok(k), Some(t) if t.k == K::P(b'&') || t.k == K::Life) || self.is_word(self.tok(k), "mut") {
             k += 1;
@@ -5488,38 +5507,53 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.owner_of_path(k).map(|(owner, _)| owner)
     }
 
-    fn owner_of_init(&self, k: usize) -> Option<Owner> {
+    fn owner_of_init(&self, k: usize) -> Option<RenameReceiver> {
         if self.is_word(self.tok(k), "vec_in") && matches!(self.tok(k + 1), Some(t) if t.k == K::P(b'!')) {
-            return Some(Owner::Vec);
+            return Some(RenameReceiver::Named(Owner::Vec));
         }
         if self.is_word(self.tok(k), "blaze_own")
             && self.colons_at(k + 1)
             && self.is_word(self.tok(k + 3), "vec_in")
             && matches!(self.tok(k + 4), Some(t) if t.k == K::P(b'!'))
         {
-            return Some(Owner::Vec);
+            return Some(RenameReceiver::Named(Owner::Vec));
         }
         let (owner, last) = self.owner_of_path(k)?;
         self.colons_at(last + 1).then_some(owner)
     }
 
-    /// A blaze-own collection type named at `k` (`AVec`, `ADeque`, `UnmanagedSoa`, `FrameSoa`,
-    /// `FixedVec`, or `blaze_own::Vec` and the like), and its last token.
-    fn owner_of_path(&self, k: usize) -> Option<(Owner, usize)> {
+    fn cap_path_before(&self, k: usize) -> bool {
+        k >= 6 && self.colons_before(k) && self.is_word(self.tok(k - 3), "cap")
+            && self.colons_before(k - 3) && self.is_word(self.tok(k - 6), "blaze_own")
+    }
+
+    /// A blaze-own collection type named at `k` and its last token. A bare `Vec` can
+    /// also come from the standard library, so only fix a qualified vector path.
+    fn owner_of_path(&self, k: usize) -> Option<(RenameReceiver, usize)> {
         let alias = |w: &str| match w {
-            "AVec" => Some(Owner::Vec),
-            "ADeque" => Some(Owner::Deque),
-            "UnmanagedSoa" | "FrameSoa" => Some(Owner::Soa),
-            "FixedVec" => Some(Owner::Fixed),
+            "ADeque" => Some(RenameReceiver::Named(Owner::Deque)),
+            "FrameSoa" => Some(RenameReceiver::Named(Owner::Soa)),
+            "FixedVec" => Some(RenameReceiver::Named(Owner::Fixed)),
             _ => None,
         };
         let word = self.word(self.tok(k))?;
         if word == "blaze_own" && self.colons_at(k + 1) {
+            if self.cap_path_before(k + 6) {
+                let named = self.word(self.tok(k + 6))?;
+                let owner = if named == "Vec" {
+                    RenameReceiver::CapabilityVector
+                } else if named == "Soa" {
+                    RenameReceiver::Named(Owner::Soa)
+                } else {
+                    return None;
+                };
+                return Some((owner, k + 6));
+            }
             let named = self.word(self.tok(k + 3))?;
             let owner = match named {
-                "Vec" => Some(Owner::Vec),
-                "VecDeque" => Some(Owner::Deque),
-                "Soa" => Some(Owner::Soa),
+                "Vec" => Some(RenameReceiver::Named(Owner::Vec)),
+                "VecDeque" => Some(RenameReceiver::Named(Owner::Deque)),
+                "Soa" => Some(RenameReceiver::Named(Owner::Soa)),
                 _ => alias(named),
             }?;
             return Some((owner, k + 3));
@@ -5528,12 +5562,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// The owner of the path that ends at token `k` (before `::name(`).
-    fn owner_of_path_end(&self, k: usize) -> Option<Owner> {
-        if self.colons_before(k) {
-            let (owner, last) = self.owner_of_path(k - 3)?;
-            return (last == k).then_some(owner);
-        }
-        let (owner, last) = self.owner_of_path(k)?;
+    fn owner_of_path_end(&self, k: usize) -> Option<RenameReceiver> {
+        let start = if self.cap_path_before(k) {
+            k - 6
+        } else if self.colons_before(k) {
+            k.checked_sub(3)?
+        } else {
+            k
+        };
+        let (owner, last) = self.owner_of_path(start)?;
         (last == k).then_some(owner)
     }
 

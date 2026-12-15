@@ -591,7 +591,7 @@ mod tests {
         let r_outer = LexicalRegionId::new(1);
         let r_inner = LexicalRegionId::new(2);
         let u32_ty = env.analysis.scalar(4);
-        // `BVec<'r_inner, u32>`: dynamically sized handle parameterized by `r_inner`.
+        // `Vec<u32> in r_inner`: dynamically sized handle parameterized by `r_inner`.
         let inner_vec_ty = env.analysis.region_ref(r_inner, u32_ty, None);
         let outer_slot_ty = env.analysis.region_ref(r_outer, u32_ty, None);
 

@@ -16,7 +16,8 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -130,60 +131,54 @@ unsafe impl<N: Portable> Portable for ModuleInfo<N> {}
 /// `cfg` already decided: an item `cfg`'d out is not here), or one macro call's expansion.
 /// [`DeclsBuilder::write`] writes it as a [`ModuleDecls`] record and [`DeclsBuilder::from`]
 /// reads it back, equal.
-#[derive(Clone, Debug)]
-pub struct DeclsBuilder<'a, N> {
-    pub items: AVec<'a, DeclaredItem<N, Path<'a, N>>>,
-    pub mods: AVec<'a, ChildModDecl<N, Path<'a, N>>>,
-    pub uses: AVec<'a, UseDecl<N, Path<'a, N>>>,
-    pub extern_crates: AVec<'a, ExternCrateDecl<N, Path<'a, N>, AVec<'a, N>>>,
-    pub macro_rules: AVec<'a, MacroRulesDecl<N>>,
-    pub calls: AVec<'a, MacroCallDecl<Path<'a, N>>>,
+#[blaze::linear]
+#[derive(PartialEq, Debug)]
+pub struct DeclsBuilder<N> {
+    pub items: Vec<DeclaredItem<N, Path<N>>>,
+    pub mods: Vec<ChildModDecl<N, Path<N>>>,
+    pub uses: Vec<UseDecl<N, Path<N>>>,
+    pub extern_crates: Vec<ExternCrateDecl<N, Path<N>, Vec<N>>>,
+    pub macro_rules: Vec<MacroRulesDecl<N>>,
+    pub calls: Vec<MacroCallDecl<Path<N>>>,
 }
 
-/// What a macro call's expansion adds to its module: the same shape as the module's own text.
-pub type ExpandedDecls<'a, N> = DeclsBuilder<'a, N>;
-
-impl<'b, N: PartialEq> PartialEq<DeclsBuilder<'b, N>> for DeclsBuilder<'_, N> {
-    fn eq(&self, other: &DeclsBuilder<'b, N>) -> bool {
-        fn same<T, U>(a: &[T], b: &[U], eq: impl Fn(&T, &U) -> bool) -> bool {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| eq(x, y))
-        }
-        fn vis<N: PartialEq>(a: &WrittenVis<Path<'_, N>>, b: &WrittenVis<Path<'_, N>>) -> bool {
-            match (a.as_ref().split(), b.as_ref().split()) {
-                ((x, Some(p)), (y, Some(q))) => x == y && p == q,
-                ((x, None), (y, None)) => x == y,
-                _ => false,
+impl<N> DropWith<Alloc<'_>> for DeclsBuilder<N> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let release_vis = |vis: WrittenVis<Path<N>>| {
+            if let Some(path) = vis.split().1 {
+                path.drop_with(alloc);
             }
-        }
-        same(&self.items, &other.items, |a, b| a.name == b.name && a.ns == b.ns && a.def == b.def && vis(&a.vis, &b.vis))
-            && same(&self.mods, &other.mods, |a, b| {
-                a.name == b.name && a.module == b.module && vis(&a.vis, &b.vis) && a.macro_use == b.macro_use && a.pos == b.pos
-            })
-            && same(&self.uses, &other.uses, |a, b| a.path == b.path && a.leaf == b.leaf && vis(&a.vis, &b.vis) && a.pos == b.pos)
-            && same(&self.extern_crates, &other.extern_crates, |a, b| {
-                a.target == b.target
-                    && a.rename == b.rename
-                    && vis(&a.vis, &b.vis)
-                    && a.macro_use.as_ref().map(|names| names.as_slice()) == b.macro_use.as_ref().map(|names| names.as_slice())
-                    && a.pos == b.pos
-            })
-            && self.macro_rules[..] == other.macro_rules[..]
-            && same(&self.calls, &other.calls, |a, b| {
-                a.call == b.call && a.path == b.path && a.kind == b.kind && a.pos == b.pos && a.item == b.item
-            })
+        };
+        self.items.drop_with_fn(alloc, |item| release_vis(item.vis));
+        self.mods.drop_with_fn(alloc, |child| release_vis(child.vis));
+        self.uses.drop_with_fn(alloc, |leaf| {
+            leaf.path.drop_with(alloc);
+            release_vis(leaf.vis);
+        });
+        self.extern_crates.drop_with_fn(alloc, |decl| {
+            release_vis(decl.vis);
+            if let MacroUse::Only(names) = decl.macro_use {
+                names.drop_with(alloc);
+            }
+        });
+        self.macro_rules.drop_with(alloc);
+        self.calls.drop_with_fn(alloc, |call| call.path.drop_with(alloc));
     }
 }
 
-impl<'a, N> DeclsBuilder<'a, N> {
+/// What a macro call's expansion adds to its module: the same shape as the module's own text.
+pub type ExpandedDecls<N> = DeclsBuilder<N>;
+
+impl<N> DeclsBuilder<N> {
     /// Nothing declared.
-    pub fn new_in(alloc: Alloc<'a>) -> DeclsBuilder<'a, N> {
+    pub fn new() -> DeclsBuilder<N> {
         DeclsBuilder {
-            items: AVec::new_in(alloc),
-            mods: AVec::new_in(alloc),
-            uses: AVec::new_in(alloc),
-            extern_crates: AVec::new_in(alloc),
-            macro_rules: AVec::new_in(alloc),
-            calls: AVec::new_in(alloc),
+            items: Vec::new(),
+            mods: Vec::new(),
+            uses: Vec::new(),
+            extern_crates: Vec::new(),
+            macro_rules: Vec::new(),
+            calls: Vec::new(),
         }
     }
 }
@@ -314,7 +309,7 @@ pub(crate) const NO_TEXT: Text = Text { at: 0, len: 0 };
 
 /// A written visibility as a row holds it: its byte and its path's row, [`NONE`] for none.
 pub(crate) fn vis_row<N: AsRef<str>>(
-    vis: &WrittenVis<Path<'_, N>>,
+    vis: &WrittenVis<Path<N>>,
     paths: &mut PathTable<'_>,
     strings: &mut Strings<'_>,
     table: &'static str,
@@ -359,7 +354,7 @@ fn text_or_none<N: AsRef<str>>(name: Option<&N>, strings: &mut Strings<'_>) -> R
     }
 }
 
-impl<N: AsRef<str>> DeclsBuilder<'_, N> {
+impl<N: AsRef<str>> DeclsBuilder<N> {
     /// The [`ModuleDecls`] record of `module`, whose place is `info`, in `alloc`.
     pub fn write<'b>(
         &self,
@@ -490,30 +485,34 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
     }
 }
 
-impl<'a, 'b> DeclsBuilder<'b, &'a str> {
+impl<'a> DeclsBuilder<&'a str> {
     /// The working form of a [`ModuleDecls`] record, its names borrowed from the record, in
     /// `alloc`: equal to the builder that wrote it.
-    pub fn from(view: &ModuleDeclsView<'a>, alloc: Alloc<'b>) -> DeclsBuilder<'b, &'a str> {
+    pub fn from(view: &ModuleDeclsView<'a>) -> DeclsBuilder<&'a str> using alloc: Alloc<'_> {
         let path = |p: PathView<'a>| with alloc = alloc { p.to_path() };
-        let mut out = DeclsBuilder::new_in(alloc);
-        out.items.extend(view.items().map(|it| DeclaredItem { name: it.name, ns: it.ns, def: it.def, vis: it.vis.map(path) }));
-        out.mods.extend(view.mods().map(|m| ChildModDecl {
+        let mut out = LinearGuard::new(DeclsBuilder::new(), |builder| builder.drop_with(alloc));
+        out.items.extend_from_iter(view.items().map(|it| DeclaredItem { name: it.name, ns: it.ns, def: it.def, vis: it.vis.map(path) }));
+        out.mods.extend_from_iter(view.mods().map(|m| ChildModDecl {
             name: m.name,
             module: m.module,
             vis: m.vis.map(path),
             macro_use: m.macro_use,
             pos: m.pos,
         }));
-        out.uses.extend(view.uses().map(|u| UseDecl { path: path(u.path), leaf: u.leaf, vis: u.vis.map(path), pos: u.pos }));
-        out.extern_crates.extend(view.extern_crates().map(|ec| ExternCrateDecl {
+        out.uses.extend_from_iter(view.uses().map(|u| UseDecl { path: path(u.path), leaf: u.leaf, vis: u.vis.map(path), pos: u.pos }));
+        out.extern_crates.extend_from_iter(view.extern_crates().map(|ec| ExternCrateDecl {
             target: ec.target,
             rename: ec.rename,
             vis: ec.vis.map(path),
-            macro_use: ec.macro_use.map(|list| AVec::from_iter_in(list.iter(), alloc)),
+            macro_use: ec.macro_use.map(|list| with alloc = alloc {
+                let mut names = LinearGuard::new(Vec::new(), |names: Vec<&'a str>| names.drop_with(alloc));
+                names.extend_from_iter(list.iter());
+                LinearGuard::dismiss(names)
+            }),
             pos: ec.pos,
         }));
-        out.macro_rules.extend(view.macro_rules());
-        out.calls.extend(view.calls().map(|c| MacroCallDecl {
+        out.macro_rules.extend_from_iter(view.macro_rules());
+        out.calls.extend_from_iter(view.calls().map(|c| MacroCallDecl {
             call: c.call,
             path: path(c.path),
             kind: c.kind,
@@ -521,7 +520,7 @@ impl<'a, 'b> DeclsBuilder<'b, &'a str> {
             item: c.item,
             role: c.role,
         }));
-        out
+        LinearGuard::dismiss(out)
     }
 }
 
@@ -623,7 +622,7 @@ impl<'a> ModuleDeclsView<'a> {
     }
 
     /// The items declared, in source order.
-    pub fn items(&self) -> impl ExactSizeIterator<Item = DeclaredItem<&'a str, PathView<'a>>> + use<'a> {
+    pub fn items(&self) -> impl ExactSizeIterator<Item = DeclaredItem<&'a str, PathView<'a>>> + 'a {
         let (strings, paths) = (self.strings, self.paths);
         self.items.iter().map(move |row| DeclaredItem {
             name: text_of(strings, row.name),
@@ -634,7 +633,7 @@ impl<'a> ModuleDeclsView<'a> {
     }
 
     /// The `mod` children, in source order.
-    pub fn mods(&self) -> impl ExactSizeIterator<Item = ChildModDecl<&'a str, PathView<'a>>> + use<'a> {
+    pub fn mods(&self) -> impl ExactSizeIterator<Item = ChildModDecl<&'a str, PathView<'a>>> + 'a {
         let (strings, paths) = (self.strings, self.paths);
         self.mods.iter().map(move |row| ChildModDecl {
             name: text_of(strings, row.name),
@@ -646,7 +645,7 @@ impl<'a> ModuleDeclsView<'a> {
     }
 
     /// The `use` leaves, in source order: a leaf's index here is its `UseSite::index`.
-    pub fn uses(&self) -> impl ExactSizeIterator<Item = UseDecl<&'a str, PathView<'a>>> + use<'a> {
+    pub fn uses(&self) -> impl ExactSizeIterator<Item = UseDecl<&'a str, PathView<'a>>> + 'a {
         let (strings, paths) = (self.strings, self.paths);
         self.uses.iter().map(move |row| UseDecl {
             path: paths.get(row.path),
@@ -663,7 +662,7 @@ impl<'a> ModuleDeclsView<'a> {
     }
 
     /// The `extern crate` items, in source order.
-    pub fn extern_crates(&self) -> impl ExactSizeIterator<Item = ExternCrateDecl<&'a str, PathView<'a>, NameListView<'a>>> + use<'a> {
+    pub fn extern_crates(&self) -> impl ExactSizeIterator<Item = ExternCrateDecl<&'a str, PathView<'a>, NameListView<'a>>> + 'a {
         let (strings, paths, macro_use_names) = (self.strings, self.paths, self.macro_use_names);
         self.externs.iter().map(move |row| ExternCrateDecl {
             target: match row.target_tag {
@@ -685,7 +684,7 @@ impl<'a> ModuleDeclsView<'a> {
     }
 
     /// The `macro_rules!` definitions, in source order.
-    pub fn macro_rules(&self) -> impl ExactSizeIterator<Item = MacroRulesDecl<&'a str>> + use<'a> {
+    pub fn macro_rules(&self) -> impl ExactSizeIterator<Item = MacroRulesDecl<&'a str>> + 'a {
         let strings = self.strings;
         self.rules.iter().map(move |row| MacroRulesDecl {
             name: text_of(strings, row.name),
@@ -697,7 +696,7 @@ impl<'a> ModuleDeclsView<'a> {
     }
 
     /// The item-position macro calls, in source order.
-    pub fn calls(&self) -> impl ExactSizeIterator<Item = MacroCallDecl<PathView<'a>>> + use<'a> {
+    pub fn calls(&self) -> impl ExactSizeIterator<Item = MacroCallDecl<PathView<'a>>> + 'a {
         let paths = self.paths;
         self.calls.iter().map(move |row| MacroCallDecl {
             call: ItemKey(row.call),

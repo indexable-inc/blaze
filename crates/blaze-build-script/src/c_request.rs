@@ -21,7 +21,8 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith};
 use blaze_spawn::{Input, MACHINE_V1, Personality, RequestError, SpawnRequest, Tool};
 
 use crate::probe::is_c_tool;
@@ -29,19 +30,20 @@ use crate::probe::is_c_tool;
 pub const OUT: &str = "/out";
 
 /// What a C request is made a spawn request against: the step and the pinned tools.
+#[blaze::linear]
 pub struct CContext<'c> {
     /// The step's key: it seeds the guest's clock and randomness.
     pub step: ContentId,
     /// The pinned `clang` (the program for `cc`, `clang`, `gcc`).
-    pub clang: Tool<'c>,
+    pub clang: Tool,
     /// Every other pinned tool (`clang++`, `llvm-ar`, and what the program may start), by name.
-    pub tools: &'c [Tool<'c>],
+    pub tools: &'c [Tool],
     /// What the script sees as its root: the package tree is served at its `mount()` (D96).
     pub seen: SeenRoot<'c>,
     /// The package's source tree (a member's: its workspace), served at `seen.mount()`.
     pub package_tree: ContentId,
     /// The SDK, at its guest path.
-    pub sysroot: Input<'c>,
+    pub sysroot: Input,
     /// The files already in [`OUT`], by guest path, with their digests.
     pub out_present: &'c [(&'c str, ContentId)],
     /// The guest working directory the script spawned the tool in.
@@ -51,6 +53,14 @@ pub struct CContext<'c> {
     /// takes it and nothing else here can supply it (a made-up value would be a key missing an
     /// input, rule 21).
     pub userland: ContentId,
+}
+
+impl DropWith<Alloc<'_>> for CContext<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.clang.drop_with(alloc);
+        self.sysroot.drop_with(alloc);
+    }
 }
 
 /// One argument of the request text, by place: its index in the argv (0 is the program) and
@@ -142,20 +152,14 @@ fn pinned_name(name: &str) -> &str {
     }
 }
 
-fn own_tool<'a>(tool: &Tool<'_>, alloc: Alloc<'a>) -> Tool<'a> {
-    Tool { name: String::from_str_in(tool.name.as_str(), alloc), digest: tool.digest, guest_path: String::from_str_in(tool.guest_path.as_str(), alloc) }
+fn own_tool(tool: &Tool) -> Tool using alloc: Alloc<'_> {
+    Tool { name: String::from_str(tool.name.as_str()), digest: tool.digest, guest_path: String::from_str(tool.guest_path.as_str()) }
 }
 
-fn own_input<'a>(input: &Input<'_>, alloc: Alloc<'a>) -> Input<'a> {
+fn own_input(input: &Input) -> Input using alloc: Alloc<'_> {
     match input {
-        Input::File { path, digest } => Input::File { path: String::from_str_in(path.as_str(), alloc), digest: *digest },
-        Input::Tree { path, digest } => Input::Tree { path: String::from_str_in(path.as_str(), alloc), digest: *digest },
-    }
-}
-
-fn input_path<'i>(input: &'i Input<'_>) -> &'i str {
-    match input {
-        Input::File { path, .. } | Input::Tree { path, .. } => path.as_str(),
+        Input::File { path, digest } => Input::File { path: String::from_str(path.as_str()), digest: *digest },
+        Input::Tree { path, digest } => Input::Tree { path: String::from_str(path.as_str()), digest: *digest },
     }
 }
 
@@ -206,10 +210,11 @@ fn rule(error: &RequestError) -> RequestRule {
 
 /// Makes one `Outputs::c_requests` entry (argv joined by NUL) a spawn request for the
 /// deterministic sandbox. Pure: the same text and context give the same request, so one key.
-pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Result<SpawnRequest<'a>, CRequestError> {
+pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequestError> using alloc: Alloc<'_> {
     let mut start = 0usize;
+    let mut argument_count = 0;
     let mut program: Option<(ArgAt, &str)> = None;
-    let sysroot = input_path(&at.sysroot);
+    let sysroot = at.sysroot.path();
     for (index, text) in argv_nul.split('\0').enumerate() {
         let place = ArgAt { index: index as u32, start: start as u32, end: (start + text.len()) as u32 };
         start += text.len() + 1;
@@ -220,6 +225,7 @@ pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Resu
             program = Some((place, text));
             continue;
         }
+        argument_count += 1;
         if !in_view(text, at.seen.mount(), sysroot) {
             return Err(CRequestError::HostPath { arg: place });
         }
@@ -234,23 +240,41 @@ pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Resu
     } else {
         at.tools.iter().find(|tool| tool.name.as_str() == name).ok_or(CRequestError::ToolNotPinned { program: place })?
     };
+    let mut tools = Vec::with_capacity(at.tools.len());
+    for tool in at.tools {
+        tools.push(own_tool(tool));
+    }
+    let mut args = Vec::with_capacity(argument_count);
+    for arg in argv_nul.split('\0').skip(1) {
+        args.push(String::from_str(arg));
+    }
+    let mut reads = Vec::with_capacity(2);
+    reads.push(Input::Tree { path: String::from_str(at.seen.mount()), digest: at.package_tree });
+    reads.push(own_input(&at.sysroot));
+    let mut writes = Vec::with_capacity(1);
+    writes.push(String::from_str(OUT));
+    let mut present = Vec::with_capacity(at.out_present.len());
+    for &(path, digest) in at.out_present {
+        present.push((String::from_str(path), digest));
+    }
     SpawnRequest::new(
         at.step,
         Personality::Xnu,
         MACHINE_V1,
         at.userland,
-        own_tool(pinned, alloc),
-        Vec::from_iter_in(at.tools.iter().map(|tool| own_tool(tool, alloc)), alloc),
-        Vec::from_iter_in(argv_nul.split('\0').skip(1).map(|text| String::from_str_in(text, alloc)), alloc),
-        Vec::new_in(alloc),
-        String::from_str_in(at.cwd, alloc),
-        Vec::new_in(alloc),
-        Vec::from_iter_in(
-            [Input::Tree { path: String::from_str_in(at.seen.mount(), alloc), digest: at.package_tree }, own_input(&at.sysroot, alloc)],
-            alloc,
-        ),
-        Vec::from_iter_in([String::from_str_in(OUT, alloc)], alloc),
-        Vec::from_iter_in(at.out_present.iter().map(|(path, digest)| (String::from_str_in(path, alloc), *digest)), alloc),
+        own_tool(pinned),
+        tools,
+        args,
+        Vec::new(),
+        String::from_str(at.cwd),
+        Vec::new(),
+        reads,
+        writes,
+        present,
     )
-    .map_err(|error| CRequestError::Request(rule(&error)))
+    .map_err(|error| {
+        let refused = CRequestError::Request(rule(&error));
+        error.drop_with(alloc);
+        refused
+    })
 }

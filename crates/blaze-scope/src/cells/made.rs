@@ -22,28 +22,28 @@ use blaze_surface::{BuildError, DECLARED_VIS, ImportsBuilder, LinksBuilder, Scop
 
 use super::{Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, ns_at};
 use crate::cell_key::{cell_key, textual_cut_key};
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guarded, GuardedVec, guard};
 use crate::{Def, DefKind, Namespace, Origin, PathKind};
 
 /// One module's tables as builders, its names borrowed from the cell core or its written
 /// scope (`'n`).
 pub(crate) struct Tables<'n, 'o> {
     pub(crate) module: ItemKey,
-    pub(crate) outline: LinksBuilder<'n, 'o>,
+    pub(crate) outline: Guarded<'o, LinksBuilder<'n>>,
     /// `None`: no item-position macro call in the module, so no `ModuleScope`.
-    pub(crate) made: Option<LinksBuilder<'n, 'o>>,
+    pub(crate) made: Option<Guarded<'o, LinksBuilder<'n>>>,
     pub(crate) imports: ImportsBuilder<'o>,
     /// The textual `macro_rules!` scope; `None` for a module whose sequence is empty.
-    pub(crate) textual: Option<LinksBuilder<'n, 'o>>,
+    pub(crate) textual: Option<Guarded<'o, LinksBuilder<'n>>>,
     /// The crate's `#[macro_export]` macros: `Some` at the crate root alone.
-    pub(crate) exported: Option<LinksBuilder<'n, 'o>>,
+    pub(crate) exported: Option<Guarded<'o, LinksBuilder<'n>>>,
 }
 
 /// A module's `Textual` table from its written scope: one row a name (the last definition of
 /// it, at its place in the sequence), a mark row a `mod` child, and a cut row
 /// ([`textual_cut_key`]) for each child and each name defined both before and after the child's
 /// `mod` line: the last definition before it, which the child sees.
-fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<'_, N>) -> Option<LinksBuilder<'n, 'o>> using alloc: Alloc<'o> {
+fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<Guarded<'o, LinksBuilder<'n>>> using alloc: Alloc<'o> {
     if scope.textual.is_empty() {
         return None;
     }
@@ -53,7 +53,7 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<'_, N>) -> Opti
         places.entry(cell_key(Namespace::Macros, t.name.as_ref()).0).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
     }
     let def_of = |t: &TextualDef<N>| Def { key: t.def, kind: DefKind::Macro(t.shapes) };
-    let mut b = LinksBuilder::new_in(scope.module, Table::Textual, alloc);
+    let mut b = LinksBuilder::new(scope.module, Table::Textual);
     for (&cell, at) in places.iter() {
         // Never empty: an entry is made with its first place.
         let (first, last) = (at[0], at[at.len() - 1]);
@@ -74,7 +74,7 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<'_, N>) -> Opti
             b.textual(textual_cut_key(m.child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j as u32, at[0] as u32);
         }
     }
-    Some(b)
+    Some(guard(b, alloc))
 }
 
 /// Why the tables of a module were not written: the module and the builder's refusal.
@@ -180,21 +180,21 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if md.foreign || md.unread || md.text == FragId::MAX {
                 continue;
             }
-            let t = self.module_tables(m, &anon[m as usize], alloc).map_err(|error| TablesError { module: key, error })?;
-            let scope = self.scope(&ix, key, alloc);
-            let textual = scope.as_ref().and_then(|(s, _)| with alloc = alloc { textual_table(s) });
-            let Tables { module, outline, made, imports, exported, .. } = t;
-            visit(Tables { module, outline, made, imports, textual, exported }).map_err(|error| TablesError { module: key, error })?;
+            let scope = with alloc = alloc { self.scope(&ix, key) };
+            let mut tables = with alloc = alloc { self.module_tables(m, &anon[m as usize]) }
+                .map_err(|error| TablesError { module: key, error })?;
+            tables.textual = scope.as_ref().and_then(|(s, _)| with alloc = alloc { textual_table(&s.0) });
+            visit(tables).map_err(|error| TablesError { module: key, error })?;
         }
         Ok(())
     }
 
-    fn module_tables<'s, 'o>(&'s self, m: ModId, anon: &[ItemId], alloc: Alloc<'o>) -> Result<Tables<'s, 'o>, BuildError> {
+    fn module_tables<'s, 'o>(&'s self, m: ModId, anon: &[ItemId]) -> Result<Tables<'s, 'o>, BuildError> using alloc: Alloc<'o> {
         let md = &self.modules[m as usize];
-        let mut outline = LinksBuilder::new_in(md.key, Table::Outline, alloc);
-        let mut made = if md.calls.is_empty() { None } else { Some(LinksBuilder::new_in(md.key, Table::Made, alloc)) };
+        let mut outline = LinksBuilder::new(md.key, Table::Outline);
+        let mut made = if md.calls.is_empty() { None } else { Some(LinksBuilder::new(md.key, Table::Made)) };
         let mut imports = ImportsBuilder::new_in(md.key, alloc);
-        let mut exported = if m == self.root { Some(LinksBuilder::new_in(md.key, Table::Exported, alloc)) } else { None };
+        let mut exported = if m == self.root { Some(LinksBuilder::new(md.key, Table::Exported)) } else { None };
         // The cells given a row, in either table: one binding a cell.
         let mut taken: ABTreeSet<'o, [u8; 16]> = ABTreeSet::new_in(alloc);
         for (&(ns, ref name), &(def, vis, origin, frag)) in md.explicit.iter() {
@@ -211,7 +211,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     continue;
                 }
             }
-            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new_in(md.key, Table::Made, alloc)) };
+            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
             // A `pub(in path)` read through the cells (it left the module chain) is written as its
             // path; its decided value is the `Imports` row of the cell (rule 21).
             if let Some(vp) = self.vis_paths.get(&(m, ns, written_name)) {
@@ -240,7 +240,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     if !taken.insert(cell) {
                         continue;
                     }
-                    let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new_in(md.key, Table::Made, alloc)) };
+                    let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
                     table.path(cell, ns, name, self.table_kind(j), it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
                 }
                 match it.outcome {
@@ -266,7 +266,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for &j in md.glob_items.iter() {
             let it = &self.items[j as usize];
             let depth = self.depth_u16(it.at);
-            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new_in(md.key, Table::Made, alloc)) };
+            let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
             table.glob_path(self.table_kind(j), it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
             match (md.edges.get(&it.index), it.outcome) {
                 (Some(&(source, _)), _) => imports.glob_source(self.modules[source as usize].key),
@@ -287,6 +287,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 Some(Outcome::Glob(_) | Outcome::Called(_) | Outcome::Inert) => {}
             }
         }
-        Ok(Tables { module: md.key, outline, made, imports, textual: None, exported })
+        Ok(Tables {
+            module: md.key,
+            outline: guard(outline, alloc),
+            made: made.map(|builder| guard(builder, alloc)),
+            imports,
+            textual: None,
+            exported: exported.map(|builder| guard(builder, alloc)),
+        })
     }
 }

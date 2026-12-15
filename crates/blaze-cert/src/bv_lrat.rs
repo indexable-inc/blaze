@@ -14,7 +14,7 @@
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::Alloc;
 
 use crate::guarded::{Guarded, format_scratch, guard};
 
@@ -344,16 +344,16 @@ pub struct LratCert<'a> {
     pub num_orig_clauses: u32,
     pub num_proof_steps: u32,
     pub trim_stats: LratTrimStats,
-    pub cnf_text: AString<'a>,
-    pub lrat_text: AString<'a>,
+    pub cnf_text: Guarded<'a, String>,
+    pub lrat_text: Guarded<'a, String>,
     pub fresh_verified: bool,
     pub conflicts: u32,
 }
 
 #[derive(Debug)]
 pub struct BvCounterexample<'a> {
-    pub bv_values: AVec<'a, (AString<'a>, u8, u64)>,
-    pub bool_values: AVec<'a, (AString<'a>, bool)>,
+    pub bv_values: Guarded<'a, Vec<(Guarded<'a, String>, u8, u64)>>,
+    pub bool_values: Guarded<'a, Vec<(Guarded<'a, String>, bool)>>,
 }
 
 #[derive(Debug)]
@@ -361,7 +361,7 @@ pub enum BvVerdict<'a> {
     Proved(LratCert<'a>),
     Refuted(BvCounterexample<'a>),
     BudgetExceeded { conflicts: u32 },
-    Refused { reason: AString<'a> },
+    Refused { reason: Guarded<'a, String> },
 }
 
 #[inline]
@@ -972,12 +972,12 @@ using alloc: Alloc<'a>
 
     while let Some(si) = work.0.pop() {
         let Some(&step) = steps.0.get(si) else {
-            return Err(guard(String::from_str("trim_lrat_proof: step index out of bounds"), alloc));
+            return Err(Guarded::from_str("trim_lrat_proof: step index out of bounds"));
         };
         let h_start = idx(step.hint_start);
         let h_end = h_start + idx(step.hint_len);
         let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
-            return Err(guard(String::from_str("trim_lrat_proof: hint slice out of bounds"), alloc));
+            return Err(Guarded::from_str("trim_lrat_proof: hint slice out of bounds"));
         };
         let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
         for &h in hints {
@@ -990,11 +990,11 @@ using alloc: Alloc<'a>
                     format_args!("trim_lrat_proof: step {} references missing or non-preceding hint clause {h}", step.orig_id),
                 ));
             };
-            if let Some(slot) = used.0.get_mut(dep_idx)
-                && !*slot
-            {
-                *slot = true;
-                work.0.push(dep_idx);
+            if let Some(slot) = used.0.get_mut(dep_idx) {
+                if !*slot {
+                    *slot = true;
+                    work.0.push(dep_idx);
+                }
             }
         }
     }
@@ -1028,7 +1028,7 @@ using alloc: Alloc<'a>
         let l_start = idx(step.lit_start);
         let l_end = l_start + idx(step.lit_len);
         let Some(lits) = lit_pool.0.as_slice().get(l_start..l_end) else {
-            return Err(guard(String::from_str("trim_lrat_proof: literal slice out of bounds"), alloc));
+            return Err(Guarded::from_str("trim_lrat_proof: literal slice out of bounds"));
         };
         for &lit in lits {
             push_i32(&mut push, lit);
@@ -1039,7 +1039,7 @@ using alloc: Alloc<'a>
         let h_start = idx(step.hint_start);
         let h_end = h_start + idx(step.hint_len);
         let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
-            return Err(guard(String::from_str("trim_lrat_proof: hint slice out of bounds"), alloc));
+            return Err(Guarded::from_str("trim_lrat_proof: hint slice out of bounds"));
         };
         let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
         for &h in hints {
@@ -1047,10 +1047,10 @@ using alloc: Alloc<'a>
                 h
             } else {
                 let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
-                    return Err(guard(String::from_str("trim_lrat_proof: marked derived hint must precede step"), alloc));
+                    return Err(Guarded::from_str("trim_lrat_proof: marked derived hint must precede step"));
                 };
                 let Some(&mapped_id) = new_ids.0.get(dep_idx) else {
-                    return Err(guard(String::from_str("trim_lrat_proof: mapped hint index out of bounds"), alloc));
+                    return Err(Guarded::from_str("trim_lrat_proof: mapped hint index out of bounds"));
                 };
                 mapped_id
             };
@@ -2887,10 +2887,10 @@ fn validate_builder<E>(
         }
     }
     for (i, &pred) in b.preds.0.as_slice().iter().enumerate() {
-        if let BvPred::Cmp { lhs, rhs, .. } = pred
-            && b.term_width(lhs) != b.term_width(rhs)
-        {
-            return Err(report(format_args!("pred {i} compares mismatched bitvector widths")));
+        if let BvPred::Cmp { lhs, rhs, .. } = pred {
+            if b.term_width(lhs) != b.term_width(rhs) {
+                return Err(report(format_args!("pred {i} compares mismatched bitvector widths")));
+            }
         }
     }
     Ok(goal)
@@ -2898,7 +2898,7 @@ fn validate_builder<E>(
 
 pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerdict<'a> {
     with alloc = alloc {
-        let goal = match validate_builder(b, |args| blaze_own::text::format(alloc, args)) {
+        let goal = match validate_builder(b, |args| format_scratch(alloc, args)) {
             Ok(g) => g,
             Err(reason) => return BvVerdict::Refused { reason },
         };
@@ -2913,10 +2913,12 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
 
         if blaster.overflowed {
             return BvVerdict::Refused {
-                reason: format_in!(
+                reason: format_scratch(
                     alloc,
-                    "bit-blaster exceeded max_vars limit ({})",
-                    opts.max_vars
+                    format_args!(
+                        "bit-blaster exceeded max_vars limit ({})",
+                        opts.max_vars
+                    ),
                 ),
             };
         }
@@ -2934,32 +2936,36 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
         match solver.solve(opts.max_conflicts) {
             SolveOutcome::Unsat { lrat_text: raw_lrat_text, conflicts } => {
                 let raw = raw_lrat_text.0.as_str();
-                let mut lrat_text = AString::with_capacity_in(raw.len(), alloc);
-                let trim_stats = match trim_lrat_proof(num_orig_clauses, raw, |ch| lrat_text.push(ch)) {
+                let mut lrat_text = guard(String::with_capacity(raw.len()), alloc);
+                let trim_stats = match trim_lrat_proof(num_orig_clauses, raw, |ch| lrat_text.0.push(ch)) {
                     Ok(stats) => stats,
                     Err(err) => {
                         return BvVerdict::Refused {
-                            reason: format_in!(
+                            reason: format_scratch(
                                 alloc,
-                                "internal error: backward-mark lrat-trim failed on emitted proof: {}",
-                                err.0.as_str()
+                                format_args!(
+                                    "internal error: backward-mark lrat-trim failed on emitted proof: {}",
+                                    err.0.as_str()
+                                ),
                             ),
                         };
                     }
                 };
                 // Emit directly into the certificate only when a proof is available.
-                let mut cnf_text = AString::with_capacity_in(blaster.clause_lits.0.len() * 6 + 32, alloc);
-                blaster.write_dimacs(|ch| cnf_text.push(ch));
+                let mut cnf_text = guard(String::with_capacity(blaster.clause_lits.0.len() * 6 + 32), alloc);
+                blaster.write_dimacs(|ch| cnf_text.0.push(ch));
                 let num_proof_steps = trim_stats.trimmed_steps;
                 let fresh_verified = if opts.verify_fresh {
                     match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str()) {
                         Ok(_) => true,
                         Err(err) => {
                             return BvVerdict::Refused {
-                                reason: format_in!(
+                                reason: format_scratch(
                                     alloc,
-                                    "internal error: trimmed LRAT proof failed independent TCB check: {}",
-                                    err.0.as_str()
+                                    format_args!(
+                                        "internal error: trimmed LRAT proof failed independent TCB check: {}",
+                                        err.0.as_str()
+                                    ),
                                 ),
                             };
                         }
@@ -2980,7 +2986,7 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
             }
             SolveOutcome::Sat(model) => {
                 let mut bv_env = guard(Vec::with_capacity(b.bv_var_widths.0.len()), alloc);
-                let mut bv_values = AVec::with_capacity_in(b.bv_var_widths.0.len(), alloc);
+                let mut bv_values = guard(Vec::with_capacity(b.bv_var_widths.0.len()), alloc);
                 for i in 0..b.bv_var_widths.0.len() {
                     let width = b.bv_var_widths.0[i];
                     let bv = blaster.bv_var_bits.0[i];
@@ -2999,14 +3005,11 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                         }
                     }
                     bv_env.0.push(val);
-                    let name = AString::from_str_in(
-                        &b.names.0.as_str()[b.bv_var_names.0[i].clone()],
-                        alloc,
-                    );
-                    bv_values.push((name, width, val));
+                    let name = Guarded::from_str(&b.names.0.as_str()[b.bv_var_names.0[i].clone()]);
+                    bv_values.0.push((name, width, val));
                 }
                 let mut bool_env = guard(Vec::with_capacity(b.bool_var_names.0.len()), alloc);
-                let mut bool_values = AVec::with_capacity_in(b.bool_var_names.0.len(), alloc);
+                let mut bool_values = guard(Vec::with_capacity(b.bool_var_names.0.len()), alloc);
                 for i in 0..b.bool_var_names.0.len() {
                     let w = blaster.bool_var_wires.0[i];
                     let val = match w.as_const() {
@@ -3018,28 +3021,29 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                         }
                     };
                     bool_env.0.push(val);
-                    let name = AString::from_str_in(
-                        &b.names.0.as_str()[b.bool_var_names.0[i].clone()],
-                        alloc,
-                    );
-                    bool_values.push((name, val));
+                    let name = Guarded::from_str(&b.names.0.as_str()[b.bool_var_names.0[i].clone()]);
+                    bool_values.0.push((name, val));
                 }
                 // Self-check the counterexample against the exact concrete evaluator.
                 for &assume in b.assumes.0.as_slice() {
                     if !b.eval_pred(assume, bv_env.0.as_slice(), bool_env.0.as_slice()) {
                         return BvVerdict::Refused {
-                            reason: format_in!(
+                            reason: format_scratch(
                                 alloc,
-                                "internal error: SAT model violated assumption under concrete eval_pred"
+                                format_args!(
+                                    "internal error: SAT model violated assumption under concrete eval_pred"
+                                ),
                             ),
                         };
                     }
                 }
                 if b.eval_pred(goal, bv_env.0.as_slice(), bool_env.0.as_slice()) {
                     return BvVerdict::Refused {
-                        reason: format_in!(
+                        reason: format_scratch(
                             alloc,
-                            "internal error: SAT model satisfied goal under concrete eval_pred"
+                            format_args!(
+                                "internal error: SAT model satisfied goal under concrete eval_pred"
+                            ),
                         ),
                     };
                 }

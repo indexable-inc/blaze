@@ -53,7 +53,7 @@ use blaze_hash::HashMap;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::{Soa, Vec};
-use blaze_own::{ABTreeMap, ABox, ARc, AVec, Alloc, Box, Bump, Rc};
+use blaze_own::{ABTreeMap, ABox, ARc, Alloc, Box, Bump, Rc};
 use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, ItemIndex, ItemKind, ProcKind, RecordBytes};
 
 use crate::guarded::{Guarded, GuardedVec, dedup_sorted, guard};
@@ -1383,7 +1383,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
     .max(cols::int_col_bound(tables.texts.len()))
     .max(cols::int_col_bound(total_members));
-    let mut col_scratch: AVec<'b, u8> = AVec::with_capacity_in(col_scratch_cap, alloc);
+    let mut col_scratch = blaze_own::Vec::with_capacity_in(col_scratch_cap, alloc);
     let impl_rows_cap = if impls.is_empty() {
         0
     } else {
@@ -1889,7 +1889,8 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
 /// The impl `i` of the crate `krate` (edition `edition`) as its row is written: its header
 /// read, and where the bucket index files it, resolved by `heads` ([`buckets::filing`]).
 fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, edition: Edition, i: &crate::task::ImplSrc<'x>, alloc: Alloc<'_>) -> Result<ImplOut<'n>, ItemsRecordError> {
-    let h = match blaze_zir::impl_header(i.header, edition, alloc) {
+    let header = with alloc = alloc { blaze_zir::impl_header(i.header, edition) };
+    let h = match header {
         Ok(h) => h,
         // Not a quiet default: the row is marked unread (`HEADER_UNREAD`, unfiled as
         // `NotFiled::HeaderUnread`), and every reader refuses to file it from the row by that
@@ -1921,7 +1922,7 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
             // (a reader trims each segment). Measured 2026-11-16 (front2_records, 70 crates):
             // 8,774 of 28,719 impls had their trait unread here and were filed from their
             // header's text.
-            if plain_path(path) || crate::task::parse_path(path, krate, alloc).is_some() {
+            if plain_path(path) || crate::task::parse_path(path, krate, alloc).map(|parsed| guard(parsed, alloc)).is_some() {
                 (path, HAS_TRAIT | if bare { BARE } else { 0 })
             } else {
                 ("", HAS_TRAIT | TRAIT_UNREAD)
@@ -2025,7 +2026,7 @@ fn key_at(bytes: &[u8], at: usize) -> ItemKey {
 
 /// The standard-library coherence opt-in is a property of the crate root's attributes.
 pub fn root_may_write_incoherent(names: &CrateNames<'_>) -> bool {
-    names.crate_root.features.contains(&"rustc_attrs") || names.files.first().is_none_or(|file| {
+    names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().is_none_or(|file| {
         file.outline.file_attrs().iter().any(|attr| crate::task::strip_attr(attr.range.of(file.text)) == "rustc_coherence_is_core")
     })
 }

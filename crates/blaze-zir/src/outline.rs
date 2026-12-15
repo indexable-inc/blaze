@@ -70,7 +70,7 @@ impl<'a> Outline<'a> {
         self.file_items.into_iter().flat_map(|file| file.items())
     }
 
-    pub fn attrs(self, item: &Item) -> impl Iterator<Item = Attr> + use<'a> {
+    pub fn attrs(self, item: &Item) -> impl Iterator<Item = Attr> + 'a {
         let item = *item;
         self.file_items.into_iter().flat_map(move |file| file.attrs(&item))
     }

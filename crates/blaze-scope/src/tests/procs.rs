@@ -14,7 +14,7 @@ use std::vec::Vec;
 
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{DefKind, Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -23,6 +23,23 @@ use crate::graph::Sysroot;
 use crate::names::Written;
 use crate::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
 use crate::task::{ProcExport, Serial};
+
+/// Each token written by a fixture has call-site hygiene.
+pub(super) fn transparent_output<'a>(tokens: blaze_expand::TokenStream<'a>, reads: Reads<'a>) -> Produced<'a> {
+    with alloc = tokens.allocator() {
+        let mut origins = blaze_expand::GuardedVec::empty();
+        for _ in tokens.tokens() {
+            origins.push(TokenOrigin::Made(Transparency::Transparent));
+        }
+        Produced {
+            tokens,
+            origins,
+            reads,
+            diagnostics: blaze_expand::GuardedVec::empty(),
+            text: blaze_expand::GuardedVec::empty(),
+        }
+    }
+}
 
 /// Crates resolved with no sysroot, one thread, from `sources`.
 fn resolved<S: SourceTexts<'static>>(crates: &[CrateInput<'static>], sources: &'static S) -> Names<'static> {
@@ -87,9 +104,7 @@ impl SourceTexts<'static> for WithRunner {
             _ => return Err(refused),
         };
         let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 
@@ -130,7 +145,7 @@ fn proc_macros_are_declared_with_their_shapes_and_run_through_the_runner() {
 
     let user = names.krate(0);
     let root = names.root(0);
-    let report = || format!("notes {:?}; errors {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.errors));
+    let report = || format!("notes {:?}; errors {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.0.errors));
     // The derive, found through `use dep::Show`, writes its impl; `#[show]` is its helper.
     let headers: Vec<&str> = user.tables.impls.iter().map(|i| i.header).collect();
     assert!(headers.iter().any(|h| h.contains("Show") && h.contains("Point")), "the derive's impl: {headers:?}; {}", report());
@@ -140,7 +155,7 @@ fn proc_macros_are_declared_with_their_shapes_and_run_through_the_runner() {
     // The function-like call at item position declares what it writes.
     assert!(at(0, Namespace::Types, &["Made"]).is_ok(), "the call's output: {}", report());
     // A function-like macro used as a derive is a typed finding naming it.
-    let errors = &user.done.get(&root).expect("the root is done").scope.errors;
+    let errors = &user.done.get(&root).expect("the root is done").scope.0.errors;
     let wrong = errors.iter().any(|e| {
         matches!(e, crate::ScopeError::Macro { path, why: crate::Unresolved::WrongMacroKind, .. } if path.segments.join("::") == "macros::make")
     });
@@ -252,7 +267,7 @@ fn a_proc_macro_without_a_runner_resolves_and_is_not_run() {
     }).collect();
     without_runner.sort_unstable();
     assert_eq!(without_runner, ["Show", "make", "replace", "sol"], "each call is noted: {notes:?}");
-    let errors = &user.done.get(&names.root(0)).expect("the root is done").scope.errors;
+    let errors = &user.done.get(&names.root(0)).expect("the root is done").scope.0.errors;
     assert!(
         !errors.iter().any(|e| matches!(e, crate::ScopeError::Macro { why: crate::Unresolved::NotFound, .. })),
         "every proc-macro path resolves: {errors:?}"
@@ -308,9 +323,7 @@ pub fn own() {}
                 _ => return Err(refused),
             };
             let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-            let mut origins = AVec::new_in(alloc);
-            origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-            Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+            Ok(transparent_output(tokens, Reads::new_in(alloc)))
         }
     }
 
@@ -382,7 +395,7 @@ fn helper() {
 
     struct BodiesPar;
     impl Par for BodiesPar {
-        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::guarded::GuardedVec<'_, T>) {
             Serial.map(n, f, out);
         }
         fn block_scopes(&self) -> BlockScopes {

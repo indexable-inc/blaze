@@ -32,7 +32,7 @@
 use blaze_id::{ContentId, ItemKey};
 use crate::guarded::{GuardedVec, guard};
 use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
 
 use super::groups::{ABSENT, NameGroup, RecordError, globs_cell, scope_in};
 
@@ -45,7 +45,7 @@ pub trait GroupSolver<'a> {
 
     /// The groups `members` are in now, each with its record: together they hold every one of
     /// `members` (a split answers with several), and may hold others (a merge).
-    fn solve(&mut self, members: &[ItemKey], records: &dyn GroupRecords) -> Result<AVec<'a, NameGroup<'a>>, Self::Refusal>;
+    fn solve(&mut self, members: &[ItemKey], records: &dyn GroupRecords) -> Result<GuardedVec<'a, NameGroup<'a>>, Self::Refusal>;
 }
 
 /// The crate's group records as they stand now, by module: what a one-group solve answers a
@@ -226,7 +226,7 @@ impl MemberRefusalOf for MemberRefusal {
 /// one it made when the record's inputs moved and it walked the tree again (tree_record.rs).
 #[derive(Debug)]
 pub struct Solved<'a> {
-    pub groups: AVec<'a, NameGroup<'a>>,
+    pub groups: GuardedVec<'a, NameGroup<'a>>,
     pub tree: &'a [u8],
 }
 
@@ -272,7 +272,7 @@ pub const MOST_WIDENINGS: usize = 64;
 impl<'a, R: core::fmt::Debug + MemberRefusalOf, F:FnMut(Members<'_>) -> Result<Solved<'a>, R>> GroupSolver<'a> for OneGroup<'a, F> {
     type Refusal = OneGroupRefusal<R>;
 
-    fn solve(&mut self, members: &[ItemKey], records: &dyn GroupRecords) -> Result<AVec<'a, NameGroup<'a>>, Self::Refusal> {
+    fn solve(&mut self, members: &[ItemKey], records: &dyn GroupRecords) -> Result<GuardedVec<'a, NameGroup<'a>>, Self::Refusal> {
         let mut asked: GuardedVec<'a, ItemKey> = GuardedVec::from_slice_in(members, self.alloc);
         asked.sort_unstable();
         asked.dedup();

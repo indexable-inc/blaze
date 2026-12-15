@@ -51,7 +51,7 @@ fn a_tool_the_root_registers_keeps_its_item() {
     let names = resolved(&crates, &ROOT_TOOL_TEXTS);
     let user = names.krate(0);
     let root = names.root(0);
-    let decls = &user.decls.get(&root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&root).expect("the root is lowered").1.0;
     let texts: Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
     assert!(texts.contains(&Some("kept")), "`kept` is declared: {texts:?}; notes {:?}", names.notes(0));
     let calls: Vec<String> = decls.calls.iter().map(|c| c.path.segments.join("::")).collect();
@@ -78,7 +78,7 @@ fn test_is_a_false_cfg_out_of_test_mode_and_the_prelude_macro_in_it() {
     for (cfg, kept) in [(&off, false), (&on, true)] {
         let mut attrs = Attrs::new_in(alloc);
         let mut stack = GuardedVec::new_in(alloc);
-        cfg.attr_with_stack(&mut attrs, "test", &mut stack);
+        cfg.attr(&mut attrs, "test", &mut stack);
         assert_eq!(attrs.cfg_ok, kept, "`#[test]` keeps its item only in test mode");
         assert_eq!(attrs.attr_macro, None, "`test` is read by the lowering, never the item's taker");
         assert!(attrs.checks.is_empty(), "`test` is no built-in attribute check: {:?}", attrs.checks);

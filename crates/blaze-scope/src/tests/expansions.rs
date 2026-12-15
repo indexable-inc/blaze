@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec;
 use std::vec::Vec;
 
-use blaze_own::{AVec, Alloc};
 
 use super::entry::{Texts, input};
 use crate::crate_scope::{Kept, Ready, Solved, resolve_by_records, resolve_kept};
@@ -142,7 +141,7 @@ impl Counting {
 }
 
 impl Par for Counting {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::guarded::GuardedVec<'_, T>) {
         for at in 0..n {
             out.push(f(at));
         }

@@ -7,7 +7,8 @@ use core::fmt;
 
 use blaze_format::FormatError;
 use blaze_id::{ContentId, CrateItemKey, Portable};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -74,24 +75,25 @@ impl PathKind {
 
 /// A path as written: how it begins and its segments. `N` is a segment's name: `&str` read
 /// from a record, an interned symbol or a test's `&'static str` in a working form.
-#[derive(Clone, Debug)]
-pub struct Path<'a, N> {
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct Path<N> {
     pub kind: PathKind,
-    pub segments: AVec<'a, N>,
+    pub segments: Vec<N>,
 }
 
-impl<'b, N: PartialEq> PartialEq<Path<'b, N>> for Path<'_, N> {
-    fn eq(&self, other: &Path<'b, N>) -> bool {
-        self.kind == other.kind && self.segments[..] == other.segments[..]
+impl<N> DropWith<Alloc<'_>> for Path<N> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.segments.drop_with(alloc);
     }
 }
 
-impl<N: Eq> Eq for Path<'_, N> {}
-
-impl<'a, N> Path<'a, N> {
+impl<N> Path<N> {
     /// Collect the segments directly into the working path's public column.
-    pub(crate) fn from_segments(kind: PathKind, segments: impl IntoIterator<Item = N>) -> Self using alloc: Alloc<'a> {
-        Path { kind, segments: AVec::from_iter_in(segments, alloc) }
+    pub(crate) fn from_segments(kind: PathKind, segments: impl IntoIterator<Item = N>) -> Self using alloc: Alloc<'_> {
+        let mut names = LinearGuard::new(Vec::new(), |names: Vec<N>| names.drop_with(alloc));
+        names.extend_from_iter(segments);
+        Path { kind, segments: LinearGuard::dismiss(names) }
     }
 }
 
@@ -225,7 +227,7 @@ impl<'a> NameListView<'a> {
         self.names.is_empty()
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.names.iter().map(move |text| text_of(strings, *text))
     }
@@ -288,7 +290,7 @@ impl<'a> PathTable<'a> {
     /// Pushes `path`, its segments' text into `strings`; its row's index.
     pub(crate) fn push<N: AsRef<str>>(
         &mut self,
-        path: &Path<'_, N>,
+        path: &Path<N>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
@@ -310,7 +312,7 @@ impl<'a> PathTable<'a> {
     /// [`PathTable::push`] of an optional path; [`NONE`] for none.
     pub(crate) fn push_opt<N: AsRef<str>>(
         &mut self,
-        path: Option<&Path<'_, N>>,
+        path: Option<&Path<N>>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
@@ -410,13 +412,13 @@ impl<'a> PathView<'a> {
     }
 
     /// Its segments, in order.
-    pub fn segments(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
+    pub fn segments(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.segments.iter().map(move |text| text_of(strings, *text))
     }
 
     /// The path as a working form, its segments borrowed from the record, in `alloc`.
-    pub fn to_path<'b>(&self) -> Path<'b, &'a str> using alloc: Alloc<'b> {
+    pub fn to_path(&self) -> Path<&'a str> using alloc: Alloc<'_> {
         Path::from_segments(self.kind, self.segments())
     }
 }

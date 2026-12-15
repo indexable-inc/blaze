@@ -40,7 +40,7 @@ use crate::cell_key::{CellKey, cell_key, textual_cut_key};
 use crate::cells::{CellError, Cells, TablesError};
 pub use crate::cells::{Agreed, AnswersDiffer, Answer, Asked, Disagreement};
 use crate::facts::ScopeFacts;
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guarded, GuardedVec};
 use crate::{Def, DefKind, Namespace, PathKind, Visibility};
 
 /// The `ModuleScope` kind's (and the outline's) part read: a cell's digest in a `ModuleLinks`
@@ -91,9 +91,9 @@ impl core::fmt::Display for RecordsError {
     }
 }
 
-/// The cell core on one crate's module tree under `root` (`expand` makes a call's expansion,
-/// which `facts.expansion` then hands back, as for [`crate::cells_count`]), then every module's
-/// records lent to `visit`, in module key order.
+/// Runs the cell core on one crate's module tree under `root`. As in [`crate::cells_count`],
+/// `expand` makes each expansion and [`ScopeFacts::with_expansion`] lends it to the solver.
+/// Then `visit` receives each module's records in module key order.
 pub fn module_records<'a, F: ScopeFacts>(
     facts: &F,
     root: ItemKey,
@@ -112,13 +112,13 @@ pub fn module_records<'a, F: ScopeFacts>(
 
 /// One module's tables written as its records.
 pub(crate) fn write_tables<'a>(mut t: crate::cells::Tables<'_, 'a>, alloc: Alloc<'a>) -> Result<ModuleRecords<'a>, blaze_surface::BuildError> {
-    let opt = |b: &Option<blaze_surface::LinksBuilder<'_, 'a>>| match b {
-        Some(b) => b.write(alloc).map(Some),
+    let opt = |b: &Option<Guarded<'a, blaze_surface::LinksBuilder<'_>>>| match b {
+        Some(b) => b.0.write(alloc).map(Some),
         None => Ok(None),
     };
     Ok(ModuleRecords {
         module: t.module,
-        outline: t.outline.write(alloc)?,
+        outline: t.outline.0.write(alloc)?,
         made: opt(&t.made)?,
         imports: t.imports.write(alloc)?,
         textual: opt(&t.textual)?,
@@ -487,7 +487,9 @@ fn follow<'b>(
                 Hop::Found(Passed { def: Def::module(root), vis: Visibility::Public, state: BindingState::Determined })
             }
             PathKind::Crate => Hop::NotInTables,
-            _ => Hop::Unfollowed(from, Unfollowed::EmptyPath),
+            PathKind::Plain | PathKind::SelfMod | PathKind::Abs | PathKind::Super(_) | PathKind::DollarCrate(_) => {
+                Hop::Unfollowed(from, Unfollowed::EmptyPath)
+            }
         });
     }
     let m = match walk(tables, from, kind, segments, n - 1, log, stack)? {

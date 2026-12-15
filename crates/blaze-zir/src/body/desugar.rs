@@ -124,29 +124,25 @@ impl Machine<'_, '_, '_, '_> {
         let mut cur = head;
         for _ in 0..8 {
             let expr = Expr::decode(self.out.buffers.0.exprs.get(cur.0 as usize).copied()?).ok()?;
-            match expr {
-                Expr::Paren(inner) => cur = inner,
-                Expr::MethodCall { row, .. } => {
-                    let m = MethodCall::decode(self.out.buffers.0.rows.get(row.0 as usize).copied()?).ok()?;
-                    if m.args.len != 0 {
-                        return None;
-                    }
-                    if self.out.buffers.0.names.get(m.name.0 as usize).copied() != Some(indices_name) {
-                        return None;
-                    }
-                    let mut recv = m.receiver;
-                    for _ in 0..8 {
-                        let r_expr = Expr::decode(self.out.buffers.0.exprs.get(recv.0 as usize).copied()?).ok()?;
-                        match r_expr {
-                            Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => recv = inner,
-                            Expr::Local { pat: col_root, .. } => return Some(col_root),
-                            _ => return None,
-                        }
-                    }
-                    return None;
-                }
-                _ => return None,
+            if let Expr::Paren(inner) = expr {
+                cur = inner;
+                continue;
             }
+            let Expr::MethodCall { row, .. } = expr else { return None };
+            let m = MethodCall::decode(self.out.buffers.0.rows.get(row.0 as usize).copied()?).ok()?;
+            if m.args.len != 0 || self.out.buffers.0.names.get(m.name.0 as usize).copied() != Some(indices_name) {
+                return None;
+            }
+            let mut recv = m.receiver;
+            for _ in 0..8 {
+                let r_expr = Expr::decode(self.out.buffers.0.exprs.get(recv.0 as usize).copied()?).ok()?;
+                if let Expr::Local { pat: col_root, .. } = r_expr {
+                    return Some(col_root);
+                }
+                let (Expr::Paren(inner) | Expr::Ref { operand: inner, .. }) = r_expr else { return None };
+                recv = inner;
+            }
+            return None;
         }
         None
     }
@@ -321,52 +317,38 @@ impl Machine<'_, '_, '_, '_> {
     ///
     /// Pure ZIR desugaring into standard call / method-call nodes (zero new IR opcodes).
     pub(crate) fn pipe_op(&mut self, lhs: ExprId, rhs: ExprId, r: Range) -> Expr {
-        match Expr::decode(self.out.buffers.0.exprs[rhs.ix()]) {
-            Ok(Expr::Call { callee, args }) => {
-                let start = idx(self.out.buffers.0.ids.len());
-                let orig_start = args.start as usize;
-                let orig_len = args.len as usize;
-                let alloc = self.allocator();
-                with alloc = alloc {
-                    self.out.buffers.0.ids.push(lhs.0);
-                    for i in orig_start..orig_start + orig_len {
-                        let id = self.out.buffers.0.ids[i];
-                        self.out.buffers.0.ids.push(id);
-                    }
-                }
-                // Replace the consumed inner call slot with `Missing` so no unreferenced
-                // expression remains in the column (same invariant as `builtin_format_args`).
-                self.out.buffers.0.exprs[rhs.ix()] = Expr::Missing.encode();
-                Expr::Call { callee, args: List { start, len: args.len + 1 } }
+        let expr = Expr::decode(self.out.buffers.0.exprs[rhs.ix()]);
+        let mut callee = rhs;
+        let mut args = List::EMPTY;
+        let mut method = None;
+        if let Ok(Expr::Call { callee: target, args: orig }) = expr {
+            callee = target;
+            args = orig;
+        } else if let Ok(Expr::MethodCall { row, scope }) = expr {
+            if let Ok(mc) = MethodCall::decode(self.out.buffers.0.rows[row.0 as usize]) {
+                args = mc.args;
+                method = Some((mc, scope));
             }
-            Ok(Expr::MethodCall { row, scope }) => {
-                if let Ok(mut mc) = MethodCall::decode(self.out.buffers.0.rows[row.0 as usize]) {
-                    let start = idx(self.out.buffers.0.ids.len());
-                    let orig_start = mc.args.start as usize;
-                    let orig_len = mc.args.len as usize;
-                    let alloc = self.allocator();
-                    with alloc = alloc {
-                        self.out.buffers.0.ids.push(lhs.0);
-                        for i in orig_start..orig_start + orig_len {
-                            let id = self.out.buffers.0.ids[i];
-                            self.out.buffers.0.ids.push(id);
-                        }
-                    }
-                    mc.args = List { start, len: mc.args.len + 1 };
-                    let new_row = self.put_row(mc.encode(), r);
-                    self.out.buffers.0.exprs[rhs.ix()] = Expr::Missing.encode();
-                    Expr::MethodCall { row: new_row, scope }
-                } else {
-                    let start = idx(self.out.buffers.0.ids.len());
-                    with alloc = self.allocator() { self.out.buffers.0.ids.push(lhs.0) };
-                    Expr::Call { callee: rhs, args: List { start, len: 1 } }
-                }
+        }
+        let start = idx(self.out.buffers.0.ids.len());
+        let orig_start = args.start as usize;
+        with alloc = self.allocator() {
+            self.out.buffers.0.ids.push(lhs.0);
+            for i in orig_start..orig_start + args.len as usize {
+                let id = self.out.buffers.0.ids[i];
+                self.out.buffers.0.ids.push(id);
             }
-            _ => {
-                let start = idx(self.out.buffers.0.ids.len());
-                with alloc = self.allocator() { self.out.buffers.0.ids.push(lhs.0) };
-                Expr::Call { callee: rhs, args: List { start, len: 1 } }
-            }
+        }
+        let args = List { start, len: args.len + 1 };
+        // The consumed inner call slot becomes a hole, as in builtin_format_args.
+        if matches!(expr, Ok(Expr::Call { .. })) || method.is_some() {
+            self.out.buffers.0.exprs[rhs.ix()] = Expr::Missing.encode();
+        }
+        if let Some((mut mc, scope)) = method {
+            mc.args = args;
+            Expr::MethodCall { row: self.put_row(mc.encode(), r), scope }
+        } else {
+            Expr::Call { callee, args }
         }
     }
 
@@ -689,9 +671,11 @@ impl Machine<'_, '_, '_, '_> {
                 continue;
             };
             let pr = self.out.buffers.0.pat_ranges[orig.0 as usize];
-            let simple = match Pat::decode(self.out.buffers.0.pats[orig.0 as usize]) {
-                Ok(Pat::Bind { ann: BindAnn { by_ref: None, .. }, name, sub: None, .. }) => Some(name),
-                _ => None,
+            let pat = Pat::decode(self.out.buffers.0.pats[orig.0 as usize]);
+            let simple = if let Ok(Pat::Bind { ann: BindAnn { by_ref: None, .. }, name, sub: None, .. }) = pat {
+                Some(name)
+            } else {
+                None
             };
             match simple {
                 // `x: T` => `x: T`, then `let x = x;`, the written pattern kept.
@@ -758,7 +742,7 @@ impl Machine<'_, '_, '_, '_> {
             let n = nodes[i];
             let within = match n.shape {
                 Shape::Tuple | Shape::Slice | Shape::TupleStruct(_) => Within::Seq,
-                _ => Within::Other,
+                Shape::Place | Shape::Rest | Shape::Wild | Shape::Struct { .. } => Within::Other,
             };
             let first = idx(nodes.len());
             for k in 0..n.src.len {
@@ -767,7 +751,8 @@ impl Machine<'_, '_, '_, '_> {
                     // The struct expression's field rows (`put_rows(f, ROW_FIELD_INIT)`): one that
                     // does not read back is a bug of the lowering, never a field skipped.
                     Shape::Struct { .. } => FieldInit::decode(self.out.buffers.0.rows[at]).expect("a field initializer row the lowering wrote").expr,
-                    _ => ExprId(self.out.buffers.0.ids[at]),
+                    Shape::Place | Shape::Rest | Shape::Wild | Shape::Tuple | Shape::Slice
+                    | Shape::TupleStruct(_) => ExprId(self.out.buffers.0.ids[at]),
                 };
                 let mut a = self.assignee(kid, within);
                 a.index = k;
@@ -796,7 +781,9 @@ impl Machine<'_, '_, '_, '_> {
                         rest = rest.or(Some(idx(kids.len())));
                         kids.push(p.0);
                     }
-                    _ => kids.push(p.0),
+                    (Shape::Place | Shape::Wild | Shape::Rest | Shape::Struct { .. }, Shape::Rest)
+                    | (_, Shape::Place | Shape::Wild | Shape::Struct { .. } | Shape::Tuple
+                        | Shape::TupleStruct(_) | Shape::Slice) => kids.push(p.0),
                 }
             }
             let pat = match n.shape {
@@ -931,7 +918,18 @@ impl Machine<'_, '_, '_, '_> {
                         (shape, src) = (Shape::Struct { path, rest }, fields);
                     }
                 }
-                _ => {}
+                Err(_) | Ok(
+                    Expr::Missing | Expr::Lit(_) | Expr::Local { .. } | Expr::Path(_) | Expr::Block { .. }
+                    | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
+                    | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+                    | Expr::Yield { .. } | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+                    | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+                    | Expr::Ref { .. } | Expr::OutRef { .. } | Expr::Cast { .. } | Expr::Repeat { .. }
+                    | Expr::Index { .. } | Expr::ReflectedField { .. } | Expr::Closure { .. }
+                    | Expr::FormatArgs { .. } | Expr::MacroCall { .. } | Expr::Asm { .. } | Expr::OffsetOf { .. }
+                    | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::Record { .. }
+                    | Expr::InlineFor { .. } | Expr::InferredVariant { .. },
+                ) => {}
             }
             break;
         }

@@ -37,10 +37,10 @@
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{AttrKind, ItemDetail, RecordBytes};
 
-use crate::guarded::guard;
+use crate::guarded::{GuardedVec, guard};
 use crate::resolve::CrateNames;
 use crate::task::{SplitTop, args, head, prelude_attr, strip_attr};
 
@@ -139,11 +139,11 @@ pub struct TestsSection<'b> {
     pub bytes: RecordBytes<'b>,
     /// Each function refused as a test (an error at that function; [`TestsRecordError::item`]
     /// names it), sorted by key: it has no row, and every other test keeps its own.
-    pub refused: AVec<'b, TestsRecordError>,
+    pub refused: GuardedVec<'b, TestsRecordError>,
     /// Each test whose attributes hold a bare `#[test]` (or `#[bench]`) after another marker
     /// of its kind, sorted by key: one row, and rustc's warning `duplicate_macro_attributes`
     /// ("duplicated attribute") at the function.
-    pub duplicated: AVec<'b, ItemKey>,
+    pub duplicated: GuardedVec<'b, ItemKey>,
 }
 
 fn u32_of(n: usize, what: &'static str) -> Result<u32, TestsRecordError> {
@@ -295,8 +295,8 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
 
     let mut strings = RecordBytes::new_in(alloc);
     let mut found = guard(Vec::new(), alloc);
-    let mut refused: AVec<'b, TestsRecordError> = AVec::new_in(alloc);
-    let mut duplicated: AVec<'b, ItemKey> = AVec::new_in(alloc);
+    let mut refused = GuardedVec::new_in(alloc);
+    let mut duplicated = GuardedVec::new_in(alloc);
     for key in items.0.iter() {
         let mark = strings.len();
         match test_of(names, *key, &mut strings) {

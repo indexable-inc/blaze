@@ -278,7 +278,7 @@ fn a_block_reads_the_macro_rules_of_its_module_first() {
     let module_seven = krate
         .done
         .get(&root)
-        .and_then(|r| r.scope.textual.iter().find(|d| d.name == "seven").map(|d| d.def))
+        .and_then(|r| r.scope.0.textual.iter().find(|d| d.name == "seven").map(|d| d.def))
         .unwrap_or_else(|| panic!("the module's `macro_rules! seven`"));
     // Every block's module of the crate, by its chain; in key order, so the run is one order.
     let mut blocks: Vec<(blaze_id::ItemKey, usize)> =
@@ -294,7 +294,7 @@ fn a_block_reads_the_macro_rules_of_its_module_first() {
     };
     let (mut by_module, mut by_own, mut inner) = (0, 0, 0);
     for &(block, depth) in blocks.iter() {
-        let own = krate.done.get(&block).and_then(|r| r.scope.textual.iter().find(|d| d.name == "seven").map(|d| d.def));
+        let own = krate.done.get(&block).and_then(|r| r.scope.0.textual.iter().find(|d| d.name == "seven").map(|d| d.def));
         let got = read(block, "seven").unwrap_or_else(|e| panic!("`seven` at block {block:x} (chain {depth}): {e}"));
         match own {
             Some(def) => {
@@ -358,7 +358,7 @@ fn blocks_hold_a_trait_as_an_item_of_their_module() {
         .item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["alone"] }, Alloc::global())
         .unwrap_or_else(|e| panic!("`alone`: {e}"));
     let at = BLOCK_TRAIT.find("pub fn alone").unwrap_or_else(|| panic!("the text holds `alone`"));
-    let nested = blaze_zir::nested::scan(&BLOCK_TRAIT[at..], Alloc::global());
+    let nested = with alloc = Alloc::global() { blaze_zir::nested::scan(&BLOCK_TRAIT[at..]) };
     let modules = crate::blocks::block_modules(names.krate(0).key, alone.def.key, &nested, Alloc::global());
     let module = modules.first().copied().flatten().unwrap_or_else(|| panic!("`alone`'s block is written as a module"));
     let provided = names
@@ -508,7 +508,7 @@ fn a_call_in_a_statement_under_a_false_cfg_names_nothing() {
             .krate(0)
             .done
             .values()
-            .flat_map(|r| r.scope.errors.iter())
+            .flat_map(|r| r.scope.0.errors.iter())
             .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
             .count()
     };
@@ -524,7 +524,7 @@ fn a_call_in_a_statement_under_a_false_cfg_names_nothing() {
         .item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["executes"] }, heap.alloc())
         .unwrap_or_else(|e| panic!("`executes`: {e}"));
     let at = CFG_STATEMENT.find("pub fn executes").unwrap_or_else(|| panic!("the text holds `executes`"));
-    let nested = blaze_zir::nested::scan(&CFG_STATEMENT[at..], heap.alloc());
+    let nested = with alloc = heap.alloc() { blaze_zir::nested::scan(&CFG_STATEMENT[at..]) };
     let krate = names.krate(0).key;
     let modules = crate::blocks::block_modules(krate, body.def.key, &nested, heap.alloc());
     let module = modules.first().copied().flatten().unwrap_or_else(|| panic!("`executes`' block is written as a module"));
@@ -947,7 +947,7 @@ fn impl_header_where_const_block_creates_block_module_without_scanning_impl_body
     assert_ne!(tag_impl.module, outer_impl.module);
     // Verify `block_modules` over `outer_impl.header` derives `tag_impl.module` deterministically.
     let alloc = blaze_own::testing::heap().alloc();
-    let nested = blaze_zir::nested::scan(outer_impl.header, alloc);
+    let nested = with alloc = alloc { blaze_zir::nested::scan(outer_impl.header) };
     let mods = crate::blocks::block_modules(names.krate(0).key, outer_impl.key, &nested, alloc);
     let first_mod = mods.iter().copied().flatten().next().expect("header const block module");
     assert_eq!(first_mod, tag_impl.module);
@@ -984,7 +984,7 @@ fn body_free_fn_where_const_block_creates_block_module() {
         .item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["f"] }, alloc)
         .unwrap_or_else(|e| panic!("`f`: {e}"));
     let at = BODY_FREE_FN_WHERE_CONST_BLOCK.find("pub fn f").expect("`pub fn f` in fixture");
-    let nested = blaze_zir::nested::scan(&BODY_FREE_FN_WHERE_CONST_BLOCK[at..], alloc);
+    let nested = with alloc = alloc { blaze_zir::nested::scan(&BODY_FREE_FN_WHERE_CONST_BLOCK[at..]) };
     let mods = crate::blocks::block_modules(names.krate(0).key, f_item.def.key, &nested, alloc);
     let block_mod = mods.iter().copied().flatten().next().expect("where-clause const block module");
     let e = names
@@ -1054,7 +1054,7 @@ fn all_item_heads_with_const_blocks_create_block_modules() {
         let end = rest.find("\n\n").unwrap_or(rest.len());
         let slice = &rest[..end];
         let scan_text = if is_trait { blaze_zir::nested::trait_head(slice) } else { slice };
-        let nested = blaze_zir::nested::scan(scan_text, alloc);
+        let nested = with alloc = alloc { blaze_zir::nested::scan(scan_text) };
         let mods = crate::blocks::block_modules(names.krate(0).key, item.def.key, &nested, alloc);
         let found = mods
             .iter()
@@ -1384,7 +1384,7 @@ fn cfg_off_match_arm_with_struct_pattern_strips_body_macro_calls() {
             .krate(0)
             .done
             .values()
-            .flat_map(|r| r.scope.errors.iter())
+            .flat_map(|r| r.scope.0.errors.iter())
             .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
             .count()
     };

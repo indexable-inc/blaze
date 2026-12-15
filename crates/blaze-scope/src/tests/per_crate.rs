@@ -8,7 +8,8 @@ use std::vec;
 use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use crate::GuardedVec;
 use blaze_surface::{Edition, ScopeError, Unresolved};
 
 use super::entry::{Texts, input};
@@ -35,7 +36,7 @@ impl Par for Reversed {
         self.writing.set(stage == crate::task::Stage::Write);
     }
 
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         if self.writing.get() {
             assert!(n >= 16, "small writes must stay serial");
             self.mapped_write.set(true);
@@ -104,7 +105,7 @@ fn crates() -> [CrateInput<'static>; 4] {
 fn scopes_of(c: &crate::resolve::CrateNames<'_>) -> Vec<String> {
     let mut keys: Vec<_> = c.done.keys().copied().collect();
     keys.sort();
-    keys.iter().map(|k| format!("{:?}", c.done[k].scope)).collect()
+    keys.iter().map(|k| format!("{:?}", c.done[k].scope.0)).collect()
 }
 
 /// Through records, a path that meets another crate's private name fails as "not found": the
@@ -359,11 +360,11 @@ fn a_path_to_another_crate_s_private_name_is_reported_private() {
     let names = Names::of_crates(&crates, Sysroot::default(), &each, g).unwrap_or_else(|e| panic!("names: {e:?}"));
     let mut seen = Vec::new();
     for r in all[0].names.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.0.errors.iter() {
             if let ScopeError::Import { path, segment, why, .. } = error {
                 let at = *segment as usize;
                 let written = crate::names::Written { kind: path.kind, segments: &path.segments[..at] };
-                let owner = names.item_at(r.scope.module, blaze_surface::Namespace::Types, written, g).unwrap_or_else(|e| panic!("the owner of `{:?}`: {e:?}", path.segments));
+                let owner = names.item_at(r.scope.0.module, blaze_surface::Namespace::Types, written, g).unwrap_or_else(|e| panic!("the owner of `{:?}`: {e:?}", path.segments));
                 let reported = why_reported(*why, &all[owner.krate].inner, owner.def.key, path.segments[at], g).unwrap_or_else(|e| panic!("the inner record: {e:?}"));
                 seen.push((path.segments.join("::"), *why, reported));
             }
@@ -508,9 +509,9 @@ fn an_include_of_a_concat_of_env_out_dir_reads_the_build_script_s_file() {
     outputs
         .add_file("private.rs", b"pub mod serde_core_private { pub struct Content; }\n", blaze_build_script::outputs::FileLimits::DEFAULT, Alloc::global())
         .unwrap_or_else(|e| panic!("the record's file: {e:?}"));
-    let mut bytes = AVec::new_in(Alloc::global());
-    outputs.encode(&mut bytes);
-    let bytes: &'static [u8] = Vec::leak(bytes.to_vec());
+    let mut bytes = crate::guarded::guard(blaze_own::cap::Vec::new(), Alloc::global());
+    with alloc = Alloc::global() { outputs.encode(&mut bytes.0); }
+    let bytes: &'static [u8] = Vec::leak(bytes.0.as_slice().to_vec());
     let record = blaze_build_script::outputs::OutputsRef::open(bytes).unwrap_or_else(|e| panic!("the record opens: {e:?}"));
     let mut serde = input("serde", "/serde/src/lib.rs", &[]);
     serde.shown_from = "/serde/";

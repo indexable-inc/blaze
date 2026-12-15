@@ -16,10 +16,9 @@ use super::{
 use crate::engine::K;
 use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{View, find_fn_parts, find_loop_body_open, nested_item_end};
-use crate::sequences::{W_FN, W_FOR, W_IMPL, W_LET, W_MOD, W_TRAIT};
+use crate::sequences::{BUCKET_VEC_TYPES, W_FN, W_FOR, W_IMPL, W_LET, W_MOD, W_TRAIT};
 use crate::{Rule, RuleSet, Template};
 
-const VEC_TYPES: [&str; 5] = ["Vec", "AVec", "FrameVec", "UnmanagedVec", "SVec"];
 const VEC_CTORS: [&str; 4] = ["new", "new_in", "with_capacity", "with_capacity_in"];
 
 const LOOP_RULES: u128 = Rule::ManualAnyAllFind.bit()
@@ -463,8 +462,8 @@ pub(crate) fn is_indexed_len_loop(
 }
 
 /// True when `from..to` is a fresh empty Vec-like constructor:
-/// `Vec::new()`, `Vec::with_capacity(..)`, `AVec::new_in(..)`, `FrameVec::new_in(..)`,
-/// `UnmanagedVec::new()`, `SVec::new_in(..)`, or `vec![]` (with optional path prefix and turbofish).
+/// `Vec::new()`, `Vec::with_capacity(..)`, `SVec::new_in(..)`, or `vec![]`
+/// (with optional path prefix and turbofish).
 pub(crate) fn is_vec_ctor_expr(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     if from >= to {
         return false;
@@ -498,7 +497,7 @@ pub(crate) fn is_vec_ctor_expr(view: &View<'_, '_>, from: usize, to: usize) -> b
             return false;
         };
         let mut next = cur + 1;
-        if VEC_TYPES.contains(&name) {
+        if BUCKET_VEC_TYPES.contains(&name) {
             // Optional turbofish `::<...>` on the Vec type.
             if next + 2 < to && view.colons(next) && view.punct(next + 2, b'<') {
                 let Some(gt) = matching_angle_close(view, next + 2) else { return false };

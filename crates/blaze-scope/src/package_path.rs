@@ -15,10 +15,10 @@
 //! written above its own directory, `#[path = "../../shared/x.rs"]`); never a leading `/`. The
 //! empty path is the package's directory itself, which names no file.
 
-use blaze_own::cap::Vec;
-use blaze_own::{AString, Alloc, BString, Bump};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, Bump};
 
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedString, guard};
 
 /// A path relative to its crate's package directory: the only form of a file's path a record
 /// holds (see the module docs).
@@ -68,28 +68,27 @@ impl<'a> PackagePath<'a> {
     /// from `/0/crates/a`), so [`PackagePath::in_package`] round-trips them cleanly with zero
     /// machine path in any record.
     pub fn of(path: &str, package: &str, alloc: Bump<'a>) -> PackagePath<'a> {
-        // Only the final buffer is frozen into the bump. All temporary segments use
-        // the same capability and are released even when we return a checkout path.
+        // Only the final spelling escapes the segment and text guards.
         let relative = |file: &[&str], dir: &[&str], extra_up: usize| {
             let common = if extra_up == 0 {
                 file.iter().zip(dir.iter()).take_while(|(a, b)| a == b).count()
             } else {
                 0
             };
-            let mut out = BString::new_in(alloc);
-            for _ in common..(dir.len() + extra_up) {
-                if !out.is_empty() {
-                    out.push('/');
+            let up = dir.len() - common + extra_up;
+            let rest = &file[common..];
+            let len = (up * 3 + rest.iter().map(|s| s.len() + 1).sum::<usize>()).saturating_sub(1);
+            let bump = alloc;
+            with alloc = bump.alloc() {
+                let mut out = guard(String::with_capacity(len), alloc);
+                for segment in core::iter::repeat_n("..", up).chain(rest.iter().copied()) {
+                    if !out.0.is_empty() {
+                        out.0.push('/');
+                    }
+                    out.0.push_str(segment);
                 }
-                out.push_str("..");
+                PackagePath(bump.alloc_str(out.0.as_str()))
             }
-            for segment in &file[common..] {
-                if !out.is_empty() {
-                    out.push('/');
-                }
-                out.push_str(segment);
-            }
-            PackagePath(out.into_bump_str())
         };
         if let (Some(file_rest), Some(pkg_rest)) = (strip_checkout_tree(path), strip_checkout_tree(package)) {
             let ((file_up, file), (pkg_up, pkg)) = with alloc = alloc.alloc() {
@@ -114,7 +113,7 @@ impl<'a> PackagePath<'a> {
     /// world placed the crate's package at. `None` when its `..`s climb above the root of that
     /// space: no file of it is meant (except under the checkout tree `/0`, where leading `..`
     /// segments above the workspace root are preserved as `/0/../../<tail>`).
-    pub fn in_package<'b>(self, package: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
+    pub fn in_package<'b>(self, package: &str, alloc: Alloc<'b>) -> Option<GuardedString<'b>> {
         if let Some(pkg_rest) = strip_checkout_tree(package) {
             let (mut up, mut at) = with alloc = alloc { segments_with_up(pkg_rest) };
             for segment in self.0.split('/').filter(|s| !s.is_empty()) {
@@ -126,7 +125,7 @@ impl<'a> PackagePath<'a> {
                     with alloc = alloc { at.0.push(segment) }
                 }
             }
-            let mut out = AString::new_in(alloc);
+            let mut out = GuardedString::new_in(alloc);
             out.push_str("/0");
             for _ in 0..up {
                 out.push_str("/..");
@@ -145,7 +144,7 @@ impl<'a> PackagePath<'a> {
                 with alloc = alloc { at.0.push(segment) }
             }
         }
-        let mut out = AString::new_in(alloc);
+        let mut out = GuardedString::new_in(alloc);
         if package.starts_with('/') {
             out.push('/');
         }

@@ -18,10 +18,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, TokenOrigin, Transparency, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenKind, lex};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_mem::{Root, RootOpts};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{Edition, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
@@ -144,9 +143,7 @@ impl<'r> SourceTexts<'r> for World {
             self.clean.fetch_or(1 << k, Ordering::Relaxed);
         }
         let tokens = lex(out, Edition::E2021, alloc).map_err(|_| refused)?;
-        let mut origins = AVec::new_in(alloc);
-        origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-        Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+        Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
     }
 }
 

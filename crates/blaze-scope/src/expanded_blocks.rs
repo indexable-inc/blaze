@@ -37,7 +37,7 @@ use core::fmt::Write as _;
 
 use blaze_zir::nested::{Nested, NestedEnd, scan};
 use blaze_id::ItemKey;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec};
 
 use crate::blocks::BLOCK_MODULE;
@@ -106,8 +106,8 @@ pub fn tag(call: ItemKey) -> u64 {
 }
 
 /// The name of the `ordinal`th written block of the expansion of `call`.
-pub fn expansion_block_name<'a>(call: ItemKey, ordinal: u32, alloc: Alloc<'a>) -> AString<'a> {
-    let mut name = AString::new_in(alloc);
+pub fn expansion_block_name<'a>(call: ItemKey, ordinal: u32, alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut name = GuardedString::new_in(alloc);
     // Writing to an own string does not fail.
     let _ = write!(name, "{EXPANSION_BLOCK}{:016x}_{ordinal}", tag(call));
     name
@@ -149,10 +149,10 @@ pub(crate) fn written<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'
 ///
 /// `copied` is told each slice of `text` written into the result (token-mark-2: the origin
 /// column moves with them, crate::crate_roots::remap).
-pub(crate) fn emit_cfg_attrs<S: core::fmt::Write + core::ops::Deref<Target = str>>(
+pub(crate) fn emit_cfg_attrs(
     text: &str,
     range: blaze_surface::Range,
-    out: &mut S,
+    out: &mut GuardedString<'_>,
     copied: &mut dyn FnMut(crate::crate_roots::Copied),
     alloc: Alloc<'_>,
 ) {
@@ -172,15 +172,15 @@ pub(crate) fn emit_cfg_attrs<S: core::fmt::Write + core::ops::Deref<Target = str
     });
 }
 
-pub(crate) fn render<S: core::fmt::Write + core::ops::Deref<Target = str>>(
+pub(crate) fn render<'a>(
     text: &str,
     nested: &Nested<'_>,
     written: &[bool],
     outer: Outer,
     copied: &mut dyn FnMut(crate::crate_roots::Copied),
     synthetic_blocks: &mut GuardedVec<'_, u32>,
-    mut out: S,
-) -> S using alloc: Alloc<'_> {
+) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::new_in(alloc);
     let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
     let mut event_storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     let events = &mut event_storage.0;
@@ -281,8 +281,8 @@ fn wrapped<'a>(text: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
 /// [`Outer::Inline`]: block 0 (the calling block) is inlined and has none, and every other
 /// written block takes the next number in the order of its `{` (the scan pushes blocks in
 /// that order, and `render` opens them sorted by offset). `None` for a block not written.
-fn ordinals<'a>(written: &[bool], alloc: Alloc<'a>) -> AVec<'a, Option<u32>> {
-    let mut out: AVec<'a, Option<u32>> = AVec::with_capacity_in(written.len(), alloc);
+fn ordinals<'a>(written: &[bool], alloc: Alloc<'a>) -> GuardedVec<'a, Option<u32>> {
+    let mut out: GuardedVec<'a, Option<u32>> = GuardedVec::with_capacity_in(written.len(), alloc);
     let mut next = 0u32;
     for (b, w) in written.iter().enumerate() {
         if b > 0 && *w {
@@ -302,13 +302,13 @@ fn ordinals<'a>(written: &[bool], alloc: Alloc<'a>) -> AVec<'a, Option<u32>> {
 /// (blaze-ladder front2 scope_table.rs) numbers it here, so both layers agree by construction.
 pub struct ExpansionBlocks<'a> {
     pub nested: Nested<'a>,
-    pub ordinals: AVec<'a, Option<u32>>,
+    pub ordinals: GuardedVec<'a, Option<u32>>,
 }
 
 /// [`ExpansionBlocks`] of the expansion text `text`.
 pub fn expansion_blocks<'a>(text: &str, alloc: Alloc<'a>) -> Result<ExpansionBlocks<'a>, StatementsRefused> {
     let wrapped = wrapped(text, alloc);
-    let nested = scan(wrapped.as_str(), alloc);
+    let nested = with alloc = alloc { scan(wrapped.as_str()) };
     if nested.end != NestedEnd::Whole {
         return Err(StatementsRefused::Unbalanced);
     }
@@ -325,7 +325,6 @@ pub fn expansion_blocks<'a>(text: &str, alloc: Alloc<'a>) -> Result<ExpansionBlo
 ///
 /// With the slices of `text` it copied (offsets in `text`, not in the wrapped scan text) and the
 /// sorted byte offsets of every synthetic block module name emitted in the rendered output.
-#[allow(clippy::type_complexity)]
 pub(crate) fn statements_as_items<'a>(
     text: &str,
     call: ItemKey,
@@ -333,7 +332,7 @@ pub(crate) fn statements_as_items<'a>(
 ) -> Result<Option<(GuardedString<'a>, GuardedVec<'a, crate::crate_roots::Copied>, GuardedVec<'a, u32>)>, StatementsRefused> {
     // The calling block in the scan ([`wrapped`], where the rule is quoted).
     let wrapped = wrapped(text, alloc);
-    let nested = scan(wrapped.as_str(), alloc);
+    let nested = with alloc = alloc { scan(wrapped.as_str()) };
     if nested.end != NestedEnd::Whole {
         return Err(StatementsRefused::Unbalanced);
     }
@@ -357,7 +356,6 @@ pub(crate) fn statements_as_items<'a>(
             Outer::Inline { call },
             &mut |c| copies.push(crate::crate_roots::Copied { from: c.from.saturating_sub(WRAP_OPEN), ..c }),
             &mut synthetic_blocks,
-            GuardedString::new_in(alloc),
         )
     };
     Ok((!out.is_empty()).then_some((out, copies, synthetic_blocks)))

@@ -30,7 +30,7 @@
 #![blaze::sans_io]
 
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec};
 
 use crate::{
@@ -143,7 +143,7 @@ pub fn encode_probes(host: &str, table: &Table<'_>, out: &mut GuardedVec<'_, u8>
 }
 
 /// Decodes a `probes` file written by [`encode_probes`].
-pub fn decode_probes<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<(&'b str, AVec<'a, Row>), ShimError> {
+pub fn decode_probes<'b, 'a>(bytes: &'b [u8]) -> Result<(&'b str, GuardedVec<'a, Row>), ShimError> using alloc: Alloc<'a> {
     let rest = bytes.strip_prefix(PROBES_HEAD).ok_or(ShimError::Probes)?;
     let nl = rest.iter().position(|&b| b == b'\n').ok_or(ShimError::Probes)?;
     let host_bytes = rest.get(..nl).ok_or(ShimError::Probes)?;
@@ -156,7 +156,7 @@ pub fn decode_probes<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<(&'b s
     if body.len() != expected {
         return Err(ShimError::Probes);
     }
-    let mut rows = Vec::with_capacity_in(count, alloc);
+    let mut rows = GuardedVec::with_capacity(count);
     for chunk in body.chunks_exact(33) {
         let key: [u8; 32] = chunk.get(..32).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
         let accepted = match chunk.get(32).copied() {
@@ -198,9 +198,7 @@ fn compile_output_refusal(args: &[&str], compile: &probe_ask::Compile<'_, '_>) -
     if compile.emits.0 == 0 || (compile.emits.0 & !ALLOWED_PROBE_EMITS) != 0 {
         return Some("only `--emit` within `{dep-info,llvm-ir,metadata}` is answered; linked/object/asm/mir artifacts are not materialized");
     }
-    if let Some(out) = compile.out
-        && out != "/dev/null"
-    {
+    if compile.out.is_some_and(|out| out != "/dev/null") {
         return Some("`-o <path>` requests a named output artifact the fact shim does not materialize");
     }
     let mut i = 0;
@@ -216,9 +214,7 @@ fn compile_output_refusal(args: &[&str], compile: &probe_ask::Compile<'_, '_>) -
         };
         if let Some(val) = emit_val {
             for item in val.split(',') {
-                if let Some((_, path)) = item.split_once('=')
-                    && path != "/dev/null"
-                {
+                if item.split_once('=').is_some_and(|(_, path)| path != "/dev/null") {
                     return Some("`--emit=<kind>=<path>` requests a named output artifact the fact shim does not materialize");
                 }
             }
@@ -229,8 +225,8 @@ fn compile_output_refusal(args: &[&str], compile: &probe_ask::Compile<'_, '_>) -
 }
 
 fn refuse_rustc_probe<'a>(args: &[&str], why_parts: &[&str], alloc: Alloc<'a>) -> Reply<'a> {
-    let mut subject = String::from_str_in("rustc", alloc);
-    let mut stderr = String::from_str_in(SHIM_NAME, alloc);
+    let mut subject = GuardedString::from_str_in("rustc", alloc);
+    let mut stderr = GuardedString::from_str_in(SHIM_NAME, alloc);
     stderr.push_str(": `rustc");
     for arg in args {
         subject.push('\n');
@@ -243,7 +239,7 @@ fn refuse_rustc_probe<'a>(args: &[&str], why_parts: &[&str], alloc: Alloc<'a>) -
         stderr.push_str(part);
     }
     stderr.push('\n');
-    Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject }
+    Reply { code: REFUSED_CODE, stdout: GuardedString::new_in(alloc), stderr, answered: false, subject }
 }
 
 /// Answers a `rustc` probe (`autocfg` / try-compile / version) using the exact same keyed probe
@@ -264,16 +260,16 @@ pub fn ask_rustc_probe<'a>(
             refuse_rustc_probe(args, &["argument ", at, ": ", refused.why.words()], alloc)
         }
         Ok(Ask::Version { verbose }) => {
-            let subject = facts::subject(&facts::Fact::RustcVersion { verbose }, alloc);
-            let stdout = String::from_str_in(probe::version(verbose, host, alloc).as_str(), alloc);
-            Reply { code: 0, stdout, stderr: String::new_in(alloc), answered: true, subject }
+            let subject = with alloc = alloc { facts::subject(&facts::Fact::RustcVersion { verbose }) };
+            let stdout = probe::version(verbose, host, alloc);
+            Reply { code: 0, stdout, stderr: GuardedString::new_in(alloc), answered: true, subject }
         }
         Ok(Ask::Print { what: "target-features", target }) => {
             let eff = target.unwrap_or(host);
-            match probe::target_features(eff, alloc) {
+            match (with alloc = alloc { probe::target_features(eff) }) {
                 Some(stdout) => {
-                    let subject = facts::subject(&facts::Fact::RustcPrintTargetFeatures { target }, alloc);
-                    Reply { code: 0, stdout, stderr: String::new_in(alloc), answered: true, subject }
+                    let subject = with alloc = alloc { facts::subject(&facts::Fact::RustcPrintTargetFeatures { target }) };
+                    Reply { code: 0, stdout, stderr: GuardedString::new_in(alloc), answered: true, subject }
                 }
                 None => refuse_rustc_probe(args, &["`--print target-features` for `", eff, "` is not in the pinned feature table"], alloc),
             }
@@ -291,15 +287,15 @@ pub fn ask_rustc_probe<'a>(
             match answered.verdict {
                 Verdict::Accepted(_) => Reply {
                     code: 0,
-                    stdout: String::new_in(alloc),
-                    stderr: String::new_in(alloc),
+                    stdout: GuardedString::new_in(alloc),
+                    stderr: GuardedString::new_in(alloc),
                     answered: true,
                     subject: probe_subject(key_hex, alloc),
                 },
                 Verdict::Rejected(rejection) => Reply {
                     code: 1,
-                    stdout: String::new_in(alloc),
-                    stderr: String::from_str_in(rejection.stderr(&compile, snippet, alloc).as_str(), alloc),
+                    stdout: GuardedString::new_in(alloc),
+                    stderr: rejection.stderr(&compile, snippet, alloc),
                     answered: true,
                     subject: probe_subject(key_hex, alloc),
                 },
@@ -321,8 +317,8 @@ pub fn ask_rustc_probe<'a>(
     }
 }
 
-fn probe_subject<'a>(key_hex: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(RUSTC_PROBE_PREFIX.len() + key_hex.len(), alloc);
+fn probe_subject<'a>(key_hex: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut out = GuardedString::with_capacity_in(RUSTC_PROBE_PREFIX.len() + key_hex.len(), alloc);
     out.push_str(RUSTC_PROBE_PREFIX);
     out.push_str(key_hex);
     out
@@ -389,13 +385,13 @@ pub fn decode_pins(text: &str) -> Result<Option<Pins<'_>>, ShimError> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply<'a> {
     pub code: i32,
-    pub stdout: AString<'a>,
-    pub stderr: AString<'a>,
+    pub stdout: GuardedString<'a>,
+    pub stderr: GuardedString<'a>,
     /// Whether it was answered from the pins (else refused with [`REFUSED_CODE`]).
     pub answered: bool,
     /// The question in [`facts::subject`]'s form (a form `question` does not read: the
     /// program's name, then one argument per line).
-    pub subject: AString<'a>,
+    pub subject: GuardedString<'a>,
 }
 
 /// The program's name as the shim dispatches on it: `argv[0]`'s last component.
@@ -408,9 +404,9 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
     let name = program_name(argv0);
     let question = if PROGRAMS.contains(&name) { facts::question(name, args) } else { None };
     let subject = match &question {
-        Some(fact) => facts::subject(fact, alloc),
+        Some(fact) => with alloc = alloc { facts::subject(fact) },
         None => {
-            let mut s = String::from_str_in(name, alloc);
+            let mut s = GuardedString::from_str_in(name, alloc);
             for arg in args {
                 s.push('\n');
                 s.push_str(arg);
@@ -420,21 +416,21 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
     };
     let refuse = |why: core::fmt::Arguments<'_>, subject| -> Reply<'a> {
         use core::fmt::Write;
-        let mut stderr = String::new_in(alloc);
+        let mut stderr = GuardedString::new_in(alloc);
         let _ = write!(stderr, "{SHIM_NAME}: `{name}");
         for arg in args {
             stderr.push(' ');
             stderr.push_str(arg);
         }
         let _ = writeln!(stderr, "` refused (D112 interim, rule 3): {why}");
-        Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject }
+        Reply { code: REFUSED_CODE, stdout: GuardedString::new_in(alloc), stderr, answered: false, subject }
     };
     let Some(fact) = question else {
         if !PROGRAMS.contains(&name) {
             return refuse(format_args!("`{name}` is not a program the fact shim answers (fact_shim::PROGRAMS)"), subject);
         }
         if name == "cargo" && args.first().copied() == Some("metadata") {
-            let mut stderr = String::from_str_in(SHIM_NAME, alloc);
+            let mut stderr = GuardedString::from_str_in(SHIM_NAME, alloc);
             stderr.push_str(": `cargo");
             for arg in args {
                 stderr.push(' ');
@@ -443,7 +439,7 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
             stderr.push_str("` refused (D112 interim, rule 3): `cargo metadata` is not supported yet by ");
             stderr.push_str(SHIM_NAME);
             stderr.push('\n');
-            return Reply { code: REFUSED_CODE, stdout: String::new_in(alloc), stderr, answered: false, subject };
+            return Reply { code: REFUSED_CODE, stdout: GuardedString::new_in(alloc), stderr, answered: false, subject };
         }
         return refuse(format_args!("not a question the pinned facts table answers (blaze_build_script::facts)"), subject);
     };
@@ -457,7 +453,7 @@ pub fn ask<'a>(argv0: &str, args: &[&str], pins: Option<&Pins<'_>>, alloc: Alloc
 }
 
 /// One log entry: `a` (answered) or `r` (refused), the subject, a NUL (an argument holds none).
-pub fn log_entry(reply: &Reply<'_>, out: &mut AVec<'_, u8>) {
+pub fn log_entry(reply: &Reply<'_>, out: &mut GuardedVec<'_, u8>) {
     out.push(if reply.answered { b'a' } else { b'r' });
     out.extend_from_slice(reply.subject.as_bytes());
     out.push(0);
@@ -536,7 +532,7 @@ pub enum RpcDoorbell<'b> {
 }
 
 /// Encodes a probe doorbell message (`<= 67` bytes, strictly below POSIX 512-byte `PIPE_BUF`).
-pub fn encode_rpc_doorbell(token: &[u8; RPC_TOKEN_LEN], id: &str, out: &mut AVec<'_, u8>) -> Result<(), ShimError> {
+pub fn encode_rpc_doorbell(token: &[u8; RPC_TOKEN_LEN], id: &str, out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
     if !valid_rpc_id(id) {
         return Err(ShimError::RpcDoorbell);
     }
@@ -598,7 +594,7 @@ pub struct ProbeRpcRequest<'a, 'b> {
     pub snippet: &'b [u8],
 }
 
-fn push_bytes_u32(bytes: &[u8], out: &mut AVec<'_, u8>) -> Result<(), ShimError> {
+fn push_bytes_u32(bytes: &[u8], out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
     let len = u32::try_from(bytes.len()).map_err(|_| ShimError::RpcRequest)?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(bytes);
@@ -630,7 +626,7 @@ pub fn encode_probe_rpc_request(
     args: &[&str],
     env: &[(&str, &str)],
     snippet: &[u8],
-    out: &mut AVec<'_, u8>,
+    out: &mut GuardedVec<'_, u8>,
 ) -> Result<(), ShimError> {
     if args.len() > MAX_RPC_ARGS || env.len() > MAX_RPC_ENV {
         return Err(ShimError::RpcRequest);
@@ -773,7 +769,6 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Vec;
     use crate::guarded::{GuardedString, GuardedVec};
 
     use super::{PROGRAMS, REFUSED_CODE, ShimError, ask, decode_pins, encode_pins, log_entries, log_entry};
@@ -815,7 +810,7 @@ mod tests {
         let uname = ask("uname", &["-r"], Some(&PINS), alloc);
         assert!(uname.stderr.as_str().contains("not a program the fact shim answers"), "{}", uname.stderr.as_str());
 
-        let mut log = Vec::new_in(alloc);
+        let mut log = GuardedVec::new_in(alloc);
         log_entry(&reply, &mut log);
         log_entry(&refused, &mut log);
         let entries = log_entries(&log, alloc).expect("a whole log");
@@ -912,19 +907,19 @@ mod tests {
         const HOST: &str = "aarch64-unknown-linux-gnu";
         let alloc = blaze_own::testing::heap().alloc();
 
-        let mut rows = crate::probe::pinned_rows(HOST, crate::pinned::TEMPO, alloc);
-        let ships = crate::probe_ask::ships_rows(HOST, ["core", "std"], alloc);
+        let mut rows = with alloc = alloc { crate::probe::pinned_rows(HOST, crate::pinned::TEMPO) };
+        let ships = with alloc = alloc { crate::probe_ask::ships_rows(HOST, ["core", "std"]) };
         rows.extend_from_slice(ships.as_slice());
-        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        rows.sort_unstable_by_key(|row| row.key);
         let table = crate::probe::Table { rows: rows.as_slice() };
 
         // Round-trip probe table encoding/decoding (and reject truncated/corrupt payloads).
         let mut encoded = GuardedVec::new_in(alloc);
         super::encode_probes(HOST, &table, &mut encoded);
-        let (decoded_host, decoded_rows) = super::decode_probes(encoded.as_slice(), alloc).expect("decode probes");
+        let (decoded_host, decoded_rows) = (with alloc = alloc { super::decode_probes(encoded.as_slice()) }).expect("decode probes");
         assert_eq!(decoded_host, HOST);
         assert_eq!(decoded_rows.len(), table.rows.len());
-        assert_eq!(super::decode_probes(&encoded.as_slice()[..encoded.len() - 1], alloc).err(), Some(ShimError::Probes));
+        assert_eq!((with alloc = alloc { super::decode_probes(&encoded.as_slice()[..encoded.len() - 1]) }).err(), Some(ShimError::Probes));
 
         let decoded_table = crate::probe::Table { rows: decoded_rows.as_slice() };
 
@@ -1022,7 +1017,7 @@ mod tests {
         assert_eq!(super::decode_rpc_ready(zero_timeout.as_slice()), Err(ShimError::RpcReady));
 
         // 2. Doorbell round-trip (Probe + Quit) + path-traversal id rejected.
-        let mut db_buf = Vec::new_in(alloc);
+        let mut db_buf = GuardedVec::new_in(alloc);
         super::encode_rpc_doorbell(&token, "1234-0", &mut db_buf).expect("encode probe doorbell");
         assert!(db_buf.len() < 512, "doorbell must stay strictly under POSIX PIPE_BUF");
         db_buf.push(super::DOORBELL_QUIT);
@@ -1032,14 +1027,14 @@ mod tests {
         assert_eq!(msg2, super::RpcDoorbell::Quit);
         assert_eq!(used1 + used2, db_buf.len());
         assert_eq!(super::decode_rpc_doorbell(&db_buf.as_slice()[..used1 - 1]), Ok(None));
-        let mut bad_db = Vec::new_in(alloc);
+        let mut bad_db = GuardedVec::new_in(alloc);
         assert_eq!(super::encode_rpc_doorbell(&token, "../escape", &mut bad_db), Err(ShimError::RpcDoorbell));
 
         // 3. ProbeRpcRequest round-trip + trailing/truncated bytes rejected.
         let args = ["--cfg=anyhow_build_probe", "--edition=2018", "--crate-type=lib", "--emit=dep-info,metadata", "nightly.rs"];
         let env = [("RUSTC_BOOTSTRAP", "-1")];
         let snippet = b"#![feature(error_generic_member_access)]\n";
-        let mut req_buf = Vec::new_in(alloc);
+        let mut req_buf = GuardedVec::new_in(alloc);
         super::encode_probe_rpc_request(&token, false, &args, &env, snippet, &mut req_buf).expect("encode request");
         let req = super::decode_probe_rpc_request(req_buf.as_slice(), alloc).expect("decode request");
         assert_eq!(req.token, token);

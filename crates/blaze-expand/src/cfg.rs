@@ -7,7 +7,7 @@
 use core::fmt;
 use core::ops::Range;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
@@ -416,12 +416,10 @@ pub fn cfg_attr_metas_with_version<'a, E>(
     cfg_version: bool,
     alloc: Alloc<'a>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
-) -> Result<AVec<'a, Range<u32>>, CfgAttrError<E>> {
-    let mut out = Vec::new_in(alloc);
+) -> Result<GuardedVec<'a, Range<u32>>, CfgAttrError<E>> {
     with alloc = alloc {
-        cfg_attr_metas_in(attr, cfg_version, atom, |range| out.push(range))?;
+        cfg_attr_ranges(attr, cfg_version, atom).map(GuardedVec::new)
     }
-    Ok(out)
 }
 
 fn cfg_attr_metas_in<E>(

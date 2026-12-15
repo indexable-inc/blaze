@@ -1755,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_safe_closure_allows_plain_data_and_frame_vec() {
+    fn fork_safe_closure_allows_plain_data_and_compact_vec() {
         let mut fx = Fx::new();
         let u8_ = fx.u8();
         let u32_ = fx.u32();
@@ -1763,9 +1763,9 @@ mod tests {
         let p0 = fx.param(0);
         let ptr_p0 = fx.ty(PNode::Ptr(crate::ids::Mutbl::Mut, p0));
 
-        // Unmanaged `FrameVec<T> { ptr: *mut T, len: u32, cap: u32 }` (no allocator capability).
-        let frame_vec = fx.strukt("FrameVec", 1, &[("ptr", ptr_p0), ("len", u32_), ("cap", u32_)]);
-        let frame_vec_u8 = Fx::adt(&mut fx, frame_vec, &[u8_]);
+        // `CompactVec<T> { ptr: *mut T, len: u32, cap: u32 }` (no allocator capability).
+        let compact_vec = fx.strukt("CompactVec", 1, &[("ptr", ptr_p0), ("len", u32_), ("cap", u32_)]);
+        let compact_vec_u8 = Fx::adt(&mut fx, compact_vec, &[u8_]);
 
         // `[u8; 32]` fixed byte array.
         let len_32 = fx.ty(PNode::ConstValue { ty: usize_, bits: 32 });
@@ -1786,11 +1786,11 @@ mod tests {
             },
         ));
 
-        // Closure environment ADT without `#![blaze::sans_io]`: captures plain data + `FrameVec<u8>`.
+        // Closure environment ADT without `#![blaze::sans_io]`: captures plain data + `CompactVec<u8>`.
         let plain_closure = fx.strukt(
             "ZygotePlainClosure",
             0,
-            &[("worker_id", u32_), ("seed", bytes_32), ("buf", frame_vec_u8), ("hook", fn_ptr)],
+            &[("worker_id", u32_), ("seed", bytes_32), ("buf", compact_vec_u8), ("hook", fn_ptr)],
         );
         fx.finish();
 

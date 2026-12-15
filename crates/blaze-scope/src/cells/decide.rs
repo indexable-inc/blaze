@@ -38,7 +38,7 @@
 use core::fmt;
 
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{ABTreeMap, AVec, Alloc};
+use blaze_own::Alloc;
 
 use super::{CellError, CellId, CellPlant, Cells, Guess, GuessStep, ItemId, Layer, ModId, Node, Step, Value};
 use crate::cell_key::{CellKey, cell_key};
@@ -674,7 +674,7 @@ pub struct DecideCheck<'a, N> {
     /// The forward pass, every cell.
     pub(crate) all_ns: u64,
     /// The first 8 differences, of any pass.
-    pub examples: AVec<'a, Difference<N>>,
+    pub examples: GuardedVec<'a, Difference<N>>,
     /// The text pass taken apart: the bare rule alone, the hop's cell key alone.
     pub(crate) text_rule_ns: u64,
     pub(crate) text_key_ns: u64,
@@ -785,7 +785,7 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
         text_ns: 0,
         probe_centi_ns: 0,
         all_ns: 0,
-        examples: AVec::new_in(report),
+        examples: GuardedVec::new_in(report),
         text_rule_ns: 0,
         text_key_ns: 0,
         text_inserts: 0,

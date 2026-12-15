@@ -13,7 +13,8 @@ use blaze_native::descriptor::{self, Descriptor, MAGIC};
 use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
 #[cfg(feature = "native")]
 use blaze_native::layout::Layout;
-use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap::Vec as CapVec};
+use blaze_own::{LinearGuard, cap::Vec as CapVec};
+use crate::tests::{TestBytes, guard_bytes};
 use blaze_sim::Config;
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, RecordBytes, Reloc, RelocKind, declare, encoded,
@@ -144,7 +145,7 @@ fn records_prog<'r>(
 }
 
 /// Exports `bzcode10` records both sequentially and in parallel, checking byte-for-byte determinism.
-fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec<'static, u8>, AVec<'static, u8>) {
+fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (TestBytes, TestBytes) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut v2s: CapVec<RecordFunction<'_>> = CapVec::new();
     with alloc = alloc {
@@ -153,11 +154,11 @@ fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Plat
         }
     }
     let program = records_prog("tiny", &v2s, data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
-    let mut seq = Vec::new_in(alloc);
-    export_records(&program, platform, &mut seq, alloc).unwrap();
-    let mut par = Vec::new_in(alloc);
+    let mut seq = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&program, platform, &mut seq) }.unwrap();
+    let mut par = guard_bytes(CapVec::new());
     let runner = ThreadExportRunner::new_forced(4);
-    export_records_par(&program, platform, &mut par, alloc, &runner).unwrap();
+    with alloc = alloc { export_records_par(&program, platform, &mut par, &runner) }.unwrap();
     with alloc = alloc {
         v2s.free();
     }
@@ -244,16 +245,16 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
         RecordFunction { symbol: sym("second"), record: read(&second).unwrap(), tier: Tier::Optimized },
     ];
     let program = records_prog("tiny", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
-    let mut file = Vec::new_in(alloc);
-    let summary = export_records(&program, Platform::MacosArm64, &mut file, alloc).unwrap();
+    let mut file = guard_bytes(CapVec::new());
+    let summary = with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut file) }.unwrap();
     assert_eq!((summary.optimized, summary.fast), (2, 0));
     let facts = check::macho(&file).unwrap();
     assert_eq!(facts.binds, 1);
 
     // Parallel export matches sequential export byte-for-byte.
-    let mut file_par = Vec::new_in(alloc);
+    let mut file_par = guard_bytes(CapVec::new());
     let runner = ThreadExportRunner::new_forced(4);
-    export_records_par(&program, Platform::MacosArm64, &mut file_par, alloc, &runner).unwrap();
+    with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut file_par, &runner) }.unwrap();
     assert_eq!(file.as_slice(), file_par.as_slice());
 
     println!(
@@ -327,10 +328,10 @@ fn optimized_equals_export_with_rust_tls() {
     let prog_v2 = records_prog("tls-opt", &v2_funcs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, tls, None);
     let runner = ThreadExportRunner::new_forced(4);
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
-        let mut a = Vec::new_in(alloc);
-        let mut b = Vec::new_in(alloc);
-        export_records(&prog_v2, platform, &mut a, alloc).unwrap();
-        export_records_par(&prog_v2, platform, &mut b, alloc, &runner).unwrap();
+        let mut a = guard_bytes(CapVec::new());
+        let mut b = guard_bytes(CapVec::new());
+        with alloc = alloc { export_records(&prog_v2, platform, &mut a) }.unwrap();
+        with alloc = alloc { export_records_par(&prog_v2, platform, &mut b, &runner) }.unwrap();
         assert_eq!(&a[..], &b[..], "export_records and export_records_par must match byte-for-byte with Rust TLS on {platform:?}");
         match platform {
             Platform::MacosArm64 => {
@@ -430,33 +431,33 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
         RecordFunction { symbol: sym("cold_err"), record: read(&cold_err).unwrap(), tier: Tier::Optimized },
     ];
     let program = records_prog("pgo_c3", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, Some(profile));
-    let mut macho_out = Vec::new_in(alloc);
-    export_records(&program, Platform::MacosArm64, &mut macho_out, alloc).unwrap();
+    let mut macho_out = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut macho_out) }.unwrap();
     check::macho(&macho_out).unwrap();
-    let mut elf_out = Vec::new_in(alloc);
-    export_records(&program, Platform::LinuxArm64, &mut elf_out, alloc).unwrap();
+    let mut elf_out = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&program, Platform::LinuxArm64, &mut elf_out) }.unwrap();
     check::elf(&elf_out).unwrap();
 
     // Verify `export_records_par_with_slots` + `export_records_par_macho_delta` works natively on `Branch26` records!
-    let mut base_out = Vec::new_in(alloc);
+    let mut base_out = guard_bytes(CapVec::new());
     let runner = ThreadExportRunner::new_forced(2);
-    let (_, _, slots) = export_records_par_with_slots(&program, Platform::MacosArm64, &mut base_out, alloc, &runner).unwrap();
+    let (_, _, slots) = with alloc = alloc { export_records_par_with_slots(&program, Platform::MacosArm64, &mut base_out, &runner) }.unwrap();
     let slots = slots.expect("macOS slot table");
     assert_eq!(base_out.as_slice(), macho_out.as_slice());
     let mut hot_c_new = Emitted::new_in(alloc);
     code_of(&mut hot_c_new, &[MOV_W0_42, RET]);
     let hot_c_new_bytes = sealed(hot_c_new);
-    let delta = export_records_par_macho_delta(
-        base_out.as_slice(),
-        &slots,
-        &[(sym("hot_c"), read(&hot_c_new_bytes).unwrap())],
-        alloc,
-        &runner,
-    )
-    .unwrap();
+    let delta = with alloc = alloc {
+        export_records_par_macho_delta(
+            base_out.as_slice(),
+            &slots,
+            &[(sym("hot_c"), read(&hot_c_new_bytes).unwrap())],
+            &runner,
+        ).unwrap()
+    };
     match delta {
         DeltaResult::Patched { bytes, .. } => {
-            check::macho(&bytes).expect("delta-patched bzcode10 Mach-O must validate");
+            check::macho(&guard_bytes(bytes)).expect("delta-patched bzcode10 Mach-O must validate");
         }
         DeltaResult::RequiresFullLink(why) => panic!("expected bzcode10 delta patch to succeed, got {why}"),
     }
@@ -569,13 +570,13 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     let fs_rev = [fs[2], fs[1], fs[0]];
     let prog = records_prog("tiny_x64", &fs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let prog_rev = RecordsProgramIn { functions: &fs_rev, ..prog };
-    let mut out1 = Vec::new_in(alloc);
-    let mut out2 = Vec::new_in(alloc);
-    let mut out3 = Vec::new_in(alloc);
-    let summary = export_records(&prog, Platform::LinuxX86_64, &mut out1, alloc).unwrap();
+    let mut out1 = guard_bytes(CapVec::new());
+    let mut out2 = guard_bytes(CapVec::new());
+    let mut out3 = guard_bytes(CapVec::new());
+    let summary = with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut out1) }.unwrap();
     let runner = ThreadExportRunner::new_forced(4);
-    export_records_par(&prog, Platform::LinuxX86_64, &mut out2, alloc, &runner).unwrap();
-    export_records(&prog_rev, Platform::LinuxX86_64, &mut out3, alloc).unwrap();
+    with alloc = alloc { export_records_par(&prog, Platform::LinuxX86_64, &mut out2, &runner) }.unwrap();
+    with alloc = alloc { export_records(&prog_rev, Platform::LinuxX86_64, &mut out3) }.unwrap();
     assert_eq!(out1.as_slice(), out2.as_slice(), "x86-64 ELF export must be deterministic across parallel workers");
     assert_eq!(out1.as_slice(), out3.as_slice(), "x86-64 ELF export must be order-independent");
     assert_eq!(summary.platform, Platform::LinuxX86_64);
@@ -610,9 +611,9 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
         Entry::RustMain { main: sym("main") },
         Entry::LangStart { lang_start: sym("lang_start"), main: sym("main") },
     ] {
-        let mut out = Vec::new_in(alloc);
+        let mut out = guard_bytes(CapVec::new());
         let p = records_prog("tls_x64", &tls_fs, &tls_data, entry, Panic::Abort, tls_rt, None);
-        export_records(&p, Platform::LinuxX86_64, &mut out, alloc).unwrap();
+        with alloc = alloc { export_records(&p, Platform::LinuxX86_64, &mut out) }.unwrap();
         let f = check::elf_x86_64(&out).expect("valid x86-64 ELF with TLS");
         assert_eq!(f.tls, Some((0, 16, 16)), "x86-64 PT_TLS must reserve 16-byte own+hosted ROOT slots aligned to 16");
     }
@@ -633,22 +634,22 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     let prog = records_prog("plant_x64", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, None);
 
     // Baseline clean x86-64 ELF passes.
-    let mut clean = Vec::new_in(alloc);
-    export_records(&prog, Platform::LinuxX86_64, &mut clean, alloc).unwrap();
+    let mut clean = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut clean) }.unwrap();
     check::elf_x86_64(&clean).unwrap();
 
     // Control 1: Wrong `e_machine`.
-    let mut wrong_machine = Vec::new_in(alloc);
+    let mut wrong_machine = guard_bytes(CapVec::new());
     plant::with(Plant::WrongElfMachine, || {
-        export_records(&prog, Platform::LinuxX86_64, &mut wrong_machine, alloc).unwrap();
+        with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut wrong_machine) }.unwrap();
     });
     assert!(check::elf_x86_64(&wrong_machine).is_err(), "WrongElfMachine must be caught by elf_x86_64");
     assert!(check::elf(&wrong_machine).is_err(), "WrongElfMachine with x86-64 PT_INTERP/relocs must fail check::elf");
 
     // Control 2: Wrong relocation architecture codes inside EM_X86_64.
-    let mut wrong_reloc = Vec::new_in(alloc);
+    let mut wrong_reloc = guard_bytes(CapVec::new());
     plant::with(Plant::WrongElfRelocArch, || {
-        export_records(&prog, Platform::LinuxX86_64, &mut wrong_reloc, alloc).unwrap();
+        with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut wrong_reloc) }.unwrap();
     });
     assert!(
         matches!(check::elf_x86_64(&wrong_reloc), Err(CheckError::Field { what: "a relocation's type", .. })),
@@ -678,8 +679,8 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     let arm_rec = sealed(arm_fn);
     let bad_fs = [RecordFunction { symbol: sym("main"), record: read(&arm_rec).unwrap(), tier: Tier::Optimized }];
     let bad_prog = RecordsProgramIn { functions: &bad_fs, ..prog };
-    let mut out = Vec::new_in(alloc);
-    assert!(matches!(export_records(&bad_prog, Platform::LinuxX86_64, &mut out, alloc), Err(ExportError::Place(_))));
+    let mut out = guard_bytes(CapVec::new());
+    assert!(matches!(with alloc = alloc { export_records(&bad_prog, Platform::LinuxX86_64, &mut out) }, Err(ExportError::Place(_))));
 }
 
 /// Writes a Linux x86-64 native shared object (`.so`) via `native_so::write`, verifies `EM_X86_64`
@@ -696,7 +697,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     let tdata_at = data_at + 0x40;
     let init_end = tdata_at + 8;
 
-    let mut bytes = Vec::new_in(alloc);
+    let mut bytes = blaze_own::Vec::new_in(alloc);
     bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
     // Write BNL2 descriptor at `data_at`.
     let desc = Descriptor {
@@ -712,7 +713,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     let d_off = usize::try_from(data_at - page).unwrap();
     bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
 
-    let mut regions = Vec::new_in(alloc);
+    let mut regions = blaze_own::Vec::new_in(alloc);
     for r in [
         Placed { region: Region::Text, at: text_at, len: 16, align_log2: 4 },
         Placed { region: Region::Const, at: text_at + 16, len: 0, align_log2: 0 },
@@ -729,15 +730,15 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     ] {
         regions.push(r);
     }
-    let mut imports = Vec::new_in(alloc);
+    let mut imports = blaze_own::Vec::new_in(alloc);
     imports.push(NativeImport { name: b"puts", weak: false });
-    let mut exports = Vec::new_in(alloc);
-    exports.push((b"__blaze_native_v1".as_slice(), data_at));
-    let mut fixups = Vec::new_in(alloc);
+    let mut exports = blaze_own::Vec::new_in(alloc);
+    exports.push((b"__blaze_native_v1".as_slice().as_slice(), data_at));
+    let mut fixups = blaze_own::Vec::new_in(alloc);
     fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
     fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
     fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
-    let mut tls = Vec::new_in(alloc);
+    let mut tls = blaze_own::Vec::new_in(alloc);
     tls.push(TlsReloc::TpRel { got_at: got_at + 16, offset: 0 });
 
     let img = Image {
@@ -750,17 +751,17 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         tls,
         imports,
         exports,
-        words: Vec::new_in(alloc),
+        words: blaze_own::Vec::new_in(alloc),
         inits: 0,
         descriptor_at: data_at,
-        libraries: Vec::new_in(alloc),
-        unwind: Vec::new_in(alloc),
-        frames: Vec::new_in(alloc),
-        eh_pointers: Vec::new_in(alloc),
+        libraries: blaze_own::Vec::new_in(alloc),
+        unwind: blaze_own::Vec::new_in(alloc),
+        frames: blaze_own::Vec::new_in(alloc),
+        eh_pointers: blaze_own::Vec::new_in(alloc),
     };
 
-    let mut so = Vec::new_in(alloc);
-    native_so::write(&img, "libx64test.so", &mut so, alloc).expect("x86-64 native_so::write");
+    let mut so = guard_bytes(CapVec::new());
+    with alloc = alloc { native_so::write(&img, "libx64test.so", &mut so) }.expect("x86-64 native_so::write");
     assert_eq!(u16::from_le_bytes([so[18], so[19]]), elf::EM_X86_64, "native .so must stamp EM_X86_64");
 
     // Round-trip BNL2 descriptor through `blaze_native::descriptor::read`.
@@ -951,11 +952,11 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         let program = records_prog(
             "icf", &functions, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None,
         );
-        let mut seq = Vec::new_in(alloc);
-        let mut par = Vec::new_in(alloc);
-        let exported = export_records(&program, Platform::MacosArm64, &mut seq, alloc).unwrap();
+        let mut seq = guard_bytes(CapVec::new());
+        let mut par = guard_bytes(CapVec::new());
+        let exported = with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut seq) }.unwrap();
         let (parallel, _) =
-            export_records_par(&program, Platform::MacosArm64, &mut par, alloc, &runner).unwrap();
+            with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut par, &runner) }.unwrap();
         assert!(exported.icf_merged_fns >= 3);
         assert!(exported.rodata_deduped_bytes > 0);
         assert!(exported.icf_param_merged_fns > 0);
@@ -970,9 +971,9 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             "icf", &permuted_functions, &permuted_data, Entry::CMain { main: sym("main") },
             Panic::Unwind, None, None,
         );
-        let mut permuted = Vec::new_in(alloc);
+        let mut permuted = guard_bytes(CapVec::new());
         let (permuted_export, _) =
-            export_records_par(&permuted_program, Platform::MacosArm64, &mut permuted, alloc, &runner)
+            with alloc = alloc { export_records_par(&permuted_program, Platform::MacosArm64, &mut permuted, &runner) }
                 .unwrap();
         assert_eq!(exported, permuted_export);
         assert_eq!(seq.as_slice(), permuted.as_slice());

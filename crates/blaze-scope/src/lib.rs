@@ -52,7 +52,7 @@ pub mod body_scope;
 pub mod body_macros;
 pub mod graph;
 pub(crate) mod guarded;
-pub use guarded::{GuardedString, GuardedVec};
+pub use guarded::{Guarded, GuardedString, GuardedVec};
 pub mod include_place;
 pub mod left_reads;
 // The library features a toolchain crate declares for one cfg (the build-script probe's E0635).
@@ -99,10 +99,9 @@ pub use cells::{
     own_digest as group_own_digest, re_solve as re_solve_groups, DemandError as GroupDemandError, Demanded as GroupsDemanded, DemandedOpts as GroupsDemandedOpts, MOST_DEMAND_DEPTH, MOST_DEMAND_SOLVES, MemberRefusalOf as GroupMemberRefusalOf, demand as demand_groups, names_on_demand, OnDemand as NamesOnDemand, OnDemandError as NamesOnDemandError, OnDemandRefused as NamesOnDemandRefused, LazyDep, Want as NamesWant, MOST_WANT_ROUNDS, textual_cell as group_textual_cell, write_groups,
 };
 
-/// The cell core (bottom.md section 6) on one crate's module tree under `root`, for measuring
-/// it on real trees: `expand(call, def)` makes the call's expansion, which `facts.expansion`
-/// then hands back. `visit` is lent every
-/// import's and call's answer at the end.
+/// Measures the cell core on one crate's module tree under `root` (bottom.md section 6).
+/// `expand(call, def)` makes the expansion and [`ScopeFacts::with_expansion`] lends it
+/// to the solver. At the end, `visit` receives each import's and call's answer.
 pub fn cells_count<'a, F: ScopeFacts>(
     facts: &F,
     root: blaze_id::ItemKey,

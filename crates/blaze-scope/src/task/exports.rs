@@ -11,7 +11,7 @@
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, replace_linear};
 use blaze_surface::{Binding, BindingState, CrateRootBuilder, Def, DefKind, MacroShapes, Namespace, Origin, ScopeEntry, Visibility};
 
 use crate::Resolved;
@@ -27,12 +27,12 @@ pub fn publish_expanded_exports<'a>(
     done: &mut HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>>,
     in_made: &[(&'a str, ItemKey, MacroShapes)],
     root: ItemKey,
-    crate_root: &mut CrateRootBuilder<'a, &'a str>,
+    crate_root: &mut CrateRootBuilder<&'a str>,
 ) -> GuardedVec<'a, &'a str> using alloc: Alloc<'a> {
     let mut storage = guard(Vec::<(&'a str, ItemKey, MacroShapes, u16)>::new(), alloc);
     let written = &mut storage.0;
     for r in done.values() {
-        written.extend_from_iter(r.scope.macro_exports.iter().map(|d| (d.name, d.def, d.shapes, d.expansion)));
+        written.extend_from_iter(r.scope.0.macro_exports.iter().map(|d| (d.name, d.def, d.shapes, d.expansion)));
     }
     // A made module's own text is inside the expansion that wrote its `mod` item: expansion 1,
     // macro-expanded as far as shadowing goes.
@@ -43,18 +43,20 @@ pub fn publish_expanded_exports<'a>(
     }
     // Deterministic whatever the map's order: by name, then key.
     written.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
-    let Some(scope) = done.get_mut(&root).map(|r| &mut r.scope) else { return twice };
+    let Some(resolved) = done.get_mut(&root) else { return twice };
+    let scope_alloc = resolved.scope.1;
+    let scope = &mut resolved.scope.0;
     // Merge both sorted lists in one pass. An existing binding wins over every expansion,
     // otherwise only the first expansion for the name wins.
-    let mut bindings = AVec::with_capacity_in(scope.bindings.len() + written.len(), alloc);
-    let mut exports = AVec::with_capacity_in(crate_root.macro_exports.len() + written.len(), alloc);
+    let mut bindings = with alloc = scope_alloc { Vec::with_capacity(scope.bindings.len() + written.len()) };
+    let mut exports = Vec::with_capacity(crate_root.macro_exports.len() + written.len());
     let mut b = 0;
     let mut e = 0;
     let mut last: Option<&'a str> = None;
     for &(name, def, shapes, expansion) in written.iter() {
         let key = (Namespace::Macros, name);
         while b < scope.bindings.len() && (scope.bindings[b].ns, scope.bindings[b].name) < key {
-            bindings.push(scope.bindings[b]);
+            with alloc = scope_alloc { bindings.push(scope.bindings[b]); }
             b += 1;
         }
         let again = last == Some(name) || (b < scope.bindings.len() && (scope.bindings[b].ns, scope.bindings[b].name) == key);
@@ -70,7 +72,7 @@ pub fn publish_expanded_exports<'a>(
             expansion,
             state: BindingState::Determined,
         };
-        bindings.push(ScopeEntry { ns: Namespace::Macros, name, binding });
+        with alloc = scope_alloc { bindings.push(ScopeEntry { ns: Namespace::Macros, name, binding }); }
         // Preserve lower-bound insertion even if an export has no matching root binding.
         while e < crate_root.macro_exports.len() && crate_root.macro_exports[e].0 < name {
             exports.push(crate_root.macro_exports[e]);
@@ -78,9 +80,9 @@ pub fn publish_expanded_exports<'a>(
         }
         exports.push((name, def, shapes));
     }
-    bindings.extend_from_slice(&scope.bindings[b..]);
+    with alloc = scope_alloc { bindings.extend_from_slice(&scope.bindings[b..]); }
     exports.extend_from_slice(&crate_root.macro_exports[e..]);
-    scope.bindings = bindings;
-    crate_root.macro_exports = exports;
+    replace_linear(&mut scope.bindings, bindings).drop_with(scope_alloc);
+    replace_linear(&mut crate_root.macro_exports, exports).drop_with(alloc);
     twice
 }

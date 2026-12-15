@@ -158,10 +158,13 @@ fn binding(def: ItemKey, i: usize) -> Binding {
 
 /// A module's exports scope: `entries` (sorted here) and `globs` (sorted here), written in `g`.
 fn scope_bytes(module: ItemKey, entries: &[(Namespace, &str, Binding)], globs: &[GlobEdge], g: Alloc<'static>) -> blaze_surface::RecordBytes<'static> {
-    let mut s: ScopeBuilder<'_, &str> = ScopeBuilder::new_in(module, g);
-    s.bindings.extend(entries.iter().map(|&(ns, name, binding)| ScopeEntry { ns, name, binding }));
+    let mut storage = crate::guarded::guard(ScopeBuilder::new(module), g);
+    let s = &mut storage.0;
+    with alloc = g {
+        s.bindings.extend_from_iter(entries.iter().map(|&(ns, name, binding)| ScopeEntry { ns, name, binding }));
+        s.globs.extend_from_slice(globs);
+    }
     s.bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
-    s.globs.extend_from_slice(globs);
     s.globs.sort_unstable();
     s.write(g).unwrap_or_else(|e| panic!("a generated scope did not write: {e}"))
 }
@@ -323,7 +326,7 @@ fn both_ways(what: &str, bytes: &'static [u8], bump: blaze_own::Bump<'static>) {
     assert_eq!(modules, place.modules().collect::<Vec<_>>(), "{what}: the modules held differ");
     assert_eq!(enums, place.enums().collect::<Vec<_>>(), "{what}: the enums held differ");
     assert_eq!(macros, place.macros().collect::<Vec<_>>(), "{what}: the macros held differ");
-    let mut probe: Vec<&str> = heap.scopes.values().flat_map(|s| s.bindings.iter().map(|e| e.name)).collect();
+    let mut probe: Vec<&str> = heap.scopes.values().flat_map(|s| s.0.bindings.iter().map(|e| e.name)).collect();
     probe.extend(heap.enums.values().flat_map(|v| v.iter().map(|v| v.name)));
     probe.extend(["missing", "", "é_ü"]);
     probe.sort_unstable();

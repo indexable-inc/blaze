@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 
 use blaze_id::{ContentId, Portable};
@@ -10,7 +10,7 @@ use blaze_id::{ContentId, Portable};
 use crate::{
     cx::{ExpandCx, HostError, Place, PlaceOf},
     error::{StreamError, Table},
-    guarded::{Guarded, guard},
+    guarded::{Guarded, GuardedVec, guard},
     tokens::{Edition, Mark, Sink, Text, TokenHygiene, TokenStream, Transparency, lex, text_range},
 };
 
@@ -517,30 +517,32 @@ pub struct Expansion<'a> {
     /// The tokens, position-independent.
     pub tokens: TokenStream<'a>,
     /// Each token's origin, a column parallel to `tokens`.
-    pub origins: AVec<'a, TokenOrigin>,
+    pub origins: GuardedVec<'a, TokenOrigin>,
     /// The macro calls in `tokens`, not expanded.
-    pub nested: AVec<'a, NestedCall>,
+    pub nested: GuardedVec<'a, NestedCall>,
     /// The placeholders the reader fills.
-    pub holes: AVec<'a, Hole>,
+    pub holes: GuardedVec<'a, Hole>,
     pub reads: Reads<'a>,
-    pub diagnostics: AVec<'a, Diagnostic>,
+    pub diagnostics: GuardedVec<'a, Diagnostic>,
     /// The text the diagnostics' [`Text`]s are ranges of.
-    pub notes: AVec<'a, u8>,
+    pub notes: GuardedVec<'a, u8>,
     /// The rule that matched, for a declarative macro.
     pub arm: Option<u32>,
 }
 
 impl<'a> Expansion<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Expansion<'a> {
-        Expansion {
-            tokens: TokenStream::new_in(alloc),
-            origins: Vec::new_in(alloc),
-            nested: Vec::new_in(alloc),
-            holes: Vec::new_in(alloc),
-            reads: Reads::new_in(alloc),
-            diagnostics: Vec::new_in(alloc),
-            notes: Vec::new_in(alloc),
-            arm: None,
+        with alloc = alloc {
+            Expansion {
+                tokens: TokenStream::new_in(alloc),
+                origins: GuardedVec::empty(),
+                nested: GuardedVec::empty(),
+                holes: GuardedVec::empty(),
+                reads: Reads::new_in(alloc),
+                diagnostics: GuardedVec::empty(),
+                notes: GuardedVec::empty(),
+                arm: None,
+            }
         }
     }
 
@@ -552,7 +554,7 @@ impl<'a> Expansion<'a> {
 
     /// A note of what `value` displays, written in place.
     pub(crate) fn note_display(&mut self, value: &impl fmt::Display) -> Result<Text, StreamError> {
-        struct To<'v, 'a>(&'v mut AVec<'a, u8>);
+        struct To<'v, 'a>(&'v mut GuardedVec<'a, u8>);
         impl fmt::Write for To<'_, '_> {
             fn write_str(&mut self, text: &str) -> fmt::Result {
                 self.0.extend_from_slice(text.as_bytes());
@@ -733,7 +735,7 @@ pub enum Expanded<'a> {
     /// An eager macro whose input has macro calls: expand each (as [`crate::Inside::EagerInput`]),
     /// seal each answer, and call again with them in [`crate::Eager::answers`], in this order.
     /// The ranges are of the call's input.
-    NeedsExpanded(AVec<'a, NestedCall>),
+    NeedsExpanded(GuardedVec<'a, NestedCall>),
 }
 
 // SAFETY: indices of the expansion's own streams and a closed enum.

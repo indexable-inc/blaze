@@ -1,9 +1,10 @@
 //! Owned in-memory columns and their borrowed body view.
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 pub use blaze_surface::Range;
 
+use crate::{Guarded, scratch::guard};
 use crate::body::form::*;
 
 /// The number of words in the in-memory item head.
@@ -668,8 +669,7 @@ impl<'b> ZirBodyView<'b> {
     pub fn marks_in<'x>(
         &self,
         r: BodyRange,
-        alloc: Alloc<'x>,
-    ) -> Result<AVec<'x, (u32, crate::body::mark_site::TextMark)>, TextAt> {
+    ) -> Result<Guarded<'x, cap::Vec<(u32, crate::body::mark_site::TextMark)>>, TextAt> using alloc: Alloc<'x> {
         use blaze_expand::origin_column::MARK;
         if r.lens != self.lens {
             return Err(TextAt::OtherView(r));
@@ -677,14 +677,14 @@ impl<'b> ZirBodyView<'b> {
         let raw = r.raw();
         let first = self.mark_starts.partition_point(|&s| s < raw.start);
         let past = self.mark_starts.partition_point(|&s| s < raw.end);
-        let mut out = AVec::with_capacity_in(past.saturating_sub(first), alloc);
+        let mut out = guard(cap::Vec::with_capacity(past.saturating_sub(first)), alloc);
         for i in first..past {
             let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
             let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
             out.push((self.mark_starts[i] - raw.start, mark));
         }
-        Ok(out)
+        Ok(out.freeze())
     }
 
     /// The concatenated UTF-8 text of all expansions appended to this view (`expansion_text(0..)`),
@@ -692,8 +692,7 @@ impl<'b> ZirBodyView<'b> {
     /// expanded buffer). Returns `Ok(None)` when the view recorded no marked expansion tokens.
     pub fn expanded_marks<'x>(
         &self,
-        alloc: Alloc<'x>,
-    ) -> Result<Option<(&'b str, AVec<'x, (u32, crate::body::mark_site::TextMark)>)>, TextAt> {
+    ) -> Result<Option<(&'b str, Guarded<'x, cap::Vec<(u32, crate::body::mark_site::TextMark)>>)>, TextAt> using alloc: Alloc<'x> {
         use blaze_expand::origin_column::MARK;
         if self.mark_starts.is_empty() {
             return Ok(None);
@@ -701,14 +700,14 @@ impl<'b> ZirBodyView<'b> {
         let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
         let exp_str = core::str::from_utf8(self.expanded).map_err(|_| bad)?;
         let item_len = self.lens.item_len;
-        let mut out = AVec::with_capacity_in(self.mark_starts.len(), alloc);
+        let mut out = guard(cap::Vec::with_capacity(self.mark_starts.len()), alloc);
         for (i, &start) in self.mark_starts.iter().enumerate() {
             let Some(rel) = start.checked_sub(item_len) else { continue };
             let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
             out.push((rel, mark));
         }
-        if out.is_empty() { Ok(None) } else { Ok(Some((exp_str, out))) }
+        if out.is_empty() { Ok(None) } else { Ok(Some((exp_str, out.freeze()))) }
     }
 
     /// The concatenated UTF-8 text of all expansions appended to this view.

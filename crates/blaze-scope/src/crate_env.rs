@@ -83,8 +83,8 @@ pub fn fetched_seen<'d>(source: &blaze_manifest::lock::LockSource<'_>, dir: &'d 
         blaze_manifest::lock::LockSource::Registry { .. } | blaze_manifest::lock::LockSource::Path => Ok(SeenRoot::Package),
     }
 }
-use blaze_own::cap::Vec;
-use blaze_own::{AString, Alloc, BString, Bump};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, Bump};
 use blaze_unit_graph::{PackageMetaVars, UnitGraph, UnitKind};
 
 use crate::guarded::{GuardedString, GuardedVec, dedup_sorted, guard};
@@ -553,11 +553,10 @@ impl<'a> CrateEnv<'a> {
     /// hosts give, so one call's read is answered byte-equal in the item and the body layer).
     /// `None` for a toolchain crate (no package in the lock, so no name and version to show):
     /// the host refuses the read then, never answers a path without them (rule 3).
-    pub fn shown_file<'b>(&self, path: &str, alloc: Alloc<'b>) -> Option<AString<'b>> {
+    pub fn shown_file<'b>(&self, path: &str, alloc: Alloc<'b>) -> Option<GuardedString<'b>> {
         let (name, version) = self.package.as_ref()?;
-        let mut out = AString::new_in(alloc);
-        // An arena string takes any length: writing cannot fail.
-        let _ = self.seen.write_shown((name.as_str(), version.as_str()), path, &mut out);
+        let mut out = GuardedString::new_in(alloc);
+        self.seen.write_shown((name.as_str(), version.as_str()), path, &mut out).expect("formatting the shown file path");
         Some(out)
     }
 
@@ -704,20 +703,19 @@ fn package_bins_in<'a>(
     }
     names.0.sort_unstable();
     dedup_sorted(&mut names.0);
-    // Freeze the result into the caller's arena without copying its bytes.
-    let mut joined = BString::new_in(bump);
+    let mut joined = guard(String::new(), alloc);
     for &name in names.0.iter() {
         if name.is_empty() || name.contains('\n') {
             let name = bump.alloc_str(name);
             return Err(CrateEnvError::BinName { krate, name });
         }
-        if !joined.is_empty() {
-            joined.push_str("\n");
+        if !joined.0.is_empty() {
+            joined.0.push('\n');
         }
-        joined.push_str(name);
+        joined.0.push_str(name);
     }
     // Sorted, each once, none empty or holding a `\n`: `BinNames::new`'s form, checked above.
-    Ok(BinNames(joined.into_bump_str()))
+    Ok(BinNames(bump.alloc_str(joined.0.as_str())))
 }
 
 type Given<'a> = (GuardedString<'a>, GuardedString<'a>, u32);
@@ -886,9 +884,9 @@ mod tests {
         let alloc = bump.alloc();
         let printed = "cargo:rustc-env=VERSION=7\ncargo:rustc-env=CARGO_PKG_NAME=renamed\n";
         let out = blaze_build_script::Outputs::read(printed.as_bytes(), "/out", blaze_build_script::instr::OutputLimits::DEFAULT, alloc).expect("the instructions read");
-        let mut bytes = blaze_own::AVec::new_in(alloc);
-        out.encode(&mut bytes);
-        let record = blaze_build_script::OutputsRef::open(bump.alloc_slice_copy(&bytes)).expect("an outputs record");
+        let mut bytes = super::guard(super::Vec::new(), alloc);
+        with alloc = alloc { out.encode(&mut bytes.0) }
+        let record = blaze_build_script::OutputsRef::open(bump.alloc_slice_copy(&bytes.0)).expect("an outputs record");
         let bare = CrateEnv::of(EnvFacts { build_script: true, ..facts("1.0.0") }, alloc).expect("a SemVer version");
         assert_eq!(bare.get("OUT_DIR"), Err(EnvUnknown), "OUT_DIR is unknown before the join");
         let joined = bare.joined(record, bump);

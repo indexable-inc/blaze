@@ -25,17 +25,17 @@
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ReadRoot, SourceOrigin, include_target};
 use blaze_own::cap::Vec;
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::CallShape;
 
-use crate::guarded::guard;
+use crate::guarded::{GuardedString, guard};
 
 /// The file an include reads: its path in the reader's path space (the package's or the
 /// workspace's tree, as the texts hold it: `/0/crates/x/data.json`), and whether it lies
 /// outside the calling crate's own package.
 #[derive(Debug)]
 pub struct IncludePlace<'a> {
-    pub path: AString<'a>,
+    pub path: GuardedString<'a>,
     pub outside_package: bool,
 }
 
@@ -137,7 +137,7 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
                 }
             }
         };
-        let mut path = AString::new_in(alloc);
+        let mut path = GuardedString::new_in(alloc);
         path.push_str(base);
         for _ in 0..up {
             path.push_str("/..");
@@ -173,7 +173,7 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
             _ => break true,
         }
     };
-    let mut path = AString::new_in(alloc);
+    let mut path = GuardedString::new_in(alloc);
     path.push_str(base);
     for segment in target.iter() {
         path.push('/');

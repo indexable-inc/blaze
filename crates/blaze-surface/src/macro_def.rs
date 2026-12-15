@@ -447,7 +447,7 @@ impl<'a> MacroDefView<'a> {
     }
 
     /// A derive's helper attributes, in the order it lists them.
-    pub fn helpers(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+    pub fn helpers(&self) -> impl Iterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.helpers.iter().map(move |text| text_of(strings, *text))
     }

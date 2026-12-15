@@ -9,7 +9,8 @@ use std::vec::Vec;
 use std::{format, vec};
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{Alloc, Bump, BumpAlloc, Erased, Vec as OwnVec};
+use blaze_own::{Alloc, Bump, BumpAlloc, Erased, cap::Vec as CapVec};
+use crate::guarded::{Guarded, guard};
 use blaze_sim::Tape;
 use blaze_surface::SurfaceError;
 
@@ -173,7 +174,7 @@ unsafe impl core::alloc::Allocator for SyncFrame {
 unsafe impl BumpAlloc for SyncFrame {}
 
 /// A scope error as the machine makes it in the tests.
-pub(crate) type Error = ScopeError<N, Path<'static, N>>;
+pub(crate) type Error = ScopeError<N, Path<N>>;
 
 /// A visibility as a test writes it.
 #[derive(Clone, Copy, Debug)]
@@ -186,7 +187,7 @@ pub(crate) enum V {
 }
 
 impl V {
-    fn decl(self) -> WrittenVis<Path<'static, N>> {
+    fn decl(self) -> WrittenVis<Path<N>> {
         match self {
             V::Priv => WrittenVis::Private,
             V::Pub => WrittenVis::Pub,
@@ -198,12 +199,13 @@ impl V {
 }
 
 /// `a::b`, `crate::a`, `self::a`, `super::super::a`, `::a`, as a path.
-pub(crate) fn path(text: &'static str) -> Path<'static, N> {
+pub(crate) fn path(text: &'static str) -> Path<N> {
     let (abs, rest) = match text.strip_prefix("::") {
         Some(rest) => (true, rest),
         None => (false, text),
     };
-    let mut segments = OwnVec::from_iter_in(rest.split("::").filter(|s| !s.is_empty()), Alloc::global());
+    let mut segments = CapVec::new();
+    with alloc = Alloc::global() { segments.extend_from_iter(rest.split("::").filter(|s| !s.is_empty())); }
     if abs {
         return Path { kind: PathKind::Abs, segments };
     }
@@ -218,7 +220,9 @@ pub(crate) fn path(text: &'static str) -> Path<'static, N> {
         }
         Some("super") => {
             let n = segments.iter().take_while(|s| **s == "super").count();
-            drop(segments.drain(..n));
+            let len = segments.len();
+            segments.copy_within(n.., 0);
+            segments.truncate(len - n);
             PathKind::Super(u8::try_from(n).expect("a test path of few supers"))
         }
         Some(_) | None => PathKind::Plain,
@@ -230,8 +234,8 @@ pub(crate) fn path(text: &'static str) -> Path<'static, N> {
 pub(crate) struct World {
     pub(crate) modules: BTreeMap<ItemKey, ModuleInfo<N>>,
     /// The module text of each module, and the expansion of each call.
-    pub(crate) decls: BTreeMap<ItemKey, DeclsBuilder<'static, N>>,
-    pub(crate) roots: BTreeMap<CrateItemKey, CrateRootBuilder<'static, N>>,
+    pub(crate) decls: BTreeMap<ItemKey, Guarded<'static, DeclsBuilder<N>>>,
+    pub(crate) roots: BTreeMap<CrateItemKey, Guarded<'static, CrateRootBuilder<N>>>,
     /// Each call's module.
     pub(crate) owner: BTreeMap<ItemKey, ItemKey>,
     pub(crate) pos: BTreeMap<ItemKey, u32>,
@@ -283,8 +287,8 @@ impl World {
         at.crate_prefix()[0]
     }
 
-    fn d(&mut self, at: ItemKey) -> &mut DeclsBuilder<'static, N> {
-        self.decls.get_mut(&at).expect("a test writes into a module or a call it made")
+    fn d(&mut self, at: ItemKey) -> &mut DeclsBuilder<N> {
+        &mut self.decls.get_mut(&at).expect("a test writes into a module or a call it made").0
     }
 
     fn next_pos(&mut self, at: ItemKey) -> u32 {
@@ -298,7 +302,7 @@ impl World {
         let root = self.key(k);
         let krate = crate_key(k);
         self.modules.insert(root, ModuleInfo { krate, parent: None, name: None, no_implicit_prelude: false });
-        self.decls.insert(root, DeclsBuilder::new_in(Alloc::global()));
+        self.decls.insert(root, guard(DeclsBuilder::new(), Alloc::global()));
         let head = CrateRootHead {
             krate,
             root_module: root,
@@ -310,26 +314,28 @@ impl World {
             recursion_limit: u32::from(crate::RECURSION_LIMIT),
             prelude: None,
         };
-        let mut cr = CrateRootBuilder::new_in(head, Alloc::global());
+        let mut cr = guard(CrateRootBuilder::new(head), Alloc::global());
         // Built-in attributes only: `derive` and `test` are the prelude's attribute macros
         // (blaze_surface::builtin_attrs), never in the built-in attribute scope.
-        cr.builtin_attrs.extend_from_slice(&["inline"]);
+        with alloc = Alloc::global() { cr.0.builtin_attrs.extend_from_slice(&["inline"]); }
         self.roots.insert(krate, cr);
         root
     }
 
     /// The crate-root record of the crate `root` is the root of.
-    pub(crate) fn cr(&mut self, root: ItemKey) -> &mut CrateRootBuilder<'static, N> {
+    pub(crate) fn cr(&mut self, root: ItemKey) -> &mut CrateRootBuilder<N> {
         let krate = self.modules[&root].krate;
-        self.roots.get_mut(&krate).expect("a crate made by `root`")
+        &mut self.roots.get_mut(&krate).expect("a crate made by `root`").0
     }
 
     /// `dep_root`'s crate as a dependency of `root`'s, named `name`, in its extern prelude.
     pub(crate) fn dep(&mut self, root: ItemKey, name: N, dep_root: ItemKey) {
         let krate = self.modules[&dep_root].krate;
         let cr = self.cr(root);
-        cr.extern_prelude.push((name, dep_root));
-        cr.deps.push(Dep { name, krate, root: dep_root });
+        with alloc = Alloc::global() {
+            cr.extern_prelude.push((name, dep_root));
+            cr.deps.push(Dep { name, krate, root: dep_root });
+        }
     }
 
     /// `mod name;` written at `at` (a module, or a call whose expansion it is in).
@@ -349,15 +355,15 @@ impl World {
         let krate = self.modules[&parent].krate;
         let module = self.key(World::krate_byte(at));
         self.modules.insert(module, ModuleInfo { krate, parent: Some(parent), name: Some(name), no_implicit_prelude });
-        self.decls.insert(module, DeclsBuilder::new_in(Alloc::global()));
+        self.decls.insert(module, guard(DeclsBuilder::new(), Alloc::global()));
         let pos = self.next_pos(at);
-        self.d(at).mods.push(ChildModDecl { name, module, vis: vis.decl(), macro_use, pos });
+        with alloc = Alloc::global() { self.d(at).mods.push(ChildModDecl { name, module, vis: vis.decl(), macro_use, pos }); }
         module
     }
 
     pub(crate) fn item(&mut self, at: ItemKey, name: N, ns: Namespace, kind: DefKind, vis: V) -> ItemKey {
         let key = self.key(World::krate_byte(at));
-        self.d(at).items.push(DeclaredItem { name, ns, def: Def { key, kind }, vis: vis.decl() });
+        with alloc = Alloc::global() { self.d(at).items.push(DeclaredItem { name, ns, def: Def { key, kind }, vis: vis.decl() }); }
         key
     }
 
@@ -383,23 +389,25 @@ impl World {
 
     fn use_leaf(&mut self, at: ItemKey, p: &'static str, leaf: UseForm<N>, vis: V) {
         let pos = self.next_pos(at);
-        self.d(at).uses.push(UseDecl { path: path(p), leaf, vis: vis.decl(), pos });
+        with alloc = Alloc::global() { self.d(at).uses.push(UseDecl { path: path(p), leaf, vis: vis.decl(), pos }); }
     }
 
     pub(crate) fn extern_crate(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V) {
         let pos = self.next_pos(at);
-        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::None, pos });
+        with alloc = Alloc::global() { self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::None, pos }); }
     }
 
     pub(crate) fn extern_crate_macro_use(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V) {
         let pos = self.next_pos(at);
-        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::All, pos });
+        with alloc = Alloc::global() { self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::All, pos }); }
     }
 
     pub(crate) fn extern_crate_macro_use_only(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V, names: &[N]) {
         let pos = self.next_pos(at);
-        let list = blaze_own::AVec::from_slice_in(names, blaze_own::testing::heap().alloc());
-        self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::Only(list), pos });
+        with alloc = Alloc::global() {
+            let list = CapVec::from_slice(names);
+            self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::Only(list), pos });
+        }
     }
 
     /// `macro_rules! name`.
@@ -411,7 +419,7 @@ impl World {
     pub(crate) fn rules_with(&mut self, at: ItemKey, name: N, export: bool) -> ItemKey {
         let def = self.key(World::krate_byte(at));
         let pos = self.next_pos(at);
-        self.d(at).macro_rules.push(MacroRulesDecl { name, def, pos, export, shapes: crate::MacroShapes::FN_LIKE });
+        with alloc = Alloc::global() { self.d(at).macro_rules.push(MacroRulesDecl { name, def, pos, export, shapes: crate::MacroShapes::FN_LIKE }); }
         def
     }
 
@@ -436,10 +444,10 @@ impl World {
     pub(crate) fn call_on(&mut self, at: ItemKey, p: &'static str, kind: CallShape, item: Option<u32>) -> ItemKey {
         let call = self.key(World::krate_byte(at));
         let pos = self.next_pos(at);
-        self.d(at).calls.push(MacroCallDecl { call, path: path(p), kind, pos, item, role: blaze_surface::CallRole::Call });
+        with alloc = Alloc::global() { self.d(at).calls.push(MacroCallDecl { call, path: path(p), kind, pos, item, role: blaze_surface::CallRole::Call }); }
         let module = self.module_of(at);
         self.owner.insert(call, module);
-        self.decls.insert(call, DeclsBuilder::new_in(Alloc::global()));
+        self.decls.insert(call, guard(DeclsBuilder::new(), Alloc::global()));
         call
     }
 }
@@ -451,24 +459,24 @@ impl ScopeFacts for World {
         self.modules.get(&module).copied().ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
     }
 
-    fn decls(&self, module: ItemKey) -> Result<DeclsBuilder<'static, N>, SurfaceError> {
+    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<N>) -> R) -> Result<R, SurfaceError> {
         let missing = SurfaceError::NoRecord { fact: "ModuleDecls", item: module };
         if self.owner.contains_key(&module) {
             return Err(missing);
         }
-        self.decls.get(&module).cloned().ok_or(missing)
+        self.decls.get(&module).map(|d| f(&d.0)).ok_or(missing)
     }
 
-    fn crate_root(&self, krate: CrateItemKey) -> Result<CrateRootBuilder<'static, N>, SurfaceError> {
-        self.roots.get(&krate).cloned().ok_or(SurfaceError::NoCrateRecord { fact: "CrateRoot", krate })
+    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<N>) -> R) -> Result<R, SurfaceError> {
+        self.roots.get(&krate).map(|root| f(&root.0)).ok_or(SurfaceError::NoCrateRecord { fact: "CrateRoot", krate })
     }
 
-    fn expansion(&self, call: ItemKey) -> Result<Option<DeclsBuilder<'static, N>>, SurfaceError> {
+    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&DeclsBuilder<N>>) -> R) -> Result<R, SurfaceError> {
         if !self.expanded.borrow().contains(&call) {
-            return Ok(None);
+            return Ok(f(None));
         }
         match self.decls.get(&call) {
-            Some(d) => Ok(Some(d.clone())),
+            Some(d) => Ok(f(Some(&d.0))),
             None => Err(SurfaceError::NoRecord { fact: "Expansion", item: call }),
         }
     }
@@ -506,8 +514,8 @@ pub(crate) struct Solved {
 }
 
 impl Solved {
-    pub(crate) fn scope(&self, m: ItemKey) -> &ScopeBuilder<'static, N> {
-        &self.by[&m].scope
+    pub(crate) fn scope(&self, m: ItemKey) -> &ScopeBuilder<N> {
+        &self.by[&m].scope.0
     }
 
     /// What `name` in `ns` names in `m`: its own binding, else through its glob edges.
@@ -525,10 +533,10 @@ impl Solved {
                 let Some(r) = s.by.get(&source.key) else {
                     return if source.kind == DefKind::Enum { Ok(crate::Node::Value(None)) } else { Err(source.key) };
                 };
-                if let Some(b) = r.scope.get(ns, name) {
+                if let Some(b) = r.scope.0.get(ns, name) {
                     return Ok(crate::Node::Value(Some(crate::Passed { def: b.def, vis: b.vis, state: b.state })));
                 }
-                Ok(crate::Node::Edges { edges: blaze_surface::Globs::of(&r.scope.globs), krate: s.krate[&source.key], chain: &s.chain[&source.key] })
+                Ok(crate::Node::Edges { edges: blaze_surface::Globs::of(&r.scope.0.globs), krate: s.krate[&source.key], chain: &s.chain[&source.key] })
             }
         }
         crate::through(&mut Records(self, ns, name), Def::module(m), Alloc::global()).expect("every module is solved")
@@ -558,10 +566,10 @@ pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Re
             }
             for (m, ra) in a.by.iter() {
                 let rb = &b.by[m];
-                let bytes = |r: &Resolved<'static, N>| r.scope.write(Alloc::global()).map(|b| b.to_vec());
+                let bytes = |r: &Resolved<'static, N>| r.scope.0.write(Alloc::global()).map(|b| b.to_vec());
                 let (wa, wb) = (bytes(ra), bytes(rb));
-                if wa.is_err() != wb.is_err() || wa.as_ref().ok() != wb.as_ref().ok() || ra.scope != rb.scope {
-                    return Err(format!("the runs differ on the scope of {m:x}: {}", scope_diff(&ra.scope, &rb.scope)));
+                if wa.is_err() != wb.is_err() || wa.as_ref().ok() != wb.as_ref().ok() || ra.scope.0 != rb.scope.0 {
+                    return Err(format!("the runs differ on the scope of {m:x}: {}", scope_diff(&ra.scope.0, &rb.scope.0)));
                 }
             }
             Ok(())
@@ -576,9 +584,9 @@ pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Re
 }
 
 /// The first parts of two scopes that differ, each on its own line.
-fn scope_diff(a: &ScopeBuilder<'static, N>, b: &ScopeBuilder<'static, N>) -> String {
+fn scope_diff(a: &ScopeBuilder<N>, b: &ScopeBuilder<N>) -> String {
     let mut out = String::new();
-    let only = |x: &ScopeBuilder<'static, N>, y: &ScopeBuilder<'static, N>| -> Vec<String> {
+    let only = |x: &ScopeBuilder<N>, y: &ScopeBuilder<N>| -> Vec<String> {
         let mut v: Vec<String> =
             x.bindings.iter().filter(|e| !y.bindings.contains(e)).map(|e| format!("{} {:?}: {:?}", e.name, e.ns, e.binding)).collect();
         v.extend(x.errors.iter().filter(|e| !y.errors.contains(e)).map(|e| format!("error {e:?}")));

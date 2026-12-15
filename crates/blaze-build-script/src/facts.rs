@@ -18,7 +18,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AString, Alloc, String};
+use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, Scratch};
 
@@ -65,8 +65,8 @@ pub struct Pins<'p> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct FactAnswer<'a> {
     pub code: i32,
-    pub stdout: AString<'a>,
-    pub stderr: AString<'a>,
+    pub stdout: GuardedString<'a>,
+    pub stderr: GuardedString<'a>,
 }
 
 /// Why a fact is not answered: the script stops naming the spawn and this (rule: a form not
@@ -373,19 +373,19 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
     }
     if version {
         // main.c answers `--version` before it reads any module.
-        let mut stdout = String::from_str_in(PKG_CONFIG_VERSION, alloc);
+        let mut stdout = GuardedString::from_str(PKG_CONFIG_VERSION);
         stdout.push('\n');
-        return Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) });
+        return Ok(FactAnswer { code: 0, stdout, stderr: GuardedString::new() });
     }
     if modules.is_empty() {
         // main.c: with no package names (including 0-arg `pkg-config`), pkg-config always prints
         // this message to stderr (even under `--exists`) and exits 1.
-        return Ok(FactAnswer { code: 1, stdout: String::new_in(alloc), stderr: String::from_str_in(NO_MODULES_STDERR, alloc) });
+        return Ok(FactAnswer { code: 1, stdout: GuardedString::new(), stderr: GuardedString::from_str(NO_MODULES_STDERR) });
     }
     // main.c: errors are off by default for `--exists` and for no output option at all
     // (`--print-errors` turns them on), on for every output option.
     let loud = print_errors || (output && !exists);
-    let mut stderr = String::new_in(alloc);
+    let mut stderr = GuardedString::new();
     if loud {
         for &module in modules.iter() {
             // pkg-config 0.29.2 prints the internal_get_package diagnostic followed by
@@ -399,7 +399,7 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
             );
         }
     }
-    Ok(FactAnswer { code: 1, stdout: String::new_in(alloc), stderr })
+    Ok(FactAnswer { code: 1, stdout: GuardedString::new(), stderr })
 }
 
 fn joined<'a>(args: &[&str], by: char) -> GuardedString<'a> using alloc: Alloc<'a> {
@@ -427,15 +427,15 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                 ["-productName"] => MACOS_PRODUCT_NAME,
                 _ => return Err(FactRefused::SwVersArgs { args: with alloc = alloc { joined(args, ' ') } }),
             };
-            let mut stdout = String::from_str_in(value, alloc);
+            let mut stdout = GuardedString::from_str_in(value, alloc);
             stdout.push('\n');
-            Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) })
+            Ok(FactAnswer { code: 0, stdout, stderr: GuardedString::new_in(alloc) })
         }
         Fact::CompilerVersion { program, arg } => {
             let stdout = match arg {
-                "--version" => String::from_str_in(pins.clang_version_text, alloc),
+                "--version" => GuardedString::from_str_in(pins.clang_version_text, alloc),
                 "-dumpversion" | "-dumpfullversion" => {
-                    let mut out = String::from_str_in(blaze_pins::RUSTC_LLVM, alloc);
+                    let mut out = GuardedString::from_str_in(blaze_pins::RUSTC_LLVM, alloc);
                     out.push('\n');
                     out
                 }
@@ -446,7 +446,7 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                     });
                 }
             };
-            Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) })
+            Ok(FactAnswer { code: 0, stdout, stderr: GuardedString::new_in(alloc) })
         }
         Fact::CcProbe { .. } => Err(FactRefused::TableProbe),
         Fact::RustcVersion { verbose } => {
@@ -457,8 +457,8 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
             };
             Ok(FactAnswer {
                 code: 0,
-                stdout: String::from_str_in(probe::version(verbose, host, alloc).as_str(), alloc),
-                stderr: String::new_in(alloc),
+                stdout: probe::version(verbose, host, alloc),
+                stderr: GuardedString::new_in(alloc),
             })
         }
         Fact::RustcPrintTargetFeatures { target } => {
@@ -466,14 +466,14 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                 Some(t) => t,
                 None => rustc_host_from_pins(pins).ok_or(FactRefused::RustcNoHost)?,
             };
-            let stdout = probe::target_features(eff_target, alloc)
+            let stdout = (with alloc = alloc { probe::target_features(eff_target) })
                 .ok_or_else(|| FactRefused::RustcTargetFeatures { target: GuardedString::from_str_in(eff_target, alloc) })?;
-            Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) })
+            Ok(FactAnswer { code: 0, stdout, stderr: GuardedString::new_in(alloc) })
         }
         Fact::CargoVersion => Ok(FactAnswer {
             code: 0,
-            stdout: String::from_str_in(probe::cargo_version(alloc).as_str(), alloc),
-            stderr: String::new_in(alloc),
+            stdout: probe::cargo_version(alloc),
+            stderr: GuardedString::new_in(alloc),
         }),
     }
 }
@@ -505,17 +505,14 @@ pub fn cc_probe_subject<'a>(
     clang: &[u8; 32],
     sdk: &[u8; 32],
     key: &crate::c_tasks_probe::ProbeKey,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    let mut out = String::from_str_in(CC_PROBE_HEAD, alloc);
-    out.push('\n');
-    blaze_hex::encode_append(&answerer.0, &mut out);
-    out.push('\n');
-    blaze_hex::encode_append(clang, &mut out);
-    out.push('\n');
-    blaze_hex::encode_append(sdk, &mut out);
-    out.push('\n');
-    blaze_hex::encode_append(&key.0.0, &mut out);
+) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::with_capacity(CC_PROBE_HEAD.len() + 4 * 65);
+    out.push_str(CC_PROBE_HEAD);
+    let mut hex = [0u8; 64];
+    for bytes in [&answerer.0, clang, sdk, &key.0.0] {
+        out.push('\n');
+        out.push_str(blaze_hex::encode_array_str(bytes, &mut hex));
+    }
     out
 }
 
@@ -540,8 +537,8 @@ pub fn parse_cc_probe_subject(subject: &str) -> Option<CcProbeSubject> {
 
 /// The fact's record subject for the script's read list (as D54's `git:` subjects): the whole
 /// question, one field per line. `pkgconf` is recorded as `pkg-config`: both are answered alike.
-pub fn subject<'a>(fact: &Fact<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+pub fn subject<'a>(fact: &Fact<'_>) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::new();
     match *fact {
         Fact::PkgConfig { args } => {
             out.push_str("pkg-config");

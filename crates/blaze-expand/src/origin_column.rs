@@ -33,9 +33,9 @@
 //! Sans-IO, no recursion; everything allocated is in the caller's `alloc`.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, LinearGuard};
+use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::Vec;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::error::LexError;
 use crate::{DefSite, Edition, TokenOrigin, TokenStream, Transparency};
@@ -277,10 +277,11 @@ pub fn text_origin(origin: TokenOrigin, input: InputIndex<'_>) -> TextOrigin {
 /// item's tokens from its last one back are the written text's until the first that differs
 /// (kind and text). Entry `i` is `Some(j)`: the macro's input token `i` is the written token
 /// `j`; `None`: rewritten. A loop, no recursion.
-pub fn align_suffix<'a>(item: &TokenStream<'_>, written: &TokenStream<'_>, alloc: Alloc<'a>) -> AVec<'a, Option<u32>> {
+pub fn align_suffix<'a>(item: &TokenStream<'_>, written: &TokenStream<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, Option<u32>> {
     let (a, b) = (item.tokens(), written.tokens());
-    let mut out: AVec<'a, Option<u32>> = AVec::new_in(alloc);
-    out.resize(a.len(), None);
+    let mut out = with alloc = alloc {
+        GuardedVec::new(guard(Vec::<Option<u32>>::from_elem(None, a.len()), alloc))
+    };
     let (mut i, mut j) = (a.len(), b.len());
     while i > 0 && j > 0 {
         let (x, y) = (&a[i - 1], &b[j - 1]);
@@ -424,11 +425,12 @@ impl<'a> OriginColumn<'a> {
 
     /// The column's bytes ([`OriginsRef::open`] reads them), appended to `out`. The mark table is
     /// built in this column's allocator, sorted by bytes, each once.
-    pub fn write(&self, out: &mut AVec<'_, u8>) -> Result<(), ColumnError> {
+    pub fn write(&self, out: &mut Vec<u8>) -> Result<(), ColumnError> using alloc: Alloc<'_> {
         let start = out.len();
-        let mut pending = LinearGuard::new(out, |bytes: &mut AVec<'_, u8>| bytes.truncate(start));
+        let mut pending = LinearGuard::new(out, |bytes: &mut Vec<u8>| bytes.truncate(start));
+        let output = alloc;
         with alloc = self.rows.1 {
-            self.write_in(|bytes| pending.extend_from_slice(bytes))?;
+            self.write_in(|bytes| with alloc = output { pending.extend_from_slice(bytes) })?;
         }
         let _ = LinearGuard::dismiss(pending);
         Ok(())
@@ -653,25 +655,27 @@ impl InputShape {
 /// Each token's bytes in `input` (the call's input as it is today), in the index space the
 /// column's [`TextOrigin::Input`] counts in: lexed exactly as the expander lexed it, so the n-th
 /// place is the n-th token's.
-pub fn input_places<'a>(input: &str, shape: InputShape, edition: Edition, alloc: Alloc<'a>) -> Result<AVec<'a, (u32, u32)>, LexError> {
-    let mut places = AVec::new_in(alloc);
-    match shape {
-        InputShape::Whole => {
-            crate::tokens::lex_placed(input, edition, alloc, Some(|n, place| places.resize(n, place)))?;
+pub fn input_places<'a>(input: &str, shape: InputShape, edition: Edition, alloc: Alloc<'a>) -> Result<GuardedVec<'a, (u32, u32)>, LexError> {
+    with alloc = alloc {
+        let mut places = guard(Vec::<(u32, u32)>::new(), alloc);
+        match shape {
+            InputShape::Whole => {
+                crate::tokens::lex_placed(input, edition, alloc, Some(|n, place| places.0.resize(n, place)))?;
+            }
+            InputShape::Inside => {
+                // As `lex_inside`: the text in parentheses, the two of them dropped.
+                let mut group = crate::literal::Buf::new_in(alloc);
+                group.push_char('(');
+                group.push_str(input);
+                group.push_char(')');
+                // Skip the first token and shift offsets back by the opening parenthesis.
+                crate::tokens::lex_placed(group.as_str(), edition, alloc, Some(|n: usize, (start, end): (u32, u32)| {
+                    places.0.resize(n.saturating_sub(1), (start.saturating_sub(1), end.saturating_sub(1)));
+                }))?;
+                // The two parentheses are always tokens: fewer is a text the lexer refused.
+                places.0.pop().ok_or(LexError::Refused { edition })?;
+            }
         }
-        InputShape::Inside => {
-            // As `lex_inside`: the text in parentheses, the two of them dropped.
-            let mut group = crate::literal::Buf::new_in(alloc);
-            group.push_char('(');
-            group.push_str(input);
-            group.push_char(')');
-            // Skip the first token and shift offsets back by the opening parenthesis.
-            crate::tokens::lex_placed(group.as_str(), edition, alloc, Some(|n: usize, (start, end): (u32, u32)| {
-                places.resize(n.saturating_sub(1), (start.saturating_sub(1), end.saturating_sub(1)));
-            }))?;
-            // The two parentheses are always tokens: fewer is a text the lexer refused.
-            places.pop().ok_or(LexError::Refused { edition })?;
-        }
+        Ok(GuardedVec::new(places))
     }
-    Ok(places)
 }
