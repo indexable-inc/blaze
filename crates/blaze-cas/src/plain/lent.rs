@@ -32,7 +32,7 @@ use blaze_own::Arc;
 use super::arena::{Arena, ArenaCaps, ArenaMemError, ArenaView, RunEntry, Visibility};
 use super::core::{CommitDurability, CommitScope, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
 use super::driven::{Driven, HeadIdentity};
-use super::extent::{ExtentError, ExtentLend};
+use super::extent::{AdmittedExtent, ExtentError, ExtentLend, ExtentSpec};
 use super::format::record_crc;
 use super::par::{Par, Serial};
 use crate::Key;
@@ -106,7 +106,10 @@ impl core::error::Error for LentError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::ArenaReserve { why: Some(why), .. } => Some(why),
-            _ => None,
+            Self::Store { .. } | Self::TwoValues { .. } | Self::Arena { .. }
+            | Self::ArenaReserve { why: None, .. } | Self::NotWritable { .. }
+            | Self::PointerTag { .. } | Self::PointsAtNothing { .. } | Self::TargetGone { .. }
+            | Self::TargetTag { .. } | Self::PointerForm { .. } => None,
         }
     }
 }
@@ -178,7 +181,7 @@ fn parts_equal(bytes: &[u8], parts: &[&[u8]]) -> bool {
     for part in parts {
         match rest.split_at_checked(part.len()) {
             Some((head, tail)) if head == *part => rest = tail,
-            _ => return false,
+            Some(_) | None => return false,
         }
     }
     rest.is_empty()
@@ -614,6 +617,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// simulation's under a test), for a caller's checkpoint by age.
     pub fn wall_ns(&self) -> u64 {
         self.inner.borrow_mut().store.driver().wall_ns()
+    }
+
+    /// Publish a mapped payload without committing pending roots. As with
+    /// Driven, callers must flush any staged segments before admission.
+    pub fn admit_extent(&self, ns: Namespace, spec: ExtentSpec, bytes: &[u8]) -> Result<AdmittedExtent, ExtentError> {
+        let mut inner = self.inner.borrow_mut();
+        // Driven checks committed records, but cannot see a conflicting arena put.
+        if inner.puts.contains_key(&spec.key()?.0.0) {
+            return Err(ExtentError::Conflict);
+        }
+        inner.store.admit_extent(ns, spec, bytes)
     }
 
     /// Borrow a committed extent from its proved read-only mapping. Private arena

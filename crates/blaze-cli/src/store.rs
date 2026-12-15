@@ -28,7 +28,7 @@ use core::fmt;
 use core::time::Duration;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use blaze_cas::plain::{Lent, Liveness, Settings, Snapshot};
+use blaze_cas::plain::{ExtentError, ExtentSpec, Lent, Liveness, Settings, Snapshot};
 use blaze_core::Driver;
 use blaze_own::{Alloc, Arc, Share};
 use blaze_remote::PublicKey;
@@ -359,7 +359,6 @@ impl<'a> CxPar<'a> {
     }
 
     /// Creates a [`CxPar`] capped to `min(workers, cx.workers().max(1))`.
-    #[allow(dead_code, reason = "explicit worker cap constructor for bounded callers and tests")]
     pub(crate) fn with_workers(cx: &'a Cx, workers: core::num::NonZeroU32) -> CxPar<'a> {
         let capped = workers.get().min(cx.workers().max(1));
         let workers = core::num::NonZeroU32::new(capped).unwrap_or(core::num::NonZeroU32::MIN);
@@ -437,31 +436,23 @@ impl blaze_cas::plain::Par for CxPar<'_> {
                 }
                 let lo = idx.saturating_mul(step);
                 let hi = lo.saturating_add(step).min(count);
-                if let Some(slot) = slots.get_mut(idx) {
-                    *slot = Some(f_ref(lo, hi));
-                }
+                slots[idx] = Some(f_ref(lo, hi));
             }
-            for handle in handles.into_iter() {
-                if let Ok(local) = handle.join(self.cx) {
-                    for (idx, value) in local.into_iter() {
-                        if let Some(slot) = slots.get_mut(idx) {
-                            *slot = Some(value);
-                        }
+            // Join every task even after a failure. Retrying missing ranges here
+            // would hide a worker panic or a scope whose deadline expired.
+            let mut joined = Ok(());
+            for handle in handles {
+                joined = joined.and(handle.join(self.cx).map(|local| {
+                    for (idx, value) in local {
+                        slots[idx] = Some(value);
                     }
-                }
+                }));
             }
-            let _ = scope.join(self.cx);
+            joined.and(scope.join(self.cx)).expect("CAS range worker failed");
         }
         let mut out = blaze_own::Vec::with_capacity_in(chunks, alloc);
-        for (idx, slot) in slots.into_iter().enumerate() {
-            match slot {
-                Some(value) => out.push(value),
-                None => {
-                    let lo = idx.saturating_mul(step);
-                    let hi = lo.saturating_add(step).min(count);
-                    out.push(f(lo, hi));
-                }
-            }
+        for slot in slots {
+            out.push(slot.expect("each CAS range has exactly one worker"));
         }
         out
     }
@@ -517,10 +508,13 @@ impl blaze_cas::plain::Par for CxPar<'_> {
         for (local_idx, chunk) in first_slice.chunks_mut(step).enumerate() {
             f_ref(local_idx.saturating_mul(step), chunk);
         }
-        for handle in handles.into_iter() {
-            let _ = handle.join(self.cx);
+        // Par cannot return an error, and a partially mutated chunk cannot be
+        // replayed. Settle every task before refusing to publish partial data.
+        let mut joined = Ok(());
+        for handle in handles {
+            joined = joined.and(handle.join(self.cx));
         }
-        let _ = scope.join(self.cx);
+        joined.and(scope.join(self.cx)).expect("CAS mutable chunk worker failed");
     }
 }
 
@@ -567,6 +561,8 @@ pub enum StoreFailure {
     Home(bstd::fs::HomeError),
     /// The plain store refused.
     Place(PlaceError),
+    /// Admission failed before the directory could reference this local extent.
+    Extent { logical: ContentId, why: ExtentError },
     /// A record could not be copied into a reader's frame.
     Copy(Stopped),
     /// Looking for an old form's folder failed.
@@ -802,7 +798,9 @@ impl Clash {
                     "none"
                 };
             }
-            _ => {}
+            (None | Some(Err(_)), _) | (Some(Ok(_)), Err(_))
+            | (Some(Ok(Stored::Whole(_))), Ok(Stored::Shape(_)))
+            | (Some(Ok(Stored::Shape(_))), Ok(Stored::Whole(_))) => {}
         }
         clash
     }
@@ -875,6 +873,7 @@ impl fmt::Display for StoreFailure {
             ),
             StoreFailure::Home(error) => write!(f, "the home: {error}"),
             StoreFailure::Place(error) => write!(f, "{error}"),
+            StoreFailure::Extent { logical, why } => write!(f, "admitting local extent {logical:?}: {why}"),
             StoreFailure::Copy(stopped) => write!(f, "a record read from the store: {stopped}"),
             StoreFailure::Look { folder, error } => write!(f, "looking for the old store folder {folder}: {error}"),
             StoreFailure::Root(error) => write!(f, "{error}"),
@@ -1301,7 +1300,8 @@ pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout
             }
         }
         let mut sb = StackBuf { buf: [0u8; 96], len: 0 };
-        let _ = core::fmt::write(&mut sb, format_args!("{} old store {noun} unused by this blaze", items.len()));
+        core::fmt::write(&mut sb, format_args!("{} old store {noun} unused by this blaze", items.len()))
+            .expect("StackBuf::write_str is infallible");
         let headline = core::str::from_utf8(sb.buf.get(..sb.len).unwrap_or(&[])).unwrap_or("");
         let rows: std::vec::Vec<(&str, &str), Global> = items.iter().map(|p| (p.as_str(), "unused")).collect();
         let rendered = blaze_report::ui::Theme::PLAIN.notice_group(
@@ -1364,20 +1364,12 @@ impl Sharing for ToolchainCrates {
             [head, payload] => blaze_drive::record::open_parts(head, payload),
             _ => return false,
         };
-        let (name, all_public) = match opened {
+        match opened {
             // A cell read names its record as a whole read does, so both must be public.
-            Ok(Stored::Whole(view)) => (
-                view.name,
-                public(view.name) && view.reads().all(|(name, _)| public(name)) && view.cells().all(|read| public(read.name)),
-            ),
-            Ok(Stored::Shape(view)) => (view.name, public(view.name) && view.names().all(public) && view.cells().all(|(name, _)| public(name))),
+            Ok(Stored::Whole(view)) => public(view.name) && view.reads().all(|(name, _)| public(name)) && view.cells().all(|read| public(read.name)),
+            Ok(Stored::Shape(view)) => public(view.name) && view.names().all(public) && view.cells().all(|(name, _)| public(name)),
             // Not a drive record (a certificate, a root, a page): this machine's.
-            Err(_) => return false,
-        };
-        match (name.kind, all_public) {
-            // Fetched and adopted sources are this machine's (D78): never the shared namespace.
-            (Kind::Fetch, _) => false,
-            (_, all_public) => all_public,
+            Err(_) => false,
         }
     }
 }
@@ -2014,6 +2006,18 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         Ok(self.place.renew(name, blaze_cas::plain::ROOT_LIFE_NS)?)
     }
 
+    /// Extents have their own payload flip. Drain previously staged segments
+    /// under the command lease first, leaving all root edits pending.
+    pub(crate) fn admit_extent(&mut self, cx: &Cx, spec: ExtentSpec, bytes: &[u8]) -> Result<Key, CliError> {
+        let lent = self.place.lent();
+        if lent.staged_segments_len() != 0 {
+            lent.flush_payloads_par(&CxPar::new(cx)).map_err(PlaceError::Lent)?;
+        }
+        let admitted = lent.admit_extent(blaze_cas::plain::Namespace::LOCAL, spec, bytes)
+            .map_err(|why| CliError::Store(StoreFailure::Extent { logical: spec.logical, why }))?;
+        Ok(Key(admitted.key().0))
+    }
+
     /// Puts a record that is always `LOCAL` (answer pages, producer header shards, printed lines,
     /// sealed pointers, bases), skipping [`Sharing::all_names_public`] drive-record parsing.
     pub fn put_local(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
@@ -2068,9 +2072,7 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     }
 
     fn keep_with_toolchain(&mut self, key: Key) -> Result<(), CliError> {
-        if self.toolchain_records.contains(&key) {
-            return Ok(());
-        }
+        // keep_toolchain sorts and deduplicates the batch once at publication.
         let had = self.toolchain_records.len();
         self.toolchain_records.try_reserve(1).map_err(|_| CliError::EngineCheck(crate::engine_check::EngineCheckError::Grow { what: "the store's records of the toolchain alone", had }))?;
         self.toolchain_records.push(key);
@@ -2315,7 +2317,7 @@ impl OneKey {
     fn named_keys(&self) -> &[PublicKey] {
         match self.set {
             Some(PublishedSet { named: false, .. }) => &[],
-            _ => &self.keys,
+            Some(PublishedSet { named: true, .. }) | None => &self.keys,
         }
     }
 }
@@ -2354,7 +2356,7 @@ impl NamedOrigin {
                 Ok(true)
             }
             Answer::Absent | Answer::Unfetched(Unfetched::Origin { object: Object::Head | Object::Prefix, error: OriginError::Missing }) => Ok(false),
-            _ => Err("fleet cache refused the signed record"),
+            Answer::Pending | Answer::Unfetched(_) => Err("fleet cache refused the signed record"),
         }
     }
 
@@ -2374,7 +2376,7 @@ impl NamedOrigin {
                 };
                 Ok(Some(NamedOrigin { at, check: OneKey { keys: [key], set: None, ledger: Ledger::new(heap.alloc()) } }))
             }
-            _ => Err(CliError::Usage("--origin and --origin-key are named together")),
+            (Some(_), None) | (None, Some(_)) => Err(CliError::Usage("--origin and --origin-key are named together")),
         }
     }
 
@@ -2587,8 +2589,7 @@ fn apply_ranged_fetched(at: u64, into: &mut [u8], fetched: blaze_http::driver::F
                 .find(|(k, _)| k.as_str().eq_ignore_ascii_case("content-range"))
                 .and_then(|(_, v)| v.as_str().trim().strip_prefix("bytes "))
                 .and_then(|v| v.split_once('-'))
-                .and_then(|(first, _)| first.parse::<u64>().ok())
-                .is_some_and(|first| first == at);
+                .is_some_and(|(first, _)| first.parse::<u64>() == Ok(at));
             if !range_ok || body.len() > into.len() {
                 return Err(OriginError::Unreadable);
             }
@@ -2842,7 +2843,11 @@ impl HttpOrigin<'_> {
                     Err(OriginError::Missing)
                 }
                 HttpKind::Protocol(blaze_h1::Error { why: blaze_h1::Why::RangeStatus { status: 416 }, .. }) => Ok(0),
-                _ => Err(OriginError::Unreadable),
+                HttpKind::NotAllowed | HttpKind::NoOrigin | HttpKind::NotHttp | HttpKind::NoTls
+                | HttpKind::NoProvider | HttpKind::Net(_) | HttpKind::Stopped(_) | HttpKind::Protocol(_)
+                | HttpKind::TooBig { .. } | HttpKind::Unending { .. } | HttpKind::Silent { .. }
+                | HttpKind::Redirect(_) | HttpKind::MethodRedirect { .. } | HttpKind::Location(_)
+                | HttpKind::Transport(_) | HttpKind::Handler(_) | HttpKind::InvalidState => Err(OriginError::Unreadable),
             },
         }
     }

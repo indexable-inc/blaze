@@ -8,6 +8,7 @@ use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
 
 use super::{CliError, EngineCheckError, Kind, Name, Outlined, Planned, ScopeIndex, Stage};
+use crate::engine_body_plan::UnitViews;
 
 type Heap = Alloc<'static>;
 
@@ -29,6 +30,7 @@ struct Tasks {
     owners: HashMap<Name, core::ops::Range<usize>, Heap>,
     producers: Vec<(NodeId, NodeId, usize), Heap>,
     list: CrateList<'static>,
+    view_index: Option<UnitViews<'static>>,
     views: Vec<Option<ViewKey>, Heap>,
 }
 
@@ -94,8 +96,7 @@ impl Tasks {
         if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name)
             && let Ok(record) = &outlined[at].made
         {
-            let view = record.file_items()?
-                .map_err(|_| CliError::Text { what: "invalid scheduled item's outline (engine_check/schedule.rs)" })?;
+            let view = crate::engine_tasks::outline_items(record)?;
             let mut total = 0u64;
             for entry in view.items() {
                 let item = entry.item;
@@ -108,10 +109,11 @@ impl Tasks {
                 parts.insert(part.name, part.place);
             }
             // The first cfg holder keeps the base name. Only additional holders need
-            // view hashing. Cache unit_view's collision scan once per such owner.
+            // view hashing. Build one collision index only if an extra view is needed.
             if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
+                let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, *self.views.allocator()));
                 for &(_, _, c) in &self.producers[producers.clone()] {
-                    let view = *self.views[c].get_or_insert_with(|| crate::engine_body_plan::unit_view(&self.list, c));
+                    let view = *self.views[c].get_or_insert_with(|| index.view(c));
                     for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
                         parts.insert(at_view(part.name, UnitView::At(view)), part.place);
                     }
@@ -178,6 +180,7 @@ impl Schedule {
             owners: HashMap::with_capacity_in(index.file_members_index.len(), alloc),
             producers: Vec::with_capacity_in(index.file_members_flat.len(), alloc),
             list: *list,
+            view_index: None,
             views: Vec::from_elem_in(None, index.scope_names.len(), alloc),
         };
         let count = index.scope_names.len();
