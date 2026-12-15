@@ -26,20 +26,26 @@ use blaze_cas::plain::{Lent, Namespace as CasNamespace};
 use blaze_core::Driver;
 use blaze_fetch::attested::{
     ArtifactKind, AttestedBuildManifest, AttestedManifestInput, EntryKind, FetchOutcome,
-    IX_REGISTRY_DEFAULT_URL, LocalCompileReason, MAX_MINIMAL_ENTRIES, ManifestBuildError,
+    IX_REGISTRY_DEFAULT_URL, MAX_MINIMAL_ENTRIES, ManifestBuildError,
     MinimalEntry, OidcSlsaAttestation, OidcSlsaInput, PrebuiltPolicy, PrebuiltResolveError,
     PrebuiltRunResolver, PrebuiltSource, PrebuiltStep, PrebuiltTargetInput, PrebuiltTargetSpec,
-    ProbeTransportError, UnattestedReason, UnattestedWarning, VerifiedPrebuiltArtifact,
+    ProbeTransportError, UnattestedReason, VerifiedPrebuiltArtifact,
 };
+#[cfg(test)]
+use blaze_fetch::attested::{LocalCompileReason, UnattestedWarning};
+#[cfg(test)]
+use blaze_fetch::stream_exec::FaultResolution;
 use blaze_fetch::digest::Blake3;
 use blaze_fetch::github::{RemoteRev, is_remote_spec, parse_remote_spec};
+#[cfg(feature = "fetch")]
+use blaze_fetch::p2p_swarm::RaceStats;
 use blaze_fetch::p2p_swarm::{
-    ChunkSource, PeerId, PeerStats, RaceStats, SwarmPeerScheduler, SwarmStartOutcome,
+    ChunkSource, PeerId, PeerStats, SwarmPeerScheduler, SwarmStartOutcome,
 };
 use blaze_fetch::peer::is_lan_ip;
 use blaze_fetch::stream_exec::{
     BOOT_STREAM_MAGIC, BootStreamDecoder, BootStreamEvent, ByteRange, ChunkPriority, ChunkState,
-    FaultResolution, LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES,
+    LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES,
     MonorepoIndex, PgoSlotWeight, PgoSpinePackSpec, PgoSpinePlanner, PgoStartupProfile, STREAM_CHUNK_SIZE, STREAM_MAGIC, SlotPayload, StreamAction,
     StreamBinaryRef, StreamExecError, encode_boot_stream,
     verify_stream_header,
@@ -133,11 +139,10 @@ const PREBUILT_BINS_DIR: &str = ".blaze/prebuilt-bins";
 const PREBUILT_CAPS_DIR: &str = ".blaze/prebuilt-caps";
 
 /// Decision produced by prebuilt resolution for one `blaze run` invocation.
+#[cfg(test)]
 #[must_use = "PrebuiltRunDecision must be matched: never discard RunVerifiedPrebuilt"]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrebuiltRunDecision {
-    /// Local Cargo workspace run: build and run locally with zero warning and zero prebuilt probe.
-    LocalWorkspace,
+enum PrebuiltRunDecision {
     /// Verified GitHub Actions OIDC SLSA v1 minimal prebuilt artifact ready for execution.
     RunVerifiedPrebuilt { source: PrebuiltSource, artifact: VerifiedPrebuiltArtifact },
     /// Compile from source. The resolver's reason is metadata, never a diagnostic.
@@ -158,8 +163,9 @@ pub(crate) enum PrebuiltStreamMode {
 }
 
 impl PrebuiltStreamMode {
+    #[cfg(all(test, feature = "fetch"))]
     #[inline]
-    pub(crate) const fn to_u8(self) -> u8 {
+    const fn to_u8(self) -> u8 {
         match self {
             PrebuiltStreamMode::StandaloneBinary => 0,
             PrebuiltStreamMode::BootStreamBzbt01 => 1,
@@ -169,7 +175,7 @@ impl PrebuiltStreamMode {
     }
 
     #[inline]
-    pub(crate) const fn from_u8(raw: u8) -> Result<PrebuiltStreamMode, StreamDriverError> {
+    const fn from_u8(raw: u8) -> Result<PrebuiltStreamMode, StreamDriverError> {
         match raw {
             0 => Ok(PrebuiltStreamMode::StandaloneBinary),
             1 => Ok(PrebuiltStreamMode::BootStreamBzbt01),
@@ -273,7 +279,7 @@ impl Show for PrebuiltRunError {
 }
 
 /// Converts a [`PrebuiltRunError`] into [`CliError::Prebuilt`] via `blaze_text` (zero `core::fmt`).
-pub(crate) fn to_cli_error(err: &PrebuiltRunError) -> CliError {
+fn to_cli_error(err: &PrebuiltRunError) -> CliError {
     let mut msg = FixedString::<256>::new();
     if let PrebuiltRunError::Resolve(PrebuiltResolveError::UnattestedRefusal(w)) = err {
         let _ = msg.str("no attested prebuilt for `").str(w.bin.as_str()).str("`")
@@ -290,7 +296,8 @@ pub(crate) fn to_cli_error(err: &PrebuiltRunError) -> CliError {
 ///
 /// When `dir_arg` is a floating remote ref (e.g. `github:owner/repo` without `@<40-hex>`),
 /// `resolved_commit_sha` supplies the 40-hex commit resolved by `remote_checkout`.
-pub(crate) fn classify_run_target(
+#[cfg(test)]
+fn classify_run_target(
     dir_arg: Option<&str>,
     resolved_commit_sha: Option<&str>,
     package_override: Option<&str>,
@@ -307,9 +314,9 @@ pub(crate) fn classify_run_target(
     )
 }
 
-/// Like [`classify_run_target`], applying an optional `BLAZE_PREBUILT_ORIGIN` /
+/// Applies an optional `BLAZE_PREBUILT_ORIGIN` /
 /// `BLAZE_IX_REGISTRY_URL` base URL override for custom mirrors and loopback testing.
-pub(crate) fn classify_run_target_with_origin(
+fn classify_run_target_with_origin(
     dir_arg: Option<&str>,
     resolved_commit_sha: Option<&str>,
     package_override: Option<&str>,
@@ -369,7 +376,8 @@ pub(crate) fn classify_run_target_with_origin(
 ///
 /// Probes `LocalCas -> IxEdgeR2 -> GitHubRelease` using `probe` and stops as soon as the resolver
 /// reaches a terminal decision (`ReadyPrebuilt`, `UseLocalJitCompile`, or `Failed`).
-pub(crate) fn resolve_prebuilt_with_probes<'a, F>(
+#[cfg(test)]
+fn resolve_prebuilt_with_probes<'a, F>(
     spec: PrebuiltTargetSpec,
     policy: PrebuiltPolicy,
     mut probe: F,
@@ -401,13 +409,13 @@ where
 
 /// Computes the `~/.blaze/store` CAS key for a verified `BZPA01` prebuilt envelope.
 #[inline]
-pub(crate) fn envelope_cas_key(spec: &PrebuiltTargetSpec, release_origin: Option<&str>) -> CasKey {
+fn envelope_cas_key(spec: &PrebuiltTargetSpec, release_origin: Option<&str>) -> CasKey {
     CasKey(blaze_ids::ContentId::of(PREBUILT_ENVELOPE_CAS_DOMAIN, &spec.local_cas_key(release_origin).0))
 }
 
 /// Formats the `IxEdgeR2` `BZPA01` attestation envelope URL:
 /// `<ix_registry_url>/v1/artifacts/<repo>/<commit_sha>/<target_triple>/<bin>/attestation.bzpa`.
-pub(crate) fn format_ix_attestation_url(spec: &PrebuiltTargetSpec) -> Result<FixedString<512>, StreamDriverError> {
+fn format_ix_attestation_url(spec: &PrebuiltTargetSpec) -> Result<FixedString<512>, StreamDriverError> {
     let base = spec.ix_registry_url.as_str().trim_end_matches('/');
     let mut out = FixedString::<512>::new();
     let _ = out
@@ -429,7 +437,7 @@ pub(crate) fn format_ix_attestation_url(spec: &PrebuiltTargetSpec) -> Result<Fix
 
 /// Formats the `GitHubRelease` `BZPA01` attestation envelope URL (respecting an optional
 /// `BLAZE_PREBUILT_ORIGIN` loopback/mirror override).
-pub(crate) fn format_github_attestation_url(
+fn format_github_attestation_url(
     spec: &PrebuiltTargetSpec,
     origin_override: Option<&str>,
 ) -> Result<FixedString<512>, StreamDriverError> {
@@ -456,6 +464,7 @@ pub(crate) fn format_github_attestation_url(
     Ok(out)
 }
 
+#[cfg(all(test, feature = "fetch"))]
 fn push_len16_str(
     out: &mut CapVec<u8>,
     s: &str,
@@ -520,7 +529,8 @@ fn copy_fixed_url(raw: &str) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverE
 
 /// Encodes a canonical `BZPA01` attested prebuilt envelope (`manifest + attestation + stream URLs
 /// + attested payload bytes`).
-pub(crate) fn encode_prebuilt_envelope<'a>(
+#[cfg(all(test, feature = "fetch"))]
+fn encode_prebuilt_envelope<'a>(
     hdr: &PrebuiltEnvelopeHeader,
     payload: &[u8],
 ) -> Result<Guarded<'a, CapVec<u8>>, StreamDriverError> using alloc: Alloc<'a> {
@@ -602,7 +612,7 @@ pub(crate) fn encode_prebuilt_envelope<'a>(
 }
 
 /// Zero-copy decoder for a canonical `BZPA01` attested prebuilt envelope.
-pub(crate) fn decode_prebuilt_envelope<'a>(
+fn decode_prebuilt_envelope<'a>(
     bytes: &'a [u8],
 ) -> Result<(PrebuiltEnvelopeHeader, &'a [u8]), StreamDriverError> {
     if bytes.len() < 10 || bytes.get(0..6) != Some(&PREBUILT_ENVELOPE_MAGIC[..]) {
@@ -799,7 +809,7 @@ pub(crate) fn resolve_for_run<D: Driver>(
 /// Core live `LocalCas -> IxEdgeR2 -> GitHubRelease` probe driver over any [`StreamTransport`]
 /// and optional [`LocalCasChunkStore`].
 #[expect(clippy::too_many_arguments, reason = "explicit sans-IO transport, store, and policy inputs (rule 75)")]
-pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
+fn resolve_spec_live<D: Driver, T: StreamTransport>(
     fetching: &dyn Fn(),
     spec: PrebuiltTargetSpec,
     policy: PrebuiltPolicy,
@@ -1039,6 +1049,7 @@ pub(crate) enum StreamDriverError {
     DescriptorAllocation(blaze_own::AllocFailure),
     InvalidPeerUrl,
     OfflineMiss,
+    #[cfg(not(feature = "fetch"))]
     TransportUnavailable,
     TransportFailed,
     TransportTimedOut,
@@ -1087,6 +1098,7 @@ impl Show for StreamDriverError {
             StreamDriverError::OfflineMiss => {
                 out.str("offline run requires a prebuilt segment or descriptor missing from the local cache");
             }
+            #[cfg(not(feature = "fetch"))]
             StreamDriverError::TransportUnavailable => {
                 out.str("streaming HTTP transport unavailable (blaze built without `fetch` feature)");
             }
@@ -1144,7 +1156,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Encodes a [`MonorepoIndex`] into canonical, BLAKE3-authenticated `BZMI01` wire bytes.
-pub(crate) fn encode_monorepo_index<'a>(
+fn encode_monorepo_index<'a>(
     index: &MonorepoIndex<'_>,
 ) -> Result<Guarded<'a, CapVec<u8>>, StreamDriverError> using alloc: Alloc<'a> {
     let entries = index.entries();
@@ -1203,7 +1215,7 @@ pub(crate) fn encode_monorepo_index<'a>(
 }
 
 /// Rule-74 verify-once decoder for `BZMI01` `monorepo-index.bzmi` wire bytes.
-pub(crate) fn decode_monorepo_index<'id, A: Allocator>(
+fn decode_monorepo_index<'id, A: Allocator>(
     bytes: &[u8],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<MonorepoIndex<'id>, StreamDriverError> {
@@ -1302,7 +1314,7 @@ pub(crate) struct ConfiguredSwarmPeer {
 
 /// Classifies whether `url` points at a private LAN / loopback IP using [`blaze_fetch::peer::is_lan_ip`]
 /// (Rule 30: one LAN/SSRF classifier across `blaze-fetch` and `blaze-cli`).
-pub(crate) fn is_lan_peer_url(url: &str) -> bool {
+fn is_lan_peer_url(url: &str) -> bool {
     let after_scheme = if let Some(rest) = url.strip_prefix("http://") {
         rest
     } else if let Some(rest) = url.strip_prefix("https://") {
@@ -1384,7 +1396,8 @@ pub(crate) fn collect_configured_peers<'id, A: Allocator>(
 }
 
 /// Formats a content-addressed peer chunk URL `<peer_base>/v1/chunk/<64-hex-blake3>`.
-pub(crate) fn format_peer_chunk_url(
+#[cfg(feature = "fetch")]
+fn format_peer_chunk_url(
     peer_base: &str,
     digest: &[u8; 32],
 ) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverError> {
@@ -1400,7 +1413,8 @@ pub(crate) fn format_peer_chunk_url(
 
 /// Formats the speed-of-light single-flight `BZBT01` framed boot stream URL:
 /// `<base_url>/v1/stream/<owner>/<repo>/<bin>-<target>.bzst01.boot`.
-pub(crate) fn format_boot_stream_url(
+#[cfg(test)]
+fn format_boot_stream_url(
     base_url: &str,
     repo: &str,
     bin: &str,
@@ -1698,11 +1712,6 @@ impl<'l, D: Driver> LocalCasChunkStore<'l, D> {
         CasKey(blaze_ids::ContentId::of(STREAM_CHUNK_CAS_DOMAIN, digest))
     }
 
-    #[inline]
-    pub(crate) const fn advertised_count(&self) -> u64 {
-        self.advertised_count
-    }
-
     /// Decode in the store mapping. Only absence is a cache miss.
     fn get_envelope(
         &self,
@@ -1805,11 +1814,12 @@ pub(crate) struct StreamLaunchReady {
 }
 
 /// Result of resolving one lazy-slot fault through [`StreamExecDriver`].
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LazyFaultOutcome {
-    pub(crate) chunk_id: u32,
-    pub(crate) already_mapped: bool,
-    pub(crate) woken_slots: u32,
+struct LazyFaultOutcome {
+    chunk_id: u32,
+    already_mapped: bool,
+    woken_slots: u32,
 }
 
 /// End-to-end streaming execution driver bridging `MonorepoIndex`, `verify_stream_header`,
@@ -1826,7 +1836,7 @@ impl<'id> StreamExecDriver<'id> {
     /// fetches & verifies the `BZST01` header (Rule 74: attestation + `.blzcap` + Merkle root),
     /// probes local `~/.blaze/store` chunks, and registers speed-ranked P2P swarm peers.
     #[expect(clippy::too_many_arguments, reason = "explicit sans-IO inputs and branded allocator")]
-    pub(crate) fn start_from_monorepo_index<
+    fn start_from_monorepo_index<
         T: StreamTransport,
         S: StreamChunkStore,
         A: Allocator,
@@ -1881,7 +1891,7 @@ impl<'id> StreamExecDriver<'id> {
 
     /// Starts [`StreamExecDriver`] directly from raw `BZST01` header bytes (Rule 74 verify-once).
     #[expect(clippy::too_many_arguments, reason = "explicit sans-IO inputs and branded allocator")]
-    pub(crate) fn start_from_header<S: StreamChunkStore, A: Allocator>(
+    fn start_from_header<S: StreamChunkStore, A: Allocator>(
         header_bytes: &[u8],
         payload_url: &str,
         expected_identity: Option<(&str, &str, &str)>,
@@ -1941,17 +1951,17 @@ impl<'id> StreamExecDriver<'id> {
     }
 
     #[inline]
-    pub(crate) fn scheduler(&self) -> &SwarmPeerScheduler<'id> {
+    fn scheduler(&self) -> &SwarmPeerScheduler<'id> {
         &self.scheduler
     }
 
     #[inline]
-    pub(crate) fn scheduler_mut(&mut self) -> &mut SwarmPeerScheduler<'id> {
+    fn scheduler_mut(&mut self) -> &mut SwarmPeerScheduler<'id> {
         &mut self.scheduler
     }
 
     #[inline]
-    pub(crate) const fn initial_launch_mode(&self) -> LaunchMode {
+    const fn initial_launch_mode(&self) -> LaunchMode {
         self.initial_launch_mode
     }
 
@@ -1959,7 +1969,7 @@ impl<'id> StreamExecDriver<'id> {
     /// tampered peers automatically without corrupting state), and returns [`StreamLaunchReady`]
     /// the EXACT step `LaunchMainNow` fires while `HotCore` and `ColdTail` remain un-downloaded
     /// for background streaming!
-    pub(crate) fn pump_until_launch<
+    fn pump_until_launch<
         T: StreamTransport,
         S: StreamChunkStore,
         A: Allocator,
@@ -2077,7 +2087,7 @@ impl<'id> StreamExecDriver<'id> {
     /// Streams and verifies ONE background (`HotCore` -> `ColdTail`) chunk via the speed-ranked
     /// P2P swarm, persisting it into `chunk_store` and advertising it for LAN seeding.
     /// Returns `Ok(true)` if a chunk was fetched, or `Ok(false)` if the stream is already complete.
-    pub(crate) fn step_background_chunk<
+    fn step_background_chunk<
         T: StreamTransport,
         S: StreamChunkStore,
         A: Allocator,
@@ -2166,7 +2176,8 @@ impl<'id> StreamExecDriver<'id> {
 
     /// Registers a lazy-slot fault without blocking on the network yet (exposing deduplicated
     /// `FaultResolution::PreemptAndPark` vs `FaultResolution::ParkedWaitingInFlight`).
-    pub(crate) fn begin_lazy_slot_fault<A: Allocator>(
+    #[cfg(test)]
+    fn begin_lazy_slot_fault<A: Allocator>(
         &mut self,
         slot_id: u32,
         now_us: u64,
@@ -2183,7 +2194,8 @@ impl<'id> StreamExecDriver<'id> {
 
     /// Completes the preemptive Range-GET / peer fetch for a faulted chunk `chunk_id`, verifies it
     /// via BLAKE3 against the authenticated descriptor, caches & advertises it, and returns the woken parked slot count.
-    pub(crate) fn complete_lazy_slot_preempt<
+    #[cfg(test)]
+    fn complete_lazy_slot_preempt<
         T: StreamTransport,
         S: StreamChunkStore,
         A: Allocator,
@@ -2268,7 +2280,8 @@ impl<'id> StreamExecDriver<'id> {
 
     /// One-shot lazy-slot fault handler: emits deduplicated `PriorityRangeFetch`, fetches via
     /// fastest peer/origin, verifies BLAKE3 against the authenticated descriptor, stores & wakes parked slots.
-    pub(crate) fn handle_lazy_slot_fault<
+    #[cfg(test)]
+    fn handle_lazy_slot_fault<
         T: StreamTransport,
         S: StreamChunkStore,
         A: Allocator,
@@ -2489,33 +2502,8 @@ impl<'id> StreamExecDriver<'id> {
         Ok(woken_slots)
     }
 
-    /// Drives the scheduler's periodic dead-peer / straggler work-stealing timer at `now_us`,
-    /// forwarding `CancelTransfer` into `transport` and returning the count of stolen/cancelled
-    /// actions emitted.
-    pub(crate) fn on_tick<T: StreamTransport, A: Allocator>(
-        &mut self,
-        transport: &mut T,
-        now_us: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<usize, StreamDriverError> {
-        let mut actions = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
-        );
-        let count = self
-            .scheduler
-            .on_tick(now_us, &mut actions, alloc)
-            .map_err(StreamDriverError::Stream)?;
-        for act in actions.as_slice() {
-            if let StreamAction::CancelTransfer { source, chunk_id } = *act {
-                transport.cancel_transfer(source, chunk_id);
-            }
-        }
-        Ok(count)
-    }
-
     #[blaze::consumes]
-    pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         self.scheduler.free(alloc);
     }
 }
@@ -2545,7 +2533,7 @@ pub(crate) struct BootStreamSession<'id> {
 }
 
 impl<'id> BootStreamSession<'id> {
-    pub(crate) fn new(payload_url: &str) -> Result<BootStreamSession<'id>, StreamDriverError> {
+    fn new(payload_url: &str) -> Result<BootStreamSession<'id>, StreamDriverError> {
         let mut stored = FixedString::<MAX_URL_BYTES>::new();
         if stored.try_push_str(payload_url).is_err() {
             return Err(StreamDriverError::InvalidPeerUrl);
@@ -2560,31 +2548,32 @@ impl<'id> BootStreamSession<'id> {
     }
 
     #[inline]
-    pub(crate) fn is_finished(&self) -> bool {
+    fn is_finished(&self) -> bool {
         self.decoder.is_finished()
     }
 
     #[inline]
-    pub(crate) fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         self.driver
             .as_ref()
             .is_some_and(|d| d.scheduler().machine().is_complete())
     }
 
+    #[cfg(test)]
     #[inline]
-    pub(crate) const fn chunks_verified(&self) -> u32 {
+    const fn chunks_verified(&self) -> u32 {
         self.chunks_verified
     }
 
     #[inline]
-    pub(crate) fn driver(&self) -> Option<&StreamExecDriver<'id>> {
+    fn driver(&self) -> Option<&StreamExecDriver<'id>> {
         self.driver.as_ref()
     }
 
     /// Feeds one arbitrary network read slice into the `BZBT01` stream without waiting for EOF.
     /// Returns `Ok(Some(StreamLaunchReady))` on the EXACT slice where `StartupSpine` finishes!
     #[expect(clippy::too_many_arguments, reason = "explicit sans-IO session inputs and branded allocator")]
-    pub(crate) fn feed_network_slice<S: StreamChunkStore, A: Allocator>(
+    fn feed_network_slice<S: StreamChunkStore, A: Allocator>(
         &mut self,
         incoming: &[u8],
         expected_identity: Option<(&str, &str, &str)>,
@@ -2693,7 +2682,7 @@ impl<'id> BootStreamSession<'id> {
     }
 
     #[blaze::consumes]
-    pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let BootStreamSession { decoder, driver, .. } = self;
         let _g = LinearGuard::new(decoder, move |d| d.free(alloc));
         if let Some(drv) = driver {
@@ -3063,7 +3052,7 @@ impl Descriptor {
 /// [`BootStreamSession`] (`BZBT01`), [`StreamExecDriver`] (`BZST01` + `--peer` P2P swarm),
 /// or direct `LocalCas` verified bytes, persisting every verified chunk into `chunk_store`.
 #[expect(clippy::too_many_arguments, reason = "explicit sans-IO transport, store, peers, and branded allocator")]
-pub(crate) fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport, A: Allocator>(
+fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport, A: Allocator>(
     artifact: &VerifiedPrebuiltArtifact,
     plan: &VerifiedStreamPlan,
     peers: &[ConfiguredSwarmPeer],
@@ -3255,7 +3244,7 @@ pub(crate) fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: Stre
     }
 }
 
-pub(crate) fn run_bzst01_streaming_package<'id, T: StreamTransport, S: StreamChunkStore, A: Allocator>(
+fn run_bzst01_streaming_package<'id, T: StreamTransport, S: StreamChunkStore, A: Allocator>(
     driver: &mut StreamExecDriver<'id>,
     transport: &mut T,
     chunk_store: &mut S,
@@ -3273,13 +3262,17 @@ pub(crate) fn run_bzst01_streaming_package<'id, T: StreamTransport, S: StreamChu
 
 #[derive(Clone, Copy)]
 pub(crate) struct Bzex01StreamingReport {
-    pub(crate) cold_bytes_fetched_at_launch: u64,
+    #[cfg(all(test, feature = "fetch"))]
+    cold_bytes_fetched_at_launch: u64,
     pub(crate) cold_bytes_fetched: u64,
     pub(crate) fast_path_hits: u32,
-    pub(crate) bytes_fetched_shared: u64,
+    #[cfg(all(test, feature = "fetch"))]
+    bytes_fetched_shared: u64,
     pub(crate) bytes_saved_via_range: u64,
     pub(crate) segments_completed: u32,
-    pub(crate) segment_count: u32,
+    #[cfg(all(test, feature = "fetch"))]
+    segment_count: u32,
+    #[cfg(feature = "fetch")]
     pub(crate) race_stats: RaceStats,
     bytes_downloaded: u64,
 }
@@ -3407,7 +3400,7 @@ pub(crate) struct Bzex01StreamingSession<'a, 'c, D: Driver> {
 }
 
 impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
-    pub(crate) fn report(&self) -> Bzex01StreamingReport {
+    fn report(&self) -> Bzex01StreamingReport {
         self.report
     }
 
@@ -3421,7 +3414,7 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
     }
 
     /// Fetches, verifies, and commits the exact segment required by a cold fault.
-    pub(crate) fn fault_fill_cold_segment(&mut self, index: u32) -> Result<bool, CliError> {
+    fn fault_fill_cold_segment(&mut self, index: u32) -> Result<bool, CliError> {
         let index = usize::try_from(index).map_err(|_| invalid_store_bundle())?;
         if index < self.startup || index >= self.prefix.entries.len() {
             return Err(invalid_store_bundle());
@@ -3478,7 +3471,7 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
     }
 
     /// Completes one remaining cold segment from cache or transport while the child runs.
-    pub(crate) fn step_background_cold_prefetch(&mut self) -> Result<bool, CliError> {
+    fn step_background_cold_prefetch(&mut self) -> Result<bool, CliError> {
         while self.next_cold < self.prefix.entries.len() {
             let index = self.next_cold;
             let index = u32::try_from(index).map_err(|_| invalid_store_bundle())?;
@@ -3532,7 +3525,7 @@ fn consume_bundle_segment<D: Driver>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit profile, transport, store and launch capabilities")]
-pub(crate) fn run_bzex01_streaming_package<'id, D: Driver, T>(
+fn run_bzex01_streaming_package<'id, D: Driver, T>(
     cx: &Cx,
     fs: &Fs,
     cwd: &str,
@@ -3602,13 +3595,17 @@ pub(crate) fn run_bzex01_streaming_package<'id, D: Driver, T>(
     let plan = plan_missing_segment_ranges(entries, |entry| complete[entry.index as usize], 0, heap)
         .map_err(|_| invalid_store_bundle())?;
     let mut report = Bzex01StreamingReport {
+        #[cfg(all(test, feature = "fetch"))]
         cold_bytes_fetched_at_launch: 0,
         cold_bytes_fetched: 0,
         fast_path_hits: plan.cached_segments,
-        bytes_fetched_shared: 0,
+        #[cfg(all(test, feature = "fetch"))]
+        bytes_fetched_shared: plan.range_fetch_bytes.saturating_sub(plan.missing_wire_bytes),
         bytes_saved_via_range: plan.bytes_saved_via_range,
         segments_completed: plan.cached_segments,
+        #[cfg(all(test, feature = "fetch"))]
         segment_count: prefix.header.segment_count,
+        #[cfg(feature = "fetch")]
         race_stats: RaceStats::ZERO,
         bytes_downloaded: 0,
     };
@@ -3662,7 +3659,10 @@ pub(crate) fn run_bzex01_streaming_package<'id, D: Driver, T>(
         // Detect an incomplete local bundle before starting a child with side effects.
         session.complete_cold_prefetch()?;
     }
-    session.report.cold_bytes_fetched_at_launch = session.report.cold_bytes_fetched;
+    #[cfg(all(test, feature = "fetch"))]
+    {
+        session.report.cold_bytes_fetched_at_launch = session.report.cold_bytes_fetched;
+    }
     // The launcher owns optional prefetch. Never retry a failed range after
     // the child exits, which would replace its status with a transport error.
     let result = launch(binary.as_slice(), &mut session)?;
@@ -5150,6 +5150,8 @@ mod tests {
                 "already mapped",
             );
             assert!(already.already_mapped);
+            assert_eq!(already.chunk_id, 3);
+            assert_eq!(already.woken_slots, 0);
             assert_eq!(transport.chunk_fetches, fetches_after_launch + 1);
         });
         counting.assert_empty();

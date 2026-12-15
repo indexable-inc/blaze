@@ -2076,11 +2076,6 @@ fn command(
         // `run` and `test` start from the engine's answer (engine_start.rs, D147): the engine's
         // check, then the program or the tests over what it stored.
         "run" => own_process::with_fleet_origin(cx, effective_args, fs, env, net, heap, || {
-            if let Some(status) = remote_checkout::fast_launch::try_run(
-                cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap,
-            )? {
-                return Ok(status);
-            }
             engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
         }),
         "test" => engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
@@ -4306,6 +4301,25 @@ mod tests {
         let mut world = SimWorld::new(1, Limits::USUAL);
         world.args = words.iter().map(|&word| word.into()).collect();
         Io::simulated(world).need_args().expect("target arguments")
+    }
+
+    #[test]
+    fn github_run_stays_lazy_and_preserves_guest_flags() {
+        for guest in ["--version", "--emit=bundle"] {
+            let args = target_args(&["blaze", "run", "github:BurntSushi/ripgrep", "--", guest]);
+            let parsed = flags(&args).expect("GitHub run with guest argument");
+            assert!(parsed.github_run());
+            assert_eq!(parsed.bundle, None);
+            assert_eq!(parsed.program.as_slice(), &[guest]);
+        }
+    }
+
+    #[test]
+    fn github_run_rejects_build_only_bundle_flags() {
+        for option in ["--bundle=all", "--emit=bundle"] {
+            let args = target_args(&["blaze", "run", option, "github:BurntSushi/ripgrep"]);
+            assert!(matches!(flags(&args), Err(CliError::Usage(_) | CliError::UsageText(_))), "{option}");
+        }
     }
 
     #[test]
