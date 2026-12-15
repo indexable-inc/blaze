@@ -1,9 +1,10 @@
 //! Assemble a standalone boot image from all or hot-only JIT records.
 
+use blaze_cas::plain::Par as _;
 use blaze_code::record::{Space, Symbol};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::RowKind;
-use blaze_ladder::code_records::{Builder, CodeKey, entry_of, statics};
+use blaze_ladder::code_records::{Builder, CodeKey, EntryError, EntryView, entry_of, statics};
 use blaze_ladder::native_links::Platform;
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm, Roots, Special, make_special};
@@ -16,10 +17,11 @@ use bstd::Cx;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
 
-use crate::boot_image::{DatumInput, Geometry, GroupInput, ImageView, NONE_U32, SlotEntry, build_image};
+use crate::boot_image::{DatumInput, Geometry, GroupInput, ImageView, NONE_U32, SlotEntry, build_image_par};
 use crate::code_store::HomeCodeStore;
 use crate::engine_native::{NativeAsk, NativeLoadMode, NativeSend};
 use crate::graph::TargetTriple;
+use crate::store::CxPar;
 use crate::CliError;
 
 use super::BundleScope;
@@ -113,6 +115,36 @@ fn validate_native_exports(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct BundleRecord<'a> {
+    symbol: Symbol,
+    bytes: &'a [u8],
+    id: [u8; 32],
+    // None means the caller must resolve position slots with its NamesRecords.
+    publication: Option<Result<bool, blaze_code::unwind::UnwindError>>,
+}
+
+impl<'a> BundleRecord<'a> {
+    fn new(symbol: Symbol, entry: &EntryView<'a>, no_personality: bool) -> Self {
+        let view = &entry.record;
+        let bytes = view.bytes();
+        // Position-free record_publication needs only the checked unwind rows.
+        // Keep errors until publication so earlier stages still take precedence.
+        let publication = if view.position_slots() != 0 {
+            None
+        } else if no_personality {
+            Some(view.unwind().map(|rows| rows.lands()))
+        } else {
+            Some(Ok(false))
+        };
+        Self { symbol, bytes, id: blaze_blake3::hash(bytes), publication }
+    }
+}
+
+fn datum_input<'a>(symbol: Symbol, datum: &blaze_code::datum::DatumView<'a>) -> DatumInput<'a> {
+    DatumInput { symbol: symbol.0, bytes: datum.encoded() }
+}
+
 #[expect(clippy::too_many_arguments, reason = "assembles a BZEX01 boot image plus optional embedded BNL2 native library into BZBA01")]
 pub(super) fn boot_image<D: blaze_core::Driver>(
     cx: &Cx,
@@ -133,23 +165,29 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     }
     let _link_phase = crate::code_pool::enter_active_phase(
         crate::code_pool::BuildPhase::Link,
-        1,
+        cx.workers().max(1),
         "bundle::boot_image",
     );
     let alloc = heap.alloc();
-    let mut records = Vec::new_in(alloc);
+    let shared = heap.shared();
+    let par = CxPar::new(cx);
+    // Only the command thread touches the walk and the store's RefCell-backed
+    // index. Workers receive only borrowed entry bytes and plain row metadata.
+    let mut entries = Vec::with_capacity_in(state.outcomes.len(), alloc);
     let mut skipped = Vec::new_in(alloc);
-    let mut datums = Vec::new_in(alloc);
-    let mut special_store = HomeCodeStore::new(state.lent);
-    let mut specials = Vec::new_in(alloc);
-    let tls_descriptor = blaze_ladder::symbols::tls_desc_symbol();
-    let getter = blaze_ladder::symbols::tls_getter_symbol();
-    let mut has_tls = false;
+    // Decode the collected prefix before reporting a later read or walk error.
+    let mut walk_error = None;
     for (row, outcome) in state.outcomes.iter().enumerate() {
         let symbol = state.walk.symbol(row);
         let kind = state.walk.kind(row);
         let entry = match outcome {
-            RowOutcome::Keyed(key) => read_entry(&state.codes, *key, symbol, frame, heap)?,
+            RowOutcome::Keyed(key) => match read_entry(&state.codes, *key, symbol, frame, heap) {
+                Ok(bytes) => bytes,
+                Err(why) => {
+                    walk_error = Some(why);
+                    break;
+                }
+            },
             RowOutcome::Unkeyed(bytes) => bytes.as_slice(),
             RowOutcome::SkippedColdLazy => match (bundle_scope, kind) {
                 (BundleScope::Hot, RowKind::Instance) => {
@@ -158,7 +196,8 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
                 }
                 (BundleScope::All, RowKind::Instance | RowKind::Static | RowKind::ThreadLocal)
                 | (BundleScope::Hot, RowKind::Static | RowKind::ThreadLocal) => {
-                    return Err(refused(blaze_text::show_with(|out| _ = out.str("unexpected cold skip for ").hex_bytes(&symbol.0)), frame, heap));
+                    walk_error = Some(refused(blaze_text::show_with(|out| _ = out.str("unexpected cold skip for ").hex_bytes(&symbol.0)), frame, heap));
+                    break;
                 }
             },
             RowOutcome::LirStub { .. }
@@ -168,31 +207,68 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
             | RowOutcome::UnbuiltStub(_)
             | RowOutcome::DeadStripped
             | RowOutcome::Failed => {
-                return Err(refused(blaze_text::show_with(|out| _ = out.str("no executable record for ").hex_bytes(&symbol.0)), frame, heap));
+                walk_error = Some(refused(blaze_text::show_with(|out| _ = out.str("no executable record for ").hex_bytes(&symbol.0)), frame, heap));
+                break;
             }
         };
-        let malformed = |why| refused(blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap);
-        let record = statics::entry_record(entry).map_err(malformed)?;
-        match kind {
-            RowKind::Instance => {
-                let view = blaze_tier::record::read(record)
-                    .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap))?;
-                has_tls |= (0..view.targets()).any(|i| {
-                    let reference = view.target(i);
-                    reference.space == Space::Tls || reference.symbol == tls_descriptor || reference.symbol == getter
-                });
-                records.push((symbol, record));
-            }
-            RowKind::Static | RowKind::ThreadLocal => {
-                has_tls |= kind == RowKind::ThreadLocal;
-                datums.push(DatumInput { symbol: symbol.0, bytes: record });
+        entries.push((symbol, kind, entry));
+    }
+    let tls_descriptor = blaze_ladder::symbols::tls_desc_symbol();
+    let getter = blaze_ladder::symbols::tls_getter_symbol();
+    let head = roots.head();
+    let no_personality = head.personality.is_none();
+    let rows = entries.as_slice();
+    let decoded = par.map_range(rows.len(), 64, alloc, |lo, hi| {
+        let mut records = Vec::with_capacity_in(hi - lo, shared);
+        let mut datums = Vec::new_in(shared);
+        let mut has_tls = false;
+        for &(symbol, kind, bytes) in rows.iter().skip(lo).take(hi - lo) {
+            // One checked entry view supplies both the record and its vtables.
+            let malformed = |why| (symbol, why);
+            match kind {
+                RowKind::Instance => {
+                    let entry = EntryView::read(bytes).map_err(malformed)?;
+                    let view = &entry.record;
+                    has_tls |= (0..view.targets()).any(|i| {
+                        let reference = view.target(i);
+                        reference.space == Space::Tls || reference.symbol == tls_descriptor || reference.symbol == getter
+                    });
+                    records.push(BundleRecord::new(symbol, &entry, no_personality));
+                    entry.each_vtable(|s, d| {
+                        datums.push(datum_input(s, &d));
+                        Ok(())
+                    }, malformed)?;
+                }
+                RowKind::Static | RowKind::ThreadLocal => {
+                    let entry = statics::StaticEntryView::read(bytes).map_err(malformed)?;
+                    has_tls |= kind == RowKind::ThreadLocal;
+                    datums.push(datum_input(symbol, &entry.datum));
+                    entry.each_vtable(|s, d| {
+                        datums.push(datum_input(s, &d));
+                        Ok(())
+                    }, malformed)?;
+                }
             }
         }
-        statics::each_vtable_datum(entry, |vtable, bytes| {
-            datums.push(DatumInput { symbol: vtable.0, bytes });
-            Ok(())
-        }, malformed)?;
+        Ok::<_, (Symbol, EntryError)>((records, datums, has_tls))
+    });
+    let mut records = Vec::with_capacity_in(entries.len(), alloc);
+    drop(entries);
+    let mut datums = Vec::new_in(alloc);
+    let mut has_tls = false;
+    for chunk in decoded {
+        let (code, data, tls) = chunk.map_err(|(symbol, why)| refused(
+            blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
+        ))?;
+        records.extend_from_slice(code.as_slice());
+        datums.extend_from_slice(data.as_slice());
+        has_tls |= tls;
     }
+    if let Some(why) = walk_error {
+        return Err(why);
+    }
+    let mut special_store = HomeCodeStore::new(state.lent);
+    let mut specials = Vec::new_in(alloc);
     if let Some(shim) = roots.shim() {
         specials.push(Special::Shim(shim));
     }
@@ -207,28 +283,30 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     }
     for special in made {
         let entry = read_entry(&special_store, special.key, special.symbol, frame, heap)?;
-        let record = statics::entry_record(entry)
+        let view = EntryView::read(entry)
             .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("decoding generated ").hex_bytes(&special.symbol.0).str(": ").put_display(&why)), frame, heap))?;
-        records.push((special.symbol, record));
+        records.push(BundleRecord::new(special.symbol, &view, no_personality));
     }
 
-    let head = roots.head();
     let mut values = Vec::with_capacity_in(records.len(), alloc);
-    for &(symbol, record) in records.iter() {
+    for record in records.iter() {
+        let symbol = record.symbol;
         let mut row = Vec::new_in(alloc);
-        let needs_personality = crate::run_parent::record_publication(symbol.0, record, head.personality.is_none(), &mut row, || Ok(names))
-            .map_err(|why| box_err(ExportCliError::BundleRecord { symbol: symbol.0, why }, heap))?;
+        let needs_personality = match record.publication {
+            Some(result) => result.map_err(|why| crate::run_parent::ParentError::Unwind { symbol: symbol.0, why }),
+            None => crate::run_parent::record_publication(symbol.0, record.bytes, no_personality, &mut row, || Ok(names)),
+        }.map_err(|why| box_err(ExportCliError::BundleRecord { symbol: symbol.0, why }, heap))?;
         if needs_personality {
             return Err(refused(blaze_text::show_with(|out| _ = out.hex_bytes(&symbol.0).str(" requires a panic personality")), frame, heap));
         }
         values.push(row);
     }
     let mut groups = Vec::with_capacity_in(records.len(), alloc);
-    for ((symbol, code_bytes), row_values) in records.iter().copied().zip(values.iter()) {
+    for (record, row_values) in records.iter().zip(values.iter()) {
         groups.push(GroupInput {
-            symbol: symbol.0,
-            record_id: blaze_blake3::hash(code_bytes),
-            code_bytes,
+            symbol: record.symbol.0,
+            record_id: record.id,
+            code_bytes: record.bytes,
             values: row_values.as_slice(),
             // Datums belong to the image as a whole. Supply their table once.
             datums: if groups.is_empty() { datums.as_slice() } else { &[] },
@@ -239,7 +317,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let image_error = |why| box_err(ExportCliError::BundleImage(why), heap);
     let geometry = Geometry::for_host().map_err(image_error)?;
     let mut boot_bytes = Vec::new_in(alloc);
-    build_image(head, groups.as_slice(), geometry, false, alloc, &mut boot_bytes).map_err(image_error)?;
+    build_image_par(head, groups.as_slice(), geometry, false, shared, cx, &mut boot_bytes).map_err(image_error)?;
     crate::boot_image::set_bundle_flags(
         &mut boot_bytes, roots.form, bundle_scope == BundleScope::Hot,
     ).map_err(image_error)?;
