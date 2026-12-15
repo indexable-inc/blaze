@@ -53,8 +53,6 @@ use crate::world::{AssocKind, World};
 struct Cand {
     container: ItemKey,
     item: ItemKey,
-    trait_: Option<ItemKey>,
-    is_method: bool,
     /// For a candidate of a parameter's bound or an object's principal (and their
     /// supertraits): the step type it was found at, which is the trait's `Self` (probe.rs
     /// `WhereClauseCandidate` and `ObjectCandidate`: their `xform_self_ty` is the method's
@@ -65,9 +63,18 @@ struct Cand {
     /// `dyn Error + Send + Sync` brings `Debug::fmt` and `Display::fmt`) matched both at the
     /// `&Report` step, a false E0034 ("found `&Report`, about `fmt`").
     on: Option<Ty>,
+    /// For trait candidates the container already holds the trait key.
+    is_trait: bool,
+    is_method: bool,
     /// An inherent candidate unstable under a library feature the body's crate does not turn
     /// on ([`World::member_unstable`]): left out of the first pass ([`Machine::pick_pass`]).
     denied: bool,
+}
+
+impl Cand {
+    fn trait_key(self) -> Option<ItemKey> {
+        self.is_trait.then_some(self.container)
+    }
 }
 
 /// The vectors own probe order. An inherent lookup checks the item across both
@@ -103,8 +110,10 @@ fn candidate_index_preserves_item_and_bound_identity_across_promotion() {
     let mut inh = Vec::new_in(alloc);
     let mut private = Vec::new_in(alloc);
     let mut seen = HashSet::new_in(alloc);
-    let base = Cand { container: ItemKey(0), item: ItemKey(1), trait_: None, is_method: true, on: None, denied: false };
-    let bound = Cand { trait_: Some(ItemKey(0)), on: Some(Ty(1)), ..base };
+    let base = Cand { container: ItemKey(0), item: ItemKey(1), is_trait: false, is_method: true, on: None, denied: false };
+    let bound = Cand { is_trait: true, on: Some(Ty(1)), ..base };
+    assert_eq!(base.trait_key(), None);
+    assert_eq!(bound.trait_key(), Some(ItemKey(0)));
     let hidden = Cand { item: ItemKey(2), ..base };
     inh.push(bound);
     private.push(hidden);
@@ -204,8 +213,14 @@ struct Pick<'a> {
     unsize: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<Cand>() <= 48);
+// Allow explicit tags before 16-byte-aligned payloads. The unmet pair can
+// occupy 64 bytes plus a tag block, followed by the diagnostic code.
+const _: () = assert!(core::mem::size_of::<Miss>() <= 96);
+const _: () = assert!(core::mem::size_of::<Pass>() <= 80);
+const _: () = assert!(core::mem::size_of::<Pick<'static>>() <= 96);
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn expr_method_call(
         &mut self,
         f: Frame,
@@ -263,15 +278,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // method `get` exists for struct `W<B>`, but its trait bounds were not
                     // satisfied", at the method's name, naming the bound (rule 19).
                     Err(Miss { code, unmet }) => {
-                        if code == DiagCode::NoMethod
-                            && unmet.is_none()
-                            && let Some(output) = self.try_soa_virtual_method(e, receiver, recv, name, arg_ids.len())?
-                        {
-                            return self.start_args(f, e, arg_ids, self.common.empty, output, 2, false);
+                        if code == DiagCode::NoMethod && unmet.is_none() {
+                            if let Some(output) = self.try_soa_virtual_method(e, receiver, recv, name, arg_ids.len())? {
+                                return self.start_args(f, e, arg_ids, self.common.empty, output, 2, false);
+                            }
                         }
                         let goal = match unmet {
                             Some((c, adjusted)) if code == DiagCode::NoMethod => self.unmet_impl_clause(c, adjusted)?,
-                            _ => None,
+                            Some(_) | None => None,
                         };
                         match goal {
                             Some((goal, leaf)) => {
@@ -286,7 +300,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
             }
-            _ => {
+            2..=u8::MAX => {
                 if self.next_arg(f, arg_ids, 2)? { Ok(Flow::Wait) } else { Ok(Flow::Done(f.u)) }
             }
         }
@@ -307,7 +321,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// With `stable_only` (rustc's first pass, `pick_diag_hints.unstable_candidates` some), a
     /// candidate unstable under a feature this crate does not turn on ([`Cand::denied`]) is
     /// probed but not counted, as `consider_candidates` drops it after `consider_probe`.
-    #[allow(clippy::too_many_arguments)]
     fn pick_pass(
         &mut self,
         steps: &[Step],
@@ -323,7 +336,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Some(adjusted) = self.autoref_ty(step.ty, autoref, unsize)? else { continue };
                 for group in 0..2 {
                     let mut found = None;
-                    let mut count = 0u32;
+                    let mut count = 0usize;
                     let cands = if group == 0 { inh } else { ext };
                     // A trait in scope is tried here even when a bound candidate names the same
                     // item: that one's `Self` is its own step's type, this one's the receiver's.
@@ -388,7 +401,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// where-clause fails (trait candidate: `failed_impl_clause`; inherent: `impl_clauses_may_hold`).
     fn candidate_has_unmet_clause(&mut self, c: Cand, adjusted: Ty) -> Result<bool, Stop> {
         let Some((parent, _)) = self.prepare_receiver(c, adjusted, None)? else { return Ok(false) };
-        if let Some(tr) = c.trait_ {
+        if let Some(tr) = c.trait_key() {
             let goal = Goal::Trait { trait_: tr, args: parent };
             if !self.ty.may_hold(goal, &mut self.reads)? {
                 return Ok(self.failed_impl_clause(tr, parent)?.is_some());
@@ -408,12 +421,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn autoref_ty(&mut self, step: Ty, autoref: Autoref, unsize: bool) -> Result<Option<Ty>, Stop> {
         Ok(match autoref {
             Autoref::Ref(m) => Some(self.mk(TyView::Ref(m, step))?),
-            _ if unsize => None,
+            Autoref::ByValue | Autoref::ConstPtr if unsize => None,
             Autoref::ByValue => Some(step),
-            Autoref::ConstPtr => match self.view(step) {
-                TyView::Ptr(Mutbl::Mut, pointee) => Some(self.mk(TyView::Ptr(Mutbl::Not, pointee))?),
-                _ => None,
-            },
+            Autoref::ConstPtr => {
+                let TyView::Ptr(Mutbl::Mut, pointee) = self.view(step) else { return Ok(None) };
+                Some(self.mk(TyView::Ptr(Mutbl::Not, pointee))?)
+            }
         })
     }
 
@@ -433,7 +446,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for &tr in self.reads.traits_in_scope(scope)? {
             if let Some(it) = self.reads.assoc_item(tr, name)? {
                 if let AssocKind::Fn { self_param } = it.kind {
-                    ext.push(Cand { container: tr, item: it.item, trait_: Some(tr), is_method: self_param, on: None, denied: false });
+                    ext.push(Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: None, denied: false });
                 }
             }
         }
@@ -441,12 +454,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // (`Self::current_impl_trait`): inside `impl fmt::Display for E` with only `fmt`
         // imported, `inner.fmt(f)` on a `&eyre::Report` is `Display::fmt` (tempo's
         // zone_sequencer settlement.rs:96, a false "found `&Report`, about `fmt`").
-        if let Some(tr) = self.current_impl_trait()?
-            && !ext.iter().any(|c| c.trait_ == Some(tr))
-            && let Some(it) = self.reads.assoc_item(tr, name)?
-            && let AssocKind::Fn { self_param } = it.kind
-        {
-            ext.push(Cand { container: tr, item: it.item, trait_: Some(tr), is_method: self_param, on: None, denied: false });
+        if let Some(tr) = self.current_impl_trait()?.filter(|tr| !ext.iter().any(|c| c.container == *tr)) {
+            if let Some(it) = self.reads.assoc_item(tr, name)? {
+                if let AssocKind::Fn { self_param } = it.kind {
+                    ext.push(Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: None, denied: false });
+                }
+            }
         }
         // The inherent candidates of every step, assembled once before any is tried
         // (`assemble_inherent_candidates` over all steps, as Relax's `assemble_probe_candidates`):
@@ -472,7 +485,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.ty.inherent_into(shape, name, &mut self.reads, &mut inh_buf)?;
                 for it in inh_buf.as_slice() {
                     if let AssocKind::Fn { self_param } = it.kind {
-                        let c = Cand { container: it.container, item: it.item, trait_: None, is_method: self_param, on: None, denied: false };
+                        let c = Cand { container: it.container, item: it.item, is_trait: false, is_method: self_param, on: None, denied: false };
                         if !first_candidate(&mut seen, &inh, &private, c) {
                             continue;
                         }
@@ -491,25 +504,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // type is the method's `self` of THAT type (`x: &T` still picks `T`'s bound method
             // at the `&T` step, by value), never with another `Self`.
             let view = self.view(step.ty);
-            if let TyView::Param(_) | TyView::Dynamic(_) = view {
-                bounds.clear();
-                match view {
-                    TyView::Param(p) => self.param_bound_traits(p, &mut bounds)?,
-                    TyView::Dynamic(l) => {
-                        if let Some((k, _)) = self.principal_args(l) {
-                            bounds.push(k);
-                            self.elaborate_bound_traits(&mut bounds, 0)?;
-                        }
-                    }
-                    _ => {}
+            bounds.clear();
+            if let TyView::Param(p) = view {
+                self.param_bound_traits(p, &mut bounds)?;
+            } else if let TyView::Dynamic(l) = view {
+                if let Some((k, _)) = self.principal_args(l) {
+                    bounds.push(k);
+                    self.elaborate_bound_traits(&mut bounds, 0)?;
                 }
-                for &tr in bounds.iter() {
-                    if let Some(it) = self.reads.assoc_item(tr, name)? {
-                        if let AssocKind::Fn { self_param } = it.kind {
-                            let c = Cand { container: tr, item: it.item, trait_: Some(tr), is_method: self_param, on: Some(step.ty), denied: false };
-                            if first_candidate(&mut seen, &inh, &private, c) {
-                                inh.push(c);
-                            }
+            } else {
+                continue;
+            }
+            for &tr in bounds.iter() {
+                if let Some(it) = self.reads.assoc_item(tr, name)? {
+                    if let AssocKind::Fn { self_param } = it.kind {
+                        let c = Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: Some(step.ty), denied: false };
+                        if first_candidate(&mut seen, &inh, &private, c) {
+                            inh.push(c);
                         }
                     }
                 }
@@ -583,7 +594,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         // Confirmation reports at the call; the probe makes no diagnostic and is rolled back.
         let cause = seg.map_or(Cause::Body, |(at, _)| at.cause());
-        let (parent, sig) = match c.trait_ {
+        let (parent, sig) = match c.trait_key() {
             None => {
                 let Some(parent) = self.impl_args(c.container, self_ty, cause)? else { return Ok(None) };
                 (parent, self.reads.fn_sig(c.item)?)
@@ -623,7 +634,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // impl and evaluates its where-clauses, nested auto-trait goals on a type's fields and
         // a closure's captures included; an undecided goal (a variable, captures not yet
         // inferred) keeps it, as rustc's `predicate_may_hold` does.
-        if let Some(tr) = c.trait_ {
+        if let Some(tr) = c.trait_key() {
             let goal = Goal::Trait { trait_: tr, args: parent };
             if !self.method_goal_may_hold(goal)? {
                 return Ok(None);
@@ -649,10 +660,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads)?.is_none() {
             return Ok(None);
         }
-        Ok(match steps.get(1) {
-            Some(&PendingWhyStep { goal, reached: WhyReached::ImplClause { .. } }) => goal,
-            _ => None,
-        })
+        let Some(&PendingWhyStep { goal, reached: WhyReached::ImplClause { .. } }) = steps.get(1) else {
+            return Ok(None);
+        };
+        Ok(goal)
     }
 
     /// Whether every where-clause of the inherent impl `imp` may hold at its arguments `args`:
@@ -722,7 +733,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Pure`, read "`Cell<i32>: Pure` which is required by `P<Cell<i32>>: Yes`").
     fn unmet_impl_clause(&mut self, c: Cand, adjusted: Ty) -> Result<Option<(PendingGoal, Option<PendingGoal>)>, Stop> {
         let Some((parent, _)) = self.prepare_receiver(c, adjusted, None)? else { return Ok(None) };
-        if let Some(tr) = c.trait_ {
+        if let Some(tr) = c.trait_key() {
             let Some((trait_, clause)) = self.failed_impl_clause(tr, parent)? else { return Ok(None) };
             return Ok(Some((PendingGoal::Trait { trait_: tr, args: parent }, Some(PendingGoal::Trait { trait_, args: clause }))));
         }
@@ -773,7 +784,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !drop_clauses {
             self.register_predicates(pick.cand.item, args, Cause::Expr(e))?;
         }
-        if let Some(tr) = pick.cand.trait_ {
+        if let Some(tr) = pick.cand.trait_key() {
             self.register_trait(tr, parent, Cause::Expr(e))?;
         }
         let Some((all, output)) = self.fn_def_sig(pick.cand.item, args, Cause::Expr(e))? else { return Ok(None) };

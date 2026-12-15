@@ -58,24 +58,25 @@ struct Span {
 }
 
 impl Span {
-    fn of<T>(v: &[T], start: usize) -> Span {
-        Span {
-            start: u32::try_from(start).unwrap_or(u32::MAX),
-            len: u32::try_from(v.len().saturating_sub(start)).unwrap_or(u32::MAX),
-        }
+    fn of<T>(v: &[T], start: usize) -> Result<Span, Stop> {
+        let full = CheckError::Limit(Limit::Table);
+        let end = u32::try_from(v.len()).map_err(|_| full)?;
+        let start = u32::try_from(start).map_err(|_| full)?;
+        let len = end.checked_sub(start).ok_or(full)?;
+        Ok(Span { start, len })
     }
 
     fn get<T>(self, v: &[T]) -> &[T] {
-        let start = usize::try_from(self.start).unwrap_or(usize::MAX);
-        let end = usize::try_from(self.start.saturating_add(self.len)).unwrap_or(usize::MAX);
-        v.get(start..end).unwrap_or(&[])
+        // Each constructor checks the exclusive end before publishing a row.
+        &v[self.start as usize..(self.start + self.len) as usize]
     }
 }
 
-#[derive(Clone, Copy, Default)]
+/// Solver handles are absolute, so both exported slices always begin at zero.
+#[derive(Clone, Copy)]
 struct Por {
-    nodes: Span,
-    lists: Span,
+    nodes: u32,
+    lists: u32,
 }
 
 /// Whether checker key `d` (first 16 bytes of `blaze_id::ItemKey`, big-endian) carries the
@@ -106,58 +107,59 @@ fn typeck_shape_is_body_local(shape: Shape) -> bool {
 const MOST_INHERENT_CACHE: usize = 65_536;
 
 struct TraitRow {
-    flags: STraitFlags,
+    digest: u64,
     generics: u32,
-    lang: Option<Lang>,
     supers: Span,
     assoc: Span,
     /// The associated types' item bounds, each type's a range of this span
     /// (`AssocTy::bounds_start`/`bounds_len`): the solver's `TraitDef::item_bounds`.
     item_bounds: Span,
     por: Por,
-    digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+    flags: STraitFlags,
+    lang: Option<Lang>,
     reusable: bool,
 }
 
 struct ImplRow {
-    generics: u32,
-    polarity: ImplPolarity,
     trait_: SDef,
+    digest: u64,
+    generics: u32,
     args: SList,
     wheres: Span,
-    where_bounds: Span,
+    /// One count per emitted predicate, or u32::MAX when no counts are stored.
+    where_bounds_start: u32,
     assoc: Span,
     por: Por,
-    digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+    polarity: ImplPolarity,
 }
 
 struct AdtRow {
+    digest: u64,
     flags: AdtFlags,
     generics: u32,
     fields: Span,
     variants: Span,
     sized_tail: Option<STy>,
-    discr: blaze_solve::facts::Discr,
     wheres: Span,
     por: Por,
-    digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+    discr: blaze_solve::facts::Discr,
 }
 
 struct SigRow {
+    digest: u64,
     generics: u32,
-    /// `FnSigDef`'s flags: `UNSAFE` and `NOT_FN_ABI` from the fn's header.
-    flags: u16,
     io: SList,
     por: Por,
-    digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+    /// `FnSigDef`'s flags: `UNSAFE` and `NOT_FN_ABI` from the fn's header.
+    flags: u16,
 }
 
 struct AssocRow {
@@ -194,11 +196,12 @@ struct ImplsRow<'a> {
     index: BucketIndex<'a>,
     /// Recorder that read or replayed *all* headers, including rejected candidates.
     recorded_by: Cell<u64>,
-    /// Impl keys alone do not identify their headers across scopes.
-    scope: Option<u128>,
     digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+    /// Impl keys alone do not identify their headers across scopes.
+    /// Native bytes keep all 128 bits without aligning the optional value to 16.
+    scope: Option<[u8; 16]>,
 }
 
 /// Validate before transposition. Both the padded SIMD stride and the
@@ -230,9 +233,9 @@ fn bucket_columns(storage: &[u8], at: u32, stride: u32, count: usize) -> Option<
 }
 
 struct LangRow {
-    def: Option<SDef>,
     reads: Span,
     touched_gen: Cell<u32>,
+    def: Option<[u8; 16]>,
 }
 
 struct AdtAlwaysSizedRow {
@@ -286,6 +289,16 @@ struct OpaqueRow {
     por: Por,
     digest: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<Por>() == 8);
+const _: () = assert!(core::mem::size_of::<TraitRow>() <= 64);
+const _: () = assert!(core::mem::size_of::<ImplRow>() <= 80);
+const _: () = assert!(core::mem::size_of::<AdtRow>() <= 72);
+const _: () = assert!(core::mem::size_of::<SigRow>() <= 48);
+const _: () = assert!(core::mem::size_of::<OpaqueRow>() <= 32);
+const _: () = assert!(core::mem::size_of::<LangRow>() <= 32);
+// The lazy index is 16 bytes with a pointer niche or 24 with a separate tag.
+const _: () = assert!(core::mem::size_of::<ImplsRow<'static>>() <= 88);
 
 /// What the conversions of one cache did: tables, entries converted, entries the answers'
 /// roots reach, entries offered (the tables' lengths).
@@ -665,10 +678,8 @@ fn portable_first_children(types: PTys<'_>, n: PNode) -> [Option<PTy>; 3] {
         // `TyKind::Pat(base, ranges)` has `Children::ListThen(ranges, base)`.
         PNode::Pat(base, ranges) => {
             let mut out = list_first3(ranges);
-            if let Ok(n) = usize::try_from(ranges.len)
-                && n < 3
-            {
-                out[n] = Some(base);
+            if let Some(slot) = out.get_mut(ranges.len as usize) {
+                *slot = Some(base);
             }
             out
         }
@@ -694,9 +705,7 @@ pub fn fingerprint_portable_impl(types: PTys<'_>, self_ty: PTy, trait_args: crat
             return;
         }
         for (j, kid) in portable_first_children(types, node).into_iter().enumerate() {
-            if let Some(c) = kid
-                && let Some(&cn) = types.get(c)
-            {
+            if let Some(&cn) = kid.and_then(|c| types.get(c)) {
                 fp[base + 1 + j] = portable_head_byte(types, cn);
             }
         }
@@ -1203,9 +1212,7 @@ impl<'a> FactCache<'a> {
         } else {
             let n = self.round_added.len();
             for i in 0..n {
-                if let Some(&(key, reusable)) = self.round_added.get(i)
-                    && !reusable
-                {
+                if let Some(&(key, false)) = self.round_added.get(i) {
                     self.remove_added(key);
                 }
             }
@@ -1332,7 +1339,7 @@ impl<'a> FactCache<'a> {
         }
         let start = self.cond_args.len();
         self.cond_args.extend_from_slice(args);
-        self.holds.insert(key, (Span::of(&self.cond_args, start), v));
+        self.holds.insert(key, (Span::of(&self.cond_args, start)?, v));
         Ok(())
     }
 
@@ -1478,13 +1485,12 @@ impl<'a> FactCache<'a> {
                     for &k in got {
                         self.push_read(reads, Question::ImplHeader(k), &mut reusable);
                     }
-                    u32::try_from(self.cached_reads.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
-                    Span::of(&self.cached_reads, s_start)
+                    Span::of(&self.cached_reads, s_start)?
                 } else {
                     Span::default()
                 };
                 let recorded_by = if got.is_empty() { 0 } else { reads.run_id() };
-                let scope = if reusable { reads.impl_scope_fingerprint() } else { None };
+                let scope = if reusable { reads.impl_scope_fingerprint().map(u128::to_ne_bytes) } else { None };
                 self.impls.insert(
                     (d.0, s),
                     ImplsRow {
@@ -1544,8 +1550,8 @@ impl<'a> FactCache<'a> {
                 if reads.hole_count() > holes_before || got.is_some_and(|k| is_inner_def(k.0)) {
                     reusable = false;
                 }
-                let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
-                self.lang.insert(l, LangRow { def: got.map(|k| SDef(k.0)), reads: row_reads, touched_gen: Cell::new(self.body_gen) });
+                let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
+                self.lang.insert(l, LangRow { def: got.map(|k| k.0.to_ne_bytes()), reads: row_reads, touched_gen: Cell::new(self.body_gen) });
                 if self.reuse_mode {
                     self.round_added.push((AddedKey::Lang(l), reusable));
                 }
@@ -2083,9 +2089,7 @@ impl<'a> FactCache<'a> {
         let n_reg = hr.clause_count();
         let mut any_interesting = false;
         for i in 0..n_reg {
-            if let Some((_, binders, col)) = hr.clause(i)
-                && Self::has_solver_region(col.as_slice(), binders)
-            {
+            if hr.clause(i).is_some_and(|(_, binders, col)| Self::has_solver_region(col.as_slice(), binders)) {
                 any_interesting = true;
                 break;
             }
@@ -2190,19 +2194,16 @@ impl<'a> FactCache<'a> {
             self.where_bounds.truncate(bounds_start);
             return Ok(Span::default());
         }
-        Ok(Span::of(&self.where_bounds, bounds_start))
+        Span::of(&self.where_bounds, bounds_start)
     }
 
     /// An answer's portable table is the call's whole converted table (its handles are
     /// absolute): every node an answer reaches was converted into it, once per call.
-    fn start(&self) -> Por {
-        Por::default()
-    }
-
-    fn end(&self, mut p: Por) -> Por {
-        p.nodes.len = self.nodes.len() as u32;
-        p.lists.len = self.lists.len() as u32;
-        p
+    fn portable_prefix(&self) -> Result<Por, CheckError> {
+        Ok(Por {
+            nodes: u32::try_from(self.nodes.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+            lists: u32::try_from(self.lists.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+        })
     }
 
     /// The own type and const parameter count of trait `trait_`'s associated type `name`
@@ -2231,11 +2232,10 @@ impl<'a> FactCache<'a> {
         if self.reuse_mode {
             self.push_read(reads, q, &mut reusable);
         }
-        let por = self.start();
         let c = self.table(q, t.types);
         let supers = self.preds.len();
         self.clauses(t.supertraits, c)?;
-        let supers = Span::of(&self.preds, supers);
+        let supers = Span::of(&self.preds, supers)?;
         let assoc = self.assoc_tys.len();
         // An associated type's item bounds (`type A: Bound;` and its implied `Sized`) are the
         // predicates of its own item, each with `Self` the alias `<Self as Trait<..>>::A` over
@@ -2297,8 +2297,8 @@ impl<'a> FactCache<'a> {
                 default,
             });
         }
-        let item_bounds = Span::of(&self.preds, items);
-        let assoc = Span::of(&self.assoc_tys, assoc);
+        let item_bounds = Span::of(&self.preds, items)?;
+        let assoc = Span::of(&self.assoc_tys, assoc)?;
         let f = t.flags;
         let mut flags = 0u16;
         for (b, s) in [
@@ -2435,7 +2435,7 @@ impl<'a> FactCache<'a> {
         if reads.hole_count() > holes_before {
             reusable = false;
         }
-        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         let row = TraitRow {
             flags: STraitFlags(flags),
             generics: t.generics,
@@ -2443,7 +2443,7 @@ impl<'a> FactCache<'a> {
             supers,
             assoc,
             item_bounds,
-            por: self.end(por),
+            por: self.portable_prefix()?,
             digest: digest("blaze-typeck trait", &reads.digest(q)?)
                 ^ digest("blaze-typeck trait item bounds", &bounds_digest)
                 ^ digest("blaze-typeck trait lang", &lang.map_or(u32::MAX, |l| l as u32)),
@@ -2477,7 +2477,6 @@ impl<'a> FactCache<'a> {
         if self.reuse_mode {
             self.push_read(reads, Question::Predicates(k), &mut reusable);
         }
-        let por = self.start();
         let c = self.table(q, h.types);
         // The trait's arguments, self first: a list of its own. Preserve `'static` slots from the
         // impl's head regions so `impl From<&'static str> for T` never satisfies `for<'s> From<&'s str>`.
@@ -2515,11 +2514,18 @@ impl<'a> FactCache<'a> {
             }
             self.impl_assoc.push(ImplAssoc { trait_item: SDef(d), value, own_generics, is_default: false });
         }
-        let assoc = Span::of(&self.impl_assoc, assoc);
+        let assoc = Span::of(&self.impl_assoc, assoc)?;
         let wcc = self.table(Question::Predicates(k), wc.types);
         let wheres = self.preds.len();
         let where_bounds = self.clauses_with_regions(wc.clauses, wc.regions, wcc)?;
-        let wheres = Span::of(&self.preds, wheres);
+        let wheres = Span::of(&self.preds, wheres)?;
+        let where_bounds_start = if where_bounds.len == 0 {
+            u32::MAX
+        } else {
+            assert_eq!(where_bounds.len, wheres.len, "impl binder counts must cover every emitted predicate");
+            // The checked column end is strictly greater than this nonempty span's start.
+            where_bounds.start
+        };
         for c in wc.clauses {
             if let PClause::Const { cond, .. } = *c {
                 self.conditions.push((cond.0, trait_.0));
@@ -2529,16 +2535,16 @@ impl<'a> FactCache<'a> {
         if reads.hole_count() > holes_before {
             reusable = false;
         }
-        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         let row = ImplRow {
             generics: h.generics,
             polarity: h.polarity,
             trait_: SDef(trait_.0),
             args,
             wheres,
-            where_bounds,
+            where_bounds_start,
             assoc,
-            por: self.end(por),
+            por: self.portable_prefix()?,
             digest: digest("blaze-typeck impl", &reads.digest(q)?) ^ digest("blaze-typeck impl where", &reads.digest(Question::Predicates(k))?),
             reads: row_reads,
             touched_gen: Cell::new(self.body_gen),
@@ -2559,7 +2565,7 @@ impl<'a> FactCache<'a> {
             self.push_read(reads, Question::AdtHeader(k), &mut reusable);
         }
         reusable &= reads.hole_count() == holes_before;
-        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         self.adt_always_sized.insert(
             k.0,
             AdtAlwaysSizedRow { always_sized, reads: row_reads, touched_gen: Cell::new(self.body_gen) },
@@ -2620,7 +2626,6 @@ impl<'a> FactCache<'a> {
                 flags |= AdtFlags::HAS_DROP;
             }
         }
-        let por = self.start();
         let c = self.table(q, a.types);
         let fields = self.fields.len();
         let variants = self.variants.len();
@@ -2681,16 +2686,16 @@ impl<'a> FactCache<'a> {
             }
             AdtKind::Union => blaze_solve::facts::Discr::Unread,
         };
-        let fields = Span::of(&self.fields, fields);
-        let variants = Span::of(&self.variants, variants);
+        let fields = Span::of(&self.fields, fields)?;
+        let variants = Span::of(&self.variants, variants)?;
         let wcc = self.table(Question::Predicates(k), wc.types);
         let wheres = self.preds.len();
         self.clauses(wc.clauses, wcc)?;
-        let wheres = Span::of(&self.preds, wheres);
+        let wheres = Span::of(&self.preds, wheres)?;
         if reads.hole_count() > holes_before {
             reusable = false;
         }
-        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         let row = AdtRow {
             flags: AdtFlags(flags),
             generics: a.generics,
@@ -2699,7 +2704,7 @@ impl<'a> FactCache<'a> {
             sized_tail,
             discr,
             wheres,
-            por: self.end(por),
+            por: self.portable_prefix()?,
             digest: digest("blaze-typeck adt", &reads.digest(q)?)
                 ^ digest("blaze-typeck adt where", &reads.digest(Question::Predicates(k))?)
                 ^ digest("blaze-typeck adt discr", &(discr_code(discr) as u32))
@@ -2723,7 +2728,6 @@ impl<'a> FactCache<'a> {
         if self.reuse_mode {
             self.push_read(reads, q, &mut reusable);
         }
-        let por = self.start();
         let c = self.table(q, s.types);
         let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(s.inputs.len() + 1, self.alloc);
         for &p in s.inputs {
@@ -2744,12 +2748,12 @@ impl<'a> FactCache<'a> {
         if reads.hole_count() > holes_before {
             reusable = false;
         }
-        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         let row = SigRow {
             generics: s.parent_count + s.own_count,
             flags,
             io,
-            por: self.end(por),
+            por: self.portable_prefix()?,
             digest: digest("blaze-typeck sig", &reads.digest(q)?),
             reads: row_reads,
             touched_gen: Cell::new(self.body_gen),
@@ -2861,7 +2865,7 @@ impl<'a> FactCache<'a> {
         if reads.hole_count() > holes_before {
             reusable = false;
         }
-        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start) } else { Span::default() };
+        let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         let digest = digest("blaze-typeck assoc parent", &p) ^ digest("blaze-typeck assoc own generics", &u64::from(own_generics));
         self.assoc.insert(
             d,
@@ -2881,7 +2885,6 @@ impl<'a> FactCache<'a> {
         let q = Question::Opaque(k);
         let hidden = reads.opaque_hidden(k)?;
         let bounds = reads.predicates(k)?;
-        let por = self.start();
         // The hidden type's term. A closure or an async block in it, at its root
         // (`fn f() -> impl Fn(u8) -> u8 { |x| x }`, an `async fn`) or below it
         // (`Map<Filter<Enumerate<..>, {closure#0}>, {closure#1}>`, blaze-mem's `Slab::iter_mut`),
@@ -2924,7 +2927,7 @@ impl<'a> FactCache<'a> {
                 d ^= digest(label, &reads.digest(bq)?);
             }
         }
-        let row = OpaqueRow { bounds: Span::of(&self.preds, start), hidden: hidden_ty, por: self.end(por), digest: d };
+        let row = OpaqueRow { bounds: Span::of(&self.preds, start)?, hidden: hidden_ty, por: self.portable_prefix()?, digest: d };
         self.opaques.insert(k.0, row);
         Ok(())
     }
@@ -3094,7 +3097,7 @@ impl<'a> FactCache<'a> {
     }
 
     fn portable(&self, p: Por) -> Portable<'_> {
-        Portable { nodes: p.nodes.get(&self.nodes), lists: p.lists.get(&self.lists) }
+        Portable { nodes: &self.nodes[..p.nodes as usize], lists: &self.lists[..p.lists as usize] }
     }
 
     /// Prefilters `bucket` (from `reads.impls_of(trait_, shape)`) against `goal_args` using
@@ -3128,16 +3131,11 @@ impl<'a> FactCache<'a> {
         let wide = bucket.len() > crate::machine::NAME_HASH_THRESHOLD;
         // Dynamic(Some(ItemKey(0))) aliases the solver's no-principal
         // sentinel. Never ask for a different bucket on a lossy conversion.
-        let solver_shape = sshape(shape).filter(|&s| self::shape(s) == shape);
-        if self.reuse_mode && !first_only && wide
-            && let Some(s) = solver_shape
-        {
+        let solver_shape = sshape(shape).filter(|&s| !first_only && self::shape(s) == shape);
+        if let Some(s) = solver_shape.filter(|_| self.reuse_mode && wide) {
             self.fill(SQ::Impls(SDef(trait_.0), s), reads)?;
         }
-        if !first_only
-            && let Some(ss) = solver_shape
-            && let Some(r) = self.impls.get(&(trait_.0, ss))
-        {
+        if let Some(r) = solver_shape.and_then(|ss| self.impls.get(&(trait_.0, ss))) {
             let impls = r.span.get(&self.impl_defs);
             // World guarantees stable answers within a recorder. Across
             // recorders only an immutable scope proves identical membership,
@@ -3145,12 +3143,11 @@ impl<'a> FactCache<'a> {
             // absent from the replay log until a later body generation.
             let run = reads.run_id();
             let same_run = run != 0 && r.recorded_by.get() == run;
-            if impls.len() == bucket.len()
+            let same_bucket = impls.len() == bucket.len()
                 && (same_run || (self.reuse_mode && r.touched_gen.get() != self.body_gen
-                    && r.scope.is_some() && r.scope == reads.impl_scope_fingerprint()
-                    && impls.iter().zip(bucket).all(|(d, k)| d.0 == k.0)))
-                && let Some(columns) = bucket_columns(&self.impl_columns, r.at, r.stride, impls.len())
-            {
+                    && r.scope.is_some() && r.scope.map(u128::from_ne_bytes) == reads.impl_scope_fingerprint()
+                    && impls.iter().zip(bucket).all(|(d, k)| d.0 == k.0)));
+            if let Some(columns) = bucket_columns(&self.impl_columns, r.at, r.stride, impls.len()).filter(|_| same_bucket) {
                 self.touch_row(&r.touched_gen, r.reads);
                 r.recorded_by.set(run);
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
@@ -3236,7 +3233,7 @@ impl<'a> FactCache<'a> {
                 } else {
                     let start = self.inherent_items.len();
                     self.inherent_items.extend_from_slice(got);
-                    let span = Span::of(&self.inherent_items, start);
+                    let span = Span::of(&self.inherent_items, start)?;
                     let mut reusable = self.reuse_mode
                         && !typeck_shape_is_body_local(shape)
                         && reads.hole_count() == holes_before
@@ -3244,7 +3241,7 @@ impl<'a> FactCache<'a> {
                     let row_reads = if self.reuse_mode {
                         let s_start = self.cached_reads.len();
                         self.push_read(reads, Question::Inherent(shape, name), &mut reusable);
-                        Span::of(&self.cached_reads, s_start)
+                        Span::of(&self.cached_reads, s_start)?
                     } else {
                         Span::default()
                     };
@@ -3306,7 +3303,10 @@ impl Facts for FactCache<'_> {
             trait_: r.trait_,
             args: r.args,
             where_clauses: r.wheres.get(&self.preds),
-            where_clause_bounds: r.where_bounds.get(&self.where_bounds),
+            where_clause_bounds: match r.where_bounds_start {
+                u32::MAX => &[],
+                start => Span { start, len: r.wheres.len }.get(&self.where_bounds),
+            },
             assoc: r.assoc.get(&self.impl_assoc),
             portable: self.portable(r.por),
             digest: r.digest,
@@ -3362,7 +3362,7 @@ impl Facts for FactCache<'_> {
     fn lang(&self, _: Seal, l: Lang) -> Fetch<Option<SDef>> {
         let r = self.lang.get(&l).ok_or(Missing)?;
         self.touch_row(&r.touched_gen, r.reads);
-        Ok(r.def)
+        Ok(r.def.map(|bytes| SDef(u128::from_ne_bytes(bytes))))
     }
 
     fn is_local(&self, _: Seal, _: SDef) -> Fetch<bool> {
@@ -3388,6 +3388,22 @@ mod fingerprint_tests {
     use crate::ids::{FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
     use crate::portable::{PNode, PTy, PortableTys};
     use crate::world::Question;
+
+    #[test]
+    fn cached_portable_prefix_excludes_later_conversions() -> Result<(), super::CheckError> {
+        let mut cache = FactCache::new_in(blaze_own::testing::heap().alloc());
+        let empty = cache.portable_prefix()?;
+        cache.nodes.push(super::K::Bool);
+        cache.lists.push(super::STy(0));
+        let first = cache.portable_prefix()?;
+        cache.nodes.push(super::K::Char);
+        cache.lists.push(super::STy(1));
+        assert!(cache.portable(empty).nodes.is_empty());
+        assert!(cache.portable(empty).lists.is_empty());
+        assert_eq!(cache.portable(first).nodes, &[super::K::Bool]);
+        assert_eq!(cache.portable(first).lists, &[super::STy(0)]);
+        Ok(())
+    }
 
     #[test]
     fn wide_selection_keeps_linear_survivors_and_header_reads() -> Result<(), crate::ResolveError> {
@@ -3603,7 +3619,6 @@ mod fingerprint_tests {
         for &(self_ty, rest_list, rest) in cases {
             let direct = fingerprint_portable_impl(view, self_ty, rest_list);
 
-            let por = cache.start();
             let c = cache.table(q, view);
             let Ok(s_self) = cache.ty(c, self_ty) else { panic!("convert self failed") };
             let mut terms = blaze_own::Vec::with_capacity_in(1 + rest.len(), alloc);
@@ -3616,7 +3631,7 @@ mod fingerprint_tests {
             let Ok(list_len) = u32::try_from(terms.len()) else { panic!("terms overflow") };
             cache.lists.extend_from_slice(&terms);
             let args = SList { start: list_start, len: list_len };
-            let por = cache.end(por);
+            let Ok(por) = cache.portable_prefix() else { panic!("portable table overflow") };
             let converted = prefilter::fingerprint_impl(cache.portable(por), args);
 
             assert_eq!(direct, converted);

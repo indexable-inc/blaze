@@ -4,7 +4,7 @@ use blaze_lint_defs::{Level, LintId};
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{BodyView, Expr, Lit, Pat, Stmt};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{Edition, ExprId, ItemKey, Name, PatId, Range, StmtId};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
@@ -386,7 +386,11 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
         findings: lints.findings,
         used: Vec::new_in(alloc),
         alt_patterns: false,
-        callees: Vec::new_in(alloc),
+        read_callees: lints.active.0 & (METHOD_RULES | LenZero.bit() | CastAbsToUnsigned.bit() | CmpOwned.bit()
+            | ManualStrip.bit() | RedundantClone.bit() | SignificantDropInScrutinee.bit()
+            | CollectionIsNeverRead.bit() | UselessVec.bit() | AsPtrCastMut.bit() | ZeroRepeatSideEffects.bit()
+            | IterNextLoop.bit() | LetUnderscoreLock.bit() | UnusedIoAmount.bit()
+            | WAVE2_NEIGHBOR_RULES) != 0,
         ints: Vec::new_in(alloc),
         pending_blocks: Vec::new_in(alloc),
         raw_ptr_params: Vec::new_in(alloc),
@@ -405,26 +409,14 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     {
         pass.used.resize(body.pats.len(), 0);
     }
-    if lints.active.0 & (METHOD_RULES | LenZero.bit() | CastAbsToUnsigned.bit() | CmpOwned.bit()
-        | ManualStrip.bit() | RedundantClone.bit() | SignificantDropInScrutinee.bit()
-        | CollectionIsNeverRead.bit() | UselessVec.bit() | AsPtrCastMut.bit() | ZeroRepeatSideEffects.bit()
-        | IterNextLoop.bit() | LetUnderscoreLock.bit() | UnusedIoAmount.bit()
-        | WAVE2_NEIGHBOR_RULES) != 0
-        && !pass.machine.callees.is_empty()
-    {
-        pass.callees.resize(body.exprs.len(), None);
-        for &(expr, callee, _) in pass.machine.callees.iter() {
-            pass.callees[expr.ix()] = Some(callee);
-        }
-    }
     if lints.active.0 & (BINARY_RULES | OutOfBoundsIndexing.bit() | ManualMemcpy.bit()
         | InvertedSaturatingSub.bit() | UninitVec.bit()) != 0
         && !body.call_arg_ints.is_empty()
     {
-        pass.ints.resize(body.exprs.len(), None);
-        for &(expr, value) in body.call_arg_ints {
+        pass.ints.resize(body.exprs.len(), LintRow::MISSING);
+        for (i, &(expr, _)) in body.call_arg_ints.iter().enumerate() {
             if let Some(slot) = pass.ints.get_mut(expr.ix()) {
-                *slot = Some(value);
+                *slot = LintRow::new(i)?;
             }
         }
     }
@@ -447,14 +439,48 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     Ok(())
 }
 
+/// Remember the last literal row per expression without copying its 128-bit payload.
+#[derive(Clone, Copy)]
+struct LintRow(u32);
+
+const _: () = assert!(core::mem::size_of::<LintRow>() == 4);
+
+impl LintRow {
+    const MISSING: Self = Self(u32::MAX);
+
+    fn new(index: usize) -> Result<Self, CheckError> {
+        if index >= u32::MAX as usize {
+            return Err(CheckError::Limit(Limit::Table));
+        }
+        Ok(Self(index as u32))
+    }
+
+    fn get<T>(self, rows: &[T]) -> Option<&T> {
+        if self.0 == Self::MISSING.0 {
+            return None;
+        }
+        Some(&rows[self.0 as usize])
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lint_row_preserves_full_payload_and_reserves_missing() {
+    let rows = [0, u128::MAX];
+    assert_eq!(LintRow::MISSING.get(&rows), None);
+    assert_eq!(LintRow::new(0).unwrap().get(&rows), Some(&0));
+    assert_eq!(LintRow::new(1).unwrap().get(&rows), Some(&u128::MAX));
+    assert!(matches!(LintRow::new(u32::MAX as usize), Err(CheckError::Limit(Limit::Table))));
+}
+
 pub(super) struct Pass<'s, 'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub machine: &'s mut Machine<'b, 'w, 'c, 'a, W, C>,
     source: Option<&'s str>,
     findings: &'s mut Vec<TypedLintFinding, Alloc<'a>>,
     pub used: Vec<u32, Alloc<'a>>,
     alt_patterns: bool,
-    callees: Vec<Option<ItemKey>, Alloc<'a>>,
-    ints: Vec<Option<u128>, Alloc<'a>>,
+    read_callees: bool,
+    ints: Vec<LintRow, Alloc<'a>>,
     pending_blocks: Vec<(crate::ids::List, Option<ExprId>, u128), Alloc<'a>>,
     pub(super) raw_ptr_params: Vec<bool, Alloc<'a>>,
     pub(super) const_paths: Vec<bool, Alloc<'a>>,
@@ -483,19 +509,23 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             Node::Expr(e, Expr::MethodCall { receiver, name, .. }) => {
                 if let Some(tag) = method_tag(name) {
                     let methods = METHOD_DISPATCH_MASK[tag as usize] & mask;
-                    if methods != 0 && let Some(callee) = self.callee(e) {
-                        self.dispatch_method(e, receiver, callee, tag, methods)?;
+                    if methods != 0 {
+                        if let Some(callee) = self.callee(e) {
+                            self.dispatch_method(e, receiver, callee, tag, methods)?;
+                        }
                     }
                 }
             }
             Node::Expr(e, x) => {
-                if enabled(mask, WhileImmutableCondition) && let Expr::Loop { body } = x {
-                    self.lint_while_immutable_condition(e, body)?;
+                if enabled(mask, WhileImmutableCondition) {
+                    if let Expr::Loop { body } = x {
+                        self.lint_while_immutable_condition(e, body)?;
+                    }
                 }
-                if mask & POINTER_COMPARISONS != 0
-                    && let Expr::Binary { op, lhs, rhs } = x
-                {
-                    self.lint_pointer_comparison(e, op, lhs, rhs, mask);
+                if mask & POINTER_COMPARISONS != 0 {
+                    if let Expr::Binary { op, lhs, rhs } = x {
+                        self.lint_pointer_comparison(e, op, lhs, rhs, mask);
+                    }
                 }
                 if mask & !(POINTER_COMPARISONS | WhileImmutableCondition.bit()) != 0 {
                     self.dispatch_expr(e, x, mask)?;
@@ -529,14 +559,18 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     pub fn callee(&self, e: ExprId) -> Option<ItemKey> {
-        self.callees.get(e.ix()).copied().flatten()
+        if !self.read_callees {
+            return None;
+        }
+        // The machine already indexes the last surviving row after probe rollback.
+        self.machine.last_callee(e).map(|(item, _)| item)
     }
 
     pub fn uint_literal(&self, e: ExprId) -> Option<u128> {
         if !matches!(self.machine.body.expr(e).ok()?, Expr::Lit(Lit::Int(_))) {
             return None;
         }
-        if let Some(bits) = self.ints.get(e.ix()).copied().flatten() {
+        if let Some(&(_, bits)) = self.ints.get(e.ix()).and_then(|row| row.get(self.machine.body.call_arg_ints)) {
             return Some(bits);
         }
         let text = self.text(self.machine.body.expr_range(e))?;
