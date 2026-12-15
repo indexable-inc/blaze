@@ -113,8 +113,8 @@ pub enum EntryKind {
     CMain,
 }
 
-// Trap ordinals belong to the original instruction order. Neither inlining
-// nor MidOpt remaps them, so these bodies must stay on the fast tier.
+// Records a nonempty original TrapSource table. Inlining and MidOpt each
+// bind its ordinals before rewriting instructions.
 pub(crate) const HAS_TRAPS: u32 = 1;
 
 /// Only the LIR and directories the shared world does not already encode.

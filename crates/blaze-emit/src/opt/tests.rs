@@ -170,6 +170,114 @@ fn midopt_keeps_original_unreachable_sources_after_pruning_and_layout() {
 }
 
 #[test]
+fn trap_restore_distinguishes_max_source_index_from_synthetic_sink() {
+    use blaze_lir::simplify::{TrapOrigin, restore_traps};
+
+    let trap = Op::Trap.to_byte();
+    let sink = Op::Unreachable.to_byte();
+    let mut ops = [trap, sink, trap];
+    let mut data = [0, 0, 1];
+    let origins = [TrapOrigin::Unreachable(u32::MAX), TrapOrigin::Explicit(u32::MAX)];
+    let mut seen = [None; 2];
+    restore_traps(&mut ops, &mut data, &origins, |i, ordinal, source| {
+        seen[i] = Some((ordinal, source));
+    }).unwrap();
+    assert_eq!(seen, [Some((0, Some(u32::MAX))), Some((1, None))]);
+    assert_eq!(ops, [sink, sink, trap]);
+    assert_eq!(data, [0, 0, u32::MAX]);
+}
+
+#[test]
+fn midopt_prunes_only_dead_sources_in_repeated_inline_copies() {
+    use blaze_code::record::{TrapKind, TrapSource};
+    use blaze_lir::{
+        View,
+        body::{Bodies, BodyId},
+        func::RefId,
+        inline::{InlinePolicy, NoWeights, inline_guided},
+        simplify::{TrapOrigin, bind_traps, restore_traps},
+    };
+
+    struct Leaf<'a>(View<'a>);
+    impl Bodies for Leaf<'_> {
+        fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+            (from == BodyId([1; 32]) && reference == RefId(0)).then_some((BodyId([2; 32]), self.0))
+        }
+    }
+
+    let alloc = test_alloc();
+    let mut origins = blaze_own::Vec::new_in(alloc);
+    let mut make = |caller: bool, base: u32| {
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 2], &[]);
+        b.set_signature(sig);
+        let [entry, before, next, after, exit] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        // Only the callee has a dead first sink. Both copies of its second sink are live.
+        let rhs = if caller { b.iconst(Ty::I64, 1) } else { x };
+        let skip = b.icmp(if caller { IntCond::Ne } else { IntCond::Eq }, x, rhs);
+        b.br(Flags::NONE, skip, (next, &[]), (before, &[]));
+        b.begin(before);
+        b.unreachable();
+        b.begin(next);
+        if caller {
+            let leaf = b.reference(RefKind::Func, 0);
+            b.call(Flags::NONE, leaf, sig, &[x, y]);
+            b.call(Flags::NONE, leaf, sig, &[y, x]);
+        }
+        let rhs = b.iconst(Ty::I64, if caller { 2 } else { 0 });
+        let stop = b.icmp(IntCond::Eq, y, rhs);
+        b.br(Flags::NONE, stop, (after, &[]), (exit, &[]));
+        b.begin(after);
+        b.unreachable();
+        b.begin(exit);
+        b.ret(&[]);
+        let mut f = b.finish().unwrap();
+        let count = bind_traps(&mut f.ops, &mut f.data, |origin| {
+            let id = u32::try_from(origins.len()).ok()?;
+            let TrapOrigin::Unreachable(local) = origin else { panic!("unexpected explicit trap") };
+            origins.push(TrapOrigin::Unreachable(base + local));
+            Some(id)
+        });
+        assert_eq!(count, Some(2));
+        f
+    };
+    let root = make(true, 0);
+    let leaf = make(false, 2);
+    let mut f = inline_guided(
+        root.view(), BodyId([1; 32]), &Leaf(leaf.view()), &NoWeights, InlinePolicy::default(), alloc,
+    ).unwrap().func;
+    let original = [
+        TrapSource { ordinal: 0, kind: TrapKind::LetElse, site: Some((51, 3)), subject: None },
+        TrapSource { ordinal: 1, kind: TrapKind::MatchNoArm, site: Some((51, 31)), subject: None },
+        TrapSource { ordinal: 0, kind: TrapKind::BodyEnd, site: Some((72, 5)), subject: None },
+        TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((72, 9)), subject: None },
+    ];
+    let mut sources = blaze_own::Vec::new_in(alloc);
+    restore_traps(&mut f.ops, &mut f.data, &origins, |_, ordinal, id| {
+        sources.push(TrapSource { ordinal, ..original[usize::try_from(id.unwrap()).unwrap()] });
+    }).unwrap();
+    assert_eq!(sources.len(), 6);
+    for (row, id) in sources.iter().zip([0, 2, 3, 2, 3, 1]) {
+        assert_eq!(row.site, original[id].site);
+    }
+    let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+    for machine in [MAC_ARM64, linux_x64] {
+        let (record, _, _) = super::emit_opt_record_with_profile(
+            verify(f.view()).unwrap(), &NoNames, &RoutinePlaces::NONE, machine,
+            super::EmitProfile::MidOpt, &sources, alloc,
+        ).unwrap();
+        assert_eq!(record.traps.len(), 4);
+        for (source, expected) in original.iter().zip([1, 1, 0, 2]) {
+            let count = record.traps.iter().filter(|row| row.site == source.site && row.kind == source.kind).count();
+            assert_eq!(count, expected);
+        }
+    }
+}
+
+#[test]
 fn duplicated_traps_keep_their_source_across_a_synthetic_sink() {
     use super::{TrapColumns, TrapOrigin};
 
