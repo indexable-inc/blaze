@@ -31596,7 +31596,9 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
                         return e->resolved_ty;
                     }
-                    if (mb_str_eq_cstr(e->name, "truncate") && e->arg_count == 1u) {
+                    if (e->arg_count == 1u && (mb_str_eq_cstr(e->name, "truncate") ||
+                        mb_str_eq_cstr(e->name, "reserve") || mb_str_eq_cstr(e->name, "reserve_exact") ||
+                        mb_str_eq_cstr(e->name, "try_reserve") || mb_str_eq_cstr(e->name, "try_reserve_exact"))) {
                         MbType *len_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
                         MbType *at;
                         if (!recv_is_mut) {
@@ -31611,12 +31613,16 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         }
                         e->rt_method = MB_RT_VEC_RESERVE;
                         e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
-                        return e->resolved_ty;
-                    }
-                    if ((mb_str_eq_cstr(e->name, "reserve") || mb_str_eq_cstr(e->name, "reserve_exact")) && e->arg_count == 1u) {
-                        if (resolve_expr(r, e->args[0], make_prim_ty(r, MB_PRIM_USIZE, e->span)) == NULL) { return NULL; }
-                        e->rt_method = MB_RT_VEC_RESERVE;
-                        e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                        if (mb_str_eq_cstr(e->name, "try_reserve") || mb_str_eq_cstr(e->name, "try_reserve_exact")) {
+                            MbStr name, err = mb_str_from_cstr("AllocError");
+                            MbType *args[2] = { e->resolved_ty,
+                                make_named_ty(r, err, find_concrete_struct(r, err), false, false, e->span) };
+                            int32_t idx = instantiate_enum(r, find_prelude_enum_tmpl(r, mb_str_from_cstr("Result")),
+                                                           args, 2u, e->span, &name);
+                            if (idx < 0) { return NULL; }
+                            e->resolved_enum_idx = idx;
+                            e->resolved_ty = make_named_ty(r, name, idx, true, false, e->span);
+                        }
                         return e->resolved_ty;
                     }
                     if ((mb_str_eq_cstr(e->name, "iter") || mb_str_eq_cstr(e->name, "iter_mut")) && e->arg_count == 0u) {
