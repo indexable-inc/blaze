@@ -106,11 +106,11 @@ pub(crate) fn subtree<const N: usize>(
 }
 
 fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
-    let mut block = [0; 16];
+    let mut block = [0u32; 16];
     block[..8].copy_from_slice(&left);
     block[8..].copy_from_slice(&right);
     let output = blaze_blake3::compress(key, &block, 0, BLOCK_LEN as u32, flags | PARENT);
-    *output.first_chunk().expect("eight chaining words")
+    core::array::from_fn(|i| output[i])
 }
 
 /// With two vectors, lane i of the first holds chunk 2i and lane i of the
@@ -135,7 +135,7 @@ fn stripe<const N: usize>(
                     return block_words(&first);
                 }
                 let at = at - prefix.len();
-                block_words(bytes[at..].first_chunk().expect("whole block in a full stripe"))
+                block_words(bytes[at..at + BLOCK_LEN].try_into().expect("whole block in a full stripe"))
             });
             let start = if block == 0 { CHUNK_START } else { 0 };
             let end = if block + 1 == CHUNK_LEN / BLOCK_LEN { CHUNK_END } else { 0 };

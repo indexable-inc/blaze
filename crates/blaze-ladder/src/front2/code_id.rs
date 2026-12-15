@@ -124,7 +124,16 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
                 for decls in declared {
                     for import in decls.uses.iter() {
                         if let blaze_surface::UseForm::Named { rename: blaze_surface::Rename::To(alias), types_only: false } = import.leaf {
-                            deferred.alias(*import.path.segments.last().ok_or(())?, alias).ok_or(())?;
+                            // A bare module root (`use crate as tc;`) cannot rename a macro.
+                            if let Some(&name) = import.path.segments.last() {
+                                deferred.alias(name, alias).ok_or(())?;
+                            } else {
+                                use blaze_surface::PathKind;
+                                match import.path.kind {
+                                    PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return Err(()),
+                                    PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
+                                }
+                            }
                         }
                     }
                     for declaration in decls.extern_crates.iter() {
@@ -201,6 +210,9 @@ fn source_digest<'n>(
         use blaze_scope::task::MacroBody;
         match definition.body {
             MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
+                if !definition.body.accepts_fn_like(c.edition, alloc) {
+                    continue;
+                }
                 let lexed = parser::LexedStr::new(parser::Edition::Edition2024, body);
                 if lexed.errors().next().is_some() {
                     return None;
@@ -218,13 +230,9 @@ fn source_digest<'n>(
             return None;
         }
         if let Some(made) = expansion.made {
-            if made.id.0 == [0; 32] {
-                return None;
-            }
-            let mut output = Hasher::new("blaze code identity expanded source 1");
-            output.id(&made.id).part(made.origins.as_ref().ok()?);
+            let output = blaze_scope::expansion_origins::code_identity(made)?;
             with alloc = alloc {
-                rows.0.try_push((call.0, output.finish())).ok()?;
+                rows.0.try_push((call.0, output)).ok()?;
             }
         }
     }

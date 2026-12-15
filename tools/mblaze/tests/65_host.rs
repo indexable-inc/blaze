@@ -13,7 +13,14 @@ unsafe extern "C" {
 
 static VISITS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static LOCAL_VISITS: AtomicUsize = const { AtomicUsize::new(0) };
+}
+
 extern "C" fn visit(slot: *mut u8) {
+    // One callback per thread. Atomics keep even a shared-storage regression race-free.
+    LOCAL_VISITS.with(|n| assert_eq!(n.fetch_add(1, Ordering::Relaxed), 0));
+    LOCAL_VISITS.with(|n| assert_eq!(n.load(Ordering::Relaxed), 1));
     // SAFETY: the caller supplies a distinct aligned usize per callback.
     unsafe { *(slot as *mut usize) += 1; }
     for _ in 0..4096 {
@@ -47,6 +54,18 @@ fn check_enumerate_skip() {
 
 fn main() -> ExitCode {
     check_enumerate_skip();
+    // Bounds checks and element access must share one evaluation of the index.
+    let next = AtomicUsize::new(0);
+    let mut data = [11usize, 22, 33];
+    let first = data.get(next.fetch_add(1, Ordering::Relaxed)).unwrap();
+    assert_eq!(*first, 11);
+    assert_eq!(next.load(Ordering::Relaxed), 1);
+    let slice = &mut data[..];
+    let second = slice.get_mut(next.fetch_add(1, Ordering::Relaxed)).unwrap();
+    *second = 44;
+    assert_eq!(data[1], 44);
+    assert_eq!(next.load(Ordering::Relaxed), 2);
+
     let mut slots = [1usize, 2, 3, 4];
     // SAFETY: the shim joins all callbacks before returning the slice.
     unsafe {

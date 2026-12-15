@@ -281,6 +281,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             at += 1;
         }
+        // The last data row can end mid-word. Fixed ARM64 slots require whole words.
+        self.pad_to(4);
         for &(word, index, addend) in inner.iter() {
             let row = self.placed[index as usize];
             let to = match view.data_relocs_of(DataId(row)).is_empty() {

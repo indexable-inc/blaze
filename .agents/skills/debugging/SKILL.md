@@ -260,6 +260,12 @@ Before trusting a measurement: the exit status is the command's own, not a pipe'
 the binary is the one you built; the tree is named (`measure-the-exact-tree`); a status of 3 or
 4 is an incomplete check, never a check's time.
 
+## Stage-1 cannot resolve a transitive implementation
+
+Follow `incomplete code identity for crate` to the named dependency and any resolution note.
+Check `crate_code_inputs` in `crates/blaze-bootstrap/src/front.rs` and `code_identity` in
+`crates/blaze-scope/src/expansion_origins.rs`. Only `Rewritten` and `Unplaced` legitimately lack origins.
+
 ## Stage-1 consteval rejects a data record
 
 `a record that breaks blaze-build's data form` in `blaze-consteval/src/machine.rs` hides
@@ -285,6 +291,9 @@ When only the bytes need page alignment, align a slice inside a preallocated hea
   writes ran before treating a repeat as warm.
 
 ## Darwin arm64: a reported SIGILL can follow a stack overflow
+
+For a macOS batch crash trace, use `lldb -b -o run -k 'bt 30' -- <binary> <args...>`
+because LLDB skips ordinary `-o` commands after `run` stops on SIGABRT.
 
 Run `lldb -- <binary> <args...>` in the failing directory. At the first stop after `run`, use
 `thread backtrace all`, `register read`, `memory region $sp`, `memory region $fp` and

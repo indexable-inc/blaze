@@ -21,7 +21,7 @@ OPTIONS:
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
   --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
   --print-closure                Print resolved crate graph in topological order and exit
-  --check-item <selector,...>    Type-check function bodies together without linking
+  --check-item <selector,...>    Check functions or evaluate free constants by key without linking
                                  Separate crate::function names or 32-digit hex keys with commas
   --check-changes <manifest>     Type-check bodies touched by workspace-relative changes
                                  Tab-separated path, new start (1-based), new count per row

@@ -76,6 +76,27 @@ pub(crate) struct ImplTree<'a> {
     lane: usize,
 }
 
+/// Merge disjoint posting lists in original row order.
+struct Candidates<'a> {
+    links: &'a [u32],
+    exact: u32,
+    blanket: u32,
+}
+
+impl Iterator for Candidates<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let cursor = if self.exact < self.blanket { &mut self.exact } else { &mut self.blanket };
+        let row = *cursor;
+        if row == self.links.len() as u32 {
+            return None;
+        }
+        *cursor = self.links[row as usize];
+        Some(row)
+    }
+}
+
 impl<'a> ImplTree<'a> {
     pub(crate) fn compile(cols: Columns<'_>, alloc: Alloc<'a>) -> Self {
         let stride = cols.stride as usize;
@@ -126,25 +147,14 @@ impl<'a> ImplTree<'a> {
         Self { heads, next, wildcard, lane }
     }
 
-    /// A goal wildcard admits every row. Otherwise merge two disjoint
-    /// posting lists, retaining duplicates and ties in original order.
-    fn candidates(&self, goal: &Fingerprint) -> Option<impl Iterator<Item = u32> + '_> {
+    /// A goal wildcard admits every row.
+    fn candidates(&self, goal: &Fingerprint) -> Option<Candidates<'_>> {
         let key = if self.lane == DEEP { deep_key(&goal[DEEP..], 1) } else { u32::from(goal[self.lane]) };
         if key == 0 || self.next.is_empty() {
             return None;
         }
-        let end = self.next.len() as u32;
-        let mut exact = self.heads.get(&key).copied().unwrap_or(end);
-        let mut blanket = self.wildcard;
-        Some(core::iter::from_fn(move || {
-            let cursor = if exact < blanket { &mut exact } else { &mut blanket };
-            let row = *cursor;
-            if row == end {
-                return None;
-            }
-            *cursor = self.next[row as usize];
-            Some(row)
-        }))
+        let exact = self.heads.get(&key).copied().unwrap_or(self.next.len() as u32);
+        Some(Candidates { links: &self.next, exact, blanket: self.wildcard })
     }
 
     pub(crate) fn filter(&self, goal: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {

@@ -6862,6 +6862,20 @@ static MbType *make_fmt_error_ty(MbResolver *r, MbSpan span) {
     return make_named_ty(r, name, find_concrete_struct(r, name), false, false, span);
 }
 
+static MbType *int_try_from_result(MbResolver *r, MbType *dst, MbSpan span) {
+    MbStr err = mb_str_from_cstr("MbTryFromIntError");
+    int32_t si = find_concrete_struct(r, err);
+    int32_t tmpl = find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result"));
+    if (si < 0 || tmpl < 0) {
+        r_error(r, span, "integer try_from requires Result and TryFromIntError in the prelude");
+        return NULL;
+    }
+    MbType *args[2] = { dst, make_named_ty(r, err, si, false, false, span) };
+    MbStr name;
+    int32_t ei = instantiate_enum(r, tmpl, args, 2u, span, &name);
+    return ei < 0 ? NULL : make_named_ty(r, name, ei, true, false, span);
+}
+
 static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self_ty) {
     size_t i;
     if (ty == NULL) {
@@ -13443,16 +13457,7 @@ static MbType *lookahead_expr_type(MbResolver *r, const MbExpr *e) {
                         MbType *pt = make_prim_ty(r, prim, e->span);
                         if (mb_str_eq_cstr(tail, "from") && e->arg_count == 1u) { return pt; }
                         if (mb_str_eq_cstr(tail, "try_from") && e->arg_count == 1u) {
-                            int32_t res_tmpl = find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result"));
-                            if (res_tmpl >= 0) {
-                                MbType *args2[2];
-                                MbStr cname;
-                                int32_t ei;
-                                args2[0] = pt;
-                                args2[1] = make_prim_ty(r, MB_PRIM_UNIT, e->span);
-                                ei = instantiate_enum(r, res_tmpl, args2, 2u, e->span, &cname);
-                                if (ei >= 0) { return make_named_ty(r, cname, ei, true, false, e->span); }
-                            }
+                            return int_try_from_result(r, pt, e->span);
                         }
                     }
                 }
@@ -20652,19 +20657,16 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                 if (!mb_type_eq(en->variants[err_vi].tuple_tys[0], ret_en->variants[ret_err_vi].tuple_tys[0])) {
                     MbType *src_e = en->variants[err_vi].tuple_tys[0];
                     MbType *dst_e = ret_en->variants[ret_err_vi].tuple_tys[0];
-                    if (!(src_e->kind == MB_TY_PRIM && src_e->prim == MB_PRIM_UNIT &&
-                          dst_e->kind == MB_TY_NAMED && mb_str_eq_cstr(dst_e->name, "MbTryFromIntError"))) {
-                        int32_t from_trait = find_trait_in(r, 0, mb_str_from_cstr("From"));
-                        MbQualifiedTrait conversion = { from_trait, &src_e, 1u };
-                        int32_t from_fi = from_trait < 0 ? -1 :
-                            lookup_method(r, dst_e, mb_str_from_cstr("from"), NULL, 0u,
-                                          e->span, &conversion, NULL, NULL);
-                        if (from_fi < 0) {
-                            r_error(r, e->span, "'?' error type does not match enclosing function Result error type");
-                            return NULL;
-                        }
-                        e->resolved_fn_idx = from_fi;
+                    int32_t from_trait = find_trait_in(r, 0, mb_str_from_cstr("From"));
+                    MbQualifiedTrait conversion = { from_trait, &src_e, 1u };
+                    int32_t from_fi = from_trait < 0 ? -1 :
+                        lookup_method(r, dst_e, mb_str_from_cstr("from"), NULL, 0u,
+                                      e->span, &conversion, NULL, NULL);
+                    if (from_fi < 0) {
+                        r_error(r, e->span, "'?' error type does not match enclosing function Result error type");
+                        return NULL;
                     }
+                    e->resolved_fn_idx = from_fi;
                 }
                 e->is_try_option = false;
                 e->resolved_enum_idx = lt->resolved_sym_idx;
@@ -23659,20 +23661,12 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         }
                         if (mb_str_eq_cstr(rp.tail_name, "try_from")) {
                             MbType *dst_t = make_prim_ty(r, dst_pk, e->span);
-                            MbType *unit_t = make_prim_ty(r, MB_PRIM_UNIT, e->span);
-                            MbType *rargs[2];
-                            MbStr rname;
-                            int32_t res_ei;
                             if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
-                            rargs[0] = dst_t;
-                            rargs[1] = unit_t;
-                            res_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result")),
-                                                      rargs, 2u, e->span, &rname);
-                            if (res_ei < 0) { return NULL; }
+                            e->resolved_ty = int_try_from_result(r, dst_t, e->span);
+                            if (e->resolved_ty == NULL) { return NULL; }
                             e->rt_method = MB_RT_INT_TRY_FROM;
-                            e->resolved_enum_idx = res_ei;
+                            e->resolved_enum_idx = e->resolved_ty->resolved_sym_idx;
                             e->rt_extra_ty = dst_t;
-                            e->resolved_ty = make_named_ty(r, rname, res_ei, true, false, e->span);
                             return e->resolved_ty;
                         }
                         if (mb_str_eq_cstr(rp.tail_name, "from_le") || mb_str_eq_cstr(rp.tail_name, "to_le")) {
@@ -23850,22 +23844,27 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                             }
                             probe->kind = MB_TY_NAMED;
                             probe->name = rp.item_name;
-                            /* Distinguish receiver turbofish `Type::<T>::f()` from method turbofish `Header::of::<Erased<A>>()` */
-                            if (e->callee->type_arg_count > 0u && recv_found &&
-                                (recv_gc == 0u || e->callee->type_arg_count > recv_gc)) {
-                                probe->type_args = NULL;
-                                probe->type_arg_count = 0u;
+                            /* In Type::<T>::f::<U>(), T fixes the receiver even when
+                             * the expected return is another instance of Type. */
+                            MbType **receiver_args = e->callee->type_args;
+                            size_t receiver_count = e->callee->type_arg_count;
+                            if (e->callee->path_qualifier_type_arg_count > 0u ||
+                                (receiver_count > 0u && recv_found &&
+                                 (recv_gc == 0u || receiver_count > recv_gc))) {
+                                receiver_args = e->callee->path_qualifier_type_args;
+                                receiver_count = e->callee->path_qualifier_type_arg_count;
                                 assoc_method_targs = e->callee->type_args;
                                 assoc_method_targ_count = e->callee->type_arg_count;
-                            } else if (e->callee->type_arg_count > 0u) {
+                            }
+                            if (receiver_count > 0u) {
                                 size_t tk;
-                                MbType **rtargs = (MbType **)mb_arena_alloc_array(r->arena, e->callee->type_arg_count, sizeof(MbType *), 8u);
-                                for (tk = 0u; tk < e->callee->type_arg_count; tk += 1u) {
-                                    rtargs[tk] = mb_clone_type_subst(r->arena, e->callee->type_args[tk], NULL);
+                                MbType **rtargs = (MbType **)mb_arena_alloc_array(r->arena, receiver_count, sizeof(MbType *), 8u);
+                                for (tk = 0u; tk < receiver_count; tk += 1u) {
+                                    rtargs[tk] = mb_clone_type_subst(r->arena, receiver_args[tk], NULL);
                                     if (!resolve_type(r, rtargs[tk], r->cur_mod_id, r->cur_self_ty)) { return NULL; }
                                 }
                                 probe->type_args = rtargs;
-                                probe->type_arg_count = e->callee->type_arg_count;
+                                probe->type_arg_count = receiver_count;
                             } else {
                                 probe->type_args = NULL;
                                 probe->type_arg_count = 0u;
@@ -34582,19 +34581,16 @@ static bool resolve_fn_body_inner(MbResolver *r, size_t fn_idx) {
             MbType *src_e = src->variants[vi].tuple_tys[0];
             MbType *dst_e = args[1];
             if (!mb_type_eq(src_e, dst_e)) {
-                if (!(src_e->kind == MB_TY_PRIM && src_e->prim == MB_PRIM_UNIT &&
-                      dst_e->kind == MB_TY_NAMED && mb_str_eq_cstr(dst_e->name, "MbTryFromIntError"))) {
-                    int32_t from_trait = find_trait_in(r, 0, mb_str_from_cstr("From"));
-                    MbQualifiedTrait conversion = { from_trait, &src_e, 1u };
-                    int32_t from_fi = from_trait < 0 ? -1 :
-                        lookup_method(r, dst_e, mb_str_from_cstr("from"), NULL, 0u,
-                                      deferred->expr->span, &conversion, NULL, NULL);
-                    if (from_fi < 0) {
-                        r_error(r, deferred->expr->span, "'?' error type does not match inferred Result error type");
-                        goto restore_fail;
-                    }
-                    deferred->expr->resolved_fn_idx = from_fi;
+                int32_t from_trait = find_trait_in(r, 0, mb_str_from_cstr("From"));
+                MbQualifiedTrait conversion = { from_trait, &src_e, 1u };
+                int32_t from_fi = from_trait < 0 ? -1 :
+                    lookup_method(r, dst_e, mb_str_from_cstr("from"), NULL, 0u,
+                                  deferred->expr->span, &conversion, NULL, NULL);
+                if (from_fi < 0) {
+                    r_error(r, deferred->expr->span, "'?' error type does not match inferred Result error type");
+                    goto restore_fail;
                 }
+                deferred->expr->resolved_fn_idx = from_fi;
             }
             if (fn->ret_ty->resolved_sym_idx >= 0) {
                 deferred->expr->resolved_try_ret_enum_idx = fn->ret_ty->resolved_sym_idx;
@@ -34979,14 +34975,16 @@ static bool add_prelude_reflection(MbResolver *r, MbSpan sp) {
 }
 
 static bool register_core_source(MbResolver *r, const char *filename, const char *source) {
+    MbTokenList raw;
     MbTokenList tokens;
     MbMacroEnv macros;
     MbModule module;
     bool ok;
     size_t i;
-    if (!mb_lex_all(r->arena, filename, source, strlen(source), &tokens, r->err_out)) { return false; }
+    if (!mb_lex_all(r->arena, filename, source, strlen(source), &raw, r->err_out)) { return false; }
     mb_macro_env_init(&macros);
-    ok = mb_parse_module(r->arena, filename, &tokens, &macros, &module, r->err_out);
+    ok = mb_expand_macros(r->arena, filename, &raw, &tokens, &macros, r->err_out) &&
+         mb_parse_module(r->arena, filename, &tokens, &macros, &module, r->err_out);
     mb_macro_env_free(&macros);
     if (!ok) { return false; }
     for (i = 0u; i < module.item_count; i += 1u) {
@@ -36860,7 +36858,8 @@ bool mb_resolve_module(
     if (!collect_mod_items(&r, 0, mod->items, mod->item_count)) {
         goto done;
     }
-    if (!register_prelude_enums(&r) || !register_core_source(&r, "<core::hash>", mb_core_hash_source()) ||
+    if (!register_prelude_enums(&r) || !register_core_source(&r, "<core::error>", mb_core_error_source()) ||
+        !register_core_source(&r, "<core::hash>", mb_core_hash_source()) ||
         !register_core_source(&r, "<core::alloc>", mb_core_allocator_source()) ||
         !register_core_source(&r, "<core::cell>", mb_core_cell_source()) ||
         !register_core_source(&r, "<alloc::vec>", mb_core_vec_source())) {

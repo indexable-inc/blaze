@@ -113,14 +113,28 @@ impl<'a> DeferredReads<'a> {
     }
 
     pub fn template<'t>(&mut self, name: &str, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
-        self.calls(Some(name), tokens)
+        self.calls(Some(name), tokens, false)
     }
 
     pub fn body<'t>(&mut self, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
-        self.calls(None, tokens)
+        self.calls(None, tokens, false)
     }
 
-    fn calls<'t>(&mut self, template: Option<&str>, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+    /// Use only with the inventory of the crate in which this body expands.
+    pub fn body_with_environment<'t>(
+        &mut self,
+        tokens: impl Iterator<Item = &'t str>,
+        _environment: HashedEnvironment,
+    ) -> Option<()> {
+        self.calls(None, tokens, true)
+    }
+
+    fn calls<'t>(
+        &mut self,
+        template: Option<&str>,
+        tokens: impl Iterator<Item = &'t str>,
+        hashed_environment: bool,
+    ) -> Option<()> {
         let mut tokens = tokens.peekable();
         let mut previous = "";
         let mut arguments = 0usize;
@@ -142,7 +156,11 @@ impl<'a> DeferredReads<'a> {
                 {
                     continue;
                 }
-                if matches!(word, "include" | "include_str" | "include_bytes" | "option_env" | "env") {
+                // A forwarded env builtin can only observe the hashed inventory.
+                // Still track the name below in case it denotes another macro.
+                if matches!(word, "include" | "include_str" | "include_bytes")
+                    || (!hashed_environment && matches!(word, "option_env" | "env"))
+                {
                     self.opaque(template?)?;
                     continue;
                 }
@@ -262,6 +280,10 @@ pub fn macro_inputs<'t, 'a>(
     Some(reads)
 }
 
+/// Evidence that the complete crate environment was included in the identity.
+#[derive(Clone, Copy)]
+pub struct HashedEnvironment(());
+
 /// One resolved unit. Keep the categories tagged so omitting a field or
 /// moving bytes between categories can never preserve the encoded stream.
 pub struct CrateInputs {
@@ -289,6 +311,22 @@ impl CrateInputs {
 
     pub fn environment(&mut self, name: &str, value: &str) {
         self.hash.update(b"v").part(name.as_bytes()).part(value.as_bytes());
+    }
+
+    /// Hash both sorted inventories. A refused lookup differs from an absent
+    /// variable and from a known variable whose value is empty.
+    pub fn environment_inventory<'v, 'u>(
+        &mut self,
+        vars: impl Iterator<Item = (&'v str, &'v str)>,
+        unknown: impl Iterator<Item = &'u str>,
+    ) -> HashedEnvironment {
+        for (name, value) in vars {
+            self.environment(name, value);
+        }
+        for name in unknown {
+            self.hash.update(b"u").part(name.as_bytes());
+        }
+        HashedEnvironment(())
     }
 
     pub fn external(&mut self, alias: &str, key: ContentId) {
@@ -432,6 +470,46 @@ mod tests {
         let mut calls = DeferredReads::new(alloc);
         calls.body(["fn", "include", "(", "env", ":", "Env", ")", "{", "env", ".", "include", "(", ")", "}"].into_iter()).unwrap();
         assert!(calls.body(["forward", "!", "(", "include_bytes", ",", "\"file\"", ")"].into_iter()).is_none());
+    }
+
+    #[test]
+    fn forwarded_environment_names_require_an_inventory_and_keep_alias_edges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).unwrap();
+        let proof = inputs.environment_inventory([("NAME", "value")].into_iter(), ["UNKNOWN"].into_iter());
+        for name in ["env", "option_env"] {
+            let tokens = ["require_capability", "!", "(", name, ",", "need_env", ",", "Env", ")"];
+            assert!(DeferredReads::new(alloc).body(tokens.into_iter()).is_none());
+            let mut tracked = DeferredReads::new(alloc);
+            tracked.body_with_environment(tokens.into_iter(), proof).unwrap();
+            assert!(tracked.complete().is_some());
+            let mut aliased = DeferredReads::new(alloc);
+            aliased.body_with_environment(tokens.into_iter(), proof).unwrap();
+            aliased.alias("include_str", name).unwrap();
+            assert!(aliased.complete().is_none());
+        }
+        for name in ["include", "include_str", "include_bytes"] {
+            let tokens = ["forward", "!", "(", name, ",", "\"file\"", ")"];
+            assert!(DeferredReads::new(alloc).body_with_environment(tokens.into_iter(), proof).is_none());
+        }
+    }
+
+    #[test]
+    fn refused_absent_and_known_environment_values_hash_differently() {
+        let digest = |known: Option<(&str, &str)>, unknown: Option<&str>| {
+            let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).unwrap();
+            inputs.digested_file("lib.rs", ContentId([2; 32]));
+            inputs.environment_inventory(known.into_iter(), unknown.into_iter());
+            inputs.finish().unwrap()
+        };
+        let absent = digest(None, None);
+        let refused = digest(None, Some("NAME"));
+        let empty = digest(Some(("NAME", "")), None);
+        assert_ne!(absent, refused);
+        assert_ne!(empty, refused);
+        assert_ne!(empty, absent);
+        assert_ne!(refused, digest(None, Some("OTHER")));
+        assert_ne!(empty, digest(Some(("NAME", "value")), None));
     }
 
     #[test]

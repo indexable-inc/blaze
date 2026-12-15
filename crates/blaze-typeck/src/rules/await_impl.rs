@@ -124,7 +124,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                             indexed = self.projected.len();
                             match goal {
                                 Goal::Trait { trait_, args: actual } => {
-                                    if !seen.contains(&(trait_, None, actual)) {
+                                    if !seen.contains(&(trait_, None::<Name>, actual)) {
                                         self.projected.push((e, trait_, None, actual));
                                     }
                                 }

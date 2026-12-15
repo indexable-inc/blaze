@@ -27,7 +27,10 @@ impl<'a> Request<'a> {
 
 impl<'w, 'n, 's> WorldLayoutFacts<'w, 'n, 's> {
     pub(super) fn new(world: &'w BootstrapWorld<'w, 'n>, scratch: Alloc<'s>) -> Self {
-        Self { world, scratch, pending: core::cell::Cell::new(None), body_root: None }
+        Self {
+            world, scratch, pending: core::cell::Cell::new(None),
+            failed_unit: core::cell::Cell::new(None), body_root: None,
+        }
     }
 
     // LayoutMissing carries only an item. Keep the ordinal and substitution

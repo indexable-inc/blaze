@@ -140,6 +140,7 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     let view = read_record(&bytes).unwrap_or_else(|why| panic!("the record's bytes do not read: {why}\n{}", text()));
     let sites = crate::no_address_word(&view, insts).unwrap_or_else(|why| panic!("no_address_word failed: {why}\n{}", text()));
     let code = view.code();
+    assert_eq!(code.len() % 4, 0, "fixed ARM64 slots require whole words after data placement");
     let insts = insts as usize;
 
     let mut most = 0;

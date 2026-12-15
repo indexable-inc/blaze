@@ -26,6 +26,11 @@ fn check_default_param(default: u32) -> u32 {
     default + 1u32
 }
 
+fn narrow(value: u32) -> Result<u8, core::num::TryFromIntError> {
+    let byte = u8::try_from(value)?;
+    Ok(byte)
+}
+
 fn main() {
     // 1. Floats
     let a: f64 = 1.5;
@@ -62,7 +67,11 @@ fn main() {
 
     // 6. Result::map + u8::try_from + memchr
     let r_ok = u8::try_from(42u32).map(|v| v + 1u8).is_ok();
-    let r_err = u8::try_from(300u32).is_err();
+    let err: core::num::TryFromIntError = u8::try_from(300u32).err().unwrap();
+    let r_err = narrow(256u32).err().unwrap() == err.clone();
+    assert!(r_err);
+    assert_eq!(narrow(255u32).unwrap(), 255u8);
+    assert_eq!(format!("{} {:?}", err, err).as_str(), "out of range integral type conversion attempted TryFromIntError(())");
     let nl_pos = memchr::memchr(b'\n', text.as_bytes()).unwrap_or(0);
 
     println!("float={} {}", sum, mx);

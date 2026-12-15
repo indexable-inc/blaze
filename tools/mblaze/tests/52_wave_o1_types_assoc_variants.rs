@@ -123,6 +123,10 @@ impl<T> Container<T> {
     fn put(&mut self, value: T) {
         self.value = Some(value);
     }
+
+    fn replace<U>(source: &Container<T>, value: U) -> Container<U> {
+        Container { value: if source.value.is_some() { Some(value) } else { None } }
+    }
 }
 
 fn check_local_enum() {
@@ -151,6 +155,9 @@ fn check_local_enum() {
     }
     inferred.put(42u32);
     assert!(inferred.value.unwrap() == 42u32);
+    // The result's argument belongs to the method, not its enclosing impl.
+    let changed: Container<u8> = Container::<u32>::replace::<u8>(&inferred, 7u8);
+    assert_eq!(changed.value.unwrap(), 7u8);
 }
 
 #[repr(u8)]

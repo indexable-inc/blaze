@@ -630,6 +630,10 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 // `#[lang = "panic_impl"]` declaration is bound to (blaze-ladder
                 // front2/panic_entry.rs asks the row by this name). No `#[lang]` is named so.
                 "panic_handler" => attrs.lang = Some("panic_handler"),
+                // The prelude's allocation failure marker registers the original
+                // fn (std::alloc::rust_oom). Its Layout argument belongs to the
+                // handler, distinct from the allocator shim's size and alignment.
+                "alloc_error_handler" => attrs.lang = Some("alloc_error_handler"),
                 // `#[global_allocator]` is the prelude's attribute macro (core's
                 // `#[rustc_builtin_macro] pub macro global_allocator`): it takes the item, and its
                 // expansion (blaze-expand global_allocator.rs) writes the static back with the four
@@ -2403,6 +2407,21 @@ pub enum MacroBody<'t> {
     /// A proc macro a proc-macro crate exports: run by the crate's module, never here.
     /// `helpers` as [`ProcAttr::helpers`].
     Proc { kind: ProcKind, helpers: &'t str },
+}
+
+impl MacroBody<'_> {
+    /// Whether a deferred function-like invocation can select this definition.
+    pub fn accepts_fn_like(self, edition: Edition, alloc: Alloc<'_>) -> bool {
+        match self {
+            Self::Rules(body) | Self::Macro2 { params: None, body } => {
+                rules_shapes(body, edition, alloc).accepts(CallShape::FnLike)
+            }
+            Self::Macro2 { params: Some(_), .. } | Self::BuiltinFn(_)
+            | Self::Proc { kind: ProcKind::FnLike, .. } => true,
+            Self::BuiltinOther(shape) => shape == CallShape::FnLike,
+            Self::BuiltinDerive { .. } | Self::Proc { kind: ProcKind::Attr | ProcKind::Derive, .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

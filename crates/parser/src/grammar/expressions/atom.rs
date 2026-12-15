@@ -382,7 +382,9 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         //     builtin#naked_asm("");
         // }
         parse_asm_expr(p, m)
-    } else if p.eat_contextual_kw(T![include_bytes]) {
+    } else if p.eat_contextual_kw(INCLUDE_BYTES_KW) {
+        // Name the keyword directly. Passing `include_bytes` to a macro
+        // would make code identity track a possible deferred host read.
         // test include_bytes
         // fn foo() { builtin # include_bytes }
         Some(m.complete(p, INCLUDE_BYTES_EXPR))

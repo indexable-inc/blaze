@@ -85,7 +85,7 @@ fn a_function_like_macro_used_as_an_attribute_is_a_finding() {
 #[test]
 fn rule_shapes_are_read_from_the_arms() {
     use crate::MacroShapes;
-    use crate::task::rules_shapes;
+    use crate::task::{MacroBody, rules_shapes};
     let e = blaze_surface::Edition::E2024;
     let g = Alloc::global();
     assert_eq!(rules_shapes("() => {}; ($x:expr) => { $x }", e, g), MacroShapes::FN_LIKE);
@@ -95,6 +95,12 @@ fn rule_shapes_are_read_from_the_arms() {
     // `attr` inside a pattern or a template is no arm's head.
     assert_eq!(rules_shapes("($x:ident) => { attr(1) }; (derive ()) => {}", e, g), MacroShapes::FN_LIKE);
     assert_eq!(rules_shapes("", e, g), MacroShapes::FN_LIKE);
+    let attr = "attr() ($i:item) => { $i };";
+    let mixed = "attr() ($i:item) => { $i }; () => {}";
+    assert!(!MacroBody::Rules(attr).accepts_fn_like(e, g));
+    assert!(MacroBody::Rules(mixed).accepts_fn_like(e, g));
+    assert!(!MacroBody::Macro2 { params: None, body: attr }.accepts_fn_like(e, g));
+    assert!(MacroBody::Macro2 { params: Some("()"), body: attr }.accepts_fn_like(e, g));
 }
 
 #[test]

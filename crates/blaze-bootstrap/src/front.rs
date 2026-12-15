@@ -1308,6 +1308,7 @@ fn reachable_code<'a>(
     units: &[CodeCrate<'_>],
     mut pending: AVec<'a, usize>,
     alloc: Alloc<'a>,
+    failed_unit: &core::cell::Cell<Option<usize>>,
 ) -> Option<AVec<'a, (ContentId, ContentId)>> {
     let mut seen = AVec::from_elem_in(false, units.len(), alloc);
     let mut rows = AVec::new_in(alloc);
@@ -1318,10 +1319,15 @@ fn reachable_code<'a>(
             continue;
         }
         seen[k] = true;
-        rows.push((unit.key, unit.digest?));
+        let Some(digest) = unit.digest else {
+            failed_unit.set(Some(k));
+            return None;
+        };
+        rows.push((unit.key, digest));
         deferred.merge(&unit.deferred)?;
         unit.reflected.store(true, core::sync::atomic::Ordering::SeqCst);
         if unit.unlisted.load(core::sync::atomic::Ordering::SeqCst) {
+            failed_unit.set(Some(k));
             return None;
         }
         pending.extend_from_slice(&unit.links);
@@ -1342,8 +1348,9 @@ fn reflected_closure_tracks_shared_cycles_but_symbols_stay_local() {
         unit
     };
     let mut units = [unit(1, &[2]), unit(2, &[2, 4]), unit(3, &[3]), unit(4, &[2]), unit(5, &[])];
+    let failed_unit = core::cell::Cell::new(None);
     let reflect = |graph: &[CodeCrate<'_>], root: usize| {
-        let mut rows = reachable_code(graph, AVec::from_array_in([root], alloc), alloc)?;
+        let mut rows = reachable_code(graph, AVec::from_array_in([root], alloc), alloc, &failed_unit)?;
         blaze_consteval::code_id::closure(ItemKey(7), "fn root() {}", graph[root].key, &mut rows, alloc)
     };
     let names = reflect(&units, 0).unwrap();
@@ -1358,15 +1365,39 @@ fn reflected_closure_tracks_shared_cycles_but_symbols_stay_local() {
     assert_ne!(reflect(&units, 1).unwrap(), changed);
     units[3].digest = None;
     assert_eq!(reflect(&units, 0), None);
+    assert_eq!(failed_unit.take(), Some(3));
     assert_eq!(reflect(&units, 1), None);
+    assert_eq!(failed_unit.take(), Some(3));
     units[3].digest = Some(ContentId([30; 32]));
     units[4].unlisted.store(true, core::sync::atomic::Ordering::SeqCst);
     assert!(reflect(&units, 0).is_some());
+    assert_eq!(failed_unit.get(), None);
     assert_eq!(reflect(&units, 1), None);
+    assert_eq!(failed_unit.take(), Some(4));
     units[0].deferred.body(["load", "!", "(", ")"].into_iter()).unwrap();
     units[2].deferred.alias("read_file", "load").unwrap();
     units[3].deferred.template("read_file", ["include_bytes", "!", "(", "$", "path", ")"].into_iter()).unwrap();
     assert_eq!(reflect(&units, 0), None);
+    assert_eq!(failed_unit.get(), None);
+}
+
+fn blocking_code_note<'a, 'n>(
+    c: &'a blaze_scope::resolve::CrateNames<'n>,
+) -> Option<&'a blaze_scope::resolve::NamesNote<'n>> {
+    use blaze_scope::resolve::{MadeNote, NamesNote};
+    for note in c.notes.iter() {
+        match note {
+            NamesNote::Made { note: MadeNote::CfgOff, .. }
+            // Missing implicit externs are checked against the actual prelude
+            // in linked_crates. A dependency may supply the name itself.
+            | NamesNote::ExternDropped { .. }
+            | NamesNote::Expand { note: blaze_scope::resolve::ExpandNote::Diagnostic { .. }, .. } => {}
+            NamesNote::Made { .. } | NamesNote::Expand { .. }
+            | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
+            | NamesNote::PreludeImportOutsideRoot { .. } => return Some(note),
+        }
+    }
+    None
 }
 
 /// The offline solver has already digested each complete file (including
@@ -1381,7 +1412,7 @@ fn crate_code_inputs<'n>(
     code: &mut CodeCrate<'_>,
 ) -> Option<blaze_consteval::code_id::CrateInputs> {
     use blaze_consteval::code_id::MacroInput;
-    use blaze_scope::resolve::{Found, MadeNote, NamesNote};
+    use blaze_scope::resolve::Found;
     use blaze_scope::task::MacroBody;
     use blaze_surface::ProcKind;
     if !c.tree.notes.is_empty() || !c.bodies.is_empty() || c.tree.modules.first()?.key != c.root {
@@ -1395,17 +1426,8 @@ fn crate_code_inputs<'n>(
     for module in c.made.values() {
         c.outline_at(module.at)?;
     }
-    for note in c.notes.iter() {
-        match note {
-            NamesNote::Made { note: MadeNote::CfgOff, .. }
-            // Missing implicit externs are checked against the actual prelude
-            // in linked_crates. A dependency may supply the name itself.
-            | NamesNote::ExternDropped { .. }
-            | NamesNote::Expand { note: blaze_scope::resolve::ExpandNote::Diagnostic { .. }, .. } => {}
-            NamesNote::Made { .. } | NamesNote::Expand { .. }
-            | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
-            | NamesNote::PreludeImportOutsideRoot { .. } => return None,
-        }
+    if blocking_code_note(c).is_some() {
+        return None;
     }
     let mut inputs = blaze_consteval::code_id::CrateInputs::new(c.key.0, c.cfg.atoms())?;
     inputs.edition(c.edition.byte());
@@ -1414,9 +1436,7 @@ fn crate_code_inputs<'n>(
     if let Some(runner) = c.proc_key {
         inputs.external("proc-macro runner", runner.0);
     }
-    for (name, value) in env.vars() {
-        inputs.environment(name, value);
-    }
+    let environment = inputs.environment_inventory(env.vars(), env.unknown());
     for file in c.files.iter() {
         inputs.digested_file(file.package.as_str(), file.id);
     }
@@ -1428,12 +1448,8 @@ fn crate_code_inputs<'n>(
             return None;
         }
         if let Some(made) = expansion.made {
-            if made.id.0 == [0; 32] {
-                return None;
-            }
-            let mut output = blaze_ids::Hasher::new("blaze code identity expanded source 1");
-            output.id(&made.id).part(made.origins.as_ref().ok()?);
-            expansions.push((call.0, output.finish()));
+            let output = blaze_scope::expansion_origins::code_identity(made)?;
+            expansions.push((call.0, output));
         }
     }
     inputs.expansions(&mut expansions, arena.alloc())?;
@@ -1441,6 +1457,9 @@ fn crate_code_inputs<'n>(
     for mac in c.tables.macros.values() {
         match mac.body {
             MacroBody::Rules(text) | MacroBody::Macro2 { body: text, .. } => {
+                if !mac.body.accepts_fn_like(c.edition, arena.alloc()) {
+                    continue;
+                }
                 let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
                 let tokens = (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
                 deferred.template(mac.name, tokens)?;
@@ -1456,7 +1475,15 @@ fn crate_code_inputs<'n>(
     {
         for import in decls.uses.iter() {
             if let UseForm::Named { rename: Rename::To(alias), types_only: false } = import.leaf {
-                deferred.alias(*import.path.segments.last()?, alias)?;
+                // A bare module root (`use crate as tc;`) cannot rename a macro.
+                if let Some(&name) = import.path.segments.last() {
+                    deferred.alias(name, alias)?;
+                } else {
+                    match import.path.kind {
+                        PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return None,
+                        PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
+                    }
+                }
             }
         }
     }
@@ -1467,7 +1494,7 @@ fn crate_code_inputs<'n>(
     let mut requests = |text: &str| {
         let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
         let tokens = || (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
-        deferred.body(tokens())?;
+        deferred.body_with_environment(tokens(), environment)?;
         blaze_consteval::code_id::macro_inputs(tokens(), arena.alloc())
     };
     let mut checked_sources: Map<ContentId, (), FixedState, Alloc<'_>> =
@@ -1688,6 +1715,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         item: ItemKey,
         dependencies: &[ItemKey],
         alloc: Alloc<'_>,
+        failed_unit: &core::cell::Cell<Option<usize>>,
     ) -> Option<ContentId> {
         let info = self.items.get(&item)?;
         if !self.fn_sigs.get(&item)?.has_body || info.foreign_abi.is_some() {
@@ -1711,7 +1739,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             };
             pending.push(self.items.get(&owner)?.krate);
         }
-        let mut rows = reachable_code(&self.code_crates, pending, alloc)?;
+        let mut rows = reachable_code(&self.code_crates, pending, alloc, failed_unit)?;
         blaze_consteval::code_id::closure(
             item, info.text, self.names.krate(info.krate).key.0, &mut rows, alloc,
         )
@@ -5202,10 +5230,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         settle.done();
                         continue;
                     }
-                    let outcome = {
+                    let (outcome, failed_unit) = {
                         let mut cw = WorldLayoutFacts::new(self, scratch);
                         cw.body_root = body_root;
-                        value_of(
+                        let answer = value_of(
                             &cw,
                             layouts,
                             codes,
@@ -5214,7 +5242,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             ground,
                             Limits::DEFAULT,
                             self.alloc,
-                        )
+                        );
+                        (answer, cw.failed_unit.get())
                     };
                     match outcome {
                         Ok(Answer::Done(rec)) => {
@@ -5236,6 +5265,16 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 format_args!("consteval failed for {name:?} {:032x}: {err:?}", need.item.0),
                                 self.alloc,
                             );
+                            if let Some(k) = failed_unit {
+                                let c = self.names.krate(k);
+                                write!(message, "\n  incomplete code identity for crate `{}`", c.name)
+                                    .expect("write crate name");
+                                if let Some(note) = blocking_code_note(c) {
+                                    write!(message, ": {note:?}").expect("write resolution note");
+                                } else if self.code_crates[k].unlisted.load(core::sync::atomic::Ordering::SeqCst) {
+                                    message.push_str(": unrecorded macro input");
+                                }
+                            }
                             if let blaze_consteval::Refusal::FieldGround { adt, field, .. } = &err.refusal {
                                 self.describe_field(*adt, *field, &mut message);
                             }
@@ -6135,6 +6174,7 @@ struct WorldLayoutFacts<'w, 'n, 's> {
     // Ground IDs and pending coroutine requests outlive the work used to resolve them.
     scratch: Alloc<'s>,
     pending: core::cell::Cell<Option<coroutines::Request<'n>>>,
+    failed_unit: core::cell::Cell<Option<usize>>,
     body_root: Option<BodyConstRoot>,
 }
 
@@ -6453,7 +6493,7 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
     }
 
     fn transitive_code_id(&self, item: ItemKey, dependencies: &[ItemKey]) -> ContentId {
-        self.world.reflected_id(item, dependencies, self.scratch).unwrap_or(ContentId([0; 32]))
+        self.world.reflected_id(item, dependencies, self.scratch, &self.failed_unit).unwrap_or(ContentId([0; 32]))
     }
 
     fn is_static(&self, item: ItemKey) -> bool {
@@ -7832,14 +7872,19 @@ fn check_item_key<'a>(
             matches[0]
         }
     };
-    if !world.items.contains_key(&key) {
+    let Some(info) = world.items.get(&key) else {
         return Err(BootstrapError::Cli(fmt_msg(
             format_args!("--check-item: unknown key {:032x}", key.0), alloc,
         )));
-    }
-    if !world.is_checkable_function(key) {
+    };
+    let free_const = matches!(info.detail, ItemDetail::Const { .. })
+        && to_tc_key(info.scope_key) == key
+        && info.name.is_some() && info.name != Some("_")
+        && world.buckets.assoc_parents.get(&key).is_none()
+        && world.anon_consts.get(&key).is_none();
+    if !free_const && !world.is_checkable_function(key) {
         return Err(BootstrapError::Cli(fmt_msg(
-            format_args!("--check-item: {:032x} is not a function with a body", key.0), alloc,
+            format_args!("--check-item: {:032x} is not a function with a body or a named free constant", key.0), alloc,
         )));
     }
     Ok(key)
@@ -8061,6 +8106,16 @@ pub fn compile_reachable<'a>(
         };
         let matched = keys.len();
         for key in keys {
+            if matches!(world.items[&key].detail, ItemDetail::Const { .. }) {
+                world.eval_const_settled(key, List::EMPTY, &mut ground_tys, &mut layouts, &mut codes)?;
+                let info = &world.items[&key];
+                let line = fmt_msg(format_args!(
+                    "blaze-bootstrap: evaluated const {}::{} [{:032x}] (no executable)\n",
+                    names.krate(info.krate).name, info.name.expect("named free constant"), key.0,
+                ), alloc);
+                progress(line.as_str())?;
+                continue;
+            }
             world.ensure_body_checked(key, &mut ground_tys, &mut layouts, &mut codes)?;
             let info = &world.items[&key];
             let line = fmt_msg(format_args!(

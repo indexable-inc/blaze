@@ -41,7 +41,7 @@ use blaze_id::{ContentId, ItemKey};
 use blaze_ids::{Domain, Hasher};
 use blaze_own::{AVec, Alloc};
 
-use crate::expansion_origins::{OriginsError, OriginsView, split};
+use crate::expansion_origins::{OriginsError, OriginsView};
 use crate::resolve::CrateNames;
 
 /// The domain an expansion record's key is the digest of its bytes in. Its number moves with
@@ -586,18 +586,7 @@ pub fn compress_chunk<A: core::alloc::Allocator + Copy>(
 
 /// The call part and column call `call`'s directory row and record keep of its `origins`.
 pub(crate) fn stored_parts<'s>(call: ItemKey, origins: Result<&'s [u8], OriginsError>) -> Result<(&'s [u8], &'s [u8]), ExpansionRecordsError> {
-    match origins {
-        Ok(origins) => split(origins).map_err(|error| ExpansionRecordsError::Origins { call, error }),
-        // A text that keeps no origins by its kind (a call's statements read as items, a
-        // block's module text, a call the tables placed no text for): stored with none, and
-        // read back as "no column", as the in-memory reader answers it (blaze-ladder
-        // item_site.rs `marks_of_column`).
-        Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => Ok((&[][..], &[][..])),
-        // Any other cause is a column that should exist and could not be made: stored empty it
-        // would read as a text that keeps none (no marks, every finding at its module), where
-        // the in-memory reader refuses it. Refused here by the call, never stored.
-        Err(error) => Err(ExpansionRecordsError::Origins { call, error }),
-    }
+    crate::expansion_origins::stored_parts(origins).map_err(|error| ExpansionRecordsError::Origins { call, error })
 }
 
 /// Collects and deduplicates `names`' expansions on canonical uncompressed content before

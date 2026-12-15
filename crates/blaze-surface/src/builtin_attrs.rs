@@ -38,7 +38,9 @@ pub const BUILTIN_ATTRS: &[&str] = &[
 /// the built-in attribute scope. Sorted.
 /// (`bench` is one: core/src/prelude/v1.rs re-exports `bench` beside `test`, the pinned
 /// library's `#[rustc_builtin_macro] pub macro bench($item:item)` under `feature(test)`.)
-pub const PRELUDE_ATTR_MACROS: &[&str] = &["bench", "cfg_eval", "define_opaque", "derive", "derive_const", "global_allocator", "test"];
+pub const PRELUDE_ATTR_MACROS: &[&str] = &[
+    "alloc_error_handler", "bench", "cfg_eval", "define_opaque", "derive", "derive_const", "global_allocator", "test",
+];
 
 /// A one-segment attribute name the toolchain reads itself: a built-in attribute, a prelude
 /// attribute macro, or a `rustc_` name (reserved to the toolchain's crates; no table lists them).
