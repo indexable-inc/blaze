@@ -9,7 +9,7 @@
 
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
 use blaze_toolchain::{Role, Shelf, ToolchainId, ToolchainView, UnitKind};
@@ -127,7 +127,7 @@ fn hash_cfg(cfg: &mut GuardedVec<'_, (&str, Option<&str>)>, mut part: impl FnMut
 pub struct Toolchain<'w, B> {
     crates: &'w [ToolchainCrate<'w>],
     // A static Listed can outlive its opener, and shelf bytes need not be Copy.
-    packs: AVec<'w, B>,
+    packs: GuardedVec<'w, B>,
 }
 
 /// Optional `std` features and dependencies exclusively enabling DWARF/Mach-O/ELF backtrace
@@ -189,10 +189,10 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         if needs.proc_macro {
             todo.push(sys.proc_macro.0 as usize);
         }
-        if needs.test
-            && let Some(test_u) = blaze_toolchain::test_unit(&view, triple, false)
-        {
-            todo.push(test_u.0 as usize);
+        if needs.test {
+            if let Some(test_u) = blaze_toolchain::test_unit(&view, triple, false) {
+                todo.push(test_u.0 as usize);
+            }
         }
         while let Some(u) = todo.pop() {
             if keep_unit[u] {
@@ -212,7 +212,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         let mut at = GuardedVec::with_capacity(all.len());
         at.resize(all.len(), usize::MAX);
         let mut crates = GuardedVec::new();
-        let mut packs = AVec::new_in(alloc);
+        let mut packs = GuardedVec::new();
         let cfg_target = {
             let mut v = GuardedVec::new();
             for (name, value) in view.cfg(triple).ok_or(WorldError::NoTarget { triple })? {
@@ -530,7 +530,7 @@ mod tests {
         }
         let cfg = [("target_os", Some("linux")), ("unix", None)];
         let target = blaze_toolchain::record::TargetIn { triple: TRIPLE, units: &units, cfg: &cfg };
-        let manifest = blaze_toolchain::record::write(&crates, &[target], alloc).expect("manifest").to_vec();
+        let manifest = crate::fixture::manifest_bytes(&crates, &[target], alloc);
         let id = blaze_toolchain::ToolchainView::id_of_bytes(&manifest);
         let mut files = std::vec::Vec::new();
         files.push((std::string::String::from(blaze_toolchain::Hex::of(&id.0).as_str()), manifest));

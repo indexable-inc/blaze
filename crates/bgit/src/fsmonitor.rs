@@ -25,9 +25,10 @@ use blaze_core::{
 use blaze_git::{
     ChangeKind, ChangedSample, Detail, FileStatus, Head, PromptStatus, RepoState, ShortOid,
     StatusCounts, StatusEntry, StatusOpts, Truncated, UntrackedMode, Upstream, WorktreeKind,
+    guarded::{Scratch, Text},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::Alloc;
 
 use crate::{
     error::{BgitError, FsOp, MonitorLock, fs_err},
@@ -215,32 +216,32 @@ impl CachedPromptStatus {
     fn materialize<'a>(&self, want_entries: bool, alloc: Alloc<'a>) -> PromptStatus<'a> {
         let head = match &self.head {
             CachedHead::Branch { name, oid, short } => Head::Branch {
-                name: OwnString::from_str_in(name, alloc),
+                name: Text::from_str_in(name, alloc),
                 oid: *oid,
                 short: *short,
             },
             CachedHead::Detached { oid, short } => Head::Detached { oid: *oid, short: *short },
         };
         let upstream = self.upstream.as_ref().map(|u| Upstream {
-            remote: OwnString::from_str_in(&u.remote, alloc),
-            branch: OwnString::from_str_in(&u.branch, alloc),
+            remote: Text::from_str_in(&u.remote, alloc),
+            branch: Text::from_str_in(&u.branch, alloc),
             oid: u.oid,
             divergence: u.divergence,
         });
-        let mut changed_samples = OwnVec::with_capacity_in(self.changed_samples.len(), alloc);
+        let mut changed_samples = Scratch::with_capacity_in(self.changed_samples.len(), alloc);
         for (p, k) in &self.changed_samples {
             changed_samples
-                .push(ChangedSample { path: OwnString::from_str_in(p, alloc), kind: *k });
+                .push_in(ChangedSample { path: Text::from_str_in(p, alloc), kind: *k });
         }
         let mut entries = if want_entries {
-            OwnVec::with_capacity_in(self.entries.len(), alloc)
+            Scratch::with_capacity_in(self.entries.len(), alloc)
         } else {
-            OwnVec::new_in(alloc)
+            Scratch::new_in(alloc)
         };
         if want_entries {
             for e in &self.entries {
-                entries.push(StatusEntry {
-                    path: OwnString::from_str_in(&e.path, alloc),
+                entries.push_in(StatusEntry {
+                    path: Text::from_str_in(&e.path, alloc),
                     index: e.index,
                     worktree: e.worktree,
                     unmerged: e.unmerged,
@@ -249,7 +250,7 @@ impl CachedPromptStatus {
         }
         PromptStatus {
             head,
-            tag: self.tag.as_deref().map(|t| OwnString::from_str_in(t, alloc)),
+            tag: self.tag.as_deref().map(|t| Text::from_str_in(t, alloc)),
             state: self.state,
             upstream,
             counts: self.counts,

@@ -6,13 +6,21 @@ use blaze_native::image::{FixTo, Fixup, Image, Import, Region};
 use blaze_native::layout::{Layout, LayoutError, lay};
 use blaze_native::object::{Bind, Def, Object, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol};
 use blaze_native::resolve::{Input, InputKind, Origin, Plan, Pulled, Resolution};
-use blaze_native::unwind::{Row, unwind_info};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_native::unwind::{Row, write_unwind_info};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 const ORIGIN: Origin<'static> = Origin { package: "t@0.1.0", file: "libt.a" };
 
 fn a() -> Alloc<'static> {
     Alloc::global()
+}
+
+fn rows<T, const N: usize>(array: [T; N]) -> Vec<T> {
+    with alloc = a() {
+        let mut out = Vec::with_capacity(N);
+        out.extend_from_iter(array);
+        out
+    }
 }
 
 macro_rules! le {
@@ -36,32 +44,32 @@ fn reloc(section: u32, offset: u32, kind: RelocKind, symbol: u32) -> Reloc {
 
 fn object<const S: usize, const Y: usize, const R: usize>(sections: [Section<'static>; S], symbols: [Symbol<'static>; Y], relocs: [Reloc; R]) -> Object<'static> {
     Object {
-        sections: Vec::from_array_in(sections, a()),
-        symbols: Vec::from_array_in(symbols, a()),
-        relocs: Vec::from_array_in(relocs, a()),
-        unwind: Vec::new_in(a()),
-        groups: Vec::new_in(a()),
+        sections: rows(sections),
+        symbols: rows(symbols),
+        relocs: rows(relocs),
+        unwind: Vec::new(),
+        groups: Vec::new(),
     }
 }
 
-fn plan<const N: usize, const W: usize, const I: usize>(object: Object<'static>, names: [(&'static [u8], Resolution); N], words: [&'static [u8]; W], imports: [&'static [u8]; I]) -> Plan<'static> {
-    Plan {
-        objects: Vec::from_array_in([Pulled { input: 0, member: 0, name: b"one.o", object }], a()),
-        names: Vec::from_array_in(names, a()),
-        words: Vec::from_array_in(words, a()),
-        imports: Vec::from_array_in(imports, a()),
-        dropped: Vec::new_in(a()),
-        libraries: Vec::new_in(a()),
-    }
+fn plan<const N: usize, const W: usize, const I: usize>(object: Object<'static>, names: [(&'static [u8], Resolution); N], words: [&'static [u8]; W], imports: [&'static [u8]; I]) -> LinearGuard<Plan<'static>, impl FnOnce(Plan<'static>)> {
+    LinearGuard::new(Plan {
+        objects: rows([Pulled { input: 0, member: 0, name: b"one.o", object }]),
+        names: rows(names),
+        words: rows(words),
+        imports: rows(imports),
+        dropped: Vec::new(),
+        libraries: Vec::new(),
+    }, |plan| plan.drop_with(a()))
 }
 
 fn inputs() -> [Input<'static>; 1] {
     [Input { from: ORIGIN, bytes: &[], kind: InputKind::Archive { whole: false } }]
 }
 
-fn laid(plan: &Plan<'static>) -> Image<'static> {
+fn laid(plan: &Plan<'static>) -> LinearGuard<Image<'static>, impl FnOnce(Image<'static>)> {
     match lay(plan, &inputs(), Layout::MACOS_ARM64, a()) {
-        Ok(image) => image,
+        Ok(image) => LinearGuard::new(image, |image| image.drop_with(a())),
         Err(e) => panic!("lay refused: {e:?}"),
     }
 }
@@ -404,8 +412,10 @@ fn unwind_info_round_trips() {
         Row { start: 0x4000, length: 0x20, encoding: 0x0400_0000, personality: Some(0x8000), lsda: Some(0x5000) },
         Row { start: 0x4020, length: 0x10, encoding: 0x0300_0040, personality: None, lsda: None },
     ];
-    let mut out: AVec<'static, u8> = Vec::new_in(a());
-    unwind_info(&rows, &mut out).expect("two sorted rows");
+    let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(a()));
+    with alloc = a() {
+        write_unwind_info(&rows, |word| out.extend_from_slice(&word.to_le_bytes())).expect("two sorted rows");
+    }
     let u = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().expect("in the section"));
     let h = |at: usize| u16::from_le_bytes(out[at..at + 2].try_into().expect("in the section"));
     assert_eq!(u(0), 1, "version");
@@ -453,24 +463,19 @@ fn nonshared_atfork_exports_all_non_overridden_aliases() {
     use blaze_native::synthetic::NonsharedStub;
 
     // 1. Only `pthread_atfork` is present in `Plan::names` -> both aliases exported at the stub.
-    let only_one = Plan {
-        objects: Vec::new_in(a()),
-        names: {
-            let mut n = Vec::new_in(a());
-            n.push((b"__register_atfork".as_slice(), Resolution::Import { index: 0, weak: false }));
-            n.push((b"pthread_atfork".as_slice(), Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
-            n
-        },
-        words: Vec::new_in(a()),
-        imports: {
-            let mut i = Vec::new_in(a());
-            i.push(b"__register_atfork".as_slice());
-            i
-        },
-        dropped: Vec::new_in(a()),
-        libraries: Vec::new_in(a()),
-    };
+    let only_one = LinearGuard::new(Plan {
+        objects: Vec::new(),
+        names: rows([
+            (b"__register_atfork".as_slice(), Resolution::Import { index: 0, weak: false }),
+            (b"pthread_atfork".as_slice(), Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }),
+        ]),
+        words: Vec::new(),
+        imports: rows([b"__register_atfork".as_slice()]),
+        dropped: Vec::new(),
+        libraries: Vec::new(),
+    }, |plan| plan.drop_with(a()));
     let img = lay(&only_one, &[], Layout::LINUX_ARM64, a()).expect("lay single-alias plan");
+    let img = LinearGuard::new(img, |value| value.drop_with(a()));
     let atfork: std::vec::Vec<u64> = img.exports.iter().filter(|&&(n, _)| n == b"pthread_atfork").map(|&(_, at)| at).collect();
     let dunder: std::vec::Vec<u64> = img.exports.iter().filter(|&&(n, _)| n == b"__pthread_atfork").map(|&(_, at)| at).collect();
     assert_eq!(atfork.len(), 1, "pthread_atfork must be exported once");
@@ -493,6 +498,7 @@ fn nonshared_atfork_exports_all_non_overridden_aliases() {
         [&b"__register_atfork"[..]],
     );
     let override_img = lay(&override_plan, &inputs(), Layout::LINUX_ARM64, a()).expect("lay overridden-alias plan");
+    let override_img = LinearGuard::new(override_img, |value| value.drop_with(a()));
     let (text_at, _) = at(&override_img, Region::Text);
     let ov_atfork: std::vec::Vec<u64> = override_img.exports.iter().filter(|&&(n, _)| n == b"pthread_atfork").map(|&(_, at)| at).collect();
     let ov_dunder: std::vec::Vec<u64> = override_img.exports.iter().filter(|&&(n, _)| n == b"__pthread_atfork").map(|&(_, at)| at).collect();
@@ -597,32 +603,27 @@ fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
         [sym(b"two", Def::In { section: 0, offset: 0 }, Bind::Global)],
         [reloc(2, 0, RelocKind::Abs64, 0)],
     );
-    let p = Plan {
-        objects: Vec::from_array_in(
-            [
-                Pulled { input: 0, member: 0, name: b"slice.o", object: obj0 },
-                Pulled { input: 0, member: 1, name: b"elem1.o", object: obj1 },
-                Pulled { input: 0, member: 2, name: b"elem2.o", object: obj2 },
-            ],
-            a(),
-        ),
-        names: Vec::from_array_in(
-            [
-                (&b"__start_linkme_EMPTY"[..], Resolution::Linker),
-                (&b"__start_linkme_ITEMS"[..], Resolution::Linker),
-                (&b"__stop_linkme_EMPTY"[..], Resolution::Linker),
-                (&b"__stop_linkme_ITEMS"[..], Resolution::Linker),
-                (&b"one"[..], Resolution::Defined { object: 1, symbol: 0 }),
-                (&b"two"[..], Resolution::Defined { object: 2, symbol: 0 }),
-            ],
-            a(),
-        ),
-        words: Vec::new_in(a()),
-        imports: Vec::new_in(a()),
-        dropped: Vec::new_in(a()),
-        libraries: Vec::new_in(a()),
-    };
+    let p = LinearGuard::new(Plan {
+        objects: rows([
+            Pulled { input: 0, member: 0, name: b"slice.o", object: obj0 },
+            Pulled { input: 0, member: 1, name: b"elem1.o", object: obj1 },
+            Pulled { input: 0, member: 2, name: b"elem2.o", object: obj2 },
+        ]),
+        names: rows([
+            (&b"__start_linkme_EMPTY"[..], Resolution::Linker),
+            (&b"__start_linkme_ITEMS"[..], Resolution::Linker),
+            (&b"__stop_linkme_EMPTY"[..], Resolution::Linker),
+            (&b"__stop_linkme_ITEMS"[..], Resolution::Linker),
+            (&b"one"[..], Resolution::Defined { object: 1, symbol: 0 }),
+            (&b"two"[..], Resolution::Defined { object: 2, symbol: 0 }),
+        ]),
+        words: Vec::new(),
+        imports: Vec::new(),
+        dropped: Vec::new(),
+        libraries: Vec::new(),
+    }, |plan| plan.drop_with(a()));
     let image = lay(&p, &inputs(), Layout::LINUX_ARM64, a()).expect("ELF custom sections lay out");
+    let image = LinearGuard::new(image, |value| value.drop_with(a()));
     let (data_at, _) = at(&image, Region::Data);
     let table = data_at + 48; // obj0's .data starts right after BNL2 descriptor
     let items_start = dword(&image, table);
@@ -685,31 +686,26 @@ fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty
         [],
         [],
     );
-    let p = Plan {
-        objects: Vec::from_array_in(
-            [
-                Pulled { input: 0, member: 0, name: b"a.o", object: obj0 },
-                Pulled { input: 0, member: 1, name: b"b.o", object: obj1 },
-            ],
-            a(),
-        ),
-        names: Vec::from_array_in(
-            [
-                (&b"\x01section$end$__DATA$__linkme"[..], Resolution::Linker),
-                (&b"\x01section$start$__DATA$__linkme"[..], Resolution::Linker),
-                (&b"_section$end$__DATA$__linkme"[..], Resolution::Linker),
-                (&b"_section$start$__DATA$__linkme"[..], Resolution::Linker),
-                (&b"section$end$__DATA$__empty"[..], Resolution::Linker),
-                (&b"section$start$__DATA$__empty"[..], Resolution::Linker),
-            ],
-            a(),
-        ),
-        words: Vec::new_in(a()),
-        imports: Vec::new_in(a()),
-        dropped: Vec::new_in(a()),
-        libraries: Vec::new_in(a()),
-    };
+    let p = LinearGuard::new(Plan {
+        objects: rows([
+            Pulled { input: 0, member: 0, name: b"a.o", object: obj0 },
+            Pulled { input: 0, member: 1, name: b"b.o", object: obj1 },
+        ]),
+        names: rows([
+            (&b"\x01section$end$__DATA$__linkme"[..], Resolution::Linker),
+            (&b"\x01section$start$__DATA$__linkme"[..], Resolution::Linker),
+            (&b"_section$end$__DATA$__linkme"[..], Resolution::Linker),
+            (&b"_section$start$__DATA$__linkme"[..], Resolution::Linker),
+            (&b"section$end$__DATA$__empty"[..], Resolution::Linker),
+            (&b"section$start$__DATA$__empty"[..], Resolution::Linker),
+        ]),
+        words: Vec::new(),
+        imports: Vec::new(),
+        dropped: Vec::new(),
+        libraries: Vec::new(),
+    }, |plan| plan.drop_with(a()));
     let image = lay(&p, &inputs(), Layout::MACOS_ARM64, a()).expect("Mach-O custom sections lay out");
+    let image = LinearGuard::new(image, |value| value.drop_with(a()));
     let (data_at, _) = at(&image, Region::Data);
     let table = data_at + 48;
     let start_v = dword(&image, table);

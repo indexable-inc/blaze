@@ -60,9 +60,8 @@ fn integer_bytes(values: impl Iterator<Item = u64>) -> usize using alloc: Alloc<
 fn string_bytes<'a>(strings: impl Iterator<Item = &'a [u8]>) -> usize using alloc: Alloc<'_> {
     let mut strs = LinearGuard::new(CapVec::new(), |v| v.free());
     strs.extend_from_iter(strings);
-    // blaze-columns requires an allocator-storing output buffer at this boundary.
-    let mut out = blaze_own::AVec::new_in(alloc);
-    encode_strs(strs.as_slice(), StrPolicy::RECORD, alloc, &mut out).unwrap();
+    let mut out = LinearGuard::new(CapVec::new(), |v| v.free());
+    encode_strs(strs.as_slice(), StrPolicy::RECORD, &mut out).unwrap();
     out.len()
 }
 

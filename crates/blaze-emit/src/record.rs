@@ -151,52 +151,54 @@ pub(crate) fn emit_record_sourced<'a>(
         let why = "an address word asked of placement (the record form places none)";
         return Err(RecordEmitError::Emit(EmitError::Record { why }));
     }
-    let mut record = Emitted::new_in(alloc);
-    record.code.extend_from_slice(&out.bytes);
-    record.relro.extend_from_slice(&form.relro);
-    core::mem::swap(&mut record.position_slots, &mut form.positions);
-    // What each part asks of its placement: the most its data rows' alignments (pass/sites.rs).
-    record.code_align = form.code_align;
-    record.relro_align = form.relro_align;
-    for row in form.sites.iter() {
-        match row.to {
-            SiteTo::Relro(index) => {
-                let addend = i64::from(form.data_at[index as usize]);
-                record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend });
-                record.relocs.push(Reloc {
-                    at: row.at + 4,
-                    in_relro: false,
-                    kind: RelocKind::PageOff12 { scale: 0 },
-                    target: OWN_RELRO,
-                    addend,
-                });
-            }
-            SiteTo::Import(to) => {
-                let target = target_of(&mut record, names, to, 0)?;
-                record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-                record.relocs.push(Reloc { at: row.at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    with alloc = alloc {
+        let mut record = Emitted::new_in(alloc);
+        record.code.extend_from_slice(&out.bytes);
+        record.relro.extend_from_slice(&form.relro);
+        record.position_slots.extend_from_slice(&form.positions);
+        // What each part asks of its placement: the most its data rows' alignments (pass/sites.rs).
+        record.code_align = form.code_align;
+        record.relro_align = form.relro_align;
+        for row in form.sites.iter() {
+            match row.to {
+                SiteTo::Relro(index) => {
+                    let addend = i64::from(form.data_at[index as usize]);
+                    record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend });
+                    record.relocs.push(Reloc {
+                        at: row.at + 4,
+                        in_relro: false,
+                        kind: RelocKind::PageOff12 { scale: 0 },
+                        target: OWN_RELRO,
+                        addend,
+                    });
+                }
+                SiteTo::Import(to) => {
+                    let target = target_of(&mut record, names, to, 0)?;
+                    record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+                    record.relocs.push(Reloc { at: row.at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+                }
             }
         }
+        record.relocs.sort_unstable_by_key(|r| (r.at, r.in_relro));
+        for row in form.words.iter() {
+            let target = match row.to {
+                WordTo::OwnCode => OWN_CODE,
+                WordTo::OwnRelro => OWN_RELRO,
+                WordTo::Import(to) => target_of(&mut record, names, to, row.addend)?,
+            };
+            record.words.push(Word { at: row.at, target, addend: row.addend });
+        }
+        if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
+            pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
+        }
+        for source in traps {
+            let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
+                return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: form.unreachables.len() as u32 });
+            };
+            record.traps.push(TrapRow { at, kind: source.kind, site: source.site, held, subject: source.subject });
+        }
+        Ok((record, form.insts, called))
     }
-    record.relocs.sort_unstable_by_key(|r| (r.at, r.in_relro));
-    for row in form.words.iter() {
-        let target = match row.to {
-            WordTo::OwnCode => OWN_CODE,
-            WordTo::OwnRelro => OWN_RELRO,
-            WordTo::Import(to) => target_of(&mut record, names, to, row.addend)?,
-        };
-        record.words.push(Word { at: row.at, target, addend: row.addend });
-    }
-    if (func.head.attrs & blaze_lir::func::FnAttrs::NAKED) == 0 {
-        pass::unwind::into_record(&form.unwind, &mut record).map_err(RecordEmitError::Emit)?;
-    }
-    for source in traps {
-        let Some(&(at, held)) = form.unreachables.get(source.ordinal as usize) else {
-            return Err(RecordEmitError::TrapOrdinal { ordinal: source.ordinal, unreachables: form.unreachables.len() as u32 });
-        };
-        record.traps.push(TrapRow { at, kind: source.kind, site: source.site, held, subject: source.subject });
-    }
-    Ok((record, form.insts, called))
 }
 
 /// The index of `to` among `record`'s targets (added again each time: `seal` merges equal

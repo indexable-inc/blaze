@@ -31,6 +31,7 @@ use blaze_lir::{
     ty::{Form, Scalar},
 };
 use blaze_own::{Alloc, Vec};
+use crate::{ScratchVecGuard, guard_scratch};
 use blaze_tier::{
     Arch, CallClobbers, Emitted, Live, LoopHeader, Machine, Named, Names, Os, Outside, Place,
     Poll, RegSet, Reloc, RelocKind, TierError, TierName,
@@ -1278,13 +1279,15 @@ pub fn emit_tpde_stream_a64<'a>(
                         let out = sink.emitted_mut();
                         let offset = u32_of(out.code.len())
                             .ok_or(TierError::TooLarge { tier: TierName::Fast, what: "TPDE trap offset" })?;
-                        out.traps.push(TrapRow {
-                            at: offset,
-                            kind: TrapKind::Intrinsic,
-                            site: Some((0, at(&unreach_ords, inst, NONE_U32))),
-                            held,
-                            subject: None,
-                        });
+                        with alloc = alloc {
+                            out.traps.push(TrapRow {
+                                at: offset,
+                                kind: TrapKind::Intrinsic,
+                                site: Some((0, at(&unreach_ords, inst, NONE_U32))),
+                                held,
+                                subject: None,
+                            });
+                        }
                         BRK_UNREACHABLE
                     } else {
                         o.imm()
@@ -3404,17 +3407,17 @@ pub(crate) fn check_misel_subset(
 
 /// Deduplicated external target & C-name table built during selection.
 pub(super) struct TargetTable<'a> {
-    pub(super) targets: Vec<Target, Alloc<'a>>,
-    pub(super) names: Vec<(Symbol, u32, u32), Alloc<'a>>,
-    pub(super) text: Vec<u8, Alloc<'a>>,
+    pub(super) targets: ScratchVecGuard<'a, Target>,
+    pub(super) names: ScratchVecGuard<'a, (Symbol, u32, u32)>,
+    pub(super) text: ScratchVecGuard<'a, u8>,
 }
 
 impl<'a> TargetTable<'a> {
     pub(super) fn new(alloc: Alloc<'a>) -> Self {
         Self {
-            targets: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            text: Vec::new_in(alloc),
+            targets: guard_scratch(blaze_own::cap::Vec::new(), alloc),
+            names: guard_scratch(blaze_own::cap::Vec::new(), alloc),
+            text: guard_scratch(blaze_own::cap::Vec::new(), alloc),
         }
     }
 
@@ -3426,7 +3429,7 @@ impl<'a> TargetTable<'a> {
         }
         let idx = u32_of(self.targets.len())
             .ok_or(TierError::TooLarge { tier: TIER, what: "targets" })?;
-        self.targets.push(target);
+        with alloc = self.targets.1 { self.targets.push(target); }
         Ok(idx)
     }
 
@@ -3448,10 +3451,10 @@ impl<'a> TargetTable<'a> {
                 .ok_or(TierError::TooLarge { tier: TIER, what: "outside name text" })?;
             let len = u32_of(c_name.len())
                 .ok_or(TierError::TooLarge { tier: TIER, what: "outside name text" })?;
-            for &b in c_name.as_bytes() {
-                self.text.push(b);
+            with alloc = self.text.1 {
+                self.text.extend_from_slice(c_name.as_bytes());
+                self.names.push((sym, start, len));
             }
-            self.names.push((sym, start, len));
         }
         self.intern_target(Target { space, symbol: sym })
     }
@@ -3499,19 +3502,19 @@ impl<'a> TargetTable<'a> {
 
 /// Accumulated read-only data (`relro`), internal pointer words, and source-position slots.
 pub(super) struct RelroData<'a> {
-    pub(super) relro: Vec<u8, Alloc<'a>>,
+    pub(super) relro: ScratchVecGuard<'a, u8>,
     pub(super) relro_align: u8,
-    pub(super) words: Vec<Word, Alloc<'a>>,
-    pub(super) position_slots: Vec<PositionRow, Alloc<'a>>,
+    pub(super) words: ScratchVecGuard<'a, Word>,
+    pub(super) position_slots: ScratchVecGuard<'a, PositionRow>,
 }
 
 impl<'a> RelroData<'a> {
     pub(super) fn new(alloc: Alloc<'a>) -> Self {
         Self {
-            relro: Vec::new_in(alloc),
+            relro: guard_scratch(blaze_own::cap::Vec::new(), alloc),
             relro_align: 0,
-            words: Vec::new_in(alloc),
-            position_slots: Vec::new_in(alloc),
+            words: guard_scratch(blaze_own::cap::Vec::new(), alloc),
+            position_slots: guard_scratch(blaze_own::cap::Vec::new(), alloc),
         }
     }
 }
@@ -14408,8 +14411,8 @@ pub(super) fn build_emitted<'a>(
     encoded: &EncodedMFunc<'a>,
     unwind_frame: Option<blaze_code::unwind::Frame>,
     frame_bytes: u32,
-    targets: TargetTable<'a>,
-    relro: RelroData<'a>,
+    mut targets: TargetTable<'a>,
+    mut relro: RelroData<'a>,
     trap_kinds: &[(TrapKind, u32, Held)],
     unwind_entries: &[Option<(MBlock, blaze_code::unwind::Action)>],
     osr_headers: &[OsrHeaderSpec],
@@ -14424,98 +14427,100 @@ pub(super) fn build_emitted<'a>(
     let _ = frame_bytes;
     out.frame = unwind_frame.and_then(|f| f.word().ok()).unwrap_or(0);
     out.unwind_frame = unwind_frame;
-    out.targets = targets.targets;
-    out.names = targets.names;
-    out.text = targets.text;
-    out.relro = relro.relro;
+    blaze_own::swap_linear(&mut out.targets, &mut *targets.targets);
+    blaze_own::swap_linear(&mut out.names, &mut *targets.names);
+    blaze_own::swap_linear(&mut out.text, &mut *targets.text);
+    blaze_own::swap_linear(&mut out.relro, &mut *relro.relro);
     out.relro_align = out.relro_align.max(relro.relro_align);
-    out.words = relro.words;
-    out.position_slots = relro.position_slots;
+    blaze_own::swap_linear(&mut out.words, &mut *relro.words);
+    blaze_own::swap_linear(&mut out.position_slots, &mut *relro.position_slots);
 
-    out.code.reserve(encoded.words.len().saturating_mul(4));
-    for &w in encoded.words.iter() {
-        for b in w.to_le_bytes() {
-            out.code.push(b);
+    with alloc = alloc {
+        out.code.reserve(encoded.words.len().saturating_mul(4));
+        for &w in encoded.words.iter() {
+            for b in w.to_le_bytes() {
+                out.code.push(b);
+            }
         }
-    }
 
-    out.relocs.reserve(encoded.reloc_byte_offs.len());
-    for &r in encoded.reloc_byte_offs.iter() {
-        out.relocs.push(Reloc {
-            at: r.byte_off,
-            in_relro: false,
-            kind: r.kind,
-            target: r.target,
-            addend: r.addend,
-        });
-    }
-    out.relocs.sort_unstable_by_key(|r| r.at);
+        out.relocs.reserve(encoded.reloc_byte_offs.len());
+        for &r in encoded.reloc_byte_offs.iter() {
+            out.relocs.push(Reloc {
+                at: r.byte_off,
+                in_relro: false,
+                kind: r.kind,
+                target: r.target,
+                addend: r.addend,
+            });
+        }
+        out.relocs.sort_unstable_by_key(|r| r.at);
 
-    out.traps.reserve(encoded.trap_byte_offs.len());
-    for &t in encoded.trap_byte_offs.iter() {
-        let (kind, ord, held) = trap_kinds
-            .get(to_idx(t.trap_idx))
-            .copied()
-            .ok_or(TierError::Refused {
-                tier: TIER,
-                inst: None,
-                what: "trap note index out of bounds",
-            })?;
-        out.traps.push(TrapRow {
-            at: t.byte_off,
-            kind,
-            site: Some((0, ord)),
-            held,
-            subject: None,
-        });
-    }
-    out.traps.sort_unstable_by_key(|t| t.at);
-
-    if !encoded.unwind_byte_offs.is_empty() {
-        out.unwind.reserve(encoded.unwind_byte_offs.len());
-        out.pads.reserve(encoded.unwind_byte_offs.len());
-        for &u in encoded.unwind_byte_offs.iter() {
-            let entry = unwind_entries
-                .get(to_idx(u.unwind_idx))
+        out.traps.reserve(encoded.trap_byte_offs.len());
+        for &t in encoded.trap_byte_offs.iter() {
+            let (kind, ord, held) = trap_kinds
+                .get(to_idx(t.trap_idx))
                 .copied()
                 .ok_or(TierError::Refused {
                     tier: TIER,
                     inst: None,
-                    what: "unwind note index out of bounds",
+                    what: "trap note index out of bounds",
                 })?;
-            let row = match entry {
-                None => blaze_code::unwind::Row {
-                    start: u.byte_off,
-                    len: 4,
-                    landing: 0,
-                    action: blaze_code::unwind::Action::Continue,
-                },
-                Some((lp_blk, action)) => {
-                    let word_off = encoded
-                        .block_word_off
-                        .get(to_idx(lp_blk.0))
-                        .copied()
-                        .ok_or(TierError::Refused {
-                            tier: TIER,
-                            inst: None,
-                            what: "unwind landing block out of bounds",
-                        })?;
-                    let landing = word_off
-                        .checked_mul(4)
-                        .ok_or(TierError::TooLarge { tier: TIER, what: "unwind landing offset" })?;
-                    blaze_code::unwind::Row {
+            out.traps.push(TrapRow {
+                at: t.byte_off,
+                kind,
+                site: Some((0, ord)),
+                held,
+                subject: None,
+            });
+        }
+        out.traps.sort_unstable_by_key(|t| t.at);
+
+        if !encoded.unwind_byte_offs.is_empty() {
+            out.unwind.reserve(encoded.unwind_byte_offs.len());
+            out.pads.reserve(encoded.unwind_byte_offs.len());
+            for &u in encoded.unwind_byte_offs.iter() {
+                let entry = unwind_entries
+                    .get(to_idx(u.unwind_idx))
+                    .copied()
+                    .ok_or(TierError::Refused {
+                        tier: TIER,
+                        inst: None,
+                        what: "unwind note index out of bounds",
+                    })?;
+                let row = match entry {
+                    None => blaze_code::unwind::Row {
                         start: u.byte_off,
                         len: 4,
-                        landing,
-                        action,
+                        landing: 0,
+                        action: blaze_code::unwind::Action::Continue,
+                    },
+                    Some((lp_blk, action)) => {
+                        let word_off = encoded
+                            .block_word_off
+                            .get(to_idx(lp_blk.0))
+                            .copied()
+                            .ok_or(TierError::Refused {
+                                tier: TIER,
+                                inst: None,
+                                what: "unwind landing block out of bounds",
+                            })?;
+                        let landing = word_off
+                            .checked_mul(4)
+                            .ok_or(TierError::TooLarge { tier: TIER, what: "unwind landing offset" })?;
+                        blaze_code::unwind::Row {
+                            start: u.byte_off,
+                            len: 4,
+                            landing,
+                            action,
+                        }
                     }
-                }
-            };
-            out.unwind.push(row);
-        }
-        out.unwind.sort_unstable_by_key(|r| r.start);
-        for &row in out.unwind.iter() {
-            out.pads.push(row.pad());
+                };
+                out.unwind.push(row);
+            }
+            out.unwind.sort_unstable_by_key(|r| r.start);
+            for &row in out.unwind.iter() {
+                out.pads.push(row.pad());
+            }
         }
     }
 
@@ -14557,12 +14562,12 @@ pub(super) fn build_emitted<'a>(
                 if key < view_len_u32 {
                     let sp_offset = at(osr_cell_off, to_idx(key), NONE_U32);
                     if sp_offset != NONE_U32 {
-                        out.live.push(Live { value: key, place: Place::Cell { sp_offset } });
+                        with alloc = alloc { out.live.push(Live { value: key, place: Place::Cell { sp_offset } }); }
                     }
                 } else {
                     let slot_idx = to_idx(key - view_len_u32);
                     if let Some(&sp_offset) = slot_off.get(slot_idx) {
-                        out.live.push(Live { value: key, place: Place::Slot { sp_offset } });
+                        with alloc = alloc { out.live.push(Live { value: key, place: Place::Slot { sp_offset } }); }
                     }
                 }
             }
@@ -14571,7 +14576,7 @@ pub(super) fn build_emitted<'a>(
                 tier: TIER,
                 what: "osr loop headers",
             })?;
-            out.loops.push(LoopHeader { at: at_off, first, count });
+            with alloc = alloc { out.loops.push(LoopHeader { at: at_off, first, count }); }
             hdr_mblks.push((hdr.mblk, loop_idx));
         }
 
@@ -14610,7 +14615,7 @@ pub(super) fn build_emitted<'a>(
             if let Some(t_mblk) = target_mblk
                 && let Some(&(_, hdr_idx)) = hdr_mblks.iter().find(|&&(m, _)| m == t_mblk)
             {
-                out.polls.push(Poll { at: r.byte_off, header: hdr_idx });
+                with alloc = alloc { out.polls.push(Poll { at: r.byte_off, header: hdr_idx }); }
             }
         }
         out.polls.sort_unstable_by_key(|p| p.at);

@@ -76,7 +76,7 @@ use blaze_code::record::{
 };
 use blaze_code::unwind::{Action, Frame, INST, Row, Unwind, UnwindError, from_raw_rows};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap, replace_linear};
 
 use super::declared::{self, Declared, DeclaredKind, DeclaredRow};
 use super::{Emitted, InlineFrame, Live, LoopHeader, OUTERMOST, Place, Poll, Position, Reloc, RelocKind};
@@ -455,18 +455,16 @@ impl<'a> Sealed<'a> {
 /// rows, and traps; ARM64 records keep strict 4-byte alignment verification.
 pub fn seal<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
     let is_x64 = e.is_x86_64 || e.relocs.iter().any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32));
-    seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 })
+    with alloc = e.alloc { seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 }) }
 }
 
 /// Like [`seal`], explicitly marking a record as variable-length x86-64 ([`FLAG_X86_64`]) even
 /// when it contains zero relocations (e.g. a leaf function with `ud2` traps or loop headers).
 pub fn seal_x86_64<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
-    seal_with_flags(e, FLAG_X86_64)
+    with alloc = e.alloc { seal_with_flags(e, FLAG_X86_64) }
 }
 
-fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormError> {
-    let mut e = e;
-    let alloc: Alloc<'a> = *e.code.allocator();
+fn seal_with_flags<'a>(mut e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormError> using alloc: Alloc<'a> {
     let lens = [
         e.code.len(),
         e.relro.len(),
@@ -494,23 +492,17 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
         }
     }
     // The targets by value through an index list; equal targets become one; every index renumbered.
-    let mut order = with alloc = alloc {
-        let mut indices = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
-        for i in 0..e.targets.len() {
-            indices.push(u32::try_from(i).expect("target index fits in u32"));
-        }
-        indices
-    };
+    let mut order = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
+    for i in 0..e.targets.len() {
+        order.push(u32::try_from(i).expect("target index fits in u32"));
+    }
     order.sort_unstable_by(|&a, &b| {
         let a = usize::try_from(a).expect("target index fits in usize");
         let b = usize::try_from(b).expect("target index fits in usize");
         e.targets[a].cmp(&e.targets[b])
     });
-    let mut renumber = LinearGuard::new(
-        with alloc = alloc { cap::Vec::from_elem(0u32, e.targets.len()) },
-        move |v| v.drop_with(alloc),
-    );
-    let mut sorted: AVec<'a, Target> = Vec::with_capacity_in(e.targets.len(), alloc);
+    let mut renumber = LinearGuard::new(cap::Vec::from_elem(0u32, e.targets.len()), move |v| v.drop_with(alloc));
+    let mut sorted = LinearGuard::new(cap::Vec::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
     for &old in order.iter() {
         let old = usize::try_from(old).expect("target index fits in usize");
         let t = e.targets[old];
@@ -539,7 +531,7 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
         }
     }
     drop(renumber);
-    e.targets = sorted;
+    replace_linear(&mut e.targets, LinearGuard::dismiss(sorted)).drop_with(alloc);
     e.words.sort_unstable_by_key(|w| (w.at, w.target, w.addend));
     e.pads.sort_unstable_by_key(|p| (p.start, p.len, p.landing, p.action));
     e.unwind.sort_unstable_by_key(|r| (r.start, r.len, r.landing, r.action.code()));
@@ -555,11 +547,11 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
     e.position_slots.sort_unstable_by_key(|s| (s.part, s.at));
     // Names by symbol, each once, the text rebuilt in that order; a name no outside target uses
     // is dropped (the check below refuses an outside target with none).
-    let mut names = core::mem::replace(&mut e.names, Vec::new_in(alloc));
-    let text = core::mem::replace(&mut e.text, Vec::new_in(alloc));
+    let mut names = LinearGuard::new(replace_linear(&mut e.names, cap::Vec::new()), move |v| v.drop_with(alloc));
+    let text = LinearGuard::new(replace_linear(&mut e.text, cap::Vec::new()), move |v| v.drop_with(alloc));
     names.sort_unstable_by_key(|n| n.0);
-    names.dedup_by_key(|n| n.0);
-    for &(symbol, start, len) in names.iter() {
+    for group in names.chunk_by(|a, b| a.0 == b.0) {
+        let (symbol, start, len) = group[0];
         let used = e.targets.binary_search(&Target { space: Space::Outside, symbol }).is_ok()
             || e.targets.binary_search(&Target { space: Space::WeakOutside, symbol }).is_ok();
         if !used {
@@ -589,19 +581,13 @@ fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormErr
     Ok(Sealed { record: e, unwind_word, flags })
 }
 
-/// `s`'s bytes, appended to `out` (the module's documentation says the layout). Equal sealed
-/// records write equal bytes.
-pub fn encode(s: &Sealed<'_>, out: &mut AVec<'_, u8>) {
-    write_record(s, out);
-}
-
 /// Owned encoding. Only the allocator, independent of the input record, must stay live.
 pub struct RecordBytes<'a>(cap::Vec<u8>, Alloc<'a>);
 
 impl RecordBytes<'_> {
     /// Transfer the buffer to an owner that will release it with the original allocator.
     pub fn into_vec(mut self) -> cap::Vec<u8> {
-        blaze_own::replace_linear(&mut self.0, cap::Vec::new())
+        replace_linear(&mut self.0, cap::Vec::new())
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -626,26 +612,30 @@ impl Drop for RecordBytes<'_> {
 /// Encode directly into a fresh buffer whose guard releases it through the same allocator.
 pub fn encoded<'a>(s: &Sealed<'_>, alloc: Alloc<'a>) -> RecordBytes<'a> {
     let mut out = RecordBytes(cap::Vec::new(), alloc);
-    write_record(s, &mut out);
+    encode(s, &mut out);
     out
 }
 
-/// The digest covers only the bytes appended by this call.
-pub(super) trait RecordSink {
+/// Append-only record output. The slice must expose the full buffer so the digest
+/// can cover exactly the bytes appended by this call.
+pub trait RecordSink {
     fn as_slice(&self) -> &[u8];
     fn extend_from_slice(&mut self, bytes: &[u8]);
     fn push(&mut self, byte: u8);
 }
 
-impl RecordSink for AVec<'_, u8> {
+impl<T> RecordSink for T
+where
+    T: core::ops::Index<core::ops::RangeFull, Output = [u8]> + for<'b> Extend<&'b u8>,
+{
     fn as_slice(&self) -> &[u8] {
-        Vec::as_slice(self)
+        &self[..]
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
-        Vec::extend_from_slice(self, bytes);
+        self.extend(bytes);
     }
     fn push(&mut self, byte: u8) {
-        Vec::push(self, byte);
+        self.extend(core::slice::from_ref(&byte));
     }
 }
 
@@ -661,7 +651,9 @@ impl RecordSink for RecordBytes<'_> {
     }
 }
 
-fn write_record(s: &Sealed<'_>, out: &mut impl RecordSink) {
+/// `s`'s bytes, appended to `out` (the module's documentation says the layout). Equal sealed
+/// records write equal bytes.
+pub fn encode(s: &Sealed<'_>, out: &mut impl RecordSink) {
     let r = &s.record;
     let start = out.as_slice().len();
     out.extend_from_slice(&MAGIC);
@@ -1638,61 +1630,63 @@ impl<'b> RecordView<'b> {
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
     /// these bytes.
     pub fn to_emitted<'a>(&self, alloc: Alloc<'a>) -> Emitted<'a> {
-        let mut e = Emitted::new_in(alloc);
-        e.is_x86_64 = self.is_x86_64();
-        e.code.extend_from_slice(self.code());
-        e.relro.extend_from_slice(self.relro());
-        e.frame = self.frame;
-        e.unwind_frame = self.unwind_frame;
-        for i in 0..self.targets() {
-            e.targets.push(self.target(i));
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            e.is_x86_64 = self.is_x86_64();
+            e.code.extend_from_slice(self.code());
+            e.relro.extend_from_slice(self.relro());
+            e.frame = self.frame;
+            e.unwind_frame = self.unwind_frame;
+            for i in 0..self.targets() {
+                e.targets.push(self.target(i));
+            }
+            for i in 0..self.relocs() {
+                e.relocs.push(self.reloc(i));
+            }
+            for i in 0..self.words() {
+                e.words.push(self.word(i));
+            }
+            for i in 0..self.pads() {
+                e.pads.push(self.pad(i));
+            }
+            for i in 0..self.unwind_rows() {
+                e.unwind.push(self.unwind_row(i));
+            }
+            for i in 0..self.loops() {
+                e.loops.push(self.loop_header(i));
+            }
+            for i in 0..self.lives() {
+                e.live.push(self.live(i));
+            }
+            for i in 0..self.polls() {
+                e.polls.push(self.poll(i));
+            }
+            for i in 0..self.inline_frames() {
+                e.frames.push(self.inline_frame(i));
+            }
+            for i in 0..self.positions() {
+                e.positions.push(self.position_row(i));
+            }
+            for i in 0..self.reads() {
+                e.reads.push(self.read_row(i));
+            }
+            for i in 0..self.names() {
+                e.names.push(self.name_row(i));
+            }
+            for i in 0..self.declared_count() {
+                e.declared.push(self.declared_raw(i));
+            }
+            e.text.extend_from_slice(self.parts[TEXT]);
+            e.code_align = self.code_align;
+            e.relro_align = self.relro_align;
+            for i in 0..self.traps() {
+                e.traps.push(self.trap(i));
+            }
+            for i in 0..self.position_slots() {
+                e.position_slots.push(self.position_slot(i));
+            }
+            e
         }
-        for i in 0..self.relocs() {
-            e.relocs.push(self.reloc(i));
-        }
-        for i in 0..self.words() {
-            e.words.push(self.word(i));
-        }
-        for i in 0..self.pads() {
-            e.pads.push(self.pad(i));
-        }
-        for i in 0..self.unwind_rows() {
-            e.unwind.push(self.unwind_row(i));
-        }
-        for i in 0..self.loops() {
-            e.loops.push(self.loop_header(i));
-        }
-        for i in 0..self.lives() {
-            e.live.push(self.live(i));
-        }
-        for i in 0..self.polls() {
-            e.polls.push(self.poll(i));
-        }
-        for i in 0..self.inline_frames() {
-            e.frames.push(self.inline_frame(i));
-        }
-        for i in 0..self.positions() {
-            e.positions.push(self.position_row(i));
-        }
-        for i in 0..self.reads() {
-            e.reads.push(self.read_row(i));
-        }
-        for i in 0..self.names() {
-            e.names.push(self.name_row(i));
-        }
-        for i in 0..self.declared_count() {
-            e.declared.push(self.declared_raw(i));
-        }
-        e.text.extend_from_slice(self.parts[TEXT]);
-        e.code_align = self.code_align;
-        e.relro_align = self.relro_align;
-        for i in 0..self.traps() {
-            e.traps.push(self.trap(i));
-        }
-        for i in 0..self.position_slots() {
-            e.position_slots.push(self.position_slot(i));
-        }
-        e
     }
 }
 

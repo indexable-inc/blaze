@@ -3268,6 +3268,12 @@ pub fn strip_plain_string_quotes(raw: &str) -> Option<&str> {
 
 /// Maps every `blaze_typeck::LangItem` to its canonical `#[lang = ".."]` attribute name.
 pub fn lang_item_attr_name(item: LangItem) -> Option<&'static str> {
+    // Typeck's stable tag table reserves the slot between Soa and DropWith
+    // for the second SoA layout. Keep this match exhaustive over that table.
+    const SECOND_SOA: LangItem = {
+        assert!(LangItem::DropWith as usize == LangItem::Soa as usize + 2);
+        LangItem::ALL[LangItem::Soa as usize + 1]
+    };
     Some(match item {
         LangItem::Sized => "sized",
         LangItem::MetaSized => "meta_sized",
@@ -3378,7 +3384,7 @@ pub fn lang_item_attr_name(item: LangItem) -> Option<&'static str> {
         LangItem::GpuSubgroupUniform => "blaze_gpu_subgroup_uniform",
         LangItem::GpuVarying => "blaze_gpu_varying",
         LangItem::Soa => "blaze_soa",
-        LangItem::UnmanagedSoa => "blaze_unmanaged_soa",
+        SECOND_SOA => "blaze_unmanaged_soa",
         LangItem::DropWith => "blaze_drop_with",
         LangItem::Provide => "blaze_provide",
         LangItem::MemForget => return None,

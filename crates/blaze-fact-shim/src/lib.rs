@@ -46,7 +46,7 @@ use blaze_build_script::{
 use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited, readable};
 use blaze_ids::ContentId;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{AVec, Alloc, DropWith, Heap, LinearGuard, String, Vec};
+use blaze_own::{Alloc, DropWith, Heap, LinearGuard, String, Vec};
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
@@ -113,17 +113,33 @@ pub fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Probe input retained while the parent decodes and answers the request.
+pub struct ProbeBytes<'a>(LinearGuard<(CapVec<u8>, Alloc<'a>), fn((CapVec<u8>, Alloc<'a>))>);
+
+impl ProbeBytes<'_> {
+    /// The exact file contents, without a terminator.
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.0.as_slice()
+    }
+}
+
+impl core::fmt::Debug for ProbeBytes<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProbeBytes").field("len", &self.as_slice().len()).finish()
+    }
+}
+
 /// Reads a regular file up to `cap` bytes into `alloc`, refusing larger inputs with `InvalidData`.
-pub fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
-    // The parent probe server owns the returned buffer. Fill it without copying.
-    let mut out = Vec::new_in(alloc);
-    read_bounded(open_regular(path)?, cap, |chunk| out.extend_from_slice(chunk))?;
+pub fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Result<ProbeBytes<'a>> {
+    let file = open_regular(path)?;
+    let mut out = ProbeBytes(LinearGuard::new((CapVec::new(), alloc), |(bytes, alloc)| bytes.drop_with(alloc)));
+    with alloc = alloc { read_probe(file, cap, &mut out.0.0)?; }
     Ok(out)
 }
 
 /// Reads a regular file up to [`MAX_PROBE_SNIPPET_BYTES`] into `alloc`, refusing larger inputs
 /// with `InvalidData`.
-pub fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<AVec<'a, u8>> {
+pub fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<ProbeBytes<'a>> {
     read_file_capped(path, MAX_PROBE_SNIPPET_BYTES as usize, alloc)
 }
 
@@ -180,8 +196,8 @@ pub enum RpcReadyError {
 
 impl RpcReadyError {
     /// Formats the path and cause in the caller's allocator.
-    pub fn describe_in<'a>(&self, alloc: Alloc<'a>) -> blaze_own::AString<'a> {
-        blaze_own::format_in!(alloc, "{self}")
+    pub fn describe_in(&self) -> CapString using alloc: Alloc<'_> {
+        CapString::from_str(blaze_own::format_in!(alloc, "{self}").as_str())
     }
 }
 
@@ -215,14 +231,16 @@ fn collect_probe_env<'s>(
     if let Ok(bootstrap) = std::env::var("RUSTC_BOOTSTRAP") {
         env_pairs.push(("RUSTC_BOOTSTRAP", bootstrap));
     }
-    if !snippet.is_empty()
-        && let Some(names) = probe_check::needed_env_names(snippet, alloc)
-    {
+    let names = if snippet.is_empty() { None } else { probe_check::needed_env_names(snippet, alloc) };
+    if let Some(names) = names {
         for &name in names.iter() {
             if env_pairs.len() >= MAX_RPC_ENV {
                 break;
             }
-            if name != "RUSTC_BOOTSTRAP" && let Ok(val) = std::env::var(name) {
+            if name == "RUSTC_BOOTSTRAP" {
+                continue;
+            }
+            if let Ok(val) = std::env::var(name) {
                 env_pairs.push((name, val));
             }
         }
@@ -478,6 +496,10 @@ pub fn shim_main(heap: &Heap) -> i32 {
         }
         say_refused(text.as_str())
     };
+    let say_rpc_error = |err: RpcReadyError| {
+        let text = LinearGuard::new(with alloc = alloc { err.describe_in() }, |text| text.drop_with(alloc));
+        say_err("", text.as_str())
+    };
     let pins_path = folder.join(PINS_FILE);
     let pins_bytes = match std::fs::read(&pins_path) {
         Ok(bytes) => bytes,
@@ -518,11 +540,11 @@ pub fn shim_main(heap: &Heap) -> i32 {
                 }
                 let rpc_ready = match load_rpc_ready(&folder) {
                     Ok(ready) => ready,
-                    Err(err) => return say_err("", err.describe_in(alloc).as_str()),
+                    Err(err) => return say_rpc_error(err),
                 };
                 let bootstrap_gated = std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|v| v == "-1");
-                if bootstrap_gated && let Some(ready) = rpc_ready {
-                    rpc_ask_rustc_probe(&folder, &ready, &args, snippet.as_slice(), alloc)
+                if let Some(ready) = rpc_ready.as_ref().filter(|_| bootstrap_gated) {
+                    rpc_ask_rustc_probe(&folder, ready, &args, snippet.as_slice(), alloc)
                 } else {
                     let static_reply = fact_shim::ask_rustc_probe(
                         &args,
@@ -543,7 +565,7 @@ pub fn shim_main(heap: &Heap) -> i32 {
             Ok(Ask::Print { .. }) => match load_rpc_ready(&folder) {
                 Ok(Some(ready)) => rpc_ask_rustc_probe(&folder, &ready, &args, b"", alloc),
                 Ok(None) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
-                Err(err) => return say_err("", err.describe_in(alloc).as_str()),
+                Err(err) => return say_rpc_error(err),
             },
             Ok(Ask::Version { .. }) | Err(_) => fact_shim::ask(argv0, &args, pins.as_ref(), alloc),
         }

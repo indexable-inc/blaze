@@ -916,20 +916,17 @@ fn frame_vec_matches_vec_and_grows_in_place() {
     assert_eq!(vec.as_ptr(), first, "the frame's top allocation grows in place");
 }
 
-/// blaze-own's `FrameVec` over a frame's arena grows its block in place while it is the
-/// frame's newest (`ExtendTop for Frame`), and moves once another block follows it; a vector of
-/// another frame grown through this one never extends here.
+/// A capability vector grows in place only at the top of its own frame.
 #[test]
 fn frame_arena_vectors_extend_only_the_newest_block() {
     let frame = Frame::new(Tag::Infer).expect("reserve");
     let other = Frame::new(Tag::Infer).expect("reserve");
-    // One lifetime for both arenas, as a container grown through either needs.
     let (arena, elsewhere) = (frame.arena(), other.arena());
-    let mut v = blaze_own::FrameVec::<u64>::new();
-    v.push(&arena, 0);
+    let mut v = blaze_own::cap::Vec::<u64>::new();
+    with alloc = arena.alloc() { v.push(0) };
     let first = v.as_ptr();
     for i in 1..10_000u64 {
-        v.push(&arena, i);
+        with alloc = arena.alloc() { v.push(i) };
     }
     assert_eq!(v.as_ptr(), first, "the newest block grows where it lies");
     assert!(v.iter().copied().eq(0..10_000));
@@ -937,17 +934,18 @@ fn frame_arena_vectors_extend_only_the_newest_block() {
     let fence = arena.put(7u64);
     let cap = v.capacity();
     while v.capacity() == cap {
-        v.push(&arena, 1);
+        with alloc = arena.alloc() { v.push(1) };
     }
     assert_ne!(v.as_ptr(), first, "an older block moves");
     assert_eq!(*fence, 7, "the block after it is untouched");
-    // Grown through the other frame: a fresh block there, never an extension of this one's.
-    let moved = v.as_ptr();
-    let cap = v.capacity();
-    while v.capacity() == cap {
-        v.push(&elsewhere, 2);
-    }
-    assert_ne!(v.as_ptr(), moved, "another frame's block is not this frame's newest");
+    // Only the top probe accepts a foreign allocation. Allocator::grow requires its owner.
+    let ptr = core::ptr::NonNull::new(v.as_mut_ptr()).expect("live vector").cast();
+    let old = Layout::array::<u64>(v.capacity()).expect("current layout");
+    let new = Layout::array::<u64>(v.capacity() + 1).expect("larger layout");
+    // SAFETY: v owns a nonempty block in the still-live frame, and alignment is unchanged.
+    let extension = unsafe { elsewhere.try_extend_top(ptr, old, new) };
+    assert!(extension.expect("top probe").is_none(), "a foreign block cannot extend here");
+    v.drop_in_bump();
 }
 
 #[test]

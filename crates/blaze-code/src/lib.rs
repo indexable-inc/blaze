@@ -24,6 +24,47 @@ pub mod unwind;
 
 pub use record::{CodeId, InstanceKey, Read};
 
+/// Output for datum and unwind encoders. Unwind entries patch lengths and
+/// addresses in place. Pass a capability vector as `&mut (&mut bytes, alloc)`.
+pub trait ByteSink {
+    fn bytes_mut(&mut self) -> &mut [u8];
+    fn clear(&mut self);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+}
+
+impl ByteSink for (&mut blaze_own::cap::Vec<u8>, blaze_own::Alloc<'_>) {
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with alloc = self.1 { self.0.extend_from_slice(bytes) }
+    }
+}
+
+// The launcher's caller-owned scratch is also the final placement buffer.
+impl<A: core::alloc::Allocator> ByteSink for blaze_own::Vec<u8, A> {
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+
+    fn clear(&mut self) {
+        blaze_own::Vec::clear(self);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        blaze_own::Vec::extend_from_slice(self, bytes);
+    }
+}
+
 #[cfg(test)]
 mod datum_tests;
 #[cfg(test)]

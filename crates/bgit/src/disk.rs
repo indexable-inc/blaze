@@ -41,7 +41,7 @@ use blaze_git::{
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, store as git_store};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, Erased, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, Vec as OwnVec};
 
 use crate::error::{BgitError, FsOp, GitOp, fs_err, git_err, remove_file_if_present};
 
@@ -412,7 +412,7 @@ impl<'a> BgitDiskStore<'a> {
         &self,
         oids: &[Oid],
         opts: PackWriteOpts,
-        out: &mut AVec<'a, u8>,
+        out: &mut OwnVec<u8, Alloc<'_>>,
     ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
         let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(16);
         if oids.len() < 64 || workers <= 1 || self.overlay.object_count() > 0 {

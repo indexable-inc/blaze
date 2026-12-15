@@ -426,7 +426,7 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
                 == ManifestError::DigestMismatch
         );
         // Recompute digest over bad magic -> caught as InvalidMagic.
-        let plen = bad_magic.len() - blaze_blake3::OUT_LEN;
+        let plen = bad_magic.as_slice().len() - blaze_blake3::OUT_LEN;
         let bad_digest = blaze_blake3::hash(&bad_magic.as_slice()[..plen]);
         bad_magic.as_mut_slice()[plen..].copy_from_slice(&bad_digest);
         assert!(
@@ -917,7 +917,7 @@ fn the_oracle_catches_corrupted_blzcap_blake3_trailer() {
         let mut bytes = LinearGuard::new(ok(encode_blzcap(&policy, alloc)), |v| v.free(alloc));
 
         // Flip a bit in the 32-byte BLAKE3 trailer.
-        let last = bytes.len() - 1;
+        let last = bytes.as_slice().len() - 1;
         bytes.as_mut_slice()[last] ^= 0x01;
 
         // Real decoder MUST reject corrupted BLAKE3 trailer.

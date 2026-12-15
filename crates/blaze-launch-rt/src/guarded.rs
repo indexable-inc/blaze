@@ -38,6 +38,13 @@ impl core::fmt::Display for Guarded<'_, blaze_own::cap::String> {
     }
 }
 
+impl<T> Extend<T> for Guarded<'_, blaze_own::cap::Vec<T>> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let (items, alloc) = self.get_mut();
+        with alloc = *alloc { items.extend_from_iter(iter); }
+    }
+}
+
 impl<T> Deref for Guarded<'_, T> {
     type Target = T;
 

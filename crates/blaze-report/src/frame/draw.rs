@@ -221,10 +221,10 @@ pub(super) fn frames(
         shown_fixes.clear();
         for &idx in slice {
             let rule = input.findings[idx as usize].rule;
-            if let Some(callout) = super::lint_fix_box(rule)
-                && shown_fixes.insert(rule)
-            {
-                fix_callout(pen.out, &callout, caps);
+            if let Some(callout) = super::lint_fix_box(rule) {
+                if shown_fixes.insert(rule) {
+                    fix_callout(pen.out, &callout, caps);
+                }
             }
         }
         at = end;
@@ -1023,9 +1023,7 @@ fn footer(pen: &mut Pen<'_, '_>, frame: &Frame<'_>, input: &Input<'_>, group: &[
         _ => None,
     };
     let id = id.filter(|_| input.fixes == Fixes::Command).copied().unwrap_or("");
-    if let Some(words) = words
-        && pen.cols + 1 + (words.len() + id.len()) as u32 <= room
-    {
+    if let Some(words) = words.filter(|words| pen.cols + 1 + (words.len() + id.len()) as u32 <= room) {
         pen.spaces(1);
         pen.put(Style::DIM, words, words.len() as u32);
         pen.put(Style::DIM, id, id.len() as u32);

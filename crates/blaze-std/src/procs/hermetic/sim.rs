@@ -12,7 +12,7 @@
 
 use core::{cell::RefCell, time::Duration};
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, replace_linear, take_option};
 use blaze_roots::{Digest, RelPath, RootId, RootKind, Seen};
 
 use super::{
@@ -57,12 +57,18 @@ pub enum Act<'s> {
 /// The host's files: sorted by path.
 pub struct SimOs<'a> {
     alloc: Alloc<'a>,
-    files: AVec<'a, (AVec<'a, u8>, AVec<'a, u8>)>,
+    files: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Drop for SimOs<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.files, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 impl<'a> SimOs<'a> {
     pub fn new(alloc: Alloc<'a>) -> SimOs<'a> {
-        SimOs { alloc, files: AVec::new_in(alloc) }
+        SimOs { alloc, files: Vec::new() }
     }
 
     fn find(&self, path: &[u8]) -> Result<usize, usize> {
@@ -71,16 +77,17 @@ impl<'a> SimOs<'a> {
 
     /// `path` holds `bytes`.
     pub fn put(&mut self, path: &[u8], bytes: &[u8]) -> Result<(), Fault> {
-        let mut content = AVec::new_in(self.alloc);
-        content.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
-        match self.find(path) {
-            Ok(at) => self.files[at].1 = content,
-            Err(at) => {
-                let mut name = AVec::new_in(self.alloc);
-                name.try_extend_from_slice(path).map_err(|_| Fault::OutOfMemory)?;
-                self.files.try_reserve(1).map_err(|_| Fault::OutOfMemory)?;
-                // Linear: a simulation's handful of files, kept sorted for `under`.
-                self.files.insert_shift(at, (name, content));
+        let alloc = self.alloc;
+        with alloc = alloc {
+            let content = Vec::try_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
+            match self.find(path) {
+                Ok(at) => replace_linear(&mut self.files[at].1, content).drop_with(alloc),
+                Err(at) => {
+                    let content = LinearGuard::new(content, move |v| v.drop_with(alloc));
+                    self.files.try_reserve(1).map_err(|_| Fault::OutOfMemory)?;
+                    let name = Vec::try_from_slice(path).map_err(|_| Fault::OutOfMemory)?;
+                    self.files.insert_shift(at, (name, LinearGuard::dismiss(content)));
+                }
             }
         }
         Ok(())
@@ -100,7 +107,19 @@ impl<'a> SimOs<'a> {
 
     /// Every file under `folder` removed.
     pub fn clear_under(&mut self, folder: &[u8]) {
-        self.files.retain(|(path, _)| !path.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/')));
+        // Keep survivors ordered and move removed pairs to the tail for explicit teardown.
+        let mut kept = 0;
+        for at in 0..self.files.len() {
+            if !self.files[at].0.strip_prefix(folder).is_some_and(|rest| rest.first() == Some(&b'/')) {
+                if at != kept {
+                    self.files.swap(kept, at);
+                }
+                kept += 1;
+            }
+        }
+        while self.files.len() > kept {
+            self.files.pop().drop_with(self.alloc);
+        }
     }
 
     /// Whether any file is there at all (the oracle's "nothing outside" check).
@@ -138,18 +157,30 @@ pub struct SimPort<'s, 'o, 'a> {
     memory: u64,
     pending: Option<Pending>,
     /// The plan as started: (text at, len, subtree, access).
-    rule_text: AVec<'a, u8>,
-    rules: AVec<'a, (u32, u32, bool, Access)>,
+    rule_text: Vec<u8>,
+    rules: Vec<(u32, u32, bool, Access)>,
     /// The environment as given, `key=value\n` a pair: what the oracle compares.
-    env: AVec<'a, u8>,
+    env: Vec<u8>,
     /// Every byte read, and each reported read's spelling, `\n` after each.
-    seen: AVec<'a, u8>,
-    reported: AVec<'a, u8>,
+    seen: Vec<u8>,
+    reported: Vec<u8>,
     /// The report's absolute spelling, when the spec asks for one.
-    report: Option<AVec<'a, u8>>,
-    print: AVec<'a, u8>,
+    report: Option<Vec<u8>>,
+    print: Vec<u8>,
     /// What the start's confine step was asked: the plan's rule count, or none.
     confined: Option<u32>,
+}
+
+impl Drop for SimPort<'_, '_, '_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rule_text, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.rules, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.env, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.seen, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.reported, Vec::new()).drop_with(self.alloc);
+        take_option(&mut self.report).drop_with(self.alloc);
+        replace_linear(&mut self.print, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -174,13 +205,13 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
             cpu: Duration::ZERO,
             memory: 0,
             pending: None,
-            rule_text: AVec::new_in(alloc),
-            rules: AVec::new_in(alloc),
-            env: AVec::new_in(alloc),
-            seen: AVec::new_in(alloc),
-            reported: AVec::new_in(alloc),
+            rule_text: Vec::new(),
+            rules: Vec::new(),
+            env: Vec::new(),
+            seen: Vec::new(),
+            reported: Vec::new(),
             report: None,
-            print: AVec::new_in(alloc),
+            print: Vec::new(),
             confined: None,
         }
     }
@@ -222,7 +253,7 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
         }
         let os = self.os.borrow();
         let Some(content) = os.get(path.as_bytes()) else { return Ok(false) };
-        self.seen.try_extend_from_slice(content).map_err(|_| Fault::OutOfMemory)?;
+        with alloc = self.alloc { self.seen.try_extend_from_slice(content) }.map_err(|_| Fault::OutOfMemory)?;
         Ok(true)
     }
 
@@ -276,8 +307,8 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
                 match other {
                     Act::Read { path } => {
                         if self.read(path)? {
-                            self.reported.try_extend_from_slice(path.as_bytes()).map_err(|_| Fault::OutOfMemory)?;
-                            self.reported.try_push(b'\n').map_err(|_| Fault::OutOfMemory)?;
+                            with alloc = self.alloc { self.reported.try_extend_from_slice(path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
+                            with alloc = self.alloc { self.reported.try_push(b'\n') }.map_err(|_| Fault::OutOfMemory)?;
                         }
                         Ok(false)
                     }
@@ -291,7 +322,7 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
                     }
                     Act::Print { stream, bytes } => {
                         self.print.clear();
-                        self.print.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
+                        with alloc = self.alloc { self.print.try_extend_from_slice(bytes) }.map_err(|_| Fault::OutOfMemory)?;
                         self.pending = Some(Pending::Print { stream });
                         Ok(true)
                     }
@@ -334,8 +365,8 @@ impl Port for SimPort<'_, '_, '_> {
             Some(plan) => {
                 for rule in plan.rules() {
                     let at = self.rule_text.len() as u32;
-                    self.rule_text.try_extend_from_slice(rule.path.as_bytes()).map_err(|_| Fault::OutOfMemory)?;
-                    self.rules.try_push((at, rule.path.len() as u32, rule.subtree, rule.access)).map_err(|_| Fault::OutOfMemory)?;
+                    with alloc = self.alloc { self.rule_text.try_extend_from_slice(rule.path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
+                    with alloc = self.alloc { self.rules.try_push((at, rule.path.len() as u32, rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
                 }
                 self.confined = Some(plan.len() as u32);
             }
@@ -343,17 +374,17 @@ impl Port for SimPort<'_, '_, '_> {
         }
         for (key, value) in start.env {
             for part in [key.as_bytes(), b"=", value.as_bytes(), b"\n"] {
-                self.env.try_extend_from_slice(part).map_err(|_| Fault::OutOfMemory)?;
+                with alloc = self.alloc { self.env.try_extend_from_slice(part) }.map_err(|_| Fault::OutOfMemory)?;
             }
         }
         if let ReportSpec::Program { file, .. } = start.spec.report() {
             let output = start.spec.roots().output().ok_or(Fault::NoOutputRoot)?;
             let mount = start.spec.mount_of(output).ok_or(Fault::Unmounted { root: output })?;
-            let mut path = AVec::new_in(self.alloc);
+            let path = self.report.get_or_insert_with(Vec::new);
+            path.clear();
             for part in [mount, b"/", file.as_str().as_bytes()] {
-                path.try_extend_from_slice(part).map_err(|_| Fault::OutOfMemory)?;
+                with alloc = self.alloc { path.try_extend_from_slice(part) }.map_err(|_| Fault::OutOfMemory)?;
             }
-            self.report = Some(path);
         }
         self.started = true;
         Ok(())
@@ -426,9 +457,10 @@ impl RootFiles for SimFiles<'_, '_, '_> {
 
     fn seen(&self, root: RootId, path: RelPath<'_>) -> Result<Seen, Fault> {
         let mount = self.mount(root, FilesOp::Seen)?;
-        let mut full = AVec::new_in(self.alloc);
+        let scratch = self.alloc;
+        let mut full = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(scratch));
         for part in [mount, b"/", path.as_str().as_bytes()] {
-            full.try_extend_from_slice(part).map_err(|_| Fault::OutOfMemory)?;
+            with alloc = scratch { full.try_extend_from_slice(part) }.map_err(|_| Fault::OutOfMemory)?;
         }
         let os = self.os.borrow();
         Ok(match os.get(&full) {
@@ -437,11 +469,12 @@ impl RootFiles for SimFiles<'_, '_, '_> {
         })
     }
 
-    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut AVec<'_, u8>) -> Result<(), Fault> {
+    fn read_output(&self, path: RelPath<'_>, most: u32, into: &mut Vec<u8>) -> Result<(), Fault> using alloc: Alloc<'_> {
         let (root, mount) = self.output(FilesOp::ReadOutput)?;
-        let mut full = AVec::new_in(self.alloc);
+        let scratch = self.alloc;
+        let mut full = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(scratch));
         for part in [mount, b"/", path.as_str().as_bytes()] {
-            full.try_extend_from_slice(part).map_err(|_| Fault::OutOfMemory)?;
+            with alloc = scratch { full.try_extend_from_slice(part) }.map_err(|_| Fault::OutOfMemory)?;
         }
         let os = self.os.borrow();
         // A report the program did not write is an empty one: it read nothing it reports.

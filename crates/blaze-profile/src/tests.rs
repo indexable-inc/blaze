@@ -11,8 +11,13 @@ use blaze_ids::extent::{
     STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
 };
 use blaze_own::testing::{Counting, every_failure, heap};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, cap::CompactVec, with_brand};
+use blaze_own::{
+    Alloc, BrandedAlloc, DropWith, Erased, LinearGuard,
+    cap::{CompactVec, Vec},
+    with_brand,
+};
 
+use crate::gc::ReclaimEntries;
 use crate::{
     AppHash, CodeRecordContext, CodeRecordHash, CodeRecordIdentity, CodeRecordInput, GcPolicy,
     GenerationId, ProfileError, ProfileStore,
@@ -574,22 +579,28 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         let slab_before = store.registry().physical_slab_bytes();
         assert_eq!(slab_before, 4096 + 2048 + 1500 + 1600 + 1700 + 1800);
 
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+
         // --- Planted-Bug Control #1 (Soundness guard): trying to delete a shared live record
         //     used by surviving apps MUST be refused by `apply_gc` by construction! ---
         {
-            let mut bad_dead_gens = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            bad_dead_gens.try_push(&alloc, g1).expect("push g1");
-            let mut bad_dead_apps = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            bad_dead_apps.try_push(&alloc, blaze_v1).expect("push blaze_v1");
-            let mut bad_dead_records = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
+            let mut bad_dead_gens = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
+            with alloc = handle { bad_dead_gens.try_push(g1).expect("push g1"); }
+            let mut bad_dead_apps = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
+            with alloc = handle { bad_dead_apps.try_push(blaze_v1).expect("push blaze_v1"); }
+            let mut bad_dead_records = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
             // Planted bug: naively marks `bstd` (shared with blaze_v2, rg_v1, arbor_v1!) as dead.
-            bad_dead_records.try_push(&alloc, bstd_hash).expect("push bstd");
+            with alloc = handle { bad_dead_records.try_push(bstd_hash).expect("push bstd"); }
             let bad_plan = LinearGuard::new(
                 ReclaimPlan {
                     policy: GcPolicy::strict(),
-                    dead_generations: LinearGuard::dismiss(bad_dead_gens),
-                    dead_apps: LinearGuard::dismiss(bad_dead_apps),
-                    dead_records: LinearGuard::dismiss(bad_dead_records),
+                    _brand: alloc.brand(),
+                    entries: ReclaimEntries {
+                        dead_generations: LinearGuard::dismiss(bad_dead_gens),
+                        dead_apps: LinearGuard::dismiss(bad_dead_apps),
+                        dead_records: LinearGuard::dismiss(bad_dead_records),
+                    },
                     live_generations_count: 1,
                     live_apps_count: 3,
                     live_records_count: 5,
@@ -620,16 +631,19 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         // First apply a planted-bug plan that drops dead_generations & dead_apps but "forgets"
         // to reclaim `dead_records`.
         {
-            let mut buggy_gens = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            buggy_gens.try_push(&alloc, g1).expect("push");
-            let mut buggy_apps = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            buggy_apps.try_push(&alloc, blaze_v1).expect("push");
+            let mut buggy_gens = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
+            with alloc = handle { buggy_gens.try_push(g1).expect("push"); }
+            let mut buggy_apps = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
+            with alloc = handle { buggy_apps.try_push(blaze_v1).expect("push"); }
             let buggy_plan = LinearGuard::new(
                 ReclaimPlan {
                     policy: GcPolicy::strict(),
-                    dead_generations: LinearGuard::dismiss(buggy_gens),
-                    dead_apps: LinearGuard::dismiss(buggy_apps),
-                    dead_records: UnmanagedVec::new(), // planted bug: forgot dead_records!
+                    _brand: alloc.brand(),
+                    entries: ReclaimEntries {
+                        dead_generations: LinearGuard::dismiss(buggy_gens),
+                        dead_apps: LinearGuard::dismiss(buggy_apps),
+                        dead_records: Vec::new(), // planted bug: forgot dead_records!
+                    },
                     live_generations_count: 1,
                     live_apps_count: 3,
                     live_records_count: 6,

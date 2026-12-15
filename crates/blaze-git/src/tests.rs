@@ -8,7 +8,7 @@ use std::vec::Vec as StdVec;
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_own::{
-    Alloc, Vec,
+    Alloc,
     planted::{NoPlant, Planted},
 };
 use blaze_sim::{Config, Tape};
@@ -22,6 +22,7 @@ use crate::{
     RepoState, StatusCounts, StatusMachine, StatusOpts, Step, UntrackedMode, WorktreeKind,
     commit_graph::CommitGraphLayer,
     format::format_status,
+    guarded::Scratch,
     ignore::IgnoreStack,
     index::parse_index,
     machine::{DirListing, FileData, Got, PathScope, RangeData, StatEntry, Want},
@@ -176,80 +177,80 @@ impl MemRepo {
                     let got = match want {
                         Want::ReadFiles(paths) => {
                             self.file_reads += paths.len() as u32;
-                            let mut out = Vec::with_capacity_in(paths.len(), alloc);
+                            let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((_, data)) = self.lookup_file(sp.scope, sp.path.as_str()) {
-                                    out.push(Some(Vec::from_slice_in(data, alloc)));
+                                    out.push_in(Some(Scratch::from_slice_in(data, alloc)));
                                 } else {
-                                    out.push(None);
+                                    out.push_in(None);
                                 }
                             }
                             Got::Files(out)
                         }
                         Want::ReadWithStat(paths) => {
                             self.file_reads += paths.len() as u32;
-                            let mut out = Vec::with_capacity_in(paths.len(), alloc);
+                            let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((st, data)) = self.lookup_file(sp.scope, sp.path.as_str()) {
-                                    out.push(FileData {
-                                        bytes: Some(Vec::from_slice_in(data, alloc)),
+                                    out.push_in(FileData {
+                                        bytes: Some(Scratch::from_slice_in(data, alloc)),
                                         stat: Some(*st),
                                     });
                                 } else {
-                                    out.push(FileData { bytes: None, stat: None });
+                                    out.push_in(FileData { bytes: None, stat: None });
                                 }
                             }
                             Got::FilesWithStat(out)
                         }
                         Want::ListDirs(dirs) => {
                             self.dir_lists += dirs.len() as u32;
-                            let mut out = Vec::with_capacity_in(dirs.len(), alloc);
+                            let mut out = Scratch::with_capacity_in(dirs.len(), alloc);
                             for sp in dirs.iter() {
                                 if let Some(list) = self.list_dir(sp.scope, sp.path.as_str()) {
                                     let mut dl = DirListing::with_capacity(list.len(), list.len() * 16, alloc);
                                     for (name, stat) in list {
                                         dl.push(&name, stat);
                                     }
-                                    out.push(Some(dl));
+                                    out.push_in(Some(dl));
                                 } else {
-                                    out.push(None);
+                                    out.push_in(None);
                                 }
                             }
                             Got::Dirs(out)
                         }
                         Want::StatPaths(paths) => {
                             self.stat_calls += paths.len() as u32;
-                            let mut out = Vec::with_capacity_in(paths.len(), alloc);
+                            let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
-                                out.push(StatEntry { stat: self.stat_path(sp.scope, sp.path.as_str()) });
+                                out.push_in(StatEntry { stat: self.stat_path(sp.scope, sp.path.as_str()) });
                             }
                             Got::Stats(out)
                         }
                         Want::ReadLinks(paths) => {
-                            let mut out = Vec::with_capacity_in(paths.len(), alloc);
+                            let mut out = Scratch::with_capacity_in(paths.len(), alloc);
                             for sp in paths.iter() {
                                 if let Some((_, data)) = self.links.get(sp.path.as_str()) {
-                                    out.push(Some(Vec::from_slice_in(data, alloc)));
+                                    out.push_in(Some(Scratch::from_slice_in(data, alloc)));
                                 } else {
-                                    out.push(None);
+                                    out.push_in(None);
                                 }
                             }
                             Got::Links(out)
                         }
                         Want::ReadRanges(reads) => {
-                            let mut out = Vec::with_capacity_in(reads.len(), alloc);
+                            let mut out = Scratch::with_capacity_in(reads.len(), alloc);
                             for rr in reads.iter() {
                                 if let Some((_, data)) = self.lookup_file(rr.scope, rr.path.as_str()) {
                                     let s = rr.offset as usize;
                                     let e = (s + rr.len as usize).min(data.len());
                                     if s <= e {
-                                        out.push(RangeData {
-                                            bytes: Some(Vec::from_slice_in(&data[s..e], alloc)),
+                                        out.push_in(RangeData {
+                                            bytes: Some(Scratch::from_slice_in(&data[s..e], alloc)),
                                         });
                                         continue;
                                     }
                                 }
-                                out.push(RangeData { bytes: None });
+                                out.push_in(RangeData { bytes: None });
                             }
                             Got::Ranges(out)
                         }
@@ -812,9 +813,10 @@ fn ref_ahead_behind(
         let mut seen = std::collections::BTreeSet::new();
         let mut stack = std::vec![start];
         while let Some(cur) = stack.pop() {
-            if seen.insert(cur)
-                && let Some(ps) = parents_map.get(&cur)
-            {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if let Some(ps) = parents_map.get(&cur) {
                 for &p in ps {
                     stack.push(p);
                 }

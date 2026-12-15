@@ -1081,7 +1081,7 @@ pub(crate) fn to_toml_string<'a>(
         ));
     };
     // The TOML writer still requires an allocator-bearing output buffer.
-    let mut out = blaze_own::AString::new_in(alloc);
+    let mut out = blaze_own::String::new_in(alloc);
     blaze_toml::write_document(&map, &mut out, blaze_toml::DocumentOptions::CARGO).map_err(
         |e| {
             ShellError::formatted(

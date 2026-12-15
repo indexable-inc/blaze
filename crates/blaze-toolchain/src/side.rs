@@ -19,7 +19,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, AllocFailure, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 use blaze_unit_graph::Sysroot;
 
 use crate::record::{Role, ToolchainView, UnitKind};
@@ -132,17 +132,17 @@ impl fmt::Display for CutRefused<'_> {
 /// given, each once, sorted (so the record, and its id, do not depend on the order asked). Every
 /// one must be in `recorded` (the pinned nightly's recorded targets), else the first that is not,
 /// in the order asked, is refused by name with its side.
-pub fn cut_triples<'t, 'a>(
+pub fn cut_triples<'t>(
     targets: &[SideTriple<'t, TargetSide>],
     macros: Option<SideTriple<'static, MacroSide>>,
     recorded: &[&str],
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, &'t str>, CutRefused<'t>> {
+    alloc: Alloc<'_>,
+) -> Result<Vec<&'t str>, CutRefused<'t>> {
     if targets.is_empty() && macros.is_none() {
         return Err(CutRefused::NothingAsked);
     }
-    let mut out = AVec::new_in(alloc);
-    out.try_reserve(targets.len() + 1).map_err(CutRefused::Alloc)?;
+    let mut out = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
+    with alloc = alloc { out.try_reserve(targets.len() + 1) }.map_err(CutRefused::Alloc)?;
     let mut recorded = with alloc = alloc {
         LinearGuard::new(Vec::try_from_slice(recorded).map_err(CutRefused::Alloc)?, move |v: Vec<&str>| v.drop_with(alloc))
     };
@@ -155,11 +155,18 @@ pub fn cut_triples<'t, 'a>(
         if recorded.binary_search(&triple).is_err() {
             return Err(CutRefused::NotRecorded { side, triple });
         }
-        out.push(triple);
+        with alloc = alloc { out.push(triple) }
     }
     out.sort_unstable();
-    out.dedup();
-    Ok(out)
+    let mut unique = 0;
+    for i in 0..out.len() {
+        if unique == 0 || out[i] != out[unique - 1] {
+            out[unique] = out[i];
+            unique += 1;
+        }
+    }
+    out.truncate(unique);
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Why a side's sysroot is not in a manifest.
@@ -242,7 +249,7 @@ pub fn side_sysroot<'t, S: Side>(view: &ToolchainView<'_>, asked: SideTriple<'t,
 #[cfg(test)]
 mod tests {
     use blaze_own::cap::Vec;
-    use blaze_own::{Alloc, DropWith, LinearGuard};
+    use blaze_own::{DropWith, LinearGuard};
 
     use super::{CutRefused, MACRO_TRIPLE, MacroSide, SideError, SideName, SideTriple, TargetSide, cut_triples, side_sysroot};
     use crate::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
@@ -266,7 +273,7 @@ mod tests {
     ];
 
     /// A one-crate manifest (`core` only) cut for `triple` with the one cfg atom `target_os`.
-    fn manifest(triple: &str, os: &str, alloc: Alloc<'_>) -> crate::tests::Bytes {
+    fn manifest(triple: &str, os: &str) -> crate::tests::Bytes {
         let crates = [CrateIn {
             name: "core",
             version: "0.0.0",
@@ -282,7 +289,7 @@ mod tests {
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot: crate::ImplicitSysroot::None }];
         let cfg = [("target_os", Some(os))];
         let targets = [TargetIn { triple, units: &units, cfg: &cfg }];
-        crate::tests::Bytes::copy(&record::write(&crates, &targets, alloc).expect("a record"))
+        crate::tests::Bytes::own(record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
     }
 
     /// The Rust Reference, Conditional compilation, `target_os`: "Key-value option set once with
@@ -293,17 +300,19 @@ mod tests {
     #[test]
     fn the_cut_key_differs_by_target() {
         let alloc = blaze_own::testing::heap().alloc();
-        let darwin = manifest("aarch64-apple-darwin", "macos", alloc);
-        let wasi = manifest(MACRO_TRIPLE, "wasi", alloc);
+        let darwin = manifest("aarch64-apple-darwin", "macos");
+        let wasi = manifest(MACRO_TRIPLE, "wasi");
         let darwin_id: ToolchainId = ToolchainView::id_of_bytes(&darwin);
         let wasi_id = ToolchainView::id_of_bytes(&wasi);
         assert_ne!(darwin_id, wasi_id, "two targets' cuts under one key");
         // Control: one input, one key (rule 25).
-        assert_eq!(ToolchainView::id_of_bytes(&manifest("aarch64-apple-darwin", "macos", alloc)), darwin_id);
+        assert_eq!(ToolchainView::id_of_bytes(&manifest("aarch64-apple-darwin", "macos")), darwin_id);
         // The triples asked are sorted, each once, so the order asked does not move the key.
         let one = cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc).expect("both recorded");
+        let one = LinearGuard::new(one, move |v| v.drop_with(alloc));
         let two = cut_triples(&[SideTriple::target(MACRO_TRIPLE), SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &RECORDED, alloc)
             .expect("both recorded");
+        let two = LinearGuard::new(two, move |v| v.drop_with(alloc));
         assert_eq!(one.as_slice(), ["aarch64-apple-darwin", MACRO_TRIPLE]);
         assert_eq!(two.as_slice(), one.as_slice());
     }
@@ -318,17 +327,17 @@ mod tests {
     fn a_target_the_pinned_answers_lack_is_refused_by_name() {
         let alloc = blaze_own::testing::heap().alloc();
         let refused = cut_triples(&[SideTriple::target("riscv64gc-unknown-linux-gnu")], None, &RECORDED, alloc);
-        assert_eq!(refused.err(), Some(CutRefused::NotRecorded { side: SideName::Target, triple: "riscv64gc-unknown-linux-gnu" }));
+        assert_eq!(refused.map(|v| v.drop_with(alloc)), Err(CutRefused::NotRecorded { side: SideName::Target, triple: "riscv64gc-unknown-linux-gnu" }));
         let without_wasi = with alloc = alloc {
             let mut triples = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
             triples.extend_from_iter(RECORDED.iter().copied().filter(|t| *t != MACRO_TRIPLE));
             triples
         };
         let refused = cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &without_wasi, alloc);
-        assert_eq!(refused.err(), Some(CutRefused::NotRecorded { side: SideName::Macro, triple: MACRO_TRIPLE }));
-        assert_eq!(cut_triples(&[], None, &RECORDED, alloc).err(), Some(CutRefused::NothingAsked));
+        assert_eq!(refused.map(|v| v.drop_with(alloc)), Err(CutRefused::NotRecorded { side: SideName::Macro, triple: MACRO_TRIPLE }));
+        assert_eq!(cut_triples(&[], None, &RECORDED, alloc).map(|v| v.drop_with(alloc)), Err(CutRefused::NothingAsked));
         // Control: a recorded target is taken.
-        assert!(cut_triples(&[SideTriple::target("aarch64-apple-darwin")], None, &RECORDED, alloc).is_ok());
+        cut_triples(&[SideTriple::target("aarch64-apple-darwin")], None, &RECORDED, alloc).expect("recorded target").drop_with(alloc);
     }
 
     /// The macro side is read only from its own triple's units: a manifest cut for the target
@@ -337,8 +346,7 @@ mod tests {
     /// Expected line: `test side::tests::a_side_is_read_from_its_own_triple_only ... ok`.
     #[test]
     fn a_side_is_read_from_its_own_triple_only() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let bytes = manifest("aarch64-apple-darwin", "macos", alloc);
+        let bytes = manifest("aarch64-apple-darwin", "macos");
         let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("its own id");
         assert_eq!(side_sysroot::<MacroSide>(&view, SideTriple::macros()), Err(SideError::NoTarget { side: SideName::Macro, triple: MACRO_TRIPLE }));
         assert_eq!(

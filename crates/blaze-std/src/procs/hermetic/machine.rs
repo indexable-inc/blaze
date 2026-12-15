@@ -13,7 +13,7 @@
 use core::time::Duration;
 
 use blaze_core::wait::Deadline;
-use blaze_own::{AVec, Alloc, planted::Planted};
+use blaze_own::{Alloc, DropWith, cap::Vec, planted::Planted, replace_linear};
 use blaze_roots::{Digest, Limits, ReadList, ReadListOpts, RelPath, RootId, RootsPlant, Seen};
 
 use super::{
@@ -154,14 +154,24 @@ pub struct HermeticMachine<'a, P> {
     exit: Option<Exit>,
     /// Whether the reads are the package roots' (no report, or a crash).
     whole_roots: bool,
-    env_text: AVec<'a, u8>,
-    env_rows: AVec<'a, (u32, u32, u32, u32)>,
-    stdout: AVec<'a, u8>,
-    stderr: AVec<'a, u8>,
+    env_text: Vec<u8>,
+    env_rows: Vec<(u32, u32, u32, u32)>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
     reads: Option<ReadList<'a>>,
     checked: Option<Reads<'a>>,
-    outputs: Outputs<'a>,
+    outputs: Outputs,
     fault: Option<Fault>,
+}
+
+impl<P> Drop for HermeticMachine<'_, P> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.env_text, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.env_rows, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.stdout, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.stderr, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.outputs, Outputs::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
@@ -181,13 +191,13 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
             stop: None,
             exit: None,
             whole_roots: matches!(opts.spec.report(), ReportSpec::WholeRoots),
-            env_text: AVec::new_in(alloc),
-            env_rows: AVec::new_in(alloc),
-            stdout: AVec::new_in(alloc),
-            stderr: AVec::new_in(alloc),
+            env_text: Vec::new(),
+            env_rows: Vec::new(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
             reads: None,
             checked: None,
-            outputs: Outputs::new(alloc),
+            outputs: Outputs::new(),
             fault: None,
         }
     }
@@ -236,7 +246,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
         })
     }
 
-    fn push_env(&mut self, key: &str, value: &str) -> Result<(), Fault> {
+    fn push_env(&mut self, key: &str, value: &str) -> Result<(), Fault> using alloc: Alloc<'_> {
         let k = self.env_text.len() as u32;
         self.env_text.try_extend_from_slice(key.as_bytes()).map_err(|_| Fault::OutOfMemory)?;
         let v = self.env_text.len() as u32;
@@ -250,7 +260,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
         if self.state != State::Prepared {
             return self.end(Fault::Machine { state: self.state, event: "start" });
         }
-        let result = self.build_env(now);
+        let result = with alloc = self.alloc { self.build_env(now) };
         if let Err(fault) = result {
             return self.end(fault);
         }
@@ -260,7 +270,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
         Ok(())
     }
 
-    fn build_env(&mut self, now: Duration) -> Result<(), Fault> {
+    fn build_env(&mut self, now: Duration) -> Result<(), Fault> using alloc: Alloc<'_> {
         let mut digits = [0u8; 20];
         for &(key, value) in self.spec.env() {
             if key == "SOURCE_DATE_EPOCH" && self.plant.has(HermeticPlant::ClockLeaks) {
@@ -281,7 +291,8 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
         if let Some(fault) = &self.fault {
             return Err(fault.clone());
         }
-        match self.step_inner(now, event) {
+        let result = with alloc = self.alloc { self.step_inner(now, event) };
+        match result {
             Ok(()) => Ok(()),
             Err(fault) => self.end(fault),
         }
@@ -298,7 +309,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
         Fault::Machine { state: self.state, event: event.name() }
     }
 
-    fn step_inner(&mut self, now: Duration, event: Event<'_>) -> Result<(), Fault> {
+    fn step_inner(&mut self, now: Duration, event: Event<'_>) -> Result<(), Fault> using alloc: Alloc<'_> {
         match (self.state, event) {
             (State::Started, Event::Started) => {
                 self.state = State::Running;
@@ -447,13 +458,19 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
     }
 
     /// The result, once [`State::Ended`].
-    pub fn finish(self) -> Result<HermeticRun<'a>, Fault> {
-        if let Some(fault) = self.fault {
+    pub fn finish(mut self) -> Result<HermeticRun<'a>, Fault> {
+        if let Some(fault) = self.fault.take() {
             return Err(fault);
         }
-        match (self.state, self.exit, self.checked) {
+        match (self.state, self.exit, self.checked.take()) {
             (State::Ended, Some(exit), Some(reads)) => {
-                Ok(HermeticRun { exit, outputs: self.outputs, stdout: self.stdout, stderr: self.stderr, reads })
+                Ok(HermeticRun {
+                    exit,
+                    outputs: replace_linear(&mut self.outputs, Outputs::new()),
+                    stdout: replace_linear(&mut self.stdout, Vec::new()),
+                    stderr: replace_linear(&mut self.stderr, Vec::new()),
+                    reads,
+                })
             }
             (state, _, _) => Err(Fault::Machine { state, event: "finish" }),
         }

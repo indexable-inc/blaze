@@ -5,7 +5,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Arena, FrameString, FrameVec};
+use blaze_own::{Arena, LinearGuard, cap::String};
 use blaze_text::{Put, Writes};
 
 use crate::ArenaGuard;
@@ -17,8 +17,8 @@ use crate::types::{EnvCacheKey, EnvError, LockDigest, ShellKind};
 #[derive(PartialEq, Eq, Debug)]
 pub struct AppliedEnvState<'a> {
     pub active_env_key: Option<EnvCacheKey>,
-    pub applied_path_entries: FrameVec<'a, &'a str>,
-    pub applied_vars: FrameVec<'a, EnvVar<'a>>,
+    pub applied_path_entries: ArenaGuard<'a, &'a str>,
+    pub applied_vars: ArenaGuard<'a, EnvVar<'a>>,
 }
 
 impl<'a> AppliedEnvState<'a> {
@@ -27,8 +27,8 @@ impl<'a> AppliedEnvState<'a> {
     pub const fn empty() -> AppliedEnvState<'a> {
         AppliedEnvState {
             active_env_key: None,
-            applied_path_entries: FrameVec::new(),
-            applied_vars: FrameVec::new(),
+            applied_path_entries: ArenaGuard::new(),
+            applied_vars: ArenaGuard::new(),
         }
     }
 }
@@ -106,13 +106,15 @@ fn join_store_bin<'a>(
     store_rel_path: &str,
     arena: Arena<'a>,
 ) -> Result<&'a str, EnvError> {
-    let mut out = FrameString::new();
+    let mut out = LinearGuard::new(String::new(), String::drop_in_bump);
     let base = blaze_home.trim_end_matches('/');
-    out.try_push_str(&arena, base).map_err(|_| EnvError::AllocFailed)?;
-    out.try_push(&arena, '/').map_err(|_| EnvError::AllocFailed)?;
-    out.try_push_str(&arena, store_rel_path.trim_start_matches('/'))
-        .map_err(|_| EnvError::AllocFailed)?;
-    Ok(out.into_str())
+    with alloc = arena.alloc() {
+        out.try_push_str(base).map_err(|_| EnvError::AllocFailed)?;
+        out.try_push('/').map_err(|_| EnvError::AllocFailed)?;
+        out.try_push_str(store_rel_path.trim_start_matches('/'))
+            .map_err(|_| EnvError::AllocFailed)?;
+    }
+    arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
 }
 
 fn push_unique_path<'a>(

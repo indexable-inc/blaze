@@ -26,7 +26,7 @@ use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe::Row;
 use blaze_build_script::probe_ask::{feature_rows, ships_rows};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts, ScanError};
 use blaze_scope::resolve::SourceTexts;
 
@@ -44,16 +44,21 @@ pub(crate) fn toolchain_of(krate: &Crate<'_>, side: Side) -> bool {
 
 /// The pinned rows whose `needs` `shipped` holds, keyed for `triple`, and one ships fact per
 /// shipped crate, unsorted.
-pub fn pinned_table<'a, 's>(triple: &str, shipped: impl Iterator<Item = &'s str> + Clone, alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut known = GuardedVec::new_in(alloc);
-    for row in blaze_build_script::pinned::TEMPO {
-        if row.needs.iter().all(|needed| shipped.clone().any(|name| name == *needed)) {
-            known.push(*row);
+pub fn pinned_table<'a, 's>(triple: &str, shipped: impl Iterator<Item = &'s str> + Clone, alloc: Alloc<'a>) -> GuardedVec<'a, Row> {
+    with alloc = alloc {
+        let mut known = LinearGuard::new(Vec::new(), move |rows| rows.drop_with(alloc));
+        for row in blaze_build_script::pinned::TEMPO {
+            if row.needs.iter().all(|needed| shipped.clone().any(|name| name == *needed)) {
+                known.push(*row);
+            }
         }
+        let pinned = blaze_build_script::probe::pinned_rows(triple, &known, alloc);
+        let ships = ships_rows(triple, shipped, alloc);
+        let mut rows = GuardedVec::with_capacity(pinned.len() + ships.len());
+        rows.extend_from_slice(&pinned);
+        rows.extend_from_slice(&ships);
+        rows
     }
-    let mut rows = blaze_build_script::probe::pinned_rows(triple, &known, alloc);
-    rows.extend_from_slice(&ships_rows(triple, shipped, alloc));
-    rows
 }
 
 /// A toolchain crate's library features could not be listed: the crate, the triple whose cfg
@@ -114,7 +119,7 @@ pub fn feature_table<'w, 'a, S: FeatureRecords>(
     tool: ContentId,
     records: &mut S,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
+) -> Result<GuardedVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     feature_table_by(world, side, triple, tool, records, alloc, |phases, alloc| scan_phases(world, phases, triple, alloc))
 }
 
@@ -127,7 +132,7 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     records: &mut S,
     alloc: Alloc<'a>,
     scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>>,
-) -> Result<AVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
+) -> Result<GuardedVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     let phases = lib_features_record::phases(world, side, alloc);
     let key = features_key(world, &phases, triple, tool, alloc).map_err(FeatureTableError::Key)?;
     if let Some(bytes) = records.get(key).map_err(|why| FeatureTableError::Store { key, why })? {
@@ -175,9 +180,9 @@ pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], tripl
 }
 
 /// Each phase's rows (`probe_ask::feature_rows`), in phase order.
-fn rows_of<'a>(triple: &str, listed: &[PhaseListing<'_, '_>]) -> AVec<'a, Row> using alloc: Alloc<'a> {
+fn rows_of<'a>(triple: &str, listed: &[PhaseListing<'_, '_>]) -> GuardedVec<'a, Row> using alloc: Alloc<'a> {
     let count = listed.iter().map(|phase| 1 + phase.declared.len() + phase.mentioned.len()).sum();
-    let mut rows = AVec::with_capacity_in(count, alloc);
+    let mut rows = GuardedVec::with_capacity(count);
     for phase in listed {
         rows.extend_from_slice(&feature_rows(triple, phase.needs, &phase.declared, &phase.mentioned, alloc));
     }
@@ -193,10 +198,10 @@ pub fn probe_table<'w, 'a, S: FeatureRecords>(
     tool: ContentId,
     records: &mut S,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
+) -> Result<GuardedVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     let mut rows = pinned_table(triple, shipped(world, side), alloc);
     rows.extend_from_slice(&feature_table(world, side, triple, tool, records, alloc)?);
-    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.sort_unstable_by_key(|row| row.key);
     Ok(rows)
 }
 

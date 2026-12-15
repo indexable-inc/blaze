@@ -24,12 +24,11 @@
 //! zero-fill (thread-local with `SHF_TLS`). An allocated section of any other name is
 //! [`SectionKind::Other`].
 
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::Platform;
 use crate::object::{
-    Bind, Def, Group, Object, ReadError, ReadTable, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, at32, finish_relocs, fits, index, name_at, offset,
+    Bind, Def, Group, Object, ReadError, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, at32, finish_relocs, fits, index, name_at, offset,
     place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
 };
 
@@ -191,7 +190,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     let shstrndx = if e_shstrndx == SHN_XINDEX { first.link as usize } else { usize::from(e_shstrndx) };
     slice(bytes, shoff, offset(0, shnum, SHDR_LEN, 60)?)?;
 
-    let mut headers = LinearGuard::new(CapVec::<Shdr>::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?, move |v| v.drop_with(alloc));
+    let mut headers = LinearGuard::new(Vec::<Shdr>::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?, move |v| v.drop_with(alloc));
     for n in 0..shnum {
         headers.try_push(shdr_at(bytes, shoff + n * SHDR_LEN)?).map_err(|_| ReadError::Alloc)?;
     }
@@ -201,7 +200,14 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     }
     let names = contents(bytes, &names_header)?;
 
-    let mut sections = Vec::try_with_capacity_in(shnum, alloc).map_err(|_| ReadError::Alloc)?;
+    let mut object = LinearGuard::new(Object {
+        sections: Vec::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?,
+        symbols: Vec::new(),
+        relocs: Vec::new(),
+        unwind: Vec::new(),
+        groups: Vec::new(),
+    }, |object| object.drop_with(alloc));
+    let Object { sections, symbols, relocs, groups, .. } = &mut *object;
     let mut symtab: Option<usize> = None;
     for (n, h) in headers.iter().enumerate() {
         let name = name_at(names, h.name, h.at)?;
@@ -218,12 +224,11 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
             }
             symtab = Some(n);
         }
-        push(&mut sections, Section { segment: &[], name, kind, align_log2, bytes: section_bytes, size: h.size, relocs: 0..0 })?;
+        push(sections, Section { segment: &[], name, kind, align_log2, bytes: section_bytes, size: h.size, relocs: 0..0 })?;
     }
 
     // The symbols, and for each the section an `STT_SECTION` symbol stands for.
-    let mut symbols = Vec::new_in(alloc);
-    let mut section_of = LinearGuard::new(CapVec::<Option<u32>>::new(), move |v| v.drop_with(alloc));
+    let mut section_of = LinearGuard::new(Vec::<Option<u32>>::new(), move |v| v.drop_with(alloc));
     if let Some(table) = symtab {
         let h = headers[table];
         let strings_header = *headers.get(h.link as usize).ok_or(ReadError::Malformed { what: "SHT_SYMTAB's sh_link names no section", at: at32(h.at + 40) })?;
@@ -242,25 +247,26 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
         };
         for n in 0..entries.len() / SYM_LEN {
             let (symbol, section) = read_symbol(bytes, h.offset as usize + n * SYM_LEN, n, strings, extended, sections.len())?;
-            push(&mut symbols, symbol)?;
+            push(symbols, symbol)?;
             section_of.try_push(section).map_err(|_| ReadError::Alloc)?;
         }
     }
 
-    let mut groups = Vec::new_in(alloc);
-    let mut relocs = Vec::new_in(alloc);
     for h in headers.iter() {
         match h.kind {
             SHT_GROUP => {
-                let group = read_group(bytes, h, symtab, &symbols, &section_of, &sections)?;
-                push(&mut groups, group)?;
+                let group = read_group(bytes, h, symtab, symbols, &section_of, sections)?;
+                groups.try_push(group).map_err(|refused| {
+                    refused.value.drop_with(alloc);
+                    ReadError::Alloc
+                })?;
             }
-            SHT_RELA => read_relas(machine, bytes, h, symtab, &symbols, &section_of, &sections, &mut relocs)?,
+            SHT_RELA => read_relas(machine, bytes, h, symtab, symbols, &section_of, sections, relocs)?,
             _ => {}
         }
     }
-    finish_relocs(&mut relocs, &mut sections)?;
-    Ok(Object { sections, symbols, relocs, unwind: Vec::new_in(alloc), groups })
+    finish_relocs(relocs, sections)?;
+    Ok(LinearGuard::dismiss(object))
 }
 
 fn shdr_at(bytes: &[u8], at: usize) -> Result<Shdr, ReadError> {
@@ -434,7 +440,7 @@ fn read_group<'a>(
         (_, Some(s)) => s.name,
         _ => return Err(ReadError::Malformed { what: "SHT_GROUP's sh_info names no symbol", at: at32(h.at + 44) }),
     };
-    let mut members = ReadTable::new();
+    let mut members = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     for n in 1..words.len() / 4 {
         let number = u32_at(words, n * 4)?;
         if number as usize >= sections.len() {
@@ -442,7 +448,7 @@ fn read_group<'a>(
         }
         members.try_push(number).map_err(|_| ReadError::Alloc)?;
     }
-    Ok(Group { signature, sections: members })
+    Ok(Group { signature, sections: LinearGuard::dismiss(members) })
 }
 
 fn reloc_kind_for(machine: u16, code: u32) -> Option<RelocKind> {
@@ -490,7 +496,7 @@ fn reloc_kind_for(machine: u16, code: u32) -> Option<RelocKind> {
 }
 
 /// One `SHT_RELA` section's entries, unless its target section is [`SectionKind::Skip`].
-fn read_relas(machine: u16, bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'_>], section_of: &[Option<u32>], sections: &[Section<'_>], relocs: &mut AVec<'_, Reloc>) -> Result<(), ReadError> {
+fn read_relas(machine: u16, bytes: &[u8], h: &Shdr, symtab: Option<usize>, symbols: &[Symbol<'_>], section_of: &[Option<u32>], sections: &[Section<'_>], relocs: &mut Vec<Reloc>) -> Result<(), ReadError> using alloc: Alloc<'_> {
     let target = h.info as usize;
     let section = sections.get(target).ok_or(ReadError::Malformed { what: "SHT_RELA's sh_info names no section", at: at32(h.at + 44) })?;
     if section.kind == SectionKind::Skip {

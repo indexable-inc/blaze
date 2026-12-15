@@ -19,7 +19,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 
 use blaze_comptime::{GuestEffect, GuestEvent, Nanos};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::errno::{Errno, Os};
 use crate::sys::{DirEnt, Fault, Fd, Kind, Limits, Ret, StatOut, Sys, SysOpts, SysState, consts, mmap_allowed, mprotect_allowed};
@@ -31,7 +31,7 @@ pub trait Transport {
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError>;
     /// The next frame's BODY (the length prefix read and checked by `split_frame`), into
     /// `into`, cleared first.
-    fn receive(&mut self, into: &mut AVec<'static, u8>) -> Result<(), TransportError>;
+    fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_>;
     /// The launcher's clock, for the machines' `now` (never answered to the code).
     fn now(&mut self) -> Nanos;
     /// The run is over: `exit`, `abort`, a macro's `Return`. The launcher ends the process
@@ -130,8 +130,6 @@ struct Layer {
     sys: Sys<'static>,
     transport: TransportSlot,
     real: Real,
-    // Shared with blaze-launcher's implementation of Transport::receive.
-    frame: AVec<'static, u8>,
     buffers: LinearGuard<(LayerBuffers, Alloc<'static>), fn((LayerBuffers, Alloc<'static>))>,
     argv_word: *const *const c_char,
     argc: c_int,
@@ -144,6 +142,8 @@ struct Layer {
 }
 
 struct LayerBuffers {
+    /// Shared with the launcher's implementation of Transport::receive.
+    frame: Vec<u8>,
     /// Pointer arrays into the layer's words, NULL-ended.
     argv: Vec<*const c_char>,
     environ: Vec<*const c_char>,
@@ -155,7 +155,8 @@ struct LayerBuffers {
 
 impl LayerBuffers {
     fn release((buffers, alloc): (Self, Alloc<'static>)) {
-        let Self { argv, environ, words, envp, gather } = buffers;
+        let Self { frame, argv, environ, words, envp, gather } = buffers;
+        frame.drop_with(alloc);
         argv.drop_with(alloc);
         environ.drop_with(alloc);
         words.drop_with(alloc);
@@ -195,6 +196,7 @@ pub(crate) fn install_layer(
         return Err(InstallError::Twice);
     }
     let buffers = LayerBuffers {
+        frame: Vec::new(),
         argv: Vec::new(),
         environ: Vec::new(),
         words: Vec::new(),
@@ -205,7 +207,6 @@ pub(crate) fn install_layer(
         sys: Sys::new(SysOpts { os, limits, alloc, .. }),
         transport,
         real,
-        frame: AVec::new_in(alloc),
         buffers: LinearGuard::new((buffers, alloc), LayerBuffers::release as fn(_)),
         argv_word: core::ptr::null(),
         argc: 0,
@@ -246,9 +247,11 @@ fn pump(layer: &mut Layer) -> Result<(), ChildFault> {
     if let SysState::Ended { code } = layer.sys.state() {
         layer.transport.get().end(code);
     }
-    layer.transport.get().receive(&mut layer.frame).map_err(ChildFault::Transport)?;
+    with alloc = layer.buffers.1 {
+        layer.transport.get().receive(&mut layer.buffers.0.frame).map_err(ChildFault::Transport)?;
+    }
     let now = layer.transport.get().now();
-    layer.sys.step(now, GuestEvent::Frame(&layer.frame)).map_err(ChildFault::Sys)
+    layer.sys.step(now, GuestEvent::Frame(&layer.buffers.0.frame)).map_err(ChildFault::Sys)
 }
 
 /// Drives the call in flight to its answer.

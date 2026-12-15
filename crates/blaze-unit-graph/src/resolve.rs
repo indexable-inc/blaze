@@ -5,7 +5,7 @@
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, String, Vec, swap_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, swap_linear};
 
 use crate::input::{Ask, Bin, CfgAtom, DepSource, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, OutsidePatch, Package, Resolver, TargetDesc};
 use crate::extra::{Extra, has_test_cfg};
@@ -327,16 +327,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
         with alloc = self.alloc {
             let state = self.fixpoint(pick)?;
             if !state.needs.is_empty() {
-                return Ok(self.need(state.needs));
+                return Ok(Self::need(state.needs));
             }
             self.units(&state)
         }
     }
 
-    fn need(&self, mut needs: Scratch<'a, LockId>) -> Pass<'a> {
+    fn need(mut needs: Scratch<'a, LockId>) -> Pass<'a> {
         needs.sort_unstable();
         needs.dedup();
-        Pass::Need(Vec::from_slice_in(&needs, self.alloc))
+        Pass::Need(needs)
     }
 
     fn decouple(&self) -> bool {
@@ -835,7 +835,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut keys = scratch(alloc);
         let mut index = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<Key, u32>| map.drop_with(alloc));
         let mut tmp = scratch(alloc);
-        let mut left_out = Vec::new_in(alloc);
+        let mut left_out = scratch(alloc);
         // Each unit is added as the target it compiles (finding 9): its key's kind is the
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
@@ -952,7 +952,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
         }
         // By (package, kind, name), each once (a root asked twice is one): the record's order.
-        left_out.sort_by(|a: &LeftOut<'a>, b: &LeftOut<'a>| (a.package, a.kind, a.name.as_str()).cmp(&(b.package, b.kind, b.name.as_str())));
+        left_out.sort_unstable_by(|a: &LeftOut<'a>, b: &LeftOut<'a>| (a.package, a.kind, a.name.as_str()).cmp(&(b.package, b.kind, b.name.as_str())));
         left_out.dedup_by(|a, b| a.package == b.package && a.kind == b.kind && a.name == b.name);
         let mut next = 0usize;
         while next < keys.len() {
@@ -1034,7 +1034,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             tmp[at].build_script = build_script;
         }
         if !needs.is_empty() {
-            return Ok(self.need(needs));
+            return Ok(Self::need(needs));
         }
         // A package reached without its manifest: no graph, the missing named (states.md 35).
         if let Some(partial) = PartialGraph::of(unavailable) {
@@ -1056,7 +1056,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         for (pos, &old) in order.iter().enumerate() {
             new_id[UnitId(old).index()] = u32::try_from(pos).expect("unit index fits in u32");
         }
-        let mut units = Vec::with_capacity_in(keys.len(), alloc);
+        let mut units = scratch_capacity(keys.len(), alloc);
         for &old in order.iter() {
             let old = UnitId(old).index();
             let key = keys[old];
@@ -1070,7 +1070,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         ids.extend_from_iter(units.iter().map(|unit: &Unit<'a>| unit.package));
         ids.sort_unstable();
         ids.dedup();
-        let mut meta = Vec::with_capacity_in(ids.len(), alloc);
+        let mut meta = scratch_capacity(ids.len(), alloc);
         for id in ids.iter().copied() {
             if let Answer::Read(package) = &self.answers[id.index()] {
                 meta.push((id, package.meta.clone()));
@@ -1083,7 +1083,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let alloc = self.alloc;
         let id = LockId(key.id);
         let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
-        let mut features = Vec::new_in(alloc);
+        let mut features = scratch(alloc);
         for (f, def) in package.features.iter().enumerate() {
             if get(&st.feats.0[n], f) {
                 features.push(def.name.clone());
@@ -1106,7 +1106,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // `test` by the kind: the library's and a binary's test units, and a harnessed
         // integration test or bench (the one rule, also the record's).
         let cfg = unit_cfg(desc, &features, has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc);
-        let mut deps = Vec::with_capacity_in(t.deps.len(), alloc);
+        let mut deps = scratch_capacity(t.deps.len(), alloc);
         for (name, cu) in t.deps.iter() {
             deps.push(UnitDep { name: name.clone(), unit: UnitId(new_id[UnitId(*cu).index()]) });
         }
@@ -1174,8 +1174,8 @@ enum Kind {
 /// profile's). Seen 2026-11-21: a `[profile.dev] panic = "abort"` workspace's lib-test unit cut
 /// its `#[cfg(panic = "unwind")]` tests and `blaze test` ran 0 (blaze-cli test_command_runs.rs
 /// `runs_both_workspace_packages`).
-pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: bool, unwinds: bool, proc_macro: bool, alloc: Alloc<'a>) -> AVec<'a, CfgAtom<'a>> {
-    let mut cfg = Vec::with_capacity_in(desc.cfg.len() + features.len() + 4, alloc);
+pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: bool, unwinds: bool, proc_macro: bool, alloc: Alloc<'a>) -> Scratch<'a, CfgAtom<'a>> {
+    let mut cfg = scratch_capacity(desc.cfg.len() + features.len() + 4, alloc);
     for atom in desc.cfg.iter() {
         if unwinds && atom.name.as_str() == PANIC_KEY {
             continue;
@@ -1198,7 +1198,7 @@ pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: b
     if proc_macro {
         cfg.push(CfgAtom::flag("proc_macro", alloc));
     }
-    cfg.sort();
+    cfg.sort_unstable();
     cfg.dedup();
     cfg
 }

@@ -1219,15 +1219,18 @@ pub mod test_reads {
         };
         let norm_inline = Inline::<16384>::new();
         let norm_erased = Erased::new(&norm_inline);
-        let mut norm = OwnString::with_capacity_in(8194, norm_erased.handle());
-        let resolved = resolve_path(
-            raw,
-            base,
-            rec.checkout_root.as_str(),
-            rec.temp_dir.as_str(),
-            &mut norm,
-        );
-        rec.record_op(make_op(resolved))
+        let alloc = norm_erased.handle();
+        with alloc = alloc {
+            let mut norm = crate::guarded::guard(String::with_capacity(8194), alloc);
+            let resolved = resolve_path(
+                raw,
+                base,
+                rec.checkout_root.as_str(),
+                rec.temp_dir.as_str(),
+                &mut norm,
+            );
+            rec.record_op(make_op(resolved))
+        }
     }
 
     fn access_of_oflag(oflag: c_int) -> Access {

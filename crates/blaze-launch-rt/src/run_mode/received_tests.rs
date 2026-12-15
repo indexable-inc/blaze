@@ -193,7 +193,7 @@ fn the_wire_refuses_a_record_cut_short_and_takes_a_whole_one() {
     Down::Bytes { record: id, at: 0, total, part: &bytes[..part] }.encode(1, &mut cut).expect("part 1 encodes");
     Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut cut).expect("Declare encodes");
     let mut mode = RunMode::new(alloc());
-    let error = mode.on_into(Event::Frame(&cut), &mut acts).expect_err("a record cut short");
+    let error = mode.on(Event::Frame(&cut), &mut acts).expect_err("a record cut short");
     assert_eq!(refusal(error), (id, SentRefused::Partial { got: part as u64, total }));
 
     let mut whole = std::vec::Vec::new();
@@ -204,7 +204,7 @@ fn the_wire_refuses_a_record_cut_short_and_takes_a_whole_one() {
     Down::Publish { slot: Slot(2), tier: Tier::Zero, record: id }.encode(10, &mut whole).expect("Publish encodes");
     let mut mode = RunMode::new(alloc());
     acts.clear();
-    mode.on_into(Event::Frame(&whole), &mut acts).expect("whole parts, then the record's publication");
+    mode.on(Event::Frame(&whole), &mut acts).expect("whole parts, then the record's publication");
     let mut scratch = std::vec::Vec::new();
     assert_eq!(mode.received.bytes_of(id, &NoFiles, &mut scratch).expect("held"), &bytes[..]);
 }

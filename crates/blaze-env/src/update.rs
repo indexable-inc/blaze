@@ -6,7 +6,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Arena, FrameVec};
+use blaze_own::Arena;
 use blaze_text::Writes;
 
 use crate::ArenaGuard;
@@ -180,7 +180,7 @@ pub fn plan_env_update<'a>(
     with alloc = arena.alloc() { actions.append(pin_action) }?;
 
     // 2. Match every declared package in `manifest` to a Rule-74 `VerifiedArtifact` proof.
-    let mut next_pkgs = FrameVec::new();
+    let mut next_pkgs = ArenaGuard::new();
     for spec in manifest.packages.as_slice() {
         let Some(found) = verified_pkgs
             .iter()
@@ -191,7 +191,7 @@ pub fn plan_env_update<'a>(
             });
         };
         let locked = found.as_locked();
-        next_pkgs.try_push(&arena, locked).map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { next_pkgs.append(locked) }?;
 
         let prev_entry = current_lock.and_then(|c| {
             c.lock()
@@ -240,8 +240,7 @@ pub fn plan_env_update<'a>(
     }
 
     // 4. Copy explicit deterministic env vars from manifest.
-    let vars = FrameVec::try_from_slice_in(&arena, manifest.vars.as_slice())
-        .map_err(|_| EnvError::AllocFailed)?;
+    let vars = with alloc = arena.alloc() { ArenaGuard::try_from_slice(manifest.vars.as_slice()) }?;
 
     let next_lock = VerifiedEnvLock::seal(
         EnvLock {

@@ -43,7 +43,7 @@
 
 use blaze_build_script::guarded::GuardedVec;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::crate_env::{BinNames, EnvFacts, SeenRoot};
 use blaze_scope::resolve::SourceTexts;
 use blaze_unit_graph::PackageMetaVars;
@@ -330,7 +330,7 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, ListError> {
 /// The list of a world with no graph beside it: `script_of(at)` is the name of crate `at`'s
 /// `Script` part (its kind byte and 32-byte subject) when it has a build script whose run is a
 /// task; nothing public, no module, run or macro ([`encode_with`] for a world's maker).
-pub fn encode<'a>(world: &World<'_>, script_of: &dyn Fn(usize) -> Option<[u8; 33]>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ListError> {
+pub fn encode<'a>(world: &World<'_>, script_of: &dyn Fn(usize) -> Option<[u8; 33]>, alloc: Alloc<'a>) -> Result<GuardedVec<'a, u8>, ListError> {
     encode_with(world, &ScriptsOnly(script_of), alloc)
 }
 
@@ -342,11 +342,11 @@ pub fn cfg_test(world: &World<'_>, at: usize) -> bool {
 /// The list of `world`, its rows in the world's order, and the planners' facts `facts` (module
 /// docs). Every table is written in an order of the world's or of a subject's, never of a map
 /// or of this machine (rule 25): two makers of one world write equal bytes.
-pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ListError> {
+pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a>) -> Result<GuardedVec<'a, u8>, ListError> {
     with alloc = alloc { encode_tables(world, facts) }
 }
 
-fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<AVec<'a, u8>, ListError> using alloc: Alloc<'a> {
+fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<GuardedVec<'a, u8>, ListError> using alloc: Alloc<'a> {
     let crates = &world.crates;
     let n = crates.len();
     u32_of(n, "row count")?;
@@ -541,7 +541,7 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<AVec<'a
         return Err(ListError::Form { what: "the macros are not strictly by subject", at: 0 });
     }
     let tables = by_key.len() + modules.len() + runs.len() + producers.len() + macros.len();
-    let mut out: AVec<'a, u8> = AVec::with_capacity_in(HEADER_LEN + rows.len() + deps.len() + trees.len() + corrected.len() + tables + heap.len(), alloc);
+    let mut out = GuardedVec::with_capacity(HEADER_LEN + rows.len() + deps.len() + trees.len() + corrected.len() + tables + heap.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&[0, 0]);

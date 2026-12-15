@@ -8,7 +8,7 @@
 use core::fmt;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, Alloc, DropWith, LinearGuard, replace_linear, take_option};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear, take_option};
 
 /// Structured representation of a parsed CLI `--help` or `man` page.
 pub struct HelpDoc<'a> {
@@ -296,9 +296,7 @@ fn extract_command_name_in(cmd_source: &str, usage: &[String]) -> String using a
         }
         out.free();
     }
-    if let Some(first_u) = usage.first()
-        && let Some(word) = first_u.as_str().split_whitespace().next()
-    {
+    if let Some(word) = usage.first().and_then(|line| line.as_str().split_whitespace().next()) {
         return String::from_str(word);
     }
     String::from_str("command")
@@ -363,9 +361,7 @@ fn parse_section_heading(raw: &str) -> Option<(&str, Option<&str>)> {
         return None;
     }
     // Git-style `(see also: git help tutorial)` heading.
-    if let Some(open) = trimmed.find("(see also:")
-        && trimmed.ends_with(')')
-    {
+    if let Some(open) = trimmed.find("(see also:").filter(|_| trimmed.ends_with(')')) {
         let title = trimmed[..open].trim().trim_end_matches(':');
         let see = trimmed[open + "(see also:".len()..trimmed.len() - 1].trim();
         if !title.is_empty() {
@@ -524,9 +520,7 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                     cmd: String::from_str(trimmed),
                     desc: String::from_str(desc),
                 });
-            } else if let Some(last) = last_mut(examples)
-                && last.desc.is_empty()
-            {
+            } else if let Some(last) = last_mut(examples).filter(|last| last.desc.is_empty()) {
                 last.desc.push_str(trimmed);
             } else {
                 examples.push(HelpExample {
@@ -540,24 +534,17 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
 
         // 3. Section headings (only treat unindented heading as a section if followed by indented
         //    rows or explicitly a known section header like `Options:` / `Commands:` / `Examples:`).
-        if !raw.starts_with(' ')
-            && !raw.starts_with('\t')
-            && let Some((title, see_also)) = parse_section_heading(raw)
-        {
+        if let Some((title, see_also)) = parse_section_heading(raw) {
             let next_nonempty = clean_lines[i + 1..]
                 .iter()
                 .find(|l| !l.as_str().trim().is_empty());
-            let next_is_indented = next_nonempty
-                .is_some_and(|l| l.as_str().starts_with(' ') || l.as_str().starts_with('\t'));
             if title.eq_ignore_ascii_case("examples") || title.eq_ignore_ascii_case("example") {
                 in_examples = true;
                 pending_example_desc = None;
                 i += 1;
                 continue;
             }
-            if next_is_indented
-                && let Some(next_line) = next_nonempty
-            {
+            if let Some(next_line) = next_nonempty.filter(|line| line.as_str().starts_with([' ', '\t'])) {
                 // Make sure the next indented line actually looks like a help item
                 // (not an arbitrary indented quote).
                 let next_str = next_line.as_str();
@@ -604,9 +591,7 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
                 continue;
             }
             // Wrapped continuation of the previous item's description.
-            if let Some(sec) = last_mut(sections)
-                && let Some(item) = last_mut(&mut sec.items)
-            {
+            if let Some(item) = last_mut(sections).and_then(|sec| last_mut(&mut sec.items)) {
                 if !item.desc.is_empty() {
                     item.desc.push(' ');
                 }
@@ -640,11 +625,10 @@ fn parse_help_doc<'a>(cmd_source: &str, raw_lines: &[&str]) -> Option<HelpDoc<'a
             summary.push_str(trimmed);
         } else {
             // Join consecutive non-blank footer lines into clean paragraphs.
-            if let Some(last_note) = last_mut(notes)
-                && i > 0
+            let continuation = i > 0
                 && !clean_lines[i - 1].as_str().trim().is_empty()
-                && !trimmed.starts_with('\'')
-            {
+                && !trimmed.starts_with('\'');
+            if let Some(last_note) = last_mut(notes).filter(|_| continuation) {
                 last_note.push(' ');
                 last_note.push_str(trimmed);
             } else {
@@ -778,45 +762,40 @@ pub fn curated_examples_for_in(command: &str) -> Vec<HelpExample> using alloc: A
 
 /// Promote single-quoted CLI invocations like `'git help -a'` in footer notes into Markdown
 /// inline `` `code` `` spans so they render as clickable chips.
-pub fn promote_single_quoted_commands_in<'a>(
-    text: &str,
-    root_cmd: &str,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
-    let root = root_cmd.split_whitespace().next().unwrap_or(root_cmd);
-    let mut out = AString::with_capacity_in(text.len() + 16, alloc);
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            if prev_ok
-                && let Some(rel_end) = text[i + 1..].find('\'')
-                && rel_end > 0
-                && rel_end <= 48
-            {
-                let inner = &text[i + 1..i + 1 + rel_end];
-                let matches_root = !root.is_empty()
-                    && (inner == root
-                        || inner
-                            .strip_prefix(root)
-                            .is_some_and(|rest| rest.starts_with(' ')));
-                if matches_root || inner.starts_with('-') {
-                    out.push('`');
-                    out.push_str(inner);
-                    out.push('`');
-                    i = i + 1 + rel_end + 1;
-                    continue;
+pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Alloc<'_>) -> String {
+    with alloc = alloc {
+        let root = root_cmd.split_whitespace().next().unwrap_or(root_cmd);
+        let mut out = String::with_capacity(text.len() + 16);
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let closing = prev_ok.then(|| text[i + 1..].find('\'')).flatten();
+                if let Some(rel_end) = closing.filter(|len| (1..=48).contains(len)) {
+                    let inner = &text[i + 1..i + 1 + rel_end];
+                    let matches_root = !root.is_empty()
+                        && (inner == root
+                            || inner
+                                .strip_prefix(root)
+                                .is_some_and(|rest| rest.starts_with(' ')));
+                    if matches_root || inner.starts_with('-') {
+                        out.push('`');
+                        out.push_str(inner);
+                        out.push('`');
+                        i = i + 1 + rel_end + 1;
+                        continue;
+                    }
                 }
             }
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        let Some(ch) = text[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
+        out
     }
-    out
 }
 
 /// Primary flag token to insert into composer when clicking a flag spec
@@ -1012,6 +991,7 @@ mod tests {
             promoted.as_str(),
             "Run `git help -a` or `git` with `-v`; don't touch 'other text' or it's fine."
         );
+        promoted.drop_with(alloc);
     }
 
     #[test]

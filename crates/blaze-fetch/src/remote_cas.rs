@@ -11,7 +11,7 @@ use core::cmp::Ordering;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, Full, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, FixedString, Full, LinearGuard};
 
 use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
 use crate::digest::{self, ct_eq_32};
@@ -971,11 +971,10 @@ impl<'a> VerifiedPullBatchReq<'a> {
 }
 
 /// Encodes a `BLZBAT01` 1-RTT pull batch request (`1..=MAX_BATCH_KEYS` keys + BLAKE3 trailer).
-pub fn encode_pull_batch_req<'id, A: Allocator>(
+pub fn encode_pull_batch_req(
     keys: &[[u8; 32]],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    encode_items(BATCH_KIND_PULL_REQ, keys, 0, alloc, |key| (key, None, &[]))
+) -> Result<Vec<u8>, RemoteCasError> using alloc: Alloc<'_> {
+    encode_items(BATCH_KIND_PULL_REQ, keys, 0, |key| (key, None, &[]))
 }
 
 /// Decodes and verifies a `BLZBAT01` 1-RTT pull batch request (zero-copy).
@@ -1043,12 +1042,11 @@ impl<'b, 'a, 'id, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for DecodedPu
 }
 
 /// Encodes a `BLZBAT01` 1-RTT pull batch response (`0..=MAX_BATCH_KEYS` items + BLAKE3 trailer).
-pub fn encode_pull_batch_resp<'id, A: Allocator>(
+pub fn encode_pull_batch_resp(
     items: &[BatchRespItem<'_>],
     max_payload_bytes: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    encode_items(BATCH_KIND_PULL_RESP, items, max_payload_bytes, alloc, |item| {
+) -> Result<Vec<u8>, RemoteCasError> using alloc: Alloc<'_> {
+    encode_items(BATCH_KIND_PULL_RESP, items, max_payload_bytes, |item| {
         (&item.key, Some((item.status, item.signature_verified)), item.payload)
     })
 }
@@ -1133,12 +1131,11 @@ impl<'b, 'a, 'id, A: Allocator> DropWith<&'b BrandedAlloc<'id, A>> for DecodedPu
 }
 
 /// Encodes a `BLZBAT01` delta-only push batch request (`1..=MAX_BATCH_KEYS` items).
-pub fn encode_push_batch_req<'id, A: Allocator>(
+pub fn encode_push_batch_req(
     items: &[BatchPushItem<'_>],
     max_payload_bytes: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    encode_items(BATCH_KIND_PUSH_REQ, items, max_payload_bytes, alloc, |item| {
+) -> Result<Vec<u8>, RemoteCasError> using alloc: Alloc<'_> {
+    encode_items(BATCH_KIND_PUSH_REQ, items, max_payload_bytes, |item| {
         (&item.key, None, item.payload)
     })
 }
@@ -1702,15 +1699,14 @@ fn add_payload(total: usize, len: usize, max: usize) -> Result<usize, RemoteCasE
 // Both item formats have a 32-byte key and 8 bytes of kind-specific metadata.
 const ITEM_HEADER_BYTES: usize = 40;
 
-// Emit directly into the CLI's branded wire buffer. A second payload-sized copy
+// Emit directly into the wire buffer. A second payload-sized copy
 // would double peak storage for a full batch.
-fn encode_items<'id, A: Allocator, T>(
+fn encode_items<T>(
     kind: u8,
     items: &[T],
     max_payload_bytes: usize,
-    alloc: &BrandedAlloc<'id, A>,
     parts: impl Fn(&T) -> (&[u8; 32], Option<(BatchItemStatus, bool)>, &[u8]),
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
+) -> Result<Vec<u8>, RemoteCasError> using alloc: Alloc<'_> {
     let count = batch_count(items.len(), kind)?;
     let mut total = 0;
     let header_bytes = if kind == BATCH_KIND_PULL_REQ {
@@ -1731,16 +1727,16 @@ fn encode_items<'id, A: Allocator, T>(
         .and_then(|n| n.checked_add(BATCH_HEADER_BYTES + BATCH_TRAILER_BYTES))
         .ok_or(RemoteCasError::LengthOverflow)?;
     let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
+        Vec::try_with_capacity(total_len)
             .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        move |v: Vec<u8>| v.drop_with(alloc),
     );
     let mut hasher = blaze_ids::b3::Hasher::new();
     hasher.update(BATCH_TRAILER_DOMAIN);
     {
         let mut write = |bytes: &[u8]| {
             hasher.update(bytes);
-            out.try_extend_from_slice(alloc, bytes).map_err(|_| RemoteCasError::AllocFailure)
+            out.try_extend_from_slice(bytes).map_err(|_| RemoteCasError::AllocFailure)
         };
         write(&BATCH_MAGIC)?;
         write(&BATCH_VERSION.to_le_bytes())?;
@@ -1767,7 +1763,7 @@ fn encode_items<'id, A: Allocator, T>(
             write(payload)?;
         }
     }
-    out.try_extend_from_slice(alloc, &hasher.finalize())
+    out.try_extend_from_slice(&hasher.finalize())
         .map_err(|_| RemoteCasError::AllocFailure)?;
     Ok(LinearGuard::dismiss(out))
 }
@@ -1956,15 +1952,18 @@ mod tests {
             let k2 = blaze_ids::b3::hash(b"record-missing");
 
             // 1. Pull request codec round-trip + tamper refusal.
-            let req_wire = must_ok(encode_pull_batch_req(&[k0, k1, k2], &alloc), "enc pull req");
+            let erased = Erased::new(&counting);
+            let grant = erased.handle();
+            let req_wire = LinearGuard::new(
+                must_ok(with alloc = grant { encode_pull_batch_req(&[k0, k1, k2]) }, "enc pull req"),
+                |v| v.drop_with(grant),
+            );
             let req_dec = must_ok(decode_pull_batch_req(req_wire.as_slice()), "dec pull req");
             assert!(req_dec.len() == 3);
             assert!(req_dec.key(0) == Some(k0));
             assert!(req_dec.key(1) == Some(k1));
             assert!(req_dec.key(2) == Some(k2));
 
-            let erased = Erased::new(&counting);
-            let grant = erased.handle();
             let mut bad_req = with alloc = grant {
                 LinearGuard::new(
                     must_ok(Vec::try_from_slice(req_wire.as_slice()), "clone pull req"),
@@ -1998,13 +1997,19 @@ mod tests {
                     payload: b"",
                 },
             ];
-            let resp_wire = must_ok(
-                encode_pull_batch_resp(&resp_items, MAX_BATCH_PAYLOAD_BYTES, &alloc),
-                "enc pull resp",
+            let resp_wire = LinearGuard::new(
+                must_ok(
+                    with alloc = grant { encode_pull_batch_resp(&resp_items, MAX_BATCH_PAYLOAD_BYTES) },
+                    "enc pull resp",
+                ),
+                |v| v.drop_with(grant),
             );
-            let resp_dec = must_ok(
-                decode_pull_batch_resp(resp_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &alloc),
-                "dec pull resp",
+            let resp_dec = LinearGuard::new(
+                must_ok(
+                    decode_pull_batch_resp(resp_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    "dec pull resp",
+                ),
+                |decoded| decoded.free(&alloc),
             );
             assert!(resp_dec.items().len() == 3);
             assert!(resp_dec.items()[0] == resp_items[0]);
@@ -2016,13 +2021,19 @@ mod tests {
                 BatchPushItem { key: k0, payload: b"record-zero" },
                 BatchPushItem { key: k1, payload: b"record-one" },
             ];
-            let push_wire = must_ok(
-                encode_push_batch_req(&push_items, MAX_BATCH_PAYLOAD_BYTES, &alloc),
-                "enc push req",
+            let push_wire = LinearGuard::new(
+                must_ok(
+                    with alloc = grant { encode_push_batch_req(&push_items, MAX_BATCH_PAYLOAD_BYTES) },
+                    "enc push req",
+                ),
+                |v| v.drop_with(grant),
             );
-            let push_dec = must_ok(
-                decode_push_batch_req(push_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &alloc),
-                "dec push req",
+            let push_dec = LinearGuard::new(
+                must_ok(
+                    decode_push_batch_req(push_wire.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &alloc),
+                    "dec push req",
+                ),
+                |decoded| decoded.free(&alloc),
             );
             assert!(push_dec.items().len() == 2);
             assert!(push_dec.items()[0] == push_items[0]);
@@ -2042,12 +2053,6 @@ mod tests {
                 must_err(decode_push_batch_resp(&ack_wire), "tampered ack")
                     == RemoteCasError::BatchTrailerMismatch
             );
-
-            push_dec.free(&alloc);
-            push_wire.free(&alloc);
-            resp_dec.free(&alloc);
-            resp_wire.free(&alloc);
-            req_wire.free(&alloc);
         });
         counting.assert_empty();
     }

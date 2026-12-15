@@ -11,7 +11,7 @@ use core::fmt;
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::String as CapString;
-use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, String};
 use blaze_sim::{Broke, Config, Tape};
 use edition::{Edition, PackageEdition};
 
@@ -258,7 +258,7 @@ impl P {
         }
         // Unstable (core's sort; std's stable one is not in a no_std test): feature names are unique.
         features.sort_unstable_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
-        let mut deps = Vec::new_in(a());
+        let mut deps = scratch(a());
         for d in self.deps.iter() {
             let mut fs = scratch(a());
             for f in d.features.iter() {
@@ -276,9 +276,9 @@ impl P {
                 artifact: None,
             });
         }
-        let mut bins = Vec::new_in(a());
+        let mut bins = scratch(a());
         for (b, required) in self.bins.iter() {
-            let mut required_features = Vec::new_in(a());
+            let mut required_features = scratch(a());
             for f in required.iter() {
                 required_features.push(t(f));
             }
@@ -361,19 +361,11 @@ fn lock_text(world: &[P]) -> Buffer {
 }
 
 fn mac() -> TargetDesc<'static> {
-    let mut cfg = Vec::new_in(a());
-    cfg.push(CfgAtom::flag("unix", a()));
-    cfg.push(CfgAtom::pair("target_os", "macos", a()));
-    cfg.push(CfgAtom::pair("target_arch", "aarch64", a()));
-    TargetDesc::new("aarch64-apple-darwin", cfg, a())
+    TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", a()), CfgAtom::pair("target_os", "macos", a()), CfgAtom::pair("target_arch", "aarch64", a())], a())
 }
 
 fn windows() -> TargetDesc<'static> {
-    let mut cfg = Vec::new_in(a());
-    cfg.push(CfgAtom::flag("windows", a()));
-    cfg.push(CfgAtom::pair("target_os", "windows", a()));
-    cfg.push(CfgAtom::pair("target_arch", "x86_64", a()));
-    TargetDesc::new("x86_64-pc-windows-msvc", cfg, a())
+    TargetDesc::new("x86_64-pc-windows-msvc", [CfgAtom::flag("windows", a()), CfgAtom::pair("target_os", "windows", a()), CfgAtom::pair("target_arch", "x86_64", a())], a())
 }
 
 /// How a fixture is solved.
@@ -410,11 +402,11 @@ fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Res
     let id_of = |p: &P| -> LockId {
         lock.named(&p.name).find(|id| lock.package(*id).version.own() == p.version).expect("every fixture package is locked")
     };
-    let mut roots = Vec::new_in(a());
+    let mut roots = scratch(a());
     for p in world.iter().filter(|p| p.member) {
         roots.push(id_of(p));
     }
-    let mut features = Vec::new_in(a());
+    let mut features = scratch(a());
     for f in o.features.iter() {
         features.push(t(f));
     }
@@ -753,9 +745,9 @@ fn integration_tests_examples_and_benches_are_units() {
     let root = lock.named("pkg").next().expect("pkg is locked");
     let rand = lock.named("rand").next().expect("rand is locked");
     let graph_for = |tests: bool| -> Buffer {
-        let mut roots = Vec::new_in(a());
+        let mut roots = scratch(a());
         roots.push(root);
-        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests };
+        let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests };
         let target = mac();
         let host = mac();
         let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
@@ -1364,20 +1356,20 @@ fn lay_out_files(files: &[(Txt, Txt)], source: &mut record::Source) -> blaze_man
 }
 
 /// The record's bytes and source digest of the workspace of `files`, all members asked.
-fn graph_record(files: &[(Txt, Txt)]) -> (Vec<u8, Alloc<'static>>, [u8; 32]) {
+fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
     let lock_text = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n";
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let mut source = record::Source::new();
     source.lock(lock_text.as_bytes());
     let units = lay_out_files(files, &mut source);
-    let mut roots = Vec::new_in(a());
+    let mut roots = scratch(a());
     let mut members = scratch(a());
     for m in units.members.iter() {
         let id = lock.named(&m.name).next().expect("member locked");
         roots.push(id);
         members.push((id, Package::from_member(m, a())));
     }
-    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let target = mac();
     source.resolution(Resolver::V2, &members, &[], &[]).platform("target", &target).platform("host", &target).ask(&ask);
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
@@ -1451,12 +1443,12 @@ version = \"0.1.0\"
     let foo2_id = lock.named("foo").find(|id| blaze_own::format_in!(a(), "{}", lock.package(*id).version) == "2.0.0").expect("foo 2.0.0");
     let helper_id = lock.named("helper").next().expect("helper");
 
-    let empty_pkg = |name: &str, deps: Vec<Dep<'static>, Alloc<'static>>| -> Package<'static> {
+    let empty_pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         Package {
             name: t(name),
             edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
             lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
-            bins: Vec::new_in(a()),
+            bins: scratch(a()),
             extras: scratch(a()),
             build: None,
             links: None,
@@ -1480,25 +1472,25 @@ version = \"0.1.0\"
 
     let app_pkg = empty_pkg(
         "app",
-        blaze_own::vec_in![a();
+        vec_t![
             make_dep("foo", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("1.0")) }),
             make_dep("foo2", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("2.0")) }),
         ],
     );
     let foo1_pkg = empty_pkg(
         "foo",
-        blaze_own::vec_in![a();
+        vec_t![
             make_dep("helper", "helper", DepKind::Normal, DepSource::Path),
             // Not in Cargo.lock: must be ignored because foo 1.0.0 is NOT a workspace member.
             make_dep("missing_dev", "missing_dev", DepKind::Dev, DepSource::Registry { req: Some(t("1.0")) }),
         ],
     );
-    let foo2_pkg = empty_pkg("foo", blaze_own::vec_in![a();]);
-    let helper_pkg = empty_pkg("helper", blaze_own::vec_in![a();]);
+    let foo2_pkg = empty_pkg("foo", scratch(a()));
+    let helper_pkg = empty_pkg("helper", scratch(a()));
 
-    let mut roots = Vec::new_in(a());
+    let mut roots = scratch(a());
     roots.push(app_id);
-    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: true };
+    let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: true };
     let target = mac();
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     res.member(app_id, app_pkg.clone()).expect("member app");
@@ -1521,16 +1513,16 @@ version = \"0.1.0\"
     assert!(!summary.iter().any(|s| s.starts_with("foo 1.0.0 Test")), "patched package must not get a test harness: {summary:?}");
 
     // CONTROL: without supplying the patched path package, `Pass::Partial` refuses with `foo 1.0.0` missing.
-    let mut roots2 = Vec::new_in(a());
+    let mut roots2 = scratch(a());
     roots2.push(app_id);
-    let ask2 = Ask { roots: roots2, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask2 = Ask { roots: roots2, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut missing = Resolution::new(&lock, &target, &target, &ask2, Resolver::V2, a());
     missing.member(app_id, app_pkg).expect("member app");
     match missing.pass().expect("pass missing") {
         Pass::Need(ids) => {
             for id in ids.iter().copied() {
                 if id == foo2_id {
-                    missing.package(id, Some(empty_pkg("foo", blaze_own::vec_in![a();]))).expect("foo2");
+                    missing.package(id, Some(empty_pkg("foo", scratch(a())))).expect("foo2");
                 } else {
                     missing.package(id, None).expect("unreadable");
                 }
@@ -1577,12 +1569,12 @@ version = \"0.0.0\"
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let shell_id = lock.named("shell").next().expect("shell");
     let bgit_id = lock.named("bgit").next().expect("bgit");
-    let pkg = |name: &str, deps: Vec<Dep<'static>, Alloc<'static>>| -> Package<'static> {
+    let pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         Package {
             name: t(name),
             edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
             lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
-            bins: Vec::new_in(a()),
+            bins: scratch(a()),
             extras: scratch(a()),
             build: None,
             links: None,
@@ -1606,14 +1598,14 @@ version = \"0.0.0\"
     let shell = |bgit: DepSource<'static>| {
         pkg(
             "shell",
-            blaze_own::vec_in![a(); line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
+            vec_t![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
         )
     };
     let target = mac();
     let ask = || {
-        let mut roots = Vec::new_in(a());
+        let mut roots = scratch(a());
         roots.push(shell_id);
-        Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false }
+        Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false }
     };
 
     let asked = ask();
@@ -1635,7 +1627,7 @@ version = \"0.0.0\"
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
     res.member(shell_id, shell(DepSource::Path)).expect("member shell");
-    res.package(bgit_id, Some(pkg("bgit", blaze_own::vec_in![a();]))).expect("path package bgit");
+    res.package(bgit_id, Some(pkg("bgit", scratch(a())))).expect("path package bgit");
     let graph = match res.pass().expect("pass") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("asked for {} package(s) with every reached package answered", ids.len()),
@@ -1683,11 +1675,11 @@ dependencies = [
     let cfg_if_id = lock.named("cfg-if").next().expect("cfg-if");
     let inner_id = lock.named("inner").next().expect("inner");
     let remote_id = lock.named("remote").next().expect("remote");
-    let make_pkg = |name: &str, deps: Vec<Dep<'static>, Alloc<'static>>| Package {
+    let make_pkg = |name: &str, deps: Vs<Dep<'static>>| Package {
         name: t(name),
         edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
         lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
-        bins: Vec::new_in(a()),
+        bins: scratch(a()),
         extras: scratch(a()),
         build: None,
         links: None,
@@ -1709,9 +1701,9 @@ dependencies = [
     };
     let target = mac();
     let ask = || {
-        let mut roots = Vec::new_in(a());
+        let mut roots = scratch(a());
         roots.push(app_id);
-        Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false }
+        Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false }
     };
 
     // 1. Unanswered `[patch.crates-io]` outside anchor refuses with `UnitError::PathOutsideAnchor`
@@ -1723,7 +1715,7 @@ dependencies = [
         app_id,
         make_pkg(
             "app",
-            blaze_own::vec_in![a();
+            vec_t![
                 dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
                 dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
                 dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
@@ -1731,8 +1723,8 @@ dependencies = [
         ),
     )
     .expect("app");
-    res.package(inner_id, Some(make_pkg("inner", blaze_own::vec_in![a();]))).expect("inner");
-    res.package(remote_id, Some(make_pkg("remote", blaze_own::vec_in![a();]))).expect("remote");
+    res.package(inner_id, Some(make_pkg("inner", scratch(a())))).expect("inner");
+    res.package(remote_id, Some(make_pkg("remote", scratch(a())))).expect("remote");
     match res.pass() {
         Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
             assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../vendor/cfg-if"));
@@ -1744,7 +1736,7 @@ dependencies = [
 
     // 2. Local package with answered `DepSource::OutsideAnchor` (`../../../libs/inner`) AND
     //    answered `[patch.crates-io]` (`cfg-if`) resolves cleanly!
-    res.package(cfg_if_id, Some(make_pkg("cfg-if", blaze_own::vec_in![a();]))).expect("cfg-if");
+    res.package(cfg_if_id, Some(make_pkg("cfg-if", scratch(a())))).expect("cfg-if");
     let graph = match res.pass().expect("pass with answered external path packages") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("unexpected Need: {ids:?}"),
@@ -1763,7 +1755,7 @@ dependencies = [
         app_id,
         make_pkg(
             "app",
-            blaze_own::vec_in![a();
+            vec_t![
                 dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
                 dep_line("inner", DepSource::Path),
                 dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
@@ -1771,11 +1763,11 @@ dependencies = [
         ),
     )
     .expect("app");
-    sec.package(cfg_if_id, Some(make_pkg("cfg-if", blaze_own::vec_in![a();]))).expect("cfg-if");
-    sec.package(inner_id, Some(make_pkg("inner", blaze_own::vec_in![a();]))).expect("inner");
+    sec.package(cfg_if_id, Some(make_pkg("cfg-if", scratch(a())))).expect("cfg-if");
+    sec.package(inner_id, Some(make_pkg("inner", scratch(a())))).expect("inner");
     sec.package(
         remote_id,
-        Some(make_pkg("remote", blaze_own::vec_in![a(); dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
+        Some(make_pkg("remote", vec_t![dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
     )
     .expect("remote");
     match sec.pass() {
@@ -1824,7 +1816,7 @@ version = "2.0.0"
         source: DepSource::Git { url: t(url) },
         artifact: None,
     };
-    let make_pkg = |name: &str, deps: Vec<Dep<'static>, Alloc<'static>>, patched_from: Option<&str>| -> Package<'static> {
+    let make_pkg = |name: &str, deps: Vs<Dep<'static>>, patched_from: Option<&str>| -> Package<'static> {
         let mut pf = scratch(a());
         if let Some(src) = patched_from {
             pf.push(t(src));
@@ -1833,7 +1825,7 @@ version = "2.0.0"
             name: t(name),
             edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
             lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
-            bins: Vec::new_in(a()),
+            bins: scratch(a()),
             extras: scratch(a()),
             build: None,
             links: None,
@@ -1845,19 +1837,19 @@ version = "2.0.0"
     };
     let app_pkg = make_pkg(
         "app",
-        blaze_own::vec_in![a();
+        vec_t![
             make_dep("foo_a", "https://example.com/a/foo.git"),
             make_dep("foo_b", "https://example.com/b/foo"),
         ],
         None,
     );
-    let foo1_pkg = make_pkg("foo", blaze_own::vec_in![a();], Some("https://example.com/a/foo"));
-    let foo2_pkg = make_pkg("foo", blaze_own::vec_in![a();], Some("https://example.com/b/foo.git"));
+    let foo1_pkg = make_pkg("foo", scratch(a()), Some("https://example.com/a/foo"));
+    let foo2_pkg = make_pkg("foo", scratch(a()), Some("https://example.com/b/foo.git"));
 
     let target = mac();
-    let mut roots = Vec::new_in(a());
+    let mut roots = scratch(a());
     roots.push(app_id);
-    let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     res.member(app_id, app_pkg).expect("member app");
     res.package(foo1_id, Some(foo1_pkg)).expect("foo1");
@@ -1884,8 +1876,8 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
     let target = mac();
     let host = mac();
     let mut ask = Ask {
-        roots: Vec::new_in(a()),
-        features: Vec::new_in(a()),
+        roots: scratch(a()),
+        features: scratch(a()),
         all_features: false,
         no_default_features: false,
         tests: true,
@@ -1913,7 +1905,7 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
     graph.units[0].cfg = saved.clone();
 
     // Missing cfg atom is rejected.
-    graph.units[0].cfg.pop();
+    graph.units[0].cfg.values_mut().pop();
     assert!(record::encode(&graph, &target, &host, a()).is_err(), "missing cfg atom rejected");
     graph.units[0].cfg = saved;
 }
@@ -1926,19 +1918,10 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
 #[test]
 fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_scripts() {
     let linux_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::flag("unix", a()));
-        cfg.push(CfgAtom::pair("target_os", "linux", a()));
-        cfg.push(CfgAtom::pair("target_arch", "x86_64", a()));
-        TargetDesc::new("x86_64-unknown-linux-gnu", cfg, a())
+        TargetDesc::new("x86_64-unknown-linux-gnu", [CfgAtom::flag("unix", a()), CfgAtom::pair("target_os", "linux", a()), CfgAtom::pair("target_arch", "x86_64", a())], a())
     };
     let wasi_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_family", "wasm", a()));
-        cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        cfg.push(CfgAtom::pair("target_env", "p1", a()));
-        cfg.push(CfgAtom::pair("target_arch", "wasm32", a()));
-        TargetDesc::new("wasm32-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", [CfgAtom::pair("target_family", "wasm", a()), CfgAtom::pair("target_os", "wasi", a()), CfgAtom::pair("target_env", "p1", a()), CfgAtom::pair("target_arch", "wasm32", a())], a())
     };
 
     let ps = [
@@ -1978,9 +1961,9 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
 
     // 1. Host Linux UnitGraph has ONLY bitflags + linux_raw_sys under rustix_like (NO libc, NO errno).
-    let mut ask_roots = Vec::new_in(a());
+    let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
@@ -2046,14 +2029,10 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
 #[test]
 fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct() {
     let linux_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_os", "linux", a()));
-        TargetDesc::new("x86_64-unknown-linux-gnu", cfg, a())
+        TargetDesc::new("x86_64-unknown-linux-gnu", [CfgAtom::pair("target_os", "linux", a())], a())
     };
     let wasi_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm32-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", [CfgAtom::pair("target_os", "wasi", a())], a())
     };
 
     let ps = [
@@ -2069,9 +2048,9 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
     let text = lock_text(&ps);
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
 
-    let mut ask_roots = Vec::new_in(a());
+    let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     host_res.package(LockId(1), Some(ps[1].facts())).expect("shared");
@@ -2124,9 +2103,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
 #[test]
 fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_build_deps() {
     let wasi_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm32-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", [CfgAtom::pair("target_os", "wasi", a())], a())
     };
 
     let ps = [
@@ -2187,15 +2164,10 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
 #[test]
 fn host_only_build_script_preserves_host_feature_side_without_server_and_across_record() {
     let linux_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::flag("unix", a()));
-        cfg.push(CfgAtom::pair("target_os", "linux", a()));
-        TargetDesc::new("x86_64-unknown-linux-gnu", cfg, a())
+        TargetDesc::new("x86_64-unknown-linux-gnu", [CfgAtom::flag("unix", a()), CfgAtom::pair("target_os", "linux", a())], a())
     };
     let wasi_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm32-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", [CfgAtom::pair("target_os", "wasi", a())], a())
     };
 
     let ps = [
@@ -2209,9 +2181,9 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     let text = lock_text(&ps);
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
 
-    let mut ask_roots = Vec::new_in(a());
+    let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
@@ -2288,15 +2260,10 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
 #[test]
 fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     let linux_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::flag("unix", a()));
-        cfg.push(CfgAtom::pair("target_os", "linux", a()));
-        TargetDesc::new("x86_64-unknown-linux-gnu", cfg, a())
+        TargetDesc::new("x86_64-unknown-linux-gnu", [CfgAtom::flag("unix", a()), CfgAtom::pair("target_os", "linux", a())], a())
     };
     let wasi_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm32-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", [CfgAtom::pair("target_os", "wasi", a())], a())
     };
 
     let ps = [
@@ -2310,9 +2277,9 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     let text = lock_text(&ps);
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
 
-    let mut ask_roots = Vec::new_in(a());
+    let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
@@ -2368,15 +2335,10 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
 #[test]
 fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let linux_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::flag("unix", a()));
-        cfg.push(CfgAtom::pair("target_os", "linux", a()));
-        TargetDesc::new("x86_64-unknown-linux-gnu", cfg, a())
+        TargetDesc::new("x86_64-unknown-linux-gnu", [CfgAtom::flag("unix", a()), CfgAtom::pair("target_os", "linux", a())], a())
     };
     let wasi_desc = {
-        let mut cfg = Vec::new_in(a());
-        cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm32-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", [CfgAtom::pair("target_os", "wasi", a())], a())
     };
 
     let ps = [
@@ -2387,9 +2349,9 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let text = lock_text(&ps);
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
 
-    let mut ask_roots = Vec::new_in(a());
+    let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
-    let ask = Ask { roots: ask_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: ask_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V1, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
@@ -2575,9 +2537,9 @@ version = "0.1.0"
     let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
     let target = mac();
     let resolve_root = |root_name: &str, tests: bool, features: &[&str], target_desc: &TargetDesc<'static>| {
-        let mut roots = Vec::new_in(a());
+        let mut roots = scratch(a());
         roots.push(id_of(root_name));
-        let mut feats = Vec::new_in(a());
+        let mut feats = scratch(a());
         for f in features {
             feats.push(t(f));
         }
@@ -2648,7 +2610,7 @@ version = "0.1.0"
 
     // 6. Platform-gated artifact dep (`cfg(windows)`) succeeds on macOS, fails narrowly on Windows.
     assert!(matches!(resolve_root("app-win", false, &[], &target), Ok(Pass::Done(_))));
-    let windows = TargetDesc::new("x86_64-pc-windows-msvc", blaze_own::vec_in![a(); CfgAtom::flag("windows", a())], a());
+    let windows = TargetDesc::new("x86_64-pc-windows-msvc", [CfgAtom::flag("windows", a())], a());
     assert!(matches!(
         resolve_root("app-win", false, &[], &windows),
         Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Normal, .. })
@@ -2704,11 +2666,11 @@ fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scr
     let host = mac();
 
     let settle_roots = |root_names: &[&str], tests: bool| -> (Pass<'static>, record::Source) {
-        let mut roots = Vec::new_in(a());
+        let mut roots = scratch(a());
         for &name in root_names {
             roots.push(id_of(name));
         }
-        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests };
+        let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests };
         let mut src = record::Source::new();
         src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&ask);
         let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
@@ -2796,11 +2758,11 @@ fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scr
     }
 
     // 4. Rule 21 cache-key separation: build -p app != test -p app != whole workspace.
-    let mut all_roots = Vec::new_in(a());
+    let mut all_roots = scratch(a());
     for p in world.iter().filter(|p| p.member) {
         all_roots.push(id_of(&p.name));
     }
-    let whole_ask = Ask { roots: all_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: true };
+    let whole_ask = Ask { roots: all_roots, features: scratch(a()), all_features: false, no_default_features: false, tests: true };
     let mut whole_src = record::Source::new();
     whole_src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&whole_ask);
     assert_ne!(build_src.finish(), test_src.finish(), "build -p app and test -p app must have distinct UnitGraph keys");

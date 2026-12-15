@@ -1,7 +1,7 @@
 //! Stack-guard policy and target instruction sequences.
 
 use blaze_lir::{Op, View, func::SlotKind};
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use super::enc_x64 as x64;
 use crate::{Arch, enc};
@@ -242,20 +242,20 @@ pub fn finish_aarch64_canary_branches(
     Some(())
 }
 
-pub fn emit_x86_64_prologue_canary(code: &mut AVec<'_, u8>, rbp_disp: i32, tls_offset: i32) {
+pub fn emit_x86_64_prologue_canary(code: &mut impl blaze_code::ByteSink, rbp_disp: i32, tls_offset: i32) {
     code.extend_from_slice(&[0x64, 0x4c, 0x8b, 0x1c, 0x25]);
     code.extend_from_slice(&tls_offset.to_le_bytes());
     x64::store_disp(code, 8, x64::R11, x64::RBP, rbp_disp);
 }
 
-pub fn emit_x86_64_epilogue_check(code: &mut AVec<'_, u8>, rbp_disp: i32, tls_offset: i32) -> usize {
+pub fn emit_x86_64_epilogue_check(code: &mut impl blaze_code::ByteSink, rbp_disp: i32, tls_offset: i32) -> usize {
     x64::load_disp(code, 8, x64::R11, x64::RBP, rbp_disp);
     code.extend_from_slice(&[0x64, 0x4c, 0x33, 0x1c, 0x25]);
     code.extend_from_slice(&tls_offset.to_le_bytes());
     x64::jcc_rel32(code, x64::Cc::Ne)
 }
 
-pub fn emit_x86_64_fail_block(code: &mut AVec<'_, u8>, got: bool) -> usize {
+pub fn emit_x86_64_fail_block(code: &mut impl blaze_code::ByteSink, got: bool) -> usize {
     let call = if got { x64::call_rip_got(code) } else { x64::call_rel32(code) };
     x64::ud2(code);
     call

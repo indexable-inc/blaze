@@ -4733,7 +4733,7 @@ mod tests {
             code[..caller.code.len()].copy_from_slice(&caller.code);
             code[callee_off..].copy_from_slice(callee);
             data.copy_from_slice(&callee_addr.to_le_bytes());
-            for reloc in &caller.relocs {
+            for reloc in caller.relocs.iter() {
                 assert_eq!((reloc.target, reloc.addend, reloc.in_relro), (0, 0, false));
                 let off = u64::from(reloc.at);
                 let pc = base + off;

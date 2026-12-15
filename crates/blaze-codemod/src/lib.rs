@@ -13,7 +13,7 @@
 //!   whitespace/comments around `::`, partial identifiers (`my_a::b::C2`), comments, and strings.
 //! - [`RuleKind::StringLiteral`]: exact or prefix string literal migration (with optional `$rest`
 //!   capture in `replace_expr`), skipping comments and (by default) outer/inner attributes such as
-//!   `#[doc = "..."]`, `#[expect(..., reason = "...")]`, `#[allow(...)]`, and `#[cfg(...)]`.
+//!   `#[doc = "..."]`, `#[expect(..., reason = "...")]`, and `#[cfg(...)]`.
 //! - Optional idempotent `add_use` insertion cleanly placed after leading module docs (`//!`) and
 //!   inner attributes (`#![...]`), or appended to an existing top-level `use` block.
 
@@ -31,7 +31,7 @@ use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
 use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 /// Maximum tokens a single `$...name` variadic capture may span (bounded progress, Rule 18).
 const MAX_VARIADIC_TOKENS: usize = 4096;
@@ -325,11 +325,18 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
     };
 
     let mut edits: Vec<SpanEdit<A>, A> = Vec::new_in(alloc);
+    // Returned edits retain their caller's allocator. Matching scratch stays local to the pass.
+    let output = alloc;
+    let scratch = Erased::new(alloc);
     match *rule {
         RuleKind::TokenPattern { pattern, replace } => {
             let compiled = compile_pattern(pattern, alloc)?;
             let tokens = tokenize_significant(src, alloc)?;
-            find_token_pattern_edits(src, tokens.as_slice(), compiled.as_slice(), replace, &mut edits, alloc)?;
+            with alloc = scratch.handle() {
+                find_token_pattern_edits(
+                    src, tokens.as_slice(), compiled.as_slice(), replace, &mut edits, output,
+                )
+            }?;
         }
         RuleKind::RenamePath { from, to } => {
             let path_pat = parse_path_pattern(from, to, alloc)?;
@@ -337,21 +344,21 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
             find_rename_path_edits(src, tokens.as_slice(), &path_pat, to.trim(), &mut edits, alloc)?;
         }
         RuleKind::StringLiteral { match_kind, replace_expr, skip_attrs } => {
-            if let StringMatch::Prefix(p) = match_kind
-                && p.is_empty()
-            {
+            if matches!(match_kind, StringMatch::Prefix("")) {
                 return Err(CodemodError::EmptyPattern);
             }
             let tokens = tokenize_significant(src, alloc)?;
-            find_string_literal_edits(
-                src,
-                tokens.as_slice(),
-                match_kind,
-                replace_expr,
-                skip_attrs,
-                &mut edits,
-                alloc,
-            )?;
+            with alloc = scratch.handle() {
+                find_string_literal_edits(
+                    src,
+                    tokens.as_slice(),
+                    match_kind,
+                    replace_expr,
+                    skip_attrs,
+                    &mut edits,
+                    output,
+                )
+            }?;
         }
         RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc) => {
             let tokens = tokenize_significant(src, alloc)?;
@@ -366,11 +373,11 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
     let SpliceOutcome { mut rewritten, hunks } = splice_span_edits(src, edits.as_slice(), alloc)?;
 
     let mut added_use = false;
-    if let Some(use_path) = normalized_use
-        && !contains_top_level_use(rewritten.as_str(), use_path, alloc)?
-    {
-        rewritten = insert_use_line(rewritten.as_str(), use_path, alloc)?;
-        added_use = true;
+    if let Some(use_path) = normalized_use {
+        if !contains_top_level_use(rewritten.as_str(), use_path, alloc)? {
+            rewritten = insert_use_line(rewritten.as_str(), use_path, alloc)?;
+            added_use = true;
+        }
     }
 
     Ok(Some(FilePlan {
@@ -883,13 +890,9 @@ pub fn tokenize_significant<A: Allocator + Copy>(
 
         if let Some(expected_close) = close_for_open(tok.kind) {
             open_stack.try_push((idx, expected_close)).map_err(|r| r.why)?;
-        } else if is_close_delim(tok.kind)
-            && let Some(&(_, expected)) = open_stack.as_slice().last()
-            && expected == tok.kind
-            && let Some((open_idx, _)) = open_stack.pop()
-            && let Some(slot) = out.as_mut_slice().get_mut(open_idx)
-        {
-            slot.matching_close = idx;
+        } else if open_stack.as_slice().last().is_some_and(|&(_, expected)| expected == tok.kind) {
+            let (open_idx, _) = open_stack.pop().expect("matched open delimiter");
+            out[open_idx].matching_close = idx;
         }
     }
 
@@ -1028,8 +1031,7 @@ fn compile_pattern<'p, A: Allocator + Copy>(
         if cur.kind == TokenKind::Dollar {
             // Escaped literal `$$`.
             if let Some(&next) = slice.get(i + 1)
-                && next.kind == TokenKind::Dollar
-                && next.start == cur.end
+                .filter(|t| t.kind == TokenKind::Dollar && t.start == cur.end)
             {
                 out.try_push(PatElem::Literal {
                     kind: TokenKind::Dollar,
@@ -1043,17 +1045,11 @@ fn compile_pattern<'p, A: Allocator + Copy>(
             }
 
             // Variadic `$...name`.
-            if let (Some(&d1), Some(&d2), Some(&d3), Some(&ident)) =
-                (slice.get(i + 1), slice.get(i + 2), slice.get(i + 3), slice.get(i + 4))
-                && d1.kind == TokenKind::Dot
-                && d2.kind == TokenKind::Dot
-                && d3.kind == TokenKind::Dot
-                && ident.kind == TokenKind::Ident
-                && d1.start == cur.end
-                && d2.start == d1.end
-                && d3.start == d2.end
-                && ident.start == d3.end
-            {
+            if let Some(&ident) = slice.get(i + 4).filter(|ident| {
+                ident.kind == TokenKind::Ident
+                    && pattern.get(cur.end..ident.start) == Some("...")
+                    && slice[i + 1..i + 4].iter().all(|t| t.kind == TokenKind::Dot)
+            }) {
                 if matches!(out.as_slice().last(), Some(PatElem::Variadic { .. })) {
                     return Err(CodemodError::AdjacentVariadicMetavar { byte_offset: cur.start });
                 }
@@ -1066,8 +1062,7 @@ fn compile_pattern<'p, A: Allocator + Copy>(
 
             // Single metavar `$name`.
             if let Some(&ident) = slice.get(i + 1)
-                && ident.kind == TokenKind::Ident
-                && ident.start == cur.end
+                .filter(|t| t.kind == TokenKind::Ident && t.start == cur.end)
             {
                 let name = tok_str(pattern, ident);
                 let kind = if name == "lit" {
@@ -1108,16 +1103,15 @@ fn find_token_pattern_edits<'p, 's, A: Allocator + Copy>(
     pat: &[PatElem<'p>],
     replace: &str,
     edits: &mut Vec<Edit<A>, A>,
-    alloc: A,
-) -> Result<(), CodemodError> {
-    let mut bindings: Vec<(&'p str, &'s str), A> = Vec::new_in(alloc);
+    output: A,
+) -> Result<(), CodemodError> using alloc: Alloc<'_> {
+    let mut bindings = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
     let mut i = 0usize;
 
     while i < tokens.len() {
         // Fast reject on leading literal token.
-        if let Some(&PatElem::Literal { kind, text, .. }) = pat.first()
-            && (tokens[i].kind != kind || tok_str(src, tokens[i]) != text)
-        {
+        if matches!(pat.first(), Some(&PatElem::Literal { kind, text, .. })
+            if tokens[i].kind != kind || tok_str(src, tokens[i]) != text) {
             i += 1;
             continue;
         }
@@ -1125,11 +1119,11 @@ fn find_token_pattern_edits<'p, 's, A: Allocator + Copy>(
         bindings.clear();
         let mut steps = 0usize;
         if let Some(end_tok) = match_pattern_at(src, tokens, pat, 0, i, &mut bindings, &mut steps)?
-            && end_tok > i
+            .filter(|&end| end > i)
         {
             let byte_start = tokens[i].start;
             let byte_end = tokens[end_tok - 1].end;
-            let replacement = expand_template(replace, bindings.as_slice(), alloc)?;
+            let replacement = expand_template(replace, bindings.as_slice(), output)?;
             if src.get(byte_start..byte_end) != Some(replacement.as_str()) {
                 edits
                     .try_push(Edit { byte_start, byte_end, replacement })
@@ -1182,15 +1176,15 @@ fn collect_simple_path_ends(tokens: &[LexTok], start: usize) -> ([usize; MAX_PAT
     (ends, count)
 }
 
-fn match_pattern_at<'p, 's, A: Allocator + Copy>(
+fn match_pattern_at<'p, 's>(
     src: &'s str,
     tokens: &[LexTok],
     pat: &[PatElem<'p>],
     pat_idx: usize,
     tok_idx: usize,
-    bindings: &mut Vec<(&'p str, &'s str), A>,
+    bindings: &mut cap::Vec<(&'p str, &'s str)>,
     steps: &mut usize,
-) -> Result<Option<usize>, CodemodError> {
+) -> Result<Option<usize>, CodemodError> using alloc: Alloc<'_> {
     let Some(&elem) = pat.get(pat_idx) else {
         return Ok(Some(tok_idx));
     };
@@ -1297,7 +1291,7 @@ fn match_pattern_at<'p, 's, A: Allocator + Copy>(
     }
 }
 
-fn try_bind_and_continue<'p, 's, A: Allocator + Copy>(
+fn try_bind_and_continue<'p, 's>(
     src: &'s str,
     tokens: &[LexTok],
     pat: &[PatElem<'p>],
@@ -1305,9 +1299,9 @@ fn try_bind_and_continue<'p, 's, A: Allocator + Copy>(
     next_tok: usize,
     name: &'p str,
     slice: &'s str,
-    bindings: &mut Vec<(&'p str, &'s str), A>,
+    bindings: &mut cap::Vec<(&'p str, &'s str)>,
     steps: &mut usize,
-) -> Result<Option<usize>, CodemodError> {
+) -> Result<Option<usize>, CodemodError> using alloc: Alloc<'_> {
     if let Some(existing) = lookup_binding(bindings.as_slice(), name) {
         if existing != slice {
             return Ok(None);
@@ -1342,8 +1336,9 @@ fn expand_template<A: Allocator + Copy>(
             }
 
             // Check `$...name`.
-            if bytes.get(i + 1..i + 4) == Some(b"...")
-                && let Some(ident_end) = scan_ascii_ident(bytes, i + 4)
+            if let Some(ident_end) = bytes.get(i + 1..i + 4)
+                .filter(|prefix| *prefix == b"...")
+                .and_then(|_| scan_ascii_ident(bytes, i + 4))
             {
                 let name = template.get(i + 4..ident_end).unwrap_or("");
                 if let Some(val) = lookup_binding(bindings, name) {
@@ -1533,9 +1528,9 @@ fn find_string_literal_edits<A: Allocator + Copy>(
     replace_expr: &str,
     skip_attrs: bool,
     edits: &mut Vec<Edit<A>, A>,
-    alloc: A,
-) -> Result<(), CodemodError> {
-    let mut decoded: String<A> = String::new_in(alloc);
+    output: A,
+) -> Result<(), CodemodError> using alloc: Alloc<'_> {
+    let mut decoded = LinearGuard::new(cap::String::new(), move |s| s.drop_with(alloc));
 
     for &tok in tokens {
         if skip_attrs && tok.in_attr {
@@ -1558,13 +1553,13 @@ fn find_string_literal_edits<A: Allocator + Copy>(
                 if decoded.as_str() != expected {
                     continue;
                 }
-                String::try_from_str_in(replace_expr, alloc)?
+                String::try_from_str_in(replace_expr, output)?
             }
             StringMatch::Prefix(prefix) => {
                 let Some(rest) = decoded.as_str().strip_prefix(prefix) else {
                     continue;
                 };
-                expand_string_rest_template(replace_expr, rest, alloc)?
+                expand_string_rest_template(replace_expr, rest, output)?
             }
         };
 
@@ -1582,11 +1577,11 @@ fn find_string_literal_edits<A: Allocator + Copy>(
     Ok(())
 }
 
-fn decode_rust_string_literal<A: Allocator>(
+fn decode_rust_string_literal(
     raw: &str,
     kind: LiteralKind,
-    out: &mut String<A>,
-) -> Result<bool, CodemodError> {
+    out: &mut cap::String,
+) -> Result<bool, CodemodError> using alloc: Alloc<'_> {
     match kind {
         LiteralKind::RawStr { n_hashes: Some(n) } => {
             let hashes = usize::from(n);
@@ -1829,8 +1824,8 @@ fn contains_top_level_use<A: Allocator + Copy>(
                 }
                 j += 1;
             }
-            if let Some(tree) = slice.get(tree_start..j)
-                && use_tree_imports(src, tree, use_path, target_slice)
+            if slice.get(tree_start..j)
+                .is_some_and(|tree| use_tree_imports(src, tree, use_path, target_slice))
             {
                 return Ok(true);
             }
@@ -1857,11 +1852,10 @@ fn use_tree_imports(src: &str, tree: &[LexTok], target_src: &str, target: &[LexT
     // 2. Grouped `use <prefix>::{..., <leaf>, ...};` match when target ends with `::<leaf>`.
     if target.len() >= 3
         && is_double_colon(target, target.len() - 3)
-        && let Some(&leaf_tok) = target.last()
-        && is_ident_tok(leaf_tok.kind)
+        && is_ident_tok(target[target.len() - 1].kind)
     {
         let prefix_len = target.len() - 3;
-        let leaf_text = tok_str(target_src, leaf_tok);
+        let leaf_text = tok_str(target_src, target[target.len() - 1]);
 
         if tree.len() > prefix_len + 3
             && tree[..prefix_len].iter().zip(target[..prefix_len].iter()).all(|(&a, &b)| {
@@ -1904,9 +1898,8 @@ fn group_contains_direct_ident(src: &str, inner: &[LexTok], leaf_text: &str) -> 
         };
 
         if at_split {
-            if let Some([single]) = inner.get(seg_start..idx)
-                && is_ident_tok(single.kind)
-                && tok_str(src, *single) == leaf_text
+            if matches!(inner.get(seg_start..idx), Some([single])
+                if is_ident_tok(single.kind) && tok_str(src, *single) == leaf_text)
             {
                 return true;
             }
@@ -2220,25 +2213,14 @@ struct LegacyTypeSpec {
 }
 
 const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
-    LegacyTypeSpec { legacy: "AVec", canonical: "Vec", max_type_args: None },
-    LegacyTypeSpec { legacy: "BVec", canonical: "Vec", max_type_args: None },
-    LegacyTypeSpec { legacy: "FrameVec", canonical: "Vec", max_type_args: None },
-    LegacyTypeSpec { legacy: "UnmanagedVec", canonical: "Vec", max_type_args: None },
     LegacyTypeSpec { legacy: "SmallFrameVec", canonical: "SmallVec", max_type_args: None },
     LegacyTypeSpec { legacy: "SmallUnmanagedVec", canonical: "SmallVec", max_type_args: None },
     LegacyTypeSpec { legacy: "LargeFrameVec", canonical: "Vec", max_type_args: None },
     LegacyTypeSpec { legacy: "LargeUnmanagedVec", canonical: "Vec", max_type_args: None },
-    LegacyTypeSpec { legacy: "AString", canonical: "String", max_type_args: Some(0) },
-    LegacyTypeSpec { legacy: "BString", canonical: "String", max_type_args: Some(0) },
-    LegacyTypeSpec { legacy: "FrameString", canonical: "String", max_type_args: Some(0) },
-    LegacyTypeSpec { legacy: "UnmanagedString", canonical: "String", max_type_args: Some(0) },
     LegacyTypeSpec { legacy: "SmallFrameString", canonical: "SmallString", max_type_args: Some(0) },
     LegacyTypeSpec { legacy: "SmallUnmanagedString", canonical: "SmallString", max_type_args: Some(0) },
     LegacyTypeSpec { legacy: "LargeFrameString", canonical: "String", max_type_args: Some(0) },
     LegacyTypeSpec { legacy: "LargeUnmanagedString", canonical: "String", max_type_args: Some(0) },
-    LegacyTypeSpec { legacy: "ABox", canonical: "Box", max_type_args: None },
-    LegacyTypeSpec { legacy: "BBox", canonical: "Box", max_type_args: None },
-    LegacyTypeSpec { legacy: "FrameBox", canonical: "Box", max_type_args: None },
     LegacyTypeSpec { legacy: "ADeque", canonical: "VecDeque", max_type_args: None },
     LegacyTypeSpec { legacy: "FrameDeque", canonical: "VecDeque", max_type_args: None },
     LegacyTypeSpec { legacy: "ABTreeMap", canonical: "BTreeMap", max_type_args: None },
@@ -2248,24 +2230,12 @@ const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
     LegacyTypeSpec { legacy: "AThinArc", canonical: "ThinArc", max_type_args: None },
     LegacyTypeSpec { legacy: "AThinArcSlice", canonical: "ThinArcSlice", max_type_args: None },
     LegacyTypeSpec { legacy: "AThinStr", canonical: "ThinStr", max_type_args: Some(0) },
-    LegacyTypeSpec { legacy: "FrameSoa", canonical: "Soa", max_type_args: None },
-    LegacyTypeSpec { legacy: "UnmanagedSoa", canonical: "Soa", max_type_args: None },
     LegacyTypeSpec { legacy: "HashMap", canonical: "Map", max_type_args: Some(2) },
     LegacyTypeSpec { legacy: "ByHash", canonical: "Map", max_type_args: Some(2) },
-    LegacyTypeSpec { legacy: "FrameMap", canonical: "Map", max_type_args: None },
-    LegacyTypeSpec { legacy: "UnmanagedMap", canonical: "Map", max_type_args: None },
     LegacyTypeSpec { legacy: "HashSet", canonical: "Set", max_type_args: Some(1) },
     LegacyTypeSpec { legacy: "ByHashSet", canonical: "Set", max_type_args: Some(1) },
-    LegacyTypeSpec { legacy: "FrameSet", canonical: "Set", max_type_args: None },
-    LegacyTypeSpec { legacy: "UnmanagedSet", canonical: "Set", max_type_args: None },
     LegacyTypeSpec { legacy: "IndexMap", canonical: "OrderMap", max_type_args: Some(2) },
     LegacyTypeSpec { legacy: "IndexSet", canonical: "OrderSet", max_type_args: Some(1) },
-    LegacyTypeSpec { legacy: "ASoa", canonical: "Soa", max_type_args: None },
-    LegacyTypeSpec { legacy: "AMap", canonical: "Map", max_type_args: None },
-    LegacyTypeSpec { legacy: "ASet", canonical: "Set", max_type_args: None },
-    LegacyTypeSpec { legacy: "BMap", canonical: "Map", max_type_args: None },
-    LegacyTypeSpec { legacy: "BSet", canonical: "Set", max_type_args: None },
-    LegacyTypeSpec { legacy: "UnmanagedBox", canonical: "Box", max_type_args: None },
     LegacyTypeSpec { legacy: "ABuckets", canonical: "Buckets", max_type_args: None },
     LegacyTypeSpec { legacy: "FrameBuckets", canonical: "Buckets", max_type_args: None },
     LegacyTypeSpec { legacy: "UnmanagedBuckets", canonical: "Buckets", max_type_args: None },
@@ -2349,6 +2319,20 @@ const METHOD_IN_REWRITES: &[CallInRewrite] = &[
 ];
 
 fn lookup_legacy_type(ident: &str) -> Option<&'static LegacyTypeSpec> {
+    // Allocator prefixes share the same argument rules as the corresponding Cap aliases.
+    let family = ident.strip_prefix("A")
+        .or_else(|| ident.strip_prefix("B").filter(|&name| name != "Soa"))
+        .or_else(|| ident.strip_prefix("Frame"))
+        .or_else(|| ident.strip_prefix("Unmanaged"));
+    let ident = match family {
+        Some("Vec") => "CapVec",
+        Some("String") => "CapString",
+        Some("Box") => "CapBox",
+        Some("Soa") => "CapSoa",
+        Some("Map") => "CapMap",
+        Some("Set") => "CapSet",
+        Some(_) | None => ident,
+    };
     LEGACY_TYPE_SPECS.iter().find(|spec| spec.legacy == ident)
 }
 
@@ -2480,21 +2464,32 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
             continue;
         }
 
-        // 1. Associated `::new_in(alloc)` / `::with_capacity_in(cap, alloc)` / `::from_str_in(...)`
-        if i + 3 < clamped_end
-            && is_double_colon(tokens, i)
-            && is_ident_tok(tokens[i + 2].kind)
-            && tokens[i + 3].kind == TokenKind::OpenParen
-            && tokens[i + 3].has_matching_close()
-            && tokens[i + 3].matching_close < clamped_end
-            && let Some(rule) = lookup_call_in(ASSOC_IN_REWRITES, tokens[i + 2].text(src))
-        {
-            let open_idx = i + 3;
-            let close_idx = tokens[open_idx].matching_close;
+        // Associated calls and method calls both drop their trailing allocator argument.
+        let call = if i + 3 < clamped_end && is_double_colon(tokens, i) {
+            Some((i + 3, "::", ASSOC_IN_REWRITES))
+        } else if i + 2 < clamped_end && tok.kind == TokenKind::Dot {
+            Some((i + 2, ".", METHOD_IN_REWRITES))
+        } else {
+            None
+        };
+        let rewrite = call.and_then(|(open_idx, separator, table)| {
+            let name = tokens[open_idx - 1];
+            let open = tokens[open_idx];
+            if !is_ident_tok(name.kind)
+                || open.kind != TokenKind::OpenParen
+                || !open.has_matching_close()
+                || open.matching_close >= clamped_end
+            {
+                return None;
+            }
+            let rule = lookup_call_in(table, name.text(src))?;
+            Some((open_idx, open.matching_close, separator, rule))
+        });
+        if let Some((open_idx, close_idx, separator, rule)) = rewrite {
             let args = split_delimited_args(tokens, open_idx, alloc)?;
             if args.len() >= rule.min_args {
                 let mut repl = String::new_in(alloc);
-                repl.try_push_str("::")?;
+                repl.try_push_str(separator)?;
                 repl.try_push_str(rule.canonical)?;
                 repl.try_push('(')?;
                 let kept_count = args.len() - 1;
@@ -2527,54 +2522,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
             }
         }
 
-        // 2. Method `.push_in(x, alloc)` / `.reserve_in(n, alloc)` / `.insert_in(k, v, alloc)`
-        if i + 2 < clamped_end
-            && tokens[i].kind == TokenKind::Dot
-            && is_ident_tok(tokens[i + 1].kind)
-            && tokens[i + 2].kind == TokenKind::OpenParen
-            && tokens[i + 2].has_matching_close()
-            && tokens[i + 2].matching_close < clamped_end
-            && let Some(rule) = lookup_call_in(METHOD_IN_REWRITES, tokens[i + 1].text(src))
-        {
-            let open_idx = i + 2;
-            let close_idx = tokens[open_idx].matching_close;
-            let args = split_delimited_args(tokens, open_idx, alloc)?;
-            if args.len() >= rule.min_args {
-                let mut repl = String::new_in(alloc);
-                repl.try_push('.')?;
-                repl.try_push_str(rule.canonical)?;
-                repl.try_push('(')?;
-                let kept_count = args.len() - 1;
-                for (arg_i, arg) in args.as_slice()[..kept_count].iter().enumerate() {
-                    if arg_i > 0 {
-                        repl.try_push_str(", ")?;
-                    }
-                    let rewritten = rewrite_migrate_subrange(
-                        src,
-                        tokens,
-                        arg.tok_start,
-                        arg.tok_end,
-                        arg.byte_start,
-                        arg.byte_end,
-                        depth,
-                        alloc,
-                    )?;
-                    repl.try_push_str(rewritten.as_str())?;
-                }
-                repl.try_push(')')?;
-                edits
-                    .try_push(SpanEdit {
-                        byte_start: tokens[i].start,
-                        byte_end: tokens[close_idx].end,
-                        replacement: repl,
-                    })
-                    .map_err(|r| r.why)?;
-                i = close_idx + 1;
-                continue;
-            }
-        }
-
-        // 3. Redundant import aliases such as `use blaze_own::cap::Vec as CapVec;`.
+        // Redundant import aliases such as `use blaze_own::cap::Vec as CapVec;`.
         let alias_followed_by_use_end = tokens.get(i + 3).is_none_or(|t| {
             matches!(t.kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi)
         });
@@ -2586,23 +2534,22 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
             && tokens[i + 1].kind == TokenKind::Ident
             && tokens[i + 1].text(src) == "as"
             && is_ident_tok(tokens[i + 2].kind)
-            && let Some(spec) = lookup_legacy_type(tokens[i + 2].text(src))
-            && spec.canonical == tok.text(src)
+            && lookup_legacy_type(tokens[i + 2].text(src))
+                .is_some_and(|spec| spec.canonical == tok.text(src))
         {
             edits
                 .try_push(SpanEdit {
                     byte_start: tok.start,
                     byte_end: tokens[i + 2].end,
-                    replacement: String::try_from_str_in(spec.canonical, alloc)?,
+                    replacement: String::try_from_str_in(tok.text(src), alloc)?,
                 })
                 .map_err(|r| r.why)?;
             i += 3;
             continue;
         }
 
-        // 4. Legacy container type names (`AVec<'_, T>`, `FrameMap<'a, K, V>`, `HashMap<K, V, A>`, ...)
-        if is_ident_tok(tok.kind)
-            && let Some(spec) = lookup_legacy_type(tok.text(src))
+        // Container type names with a leading lifetime or trailing allocator parameter.
+        if let Some(spec) = is_ident_tok(tok.kind).then(|| tok.text(src)).and_then(lookup_legacy_type)
         {
             let preceded_by_dot = i > start_idx && tokens[i - 1].kind == TokenKind::Dot;
             let preceded_by_decl = i > start_idx
@@ -2621,9 +2568,9 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                     (false, None)
                 };
 
-                if let Some(lt_idx) = lt_opt
-                    && let Some(gt_idx) = find_matching_gt(tokens, lt_idx, clamped_end)
-                {
+                if let Some((lt_idx, gt_idx)) = lt_opt.and_then(|lt| {
+                    find_matching_gt(tokens, lt, clamped_end).map(|gt| (lt, gt))
+                }) {
                     let gen_args =
                         split_top_level_commas(tokens, lt_idx + 1, gt_idx, true, alloc)?;
                     // Strip leading lifetime parameters (`'a`, `'_`, `'id`), preserving the
@@ -2687,7 +2634,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                     continue;
                 }
 
-                // Bare type identifier (e.g., `use blaze_own::AVec;`, `AString`, `AVec::new_in(alloc)`).
+                // Bare type identifier in an import, type annotation, or constructor.
                 let repl = String::try_from_str_in(spec.canonical, alloc)?;
                 edits
                     .try_push(SpanEdit {
@@ -3097,6 +3044,38 @@ fn paths() {
     }
 
     #[test]
+    fn migration_recognizes_exact_allocator_prefixes() {
+        let a = heap();
+        with alloc = a {
+            for prefix in ["A", "B", "Frame", "Unmanaged"] {
+                for (family, args, expected) in [
+                    ("Vec", "<'_, u32>", "Vec<u32>"),
+                    ("String", "<'_>", "String"),
+                    ("Soa", "<'_, Columns>", "Soa<Columns>"),
+                ] {
+                    let mut src = LinearGuard::new(cap::String::from_str("type Items = "), move |s| s.drop_with(a));
+                    src.push_str(prefix);
+                    src.push_str(family);
+                    src.push_str(args);
+                    src.push(';');
+                    let plan = apply_migrate_using_alloc_in("items.rs", src.as_str(), a)
+                        .expect("rewrite source");
+                    if prefix == "B" && family == "Soa" {
+                        assert!(plan.is_none());
+                    } else {
+                        let plan = plan.expect("known allocator prefix");
+                        assert_eq!(plan.matches.len(), 1);
+                        let rewritten = plan.rewritten.as_str()
+                            .strip_prefix("type Items = ")
+                            .and_then(|text| text.strip_suffix(';'));
+                        assert_eq!(rewritten, Some(expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn builtin_migrate_using_alloc_rewrites_types_and_calls_deterministically() {
         let a = heap();
         assert_eq!(BuiltinRule::parse("migrate-using-alloc"), Some(BuiltinRule::MigrateUsingAlloc));
@@ -3104,24 +3083,24 @@ fn paths() {
         assert_eq!(builtin_rule("migrate-using-alloc"), Ok(RuleKind::Builtin(BuiltinRule::MigrateUsingAlloc)));
         assert_eq!(builtin_rule("nonexistent"), Err(CodemodError::UnknownBuiltinRule));
 
-        let src = r#"//! Keep comments untouched: AVec<'_, u32>, FrameMap<'a, K, V>, ::new_in(alloc)
-#[doc = "AVec<'_, u8> in attr stays verbatim"]
-use blaze_own::{AVec, AString, ABox, ADeque, ABTreeMap, ABTreeSet};
+        let src = r#"//! Keep comments untouched: CapVec<'_, u32>, FrameMap<'a, K, V>, ::new_in(alloc)
+#[doc = "CapVec<'_, u8> in attr stays verbatim"]
+use blaze_own::cap::{CapVec, CapString, CapBox, CapDeque, CapBTreeMap, CapBTreeSet};
 use blaze_hash::{HashMap, IndexMap, ByHash, FrameMap, UnmanagedMap};
 
 struct State {
-    items: AVec<'_, ABox<'_, AString<'_>>>,
-    bytes: BVec<u8>,
-    frame_items: FrameVec<'a, u32>,
-    unmanaged_items: UnmanagedVec<'id, u64>,
-    label: FrameString<'a>,
-    unmanaged_label: UnmanagedString<'id>,
+    items: CapVec<'_, ABox<'_, CapString<'_>>>,
+    bytes: LargeFrameVec<u8>,
+    frame_items: SmallFrameVec<'a, u32>,
+    unmanaged_items: LargeUnmanagedVec<'id, u64>,
+    label: SmallFrameString<'a>,
+    unmanaged_label: LargeUnmanagedString<'id>,
     boxed_b: BBox<u32>,
     frame_box: FrameBox<'a, u32>,
     queue: ADeque<'_, u32>,
-    ordered_tree: ABTreeMap<'_, u32, AString<'_>>,
+    ordered_tree: ABTreeMap<'_, u32, CapString<'_>>,
     ordered_set: ABTreeSet<'_, u32>,
-    by_key: HashMap<AString<'_>, AVec<'_, u32>, Alloc<'_>>,
+    by_key: HashMap<CapString<'_>, CapVec<'_, u32>, Alloc<'_>>,
     ordered: IndexMap<u32, u64, Alloc<'_>>,
     by_hash: ByHash<[u8; 32], u32, Alloc<'_>>,
     frame_map: FrameMap<'a, u32, u64, SipKey>,
@@ -3129,14 +3108,14 @@ struct State {
 }
 
 fn build(alloc: Alloc<'_>) {
-    let mut v = AVec::<'_, u32>::new_in(alloc);
-    let mut s = AString::with_capacity_in(32, alloc);
+    let mut v = CapVec::<'_, u32>::new_in(alloc);
+    let mut s = CapString::with_capacity_in(32, alloc);
     let b = ABox::new_in(42u32, alloc);
     v.push_in(1, alloc);
     v.push_in(2, alloc);
-    s.push_str_in("AVec<'_, u8> inside string literal", alloc);
-    let mut nested = AVec::new_in(alloc);
-    nested.push_in(AString::from_str_in("hi", alloc), alloc);
+    s.push_str_in("CapVec<'_, u8> inside string literal", alloc);
+    let mut nested = CapVec::new_in(alloc);
+    nested.push_in(CapString::from_str_in("hi", alloc), alloc);
     let _ = (v, s, b, nested);
 }
 "#;
@@ -3154,20 +3133,20 @@ fn build(alloc: Alloc<'_>) {
 
         let out = plan1.rewritten.as_str();
         // Comments, attributes, and string literals are preserved verbatim.
-        assert!(out.contains("//! Keep comments untouched: AVec<'_, u32>, FrameMap<'a, K, V>, ::new_in(alloc)"));
-        assert!(out.contains("#[doc = \"AVec<'_, u8> in attr stays verbatim\"]"));
-        assert!(out.contains("\"AVec<'_, u8> inside string literal\""));
+        assert!(out.contains("//! Keep comments untouched: CapVec<'_, u32>, FrameMap<'a, K, V>, ::new_in(alloc)"));
+        assert!(out.contains("#[doc = \"CapVec<'_, u8> in attr stays verbatim\"]"));
+        assert!(out.contains("\"CapVec<'_, u8> inside string literal\""));
 
         // Imports rewritten cleanly.
-        assert!(out.contains("use blaze_own::{Vec, String, Box, VecDeque, BTreeMap, BTreeSet};"));
+        assert!(out.contains("use blaze_own::cap::{Vec, String, Box, VecDeque, BTreeMap, BTreeSet};"));
         assert!(out.contains("use blaze_hash::{Map, OrderMap, Map, Map, Map};"));
 
         // Nested and flat container types rewritten cleanly.
         assert!(out.contains("items: Vec<Box<String>>,"));
         assert!(out.contains("bytes: Vec<u8>,"));
-        assert!(out.contains("frame_items: Vec<u32>,"));
+        assert!(out.contains("frame_items: SmallVec<u32>,"));
         assert!(out.contains("unmanaged_items: Vec<u64>,"));
-        assert!(out.contains("label: String,"));
+        assert!(out.contains("label: SmallString,"));
         assert!(out.contains("unmanaged_label: String,"));
         assert!(out.contains("boxed_b: Box<u32>,"));
         assert!(out.contains("frame_box: Box<u32>,"));
@@ -3186,7 +3165,7 @@ fn build(alloc: Alloc<'_>) {
         assert!(out.contains("let b = Box::new(42u32);"));
         assert!(out.contains("v.push(1);"));
         assert!(out.contains("v.push(2);"));
-        assert!(out.contains("s.push_str(\"AVec<'_, u8> inside string literal\");"));
+        assert!(out.contains("s.push_str(\"CapVec<'_, u8> inside string literal\");"));
         assert!(out.contains("let mut nested = Vec::new();"));
         assert!(out.contains("nested.push(String::from_str(\"hi\"));"));
 

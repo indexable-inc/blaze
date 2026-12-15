@@ -1067,7 +1067,7 @@ fn text_in_and_show_with_match_format() {
 
 /// The arena forms: `text_in_arena`, `frame_text_in` and `text_exact_in_arena` write what
 /// `format!` does; the exact one takes the text's bytes from the arena and not one more, and a
-/// lone growing one takes its final size in place (the arena's bytes are its capacity alone).
+/// reserved one takes only its capacity even when the allocator moves on growth.
 #[test]
 fn the_arena_forms_match_format() {
     blaze_sim::check(Config::cases(300), |tape: &Tape| {
@@ -1077,7 +1077,15 @@ fn the_arena_forms_match_format() {
         let mut test_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
         {
             let arena = test_arena.arena();
-            let grown = crate::frame_text_in(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
+            let grown = with alloc = arena.alloc() {
+                crate::frame_text_in(|out| {
+                    out.reserve(want.len());
+                    out.str(name);
+                    assert_eq!(out.as_str(), name);
+                    out.str(": ").int(n).str(" (").escaped(name).byte(b')')
+                })
+            };
+            let grown = blaze_own::LinearGuard::new(grown, blaze_own::cap::String::drop_in_bump);
             if grown.as_str() != want {
                 let (value, got) = (format!("{n}, {name:?}"), StdString::from(grown.as_str()));
                 return Err(Broken::Oracle(TextBroken::Wrote { what: "frame_text_in", value, got, want: want.clone() }));

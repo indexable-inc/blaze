@@ -31,7 +31,7 @@
 //!   `ThreadZero`).
 //! - `Zero`: zero-fill data, then the winning common symbols.
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::Platform;
 use crate::libraries::Linked;
@@ -98,28 +98,46 @@ pub struct Fixup { pub at: u64, pub to: FixTo } // a 64-bit pointer at image add
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TlsReloc { Desc { got_at: u64, offset: u64 }, TpRel { got_at: u64, offset: u64 } } // ELF only
 
+#[blaze::linear]
 pub struct Image<'a> {
     pub platform: Platform,
-    pub regions: AVec<'a, Placed>,        // in address order, page-aligned where a segment changes
-    pub bytes: AVec<'a, u8>,              // file bytes from address `file_start` to the end of initialized data
+    pub regions: Vec<Placed>,        // in address order, page-aligned where a segment changes
+    pub bytes: Vec<u8>,              // file bytes from address `file_start` to the end of initialized data
     pub file_start: u64,                  // = Layout::header_reserve
     pub end: u64,                         // end of zero-fill
-    pub fixups: AVec<'a, Fixup>,          // sorted by `at`
-    pub tls: AVec<'a, TlsReloc>,
-    pub imports: AVec<'a, Import<'a>>,
-    pub exports: AVec<'a, (&'a [u8], u64)>, // roots it defines, plus `__blaze_native_v1`; sorted by name
-    pub words: AVec<'a, &'a [u8]>,
+    pub fixups: Vec<Fixup>,          // sorted by `at`
+    pub tls: Vec<TlsReloc>,
+    pub imports: Vec<Import<'a>>,
+    pub exports: Vec<(&'a [u8], u64)>, // roots it defines, plus `__blaze_native_v1`; sorted by name
+    pub words: Vec<&'a [u8]>,
     pub inits: u32,
     pub descriptor_at: u64,
-    pub libraries: AVec<'a, Linked<'a>>, // Plan::libraries, load order
+    pub libraries: Vec<Linked<'a>>, // Plan::libraries, load order
     /// Mach-O: the unwind rows the `UnwindInfo` region encodes, as data (sorted by start; a
     /// DWARF-mode row's low 24 bits are its FDE's offset in the `EhFrame` region). Empty on ELF.
     /// An executable writer (blaze-export eh_out.rs, W9) builds its one `__unwind_info` from them.
-    pub unwind: AVec<'a, Row>,
+    pub unwind: Vec<Row>,
     /// Every FDE of the `EhFrame` region, sorted by `at`.
-    pub frames: AVec<'a, Frame>,
+    pub frames: Vec<Frame>,
     /// Every pc-relative field of the `EhFrame` region, sorted by `at`.
-    pub eh_pointers: AVec<'a, EhPointer>,
+    pub eh_pointers: Vec<EhPointer>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Image<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.regions.drop_with(alloc);
+        self.bytes.drop_with(alloc);
+        self.fixups.drop_with(alloc);
+        self.tls.drop_with(alloc);
+        self.imports.drop_with(alloc);
+        self.exports.drop_with(alloc);
+        self.words.drop_with(alloc);
+        self.libraries.drop_with(alloc);
+        self.unwind.drop_with(alloc);
+        self.frames.drop_with(alloc);
+        self.eh_pointers.drop_with(alloc);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

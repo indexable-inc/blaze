@@ -1,16 +1,54 @@
-//! [`Put`] for [`blaze_own::FrameBytes`], a byte buffer lent with its arena
-//! for one call (`bytes.sink(&arena)`). The same bytes as own.rs's impl for `Vec<u8, A>`, field
-//! for field, so a writer moves from a stored-allocator buffer to an arena one by changing the
-//! buffer alone. A write the arena refuses panics, naming the arena.
+//! [`Put`] for byte buffers lent with their allocation capability for one call.
 
-use blaze_own::FrameBytes;
+use blaze_own::{Alloc, FrameBytes, cap};
 
 use super::Put;
 
-impl Put for FrameBytes<'_, '_> {
+trait Bytes {
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn as_mut_slice(&mut self) -> &mut [u8];
+    fn pad(&mut self, multiple: usize);
+}
+
+impl Bytes for FrameBytes<'_, '_> {
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        FrameBytes::extend_from_slice(self, bytes);
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        FrameBytes::as_mut_slice(self)
+    }
+
+    #[inline]
+    fn pad(&mut self, multiple: usize) {
+        self.resize(self.len().next_multiple_of(multiple), 0);
+    }
+}
+
+impl Bytes for (&mut cap::Vec<u8>, Alloc<'_>) {
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with alloc = self.1 { self.0.extend_from_slice(bytes) };
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    #[inline]
+    fn pad(&mut self, multiple: usize) {
+        let len = self.0.len().next_multiple_of(multiple);
+        with alloc = self.1 { self.0.resize(len, 0) };
+    }
+}
+
+impl<B: Bytes> Put for B {
     #[inline]
     fn put_u8(&mut self, value: u8) {
-        self.push(value);
+        self.extend_from_slice(&[value]);
     }
 
     #[inline]
@@ -35,7 +73,7 @@ impl Put for FrameBytes<'_, '_> {
 
     #[inline]
     fn put_i8(&mut self, value: i8) {
-        self.push(value as u8);
+        self.extend_from_slice(&value.to_le_bytes());
     }
 
     #[inline]
@@ -93,12 +131,12 @@ impl Put for FrameBytes<'_, '_> {
     fn put_cstr(&mut self, bytes: &[u8]) {
         assert!(!bytes.contains(&0), "a C string holding a NUL");
         self.extend_from_slice(bytes);
-        self.push(0);
+        self.put_u8(0);
     }
 
     #[inline]
     fn pad_to(&mut self, multiple: usize) {
-        self.resize(self.len().next_multiple_of(multiple), 0);
+        self.pad(multiple);
     }
 
     #[inline]

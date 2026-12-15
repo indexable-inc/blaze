@@ -4,7 +4,7 @@
 //! dotted error paths, `CompileMode` `--opts` decoding, `Response` round-trips, and `blaze-tab`.
 
 use blaze_data::{Kind, Shape};
-use blaze_own::{Alloc, String, Vec, format_in};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, format_in};
 
 use crate::{
     ApiDecodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
@@ -30,7 +30,7 @@ fn round_trip_request(req: &Request<Alloc<'static>>) -> String<Alloc<'static>> {
         .unwrap_or_else(|e| panic!("request JSON failed to round-trip: {e}\njson: {}", json.as_str()));
     assert_eq!(&back, req, "JSON round-trip mismatch; json: {}", json.as_str());
 
-    let tab = encode_request_tab(req, a);
+    let tab = LinearGuard::new(with alloc = a { encode_request_tab(req) }, |text| text.drop_with(a));
     let back_tab = decode_request_tab(tab.as_str(), a)
         .unwrap_or_else(|e| panic!("request TAB failed to round-trip: {e}\ntab: {}", tab.as_str()));
     assert_eq!(&back_tab, req, "TAB round-trip mismatch; tab: {}", tab.as_str());
@@ -401,7 +401,7 @@ fn response_json_and_tab_round_trip() {
     let back = decode_response_json(json.as_str(), a).expect("decode ok response");
     assert_eq!(back, ok_resp);
 
-    let tab = encode_response_tab(&ok_resp, a);
+    let tab = LinearGuard::new(with alloc = a { encode_response_tab(&ok_resp) }, |text| text.drop_with(a));
     assert!(tab.as_str().contains("status:ok"), "tab: {}", tab.as_str());
 
     let err_resp = Response::Err {
@@ -446,7 +446,7 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     // Round-trip JSON + TAB.
     let pre_json = encode_build_spec_json(&pre, a);
     assert_eq!(decode_build_spec_json(pre_json.as_str(), a).expect("rt json"), pre);
-    let pre_tab = encode_build_spec_tab(&pre, a);
+    let pre_tab = LinearGuard::new(with alloc = a { encode_build_spec_tab(&pre) }, |text| text.drop_with(a));
     assert_eq!(decode_build_spec_tab(pre_tab.as_str(), a).expect("rt tab"), pre);
 
     // 3. Bundle mode.
@@ -489,7 +489,7 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
         decode_build_spec_json(sa_full_json.as_str(), a).expect("rt standalone full json"),
         sa_full_lto
     );
-    let sa_full_tab = encode_build_spec_tab(&sa_full_lto, a);
+    let sa_full_tab = LinearGuard::new(with alloc = a { encode_build_spec_tab(&sa_full_lto) }, |text| text.drop_with(a));
     assert_eq!(
         decode_build_spec_tab(sa_full_tab.as_str(), a).expect("rt standalone full tab"),
         sa_full_lto
@@ -686,7 +686,7 @@ fn test_check_and_run_specs_round_trip_and_validate() {
     assert_eq!(test_spec.fail_fast, Some(true));
     let json = encode_test_spec_json(&test_spec, a);
     assert_eq!(decode_test_spec_json(json.as_str(), a).expect("rt test json"), test_spec);
-    let tab = encode_test_spec_tab(&test_spec, a);
+    let tab = LinearGuard::new(with alloc = a { encode_test_spec_tab(&test_spec) }, |text| text.drop_with(a));
     assert_eq!(decode_test_spec_tab(tab.as_str(), a).expect("rt test tab"), test_spec);
 
     let check_spec: CheckSpec<_> = decode_check_spec_json(
@@ -760,7 +760,7 @@ fn check_spec_certify_and_cfg_matrix_defaults_codecs_and_argv() {
     assert!(json.as_str().contains(r#""matrix":"all_cfgs""#));
     assert_eq!(decode_check_spec_json(json.as_str(), a).expect("rt json"), opt_in);
 
-    let tab = encode_check_spec_tab(&opt_in, a);
+    let tab = LinearGuard::new(with alloc = a { encode_check_spec_tab(&opt_in) }, |text| text.drop_with(a));
     assert_eq!(decode_check_spec_tab(tab.as_str(), a).expect("rt tab"), opt_in);
 
     let argv = opt_in.to_cli_argv_in(a);

@@ -633,9 +633,7 @@ fn judge_store(units: &[Unit<'_, '_>], crates: &[Crate], store: &BTreeMap<Conten
         let Ok(view) = PackView::open(held) else {
             return Err(Broke::Oracle(format!("wrong bytes: the record of {} does not open", krate.name)));
         };
-        if krate.hostile == Hostile::No
-            && let Some(git) = &krate.git
-        {
+        if let (Hostile::No, Some(git)) = (krate.hostile, &krate.git) {
             for (path, oid) in git.submodules.iter() {
                 let Some(entry) = view.find_entry(path) else {
                     return Err(Broke::Oracle(format!("missing submodule `{path}` in {}", krate.name)));
@@ -700,9 +698,7 @@ fn case_inner(tape: &Tape, crates: &[Crate], limits: Limits) -> Result<(), Broke
     let mut store = BTreeMap::new();
     // Some records held before: the truth, put there by an earlier run.
     for (unit, krate) in units.iter().zip(crates) {
-        if let Some(truth) = &krate.truth
-            && tape.one_in(4, "held before")
-        {
+        if let Some(truth) = krate.truth.as_ref().filter(|_| tape.one_in(4, "held before")) {
             store.insert(unit.key(), truth.clone());
         }
     }

@@ -4,7 +4,7 @@
 //! styles need while counting the columns it fills.
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_text::{Put, Writes};
 
 use super::{Caps, Colour, Form};
@@ -296,17 +296,27 @@ pub trait Output<'a>: Put {
     fn trim_space(&mut self) -> bool;
 }
 
-// Existing CLI and launcher buffers are owned by their callers.
-impl<'a> Output<'a> for AString<'a> {
+/// Borrow a capability string for the duration of a call to a `Put`-based renderer.
+pub(super) struct Sink<'s, 'a>(pub(super) &'s mut String, pub(super) Alloc<'a>);
+
+impl Put for Sink<'_, '_> {
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.1 {
+            self.0.push_str(text);
+        }
+    }
+}
+
+impl<'a> Output<'a> for Sink<'_, 'a> {
     fn scratch(&self) -> Alloc<'a> {
-        *self.allocator()
+        self.1
     }
 
     fn trim_space(&mut self) -> bool {
-        if !self.ends_with(' ') {
+        if !self.0.ends_with(' ') {
             return false;
         }
-        self.pop();
+        self.0.truncate(self.0.len() - 1);
         true
     }
 }
@@ -513,10 +523,9 @@ impl<'o, 'a> Pen<'o, 'a> {
     }
 
     fn spans(&mut self, mut text: &str, plain: Style, code: Style, write: fn(&mut Self, Style, &str)) {
-        while self.colour()
-            && let Some((before, after)) = text.split_once('`')
-            && let Some((token, rest)) = after.split_once('`')
-        {
+        while self.colour() {
+            let Some((before, after)) = text.split_once('`') else { break };
+            let Some((token, rest)) = after.split_once('`') else { break };
             if !before.is_empty() {
                 write(self, plain, before);
             }
@@ -579,8 +588,9 @@ impl<'o, 'a> Pen<'o, 'a> {
         for part in chunks(text) {
             if part.starts_with('\x1b') {
                 if self.colour()
-                    && let Some(params) = part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m'))
-                    && params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+                    && part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m')).is_some_and(|params| {
+                        params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+                    })
                 {
                     self.style(style);
                     self.out.str(part);
@@ -727,8 +737,7 @@ pub(crate) fn styled_rows(
     // A long first prefix can leave less space than the hanging indent. Move the
     // entire first word down when it fits there instead of cutting it at the prefix.
     if room < rest
-        && let Some(word) = plain.split_whitespace().next()
-        && (room + 1..=rest).contains(&blaze_unicode::str_width(word))
+        && plain.split_whitespace().next().is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word)))
     {
         emit("", 0);
         room = rest;
@@ -758,9 +767,7 @@ pub(crate) fn styled_rows(
                 if !reset {
                     active.push_str(seq);
                 }
-            } else if let Some(payload) = seq.strip_prefix("\x1b]8;")
-                && let Some((_, uri)) = payload.split_once(';')
-            {
+            } else if let Some((_, uri)) = seq.strip_prefix("\x1b]8;").and_then(|payload| payload.split_once(';')) {
                 link = if matches!(uri, "\x07" | "\x1b\\") { "" } else { seq };
             }
         }

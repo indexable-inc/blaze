@@ -2,7 +2,7 @@
 //! each test builds the same contents both ways, in one arena, and compares the two values.
 
 use blaze_own::{
-    DropWith, FrameBox, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, LinearGuard, String, Vec, cap, testing,
+    DropWith, FrameBox, FrameSortedMap, FrameSortedSet, LinearGuard, String, Vec, cap, testing,
 };
 
 use crate::{Map, ToValue, Value};
@@ -18,10 +18,13 @@ fn a_cap_vec_writes_what_a_vec_writes() {
             with alloc = alloc { cap::Vec::from_slice(&items) },
             |v: cap::Vec<u32>| v.drop_with(alloc),
         );
-        let frame = FrameVec::from_slice_in(&arena, &items);
         let expected = old.to_value(alloc);
-        assert_eq!(ToValue::to_value(&frame, alloc), expected);
         assert_eq!(ToValue::to_value(&*new, alloc), expected);
+        let compact = LinearGuard::new(
+            with alloc = alloc { cap::CompactVec::from_slice(&items) },
+            |v: cap::CompactVec<u32>| v.drop_with(alloc),
+        );
+        assert_eq!(ToValue::to_value(&*compact, alloc), expected);
         let empty = LinearGuard::new(cap::CompactVec::new(), |v: cap::CompactVec<u32>| v.drop_with(alloc));
         assert_eq!(ToValue::to_value(&*empty, alloc), Vec::<u32, _>::new_in(alloc).to_value(alloc));
     });
@@ -37,10 +40,13 @@ fn a_cap_string_writes_what_a_string_writes() {
                 with alloc = alloc { cap::String::from_str(text) },
                 |s: cap::String| s.drop_with(alloc),
             );
-            let frame = FrameString::from_str_in(&arena, text);
             let expected = old.to_value(alloc);
-            assert_eq!(ToValue::to_value(&frame, alloc), expected, "{text:?}");
             assert_eq!(ToValue::to_value(&*new, alloc), expected, "{text:?}");
+            let compact = LinearGuard::new(
+                with alloc = alloc { cap::CompactString::from_str(text) },
+                |s: cap::CompactString| s.drop_with(alloc),
+            );
+            assert_eq!(ToValue::to_value(&*compact, alloc), expected, "{text:?}");
         }
     });
 }

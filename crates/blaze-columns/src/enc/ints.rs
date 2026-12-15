@@ -25,12 +25,12 @@
 //! table, in [`super::strs`]).
 
 use blaze_kit::Dict;
-use blaze_own::{AVec, Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use super::bits::{BLOCK, PAD};
 use super::block::{self, ENTRY, Entry, GetCost, Plan, Scheme};
 use super::plant::{self, Plant};
-use super::{EncError, len32, patch32, read8, read32};
+use super::{EncError, Output, len32, patch32, read8, read32};
 
 const KIND_BLOCKS: u8 = 0;
 const KIND_DICT: u8 = 1;
@@ -102,7 +102,7 @@ fn blocks_size(values: &[u64], policy: IntPolicy) -> usize {
 fn write_blocks(
     values: &[u64],
     policy: IntPolicy,
-    #[blaze::consumes] out: &mut impl super::Output,
+    #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<[usize; 5], EncError>
 using alloc: Alloc<'_> {
     let len = len32(values.len(), "an integer column")?;
@@ -127,8 +127,8 @@ using alloc: Alloc<'_> {
 /// The dictionary of `values`: its distinct values in first-use order, and each row's code
 /// widened to the `u64` a column holds.
 fn dictionary<'a>(values: &[u64]) -> Result<(
-    LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>) + use<'a>>,
-    LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>) + use<'a>>,
+    LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>,
+    LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>,
 ), EncError> using alloc: Alloc<'a> {
     let mut dict = Dict::<u32, u64, Alloc<'a>>::new_in(alloc);
     for &v in values {
@@ -144,21 +144,12 @@ fn dictionary<'a>(values: &[u64]) -> Result<(
     Ok((distinct, codes))
 }
 
-/// Appends `values` as a column under `policy`; scratch in `alloc`. Refused with `out` as it
-/// was up to its length (bytes past it may have been written and are the caller's to drop).
+/// Appends `values` as a column under `policy`. Supply the allocator of `out` for both
+/// growth and scratch. On refusal the original prefix is intact but a partial column may follow.
 pub fn encode_ints(
     values: &[u64],
     policy: IntPolicy,
-    alloc: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<IntChoice, EncError> {
-    with alloc = alloc { write_ints(values, policy, out) }
-}
-
-pub(super) fn write_ints(
-    values: &[u64],
-    policy: IntPolicy,
-    #[blaze::consumes] out: &mut impl super::Output,
+    #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<IntChoice, EncError>
 using alloc: Alloc<'_> {
     let start = out.len();

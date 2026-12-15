@@ -8,7 +8,7 @@ use blaze_expand::{
     PlaceOf, ProcCall, Produced, TokenStream,
 };
 use blaze_id::ItemKey;
-use blaze_own::{AString, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use crate::guarded::{Buffer, Text};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_scope::crate_roots::Copied;
@@ -150,7 +150,7 @@ pub(crate) struct BodyHost<'s, 'a> {
     names: &'a CrateNames<'a>,
     module: ItemKey,
     location: Option<(Loc, bool)>,
-    shown: core::cell::OnceCell<Option<AString<'a>>>,
+    shown: core::cell::OnceCell<Option<Text<'a>>>,
     alloc: Alloc<'a>,
     // ByName keeps a position placeholder on refusal. The caller must reject that body.
     missing_place: &'s Cell<Option<PlaceOf>>,
@@ -187,8 +187,11 @@ impl<'s, 'a> BodyHost<'s, 'a> {
         let place = match what {
             PlaceOf::File => {
                 let shown = self.shown.get_or_init(|| {
-                    let env = self.sources.crate_env(self.krate)?;
-                    env.shown_file(self.file()?.shown, self.alloc)
+                    let facts = self.sources.crate_env(self.krate)?.facts();
+                    let mut path = Text::new_in(self.alloc);
+                    facts.seen.write_shown(facts.package?, self.file()?.shown, &mut path)
+                        .expect("formatting into Text cannot fail");
+                    Some(path)
                 });
                 shown.as_ref().map(|s| Place::Text(s.as_str()))
             }

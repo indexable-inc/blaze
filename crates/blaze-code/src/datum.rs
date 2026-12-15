@@ -28,9 +28,10 @@
 
 use core::fmt;
 
-use blaze_own::cap::{BTreeMap, Vec as CapVec};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::cap::{BTreeMap, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, swap_linear};
 
+use crate::ByteSink;
 use crate::image::ImageError;
 use crate::place::Words;
 use crate::record::{Space, Symbol, Target, Word};
@@ -142,14 +143,15 @@ impl fmt::Display for DatumError {
 impl core::error::Error for DatumError {}
 
 /// A datum being built. Targets may be added in any order and more than once;
-/// [`Datum::seal`] sorts, merges and renumbers them.
+/// [`Datum::seal`] sorts, merges and renumbers them. Grow the public vectors
+/// under the same allocator passed to [`Datum::new_in`].
 pub struct Datum<'a> {
     pub place: Place,
     /// log2 of the alignment.
     pub align: u8,
-    pub bytes: AVec<'a, u8>,
-    pub targets: AVec<'a, Target>,
-    pub words: AVec<'a, Word>,
+    pub bytes: Vec<u8>,
+    pub targets: Vec<Target>,
+    pub words: Vec<Word>,
     names: LinearGuard<Names<'a>, for<'b> fn(Names<'b>)>,
 }
 
@@ -158,14 +160,14 @@ pub struct Datum<'a> {
 #[blaze::linear]
 struct Names<'a> {
     index: BTreeMap<Symbol, (u32, u32)>,
-    rows: CapVec<(u32, u32)>,
-    text: CapVec<u8>,
+    rows: Vec<(u32, u32)>,
+    text: Vec<u8>,
     alloc: Alloc<'a>,
 }
 
 impl<'a> Names<'a> {
     fn new_in(alloc: Alloc<'a>) -> LinearGuard<Self, for<'b> fn(Names<'b>)> {
-        let names = Self { index: BTreeMap::new(), rows: CapVec::new(), text: CapVec::new(), alloc };
+        let names = Self { index: BTreeMap::new(), rows: Vec::new(), text: Vec::new(), alloc };
         LinearGuard::new(names, release_names as for<'b> fn(Names<'b>))
     }
 }
@@ -177,14 +179,24 @@ fn release_names(#[blaze::consumes] names: Names<'_>) {
     index.drop_with(alloc);
 }
 
+impl Drop for Datum<'_> {
+    fn drop(&mut self) {
+        with alloc = self.names.alloc {
+            self.bytes.clear_and_free();
+            self.targets.clear_and_free();
+            self.words.clear_and_free();
+        }
+    }
+}
+
 impl<'a> Datum<'a> {
     pub fn new_in(place: Place, align: u8, alloc: Alloc<'a>) -> Datum<'a> {
         Datum {
             place,
             align,
-            bytes: Vec::new_in(alloc),
-            targets: Vec::new_in(alloc),
-            words: Vec::new_in(alloc),
+            bytes: Vec::new(),
+            targets: Vec::new(),
+            words: Vec::new(),
             names: Names::new_in(alloc),
         }
     }
@@ -194,7 +206,7 @@ impl<'a> Datum<'a> {
     /// ([`DatumError::NoName`]).
     pub fn target(&mut self, target: Target) -> u32 {
         let index = section_count(self.targets.len());
-        self.targets.push(target);
+        with alloc = self.names.alloc { self.targets.push(target); }
         index
     }
 
@@ -231,8 +243,9 @@ impl<'a> Datum<'a> {
         with alloc = self.names.alloc { self.seal_in() }
     }
 
-    fn seal_in(self) -> Result<SealedDatum<'a>, DatumError> using alloc: Alloc<'a> {
-        let Datum { place, align, bytes, targets, mut words, names } = self;
+    fn seal_in(mut self) -> Result<SealedDatum<'a>, DatumError> using alloc: Alloc<'a> {
+        let (place, align) = (self.place, self.align);
+        let Datum { bytes, targets, words, names, .. } = &mut self;
         if u32::try_from(names.text.len()).is_err() {
             return Err(DatumError::TooLarge { what: "C names' text" });
         }
@@ -252,13 +265,13 @@ impl<'a> Datum<'a> {
         for t in targets.iter() {
             allowed(*t)?;
         }
-        let mut order = LinearGuard::new(CapVec::<u32>::with_capacity(targets.len()), |v| v.drop_with(alloc));
+        let mut order = LinearGuard::new(Vec::<u32>::with_capacity(targets.len()), |v| v.drop_with(alloc));
         for i in 0..targets.len() {
             order.push(section_count(i));
         }
         order.sort_unstable_by(|&a, &b| targets[datum_index(a)].cmp(&targets[datum_index(b)]));
-        let mut renumber = LinearGuard::new(CapVec::from_elem(0u32, targets.len()), |v| v.drop_with(alloc));
-        let mut sorted = Vec::with_capacity_in(targets.len(), alloc);
+        let mut renumber = LinearGuard::new(Vec::from_elem(0u32, targets.len()), |v| v.drop_with(alloc));
+        let mut sorted = LinearGuard::new(Vec::with_capacity(targets.len()), |v| v.drop_with(alloc));
         for &old in order.iter() {
             let old = datum_index(old);
             let t = targets[old];
@@ -299,7 +312,9 @@ impl<'a> Datum<'a> {
         if matches!(place, Place::Zeroed { .. }) && !kept.rows.is_empty() {
             return Err(DatumError::ZeroedHolds);
         }
-        Ok(SealedDatum(Datum { place, align, bytes, targets: sorted, words, names: kept }))
+        swap_linear(targets, &mut *sorted);
+        self.names = kept;
+        Ok(SealedDatum(self))
     }
 }
 
@@ -362,9 +377,9 @@ impl<'a> SealedDatum<'a> {
 
     /// The datum's bytes, appended to `out` ([`DatumView`] says the layout). Equal sealed data
     /// write equal bytes.
-    pub fn encode(&self, out: &mut AVec<'_, u8>) {
+    pub fn encode(&self, out: &mut impl ByteSink) {
         let d = &self.0;
-        let start = out.len();
+        let start = out.bytes_mut().len();
         out.extend_from_slice(&DATUM_MAGIC);
         out.push(d.place.byte());
         out.push(d.align);
@@ -379,7 +394,7 @@ impl<'a> SealedDatum<'a> {
             out.extend_from_slice(&section_count(count).to_le_bytes());
         }
         out.extend_from_slice(&d.bytes);
-        while (out.len() - start) % 8 != 0 {
+        while (out.bytes_mut().len() - start) % 8 != 0 {
             out.push(0);
         }
         for t in d.targets.iter() {
@@ -399,7 +414,7 @@ impl<'a> SealedDatum<'a> {
             out.extend_from_slice(&name_len.to_le_bytes());
         }
         out.extend_from_slice(&d.names.text);
-        while (out.len() - start) % 8 != 0 {
+        while (out.bytes_mut().len() - start) % 8 != 0 {
             out.push(0);
         }
     }

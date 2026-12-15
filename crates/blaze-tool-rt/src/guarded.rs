@@ -63,9 +63,29 @@ impl<T: Ord> Ord for Guarded<'_, T> {
     }
 }
 
+impl Guarded<'_, String> {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl AsRef<str> for Guarded<'_, String> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl core::borrow::Borrow<str> for Guarded<'_, String> {
     fn borrow(&self) -> &str {
-        self.0.as_str()
+        self.as_str()
     }
 }
 

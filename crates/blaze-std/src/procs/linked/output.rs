@@ -26,8 +26,11 @@
 use core::time::Duration;
 
 use blaze_core::wait::Deadline;
-use blaze_mem::Frame;
-use blaze_own::{AVec, Alloc, HostPath, OsStr, RootedPath, Vec, planted::{NoPlant, Planted, Plants}};
+use blaze_own::{
+    Alloc, DropWith, HostPath, LinearGuard, OsStr, RootedPath,
+    cap::Vec,
+    planted::{NoPlant, Planted, Plants},
+};
 use blaze_text::{PutDisplay as _, Put, Show, Shown, Writes as _};
 
 use super::{
@@ -266,11 +269,19 @@ impl core::fmt::Display for OutputError<'_> {
 impl core::error::Error for OutputError<'_> {}
 
 /// What [`Spawner::output`] gives: how the program ended and what it wrote to the streams kept
-/// ([`Collect::Keep`]; empty for the others).
-pub struct Collected<'a> {
+/// ([`Collect::Keep`]; empty for the others). Release both streams with the run's allocator.
+#[blaze::linear]
+pub struct Collected {
     pub exit: Exit,
-    pub stdout: AVec<'a, u8>,
-    pub stderr: AVec<'a, u8>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Collected {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        (self.stdout, self.stderr).drop_with(alloc);
+    }
 }
 
 /// `part` refused for `why`.
@@ -615,16 +626,22 @@ impl Spawner {
     /// UTF-8 ([`PartFault::NotText`]), a start blaze-core refuses, a read or wait that fails, the
     /// task's deadline passing first ([`OutputFault::Run`]), a stream past its most
     /// ([`OutputFault::TooMuch`]), or no memory ([`OutputFault::Stopped`]).
-    pub fn output<'a, 's>(&self, cx: &Cx, spec: &OutputSpec<'s>, alloc: Alloc<'a>) -> Result<Collected<'a>, OutputError<'s>> {
+    pub fn output<'s>(&self, cx: &Cx, spec: &OutputSpec<'s>) -> Result<Collected, OutputError<'s>>
+    using alloc: Alloc<'_>
+    {
         let refuse = |fault| OutputError { program: spec.program, fault };
-        let frame = cx.frame();
+        let scratch = Alloc::of(cx.frame());
         let program = text(spec.program.as_os_str(), Part::Program).map_err(refuse)?;
         let arg0 = match spec.arg0 {
             Some(arg0) => Some(text(arg0, Part::Arg0).map_err(refuse)?),
             None => None,
         };
-        let args = texts(frame, spec.args).map_err(refuse)?;
-        let env = env_texts(frame, spec.env).map_err(refuse)?;
+        let mut args = LinearGuard::new(Vec::new(), |v| v.drop_with(scratch));
+        let mut env = LinearGuard::new(Vec::new(), |v| v.drop_with(scratch));
+        with alloc = scratch {
+            texts(&mut args, spec.args).map_err(refuse)?;
+            env_texts(&mut env, spec.env).map_err(refuse)?;
+        }
         let dir = text(spec.dir.as_host_path().as_os_str(), Part::Dir).map_err(refuse)?;
         let run = RunSpec {
             program,
@@ -637,23 +654,22 @@ impl Spawner {
             parent_death: spec.parent_death,
         };
         let started = self.start(cx, &run).map_err(|error| refuse(OutputFault::Run(error)))?;
-        self.collect(cx, started, spec, alloc, NoPlant).map_err(refuse)
+        self.collect(cx, started, spec, NoPlant).map_err(refuse)
     }
 
     /// The driver of [`Collector`] over a started child: each step done, its answer fed back.
-    fn collect<'a, P: Planted<CollectPlant>>(
+    fn collect<P: Planted<CollectPlant>>(
         &self,
         cx: &Cx,
         started: Started<Run>,
         spec: &OutputSpec<'_>,
-        alloc: Alloc<'a>,
         plant: P,
-    ) -> Result<Collected<'a>, OutputFault> {
+    ) -> Result<Collected, OutputFault> using alloc: Alloc<'_> {
         let Started { child, pipes: Pipes { stdout, stderr } } = started;
         let group = child.id().0 as i32;
         let task = cx.deadline();
         let mut core = Collector::new(spec.stdout, spec.stderr, spec.own_group, plant);
-        let mut kept = [AVec::new_in(alloc), AVec::new_in(alloc)];
+        let mut kept = LinearGuard::new((Vec::new(), Vec::new()), |streams| streams.drop_with(alloc));
         let mut buf = [0u8; 4096];
         // The child while it runs; dropped (killed and reaped) on every early return.
         let mut running = Some(child);
@@ -676,9 +692,12 @@ impl Spawner {
                     };
                     core.read(stream, got)?;
                     if let Got::Bytes(len) = got {
-                        let into = &mut kept[stream.at()];
-                        into.try_reserve(len).map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: len }))?;
-                        into.extend_from_slice(&buf[..len]);
+                        let into = match stream {
+                            OutStream::Stdout => &mut kept.0,
+                            OutStream::Stderr => &mut kept.1,
+                        };
+                        into.try_extend_from_slice(&buf[..len])
+                            .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: len }))?;
                     }
                 }
                 Step::Look => {
@@ -709,7 +728,7 @@ impl Spawner {
                     core.killed();
                 }
                 Step::Done(exit) => {
-                    let [stdout, stderr] = kept;
+                    let (stdout, stderr) = LinearGuard::dismiss(kept);
                     return Ok(Collected { exit, stdout, stderr });
                 }
             }
@@ -717,25 +736,25 @@ impl Spawner {
     }
 }
 
-/// `parts` as text, in `frame`: what [`RunSpec::args`] takes.
-fn texts<'f, 'p>(frame: &'f Frame, parts: &[&'p OsStr]) -> Result<Vec<&'p str, &'f Frame>, OutputFault> {
-    let mut out = Vec::new_in(frame);
+/// `parts` as text for [`RunSpec::args`].
+fn texts<'p>(out: &mut Vec<&'p str>, parts: &[&'p OsStr]) -> Result<(), OutputFault> using alloc: Alloc<'_> {
     out.try_reserve(parts.len())
         .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: parts.len() * size_of::<&str>() }))?;
     for (at, arg) in parts.iter().enumerate() {
         out.push(text(arg, Part::Arg(at as u32))?);
     }
-    Ok(out)
+    Ok(())
 }
 
-/// `pairs` as text, in `frame`: what [`RunSpec::env`] takes.
-fn env_texts<'f, 'p>(frame: &'f Frame, pairs: &[(&'p OsStr, &'p OsStr)]) -> Result<Vec<(&'p str, &'p str), &'f Frame>, OutputFault> {
-    let mut out = Vec::new_in(frame);
+/// `pairs` as text for [`RunSpec::env`].
+fn env_texts<'p>(out: &mut Vec<(&'p str, &'p str)>, pairs: &[(&'p OsStr, &'p OsStr)]) -> Result<(), OutputFault>
+using alloc: Alloc<'_>
+{
     out.try_reserve(pairs.len())
         .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: pairs.len() * size_of::<(&str, &str)>() }))?;
     for (at, (name, value)) in pairs.iter().enumerate() {
         let at = at as u32;
         out.push((text(name, Part::EnvName(at))?, text(value, Part::EnvValue(at))?));
     }
-    Ok(out)
+    Ok(())
 }

@@ -38,7 +38,7 @@
 
 use core::fmt;
 
-use blaze_own::AVec;
+use crate::ByteSink;
 
 use crate::unwind::{Action, Frame, INST, Unwind, reg};
 
@@ -107,28 +107,32 @@ impl fmt::Display for EhError {
 
 impl core::error::Error for EhError {}
 
+fn leb(out: &mut impl ByteSink, (bytes, len): ([u8; blaze_leb128::MAX_LEN], usize)) {
+    out.extend_from_slice(&bytes[..len]);
+}
+
 /// Ends the CIE or FDE that began at `start`: pads it with `DW_CFA_nop` to a multiple of 8
 /// bytes (the address size, DWARF 5 section 6.4.1) and writes its length, which counts what
 /// follows the length field.
-fn finish(out: &mut AVec<'_, u8>, start: usize) -> Result<(), EhError> {
-    while (out.len() - start) % 8 != 0 {
+fn finish(out: &mut impl ByteSink, start: usize) -> Result<(), EhError> {
+    while (out.bytes_mut().len() - start) % 8 != 0 {
         out.push(CFA_NOP);
     }
-    let len = u32::try_from(out.len() - start - 4).map_err(|_| EhError::TooLarge { what: "CIE or FDE" })?;
-    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    let len = u32::try_from(out.bytes_mut().len() - start - 4).map_err(|_| EhError::TooLarge { what: "CIE or FDE" })?;
+    out.bytes_mut()[start..start + 4].copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
 
 /// `DW_CFA_offset` of `reg` at `CFA - 8 * words` (the data factor is -8).
-fn offset(out: &mut AVec<'_, u8>, reg: u16, words: u64) {
+fn offset(out: &mut impl ByteSink, reg: u16, words: u64) {
     match reg < 64 {
         true => out.push(CFA_OFFSET | u8::try_from(reg).expect("register below 64 fits u8")),
         false => {
             out.push(CFA_OFFSET_EXTENDED);
-            blaze_leb128::write_u64_in(out, u64::from(reg));
+            leb(out, blaze_leb128::encode_u64(u64::from(reg)));
         }
     }
-    blaze_leb128::write_u64_in(out, words);
+    leb(out, blaze_leb128::encode_u64(words));
 }
 
 /// System V AMD64 DWARF register numbers (`rbp`, `rsp`, `rip`) and callee-saved GPRs in prologue
@@ -147,15 +151,15 @@ pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
 /// the frame address is `sp + 16` with `x29`, `x30` saved below it; after instruction 1 it is
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
 /// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19.
-pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
+pub fn frame_program(frame: Frame, out: &mut impl ByteSink) {
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
-    blaze_leb128::write_u64_in(out, 16);
+    leb(out, blaze_leb128::encode_u64(16));
     offset(out, reg::FP, 2);
     offset(out, reg::LR, 1);
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_REGISTER);
-    blaze_leb128::write_u64_in(out, u64::from(reg::FP));
+    leb(out, blaze_leb128::encode_u64(u64::from(reg::FP)));
     for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
         let below = 16 + 16 * (u64::try_from(k).expect("frame pair index fits u64") + 1);
         out.push(CFA_ADVANCE_LOC | 1);
@@ -168,14 +172,14 @@ pub fn frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
 /// CFA is `rsp + 16` with `rbp` at `CFA - 16`; after `mov rbp, rsp` (3 bytes) CFA is `rbp + 16`;
 /// after the `k`th callee-saved push (1 byte for `rbx` = reg 3, 2 bytes for `r12`..`r15`), that
 /// register is at `CFA - 24 - 8k`.
-pub fn x64_frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
+pub fn x64_frame_program(frame: Frame, out: &mut impl ByteSink) {
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
-    blaze_leb128::write_u64_in(out, 16);
+    leb(out, blaze_leb128::encode_u64(16));
     offset(out, X64_DWARF_RBP, 2);
     out.push(CFA_ADVANCE_LOC | 3);
     out.push(CFA_DEF_CFA_REGISTER);
-    blaze_leb128::write_u64_in(out, u64::from(X64_DWARF_RBP));
+    leb(out, blaze_leb128::encode_u64(u64::from(X64_DWARF_RBP)));
     for (k, reg_num) in x64_pushes(frame).enumerate() {
         out.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
         offset(out, reg_num, 3 + u64::try_from(k).expect("saved register index fits u64"));
@@ -186,7 +190,7 @@ pub fn x64_frame_program(frame: Frame, out: &mut AVec<'_, u8>) {
 /// personality and an LSDA encoding when a row lands), the FDE, a zero length ending the run,
 /// then the LSDA. Supports both AArch64 (`!unwind.is_x86_64()`) and System V AMD64
 /// (`unwind.is_x86_64()`). The same rows and addresses give the same bytes.
-pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<Entry, EhError> {
+pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut impl ByteSink) -> Result<Entry, EhError> {
     let frame = unwind.frame().ok_or(EhError::NoFrame)?;
     let personality = match unwind.lands() {
         true => Some(at.personality.ok_or(EhError::NoPersonality)?),
@@ -200,34 +204,34 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    blaze_leb128::write_u64_in(out, if is_x64 { 1 } else { CODE_ALIGN });
-    blaze_leb128::write_i64_in(out, DATA_ALIGN);
-    blaze_leb128::write_u64_in(out, u64::from(if is_x64 { X64_DWARF_RIP } else { reg::LR }));
+    leb(out, blaze_leb128::encode_u64(if is_x64 { 1 } else { CODE_ALIGN }));
+    leb(out, blaze_leb128::encode_i64(DATA_ALIGN));
+    leb(out, blaze_leb128::encode_u64(u64::from(if is_x64 { X64_DWARF_RIP } else { reg::LR })));
     match personality {
         Some(routine) => {
-            blaze_leb128::write_u64_in(out, 1 + 8 + 1 + 1);
+            leb(out, blaze_leb128::encode_u64(1 + 8 + 1 + 1));
             out.push(ABSPTR);
             out.extend_from_slice(&routine.to_le_bytes());
             out.push(ABSPTR);
             out.push(ABSPTR);
         }
         None => {
-            blaze_leb128::write_u64_in(out, 1);
+            leb(out, blaze_leb128::encode_u64(1));
             out.push(ABSPTR);
         }
     }
     out.push(CFA_DEF_CFA);
     if is_x64 {
-        blaze_leb128::write_u64_in(out, u64::from(X64_DWARF_RSP));
-        blaze_leb128::write_u64_in(out, 8);
+        leb(out, blaze_leb128::encode_u64(u64::from(X64_DWARF_RSP)));
+        leb(out, blaze_leb128::encode_u64(8));
         offset(out, X64_DWARF_RIP, 1);
     } else {
-        blaze_leb128::write_u64_in(out, u64::from(reg::SP));
-        blaze_leb128::write_u64_in(out, 0);
+        leb(out, blaze_leb128::encode_u64(u64::from(reg::SP)));
+        leb(out, blaze_leb128::encode_u64(0));
     }
     finish(out, 0)?;
     // The FDE: its length, then how far back its CIE begins, counted from this field.
-    let fde = out.len();
+    let fde = out.bytes_mut().len();
     out.extend_from_slice(&[0; 4]);
     let back = u32::try_from(fde + 4).map_err(|_| EhError::TooLarge { what: "CIE pointer" })?;
     out.extend_from_slice(&back.to_le_bytes());
@@ -235,13 +239,13 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&u64::from(unwind.code_len()).to_le_bytes());
     let lsda_word = match personality {
         Some(_) => {
-            blaze_leb128::write_u64_in(out, 8);
-            let word = out.len();
+            leb(out, blaze_leb128::encode_u64(8));
+            let word = out.bytes_mut().len();
             out.extend_from_slice(&[0; 8]);
             Some(word)
         }
         None => {
-            blaze_leb128::write_u64_in(out, 0);
+            leb(out, blaze_leb128::encode_u64(0));
             None
         }
     };
@@ -254,10 +258,10 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut AVec<'_, u8>) -> Result<
     out.extend_from_slice(&[0; 4]);
     let lsda = match lsda_word {
         Some(word) => {
-            let lsda = out.len();
+            let lsda = out.bytes_mut().len();
             let offset = u64::try_from(lsda).expect("LSDA offset fits u64");
             let address = at.entry_at.checked_add(offset).ok_or(EhError::TooLarge { what: "LSDA address" })?;
-            out[word..word + 8].copy_from_slice(&address.to_le_bytes());
+            out.bytes_mut()[word..word + 8].copy_from_slice(&address.to_le_bytes());
             lsda_table(unwind, out)?;
             Some(lsda)
         }
@@ -284,7 +288,7 @@ fn action_entries(unwind: &Unwind<'_>) -> (u64, u64) {
 /// Appends the LSDA (the module's doc quotes each step it is read by). Every offset in it is
 /// relative to the function's start, so the bytes do not depend on where they are placed:
 /// blaze-export's eh_out.rs writes a file's `__gcc_except_tab` with it.
-pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhError> {
+pub fn lsda_table(unwind: &Unwind<'_>, out: &mut impl ByteSink) -> Result<(), EhError> {
     let (catch, terminate) = action_entries(unwind);
     let typed = catch != 0 || terminate != 0;
     // The sizes after the type table's offset field, to know that offset first.
@@ -306,12 +310,12 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhE
         true => {
             out.push(UDATA4);
             let type_offset = 1 + blaze_leb128::len_u64(table_bytes) + table + actions + types;
-            blaze_leb128::write_u64_in(out, u64::try_from(type_offset).expect("type table offset fits u64"));
+            leb(out, blaze_leb128::encode_u64(u64::try_from(type_offset).expect("type table offset fits u64")));
         }
         false => out.push(OMIT),
     }
     out.push(UDATA4);
-    blaze_leb128::write_u64_in(out, table_bytes);
+    leb(out, blaze_leb128::encode_u64(table_bytes));
     for i in 0..unwind.rows() {
         let row = unwind.row(i);
         let (lpad, entry) = match row.action {
@@ -323,15 +327,15 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut AVec<'_, u8>) -> Result<(), EhE
         out.extend_from_slice(&row.start.to_le_bytes());
         out.extend_from_slice(&row.len.to_le_bytes());
         out.extend_from_slice(&lpad.to_le_bytes());
-        blaze_leb128::write_u64_in(out, entry);
+        leb(out, blaze_leb128::encode_u64(entry));
     }
     if catch != 0 {
-        blaze_leb128::write_i64_in(out, 1);
-        blaze_leb128::write_i64_in(out, 0);
+        leb(out, blaze_leb128::encode_i64(1));
+        leb(out, blaze_leb128::encode_i64(0));
     }
     if terminate != 0 {
-        blaze_leb128::write_i64_in(out, -1);
-        blaze_leb128::write_i64_in(out, 0);
+        leb(out, blaze_leb128::encode_i64(-1));
+        leb(out, blaze_leb128::encode_i64(0));
     }
     if typed {
         // Type 1: the catch-all (a null type), the 4 bytes before the base.

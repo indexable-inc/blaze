@@ -53,7 +53,6 @@ pub trait FetchIo {
     /// Sends one HTTPS request; its answer comes from [`FetchIo::wait`] under `ask`. A body
     /// past `most` bytes is not read ([`crate::NetFailure::TooBig`]); an answer that has not come
     /// by `deadline_ns` may be dropped (the machine fails it at that time on its own).
-    #[allow(clippy::too_many_arguments)]
     fn send(&mut self, ask: Ask, method: Method, url: &str, headers: &[(&str, &str)], body: &[u8], most: u64, deadline_ns: u64);
     /// The next answer, or [`Woke::Due`] once `until_ns` has passed (`None`: no time is due,
     /// so it waits for an answer or the caller alone, and should hold a bound of its own).

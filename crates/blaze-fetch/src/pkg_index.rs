@@ -548,9 +548,7 @@ pub fn search_with_overlay<'a>(
         if score == 0 {
             continue;
         }
-        if let Some(view) = overlay
-            && view.contains_target(entry.target)
-        {
+        if overlay.is_some_and(|view| view.contains_target(entry.target)) {
             continue;
         }
         insert_ranked(out, &mut len, PkgMatch { entry, score });
@@ -719,9 +717,7 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     }
     let last = hb.len() - nb.len();
     for start in 0..=last {
-        if let Some(window) = hb.get(start..start + nb.len())
-            && window.eq_ignore_ascii_case(nb)
-        {
+        if hb.get(start..start + nb.len()).is_some_and(|window| window.eq_ignore_ascii_case(nb)) {
             return true;
         }
     }
@@ -765,9 +761,7 @@ fn insert_ranked<'a>(out: &mut [PkgMatch<'a>], len: &mut usize, item: PkgMatch<'
     let new_len = (*len + 1).min(out.len());
     let mut shift = new_len - 1;
     while shift > pos {
-        if let Some(&prev) = out.get(shift - 1)
-            && let Some(slot) = out.get_mut(shift)
-        {
+        if let (Some(prev), Some(slot)) = (out.get(shift - 1).copied(), out.get_mut(shift)) {
             *slot = prev;
         }
         shift -= 1;

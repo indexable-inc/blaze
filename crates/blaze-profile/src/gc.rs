@@ -15,7 +15,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
+use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, LinearGuard, cap::Vec};
 
 use crate::dedup::{AppHash, CodeRecordHash, ProfileError, SharedCodeRegistry};
 use crate::generation::{GenerationId, GenerationLog};
@@ -43,13 +43,28 @@ impl GcPolicy {
 #[blaze::linear]
 pub struct ReclaimPlan<'id> {
     pub policy: GcPolicy,
-    pub dead_generations: UnmanagedVec<'id, GenerationId>,
-    pub dead_apps: UnmanagedVec<'id, AppHash>,
-    pub dead_records: UnmanagedVec<'id, CodeRecordHash>,
+    pub(crate) _brand: Brand<'id>,
+    pub(crate) entries: ReclaimEntries,
     pub live_generations_count: u64,
     pub live_apps_count: u64,
     pub live_records_count: u64,
     pub reclaimable_bytes: u64,
+}
+
+/// Read-only access keeps a plan's buffers together under their allocator brand.
+#[blaze::linear]
+pub struct ReclaimEntries {
+    pub dead_generations: Vec<GenerationId>,
+    pub dead_apps: Vec<AppHash>,
+    pub dead_records: Vec<CodeRecordHash>,
+}
+
+impl core::ops::Deref for ReclaimPlan<'_> {
+    type Target = ReclaimEntries;
+
+    fn deref(&self) -> &ReclaimEntries {
+        &self.entries
+    }
 }
 
 impl<'id> ReclaimPlan<'id> {
@@ -63,9 +78,10 @@ impl<'id> ReclaimPlan<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.dead_records.free(alloc);
-        self.dead_apps.free(alloc);
-        self.dead_generations.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.entries.dead_records.drop_with(erased.handle());
+        self.entries.dead_apps.drop_with(erased.handle());
+        self.entries.dead_generations.drop_with(erased.handle());
     }
 }
 
@@ -180,36 +196,38 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
         }
     }
 
-    let mut dead_generations = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
+    let mut dead_generations = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
     let mut live_generations_count = 0u64;
     for g in log.generations() {
         if live_gens.contains_key(&g.id) {
             live_generations_count = live_generations_count.saturating_add(1);
         } else {
-            dead_generations.try_push(alloc, g.id)?;
+            with alloc = handle { dead_generations.try_push(g.id)?; }
         }
     }
 
-    let mut dead_apps = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
+    let mut dead_apps = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
     let mut live_apps_count = 0u64;
     for manifest in registry.installed_apps() {
         let app_hash = manifest.root_hash;
         if live_apps.contains_key(&app_hash) {
             live_apps_count = live_apps_count.saturating_add(1);
         } else {
-            dead_apps.try_push(alloc, app_hash)?;
+            with alloc = handle { dead_apps.try_push(app_hash)?; }
         }
     }
     dead_apps.as_mut_slice().sort_unstable();
 
-    let mut dead_records = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
+    let mut dead_records = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
     let mut live_records_count = 0u64;
     let mut reclaimable_bytes = 0u64;
     for (_, rec_hash, byte_len) in registry.live_pages_iter() {
         if live_records.contains_key(&rec_hash) {
             live_records_count = live_records_count.saturating_add(1);
         } else {
-            dead_records.try_push(alloc, rec_hash)?;
+            with alloc = handle { dead_records.try_push(rec_hash)?; }
             reclaimable_bytes = reclaimable_bytes.saturating_add(u64::from(byte_len));
         }
     }
@@ -217,9 +235,12 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
 
     Ok(ReclaimPlan {
         policy,
-        dead_generations: LinearGuard::dismiss(dead_generations),
-        dead_apps: LinearGuard::dismiss(dead_apps),
-        dead_records: LinearGuard::dismiss(dead_records),
+        _brand: alloc.brand(),
+        entries: ReclaimEntries {
+            dead_generations: LinearGuard::dismiss(dead_generations),
+            dead_apps: LinearGuard::dismiss(dead_apps),
+            dead_records: LinearGuard::dismiss(dead_records),
+        },
         live_generations_count,
         live_apps_count,
         live_records_count,

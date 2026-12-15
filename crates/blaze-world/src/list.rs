@@ -34,7 +34,7 @@ use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::Lock;
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
-use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Bump};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Bump};
 use blaze_scope::crate_env::{CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::CrateInput;
@@ -70,7 +70,7 @@ pub struct Listed<'w, B> {
     pub toolchain: Toolchain<'w, B>,
     /// Each macro-side toolchain crate's pack: (its index in [`Self::list`], its version, the
     /// pack's bytes when loaded; `None` under [`open_list_light`]).
-    side_packs: AVec<'w, (usize, &'w str, Option<B>)>,
+    side_packs: GuardedVec<'w, (usize, &'w str, Option<B>)>,
 }
 
 impl<'w, B: AsRef<[u8]>> Listed<'w, B> {
@@ -147,7 +147,7 @@ where
     } else {
         Toolchain::open_manifest_only(shelf, id, triple, needs(&list), bump)?
     };
-    let mut side_packs = AVec::new_in(alloc);
+    let mut side_packs = with alloc = alloc { GuardedVec::new() };
     for (at, c) in list.crates.iter().enumerate().skip(list.macro_from) {
         if let ListOrigin::Toolchain { krate, .. } = c.origin {
             let row = view.krate(krate);
@@ -439,7 +439,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     let units = &graph.units;
     let Keyed { opened, crate_of, pending, order, rank, early, corrections } = key_list(graph, lock, listed, packages, bump)?;
     let mut corrected: GuardedVec<'w, (u32, &'w str, &'w str)> = GuardedVec::new();
-    let mut used: AVec<'w, Corrected<'w>> = AVec::new_in(alloc);
+    let mut used: GuardedVec<'w, Corrected<'w>> = GuardedVec::new();
     let tc = toolchain.crates();
     let t = u32::try_from(tc.len()).unwrap_or(u32::MAX);
     let proc_macro_crate = toolchain.proc_macro().map(|i| i as u32);
@@ -466,8 +466,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     // Each package placed: its tree, its dir there, and the root its crates see.
     let mut placed: BTreeMap<u32, (u32, &'w str, SeenRoot<'w>), Alloc<'w>> = BTreeMap::new_in(alloc);
 
-    let mut crates: AVec<'w, Crate<'w>> = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
-    let mut envs = AVec::with_capacity_in(tc.len() + pending.len(), alloc);
+    let mut crates: GuardedVec<'w, Crate<'w>> = GuardedVec::with_capacity(tc.len() + pending.len());
+    let mut envs = GuardedVec::with_capacity(tc.len() + pending.len());
     for c in tc.iter() {
         // A toolchain crate is a dependency: it sees `/package` (D96); it has no lock entry.
         let facts = EnvFacts {
@@ -680,15 +680,15 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
         });
     }
     // Per unit of the graph, its target-side crate (a macro-side copy is not this map's).
-    let mut crate_of_unit: AVec<'w, Option<u32>> = AVec::with_capacity_in(units.len(), alloc);
-    crate_of_unit.extend((0..units.len()).map(|_| None));
+    let mut crate_of_unit: GuardedVec<'w, Option<u32>> = GuardedVec::with_capacity(units.len());
+    crate_of_unit.resize(units.len(), None);
     for at in first..list.macro_from {
         if let ListOrigin::Unit(id) = list.crates[at].origin {
             crate_of_unit[id.index()] = world_at(at);
         }
     }
     // Each crate the list refused, at its index in the world, with its typed refusal.
-    let mut refused: AVec<'w, RefusedCrate<'w>> = AVec::with_capacity_in(list.refused.len(), alloc);
+    let mut refused: GuardedVec<'w, RefusedCrate<'w>> = GuardedVec::with_capacity(list.refused.len());
     for r in list.refused.iter() {
         let krate = world_at(r.krate).ok_or(WorldError::Cycle { krate: list.crates[r.krate].name })?;
         refused.push(RefusedCrate { krate: krate as usize, why: r.why.clone() });
@@ -711,7 +711,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
 /// crate's `(script_subject, side, cfg)`, without opening or placing any fetched package.
 pub struct ScriptWorld<'w> {
     pub world: World<'w>,
-    pub script_cfgs: AVec<'w, (ContentId, Side, &'w [(&'w str, Option<&'w str>)])>,
+    pub script_cfgs: GuardedVec<'w, (ContentId, Side, &'w [(&'w str, Option<&'w str>)])>,
 }
 
 /// Builds a [`ScriptWorld`] from `listed` (already opened without touching any fetched package).
@@ -737,8 +737,8 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
         origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
     }
 
-    let mut crates: AVec<'w, Crate<'w>> = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
-    let mut envs = AVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
+    let mut crates: GuardedVec<'w, Crate<'w>> = GuardedVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
+    let mut envs = GuardedVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
     for c in tc.iter() {
         let facts = EnvFacts {
             crate_name: c.name,
@@ -782,10 +782,8 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     side_index.resize(list.crates.len(), None);
     let mut next_idx = tc.len();
     for (at, c) in list.crates.iter().enumerate().skip(list.macro_from) {
-        if matches!(c.origin, ListOrigin::Toolchain { .. })
-            && let Some(slot) = side_index.get_mut(at)
-        {
-            *slot = Some(next_idx);
+        if matches!(c.origin, ListOrigin::Toolchain { .. }) {
+            side_index[at] = Some(next_idx);
             next_idx += 1;
         }
     }
@@ -847,7 +845,7 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     }
 
     let mut cfg = GuardedVec::new_in(alloc);
-    let mut script_cfgs: AVec<'w, (ContentId, Side, &'w [(&'w str, Option<&'w str>)])> = AVec::new_in(alloc);
+    let mut script_cfgs: GuardedVec<'w, (ContentId, Side, &'w [(&'w str, Option<&'w str>)])> = GuardedVec::new_in(alloc);
     for (at, c) in list.crates.iter().enumerate().skip(list.toolchain) {
         let ListOrigin::Unit(id) = c.origin else { continue };
         let Some(unit) = units.get(id.index()) else { continue };
@@ -879,9 +877,9 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
         texts: Texts::freeze(checkout, &packs, &origins, &[], envs, bump),
         sysroot,
         toolchain_crates: t,
-        crate_of_unit: AVec::new_in(alloc),
-        corrections: AVec::new_in(alloc),
-        refused: AVec::new_in(alloc),
+        crate_of_unit: GuardedVec::new_in(alloc),
+        corrections: GuardedVec::new_in(alloc),
+        refused: GuardedVec::new_in(alloc),
     };
     Ok(ScriptWorld { world, script_cfgs })
 }

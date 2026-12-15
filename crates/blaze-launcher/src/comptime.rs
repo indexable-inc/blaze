@@ -22,7 +22,7 @@ use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
 use blaze_comptime_sys::child::{self, Binding, ChildFault, ChildOpts, InstallError, Real, Transport, TransportError};
 use blaze_comptime_sys::{Limits, Os};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap::Vec};
 use blaze_sys::posix::io::{ClockId, PollEvents, PollFd, clock_gettime, close_on_exec, poll, read, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
@@ -98,12 +98,12 @@ fn io(errno: Errno) -> TransportError {
 impl Pipe {
     /// Takes at most one body, leaving later frames in the read buffer. While a frame is
     /// incomplete, `into` holds its prefix and all bytes seen so far.
-    fn take_frame(&mut self, into: &mut impl blaze_launch::sink::Bytes) -> Result<bool, TransportError> {
+    fn take_frame(&mut self, into: &mut Vec<u8>) -> Result<bool, TransportError> using alloc: Alloc<'_> {
         if self.pending.is_empty() {
             return Ok(false);
         }
         let bytes = &self.chunk[self.pending.clone()];
-        if into.as_mut_slice().is_empty() {
+        if into.is_empty() {
             // Coalesced whole frames need only one copy.
             if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? {
                 into.extend_from_slice(body);
@@ -145,7 +145,7 @@ impl Transport for Pipe {
         Ok(())
     }
 
-    fn receive(&mut self, into: &mut blaze_own::AVec<'static, u8>) -> Result<(), TransportError> {
+    fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
         let deadline = mono().map_err(io)? + ANSWER_WITHIN_NS;
         loop {
@@ -264,7 +264,7 @@ pub fn exit(status: c_int) -> ComptimeError {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+    use blaze_own::{DropWith, LinearGuard};
 
     use super::*;
 
@@ -280,10 +280,12 @@ mod tests {
             for chunk in wire.chunks(width) {
                 pipe.chunk[..chunk.len()].copy_from_slice(chunk);
                 pipe.pending = 0..chunk.len();
-                while pipe.take_frame(&mut (&mut *body, alloc)).expect("valid frame") {
-                    assert_eq!(body.as_slice(), expected[seen]);
-                    seen += 1;
-                    body.clear();
+                with alloc = alloc {
+                    while pipe.take_frame(&mut body).expect("valid frame") {
+                        assert_eq!(body.as_slice(), expected[seen]);
+                        seen += 1;
+                        body.clear();
+                    }
                 }
                 assert!(pipe.pending.is_empty());
             }

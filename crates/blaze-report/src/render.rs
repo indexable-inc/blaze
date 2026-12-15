@@ -9,9 +9,9 @@
 //! reads the same. With a width, the lines of the box wrap at words; a command never wraps,
 //! so it pastes whole.
 
-use blaze_data::ToValue;
+use blaze_data::{ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
-use blaze_own::{AString, Alloc};
+use blaze_own::{Alloc, cap};
 
 use crate::ui::visible_width;
 use crate::{Report, Severity, Span, Text};
@@ -92,22 +92,24 @@ const JSON: WriteOptions =
 
 /// `report` as one line of JSON in `alloc`, without its newline: every field, nothing
 /// shortened.
-pub fn json<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
-    match blaze_json::to_string_of_in(report, JSON, alloc) {
-        Ok(text) => text,
-        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
-    }
+pub fn json(report: &Report) -> cap::String using alloc: Alloc<'_> {
+    json_text(&report.to_value(alloc))
 }
 
 /// `report` as a `--message-format=json` line in `alloc`, without its newline:
 /// `{"reason":"blaze-report","report":{...}}`.
-pub fn json_message<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
+pub fn json_message(report: &Report) -> cap::String using alloc: Alloc<'_> {
     let message = crate::data::map_of(
         [("reason", "blaze-report".to_value(alloc)), ("report", report.to_value(alloc))],
         alloc,
     );
-    match blaze_json::to_string_in(&message, JSON, alloc) {
-        Ok(text) => text,
+    json_text(&message)
+}
+
+// The JSON writer still produces its own allocator-bound string.
+fn json_text(value: &Value<Alloc<'_>>) -> cap::String using alloc: Alloc<'_> {
+    match blaze_json::to_string_in(value, JSON, alloc) {
+        Ok(text) => cap::String::from_str(text.as_str()),
         Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
     }
 }

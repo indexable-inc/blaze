@@ -7,7 +7,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AVec, Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
 
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -661,9 +661,7 @@ fn is_cargo_value_flag(flag: &str) -> bool {
 
 fn detect_cargo(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     let mut i = 0usize;
-    if let Some(first) = rest.first()
-        && first.raw.starts_with('+')
-    {
+    if rest.first().is_some_and(|first| first.raw.starts_with('+')) {
         i = 1;
     }
     let sub = rest.get(i)?.raw;
@@ -868,8 +866,8 @@ pub fn parse_response<'a>(
     provider: RemoteProvider,
     body: &[u8],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, RemoteCandidate<'a>>, RemoteParseError> {
-    let mut out = AVec::new_in(alloc);
+) -> Result<Vec<RemoteCandidate<'a>>, RemoteParseError> {
+    let mut out = Vec::new();
     let mut scanner = JsonScanner::new(body);
     let parsed = with alloc = alloc {
         let mut emit = |row| out.push(row);
@@ -887,6 +885,7 @@ pub fn parse_response<'a>(
         }
     };
     if !parsed {
+        out.drop_with(alloc);
         return Err(RemoteParseError { provider, at: scanner.pos, len: body.len() });
     }
     Ok(out)
@@ -1301,8 +1300,7 @@ impl<'b> JsonScanner<'b> {
                             if self.input[self.pos..].starts_with(b"\\u") {
                                 let saved = self.pos;
                                 self.pos += 2;
-                                if let Some(low) = self.parse_hex4()
-                                    && (0xDC00..=0xDFFF).contains(&low)
+                                if let Some(low) = self.parse_hex4().filter(|low| (0xDC00..=0xDFFF).contains(low))
                                 {
                                     let combined = 0x10000
                                         + (((code as u32) - 0xD800) << 10)
@@ -1843,6 +1841,7 @@ mod tests {
             assert_eq!(rows[0].detail.as_str(), "★ 0");
             assert!(rows[0].owner_login.is_none());
             assert!(rows[0].avatar_url.is_none());
+            rows.drop_with(alloc);
         });
     }
 
@@ -1929,6 +1928,8 @@ mod tests {
             .expect("the search body parses");
             assert_eq!(gh_items[0].insert.as_str(), "BurntSushi/ripgrep");
             assert_eq!(gh_items[1].insert.as_str(), "foo/bar");
+            gh_items.drop_with(alloc);
+            git_items.drop_with(alloc);
         });
     }
 
@@ -2002,17 +2003,16 @@ mod tests {
             );
 
             // A JSON answer with no candidates (a rate-limit message) is no candidates.
-            assert!(
-                parse_response(
-                    RemoteProvider::GitHubRepo {
-                        insert_git_url: true
-                    },
-                    br#"{"message":"API rate limit exceeded"}"#,
-                    alloc
-                )
-                .expect("a rate-limit answer is JSON")
-                .is_empty()
-            );
+            let empty = parse_response(
+                RemoteProvider::GitHubRepo { insert_git_url: true },
+                br#"{"message":"API rate limit exceeded"}"#,
+                alloc,
+            ).expect("a rate-limit answer is JSON");
+            assert!(empty.is_empty());
+            empty.drop_with(alloc);
+            brew.drop_with(alloc);
+            npm.drop_with(alloc);
+            crates.drop_with(alloc);
         });
     }
 
@@ -2022,16 +2022,21 @@ mod tests {
     #[test]
     fn a_body_that_does_not_parse_is_refused_where_it_stopped() {
         with_test_alloc(|alloc| {
+            let count = |rows: Vec<RemoteCandidate<'_>>| {
+                let len = rows.len();
+                rows.drop_with(alloc);
+                len
+            };
             let html = b"<html>404</html>";
             assert_eq!(
-                parse_response(RemoteProvider::Homebrew, html, alloc).map(|c| c.len()),
+                parse_response(RemoteProvider::Homebrew, html, alloc).map(count),
                 Err(RemoteParseError { provider: RemoteProvider::Homebrew, at: 0, len: html.len() })
             );
             let deep = b"{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}";
-            assert!(parse_response(RemoteProvider::Homebrew, deep, alloc).is_err(), "nesting past the bound");
+            assert!(parse_response(RemoteProvider::Homebrew, deep, alloc).map(count).is_err(), "nesting past the bound");
             // Cut off after one whole candidate: the one read before the cut is not answered.
             let cut = br#"{"crates": [{"name": "serde", "max_version": "1.0.0", "downloads": 1}, {"name": "ser"#;
-            let refused = parse_response(RemoteProvider::CratesIo, cut, alloc).map(|c| c.len());
+            let refused = parse_response(RemoteProvider::CratesIo, cut, alloc).map(count);
             assert!(matches!(refused, Err(RemoteParseError { provider: RemoteProvider::CratesIo, len, .. }) if len == cut.len()), "{refused:?}");
         });
     }

@@ -17,9 +17,7 @@ fn count(line: &str) -> u32 {
     let mut rest = line;
     while let Some(at) = rest.find("`{") {
         rest = &rest[at + 2..];
-        if let Some(end) = rest.find(['}', '`'])
-            && rest[end..].starts_with("}`")
-        {
+        if let Some(end) = rest.find(['}', '`']).filter(|&end| rest[end..].starts_with("}`")) {
             found += 1;
             rest = &rest[end + 2..];
         }

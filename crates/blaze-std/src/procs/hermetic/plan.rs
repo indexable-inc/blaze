@@ -21,7 +21,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, planted::Planted};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, planted::Planted};
 use blaze_roots::{RootId, RootKind};
 
 use super::{Fault, HermeticPlant, HermeticSpec, Program, RootFiles};
@@ -76,15 +76,28 @@ pub struct PlanOpts<'a, 's> {
 }
 
 /// The plan.
-pub struct Plan<'a> {
-    text: AVec<'a, u8>,
-    rows: AVec<'a, (u32, u32, bool, Access, Why)>,
+#[blaze::linear]
+pub struct Plan {
+    text: Vec<u8>,
+    rows: Vec<(u32, u32, bool, Access, Why)>,
 }
 
-impl<'a> Plan<'a> {
-    pub fn new<P: Planted<HermeticPlant>>(opts: PlanOpts<'a, '_>, plant: P) -> Result<Plan<'a>, Fault> {
+impl DropWith<Alloc<'_>> for Plan {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.text.drop_with(alloc);
+        self.rows.drop_with(alloc);
+    }
+}
+
+impl Plan {
+    pub fn new<P: Planted<HermeticPlant>>(opts: PlanOpts<'_, '_>, plant: P) -> Result<Plan, Fault> {
+        with alloc = opts.alloc { Self::build(opts, plant) }
+    }
+
+    fn build<P: Planted<HermeticPlant>>(opts: PlanOpts<'_, '_>, plant: P) -> Result<Plan, Fault> using alloc: Alloc<'_> {
         let spec = opts.spec;
-        let mut plan = Plan { text: AVec::new_in(opts.alloc), rows: AVec::new_in(opts.alloc) };
+        let mut plan = LinearGuard::new(Plan { text: Vec::new(), rows: Vec::new() }, move |plan| plan.drop_with(alloc));
         if let Program::Stored { path, .. } = spec.program() {
             plan.push(&[path.as_bytes()], false, Access::Exec, Why::Program)?;
         }
@@ -126,10 +139,10 @@ impl<'a> Plan<'a> {
         if plant.has(HermeticPlant::HoleInPlan) {
             plan.push(&[b"/"], true, Access::Read, Why::System)?;
         }
-        Ok(plan)
+        Ok(LinearGuard::dismiss(plan))
     }
 
-    fn push(&mut self, parts: &[&[u8]], subtree: bool, access: Access, why: Why) -> Result<(), Fault> {
+    fn push(&mut self, parts: &[&[u8]], subtree: bool, access: Access, why: Why) -> Result<(), Fault> using alloc: Alloc<'_> {
         let at = self.rows.len() as u32;
         if at >= MOST_RULES {
             return Err(Fault::PlanOver { most: MOST_RULES });
@@ -160,7 +173,7 @@ impl<'a> Plan<'a> {
     pub fn rules(&self) -> impl Iterator<Item = Rule<'_>> + '_ {
         self.rows.iter().map(|&(at, len, subtree, access, why)| {
             // Checked UTF-8 when pushed. Never a stand-in spelling: a wrong one would widen the
-            // sandbox. (The end state is an `AString` text, so no check is left here.)
+            // sandbox.
             let path = core::str::from_utf8(&self.text[at as usize..(at + len) as usize])
                 .expect("blaze-std hermetic plan: a rule's text was checked UTF-8 when pushed");
             Rule { path, subtree, access, why }
@@ -175,7 +188,7 @@ impl<'a> Plan<'a> {
                 (Access::Write, _) => true,
                 (Access::Exec, Access::Exec | Access::Read) => true,
                 (Access::Read, Access::Read) => true,
-                _ => false,
+                (Access::Read, Access::Exec | Access::Write) | (Access::Exec, Access::Write) => false,
             };
             granted && covers(rule.path.as_bytes(), rule.subtree, path)
         })

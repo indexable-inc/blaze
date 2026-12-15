@@ -54,8 +54,10 @@ const CHECKPOINT_NAME: &str = "blaze_test_hot_checkpoint";
 
 fn encode_const_fn(val: u16, alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Vec<u8>>) {
     let mut r = Emitted::new_in(alloc);
-    for inst in [movz_w0(val), RET] {
-        r.code.extend_from_slice(&inst.to_le_bytes());
+    with alloc = alloc {
+        for inst in [movz_w0(val), RET] {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
     }
     let sealed = seal(r).expect("seal const fn");
     let bytes = with alloc = alloc { encoded_record(&sealed) };
@@ -68,31 +70,33 @@ fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Ve
     let callee_target = r.target(Target { space: Space::Func, symbol: CALLEE_SYM });
     let cp_target = r.outside(CHECKPOINT_NAME);
 
-    fn push_inst(record: &mut Emitted<'_>, inst: u32) {
+    fn push_inst(record: &mut Emitted<'_>, inst: u32) using alloc: Alloc<'_> {
         record.code.extend_from_slice(&inst.to_le_bytes());
     }
-    push_inst(&mut r, STP_FP_LR_PRE);
-    push_inst(&mut r, MOV_FP_SP);
+    with alloc = alloc {
+        push_inst(&mut r, STP_FP_LR_PRE);
+        push_inst(&mut r, MOV_FP_SP);
 
-    for stage in 1u16..=3 {
-        let call_callee_at = r.code.len() as u32;
-        push_inst(&mut r, ADRP_X16);
-        push_inst(&mut r, LDR_X16_X16);
-        push_inst(&mut r, BLR_X16);
-        r.relocs.push(Reloc { at: call_callee_at, in_relro: false, kind: RelocKind::GotPage21, target: callee_target, addend: 0 });
-        r.relocs.push(Reloc { at: call_callee_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 });
-        push_inst(&mut r, MOV_W1_W0);
-        push_inst(&mut r, movz_w0(stage));
-        let call_cp_at = r.code.len() as u32;
-        push_inst(&mut r, ADRP_X16);
-        push_inst(&mut r, LDR_X16_X16);
-        push_inst(&mut r, BLR_X16);
-        r.relocs.push(Reloc { at: call_cp_at, in_relro: false, kind: RelocKind::GotPage21, target: cp_target, addend: 0 });
-        r.relocs.push(Reloc { at: call_cp_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: cp_target, addend: 0 });
+        for stage in 1u16..=3 {
+            let call_callee_at = r.code.len() as u32;
+            push_inst(&mut r, ADRP_X16);
+            push_inst(&mut r, LDR_X16_X16);
+            push_inst(&mut r, BLR_X16);
+            r.relocs.push(Reloc { at: call_callee_at, in_relro: false, kind: RelocKind::GotPage21, target: callee_target, addend: 0 });
+            r.relocs.push(Reloc { at: call_callee_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 });
+            push_inst(&mut r, MOV_W1_W0);
+            push_inst(&mut r, movz_w0(stage));
+            let call_cp_at = r.code.len() as u32;
+            push_inst(&mut r, ADRP_X16);
+            push_inst(&mut r, LDR_X16_X16);
+            push_inst(&mut r, BLR_X16);
+            r.relocs.push(Reloc { at: call_cp_at, in_relro: false, kind: RelocKind::GotPage21, target: cp_target, addend: 0 });
+            r.relocs.push(Reloc { at: call_cp_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: cp_target, addend: 0 });
+        }
+
+        push_inst(&mut r, LDP_FP_LR_POST);
+        push_inst(&mut r, RET);
     }
-
-    push_inst(&mut r, LDP_FP_LR_POST);
-    push_inst(&mut r, RET);
 
     declare(&mut r, &BasicDeclares).expect("declare entry fn");
     let sealed = seal(r).expect("seal entry fn");
@@ -426,7 +430,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
 
-    let _entry = mode.start_into(ENTRY_SYM, &mut acts).expect("start");
+    let _entry = mode.start(ENTRY_SYM, &mut acts).expect("start");
     for act in acts.iter() {
         if let Act::Stub { slot } = *act {
             mem.stub(slot).expect("stub");
@@ -457,12 +461,12 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         .encode(6, &mut wire)
         .unwrap();
 
-    mode.on_into(Event::Frame(&wire), &mut acts).expect("init frame");
+    mode.on(Event::Frame(&wire), &mut acts).expect("init frame");
     let mut next = 0;
     while next < acts.len() {
         match acts[next] {
             Act::Stub { slot } => mem.stub(slot).unwrap(),
-            Act::Place { slot, record } => mode.place_into(slot, record, &store, &mut mem, Plant::None, &mut acts).unwrap(),
+            Act::Place { slot, record } => mode.place(slot, record, &store, &mut mem, Plant::None, &mut acts).unwrap(),
             Act::Promote { slot, record } => mode.promote(slot, record, &store, &mut mem, Plant::None).unwrap(),
             other => panic!("unexpected act {other:?}"),
         }
@@ -490,7 +494,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     Down::PatchSlot { txn: Txn(9), binds: List::of(&binds), together: true }
         .encode(7, &mut wire)
         .unwrap();
-    mode.on_into(Event::Frame(&wire), &mut acts).expect("patch frame");
+    mode.on(Event::Frame(&wire), &mut acts).expect("patch frame");
     assert_eq!(acts.as_slice(), &[Act::HotPatch]);
     mode.apply_hot_patch(&store, &mut mem, Plant::None).expect("apply together patch");
 

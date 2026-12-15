@@ -470,15 +470,14 @@ impl<M: core::ops::Deref<Target = [Option<ScopeItemKey>]>> BlockText<'_, M> {
 }
 
 /// Calls and value paths can see imports in both written and macro-generated blocks.
-struct BodyScopes<'n> {
+struct BodyScopes<'s, 'n> {
     scope: Scoped<'n, 'n>,
     krate: &'n blaze_scope::resolve::CrateNames<'n>,
-    // Keep the block_modules result in its original allocation.
-    hand: Option<BlockText<'n, blaze_own::AVec<'n, Option<ScopeItemKey>>>>,
+    hand: Option<BlockText<'n, &'s [Option<ScopeItemKey>]>>,
     expanded: core::cell::RefCell<Buffer<'n, BlockText<'n>>>,
 }
 
-impl<'n> BodyScopes<'n> {
+impl<'n> BodyScopes<'_, 'n> {
     /// A local item's source anchor is its enclosing item, but its blocks
     /// belong to the declaration in the block module, when one was filed.
     /// Never number a local body's blocks under the enclosing item's key.
@@ -502,32 +501,6 @@ impl<'n> BodyScopes<'n> {
         let a = signature_start(declared.text, edition, world.alloc)? as usize;
         let b = signature_start(info.text, edition, world.alloc)? as usize;
         (declared.text.get(a..)? == info.text.get(b..)?).then_some(found.key)
-    }
-
-    fn new(world: &BootstrapWorld<'_, 'n>, owner: ItemKey, info: IndexedItem<'n>, expanded_const: bool) -> Self {
-        let scope = Scoped {
-            names: world.names,
-            module: info.module,
-            prepared: Some(world.prepared),
-        };
-        let krate = world.names.krate(info.krate);
-        let owner = if expanded_const { None } else { Self::block_owner(world, owner, info) };
-        let hand = if let Some(body) = owner.filter(|&body| {
-            krate.expansions.get(&blaze_scope::task::key_of(krate.key, body, "blocks", "", 0)).is_some()
-        }) {
-            let nested = blaze_zir::nested::scan(info.text, world.alloc);
-            let modules = blaze_scope::blocks::block_modules(
-                krate.key, body, &nested, world.alloc,
-            );
-            let head = blaze_scope::blocks::head_call_module(krate.key, body);
-            Some(BlockText { nested, modules, head: Some(head) })
-        } else {
-            None
-        };
-        Self {
-            scope, krate, hand,
-            expanded: core::cell::RefCell::new(Buffer::new_in(world.alloc)),
-        }
     }
 
     fn module_at(&self, start: u32, end: u32) -> ScopeItemKey {
@@ -605,7 +578,7 @@ impl<'n> BodyScopes<'n> {
     }
 }
 
-impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'n> {
+impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'_, 'n> {
     fn expansion_block(
         &self,
         expansions: blaze_zir::body::Expansions<'_>,
@@ -670,7 +643,7 @@ impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'n> {
 
 /// Offline `ValueNames` adapter querying `blaze_scope::resolve::Names::path` in the item's module.
 struct ModuleValues<'w, 'n> {
-    scoped: &'w BodyScopes<'n>,
+    scoped: &'w BodyScopes<'w, 'n>,
     uses: &'w mut BlockUses<'n>,
     names: &'n Names<'n>,
     module: ScopeItemKey,
@@ -2574,7 +2547,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         if !m_scope.return_bounds.is_empty() {
                             let method = &self.fn_sigs[&m_tc];
                             // rpitit_opaques appends directly to a blaze-build output vector.
-                            let mut placed = blaze_own::AVec::new_in(self.alloc);
+                            let mut placed = blaze_own::Vec::new_in(self.alloc);
                             blaze_build::instance::rpitit_opaques(
                                 self.tys.view(), method.output, &mut placed, self.alloc,
                             ).map_err(|why| BootstrapError::Front(fmt_msg(
@@ -4666,7 +4639,30 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let (krate, module, text) = (info.krate, info.module, info.text);
         let display_name = info.name.unwrap_or("<anon>");
         let mut cfg = self.crate_cfg(krate);
-        let scoped = BodyScopes::new(self, owner, info, matches!(source, Some(AnonSource::Expanded { .. })));
+        let names = self.names.krate(krate);
+        let written = if matches!(source, Some(AnonSource::Expanded { .. })) {
+            None
+        } else {
+            BodyScopes::block_owner(self, owner, info)
+        };
+        // Borrow scope's output in place for the duration of this body check.
+        let hand_modules;
+        let hand = if let Some(body) = written.filter(|&body| {
+            names.expansions.get(&blaze_scope::task::key_of(names.key, body, "blocks", "", 0)).is_some()
+        }) {
+            let nested = blaze_zir::nested::scan(text, self.alloc);
+            hand_modules = blaze_scope::blocks::block_modules(names.key, body, &nested, self.alloc);
+            let head = blaze_scope::blocks::head_call_module(names.key, body);
+            Some(BlockText { nested, modules: hand_modules.as_slice(), head: Some(head) })
+        } else {
+            None
+        };
+        let scoped = BodyScopes {
+            scope: Scoped { names: self.names, module, prepared: Some(self.prepared) },
+            krate: names,
+            hand,
+            expanded: core::cell::RefCell::new(Buffer::new_in(self.alloc)),
+        };
         let mut uses = BlockUses {
             krate: scoped.krate, module, bump: self.bump, cache: Buffer::new_in(self.alloc),
         };

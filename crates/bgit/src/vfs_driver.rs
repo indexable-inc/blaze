@@ -30,7 +30,7 @@ use blaze_git::{
     vfs::{LazyVfs, VfsOpts, decode_overlay_status, encode_overlay_status},
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::Alloc;
 use bstd::cli::Matches;
 
 use crate::{
@@ -172,7 +172,7 @@ pub(crate) fn try_vfs_mount_status<'a>(
             })?;
             let head = match manifest.branch {
                 Some(name) => Head::Branch {
-                    name: blaze_own::String::from_str_in(name.as_str(), alloc),
+                    name,
                     oid: manifest.head_oid,
                     short: manifest.head_oid.map(|o| ShortOid::from_oid(o, opts.short_oid_len)),
                 },
@@ -188,11 +188,11 @@ pub(crate) fn try_vfs_mount_status<'a>(
             }
             // PromptStatus is shared with blaze-shell. Move each path once, preserving sort order.
             let mut pending = manifest.entries;
-            let mut entries = OwnVec::with_capacity_in(pending.len(), alloc);
+            let mut entries = Scratch::with_capacity_in(pending.len(), alloc);
             pending.reverse();
             while let Some(entry) = pending.pop() {
                 if include_untracked || !entry.is_untracked() {
-                    entries.push(entry);
+                    entries.push_in(entry);
                 }
             }
             return Ok(Some(PromptStatus {
@@ -203,7 +203,7 @@ pub(crate) fn try_vfs_mount_status<'a>(
                 counts,
                 worktree: WorktreeKind::Normal,
                 truncated: Truncated::default(),
-                changed_samples: OwnVec::new_in(alloc),
+                changed_samples: Scratch::new_in(alloc),
                 entries,
             }));
         }

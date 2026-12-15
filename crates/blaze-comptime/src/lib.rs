@@ -63,7 +63,7 @@ pub use guest::{Guest, GuestEffect, GuestError, GuestEvent, GuestOpts, GuestStat
 #[cfg(feature = "protocol")]
 pub use host::{
     Crash, Done, Effect, Ended, Event, EventKind, Fact, FactKind, Facts, Finding, Findings, Found, Grant, Host, HostError, HostOpts,
-    HostState, Nanos, OutFile,
+    HostState, Nanos, OutFile, RunOutput,
 };
 pub use impl_for::{
     AssocItemKind, AssocItemTemplate, ExistingAssocItem, ExpandedAssocItem, ExpandedAssocList,

@@ -14,8 +14,7 @@ use blaze_json::{Limits as JsonLimits, read_in};
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{
-    BrandedAlloc, DropWith, Erased, LinearGuard, String as DataString, Vec as DataVec,
-    with_brand,
+    Alloc, DropWith, Erased, LinearGuard, String as DataString, Vec as DataVec,
 };
 use blaze_repl::{EvalResponse, ReplEdition};
 
@@ -28,25 +27,24 @@ use crate::{
 
 #[test]
 fn zero_stored_allocator_layout_proof() {
-    assert_eq!(size_of::<RequestId<'_>>(), 24);
+    assert_eq!(size_of::<RequestId>(), 24);
 }
 
 #[test]
 fn initialize_notification_and_ping_lifecycle() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut core = McpCore::with_version("0.9.0-test");
         assert!(!core.is_initialized());
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}"#,
-            &alloc,
         );
         assert!(core.is_initialized());
         let Step::Reply(reply) = step else { panic!("expected Reply, got {step:?}") };
         let val = read_in(reply.as_bytes(), JsonLimits::SHIPPED, &counting).expect("valid JSON");
-        reply.free(&alloc);
+        reply.free();
 
         let Value::Map(ref env) = val else { panic!("expected object") };
         assert_eq!(env.get("jsonrpc"), Some(&Value::Text(DataString::from_str_in("2.0", &counting))));
@@ -66,33 +64,33 @@ fn initialize_notification_and_ping_lifecycle() {
         );
 
         let step =
-            core.step(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\r\n", &alloc);
+            core.step(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\r\n");
         assert!(matches!(step, Step::NoReply));
-        step.free(&alloc);
+        step.free();
 
-        let step = core.step(b"{\"jsonrpc\":\"2.0\",\"id\":\"p-42\",\"method\":\"ping\"}\n", &alloc);
+        let step = core.step(b"{\"jsonrpc\":\"2.0\",\"id\":\"p-42\",\"method\":\"ping\"}\n");
         let Step::Reply(ping_reply) = step else { panic!("expected Reply") };
         assert_eq!(ping_reply.as_str(), r#"{"id":"p-42","jsonrpc":"2.0","result":{}}"#);
-        ping_reply.free(&alloc);
-    });
+        ping_reply.free();
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn tools_list_exposes_exactly_two_tools() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut core = McpCore::new();
 
         let step =
-            core.step(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, &alloc);
+            core.step(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
         let Step::Reply(reply) = step else { panic!("expected Reply") };
         let parsed = read_in(reply.as_bytes(), JsonLimits::SHIPPED, &counting).expect("valid JSON");
         let Value::Map(ref env) = parsed else {
             panic!("expected map")
         };
-        reply.free(&alloc);
+        reply.free();
 
         let Some(Value::Map(res)) = env.get("result") else { panic!("missing result") };
         let Some(Value::List(tools)) = res.get("tools") else { panic!("missing tools list") };
@@ -116,38 +114,36 @@ fn tools_list_exposes_exactly_two_tools() {
             };
             assert_eq!(schema.get("additionalProperties"), Some(&Value::Bool(false)));
         }
-    });
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn tools_call_blaze_eval_happy_and_error_paths() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut core = McpCore::new();
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"1 + 2"}}}"#,
-            &alloc,
         );
         match step {
             Step::CallEval { id, code, reset, edition } => {
                 let expected_id = RequestId::Int(Int::from_u64(10));
                 assert_eq!(id, expected_id);
-                expected_id.free(&alloc);
+                expected_id.free();
                 assert_eq!(code.as_str(), "1 + 2");
                 assert!(!reset);
                 assert_eq!(edition, None);
-                id.free(&alloc);
-                code.free(&alloc);
+                id.free();
+                code.free();
             }
             other => panic!("expected CallEval, got {other:?}"),
         }
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":"ev-2","method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"let x = 7;","reset":true,"edition":"2024"}}}"#,
-            &alloc,
         );
         match step {
             Step::CallEval { id, code, reset, edition } => {
@@ -155,43 +151,40 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
                 assert_eq!(code.as_str(), "let x = 7;");
                 assert!(reset);
                 assert_eq!(edition, Some(ReplEdition::Rust2024));
-                id.free(&alloc);
-                code.free(&alloc);
+                id.free();
+                code.free();
             }
             other => panic!("expected CallEval, got {other:?}"),
         }
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"1","bogus":true}}}"#,
-            &alloc,
         );
-        assert_error_code(step, ERR_INVALID_PARAMS, None, &alloc);
+        assert_error_code(step, ERR_INVALID_PARAMS, None);
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"1","edition":"2015"}}}"#,
-            &alloc,
         );
-        assert_error_code(step, ERR_INVALID_PARAMS, None, &alloc);
-    });
+        assert_error_code(step, ERR_INVALID_PARAMS, None);
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn tools_call_blaze_rpc_delegates_strictly_to_blaze_api() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut core = McpCore::new();
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"blaze_rpc","arguments":{"request":{"cmd":"build","target":{"kind":"package","name":"blaze-mcp"},"mode":{"kind":"jit","eager":true}}}}}"#,
-            &alloc,
         );
         match step {
             Step::CallRpc { id, request } => {
                 let expected_id = RequestId::Int(Int::from_u64(20));
                 assert_eq!(id, expected_id);
-                expected_id.free(&alloc);
+                expected_id.free();
                 match request {
                     Request::Build { target, mode, .. } => {
                         assert_eq!(target, Target::package("blaze-mcp", &counting));
@@ -199,97 +192,86 @@ fn tools_call_blaze_rpc_delegates_strictly_to_blaze_api() {
                     }
                     other => panic!("expected Build, got {other:?}"),
                 }
-                id.free(&alloc);
+                id.free();
             }
             other => panic!("expected CallRpc, got {other:?}"),
         }
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"blaze_rpc","arguments":{"request":{"cmd":"build","mode":{"kind":"jit","opt_all":true}}}}}"#,
-            &alloc,
         );
-        assert_error_code(step, ERR_INVALID_PARAMS, Some("opt_all"), &alloc);
+        assert_error_code(step, ERR_INVALID_PARAMS, Some("opt_all"));
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"blaze_rpc","arguments":{"request":{"cmd":"build"}}}}"#,
-            &alloc,
         );
-        assert_error_code(step, ERR_INVALID_PARAMS, Some("mode"), &alloc);
-    });
+        assert_error_code(step, ERR_INVALID_PARAMS, Some("mode"));
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn invalid_envelopes_unknown_methods_and_oversized_frames() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let branded = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let mut core = McpCore::new();
 
-        assert_error_code(core.step(b"{not valid json", &branded), ERR_PARSE, None, &branded);
-        assert_error_code(core.step(b"[1, 2, 3]", &branded), ERR_INVALID_REQUEST, None, &branded);
+        assert_error_code(core.step(b"{not valid json"), ERR_PARSE, None);
+        assert_error_code(core.step(b"[1, 2, 3]"), ERR_INVALID_REQUEST, None);
         assert_error_code(
-            core.step(br#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#, &branded),
+            core.step(br#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#),
             ERR_INVALID_REQUEST,
             None,
-            &branded,
         );
         assert_error_code(
-            core.step(br#"{"jsonrpc":"2.0","id":1,"method":"ping","extra":123}"#, &branded),
+            core.step(br#"{"jsonrpc":"2.0","id":1,"method":"ping","extra":123}"#),
             ERR_INVALID_REQUEST,
             None,
-            &branded,
         );
         assert_error_code(
-            core.step(br#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#, &branded),
+            core.step(br#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#),
             ERR_INVALID_REQUEST,
             None,
-            &branded,
         );
         assert_error_code(
-            core.step(br#"{"jsonrpc":"2.0","id":99,"method":"resources/list"}"#, &branded),
+            core.step(br#"{"jsonrpc":"2.0","id":99,"method":"resources/list"}"#),
             ERR_METHOD_NOT_FOUND,
             None,
-            &branded,
         );
 
         let notif = core.step(
             br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
-            &branded,
         );
         assert!(matches!(notif, Step::NoReply));
-        notif.free(&branded);
+        notif.free();
 
         assert_error_code(
             core.step(
                 br#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"blaze_unknown","arguments":{}}}"#,
-                &branded,
             ),
             ERR_INVALID_PARAMS,
             None,
-            &branded,
         );
 
-        let erased = Erased::new(&counting);
-        let huge = with alloc = erased.handle() { CompactVec::from_elem(b' ', MAX_MESSAGE_BYTES + 1) };
-        let step = core.step(huge.as_slice(), &branded);
-        huge.drop_with(erased.handle());
-        assert_error_code(step, ERR_INVALID_REQUEST, Some("MAX_MESSAGE_BYTES"), &branded);
-    });
+        let huge = CompactVec::from_elem(b' ', MAX_MESSAGE_BYTES + 1);
+        let step = core.step(huge.as_slice());
+        huge.free();
+        assert_error_code(step, ERR_INVALID_REQUEST, Some("MAX_MESSAGE_BYTES"));
+    }
     counting.assert_empty();
 }
 
 #[test]
 fn encode_tool_result_and_error_are_deterministic_compact_json() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let branded = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let id = RequestId::Int(Int::from_u64(7));
-        let erased = Erased::new(&counting);
         let eval_resp = LinearGuard::new(
             EvalResponse::ok(
                 1,
-                Some(with alloc = erased.handle() { CompactString::from_str("42") }),
+                Some(CompactString::from_str("42")),
                 CompactString::new(),
                 CompactString::new(),
                 2,
@@ -297,38 +279,37 @@ fn encode_tool_result_and_error_are_deterministic_compact_json() {
             |r| r.drop_with(erased.handle()),
         );
         let structured = eval_resp.to_value(&counting);
-        let encoded = encode_tool_result_in(&id, "42", &structured, false, &branded);
+        let encoded = encode_tool_result_in(&id, "42", &structured, false);
         assert_eq!(
             encoded.as_str(),
             r#"{"id":7,"jsonrpc":"2.0","result":{"content":[{"text":"42","type":"text"}],"isError":false,"structuredContent":{"diagnostics":[],"ok":true,"stderr":"","stdout":"","turn":1,"value":"42","wall_ms":2}}}"#
         );
-        encoded.free(&branded);
-        id.free(&branded);
+        encoded.free();
+        id.free();
 
         let null_id = RequestId::Null;
-        let err_line = encode_error_in(&null_id, ERR_PARSE, "bad json", &branded);
-        null_id.free(&branded);
+        let err_line = encode_error_in(&null_id, ERR_PARSE, "bad json");
+        null_id.free();
         assert_eq!(
             err_line.as_str(),
             r#"{"error":{"code":-32700,"message":"bad json"},"id":null,"jsonrpc":"2.0"}"#
         );
-        err_line.free(&branded);
-    });
+        err_line.free();
+    }
     counting.assert_empty();
 }
 
-fn assert_error_code<'id, A: core::alloc::Allocator + Clone>(
-    step: Step<'id, A>,
+fn assert_error_code(
+    step: Step<'_>,
     expected_code: i64,
     expected_fragment: Option<&str>,
-    alloc: &BrandedAlloc<'id, A>,
-) {
-    let step = LinearGuard::new(step, |s| s.free(alloc));
+) using alloc: Alloc<'_> {
+    let step = LinearGuard::new(step, |s| s.drop_with(alloc));
     let Step::Reply(reply) = &*step else {
         panic!("expected Reply with error {expected_code}, got {:?}", &*step);
     };
     let parsed =
-        read_in(reply.as_bytes(), JsonLimits::SHIPPED, alloc.alloc().clone()).expect("valid JSON");
+        read_in(reply.as_bytes(), JsonLimits::SHIPPED, alloc).expect("valid JSON");
     let Value::Map(ref env) = parsed else {
         panic!("reply was not a JSON object: {}", reply.as_str());
     };
@@ -365,14 +346,13 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
     );
 
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let branded = BrandedAlloc::new(&counting, brand);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
         let stderr = "xqz9m  error[types]  src/cell_4.rs:7:30  found `&str`, expected `i32` (E0308 Mismatch)\n\
                       src/cell_3.rs:12:9: error[E0308]: mismatched types\n\
                       warning: unused variable\n\
                       error: aborting due to 1 previous error\n";
-        let erased = Erased::new(&counting);
-        let diags = with alloc = erased.handle() { parse_blaze_diagnostics(stderr) };
+        let diags = parse_blaze_diagnostics(stderr);
         assert_eq!(diags.len(), 4);
         assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
         assert_eq!(diags[0].code.as_ref().map(|s| s.as_str()), Some("types"));
@@ -394,25 +374,25 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
             turn: 2,
             value: None,
             stdout: CompactString::new(),
-            stderr: with alloc = erased.handle() { CompactString::from_str(stderr) },
+            stderr: CompactString::from_str(stderr),
             diagnostics: diags,
             wall_ms: 9,
         };
-        let eval_text = format_eval_summary_in(&err_eval, &branded);
+        let eval_text = format_eval_summary_in(&err_eval);
         assert!(eval_text.as_str().contains("error[E0308]: mismatched types"));
-        eval_text.free(&branded);
+        eval_text.free();
         err_eval.drop_with(erased.handle());
 
         let ok_eval = EvalResponse::ok(
             3,
-            Some(with alloc = erased.handle() { CompactString::from_str("84") }),
-            with alloc = erased.handle() { CompactString::from_str("hi\n") },
+            Some(CompactString::from_str("84")),
+            CompactString::from_str("hi\n"),
             CompactString::new(),
             5,
         );
-        let ok_text = format_eval_summary_in(&ok_eval, &branded);
+        let ok_text = format_eval_summary_in(&ok_eval);
         assert_eq!(ok_text.as_str(), "hi\n84");
-        ok_text.free(&branded);
+        ok_text.free();
         ok_eval.drop_with(erased.handle());
 
         let rpc_err = Response::Err {
@@ -423,9 +403,9 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
             },
             diagnostics: DataVec::new_in(&counting),
         };
-        let rpc_text = format_rpc_summary_in(&rpc_err, &branded);
+        let rpc_text = format_rpc_summary_in(&rpc_err);
         assert_eq!(rpc_text.as_str(), "check_error: no Cargo.toml found");
-        rpc_text.free(&branded);
+        rpc_text.free();
 
         let rpc_ok = Response::Ok {
             exit_code: i32::MIN,
@@ -436,10 +416,10 @@ fn driver_helpers_resolve_home_parse_diagnostics_and_format_summaries() {
             tab: None,
             stats: None,
         };
-        let summary = format_rpc_summary_in(&rpc_ok, &branded);
+        let summary = format_rpc_summary_in(&rpc_ok);
         assert_eq!(summary.as_str(), "ok (exit_code=-2147483648)");
-        summary.free(&branded);
-    });
+        summary.free();
+    }
     counting.assert_empty();
 }
 

@@ -106,7 +106,7 @@ fn restricted_launcher_runs_the_parent_entry_without_a_sidecar() {
     let mut main = Emitted::new_in(alloc);
     // AArch64: mov w0, #0; ret
     for instruction in [0x5280_0000u32, 0xD65F_03C0] {
-        main.code.extend_from_slice(&instruction.to_le_bytes());
+        with alloc = alloc { main.code.extend_from_slice(&instruction.to_le_bytes()); }
     }
     main.unwind_frame = Some(Frame::PLAIN);
     let mut record = blaze_own::Vec::new_in(alloc);
@@ -340,7 +340,7 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     // `work`: `mov w0, #42; ret`
     let mut work_rec = Emitted::new_in(alloc);
     for inst in [MOVZ_W0_42, RET] {
-        work_rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc { work_rec.code.extend_from_slice(&inst.to_le_bytes()); }
     }
     work_rec.unwind_frame = Some(Frame::PLAIN);
     let mut work_bytes = blaze_own::Vec::new_in(alloc);
@@ -369,7 +369,7 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
         RET,             // 64
     ];
     for inst in insts {
-        main_rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc { main_rec.code.extend_from_slice(&inst.to_le_bytes()); }
     }
     let t_work = main_rec.target(Target { space: Space::Func, symbol: work_sym });
     let t_malloc = main_rec.outside("malloc");
@@ -377,8 +377,10 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     assert_eq!(malloc_sym, CodeSymbol::of_name("malloc"));
     assert_eq!(free_sym, CodeSymbol::of_name("free"));
     for (at, target) in [(8u32, t_work), (20, t_work), (36, t_malloc), (48, t_free)] {
-        main_rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        main_rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        with alloc = alloc {
+            main_rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            main_rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
     }
     main_rec.unwind_frame = Some(Frame::PLAIN);
     declare(&mut main_rec, &BasicDeclares).expect("main declares");
@@ -547,8 +549,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     const CMP_W0_W1: u32 = 0x6B01_001F;
     const B_EQ_PLUS16: u32 = 0x5400_0080;
 
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
     let emit = |rec: &mut Emitted<'_>, inst: u32| {
-        rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc { rec.code.extend_from_slice(&inst.to_le_bytes()); }
     };
     let emit_u64 = |rec: &mut Emitted<'_>, reg: u32, bits: u64| {
         let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
@@ -575,8 +579,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, ADRP_X16);
         emit(rec, LDR_X16);
         emit(rec, BLR_X16);
-        rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        with alloc = alloc {
+            rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
         // FMOV X0, D0; load want into X1; CMP X0, X1; B.EQ +16; MOVZ W0, #fail_code; LDP; RET
         emit(rec, 0x9E66_0000);
         emit_u64(rec, 1, want.to_bits());
@@ -587,8 +593,6 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, RET);
     };
 
-    let heap = blaze_own::testing::heap();
-    let alloc = heap.alloc();
     let main_sym = CodeSymbol([0x44; 32]);
     let mut main_rec = Emitted::new_in(alloc);
     emit(&mut main_rec, STP_FP_LR_PRE16);
@@ -614,8 +618,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     emit(&mut main_rec, ADRP_X16);
     emit(&mut main_rec, LDR_X16);
     emit(&mut main_rec, BLR_X16);
-    main_rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_log2f, addend: 0 });
-    main_rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_log2f, addend: 0 });
+    with alloc = alloc {
+        main_rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_log2f, addend: 0 });
+        main_rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_log2f, addend: 0 });
+    }
     emit(&mut main_rec, 0x1E26_0000); // FMOV W0, S0
     emit_u64(&mut main_rec, 1, u64::from(3.0f32.to_bits()));
     emit(&mut main_rec, CMP_W0_W1);
@@ -699,8 +705,10 @@ fn linux_teardown_with_concurrent_publishes_never_corrupts_heap() {
     // One tiny valid function with a DWARF `.eh_frame` entry (`Frame::PLAIN`), shared across
     // `main` and all speculative slots so every `Down::Publish` calls `__register_frame`.
     let mut rec = Emitted::new_in(alloc);
-    rec.code.extend_from_slice(&MOVZ_W0_0.to_le_bytes());
-    rec.code.extend_from_slice(&RET.to_le_bytes());
+    with alloc = alloc {
+        rec.code.extend_from_slice(&MOVZ_W0_0.to_le_bytes());
+        rec.code.extend_from_slice(&RET.to_le_bytes());
+    }
     rec.unwind_frame = Some(Frame::PLAIN);
     let mut rec_bytes = blaze_own::Vec::new_in(alloc);
     encode(&seal(rec).expect("rec seals"), &mut rec_bytes);
@@ -809,7 +817,7 @@ fn linux_guest_atexit_resolves_lazy_jit_slot_before_quiesce() {
     // writes `"atexit-ok\n"` (10 bytes) to stdout (`fd = 1`) via `write` and returns.
     let mut cb_rec = Emitted::new_in(alloc);
     let emit = |rec: &mut Emitted<'_>, inst: u32| {
-        rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc { rec.code.extend_from_slice(&inst.to_le_bytes()); }
     };
     let emit_u64 = |rec: &mut Emitted<'_>, reg: u32, bits: u64| {
         let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
@@ -834,8 +842,10 @@ fn linux_guest_atexit_resolves_lazy_jit_slot_before_quiesce() {
     emit(&mut cb_rec, ADRP_X16);
     emit(&mut cb_rec, LDR_X16);
     emit(&mut cb_rec, BLR_X16);
-    cb_rec.relocs.push(Reloc { at: write_call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_write, addend: 0 });
-    cb_rec.relocs.push(Reloc { at: write_call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_write, addend: 0 });
+    with alloc = alloc {
+        cb_rec.relocs.push(Reloc { at: write_call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_write, addend: 0 });
+        cb_rec.relocs.push(Reloc { at: write_call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_write, addend: 0 });
+    }
     emit(&mut cb_rec, LDP_FP_LR_POST32);
     emit(&mut cb_rec, RET);
     cb_rec.unwind_frame = Some(Frame::PLAIN);
@@ -853,15 +863,19 @@ fn linux_guest_atexit_resolves_lazy_jit_slot_before_quiesce() {
     let t_cb = main_rec.target(Target { space: Space::Func, symbol: cb_sym });
     emit(&mut main_rec, ADRP_X0);
     emit(&mut main_rec, LDR_X0_X0);
-    main_rec.relocs.push(Reloc { at: cb_addr_at, in_relro: false, kind: RelocKind::GotPage21, target: t_cb, addend: 0 });
-    main_rec.relocs.push(Reloc { at: cb_addr_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_cb, addend: 0 });
+    with alloc = alloc {
+        main_rec.relocs.push(Reloc { at: cb_addr_at, in_relro: false, kind: RelocKind::GotPage21, target: t_cb, addend: 0 });
+        main_rec.relocs.push(Reloc { at: cb_addr_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_cb, addend: 0 });
+    }
     let atexit_at = u32::try_from(main_rec.code.len()).expect("site offset");
     let t_atexit = main_rec.outside("atexit");
     emit(&mut main_rec, ADRP_X16);
     emit(&mut main_rec, LDR_X16);
     emit(&mut main_rec, BLR_X16);
-    main_rec.relocs.push(Reloc { at: atexit_at, in_relro: false, kind: RelocKind::GotPage21, target: t_atexit, addend: 0 });
-    main_rec.relocs.push(Reloc { at: atexit_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_atexit, addend: 0 });
+    with alloc = alloc {
+        main_rec.relocs.push(Reloc { at: atexit_at, in_relro: false, kind: RelocKind::GotPage21, target: t_atexit, addend: 0 });
+        main_rec.relocs.push(Reloc { at: atexit_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_atexit, addend: 0 });
+    }
     emit(&mut main_rec, MOVZ_W0_0);
     emit(&mut main_rec, LDP_FP_LR_POST32);
     emit(&mut main_rec, RET);
@@ -954,8 +968,10 @@ fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
     const MAIN_VAL: u64 = 0xDEAD_BEEF_CAFE_BABE;
     const WORKER_VAL: u64 = 0x0000_0000_0000_9999;
 
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
     let emit = |rec: &mut Emitted<'_>, inst: u32| {
-        rec.code.extend_from_slice(&inst.to_le_bytes());
+        with alloc = alloc { rec.code.extend_from_slice(&inst.to_le_bytes()); }
     };
     let mov_rr = |rd: u32, rm: u32| -> u32 { 0xAA00_03E0 | (rm << 16) | rd };
     let ldr_off = |rd: u32, rn: u32, off: u32| -> u32 { 0xF940_0000 | ((off / 8) << 10) | (rn << 5) | rd };
@@ -979,12 +995,11 @@ fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
         let at = u32::try_from(rec.code.len()).expect("site offset");
         emit(rec, 0x9000_0000 | reg);
         emit(rec, 0xF940_0000 | (reg << 5) | reg);
-        rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-        rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        with alloc = alloc {
+            rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+        }
     };
-
-    let heap = blaze_own::testing::heap();
-    let alloc = heap.alloc();
 
     let main_sym = CodeSymbol([0x81; 32]);
     let worker_sym = CodeSymbol([0x82; 32]);
@@ -996,7 +1011,7 @@ fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
 
     // 1. TLS template datum (`Space::Tls`): 8 bytes holding `INIT_VAL`.
     let mut tls_datum = Datum::new_in(Place::ReadOnly, 3, alloc);
-    tls_datum.bytes.extend_from_slice(&INIT_VAL.to_le_bytes());
+    with alloc = alloc { tls_datum.bytes.extend_from_slice(&INIT_VAL.to_le_bytes()); }
     let mut tls_datum_bytes = blaze_own::Vec::new_in(alloc);
     tls_datum.seal().expect("tls datum seals").encode(&mut tls_datum_bytes);
     let tls_datum_id = blaze_blake3::hash(&tls_datum_bytes);

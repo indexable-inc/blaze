@@ -12,13 +12,15 @@ use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
+use blaze_build_script::guarded::GuardedVec;
 #[cfg(feature = "procs-run")]
 use blaze_id::CrateItemKey;
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::BitCol};
 #[cfg(feature = "procs-run")]
 use blaze_proc_macro::hook::{AddError, ProcMacros};
 use blaze_proc_macro::module::{ClosureError, CrateId, LockedPackages, ModuleError, Source};
-use blaze_unit_graph::Unit;
+use blaze_unit_graph::{Unit, UnitId};
 
 /// Why a macro crate's module identity could not be made: its module is not looked up, one
 /// finding per crate.
@@ -134,11 +136,9 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
         // A module folder without an identity file is not a git module's: only those name one.
         let Ok(identity) = std::fs::read_to_string(entry.path().join("identity")) else { continue };
         let field = |k: &str| identity.lines().find_map(|l| l.strip_prefix(k).map(str::to_string));
-        if let (Some(name), Some(version), Some(git)) = (field("name "), field("version "), field("git "))
-            && let Some((_, folder)) = git.split_once(' ')
-        {
-            git_folders.insert(std::format!("{name} {version}"), folder.to_string());
-        }
+        let (Some(name), Some(version), Some(git)) = (field("name "), field("version "), field("git ")) else { continue };
+        let Some((_, folder)) = git.split_once(' ') else { continue };
+        git_folders.insert(std::format!("{name} {version}"), folder.to_string());
     }
     Ok(git_folders)
 }
@@ -182,7 +182,8 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
             }
         },
     };
-    let unit_deps = unit_dep_packages(graph, unit, alloc);
+    let scratch = Erased::new(alloc);
+    let unit_deps = with alloc = scratch.handle() { unit_dep_packages(graph, unit) };
     let has_path = matches!(locked_package.source, LockSource::Path)
         || unit_deps.iter().any(|&dep| matches!(lock.package(dep).source, LockSource::Path));
     let deps = if has_path {
@@ -212,50 +213,24 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
 }
 
 /// Every `LockId` transitively depended on by `unit` in `graph` (normal deps and build scripts).
-fn unit_dep_packages<A: core::alloc::Allocator + Copy>(
-    graph: &blaze_unit_graph::UnitGraph<'_>,
-    unit: &Unit<'_>,
-    alloc: A,
-) -> blaze_own::Vec<LockId, A> {
-    let mut seen_units = blaze_own::Vec::with_capacity_in(graph.units.len(), alloc);
-    seen_units.resize(graph.units.len(), false);
-    let mut stack = blaze_own::Vec::new_in(alloc);
-    for dep in unit.deps.iter() {
-        let idx = dep.unit.index();
-        if let Some(slot) = seen_units.get_mut(idx)
-            && !*slot
-        {
-            *slot = true;
-            stack.push(dep.unit);
+fn unit_dep_packages<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, unit: &Unit<'_>) -> GuardedVec<'a, LockId> using alloc: Alloc<'a> {
+    let mut seen_units = LinearGuard::new(BitCol::from_elem(false, graph.units.len()), move |bits| bits.drop_with(alloc));
+    let mut stack = GuardedVec::new();
+    let mut enqueue = |unit: &Unit<'_>, stack: &mut GuardedVec<'a, UnitId>| {
+        for id in unit.deps.iter().map(|dep| dep.unit).chain(unit.build_script) {
+            if seen_units.get(id.index()) != Some(false) {
+                continue;
+            }
+            seen_units.set(id.index(), true);
+            stack.push(id);
         }
-    }
-    if let Some(bs) = unit.build_script
-        && let Some(slot) = seen_units.get_mut(bs.index())
-        && !*slot
-    {
-        *slot = true;
-        stack.push(bs);
-    }
-    let mut packages = blaze_own::Vec::new_in(alloc);
+    };
+    enqueue(unit, &mut stack);
+    let mut packages = GuardedVec::new();
     while let Some(uid) = stack.pop() {
         let Some(u) = graph.units.get(uid.index()) else { continue };
         packages.push(u.package);
-        for dep in u.deps.iter() {
-            let idx = dep.unit.index();
-            if let Some(slot) = seen_units.get_mut(idx)
-                && !*slot
-            {
-                *slot = true;
-                stack.push(dep.unit);
-            }
-        }
-        if let Some(bs) = u.build_script
-            && let Some(slot) = seen_units.get_mut(bs.index())
-            && !*slot
-        {
-            *slot = true;
-            stack.push(bs);
-        }
+        enqueue(u, &mut stack);
     }
     packages
 }

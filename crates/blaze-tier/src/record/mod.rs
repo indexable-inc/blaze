@@ -30,7 +30,7 @@
 
 use blaze_code::record::{InstanceKey, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, Pad, PositionRow, Read, Space, Symbol, Target, TrapRow, Word};
 use blaze_code::unwind::{Frame, Row};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::Reg;
 
@@ -47,7 +47,7 @@ fn low_u32(value: usize) -> u32 {
 
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
 pub use form::{
-    AuthenticatedCode, FLAG_X86_64, FormError, MAGIC, RecordBytes, RecordView, Sealed,
+    AuthenticatedCode, FLAG_X86_64, FormError, MAGIC, RecordBytes, RecordSink, RecordView, Sealed,
     VerifiedRecordBytes, admit_record, encode, encoded, read, read_preverified, seal, seal_x86_64,
 };
 pub use place::{calls, page_offset, place, place_resolved, trap_at};
@@ -182,31 +182,33 @@ pub struct Position {
 }
 
 /// One function as a tier emitted it: the new code record in memory.
+/// Grow the public buffers with the allocator passed to [`Self::new_in`], which also frees them.
 pub struct Emitted<'a> {
-    pub code: AVec<'a, u8>,
-    pub relro: AVec<'a, u8>,
-    pub targets: AVec<'a, Target>,
-    pub relocs: AVec<'a, Reloc>,
-    pub words: AVec<'a, Word>,
+    alloc: Alloc<'a>,
+    pub code: Vec<u8>,
+    pub relro: Vec<u8>,
+    pub targets: Vec<Target>,
+    pub relocs: Vec<Reloc>,
+    pub words: Vec<Word>,
     /// The frame's size in bytes below the frame record.
     pub frame: u32,
-    pub pads: AVec<'a, Pad>,
+    pub pads: Vec<Pad>,
     /// The unwind frame and rows (blaze-code unwind.rs), for every tier.
     pub unwind_frame: Option<Frame>,
-    pub unwind: AVec<'a, Row>,
-    pub loops: AVec<'a, LoopHeader>,
-    pub live: AVec<'a, Live>,
-    pub polls: AVec<'a, Poll>,
-    pub frames: AVec<'a, InlineFrame>,
-    pub positions: AVec<'a, Position>,
+    pub unwind: Vec<Row>,
+    pub loops: Vec<LoopHeader>,
+    pub live: Vec<Live>,
+    pub polls: Vec<Poll>,
+    pub frames: Vec<InlineFrame>,
+    pub positions: Vec<Position>,
     /// Sorted by `fact`, unique.
-    pub reads: AVec<'a, Read>,
+    pub reads: Vec<Read>,
     /// Each C name a target uses: its symbol and its text's range in `text`.
-    pub names: AVec<'a, (Symbol, u32, u32)>,
+    pub names: Vec<(Symbol, u32, u32)>,
     /// Each in-program target's key data (declared.rs): its name's range in `text`. The seal
     /// sorts them by symbol and refuses any that disagree with the targets.
-    pub declared: AVec<'a, DeclaredRow>,
-    pub text: AVec<'a, u8>,
+    pub declared: Vec<DeclaredRow>,
+    pub text: Vec<u8>,
     /// log2 of the alignment the code's first byte is placed at: the most the code's own data
     /// rows ask (each row's offset in `code` a multiple of its alignment), from
     /// [`LEAST_CODE_ALIGN`] to blaze-code's `MOST_PART_ALIGN`. The placer refuses an address
@@ -218,52 +220,83 @@ pub struct Emitted<'a> {
     /// Per `unreachable`'s `brk`, the construct it ends (blaze-code record.rs `TrapRow`: its
     /// item-relative site, where the switched value is held, the enum read): what the run's
     /// fault report names. In any order; the seal sorts them by offset.
-    pub traps: AVec<'a, TrapRow>,
+    pub traps: Vec<TrapRow>,
     /// Each four-byte SOURCE-POSITION SLOT of the code's or relro part's own data (blaze-code
     /// record.rs `PositionRow`: `line!()`/`column!()` of an item-relative site, rule 71): zero
     /// in the record, filled by the placer with the run's answer (place.rs `place_resolved`),
     /// so no line or column is in a record's bytes or key. In any order; the seal sorts them by
     /// (part, offset).
-    pub position_slots: AVec<'a, PositionRow>,
+    pub position_slots: Vec<PositionRow>,
     /// Whether this record holds variable-length System V AMD64 (`x86_64`) machine code.
     /// When `true`, [`seal`] sets [`FLAG_X86_64`] automatically even for zero-reloc leaf records.
     pub is_x86_64: bool,
+}
+
+impl Drop for Emitted<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.code.clear_and_free();
+            self.relro.clear_and_free();
+            self.targets.clear_and_free();
+            self.relocs.clear_and_free();
+            self.words.clear_and_free();
+            self.pads.clear_and_free();
+            self.unwind.clear_and_free();
+            self.loops.clear_and_free();
+            self.live.clear_and_free();
+            self.polls.clear_and_free();
+            self.frames.clear_and_free();
+            self.positions.clear_and_free();
+            self.reads.clear_and_free();
+            self.names.clear_and_free();
+            self.declared.clear_and_free();
+            self.text.clear_and_free();
+            self.traps.clear_and_free();
+            self.position_slots.clear_and_free();
+        }
+    }
 }
 
 impl<'a> Emitted<'a> {
     /// An empty record in `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Emitted<'a> {
         Emitted {
-            code: Vec::new_in(alloc),
-            relro: Vec::new_in(alloc),
-            targets: Vec::new_in(alloc),
-            relocs: Vec::new_in(alloc),
-            words: Vec::new_in(alloc),
+            alloc,
+            code: Vec::new(),
+            relro: Vec::new(),
+            targets: Vec::new(),
+            relocs: Vec::new(),
+            words: Vec::new(),
             frame: 0,
-            pads: Vec::new_in(alloc),
+            pads: Vec::new(),
             unwind_frame: None,
-            unwind: Vec::new_in(alloc),
-            loops: Vec::new_in(alloc),
-            live: Vec::new_in(alloc),
-            polls: Vec::new_in(alloc),
-            frames: Vec::new_in(alloc),
-            positions: Vec::new_in(alloc),
-            reads: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            declared: Vec::new_in(alloc),
-            text: Vec::new_in(alloc),
+            unwind: Vec::new(),
+            loops: Vec::new(),
+            live: Vec::new(),
+            polls: Vec::new(),
+            frames: Vec::new(),
+            positions: Vec::new(),
+            reads: Vec::new(),
+            names: Vec::new(),
+            declared: Vec::new(),
+            text: Vec::new(),
             code_align: LEAST_CODE_ALIGN,
             relro_align: LEAST_RELRO_ALIGN,
-            traps: Vec::new_in(alloc),
-            position_slots: Vec::new_in(alloc),
+            traps: Vec::new(),
+            position_slots: Vec::new(),
             is_x86_64: false,
         }
+    }
+
+    /// Use this allocator when growing the record's buffers.
+    pub fn allocator(&self) -> Alloc<'a> {
+        self.alloc
     }
 
     /// Appends `target` and returns its index (equal targets are merged by [`seal`]).
     pub fn target(&mut self, target: Target) -> u32 {
         let idx = low_u32(self.targets.len());
-        self.targets.push(target);
+        with alloc = self.alloc { self.targets.push(target); }
         idx
     }
 
@@ -284,8 +317,10 @@ impl<'a> Emitted<'a> {
         if !self.names.iter().any(|&(s, _, _)| s == symbol) {
             let at = low_u32(self.text.len());
             let len = low_u32(name.len());
-            self.text.extend_from_slice(name.as_bytes());
-            self.names.push((symbol, at, len));
+            with alloc = self.alloc {
+                self.text.extend_from_slice(name.as_bytes());
+                self.names.push((symbol, at, len));
+            }
         }
         self.target(Target { space, symbol })
     }

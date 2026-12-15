@@ -7,8 +7,7 @@
 //! function's caller had them. A fault anywhere but a poll's load is refused by name.
 
 use blaze_code::unwind::Frame;
-use blaze_own::Vec;
-use blaze_tier::record::{encode, read, seal};
+use blaze_tier::record::{RecordBytes, encoded, read, seal};
 use blaze_tier::{Emitted, Live, LoopHeader, Place, Poll, Reg};
 
 use crate::poll::{
@@ -75,21 +74,21 @@ fn place_of(i: u32) -> Place {
 
 /// A sealed record: six words of code, the poll at 8 (its load at 12), one loop at 0 with
 /// `rows` live values keyed `3 i`, and the pair x19:x20 saved.
-fn record(rows: u32) -> std::vec::Vec<u8> {
+fn record(rows: u32) -> RecordBytes<'static> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut e = Emitted::new_in(alloc);
-    e.code.extend_from_slice(&[0u8; 24]);
-    e.frame = 16;
-    e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
-    for i in 0..rows {
-        e.live.push(Live { value: 3 * i, place: place_of(i) });
+    with alloc = alloc {
+        e.code.extend_from_slice(&[0u8; 24]);
+        e.frame = 16;
+        e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
+        for i in 0..rows {
+            e.live.push(Live { value: 3 * i, place: place_of(i) });
+        }
+        e.loops.push(LoopHeader { at: 0, first: 0, count: rows });
+        e.polls.push(Poll { at: 8, header: 0 });
     }
-    e.loops.push(LoopHeader { at: 0, first: 0, count: rows });
-    e.polls.push(Poll { at: 8, header: 0 });
     let sealed = seal(e).expect("the record seals");
-    let mut out = Vec::new_in(alloc);
-    encode(&sealed, &mut out);
-    out.to_vec()
+    encoded(&sealed, alloc)
 }
 
 /// For 0 to 12 rows: every word where the convention puts it, the saved pair given back, the

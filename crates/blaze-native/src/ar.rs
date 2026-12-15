@@ -20,9 +20,7 @@
 //!
 //! Members come out in archive order, which is the order resolution walks them.
 
-use blaze_own::Alloc;
-
-use crate::object::ReadTable;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 /// The most members one archive may hold (the largest tempo links, rocksdb's, has a few
 /// hundred); more is refused [`ArError::TooMany`], never truncated.
@@ -30,8 +28,16 @@ pub const MOST_MEMBERS: u32 = 1 << 16;
 
 /// An archive's object members, in archive order (symbol indexes and the long-name table are
 /// not members).
+#[blaze::linear]
 pub struct Archive<'a> {
-    pub members: ReadTable<'a, Member<'a>>,
+    pub members: Vec<Member<'a>>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Archive<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.members.drop_with(alloc);
+    }
 }
 
 /// One member: its name (BSD's NUL padding and GNU's ending `/` taken off), the offset of its
@@ -82,7 +88,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
     if u32::try_from(bytes.len()).is_err() {
         return Err(ArError::Header { at: 0, why: "an archive of 4 GiB or more (member offsets are 32-bit)" });
     }
-    let mut members = ReadTable::new();
+    let mut members = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut long_names: Option<&'a [u8]> = None;
     let mut at = GLOBAL_HEADER.len();
     while at < bytes.len() {
@@ -136,7 +142,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         }
         members.try_push(Member { name, offset: at32, bytes: body }).map_err(|_| ArError::Alloc)?;
     }
-    Ok(Archive { members })
+    Ok(Archive { members: LinearGuard::dismiss(members) })
 }
 
 /// `at` as a 32-bit offset: the archive was checked to be under 4 GiB, so every offset in it

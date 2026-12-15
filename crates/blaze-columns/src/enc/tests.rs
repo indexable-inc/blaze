@@ -10,7 +10,7 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::bits::{self, BLOCK, PAD};
 use super::block::{GetCost, Scheme};
-use super::ints::{DictUse, IntPolicy, encode_ints, write_ints};
+use super::ints::{DictUse, IntPolicy, encode_ints};
 use super::plant::{self, Plant};
 use super::strs::{StrPolicy, StrScheme, encode_strs};
 use super::{IdView, IntView, StrView, encode_ids};
@@ -99,7 +99,7 @@ fn policies() -> std::vec::Vec<IntPolicy> {
 
 fn encode(values: &[u64], policy: IntPolicy) -> Result<Bytes, Broke> {
     let mut out = buffer();
-    with alloc = global() { write_ints(values, policy, &mut *out) }
+    with alloc = global() { encode_ints(values, policy, &mut *out) }
         .map_err(|e| oracle(format!("encode under {policy:?} was refused: {e}")))?;
     Ok(out)
 }
@@ -108,8 +108,8 @@ fn encode(values: &[u64], policy: IntPolicy) -> Result<Bytes, Broke> {
 /// by scalar equal to the values, and every `get(i)` equal to `values[i]`.
 fn check_ints(values: &[u64], policy: IntPolicy) -> Result<(), Broke> {
     let bytes = encode(values, policy)?;
-    let mut public = Vec::new_in(global());
-    encode_ints(values, policy, global(), &mut public)
+    let mut public = buffer();
+    with alloc = global() { encode_ints(values, policy, &mut public) }
         .map_err(|e| oracle(format!("public encode under {policy:?} was refused: {e}")))?;
     if public.as_slice() != bytes.as_slice() {
         return Err(oracle(format!("deterministic: two encodes of one column under {policy:?} differ")));
@@ -232,8 +232,8 @@ fn draw_strs(tape: &Tape) -> std::vec::Vec<std::vec::Vec<u8>> {
 
 fn check_strs(strs: &[std::vec::Vec<u8>], policy: StrPolicy) -> Result<(), Broke> {
     let refs: std::vec::Vec<&[u8]> = strs.iter().map(std::vec::Vec::as_slice).collect();
-    let mut bytes = Vec::new_in(global());
-    encode_strs(&refs, policy, global(), &mut bytes).map_err(|e| oracle(format!("encode under {policy:?} was refused: {e}")))?;
+    let mut bytes = buffer();
+    with alloc = global() { encode_strs(&refs, policy, &mut bytes) }.map_err(|e| oracle(format!("encode under {policy:?} was refused: {e}")))?;
     let view = StrView::open(&bytes).map_err(|e| oracle(format!("round trip under {policy:?}: open refused: {e}")))?;
     if view.len() != strs.len() {
         return Err(oracle(format!("round trip under {policy:?}: {} strings, not {}", view.len(), strs.len())));
@@ -305,8 +305,8 @@ fn draw_ids(tape: &Tape) -> std::vec::Vec<[u8; 4]> {
 }
 
 fn check_ids(rows: &[[u8; 4]]) -> Result<(), Broke> {
-    let mut bytes = Vec::new_in(global());
-    encode_ids(rows, global(), &mut bytes).map_err(|e| oracle(format!("encode refused: {e}")))?;
+    let mut bytes = buffer();
+    with alloc = global() { encode_ids(rows, &mut bytes) }.map_err(|e| oracle(format!("encode refused: {e}")))?;
     let view = IdView::<4>::open(&bytes).map_err(|e| oracle(format!("id round trip: open refused: {e}")))?;
     if view.len() != rows.len() {
         return Err(oracle(format!("id round trip: {} ids, not {}", view.len(), rows.len())));
@@ -334,19 +334,19 @@ fn the_oracle_catches_an_id_code_one_off() {
 fn corrupt_bytes_are_refused_or_read_in_bounds() {
     blaze_sim::check(Config::cases(400), |tape| {
         let mut bytes = if tape.coin("from a column") {
-            let mut bytes = Vec::new_in(global());
+            let mut bytes = buffer();
             if tape.coin("ids") {
-                encode_ids(&draw_ids(tape), global(), &mut bytes).map_err(|e| oracle(format!("encode refused: {e}")))?;
+                with alloc = global() { encode_ids(&draw_ids(tape), &mut bytes) }.map_err(|e| oracle(format!("encode refused: {e}")))?;
             } else if tape.coin("strings") {
                 let strs = draw_strs(tape);
                 let refs: std::vec::Vec<&[u8]> = strs.iter().map(std::vec::Vec::as_slice).collect();
                 let scheme = *tape.one_of(&StrScheme::ALL, "scheme");
-                encode_strs(&refs, StrPolicy { only: Some(scheme), ..StrPolicy::RECORD }, global(), &mut bytes)
+                with alloc = global() { encode_strs(&refs, StrPolicy { only: Some(scheme), ..StrPolicy::RECORD }, &mut bytes) }
                     .map_err(|e| oracle(format!("encode refused: {e}")))?;
             } else {
                 let values = draw_values(tape);
                 let policy = *tape.one_of(&policies(), "policy");
-                encode_ints(&values, policy, global(), &mut bytes).map_err(|e| oracle(format!("encode refused: {e}")))?;
+                with alloc = global() { encode_ints(&values, policy, &mut bytes) }.map_err(|e| oracle(format!("encode refused: {e}")))?;
             }
             bytes.as_slice().to_vec()
         } else {

@@ -2550,13 +2550,10 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
         v.sort_unstable();
         v
     };
-    let trap_cap = emitted.traps.len();
-    let old = core::mem::replace(
-        &mut emitted.traps,
-        blaze_own::Vec::with_capacity_in(trap_cap, alloc),
-    );
     let sorted_slice = sorted_idx.as_slice();
-    for row in old.iter() {
+    let mut kept = 0;
+    for index in 0..emitted.traps.len() {
+        let row = emitted.traps[index];
         if let Some((0, ordinal)) = row.site {
             let source = if traps_sorted {
                 let direct_idx = usize::try_from(ordinal).unwrap_or(usize::MAX);
@@ -2574,18 +2571,21 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
                     .and_then(|&(_, orig_idx)| traps.get(orig_idx))
             };
             if let Some(source) = source {
-                emitted.traps.push(TrapRow {
+                emitted.traps[kept] = TrapRow {
                     at: row.at,
                     kind: source.kind,
                     site: source.site,
                     held: row.held,
                     subject: source.subject,
-                });
+                };
+                kept += 1;
             }
         } else {
-            emitted.traps.push(*row);
+            emitted.traps[kept] = row;
+            kept += 1;
         }
     }
+    emitted.traps.truncate(kept);
 }
 
 /// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).

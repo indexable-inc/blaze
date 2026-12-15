@@ -41,7 +41,7 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String};
+use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::oscall::{Allowed, Asked, Class, Observe, Op, classify, first_reason};
@@ -166,8 +166,8 @@ pub fn checked(path: &str) -> Result<&str, ChildError<'_>> {
 /// `bstd::procs::hermetic::seatbelt`'s; the policy differs (a build script reads only what
 /// its grant names). The exact filter forms (`local ip "localhost:*"`) are to verify by a
 /// test (fork_smoke's run applies this profile).
-pub fn seatbelt<'a, 's>(temp: &'s str, control: Option<&'s str>, alloc: Alloc<'a>) -> Result<AString<'a>, ChildError<'s>> {
-    let mut out = String::new_in(alloc);
+pub fn seatbelt<'a, 's>(temp: &'s str, control: Option<&'s str>, alloc: Alloc<'a>) -> Result<GuardedString<'a>, ChildError<'s>> {
+    let mut out = with alloc = alloc { GuardedString::new() };
     write_profile(temp, control, |text| out.push_str(text))?;
     Ok(out)
 }
@@ -312,7 +312,7 @@ impl<'s, 'a> Child<'s, 'a> {
         ending: Ending<'_>,
         entered: &mut [FnName],
         alloc: Alloc<'b>,
-    ) -> Result<AVec<'b, u8>, ReportError<'s>> {
+    ) -> Result<GuardedVec<'b, u8>, ReportError<'s>> {
         if matches!(self.at, At::Reported) {
             return Err(ReportError::Child(ChildError::Reported));
         }
