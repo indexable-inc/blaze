@@ -223,7 +223,7 @@ impl<T: Copy> SliceSlab<T> {
             slots
         });
         let cell = inner.get(lo)?;
-        let _ = cell.set(items.into_boxed_slice());
+        assert!(cell.set(items.into_boxed_slice()).is_ok(), "duplicate head slab reservation");
         Some(SliceRef((shard_u32 << SLAB_LOCAL_BITS) | local_one))
     }
 
@@ -2557,6 +2557,7 @@ pub(crate) fn one_head<'n, 's: 'n>(
             owned_data.push((owner, id));
         }
     }
+    owned_data.sort_unstable_by_key(|&(owner, _)| want_bytes(owner));
     if let Err(why) = publish_since(job, &mut owners_guard, source, mark, fail_mark, &owned_data) {
         failed.get_or_insert(why);
         return Err(Cause::new(crate::engine_head_notes::RootKind::Engine, why));
@@ -2633,6 +2634,21 @@ pub(crate) fn publish_head(
 /// (taken by owner from the job's recorders).
 fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, source: &mut SeededHeads<'n, '_, Tables<'_, 'n>>, mark: usize, fail_mark: usize, data_cells: &[(Want, CellId)]) -> Result<(), &'static str> {
     let g = job.g;
+    // one_head groups each owner's data reads once, before traversing the
+    // recursive results. A sibling's includes never enter this cell's key.
+    let add_data = |want: Want, reads: &mut Vec<CellId, Alloc<'static>>| {
+        if data_cells.is_empty() {
+            return;
+        }
+        let key = want_bytes(want);
+        let start = data_cells.partition_point(|&(owner, _)| want_bytes(owner) < key);
+        let before = reads.len();
+        reads.extend(data_cells[start..].iter().take_while(|row| row.0 == want).map(|row| row.1));
+        if reads.len() != before {
+            reads.sort_unstable();
+            reads.dedup();
+        }
+    };
     let mut gave_up: Vec<(Want, Cause, Option<Want>, Vec<Want, Alloc<'static>>), Alloc<'static>> = Vec::new_in(g);
     for (w, failure, heads) in source.failures_from(fail_mark) {
         let Some((cause, needs)) = published(w, failure, job.records, g) else { continue };
@@ -2642,11 +2658,7 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
     }
     for (want, cause, needs, heads) in gave_up.iter() {
         let mut reads = cell_reads(job, owners, *want, &[])?;
-        if !data_cells.is_empty() {
-            reads.extend(data_cells.iter().filter_map(|&(owner, id)| (owner == *want).then_some(id)));
-            reads.sort_unstable();
-            reads.dedup();
-        }
+        add_data(*want, &mut reads);
         let entry = FailedEntry { want: *want, cause: *cause, needs: *needs, reads: &reads, heads };
         publish_head(job.once.local, job.refusal, Err(entry), g)?;
     }
@@ -2665,11 +2677,7 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
             continue;
         }
         let mut reads = cell_reads(job, owners, w, read.consts)?;
-        if !data_cells.is_empty() {
-            reads.extend(data_cells.iter().filter_map(|&(owner, id)| (owner == w).then_some(id)));
-            reads.sort_unstable();
-            reads.dedup();
-        }
+        add_data(w, &mut reads);
         let blooms = cell_blooms(job, w);
         let semantic_deps = cell_semantic_deps(job, w, read.heads, read.consts);
         let entry = Entry {
@@ -2841,8 +2849,12 @@ fn cell_blooms(job: &JobCx<'_, '_, '_, '_, '_>, want: Want) -> Vec<(CellId, blaz
             out.push((CellId { of: sc.scope, cell }, blaze_engine::ModBloom(bits)));
         }
     };
-    let _ = job.names.mod_blooms_of(want, &mut push_one);
-    let _ = job.evals.mod_blooms_of(want, &mut push_one);
+    for recorder in [job.names, job.evals] {
+        if let Err(why) = recorder.mod_blooms_of(want, &mut push_one) {
+            job.tracked.refuse(leak(job.g, format_args!("recording head module blooms: {why}")));
+            break;
+        }
+    }
     if out.len() > 1 {
         out.sort_unstable_by_key(|&(c, _)| c);
         let mut write = 0usize;
@@ -2901,16 +2913,16 @@ fn cell_semantic_deps(
             out.push(prefix);
         }
     };
-    let _ = job.names.reads_of(want, &mut |r| {
-        if let Some(p) = r.semantic_dep_prefix() {
-            push(p);
+    for recorder in [job.names, job.evals] {
+        if let Err(why) = recorder.reads_of(want, &mut |r| {
+            if let Some(p) = r.semantic_dep_prefix() {
+                push(p);
+            }
+        }) {
+            job.tracked.refuse(leak(job.g, format_args!("recording head semantic dependencies: {why}")));
+            break;
         }
-    });
-    let _ = job.evals.reads_of(want, &mut |r| {
-        if let Some(p) = r.semantic_dep_prefix() {
-            push(p);
-        }
-    });
+    }
     for &h in heads.iter() {
         push(want_crate_prefix(h));
     }
@@ -3560,6 +3572,62 @@ mod slab_tests {
         assert_eq!(table.next_flight_token.load(Ordering::Relaxed), 0);
         let counts = table.counts();
         assert_eq!((counts.cells, counts.twice, counts.flight_waits, counts.flight_timeouts), (1, 7, 0, 0));
+    }
+
+    #[test]
+    fn public_and_private_shards_agree_on_recursive_owner_and_closed_puts_in_either_order() {
+        let heap = blaze_own::testing::heap();
+        let owner = *b"member03";
+        let alias = Want::Head(make_lib_key(owner, 1));
+        let read = CellId { of: Name::file(b"src/types.rs"), cell: WHOLE };
+        let common = Entry {
+            want: alias, member: true, bytes: b"alias", out: ContentId::of("head test", b"alias"),
+            reads: &[read], blooms: &[(read, blaze_engine::ModBloom(3))], semantic_deps: &[*b"extern01"],
+            heads: &[], consts: &[(make_lib_key(owner, 2), 17)], record: None,
+        };
+        let shards = [ShardOutcomes::new(heap.shared()), ShardOutcomes::new(heap.shared())];
+        let forward = HeadsOnce::new(heap, OncePlant::Rule, Sources::Job);
+        let reverse = HeadsOnce::new(heap, OncePlant::Rule, Sources::Job);
+        // Both tasks recursively freeze the same private alias, one through
+        // a downstream holder. No provisional result escapes a worker.
+        for (shard, caller, tail) in [(&shards[0], *b"member04", 3u8), (&shards[1], owner, 4u8)] {
+            let memo = shard.memo();
+            let unit = eval_unit(caller, Some((alias, false)));
+            assert_eq!(unit, owner);
+            memo.put(Entry { consts: &[(make_lib_key(unit, 2), 17)], ..common }).expect("recursive alias");
+            let bytes = [tail];
+            let out = ContentId::of("head test", &bytes);
+            let closed = Want::Head(make_lib_key(*b"extern01", tail));
+            memo.put(Entry {
+                want: closed, member: false, bytes: &bytes, out,
+                reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[],
+                record: Some((Key(out), Key(ContentId([9; 32])))),
+            }).expect("closed dependency");
+            memo.put(Entry {
+                want: Want::Fn(make_lib_key(caller, tail)), bytes: &bytes, out,
+                heads: &[closed, alias], ..common
+            }).expect("root");
+        }
+        assert!(forward.look(alias).is_none() && reverse.look(alias).is_none());
+        for shard in &shards {
+            shard.commit(&forward).expect("public first");
+        }
+        for shard in shards.iter().rev() {
+            shard.commit(&reverse).expect("private first");
+        }
+        assert_eq!(forward.look(alias), Some(common));
+        assert_eq!(reverse.look(alias), Some(common));
+        for (caller, tail) in [(*b"member04", 3u8), (owner, 4u8)] {
+            for want in [Want::Fn(make_lib_key(caller, tail)), Want::Head(make_lib_key(*b"extern01", tail))] {
+                let held = forward.look(want).expect("committed head");
+                assert_eq!(held.bytes, &[tail]);
+                assert_eq!(reverse.look(want), Some(held));
+            }
+        }
+        let puts = forward.pending_puts(heap.alloc());
+        assert_eq!(puts.len(), 2);
+        assert!(puts[0].0 < puts[1].0);
+        assert_eq!(puts.as_slice(), reverse.pending_puts(heap.alloc()).as_slice());
     }
 
     #[test]
