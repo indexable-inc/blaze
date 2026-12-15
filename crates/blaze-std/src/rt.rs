@@ -276,7 +276,7 @@ pub fn run_with_workers<S, R: Outcome>(
 
 /// [`run`] in the world `world` made, or saying why it could not be: the one home of the
 /// pool's start and stop for a program's `main` ([`run`], and `launch`'s spec-made world).
-pub(crate) fn run_io<R: Outcome>(world: Result<Io, String>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
+pub fn run_io<R: Outcome>(world: Result<Io, String>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
     run_io_with(world, None, main)
 }
 

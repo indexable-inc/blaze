@@ -104,18 +104,53 @@ pub(crate) struct Whole<'a> {
     pub(crate) split: Option<Var>,
 }
 
+type ReleaseBytes = for<'a> fn((Vec<u8>, Alloc<'a>));
+
+/// A record or split header that releases its buffer before the allocator can reset.
+/// Readers can borrow the bytes without taking the vector out of its guard.
+pub struct Encoded<'a> {
+    bytes: LinearGuard<(Vec<u8>, Alloc<'a>), ReleaseBytes>,
+}
+
+impl<'a> Encoded<'a> {
+    fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
+        fn release(#[blaze::consumes] (bytes, alloc): (Vec<u8>, Alloc<'_>)) {
+            bytes.drop_with(alloc);
+        }
+        Self { bytes: LinearGuard::new((Vec::with_capacity(capacity), alloc), release as ReleaseBytes) }
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        let alloc = self.bytes.1;
+        with alloc = alloc { self.bytes.0.extend_from_slice(chunk) }
+    }
+
+    /// Borrow the encoded bytes for as long as this record is held.
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.0.as_slice()
+    }
+}
+
+impl core::ops::Deref for Encoded<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// A whole record with no parts, paths, findings or split: the bytes the drive would put for a
 /// task that answered `out` with these reads and this payload. For a consumer that reads
 /// records at a seam of its own (the cli's sharing choice, D115), so its tests take the drive's
 /// envelope instead of a copy of its form.
-pub fn write_plain(
+pub fn write_plain<'a>(
     name: Name,
     source: ContentId,
     out: ContentId,
     reads: &[(Name, ContentId)],
     payload: &[u8],
-    alloc: Alloc<'_>,
-) -> Vec<u8> {
+    alloc: Alloc<'a>,
+) -> Encoded<'a> {
     with alloc = alloc { write_whole(&Whole { name, source, out, reads, cells: &[], parts: &[], paths: &[], findings: &[], payload, split: None }, payload.len()) }
 }
 
@@ -133,15 +168,15 @@ pub struct Listed<'a> {
 /// the bytes a consumer puts for a task whose later readers walk its parts (the cli's
 /// `blaze engine-check` puts each file's outline so, and a later request that finds the file
 /// unchanged reads the outline back instead of reading the file).
-pub fn write_listed(
+pub fn write_listed<'a>(
     name: Name,
     source: ContentId,
     out: ContentId,
     reads: &[(Name, ContentId)],
     listed: &Listed<'_>,
     payload: &[u8],
-    alloc: Alloc<'_>,
-) -> Vec<u8> {
+    alloc: Alloc<'a>,
+) -> Encoded<'a> {
     let Listed { parts, paths, findings } = *listed;
     with alloc = alloc { write_whole(&Whole { name, source, out, reads, cells: &[], parts, paths, findings, payload, split: None }, payload.len()) }
 }
@@ -149,7 +184,7 @@ pub fn write_listed(
 /// The head of [`write_listed`]'s record for a payload of `payload_len` bytes: every byte before
 /// the payload, so the record is this head followed by the payload's bytes, equal to
 /// [`write_listed`]'s (blaze-cli engine_store.rs puts the two as two slices, never joined).
-pub fn write_listed_head(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], listed: &Listed<'_>, payload_len: usize, alloc: Alloc<'_>) -> Vec<u8> {
+pub fn write_listed_head<'a>(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], listed: &Listed<'_>, payload_len: usize, alloc: Alloc<'a>) -> Encoded<'a> {
     let Listed { parts, paths, findings } = *listed;
     let whole = Whole { name, source, out, reads, cells: &[], parts, paths, findings, payload: &[], split: None };
     with alloc = alloc { write_whole(&whole, payload_len) }
@@ -160,14 +195,14 @@ pub fn write_listed_head(name: Name, source: ContentId, out: ContentId, reads: &
 /// [`write_plain`]'s (one writer: [`write_whole`] is this head and the payload). For a writer
 /// that hands the store the head and the payload as two slices, never joined (blaze-cli
 /// engine_store.rs); read back by [`open`], or by [`open_parts`] over the two.
-pub fn write_plain_head(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], payload_len: usize, alloc: Alloc<'_>) -> Vec<u8> {
+pub fn write_plain_head<'a>(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], payload_len: usize, alloc: Alloc<'a>) -> Encoded<'a> {
     let whole = Whole { name, source, out, reads, cells: &[], parts: &[], paths: &[], findings: &[], payload: &[], split: None };
     with alloc = alloc { write_whole(&whole, payload_len) }
 }
 
 /// The public result buffer is also the writer's destination. For a split record,
 /// `payload_len` describes the separately supplied bytes and `whole.payload` is empty.
-fn write_whole(whole: &Whole<'_>, payload_len: usize) -> Vec<u8> using alloc: Alloc<'_> {
+fn write_whole<'a>(whole: &Whole<'_>, payload_len: usize) -> Encoded<'a> using alloc: Alloc<'a> {
     let mut head_len = 130usize
         .saturating_add(whole.reads.len().saturating_mul(READ_BYTES))
         .saturating_add(whole.cells.len().saturating_mul(CELL_READ_BYTES))
@@ -180,8 +215,8 @@ fn write_whole(whole: &Whole<'_>, payload_len: usize) -> Vec<u8> using alloc: Al
     }
     let aligned_head = head_len.saturating_add(PAYLOAD_ALIGN - 1) & !(PAYLOAD_ALIGN - 1);
     let cap = aligned_head.saturating_add(whole.payload.len());
-    let mut bytes = LinearGuard::new(Vec::with_capacity(cap), |v: Vec<u8>| v.drop_with(alloc));
-    let mut w = Writer::new(MAGIC, |chunk| with alloc = alloc { bytes.extend_from_slice(chunk) });
+    let mut encoded = Encoded::with_capacity(cap);
+    let mut w = Writer::new(MAGIC, |chunk| encoded.append(chunk));
     w.u8(WHOLE);
     w.name(whole.name);
     w.id(&whole.source);
@@ -235,7 +270,7 @@ fn write_whole(whole: &Whole<'_>, payload_len: usize) -> Vec<u8> using alloc: Al
     w.count(payload_len);
     w.pad_to(PAYLOAD_ALIGN);
     w.raw(whole.payload);
-    LinearGuard::dismiss(bytes)
+    encoded
 }
 
 /// Where a payload starts: a multiple of this from the record's first byte, so a blaze-format
@@ -244,12 +279,12 @@ fn write_whole(whole: &Whole<'_>, payload_len: usize) -> Vec<u8> using alloc: Al
 pub const PAYLOAD_ALIGN: usize = 16;
 
 #[cfg(test)]
-fn write_shape(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead]) -> Vec<u8> using alloc: Alloc<'_> {
+fn write_shape<'a>(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead]) -> Encoded<'a> using alloc: Alloc<'a> {
     let cap = 46usize
         .saturating_add(reads.len().saturating_mul(NAME_BYTES))
         .saturating_add(cells.len().saturating_mul(SHAPE_CELL_BYTES));
-    let mut bytes = LinearGuard::new(Vec::with_capacity(cap), |v: Vec<u8>| v.drop_with(alloc));
-    let mut w = Writer::new(MAGIC, |chunk| with alloc = alloc { bytes.extend_from_slice(chunk) });
+    let mut encoded = Encoded::with_capacity(cap);
+    let mut w = Writer::new(MAGIC, |chunk| encoded.append(chunk));
     w.u8(SHAPE);
     w.name(name);
     w.count(reads.len());
@@ -261,7 +296,7 @@ fn write_shape(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead]) -> V
         w.name(read.name);
         write_cell(&mut w, read.cell);
     }
-    LinearGuard::dismiss(bytes)
+    encoded
 }
 
 /// A stored record, checked.
@@ -517,10 +552,7 @@ mod head_tests {
         let reads = [(name, ContentId([3; 32]))];
         let cell = Cell([5; CELL_BYTES]);
         let cells = [CellRead::new(name, cell, crate::cells::Seen::Absent)];
-        let bytes = LinearGuard::new(
-            with alloc = alloc { write_shape(name, &reads, &cells) },
-            |v: Vec<u8>| v.drop_with(alloc),
-        );
+        let bytes = with alloc = alloc { write_shape(name, &reads, &cells) };
         let Stored::Shape(shape) = open(bytes.as_slice()).expect("open shape") else { panic!("expected shape") };
         assert_eq!(shape.name, name);
         assert!(shape.names().eq([name]));
@@ -537,8 +569,8 @@ mod head_tests {
         let bytes: [u8; 101] = core::array::from_fn(|at| at as u8);
         for len in [0usize, 1, 15, 16, 17, 100] {
             let payload = &bytes[..len];
-            let whole = LinearGuard::new(write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, payload, heap.alloc()), |v: Vec<u8>| v.drop_with(heap.alloc()));
-            let head = LinearGuard::new(write_plain_head(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, len, heap.alloc()), |v: Vec<u8>| v.drop_with(heap.alloc()));
+            let whole = write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, payload, heap.alloc());
+            let head = write_plain_head(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, len, heap.alloc());
             assert_eq!(whole.split_at(head.len()), (head.as_slice(), payload), "a payload of {len} bytes: head then payload is the record");
             let (Ok(Stored::Whole(a)), Ok(Stored::Whole(b))) = (open(&whole), open_parts(&head, payload)) else { panic!("both open as whole records ({len} bytes)") };
             assert_eq!((a.name, a.out, a.payload), (b.name, b.out, b.payload), "{len} bytes");

@@ -32,7 +32,7 @@ use crate::{
     mem::TASK_FRAME,
 };
 
-pub use crate::rt::{Exit, StartBlock, run, run_with, run_with_heap, run_with_heap_at, start_block};
+pub use crate::rt::{Exit, StartBlock, run, run_io, run_with, run_with_heap, run_with_heap_at, start_block};
 #[cfg(target_os = "macos")]
 pub use crate::rt::block::run_with_argv;
 
