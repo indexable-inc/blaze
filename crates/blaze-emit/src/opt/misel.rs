@@ -6523,7 +6523,7 @@ pub(super) fn emit_const_memcpy_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src
 /// Overlap-safe `Memmove` (`len <= INLINE_MEMMOVE_MAX`) loads all pieces before storing any.
 pub(super) fn emit_const_memmove_inline_raw(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, len: u64) {
     // At most seven Q loads and four scalar loads for 127 bytes, or eight Qs for 128.
-    let mut pieces = [(0, MemSize::B8, VReg(0)); 11];
+    let mut pieces = [(0i32, MemSize::B8, VReg(0)); 11];
     let mut count = 0usize;
     load_bulk_pieces(mfunc, src, len, |_, off, size, tmp| {
         let slot = pieces.get_mut(count).expect("inline memmove exceeds its register buffer");

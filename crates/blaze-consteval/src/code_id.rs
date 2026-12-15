@@ -14,15 +14,21 @@ pub enum MacroInput<'a> {
     Env(AString<'a>),
 }
 
-/// Consume a documentation attribute after its leading `#`. Its Markdown
-/// includes are not code and need not be present in a source pack.
-fn skip_doc<'t, I: Iterator<Item = &'t str>>(tokens: &mut core::iter::Peekable<I>) -> Option<()> {
-    if tokens.peek() == Some(&"!") {
-        tokens.next()?;
-    }
-    if tokens.peek() == Some(&"[") {
-        tokens.next()?;
-        if tokens.peek() == Some(&"doc") {
+/// Skip documentation attributes whose Markdown includes need not be in a
+/// source pack. Return the first token of any other attribute to the caller.
+/// `Some(None)` means EOF. An unterminated doc attribute returns `None`.
+fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Option<&'t str>> {
+    let mut word = tokens.next();
+    while word == Some("#") {
+        word = tokens.next();
+        if word == Some("!") {
+            word = tokens.next();
+        }
+        if word == Some("[") {
+            word = tokens.next();
+            if word != Some("doc") {
+                continue;
+            }
             let mut depth = 1usize;
             while depth != 0 {
                 let token = tokens.next()?;
@@ -32,9 +38,10 @@ fn skip_doc<'t, I: Iterator<Item = &'t str>>(tokens: &mut core::iter::Peekable<I
                     depth -= 1;
                 }
             }
+            word = tokens.next();
         }
     }
-    Some(())
+    Some(word)
 }
 
 /// Conservative name graph for host reads introduced by macros. Only a
@@ -117,11 +124,7 @@ impl<'a> DeferredReads<'a> {
         let mut tokens = tokens.peekable();
         let mut previous = "";
         let mut arguments = 0usize;
-        while let Some(word) = tokens.next() {
-            if word == "#" {
-                skip_doc(&mut tokens)?;
-                continue;
-            }
+        while let Some(word) = next_code_token(&mut tokens)? {
             let word = word.strip_prefix("r#").unwrap_or(word);
             let before = previous;
             previous = word;
@@ -181,11 +184,7 @@ pub fn macro_inputs<'t, 'a>(
 ) -> Option<AVec<'a, MacroInput<'a>>> {
     let mut tokens = tokens.peekable();
     let mut reads = AVec::new_in(alloc);
-    while let Some(word) = tokens.next() {
-        if word == "#" {
-            skip_doc(&mut tokens)?;
-            continue;
-        }
+    while let Some(word) = next_code_token(&mut tokens)? {
         let name = word.strip_prefix("r#").unwrap_or(word);
         if !matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
             || tokens.peek() != Some(&"!")
@@ -348,7 +347,7 @@ fn write_rows(
     alloc: Alloc<'_>,
 ) -> Option<()> {
     if rows.len() > 1 {
-        let mut scratch = AVec::try_with_capacity_in(rows.len(), alloc).ok()?;
+        let mut scratch: AVec<'_, (ContentId, ContentId)> = AVec::try_with_capacity_in(rows.len(), alloc).ok()?;
         scratch.extend_from_slice(rows);
         for byte in (0..32).rev() {
             let mut next = [0usize; 256];
@@ -440,6 +439,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let doc = ["#", "!", "[", "doc", "=", "include_str", "!", "(", "\"readme\"", ")", "]"];
         assert!(macro_inputs(doc.into_iter(), alloc).unwrap().is_empty());
+        assert!(macro_inputs(doc[..doc.len() - 1].iter().copied(), alloc).is_none());
+        let attributes = [
+            "#", "[", "doc", "=", "concat", "!", "(", "stringify", "!", "[", "]", ",",
+            "env", "!", "(", "\"DOC\"", ")", ")", "]",
+            "#", "[", "env", "!", "(", "\"FEATURE\"", ")", "]",
+        ];
+        let reads = macro_inputs(attributes.into_iter(), alloc).unwrap();
+        assert!(matches!(reads.as_slice(), [MacroInput::Env(name)] if name.as_str() == "FEATURE"));
         assert!(macro_inputs(["\"include!\""].into_iter(), alloc).unwrap().is_empty());
         let template = ["r#include_bytes", "!", "(", "$", "path", ")"];
         assert!(macro_inputs(template.into_iter(), alloc).is_none());

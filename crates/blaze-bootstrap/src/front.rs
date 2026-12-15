@@ -1421,7 +1421,8 @@ fn crate_code_inputs<'n>(
         inputs.digested_file(file.package.as_str(), file.id);
     }
     let arena = blaze_own::HeapArena::new();
-    let mut expansions = AVec::try_with_capacity_in(c.expansions.len(), arena.alloc()).ok()?;
+    let mut expansions: AVec<'_, (ContentId, ContentId)> =
+        AVec::try_with_capacity_in(c.expansions.len(), arena.alloc()).ok()?;
     for (&call, expansion) in c.expansions.iter() {
         if expansion.refusal.is_some() {
             return None;
@@ -1469,7 +1470,8 @@ fn crate_code_inputs<'n>(
         deferred.body(tokens())?;
         blaze_consteval::code_id::macro_inputs(tokens(), arena.alloc())
     };
-    let mut checked_sources = Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
+    let mut checked_sources: Map<ContentId, (), FixedState, Alloc<'_>> =
+        Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
     let mut scan = |key: ScopeItemKey, text: &str, at: At| -> Option<()> {
         if !text.contains('!') && !text.contains("include") {
             return Some(());
@@ -1603,7 +1605,8 @@ fn linked_crates<'a>(
                 format_args!("duplicate extern name `{}` in {}", pair[0].name, c.name), alloc,
             )));
         }
-        let mut wanted = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        let mut wanted: Map<&str, (), FixedState, Alloc<'_>> =
+            Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         for dep in externs.prelude.iter() {
             wanted.insert(dep.name, ());
             if let Some(h) = &mut inputs {
