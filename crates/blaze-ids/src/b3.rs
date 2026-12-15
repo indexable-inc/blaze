@@ -235,7 +235,7 @@ mod native {
     #[cfg(target_arch = "aarch64")]
     use core::arch::aarch64::{
         uint32x4_t as Word, vaddq_u32 as add, veorq_u32 as xor, vreinterpretq_u16_u32,
-        vreinterpretq_u32_u16, vrev32q_u16, vshrq_n_u32, vsliq_n_u32,
+        vreinterpretq_u32_u16, vrev32q_u16, vshlq_n_u32, vshrq_n_u32,
     };
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{
@@ -249,7 +249,7 @@ mod native {
     #[cfg(target_arch = "x86_64")]
     const WIDTH: usize = 8;
 
-    // SLI retains the low 32-R bits of the shifted-down destination.
+    // The two shifts occupy disjoint bits in each 32-bit lane.
     #[cfg(target_arch = "aarch64")]
     macro_rules! rotate {
         ($x:expr, 16) => {
@@ -257,7 +257,7 @@ mod native {
         };
         ($x:expr, $r:literal) => {{
             let x = $x;
-            vsliq_n_u32::<{ 32 - $r }>(vshrq_n_u32::<$r>(x), x)
+            xor(vshrq_n_u32::<$r>(x), vshlq_n_u32::<{ 32 - $r }>(x))
         }};
     }
 

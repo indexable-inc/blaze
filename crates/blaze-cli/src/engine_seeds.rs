@@ -72,7 +72,7 @@ use bstd::mem::Frame;
 
 use crate::CliError;
 use crate::engine_head_notes::Failed;
-use crate::engine_heads::{HeadAt, Owners, Subjects};
+use crate::engine_heads::{HeadAt, Owners};
 use crate::engine_names::NamesStage;
 use crate::store::{CommandStore, Sharing};
 use crate::engine_check::global::Globals;
@@ -1700,16 +1700,13 @@ pub(crate) struct StretchHeads<'t, 's: 'n, 'n> {
 }
 
 impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
-    /// `subjects`: the member crates' files (engine_heads.rs `Subjects`), as the Bodies stage
-    /// lists them for `widen`; `over`: the crates `names` was opened over, in its order (their
-    /// expansion directories place a written head); `failed`: the heads the Heads stage could
-    /// not freeze.
-    pub(crate) fn new(table: &'t RequestTable<'t>, failed: &'t Failed, names: &'n Records<'n>, subjects: &'s Subjects, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s crate::engine_heads::Listings, g: Alloc<'static>) -> StretchHeads<'t, 's, 'n> {
+    /// Place heads through the same immutable member inventory and reader order as `widen`.
+    pub(crate) fn new(table: &'t RequestTable<'t>, failed: &'t Failed, names: &'n Records<'n>, owners: Owners<'s>, g: Alloc<'static>) -> StretchHeads<'t, 's, 'n> {
         StretchHeads {
             table,
             failed,
             names,
-            owners: RefCell::new(Owners::new(subjects, over, listings, g)),
+            owners: RefCell::new(owners),
             memo: RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: g, capacity: None })),
             g,
         }

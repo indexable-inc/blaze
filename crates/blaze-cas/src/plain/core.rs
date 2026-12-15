@@ -11783,11 +11783,12 @@ impl<A: Allocator + Clone> Plain<A> {
         for digest in flip.sidecar_delta.retired_segments() {
             self.extents.retire(digest);
         }
-        for (key, loc) in self.pending_extents.drain(..) {
+        for &(key, loc) in &self.pending_extents {
             if self.extents.row(&self.manifest, loc).is_some() && !self.dropped.contains(&loc.segment) {
                 self.extents.insert(key, loc, true);
             }
         }
+        self.pending_extents.clear();
         self.sidecar.apply(flip.sidecar_delta, |id| self.by_id.contains_key(&id));
         if flip.sidecar_written.is_some() {
             let pending = core::mem::replace(&mut self.pending_sidecar, blaze_own::Vec::new_in(SIDECAR_ALLOC));

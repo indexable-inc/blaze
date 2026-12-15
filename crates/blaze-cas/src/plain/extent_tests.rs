@@ -452,9 +452,16 @@ fn producer_writes_the_mapping_or_abandons_without_publishing() {
     assert!(!d.sim.exists(d.private.as_ref().unwrap()));
     d.refuse = true;
     let refused = w.write_extent(NS, s, |_| panic!("producer ran without a mapping"));
-    assert!(matches!(refused, Err(ExtentError::UnsupportedDirectMapping)));
+    assert!(matches!(refused, Err(ExtentError::Store(blaze_keyed::store::StoreError::Io {
+        doing: "mapping a private extent", error, ..
+    })) if error.contains("MapWrite unsupported")));
     assert_eq!(w.core().generation(), before);
     assert!(w.get_extent(s.key().unwrap()).unwrap().is_none());
+    // A borrowed payload must never request MapWrite, even below one page.
+    w.driver().private = None;
+    let tiny = w.admit_extent(NS, spec(ExtentFamily::ApiShard, b"x"), b"x").unwrap();
+    assert!(w.driver().private.is_none());
+    assert_eq!(w.get_extent(tiny.key()).unwrap().unwrap().bytes, b"x");
     w.driver().refuse = false;
     let admitted = w.write_extent(NS, s, |dest| {
         assert_eq!(dest.as_ptr().addr(), base.get() + PAGE);

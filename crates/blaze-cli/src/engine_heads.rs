@@ -2732,6 +2732,7 @@ pub(crate) enum HeadAt {
 /// inputs ([`Listings`]).
 pub(crate) struct Owners<'s> {
     subjects: &'s Subjects,
+    body_indexes: Option<(&'s SubjectDigests<'s>, &'s FirstByPrefix)>,
     /// The crates the records were opened over, in the records' order (run_names.rs
     /// `names_records`: crate `k` of the records is `crates[k]`): their expansion directories,
     /// which the walk of a written head reads; on a scope opened by need, a crate's records
@@ -2748,7 +2749,12 @@ impl<'s> Owners<'s> {
     /// `over`: the crates the readers' records are opened over, in their order; `listings`: the
     /// request's table ([`HeadsStage::listings`]).
     pub(crate) fn new(subjects: &'s Subjects, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s Listings, g: Alloc<'static>) -> Owners<'s> {
-        Owners { subjects, over, listings, filled: Vec::new_in(g) }
+        Owners { subjects, body_indexes: None, over, listings, filled: Vec::new_in(g) }
+    }
+
+    /// Share the immutable file inventory and the member's reader-order prefix index.
+    pub(crate) fn for_bodies(subjects: &'s SubjectDigests<'s>, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s Listings, g: Alloc<'static>, first: &'s FirstByPrefix) -> Owners<'s> {
+        Owners { subjects: subjects.rows, body_indexes: Some((subjects, first)), over, listings, filled: Vec::new_in(g) }
     }
 
     /// Pre-populates `prefix`'s already-built listing (e.g. `CrateSetup::listing`) so intra-crate
@@ -2779,7 +2785,12 @@ impl<'s> Owners<'s> {
     {
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&id.of.subject.0[..8]);
-        let (k, key) = (0..NamesSource::crate_count(records)).find_map(|k| NamesSource::crate_key(records, k).filter(|key| key.prefix() == prefix).map(|key| (k, key)))?;
+        // Preserve first-in-reader-order precedence even for colliding prefixes.
+        let k = match self.body_indexes {
+            Some((_, first)) => *first.get(&u64::from_ne_bytes(prefix))?,
+            None => (0..NamesSource::crate_count(records)).find(|&k| NamesSource::crate_key(records, k).is_some_and(|key| key.prefix() == prefix))?,
+        };
+        let key = NamesSource::crate_key(records, k)?;
         let scope = blaze_drive::key::crate_scope_name(&key);
         // A crate with no file among the members' outlines (a dependency) has no head tasks.
         // Judged by the files, not by the `CELLS` mark of the scope named here: by that mark,
@@ -2809,7 +2820,12 @@ impl<'s> Owners<'s> {
         // Fast path: if this crate's listing is already cached in `Listings` (e.g. built during
         // `crate_setup`), store it in `self.filled` and place via one binary search instead of
         // running `place_direct_file` (4 BLAKE3 hashes + `ItemsRecord`/`FileItemsView` lookups).
-        if let Some(listing) = self.listings.get_cached(key, self.subjects) {
+        let digest = match self.body_indexes {
+            Some((subjects, _)) => subjects.digest(prefix),
+            None => subjects_digest(self.subjects, prefix),
+        };
+        let at = ListingKey { krate: key.0.0, subjects: digest.0 };
+        if let Some(listing) = self.listings.get_cached(at) {
             if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
                 self.filled.insert_shift(at, (prefix, Ok(listing)));
             }
@@ -2825,7 +2841,7 @@ impl<'s> Owners<'s> {
         {
             self.listings.record_scope_key(unopened.key, unopened.input.at);
         }
-        let listing = self.listings.listing(records, &one, k, key, self.subjects);
+        let listing = self.listings.listing_with_cx(None, records, &one, k, at, self.subjects);
         // Linear in the crates this reader asked of (a scope's crates, once each).
         if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
             self.filled.insert_shift(at, (prefix, listing));
@@ -3090,6 +3106,27 @@ fn listing_of(joined: crate::engine_listing_record::Joined<'_, 'static>, g: Allo
 struct ListingKey {
     krate: [u8; 32],
     subjects: [u8; 32],
+}
+
+pub(crate) type FirstByPrefix = blaze_hash::Map<u64, usize, blaze_hash::BuildKeyHasher, SharedAlloc<'static>>;
+
+/// Bound to one immutable Bodies inventory. Heads and subsequent requests can
+/// have different rows for the same prefix and must compute their own digest.
+pub(crate) struct SubjectDigests<'s> {
+    rows: &'s Subjects,
+    slots: blaze_core::SharedMap<[u8; 8], std::sync::OnceLock<ContentId>, SharedAlloc<'static>>,
+}
+
+impl<'s> SubjectDigests<'s> {
+    pub(crate) fn new(rows: &'s Subjects, alloc: SharedAlloc<'static>) -> Self {
+        Self { rows, slots: blaze_core::SharedMap::new_in("engine.bodies: member file digests", alloc) }
+    }
+
+    fn digest(&self, prefix: [u8; 8]) -> ContentId {
+        let slots = self.slots.pin();
+        let slot = slots.get_or_insert(prefix, std::sync::OnceLock::new());
+        *slot.get_or_init(|| subjects_digest(self.rows, prefix))
+    }
 }
 
 /// The file index, logical slot and physical signature file of each row of crate `prefix`.
@@ -3363,11 +3400,10 @@ impl Listings {
 
     /// Returns crate `key`'s listing if already cached in this request's table, with zero disk
     /// I/O and zero crate walk. Returns `None` under [`ListingsPlant::PerAsk`].
-    fn get_cached(&self, key: blaze_id::CrateItemKey, subjects: &Subjects) -> Option<&'static Listing> {
+    fn get_cached(&self, at: ListingKey) -> Option<&'static Listing> {
         if self.plant == ListingsPlant::PerAsk {
             return None;
         }
-        let at = ListingKey { krate: key.0.0, subjects: subjects_digest(subjects, key.prefix()).0 };
         self.lists.pin().get(&at).copied()
     }
 
@@ -3421,7 +3457,8 @@ impl Listings {
     /// names and expansion directory the walk reads), from the table, from its join record, or
     /// made now; `Err`: why none (rule 3).
     fn listing<'n>(&self, records: &'n Records<'n>, over: &crate::front_load::CrateRecords<'n>, k: usize, key: blaze_id::CrateItemKey, subjects: &Subjects) -> Result<&'static Listing, ListingError> {
-        self.listing_with_cx(None, records, over, k, key, subjects)
+        let at = ListingKey { krate: key.0.0, subjects: subjects_digest(subjects, key.prefix()).0 };
+        self.listing_with_cx(None, records, over, k, at, subjects)
     }
 
     /// Same as [`Self::listing`], parallelizing per-file part building across `cx`'s worker pool
@@ -3432,12 +3469,11 @@ impl Listings {
         records: &'n Records<'n>,
         over: &crate::front_load::CrateRecords<'n>,
         k: usize,
-        key: blaze_id::CrateItemKey,
+        at: ListingKey,
         subjects: &Subjects,
     ) -> Result<&'static Listing, ListingError> {
         self.asks.fetch_add(1, Ordering::Relaxed);
-        let prefix = key.prefix();
-        let at = ListingKey { krate: key.0.0, subjects: subjects_digest(subjects, prefix).0 };
+        let key = blaze_id::CrateItemKey(ContentId(at.krate));
         if self.plant != ListingsPlant::PerAsk
             && let Some(found) = self.lists.pin().get(&at).copied()
         {
@@ -6099,7 +6135,8 @@ fn crate_setup<'p>(
         return Err(HeadAbort::Refused(NOT_OWN_FIRST));
     }
     let over = (job.own.records.key == crate_key).then_some(&job.own.records).ok_or("its crate is not the first of the crates its records were opened over (run_names.rs `names_records`)")?;
-    let listing = listings.listing_with_cx(Some(cx), records, over, 0, crate_key, subjects);
+    let at = ListingKey { krate: crate_key.0.0, subjects: subjects_digest(subjects, job.prefix).0 };
+    let listing = listings.listing_with_cx(Some(cx), records, over, 0, at, subjects);
     if let Some(why) = source_refusal(&opened, g) {
         return Err(HeadAbort::Incomplete(why));
     }

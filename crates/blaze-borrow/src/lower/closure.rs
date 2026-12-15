@@ -768,7 +768,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 origin: blaze_typeck::SupertraitOrigin::Clause { expr, .. } | blaze_typeck::SupertraitOrigin::Object { expr },
                 ..
             } => Some(expr),
-            SigFrom::Written | SigFrom::Inferred | SigFrom::Object | SigFrom::FnPtr => None,
+            SigFrom::Supertrait { origin: blaze_typeck::SupertraitOrigin::Other, .. }
+            | SigFrom::Written | SigFrom::Inferred | SigFrom::Object | SigFrom::FnPtr => None,
         };
         let mut in_env: Option<blaze_typeck::List> = None;
         let mut out_env: Option<blaze_typeck::List> = None;
@@ -4203,6 +4204,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             SigFrom::Clause { expr, .. }
             | SigFrom::Supertrait { origin: blaze_typeck::SupertraitOrigin::Clause { expr, .. }, .. } => expr,
             SigFrom::Supertrait { origin: blaze_typeck::SupertraitOrigin::Object { .. }, .. }
+            | SigFrom::Supertrait { origin: blaze_typeck::SupertraitOrigin::Other, .. }
             | SigFrom::Written | SigFrom::Inferred | SigFrom::Object | SigFrom::FnPtr => return Ok(false),
         };
         Ok(expr == e || matches!(self.body.exprs.get(e.ix()), Some(Expr::Call { callee, .. }) if *callee == expr))
