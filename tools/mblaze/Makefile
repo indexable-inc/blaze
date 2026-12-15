@@ -41,7 +41,7 @@ mblaze: $(OUT)
 # never leave a stamp certifying a mixture of old and new objects.
 .PHONY: check-parallel-link
 $(OUT): $(PARALLEL_OBJS) check-parallel-link
-	$(if $(or $(parallel_rebuilt),$(filter-out check-parallel-link,$?)),\
+	$(if $(parallel_rebuilt)$(filter-out check-parallel-link,$?),\
 	    set -eu; $(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) -o "$@"; \
 	    tmp=$$(mktemp "$(PARALLEL_FLAGS).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	    $(parallel_flags) > "$$tmp"; mv "$$tmp" "$(PARALLEL_FLAGS)")
@@ -256,27 +256,37 @@ STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)
 STAGE1_BIN ?= $(STAGE1_SMOKE_DIR)/stage1-blaze-bootstrap
 SHARDS ?= 16
 JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-ifneq ($(filter stage1-blaze-bootstrap-O1,$(MAKECMDGOALS)),)
-STAGE1_OPT ?= 1
-ifneq ($(STAGE1_OPT),1)
-$(error stage1-blaze-bootstrap-O1 requires STAGE1_OPT=1)
+STAGE1_OPT_GOALS := stage1-blaze-bootstrap-O1 stage1-blaze-bootstrap-O2
+STAGE1_OPT_GOAL := $(sort $(filter $(STAGE1_OPT_GOALS),$(MAKECMDGOALS)))
+ifneq ($(STAGE1_OPT_GOAL),)
+ifneq ($(words $(STAGE1_OPT_GOAL)),1)
+$(error select one Stage-1 optimization level per invocation)
 endif
-.PHONY: stage1-blaze-bootstrap-O1
-stage1-blaze-bootstrap-O1: stage1-blaze-bootstrap
+STAGE1_OPT ?= $(patsubst stage1-blaze-bootstrap-O%,%,$(STAGE1_OPT_GOAL))
+ifneq (stage1-blaze-bootstrap-O$(STAGE1_OPT),$(STAGE1_OPT_GOAL))
+$(error $(STAGE1_OPT_GOAL) conflicts with STAGE1_OPT=$(STAGE1_OPT))
+endif
+.PHONY: $(STAGE1_OPT_GOAL)
+$(STAGE1_OPT_GOAL): stage1-blaze-bootstrap
 endif
 STAGE1_OPT ?= 0
 ifeq ($(STAGE1_OPT),0)
-STAGE1_SUFFIX :=
+override STAGE1_SUFFIX :=
 else ifeq ($(STAGE1_OPT),1)
-STAGE1_SUFFIX := -O1
+override STAGE1_SUFFIX := -O1
+else ifeq ($(STAGE1_OPT),2)
+override STAGE1_SUFFIX := -O2
 else
-$(error STAGE1_OPT must be 0 or 1)
+$(error STAGE1_OPT must be 0, 1 or 2)
 endif
 # Treat even an overridden STAGE1_BIN as a base path. Reserve the optimized
 # suffix so a subsequent debug build cannot mistake that compiler for its own.
-ifneq ($(filter %-O1,$(STAGE1_BIN)),)
-$(error use STAGE1_OPT=1 and omit the -O1 suffix from STAGE1_BIN)
+ifneq ($(filter %-O1 %-O2 %-o1 %-o2,$(STAGE1_BIN)),)
+$(error use STAGE1_OPT and omit the -O1 or -O2 suffix from STAGE1_BIN)
 endif
+# Keep fixture manifests and offline records at the shared input root.
+# Separate published binaries and logs without changing executable basenames.
+override STAGE1_RESULTS := $(abspath $(STAGE1_SMOKE_DIR))$(if $(STAGE1_SUFFIX),/O$(STAGE1_OPT))
 BODY_PROBES := stage1-check-item stage1-check-changes
 ifeq ($(origin STAGE1_EXE),command line)
 ifneq ($(filter-out $(BODY_PROBES),$(MAKECMDGOALS)),)
@@ -288,7 +298,7 @@ endif
 override PINNED_STAGE1 := yes
 else
 override PINNED_STAGE1 :=
-STAGE1_EXE := $(STAGE1_BIN)$(STAGE1_SUFFIX)
+override STAGE1_EXE := $(STAGE1_BIN)$(STAGE1_SUFFIX)
 endif
 
 # Check arguments before Make can rebuild the included workspace graph.
@@ -319,14 +329,14 @@ ifneq ($(origin _CHANGE_MANIFEST),command line)
 export BASE ?= HEAD
 export PATH_FILTER
 stage1-check-changes:
-	@set -eu; out="$(abspath $(STAGE1_SMOKE_DIR))"; mkdir -p "$$out"; \
+	@set -eu; out="$(STAGE1_RESULTS)"; mkdir -p "$$out"; \
 	manifest=$$(mktemp "$$out/changed-items.XXXXXX"); \
 	trap 'rm -f "$$manifest"' EXIT; \
 	set -- "$$BASE"; if test -n "$$PATH_FILTER"; then set -- "$$@" "$$PATH_FILTER"; fi; \
 	(cd ../.. && sh tools/mblaze/changed-items.sh "$$@") > "$$manifest"; \
 	test -s "$$manifest" || { echo "No changed Rust ranges for $$*" >&2; exit 1; }; \
 	trap - EXIT; \
-	$(MAKE) stage1-check-changes _CHANGE_MANIFEST="$$manifest"
+	$(MAKE) stage1-check-changes STAGE1_OPT=$(STAGE1_OPT) _CHANGE_MANIFEST="$$manifest"
 else
 PROBES += stage1-check-changes
 stage1-check-changes: probe_args = $(ITEM_ARGS) --check-changes "$$_CHANGE_MANIFEST"
@@ -350,7 +360,7 @@ $(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(STAGE1_CACHE_DEPS) | $(STAG
 	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
 
 # Direct runtime object builds need neither Stage-0 nor the workspace graph.
-ifneq ($(filter stage1-blaze-bootstrap stage1-blaze-bootstrap-O1 stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
+ifneq ($(filter stage1-blaze-bootstrap $(STAGE1_OPT_GOALS) stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
 .DELETE_ON_ERROR:
 .PHONY: stage1-blaze-bootstrap
 stage1-blaze-bootstrap: $(STAGE1_EXE)
@@ -427,7 +437,7 @@ stage1-check-item: probe_args = $(ITEM_ARGS) --check-item "$$ITEM"
 # fd 3 keeps live output on the terminal. fd 4 carries only the compiler's
 # status out of the pipeline, independently of awk's status (POSIX sh).
 $(PROBES):
-	@set -eu; cd ../..; out="$(abspath $(STAGE1_SMOKE_DIR))"; mkdir -p "$$out"; \
+	@set -eu; cd ../..; out="$(STAGE1_RESULTS)"; mkdir -p "$$out"; \
 	exe="$(if $(PINNED_STAGE1),$$STAGE1_EXE,$(abspath $(STAGE1_EXE)))"; \
 	if test -n "$(PINNED_STAGE1)"; then \
 	    test -f "$$exe" && test -x "$$exe" || { echo "STAGE1_EXE is not executable: $$exe" >&2; exit 1; }; \
@@ -474,16 +484,16 @@ test-stage1-log:
 	done; \
 	mkdir "$$dir/pinned-logs"; \
 	rc=0; LC_ALL=C $(MAKE) stage1-check-item ITEM_CONTEXT=blaze-bootstrap ITEM=probe::body \
-	    STAGE1_EXE="$$dir/probe" STAGE1_SMOKE_DIR="$$dir/pinned-logs" OUT="$$dir/unused" CC=false \
+	    STAGE1_OPT=2 STAGE1_EXE="$$dir/probe" STAGE1_SMOKE_DIR="$$dir/pinned-logs" OUT="$$dir/unused" CC=false \
 	    > "$$dir/pinned" 2>&1 || rc=$$?; \
 	test "$$rc" -ne 0 && rg -q 'Error 37' "$$dir/pinned" || { cat "$$dir/pinned"; exit 1; }; \
-	rg -q 'compiler=pinned command=.* build -p blaze-bootstrap --bin blaze-bootstrap --check-item probe::body$$' "$$dir"/pinned-logs/stage1-check-item.*; \
+	rg -q 'compiler=pinned command=.* build -p blaze-bootstrap --bin blaze-bootstrap --check-item probe::body$$' "$$dir"/pinned-logs/O2/stage1-check-item.*; \
 	test ! -e "$$dir/unused.stage1"
 
 .PHONY: test-stage1-println test-stage1-determinism $(STAGE1_CHECKS)
 test-stage1-println: test-stage1-hello test-stage1-front
 
-export STAGE1_DETERMINISM_JOBS ?= 1 4 8
+export STAGE1_DETERMINISM_JOBS ?= 1 4 8 12
 test-stage1-determinism: stage1-blaze-bootstrap
 	@set -efu; set -- $$STAGE1_DETERMINISM_JOBS; \
 	test "$$#" -ge 2 && test "$$1" = 1 || { echo 'STAGE1_DETERMINISM_JOBS must start with 1 followed by parallel counts' >&2; exit 1; }; \
@@ -491,13 +501,13 @@ test-stage1-determinism: stage1-blaze-bootstrap
 	for jobs do \
 	    case "$$jobs" in *[!0-9]*|0*|1) echo "Invalid parallel worker count $$jobs" >&2; exit 1 ;; esac; \
 	done; \
-	cd ../..; out="$(abspath $(STAGE1_SMOKE_DIR))"; mkdir -p "$$out"; \
+	cd ../..; out="$(STAGE1_RESULTS)"; mkdir -p "$$out"; \
 	work=$$(mktemp -d "$$out/determinism.XXXXXX"); trap 'rm -r "$$work"' EXIT; \
 	for jobs in 1 "$$@"; do \
 	    run=$$(mktemp -d "$$work/$$jobs.XXXXXX"); bin="$$run/front-smoke"; \
 	    BLAZE_BOOTSTRAP_JOBS=$$jobs "$(abspath $(STAGE1_EXE))" build \
 	        --manifest-path crates/blaze-bootstrap/tests/front/Cargo.toml \
-	        -p front-smoke --out-dir "$$out" -o "$$bin"; \
+	        -p front-smoke --out-dir "$(abspath $(STAGE1_SMOKE_DIR))" -o "$$bin"; \
 	    shasum -a 256 "$$bin"; \
 	    if test "$$jobs" = 1; then reference=$$bin; else cmp "$$reference" "$$bin"; fi; \
 	done
@@ -510,15 +520,15 @@ test-stage1-cli: pkg = blaze-cli
 # Each probe builds and runs a fresh binary under its real basename. Only
 # publish it after verification, even when a previous run left a valid file.
 $(STAGE1_CHECKS):
-	@set -eu; cd ../..; out="$(abspath $(STAGE1_SMOKE_DIR))"; \
+	@set -eu; cd ../..; out="$(STAGE1_RESULTS)"; inputs="$(abspath $(STAGE1_SMOKE_DIR))"; \
 	mkdir -p "$$out"; \
 	work=$$(mktemp -d "$$out/$(pkg).XXXXXX"); \
 	trap 'rm -r "$$work"' EXIT; \
 	manifest=Cargo.toml; name=$(pkg); dest="$$out"; set --; \
 	case $(pkg) in \
 	    hello_println) \
-	        if test -f "$$out/Cargo.toml"; then \
-	            manifest="$$out/Cargo.toml"; \
+	        if test -f "$$inputs/Cargo.toml"; then \
+	            manifest="$$inputs/Cargo.toml"; \
 	        else \
 	            manifest="$$work/Cargo.toml"; \
 	            printf '%s\n' 'fn main() {' '    println!("hello from blaze stage1: {}", 2 + 2);' '}' > "$$work/hello_println.rs"; \
@@ -530,7 +540,7 @@ $(STAGE1_CHECKS):
 	    blaze-cli) name=blaze; dest="$$out/stage2"; set -- --bin blaze ;; \
 	esac; \
 	bin="$$work/$$name"; \
-	"$(abspath $(STAGE1_EXE))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$out" -o "$$bin"; \
+	"$(abspath $(STAGE1_EXE))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$inputs" -o "$$bin"; \
 	kind=$$(file -b "$$bin"); \
 	case "$$kind" in 'Mach-O 64-bit executable arm64'*) ;; *) echo "$(pkg): $$kind" >&2; exit 1 ;; esac; \
 	unset BLAZE_FACT_SHIM_RUN; set --; expected=0; \
@@ -549,7 +559,7 @@ $(STAGE1_CHECKS):
 
 .PHONY: check-front-imports
 check-front-imports:
-	@set -eu; bin="$(abspath $(STAGE1_SMOKE_DIR))/front-smoke"; \
+	@set -eu; bin="$(STAGE1_RESULTS)/front-smoke"; \
 	fixups=$$(xcrun dyld_info -fixups "$$bin"); \
 	check_bind() { \
 	    printf '%s\n' "$$fixups" | rg "^\s*__DATA_CONST\s+$$1\s+\S+\s+bind\s+libSystem/$$2\s*$$" || { \

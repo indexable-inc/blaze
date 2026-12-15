@@ -1,6 +1,6 @@
-//! Speculate only across a prefix whose preparation cannot change the world.
-//! In particular a first body check can run CTFE, allocate ground IDs or fail.
-//! Doing that ahead of even one uncommitted body changes serial semantics.
+//! Dispatch ready rows across a bounded FIFO window. A first check can run
+//! CTFE, allocate ground IDs or fail, so leave a hole for the coordinator.
+//! Discard the remaining results if filling a hole changes lowering facts.
 
 use super::*;
 use blaze_own::{Heap, HeapArena, Vec};
@@ -16,137 +16,297 @@ impl BodyRunner for SerialRunner {
     fn jobs(&self) -> usize { 1 }
 
     fn run<'a, 'b>(&self, input: &FrozenBodies<'_, 'a>, slots: &mut [BodySlot<'b>]) {
-        input.lower_chunk(slots);
+        let mut arena = HeapArena::new();
+        let mut edge = HeapArena::new();
+        for slot in slots.iter_mut() {
+            input.lower_slot(slot, &mut arena, &mut edge);
+        }
     }
 }
 
 enum Outcome<'a> {
     NeedCoordinator,
-    Built(Built<Alloc<'a>>, Delta<'a>),
+    Built(Built<Alloc<'a>>, Delta<'a>, AVec<'a, InstanceKey>),
 }
 
 pub struct BodySlot<'a> {
     output: Alloc<'a>,
+    index: usize,
     row: usize,
+    job: Job,
     instance: Instance,
     outcome: Option<Outcome<'a>>,
 }
 
 /// Closed operation for the binary's scoped dispatcher. The only shared
 /// tables are owned (never Stable) portable types and frozen declarations.
-/// No access to Layouts, Codes, reachability, or the source provider is needed.
+/// Only the frozen key cache is shared from reachability. Layouts, Codes and
+/// the source provider stay on the coordinator.
 pub struct FrozenBodies<'w, 'a> {
     world: &'w BootstrapWorld<'w, 'a>,
     ground: &'w PortableTys<'a>,
-    head: &'w BodyConsts<'w>,
-    rest: &'w [BodyConsts<'w>],
+    constants: &'w [BodyConsts<'w>],
+    known: &'w Map<Instance, InstanceKey, FixedState, Alloc<'w>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Job {
+    Ordinary,
+    DropGlue,
+    Closure(blaze_build::ClosureOf, FnTrait),
+    FnShim(FnTrait),
+    Constructor(u32),
+    CloneGlue,
+    Outline(blaze_build::MonoOutlineTarget),
+    Table,
+}
+
+impl Job {
+    pub(super) fn checked_owner(self, instance: Instance) -> Option<Instance> {
+        match self {
+            Self::Ordinary | Self::DropGlue => Some(instance),
+            Self::Closure(cl, _) => Some(Instance { item: cl.owner, args: cl.owner_args }),
+            Self::Constructor(_) | Self::FnShim(_) | Self::CloneGlue | Self::Outline(_) | Self::Table => None,
+        }
+    }
+
+    // Mirror the walk's precedence. Never speculate through a world mutation.
+    pub(super) fn prepare(
+        world: &BootstrapWorld<'_, '_>,
+        instance: Instance,
+        view: PTys<'_>,
+        drop_fn: Option<ItemKey>,
+        clone_fn: Option<ItemKey>,
+    ) -> Option<Self> {
+        let item = instance.item;
+        if coroutines::part(world, instance, view).is_some() { return None; }
+        if item == blaze_build::MONO_OUTLINE_ITEM {
+            let target = blaze_build::mono_outline_of(instance, view)?;
+            world.checked_bodies.get(&target.owner)?;
+            return Some(Self::Outline(target));
+        }
+        if blaze_build::vtable_shim_of(instance, view).is_some()
+            || blaze_build::vtable::VwtEnumTag::of(instance, view).is_some()
+        {
+            return Some(Self::Table);
+        }
+        if Some(item) == drop_fn {
+            return Some(Self::DropGlue);
+        }
+        let args = view.list(instance.args).ok()?;
+        if let Some(which) = fn_trait_of_item(world, item) {
+            if args.len() < 2 { return None; }
+            if let Some(cl) = closure_of(view, args[0]) {
+                return Some(Self::Closure(cl, which));
+            }
+            if matches!(view.node(args[0]), Ok(PNode::FnDef(..) | PNode::FnPtr(..))) {
+                return Some(Self::FnShim(which));
+            }
+            return None;
+        }
+        if let Some(&(_, index)) = world.ctor_fns.get(&item) {
+            return Some(Self::Constructor(index));
+        }
+        if Some(item) == clone_fn && args.len() == 1 && matches!(view.node(args[0]),
+            Ok(PNode::Tuple(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..)))
+        {
+            return Some(Self::CloneGlue);
+        }
+        world.items.get(&item)?;
+        let sig = world.fn_sigs.get(&item)?;
+        if !sig.has_body || sig.symbol.is_err() || sig.header.abi == blaze_typeck::Abi::LlvmIntrinsic
+            || BuildAbi::from_typeck(sig.header.abi).is_none()
+        {
+            return None;
+        }
+        Some(Self::Ordinary)
+    }
 }
 
 impl<'a> FrozenBodies<'_, 'a> {
-    pub fn lower_chunk(&self, slots: &mut [BodySlot<'_>]) {
-        let mut arena = HeapArena::new();
-        for slot in slots.iter_mut() {
-            arena.reset();
-            let constants = if slot.row == 0 { self.head } else { &self.rest[slot.row - 1] };
-            slot.outcome = Some(match lower(self.world, self.ground, slot.instance, constants, arena.bump(), slot.output) {
-                Some(outcome) => outcome,
-                None => Outcome::NeedCoordinator,
-            });
-        }
+    pub fn lower_slot(&self, slot: &mut BodySlot<'_>, arena: &mut HeapArena, edge: &mut HeapArena) {
+        arena.reset();
+        let constants = &self.constants[slot.index];
+        slot.outcome = Some(match lower(self, slot, constants, arena.bump(), edge) {
+            Some(outcome) => outcome,
+            None => Outcome::NeedCoordinator,
+        });
     }
 }
 
 fn lower<'s, 'a>(
-    world: &BootstrapWorld<'_, '_>,
-    base: &PortableTys<'_>,
-    instance: Instance,
+    input: &FrozenBodies<'_, '_>,
+    slot: &BodySlot<'a>,
     constants: &BodyConsts<'s>,
     bump: Bump<'s>,
-    alloc: Alloc<'a>,
+    edge: &mut HeapArena,
 ) -> Option<Outcome<'a>> {
+    let world = input.world;
+    let base = input.ground;
     let scratch = bump.alloc();
     let mut ground = PortableTys::over(base, scratch).ok()?;
     let before = base.view();
+    let instance = slot.instance;
+    let item = instance.item;
     let args = before.list(instance.args).ok()?;
-    let entry = world.checked_bodies.get(&instance.item)?;
-    let sig = world.fn_sig_view(instance.item)?;
-    let zir = entry.zir.view();
-    let adts = BodyBuildAdts::new(world, instance.item, Some(&zir), constants, bump);
-    let mut subst = Subst { args, ground: &mut ground, scratch };
-    // Even a malformed-table error may only mean that an AIR query needed
-    // a nested overlay. Only the serial path can issue a diagnostic.
-    let built = build(&entry.body_view(), &entry.checked, &sig, &mut subst, &adts, scratch).ok()?;
-    let delta = Delta::capture(before, &mut ground, &built.refs, &built.vtables, alloc)?;
-    Some(Outcome::Built(built.copy_in(alloc), delta))
+    let empty: &[PTy] = &[];
+    let mut body = match slot.job {
+        Job::Table => {
+            let helper = build_table_helper(instance, world, &mut ground, scratch, bump).ok()?;
+            helper?
+        }
+        Job::Ordinary | Job::Closure(..) | Job::Outline(_) | Job::DropGlue => {
+            let (owner, params) = match slot.job {
+                Job::Closure(cl, _) => (cl.owner, before.list(cl.owner_args).ok()?),
+                Job::Outline(target) => (target.owner, empty),
+                Job::Ordinary | Job::DropGlue => (item, args),
+                Job::Table | Job::Constructor(_) | Job::FnShim(_) | Job::CloneGlue => return None,
+            };
+            let entry = world.checked_bodies.get(&owner)?;
+            let sig = world.fn_sig_view(owner)?;
+            let zir = entry.zir.view();
+            let source = if matches!(slot.job, Job::DropGlue) { None } else { Some(&zir) };
+            let adts = BodyBuildAdts::new(world, owner, source, constants, bump);
+            let mut subst = Subst { args: params, ground: &mut ground, scratch };
+            let bv = entry.body_view();
+            let built = match slot.job {
+                Job::Ordinary => build(&bv, &entry.checked, &sig, &mut subst, &adts, scratch),
+                Job::Closure(cl, which) => build_closure(&bv, &entry.checked, cl.ordinal, which,
+                    &sig, &mut subst, &adts, scratch),
+                Job::Outline(target) => blaze_build::build_mono_outline(&bv, &entry.checked,
+                    &sig, target, &mut subst, &adts, scratch),
+                Job::DropGlue => build_drop_glue(&bv, &entry.checked, &sig, &mut subst, &adts, scratch),
+                Job::Table | Job::Constructor(_) | Job::FnShim(_) | Job::CloneGlue => return None,
+            }.ok()?;
+            adts.finish(built)
+        }
+        Job::FnShim(which) => {
+            let mut params = empty;
+            let mut sig: Option<FnSig<'_>> = None;
+            if let PNode::FnDef(target, list) = before.node(args[0]).ok()? {
+                params = before.list(list).ok()?;
+                sig = world.fn_sig_view(target);
+            }
+            let mut subst = Subst { args: params, ground: &mut ground, scratch };
+            let adts = BodyBuildAdts::new(world, item, None, constants, bump);
+            let built = build_fn_shim(args[0], args[1], which, sig.as_ref(), &mut subst, &adts, scratch).ok()?;
+            adts.finish(built)
+        }
+        Job::Constructor(index) => {
+            let sig = world.fn_sig_view(item)?;
+            let mut subst = Subst { args, ground: &mut ground, scratch };
+            let adts = BodyBuildAdts::new(world, item, None, constants, bump);
+            let built = build_ctor_fn(item, index, &sig, &mut subst, &adts, scratch).ok()?;
+            adts.finish(built)
+        }
+        Job::CloneGlue => {
+            let copy = match world.lang_item_raw(LangItem::Copy) {
+                Some(tr) => holds(world, tr, args, &ground, scratch).ok()?,
+                None => false,
+            };
+            let mut subst = Subst { args, ground: &mut ground, scratch };
+            let adts = BodyBuildAdts::new(world, item, None, constants, bump);
+            let built = build_builtin_clone(item, copy, &mut subst, &adts, scratch).ok()?;
+            adts.finish(built)
+        }
+    };
+    // The serial walk selects targets in reference order immediately after
+    // lowering. Include those writes in the same delta, reusing track_caller.
+    // Keys hash the type DAG, never overlay indices. Read the frozen cache
+    // before hashing a miss. Publication waits for canonical argument lists.
+    let mut keys = AVec::with_capacity_in(body.built.refs.len(), slot.output);
+    // Keep the first scratch chunk across all references and bodies on this lane.
+    for callee in body.built.refs.iter_mut() {
+        edge.reset();
+        let target = body.callees.resolve(world, *callee, &mut ground, edge.alloc()).ok()?;
+        *callee = target;
+        let key = match input.known.get(&target) {
+            Some(&key) => key,
+            None => instance_key(item_symbol_id(target.item), target.args, ground.view(), edge.alloc()).ok()?,
+        };
+        keys.push(key);
+    }
+    let built = body.built;
+    let delta = Delta::capture(before, &mut ground, &built.refs, &built.vtables, slot.output)?;
+    Some(Outcome::Built(built.copy_in(slot.output), delta, keys))
 }
 
 pub(super) struct Batch<'a> {
     arenas: &'a [HeapArena],
     used: usize,
+    revision: usize,
     slots: AVec<'a, BodySlot<'a>>,
 }
 
 impl<'a> Batch<'a> {
     pub(super) fn new(heap: &'a Heap, arenas: &'a [HeapArena]) -> Self {
-        Self { arenas, slots: AVec::new_in(heap.alloc()), used: 0 }
+        Self { arenas, slots: AVec::new_in(heap.alloc()), used: 0, revision: 0 }
     }
 
-    pub(super) fn used(&self) -> usize {
-        self.used
+    pub(super) fn used(&self) -> usize { self.used }
+
+    pub(super) fn invalidate(&mut self) { self.slots.clear(); }
+
+    pub(super) fn is_empty(&self) -> bool { self.slots.is_empty() }
+
+    pub(super) fn can_commit(&self, revision: usize) -> bool {
+        !self.is_empty() && self.revision == revision
     }
 
-    pub(super) fn invalidate(&mut self) {
-        self.slots.clear();
+    // Queue growth can relocate the slice. Its absolute row numbers are
+    // stable, even if two entries happen to carry identical instances.
+    fn pop_at(&mut self, cursor: usize) -> Option<BodySlot<'a>> {
+        if self.slots.last()?.row != cursor { return None; }
+        self.slots.pop()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    pub(super) fn prepared(&self, instance: Instance) -> bool {
-        self.slots.last().is_some_and(|slot| {
-            slot.instance == instance && matches!(&slot.outcome, Some(Outcome::Built(..)))
-        })
-    }
-
-    pub(super) fn next(
+    pub(super) fn next<'n>(
         &mut self,
         runner: &impl BodyRunner,
-        world: &mut BootstrapWorld<'_, '_>,
-        ground: &mut PortableTys<'_>,
-        constants: &BodyConsts<'_>,
+        world: &mut BootstrapWorld<'_, 'n>,
+        ground: &mut PortableTys<'n>,
+        cursor: usize,
+        skipped_until: &mut usize,
         ready: &[(InstanceKey, Instance)],
+        known: &Map<Instance, InstanceKey, FixedState, Alloc<'_>>,
         drop_fn: Option<ItemKey>,
         clone_fn: Option<ItemKey>,
-    ) -> Option<Built<Alloc<'a>>> {
+        candidates: &mut Map<ItemKey, Option<bool>, FixedState, Alloc<'_>>,
+    ) -> Option<(Job, Built<Alloc<'a>>, AVec<'a, InstanceKey>)> {
         if self.arenas.len() < 2 { return None; }
         if self.slots.is_empty() {
+            if ready.len() < 2 { return None; }
             let arena = HeapArena::new();
-            let mut rest = AVec::new_in(arena.alloc());
+            let mut constants = AVec::new_in(arena.alloc());
             world.freeze_heads();
-            let view = ground.view();
-            for &(_, instance) in ready.iter().take(self.arenas.len()) {
-                let item = instance.item;
-                if Some(item) == drop_fn || Some(item) == clone_fn
-                    || item == blaze_build::MONO_OUTLINE_ITEM
-                    || world.ctor_fns.get(&item).is_some()
-                    || fn_trait_of_item(world, item).is_some()
-                    || coroutines::part(world, instance, view).is_some()
-                    || blaze_build::vtable_shim_of(instance, view).is_some()
-                    || blaze_build::vtable::VwtEnumTag::of(instance, view).is_some()
-                    || !world.fn_sigs.get(&item).is_some_and(|sig| sig.has_body)
-                {
+            for offset in 0..ready.len().min(self.arenas.len()) {
+                let (_, instance) = ready[offset];
+                let Some(job) = Job::prepare(world, instance, ground.view(), drop_fn, clone_fn) else { break };
+                if matches!(job, Job::Ordinary) && pointer_candidate(world, instance, candidates).is_some() {
                     break;
                 }
-                let row = self.slots.len();
-                if row != 0 {
-                    let Some(map) = ready_constants(world, instance, ground, arena.alloc()) else { break };
-                    rest.push(map);
+                let owner = job.checked_owner(instance);
+                if let Some(target) = owner {
+                    if world.checked_bodies.get(&target.item).is_none() {
+                        // Cross each unchecked row at most once. A cold or
+                        // invalidated window must not be rescanned in full
+                        // after every serial check.
+                        if cursor + offset < *skipped_until { break; }
+                        *skipped_until = cursor + offset + 1;
+                        continue;
+                    }
                 }
-                // Each output arena belongs to a single slot until the batch
-                // and all results have been dropped after the join.
-                let output = self.arenas[row].alloc();
-                self.slots.push(BodySlot { output, row, instance, outcome: None });
+                let map = match owner {
+                    Some(target) if !matches!(job, Job::DropGlue) => {
+                        let Some(map) = ready_constants(world, target, ground, arena.alloc()) else { break };
+                        map
+                    }
+                    Some(_) | None => Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None }),
+                };
+                let index = self.slots.len();
+                constants.push(map);
+                let output = self.arenas[index].alloc();
+                self.slots.push(BodySlot { output, index, row: cursor + offset, job, instance, outcome: None });
             }
             if self.slots.len() < 2 {
                 world.thaw_heads();
@@ -154,17 +314,18 @@ impl<'a> Batch<'a> {
                 return None;
             }
             self.used = self.slots.len();
-            let input = FrozenBodies { world, ground, head: constants, rest: &rest };
+            self.revision = world.lowering_revision;
+            let input = FrozenBodies { world, ground, constants: &constants, known };
             runner.run(&input, self.slots.as_mut_slice());
             world.thaw_heads();
             self.slots.reverse();
         }
-        let slot = self.slots.pop().expect("nonempty ordinary batch");
+        let slot = self.pop_at(cursor)?;
         assert!(slot.instance == ready[0].1);
-        match slot.outcome.expect("bootstrap worker skipped an ordinary body") {
-            Outcome::Built(mut built, delta) => {
+        match slot.outcome.expect("bootstrap worker skipped a body") {
+            Outcome::Built(mut built, delta, keys) => {
                 delta.commit(ground, &mut built.refs, &mut built.vtables)?;
-                Some(built)
+                Some((slot.job, built, keys))
             }
             Outcome::NeedCoordinator => None,
         }
@@ -386,6 +547,29 @@ fn remap(ty: PTy, base: usize, mapped: &[PTy]) -> PTy {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_batch_keeps_later_aliases_at_their_fifo_rows() {
+        let storage = HeapArena::new();
+        let arenas = [HeapArena::new(), HeapArena::new()];
+        let mut batch = Batch {
+            arenas: &arenas, used: 2, revision: 7, slots: AVec::new_in(storage.alloc()),
+        };
+        let instance = Instance { item: ItemKey(1), args: List::EMPTY };
+        for index in 0..2 {
+            batch.slots.push(BodySlot {
+                output: arenas[index].alloc(), index, row: 10 + 2 * index,
+                job: Job::Ordinary, instance, outcome: Some(Outcome::NeedCoordinator),
+            });
+        }
+        batch.slots.reverse();
+        assert_eq!(batch.pop_at(10).unwrap().index, 0);
+        assert!(batch.pop_at(11).is_none());
+        assert!(!batch.can_commit(8));
+        assert!(batch.can_commit(7));
+        assert_eq!(batch.pop_at(12).unwrap().index, 1);
+        assert!(!batch.can_commit(7));
+    }
+
     fn insert_rows(ground: &mut PortableTys<'_>) -> (Instance, VtableRef) {
         let flag = ground.intern(PNode::Bool).unwrap();
         let ch = ground.intern(PNode::Char).unwrap();
@@ -409,11 +593,12 @@ mod tests {
         let alloc = arena.alloc();
         let mut ground = PortableTys::new_in(alloc);
         ground.intern(PNode::Bool).unwrap();
-        let (delta, mut callee, mut table) = {
+        let (delta, mut callee, mut table, key) = {
             let mut worker = PortableTys::over(&ground, alloc).unwrap();
             let (callee, table) = insert_rows(&mut worker);
+            let key = instance_key(item_symbol_id(callee.item), callee.args, worker.view(), alloc).unwrap();
             let delta = Delta::capture(ground.view(), &mut worker, &[callee], &[table], alloc).unwrap();
-            (delta, [callee], [table])
+            (delta, [callee], [table], key)
         };
         let noise = ground.intern(PNode::Str).unwrap();
         ground.intern_list(&[noise]).unwrap();
@@ -424,5 +609,6 @@ mod tests {
         delta.commit(&mut ground, &mut callee, &mut table).unwrap();
         assert_eq!(ground, serial);
         assert_eq!((callee[0], table[0]), expected);
+        assert_eq!(key, instance_key(item_symbol_id(expected.0.item), expected.0.args, serial.view(), alloc).unwrap());
     }
 }

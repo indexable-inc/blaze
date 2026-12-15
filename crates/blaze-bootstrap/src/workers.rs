@@ -1,8 +1,9 @@
 //! Host-only scheduling. All workers return before the borrowed inputs change.
 
 use blaze_bootstrap::codegen::EmitWorker;
-use blaze_bootstrap::front::{BodyRunner, BodySlot, FrozenBodies};
+use blaze_bootstrap::front::{BodyRunner, BodySlot, FrozenBodies, SerialRunner};
 use blaze_own::{AVec, HeapArena};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod export;
 mod outline;
@@ -17,7 +18,7 @@ pub fn jobs() -> usize {
         }
     }
     let n = cpu_count();
-    if n == 0 { 4 } else { n.min(8) }
+    if n == 0 { 4 } else { n.min(12) }
 }
 
 #[cfg(mblaze)]
@@ -87,18 +88,35 @@ struct SharedBodies<'s, 'w, 'a>(&'s FrozenBodies<'w, 'a>);
 unsafe impl Sync for SharedBodies<'_, '_, '_> {}
 
 impl SharedBodies<'_, '_, '_> {
-    fn lower(&self, slots: &mut [BodySlot<'_>]) {
-        self.0.lower_chunk(slots);
+    fn lower(&self, lane: &mut BodyLane<'_, '_>) {
+        let mut arena = HeapArena::new();
+        let mut edge = HeapArena::new();
+        loop {
+            // The counter only grants ownership. Dispatch publishes the input
+            // before spawn and joins before the coordinator consumes output.
+            let row = lane.next.fetch_add(1, Ordering::Relaxed);
+            if row >= lane.len { break; }
+            // SAFETY: all lanes share one counter, each claims at most one
+            // out-of-bounds ticket, and both lane and slot counts are bounded
+            // by the batch window. No wrap or overlapping mutable slices.
+            // The original slice is exclusively lent until dispatch joins.
+            let slot = unsafe { &mut *lane.base.add(row) };
+            self.0.lower_slot(slot, &mut arena, &mut edge);
+        }
     }
 }
 
-struct BodyLane<'s, 'b>(&'s mut [BodySlot<'b>]);
+struct BodyLane<'s, 'b> {
+    base: *mut BodySlot<'b>,
+    len: usize,
+    next: &'s AtomicUsize,
+}
 
 // SAFETY: The batch privately constructs each slot over a distinct HeapArena.
 // Its cursor cells have no thread affinity and its chunks use the process
 // heap. A runner cannot duplicate slots or extract their allocator handles.
-// Each lane gets a disjoint range, and dispatch joins before the coordinator
-// reads results or touches those arenas again.
+// Each lane touches only its claimed rows, and dispatch joins before the
+// coordinator reads results or touches those arenas again.
 unsafe impl Send for BodyLane<'_, '_> {}
 
 impl BodyRunner for BootstrapPar<'_> {
@@ -109,20 +127,19 @@ impl BodyRunner for BootstrapPar<'_> {
     fn run<'a, 'b>(&self, input: &FrozenBodies<'_, 'a>, slots: &mut [BodySlot<'b>]) {
         let count = self.jobs.min(slots.len());
         if count <= 1 {
-            input.lower_chunk(slots);
+            SerialRunner.run(input, slots);
             return;
         }
         let shared = SharedBodies(input);
         let arena = HeapArena::with_chunk(0);
+        let next = AtomicUsize::new(0);
         let mut lanes: AVec<'_, BodyLane<'_, 'b>> = AVec::with_capacity_in(count, arena.alloc());
-        let mut rest = slots;
-        for lane in 0..count {
-            let len = rest.len() / (count - lane);
-            let (chunk, tail) = rest.split_at_mut(len);
-            lanes.push(BodyLane(chunk));
-            rest = tail;
+        let len = slots.len();
+        let base = slots.as_mut_ptr();
+        for _ in 0..count {
+            lanes.push(BodyLane { base, len, next: &next });
         }
-        dispatch(lanes.as_mut_slice(), |lane| shared.lower(lane.0));
+        dispatch(lanes.as_mut_slice(), |lane| shared.lower(lane));
     }
 }
 
