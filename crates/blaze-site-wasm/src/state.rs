@@ -24,9 +24,6 @@ pub enum EventKind {
     ToggleRun = 4,
     ToggleSidebar = 5,
     ToggleDrawer = 6,
-    PathCursorMove = 7,
-    ShowTooltip = 8,
-    HideTooltip = 9,
 }
 
 impl EventKind {
@@ -38,9 +35,6 @@ impl EventKind {
             4 => Some(Self::ToggleRun),
             5 => Some(Self::ToggleSidebar),
             6 => Some(Self::ToggleDrawer),
-            7 => Some(Self::PathCursorMove),
-            8 => Some(Self::ShowTooltip),
-            9 => Some(Self::HideTooltip),
             _ => None,
         }
     }
@@ -66,7 +60,6 @@ struct UiState {
     os: OsKind,
     sidebar_shut: bool,
     drawer_open: bool,
-    path_cursor: u8,
     selected_idx: usize,
     running: bool,
     run_start_ms: u32,
@@ -104,8 +97,7 @@ impl<'a> SiteClient<'a> {
                     os: OsKind::Unix,
                     sidebar_shut: false,
                     drawer_open: false,
-                    path_cursor: 0,
-                    selected_idx: 5, // ripgrep
+                    selected_idx: 0, // Helix, the measured example above the board.
                     running: false,
                     run_start_ms: 0,
                     need_start_stamp: false,
@@ -113,11 +105,11 @@ impl<'a> SiteClient<'a> {
             )?;
 
             let specs = [
-                ProjectRow { label: "bevy", cargo_ms: 22_810, blaze_ms: 884 },
-                ProjectRow { label: "bun", cargo_ms: 10_630, blaze_ms: 486 },
                 ProjectRow { label: "helix", cargo_ms: 6_840, blaze_ms: 82 },
-                ProjectRow { label: "nushell", cargo_ms: 7_200, blaze_ms: 323 },
                 ProjectRow { label: "just", cargo_ms: 1_510, blaze_ms: 43 },
+                ProjectRow { label: "bevy", cargo_ms: 22_810, blaze_ms: 884 },
+                ProjectRow { label: "nushell", cargo_ms: 7_200, blaze_ms: 323 },
+                ProjectRow { label: "bun", cargo_ms: 10_630, blaze_ms: 486 },
                 ProjectRow { label: "ripgrep", cargo_ms: 1_180, blaze_ms: 62 },
             ];
             let mut rows = [Entity::NULL; 6];
@@ -324,19 +316,6 @@ impl<'a> SiteClient<'a> {
                     "",
                     "",
                 );
-            }
-            EventKind::PathCursorMove => {
-                let delta: i32 = if arg == "up" { -1 } else { 1 };
-                let next = (i32::from(cur_ui.path_cursor) + delta).rem_euclid(2);
-                next_ui.path_cursor = u8::try_from(next).unwrap_or(0);
-                let idx_str = if next_ui.path_cursor == 0 { "0" } else { "1" };
-                push_patch(out, &mut first, "path_cursor", idx_str, "", "");
-            }
-            EventKind::ShowTooltip => {
-                push_patch(out, &mut first, "tip", "show", arg, "");
-            }
-            EventKind::HideTooltip => {
-                push_patch(out, &mut first, "tip", "hide", "", "");
             }
         }
 

@@ -94,24 +94,28 @@ blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).t
   <a href="https://ix.dev/blaze/#proof">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-scoreboard-dark.svg">
-      <img alt="Blaze rebuilt six projects 19× to 83× faster than Cargo after a one-function edit" src="docs/assets/blaze-scoreboard-light.svg" width="100%">
+      <img alt="Median warm rebuild speedups over Cargo ranged from 19× to 83× across six projects" src="docs/assets/blaze-scoreboard-light.svg" width="100%">
     </picture>
   </a>
 </p>
 
-In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine. Each time is the median of five warm rebuilds after a one-function edit. Both tools used the same linker.
+We added an unused local variable to one function in each of six projects. The chart shows median warm rebuild times for Blaze v1 and Cargo on Linux ARM64 with 16 cores and the same linker. The [October 2026 benchmark record](https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks.md#L36-L57) covers five edits per project, except for Bun, measured separately with three.
 
 <details>
-<summary>Rebuild times by project</summary>
+<summary>Workloads, median times and the slowest Helix rebuild</summary>
 
 | Project | Cargo | Blaze | Speedup |
 | :--- | ---: | ---: | ---: |
-| helix | 6.84 s | 82 ms | 83× |
-| just | 1.51 s | 43 ms | 35× |
-| bevy | 22.81 s | 884 ms | 26× |
-| nushell | 7.20 s | 323 ms | 22× |
-| bun | 10.63 s | 486 ms | 22× |
-| ripgrep | 1.18 s | 62 ms | 19× |
+| Helix 25.07.1 | 6.84 s | 82 ms | 83× |
+| just 1.43.0 | 1.51 s | 43 ms | 35× |
+| Bevy 0.20.0 (Breakout example) | 22.81 s | 884 ms | 26× |
+| Nushell 0.108.0 | 7.20 s | 323 ms | 22× |
+| Bun 1.4.3 (Rust executable) | 10.63 s | 486 ms | 22× |
+| ripgrep 15.1.0 | 1.18 s | 62 ms | 19× |
+
+The [benchmark harness](https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/harness/bench.py#L73-L78) inserted `let _bench_edit = 1u32;` without changing program behavior. Bun’s C and C++ dependencies were [built once before timing](https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/research/bun.md#L28-L44).
+
+In Helix, the edit was in [`main` in `helix-term/src/main.rs`](https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/harness/bench.py#L197-L205). Blaze’s first rebuild needed a full link and took **57.535 s**. The next four took 82, 82, 82 and 81 ms. Cargo took 6.798 to 6.845 s. [All five samples](https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks/linux-aarch64.json#L7491-L7546).
 
 </details>
 

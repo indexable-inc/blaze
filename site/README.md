@@ -18,7 +18,7 @@ as static assets. The normal site build needs no TypeScript, Bun or Node.
     `docs/paper/blaze.pdf` into `site/dist/`.
 - **`crates/blaze-site-wasm`** (`#![no_std]`, `#![blaze::sans_io]`, `wasm32-unknown-unknown`):
   - Freestanding zero-import WASM client runtime over `blaze-ecs` handling install OS tabs,
-    scoreboard replay, sidebar/drawer state, tooltips, and ranked docs/RFC search.
+    scoreboard replay, sidebar/drawer state, and ranked docs/RFC search.
 - **`site/static/blaze_shim.js`** loads the client and applies DOM updates.
 - **`site/static/js/hero.js`** renders the opening scene and builds its model in a worker.
   It uses `brand/first-fire.sim`, `js/hero-sound.js` and the samples in `sound/`.

@@ -8,7 +8,9 @@
 
 mod docs;
 mod fire;
+mod guide;
 mod home;
+mod one_edit;
 
 use blaze_own::{Alloc, String as OwnString};
 

@@ -111,19 +111,13 @@ function applyPatch(p, source) {
     document.documentElement.classList.toggle('side-shut', p.a === 'shut');
   } else if (p.op === 'drawer') {
     document.querySelector('.side')?.classList.toggle('open', p.a === 'open');
-  } else if (p.op === 'path_cursor') {
-    const idx = Number(p.a);
-    document.querySelectorAll('.paths .path').forEach((el, i) => el.classList.toggle('path-on', i === idx));
-  } else if (p.op === 'tip') {
-    const pop = document.getElementById('tip-pop');
-    if (pop) { pop.textContent = p.b; pop.hidden = p.a !== 'show'; }
   }
 }
 
 function setReplayLabel(project, running) {
   const label = document.querySelector('[data-run-label]');
-  label.textContent = running ? 'Skip' : 'Run it';
-  label.closest('button').setAttribute('aria-label', running ? `Skip ${project} replay` : `Run it again for ${project}`);
+  label.textContent = running ? 'Skip' : 'Replay';
+  label.closest('button').setAttribute('aria-label', running ? `Skip ${project} replay` : `Replay ${project}`);
 }
 
 function tick(now) {
@@ -139,6 +133,8 @@ async function boot() {
     : await WebAssembly.instantiate(await res.arrayBuffer(), {});
   wasm = inst.instance.exports;
   handle = wasm.site_wasm_new();
+  for (const row of document.querySelectorAll('button.pick[data-pick]')) row.disabled = false;
+  document.querySelector('.board-run')?.removeAttribute('hidden');
 
   document.addEventListener('click', (e) => {
     const os = e.target.closest?.('button.os-tab[data-os-pick]');
@@ -154,16 +150,16 @@ async function boot() {
     if (e.target.closest?.('[data-search-open]')) openSearch();
   });
 
-  document.addEventListener('pointerover', (e) => {
-    const tip = e.target.closest?.('[data-tip]');
-    if (!tip) return;
-    const key = tip.dataset.tip;
-    const note = document.getElementById(key);
-    dispatch(8, note ? note.textContent : key);
-  });
-  document.addEventListener('pointerout', (e) => {
-    if (e.target.closest?.('[data-tip]')) dispatch(9, '');
-  });
+  const paths = [...document.querySelectorAll('nav.paths a.path')];
+  for (const [index, path] of paths.entries()) {
+    path.addEventListener('keydown', e => {
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      paths[(index + step + paths.length) % paths.length].focus();
+    });
+  }
 
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); }

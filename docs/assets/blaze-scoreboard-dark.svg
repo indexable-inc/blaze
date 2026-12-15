@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 900 358" width="900" height="358" font-family="Menlo, Consolas, monospace" role="img" aria-labelledby="title desc">
   <title id="title">Warm rebuilds after one function changes</title>
-  <desc id="desc">Blaze v1 and Cargo on 16-core Linux ARM64 with the same linker, median of five edits, October 2026. Each bar shows Cargo time divided by Blaze time.</desc>
+  <desc id="desc">Median warm rebuild times after adding an unused variable, October 2026. Blaze v1 and Cargo used the same linker on Linux ARM64 with 16 cores. Five edits per project, three for Bun. Bars show Cargo time divided by Blaze time.</desc>
   <defs>
     <linearGradient id="fire">
       <stop stop-color="#ffc566"/>

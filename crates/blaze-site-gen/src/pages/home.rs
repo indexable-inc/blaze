@@ -3,6 +3,8 @@
 //! Replaces `site/gen/home.ts` and `site/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
 //! and typed HTML builders.
 
+mod one_edit;
+
 use core::fmt::Write as _;
 
 use blaze_own::{Alloc, String as OwnString};
@@ -31,9 +33,6 @@ const DEFAULT_FLAME: &[&str] = &[
     "....kkkkkkkk....",
 ];
 
-const CHECK_PX: &[&str] = &["......a", ".....aa", "a...aa.", "aa.aa..", ".aaa...", "..a...."];
-const CROSS_PX: &[&str] = &["a...a", ".a.a.", "..a..", ".a.a.", "a...a"];
-const SPROUT_PX: &[&str] = &[".aa...aa.", "aaba.abaa", "aabbabbaa", ".aabbbaa.", "...aba...", "....a....", "....a....", "..ccccc.."];
 const PLAY_PX: &[&str] = &["a....", "aa...", "aaa..", "aaaa.", "aaaaa", "aaaa.", "aaa..", "aa...", "a...."];
 const STAR_PX: &[&str] = &["....a....", "....a....", "...aaa...", "aaaaaaaaa", ".aaaaaaa.", "..aaaaa..", "..aaaaa..", ".aaa.aaa.", ".a.....a."];
 const SHEETS_PX: &[&str] = &["...aaaaa", "...a...a", "aaaaa..a", "a...a..a", "a...a..a", "a...aaaa", "a...a...", "a...a...", "aaaaa..."];
@@ -55,8 +54,9 @@ struct SpeedRow {
     blaze_ms: u32,
 }
 
+const HELIX: SpeedRow = SpeedRow { label: "helix", note: "Code editor", cargo_ms: 6_840, blaze_ms: 82 };
 const SPEED_ROWS: &[SpeedRow] = &[
-    SpeedRow { label: "helix", note: "Code editor", cargo_ms: 6_840, blaze_ms: 82 },
+    HELIX,
     SpeedRow { label: "just", note: "Task runner", cargo_ms: 1_510, blaze_ms: 43 },
     SpeedRow { label: "bevy", note: "3D game engine", cargo_ms: 22_810, blaze_ms: 884 },
     SpeedRow { label: "nushell", note: "Shell", cargo_ms: 7_200, blaze_ms: 323 },
@@ -115,18 +115,12 @@ fn write_defs<'a>(out: &mut OwnString<Alloc<'a>>) {
     write_dither_pattern(out, "dither-night", "dz-night");
     out.push_str("<symbol id=\"px-flame\" viewBox=\"0 0 16 16\">");
     write_pixel_paths(out, DEFAULT_FLAME, &[(b'k', "pf-k"), (b'r', "pf-a"), (b'o', "pf-b"), (b'y', "pf-c"), (b'w', "pf-w")]);
-    out.push_str("</symbol><symbol id=\"px-ok\" viewBox=\"0 0 7 6\">");
-    write_pixel_paths(out, CHECK_PX, &[(b'a', "pm")]);
-    out.push_str("</symbol><symbol id=\"px-no\" viewBox=\"0 0 5 5\">");
-    write_pixel_paths(out, CROSS_PX, &[(b'a', "pm")]);
     out.push_str("</symbol><symbol id=\"px-play\" viewBox=\"0 0 5 9\">");
     write_pixel_paths(out, PLAY_PX, &[(b'a', "pm")]);
     out.push_str("</symbol><symbol id=\"px-star\" viewBox=\"0 0 9 9\">");
     write_pixel_paths(out, STAR_PX, &[(b'a', "pm")]);
     out.push_str("</symbol><symbol id=\"px-copy\" viewBox=\"0 0 8 9\">");
     write_pixel_paths(out, SHEETS_PX, &[(b'a', "pm")]);
-    out.push_str("</symbol><symbol id=\"px-sprout\" viewBox=\"0 0 9 8\">");
-    write_pixel_paths(out, SPROUT_PX, &[(b'a', "ps-a"), (b'b', "ps-b"), (b'c', "ps-c")]);
     out.push_str("</symbol></defs></svg>\n");
 }
 
@@ -351,7 +345,18 @@ pub(crate) fn render_home<'a>(
 ) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
     let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
-    let desc = "Blaze rebuilds edits in milliseconds, so an agent can check every change it makes. Start with your Rust project’s existing Cargo.toml.";
+    let mut min_speedup = u32::MAX;
+    let mut max_speedup = 0;
+    let mut max_ms = 0;
+    for row in SPEED_ROWS {
+        let ratio = speedup(row);
+        min_speedup = min_speedup.min(ratio);
+        max_speedup = max_speedup.max(ratio);
+        max_ms = max_ms.max(row.cargo_ms);
+    }
+    let mut description = OwnString::with_capacity_in(110, alloc);
+    let _ = write!(description, "Across six projects, median warm rebuilds were {min_speedup}× to {max_speedup}× faster with Blaze than with Cargo.");
+    let desc = description.as_str();
 
     doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -366,6 +371,8 @@ pub(crate) fn render_home<'a>(
     doc.raw("\" />\n");
     doc.meta("description", desc)
         .meta("twitter:card", "summary_large_image")
+        .meta("twitter:title", page_title)
+        .meta("twitter:description", desc)
         .meta_prop("og:type", "website")
         .meta_prop("og:site_name", "blaze")
         .meta_prop("og:title", page_title)
@@ -404,30 +411,31 @@ pub(crate) fn render_home<'a>(
     doc.raw(r#"<button type="button" class="print-sound" aria-pressed="false" aria-label="Scene sound"><svg width="18" height="18" viewBox="0 0 12 12" aria-hidden="true" fill="currentColor" shape-rendering="crispEdges"><path d="M0 4h2V3h1V2h1V1h2v10H4v-1H3V9H2V8H0z"/><path class="muted" d="M7 4h1v1H7zm3 0h1v1h-1zM8 5h2v2H8zM7 7h1v1H7zm3 0h1v1h-1z"/><path class="audible" d="M7 4h1v4H7zM9 2h1v1H9zm1 1h1v1h-1zm1 1h1v4h-1zm-1 4h1v1h-1zM9 9h1v1H9z"/></svg>Sound</button>"#);
     write_dither(&mut doc.buf, "dither-hero", "page");
     doc.raw("<div class=\"hero-words\"><h1 class=\"title\"><span>The Rust compiler built for AI agents.</span></h1><p class=\"hero-sub\">");
-    doc.text(desc);
-    doc.raw("</p><div class=\"hero-dock\">");
+    let _ = write!(doc.buf, r##"Across six projects, median warm rebuilds were <a href="#proof">{min_speedup}× to {max_speedup}× faster</a> with Blaze than with Cargo.</p><div class="hero-dock">"##);
     write_install_block(&mut doc.buf, served, "top");
-    doc.raw("<nav class=\"paths\" aria-label=\"Start here\"><a class=\"path path-on\" href=\"#drop-in\">");
+    doc.raw("<nav class=\"paths\" aria-label=\"Start here\"><a class=\"path\" href=\"#instant\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
     doc.raw("I write Rust</a><a class=\"path\" href=\"#why\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
     doc.raw("I write Python, Go or TypeScript</a></nav></div></div></section>\n");
 
+    doc.raw("<div class=\"page\">\n");
+
+    one_edit::write(&mut doc.buf);
+
     // Scoreboard
-    doc.raw("<div class=\"page\">\n<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><h2 class=\"view-title score-claim\" id=\"proof-heading\"><span class=\"claim-x\">19\u{00d7}</span> to <span class=\"claim-x\">83\u{00d7}</span> faster rebuilds than Cargo.<a class=\"lnk sup\" href=\"#note-1\" data-tip=\"note-1\" aria-label=\"Footnote 1\">1</a></h2></header>");
-    doc.raw("<div class=\"board machine\" data-score data-first=\"ripgrep\"><p class=\"pick-head\" aria-hidden=\"true\"><span>Project</span><span class=\"ph-r\">Cargo</span><span class=\"ph-r\">Blaze</span><span class=\"board-title\">Speedup over Cargo</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
-    let mut max_speedup = 0;
-    let mut max_ms = 0;
-    for row in SPEED_ROWS {
-        max_speedup = max_speedup.max(speedup(row));
-        max_ms = max_ms.max(row.cargo_ms);
-    }
+    doc.raw("<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><h2 class=\"view-title score-claim\" id=\"proof-heading\">How fast is a <span>one-function</span> edit?</h2><p class=\"score-example\">We added an unused local variable to one function in each of six projects. With warm caches, Blaze’s median speedup over Cargo was <strong>");
+    let _ = write!(doc.buf, "{min_speedup}\u{00d7} to {max_speedup}\u{00d7}");
+    doc.raw("</strong>.</p></header>");
+    doc.raw("<div class=\"board machine\" data-score data-first=\"");
+    doc.raw(HELIX.label);
+    doc.raw("\"><p class=\"pick-head\" aria-hidden=\"true\"><span>Project</span><span class=\"ph-r\">Cargo</span><span class=\"ph-r\">Blaze</span><span class=\"board-title\">Speedup over Cargo</span></p><div class=\"picks\" role=\"group\" aria-label=\"Projects\">");
     for row in SPEED_ROWS {
         let ratio = speedup(row);
         let _ = write!(
             doc.buf,
-            "<button type=\"button\" class=\"pick\" data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"{}\" aria-label=\"Replay {}. Cargo ",
-            row.label, row.cargo_ms, row.blaze_ms, row.label == "ripgrep", row.label
+            "<button type=\"button\" class=\"pick\" disabled data-pick=\"{}\" data-cargo-ms=\"{}\" data-blaze-ms=\"{}\" aria-pressed=\"{}\" aria-label=\"Replay {}. Cargo ",
+            row.label, row.cargo_ms, row.blaze_ms, row.label == HELIX.label, row.label
         );
         // Keep the accessible name stable while the visible counters update each frame.
         write_fmt_ms(&mut doc.buf, row.cargo_ms);
@@ -451,44 +459,18 @@ pub(crate) fn render_home<'a>(
         write_fmt_ms(&mut doc.buf, row.blaze_ms);
         let _ = write!(doc.buf, "</span><span data-v=\"blaze\"></span></span><span class=\"pick-x\">{ratio}\u{00d7}</span></button>");
     }
-    doc.raw("</div><div class=\"board-run\"><button type=\"button\" class=\"run-btn\" data-run aria-describedby=\"replay-hint\">");
+    doc.raw("</div><div class=\"board-run\" hidden><button type=\"button\" class=\"run-btn\" data-run aria-describedby=\"replay-hint\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "run-ico");
-    doc.raw("<span data-run-label>Run it</span></button><span id=\"replay-hint\">Pick a project to replay its measured times.</span></div></div></section>\n");
-    doc.raw("<p class=\"note\" id=\"note-1\"><span class=\"sup\">1</span> In October 2026, Blaze v1 and Cargo used the same linker on 16-core Linux ARM64. Times are medians of five warm rebuilds after a one-function edit.</p>\n");
+    doc.raw("<span data-run-label>Replay</span></button><span id=\"replay-hint\">Pick a project to replay its measured times.</span></div></div>");
+    doc.raw("<p class=\"score-method\" id=\"note-1\">We compared Blaze v1 and Cargo on Linux ARM64 with 16 cores and the same linker in October 2026. We report medians of five edits per project, except for Bun, measured separately with three. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks.md#L36-L57\">Benchmark record</a> · <a href=\"");
+    write_href(&mut doc.buf, served, "/paper.pdf");
+    doc.raw("\">Read the paper (PDF)</a></p>");
+    doc.raw("<details class=\"score-details\"><summary>What changed and how much the timings varied</summary><p>We added <code>let _bench_edit = 1u32;</code> inside each function. The edit left program behavior unchanged. Bevy used the Breakout example. Bun used the Rust executable with its C and C++ dependencies already built.</p><p>In Helix 25.07.1, we edited <code>main</code> in <code>helix-term/src/main.rs</code>. Blaze’s first rebuild needed a full link and took 57.535 s. The next four took 82, 82, 82 and 81 ms. Cargo took 6.798 to 6.845 s. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks/linux-aarch64.json#L7491-L7546\">Helix samples</a></p></details></section>\n");
 
-    // Manual header + 7-entry contents tray
-    doc.raw("<header class=\"series\" id=\"views\"><div class=\"series-head\"><div><p class=\"hud\" aria-hidden=\"true\">Contents</p><p class=\"series-title\">The blaze manual</p></div><img class=\"fox fox-sit\" src=\"");
-    write_href(&mut doc.buf, served, "/brand/fox-sit.svg");
-    doc.raw("\" width=\"96\" height=\"96\" alt=\"\" /></div><nav class=\"contents\" aria-label=\"The seven entries\">");
-    for &(id, no, label, next) in &[
-        ("instant", "01", "Instant", false),
-        ("drop-in", "02", "Drop-in", false),
-        ("why", "03", "Why Rust", false),
-        ("disk", "04", "Disk and sandbox", false),
-        ("opt-in", "05", "Opt-in", false),
-        ("verified", "06", "Proofs", true),
-        ("gpu", "07", "GPUs", true),
-    ] {
-        let _ = write!(
-            doc.buf,
-            "<a class=\"ci{}\" href=\"#{id}\"><span class=\"ci-no\" aria-hidden=\"true\">{no}</span><span class=\"ci-label\">{label}</span>",
-            if next { " ci-next" } else { "" }
-        );
-        write_px(&mut doc.buf, "px-play", 5, 9, "ci-go");
-        doc.raw("</a>");
-    }
-    doc.raw("</nav></header>\n");
-
-    // Manual sections 01..05
-    write_manual_sections(&mut doc.buf, served);
-
-    // Coming next 06..07
-    doc.raw("<section class=\"next\" id=\"next\" aria-labelledby=\"next-heading\"><header class=\"next-head\"><h2 class=\"group-title\" id=\"next-heading\">");
-    write_px(&mut doc.buf, "px-sprout", 36, 32, "sprout");
-    doc.raw("Coming next</h2><p class=\"group-line\"><span class=\"tag tag-next\">Not ready</span>Started, and not yet ready to rely on.</p></header><div class=\"next-cards\">");
-    doc.raw("<article class=\"ncard view-next\" id=\"verified\"><div class=\"ncard-in\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">06</span><span class=\"tag\">Proofs</span></p><h3 class=\"view-title ncard-title\"><a class=\"lnk\" href=\"#verified\">Proofs checked inside the compiler.</a></h3><p class=\"view-lede\">Blaze checks proofs about your code as part of the build.</p></div></article>");
-    doc.raw("<article class=\"ncard view-next\" id=\"gpu\"><div class=\"ncard-in\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">07</span><span class=\"tag\">GPUs</span></p><h3 class=\"view-title ncard-title\"><a class=\"lnk\" href=\"#gpu\">One language, from CPU to GPU.</a></h3><p class=\"view-lede\">Write GPU kernels and shaders in plain Rust, next to the rest of your app.</p></div></article>");
-    doc.raw("</div></section>\n</div>\n");
+    super::guide::write_guide(&mut doc.buf, served);
+    super::guide::write_why(&mut doc.buf, served);
+    super::guide::write_setup(&mut doc.buf, served);
+    doc.raw("</div>\n");
 
     // Ending & founder note
     doc.raw("<section class=\"ending machine\" id=\"install\" aria-labelledby=\"install-heading\">");
@@ -497,9 +479,10 @@ pub(crate) fn render_home<'a>(
     write_href(&mut doc.buf, served, "/brand/first-fire-night-phone.webp");
     doc.raw("\" width=\"400\" height=\"500\" /><img src=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire-night.webp");
-    doc.raw("\" width=\"1200\" height=\"675\" loading=\"lazy\" decoding=\"async\" alt=\"The clearing at night, fire lit.\" /></picture><span class=\"ending-shade\" aria-hidden=\"true\"></span><div class=\"ending-words\"><h2 class=\"title ending-title\" id=\"install-heading\">Install blaze</h2>");
+    doc.raw("\" width=\"1200\" height=\"675\" loading=\"lazy\" decoding=\"async\" alt=\"The clearing at night, fire lit.\" /></picture><span class=\"ending-shade\" aria-hidden=\"true\"></span><div class=\"ending-words\"><h2 class=\"title ending-title\" id=\"install-heading\">Try Blaze in your workspace.</h2>");
     write_install_block(&mut doc.buf, served, "end");
-    doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
+    doc.raw("<p class=\"mission\">We’re building Blaze so you can turn an idea into a working tool and put it to use on your agent’s next task.</p>");
+    doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\" id=\"community-heading\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
     doc.raw(inputs.signature_svg);
     doc.raw("</div>");
     write_px(&mut doc.buf, "px-flame", 48, 48, "flame flame-l");
@@ -508,94 +491,22 @@ pub(crate) fn render_home<'a>(
     // Night footer
     doc.raw("<footer class=\"footer footer-night machine\"><div class=\"footer-in\"><a class=\"logo foot-logo lnk\" href=\"#top\" aria-label=\"blaze: back to top\">");
     write_wordmark(&mut doc.buf, served, false);
-    doc.raw("</a><span class=\"footer-links\"><a class=\"lnk\" href=\"https://ix.dev\">Indexable</a><a class=\"lnk\" href=\"");
+    doc.raw("</a><span class=\"footer-links\" id=\"next\"><a class=\"lnk\" href=\"https://ix.dev\">Indexable</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/paper.pdf");
     doc.raw("\">Paper</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/charter");
     doc.raw("\">Charter</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/install");
-    doc.raw("\">Install</a><a class=\"lnk\" href=\"");
+    doc.raw("\">Install guide</a><a id=\"opt-in\" class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/rfcs");
-    doc.raw("\">RFCs</a><a class=\"lnk\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></div></footer>\n</main>\n");
+    doc.raw("\">RFCs</a><a id=\"verified\" class=\"lnk\" href=\"");
+    write_href(&mut doc.buf, served, "/rfcs/lean");
+    doc.raw("\">Proofs RFC</a><a id=\"gpu\" class=\"lnk\" href=\"https://github.com/indexable-inc/blaze/tree/main/docs/future/gpu\">GPU roadmap</a><a class=\"lnk\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></div></footer>\n</main>\n");
 
-    doc.raw("<div class=\"tip-pop\" id=\"tip-pop\" hidden role=\"tooltip\"></div>\n<script type=\"application/json\" id=\"film-script\">");
+    doc.raw("<script type=\"application/json\" id=\"film-script\">");
     write_film_json(sw, &mut doc.buf)?;
     doc.raw("</script>\n</body>\n</html>\n");
     Ok(doc.finish())
-}
-
-fn write_manual_sections<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
-    let entries: &[(&str, &str, &str, &str, &str, &[&str], Option<&str>)] = &[
-        (
-            "instant", "01", "Instant", "Rebuild only what changed.",
-            "Blaze tracks dependencies between Rust items. Edit one function and Blaze can reuse work on unrelated code.",
-            &[
-                "<code class=\"chip\">blaze test</code> reruns affected tests. Use <code class=\"chip\">blaze test --all</code> for the full suite.",
-                "<code class=\"chip\">blaze build</code> produces a program that compiles functions as it calls them.",
-                "To export a native executable, run <code class=\"chip\">blaze build --emit=standalone</code>.",
-            ],
-            Some("tapes"),
-        ),
-        (
-            "drop-in", "02", "Drop-in", "Start in your Rust workspace.",
-            "Run Blaze in the directory containing your project’s <code class=\"chip\">Cargo.toml</code>. It reads the manifest to find your crates and dependencies.",
-            &[
-                "Choose a package with <code class=\"chip\">blaze check -p NAME</code>.",
-                "If your project has several binaries, run one with <code class=\"chip\">blaze run --bin NAME</code>.",
-                "Open source under Apache-2.0, guided by a public Charter.",
-            ],
-            Some("crates"),
-        ),
-        (
-            "why", "03", "Why Rust", "Catch mistakes before the program runs.",
-            "Change a function’s return type and Rust can flag callers that still expect the old type. An agent can use those diagnostics to fix the next call site.",
-            &["Run <code class=\"chip\">blaze check</code> to check types and lints across your workspace."],
-            None,
-        ),
-        (
-            "disk", "04", "Disk and sandbox", "Share compiled code across checkouts.",
-            "Blaze stores build results by content. A second checkout can reuse cached work when the inputs match.",
-            &[
-                "The sandbox limits which files and services build scripts and procedural macros can access.",
-                "Tests written for deterministic simulation can replay a run from its seed.",
-            ],
-            Some("barrels"),
-        ),
-        (
-            "opt-in", "05", "Opt-in", "Opt in to more, one piece at a time.",
-            "Blaze offers optional language extensions and a standard library for projects that need them.",
-            &[
-                "A range type such as <code class=\"chip\">u32 is 0..=100</code> can express a percentage.",
-                "<code class=\"chip\">bstd</code> includes tools for command lines, networking and data formats.",
-                "A function can declare the resources it needs. This example accepts an output stream and one read-only directory.",
-            ],
-            Some("terminal"),
-        ),
-    ];
-
-    for &(id, no, label, title, lede, points, art) in entries {
-        let _ = write!(
-            out,
-            "<section class=\"view\" id=\"{id}\"><div class=\"view-text\"><p class=\"view-head\"><span class=\"view-no\" aria-hidden=\"true\">{no}</span><span class=\"view-meta\"><span class=\"tag\"><span class=\"tag-text\">{label}</span></span></span></p><h2 class=\"view-title\"><a class=\"lnk\" href=\"#{id}\">{title}</a></h2><p class=\"view-lede\">{lede}</p><ul class=\"view-points\">"
-        );
-        for &pt in points {
-            let _ = write!(out, "<li>{pt}</li>");
-        }
-        out.push_str("</ul></div><div class=\"view-fig\">");
-        if let Some(name) = art {
-            out.push_str("<picture class=\"art\"><source media=\"(prefers-color-scheme: dark)\" srcset=\"");
-            write_href(out, served, "/brand/world/");
-            out.push_str(name);
-            out.push_str("-night.webp\" /><img src=\"");
-            write_href(out, served, "/brand/world/");
-            out.push_str(name);
-            out.push_str("-day.webp\" width=\"1480\" height=\"520\" alt=\"\" loading=\"lazy\" decoding=\"async\" /></picture>");
-        }
-        if id == "opt-in" {
-            out.push_str("<figure class=\"plate screen code-card\"><pre><code><span class=\"c-kw\">fn</span> main(out: <span class=\"c-ty\">Out</span>, dir: <span class=\"c-ty\">Dir</span>&lt;<span class=\"c-ty\">ReadOnly</span>&gt;) {\n    <span class=\"c-cm\">// may print and read one folder</span>\n}</code></pre></figure>");
-        }
-        out.push_str("</div></section>\n");
-    }
 }
 
 /// Render `/charter` (`dist/charter.html`) directly from the `blaze-ecs` `page_charter` entity.

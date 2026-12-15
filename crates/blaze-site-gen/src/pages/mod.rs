@@ -1,6 +1,7 @@
 //! Page & artifact orchestrator over `blaze-ecs` (`SiteWorld`).
 
 mod docs;
+mod guide;
 mod home;
 
 use core::fmt::Write as _;

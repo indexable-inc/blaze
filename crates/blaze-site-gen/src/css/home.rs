@@ -153,9 +153,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".pf-c", &[("fill", "var(--flame)")]);
     s.rule(".pf-w", &[("fill", "#fff6d8")]);
     s.rule(".pm", &[("fill", "currentColor")]);
-    s.rule(".ps-a", &[("fill", "var(--moss)")]);
-    s.rule(".ps-b", &[("fill", "var(--moss-pale)")]);
-    s.rule(".ps-c", &[("fill", "var(--rust)")]);
     s.keyframes("burn-b", &[
         ("0%,100%", &[("fill", "var(--ember)")]),
         ("40%", &[("fill", "#f39a3d")]),
@@ -170,29 +167,11 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         ("0%,100%", &[("translate", "0 0")]),
         ("50%", &[("translate", "3px 0")]),
     ]);
-    s.rule(".hud,.tag,.chart-head,.hud-chip,.ctoc-num", &[("font-family", "var(--pixel)"), ("font-weight", "400"), ("font-variant-ligatures", "none")]);
-    s.rule(".hud", &[("margin", "0"), ("font-size", "11px"), ("line-height", "1"), ("letter-spacing", "0.1em"), ("text-transform", "uppercase"), ("color", "var(--moss-deep)")]);
+    s.rule(".hud-chip,.ctoc-num", &[("font-family", "var(--pixel)"), ("font-weight", "400"), ("font-variant-ligatures", "none")]);
     s.rule(".dither", &[("display", "block"), ("width", "100%"), ("height", "16px"), ("border-top", "var(--px) solid var(--moss)"), ("shape-rendering", "crispEdges")]);
     s.rule(".dz-moss", &[("fill", "var(--moss)")]);
     s.rule(".dz-page", &[("fill", "var(--page)")]);
     s.rule(".dz-night", &[("fill", "var(--night)")]);
-    s.rule(".fox", &[("display", "block"), ("height", "auto"), ("image-rendering", "pixelated")]);
-
-    // Side rail (desktop)
-    s.rule(".rail-toc", &[("display", "none")]);
-    s.media("(min-width: 1180px)", |m| {
-        m.rule(".rail-toc", &[("position", "fixed"), ("top", "50%"), ("right", "12px"), ("translate", "0 -50%"), ("z-index", "20"), ("display", "flex"), ("flex-direction", "column"), ("align-items", "center")]);
-        m.rule(".rail-link", &[("position", "relative"), ("display", "grid"), ("place-items", "center"), ("width", "40px"), ("height", "34px"), ("text-decoration", "none")]);
-        m.rule(".rail-no", &[("display", "grid"), ("place-items", "center"), ("width", "24px"), ("height", "24px"), ("box-sizing", "border-box"), ("padding-top", "1px"), ("background", "var(--panel)"), ("box-shadow", "0 0 0 2px var(--line)"), ("font", "400 11px/1 var(--pixel)"), ("color", "var(--ink)")]);
-        m.rule(".rail-link:hover .rail-no", &[("background", "var(--flame)"), ("color", "var(--on-flame)")]);
-        m.rule(".rail-here .rail-no,.rail-here:hover .rail-no", &[("background", "var(--chip)"), ("box-shadow", "0 0 0 2px var(--chip)"), ("color", "var(--flame)")]);
-        m.rule(".rail-next .rail-no", &[("background", "var(--page)"), ("box-shadow", "none"), ("outline", "2px dashed var(--ink-quiet)"), ("color", "var(--ink-quiet)")]);
-        m.rule(".rail-dot::after", &[("content", "\"\""), ("width", "8px"), ("height", "8px"), ("background", "currentColor")]);
-        m.rule(".rail-sep", &[("height", "12px")]);
-        m.rule(".rail-label", &[("position", "absolute"), ("right", "100%"), ("top", "50%"), ("translate", "0 -50%"), ("margin-right", "6px"), ("padding", "8px 10px 7px"), ("background", "var(--chip)"), ("font", "400 11px/1 var(--pixel)"), ("letter-spacing", "0.06em"), ("text-transform", "uppercase"), ("color", "var(--on-chip)"), ("white-space", "nowrap"), ("opacity", "0"), ("pointer-events", "none")]);
-        m.rule(".rail-link:hover .rail-label,.rail-link:focus-visible .rail-label", &[("opacity", "1")]);
-    });
-
     // Align the navigation with the letterforms below the flame tips.
     s.rule(".bar", &[("height", "var(--bar-h)"), ("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "24px"), ("font-size", "13px"), ("color", "var(--ink)")]);
     s.rule(".bar-left,.bar-by,.bar-links,.bar .lnk", &[("display", "flex"), ("align-items", "center")]);
@@ -257,9 +236,13 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".print-sound[aria-pressed=\"false\"] .audible,.print-sound[aria-pressed=\"true\"] .muted", &[("display", "none")]);
     s.rule(".dither-hero", &[("position", "absolute"), ("left", "0"), ("bottom", "0"), ("z-index", "1"), ("border", "0"), ("scale", "1 -1"), ("pointer-events", "none")]);
     s.rule(".hero-words", &[("position", "relative"), ("z-index", "2"), ("grid-row", "2"), ("justify-self", "end"), ("align-self", "center"), ("display", "flex"), ("flex-direction", "column"), ("box-sizing", "border-box"), ("width", "min(var(--col),calc(100% - 2 * var(--gutter)))"), ("margin", "clamp(6px,2.6vh,30px) var(--gutter) var(--foot) 0")]);
-    s.rule(".hero-dock", &[("margin-top", "clamp(24px,4.8vh,44px)")]);
+    s.rule(".hero-sub", &[("text-wrap", "balance")]);
+    s.rule(".hero-sub a", &[("color", "var(--amber)"), ("white-space", "nowrap"), ("text-decoration-thickness", "1px"), ("text-underline-offset", "4px")]);
+    s.rule(".hero-sub a:is(:hover,:focus-visible)", &[("color", "var(--cream)")]);
+    s.rule(".hero-sub a:focus-visible", &[("outline", "2px solid var(--amber)"), ("outline-offset", "3px")]);
+    s.rule(".hero-dock", &[("margin-top", "clamp(24px,3.8vh,36px)")]);
     s.rule(".title", &[("position", "relative"), ("margin", "0"), ("font", "400 calc(var(--title-px) * 56 / 3) / calc(var(--title-px) * 16) var(--display)"), ("text-wrap", "balance"), ("color", "var(--title-ink)"), ("text-shadow", "var(--title-cast)"), ("-webkit-font-smoothing", "none")]);
-    s.rule(".hero-sub", &[("position", "relative"), ("margin", "calc(var(--title-px) * 3) 0 0"), ("font", "400 var(--text-size)/1.18 var(--text-face),var(--pixel)"), ("letter-spacing", "0.015em"), ("word-spacing", "0.08em"), ("color", "var(--title-ink)"), ("text-shadow", "var(--text-cast)"), ("-webkit-font-smoothing", "none")]);
+    s.rule(".hero-sub,.mission", &[("position", "relative"), ("margin", "calc(var(--title-px) * 3) 0 0"), ("font", "400 var(--text-size)/1.18 var(--text-face),var(--pixel)"), ("letter-spacing", "0.015em"), ("word-spacing", "0.08em"), ("color", "var(--title-ink)"), ("text-shadow", "var(--text-cast)"), ("-webkit-font-smoothing", "none")]);
 
     // A single terminal with OS tabs, a copyable command and the repository link below.
     s.rule(".install", &[("position", "relative")]);
@@ -285,14 +268,15 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".repo-star", &[("width", "14px"), ("height", "14px")]);
     s.rule(".paths", &[("gap", "0 26px"), ("flex-wrap", "wrap"), ("margin-top", "12px")]);
     s.rule(".path", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "9px"), ("min-height", "40px"), ("font", "400 22px/1.1 'Jersey 15',var(--pixel)"), ("color", "var(--cream)"), ("text-decoration", "none")]);
-    s.rule(".path-cur", &[("color", "var(--copper)"), ("width", "7px"), ("height", "13px")]);
-    s.rule(".path:hover,.repo:hover", &[("color", "var(--amber)"), ("text-decoration", "underline"), ("text-underline-offset", "4px")]);
+    s.rule(".path-cur", &[("color", "var(--amber)"), ("width", "7px"), ("height", "13px")]);
+    s.rule(".path:is(:hover,:focus-visible),.repo:hover", &[("color", "var(--amber)"), ("text-decoration", "underline"), ("text-underline-offset", "4px")]);
 
     // Scoreboard
     s.rule(".score", &[("padding-top", "clamp(44px,5vw,72px)")]);
     s.rule(".score-head .score-claim", &[("margin", "0"), ("font", "400 clamp(36px,5vw,66px)/1 var(--display)"), ("letter-spacing", "normal"), ("color", "var(--cream)"), ("text-wrap", "balance")]);
-    s.rule(".claim-x", &[("color", "var(--amber)")]);
-    s.rule(".score-claim .sup", &[("vertical-align", "top"), ("display", "inline-block"), ("padding", "0.5em")]);
+    s.rule(".score-claim span", &[("white-space", "nowrap")]);
+    s.rule(".score-example", &[("margin", "12px 0 0"), ("font-size", "clamp(17px,1.8vw,22px)"), ("line-height", "1.5"), ("color", "var(--cream)"), ("text-wrap", "pretty")]);
+    s.rule(".score-example strong", &[("color", "var(--amber)"), ("font", "400 1em var(--pixel)"), ("white-space", "nowrap")]);
     s.rule(".board", &[("margin-top", "30px"), ("padding", "8px 0"), ("border", "1px solid var(--forest-edge)"), ("background", "var(--forest-panel)"), ("color", "var(--cream)"), ("font", "400 clamp(15px,1.8vw,21px)/1.3 var(--pixel)"), ("font-variant-numeric", "tabular-nums")]);
     s.rule(".pick-head,.pick", &[("display", "grid"), ("grid-template-columns", "15% 13% 13% minmax(0,1fr) 9%"), ("grid-template-areas", "\"name cargo blaze bars ratio\""), ("align-items", "center"), ("column-gap", "3%"), ("box-sizing", "border-box"), ("padding", "0 clamp(20px,3vw,34px)")]);
     s.rule(".pick-head", &[("margin", "0"), ("min-height", "54px"), ("font-size", "clamp(14px,1.6vw,18px)"), ("color", "var(--secondary)"), ("border-bottom", "1px solid var(--forest-edge)")]);
@@ -323,104 +307,19 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".run-btn:is(:hover,:focus-visible)", &[("background", "var(--cream)")]);
     s.rule(".board:has(.pick[data-running]) .run-ico", &[("height", "10px"), ("background", "currentColor")]);
     s.rule(".run-btn", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "10px"), ("height", "44px"), ("padding", "2px 16px 0 14px"), ("border", "0"), ("background", "var(--amber)"), ("box-shadow", "inset 0 -3px var(--copper)"), ("color", "var(--forest-ink)"), ("font", "400 13px/1 var(--pixel)"), ("letter-spacing", "0.1em"), ("text-transform", "uppercase"), ("cursor", "pointer")]);
-    s.rule(".note", &[("margin", "16px 0 0 -6px"), ("padding", "4px 6px"), ("font-size", "var(--fs-small)"), ("line-height", "1.6"), ("color", "var(--secondary)")]);
-    s.rule(".sup", &[("font", "400 13px/1 var(--pixel)"), ("vertical-align", "super"), ("color", "var(--amber)")]);
+    s.rule(".pick:disabled", &[("cursor", "default"), ("opacity", "1")]);
+    s.rule(".pick:disabled .pick-cur", &[("visibility", "hidden")]);
+    s.rule(".score-method", &[("margin", "16px 0 0"), ("font-size", "15px"), ("line-height", "1.6"), ("color", "var(--secondary)"), ("text-wrap", "pretty")]);
+    s.rule(".score-method a", &[("color", "var(--amber)"), ("text-underline-offset", "3px"), ("white-space", "nowrap")]);
+    s.rule(".score-details", &[("margin-top", "10px"), ("font-size", "15px"), ("line-height", "1.6"), ("color", "var(--secondary)"), ("overflow-wrap", "anywhere")]);
+    s.rule(".score-details summary", &[("cursor", "pointer"), ("color", "var(--cream)")]);
+    s.rule(".score-details a", &[("color", "var(--amber)")]);
+    s.rule(".score-details p", &[("max-width", "76ch"), ("margin", "10px 0")]);
 
-    // Community marquee
-    s.rule(".community", &[("margin-top", "clamp(40px,4.6vw,68px)")]);
-    s.rule(".community-head", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "12px 16px"), ("margin-bottom", "16px")]);
-    s.rule(".row-title", &[("margin", "0"), ("font", "400 clamp(31px,3.2vw,42px)/1 var(--display)"), ("color", "var(--ink)")]);
-    s.rule(".community-acts", &[("display", "flex"), ("align-items", "center"), ("gap", "12px")]);
-    s.rule(".marquee-bleed", &[("position", "relative"), ("width", "100vw"), ("margin-left", "calc(50% - 50vw)"), ("overflow", "hidden")]);
-    s.rule(".marquee-row", &[("display", "flex"), ("overflow-x", "auto"), ("scrollbar-width", "none"), ("padding", "6px 0 12px")]);
-    s.rule(".marquee-track", &[("display", "flex"), ("width", "max-content")]);
-    s.rule(".marquee-group", &[("display", "flex"), ("align-items", "stretch"), ("gap", "18px"), ("padding-right", "18px")]);
-    s.rule(".qcard", &[("display", "flex"), ("flex-direction", "column"), ("gap", "8px"), ("flex", "none"), ("width", "284px"), ("padding", "14px 16px 15px"), ("box-sizing", "border-box"), ("background", "var(--panel)"), ("box-shadow", "var(--box),var(--drop)"), ("font-size", "var(--fs-small)"), ("line-height", "1.5"), ("color", "var(--ink-soft)"), ("text-decoration", "none")]);
-    s.rule(".qcard-head", &[("display", "flex"), ("align-items", "center"), ("gap", "7px"), ("min-width", "0")]);
-    s.rule(".qcard-av", &[("flex", "none"), ("width", "24px"), ("height", "24px"), ("object-fit", "cover"), ("background", "var(--deep)")]);
-    s.rule(".qcard-name", &[("font-weight", "600"), ("color", "var(--ink)"), ("overflow", "hidden"), ("text-overflow", "ellipsis"), ("white-space", "nowrap")]);
-    s.rule(".qcard-handle", &[("color", "var(--ink-quiet)"), ("overflow", "hidden"), ("text-overflow", "ellipsis"), ("white-space", "nowrap")]);
-    s.rule(".qcard-at", &[("color", "var(--ember)"), ("font-weight", "500")]);
-    s.rule(".qcard-text", &[("display", "-webkit-box"), ("-webkit-line-clamp", "3"), ("-webkit-box-orient", "vertical"), ("overflow", "hidden")]);
-
-    // Manual contents, entries, plates, coming next
-    s.rule(".series", &[("padding-top", "clamp(56px,6.4vw,96px)")]);
-    s.rule(".series-head", &[("display", "flex"), ("align-items", "flex-end"), ("justify-content", "space-between"), ("gap", "24px")]);
-    s.rule(".series .hud", &[("display", "inline-block"), ("padding", "9px 11px 8px"), ("background", "var(--forest-panel)"), ("color", "var(--on-chip)")]);
-    s.rule(".series-title", &[("margin", "14px 0 0"), ("font", "400 clamp(42px,5vw,72px)/.95 var(--display)"), ("color", "var(--ink)")]);
-    s.rule(".fox-sit", &[("flex", "none"), ("width", "96px"), ("margin", "0 27px -27px 0")]);
-    s.rule(".contents", &[("display", "grid"), ("grid-template-columns", "repeat(7,minmax(0,1fr))"), ("gap", "9px"), ("margin", "24px var(--px) 0"), ("padding", "12px"), ("background", "var(--crt)"), ("box-shadow", "var(--box),var(--drop)")]);
-    s.rule(".ci", &[("position", "relative"), ("display", "flex"), ("flex-direction", "column"), ("justify-content", "space-between"), ("gap", "12px"), ("min-height", "84px"), ("padding", "13px 14px 12px"), ("box-sizing", "border-box"), ("background", "var(--panel)"), ("box-shadow", "var(--bevel)"), ("color", "var(--ink)"), ("text-decoration", "none")]);
-    s.rule(".ci-no", &[("font", "400 22px/1 var(--pixel)"), ("color", "var(--fire-ink)")]);
-    s.rule(".ci-label", &[("font", "400 12px/1.4 var(--pixel)"), ("overflow-wrap", "anywhere")]);
-    s.rule(".ci-go", &[("position", "absolute"), ("top", "15px"), ("right", "14px"), ("opacity", "0")]);
-    s.rule(".ci:hover", &[("background", "var(--flame)"), ("color", "var(--on-flame)")]);
-    s.rule(".ci:hover .ci-go", &[("opacity", "1")]);
-    s.rule(".ci-next", &[("background", "none"), ("box-shadow", "none"), ("outline", "2px dashed var(--crt-dim)"), ("outline-offset", "-2px"), ("color", "var(--crt-ink)")]);
-    s.rule(".view", &[("position", "relative"), ("display", "grid"), ("grid-template-columns", "repeat(12,minmax(0,1fr))"), ("column-gap", "24px"), ("align-items", "start"), ("margin-top", "clamp(64px,7.6vw,112px)"), ("scroll-margin-top", "32px")]);
-    s.rule(".view-text", &[("position", "relative"), ("grid-column", "1 / span 5")]);
-    s.rule(".view-fig", &[("grid-column", "6 / span 7"), ("min-width", "0"), ("margin-left", "clamp(0px,1.6vw,24px)")]);
-    s.rule(".view-head", &[("display", "flex"), ("align-items", "flex-end"), ("gap", "16px"), ("margin", "0 0 20px")]);
-    s.rule(".view-no", &[("display", "block"), ("font", "400 66px/0.8 var(--pixel)"), ("color", "var(--fire-text)"), ("user-select", "none")]);
-    s.rule(".tag", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "8px"), ("padding", "9px 11px 8px"), ("background", "var(--chip)"), ("font-size", "11px"), ("line-height", "1"), ("letter-spacing", "0.1em"), ("text-transform", "uppercase"), ("color", "var(--on-chip)")]);
-    s.rule(".view-title", &[("margin", "0"), ("font", "400 clamp(36px,3.8vw,56px)/1 var(--display)"), ("color", "var(--ink)")]);
-    s.rule(".view-lede", &[("margin", "18px 0 0"), ("font-size", "clamp(17px,1.3vw,19px)"), ("line-height", "1.6"), ("color", "var(--ink-soft)")]);
-    s.rule(".view-points", &[("list-style", "none"), ("margin", "18px 0 0"), ("padding", "0"), ("display", "flex"), ("flex-direction", "column"), ("gap", "10px")]);
-    s.rule(".view-points li", &[("position", "relative"), ("padding-left", "24px"), ("font-size", "16px"), ("line-height", "1.55"), ("color", "var(--ink-soft)")]);
-    s.rule(".view-points li::before", &[("content", "\"\""), ("position", "absolute"), ("left", "2px"), ("top", "0.6em"), ("width", "6px"), ("height", "6px"), ("background", "var(--fire)"), ("box-shadow", "3px 3px 0 var(--shade)")]);
-    s.rule(".art", &[("display", "block"), ("margin", "0 var(--px2) 0 var(--px)"), ("aspect-ratio", "1480 / 520"), ("overflow", "hidden"), ("background", "var(--deep)"), ("box-shadow", "var(--box),var(--drop)")]);
-    s.rule(".art img", &[("display", "block"), ("width", "100%"), ("height", "100%"), ("object-fit", "cover")]);
-    s.rule(".view-fig > .art + .plate", &[("margin", "-54px 30px 0 27px")]);
-    s.rule(".chip", &[("padding", "1px 6px 2px"), ("background", "var(--deep)"), ("font-family", "var(--mono)"), ("font-size", "0.86em"), ("color", "var(--ink)"), ("white-space", "nowrap")]);
-    s.rule(".plate", &[("position", "relative"), ("container-type", "inline-size"), ("margin", "0 var(--px2) 0 var(--px)"), ("padding", "22px 24px 20px"), ("box-sizing", "border-box"), ("background", "var(--panel)"), ("box-shadow", "var(--box),var(--drop)"), ("font-size", "var(--fs-small)"), ("line-height", "1.5")]);
-    s.rule(".chart-head", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 16px"), ("flex-wrap", "wrap"), ("margin", "-22px -24px 6px"), ("padding", "12px 24px 10px"), ("background", "var(--chip)"), ("font-size", "11px"), ("line-height", "1.3"), ("letter-spacing", "0.08em"), ("text-transform", "uppercase"), ("color", "var(--on-chip)")]);
-    s.rule(".chart-key", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "7px"), ("color", "var(--chip-dim)")]);
-    s.rule(".key", &[("display", "inline-block"), ("width", "11px"), ("height", "11px"), ("border", "1px solid var(--on-chip)")]);
-    s.rule(".key-c", &[("background", "var(--slate)")]);
-    s.rule(".key-b", &[("background", "var(--fire)"), ("margin-left", "10px")]);
-    s.rule(".chart-note", &[("margin", "14px 0 0"), ("padding-top", "15px"), ("background", "repeating-linear-gradient(90deg,var(--shade) 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat"), ("font-size", "13px"), ("color", "var(--ink-quiet)")]);
-    s.rule(".screen", &[("padding", "32px 34px 30px"), ("background", "var(--crt) repeating-linear-gradient(0deg,rgba(255,255,255,0.035) 0 1px,transparent 1px 3px)"), ("box-shadow", "inset 0 0 0 6px var(--deep),inset 0 0 0 9px var(--night),var(--box),var(--drop)"), ("color", "var(--crt-ink)")]);
-    s.rule(".screen .chart-head", &[("margin", "0 0 16px"), ("padding", "0 0 14px"), ("background", "repeating-linear-gradient(90deg,#4b554a 0 6px,transparent 6px 12px) left bottom / 100% 3px no-repeat"), ("color", "var(--crt-dim)")]);
-    s.rule(".code-card pre", &[("margin", "0"), ("overflow-x", "auto"), ("font-family", "var(--mono)"), ("font-size", "15px"), ("line-height", "1.8"), ("color", "var(--crt-ink)")]);
-    s.rule(".c-kw", &[("color", "var(--crt-fire)"), ("font-weight", "600")]);
-    s.rule(".c-ty", &[("color", "var(--slate-pale)"), ("font-weight", "600")]);
-    s.rule(".c-cm", &[("color", "var(--crt-dim)")]);
-    s.rule(".cmds", &[("display", "grid"), ("grid-template-columns", "auto auto auto"), ("justify-content", "space-between")]);
-    s.rule(".cmds-col,.cmds-eq", &[("display", "flex"), ("flex-direction", "column"), ("gap", "10px")]);
-    s.rule(".cmds code", &[("font-family", "var(--mono)"), ("font-size", "15px"), ("color", "var(--crt-ink)")]);
-    s.rule(".cmds-c .cmds-tool", &[("color", "var(--slate-pale)"), ("font-weight", "600")]);
-    s.rule(".cmds-b .cmds-tool", &[("color", "var(--crt-fire)"), ("font-weight", "600")]);
-    s.rule(".rb-row", &[("display", "grid"), ("grid-template-columns", "78px minmax(0,1fr)"), ("align-items", "start"), ("gap", "16px"), ("padding", "15px 0"), ("border-top", "1px solid var(--hair)")]);
-    s.rule(".rb-grid", &[("display", "grid"), ("grid-template-columns", "repeat(20,minmax(0,1fr))"), ("gap", "4px")]);
-    s.rule(".rb", &[("display", "block"), ("aspect-ratio", "1"), ("background", "var(--deep)"), ("box-shadow", "inset 0 -3px 0 var(--shade)")]);
-    s.rule(".rb-run", &[("background", "var(--fire)"), ("box-shadow", "inset 0 -3px 0 var(--fire-shade)")]);
-    s.rule(".rb-edit", &[("background", "var(--flame)"), ("box-shadow", "inset 0 -3px 0 #d99b2b,0 0 0 2px var(--line)")]);
-    s.rule(".dk-row", &[("display", "grid"), ("grid-template-columns", "64px minmax(0,1fr) 62px"), ("align-items", "center"), ("gap", "16px"), ("padding", "14px 0"), ("border-top", "1px solid var(--hair)")]);
-    s.rule(".dk-bar", &[("display", "flex"), ("gap", "6px"), ("min-width", "0"), ("height", "36px")]);
-    s.rule(".dk-seg", &[("display", "flex"), ("align-items", "center"), ("justify-content", "center"), ("flex", "1"), ("font-size", "13px")]);
-    s.rule(".dk-c", &[("background", "var(--slate)"), ("box-shadow", "inset 0 -6px 0 var(--slate-deep)"), ("color", "var(--on-slate)")]);
-    s.rule(".dk-b", &[("flex", "0 0 calc(25% - 4px)"), ("background", "var(--fire-deep)"), ("box-shadow", "inset 0 -6px 0 #a02a0c"), ("color", "var(--on-fire)"), ("font-weight", "600")]);
-    s.rule(".dk-sliver", &[("flex", "0 0 6px"), ("background", "var(--slate-pale)")]);
-    s.rule(".cmp-grid", &[("display", "flex"), ("flex-direction", "column")]);
-    s.rule(".cmp-row", &[("display", "grid"), ("grid-template-columns", "1.15fr 1fr 1.15fr 1.5fr"), ("align-items", "baseline"), ("gap", "14px"), ("padding", "13px 0"), ("border-top", "1px solid var(--hair)")]);
-    s.rule(".cmp-head", &[("margin", "-22px -24px 0"), ("padding", "12px 24px 10px"), ("border-top", "0"), ("background", "var(--chip)"), ("font", "400 11px/1.3 var(--pixel)"), ("letter-spacing", "0.08em"), ("text-transform", "uppercase"), ("color", "var(--on-chip)")]);
-    s.rule(".cmp-win", &[("margin", "0 -24px -20px"), ("padding", "15px 24px 17px"), ("border-top", "var(--px) solid var(--line)"), ("background", "var(--win)")]);
-    s.rule(".cmp-hi", &[("color", "var(--fire-ink)"), ("font-weight", "700")]);
-    s.rule(".next", &[("margin-top", "clamp(64px,7.6vw,112px)")]);
-    s.rule(".next-head", &[("display", "flex"), ("align-items", "flex-end"), ("justify-content", "space-between"), ("gap", "12px 32px"), ("flex-wrap", "wrap"), ("padding-top", "30px"), ("background", "repeating-linear-gradient(90deg,var(--moss) 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat")]);
-    s.rule(".group-title", &[("display", "flex"), ("align-items", "flex-end"), ("gap", "16px"), ("margin", "0"), ("font", "400 clamp(38px,4vw,58px)/1 var(--display)"), ("color", "var(--ink)")]);
-    s.rule(".next-cards", &[("display", "grid"), ("grid-template-columns", "repeat(2,minmax(0,1fr))"), ("gap", "27px"), ("margin", "28px var(--px) 0")]);
-    s.rule(".ncard", &[("position", "relative"), ("display", "flex"), ("flex-direction", "column"), ("outline", "var(--px) dashed var(--ink-quiet)")]);
-    s.rule(".ncard-in", &[("display", "flex"), ("flex-direction", "column"), ("flex", "1"), ("padding", "22px 24px")]);
-    s.rule(".imp-list", &[("list-style", "none"), ("display", "flex"), ("flex-wrap", "wrap"), ("gap", "9px 20px"), ("margin", "12px 0 0"), ("padding", "0")]);
-    s.rule(".imp-item", &[("display", "inline-flex"), ("align-items", "center"), ("gap", "8px")]);
-    s.rule(".imp", &[("display", "inline-block"), ("width", "13px"), ("height", "13px"), ("box-sizing", "border-box")]);
-    s.rule(".imp-on", &[("border", "2px solid var(--ink)"), ("background", "var(--fire)")]);
-    s.rule(".imp-off", &[("border", "2px dashed var(--ink-quiet)")]);
-
-    // Ending, Charter, Footer, Tooltip
+    // Ending, Charter, Footer
     s.rule(".dither-end", &[("position", "absolute"), ("top", "0"), ("left", "0"), ("height", "16px"), ("pointer-events", "none")]);
     s.rule(".ending-still", &[("z-index", "-2")]);
+    s.rule(".ending .repo", &[("color", "var(--cream)"), ("text-shadow", "1px 1px 0 var(--forest-ink),-1px -1px 0 var(--forest-ink)")]);
     s.rule(".ending-title", &[("margin-bottom", "28px")]);
     s.rule(".ending-shade", &[("position", "absolute"), ("inset", "0"), ("z-index", "-1"), ("pointer-events", "none"), ("background", "linear-gradient(0deg,var(--night) 0,rgba(18,23,19,0) 120px),linear-gradient(90deg,rgba(12,16,13,0) 40%,rgba(12,16,13,0.66) 66%)")]);
     s.rule(".ending-words", &[("align-self", "center"), ("justify-self", "end"), ("box-sizing", "border-box"), ("width", "min(var(--col),calc(100% - 2 * var(--gutter)))"), ("margin", "88px var(--gutter) 88px 0")]);
@@ -445,15 +344,16 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".footer", &[("margin-top", "clamp(72px,9vw,128px)"), ("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 24px"), ("flex-wrap", "wrap"), ("font-size", "var(--fs-small)")]);
     s.rule(".footer-night", &[("font", "400 12px/1.5 var(--pixel)"), ("display", "block"), ("margin-top", "0"), ("padding", "22px 0 28px"), ("background", "var(--night) repeating-linear-gradient(90deg,var(--forest-edge) 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat"), ("color", "var(--hud-ink)")]);
     s.rule(".footer-in", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 24px"), ("flex-wrap", "wrap"), ("max-width", "1440px"), ("margin", "0 auto"), ("padding", "0 var(--gutter)")]);
-    s.rule(".footer-links", &[("display", "inline-flex"), ("gap", "28px"), ("flex-wrap", "wrap")]);
-    s.rule(".tip-pop", &[("position", "fixed"), ("z-index", "999"), ("max-width", "300px"), ("padding", "11px 15px"), ("border", "var(--px) solid var(--line)"), ("background", "var(--panel)"), ("color", "var(--ink-soft)"), ("font-size", "var(--fs-small)"), ("pointer-events", "none")]);
-    s.rule(".tip-pop[hidden],.film-entry[hidden]", &[("display", "none")]);
+    s.rule(".footer-links", &[("display", "inline-flex"), ("gap", "0 20px"), ("flex-wrap", "wrap")]);
+    s.rule(".footer-night .footer-copy", &[("color", "var(--crt-dim)"), ("font", "400 13px/1.5 var(--mono)")]);
+    s.rule(".footer-night .lnk", &[("display", "inline-flex"), ("align-items", "center"), ("min-height", "44px")]);
+    s.rule(".footer-night .lnk:is(:hover,:focus-visible)", &[("color", "var(--amber)")]);
 
     // Responsive breakpoints
     s.media("(prefers-reduced-motion: no-preference)", |m| {
         m.rule(".pf-b", &[("animation", "burn-b 0.9s steps(1) infinite")]);
         m.rule(".pf-c", &[("animation", "burn-c 0.7s steps(1) infinite")]);
-        m.rule(".path-on .path-cur", &[("animation", "nudge 0.7s steps(1) infinite")]);
+        m.rule(".path:is(:hover,:focus-visible) .path-cur", &[("animation", "nudge 0.7s steps(1) infinite")]);
     });
     s.media("(max-width: 1100px)", |m| {
         m.rule(".bar-left,.bar-links,.bar-by", &[("gap", "14px")]);
@@ -474,10 +374,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".print,.ending-still", &[("position", "relative"), ("inset", "auto"), ("height", "auto"), ("aspect-ratio", "16 / 10")]);
         m.rule(".ending-shade", &[("bottom", "auto"), ("width", "100%"), ("aspect-ratio", "16 / 10"), ("background", "linear-gradient(0deg,var(--night),transparent 20%)")]);
         m.rule(".hero-words,.ending-words", &[("position", "static"), ("justify-self", "center"), ("width", "min(620px,calc(100% - 2 * var(--gutter)))"), ("margin", "0 auto"), ("padding", "16px 0 48px")]);
-        m.rule(".view", &[("display", "block"), ("margin-top", "76px")]);
-        m.rule(".view-fig", &[("margin", "30px 0 0")]);
-        m.rule(".next-cards", &[("grid-template-columns", "minmax(0,1fr)")]);
-        m.rule(".contents", &[("grid-template-columns", "repeat(2,minmax(0,1fr))")]);
     });
     s.media("(max-width: 700px)", |m| {
         m.rule(".print,.ending-still,.ending-shade", &[("aspect-ratio", "1 / 1.06")]);
@@ -498,7 +394,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".hero .bar", &[("padding-block", "6px"), ("gap", "4px")]);
         m.rule(".hero .print", &[("aspect-ratio", "1 / .85")]);
         m.rule(".hero-words", &[("padding-top", "12px")]);
-        m.rule(".hero-sub", &[("font-size", "clamp(20px,4.8vw,25px)"), ("letter-spacing", "normal"), ("word-spacing", "normal")]);
+        m.rule(".hero-sub,.mission", &[("font-size", "clamp(20px,4.8vw,25px)"), ("letter-spacing", "normal"), ("word-spacing", "normal")]);
         m.rule(".hero-dock", &[("margin-top", "20px")]);
         m.rule(".os-tab,.cmd-hint,.path,.repo,.bar .hud-chip:last-child", &[("min-height", "44px")]);
         m.rule(".cmd-hint", &[("min-width", "44px")]);
@@ -514,9 +410,12 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".cmd-hint", &[("padding", "0")]);
         m.rule(".cmd[data-state=\"copied\"] .cmd-hint", &[("min-width", "56px")]);
         m.rule(".cmd[data-state=\"copied\"] .cmd-done", &[("right", "14px")]);
-        m.rule(".paths", &[("align-items", "flex-start"), ("flex-direction", "column"), ("margin-top", "4px")]);
+        m.rule(".paths", &[("gap", "0 16px"), ("margin-top", "4px")]);
+        m.rule(".path", &[("font-size", "clamp(20px,5.4vw,22px)"), ("gap", "6px")]);
         m.rule(".cmd", &[("gap", "6px"), ("padding-right", "8px")]);
     });
 
+    super::one_edit::write(&mut s);
+    super::guide::write_guide(&mut s);
     s.finish()
 }
