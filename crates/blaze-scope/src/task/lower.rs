@@ -1117,7 +1117,7 @@ pub struct Attrs<'t, 'a> {
     pub path: Option<&'t str>,
     /// Active Windows raw-dylib argument list, or an ambiguous declaration.
     pub raw_dylib: Option<Result<&'t str, &'static str>>,
-    pub derives: AVec<'a, &'t str>,
+    pub derives: GuardedVec<'a, &'t str>,
     pub macro_export: bool,
     pub local_inner: bool,
     pub macro_use: bool,
@@ -1275,7 +1275,7 @@ impl<'t, 'a> Attrs<'t, 'a> {
             lang_call: None,
             path_call: None,
             raw_dylib: None,
-            values: AVec::new_in(alloc),
+            values: GuardedVec::new_in(alloc),
             builtin: false,
             builtin_name: None,
             builtin_helpers: "",
@@ -1698,7 +1698,7 @@ pub(crate) fn read_item_attrs<'t, 'a>(
     alloc: Alloc<'a>, include_disabled: bool,
 ) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = GuardedVec::new_in(alloc);
+    let mut stack: GuardedVec<'a, &'t str> = GuardedVec::new_in(alloc);
     for attr in outline.attrs(item) {
         if attr.kind == AttrKind::Doc {
             continue;
@@ -1719,7 +1719,7 @@ pub(crate) fn read_item_attrs<'t, 'a>(
 /// not the crate's. A module file whose `#![cfg]` is false is not walked at all.
 pub fn file_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &'t str, alloc: Alloc<'a>) -> Attrs<'t, 'a> {
     let mut attrs = Attrs::new_in(alloc);
-    let mut stack = GuardedVec::new_in(alloc);
+    let mut stack: GuardedVec<'a, &'t str> = GuardedVec::new_in(alloc);
     for attr in outline.file_attrs() {
         if attr.kind == AttrKind::Doc {
             continue;

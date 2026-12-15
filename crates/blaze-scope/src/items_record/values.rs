@@ -101,7 +101,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>], text_byte
     let mut order = guard(Vec::with_capacity(rows.len()), alloc);
     for (i, row) in rows.iter().enumerate() {
         let attr = attr_byte(row.attr).ok_or(ItemsRecordError::Byte { what: "a value row's attribute", byte: 0xff })?;
-        order.push((row.item, attr, i));
+        order.0.push((row.item, attr, i));
     }
     let order = order.0.as_mut_slice();
     order.sort_unstable();

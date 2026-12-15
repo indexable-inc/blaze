@@ -364,7 +364,7 @@ pub fn unit_crates<'a>(
     triple: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> {
-    collect_units(graph, lock, members, Some((toolchain, triple)), alloc)
+    with alloc = alloc { collect_units(graph, lock, members, Some((toolchain, triple))) }
 }
 
 /// Assemble workspace units for a freestanding build. The caller must check

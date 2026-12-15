@@ -79,7 +79,9 @@ fn arm64_windows_sysroot_selects_raw_dylib_once_in_cfg_and_unit_key() {
     let bytes = toolchain();
     let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("fixture");
     let mut crates = AVec::new_in(a());
-    let _ = super::toolchain_crates(view, WINDOWS, true, false, false, &mut crates, a()).expect("Windows sysroot");
+    let _ = with alloc = a() {
+        super::toolchain_crates(view, WINDOWS, true, false, false, &mut crates).expect("Windows sysroot")
+    };
     const RAW: &str = "windows_raw_dylib";
     for c in crates.iter() {
         let expected: &[&str] = match c.name {
