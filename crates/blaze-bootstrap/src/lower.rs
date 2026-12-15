@@ -61,8 +61,9 @@ pub fn to_tc_key(key: ScopeItemKey) -> ItemKey {
     item_key_from_content_id(key.0)
 }
 
-/// Deterministic content id for a `blaze_typeck::ItemKey` when keying instances and const records.
-pub fn code_id_of(item: ItemKey) -> ContentId {
+/// Local symbol for instances, relocations and const records. Only the
+/// constant evaluator handles the `BlazeCodeId` intrinsic.
+pub fn item_symbol_id(item: ItemKey) -> ContentId {
     let mut h = Hasher::new("blaze-bootstrap item code 1");
     h.update(&item.0.to_le_bytes());
     h.finish()
@@ -880,8 +881,8 @@ fn lower_trait_bound_path<'n>(
     // Lower associated type bindings (`Trait<Item = T>`) and associated bounds (`Trait<Item: B>`).
     if let Ok(arg_rows) = view.rows(last_seg.args) {
         for &an in arg_rows {
-            match GenericArg::decode(an) {
-                Ok(GenericArg::AssocType { name, args: gat_args, ty }) => {
+            match GenericArg::decode(an)? {
+                GenericArg::AssocType { name, args: gat_args, ty } => {
                     let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
                     let term = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
                     let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
@@ -906,7 +907,7 @@ fn lower_trait_bound_path<'n>(
                         term,
                     });
                 }
-                Ok(GenericArg::AssocBound { name, args: gat_args, bounds }) => {
+                GenericArg::AssocBound { name, args: gat_args, bounds } => {
                     let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
                     let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
                         .unwrap_or((trait_, trait_args));
@@ -940,7 +941,8 @@ fn lower_trait_bound_path<'n>(
                         alloc,
                     )?;
                 }
-                _ => {}
+                GenericArg::Type(_) | GenericArg::Const(_) | GenericArg::Lifetime(_)
+                | GenericArg::AssocConst { .. } => {}
             }
         }
     }
@@ -1226,8 +1228,8 @@ pub fn collect_positional_generic_args<'n>(
             // omit Self from their stored arguments but not the declaration.
             let index = offset + out.len() as u32;
             let expected = declaration.and_then(|item| ctx.const_param_ty(item, index));
-            match GenericArg::decode(an) {
-                Ok(GenericArg::Type(t)) => {
+            match GenericArg::decode(an)? {
+                GenericArg::Type(t) => {
                     if let Some(ty) = expected
                         && matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
                         && let TypeRef::Path(pid) = view.ty(t)?
@@ -1237,7 +1239,7 @@ pub fn collect_positional_generic_args<'n>(
                     }
                     out.push(lower_type_ref(view, t, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc)?);
                 }
-                Ok(GenericArg::Const(c)) => {
+                GenericArg::Const(c) => {
                     out.push(match expected {
                         Some(ty) => lower_const_argument(view, c, ty, block, module, ctx, scope, tys, alloc)?,
                         None if declaration.is_some_and(|item| ctx.defer_const_param(item, index)) =>
@@ -1248,7 +1250,8 @@ pub fn collect_positional_generic_args<'n>(
                         }),
                     });
                 }
-                _ => {}
+                GenericArg::Lifetime(_) | GenericArg::AssocType { .. }
+                | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => {}
             }
         }
     }
@@ -1303,7 +1306,13 @@ fn lower_const_argument<'n>(
                 let width = match node {
                     PNode::Int(i) => Some(i.bit_width(ptr) - 1),
                     PNode::Uint(u) => Some(u.bit_width(ptr)),
-                    _ => None,
+                    PNode::Bool | PNode::Char | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
+                    | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+                    | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                    | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                    | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                    | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+                    | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => None,
                 };
                 if width.is_some_and(|w| w == 128 || bits < (1u128 << w)) {
                     return Ok(tys.intern(PNode::ConstValue { ty, bits })?);
@@ -1524,7 +1533,17 @@ fn literal_array_length<'n>(
                 let b = evaluate(view, rhs, width, depth + 1)?;
                 int_binop(op, a, b, width, false, (width, false), Plant::None).ok()
             }
-            _ => None,
+            Expr::Missing | Expr::Lit(..) | Expr::Local { .. } | Expr::Path(..) | Expr::Block { .. }
+            | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+            | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Yield { .. }
+            | Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+            | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. } | Expr::AssignOp { .. }
+            | Expr::Ref { .. } | Expr::OutRef { .. } | Expr::Cast { .. } | Expr::Tuple { .. }
+            | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. } | Expr::Index { .. }
+            | Expr::ReflectedField { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+            | Expr::MacroCall { .. } | Expr::Asm { .. } | Expr::OffsetOf { .. } | Expr::Underscore
+            | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..) | Expr::Record { .. } | Expr::InlineFor { .. }
+            | Expr::InferredVariant { .. } => None,
         }
     }
     let text = text.trim();
@@ -1587,7 +1606,13 @@ fn integer_size_bound<'n>(
     match node {
         PNode::Int(i) => Some(i.storage_bytes(bits)),
         PNode::Uint(u) => Some(u.storage_bytes(bits)),
-        _ => None,
+        PNode::Bool | PNode::Char | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
+        | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+        | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+        | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+        | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+        | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+        | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => None,
     }
 }
 
@@ -2489,7 +2514,14 @@ fn typed_receiver(
                     (false, Mutbl::Not) => Receiver::Ref,
                 });
             }
-            _ => return Ok(Receiver::Other),
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+            | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+            | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+            | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+            | PNode::Foreign(..) => return Ok(Receiver::Other),
         }
     }
 }
@@ -2512,7 +2544,9 @@ pub fn trait_fn_member_facts(
                     .and_then(|t| tys.node(t).ok())
                     == Some(PNode::Param(0))
             }
-            _ => false,
+            PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. }
+            | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. }
+            | PClause::ForFields { .. } | PClause::RowLacks { .. } => false,
         })
     });
     MemberFacts {
@@ -2915,7 +2949,13 @@ pub(crate) fn parse_float_bits(raw: &str, ty: PNode, scratch: Alloc<'_>) -> Opti
     let (num, single) = match ty {
         PNode::Float(FloatTy::F32) => (trimmed.strip_suffix("f32").unwrap_or(trimmed), true),
         PNode::Float(FloatTy::F64) => (trimmed.strip_suffix("f64").unwrap_or(trimmed), false),
-        _ => return None,
+        PNode::Float(FloatTy::F16 | FloatTy::F128) | PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..)
+        | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+        | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+        | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+        | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+        | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+        | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => return None,
     };
     let mut digits = AString::new_in(scratch);
     let cleaned = if num.contains('_') {

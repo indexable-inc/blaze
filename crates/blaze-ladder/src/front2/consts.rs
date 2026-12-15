@@ -556,6 +556,9 @@ impl Default for Consts<'_> {
 /// The world one evaluation step reads: front2's records as they are now.
 struct ConstsWorld<'w, 'c, 'n, S> {
     names: S,
+    /// Owned by this evaluation step, using Store::work_alloc. The map's
+    /// destructor must not extend the step's borrows of the evaluator.
+    code_inputs: core::cell::RefCell<super::code_id::CodeInputs>,
     keys: &'w Keys,
     index: &'w Index<'n>,
     store: &'w Store<'n>,
@@ -613,10 +616,10 @@ impl Closures<'_> {
     }
 }
 
-/// An item's code identity from its key and its text: the ONE identity of a fn's code, which
+/// An item's symbol identity from its key and its text, which
 /// the evaluator's fn pointers (their instance keys, in a static's record) and the run's
 /// instance keys (`FrontEnd::code_of`) both take, so a static's fn word names the slot the run
-/// built (rule 30).
+/// built (rule 30). The reflection intrinsic has its own transitive identity.
 pub(crate) fn item_code_id(item: ItemKey, text: Option<&str>) -> ContentId {
     let mut h = Hasher::new("blaze-ladder front2 constant item");
     h.update(&item.0.to_le_bytes());
@@ -649,6 +652,32 @@ pub(super) fn written_name<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Opt
 use super::heads::is_trait_container;
 
 impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
+    /// Recover the defining crate and the full definition, including when a cached head
+    /// holds only a signature. A closure's owner can itself be a constant.
+    fn code_root(&self, item: ItemKey) -> Option<(LibKey, &'n str)> {
+        let (owner, text) = if let Some(local) = self.store.locals.head(item) {
+            (local.module, local.text)
+        } else if let Some(lib) = self.keys.library_in(self.names, item) {
+            (lib, self.names.text_of(lib)?.text)
+        } else {
+            let text = self.member_text_from_names(item)?;
+            let (container, member) = self.keys.source_member(self.names, item, text)?;
+            (container, member.text)
+        };
+        if let Some(head) = self.store.fns.get(&item) {
+            if !head.has_body {
+                return None;
+            }
+        } else {
+            let lowered = super::heads::lower_alloc(self.names, owner, text, self.store.tys.alloc()).ok()?;
+            let flags = *lowered.view().head.get(blaze_zir::body::head::FLAGS)?;
+            if flags & blaze_zir::body::machine::sig::HAS_BODY == 0 {
+                return None;
+            }
+        }
+        Some((owner, text))
+    }
+
     /// `item` as an associated constant DECLARED by a trait (`Specifier::BITS`): the trait and
     /// the constant's name; `None` for any other item (an impl's constant, a free one).
     fn trait_const(&self, item: ItemKey) -> Option<(ItemKey, tc::Name)> {
@@ -658,7 +687,7 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
             {
                 Some((*container, tc::Name::of(name)))
             }
-            _ => None,
+            super::keys::Origin::Item(_) | super::keys::Origin::Member { .. } => None,
         }
     }
 
@@ -693,7 +722,8 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
         let item_kind = match kind {
             super::keys::MemberKind::Fn => blaze_surface::ItemKind::Function,
             super::keys::MemberKind::Const => blaze_surface::ItemKind::Const,
-            _ => return None,
+            super::keys::MemberKind::Type | super::keys::MemberKind::Ctor
+            | super::keys::MemberKind::Anon => return None,
         };
         let owner = self.keys.library_in(self.names, *container)?;
         let wanted_name = name.as_ref();
@@ -965,6 +995,17 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
             },
         };
         item_code_id(item, text)
+    }
+
+    fn transitive_code_id(&self, item: ItemKey, dependencies: &[ItemKey]) -> ContentId {
+        self.code_root(item)
+            .and_then(|(owner, text)| {
+                super::code_id::linked_code_id(
+                    self.names, self.store.sources, self.keys, item, owner, text, dependencies,
+                    &mut self.code_inputs.borrow_mut(), self.alloc,
+                )
+            })
+            .unwrap_or(ContentId([0; 32]))
     }
 
     /// From the heads' table of statics (heads.rs `statics`, the checker's `Def::Static`).
@@ -1300,7 +1341,7 @@ impl<'n> Consts<'n> {
             {
                 Some(*container)
             }
-            _ => None,
+            super::keys::Origin::Item(_) | super::keys::Origin::Member { .. } => None,
         }
     }
 
@@ -1535,7 +1576,7 @@ impl<'n> Consts<'n> {
         }
         let ptr_bytes = crate_ptr_bytes(r, match root {
             Root::Body { owner, .. } => owner,
-            _ => item,
+            Root::Plain | Root::SelfTy(_) | Root::Args(_) => item,
         });
         let (mut ground, mut layout_64, mut codes) = self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
         let mut layout_32 = if ptr_bytes == 4 {
@@ -1608,6 +1649,7 @@ impl<'n> Consts<'n> {
             let definers = self.definers.get_or_insert_with(|| super::tait::Definers::new_in(alloc));
             let world = ConstsWorld {
                 names: r.names,
+                code_inputs: core::cell::RefCell::new(blaze_hash::HashMap::new_in(alloc)),
                 keys: r.keys,
                 index: r.index,
                 store: r.store,
@@ -1922,7 +1964,21 @@ fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody<'_>, chec
                 // builder applies `block`'s adjustments after loading it (blaze-build walk.rs).
                 Ok(BodyRootEntry { owner, root: block, skip_adjusts: Some(block) })
             }
-            _ => Err(ConstFail::NotConstBlock { owner, block }),
+            Some(tc::Expr::Missing | tc::Expr::Lit(..) | tc::Expr::Local(..) | tc::Expr::Path(..)
+                | tc::Expr::Paren(..) | tc::Expr::Block { .. } | tc::Expr::If { .. } | tc::Expr::Let { .. }
+                | tc::Expr::Match { .. } | tc::Expr::Loop { .. } | tc::Expr::Break { .. }
+                | tc::Expr::Continue { .. } | tc::Expr::Return { .. } | tc::Expr::Become { .. }
+                | tc::Expr::Call { .. } | tc::Expr::MethodCall { .. } | tc::Expr::Field { .. }
+                | tc::Expr::TupleField { .. } | tc::Expr::Unary { .. } | tc::Expr::Binary { .. }
+                | tc::Expr::Assign { .. } | tc::Expr::AssignOp { .. } | tc::Expr::Ref { .. }
+                | tc::Expr::Cast { .. } | tc::Expr::Tuple { .. } | tc::Expr::Array { .. }
+                | tc::Expr::Repeat { .. } | tc::Expr::Struct { .. } | tc::Expr::Record { .. }
+                | tc::Expr::Index { .. } | tc::Expr::Closure { .. } | tc::Expr::FormatArgs { .. }
+                | tc::Expr::Await(..) | tc::Expr::Do(..) | tc::Expr::Defer(..) | tc::Expr::AsyncBlock { .. }
+                | tc::Expr::Underscore | tc::Expr::OffsetOf { .. } | tc::Expr::RawRef { .. }
+                | tc::Expr::OutRef { .. } | tc::Expr::Asm { .. }) | None => {
+                Err(ConstFail::NotConstBlock { owner, block })
+            }
         },
         // The operand is evaluated; the builder borrows its row. Only a borrow THIS check
         // promoted: one it did not is a runtime temporary, never a constant.
@@ -1991,7 +2047,7 @@ fn crate_ptr_bytes<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, mut item: Ite
         }
         match r.keys.origin(item) {
             Some(super::keys::Origin::Member { container, .. }) if *container != item => item = *container,
-            _ => break,
+            Some(super::keys::Origin::Item(_) | super::keys::Origin::Member { .. }) | None => break,
         }
     }
     8
