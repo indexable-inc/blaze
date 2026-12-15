@@ -51,6 +51,7 @@ use bstd::out::Out;
 use bstd::rng::Rng;
 
 use crate::CliError;
+use crate::engine_check::global;
 use crate::graph::TargetTriple;
 use crate::store::plain_place::StoreAlloc;
 use crate::store::roots::{RootError, RootName, keep_toolchain};
@@ -115,16 +116,24 @@ const SHELF_KEY_DOMAIN: &str = "blaze sysroot shelf file v1";
 const PTR_RECORD_MAGIC: [u8; 6] = *b"BZPT01";
 const PTR_KEY_DOMAIN: &str = "blaze sysroot code pointer v1";
 
+// A distinct opaque tag lets us recognize a directory even with damaged magic,
+// including in a segment reused by an HTTP range fetch.
+pub(crate) const SHARD_DIRECTORY_TAG: Tag = Tag(0x7ffd);
+// blaze_cas::plain::extent::EXTENT_TAG is private to CAS. The outer BLPS
+// envelope depends on placement and must never be copied into a normal put.
+const CAS_EXTENT_TAG: Tag = Tag(0x425a);
+
 /// Why `sysroot_stream.rs` explicitly ignores a non-fatal cleanup or formatting error.
 #[derive(Clone, Copy)]
 enum SysrootIgnore {
     HelpFormat,
     CleanupPartFile,
+    #[cfg(feature = "fetch")]
     ProgressLine,
     CancelWakeup,
+    #[cfg(unix)]
     SymlinkExists,
     SupersededPumpError,
-    CacheProbeFailed,
 }
 
 impl bstd::error::Why for SysrootIgnore {
@@ -132,14 +141,13 @@ impl bstd::error::Why for SysrootIgnore {
         match self {
             SysrootIgnore::HelpFormat => "formatting `blaze sysroot --help` into an in-memory string cannot fail",
             SysrootIgnore::CleanupPartFile => "best-effort removal of a temporary `.part` file after a write error",
+            #[cfg(feature = "fetch")]
             SysrootIgnore::ProgressLine => "progress lines on stderr are informational and must not abort a verified fetch",
             SysrootIgnore::CancelWakeup => "worker channel already closed after an earlier decode failure",
+            #[cfg(unix)]
             SysrootIgnore::SymlinkExists => "v2/toolchain compatibility symlink already exists",
             SysrootIgnore::SupersededPumpError => {
                 "superseded-pump-error: worker timeout or decode failure already diagnosed the streaming abort, superseding the pump's secondary error"
-            }
-            SysrootIgnore::CacheProbeFailed => {
-                "local CAS cache probe failed; safely falling back to downloading and verifying the remote BZEX01 segment"
             }
         }
     }
@@ -153,16 +161,22 @@ pub enum SysrootError {
     WalkStore { root: RootName, why: LentError },
     WalkMissing { root: RootName, key: CasKey },
     WalkNotIndexed { root: RootName, key: CasKey },
+    GlobalShard(&'static str),
+    ReadExtent(blaze_cas::plain::ExtentError),
     ShelfInvalid { digest: [u8; 32], what: &'static str },
     SealSegment(StoreError),
     Bundle(StoreBundleError),
     Sha256Mismatch { expected: [u8; 32], actual: [u8; 32] },
     InvalidReleasesUrl { url: std::string::String },
+    #[cfg(feature = "fetch")]
     InvalidFetchUrl { url: std::string::String },
     InvalidHexDigest { flag: &'static str, text: std::string::String },
     Io { action: &'static str, path: std::string::String, why: std::io::Error },
+    #[cfg(any(feature = "fetch", test))]
     Http { url: std::string::String, detail: std::string::String },
+    #[cfg(feature = "fetch")]
     HttpStatus { url: std::string::String, status: u16 },
+    #[cfg(not(feature = "fetch"))]
     FetchFeatureDisabled,
     WorkerWait { what: &'static str, within: Duration },
     StorePut(LentError),
@@ -194,6 +208,8 @@ impl fmt::Display for SysrootError {
                 root.as_str(),
                 blaze_hex::Hex(&key.0.0)
             ),
+            Self::GlobalShard(what) => write!(f, "sysroot global shard: {what}"),
+            Self::ReadExtent(why) => write!(f, "reading sysroot shard extent: {why}"),
             Self::ShelfInvalid { digest, what } => write!(
                 f,
                 "sysroot toolchain shelf blob {} invalid: {what}",
@@ -210,6 +226,7 @@ impl fmt::Display for SysrootError {
             Self::InvalidReleasesUrl { url } => {
                 write!(f, "BLAZE_RELEASES={url:?} must start with `https://`")
             }
+            #[cfg(feature = "fetch")]
             Self::InvalidFetchUrl { url } => {
                 write!(f, "sysroot fetch URL {url:?} must start with `https://`")
             }
@@ -217,10 +234,13 @@ impl fmt::Display for SysrootError {
                 write!(f, "invalid `{flag}` {text:?}: expected 64 lowercase hexadecimal characters")
             }
             Self::Io { action, path, why } => write!(f, "{action} `{path}`: {why}"),
+            #[cfg(any(feature = "fetch", test))]
             Self::Http { url, detail } => write!(f, "streaming sysroot from {url}: {detail}"),
+            #[cfg(feature = "fetch")]
             Self::HttpStatus { url, status } => {
                 write!(f, "streaming sysroot from {url}: HTTP {status} (expected 200 OK)")
             }
+            #[cfg(not(feature = "fetch"))]
             Self::FetchFeatureDisabled => {
                 write!(f, "HTTPS sysroot streaming requires blaze built with the `fetch` feature (pass `--file <path>` offline)")
             }
@@ -395,48 +415,28 @@ fn local_segment_cached_keys<D: Driver>(
     toolchain: ToolchainId,
     seg_digest: &ExtentId,
     shelf_dir: Option<&Path>,
-) -> Option<std::vec::Vec<CasKey>> {
+) -> Result<Option<std::vec::Vec<CasKey>>, SysrootError> {
+    let root = RootName::toolchain(toolchain);
+    let read_error = |why| SysrootError::WalkStore { root, why };
     let receipt_key = segment_membership_key(seg_digest);
-    let rec = match lent.get(&receipt_key) {
-        Ok(Some(rec)) => rec,
-        Ok(None) => return None,
-        Err(err) => {
-            bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
-            return None;
-        }
+    let Some(rec) = lent.get(&receipt_key).map_err(read_error)? else {
+        return Ok(None);
     };
     if rec.tag != ReservedTag::Drive.tag() {
-        return None;
+        return Err(SysrootError::GlobalShard("wrong segment receipt tag"));
     }
-    let (mut cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)?;
+    let (mut cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)
+        .ok_or(SysrootError::GlobalShard("malformed segment receipt"))?;
     for key in &cas_keys {
-        match lent.tag_of(key) {
-            Ok(Some(_)) => {}
-            Ok(None) => return None,
-            Err(err) => {
-                bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
-                return None;
-            }
+        if lent.tag_of(key).map_err(read_error)?.is_none() {
+            return Err(SysrootError::WalkMissing { root, key: *key });
         }
     }
     for (ptr_key, tgt_key) in &pointers {
-        let pointed = match lent.pointed(ReservedTag::Code.tag(), ptr_key) {
-            Ok(pointed) => pointed,
-            Err(err) => {
-                bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
-                return None;
-            }
-        };
+        let pointed = lent.pointed(ReservedTag::Code.tag(), ptr_key).map_err(read_error)?;
+        // A subsequent install can legitimately retarget a mutable code pointer.
         if pointed != Some(*tgt_key) {
-            return None;
-        }
-        match lent.tag_of(tgt_key) {
-            Ok(Some(_)) => {}
-            Ok(None) => return None,
-            Err(err) => {
-                bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
-                return None;
-            }
+            return Ok(None);
         }
         cas_keys.push(*ptr_key);
         cas_keys.push(*tgt_key);
@@ -444,36 +444,34 @@ fn local_segment_cached_keys<D: Driver>(
     if let Some(dir) = shelf_dir {
         for file_id in &shelf_ids {
             if !shelf_file_verified_on_disk(dir, toolchain, file_id) {
-                return None;
+                return Ok(None);
             }
         }
     }
     cas_keys.push(receipt_key);
-    Some(cas_keys)
+    Ok(Some(cas_keys))
 }
 
 #[cfg(any(feature = "fetch", test))]
 fn bundle_verified_receipt_matches<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
     bundle_digest: &ContentId,
     want_sha256: [u8; 32],
-) -> bool {
+) -> Result<bool, SysrootError> {
     let key = bundle_sha256_key(bundle_digest);
-    match lent.get(&key) {
-        Ok(Some(rec)) => {
+    let root = RootName::toolchain(toolchain);
+    match lent.get(&key).map_err(|why| SysrootError::WalkStore { root, why })? {
+        Some(rec) => {
             if rec.tag != ReservedTag::Drive.tag()
                 || rec.bytes.len() != 64
                 || rec.bytes[0..32] != bundle_digest.0
             {
-                return false;
+                return Err(SysrootError::GlobalShard("malformed bundle SHA-256 receipt"));
             }
-            rec.bytes[32..64] == want_sha256
+            Ok(rec.bytes[32..64] == want_sha256)
         }
-        Ok(None) => false,
-        Err(err) => {
-            bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
-            false
-        }
+        None => Ok(false),
     }
 }
 
@@ -580,6 +578,7 @@ pub(crate) struct PackReport {
 /// Result summary returned by [`fetch_sysroot_file_into_lent`] / [`fetch_sysroot_https_into_lent`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FetchReport {
+    imported_shards: Option<ContentId>,
     pub header: StoreBundleHeader,
     pub records_installed: usize,
     pub shelf_files_installed: usize,
@@ -609,23 +608,49 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
     let Some(indexes) = lent.get(&at).map_err(|why| SysrootError::WalkStore { root, why })? else {
         return Err(SysrootError::WalkMissing { root, key: at });
     };
-    if reach_of(indexes.tag) != TagReach::Indexes {
+    if reach_of(indexes.tag) != TagReach::Indexes || !indexes.bytes.len().is_multiple_of(32) {
         return Err(SysrootError::WalkNotIndexed { root, key: at });
     }
 
     let mut owned_envelopes: std::vec::Vec<(RecordRef, std::vec::Vec<u8>)> = std::vec::Vec::new();
     let mut borrowed_records: std::vec::Vec<(RecordRef, &[u8])> = std::vec::Vec::new();
 
+    let mut indexed_keys = std::vec::Vec::new();
+    let mut has_shard_pins = false;
     for index in indexes.bytes.chunks_exact(32).map(key_of) {
         let Some(keys) = lent.get(&index).map_err(|why| SysrootError::WalkStore { root, why })? else {
             return Err(SysrootError::WalkMissing { root, key: index });
         };
-        if reach_of(keys.tag) != TagReach::IndexKeys {
+        if reach_of(keys.tag) != TagReach::IndexKeys || !keys.bytes.len().is_multiple_of(32) {
             return Err(SysrootError::WalkNotIndexed { root, key: index });
         }
         for key in keys.bytes.chunks_exact(32).map(key_of) {
+            // Select by the index, even for a damaged record whose payload
+            // no longer identifies it as a shard. Export validates active slots.
+            indexed_keys.push(key);
             match lent.get(&key) {
                 Ok(Some(record)) => {
+                    if record.tag == CAS_EXTENT_TAG {
+                        let extent = lent.get_extent(key).map_err(SysrootError::ReadExtent)?
+                            .ok_or(SysrootError::WalkMissing { root, key })?;
+                        if !global::is_shard_extent(extent.spec) || !extent.verify_bytes() {
+                            return Err(SysrootError::GlobalShard("unsupported or corrupt toolchain extent"));
+                        }
+                        has_shard_pins = true;
+                        continue;
+                    }
+                    if record.tag == ReservedTag::Drive.tag()
+                        && global::is_head_shard(record.bytes).map_err(SysrootError::GlobalShard)?
+                    {
+                        has_shard_pins = true;
+                        continue;
+                    }
+                    if record.tag == SHARD_DIRECTORY_TAG || global::is_directory(record.bytes) {
+                        // Historical imports remain pinned but must still have a valid envelope.
+                        validate_directory(key.0, record.tag, record.bytes)?;
+                        has_shard_pins = true;
+                        continue;
+                    }
                     if record.tag == ReservedTag::Pointer.tag()
                         || is_segment_membership_record(key, record.tag, record.bytes)
                         || is_bundle_sha256_record(key, record.tag, record.bytes)
@@ -662,13 +687,31 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
                                 env,
                             ));
                         }
-                        Ok(None) | Err(LentError::TargetGone { .. }) => {}
+                        Ok(None) => return Err(SysrootError::WalkMissing { root, key }),
                         Err(why) => return Err(SysrootError::WalkStore { root, why }),
                     }
                 }
                 Err(why) => return Err(SysrootError::WalkStore { root, why }),
             }
         }
+    }
+
+    // Intersect the current directory with this toolchain's pins. Neither older
+    // retained generations nor another toolchain's records belong in the bundle.
+    indexed_keys.sort_unstable();
+    indexed_keys.dedup();
+    let (shards, directory) = global::export_toolchain(lent, &indexed_keys).map_err(SysrootError::GlobalShard)?;
+    if has_shard_pins && directory.is_empty() {
+        return Err(SysrootError::GlobalShard("no active directory for pinned toolchain shards"));
+    }
+    if !directory.is_empty() {
+        owned_envelopes.push((
+            RecordRef { key: global::transport_key(&directory), tag: SHARD_DIRECTORY_TAG },
+            directory,
+        ));
+    }
+    for (key, bytes) in shards {
+        borrowed_records.push((RecordRef { key, tag: ReservedTag::Drive.tag() }, bytes));
     }
 
     // Embed the pinned toolchain shelf (manifest + referenced source pack blobs) when present on
@@ -739,6 +782,11 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
 
     // Canonical ascending key order + deduplication (Rule 25: deterministic output).
     raw_records.sort_by_key(|(r, _)| r.key);
+    for ((a, left), (b, right)) in raw_records.iter().zip(raw_records.iter().skip(1)) {
+        if a.key == b.key && (a.tag != b.tag || left != right) {
+            return Err(SysrootError::GlobalShard("conflicting records under a single bundle key"));
+        }
+    }
     raw_records.dedup_by_key(|(r, _)| r.key);
     if raw_records.is_empty() {
         return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
@@ -1119,6 +1167,39 @@ struct CommitSummary<'a> {
     cached_pin_keys: &'a [CasKey],
 }
 
+fn validate_directory(key: ContentId, tag: Tag, bytes: &[u8]) -> Result<(), SysrootError> {
+    if tag != SHARD_DIRECTORY_TAG || !global::is_directory(bytes) || key != global::transport_key(bytes) {
+        return Err(SysrootError::GlobalShard("invalid directory tag, magic or content key"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ShardRecords<'a> {
+    directory: Option<&'a [u8]>,
+    heads: std::vec::Vec<CasKey>,
+}
+
+impl<'a> ShardRecords<'a> {
+    fn observe(&mut self, key: ContentId, tag: Tag, bytes: &'a [u8]) -> Result<(), SysrootError> {
+        if tag == CAS_EXTENT_TAG {
+            return Err(SysrootError::GlobalShard("raw local CAS extent in a portable bundle"));
+        }
+        if tag == SHARD_DIRECTORY_TAG || global::is_directory(bytes) {
+            validate_directory(key, tag, bytes)?;
+            if self.directory.replace(bytes).is_some() {
+                return Err(SysrootError::GlobalShard("multiple toolchain shard directories in one bundle"));
+            }
+        } else if global::is_head_shard(bytes).map_err(SysrootError::GlobalShard)? {
+            if tag != ReservedTag::Drive.tag() {
+                return Err(SysrootError::GlobalShard("wrong toolchain shard record tag"));
+            }
+            self.heads.push(CasKey(key));
+        }
+        Ok(())
+    }
+}
+
 /// Atomically installs verified shelf blobs (`BZSH01`), code pointers (`BZPT01`), CAS records,
 /// and per-segment membership receipts into `Namespace::LOCAL` of `lent`, pins under
 /// `tool.<toolchain>`, and commits in ONE flip.
@@ -1136,13 +1217,28 @@ fn commit_verified_sysroot<D: Driver>(
     let mut segment_receipts: std::vec::Vec<(CasKey, std::vec::Vec<u8>)> =
         std::vec::Vec::with_capacity(batches.len());
 
-    // First validate every embedded shelf/pointer envelope BEFORE mutating disk or store.
+    // A range pull can fetch a shard while the segment with its directory is
+    // already local, or vice versa. Only receipts for this bundle count.
+    let mut shards = ShardRecords::default();
+    let root = RootName::toolchain(toolchain);
+    for key in summary.cached_pin_keys {
+        match lent.get(key) {
+            Ok(Some(held)) => shards.observe(key.0, held.tag, held.bytes)?,
+            Err(LentError::PointerTag { .. }) => {}
+            Ok(None) => return Err(SysrootError::WalkMissing { root, key: *key }),
+            Err(why) => return Err(SysrootError::WalkStore { root, why }),
+        }
+    }
+
+    // Stage ordinary records privately. No root is published until the entire
+    // directory and every record it references have been verified.
     for batch in batches {
         let mut seg_cas_keys = std::vec::Vec::with_capacity(batch.records.len());
         let mut seg_pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
         let mut seg_shelf_ids = std::vec::Vec::new();
         for rec in &batch.records {
             let cas_key = CasKey(rec.key);
+            shards.observe(rec.key, rec.tag, &rec.payload)?;
             // Never allow untrusted bundle payloads to spoof local segment or bundle receipts.
             if is_segment_membership_record(cas_key, rec.tag, &rec.payload)
                 || is_bundle_sha256_record(cas_key, rec.tag, &rec.payload)
@@ -1214,6 +1310,19 @@ fn commit_verified_sysroot<D: Driver>(
         }
     }
 
+    installed_keys.extend_from_slice(summary.cached_pin_keys);
+    // Validate the graph before installing pointers, writing receipts or
+    // touching the shelf. A locally generated receipt cannot supply a shard.
+    let imported = match shards.directory {
+        Some(bytes) => {
+            shards.heads.sort_unstable();
+            shards.heads.dedup();
+            Some(global::import_toolchain(lent, bytes, &shards.heads).map_err(SysrootError::GlobalShard)?)
+        }
+        None if shards.heads.is_empty() => None,
+        None => return Err(SysrootError::GlobalShard("missing directory for toolchain shards")),
+    };
+
     for (ptr_key, tgt_key) in pointers {
         lent.point(ReservedTag::Code.tag(), &ptr_key, &tgt_key)
             .map_err(SysrootError::StorePut)?;
@@ -1237,9 +1346,6 @@ fn commit_verified_sysroot<D: Driver>(
         installed_keys.push(sha_key);
     }
 
-    installed_keys.extend_from_slice(summary.cached_pin_keys);
-    installed_keys.sort_unstable();
-    installed_keys.dedup();
     if installed_keys.is_empty() && shelf_blobs.is_empty() {
         return Err(SysrootError::EmptyBundle);
     }
@@ -1260,24 +1366,42 @@ fn commit_verified_sysroot<D: Driver>(
         let _ = v2_toolchain_link;
         #[cfg(unix)]
         if let Some(link_path) = v2_toolchain_link
-            && !link_path.exists()
+            && !link_path.try_exists().map_err(|why| SysrootError::Io {
+                action: "checking toolchain link", path: link_path.display().to_string(), why,
+            })?
         {
             if let Some(parent) = link_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent).map_err(|why| SysrootError::Io {
+                    action: "creating toolchain link directory", path: parent.display().to_string(), why,
+                })?;
             }
             if let Err(err) = std::os::unix::fs::symlink(dir, link_path) {
+                if err.kind() != std::io::ErrorKind::AlreadyExists
+                    || !std::fs::read_link(link_path).is_ok_and(|target| target == dir)
+                {
+                    return Err(SysrootError::Io {
+                        action: "creating toolchain link", path: link_path.display().to_string(), why: err,
+                    });
+                }
                 bstd::error::ignored(err, SysrootIgnore::SymlinkExists);
             }
         }
     }
 
     if !installed_keys.is_empty() {
-        let _ = keep_toolchain(lent, toolchain, &installed_keys, &[])
-            .map_err(SysrootError::StoreRoot)?;
-        let _ = lent.commit().map_err(SysrootError::StoreCommit)?;
+        if let Some(imported) = imported {
+            imported.publish(lent).map_err(SysrootError::GlobalShard)?;
+        }
+        installed_keys.sort_unstable();
+        installed_keys.dedup();
+        let _root = keep_toolchain(lent, toolchain, &installed_keys, &[])
+            .map_err(SysrootError::StoreRoot)?
+            .ok_or(SysrootError::GlobalShard("missing toolchain root for installed records"))?;
+        let _committed = lent.commit().map_err(SysrootError::StoreCommit)?;
     }
 
     Ok(FetchReport {
+        imported_shards: shards.directory.map(global::transport_key),
         header: summary.header,
         records_installed: installed_keys.len(),
         shelf_files_installed,
@@ -1419,19 +1543,34 @@ fn plan_missing_against_store<D: Driver>(
     shared: SharedAlloc<'static>,
 ) -> Result<(RangePullPlan<SharedAlloc<'static>>, std::vec::Vec<CasKey>), SysrootError> {
     let mut cached_pin_keys = std::vec::Vec::new();
+    // The range planner accepts a boolean probe. Stop consulting the store at
+    // the first failed read and propagate that failure before issuing requests.
+    let mut failure = None;
     let plan = plan_missing_segment_ranges(
         prefix.entries.as_slice(),
-        |entry| match local_segment_cached_keys(lent, toolchain, &entry.extent.id, shelf_dir) {
-            Some(keys) => {
-                cached_pin_keys.extend_from_slice(&keys);
-                true
+        |entry| {
+            if failure.is_some() {
+                return false;
             }
-            None => false,
+            match local_segment_cached_keys(lent, toolchain, &entry.extent.id, shelf_dir) {
+                Ok(Some(keys)) => {
+                    cached_pin_keys.extend_from_slice(&keys);
+                    true
+                }
+                Ok(None) => false,
+                Err(why) => {
+                    failure = Some(why);
+                    false
+                }
+            }
         },
         RANGE_COALESCE_GAP_BYTES,
         shared,
     )
     .map_err(SysrootError::Bundle)?;
+    if let Some(why) = failure {
+        return Err(why);
+    }
     Ok((plan, cached_pin_keys))
 }
 
@@ -1600,7 +1739,7 @@ where
     // The verified graph root already pins every raw extent. Only an additional
     // wire SHA-256 pin needs a receipt for a previously verified complete stream.
     if let Some(sha) = expected_sha256
-        && (plan.missing_segments != 0 || !bundle_verified_receipt_matches(lent, &prefix.header.digest, sha))
+        && (plan.missing_segments != 0 || !bundle_verified_receipt_matches(lent, toolchain, &prefix.header.digest, sha)?)
     {
         return run_full_stream(open_full()?);
     }
@@ -2214,6 +2353,13 @@ pub(crate) fn run(
                 .map_err(sysroot_err)?
             };
 
+            // The borrowed installer committed a complete, usable record
+            // generation. The owned command can now publish aligned extents
+            // without exposing an intermediate root with missing targets.
+            if let Some(transport) = report.imported_shards {
+                global::upgrade_toolchain(opened.lent, blaze_toolchain::PINNED, transport)
+                    .map_err(|why| sysroot_err(SysrootError::GlobalShard(why)))?;
+            }
             if report.bytes_saved_via_range > 0 || report.segments_cached > 0 {
                 out.line(
                     cx,
@@ -2362,7 +2508,9 @@ mod tests {
         src_lent.point(ReservedTag::Code.tag(), &k_code_ptr, &k_code).expect("point code");
         src_lent.put(&k_code_rec, Namespace::LOCAL, CodeRecord::TAG, &code_payload).expect("put code record");
         src_lent.put(&k_drive, Namespace::LOCAL, ReservedTag::Drive.tag(), &drive_payload).expect("put drive");
-        keep_toolchain(&src_lent, tc, &[k_span, k_code, k_code_ptr, k_code_rec, k_drive], &[]).expect("pin toolchain");
+        let (generation, directory) = global::seed_toolchain(&src_lent);
+        keep_toolchain(&src_lent, tc, &[k_span, k_code, k_code_ptr, k_code_rec, k_drive, CasKey(generation)], &[])
+            .expect("pin toolchain");
         src_lent.commit().expect("commit src");
 
         // 2. Pack into a real `.bzex01` bundle file on disk (records + pointer + shelf manifest).
@@ -2405,12 +2553,46 @@ mod tests {
         assert_eq!(fetched.header.startup_segments, 1);
         assert!(fetched.header.segment_count > fetched.header.startup_segments);
         assert_eq!(fetched.header.digest, packed.summary.digest);
+        assert_eq!(fetched.imported_shards, Some(global::transport_key(&directory)));
+        global::assert_toolchain_hit(&dst_lent, heap);
         assert!(dst_lent.has_root(RootName::toolchain(tc).as_str()));
         assert_eq!(dst_lent.get(&k_span).expect("get span").expect("span present").bytes, spans.as_slice());
         assert_eq!(dst_lent.get(&k_code).expect("get code").expect("code present").bytes, code_payload.as_slice());
         assert_eq!(dst_lent.pointed(ReservedTag::Code.tag(), &k_code_ptr).expect("pointed"), Some(k_code));
         assert_eq!(dst_lent.get(&k_drive).expect("get drive").expect("drive present").bytes, drive_payload.as_slice());
         assert_eq!(std::fs::read(dst_shelf.join(tc.hex().as_str())).expect("installed manifest"), manifest_bytes.as_slice());
+
+        // The range path can have no decoded batches at all. It must still
+        // identify and check the directory in the cached segment receipts.
+        let wire = std::fs::read(&bundle_path).expect("read bundle for range plan");
+        let prefix = parse_bundle_prefix_checked(&wire, None, StoreBundleLimits::DEFAULT, heap.shared())
+            .expect("verified bundle prefix");
+        let (plan, keys) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
+            .expect("cached plan");
+        assert_eq!(plan.missing_segments, 0);
+        let cached = commit_verified_sysroot(
+            &dst_lent, tc, Some(&dst_shelf), None,
+            CommitSummary {
+                header: prefix.header, wire_bytes: 0, bytes_saved_via_range: plan.bytes_saved_via_range,
+                segments_fetched: 0, segments_cached: plan.cached_segments,
+                verified_bundle_receipt: None, cached_pin_keys: &keys,
+            },
+            &[],
+        ).expect("reuse cached directory");
+        assert_eq!(cached.imported_shards, fetched.imported_shards);
+        global::assert_toolchain_hit(&dst_lent, heap);
+
+        // Local physical placement must not change the portable graph. This
+        // also exercises the owned command path and reopening its publication.
+        global::upgrade_toolchain(dst_lent, tc, cached.imported_shards.expect("directory key")).expect("upgrade imported shards");
+        let reopened = dst_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 203 }, alloc)
+            .expect("reopen extent store");
+        global::assert_toolchain_hit(&reopened, heap);
+        let repacked = pack_sysroot_from_lent(
+            &reopened, tc, target, "release", Some(&dst_shelf), &tmp_base.join("repacked.bzex01"), alloc,
+        ).expect("repack toolchain with extents");
+        assert_eq!(repacked.summary.digest, packed.summary.digest);
 
         // 4. CONTROL 1: wrong `--sha256` fails BEFORE touching destination store or shelf.
         let bad_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/sysroot-bad-sha"))).expect("bad home");
@@ -2475,6 +2657,46 @@ mod tests {
         assert!(!bad_lent.has_root(RootName::toolchain(tc).as_str()));
         assert!(bad_lent.get(&k_span).expect("probe span").is_none());
         assert!(!bad_shelf.exists());
+
+        // Valid BLPS and BZEX01 digests cannot rescue a missing generation
+        // or modified shard. Re-seal each invalid graph and pin its real digest.
+        let pin = tc.hex();
+        let meta = StoreBundleMeta {
+            namespace: Namespace::PUBLIC, toolchain: pin.as_str(), target: target.as_str(), cfg: "release",
+        };
+        let original = src_lent.get(&CasKey(generation)).expect("get generation")
+            .expect("source generation").bytes;
+        let mut damaged = original.to_vec();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        let mut wrong_directory = directory.clone();
+        wrong_directory[0] ^= 1;
+        let directory_ref = RecordRef { key: global::transport_key(&directory), tag: SHARD_DIRECTORY_TAG };
+        let generation_ref = RecordRef { key: generation, tag: ReservedTag::Drive.tag() };
+        drop(bad_lent);
+        for (nonce, records) in [
+            (304, std::vec![(directory_ref, directory.as_slice())]),
+            (305, std::vec![(directory_ref, directory.as_slice()), (generation_ref, damaged.as_slice())]),
+            (306, std::vec![(generation_ref, original)]),
+            (307, std::vec![(directory_ref, wrong_directory.as_slice()), (generation_ref, original)]),
+        ] {
+            // A rejected command drops its private puts. Reopen to verify no
+            // failed import published roots or dependencies for the next one.
+            let bad_lent = bad_home.open_store(&Settings::default(), Facts { boot: Some(1), nonce }, alloc)
+                .expect("reopen failed import");
+            assert!(bad_lent.roots().is_empty());
+            let mut segment = std::vec::Vec::new_in(alloc);
+            seal_segment(Namespace::PUBLIC, &records, &mut segment).expect("seal invalid graph");
+            let mut bundle = OwnVec::new_in(alloc);
+            let summary = pack_store_bundle(meta, &[segment.as_slice()], &mut bundle, alloc).expect("pack invalid graph");
+            std::fs::write(&bad_path, bundle.as_slice()).expect("write invalid graph");
+            let error = fetch_sysroot_file_into_lent(
+                &bad_lent, tc, target, "release", Some(summary.digest), None, None, None, &bad_path, 2, heap,
+            ).expect_err("reject invalid shard graph");
+            assert!(matches!(error, SysrootError::GlobalShard(_)), "{error}");
+            assert!(bad_lent.roots().is_empty());
+            assert!(!bad_lent.has_pending_roots());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_base);
     }

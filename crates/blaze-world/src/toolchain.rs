@@ -101,6 +101,27 @@ pub struct ToolchainCrate<'w> {
     pack: usize,
 }
 
+impl ToolchainCrate<'_> {
+    /// The dependency-closed seed, independent of the workspace's row and pack indices.
+    pub fn global_shard_seed(&self) -> ContentId {
+        self.key.0
+    }
+}
+
+/// Hash precisely the cfg set exposed to the compiler. A bare atom differs from
+/// one with a value, including an empty value.
+fn hash_cfg(cfg: &mut BVec<'_, (&str, Option<&str>)>, mut part: impl FnMut(&[u8])) {
+    cfg.sort_unstable();
+    cfg.dedup();
+    for &(name, value) in cfg.iter() {
+        part(name.as_bytes());
+        part(&[u8::from(value.is_some())]);
+        if let Some(value) = value {
+            part(value.as_bytes());
+        }
+    }
+}
+
 /// The toolchain crates a graph needs, their packs read and verified once.
 pub struct Toolchain<'w, B> {
     crates: AVec<'w, ToolchainCrate<'w>>,
@@ -221,11 +242,17 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             base.push_str("/");
             crate::push_u32(&mut base, index as u32 + 1);
             base.push_str("/");
-            let root = if krate.dir.is_empty() || row.root.starts_with(krate.dir) {
-                join(&base, row.root, alloc)
+            // Some rows already include the package directory. Match a whole
+            // component so e.g. `src_alt` does not stand in for `src`.
+            let dir = krate.dir.trim_end_matches('/');
+            let relative;
+            let pack_root = if dir.is_empty() || row.root.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')) {
+                row.root
             } else {
-                join(&join(&base, krate.dir, alloc), row.root, alloc)
+                relative = join(dir, row.root, alloc);
+                relative.as_str()
             };
+            let root = join(&base, pack_root, alloc);
             let strip_bt = !std_backtrace && krate.role == Role::Std;
             let mut features: BVec<'w, &'w str> = BVec::new_in(bump);
             features.extend(
@@ -233,7 +260,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                     .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
                     .map(|f| &*bump.alloc_str(f)),
             );
-            let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(cfg_target.len() + features.len() + 1, bump);
+            features.sort_unstable();
+            features.dedup();
+            let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(cfg_target.len() + features.len() + PROFILE.len() + 1, bump);
             cfg.extend_from_slice(&cfg_target);
             cfg.extend_from_slice(PROFILE);
             cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
@@ -247,10 +276,15 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             };
             cfg.extend(script.iter().map(|atom| (*atom, None)));
             let mut key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
-            key.update(b"\0script cfg");
-            for atom in script {
-                key.update(atom.as_bytes()).update(&[0]);
-            }
+            key.part(triple.as_bytes())
+                .part(krate.name.as_bytes())
+                .part(krate.version.as_bytes())
+                .part(krate.lib.as_bytes())
+                .update(&[krate.role as u8, row.sysroot as u8, u8::from(row.for_host), u8::from(strip_bt)])
+                .part(pack_root.as_bytes());
+            hash_cfg(&mut cfg, |bytes| {
+                key.part(bytes);
+            });
             let mut deps: BVec<'w, (&'w str, usize)> = BVec::new_in(bump);
             if !proc_macro {
                 deps.extend(
@@ -279,7 +313,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 pack: pack_idx,
             });
         }
-        for (c, mut deps) in crates.iter_mut().zip(raw_deps.into_iter()) {
+        for (c, deps) in crates.iter().zip(raw_deps.iter_mut()) {
             for dep in deps.iter_mut() {
                 let kept = at[dep.1];
                 if kept == usize::MAX {
@@ -287,46 +321,43 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 }
                 dep.1 = kept;
             }
-            c.deps = deps.into_bump_slice();
         }
-        // A crate's key is its identity: its toolchain unit and script cfg (set above), the
-        // target's cfg (the same pack is another crate on another target), and its dependencies'
-        // keys by name. Dependencies first, by passes over the kept crates (no recursion): a
+        // Close each unit's own key over its dependencies by extern name and key.
+        // Dependencies first, by passes over the kept crates (no recursion): a
         // toolchain is a DAG, so each pass keys at least one crate; past `crates.len()` passes
         // a dependency cycle is a typed refusal.
         let mut keyed: AVec<'w, bool> = AVec::with_capacity_in(crates.len(), alloc);
         keyed.extend(crates.iter().map(|_| false));
         let mut left = crates.len();
         let mut passes = 0;
+        let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
         while left > 0 {
             passes += 1;
             if passes > crates.len() {
-                let c = keyed.iter().position(|k| !k).map_or("", |c| crates[c].name);
-                return Err(WorldError::ToolchainCycle { krate: c });
+                let c = keyed.iter().position(|k| !k).expect("left counts unkeyed crates");
+                return Err(WorldError::ToolchainCycle { krate: crates[c].name });
             }
-            for c in 0..crates.len() {
-                if keyed[c] || crates[c].deps.iter().any(|(_, d)| !keyed[*d]) {
+            for (c, deps) in raw_deps.iter_mut().enumerate() {
+                if keyed[c] || deps.iter().any(|(_, d)| !keyed[*d]) {
                     continue;
                 }
-                let mut bytes: AVec<'_, u8> = AVec::new_in(alloc);
+                // Hand the resolver the same order we hash, including when two
+                // edges have the same extern name but different targets.
+                deps.sort_unstable_by_key(|&(name, d)| (name, crates[d].global_shard_seed()));
+                bytes.clear();
                 bytes.extend_from_slice(&crates[c].key.0.0);
-                bytes.extend_from_slice(b"\0cfg");
-                for (name, value) in cfg_target.iter() {
+                for &(name, d) in deps.iter() {
+                    bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
                     bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(0);
-                    bytes.extend_from_slice(value.unwrap_or("\u{0}none").as_bytes());
-                    bytes.push(0);
+                    bytes.extend_from_slice(&crates[d].global_shard_seed().0);
                 }
-                bytes.extend_from_slice(b"\0deps");
-                for (name, d) in crates[c].deps.iter() {
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(0);
-                    bytes.extend_from_slice(&crates[*d].key.0.0);
-                }
-                crates[c].key = CrateItemKey(ContentId::of("blaze toolchain crate 2", &bytes));
+                crates[c].key = CrateItemKey(ContentId::of("blaze toolchain crate 3", &bytes));
                 keyed[c] = true;
                 left -= 1;
             }
+        }
+        for (c, deps) in crates.iter_mut().zip(raw_deps) {
+            c.deps = deps.into_bump_slice();
         }
         let tc = Toolchain { crates, packs };
         if tc.core().is_none() {
@@ -381,8 +412,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 }
 
 #[cfg(test)]
-mod std_script_cfg_tests {
-    use super::std_script_cfg;
+mod tests {
+    use super::{BVec, Needs, Toolchain, ToolchainId, hash_cfg, std_script_cfg};
 
     #[test]
     fn windows_targets_have_std_script_cfg() {
@@ -395,21 +426,6 @@ mod std_script_cfg_tests {
 
     #[test]
     fn windows_toolchain_opens_std_with_script_cfg() {
-        struct MemShelf<'a, S, B>(&'a [(S, B)]);
-        impl<'a, S: AsRef<str>, B: AsRef<[u8]>> blaze_toolchain::Shelf for MemShelf<'a, S, B> {
-            type Error = &'static str;
-            type Bytes = &'a [u8];
-            fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
-                blaze_toolchain::shelf::ShelfAt::Elsewhere
-            }
-            fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
-                Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
-            }
-            fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
-                self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
-            }
-        }
-
         const WIN_CFG: &[(&str, Option<&str>)] = &[
             ("target_arch", Some("x86_64")),
             ("target_env", Some("msvc")),
@@ -436,78 +452,186 @@ mod std_script_cfg_tests {
         assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
     }
 
+    struct MemShelf<'a, S, B>(&'a [(S, B)]);
+    impl<'a, S: AsRef<str>, B: AsRef<[u8]>> blaze_toolchain::Shelf for MemShelf<'a, S, B> {
+        type Error = &'static str;
+        type Bytes = &'a [u8];
+        fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+            blaze_toolchain::shelf::ShelfAt::Elsewhere
+        }
+        fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
+            Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
+        }
+        fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
+            self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
+        }
+    }
+
+    const TRIPLE: &str = "aarch64-unknown-linux-gnu";
+    const ALL: Needs = Needs { std: true, bstd: true, proc_macro: true, test: false };
+    type Files = std::vec::Vec<(std::string::String, std::vec::Vec<u8>)>;
+
+    fn make_shelf(ecs_edition: &'static str, permuted: bool) -> (ToolchainId, Files) {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let pack = crate::fixture::pack(&[("src/lib.rs", "#![no_core]\n")], alloc);
+        let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).expect("pack footer");
+        let pack_hex = std::string::String::from(blaze_toolchain::Hex::of(&pack_digest).as_str());
+        let krate = |name: &'static str, edition: &'static str, role: blaze_toolchain::Role| blaze_toolchain::record::CrateIn {
+            name,
+            version: "0.0.0",
+            edition,
+            lib: name,
+            root: "src/lib.rs",
+            dir: "",
+            role,
+            pack_kind: 3,
+            pack_len: pack.len() as u64,
+            pack: pack_digest,
+        };
+        let crates = [
+            krate("core", "2024", blaze_toolchain::Role::Core),
+            krate("alloc", "2024", blaze_toolchain::Role::Alloc),
+            krate("std", "2024", blaze_toolchain::Role::Std),
+            krate("proc_macro", "2024", blaze_toolchain::Role::ProcMacro),
+            krate("blaze_ecs", ecs_edition, blaze_toolchain::Role::Library),
+            krate("bstd", "blaze-2026.11", blaze_toolchain::Role::Bstd),
+        ];
+        let lib = |krate: u32, deps: &'static [(&'static str, u32)]| blaze_toolchain::record::UnitIn {
+            krate,
+            kind: blaze_toolchain::UnitKind::Lib,
+            for_host: false,
+            root: "src/lib.rs",
+            features: &[],
+            deps,
+            sysroot: blaze_toolchain::ImplicitSysroot::Core,
+        };
+        // The optional proc_macro row shifts every other kept crate, and
+        // depends on std so a change to std must propagate back to it.
+        let mut units = [
+            lib(3, &[("core", 1), ("std", 3)]),
+            lib(0, &[]),
+            lib(1, &[("core", 1)]),
+            lib(2, &[("alloc", 2), ("core", 1)]),
+            lib(4, &[("core", 1)]),
+            lib(5, &[("core", 1), ("blaze_ecs", 4)]),
+        ];
+        units[3].features = &["backtrace", "panic-unwind"];
+        if permuted {
+            units[3].features = &["panic-unwind", "backtrace", "panic-unwind"];
+            units[3].deps = &[("core", 1), ("alloc", 2)];
+        }
+        let cfg = [("target_os", Some("linux")), ("unix", None)];
+        let target = blaze_toolchain::record::TargetIn { triple: TRIPLE, units: &units, cfg: &cfg };
+        let manifest = blaze_toolchain::record::write(&crates, &[target], alloc).expect("manifest").to_vec();
+        let id = blaze_toolchain::ToolchainView::id_of_bytes(&manifest);
+        let mut files = std::vec::Vec::new();
+        files.push((std::string::String::from(blaze_toolchain::Hex::of(&id.0).as_str()), manifest));
+        files.push((pack_hex, pack));
+        (id, files)
+    }
+
+    #[test]
+    fn manifest_only_matches_full_without_access_to_packs() {
+        let (id, files) = make_shelf("blaze-2026.11", false);
+        let bump = blaze_own::testing::bump();
+        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
+        let manifest = Toolchain::open_manifest_only(&mut MemShelf(&files[..1]), id, TRIPLE, ALL, bump).expect("manifest");
+        assert_eq!(full.crates().len(), 6);
+        assert_eq!(manifest.crates().len(), full.crates().len());
+        for (a, b) in full.crates().iter().zip(manifest.crates()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.key, b.key, "{}", a.name);
+            assert_eq!(a.global_shard_seed(), b.global_shard_seed());
+        }
+    }
+
+    #[test]
+    fn unrelated_needs_shift_roots_without_moving_keys() {
+        let (id, files) = make_shelf("blaze-2026.11", false);
+        let bump = blaze_own::testing::bump();
+        let needs = Needs { proc_macro: false, ..ALL };
+        let small = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, bump).expect("without proc_macro");
+        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("with proc_macro");
+        assert_eq!(small.crates().len(), 5);
+        for a in small.crates() {
+            let b = full.crates().iter().find(|b| b.name == a.name).expect("shared crate");
+            assert_ne!(a.root, b.root, "{}", a.name);
+            assert_eq!(a.key, b.key, "{}", a.name);
+        }
+    }
+
+    #[test]
+    fn identical_cfg_does_not_hide_a_changed_triple() {
+        const OTHER: &str = "x86_64-unknown-linux-gnu";
+        const CFG: &[(&str, Option<&str>)] = &[("unix", None)];
+        let (id, files) = crate::fixture::shelf_with_targets(
+            &[(TRIPLE, CFG), (OTHER, CFG)],
+            crate::fixture::STD,
+            blaze_own::testing::heap().alloc(),
+        );
+        let bump = blaze_own::testing::bump();
+        let arm = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("arm");
+        let x86 = Toolchain::open(&mut MemShelf(&files), id, OTHER, ALL, bump).expect("x86");
+        for (a, b) in arm.crates().iter().zip(x86.crates()) {
+            assert_eq!(a.cfg, b.cfg);
+            assert_ne!(a.key, b.key, "{}", a.name);
+        }
+    }
+
+    #[test]
+    fn feature_and_dependency_order_do_not_move_keys() {
+        let (id, files) = make_shelf("blaze-2026.11", false);
+        let (other_id, other) = make_shelf("blaze-2026.11", true);
+        let bump = blaze_own::testing::bump();
+        let first = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("first");
+        let second = Toolchain::open(&mut MemShelf(&other), other_id, TRIPLE, ALL, bump).expect("permuted");
+        for (a, b) in first.crates().iter().zip(second.crates()) {
+            assert_eq!(a.features, b.features);
+            assert_eq!(a.cfg, b.cfg);
+            assert_eq!(a.deps, b.deps);
+            assert_eq!(a.key, b.key, "{}", a.name);
+        }
+    }
+
+    #[test]
+    fn cfg_order_and_duplicates_are_irrelevant_but_values_and_profile_matter() {
+        // The manifest writer refuses unordered target atoms. Exercise the
+        // combined target, script and profile set at the production hash step.
+        let digest = |atoms: &[(&str, Option<&str>)]| {
+            let mut cfg = BVec::new_in(blaze_own::testing::bump());
+            cfg.extend_from_slice(atoms);
+            let mut key = blaze_ids::Hasher::new("test toolchain cfg");
+            hash_cfg(&mut cfg, |bytes| {
+                key.part(bytes);
+            });
+            key.finish()
+        };
+        let script = ("backtrace_in_libstd", None);
+        let target = ("unix", None);
+        let profile = ("debug_assertions", None);
+        let expected = digest(&[target, script, profile]);
+        assert_eq!(expected, digest(&[profile, script, target, target, script]));
+        assert_ne!(expected, digest(&[target, script]));
+        assert_ne!(expected, digest(&[("unix", Some("")), script, profile]));
+    }
+
+    #[test]
+    fn only_std_and_its_dependents_move_without_backtrace() {
+        let (id, files) = make_shelf("blaze-2026.11", false);
+        let bump = blaze_own::testing::bump();
+        let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
+        let lean = Toolchain::open_without_std_backtrace(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("lean");
+        for (a, b) in full.crates().iter().zip(lean.crates()) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.key != b.key, matches!(a.name, "std" | "proc_macro"), "{}", a.name);
+        }
+    }
+
     #[test]
     fn toolchain_open_accepts_blaze_2026_11_edition_and_rejects_unknown_edition() {
-        struct MemShelf<'a>(&'a [(std::string::String, std::vec::Vec<u8>)]);
-        impl<'a> blaze_toolchain::Shelf for MemShelf<'a> {
-            type Error = &'static str;
-            type Bytes = &'a [u8];
-            fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
-                blaze_toolchain::shelf::ShelfAt::Elsewhere
-            }
-            fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
-                Ok(self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.len() as u64))
-            }
-            fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
-                self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice()).ok_or("missing")
-            }
-        }
-
-        let make_shelf = |ecs_edition: &'static str| {
-            let heap = blaze_own::testing::heap();
-            let alloc = heap.alloc();
-            let pack = crate::fixture::pack(&[("src/lib.rs", "#![no_core]\n")], alloc);
-            let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).expect("pack footer");
-            let pack_hex = std::string::String::from(blaze_toolchain::Hex::of(&pack_digest).as_str());
-            let krate = |name: &'static str, edition: &'static str, role: blaze_toolchain::Role| blaze_toolchain::record::CrateIn {
-                name,
-                version: "0.0.0",
-                edition,
-                lib: name,
-                root: "src/lib.rs",
-                dir: "",
-                role,
-                pack_kind: 3,
-                pack_len: pack.len() as u64,
-                pack: pack_digest,
-            };
-            let crates = [
-                krate("core", "2024", blaze_toolchain::Role::Core),
-                krate("alloc", "2024", blaze_toolchain::Role::Alloc),
-                krate("std", "2024", blaze_toolchain::Role::Std),
-                krate("proc_macro", "2024", blaze_toolchain::Role::ProcMacro),
-                krate("blaze_ecs", ecs_edition, blaze_toolchain::Role::Library),
-                krate("bstd", "blaze-2026.11", blaze_toolchain::Role::Bstd),
-            ];
-            let lib = |krate: u32, deps: &'static [(&'static str, u32)]| blaze_toolchain::record::UnitIn {
-                krate,
-                kind: blaze_toolchain::UnitKind::Lib,
-                for_host: false,
-                root: "src/lib.rs",
-                features: &[],
-                deps,
-                sysroot: blaze_toolchain::ImplicitSysroot::Core,
-            };
-            let units = [
-                lib(0, &[]),
-                lib(1, &[("core", 0)]),
-                lib(2, &[("alloc", 1), ("core", 0)]),
-                lib(3, &[("core", 0), ("std", 2)]),
-                lib(4, &[("core", 0)]),
-                lib(5, &[("core", 0), ("blaze_ecs", 4)]),
-            ];
-            let cfg = [("target_os", Some("linux")), ("unix", None)];
-            let target = blaze_toolchain::record::TargetIn { triple: "aarch64-unknown-linux-gnu", units: &units, cfg: &cfg };
-            let manifest = blaze_toolchain::record::write(&crates, &[target], alloc).expect("manifest").to_vec();
-            let id = blaze_toolchain::ToolchainView::id_of_bytes(&manifest);
-            let mut files = std::vec::Vec::new();
-            files.push((std::string::String::from(blaze_toolchain::Hex::of(&id.0).as_str()), manifest));
-            files.push((pack_hex, pack));
-            (id, files)
-        };
-
         let bump = blaze_own::testing::bump();
-        let (ok_id, ok_files) = make_shelf("blaze-2026.11");
+        let (ok_id, ok_files) = make_shelf("blaze-2026.11", false);
         let mut ok_shelf = MemShelf(&ok_files);
         let tc = super::Toolchain::open(
             &mut ok_shelf,
@@ -520,7 +644,7 @@ mod std_script_cfg_tests {
         let ecs = tc.crates().iter().find(|c| c.name == "blaze_ecs").expect("blaze_ecs present");
         assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
 
-        let (bad_id, bad_files) = make_shelf("1999");
+        let (bad_id, bad_files) = make_shelf("1999", false);
         let mut bad_shelf = MemShelf(&bad_files);
         let err = super::Toolchain::open(
             &mut bad_shelf,

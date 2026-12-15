@@ -2603,6 +2603,150 @@ mod tests {
         assert!(refused.contains("gone.toml"), "{refused}");
     }
 
+    /// BWU1 describes local members. Compare the actual world keys downstream of resolution,
+    /// where a lock index becomes a package identity and the archive checksum joins the key.
+    #[test]
+    fn rule_21_registry_and_std_keys_are_independent_of_the_checkout() {
+        use blaze_drive::unit_graph_task::{self, Entry as GraphEntry, Unheld};
+        use blaze_fetch::pack::{Builder, Kind, Limits as PackLimits, Mode, PackView};
+        use blaze_unit_graph::{Records, StoreSources, TargetDesc};
+        use blaze_world::{CheckoutPath, Fetched, fixture};
+
+        #[derive(Clone, Copy)]
+        struct Archives<'a>(&'a [(ContentId, &'a [u8])]);
+        impl<'a> Records<'a> for Archives<'a> {
+            fn record(&mut self, source: &blaze_fetch::SourceId<'_>) -> Option<&'a [u8]> {
+                self.0.iter().find(|(key, _)| *key == source.key()).map(|(_, bytes)| *bytes)
+            }
+        }
+
+        struct Checkout;
+        impl blaze_world::Tree for Checkout {
+            fn file(&self, path: &str) -> Option<&[u8]> {
+                panic!("constructing crate identities read checkout source {path}")
+            }
+        }
+
+        struct Keys {
+            member_out: ContentId,
+            std: ContentId,
+            dep: ContentId,
+            app: ContentId,
+        }
+
+        const TRIPLE: &str = "aarch64-apple-darwin";
+        const DEP: &str = "[package]\nname = \"dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[features]\nfast = []\nsmall = []\n[dependencies]\nleaf = \"1\"\n";
+        let resolve = |checkout: &str, dir: &str, checksum: u8, features: &str, leaf: &str, patch: bool| {
+            let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+            let frame = cx.frame();
+            let erased = blaze_own::Erased::new(frame);
+            let alloc = erased.handle();
+            let heap = blaze_own::testing::heap();
+            let fs = io.need_fs().expect("files");
+            let root = fs.open_dir(&cx, &Path::new(checkout).expect("checkout path")).expect("checkout");
+            let put = |path: &str, text: &str| {
+                let path = Path::new(&format!("{dir}/{path}")).expect("path");
+                root.publish(&cx, &path, Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            let (id, files) = fixture::shelf(TRIPLE, fixture::STD, &[("panic", Some("unwind"))], alloc);
+            for (file, bytes) in files {
+                let path = Path::new(&format!("h/{}/{file}", crate::toolchain::SHELF)).expect("shelf path");
+                fs.root().publish(&cx, &path, Content::bytes(&bytes), Durable::No).expect("install fixture");
+            }
+            let mut shelf = crate::toolchain::HomeShelf::open(&cx, &fs, "/h", frame).expect("shelf");
+            let mut records: Vec<(ContentId, &[u8]), &Frame> = Vec::new_in(frame);
+            let mut registry = |name: &str, version: &str, byte: u8, manifest: &str| {
+                // A prefix-only checksum key must fail the archive substitution control.
+                let mut sha256 = [0; 32];
+                sha256[31] = byte;
+                let limits = PackLimits { most_files: 8, most_bytes: 1 << 16, most_path: 128 };
+                let size = u64::try_from(manifest.len()).expect("fixture size");
+                let mut pack = Builder::new(Kind::Crate, sha256, limits, size, alloc).expect("pack");
+                pack.file("Cargo.toml", Mode::File, manifest.as_bytes()).expect("manifest");
+                pack.file("src/lib.rs", Mode::File, b"").expect("library");
+                let key = blaze_fetch::SourceId::Crate { name, version, sha256 }.key();
+                records.push((key, frame.alloc_slice_copy(&pack.finish().expect("archive"))));
+                let hex = crate::fetch::key_hex(&ContentId(sha256));
+                format!("source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n", core::str::from_utf8(&hex).expect("hex"))
+            };
+            let mut extra_lock = "";
+            let dep_source = if patch {
+                put("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\"]\nresolver = \"2\"\n[patch.crates-io]\ndep = { path = \"dep\" }\n");
+                put("dep/Cargo.toml", DEP);
+                put("dep/src/lib.rs", "");
+                std::string::String::new()
+            } else {
+                if checkout == "second" {
+                    put("Cargo.toml", "[workspace]\nmembers = [\"another\", \"app\"]\nresolver = \"2\"\n");
+                    put("another/Cargo.toml", "[package]\nname = \"another\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+                    put("another/src/lib.rs", "");
+                    extra_lock = "[[package]]\nname = \"another\"\nversion = \"0.1.0\"\n";
+                } else {
+                    put("Cargo.toml", "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n");
+                }
+                registry("dep", "1.0.0", checksum, DEP)
+            };
+            let leaf_source = registry("leaf", leaf, 3, &format!("[package]\nname = \"leaf\"\nversion = \"{leaf}\"\nedition = \"2021\"\n"));
+            put("app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = {{ version = \"1\", features = [{features}] }}\n"));
+            put("app/src/lib.rs", "");
+            put("Cargo.lock", &format!("version = 4\n{extra_lock}\
+                [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n\
+                [[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n{dep_source}dependencies = [\"leaf\"]\n\
+                [[package]]\nname = \"leaf\"\nversion = \"{leaf}\"\n{leaf_source}"));
+            let mut rows = Rows::new_in(frame);
+            let manifest = format!("{dir}/Cargo.toml");
+            let mut laid = lay_with_manifest(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, id, heap, frame, alloc, Some(&manifest)).expect("layout");
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let packed = WorkspaceUnits::pack(&laid.members, source, alloc).expect("pack members");
+            let members = WorkspaceUnits::open(&packed).expect("BWU1");
+            let member_out = members.out(members.index(Name::manifest(format!("{dir}/app/Cargo.toml").as_bytes())).expect("app"));
+            let lock = laid.lock.as_ref().expect("lock");
+            let target = || TargetDesc::new(TRIPLE, Vec::new_in(heap.alloc()), heap.alloc());
+            let graph = crate::graph::Graph::new(laid.parts.take().expect("graph parts"), lock, source, target(), target(), false, heap, frame);
+            let archives = Archives(&records);
+            let unheld = Unheld { failed: &[], refused: &[] };
+            let result = unit_graph_task::run(graph.inputs(), lock.lock, archives, PackView::open_source, unheld, heap.alloc()).expect("resolve");
+            let GraphEntry::Made(made) = result else { panic!("all archives supplied") };
+            assert!(made.findings.is_empty() && made.left_out.is_empty(), "fixture must resolve every package cleanly");
+            let decoded = blaze_unit_graph::record::decode(&made.record, alloc).expect("unit graph");
+            let mut paths = Vec::new_in(frame);
+            paths.extend(graph.member_dirs().iter().map(|d| CheckoutPath { id: d.id, dir: d.dir.as_str(), kind: d.kind }));
+            let mut store = StoreSources::new(lock.lock, archives, PackView::open_source, alloc).expect("store");
+            let mut packages = Fetched { store: &mut store, paths: &paths, lock: lock.lock, alloc: erased.bump() };
+            let listed = blaze_world::open_list(&mut shelf, id, TRIPLE, &decoded.graph, lock.lock, &mut packages, erased.bump()).unwrap_or_else(|e| panic!("{e}"));
+            let listed = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(listed, frame));
+            let world = blaze_world::world(&decoded.graph, lock.lock, listed, &mut packages, &Checkout, erased.bump()).unwrap_or_else(|e| panic!("{e}"));
+            assert!(world.refused.is_empty(), "fixture must admit every crate");
+            let key = |name: &str| {
+                let krate = world.crates.iter().find(|c| c.input.name == name).unwrap_or_else(|| panic!("missing {name}"));
+                if name == "dep" {
+                    assert_eq!(krate.member, patch);
+                }
+                krate.input.key.0
+            };
+            Keys { member_out, std: key("std"), dep: key("dep"), app: key("app") }
+        };
+
+        let both = "\"fast\", \"small\"";
+        let base = resolve("first", "ws", 1, both, "1.0.0", false);
+        let moved = resolve("second", "nested/project", 1, "\"small\", \"fast\"", "1.0.0", false);
+        assert_ne!(base.member_out, moved.member_out);
+        assert_ne!(base.app, moved.app);
+        assert_eq!(base.std, moved.std);
+        assert_eq!(base.dep, moved.dep);
+        for (input, changed) in [
+            ("archive checksum", resolve("first", "ws", 2, both, "1.0.0", false)),
+            ("selected features", resolve("first", "ws", 1, "\"fast\"", "1.0.0", false)),
+            ("dependency version", resolve("first", "ws", 1, both, "1.1.0", false)),
+            ("member patch", resolve("first", "ws", 1, both, "1.0.0", true)),
+        ] {
+            assert_eq!(base.std, changed.std, "{input} moved std");
+            assert_ne!(base.dep, changed.dep, "{input} left dep unchanged");
+            assert_ne!(base.app, changed.app, "{input} did not propagate to app");
+        }
+    }
+
     /// `[patch.crates-io]` and transitive path dependencies outside `[workspace.members]` are
     /// tracked as layout leaves (so editing them moves `units_source`), skipped cleanly when
     /// absent from `Cargo.lock`, classified as `PathKind::External`, and resolve `UnitGraph`
