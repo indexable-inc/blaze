@@ -150,6 +150,7 @@ pub(crate) fn file_area(home_root: Option<crate::store::HomeRoot<'_>>, outputs: 
 pub(crate) const MODULE_LISTING: &str = "build-script/modules";
 
 /// The store `script_unit::Setting::store` names: `<home>/.blaze` (its `build-script/`).
+#[cfg(test)]
 pub(crate) const STORE_UNDER_HOME: &str = blaze_paths::home::ROOT;
 
 /// What every command asks of a script today: `check`'s placement and C mode (C requests kept,
@@ -1063,7 +1064,12 @@ impl CheckedHexSlot {
             }
             let odd = seq.wrapping_add(1);
             match self.seq.compare_exchange_weak(seq, odd, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return odd,
+                Ok(_) => {
+                    // Pair with try_load_once's acquire fence. A reader that sees any
+                    // relaxed payload write must also see at least this odd sequence.
+                    core::sync::atomic::fence(Ordering::Release);
+                    return odd;
+                }
                 Err(actual) => seq = actual,
             }
         }
@@ -1582,16 +1588,6 @@ impl<'a> CommandProbes<'a> {
             self.env.heap.alloc(),
             self.env.heap.shared(),
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn c_probes_initialized(&self) -> bool {
-        self.inner.c_probes_initialized()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn spawn_setting_initialized(&self) -> bool {
-        self.inner.spawn_setting_initialized()
     }
 }
 
@@ -2356,17 +2352,6 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(shared) => shared,
         Err(words) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{words}")), hole: true }),
     };
-    let _ran_as = {
-        let erased = blaze_own::Erased::new(frame);
-        RanAs::of(&blaze_proc_macro::native_unit::placed_in_store(
-            &shared.store,
-            graph,
-            script,
-            MODE,
-            crate::graph::TRIPLE,
-            erased.handle(),
-        ))
-    };
     let mut io_scratch = match bstd::mem::Frame::new(bstd::mem::Tag::Other) {
         Ok(scratch) => scratch,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
@@ -2510,13 +2495,16 @@ fn failed_text(what: &'static str, text: &str, hole: bool) -> Ran {
 /// The run on the worker; a kept member run's reads of the checkout onto `checkout`, or why its
 /// record is right for this command only onto `unkept`.
 fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engine_script_reads::ReadList, unkept: &mut Option<crate::engine_script_reads::NoCell>) -> Ran {
-    let _cx = cx.span("script: run one build script");
+    let cx = cx.span("script: run one build script");
     let erased = Erased::new(scratch);
     let alloc = erased.handle();
     let shared = job.shared;
-    let decoded = match blaze_unit_graph::record::decode(shared.graph_record, alloc) {
-        Ok(decoded) => decoded,
-        Err(refused) => return failed("the unit graph record does not decode", format_args!("the unit graph record at byte {}: {}", refused.at, refused.why), false),
+    let decoded = {
+        let _span = cx.span("script: decode unit graph");
+        match blaze_unit_graph::record::decode(shared.graph_record, alloc) {
+            Ok(decoded) => decoded,
+            Err(refused) => return failed("the unit graph record does not decode", format_args!("the unit graph record at byte {}: {}", refused.at, refused.why), false),
+        }
     };
     let graph = &decoded.graph;
     let unit: &Unit<'_> = &graph.units[job.script.index()];
@@ -2546,6 +2534,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Ok(served) => served,
         Err(ran) => return ran,
     };
+    let placement = cx.span("script: digest inputs and place native module");
     let files_digest = match (&job.files, shared.checkout) {
         (Files::Member { dir } | Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
             let pkg_dir = if dir.is_empty() { checkout.path().to_path_buf() } else { checkout.path().join(dir) };
@@ -2574,8 +2563,9 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Some(shared.producer_id),
         alloc,
     );
+    drop(placement);
     let native_run = match runner {
-        Runner::Native { .. } => match job.probes.native_run_for_script(cx, job.workers, can_skip_clang_shelf) {
+        Runner::Native { .. } => match job.probes.native_run_for_script(&cx.span("script: initialize shared runner"), job.workers, can_skip_clang_shelf) {
             // No SDK: a function of the run's key, which holds "no SDK" ([`Shared::no_sdk`]), so
             // filed. An SDK and the setting still refused (its shelf, its fact shim): a fact of the
             // machine no key holds yet, so a hole, asked again next command.
@@ -2599,7 +2589,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         // fast pinned table answers first, any other `autocfg` / `build.rs` probe is checked by
         // Blaze's front end (ZERO `rustc`).
         probes: shared.probes.as_ref().map(blaze_own::Share::share),
-        c_probes: Some(shared.c_probes.with_cx(cx)),
+        c_probes: Some(shared.c_probes.with_cx(&cx)),
         c_mode: C_MODE,
         mode: MODE,
         native,
@@ -2623,7 +2613,11 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // its error (`ScriptError`), so no read list makes it stand, and standing on its drive inputs
     // alone would keep it failed past the edit that fixes it (rule 21).
     let failed_hole = is_checkout && matches!(job.checkout, CheckoutReads::Kept { .. });
-    let ran = match script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, alloc) {
+    let outputs = {
+        let _span = cx.span("script: outputs_given");
+        script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, alloc)
+    };
+    let ran = match outputs {
         Ok(ran) => ran,
         Err(error) => {
             let hole = failed_hole || error.is_host_environment_failure();
@@ -2742,6 +2736,7 @@ pub(crate) enum AdmitError<'a> {
     FactFailed(blaze_own::AString<'a>),
 }
 
+#[cfg(test)]
 pub(crate) fn admit_reads(
     observed: &[blaze_proc_macro::script_sandbox::Read],
     ran_as: RanAs,

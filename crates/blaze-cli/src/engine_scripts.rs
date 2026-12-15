@@ -41,6 +41,7 @@ use crate::engine_status::CoordinatorOp;
 use crate::engine_tasks::WHOLE;
 use crate::engine_units::{Discovered, Failure, Published, drive_task, published};
 use crate::fetch::FetchEnv;
+use crate::script_modules::LookupPlan;
 use crate::scripts::{Prepared, Ran};
 use crate::work::{self, Did};
 
@@ -346,24 +347,54 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
     fn kept(&self) -> crate::store::StoreKept { crate::store::StoreKept::default() }
 }
 
-impl ModuleJob<'_> {
-    fn set_worker_budget(&mut self, budget: usize) {
+/// One reservation governs both the physical pool and the nested native compiler.
+/// Even an ordinary lookup can discover a miss on the worker.
+#[derive(Clone, Copy)]
+enum Reservation {
+    Run,
+    Cold { mode: crate::native_module_compile::CompileMode, slots: usize },
+}
+
+impl Reservation {
+    fn slots(self) -> usize {
         match self {
-            Self::Build { compile: Some(inputs), .. }
-            | Self::Proc { compile: Some(inputs), .. } => {
-                inputs.worker_budget = Some(budget);
+            Self::Run => 1,
+            Self::Cold { slots, .. } => slots,
+        }
+    }
+}
+
+impl ModuleJob<'_> {
+    fn reserve(&mut self, reservation: Reservation) -> LookupPlan {
+        match self {
+            Self::Build { compile, .. } | Self::Proc { compile, .. } => {
+                if let Some(inputs) = compile {
+                    inputs.worker_budget = Some(reservation.slots());
+                }
             }
-            _ => {}
+            #[cfg(test)]
+            Self::Fixture => {}
+        }
+        match reservation {
+            Reservation::Run => LookupPlan::CheckStore,
+            Reservation::Cold { .. } => LookupPlan::ConfirmedMiss,
         }
     }
 
     fn run(
-        self,
+        mut self,
         cx: &Cx,
         task: EngineTask,
         slot: crate::engine_status::SlotHandle<'_>,
         heap: &'static blaze_own::Heap,
+        reservation: Reservation,
     ) -> Result<WorkerOutput, CliError> {
+        let plan = self.reserve(reservation);
+        let span = cx.span(match plan {
+            LookupPlan::CheckStore => "Scripts: module lookup",
+            LookupPlan::ConfirmedMiss => "Scripts: module compilation",
+        });
+        let cx = &span;
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
@@ -371,7 +402,7 @@ impl ModuleJob<'_> {
         let drive = |inputs| drive_task(name, task.key, task.planned.source, inputs, Vec::new_in(alloc), alloc);
         let did = match self {
             Self::Build { wanted, home_root, scripts_producer, compile } => {
-                crate::script_modules::run(cx, home_root, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
+                crate::script_modules::run(cx, home_root, wanted, plan, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
             }
             #[cfg(test)]
             Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found {
@@ -524,14 +555,13 @@ pub(crate) struct PoolSlots {
 
 impl PoolSlots {
     pub(crate) fn free(&self) -> bool { self.used.get() < self.width }
-    pub(crate) fn free_slots(&self) -> usize { self.width.saturating_sub(self.used.get()) }
+    pub(crate) fn free_slots(&self) -> usize { self.width - self.used.get() }
     pub(crate) fn used(&self) -> usize { self.used.get() }
     pub(crate) fn take(&self) { self.take_n(1); }
     pub(crate) fn take_n(&self, n: usize) {
-        let n = n.max(1);
         assert!(
-            self.used.get().saturating_add(n) <= self.width,
-            "admitting {n} worker slot(s) past the configured pool width {} (used {})",
+            n != 0 && n <= self.free_slots(),
+            "invalid reservation of {n} worker slot(s) for pool width {} (used {})",
             self.width,
             self.used.get(),
         );
@@ -539,8 +569,9 @@ impl PoolSlots {
     }
     pub(crate) fn release(&self) { self.release_n(1); }
     pub(crate) fn release_n(&self, n: usize) {
-        let n = n.max(1);
-        self.used.set(self.used.get().saturating_sub(n));
+        let used = self.used.get();
+        assert!(n != 0 && n <= used, "invalid release of {n} worker slot(s) with {used} reserved");
+        self.used.set(used - n);
     }
 }
 
@@ -553,7 +584,6 @@ pub(crate) struct ScriptQueue<'s> {
     slots: &'s PoolSlots,
     width: usize,
     native_running: usize,
-    cold_compiles_running: usize,
     cold_running_by_mode: [usize; 2],
     cold_warmed: [bool; 2],
     compile_inputs: Option<crate::native_module_compile::CompileInputs<'s>>,
@@ -566,6 +596,7 @@ pub(crate) struct ScriptQueue<'s> {
     macro_weights: Vec<(ContentId, u32), &'s Frame>,
     order: BTreeMap<(bool, Name), EngineTask, &'s Frame>,
     waiting: BTreeMap<(ScriptLane, bool, Name), EngineTask, &'s Frame>,
+    lookups: BTreeMap<(ScriptLane, Name), SpawnWorkerArgs<'s>, &'s Frame>,
     cold_waiting: BTreeMap<(u32, bool, Name), ColdCompileTask<'s>, &'s Frame>,
     running: BTreeMap<Name, Running<'s>, &'s Frame>,
     answered: BTreeMap<Name, (EngineTask, u64, u64), &'s Frame>,
@@ -584,14 +615,14 @@ impl<'s> ScriptQueue<'s> {
         Self {
             scope, jobs, waiter: jobs.alloc(blaze_core::wait::Parker::new()),
             slots: jobs.alloc(PoolSlots { width, used: core::cell::Cell::new(0) }),
-            width, native_running: 0, cold_compiles_running: 0,
+            width, native_running: 0,
             cold_running_by_mode: [0, 0], cold_warmed: [false, false],
             compile_inputs: None,
             wave_lease: None,
             unit_weights: Vec::new_in(jobs),
             macro_weights: Vec::new_in(jobs),
             order: BTreeMap::new_in(jobs), waiting: BTreeMap::new_in(jobs),
-            cold_waiting: BTreeMap::new_in(jobs),
+            lookups: BTreeMap::new_in(jobs), cold_waiting: BTreeMap::new_in(jobs),
             running: BTreeMap::new_in(jobs),
             answered: BTreeMap::new_in(jobs),
             joined_later: Vec::new_in(jobs), clock: &handles.env.clock,
@@ -682,7 +713,7 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn queued_len(&self) -> usize {
-        self.order.len().max(self.waiting.len() + self.cold_waiting.len())
+        self.order.len().max(self.waiting.len() + self.lookups.len() + self.cold_waiting.len())
     }
 
     fn module_weight_for_unit(&self, unit: UnitId) -> u32 {
@@ -697,42 +728,14 @@ impl<'s> ScriptQueue<'s> {
             .map_or(0, |(_, w)| *w)
     }
 
-    /// True when at least one cold-missing `MacroModule` is waiting for `PoolSlots` to drain so
-    /// either an unwarmed mode's warmup leader can launch at full machine width or a warmed mode
-    /// can launch up to `steady_max_compiles(width)` concurrent compiles. Used to pause admitting
-    /// competing `Names` / `Script` tasks until enough `PoolSlots` free up.
-    pub(crate) fn needs_slots_for_cold_compile(&self) -> bool {
-        if self.cold_waiting.is_empty() {
-            return false;
-        }
-        let steady_max = crate::native_module_compile::steady_max_compiles(self.width);
-        self.cold_waiting.values().any(|cold| {
-            let m = cold.mode.index();
-            if !self.cold_warmed[m] {
-                self.cold_running_by_mode[m] == 0
-            } else {
-                self.cold_compiles_running < steady_max
-            }
-        })
-    }
-
-    /// Picks the highest-weight (LPT) admittable cold compile from `cold_waiting` together with
-    /// its reserved `PoolSlots` budget:
-    /// - An unwarmed mode's warmup leader runs at full `width` once `slots.used() == 0` so all
-    ///   `width - 1` pool threads stay genuinely idle for `BatchWalkDriver::scope.must_overlap`.
-    /// - Warmed modes fan out up to `steady_max_compiles(width)` concurrent compiles (`4` on 8
-    ///   workers, `2` on 4 workers), boosting a lone remaining tail compile to all `free` slots.
-    /// - Guaranteed progress: whenever `slots.used() == 0 && !cold_waiting.is_empty()`, returns
-    ///   `Some`.
-    fn next_admittable_cold(&self) -> Option<((u32, bool, Name), usize)> {
-        next_admittable_cold_from(
+    fn cold_admission(&self, fast: FastWork) -> Admission<(u32, bool, Name)> {
+        cold_admission(
             &self.cold_waiting,
             |cold| cold.mode,
-            self.width,
-            self.slots.used(),
-            self.cold_compiles_running,
+            self.slots,
             &self.cold_running_by_mode,
             &self.cold_warmed,
+            fast,
         )
     }
 
@@ -762,6 +765,8 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn drain(&mut self, cx: &Cx) -> Result<(), CliError> {
+        self.lookups.clear();
+        self.cold_waiting.clear();
         let mut failure = None;
         while let Some((_, run)) = self.running.pop_first() {
             if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
@@ -769,7 +774,6 @@ impl<'s> ScriptQueue<'s> {
             drop(run.output.lock().take());
             self.slots.release_n(run.reserved_slots);
             if let Some(mode) = run.cold_mode {
-                self.cold_compiles_running = self.cold_compiles_running.saturating_sub(1);
                 self.cold_running_by_mode[mode.index()] =
                     self.cold_running_by_mode[mode.index()].saturating_sub(1);
             }
@@ -790,19 +794,19 @@ impl<'s> ScriptQueue<'s> {
     pub(crate) fn first_ready(&self) -> Option<EngineTask> {
         self.order
             .iter()
-            .find(|((_, name), _)| self.answered.contains_key(name))
+            .find(|((_, name), _)| self.is_finished(*name))
             .map(|(_, task)| *task)
     }
 
     pub(crate) fn next_ready_in_phase(&self, phase: blaze_engine::Phase) -> Option<EngineTask> {
         self.order
             .iter()
-            .find(|((_, name), task)| task.planned.phase == phase && self.answered.contains_key(name))
+            .find(|((_, name), task)| task.planned.phase == phase && self.is_finished(*name))
             .map(|(_, task)| *task)
     }
 
     pub(crate) fn active_scripts(&self) -> usize {
-        self.waiting.len() + self.cold_waiting.len() + self.running.len()
+        self.waiting.len() + self.lookups.len() + self.cold_waiting.len() + self.running.len()
     }
 
     pub(crate) fn urgent(&self) -> bool {
@@ -810,7 +814,7 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn urgent_ready(&self) -> bool {
-        self.order.iter().any(|((leaf, name), _)| !*leaf && self.answered.contains_key(name))
+        self.order.iter().any(|((leaf, name), _)| !*leaf && self.is_finished(*name))
     }
 
     #[cfg(test)]
@@ -1464,8 +1468,7 @@ struct SpawnWorkerArgs<'s> {
     name: Name,
     job: ScriptWork<'s>,
     drive: blaze_drive::Task<'static>,
-    reserved_slots: usize,
-    cold_mode: Option<crate::native_module_compile::CompileMode>,
+    reservation: Reservation,
 }
 
 impl<'f> ScriptsStage<'f> {
@@ -1929,12 +1932,7 @@ impl<'f> ScriptsStage<'f> {
     }
 
     /// Admit every engine-selected task before the coordinator harvests either stage.
-    pub(crate) fn submit<'s>(
-        &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
-        names: &mut NamesStage<'f>, tasks: &[EngineTask], queue: &mut ScriptQueue<'s>, frame: &'f Frame,
-    ) -> Result<(), CliError>
-    where 'f: 's,
-    {
+    fn submit(&self, names: &NamesStage<'f>, tasks: &[EngineTask], queue: &mut ScriptQueue<'_>) -> Result<(), CliError> {
         for task in tasks {
             let name = task.planned.name;
             let run = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().map(|at| &self.runs[at]);
@@ -1951,7 +1949,7 @@ impl<'f> ScriptsStage<'f> {
             };
             queue.waiting.insert((lane, leaf, name), *task);
         }
-        self.dispatch(cx, store, handles, names, queue, frame)
+        Ok(())
     }
 
     /// Human-readable task label and [`blaze_screen::WorkKind`] for the live inline status UI.
@@ -2004,9 +2002,13 @@ impl<'f> ScriptsStage<'f> {
             name,
             job,
             drive,
-            reserved_slots,
-            cold_mode,
+            reservation,
         } = args;
+        let reserved_slots = reservation.slots();
+        let cold_mode = match reservation {
+            Reservation::Run => None,
+            Reservation::Cold { mode, .. } => Some(mode),
+        };
         let (work_kind, label) = self.status_info(name, Some(&job));
         queue.slots.take_n(reserved_slots);
         let finished: &'s bstd::sync::Flag = queue.jobs.alloc(bstd::sync::Flag::new());
@@ -2033,14 +2035,14 @@ impl<'f> ScriptsStage<'f> {
             let shown = board.show_kind(Stage::Scripts, work_kind, label, 0, board.now(clock));
             let slot = shown.handle();
             let result = match job {
-                ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap)) {
+                ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap, reservation)) {
                     Ok(result) => result?,
                     Err(work::Panicked) => {
                         let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
                         WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
                     }
                 },
-                ScriptWork::Script(job) => WorkerOutput::Run(crate::scripts::pooled(cx, &job, clock)),
+                ScriptWork::Script(job) => WorkerOutput::Run(crate::scripts::pooled(&cx.span("Scripts: script execution"), &job, clock)),
                 #[cfg(test)]
                 ScriptWork::Double(runner, name, plant, producers) => WorkerOutput::Run(runner.run(cx, root, name, plant, producers)),
             };
@@ -2051,7 +2053,6 @@ impl<'f> ScriptsStage<'f> {
         });
         queue.native_running += usize::from(lane == ScriptLane::Native);
         if let Some(mode) = cold_mode {
-            queue.cold_compiles_running += 1;
             queue.cold_running_by_mode[mode.index()] += 1;
         }
         // A script runs once: it was just taken from `waiting`/`cold_waiting`, so a running task
@@ -2065,9 +2066,10 @@ impl<'f> ScriptsStage<'f> {
         }
     }
 
-    pub(crate) fn dispatch<'s>(
+    fn dispatch<'s, 'a: 's>(
         &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
         names: &mut NamesStage<'f>, queue: &mut ScriptQueue<'s>, frame: &'f Frame,
+        mut names_queue: Option<&mut crate::engine_names::NamesQueue<'s, 'a>>,
     ) -> Result<(), CliError>
     where 'f: 's,
     {
@@ -2083,20 +2085,10 @@ impl<'f> ScriptsStage<'f> {
         //    - Cold-missing `MacroModule` tasks enqueue into `queue.cold_waiting` ordered by
         //      LPT heaviest-first weight (`u32::MAX - weight`) so ALL wave-0 lookups classify
         //      before choosing the heaviest `syn`-bearing warmup leader at `t = 0`.
-        //    - In simulated tests (`self.runner.is_some()`), `Fixture` lookups require a slot, so
-        //      if `prepare_lookup` returns `Dispatch::Run` with no free slot, re-insert and stop.
-        #[cfg(test)]
-        let simulated_macros = self.runner.is_some();
-        #[cfg(not(test))]
-        let simulated_macros = false;
+        //    - Keep ambiguous lookups for one-slot admission without preparing them twice.
         loop {
-            let candidate = queue
-                .waiting
-                .keys()
-                .find(|(_, _, name)| {
-                    name.kind == Kind::Given
-                        || (name.kind == Kind::MacroModule && (!simulated_macros || queue.slots.free()))
-                })
+            let candidate = queue.waiting.keys()
+                .find(|(_, _, name)| matches!(name.kind, Kind::Given | Kind::MacroModule))
                 .copied();
             let Some((lane, leaf, name)) = candidate else { break };
             let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected task was waiting");
@@ -2127,113 +2119,96 @@ impl<'f> ScriptsStage<'f> {
                     );
                 }
                 Dispatch::Run(job, drive) => {
-                    if queue.slots.free() {
-                        self.spawn_worker(
-                            handles,
-                            queue,
-                            SpawnWorkerArgs {
-                                task,
-                                lane,
-                                name,
-                                job,
-                                drive,
-                                reserved_slots: 1,
-                                cold_mode: None,
-                            },
-                        );
-                    } else {
-                        queue.waiting.insert((lane, leaf, name), task);
-                        break;
+                    queue.lookups.insert((lane, name), SpawnWorkerArgs {
+                        task, lane, name, job, drive, reservation: Reservation::Run,
+                    });
+                }
+            }
+        }
+
+        // A synchronous module answer can release a script as soon as it is filed.
+        // Protect its slot too, even before the engine can expose that reader.
+        let pending_reader = !queue.cold_waiting.is_empty() && queue.answered.keys().any(|name| {
+            matches!(name.kind, Kind::Script | Kind::MacroModule)
+                && self.runs.binary_search_by_key(name, |run| run.task.planned.name)
+                    .is_ok_and(|at| !self.runs[at].readers.is_empty())
+        });
+        let fast = FastWork {
+            scripts_ready: queue.next_dispatchable(max_native_roots).is_some() || pending_reader,
+            names_ready: names_queue.as_ref().is_some_and(|q| q.active_names() > q.running_len()),
+            running: queue.running.len() - queue.cold_running_by_mode.iter().sum::<usize>()
+                + names_queue.as_ref().map_or(0, |q| q.running_len()),
+        };
+        let headroom = loop {
+            match queue.cold_admission(fast) {
+                Admission::Start(key, slots) => {
+                    let cold = queue.cold_waiting.remove(&key).expect("selected cold module is waiting");
+                    self.spawn_worker(handles, queue, SpawnWorkerArgs {
+                        task: cold.task,
+                        lane: cold.lane,
+                        name: key.2,
+                        job: ScriptWork::Module(cold.job),
+                        drive: cold.drive,
+                        reservation: Reservation::Cold { mode: cold.mode, slots },
+                    });
+                }
+                Admission::Fast(slots) => break slots,
+            }
+        };
+
+        // Both queues use the same free-slot test. Hold back only the slots that
+        // must drain for the next eligible compile, including during Names dispatch.
+        let held = queue.slots.free_slots() - headroom;
+        if held != 0 {
+            queue.slots.take_n(held);
+        }
+        let result = (|| {
+            while queue.slots.free() {
+                let Some((lane, leaf, name)) = queue.next_dispatchable(max_native_roots) else { break };
+                let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected script was waiting");
+                let began = crate::engine_times::ns(handles.env.clock.now().since_start());
+                match self.prepare_run(cx, store, handles, names, task, frame, queue.jobs)? {
+                    Dispatch::Answered(done) => {
+                        let board = handles.board;
+                        let clock = &handles.env.clock;
+                        let (kind, label) = self.status_info(name, None);
+                        board.show_kind(Stage::Scripts, kind, label, 0, board.now(clock)).end(board.now(clock));
+                        self.completed.insert(name, done);
+                        queue.answered.insert(name, (task, began, crate::engine_times::ns(handles.env.clock.now().since_start())));
                     }
+                    Dispatch::Run(job, drive) => {
+                        self.spawn_worker(handles, queue, SpawnWorkerArgs {
+                            task, lane, name, job, drive, reservation: Reservation::Run,
+                        });
+                    }
+                    Dispatch::ColdCompile { .. } => unreachable!("only a module lookup can require a cold compile"),
                 }
             }
-        }
-
-        // 2. Admit cold-missing native module compiles in LPT heaviest-first order, reserving
-        //    `reserved` slots on `PoolSlots` (`width` for an unwarmed mode's warmup leader once
-        //    all slots drain; `steady_worker_budget` per steady compile once warmed or pre-seeded
-        //    from `<store>/native-code-v1/`) so `reserved - 1` `bstd::task::Pool` threads stay
-        //    genuinely idle for `BatchWalkDriver`'s `scope.must_overlap` (eliminating `1.02x`
-        //    wave-0 serialization).
-        while let Some((key, reserved)) = queue.next_admittable_cold() {
-            let Some(mut cold) = queue.cold_waiting.remove(&key) else { break };
-            let (_, _, name) = key;
-            cold.job.set_worker_budget(reserved);
-            self.spawn_worker(
-                handles,
-                queue,
-                SpawnWorkerArgs {
-                    task: cold.task,
-                    lane: cold.lane,
-                    name,
-                    job: ScriptWork::Module(cold.job),
-                    drive: cold.drive,
-                    reserved_slots: reserved,
-                    cold_mode: Some(cold.mode),
-                },
-            );
-        }
-
-        // 3. Dispatch remaining ready `Kind::Script` tasks onto free slots unless a cold compile
-        //    is waiting for slots to drain.
-        while queue.slots.free() && !queue.needs_slots_for_cold_compile() {
-            let Some((lane, leaf, name)) = queue.next_dispatchable(max_native_roots) else { break };
-            let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected script was waiting");
-            let began = crate::engine_times::ns(handles.env.clock.now().since_start());
-            let prepared = match name.kind {
-                Kind::Given => {
-                    let board = handles.board;
-                    let clock = &handles.env.clock;
-                    let (kind, label) = self.status_info(name, None);
-                    board.show_kind(Stage::Scripts, kind, label, 0, board.now(clock)).end(board.now(clock));
-                    queue.answered.insert(name, (task, began, began));
-                    continue;
-                }
-                Kind::MacroModule => self.prepare_lookup(cx, store, handles, names, task, queue, frame)?,
-                _ => self.prepare_run(cx, store, handles, names, task, frame, queue.jobs)?,
-            };
-            match prepared {
-                Dispatch::Answered(done) => {
-                    let board = handles.board;
-                    let clock = &handles.env.clock;
-                    let (kind, label) = self.status_info(name, None);
-                    board.show_kind(Stage::Scripts, kind, label, 0, board.now(clock)).end(board.now(clock));
-                    self.completed.insert(name, done);
-                    queue.answered.insert(name, (task, began, crate::engine_times::ns(handles.env.clock.now().since_start())));
-                }
-                Dispatch::ColdCompile { job, drive, weight } => {
-                    let inv_weight = u32::MAX.saturating_sub(weight);
-                    let mode = job.compile_mode();
-                    queue.cold_waiting.insert(
-                        (inv_weight, leaf, name),
-                        ColdCompileTask { task, lane, mode, job, drive },
-                    );
-                }
-                Dispatch::Run(job, drive) => {
-                    self.spawn_worker(
-                        handles,
-                        queue,
-                        SpawnWorkerArgs {
-                            task,
-                            lane,
-                            name,
-                            job,
-                            drive,
-                            reserved_slots: 1,
-                            cold_mode: None,
-                        },
-                    );
-                }
+            // A queued lookup must not steal the slot set aside for Names.
+            if fast.names_ready && queue.cold_running_by_mode.iter().any(|&n| n != 0)
+                && let Some(names) = names_queue.take()
+            {
+                names.dispatch();
             }
+            while queue.slots.free() {
+                let Some((_, lookup)) = queue.lookups.pop_first() else { break };
+                self.spawn_worker(handles, queue, lookup);
+            }
+            if let Some(names) = names_queue {
+                names.dispatch();
+            }
+            Ok(())
+        })();
+        if held != 0 {
+            queue.slots.release_n(held);
         }
-        Ok(())
+        result
     }
 
-    /// Observe a worker and fill its freed slot. This never publishes records. Canonical
-    /// filing can therefore wait for one name while later ready jobs already run.
-    pub(crate) fn observe_next<'s>(
-        &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
-        names: &mut NamesStage<'f>, queue: &mut ScriptQueue<'s>, frame: &'f Frame,
+    /// Release the reservation and record the answer. Refill only after filing
+    /// exposes its readers to the next joint Scripts and Names admission.
+    fn observe_next<'s>(
+        &mut self, cx: &Cx, handles: &Handles<'s, 'f>, queue: &mut ScriptQueue<'s>, frame: &'f Frame,
     ) -> Result<(), CliError>
     where 'f: 's,
     {
@@ -2271,7 +2246,6 @@ impl<'f> ScriptsStage<'f> {
             // compile calls `scope.must_overlap`.
             let res = handle.join(cx);
             queue.slots.release_n(reserved_slots);
-            queue.cold_compiles_running = queue.cold_compiles_running.saturating_sub(1);
             queue.cold_running_by_mode[mode.index()] =
                 queue.cold_running_by_mode[mode.index()].saturating_sub(1);
             res.err()
@@ -2312,20 +2286,17 @@ impl<'f> ScriptsStage<'f> {
         self.completed.insert(name, done);
         queue.answered.insert(name, (task, start, end));
         queue.native_running -= usize::from(lane == ScriptLane::Native);
-        self.dispatch(cx, store, handles, names, queue, frame)
+        Ok(())
     }
 
     /// File the logical frontier's chosen task, independent of worker delivery order.
-    pub(crate) fn finish<'s, 'a>(
-        &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
+    fn finish<'s, 'a>(
+        &mut self, handles: &Handles<'s, 'f>,
         names: &mut NamesStage<'f>, queue: &mut ScriptQueue<'s>, name: Name,
         buffer: &mut Buffer<'a>, times: &mut crate::engine_times::Times, alloc: SharedAlloc<'a>, frame: &'f Frame,
     ) -> Result<EngineTask, CliError>
     where 'f: 's,
     {
-        while !queue.answered.contains_key(&name) {
-            self.observe_next(cx, store, handles, names, queue, frame)?;
-        }
         let (task, start, end) = queue.answered.remove(&name).expect("the chosen script has answered");
         times.interval(name, start, end);
         if queue.order.remove(&(false, name)).is_none() && queue.order.remove(&(true, name)).is_none() {
@@ -2495,8 +2466,15 @@ impl<'f> ScriptsStage<'f> {
     ) -> Result<Dispatch<'f, 's>, CliError>
     where 'f: 's,
     {
+        let lookup = cx.span("Scripts: prepare module lookup");
+        let cx = &lookup;
         let drive = self.drive(&task, handles.env.heap.alloc())?;
         let name = drive.name;
+        let unread = |rule: &'static str, message: core::fmt::Arguments<'_>| {
+            let failed = TaskFailure { name, why: Why::Refused { what: "the module store could not be read", rule } };
+            let words = bstd::mem::format_in!(frame, "{message}");
+            Did::Hole(failed, work::held_str(words.as_str(), frame))
+        };
         let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "the names world, made by the planner, is gone (engine_scripts.rs `prepare_lookup`)" })?;
         let graph_key = self.output(Name::unit_graph()).flatten().map(|(key, _)| key);
         if world.script_module(name.subject).is_some() {
@@ -2613,26 +2591,16 @@ impl<'f> ScriptsStage<'f> {
             )?;
             let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
             let home_root = handles.env.home_root();
-            if compile.is_some()
+            if wanted.allows_files_lookup() && compile.is_some()
                 && let Some(root) = home_root
             {
                 let store_dir = root.store_dir();
                 let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
-                match blaze_proc_macro::script_unit::module_of_native_files(
-                    &store_dir,
-                    wanted.package,
-                    wanted.version,
-                    wanted.features,
-                    crate::graph::TRIPLE,
-                    wanted.files,
-                    Some(producer_id.as_str()),
-                ) {
-                    Ok(Some(record)) if wanted.deps.is_none() && wanted.expected_probes.is_none() => {
-                        if let Ok(digest) = std::fs::read_to_string(record.join("bin-sha256")) {
-                            let mut made = work::Made::new_in(name, frame);
-                            made.out = crate::script_modules::module_out(&digest);
-                            return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(made))?));
-                        }
+                match crate::script_modules::lookup_digest(&store_dir, &wanted, producer_id.as_str()) {
+                    Ok(Some(digest)) => {
+                        let mut made = work::Made::new_in(name, frame);
+                        made.out = crate::script_modules::module_out(&digest);
+                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(made))?));
                     }
                     Ok(None) => {
                         let weight = queue.module_weight_for_unit(wanted.script_unit);
@@ -2642,7 +2610,12 @@ impl<'f> ScriptsStage<'f> {
                             weight,
                         });
                     }
-                    Ok(Some(_)) | Err(_) => {}
+                    Err(error) => {
+                        let answer = unread(crate::script_modules::RULE, format_args!(
+                            "the build script of {} {}: {error}", wanted.package, wanted.version
+                        ));
+                        return Ok(Dispatch::Answered(Completed::answer(drive, answer)?));
+                    }
                 }
             }
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home_root, scripts_producer, compile }), drive));
@@ -2721,7 +2694,10 @@ impl<'f> ScriptsStage<'f> {
                         };
                         return Ok(Dispatch::ColdCompile { job: lookup, drive, weight });
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        let answer = unread("macros.rs", format_args!("the proc-macro module store: {error}"));
+                        return Ok(Dispatch::Answered(Completed::answer(drive, answer)?));
+                    }
                 }
             }
         }
@@ -3082,7 +3058,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         self.script_reads.clear();
         while engine.next_phase_in(Stage::Scripts, &mut |name, pending| scripts.producers_ready(name, pending, &mut self.script_reads))?.is_some() {
             let mark = handles.board.phase_began(Stage::Scripts, engine.tasks().len() as u64, handles.board.now(&handles.env.clock));
-            scripts.submit(cx, store, handles, names, engine.tasks(), &mut self.scripts, frame)?;
+            scripts.submit(names, engine.tasks(), &mut self.scripts)?;
             handles.board.phase_ended(mark, 0, handles.board.now(&handles.env.clock));
             self.script_reads.clear();
         }
@@ -3092,11 +3068,11 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         // invariant, keeps `Scripts` at 0 crate records read when no script runs, and lets
         // `Names` run at full unthrottled width once it is known whether any `Script` woke up.
         if self.scripts.only_given() {
-            return Ok(());
+            return scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame, None);
         }
         #[cfg(test)]
         if runner_clock().is_some_and(|clock| clock.global_names_barrier()) && (!self.scripts.is_empty() || engine.has_pending_stage(Stage::Scripts)) {
-            return Ok(());
+            return scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame, None);
         }
         let runnable_scripts = self.scripts.active_scripts()
             + usize::from(engine.has_pending_stage(Stage::Scripts) && self.scripts.active_scripts() == 0);
@@ -3163,13 +3139,9 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             }
             handles.board.phase_ended(mark, 0, handles.board.now(&handles.env.clock));
         }
-        // Dispatch all newly enqueued `Names` tasks together in critical-path priority order so
-        // high-fanout hubs claim worker slots ahead of arbitrary hash-first leaf crates, pausing
-        // only while a cold-missing native module compile is waiting for `PoolSlots` to drain.
-        if !self.scripts.needs_slots_for_cold_compile() {
-            self.names.dispatch();
-        }
-        Ok(())
+        // The engine has selected both frontiers. A blocked Names task still in
+        // the engine cannot take a slot away from the cold leader.
+        scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame, Some(&mut self.names))
     }
 
     /// Release links readers first, then downstream crate scopes. Once the
@@ -3185,12 +3157,12 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         }
     }
 
-    /// Number of currently runnable (`waiting` + `running`) `Scripts` and `Names` tasks in flight.
-    /// Used by `PipelinedDag` to batch downstream `Heads`/`Bodies` flushes while upstream waves
-    /// saturate the worker pool, while flushing immediately when upstream parallelism drops below
-    /// `workers / 2`.
+    /// Slot demand for `engine_check::consumer_slot`. A single running module can
+    /// reserve the full pool, leaving no room for Heads or Bodies.
     pub(crate) fn runnable_upstream(&self) -> usize {
-        self.scripts.active_scripts().saturating_add(self.names.active_names())
+        let waiting_scripts = self.scripts.active_scripts() - self.scripts.running.len();
+        let waiting_names = self.names.active_names() - self.names.running_len();
+        self.scripts.slots.used() + waiting_scripts + waiting_names
     }
 
     /// Highest-priority ALREADY-FINISHED task across Scripts and Names.
@@ -3205,21 +3177,17 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     }
 
     /// Waits for ANY ready completion (never head-of-line blocking on a hash-first or wave-wide
-    /// straggler), drains all currently finished workers so freed slots dispatch immediately,
+    /// straggler), drains all currently finished workers without refilling ahead of readers,
     /// files the highest-priority ready task along with any other ALREADY-FINISHED siblings in its
     /// `Phase`, and returns that `Phase` so downstream dependents admit immediately.
     pub(crate) fn collect<'f: 's>(
         &mut self, cx: &Cx, scripts: &mut ScriptsStage<'f>, names: &mut NamesStage<'f>,
-        store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
+        _: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
         entered: &mut SVec<'_, EngineTask>, buffer: &mut Buffer<'a>, times: &mut crate::engine_times::Times,
         alloc: SharedAlloc<'a>, frame: &'f Frame,
     ) -> Result<blaze_engine::Phase, CliError> {
         let board = handles.board;
         let clock = &handles.env.clock;
-        scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
-        if !self.scripts.needs_slots_for_cold_compile() {
-            self.names.dispatch();
-        }
         while self.first_ready(names).is_none() {
             // Both queues have just dispatched all work that can use a free slot.
             // Only submitted workers can signal the shared completion parker.
@@ -3258,16 +3226,12 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             if take_name {
                 self.names.observe_next(cx)?;
             } else {
-                scripts.observe_next(cx, store, handles, names, &mut self.scripts, frame)?;
+                scripts.observe_next(cx, handles, &mut self.scripts, frame)?;
             }
             drop(wait);
-            scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
-            if !self.scripts.needs_slots_for_cold_compile() {
-                self.names.dispatch();
-            }
         }
         // Drain any other already-finished workers (real clock only; simulated tests advance
-        // one virtual tick at a time via `virtual_order`) so freed pool slots dispatch immediately.
+        // one virtual tick at a time via `virtual_order`) before selecting the next reader frontier.
         #[cfg(test)]
         let simulated = runner_clock().is_some();
         #[cfg(not(test))]
@@ -3277,11 +3241,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 self.names.observe_next(cx)?;
             }
             while self.scripts.has_completion() {
-                scripts.observe_next(cx, store, handles, names, &mut self.scripts, frame)?;
-            }
-            scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
-            if !self.scripts.needs_slots_for_cold_compile() {
-                self.names.dispatch();
+                scripts.observe_next(cx, handles, &mut self.scripts, frame)?;
             }
         }
         let chosen = self.first_ready(names).ok_or_else(|| CliError::Text {
@@ -3292,9 +3252,13 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         let mut task = chosen;
         loop {
             let name = task.planned.name;
+            debug_assert!(
+                if is_script_phase { self.scripts.is_finished(name) } else { self.names.is_finished(name) },
+                "the pipeline selected {name:?} for filing before observing its answer",
+            );
             let feeds = !is_script_phase && names.feeds_names(name);
             if is_script_phase {
-                scripts.finish(cx, store, handles, names, &mut self.scripts, name, buffer, times, alloc, frame)?;
+                scripts.finish(handles, names, &mut self.scripts, name, buffer, times, alloc, frame)?;
                 self.names_readiness.note_script_finished();
             } else {
                 self.names.finish(cx, name, names, buffer, times, frame)?;
@@ -3438,43 +3402,64 @@ fn next_dispatchable_from(
         .copied()
 }
 
-/// Pure sans-IO cold-compile admission policy (Rule 14, Rule 30):
-/// - An unwarmed mode's warmup leader runs at full `width` once `used == 0`.
-/// - Warmed modes fan out up to `steady_max_compiles(width)` concurrent compiles (`4` on 8
-///   workers, `2` on 4 workers), boosting a lone remaining tail compile to all `free` slots.
-/// - Progress guarantee: whenever `used == 0 && !cold_waiting.is_empty()`, returns `Some`.
-fn next_admittable_cold_from<K: Copy, V>(
-    cold_waiting: &BTreeMap<K, V, &Frame>,
+#[derive(Clone, Copy, Default)]
+struct FastWork {
+    scripts_ready: bool,
+    names_ready: bool,
+    running: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admission<K> {
+    Start(K, usize),
+    /// Maximum number of additional one-slot jobs safe to admit now.
+    Fast(usize),
+}
+
+/// Pick the heaviest eligible compile. An existing fast worker already occupies
+/// the overlap slot. When draining, count only fast workers against headroom:
+/// running compiles will release their reservations without any fast admission.
+fn cold_admission<K: Copy, V>(
+    waiting: &BTreeMap<K, V, &Frame>,
     mode_of: impl Fn(&V) -> crate::native_module_compile::CompileMode,
-    width: usize,
-    used: usize,
-    cold_compiles_running: usize,
-    cold_running_by_mode: &[usize; 2],
-    cold_warmed: &[bool; 2],
-) -> Option<(K, usize)> {
-    if cold_waiting.is_empty() {
-        return None;
-    }
+    pool: &PoolSlots,
+    running_by_mode: &[usize; 2],
+    warmed: &[bool; 2],
+    fast: FastWork,
+) -> Admission<K> {
+    let width = pool.width;
+    let free = pool.free_slots();
+    let overlap = width > 1 && (fast.scripts_ready || fast.names_ready);
+    let available = free.saturating_sub(usize::from(overlap && fast.running == 0));
+    let target = width - usize::from(overlap);
+    let running = running_by_mode.iter().sum::<usize>();
     let steady_max = crate::native_module_compile::steady_max_compiles(width);
-    let steady_budget = crate::native_module_compile::steady_worker_budget(width);
-    let free = width.saturating_sub(used);
-    let needed = steady_budget.min(width).max(1);
-    for (&key, cold) in cold_waiting.iter() {
-        let m = mode_of(cold).index();
-        if !cold_warmed[m] {
-            if used == 0 && cold_running_by_mode[m] == 0 {
-                return Some((key, free.max(1)));
+    let steady = crate::native_module_compile::steady_worker_budget(width).min(target);
+    let mut headroom = free;
+    for (&key, job) in waiting.iter() {
+        let mode = mode_of(job).index();
+        let desired = if warmed[mode] {
+            if running >= steady_max {
+                continue;
             }
-        } else if cold_compiles_running < steady_max && (free >= needed || used == 0) {
-            let reserved = if cold_compiles_running == 0 && cold_waiting.len() == 1 {
-                free.max(1)
+            steady
+        } else {
+            if running_by_mode[mode] != 0 {
+                continue;
+            }
+            target
+        };
+        if available >= desired || pool.used() == 0 {
+            let slots = if !warmed[mode] || (running == 0 && waiting.len() == 1) {
+                available
             } else {
-                needed.min(free).max(1)
+                desired
             };
-            return Some((key, reserved));
+            return Admission::Start(key, slots);
         }
+        headroom = headroom.min((width - desired).saturating_sub(fast.running));
     }
-    None
+    Admission::Fast(headroom)
 }
 
 #[cfg(test)]
@@ -3917,117 +3902,144 @@ mod readiness_tests {
     }
 
     #[test]
-    fn script_queue_admits_four_parallel_wave0_compiles_on_eight_workers_and_boosts_tail() {
-        use crate::native_module_compile::CompileMode;
-
+    fn cold_leader_overlaps_fast_work_and_seven_modules_refill_without_a_barrier() {
+        use crate::native_module_compile::{CompileMode, steady_max_compiles};
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let mut cold_waiting: BTreeMap<u32, CompileMode, &Frame> = BTreeMap::new_in(&frame);
-        for id in 1..=5u32 {
-            cold_waiting.insert(id, CompileMode::ProcMacro);
+        let mode = CompileMode::BuildScript;
+        let m = mode.index();
+        for width in [1, 2, 3, 4, 8, 12, 18] {
+            for fast in [
+                FastWork::default(),
+                FastWork { scripts_ready: true, ..FastWork::default() },
+                FastWork { names_ready: true, ..FastWork::default() },
+            ] {
+                let pool = PoolSlots { width, used: core::cell::Cell::new(0) };
+                let mut waiting = BTreeMap::new_in(&frame);
+                for key in 0usize..7 {
+                    waiting.insert(key, mode);
+                }
+                let mut running = [0; 2];
+                let mut warmed = [false; 2];
+                let overlap = usize::from(width > 1 && (fast.scripts_ready || fast.names_ready));
+                let leader = width - overlap;
+                if width > 1 {
+                    // Stop replacing fast workers once only the overlap slot may stay occupied.
+                    pool.take_n(width);
+                    for used in (1..=width).rev() {
+                        let busy = FastWork { running: used, ..fast };
+                        let choice = cold_admission(&waiting, |&m| m, &pool, &running, &warmed, busy);
+                        if used == overlap {
+                            assert_eq!(choice, Admission::Start(0, leader));
+                        } else {
+                            assert_eq!(choice, Admission::Fast(0));
+                        }
+                        pool.release();
+                    }
+                }
+                assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, fast), Admission::Start(0, leader));
+                waiting.remove(&0);
+                pool.take_n(leader);
+                running[m] = 1;
+                assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, fast), Admission::Fast(overlap));
+                if overlap != 0 {
+                    pool.take();
+                }
+                assert_eq!(pool.used(), width);
+                pool.release_n(leader);
+                running[m] = 0;
+                warmed[m] = true;
+                if overlap != 0 {
+                    pool.release();
+                }
+
+                // Complete one job per step. Refill before the other workers finish.
+                let mut active = BTreeMap::new_in(&frame);
+                for finished in 1usize..7 {
+                    while let Admission::Start(key, slots) = cold_admission(
+                        &waiting, |&m| m, &pool, &running, &warmed, FastWork::default(),
+                    ) {
+                        assert!(slots > 0 && slots <= pool.free_slots());
+                        assert_eq!(waiting.remove(&key), Some(mode));
+                        pool.take_n(slots);
+                        running[m] += 1;
+                        active.insert(key, slots);
+                    }
+                    assert_eq!(active.len(), steady_max_compiles(width).min(7 - finished));
+                    let (key, slots) = active.pop_first().expect("a worker can always complete");
+                    assert_eq!(key, finished);
+                    pool.release_n(slots);
+                    running[m] -= 1;
+                }
+                assert!(waiting.is_empty() && active.is_empty());
+                assert_eq!(pool.used(), 0);
+            }
         }
-        let width = 8usize;
-        let mut used = 0usize;
-        let mut cold_running = 0usize;
-        let mut running_by_mode = [0usize; 2];
+    }
+
+    #[test]
+    fn warmed_tail_boosts_and_another_mode_can_use_slots_while_the_leader_drains() {
+        use crate::native_module_compile::CompileMode;
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let pool = PoolSlots { width: 8, used: core::cell::Cell::new(0) };
+        let mut waiting = BTreeMap::new_in(&frame);
         let mut warmed = [false; 2];
+        let mut running = [0; 2];
+        let pm = CompileMode::ProcMacro;
+        warmed[pm.index()] = true;
+        waiting.insert(2, pm);
+        let fast = FastWork::default();
+        assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, fast), Admission::Start(2, 8));
+        waiting.insert(1, CompileMode::BuildScript);
+        pool.take_n(2);
+        running[pm.index()] = 1;
+        assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, fast), Admission::Start(2, 2));
+        waiting.remove(&2);
+        let names = FastWork { names_ready: true, ..fast };
+        assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, names), Admission::Fast(1));
+        pool.take();
+        let busy = FastWork { running: 1, ..names };
+        assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, busy), Admission::Fast(0));
+        pool.release_n(2);
+        running[pm.index()] = 0;
+        assert_eq!(cold_admission(&waiting, |&m| m, &pool, &running, &warmed, busy), Admission::Start(1, 7));
+    }
 
-        // 1. Cold store: 5 proc-macros queued -> first leader reserves all 8 slots.
-        let (first_key, first_slots) = next_admittable_cold_from(
-            &cold_waiting,
-            |&m| m,
-            width,
-            used,
-            cold_running,
-            &running_by_mode,
-            &warmed,
-        )
-        .expect("warmup leader");
-        bstd::test::assert_eq!(first_key, 1);
-        bstd::test::assert_eq!(first_slots, 8);
-        cold_waiting.remove(&first_key);
-        used += first_slots;
-        cold_running += 1;
-        running_by_mode[CompileMode::ProcMacro.index()] += 1;
-        assert!(
-            next_admittable_cold_from(
-                &cold_waiting,
-                |&m| m,
-                width,
-                used,
-                cold_running,
-                &running_by_mode,
-                &warmed,
-            )
-            .is_none(),
-            "no follower while warmup leader runs"
-        );
-
-        // Warmup completes -> ProcMacro mode warmed, slots released.
-        used = 0;
-        cold_running = 0;
-        running_by_mode[CompileMode::ProcMacro.index()] = 0;
-        warmed[CompileMode::ProcMacro.index()] = true;
-
-        // 2. Steady state on 8 workers: ALL 4 remaining proc-macros admit concurrently (2 slots each)!
-        let mut admitted = 0usize;
-        while let Some((k, reserved)) = next_admittable_cold_from(
-            &cold_waiting,
-            |&m| m,
-            width,
-            used,
-            cold_running,
-            &running_by_mode,
-            &warmed,
-        ) {
-            bstd::test::assert_eq!(reserved, 2);
-            cold_waiting.remove(&k);
-            used += reserved;
-            cold_running += 1;
-            running_by_mode[CompileMode::ProcMacro.index()] += 1;
-            admitted += 1;
+    #[test]
+    fn ambiguous_module_lookups_cannot_escape_their_single_slot() {
+        use crate::native_module_compile::{CompileInputs, NativeHostEnv};
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(79, bstd::io::Limits::USUAL));
+        let clock = io.need_clock().expect("sim clock");
+        let producers = blaze_ids::producer::Producers::for_tests(b"script-worker-budget");
+        let scripts_producer = producers.get::<blaze_ids::producer::Scripts>();
+        let compile = Some(CompileInputs {
+            graph: &[], lock: &[], checkout: None, members: &[], producers, clock: &clock,
+            heap: blaze_own::testing::heap(), probes: None,
+            reflect_patches: blaze_proc_macro::hook::ComptimePatch::Off,
+            host_env: NativeHostEnv::default(), worker_budget: None,
+        });
+        let wanted = crate::script_modules::Wanted {
+            script_unit: UnitId(0), ran_as: crate::scripts::RanAs::Native, package: "test",
+            version: "1", features: &[], files: None, deps: None, expected_probes: None,
+        };
+        for mut job in [
+            ModuleJob::Build { wanted, home_root: None, scripts_producer, compile },
+            ModuleJob::Proc {
+                elided: false, crates: None, home_root: None, checkout: "", graph: None, scripts_producer, compile,
+            },
+        ] {
+            let mode = job.compile_mode();
+            for (reservation, plan, budget) in [
+                (Reservation::Cold { mode, slots: 8 }, LookupPlan::ConfirmedMiss, 8),
+                (Reservation::Run, LookupPlan::CheckStore, 1),
+            ] {
+                assert_eq!(job.reserve(reservation), plan);
+                let inputs = match &job {
+                    ModuleJob::Build { compile, .. } | ModuleJob::Proc { compile, .. } => compile,
+                    ModuleJob::Fixture => unreachable!("the test uses native modules"),
+                };
+                assert_eq!(inputs.as_ref().expect("compile inputs").worker_budget, Some(budget));
+            }
         }
-        bstd::test::assert_eq!(admitted, 4);
-        bstd::test::assert_eq!(used, 8);
-
-        // 3. Tail boost: when 1 warmed cold compile remains and pool is idle, it gets all 8 slots.
-        used = 0;
-        cold_running = 0;
-        running_by_mode[CompileMode::ProcMacro.index()] = 0;
-        cold_waiting.insert(9, CompileMode::ProcMacro);
-        let (tail_key, tail_slots) = next_admittable_cold_from(
-            &cold_waiting,
-            |&m| m,
-            width,
-            used,
-            cold_running,
-            &running_by_mode,
-            &warmed,
-        )
-        .expect("tail compile");
-        bstd::test::assert_eq!(tail_key, 9);
-        bstd::test::assert_eq!(tail_slots, 8);
-
-        // 4. Cross-mode progress: an unwarmed BuildScript never blocks while warmed ProcMacros
-        //    fill steady slots, and immediately leads at full width once slots drain to 0.
-        cold_waiting.clear();
-        cold_waiting.insert(1, CompileMode::BuildScript);
-        cold_waiting.insert(2, CompileMode::ProcMacro);
-        cold_waiting.insert(3, CompileMode::ProcMacro);
-        used = 2;
-        cold_running = 1;
-        running_by_mode[CompileMode::ProcMacro.index()] = 1;
-        let (next_k, next_slots) = next_admittable_cold_from(
-            &cold_waiting,
-            |&m| m,
-            width,
-            used,
-            cold_running,
-            &running_by_mode,
-            &warmed,
-        )
-        .expect("warmed ProcMacro must bypass unwarmed BuildScript while slots are busy");
-        bstd::test::assert_eq!(next_k, 2);
-        bstd::test::assert_eq!(next_slots, 2);
     }
 
     #[test]

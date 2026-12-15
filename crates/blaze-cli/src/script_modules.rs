@@ -170,22 +170,73 @@ pub(crate) struct Wanted<'w> {
     pub expected_probes: Option<crate::native_module_compile::Hex64>,
 }
 
+impl Wanted<'_> {
+    /// The files index binds neither the build dependencies nor their probe answers.
+    pub(crate) fn allows_files_lookup(&self) -> bool {
+        self.deps.is_none() && self.expected_probes.is_none()
+    }
+}
+
+/// The native files index ignores the compiler's `build-deps` line. Validate the
+/// selected record before publishing its digest, including when dependencies vanished.
+pub(crate) fn lookup_digest(
+    store: &std::path::Path,
+    wanted: &Wanted<'_>,
+    producer: &str,
+) -> Result<Option<std::string::String>, std::string::String> {
+    let Some(record) = blaze_proc_macro::script_unit::module_of_native_files(
+        store,
+        wanted.package,
+        wanted.version,
+        wanted.features,
+        crate::graph::TRIPLE,
+        wanted.files,
+        Some(producer),
+    ).map_err(|error| std::format!("{error}"))? else {
+        return Ok(None);
+    };
+    let read = |file: &str| {
+        let path = record.join(file);
+        std::fs::read_to_string(&path).map_err(|error| std::format!("reading {}: {error}", path.display()))
+    };
+    let identity = read("identity")?;
+    let mut deps = identity.lines().filter_map(|line| line.strip_prefix("build-deps "));
+    let actual = deps.next();
+    if deps.next().is_some() {
+        return Err(std::format!("{}: duplicate build-deps lines", record.display()));
+    }
+    if actual != wanted.deps {
+        return Err(std::format!(
+            "{}: expected build-deps {:?}, found {:?}",
+            record.display(), wanted.deps, actual,
+        ));
+    }
+    Ok(Some(read("bin-sha256")?))
+}
+
+/// A confirmed miss skips the worker's preliminary files lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LookupPlan {
+    CheckStore,
+    ConfirmedMiss,
+}
+
 /// One build-script module lookup & on-miss native self-compile: looks up
 /// `<home>/.blaze/build-script/modules/<key>` matching `wanted`, and on a cache miss
 /// self-compiles the build script directly to a signed native host executable (`script.bin`)
 /// via `blaze-ladder -> blaze-emit -> blaze-export` (zero `rustc`).
-#[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, scripts_producer, compile inputs, live slot handle, task, and frame")]
+#[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, lookup plan, scripts_producer, compile inputs, live slot handle, task, and frame")]
 pub(crate) fn run<'b>(
     cx: &Cx,
     home_root: Option<crate::store::HomeRoot<'_>>,
     wanted: Wanted<'_>,
+    plan: LookupPlan,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
     slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     held: &'b bstd::mem::Frame,
 ) -> Result<Did<'b>, CliError> {
-    let _cx = cx.span("script module: look the module up");
     let name = task.name;
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
     let Some(home_root) = home_root else {
@@ -194,30 +245,33 @@ pub(crate) fn run<'b>(
     let store = home_root.store_dir();
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
-    let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
-    let found = blaze_proc_macro::script_unit::module_of_native_files(
-        &store,
-        package,
-        version,
-        features,
-        host,
-        files,
-        Some(producer_id.as_str()),
-    );
-    let digest_file = "bin-sha256";
-    let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
+    let unread = |error: &dyn core::fmt::Display| {
         let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
         Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held))
     };
-    let found = match found {
-        Ok(found) => found,
-        Err(error) => return Ok(unread(&error)),
+    let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
+    let lookup = || lookup_digest(&store, &wanted, producer_id.as_str());
+    let found = if plan == LookupPlan::CheckStore && wanted.allows_files_lookup() {
+        let _lookup = cx.span("script module: look the module up");
+        match lookup() {
+            Ok(found) => found,
+            Err(error) => return Ok(unread(&error)),
+        }
+    } else {
+        None
     };
-    let Some(record) = found else {
+    let Some(digest) = found else {
         if let Some(inputs) = compile {
             let _compile_cx = cx.span("script module: self-compile build.rs to native binary");
             match crate::native_module_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes, slot) {
                 Ok(bin_sha256) => {
+                    // The compiler can return a files-index hit before entering its
+                    // exact-key singleflight. Check what the runner would select.
+                    match lookup() {
+                        Ok(Some(digest)) if digest.trim() == bin_sha256.trim() => {}
+                        Ok(_) => return Ok(unread(&"the selected module changed during compilation")),
+                        Err(error) => return Ok(unread(&error)),
+                    }
                     let mut made = Made::new_in(name, held);
                     made.out = module_out(&bin_sha256);
                     return Ok(Did::Done(made));
@@ -277,21 +331,13 @@ pub(crate) fn run<'b>(
         // module comes or goes.
         return Ok(Did::FailedSaying(refused(what), held_str(words.as_str(), held)));
     };
-    let digest_at = record.join(digest_file);
-    let digest = match std::fs::read_to_string(&digest_at) {
-        Ok(digest) => digest,
-        Err(error) => {
-            let words = bstd::mem::format_in!(held, "the build script of {package} {version}: its module's digest {}: {error}", digest_at.display());
-            return Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)));
-        }
-    };
     let mut made = Made::new_in(name, held);
     made.out = module_out(&digest);
     Ok(Did::Done(made))
 }
 
-/// The identity lines a lookup asks a record for (what `script_unit::module_where` matches):
-/// name, version, the sorted features, optional `files`, `deps`, and `producer` digests, and for a
+/// The identity lines a lookup asks a record for, including the compiler's dependency tag:
+/// name, version, the sorted features, optional `files`, `build-deps`, and `producer` digests, and for a
 /// native run `NATIVE_MODULE_HEADER` + `target <host>`.
 #[expect(clippy::too_many_arguments, reason = "formats the exact identity lines checked by module_where")]
 pub(crate) fn asked_lines(
@@ -311,7 +357,7 @@ pub(crate) fn asked_lines(
         lines.push(std::format!("files {hex}"));
     }
     if let Some(hex) = deps {
-        lines.push(std::format!("deps {hex}"));
+        lines.push(std::format!("build-deps {hex}"));
     }
     if let Some(hex) = producer {
         lines.push(std::format!("{}{hex}", blaze_proc_macro::script_unit::PRODUCED_ID_PREFIX));
@@ -340,7 +386,7 @@ pub(crate) fn differing<'i>(asked: &'i [std::string::String], ran_as: RanAs, ide
 
 #[cfg(test)]
 mod tests {
-    use super::{RanAs, asked_lines, differing, subject};
+    use super::{LookupPlan, RanAs, asked_lines, differing, subject};
 
     /// tempo 2026-11-17: libproc's store record is a native host binary (`target` line); a native
     /// ask is answered by it, a stale v2 native header is named explicitly, and nix's record
@@ -489,6 +535,7 @@ mod tests {
             &cx,
             Some(crate::store::HomeRoot::UserHome(home_s)),
             make_wanted(),
+            LookupPlan::CheckStore,
             prod_a,
             None,
             crate::engine_status::SlotHandle::NONE,
@@ -501,12 +548,40 @@ mod tests {
             _ => panic!("expected Did::Done for prod_a"),
         }
 
+        // The same broad hit must be ignored after a coordinator miss or when the exact
+        // identity needs more inputs. With no compiler this must produce a typed refusal.
+        let digest = crate::native_module_compile::Hex64::from_bytes([1; 32]);
+        for (plan, deps, expected_probes) in [
+            (LookupPlan::ConfirmedMiss, None, None),
+            (LookupPlan::CheckStore, Some(digest.as_str()), None),
+            (LookupPlan::CheckStore, None, Some(digest)),
+            (LookupPlan::CheckStore, Some(digest.as_str()), Some(digest)),
+        ] {
+            let result = run(
+                &cx,
+                Some(crate::store::HomeRoot::UserHome(home_s)),
+                Wanted { deps, expected_probes, ..make_wanted() },
+                plan,
+                prod_a,
+                None,
+                crate::engine_status::SlotHandle::NONE,
+                &task,
+                frame,
+            )
+            .expect("exact lookup without a checkout");
+            assert!(
+                matches!(result, Did::FailedSaying(_, words) if words.contains("on-disk checkout")),
+                "unexpected broad hit or error for {plan:?}, deps {deps:?}, probes {expected_probes:?}",
+            );
+        }
+
         // `prod_b` MUST NOT reuse `prod_a` or the stale untagged record; with `compile: None` it
         // misses and reports the differing `producer` line.
         let res_b = run(
             &cx,
             Some(crate::store::HomeRoot::UserHome(home_s)),
             make_wanted(),
+            LookupPlan::CheckStore,
             prod_b,
             None,
             crate::engine_status::SlotHandle::NONE,
@@ -523,6 +598,20 @@ mod tests {
             }
             _ => panic!("expected Did::FailedSaying miss for upgraded prod_b"),
         }
+
+        // The index still returns dir_a regardless of its build-deps line.
+        let wanted = Wanted { deps: Some(digest.as_str()), ..make_wanted() };
+        let store = home.join(blaze_paths::home::ROOT);
+        let lookup = |wanted: &Wanted<'_>| super::lookup_digest(&store, wanted, hex_a.as_str());
+        assert!(lookup(&wanted).is_err(), "missing dependency identity");
+        let identity = std::fs::read_to_string(dir_a.join("identity")).expect("identity");
+        let tagged = std::format!("{identity}build-deps {}\n", digest.as_str());
+        std::fs::write(dir_a.join("identity"), &tagged).expect("tag dependencies");
+        assert_eq!(lookup(&wanted).expect("exact identity").as_deref(), Some("aaaa1111\n"));
+        assert!(lookup(&make_wanted()).is_err(), "removed dependencies");
+        assert!(lookup(&Wanted { deps: Some("different"), ..make_wanted() }).is_err(), "stale dependencies");
+        std::fs::write(dir_a.join("identity"), std::format!("{tagged}build-deps other\n")).expect("duplicate tag");
+        assert!(lookup(&wanted).is_err(), "conflicting dependency identities");
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -601,6 +690,7 @@ mod tests {
             &cx,
             resolved,
             make_wanted(),
+            LookupPlan::CheckStore,
             prod,
             None,
             crate::engine_status::SlotHandle::NONE,
@@ -633,6 +723,7 @@ mod tests {
             &cx,
             resolved,
             make_wanted(),
+            LookupPlan::CheckStore,
             prod,
             None,
             crate::engine_status::SlotHandle::NONE,
