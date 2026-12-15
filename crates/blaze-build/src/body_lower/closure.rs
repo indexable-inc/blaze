@@ -104,6 +104,11 @@ using alloc: Alloc<'a> {
                 self.project(field, Proj::Deref, referent)?
             };
             if capture.is_whole() {
+                // Explicit reads, implicit using arguments and nested closure construction
+                // all look up this same PatId. Never overwrite an earlier environment field.
+                if self.bindings.get(capture.base.ix()).copied().flatten().is_some() {
+                    return Err(malformed("a duplicate whole binding in a closure environment"));
+                }
                 self.bind(capture.base, referent)?;
             }
             self.capture_fields.push(capture);
@@ -208,8 +213,8 @@ using alloc: Alloc<'a> {
         let place = self.place_base(expr)?;
         let receiver = match facts.kind {
             FnTrait::FnOnce => self.consume(place)?,
-            kind => {
-                let mutbl = if kind == FnTrait::Fn { Mutbl::Not } else { Mutbl::Mut };
+            FnTrait::Fn | FnTrait::FnMut => {
+                let mutbl = if facts.kind == FnTrait::Fn { Mutbl::Not } else { Mutbl::Mut };
                 let ty = self.new_type(PNode::Ref(mutbl, closure))?;
                 let dest = self.temp(ty, expr)?;
                 self.borrow(dest, place, Self::borrow_kind(mutbl), self.span(expr))?;
