@@ -11,7 +11,7 @@
 //! One kernel is compiled in, chosen by `target_feature` when the crate is built: AVX-512 VBMI
 //! (the 128-entry class table in two registers, one `vpermi2b` and six `vptestmb` per 64 bytes),
 //! AVX2 (simdjson's nibble tables, four `pshufb` per 32 bytes), SSE2 (compares, for x86-64
-//! built without AVX2), NEON (the 128-entry table, `tbl`/`tbx`), and for every other target the
+//! built without AVX2), NEON (the 128-entry table, two `tbx` lookups), and for other targets the
 //! table a byte at a time. Every kernel gives the bitmaps the table gives: the tests run each
 //! one the CPU has against [`raw_scalar`] on every length and alignment.
 //!
@@ -395,37 +395,33 @@ impl<'a> Classes<'a> {
         self.base = block;
         self.len = count;
 
+        let remaining = &self.bytes[block * 64..];
         #[cfg(test)]
         if let Some(kernel) = self.kernel {
-            for i in 0..count {
-                let b = block + i;
-                self.ring[i] = if b < full_chunks {
-                    let chunk: &[u8; 64] =
-                        self.bytes[b * 64..b * 64 + 64].try_into().expect("64-byte chunk");
-                    finish(kernel(chunk), &mut carry)
-                } else {
-                    finish_tail(&self.bytes[full_chunks * 64..], &mut carry)
-                };
-            }
+            self.fill_blocks(remaining, carry, kernel);
             return;
         }
 
-        if block + RING_BLOCKS <= full_chunks {
-            let batch: &[u8; 256] =
-                self.bytes[block * 64..block * 64 + 256].try_into().expect("256-byte batch");
+        if let Some(batch) = remaining.first_chunk::<256>() {
             fill_batch4(batch, &mut carry, &mut self.ring);
             return;
         }
+        self.fill_blocks(remaining, carry, raw_block);
+    }
 
-        for i in 0..count {
-            let b = block + i;
-            self.ring[i] = if b < full_chunks {
-                let chunk: &[u8; 64] =
-                    self.bytes[b * 64..b * 64 + 64].try_into().expect("64-byte chunk");
-                finish(raw_block(chunk), &mut carry)
-            } else {
-                finish_tail(&self.bytes[full_chunks * 64..], &mut carry)
-            };
+    #[inline(always)]
+    fn fill_blocks(
+        &mut self,
+        remaining: &[u8],
+        mut carry: (u64, u64),
+        kernel: impl Fn(&[u8; 64]) -> Raw,
+    ) {
+        let (chunks, rest) = remaining.as_chunks::<64>();
+        for (slot, chunk) in self.ring.iter_mut().zip(chunks) {
+            *slot = finish(kernel(chunk), &mut carry);
+        }
+        if chunks.len() < RING_BLOCKS {
+            self.ring[chunks.len()] = finish_tail(rest, &mut carry);
         }
     }
 
@@ -722,143 +718,189 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[cfg_attr(not(any(test, target_feature = "neon")), allow(dead_code))]
+#[cfg(all(target_arch = "aarch64", any(test, target_feature = "neon")))]
 mod arm {
     use core::arch::aarch64::*;
 
-    use super::{Block, CLASS, RING_BLOCKS, Raw, SPECIAL_BIT, finish};
+    #[cfg(target_feature = "neon")]
+    use super::{Block, RING_BLOCKS, finish};
+    use super::{CLASS, Raw, SPECIAL_BIT};
 
-    /// Two classes of 64 bytes, as four 16-byte class vectors: the bytes with `bit_a` and the
-    /// bytes with `bit_b`, byte `i` as bit `i`. Each byte keeps its weight `1 << (i % 8)` where
-    /// its bit is set, and three rounds of pairwise adds sum eight bytes into one, leaving the
-    /// first class in the low 64 bits and the second in the high.
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn movemask_pair(
-        class: &[uint8x16_t; 4],
-        bit_a: uint8x16_t,
-        bit_b: uint8x16_t,
-        weights: uint8x16_t,
-    ) -> (u64, u64) {
-        let a = vpaddq_u8(
-            vpaddq_u8(weigh(class[0], bit_a, weights), weigh(class[1], bit_a, weights)),
-            vpaddq_u8(weigh(class[2], bit_a, weights), weigh(class[3], bit_a, weights)),
-        );
-        let b = vpaddq_u8(
-            vpaddq_u8(weigh(class[0], bit_b, weights), weigh(class[1], bit_b, weights)),
-            vpaddq_u8(weigh(class[2], bit_b, weights), weigh(class[3], bit_b, weights)),
-        );
-        let both = vreinterpretq_u64_u8(vpaddq_u8(a, b));
-        (vgetq_lane_u64::<0>(both), vgetq_lane_u64::<1>(both))
+    // Pair classes four bits apart so one shift positions both bits in separate nibbles.
+    // The non-ASCII default goes through the same permutation as the two ASCII tables.
+    const fn paired(bits: u8) -> u8 {
+        (bits & 7) | ((bits & 0x38) << 1)
     }
 
-    /// Each byte's weight where it has `bit`, else 0.
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn weigh(class: uint8x16_t, bit: uint8x16_t, weights: uint8x16_t) -> uint8x16_t {
-        vandq_u8(vtstq_u8(class, bit), weights)
-    }
+    const TABLE: [u8; 128] = {
+        let mut table = [0; 128];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = paired(CLASS[i]);
+            i += 1;
+        }
+        table
+    };
 
-    /// The [`CLASS`] bits of 16 bytes, by `tbl` below 64 and `tbx` from 64 to 127.
-    #[target_feature(enable = "neon")]
-    #[inline]
-    fn quarter_neon(
-        v: uint8x16_t,
-        low: uint8x16x4_t,
-        high: uint8x16x4_t,
-        v64: uint8x16_t,
-        v_special: uint8x16_t,
-    ) -> uint8x16_t {
-        let ascii = vqtbx4q_u8(vqtbl4q_u8(low, v), high, vsubq_u8(v, v64));
-        // Signed `< 0` is bit 7 set (`>= 0x80`), avoiding an extra 0x80 vector constant.
-        let non_ascii = vcltzq_s8(vreinterpretq_s8_u8(v));
-        vorrq_u8(ascii, vandq_u8(non_ascii, v_special))
-    }
+    const WEIGHTS: [u8; 16] = [
+        0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88,
+        0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88,
+    ];
+    const SHIFTS: [i8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
 
-    /// [`super::raw_scalar`] on NEON: [`CLASS`]'s first 128 entries are eight registers, `tbl`
-    /// looks up the bytes below 64 and `tbx` those from 64 to 127; a byte of 0x80 or more is
-    /// [`SPECIAL_BIT`] alone, as in the table.
+    /// For pair k, lane i shifts by (i % 4) - k. After masking, the four lanes
+    /// of each group have disjoint bits, so ADDP cannot carry between nibbles.
+    /// In quarter q, lane i reaches quad 4*q + i/4, then byte 2*q + i/8
+    /// of each half. On little-endian AArch64 its bit is 16*q + i.
     ///
     /// # Safety
-    ///
+    /// The caller has NEON enabled.
+    #[inline(always)]
+    unsafe fn movemask_pair(
+        class: &[uint8x16_t; 4],
+        shifts: int8x16_t,
+        weights: uint8x16_t,
+    ) -> (u64, u64) {
+        // SAFETY: NEON is a caller precondition. All operations are register-only.
+        unsafe {
+            let pairs01 = vpaddq_u8(
+                vandq_u8(vshlq_u8(class[0], shifts), weights),
+                vandq_u8(vshlq_u8(class[1], shifts), weights),
+            );
+            let pairs23 = vpaddq_u8(
+                vandq_u8(vshlq_u8(class[2], shifts), weights),
+                vandq_u8(vshlq_u8(class[3], shifts), weights),
+            );
+            let quads = vpaddq_u8(pairs01, pairs23);
+            // Put A and B in the high nibble of the low and high halves respectively.
+            // Odd quads supply bits 4..7 of each output byte, even quads bits 0..3.
+            let a = vshlq_n_u8::<4>(quads);
+            let even = vuzp1q_u8(a, quads);
+            let odd = vuzp2q_u8(a, quads);
+            let both = vreinterpretq_u64_u8(vsriq_n_u8::<4>(odd, even));
+            (vgetq_lane_u64::<0>(both), vgetq_lane_u64::<1>(both))
+        }
+    }
+
+    struct Tables {
+        low: uint8x16x4_t,
+        high: uint8x16x4_t,
+        weights: uint8x16_t,
+        shifts: [int8x16_t; 3],
+    }
+
+    impl Tables {
+        /// # Safety
+        /// The caller has NEON enabled.
+        #[inline(always)]
+        unsafe fn load() -> Self {
+            let (table, _) = TABLE.as_chunks::<64>();
+            // SAFETY: the two halves each hold 64 bytes, and the weights and shifts
+            // each hold 16. NEON loads accept unaligned pointers.
+            unsafe {
+                let s = vld1q_s8(SHIFTS.as_ptr());
+                Self {
+                    low: vld1q_u8_x4(table[0].as_ptr()),
+                    high: vld1q_u8_x4(table[1].as_ptr()),
+                    weights: vld1q_u8(WEIGHTS.as_ptr()),
+                    shifts: [s, vsubq_s8(s, vdupq_n_s8(1)), vsubq_s8(s, vdupq_n_s8(2))],
+                }
+            }
+        }
+
+        /// # Safety
+        /// The caller has NEON enabled.
+        #[inline(always)]
+        unsafe fn quarter(&self, bytes: &[u8; 16]) -> uint8x16_t {
+            // SAFETY: the load reads exactly the given 16 bytes with no alignment requirement.
+            unsafe {
+                let v = vld1q_u8(bytes.as_ptr());
+                // Both TBX lookups retain the default for bytes >= 128.
+                let low = vqtbx4q_u8(vdupq_n_u8(paired(SPECIAL_BIT)), self.low, v);
+                vqtbx4q_u8(low, self.high, vsubq_u8(v, vdupq_n_u8(64)))
+            }
+        }
+
+        /// # Safety
+        /// The caller has NEON enabled.
+        #[inline(always)]
+        unsafe fn raw(&self, chunk: &[u8; 64]) -> Raw {
+            let (q, _) = chunk.as_chunks::<16>();
+            // SAFETY: the caller guarantees NEON for each quarter and mask reduction.
+            unsafe {
+                let class = [
+                    self.quarter(&q[0]),
+                    self.quarter(&q[1]),
+                    self.quarter(&q[2]),
+                    self.quarter(&q[3]),
+                ];
+                let (ident, quote) = movemask_pair(&class, self.shifts[0], self.weights);
+                let (space, slash_star) = movemask_pair(&class, self.shifts[1], self.weights);
+                let (newline, special) = movemask_pair(&class, self.shifts[2], self.weights);
+                [ident, space, newline, quote, slash_star, special]
+            }
+        }
+    }
+
+    /// # Safety
     /// The CPU has NEON (the crate is built for it, or the caller detected it).
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn raw_neon(chunk: &[u8; 64]) -> Raw {
-        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each and `WEIGHTS` 16, the
-        // loads' widths, and the loads have no alignment requirement.
-        let (low, high, weights) = unsafe {
-            (
-                vld1q_u8_x4(table[0].as_ptr()),
-                vld1q_u8_x4(table[1].as_ptr()),
-                vld1q_u8(WEIGHTS.as_ptr()),
-            )
-        };
-        let v64 = vdupq_n_u8(64);
-        let v_special = vdupq_n_u8(SPECIAL_BIT);
-        let mut class = [vdupq_n_u8(0); 4];
-        for (c, quarter) in class.iter_mut().zip(chunk.as_chunks::<16>().0) {
-            // SAFETY: `quarter` is 16 readable bytes, the load's width, and `vld1q_u8` has no
-            // alignment requirement.
-            *c = quarter_neon(unsafe { vld1q_u8(quarter.as_ptr()) }, low, high, v64, v_special);
-        }
-        let (ident, space) = movemask_pair(&class, vdupq_n_u8(1 << 0), vdupq_n_u8(1 << 1), weights);
-        let (newline, quote) =
-            movemask_pair(&class, vdupq_n_u8(1 << 2), vdupq_n_u8(1 << 3), weights);
-        let (slash_star, special) =
-            movemask_pair(&class, vdupq_n_u8(1 << 4), vdupq_n_u8(1 << 5), weights);
-        [ident, space, newline, quote, slash_star, special]
+        // SAFETY: this function enables NEON.
+        unsafe { Tables::load().raw(chunk) }
     }
 
-    /// Classifies 4 consecutive 64-byte blocks (256 B) directly into the L1 ring, hoisting all
-    /// 128-entry `tbl`/`tbx` tables and mask constants across the entire 256-byte batch.
-    ///
     /// # Safety
-    ///
     /// The CPU has NEON (the crate is built for it).
+    #[cfg(target_feature = "neon")]
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn fill_batch4_neon(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
     ) {
-        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each and `WEIGHTS` 16, the
-        // loads' widths, and the loads have no alignment requirement.
-        let (low, high, weights) = unsafe {
-            (
-                vld1q_u8_x4(table[0].as_ptr()),
-                vld1q_u8_x4(table[1].as_ptr()),
-                vld1q_u8(WEIGHTS.as_ptr()),
-            )
-        };
-        let v64 = vdupq_n_u8(64);
-        let v_special = vdupq_n_u8(SPECIAL_BIT);
-        let b0 = vdupq_n_u8(1 << 0);
-        let b1 = vdupq_n_u8(1 << 1);
-        let b2 = vdupq_n_u8(1 << 2);
-        let b3 = vdupq_n_u8(1 << 3);
-        let b4 = vdupq_n_u8(1 << 4);
-        let b5 = vdupq_n_u8(1 << 5);
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
-            let (quarters, _) = chunk.as_chunks::<16>();
-            // SAFETY: each quarter is 16 readable bytes, the load's width, and `vld1q_u8` has no
-            // alignment requirement.
-            let class = unsafe {
-                [
-                    quarter_neon(vld1q_u8(quarters[0].as_ptr()), low, high, v64, v_special),
-                    quarter_neon(vld1q_u8(quarters[1].as_ptr()), low, high, v64, v_special),
-                    quarter_neon(vld1q_u8(quarters[2].as_ptr()), low, high, v64, v_special),
-                    quarter_neon(vld1q_u8(quarters[3].as_ptr()), low, high, v64, v_special),
-                ]
-            };
-            let (ident, space) = movemask_pair(&class, b0, b1, weights);
-            let (newline, quote) = movemask_pair(&class, b2, b3, weights);
-            let (slash_star, special) = movemask_pair(&class, b4, b5, weights);
-            *slot = finish([ident, space, newline, quote, slash_star, special], carry);
+        // SAFETY: this function enables NEON for the table loads and all four blocks.
+        unsafe {
+            let tables = Tables::load();
+            for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+                *slot = finish(tables.raw(chunk), carry);
+            }
+        }
+    }
+
+    #[cfg(all(test, target_feature = "neon"))]
+    #[test]
+    fn movemask_pair_matches_scalar_bits() {
+        // Exercise all six planes independently, together and with every byte position
+        // distinguished. This includes combinations not present in the ASCII table.
+        for lane in 0..64 {
+            for bits in (0..64u8).chain([0xff]) {
+                let mut bytes = [paired(!bits); 64];
+                // Also exercise an unmodified comparison result (all bits set).
+                bytes[lane] = if bits == 0xff { bits } else { paired(bits) };
+                let (q, _) = bytes.as_chunks::<16>();
+                // SAFETY: NEON is enabled and each quarter has exactly 16 readable bytes.
+                unsafe {
+                    let tables = Tables::load();
+                    let class = [
+                        vld1q_u8(q[0].as_ptr()),
+                        vld1q_u8(q[1].as_ptr()),
+                        vld1q_u8(q[2].as_ptr()),
+                        vld1q_u8(q[3].as_ptr()),
+                    ];
+                    for k in 0..3 {
+                        let mask = |bit: usize| {
+                            let one = 1u64 << lane;
+                            if bits & (1u8 << bit) != 0 { one } else { !one }
+                        };
+                        assert_eq!(
+                            movemask_pair(&class, tables.shifts[k], tables.weights),
+                            (mask(k), mask(k + 3)),
+                            "lane {lane}, bits {bits}, pair {k}",
+                        );
+                    }
+                }
+            }
         }
     }
 }
