@@ -118,7 +118,41 @@ fn direct() {
     assert_eq!(drops.get(), 1u32);
 }
 
+// The success type of an early Err is known only after resolving the
+// closure inside the tuple returned by the successful path.
+fn checked_callback(value: u32) -> Result<(impl FnOnce() -> u32, u32), u32> {
+    if value == 0 {
+        return Err(17u32);
+    }
+    Ok((move || value + 1, value))
+}
+
+fn opaque_result() {
+    assert_eq!(checked_callback(0).err(), Some(17u32));
+    let (callback, n) = checked_callback(41).unwrap();
+    assert_eq!(n, 41u32);
+    assert_eq!(callback(), 42u32);
+}
+
+fn report(callback: &mut Option<impl FnMut(usize) -> usize>) -> usize {
+    let Some(callback) = callback.as_mut() else { return 0 };
+    callback(41)
+}
+
+fn increment(n: usize) -> usize { n + 1 }
+
+fn borrowed_callback() {
+    let mut pointer: Option<fn(usize) -> usize> = Some(increment);
+    assert_eq!(report(&mut pointer), 42usize);
+    let mut total = 0usize;
+    let mut closure = Some(|n: usize| { total += n; total });
+    assert_eq!(report(&mut closure), 41usize);
+    assert_eq!(report(&mut closure), 82usize);
+}
+
 fn main() {
+    borrowed_callback();
+    opaque_result();
     consume(false);
     consume(true);
     let drops = Cell::new(0u32);

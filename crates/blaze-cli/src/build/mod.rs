@@ -50,7 +50,7 @@ use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
 use blaze_ladder::run::special::run_roots;
 use blaze_manifest::layout::profile::BuiltinProfile;
-use blaze_own::{AVec, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Erased, SharedAlloc, String, Vec};
 use blaze_text::{PutDisplay as _, Writes as _, show_with};
 use bstd::Cx;
 use bstd::entry::Status;

@@ -1019,7 +1019,7 @@ const _: fn() = || {
 /// ([`ParentError::NoPersonality`]): `personality` is the run's head's; `function`, the record's
 /// fn (`None`: a special record). The same decoded record supplies the position values.
 fn prepare_publication<F: Front>(
-    front: &mut F, personality: Option<GuestPersonality>, function: Option<ItemKey>, symbol: [u8; 32], record: &[u8], values: &mut AVec<'_, u8>,
+    front: &mut F, personality: Option<GuestPersonality>, function: Option<ItemKey>, symbol: [u8; 32], record: &[u8], values: &mut Covariant<'_, CapVec<u8>>,
 ) -> Result<(), ParentError> {
     let needs_personality = match proof {
         Some(checked) if core::ptr::eq(checked.bytes(), record) => front.for_verified_publication(symbol, checked, personality.is_none(), values)?,

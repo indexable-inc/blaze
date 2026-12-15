@@ -60,10 +60,8 @@ fn rust_arm64_seh_v1_is_replayed_only_for_todays_certificate() {
     let alloc = erased.handle();
     let personality = GuestPersonality::RustArm64SehV1(blaze_code::record::Symbol([0x9e; 32]));
     let head = StartHead { personality: Some(personality), ..ENTRY };
-    let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
-    encode_lines_to(&TODAY, head, &rows(1), |chunk| {
-        with alloc = alloc { bytes.extend_from_slice(chunk); }
-    }).expect("one row fits");
+    let mut bytes = with alloc = alloc { Scratch::new() };
+    with alloc = alloc { encode_lines(&TODAY, head, &rows(1), &mut bytes) }.expect("one row fits");
     assert_eq!(&bytes[84..88], &2u32.to_le_bytes());
     let view = read(bytes.as_slice(), alloc).expect("guest ABI reads");
     let Held::Today(today) = view.under(&TODAY) else { panic!("certificate mismatch") };

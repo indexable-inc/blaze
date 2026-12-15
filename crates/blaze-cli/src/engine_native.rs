@@ -1247,9 +1247,9 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         }
         return Ok(ExportNative {
             image: None,
-            exports: Vec::new_in(alloc),
-            items: Vec::new_in(alloc),
-            inits: Vec::new_in(alloc),
+            exports: Covariant::new(CapVec::new(), alloc),
+            items: Covariant::new(CapVec::new(), alloc),
+            inits: Covariant::new(CapVec::new(), alloc),
         });
     };
 

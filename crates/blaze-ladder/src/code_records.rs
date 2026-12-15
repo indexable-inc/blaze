@@ -1095,7 +1095,7 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
     make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, false, alloc)
 }
 
@@ -2140,8 +2140,9 @@ mod entry_tests {
                 assert_eq!(has(Space::Static, tls_desc_symbol()), os != Os::Windows);
                 assert_eq!(has(Space::Func, tls_getter_symbol()), os != Os::Windows);
             };
+            let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
             let entry = make_entry(
-                func.verified(), &names, Routines::NONE, &mut blaze_own::Vec::new_in(alloc), isa, alloc,
+                func.verified(), &names, Routines::NONE, &mut declared, isa, alloc,
             ).expect("cached TLS record");
             check(&EntryView::read(entry.as_slice()).expect("decoded TLS entry").record);
             let (code, _) = emit_code_record_for_machine(
@@ -2151,9 +2152,10 @@ mod entry_tests {
         }
 
         let isa = Isa { arch: Arch::Arm64, os: Os::Windows, lse: false };
+        let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
         let (entry, _) = super::make_body_entry_with_vtables(
-            super::CodeBody::Lir(func.verified()), &names, &mut blaze_own::Vec::new_in(alloc),
-            Routines::NONE, &mut blaze_own::Vec::new_in(alloc), &super::ReadList::empty(alloc),
+            super::CodeBody::Lir(func.verified()), &names, &mut [],
+            Routines::NONE, &mut declared, &super::ReadList::empty(alloc),
             &[], isa, true, alloc,
         ).expect("cached hosted TLS record");
         let view = EntryView::read(entry.as_slice()).expect("decoded hosted TLS entry").record;

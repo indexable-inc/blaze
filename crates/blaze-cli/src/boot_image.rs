@@ -3056,7 +3056,7 @@ mod tests {
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
 
-        let mut img_a = Vec::new_in(alloc);
+        let mut img_a = with alloc = alloc { Scratch::new() };
         let seh = StartHead { personality: Some(GuestPersonality::RustArm64SehV1(CodeSymbol(pers_sym))), ..head };
         match bstd::test::expect_err(build_image(seh, &groups, geom, false, alloc, &mut img_a)) {
             BootImageError::UnsupportedArm64Seh => {}

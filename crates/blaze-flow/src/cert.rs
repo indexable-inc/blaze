@@ -1409,7 +1409,7 @@ using alloc: Alloc<'a> {
     let mut post_rank = guarded(Vec::from_elem(u32::MAX, num_points));
     {
         // Schedule each successor list once, in reverse stack order, even for wide switches.
-        let mut dfs = guarded(Vec::with_capacity(num_points));
+        let mut dfs = guarded(Vec::<(Stmt, bool)>::with_capacity(num_points));
         dfs.push((entry, false));
         while let Some((s, exiting)) = dfs.pop() {
             if exiting {

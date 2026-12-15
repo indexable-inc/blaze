@@ -189,7 +189,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
     } else {
         None
     };
-    let mut out = AVec::new_in(alloc);
+    let mut out = Covariant::new(Vec::new(), alloc);
     for (_, child) in outline.children(Some(at)) {
         // A form the reading refuses is refused only when the cfg keeps it ([cfg.attr.effect]:
         // a removed form is not there to refuse).
@@ -233,7 +233,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
         let safe = quals.split_whitespace().any(|w| w == "safe");
         let name = slice(text, name)?;
         let name = name.strip_prefix("r#").unwrap_or(name);
-        out.push(Declared { kind, name, text, at: child.range, safe, wasm_import, raw_dylib });
+        with alloc = alloc { out.push(Declared { kind, name, text, at: child.range, safe, wasm_import, raw_dylib }) };
     }
     Ok((abi, out))
 }
