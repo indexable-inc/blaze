@@ -76,7 +76,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         // It matched in the probe: the same unification cannot fail outside it.
                         return Err(crate::error::CheckError::Malformed(crate::error::Malformed::Expr(e)).into());
                     };
-                    let first_row = self.projected.len();
+                    let mut indexed = self.projected.len();
+                    let mut seen = blaze_hash::HashSet::new_in(self.alloc);
                     // An impl that does not define `into_future` runs the trait's provided one
                     // (`resolve_instance`'s rule): the trait's callee stays.
                     let assoc = self.reads.assoc_item(imp, Name::of("into_future"))?;
@@ -110,18 +111,29 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     let wc = self.reads.predicates(imp)?;
                     for c in wc.clauses {
                         if let Some(goal) = self.clause_goal(wc.types, *c, iargs, Cause::Expr(e))? {
+                            // Lowering can add projections of its own. Index each new
+                            // row once, including the callee and prior explicit goals.
+                            for &(pe, ptr, name, args) in &self.projected[indexed..] {
+                                if pe == e {
+                                    seen.insert((ptr, None, args));
+                                    if name.is_some() {
+                                        seen.insert((ptr, name, args));
+                                    }
+                                }
+                            }
+                            indexed = self.projected.len();
                             match goal {
                                 Goal::Trait { trait_, args: actual } => {
-                                    if !self.projected.iter().skip(first_row).any(|&(pe, ptr, _, a)| pe == e && ptr == trait_ && a == actual) {
+                                    if !seen.contains(&(trait_, None, actual)) {
                                         self.projected.push((e, trait_, None, actual));
                                     }
                                 }
                                 Goal::Projection { trait_, args: actual, name, .. } => {
-                                    if !self.projected.iter().skip(first_row).any(|&(pe, ptr, m, a)| pe == e && ptr == trait_ && m == Some(name) && a == actual) {
+                                    if !seen.contains(&(trait_, Some(name), actual)) {
                                         self.projected.push((e, trait_, Some(name), actual));
                                     }
                                 }
-                                _ => {}
+                                Goal::ConstHolds { .. } | Goal::WellFormed(_) | Goal::ForFields { .. } => {}
                             }
                             self.ty.register(Obligation { goal, cause: Cause::Expr(e) })?;
                         }
@@ -144,7 +156,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     fn holding_into_future(&mut self, tr: ItemKey, shape: Shape, args: TyList) -> Result<Holding, Stop> {
         let mut h = Holding { first: None, n: 0 };
         let mut earlier: &[ItemKey] = &[];
-        for b in crate::instance::impl_buckets(shape) {
+        for b in crate::impl_tree::impl_buckets(shape) {
             let impls = self.reads.impls_of(tr, b)?;
             for imp in crate::instance::unique_impls(impls, earlier, self.alloc) {
                 let s = self.snapshot();

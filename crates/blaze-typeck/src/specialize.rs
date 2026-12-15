@@ -127,25 +127,30 @@ pub(crate) fn most_specific<W: World>(
             None => Err(ResolveError::NotGround { item: trait_ }),
         };
     };
-    let mut winner: Option<usize> = None;
-    for (i, &a) in holding.iter().enumerate() {
-        let mut all = true;
-        for (j, &b) in holding.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if !specializes(cx, reads, a, b, trait_)? {
-                all = false;
-                break;
-            }
+    // Specialization is inclusion of applicable trait references. If the
+    // current candidate covers the next one, keep the earlier representative
+    // (including on equality). Otherwise it cannot be a winner. Incomparable
+    // candidates can still have a common specialization later in the list.
+    let mut winner = 0;
+    for (i, &other) in holding.iter().enumerate().skip(1) {
+        if !specializes(cx, reads, holding[winner], other, trait_)? {
+            winner = i;
         }
-        if !all {
-            continue;
-        }
-        if let Some(w) = winner {
-            return Err(ResolveError::Overlap { trait_, first: holding[w], second: a });
-        }
-        winner = Some(i);
     }
-    winner.ok_or(ResolveError::Overlap { trait_, first, second })
+    let chosen = holding[winner];
+    // All later rows were proved above. Check the skipped prefix before
+    // diagnosing a tie, so incomparable rows retain the original diagnostic.
+    for &other in &holding[..winner] {
+        if !specializes(cx, reads, chosen, other, trait_)? {
+            return Err(ResolveError::Overlap { trait_, first, second });
+        }
+    }
+    // By transitivity any other winner must specialize this one and vice
+    // versa. A single reverse pass detects equivalent headers in source order.
+    for (i, &other) in holding.iter().enumerate() {
+        if i != winner && specializes(cx, reads, other, chosen, trait_)? {
+            return Err(ResolveError::Overlap { trait_, first: chosen, second: other });
+        }
+    }
+    Ok(winner)
 }

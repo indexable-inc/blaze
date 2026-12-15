@@ -112,7 +112,7 @@ impl Expectation {
     pub(crate) fn only_has_type(self) -> Option<Ty> {
         match self {
             Expectation::HasType(t) => Some(t),
-            _ => None,
+            Expectation::None | Expectation::Castable(_) | Expectation::RvalueLikeUnsized(_) => None,
         }
     }
 
@@ -1544,10 +1544,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// The value of const term `t` once resolved, when it is a value that fits a `u64`.
     pub(crate) fn len_of(&mut self, t: Ty) -> Option<u64> {
-        match self.view(t) {
-            TyView::ConstValue { bits, .. } => u64::try_from(bits).ok(),
-            _ => None,
-        }
+        let TyView::ConstValue { bits, .. } = self.view(t) else { return None };
+        u64::try_from(bits).ok()
     }
 
     pub(crate) fn fresh_args(&mut self, n: u32) -> Result<TyList, Stop> {
@@ -1861,7 +1859,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         let resolved = self.ty.shallow_resolve(term);
                         (!matches!(self.ty.view(resolved), TyView::Infer(_))).then_some((trait_, args, Some((name, term))))
                     }
-                    _ => None,
+                    Goal::WellFormed(_) | Goal::ForFields { .. } | Goal::ConstHolds { .. } => None,
                 }
                 && let Some((w, leaf)) = self.interior_candidate(trait_, args, proj)?
             {
@@ -1931,7 +1929,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         });
                         continue;
                     }
-                    _ => return Err(self.witness_gap_of(witness, at).into()),
+                    (_, _, Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_)
+                        | Goal::ForFields { .. } | Goal::ConstHolds { .. }) => return Err(self.witness_gap_of(witness, at).into()),
                 }
             }
             if witness == Witness::Fixed && err.because.is_none() {
@@ -1945,7 +1944,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         {
                             Some((PendingGoal::Projection { trait_, args, name, term }, err.obligation.goal))
                         }
-                        _ => None,
+                        Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_)
+                        | Goal::ForFields { .. } | Goal::ConstHolds { .. } => None,
                     }
                 } else if err.kind == crate::ty::FulfillErrorKind::Mismatch
                     && let crate::ty::Goal::Projection { trait_, args, name, term } = err.obligation.goal
@@ -1994,7 +1994,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             crate::ty::Goal::Trait { trait_, .. } if self.lang(LangItem::Sized)? != Some(trait_) => {
                                 DiagCode::CannotSatisfy
                             }
-                            _ => DiagCode::AnnotationsNeeded,
+                            Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_)
+                            | Goal::ForFields { .. } | Goal::ConstHolds { .. } => DiagCode::AnnotationsNeeded,
                         };
                         // The finding names the goal left undecided, entire, as an unmet one
                         // does: "cannot satisfy `T: Tr`" says which goal had two answers.
@@ -2027,7 +2028,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                                 Some(self.ty.list_get(args, 0))
                             }
                             crate::ty::Goal::ForFields { container, .. } => Some(container),
-                            _ => None,
+                            Goal::Trait { .. } | Goal::Projection { .. } | Goal::WellFormed(_) | Goal::ConstHolds { .. } => None,
                         };
                         self.errors += 1;
                         self.diags.push(PendingDiag::because(DiagCode::Unsatisfied, at, because, found, None));
@@ -3017,9 +3018,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             // A hole for a length (`[u8; _]`) is a const variable, not the type variable the
             // shared `Infer` node lowered to.
             PNode::Array(t, n) => {
-                let len = match (types.node(n)?, mode) {
-                    (PNode::Infer, Lower::Body) => self.ty.fresh(VarKind::Const)?,
-                    _ => Self::lowered(memo, n)?,
+                let len = if let (PNode::Infer, Lower::Body) = (types.node(n)?, mode) {
+                    self.ty.fresh(VarKind::Const)?
+                } else {
+                    Self::lowered(memo, n)?
                 };
                 let array = TyView::Array(Self::lowered(memo, t)?, len);
                 return self.mk(array).map_err(|stop| match stop {
@@ -3066,7 +3068,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 let Some(facts) = self.reads.coroutine_record(owner, ordinal)? else {
                     let site = match cause {
                         Cause::Body => At::Expr(self.body.root),
-                        _ => At::of(cause),
+                        Cause::Expr(_) | Cause::Pat(_) | Cause::Clause { .. } | Cause::Written(_) => At::of(cause),
                     };
                     return Err(CheckError::Malformed(Malformed::CoroutineFactsMissing {
                         reader: self.body.owner, at: self.range_of(site), owner, ordinal,
@@ -3412,7 +3414,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             match cause {
                 Cause::Expr(e) => self.projected.push((e, trait_, Some(name), args)),
                 Cause::Pat(_) => self.projected.push((self.body.root, trait_, Some(name), args)),
-                _ => {}
+                Cause::Body | Cause::Clause { .. } | Cause::Written(_) => {}
             }
         }
         if self.sig_rows && matches!(mode, Lower::Body) {
@@ -3507,31 +3509,35 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             return None;
         }
         let first = self.ty.list_get(l, 0);
-        match self.view(first) {
-            TyView::ExTrait(k, args) => Some((k, args)),
-            _ => None,
-        }
+        let TyView::ExTrait(k, args) = self.view(first) else { return None };
+        Some((k, args))
     }
 
     /// The impl-lookup shape of `t`, resolving both the head and a trait object's first row.
     pub(crate) fn shape(&mut self, t: Ty) -> Option<Shape> {
-        match self.view(t) {
-            TyView::Param(_) => Some(Shape::Param),
-            TyView::Dynamic(l) => Some(Shape::Dynamic(self.principal_args(l).map(|(k, _)| k))),
-            v => crate::instance::shape_of(v, self.ty),
+        let head = self.view(t);
+        if let TyView::Param(_) = head {
+            return Some(Shape::Param);
         }
+        if let TyView::Dynamic(l) = head {
+            return Some(Shape::Dynamic(self.principal_args(l).map(|(k, _)| k)));
+        }
+        crate::impl_tree::shape_of(head, self.ty)
     }
 
     /// The autoderef steps of `base` (rustc's `Autoderef`): `base` first, then each builtin or
     /// overloaded deref, until a type that does not deref, a variable, or the recursion limit
     /// (the second value: E0055 when true).
     pub(crate) fn autoderef(&mut self, base: Ty, raw_ptrs: bool) -> Result<(Vec<Step, Alloc<'a>>, bool), Stop> {
-        #[cfg_attr(not(test), expect(unused_mut, reason = "only the planted bug changes the steps"))]
-        let mut out = self.autoderef_all(base, raw_ptrs)?;
+        let out = self.autoderef_all(base, raw_ptrs)?;
         #[cfg(test)]
-        if self.plant == Plant::AutoderefShort && out.0.len() > 1 {
-            out.0.pop();
-        }
+        let out = {
+            let mut out = out;
+            if self.plant == Plant::AutoderefShort && out.0.len() > 1 {
+                out.0.pop();
+            }
+            out
+        };
         Ok(out)
     }
 
@@ -3552,7 +3558,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         None => return Ok((steps, false)),
                     }
                 }
-                _ => return Ok((steps, false)),
+                TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_) | TyView::Str
+                | TyView::Never | TyView::Tuple(_) | TyView::Record(..) | TyView::Union(_) | TyView::Ptr(..)
+                | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..) | TyView::FnDef(..) | TyView::FnPtr(..)
+                | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::Future(..) | TyView::CoroutineOf { .. }
+                | TyView::Foreign(_) | TyView::Infer(_) | TyView::Error | TyView::ConstValue { .. }
+                | TyView::ConstParam(_) | TyView::ConstInfer(_) | TyView::ExTrait(..) | TyView::ExProj { .. }
+                | TyView::ExAuto(_) => return Ok((steps, false)),
             };
             cur = self.try_structurally_resolve(next)?;
             steps.push(Step { ty: cur, overloaded });
@@ -3646,7 +3658,7 @@ pub(crate) fn children(node: PNode, types: PTys<'_>, out: &mut Vec<PTy, Alloc<'_
 
 #[cfg(test)]
 #[test]
-fn lowering_reuses_scratch_after_a_rejected_hole() {
+fn lowering_reuses_scratch_after_a_rejected_hole() -> Result<(), Stop> {
     use crate::fixture::{Bb, Fx};
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -3655,7 +3667,7 @@ fn lowering_reuses_scratch_after_a_rejected_hole() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)?;
     let nodes = [
         PNode::Bool, PNode::Infer, PNode::Tuple(List { start: 0, len: 3 }),
         PNode::Array(PTy(1), PTy(1)), PNode::Pat(PTy(0), List { start: 4, len: 1 }),
@@ -3675,7 +3687,7 @@ fn lowering_reuses_scratch_after_a_rejected_hole() {
     assert!(s.low.memo.is_empty() && s.low.pool.is_empty() && s.holey.is_empty());
     assert!(s.stack.is_empty() && s.kids.is_empty() && s.reached.is_empty());
     let capacities = (s.low.memo.capacity(), s.stack.capacity(), s.kids.capacity());
-    let tuple = m.lower_sig_ty(types, PTy(2), Cause::Body).unwrap();
+    let tuple = m.lower_sig_ty(types, PTy(2), Cause::Body)?;
     let TyView::Tuple(args) = m.view(tuple) else { panic!("expected a tuple") };
     assert_eq!(m.ty.list_get(args, 0), m.common.bool_);
     assert_ne!(m.ty.list_get(args, 1), m.ty.list_get(args, 2));
@@ -3692,15 +3704,16 @@ fn lowering_reuses_scratch_after_a_rejected_hole() {
         Err(Stop::Error(CheckError::Malformed(Malformed::List { column: "types.lists", start: 4, len: 1 }))),
     );
     assert!(m.lower_scratch.kids.is_empty());
-    let array = m.lower_sig_ty(types, PTy(3), Cause::Body).unwrap();
+    let array = m.lower_sig_ty(types, PTy(3), Cause::Body)?;
     let TyView::Array(elem, len) = m.view(array) else { panic!("expected an array") };
     assert!(matches!(m.view(elem), TyView::Infer(_)));
     assert!(matches!(m.view(len), TyView::ConstInfer(_)));
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn normalization_reuses_scratch_after_projection_bindings_change() {
+fn normalization_reuses_scratch_after_projection_bindings_change() -> Result<(), Stop> {
     use crate::fixture::{Bb, Fx};
     use blaze_solve::Tys as _;
     use blaze_solve::term::Ty as SolverTy;
@@ -3720,19 +3733,19 @@ fn normalization_reuses_scratch_after_projection_bindings_change() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)?;
     let (boolean, byte) = (m.common.bool_, m.common.u8_);
-    let var = m.fresh().unwrap();
-    let elements = m.mk_list(&[boolean, var, var]).unwrap();
-    let tuple = m.mk(TyView::Tuple(elements)).unwrap();
+    let var = m.fresh()?;
+    let elements = m.mk_list(&[boolean, var, var])?;
+    let tuple = m.mk(TyView::Tuple(elements))?;
     assert!(!m.ty.ty_flags(tuple).has(TyFlags::HAS_ALIAS));
 
     // Applying a solver response structurally can bind the variable to the projection itself.
-    let args = m.mk_list(&[boolean]).unwrap();
-    let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args }).unwrap();
+    let args = m.mk_list(&[boolean])?;
+    let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args })?;
     assert_eq!(m.try_structurally_resolve(alias), Ok(byte));
     assert_eq!(m.alias_done.capacity(), 0, "a root alias with clean arguments needs no map");
-    let word = m.mk(TyView::Uint(crate::ids::UintTy::U16)).unwrap();
+    let word = m.mk(TyView::Uint(crate::ids::UintTy::U16))?;
     // Reserve more than these walks need so replacing any buffer changes its capacity.
     m.alias_work.reserve(64);
     m.alias_done.reserve(64);
@@ -3741,24 +3754,25 @@ fn normalization_reuses_scratch_after_projection_bindings_change() {
     let mut deferred = Vec::new_in(alloc);
     for (input, output) in [(boolean, byte), (byte, word), (boolean, byte)] {
         let snap = m.ty.snapshot();
-        let args = m.mk_list(&[input]).unwrap();
-        let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args }).unwrap();
-        assert!(m.ty.terms.unify(SolverTy(var.0), SolverTy(alias.0), Relate::Structural, &mut deferred).unwrap());
+        let args = m.mk_list(&[input])?;
+        let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args })?;
+        assert!(m.ty.terms.unify(SolverTy(var.0), SolverTy(alias.0), Relate::Structural, &mut deferred).map_err(CheckError::Solve)?);
         assert!(deferred.is_empty());
         assert_eq!(m.ty.shallow_resolve(var), alias);
 
-        let elements = m.mk_list(&[boolean, output, output]).unwrap();
-        let expected = m.mk(TyView::Tuple(elements)).unwrap();
+        let elements = m.mk_list(&[boolean, output, output])?;
+        let expected = m.mk(TyView::Tuple(elements))?;
         assert_eq!(m.try_structurally_resolve(tuple), Ok(expected));
         assert_eq!((m.alias_work.capacity(), m.alias_done.capacity(), m.alias_items.capacity()), capacity);
         assert!(m.alias_work.is_empty() && m.alias_done.is_empty() && m.alias_items.is_empty());
         m.ty.rollback_to(snap);
     }
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn projection_equality_keeps_the_term_and_place() {
+fn projection_equality_keeps_the_term_and_place() -> Result<(), Stop> {
     use crate::fixture::{Bb, Fx};
     use blaze_solve::Tys as _;
     use blaze_solve::term::{Rigid, Ty as SolverTy, TyKind};
@@ -3777,19 +3791,19 @@ fn projection_equality_keeps_the_term_and_place() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)?;
     let name = Name::of("Output");
-    let args = m.mk_list(&[m.common.bool_]).unwrap();
-    let alias = m.mk(TyView::Alias { trait_, name, args }).unwrap();
+    let args = m.mk_list(&[m.common.bool_])?;
+    let alias = m.mk(TyView::Alias { trait_, name, args })?;
     let TyKind::Alias(_, kind, def, list) = m.ty.terms.kind(SolverTy(alias.0)) else { panic!("expected a projection") };
-    let rigid = Ty(m.ty.terms.mk(TyKind::Alias(Rigid::Yes, kind, def, list)).unwrap().0);
-    let empty = m.mk_list(&[]).unwrap();
-    let receipt = m.mk(TyView::Adt(receipt, empty)).unwrap();
+    let rigid = Ty(m.ty.terms.mk(TyKind::Alias(Rigid::Yes, kind, def, list)).map_err(CheckError::Solve)?.0);
+    let empty = m.mk_list(&[])?;
+    let receipt = m.mk(TyView::Adt(receipt, empty))?;
     let cause = Cause::Expr(root);
 
     // Even a rigid projection instantiated at bool has the impl's concrete output.
     assert_eq!(m.unify_at(receipt, rigid, cause), Ok(true));
-    m.select_all().unwrap();
+    m.select_all()?;
     assert!(m.diags.is_empty(), "{:?}", m.diags);
 
     // Equality descends through both slices. Its one unmet goal names the element
@@ -3797,10 +3811,10 @@ fn projection_equality_keeps_the_term_and_place() {
     // `bool: HasOutput` holds and decides `Output` to `Receipt`, not `u8`: rustc's E0271,
     // "type mismatch resolving `<bool as HasOutput>::Output == u8`" (`report_projection_error`),
     // with the type the impl decided as found and the term as expected.
-    let actual = m.mk(TyView::Slice(alias)).unwrap();
-    let expected = m.mk(TyView::Slice(m.common.u8_)).unwrap();
+    let actual = m.mk(TyView::Slice(alias))?;
+    let expected = m.mk(TyView::Slice(m.common.u8_))?;
     assert_eq!(m.unify_at(actual, expected, cause), Ok(true));
-    m.select_all().unwrap();
+    m.select_all()?;
     let [diag] = m.diags.as_slice() else { panic!("expected one projection error: {:?}", m.diags) };
     assert_eq!((diag.code, diag.at), (DiagCode::ProjectionMismatch, At::Expr(root)));
     assert_eq!((diag.found, diag.expected.map(|t| m.ty.shallow_resolve(t)), diag.name), (Some(receipt), Some(m.common.u8_), Some(name)));
@@ -3808,4 +3822,5 @@ fn projection_equality_keeps_the_term_and_place() {
         panic!("expected the failed projection: {diag:?}");
     };
     assert_eq!((tr, assoc, substs, m.ty.shallow_resolve(term)), (trait_, name, args, m.common.u8_));
+    Ok(())
 }

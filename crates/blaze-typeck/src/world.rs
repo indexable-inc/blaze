@@ -26,7 +26,7 @@ mod read_digest;
 
 #[cfg(test)]
 #[test]
-fn one_trait_read_still_checks_each_impl_arity() {
+fn one_trait_read_still_checks_each_impl_arity() -> Result<(), CheckError> {
     struct FixedClock;
     impl Clock for FixedClock {
         fn now_ns(&self) -> u64 {
@@ -49,9 +49,9 @@ fn one_trait_read_still_checks_each_impl_arity() {
     let mut reads = Reads::logged_in(&fx, &FixedClock, alloc);
     assert!(matches!(reads.impl_header(good), Ok(Some(_))));
     let q = Question::TraitDef(trait_);
-    let digest = reads.digest(q).expect("trait read recorded");
+    let digest = reads.digest(q)?;
     assert!(matches!(reads.impl_header(second), Ok(Some(_))));
-    let log = reads.take_log().expect("logged reads");
+    let Some(log) = reads.take_log() else { panic!("missing read log") };
     assert_eq!(log.asks.iter().filter(|ask| ask.question == q).count(), 1);
     let (kept, _) = reads.finish(alloc);
     assert_eq!(kept.rows.column::<0>().len(), 3);
@@ -73,9 +73,10 @@ fn one_trait_read_still_checks_each_impl_arity() {
             Some(Stop::Error(CheckError::Malformed(Malformed::NoRecord(Question::TraitDef(absent))))),
         );
     }
-    let log = reads.take_log().expect("logged reads");
+    let Some(log) = reads.take_log() else { panic!("missing read log") };
     assert_eq!(log.asks.iter().filter(|ask| ask.question == q).count(), 1);
     assert_eq!(log.asks.iter().filter(|ask| ask.question == Question::TraitDef(absent)).count(), 2);
+    Ok(())
 }
 
 /// The proof that a call to a `World` method is made by the recorder. Its field is private to
@@ -1752,6 +1753,8 @@ pub struct Reads<'w, 'a, W: World> {
     /// Parameters besides `Self` for traits already checked by `impl_header`. The first
     /// successful read records the trait digest for this run. Holes never enter this map.
     trait_arities: HashMap<ItemKey, u32, Alloc<'a>>,
+    #[cfg(target_has_atomic = "64")]
+    run_id: u64,
 }
 
 /// A run's memo of term digests: a record table's node (the table's number, its index) to
@@ -2100,7 +2103,7 @@ fn hash_pred_regions(regions: Option<&dyn crate::region_facts::HeadRegionRead>, 
                             h.tag(2);
                             h.u32(var);
                         }
-                        _ => h.tag(0),
+                        Region::Param(_) | Region::Late { .. } => h.tag(0),
                     }
                 }
             }
@@ -2250,23 +2253,24 @@ impl ContentHash for CoroutineFacts<'_> {
 
 #[cfg(test)]
 #[test]
-fn a_coroutine_read_requires_an_exact_witness_in_its_key() {
+fn a_coroutine_read_requires_an_exact_witness_in_its_key() -> Result<(), CheckError> {
     let nodes = [crate::portable::PNode::Bool, crate::portable::PNode::Tuple(List::EMPTY)];
     let types = PTys::flat(&nodes, &[]);
     let record = CoroutineFacts { output: PTy(0), interior: PTy(1), types, is: InteriorIs::Exact };
     let mut hashes = Hashes::new_in(blaze_own::testing::heap().alloc());
-    let exact = hashes.rooted(&Some(record)).expect("a checked coroutine");
+    let exact = hashes.rooted(&Some(record))?;
     // A superset record of the same types is another answer: a reader checked against it is
     // entered again when the producer's flow gives the exact one.
-    let superset = hashes.rooted(&Some(CoroutineFacts { is: InteriorIs::Superset, ..record })).expect("a superset coroutine");
+    let superset = hashes.rooted(&Some(CoroutineFacts { is: InteriorIs::Superset, ..record }))?;
     assert_ne!(exact, superset, "a superset interior read the same as an exact one");
     let mut unqualified = StableHasher::new("answer shape");
     unqualified.tag(1);
     for t in [record.output, record.interior] {
-        unqualified.u64(hashes.term(0, types, t.0).expect("a term in the record"));
+        unqualified.u64(hashes.term(0, types, t.0)?);
     }
     assert_ne!(exact, unqualified.finish(), "the old key did not certify an exact interior");
-    assert_ne!(exact, hashes.rooted(&None::<CoroutineFacts<'_>>).expect("an absent block"));
+    assert_ne!(exact, hashes.rooted(&None::<CoroutineFacts<'_>>)?);
+    Ok(())
 }
 
 impl Tabled for AliasDef<'_> {
@@ -2368,6 +2372,8 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             heard: blaze_hash::HashSet::new_in(alloc),
             digests: HashMap::new_in(alloc),
             trait_arities: HashMap::new_in(alloc),
+            #[cfg(target_has_atomic = "64")]
+            run_id: 0,
         }
     }
 
@@ -2666,6 +2672,25 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let asked_at = self.ask(Question::Adt(item));
                 let got = self.world.adt(Self::seal(), item);
         self.record_tabled(Question::Adt(item), got, asked_at)
+    }
+
+    /// A lazy identity for memoizing exact bucket comparisons within this recorder.
+    /// Never hashed, persisted or used for ordering. Zero disables the memo, including
+    /// on exhaustion: an old identity must never become valid for another world.
+    pub(crate) fn run_id(&mut self) -> u64 {
+        #[cfg(target_has_atomic = "64")]
+        {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            if self.run_id == 0 {
+                self.run_id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0);
+            }
+            self.run_id
+        }
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            0
+        }
     }
 
     pub fn impls_of(&mut self, trait_: ItemKey, shape: Shape) -> Result<&'w [ItemKey], Stop> {
@@ -3094,7 +3119,7 @@ impl ContentHash for Predicates<'_> {
                                     h.tag(2);
                                     h.u32(var);
                                 }
-                                _ => h.tag(0),
+                                Region::Param(_) | Region::Late { .. } => h.tag(0),
                             }
                         }
                     }
