@@ -3120,17 +3120,7 @@ pub fn body_diag() -> u16 {
         let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
         let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
-        let mut table_set = crate::front2::buckets::TableSet::new(a());
-        for krate in 0..records.crate_count() {
-            let mut rows = blaze_own::Vec::new_in(a());
-            if NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)) {
-                let Ok(written) = crate::front2::buckets::write_impl_tables(records, krate, &rows, a()) else {
-                    panic!("fixture impl tables failed for crate {krate}");
-                };
-                table_set.put(written);
-            }
-        }
-        let table_set: &'static crate::front2::buckets::TableSet<'static> = body_frame.alloc(table_set);
+        let table_set = fixture_impl_tables(records, body_frame);
         let heads = cells(records);
         let names = ["via_sub", "mk_opaque", "body_wrap", "body_enum", "body_with_inner", "body_opaque", "body_diag"];
         let mut tasks: blaze_own::Vec<(&str, Task), Alloc<'static>> = blaze_own::Vec::new_in(a());
@@ -3366,17 +3356,7 @@ pub fn body_inherent_and_all(b: Boxed) -> u8 {
         let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
         let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
-        let mut table_set = crate::front2::buckets::TableSet::new(a());
-        for krate in 0..records.crate_count() {
-            let mut rows = blaze_own::Vec::new_in(a());
-            if NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)) {
-                let Ok(written) = crate::front2::buckets::write_impl_tables(records, krate, &rows, a()) else {
-                    panic!("fixture impl tables failed for crate {krate}");
-                };
-                table_set.put(written);
-            }
-        }
-        let table_set: &'static crate::front2::buckets::TableSet<'static> = body_frame.alloc(table_set);
+        let table_set = fixture_impl_tables(records, body_frame);
         let heads = cells(records);
         let names = ["body_wide_any", "body_narrow_only", "body_incoherent_prim", "body_inherent_and_all"];
         let mut tasks: blaze_own::Vec<(&str, ItemKey, Task), Alloc<'static>> = blaze_own::Vec::new_in(a());
@@ -4496,6 +4476,102 @@ pub fn body_4(x: u8) -> u8 {
             name: blaze_scope::cell_key::cell_key(blaze_surface::Namespace::Types, "Vec"),
         }));
         assert_eq!(&*rec_ext.mod_blooms(), &[(k1, u128::MAX)]);
+    }
+
+    fn fixture_impl_tables(records: &'static Records<'static>, frame: &'static blaze_mem::Frame) -> &'static crate::front2::buckets::TableSet<'static> {
+        let mut table_set = crate::front2::buckets::TableSet::new(a());
+        for krate in 0..records.crate_count() {
+            let mut rows = blaze_own::Vec::new_in(a());
+            assert!(NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)));
+            let Ok(written) = crate::front2::buckets::write_impl_tables(records, krate, &rows, a()) else {
+                panic!("fixture impl tables failed for crate {krate}");
+            };
+            table_set.put(written);
+        }
+        frame.alloc(table_set)
+    }
+
+    #[test]
+    fn sibling_bodies_replay_a_shared_sized_proof_with_identical_reads() {
+        use super::super::goals::{GoalShare, GoalTable, GoalTableOpts, MOST_GOALS, share_opts_same_scope};
+        use super::super::head_tests::cells;
+        use crate::front2::asks::{AsksMet, AsksPlant};
+        use blaze_drive::key::Key;
+        use blaze_engine::{Phase, Planned, Stage};
+
+        struct Still;
+        impl super::super::cost::Gauge for Still {
+            fn now_ns(&self) -> u64 { 0 }
+            fn bytes(&self) -> u64 { 0 }
+        }
+
+        // The explicit argument makes the callee's sole implied T: Sized
+        // obligation ground before inference. No caller has an environment.
+        let (records, sized, frame) = world_of("#![no_std]
+            pub fn require_sized<T>() {}
+            pub fn first() { require_sized::<u8>(); }
+            pub fn second() { require_sized::<u8>(); }");
+        let unused = Recorder::new(RecorderOpts { alloc: a() });
+        let impls = Some(fixture_impl_tables(records, frame));
+        let tables = Tables::new(TablesOpts { records, impls, lang_crates: &[CORE_AT], reads: &unused });
+        let front = || -> &'static StretchFront {
+            frame.alloc(StretchFront::new(tables, a(), blaze_own::testing::heap().shared()).expect("group front"))
+        };
+        let group_goals = || -> &'static dyn GoalShare {
+            frame.alloc(GoalTable::new_in(
+                GoalTableOpts { share: share_opts_same_scope(), most: MOST_GOALS },
+                blaze_own::testing::heap().shared(),
+            ))
+        };
+        let heads = cells(records);
+        let check = |label: &str, shared: &'static StretchFront, goals: &'static dyn GoalShare| {
+            let key = heads.iter().map(|want| want.key()).find(|&k| records.name_of(k) == Some(label)).expect("fixture function");
+            let task = Task {
+                planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },
+                key: Key(ABSENT),
+            };
+            let cost: &'static Cost<'static> = frame.alloc(Cost::new(&Still));
+            let mut body = BodyFrame {
+                frame, alloc: a(), plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: None,
+                sources: None, goals: Some(goals), prepared: None, front: Some(shared), body_scopes: None,
+            };
+            let seed = oracle_seed(tables, &body);
+            body.heads = Some(seed);
+            let got = record_body_met(tables, &task, &body, a(), AsksMet::Once(AsksPlant::Clean)).expect("check sibling");
+            release_oracle_seed(tables, &body, seed);
+            assert!(!got.failed && got.typed.is_some(), "{label} must check cleanly");
+            let stats = cost.spent().solve.stats;
+            assert_eq!(stats.shared_hits, 0, "GoalShare must not answer {label}");
+            (got, stats.evaluations)
+        };
+        let shared = front();
+        // Snapshot construction must not charge the body that wins the race.
+        let index = shared.borrow_index();
+        assert!(index.obligations(tables, 0).is_some());
+        assert!(unused.keys().expect("snapshot recorder").is_empty());
+        assert!(impls.expect("fixture tables").take_notes().is_empty());
+        let goals = group_goals();
+        let (_, first) = check("first", shared, goals);
+        let (warm, second) = check("second", shared, goals);
+        let disabled = front();
+        disabled.index.disable_obligations();
+        let (cold, baseline) = check("second", disabled, group_goals());
+        // One root, fresh inference and facts, no GoalShare hits. Only an L2 hit
+        // can remove the root evaluation while leaving its reads present.
+        assert!(first > 0, "the first sibling must publish from a cold solve");
+        assert_eq!(first, baseline, "both cold siblings must do identical solver work");
+        let hits = baseline.checked_sub(second).expect("warming added solver work");
+        assert!(hits > 0, "the second sibling must reuse the first sibling's proof");
+        assert_eq!(warm.out, cold.out);
+        assert_eq!(warm.findings, cold.findings);
+        assert_eq!(warm.verdict_bytes(), cold.verdict_bytes());
+        assert_eq!(warm.typed.as_deref(), cold.typed.as_deref());
+        let item = crate::front2::keys::checker_of(sized.expect("fixture Sized")).0.to_be_bytes();
+        assert!(warm.reads.contains(&TableRead::Head { item, part: 0 }), "the proof must read Sized");
+        assert_eq!(warm.reads.as_slice(), cold.reads.as_slice());
+        assert_eq!(warm.held_heads(), cold.held_heads());
+        assert_eq!(warm.locals.as_slice(), cold.locals.as_slice());
+        assert_eq!(warm.const_texts.as_slice(), cold.const_texts.as_slice());
     }
 }
 

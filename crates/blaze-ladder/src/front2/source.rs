@@ -176,6 +176,12 @@ fn holds_items(detail: ItemDetail) -> bool {
 /// meant at the call site the expression came from; `None` from [`Records`] means that, or an
 /// error filed in the log (module docs).
 pub trait NamesSource<'n>: Copy {
+    /// Immutable backing of a solver session. Snapshot metadata must never be
+    /// charged to the first body's table recorder. Custom sources opt out.
+    fn obligation_records(self) -> Option<&'n Records<'n>> {
+        None
+    }
+
     /// The solved names, for a caller of a function not yet switched to a source; `None` over
     /// records (the caller then notes [`NamesSource::gap`] naming itself and refuses).
     fn solved(self) -> Option<&'n Names<'n>>;
@@ -1423,7 +1429,7 @@ pub struct Records<'n> {
     /// same table its [`Loader`] fills: [`NamesSource::text_marks`] takes a call's parts here,
     /// never by a second read of its record (F4).
     origin_parts: ARc<'n, OriginParts<'n>>,
-    /// The caller's loader, asked here only by the planted bug [`Records::plant_reread_origins`].
+    /// The caller's loader for snapshot metadata and [`Records::plant_reread_origins`].
     load: &'n dyn Load<'n>,
     /// A test's planted bug: [`NamesSource::text_marks`] reads the record again for its origin
     /// parts ([`Records::plant_reread_origins`]).
@@ -1451,6 +1457,10 @@ pub struct Records<'n> {
     /// these records so `LazyProgram` reads `check`'s `ImplBucket` tables in place instead of
     /// scanning crate `ItemsRecord` buckets.
     impl_tables: Cell<Option<&'n super::buckets::TableSet<'n>>>,
+    // This reader may live in a no-drop frame. Only memoize borrowed inputs
+    // and their digest here, never heap-owned proof slots.
+    solver_snapshot: Cell<Option<SolverSnapshot<'n>>>,
+    stale_scratch: Cell<bool>,
     /// A test's planted bug: the item whose row is withheld ([`Records::plant_no_item`]).
     no_item: Cell<Option<ItemKey>>,
     /// A test's planted bug: the item whose declared lifetimes are not answered
@@ -1494,7 +1504,54 @@ pub const MOST_MARKED_TEXTS: usize = 1 << 20;
 /// name (a gap), never searched unkept. Each key a command names in a mark is asked once.
 pub const MOST_BEGINNINGS: usize = 1 << 20;
 
+#[derive(Clone, Copy)]
+struct SolverSnapshot<'n> {
+    tables: Option<&'n super::buckets::TableSet<'n>>,
+    digest: Option<blaze_id::ContentId>,
+}
+
 impl<'n> Records<'n> {
+    /// A fault-injected reader no longer answers the immutable records.
+    fn solver_snapshot_intact(&self) -> bool {
+        !self.stale_scratch.get() && !self.reread_origins.get()
+            && self.no_impls.get().is_none() && self.no_bucket_impl.get().is_none()
+            && self.no_item.get().is_none() && self.no_lifetimes.get().is_none()
+    }
+
+    /// Bind the proof to this reader, even when a BSF1 front survives an edit.
+    /// Reference equality only validates the memo. No address enters the key.
+    pub(super) fn solver_snapshot(&'n self, tables: Option<&'n super::buckets::TableSet<'n>>) -> Option<blaze_id::ContentId> {
+        if !self.solver_snapshot_intact() {
+            return None;
+        }
+        if let Some(saved) = self.solver_snapshot.get() {
+            match (saved.tables, tables) {
+                (None, None) => return saved.digest,
+                (Some(old), Some(new)) if core::ptr::eq(old, new) => return saved.digest,
+                (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {}
+            }
+        }
+        // Raw immutable records, outside Tables' recorder. Even with a shelf,
+        // directory rows alone cannot identify trait flags, roots or externs.
+        let digest = (|| {
+            let mut h = blaze_ids::Hasher::new("front2 solver records");
+            h.update(&[u8::from(tables.is_some())]);
+            for (i, key) in self.keys.iter().enumerate() {
+                h.id(&key.0).part(self.load.names(i)?).part(self.load.items(i)?);
+                let proc_macro = self.proc_macro(i)?;
+                h.update(&[u8::from(proc_macro)]);
+                // Same inventory as the member group's SharedAnyFilter.
+                // Host-only macro dependencies have no target impl table.
+                if let Some(tables) = tables && super::linked::links_unit(i == 0, proc_macro) {
+                    h.id(&tables.snapshot(*key).ok()?);
+                }
+            }
+            Some(h.finish())
+        })();
+        self.solver_snapshot.set(Some(SolverSnapshot { tables, digest }));
+        digest
+    }
+
     /// `keys`: each crate's key by index (index 0 the program's own), as `load` and `log` know
     /// the crates. Nothing is read here.
     pub fn new(keys: &'n [CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'n>) -> Records<'n> {
@@ -1515,6 +1572,8 @@ impl<'n> Records<'n> {
             no_bucket_impl: Cell::new(None),
             incoherent: Cell::new(None),
             impl_tables: Cell::new(None),
+            solver_snapshot: Cell::new(None),
+            stale_scratch: Cell::new(false),
             no_item: Cell::new(None),
             no_lifetimes: Cell::new(None),
             marks: RefCell::new(Covariant::new(Map::new(), alloc)),
@@ -1540,6 +1599,7 @@ impl<'n> Records<'n> {
     /// so a path whose walk reads a glob may name what an earlier walk found.
     #[doc(hidden)]
     pub fn plant_stale_scratch(&self) {
+        self.stale_scratch.set(true);
         self.scratch.borrow_mut().plant_stale_values();
     }
 
@@ -1862,7 +1922,7 @@ impl<'n> Records<'n> {
             for krate in lang_crates.iter() {
                 if let Some(key) = self.keys.get(*krate) {
                     bytes.extend_from_slice(&key.0.0);
-                    bytes.push(u8::from(crates.contains(krate)));
+                    bytes.push(u8::from(marked(*krate)));
                 }
             }
         };
@@ -1967,6 +2027,10 @@ enum Beginning {
 }
 
 impl<'n> NamesSource<'n> for &'n Records<'n> {
+    fn obligation_records(self) -> Option<&'n Records<'n>> {
+        Some(self)
+    }
+
     fn head_lowerings(self) -> Option<&'n super::heads::HeadLowerings> {
         Some(&self.head_lowerings)
     }

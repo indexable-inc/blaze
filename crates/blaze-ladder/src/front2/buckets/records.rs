@@ -194,8 +194,12 @@ pub struct ImplTablesDone<'a> {
 
 /// The digest of a crate's written impl tables (`OUT_DOMAIN`).
 pub fn impl_tables_out(records: &CrateImpls<'_>) -> ContentId {
+    tables_digest(&records.directory, &records.no_impls_of)
+}
+
+fn tables_digest(directory: &[u8], no_impls_of: &[u8]) -> ContentId {
     let mut out = Hasher::new(OUT_DOMAIN);
-    out.part(&records.directory).part(&records.no_impls_of);
+    out.part(directory).part(no_impls_of);
     out.finish()
 }
 
@@ -997,6 +1001,7 @@ pub struct ImplShelf {
 /// bucket IDs and their offset/length columns provide the second level of the index.
 struct Shelved {
     krate: CrateItemKey,
+    snapshot: OnceLock<ContentId>,
     start: usize,
     len: usize,
     dir_off: usize,
@@ -1634,6 +1639,7 @@ impl ImplShelf {
         }
         Ok(Shelved {
             krate,
+            snapshot: OnceLock::new(),
             start,
             len: bytes.len(),
             dir_off: view.dir_off,
@@ -1720,18 +1726,24 @@ struct ShelvedView<'a> {
 }
 
 impl<'a> ShelvedView<'a> {
+    fn snapshot(&self) -> ContentId {
+        // Moving the slab preserves its bytes. An upsert replaces the entire
+        // Shelved entry, including this memo.
+        *self.table.snapshot.get_or_init(|| tables_digest(self.directory(), self.no_impls_of()))
+    }
+
     #[inline]
     fn bytes(self) -> &'a [u8] {
         self.bytes
     }
 
     #[inline]
-    fn directory(self) -> &'a [u8] {
+    fn directory(&self) -> &'a [u8] {
         &self.bytes[self.table.dir_off..self.table.dir_off + self.table.dir_len]
     }
 
     #[inline]
-    fn no_impls_of(self) -> &'a [u8] {
+    fn no_impls_of(&self) -> &'a [u8] {
         &self.bytes[self.table.no_impls_off..self.table.no_impls_off + self.table.no_impls_len]
     }
 
@@ -1945,6 +1957,33 @@ impl ProbeName {
 struct ProbeId(usize);
 
 impl<'a> TableSet<'a> {
+    /// Same identity as the writer, without a candidate probe or a body read.
+    /// The directory commits to every bucket, including blanket and inherent rows.
+    pub(in crate::front2) fn snapshot(&self, krate: CrateItemKey) -> Result<ContentId, NoTables> {
+        // Don't populate the reader's sorted list of open pages while walking
+        // the snapshot. Inserting around already-open pages can be quadratic.
+        match &self.held {
+            Held::Own { .. } => Ok(tables_digest(self.directory(krate)?, self.no_impls_of(krate)?)),
+            Held::Lent(shelf) => Ok(shelf.of(krate, RecordKind::Directory)?.snapshot()),
+            Held::Paged { shelf, source, .. } => match shelf.of(krate, RecordKind::Directory) {
+                Ok(row) => Ok(row.snapshot()),
+                Err(missing) => {
+                    let page = self.page(*source, krate, missing)?;
+                    Ok(tables_digest(page.directory(), page.no_impls_of()))
+                }
+            },
+        }
+    }
+
+    fn page(&self, source: &'a dyn ShelfSource, krate: CrateItemKey, missing: NoTables) -> Result<FramedView<'a>, NoTables> {
+        // Always obtain bytes from the proof owner itself when sharing checks.
+        let bytes = match self.pages {
+            Some(pages) => pages.pinned(krate),
+            None => source.framed(krate),
+        }.ok_or(missing)?;
+        Ok(FramedView::open_header(krate, bytes).unwrap_or_else(|e| panic!("{e}: a `ShelfSource` handed bytes `check_framed` refuses (front2 buckets/records.rs `TableSet::page`)")))
+    }
+
     pub fn new(alloc: Alloc<'a>) -> TableSet<'a> {
         Self::reader(Held::Own { tables: AVec::new_in(alloc), ids: AVec::new_in(alloc) }, alloc)
     }
@@ -1973,12 +2012,7 @@ impl<'a> TableSet<'a> {
         let at = match held.binary_search_by_key(&krate, |one| one.krate()) {
             Ok(at) => at,
             Err(at) => {
-                // Always obtain bytes from the proof owner itself when sharing checks.
-                let bytes = match self.pages {
-                    Some(pages) => pages.pinned(krate),
-                    None => source.framed(krate),
-                }.ok_or(missing)?;
-                let one = FramedView::open_header(krate, bytes).unwrap_or_else(|e| panic!("{e}: a `ShelfSource` handed bytes `check_framed` refuses (front2 buckets/records.rs `TableSet::paged_of`)"));
+                let one = self.page(source, krate, missing)?;
                 held.insert_shift(at, one);
                 at
             }
@@ -3645,6 +3679,8 @@ mod read_id_tests {
         let checks = Cell::new(0);
         for _ in 0..3 {
             let reader = TableSet::lent(&shelf, alloc);
+            assert_eq!(reader.snapshot(krate), Ok(impl_tables_out(&built)));
+            assert!(reader.take_notes().is_empty());
             // SAFETY: the directory checker is the real DirectoryView::read, with
             // a counter. The same slot retains the identical immutable range.
             let view = unsafe {
@@ -3665,6 +3701,8 @@ mod read_id_tests {
         let empty = ImplShelf::new(ImplShelfOpts {});
         for _ in 0..3 {
             let reader = TableSet::paged(&empty, &shared, alloc);
+            assert_eq!(reader.snapshot(krate), Ok(impl_tables_out(&built)));
+            assert!(reader.take_notes().is_empty());
             // SAFETY: the directory check validates the exact range borrowed from source.
             unsafe {
                 reader.open_impl(krate, ImplPart::Directory, |bytes| {
@@ -3719,10 +3757,14 @@ mod read_id_tests {
 
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
         shelf.upsert_framed(krate, &raw_v1).expect("wave 0 upsert");
+        let before = TableSet::lent(&shelf, alloc).snapshot(krate).expect("original snapshot");
+        assert_eq!(before, impl_tables_out(&built_v1));
         assert!(matches!(shelf.put_framed(krate, &raw_v2), Err(ShelfError::Twice(_))), "strict put_framed still refuses duplicates");
         shelf.upsert_framed(krate, &raw_v2).expect("wave 1 re-entry upsert must replace instead of failing Twice");
         assert_eq!(shelf.len(), 1);
         let set = TableSet::lent(&shelf, alloc);
+        assert_ne!(before, set.snapshot(krate).expect("replacement snapshot"));
+        assert_eq!(set.snapshot(krate), Ok(impl_tables_out(&built_v2)));
         assert_eq!(set.directory(krate).expect("dir"), &built_v2.directory[..]);
         assert_eq!(set.no_impls_of(krate).expect("no_impls"), &built_v2.no_impls_of[..]);
         for b in built_v2.buckets.iter() {
