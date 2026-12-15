@@ -211,10 +211,7 @@ impl<T> AtomicStack<T> {
     }
 
     fn push(&self, value: T) {
-        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
-            AtomicNode { value, next: ptr::null_mut() },
-            self.alloc,
-        ));
+        let node = AtomicNode::allocate(value, self.alloc);
         let mut head = self.head.load(Ordering::Relaxed);
         loop {
             // SAFETY: `node` is exclusively owned by this thread until the CAS below publishes it.
@@ -241,12 +238,8 @@ impl<T> AtomicStack<T> {
 
 impl<T> Drop for AtomicStack<T> {
     fn drop(&mut self) {
-        let mut cur = *self.head.get_mut();
-        while !cur.is_null() {
-            // SAFETY: `&mut self` guarantees exclusive access; every node came from `self.alloc`.
-            let boxed = unsafe { blaze_own::Box::from_raw_in(cur, self.alloc) };
-            cur = boxed.next;
-        }
+        // SAFETY: Exclusive access to the chain, allocated by self.alloc.
+        unsafe { AtomicNode::drop_chain(*self.head.get_mut(), self.alloc) };
     }
 }
 
@@ -256,6 +249,23 @@ impl<T> Drop for AtomicStack<T> {
 struct AtomicNode<T> {
     value: T,
     next: *mut AtomicNode<T>,
+}
+
+impl<T> AtomicNode<T> {
+    fn allocate(value: T, alloc: SharedAlloc<'static>) -> *mut Self {
+        let node = Self { value, next: ptr::null_mut() };
+        blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(node, alloc)).0
+    }
+
+    /// # Safety
+    /// The caller must own the entire chain exclusively and supply its original allocator.
+    unsafe fn drop_chain(mut cur: *mut Self, alloc: SharedAlloc<'static>) {
+        while !cur.is_null() {
+            // SAFETY: Each node is a live, exclusively owned box in alloc by the caller's contract.
+            let boxed = unsafe { blaze_own::Box::from_raw_in(cur, alloc) };
+            cur = boxed.next;
+        }
+    }
 }
 
 pub(crate) struct AtomicList<T> {
@@ -284,51 +294,13 @@ impl<T> AtomicList<T> {
     }
 
     pub(crate) fn find(&self, mut pred: impl FnMut(&T) -> bool) -> Option<&T> {
-        let mut cur = self.head.load(Ordering::Acquire);
-        while !cur.is_null() {
-            // SAFETY: Published nodes live until `self` is dropped (never unlinked).
-            let node = unsafe { &*cur };
-            if pred(&node.value) {
-                return Some(&node.value);
-            }
-            cur = node.next;
-        }
-        None
+        self.iter().find(|value| pred(*value))
     }
 
     /// Inserts `value` if no existing entry matches `same`, returning `(&entry, inserted_here)`.
     pub(crate) fn insert_if_absent(&self, value: T, mut same: impl FnMut(&T, &T) -> bool) -> (&T, bool) {
-        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
-            AtomicNode { value, next: ptr::null_mut() },
-            self.alloc,
-        ));
-        let mut checked_to: *mut AtomicNode<T> = ptr::null_mut();
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            let mut cur = head;
-            while cur != checked_to {
-                // SAFETY: Published nodes in `head..checked_to` stay valid until `self` drops;
-                // `node` is exclusively owned by this thread while unlinked.
-                let existing = unsafe { &*cur };
-                let candidate = unsafe { &(*node).value };
-                if same(&existing.value, candidate) {
-                    // SAFETY: `node` was never published; drop it in `self.alloc`.
-                    drop(unsafe { blaze_own::Box::from_raw_in(node, self.alloc) });
-                    return (&existing.value, false);
-                }
-                cur = existing.next;
-            }
-            // SAFETY: `node` is still unlinked and exclusively owned here.
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    self.count.fetch_add(1, Ordering::Release);
-                    // SAFETY: `node` is now permanently published until `self` drops.
-                    return (unsafe { &(*node).value }, true);
-                }
-                Err(_) => checked_to = head,
-            }
-        }
+        let (entry, matched) = self.insert_checked(value, |existing, candidate| same(existing, candidate).then_some(()));
+        (entry, matched.is_none())
     }
 
     /// Inserts `value` if `check(existing, candidate)` returns `None` for all existing entries;
@@ -336,12 +308,14 @@ impl<T> AtomicList<T> {
     pub(crate) fn try_insert_with<E>(
         &self,
         value: T,
-        mut check: impl FnMut(&T, &T) -> Option<Result<(), E>>,
+        check: impl FnMut(&T, &T) -> Option<Result<(), E>>,
     ) -> Result<(), E> {
-        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
-            AtomicNode { value, next: ptr::null_mut() },
-            self.alloc,
-        ));
+        self.insert_checked(value, check).1.unwrap_or(Ok(()))
+    }
+
+    /// Return the matching entry and check result, or the newly published entry and None.
+    fn insert_checked<R>(&self, value: T, mut check: impl FnMut(&T, &T) -> Option<R>) -> (&T, Option<R>) {
+        let node = AtomicNode::allocate(value, self.alloc);
         let mut checked_to: *mut AtomicNode<T> = ptr::null_mut();
         loop {
             let head = self.head.load(Ordering::Acquire);
@@ -353,7 +327,7 @@ impl<T> AtomicList<T> {
                 if let Some(res) = check(&existing.value, candidate) {
                     // SAFETY: `node` was never published; drop it in `self.alloc`.
                     drop(unsafe { blaze_own::Box::from_raw_in(node, self.alloc) });
-                    return res;
+                    return (&existing.value, Some(res));
                 }
                 cur = existing.next;
             }
@@ -362,7 +336,8 @@ impl<T> AtomicList<T> {
             match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.count.fetch_add(1, Ordering::Release);
-                    return Ok(());
+                    // SAFETY: The published node lives until self drops.
+                    return (unsafe { &(*node).value }, None);
                 }
                 Err(_) => checked_to = head,
             }
@@ -371,10 +346,7 @@ impl<T> AtomicList<T> {
 
     #[cfg(test)]
     pub(crate) fn prepend(&self, value: T, count_as_new: bool) {
-        let (node, _) = blaze_own::Box::into_raw_with_allocator(blaze_own::Box::new_in(
-            AtomicNode { value, next: ptr::null_mut() },
-            self.alloc,
-        ));
+        let node = AtomicNode::allocate(value, self.alloc);
         let mut head = self.head.load(Ordering::Relaxed);
         loop {
             // SAFETY: `node` is unlinked and exclusively owned here.
@@ -398,12 +370,8 @@ impl<T> AtomicList<T> {
 
 impl<T> Drop for AtomicList<T> {
     fn drop(&mut self) {
-        let mut cur = *self.head.get_mut();
-        while !cur.is_null() {
-            // SAFETY: `&mut self` guarantees exclusive access; every node came from `self.alloc`.
-            let boxed = unsafe { blaze_own::Box::from_raw_in(cur, self.alloc) };
-            cur = boxed.next;
-        }
+        // SAFETY: Exclusive access to the chain, allocated by self.alloc.
+        unsafe { AtomicNode::drop_chain(*self.head.get_mut(), self.alloc) };
     }
 }
 

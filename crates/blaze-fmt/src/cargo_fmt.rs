@@ -195,14 +195,14 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     };
 
     if opts.version {
-        return handle_command_status(get_rustfmt_info(&[String::from("--version")], alloc));
+        return crate::cli::main(vec![String::from("--version")], alloc);
     }
     if opts.rustfmt_options.iter().any(|s| {
         ["--print-config", "-h", "--help", "-V", "--version"].contains(&s.as_str())
             || s.starts_with("--help=")
             || s.starts_with("--print-config=")
     }) {
-        return handle_command_status(get_rustfmt_info(&opts.rustfmt_options, alloc));
+        return crate::cli::main(opts.rustfmt_options, alloc);
     }
 
     let strategy = CargoFmtStrategy::from_opts(&opts);
@@ -221,21 +221,17 @@ fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
         }
     }
 
-    if let Some(specified_manifest_path) = opts.manifest_path {
-        if !specified_manifest_path.ends_with("Cargo.toml") {
-            print_usage_to_stderr("the manifest-path must be a path to a Cargo.toml file");
-            return FAILURE;
+    if opts.manifest_path.as_ref().is_some_and(|path| !path.ends_with("Cargo.toml")) {
+        print_usage_to_stderr("the manifest-path must be a path to a Cargo.toml file");
+        return FAILURE;
+    }
+    let manifest = opts.manifest_path.as_deref().map(Path::new);
+    match get_targets(&strategy, manifest, alloc) {
+        Ok(targets) => run_rustfmt(&targets, &rustfmt_args, verbosity, alloc),
+        Err(error) => {
+            print_usage_to_stderr(&error.to_string());
+            FAILURE
         }
-        let manifest_path = PathBuf::from(specified_manifest_path);
-        handle_command_status(format_crate(
-            verbosity,
-            &strategy,
-            &rustfmt_args,
-            Some(&manifest_path),
-            alloc,
-        ))
-    } else {
-        handle_command_status(format_crate(verbosity, &strategy, &rustfmt_args, None, alloc))
     }
 }
 
@@ -302,33 +298,6 @@ pub enum Verbosity {
     Verbose,
     Normal,
     Quiet,
-}
-
-fn handle_command_status(status: Result<i32, io::Error>) -> i32 {
-    match status {
-        Err(e) => {
-            print_usage_to_stderr(&e.to_string());
-            FAILURE
-        }
-        Ok(status) => status,
-    }
-}
-
-fn get_rustfmt_info(args: &[String], alloc: Alloc<'_>) -> Result<i32, io::Error> {
-    Ok(crate::cli::main(args.to_vec(), alloc))
-}
-
-fn format_crate(
-    verbosity: Verbosity,
-    strategy: &CargoFmtStrategy,
-    rustfmt_args: &[String],
-    manifest_path: Option<&Path>,
-    alloc: Alloc<'_>,
-) -> Result<i32, io::Error> {
-    let targets = get_targets(strategy, manifest_path, alloc)?;
-
-    // Currently only bin and lib files get formatted.
-    run_rustfmt(&targets, rustfmt_args, verbosity, alloc)
 }
 
 /// Target uses a `path` field for equality and hashing.
@@ -470,20 +439,13 @@ fn get_targets_root_only(
         )
     };
 
-    let package_targets: Vec<Target> = match packages.len() {
-        1 => packages.iter().flat_map(targets_of).collect(),
-        _ => packages
-            .iter()
-            .filter(|p| {
-                in_workspace_root
-                    || p.manifest_path.canonicalize().unwrap_or_default() == current_dir_manifest
-            })
-            .flat_map(targets_of)
-            .collect(),
-    };
-
-    for target in package_targets {
-        targets.insert(target);
+    for package in &packages {
+        if packages.len() == 1
+            || in_workspace_root
+            || package.manifest_path.canonicalize().unwrap_or_default() == current_dir_manifest
+        {
+            targets.extend(targets_of(package));
+        }
     }
 
     Ok(())
@@ -538,15 +500,13 @@ fn get_targets_with_hitlist(
         }
     }
 
-    if workspace_hitlist.is_empty() {
-        Ok(())
-    } else {
-        let package = workspace_hitlist.iter().next().copied().unwrap_or_default();
-        Err(io::Error::new(
+    if let Some(package) = workspace_hitlist.first() {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("package `{package}` is not a member of the workspace"),
-        ))
+        ));
     }
+    Ok(())
 }
 
 fn run_rustfmt(
@@ -554,7 +514,7 @@ fn run_rustfmt(
     fmt_args: &[String],
     verbosity: Verbosity,
     alloc: Alloc<'_>,
-) -> Result<i32, io::Error> {
+) -> i32 {
     let by_edition = targets
         .iter()
         .inspect(|t| {
@@ -567,7 +527,7 @@ fn run_rustfmt(
             h
         });
 
-    let mut status = vec![];
+    let mut status = SUCCESS;
     for (edition, files) in by_edition {
         if verbosity == Verbosity::Verbose {
             print!("rustfmt");
@@ -583,14 +543,12 @@ fn run_rustfmt(
         let _quiet = (verbosity == Verbosity::Quiet)
             .then(StdoutToNull::new)
             .flatten();
-        status.push(crate::cli::main(args, alloc));
+        let code = crate::cli::main(args, alloc);
+        if status == SUCCESS {
+            status = code;
+        }
     }
-
-    Ok(status
-        .iter()
-        .copied()
-        .find(|&s| s != SUCCESS)
-        .unwrap_or(SUCCESS))
+    status
 }
 
 /// Standard output sent to `/dev/null` while it lives, as cargo-fmt gives `-q`'s rustfmt child.

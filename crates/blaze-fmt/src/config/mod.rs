@@ -507,15 +507,6 @@ impl Config {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn from_toml(
-        toml: &str,
-        file_path: &Path,
-        alloc: Alloc<'_>,
-    ) -> Result<Config, ConfigError> {
-        Self::from_toml_for_style_edition(toml, file_path, None, None, None, alloc)
-    }
-
     /// The config the rustfmt.toml text `toml` (of `file_path`) says, parsed in `alloc`.
     pub(crate) fn from_toml_for_style_edition(
         toml: &str,

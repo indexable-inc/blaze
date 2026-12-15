@@ -270,24 +270,22 @@ impl SysMonState {
     /// Update the live filter query and reset selection/scroll to the top of filtered results.
     pub fn set_filter(&mut self, q: String) {
         self.filter_input = q;
-        self.engine.set_filter(&self.filter_input);
-        self.selected_row = 0;
-        self.scroll_row = 0;
-        self.refresh_selected_cmdline();
+        self.apply_filter();
     }
 
     /// Append a character to the live filter input.
     pub fn push_filter_char(&mut self, ch: char) {
         self.filter_input.push(ch);
-        self.engine.set_filter(&self.filter_input);
-        self.selected_row = 0;
-        self.scroll_row = 0;
-        self.refresh_selected_cmdline();
+        self.apply_filter();
     }
 
     /// Remove the last character from the live filter input.
     pub fn pop_filter_char(&mut self) {
         self.filter_input.pop();
+        self.apply_filter();
+    }
+
+    fn apply_filter(&mut self) {
         self.engine.set_filter(&self.filter_input);
         self.selected_row = 0;
         self.scroll_row = 0;
@@ -1581,25 +1579,13 @@ fn draw_process_table(
 
         let mono_ty = center_text_y(ry0, ROW_H, m.line_h(TextFace::Mono));
 
-        // CPU % + 32px mini horizontal heat bar
-        draw_cpu_cell(scene, cpu_val, cpu_x0, cpu_x1 - 6.0, ry0, mono_ty, show_bars, m, body_clip);
-
-        // GPU % + 28px mini cyan bar
-        draw_gpu_cell(scene, gpu_val, gpu_x0, gpu_x1 - 6.0, ry0, mono_ty, show_bars, m, body_clip);
-
-        // MEMORY + subtle blue mini bar proportional to total RAM
-        draw_mem_cell(
-            scene,
-            mem_val,
-            total_mem,
-            mem_x0,
-            mem_x1 - 6.0,
-            ry0,
-            mono_ty,
-            show_bars,
-            m,
-            body_clip,
-        );
+        for (metric, left, right) in [
+            (ProcessMetric::Cpu(cpu_val), cpu_x0, cpu_x1),
+            (ProcessMetric::Gpu(gpu_val), gpu_x0, gpu_x1),
+            (ProcessMetric::Memory(mem_val, total_mem), mem_x0, mem_x1),
+        ] {
+            draw_metric_cell(scene, metric, left, right - 6.0, ry0, mono_ty, show_bars, m, body_clip);
+        }
 
         // THR
         if thr_w > 0.0 {
@@ -1923,10 +1909,16 @@ fn draw_process_glyph_badge(
     scene.ui_small(tx, ty, s, theme::INK_3, true, false, clip_id);
 }
 
+enum ProcessMetric {
+    Cpu(f32),
+    Gpu(f32),
+    Memory(u64, u64),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_cpu_cell(
+fn draw_metric_cell(
     scene: &mut Scene,
-    cpu_pct: f32,
+    metric: ProcessMetric,
     x0: f32,
     x1: f32,
     ry0: f32,
@@ -1935,111 +1927,45 @@ fn draw_cpu_cell(
     m: CellMetrics,
     clip_id: u32,
 ) {
-    let val_str = format!("{cpu_pct:.1}%");
-    let color = if cpu_pct >= 75.0 {
-        theme::DANGER
-    } else if cpu_pct >= 25.0 {
-        AMBER
-    } else if cpu_pct >= 0.5 {
-        theme::INK_1
-    } else {
-        theme::INK_3
+    let (label, color, bold, bar_w, fill) = match metric {
+        ProcessMetric::Cpu(pct) => {
+            let color = if pct >= 75.0 {
+                theme::DANGER
+            } else if pct >= 25.0 {
+                AMBER
+            } else if pct >= 0.5 {
+                theme::INK_1
+            } else {
+                theme::INK_3
+            };
+            let frac = (pct / 100.0).clamp(0.0, 1.0);
+            let fill = (frac > 0.005).then(|| (frac, 2.0, cpu_heat_color(pct)));
+            (format!("{pct:.1}%"), color, pct >= 25.0, 32.0, fill)
+        }
+        ProcessMetric::Gpu(pct) if pct > 0.05 => {
+            let frac = (pct / 100.0).clamp(0.0, 1.0);
+            (format!("{pct:.1}%"), GPU_CYAN_BRIGHT, true, 28.0, Some((frac, 2.5, GPU_CYAN)))
+        }
+        ProcessMetric::Gpu(_) => ("·".to_owned(), theme::INK_4, false, 28.0, None),
+        ProcessMetric::Memory(bytes, total) => {
+            let color = if bytes >= 512 * 1024 * 1024 { theme::INK_1 } else { theme::INK_2 };
+            let frac = (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            let fill = (frac > 0.001).then_some((frac, 2.0, theme::rgba(0x5b, 0x9b, 0xf8, 0.80)));
+            (format_iec_bytes(bytes), color, false, 30.0, fill)
+        }
     };
-    let bar_w = if show_bar { 32.0 } else { 0.0 };
     let text_x1 = if show_bar { x1 - bar_w - 6.0 } else { x1 };
-    let tw = m.measure(&val_str, TextFace::Mono);
-    scene.text((text_x1 - tw).max(x0), mono_ty, val_str, color, cpu_pct >= 25.0, false, clip_id);
+    let tw = m.measure(&label, TextFace::Mono);
+    scene.text((text_x1 - tw).max(x0), mono_ty, label, color, bold, false, clip_id);
 
     if show_bar {
         let bx0 = x1 - bar_w;
         let by0 = ry0 + (ROW_H - 5.0) * 0.5;
         let by1 = by0 + 5.0;
         scene.round_rect(bx0, by0, x1, by1, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
-        let frac = (cpu_pct / 100.0).clamp(0.0, 1.0);
-        if frac > 0.005 {
-            let fx1 = (bx0 + (bar_w * frac).max(2.0)).min(x1);
-            scene.round_rect(bx0, by0, fx1, by1, 2.0, cpu_heat_color(cpu_pct), 0.0, [0.0; 4], clip_id);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_gpu_cell(
-    scene: &mut Scene,
-    gpu_pct: f32,
-    x0: f32,
-    x1: f32,
-    ry0: f32,
-    mono_ty: f32,
-    show_bar: bool,
-    m: CellMetrics,
-    clip_id: u32,
-) {
-    let active = gpu_pct > 0.05;
-    let bar_w = if show_bar { 28.0 } else { 0.0 };
-    let text_x1 = if show_bar { x1 - bar_w - 6.0 } else { x1 };
-
-    if active {
-        let val_str = format!("{gpu_pct:.1}%");
-        let tw = m.measure(&val_str, TextFace::Mono);
-        scene.text((text_x1 - tw).max(x0), mono_ty, val_str, GPU_CYAN_BRIGHT, true, false, clip_id);
-    } else {
-        let tw = m.measure("·", TextFace::Mono);
-        scene.text((text_x1 - tw).max(x0), mono_ty, "·", theme::INK_4, false, false, clip_id);
-    }
-
-    if show_bar {
-        let bx0 = x1 - bar_w;
-        let by0 = ry0 + (ROW_H - 5.0) * 0.5;
-        let by1 = by0 + 5.0;
-        scene.round_rect(bx0, by0, x1, by1, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
-        if active {
-            let frac = (gpu_pct / 100.0).clamp(0.0, 1.0);
-            let fx1 = (bx0 + (bar_w * frac).max(2.5)).min(x1);
-            scene.round_rect(bx0, by0, fx1, by1, 2.0, GPU_CYAN, 0.0, [0.0; 4], clip_id);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_mem_cell(
-    scene: &mut Scene,
-    mem_bytes: u64,
-    total_mem_bytes: u64,
-    x0: f32,
-    x1: f32,
-    ry0: f32,
-    mono_ty: f32,
-    show_bar: bool,
-    m: CellMetrics,
-    clip_id: u32,
-) {
-    let val_str = format_iec_bytes(mem_bytes);
-    let fg = if mem_bytes >= 512 * 1024 * 1024 { theme::INK_1 } else { theme::INK_2 };
-    let bar_w = if show_bar { 30.0 } else { 0.0 };
-    let text_x1 = if show_bar { x1 - bar_w - 6.0 } else { x1 };
-    let tw = m.measure(&val_str, TextFace::Mono);
-    scene.text((text_x1 - tw).max(x0), mono_ty, val_str, fg, false, false, clip_id);
-
-    if show_bar {
-        let bx0 = x1 - bar_w;
-        let by0 = ry0 + (ROW_H - 5.0) * 0.5;
-        let by1 = by0 + 5.0;
-        scene.round_rect(bx0, by0, x1, by1, 2.0, theme::BG_TRACK, 0.0, [0.0; 4], clip_id);
-        let frac = (mem_bytes as f64 / total_mem_bytes.max(1) as f64).clamp(0.0, 1.0) as f32;
-        if frac > 0.001 {
-            let fx1 = (bx0 + (bar_w * frac).max(2.0)).min(x1);
-            scene.round_rect(
-                bx0,
-                by0,
-                fx1,
-                by1,
-                2.0,
-                theme::rgba(0x5b, 0x9b, 0xf8, 0.80),
-                0.0,
-                [0.0; 4],
-                clip_id,
-            );
+        if let Some((frac, min_width, tint)) = fill {
+            let fx1 = (bx0 + (bar_w * frac).max(min_width)).min(x1);
+            scene.round_rect(bx0, by0, fx1, by1, 2.0, tint, 0.0, [0.0; 4], clip_id);
         }
     }
 }

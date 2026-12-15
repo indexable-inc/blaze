@@ -939,6 +939,31 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         self.in_flight_peak = self.in_flight_peak.max(self.in_flight);
     }
 
+    fn hold_for(&mut self, unit: u32, bytes: u64, phase: Phase) {
+        self.hold(bytes);
+        let state = &mut self.states[unit as usize];
+        state.held = bytes;
+        state.phase = phase;
+    }
+
+    fn queue_record(&mut self, unit: u32, record: Vec<u8, Alloc<'a>>, made: Made) {
+        let key = self.units[unit as usize].key();
+        self.hold_for(unit, record.len() as u64, Phase::Storing(made));
+        self.puts.push_back((unit, key, record));
+    }
+
+    fn take_room<'m>(&mut self, unit: u32, held: u64, room: Result<&'m mut [u8], StoreFailure>) -> Option<&'m mut [u8]> {
+        self.in_flight -= held;
+        self.states[unit as usize].held = 0;
+        match room {
+            Ok(room) => Some(room),
+            Err(failure) => {
+                self.fail(unit, Why::Store(failure));
+                None
+            }
+        }
+    }
+
     /// Wants `unit`: its record is looked up, then fetched if the store lacks it, and it has an
     /// outcome before [`Machine::is_done`] is true again. False, and nothing done, for a unit
     /// that is not one of the machine's or is wanted already.
@@ -1009,22 +1034,13 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
                     // Made in place: the archive's bytes, still the driver's, are held against
                     // the budget until `adopt_into`.
                     let key = self.units[unit as usize].key();
-                    let body = archive.len() as u64;
-                    self.hold(body);
-                    let state = &mut self.states[unit as usize];
-                    state.held = body;
-                    state.phase = Phase::Adopting;
+                    self.hold_for(unit, archive.len() as u64, Phase::Adopting);
                     return Adopt::Reserve { key, room: room.most };
                 }
                 match self.adopt(unit, archive, Vec::new_in(self.alloc)) {
                     Ok((record, made)) => {
-                        let key = self.units[unit as usize].key();
-                        self.hold(record.len() as u64);
-                        let state = &mut self.states[unit as usize];
-                        state.held = record.len() as u64;
-                        state.adopted = true;
-                        state.phase = Phase::Storing(made);
-                        self.puts.push_back((unit, key, record));
+                        self.states[unit as usize].adopted = true;
+                        self.queue_record(unit, record, made);
                     }
                     Err(refused) => self.to_network(unit, Miss::Refused(refused), None),
                 }
@@ -1045,23 +1061,12 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             self.stale += 1;
             return None;
         }
-        self.in_flight -= state.held;
-        self.states[unit as usize].held = 0;
-        let room = match room {
-            Ok(room) => room,
-            Err(failure) => {
-                self.fail(unit, Why::Store(failure));
-                return None;
-            }
-        };
+        let room = self.take_room(unit, state.held, room)?;
         match self.adopt(unit, archive, Fixed::new(room)) {
             Ok((out, made)) => {
                 let len = out.written();
-                self.hold(len);
-                let state = &mut self.states[unit as usize];
-                state.held = len;
-                state.adopted = true;
-                state.phase = Phase::Storing(made);
+                self.states[unit as usize].adopted = true;
+                self.hold_for(unit, len, Phase::Storing(made));
                 Some(len)
             }
             Err(refused) => {
@@ -1279,17 +1284,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             return;
         }
         match unpack::crate_record(name, version, *sha256, bytes, &limits, self.alloc) {
-            Ok((record, made)) => {
-                let Some(u) = self.units.get(idx) else { return };
-                let key = u.key();
-                let rec_len = u64::try_from(record.len()).unwrap_or(u64::MAX);
-                self.hold(rec_len);
-                if let Some(st) = self.states.get_mut(idx) {
-                    st.held = rec_len;
-                    st.phase = Phase::Storing(made);
-                }
-                self.puts.push_back((unit, key, record));
-            }
+            Ok((record, made)) => self.queue_record(unit, record, made),
             Err(why) => self.fail(unit, Why::Unpack(why)),
         }
     }
@@ -1464,49 +1459,26 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
 
     /// A whole answer of `step`, its length checked: verified, then unpacked or followed.
     fn take(&mut self, unit: u32, step: Step, bytes: &[u8]) {
-        let limits = self.limits.unpack;
-        let made = match (&self.units[unit as usize], step) {
-            (Unit::Crate { name, version, sha256, .. }, _) => {
+        match (&self.units[unit as usize], step) {
+            (Unit::Crate { sha256, .. }, _) => {
                 let got = blaze_sha256::digest(bytes);
                 if got != *sha256 && !planted(Plant::StoreBeforeChecksum) {
                     self.wan_fail_or_wait(unit, Why::Mismatch { want: *sha256, got });
                     return;
                 }
-                // WAN succeeded with verified SHA-256: cancel any racing LAN peer request.
                 self.cancel_peer_flight(unit);
-                let room = unpack::crate_room(bytes, &limits);
-                if room.stated >= self.limits.reserve_from {
-                    self.reserve(unit, step, bytes.len() as u64, room.most);
-                    return;
+                self.unpack_verified_crate(unit, bytes);
+            }
+            (Unit::Git { .. }, Step::Advert) => match blaze_git_fetch::check_advertisement(bytes) {
+                Ok(()) => {
+                    let state = &mut self.states[unit as usize];
+                    state.most = 0;
+                    state.phase = Phase::Ready(Step::GitFetch);
+                    self.ready.push_back(unit);
                 }
-                unpack::crate_record(name, version, *sha256, bytes, &limits, self.alloc)
-            }
-            (Unit::Git { .. }, Step::Advert) => {
-                match blaze_git_fetch::check_advertisement(bytes) {
-                    Ok(()) => {
-                        let state = &mut self.states[unit as usize];
-                        state.most = 0;
-                        state.phase = Phase::Ready(Step::GitFetch);
-                        self.ready.push_back(unit);
-                    }
-                    Err(why) => self.fail(unit, Why::Git(why)),
-                }
-                return;
-            }
-            (Unit::Git { .. }, _) => {
-                self.reserve(unit, step, bytes.len() as u64, unpack::git_room(&limits));
-                return;
-            }
-        };
-        match made {
-            Ok((record, made)) => {
-                let key = self.units[unit as usize].key();
-                self.hold(record.len() as u64);
-                self.states[unit as usize].held = record.len() as u64;
-                self.states[unit as usize].phase = Phase::Storing(made);
-                self.puts.push_back((unit, key, record));
-            }
-            Err(why) => self.fail(unit, Why::Unpack(why)),
+                Err(why) => self.fail(unit, Why::Git(why)),
+            },
+            (Unit::Git { .. }, _) => self.reserve(unit, step, bytes.len() as u64, unpack::git_room(&self.limits.unpack)),
         }
     }
 
@@ -1520,10 +1492,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
     /// bytes, which the driver keeps until [`Machine::reserved`], are held against the budget.
     fn reserve(&mut self, unit: u32, step: Step, body: u64, room: u64) {
         let key = self.units[unit as usize].key();
-        self.hold(body);
-        let state = &mut self.states[unit as usize];
-        state.held = body;
-        state.phase = Phase::Reserving(step);
+        self.hold_for(unit, body, Phase::Reserving(step));
         self.reserves.push_back((unit, key, room));
     }
 
@@ -1537,15 +1506,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             self.stale += 1;
             return None;
         };
-        self.in_flight -= state.held;
-        self.states[unit as usize].held = 0;
-        let room = match room {
-            Ok(room) => room,
-            Err(failure) => {
-                self.fail(unit, Why::Store(failure));
-                return None;
-            }
-        };
+        let room = self.take_room(unit, state.held, room)?;
         let limits = self.limits.unpack;
         let out = Fixed::new(room);
         let made = match (&self.units[unit as usize], step) {
@@ -1559,10 +1520,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         match made {
             Ok((out, made)) => {
                 let len = out.written();
-                self.hold(len);
-                let state = &mut self.states[unit as usize];
-                state.held = len;
-                state.phase = Phase::Storing(made);
+                self.hold_for(unit, len, Phase::Storing(made));
                 Some(len)
             }
             Err(why) => {

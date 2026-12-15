@@ -46,7 +46,7 @@
 
 use core::hash::{BuildHasher, Hash, Hasher};
 
-use crate::{FixedHasher, FixedState};
+use crate::{FixedHasher, FixedState, fold::folded_multiply};
 
 /// A key whose bytes are its value, so a table may hash the bytes instead of calling `Hash`.
 ///
@@ -98,33 +98,15 @@ unsafe impl<T: PlainKey, const N: usize> PlainKey for [T; N] {
     const UNIFORM: bool = T::UNIFORM;
 }
 
-/// The bytes of `key`, all `size_of::<K>()` of them.
-#[inline(always)]
-fn bytes_of<K: PlainKey>(key: &K) -> &[u8] {
-    // SAFETY: `key` is a live shared reference, so its `size_of::<K>()` bytes are readable and
-    // unchanged for the borrow; `PlainKey` promises none is padding or uninitialized, so each
-    // is an initialized `u8`, and `u8` has alignment 1.
-    unsafe { core::slice::from_raw_parts((key as *const K).cast::<u8>(), size_of::<K>()) }
-}
-
 /// What the short path xors into a key's word: foldhash's `ARBITRARY8`, a word of pi
 /// (`fold::ARBITRARY8`).
-const PLAIN_XOR: u64 = 0x9216_d5d9_8979_fb1b;
+const PLAIN_XOR: u64 = crate::fold::ARBITRARY8;
 /// What the short path multiplies by: foldhash's `ARBITRARY0`, pi's first word, odd. Of the
 /// pairs of foldhash's twelve pi words, this one with [`PLAIN_XOR`] spread the keys of
 /// `tests::spread` best in their worst case (a scan of all 132 pairs, 2026-11-15: 16 keys in
 /// the fullest of 4096 buckets of mean 8, sequential keys shifted by 0 to 48 bits); foldhash's
 /// own pair for a `u64` (`ARBITRARY3`, `ARBITRARY6`) put 28 in one.
 const PLAIN_MUL: u64 = 0x243f_6a88_85a3_08d3;
-
-/// The 64 by 64 to 128-bit product, its halves xored: the low half carries the low input bits
-/// up, the high half brings every input bit down, so both the table's index (the low bits) and
-/// its tag (the top seven) depend on every bit of the key.
-#[inline(always)]
-const fn folded_multiply(x: u64, y: u64) -> u64 {
-    let full = (x as u128).wrapping_mul(y as u128);
-    (full as u64) ^ ((full >> 64) as u64)
-}
 
 /// The short path's mixer: a word of at most eight key bytes, zero-extended. Also what
 /// [`fold_part`](crate::fold_part) folds a digest key's other fields in with.
@@ -145,7 +127,7 @@ pub(crate) const fn mix(word: u64) -> u64 {
 /// anything persisted or compared across runs: that is BLAKE3 (the crate's documentation).
 #[inline(always)]
 pub fn hash_plain<K: PlainKey>(key: &K) -> u64 {
-    hash_bytes(bytes_of(key), K::UNIFORM)
+    hash_bytes(bytes_of_slice(core::slice::from_ref(key)), K::UNIFORM)
 }
 
 /// The bytes of a slice of plain values, all `size_of_val(values)` of them.
@@ -222,14 +204,14 @@ impl<T: PlainKey> KeyHash<[T]> for FixedState {
 impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Vec<T, A>> for FixedState {
     #[inline(always)]
     fn hash_key(&self, key: &blaze_own::Vec<T, A>) -> u64 {
-        hash_bytes(bytes_of_slice(key.as_slice()), T::UNIFORM)
+        KeyHash::<[T]>::hash_key(self, key.as_slice())
     }
 }
 
 impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Box<[T], A>> for FixedState {
     #[inline(always)]
     fn hash_key(&self, key: &blaze_own::Box<[T], A>) -> u64 {
-        hash_bytes(bytes_of_slice(key.as_ref()), T::UNIFORM)
+        KeyHash::<[T]>::hash_key(self, key.as_ref())
     }
 }
 

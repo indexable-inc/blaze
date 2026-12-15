@@ -31,15 +31,74 @@
 #![feature(const_convert, const_trait_impl, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
+// Only for types where every bit pattern of the specified length is valid.
+macro_rules! wire_codec {
+    ($len:ident, $error:ident) => {
+        wire_codec!($len, $error, from_bytes);
+    };
+    ($len:ident, $error:ident, $decode:ident) => {
+        /// Decode the fixed-size wire representation, rejecting any other length.
+        pub fn $decode(bytes: &[u8]) -> Result<Self, $error> {
+            let bytes = bytes.try_into().map_err(|_| $error::InvalidLength {
+                expected: $len,
+                got: bytes.len(),
+            })?;
+            Ok(Self { bytes })
+        }
+
+        /// Borrow the wire representation.
+        #[inline]
+        #[must_use]
+        pub const fn as_bytes(&self) -> &[u8; $len] {
+            &self.bytes
+        }
+    };
+}
+
+// Never format secret contents. For byte-backed secrets, list each field to wipe on drop.
+macro_rules! redacted_debug {
+    ($name:ident $(, wipe $($field:tt),+)?) => {
+        impl core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(concat!(stringify!($name), "([REDACTED])"))
+            }
+        }
+
+        $(
+            impl Drop for $name {
+                fn drop(&mut self) {
+                    $($crate::zeroize_bytes(&mut self.$field);)+
+                }
+            }
+        )?
+    };
+}
+
+// Only the public field is read. The secret label need not name a field.
+macro_rules! keypair_debug {
+    ($name:ident, $public:ident, $secret:ident) => {
+        impl core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field(stringify!($public), &self.$public)
+                    .field(stringify!($secret), &"[REDACTED]")
+                    .finish()
+            }
+        }
+    };
+}
+
 pub mod aes_gcm;
 pub mod channel;
 pub mod ct;
+mod der;
 pub mod ed25519_sign;
 pub mod frodokem;
 pub mod hmac;
 pub mod hqc;
 pub mod hybrid;
 pub mod hybrid_sig;
+mod limb;
 pub mod mceliece;
 pub mod ml_kem;
 pub mod mldsa65;
@@ -50,40 +109,13 @@ pub mod sha3;
 pub mod slh_dsa;
 pub mod x25519;
 
-/// Overwrite every byte of `bytes` with zero and emit an optimization barrier so the compiler
-/// cannot elide the wipe.
-#[inline]
-pub fn zeroize_bytes(bytes: &mut [u8]) {
-    for slot in bytes.iter_mut() {
-        *slot = 0;
-    }
-    core::hint::black_box(bytes);
-}
-
-/// Overwrite every `u64` word of `words` with zero with an optimization barrier.
-#[inline]
-pub(crate) fn zeroize_u64s(words: &mut [u64]) {
-    for slot in words.iter_mut() {
-        *slot = 0;
-    }
-    core::hint::black_box(words);
-}
+pub use ct::zeroize_bytes;
 
 /// Constant-time byte-slice equality returning `0xFF` when equal (same length and identical bytes)
 /// and `0x00` otherwise, without branching on content.
-#[inline(never)]
+#[inline]
 pub(crate) fn ct_eq_mask(a: &[u8], b: &[u8]) -> u8 {
-    if a.len() != b.len() {
-        return 0;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    let diff = core::hint::black_box(diff);
-    let mask16 = u16::from(diff).wrapping_sub(1) >> 8;
-    let [lo, _] = mask16.to_le_bytes();
-    core::hint::black_box(lo)
+    ct::ct_eq_bytes(a, b).mask_u8()
 }
 
 /// Constant-time conditional select into `out`: when `mask == 0xFF`, copies `when_ff`; when
@@ -92,7 +124,7 @@ pub(crate) fn ct_eq_mask(a: &[u8], b: &[u8]) -> u8 {
 #[inline(never)]
 pub(crate) fn ct_select_bytes(mask: u8, when_ff: &[u8], when_00: &[u8], out: &mut [u8]) {
     let m = core::hint::black_box(mask);
-    let inv = !m;
+    let inv = core::hint::black_box(!m);
     for ((dst, &a), &b) in out.iter_mut().zip(when_ff.iter()).zip(when_00.iter()) {
         *dst = (a & m) | (b & inv);
     }
@@ -102,7 +134,7 @@ pub(crate) fn ct_select_bytes(mask: u8, when_ff: &[u8], when_00: &[u8], out: &mu
 #[inline(never)]
 #[must_use]
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    ct_eq_mask(a, b) == 0xff
+    ct::ct_eq_bytes(a, b).declassify_bool()
 }
 
 /// Constant-time hex decode helper shared across unit tests.

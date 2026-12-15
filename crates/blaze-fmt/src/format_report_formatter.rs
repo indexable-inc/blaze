@@ -180,13 +180,13 @@ impl Styled {
         path: impl Display,
         line: usize,
     ) -> fmt::Result {
-        write_spaces(f, gutter_width)?;
+        write_padding(f, SPACES, gutter_width)?;
         self.write_styled(f, ANSI_LINE_NO, "-->")?;
         write!(f, " {path}:{line}")
     }
 
     fn write_gutter(&self, f: &mut fmt::Formatter<'_>, gutter_width: usize) -> fmt::Result {
-        write_spaces(f, gutter_width + 1)?;
+        write_padding(f, SPACES, gutter_width + 1)?;
         self.write_styled(f, ANSI_LINE_NO, "|")
     }
 
@@ -209,7 +209,7 @@ impl Styled {
         gutter_width: usize,
         note: &str,
     ) -> fmt::Result {
-        write_spaces(f, gutter_width + 1)?;
+        write_padding(f, SPACES, gutter_width + 1)?;
         self.write_styled(f, ANSI_LINE_NO, "=")?;
         f.write_str(" ")?;
         self.write_styled(f, ANSI_BOLD, "note")?;
@@ -238,7 +238,7 @@ fn render_diagnostic<M: Display, P: Display>(
 
     let line_count = source.bytes().filter(|&b| b == b'\n').count() + 1;
     let last_line = diag.line.saturating_add(line_count - 1);
-    let gutter_width = decimal_digits(last_line);
+    let gutter_width = last_line.max(1).ilog10() as usize + 1;
 
     let id = diag.is_internal.then_some("internal");
     styled.write_title(f, diag.level, id, diag.message)?;
@@ -275,9 +275,8 @@ fn render_diagnostic<M: Display, P: Display>(
             };
             if overlaps {
                 let local_start =
-                    floor_char_boundary(line, clamped_start.saturating_sub(line_byte_start));
-                let local_end = ceil_char_boundary(
-                    line,
+                    line.floor_char_boundary(clamped_start.saturating_sub(line_byte_start));
+                let local_end = line.ceil_char_boundary(
                     clamped_end
                         .saturating_sub(line_byte_start)
                         .max(local_start),
@@ -287,13 +286,13 @@ fn render_diagnostic<M: Display, P: Display>(
 
                 styled.write_gutter(f, gutter_width)?;
                 f.write_str(" ")?;
-                write_spaces(f, lead)?;
+                write_padding(f, SPACES, lead)?;
                 if styled.colors {
                     f.write_str(diag.level.ansi_style())?;
-                    write_carets(f, width)?;
+                }
+                write_padding(f, CARETS, width)?;
+                if styled.colors {
                     f.write_str(ANSI_RESET)?;
-                } else {
-                    write_carets(f, width)?;
                 }
                 writeln!(f)?;
             }
@@ -310,28 +309,16 @@ fn render_diagnostic<M: Display, P: Display>(
     Ok(())
 }
 
-fn write_spaces(f: &mut fmt::Formatter<'_>, count: usize) -> fmt::Result {
-    const SPACES: &str = "                                ";
-    let mut rem = count;
-    while rem >= SPACES.len() {
-        f.write_str(SPACES)?;
-        rem -= SPACES.len();
-    }
-    if rem > 0 {
-        f.write_str(&SPACES[..rem])?;
-    }
-    Ok(())
-}
+const SPACES: &str = "                                ";
+const CARETS: &str = "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^";
 
-fn write_carets(f: &mut fmt::Formatter<'_>, count: usize) -> fmt::Result {
-    const CARETS: &str = "^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^";
-    let mut rem = count;
-    while rem >= CARETS.len() {
-        f.write_str(CARETS)?;
-        rem -= CARETS.len();
+fn write_padding(f: &mut fmt::Formatter<'_>, chunk: &str, mut count: usize) -> fmt::Result {
+    while count >= chunk.len() {
+        f.write_str(chunk)?;
+        count -= chunk.len();
     }
-    if rem > 0 {
-        f.write_str(&CARETS[..rem])?;
+    if count > 0 {
+        f.write_str(&chunk[..count])?;
     }
     Ok(())
 }
@@ -343,7 +330,7 @@ fn write_expanded_line(f: &mut fmt::Formatter<'_>, line: &str) -> fmt::Result {
     let mut first = true;
     for part in line.split('\t') {
         if !first {
-            write_spaces(f, TAB_WIDTH)?;
+            write_padding(f, SPACES, TAB_WIDTH)?;
         }
         first = false;
         f.write_str(part)?;
@@ -357,31 +344,6 @@ fn display_width(s: &str) -> usize {
         return blaze_unicode::str_width(s);
     }
     s.split('\t').map(blaze_unicode::str_width).sum::<usize>() + tabs * TAB_WIDTH
-}
-
-fn decimal_digits(mut n: usize) -> usize {
-    let mut digits = 1;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
-}
-
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn ceil_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 #[cfg(test)]

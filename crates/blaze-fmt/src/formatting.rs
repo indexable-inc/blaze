@@ -245,7 +245,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             .file_lines()
             .contains_line(&path, num_newlines + 1)
         {
-            source_file::append_newline(&mut visitor.buffer);
+            visitor.buffer.push('\n');
         }
 
         format_lines(

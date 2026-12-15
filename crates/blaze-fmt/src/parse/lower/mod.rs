@@ -142,15 +142,16 @@ impl<'a> Lower<'a> {
     /// A node's span as rustc's `lo.to(self.prev_token.span)`: its first token after its own
     /// outer attributes and doc comments, to its last token.
     pub(crate) fn nsp(&self, node: ra::Node<'_>) -> Span {
-        match (first_token_after_attrs(node), last_token(node)) {
-            (Some(first), Some(last)) => self.tsp(first).to(self.tsp(last)),
-            _ => self.sp(TextRange::empty(node.text_range().start())),
-        }
+        self.node_span(node, first_token_after_attrs(node))
     }
 
     /// A node's span including its outer attributes (`lo` taken before `parse_outer_attributes`).
     pub(crate) fn nsp_with_attrs(&self, node: ra::Node<'_>) -> Span {
-        match (first_token(node), last_token(node)) {
+        self.node_span(node, first_token(node))
+    }
+
+    fn node_span(&self, node: ra::Node<'_>, first: Option<ra::Token<'_>>) -> Span {
+        match (first, last_token(node)) {
             (Some(first), Some(last)) => self.tsp(first).to(self.tsp(last)),
             _ => self.sp(TextRange::empty(node.text_range().start())),
         }
@@ -165,21 +166,18 @@ impl<'a> Lower<'a> {
     }
 
     pub(crate) fn name(&self, name: ra::Name<'_>) -> Ident {
-        match name.syntax().first_token() {
-            Some(token) => self.ident(token),
-            None => {
-                let span = self.sp(name.syntax().text_range());
-                self.unsupported(span, "a name without a token");
-                Ident::new(sym::empty, span)
-            }
-        }
+        self.name_ident(name.syntax())
     }
 
     pub(crate) fn name_ref(&self, name: ra::NameRef<'_>) -> Ident {
-        match name.syntax().first_token() {
+        self.name_ident(name.syntax())
+    }
+
+    fn name_ident(&self, node: ra::Node<'_>) -> Ident {
+        match node.first_token() {
             Some(token) => self.ident(token),
             None => {
-                let span = self.sp(name.syntax().text_range());
+                let span = self.sp(node.text_range());
                 self.unsupported(span, "a name without a token");
                 Ident::new(sym::empty, span)
             }
@@ -276,30 +274,20 @@ impl<'a> Lower<'a> {
 
     /// Outer attributes and doc comments written on `node`, in order.
     pub(crate) fn outer_attrs(&self, node: ra::Node<'_>) -> ast::AttrVec {
-        let mut attrs = ThinVec::new();
-        for child in node.children() {
-            if let Some(any) = ra::AnyAttr::cast(child)
-                && let Some(attr) = self.attr(any)
-                && attr.style == AttrStyle::Outer
-            {
-                attrs.push(attr);
-            }
-        }
-        attrs
+        self.attrs(node, AttrStyle::Outer)
     }
 
     /// Inner attributes (`#![..]`, `//!`) that are direct children of `node`.
     pub(crate) fn inner_attrs(&self, node: ra::Node<'_>) -> ast::AttrVec {
-        let mut attrs = ThinVec::new();
-        for child in node.children() {
-            if let Some(any) = ra::AnyAttr::cast(child)
-                && let Some(attr) = self.attr(any)
-                && attr.style == AttrStyle::Inner
-            {
-                attrs.push(attr);
-            }
-        }
-        attrs
+        self.attrs(node, AttrStyle::Inner)
+    }
+
+    fn attrs(&self, node: ra::Node<'_>, style: AttrStyle) -> ast::AttrVec {
+        node.children()
+            .filter_map(ra::AnyAttr::cast)
+            .filter_map(|any| self.attr(any))
+            .filter(|attr| attr.style == style)
+            .collect()
     }
 
     pub(crate) fn attr(&self, any: ra::AnyAttr<'_>) -> Option<ast::Attribute> {
@@ -664,33 +652,10 @@ impl<'a> Lower<'a> {
             .filter_map(|arg| arg.ty())
             .map(|ty| {
                 let ty = self.ty(ty);
-                let pat = Box::new(ast::Pat {
-                    id: DUMMY_NODE_ID,
-                    kind: ast::PatKind::Missing,
-                    span: ty.span,
-                });
-                ast::Param {
-                    attrs: ThinVec::new(),
-                    span: ty.span,
-                    ty,
-                    pat,
-                    id: DUMMY_NODE_ID,
-                    is_placeholder: false,
-                    has_const_keyword: false,
-                }
+                self.typed_param(None, ThinVec::new(), ty.span, ty, false)
             })
             .collect();
-        let output = self.ret_ty(ret, inputs_span);
-        let hi = match &output {
-            ast::FnRetTy::Ty(ty) => ty.span,
-            ast::FnRetTy::Default(_) => inputs_span,
-        };
-        ast::GenericArgs::Parenthesized(ast::ParenthesizedArgs {
-            span: ident.span.to(hi),
-            inputs,
-            inputs_span,
-            output,
-        })
+        self.parenthesized_args(ident, inputs, inputs_span, ret)
     }
 
     fn paren_args_from_params(
@@ -704,6 +669,16 @@ impl<'a> Lower<'a> {
             _ => self.nsp(params.syntax()),
         };
         let inputs = params.params().map(|p| self.param(p)).collect();
+        self.parenthesized_args(ident, inputs, inputs_span, ret)
+    }
+
+    fn parenthesized_args(
+        &self,
+        ident: Ident,
+        inputs: ThinVec<ast::Param>,
+        inputs_span: Span,
+        ret: Option<ra::RetType<'_>>,
+    ) -> ast::GenericArgs {
         let output = self.ret_ty(ret, inputs_span);
         let hi = match &output {
             ast::FnRetTy::Ty(ty) => ty.span,
@@ -993,42 +968,38 @@ impl<'a> Lower<'a> {
     pub(crate) fn param(&self, p: ra::Param<'_>) -> ast::Param {
         let span = self.nsp_with_attrs(p.syntax());
         let attrs = self.outer_attrs(p.syntax());
-        if p.dotdotdot_token().is_some() && p.ty().is_none() {
-            let dots = p.dotdotdot_token().map(|t| self.tsp(t)).unwrap_or(span);
-            let (pat, ty_span) = match p.pat() {
-                Some(pat) => (self.pat(pat), dots),
-                None => (
-                    Box::new(ast::Pat {
-                        id: DUMMY_NODE_ID,
-                        kind: ast::PatKind::Missing,
-                        span: dots,
-                    }),
-                    dots,
-                ),
-            };
-            let ty = Box::new(ast::Ty {
-                id: DUMMY_NODE_ID,
-                kind: ast::TyKind::CVarArgs,
-                span: ty_span,
-            });
-            return ast::Param {
-                attrs,
-                ty,
-                pat,
-                id: DUMMY_NODE_ID,
-                span,
-                is_placeholder: false,
-                has_const_keyword: false,
-            };
-        }
-        let ty = match p.ty() {
-            Some(ty) => self.ty(ty),
-            None => {
-                self.unsupported(span, "a parameter without a type");
-                self.ty_err(span)
+        let (ty, has_const_keyword) = match (p.dotdotdot_token(), p.ty()) {
+            (Some(dots), None) => {
+                let ty = Box::new(ast::Ty {
+                    id: DUMMY_NODE_ID,
+                    kind: ast::TyKind::CVarArgs,
+                    span: self.tsp(dots),
+                });
+                (ty, false)
+            }
+            (_, ty) => {
+                let ty = match ty {
+                    Some(ty) => self.ty(ty),
+                    None => {
+                        self.unsupported(span, "a parameter without a type");
+                        self.ty_err(span)
+                    }
+                };
+                (ty, p.syntax().child_token(T![const]).is_some())
             }
         };
-        let pat = match p.pat() {
+        self.typed_param(p.pat(), attrs, span, ty, has_const_keyword)
+    }
+
+    fn typed_param(
+        &self,
+        pat: Option<ra::Pat<'_>>,
+        attrs: ast::AttrVec,
+        span: Span,
+        ty: Box<ast::Ty>,
+        has_const_keyword: bool,
+    ) -> ast::Param {
+        let pat = match pat {
             Some(pat) => self.pat(pat),
             None => Box::new(ast::Pat {
                 id: DUMMY_NODE_ID,
@@ -1036,10 +1007,6 @@ impl<'a> Lower<'a> {
                 span: ty.span,
             }),
         };
-        let has_const_keyword = p
-            .syntax()
-            .children_with_tokens()
-            .any(|e| e.kind() == T![const]);
         ast::Param {
             attrs,
             ty,
@@ -1064,11 +1031,7 @@ impl<'a> Lower<'a> {
                 Ident::new(kw::SelfLower, all)
             }
         };
-        let mutbl = if sp.mut_token().is_some() {
-            ast::Mutability::Mut
-        } else {
-            ast::Mutability::Not
-        };
+        let mutbl = mutability(sp.mut_token());
         let kind = if sp.amp_token().is_some() {
             let lt = sp.lifetime().map(|l| self.lifetime(l));
             ast::SelfKind::Region(lt, mutbl)
@@ -1147,10 +1110,7 @@ impl<'a> Lower<'a> {
             ast::BoundPolarity::Positive
         };
         let path = match b.ty() {
-            Some(ra::Type::PathType(pt)) => match pt.path() {
-                Some(p) => self.path(p).1,
-                None => self.err_path(span),
-            },
+            Some(ra::Type::PathType(pt)) => self.opt_path(pt.path(), span).1,
             Some(other) => {
                 self.unsupported(self.nsp(other.syntax()), "a bound that is not a trait path");
                 self.err_path(span)
@@ -1173,6 +1133,17 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn opt_path(
+        &self,
+        path: Option<ra::Path<'_>>,
+        span: Span,
+    ) -> (Option<Box<ast::QSelf>>, ast::Path) {
+        match path {
+            Some(p) => self.path(p),
+            None => (None, self.err_path(span)),
+        }
+    }
+
     pub(crate) fn err_path(&self, span: Span) -> ast::Path {
         self.unsupported(span, "a path rust-analyzer did not parse");
         ast::Path {
@@ -1193,10 +1164,7 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn mac_call(&self, mc: ra::MacroCall<'_>) -> Box<ast::MacCall> {
         let span = self.nsp(mc.syntax());
-        let path = match mc.path() {
-            Some(p) => self.path(p).1,
-            None => self.err_path(span),
-        };
+        let path = self.opt_path(mc.path(), span).1;
         let args = match mc.token_tree() {
             Some(tt) => Box::new(self.delim_args(tt)),
             None => {
@@ -1213,6 +1181,14 @@ impl<'a> Lower<'a> {
 }
 
 // ---- token helpers ----
+
+fn mutability(token: Option<ra::Token<'_>>) -> ast::Mutability {
+    if token.is_some() {
+        ast::Mutability::Mut
+    } else {
+        ast::Mutability::Not
+    }
+}
 
 pub(crate) fn is_trivia(kind: SyntaxKind) -> bool {
     matches!(kind, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT)

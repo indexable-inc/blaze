@@ -35,80 +35,48 @@ pub(crate) trait AlignedItem {
     ) -> RewriteResult;
 }
 
-impl AlignedItem for ast::FieldDef {
-    fn skip(&self) -> bool {
-        contains_skip(&self.attrs)
-    }
+macro_rules! aligned_field {
+    ($ty:ty, $rewrite:ident, |$field:ident, $cx:ident, $attrs:ident| $prefix:block) => {
+        impl AlignedItem for $ty {
+            fn skip(&self) -> bool {
+                contains_skip(&self.attrs)
+            }
 
-    fn get_span(&self) -> Span {
-        self.span()
-    }
+            fn get_span(&self) -> Span {
+                self.span()
+            }
 
-    fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-        let attrs_str = self.attrs.rewrite_result(context, shape)?;
-        let missing_span = if self.attrs.is_empty() {
-            mk_sp(self.span.lo(), self.span.lo())
-        } else {
-            mk_sp(self.attrs.last().unwrap().span.hi(), self.span.lo())
-        };
-        let attrs_extendable = self.ident.is_none() && is_attributes_extendable(&attrs_str);
-        let field_str = rewrite_struct_field_prefix(context, self)?;
-        combine_strs_with_missing_comments(
-            context,
-            &attrs_str,
-            &field_str,
-            missing_span,
-            shape,
-            attrs_extendable,
-        )
-    }
+            fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+                let ($field, $cx) = (self, context);
+                let $attrs = self.attrs.rewrite_result(context, shape)?;
+                let lo = self.span.lo();
+                let start = self.attrs.last().map_or(lo, |attr| attr.span.hi());
+                let (prefix, extendable) = $prefix;
+                combine_strs_with_missing_comments(
+                    context, &$attrs, &prefix, mk_sp(start, lo), shape, extendable,
+                )
+            }
 
-    fn rewrite_aligned_item(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        prefix_max_width: usize,
-    ) -> RewriteResult {
-        rewrite_struct_field(context, self, shape, prefix_max_width)
-    }
+            fn rewrite_aligned_item(
+                &self,
+                context: &RewriteContext<'_>,
+                shape: Shape,
+                prefix_max_width: usize,
+            ) -> RewriteResult {
+                $rewrite(context, self, shape, prefix_max_width)
+            }
+        }
+    };
 }
 
-impl AlignedItem for ast::ExprField {
-    fn skip(&self) -> bool {
-        contains_skip(&self.attrs)
-    }
+aligned_field!(ast::FieldDef, rewrite_struct_field, |field, cx, attrs| {
+    let extendable = field.ident.is_none() && is_attributes_extendable(&attrs);
+    (rewrite_struct_field_prefix(cx, field)?, extendable)
+});
 
-    fn get_span(&self) -> Span {
-        self.span()
-    }
-
-    fn rewrite_prefix(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-        let attrs_str = self.attrs.rewrite_result(context, shape)?;
-        let name = rewrite_ident(context, self.ident);
-        let missing_span = if self.attrs.is_empty() {
-            mk_sp(self.span.lo(), self.span.lo())
-        } else {
-            mk_sp(self.attrs.last().unwrap().span.hi(), self.span.lo())
-        };
-        combine_strs_with_missing_comments(
-            context,
-            &attrs_str,
-            name,
-            missing_span,
-            shape,
-            is_attributes_extendable(&attrs_str),
-        )
-    }
-
-    fn rewrite_aligned_item(
-        &self,
-        context: &RewriteContext<'_>,
-        shape: Shape,
-        prefix_max_width: usize,
-    ) -> RewriteResult {
-        rewrite_field(context, self, shape, prefix_max_width)
-    }
-}
+aligned_field!(ast::ExprField, rewrite_field, |field, cx, attrs| {
+    (rewrite_ident(cx, field.ident), is_attributes_extendable(&attrs))
+});
 
 pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
     fields: &[T],

@@ -102,17 +102,7 @@ impl<'a> CacheTree<'a> {
 
     /// Look up a direct child of `parent_idx` by directory component name `name`.
     pub fn find_child<'b>(&self, index_bytes: &'b [u8], parent_idx: u32, name: &[u8]) -> Option<u32> {
-        let mut child = self.nodes.get(parent_idx as usize)?.first_child;
-        while child != u32::MAX {
-            let node = self.nodes[child as usize];
-            let node_name = &index_bytes[node.name_start as usize..(node.name_start + node.name_len) as usize];
-            match node_name.cmp(name) {
-                core::cmp::Ordering::Equal => return Some(child),
-                core::cmp::Ordering::Greater => return None,
-                core::cmp::Ordering::Less => child = node.next_sibling,
-            }
-        }
-        None
+        find_child(&self.nodes, index_bytes, parent_idx, name)
     }
 
     /// Name slice of `node_idx` in `index_bytes`.
@@ -121,6 +111,20 @@ impl<'a> CacheTree<'a> {
         let node = self.nodes[node_idx as usize];
         &index_bytes[node.name_start as usize..(node.name_start + node.name_len) as usize]
     }
+}
+
+fn find_child(nodes: &[CacheTreeNode], raw: &[u8], parent_idx: u32, name: &[u8]) -> Option<u32> {
+    let mut child = nodes.get(parent_idx as usize)?.first_child;
+    while child != u32::MAX {
+        let node = nodes[child as usize];
+        let node_name = &raw[node.name_start as usize..(node.name_start + node.name_len) as usize];
+        match node_name.cmp(name) {
+            core::cmp::Ordering::Equal => return Some(child),
+            core::cmp::Ordering::Greater => return None,
+            core::cmp::Ordering::Less => child = node.next_sibling,
+        }
+    }
+    None
 }
 
 /// One unmerged (conflicted) path in `.git/index` (stages 1..=3).
@@ -154,20 +158,18 @@ impl<'i, 'a> ParsedIndex<'i, 'a> {
     /// Path bytes of `entry`.
     #[inline]
     pub fn path_bytes<'s>(&'s self, entry: &IndexEntry) -> &'s [u8] {
-        let start = entry.path_start as usize;
-        let end = start + entry.path_len as usize;
-        if self.is_v4 { &self.v4_paths[start..end] } else { &self.raw[start..end] }
+        self.view().path_bytes(entry)
     }
 
     /// Path of `entry` as UTF-8 (`None` if non-UTF-8 raw bytes).
     #[inline]
     pub fn path_str<'s>(&'s self, entry: &IndexEntry) -> Option<&'s str> {
-        core::str::from_utf8(self.path_bytes(entry)).ok()
+        self.view().path_str(entry)
     }
 
     /// Binary search for exact stage-0 entry `path`.
     pub fn find_entry(&self, path: &[u8]) -> Option<usize> {
-        self.entries.binary_search_by(|entry| self.path_bytes(entry).cmp(path)).ok()
+        self.view().find_entry(path)
     }
 
     /// Range of stage-0 entries strictly inside directory `dir` (`""` = all entries).
@@ -175,27 +177,15 @@ impl<'i, 'a> ParsedIndex<'i, 'a> {
         if dir.is_empty() {
             return 0..self.entries.len();
         }
-        let start = self.entries.partition_point(|entry| {
-            let p = self.path_bytes(entry);
-            let n = p.len().min(dir.len());
-            match p[..n].cmp(&dir[..n]) {
-                core::cmp::Ordering::Less => true,
-                core::cmp::Ordering::Greater => false,
-                core::cmp::Ordering::Equal if p.len() <= dir.len() => true,
-                core::cmp::Ordering::Equal => p[dir.len()] < b'/',
-            }
-        });
-        let end = start
-            + self.entries[start..].partition_point(|entry| {
-                let p = self.path_bytes(entry);
-                p.len() > dir.len() && p.starts_with(dir) && p[dir.len()] == b'/'
-            });
+        let view = self.view();
+        let start = view.dir_start(dir);
+        let end = start + self.entries[start..].partition_point(|entry| view.in_dir(entry, dir));
         start..end
     }
 
     /// Whether any stage-0 entry lies strictly under `dir`.
     pub fn has_tracked_below(&self, dir: &[u8]) -> bool {
-        !self.entries_in_dir_range(dir).is_empty()
+        self.view().has_tracked_below(dir)
     }
 
     /// Original raw bytes (for `CacheTree::find_child`).
@@ -231,17 +221,19 @@ pub struct IndexView<'a> {
 
 impl<'a> IndexView<'a> {
     #[inline]
+    fn path_slice(&self, start: u32, len: u32) -> &'a [u8] {
+        let bytes = if self.is_v4 { self.v4_paths } else { self.raw };
+        &bytes[start as usize..start as usize + len as usize]
+    }
+
+    #[inline]
     pub fn path_bytes(&self, entry: &IndexEntry) -> &'a [u8] {
-        let start = entry.path_start as usize;
-        let end = start + entry.path_len as usize;
-        if self.is_v4 { &self.v4_paths[start..end] } else { &self.raw[start..end] }
+        self.path_slice(entry.path_start, entry.path_len)
     }
 
     #[inline]
     pub fn conflict_path_bytes(&self, entry: &ConflictEntry) -> &'a [u8] {
-        let start = entry.path_start as usize;
-        let end = start + entry.path_len as usize;
-        if self.is_v4 { &self.v4_paths[start..end] } else { &self.raw[start..end] }
+        self.path_slice(entry.path_start, entry.path_len)
     }
 
     #[inline]
@@ -265,7 +257,11 @@ impl<'a> IndexView<'a> {
         if dir.is_empty() {
             return !self.entries.is_empty();
         }
-        let start = self.entries.partition_point(|entry| {
+        self.entries.get(self.dir_start(dir)).is_some_and(|entry| self.in_dir(entry, dir))
+    }
+
+    fn dir_start(&self, dir: &[u8]) -> usize {
+        self.entries.partition_point(|entry| {
             let p = self.path_bytes(entry);
             let n = p.len().min(dir.len());
             match p[..n].cmp(&dir[..n]) {
@@ -274,11 +270,12 @@ impl<'a> IndexView<'a> {
                 core::cmp::Ordering::Equal if p.len() <= dir.len() => true,
                 core::cmp::Ordering::Equal => p[dir.len()] < b'/',
             }
-        });
-        self.entries.get(start).is_some_and(|entry| {
-            let p = self.path_bytes(entry);
-            p.len() > dir.len() && p.starts_with(dir) && p[dir.len()] == b'/'
         })
+    }
+
+    fn in_dir(&self, entry: &IndexEntry, dir: &[u8]) -> bool {
+        let p = self.path_bytes(entry);
+        p.starts_with(dir) && p.get(dir.len()) == Some(&b'/')
     }
 
     pub fn cache_tree_root_oid(&self) -> Option<Oid> {
@@ -286,18 +283,7 @@ impl<'a> IndexView<'a> {
     }
 
     pub fn cache_tree_find_child(&self, parent_idx: u32, name: &[u8]) -> Option<u32> {
-        let nodes = self.cache_tree?;
-        let mut child = nodes.get(parent_idx as usize)?.first_child;
-        while child != u32::MAX {
-            let node = nodes[child as usize];
-            let node_name = &self.raw[node.name_start as usize..(node.name_start + node.name_len) as usize];
-            match node_name.cmp(name) {
-                core::cmp::Ordering::Equal => return Some(child),
-                core::cmp::Ordering::Greater => return None,
-                core::cmp::Ordering::Less => child = node.next_sibling,
-            }
-        }
-        None
+        find_child(self.cache_tree?, self.raw, parent_idx, name)
     }
 }
 

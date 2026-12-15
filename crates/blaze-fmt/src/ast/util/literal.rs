@@ -6,7 +6,7 @@ use core::fmt::Write as _;
 use core::{ascii, fmt, str};
 
 use crate::ast::ByteSymbol;
-use crate::span::{Span, Symbol, kw, sym};
+use crate::span::{Span, Symbol, kw};
 use syntax::unescape::{
     MixedUnit, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
 };
@@ -202,24 +202,14 @@ impl fmt::Display for LitKind {
             }
             LitKind::Char(ch) => write!(f, "'{}'", escape_char_symbol(ch))?,
             LitKind::Str(sym, StrStyle::Cooked) => write!(f, "\"{}\"", escape_string_symbol(sym))?,
-            LitKind::Str(sym, StrStyle::Raw(n)) => write!(
-                f,
-                "r{delim}\"{string}\"{delim}",
-                delim = "#".repeat(n as usize),
-                string = sym
-            )?,
+            LitKind::Str(sym, StrStyle::Raw(n)) => token::write_raw_string(f, "", n, sym.as_str())?,
             LitKind::ByteStr(ref byte_sym, StrStyle::Cooked) => {
                 write!(f, "b\"{}\"", escape_byte_str_symbol(byte_sym.as_byte_str()))?
             }
             LitKind::ByteStr(ref byte_sym, StrStyle::Raw(n)) => {
                 // Unwrap because raw byte string literals can only contain ASCII.
                 let symbol = str::from_utf8(byte_sym.as_byte_str()).unwrap();
-                write!(
-                    f,
-                    "br{delim}\"{string}\"{delim}",
-                    delim = "#".repeat(n as usize),
-                    string = symbol
-                )?;
+                token::write_raw_string(f, "b", n, symbol)?;
             }
             LitKind::CStr(ref bytes, StrStyle::Cooked) => {
                 write!(f, "c\"{}\"", escape_byte_str_symbol(bytes.as_byte_str()))?
@@ -227,11 +217,7 @@ impl fmt::Display for LitKind {
             LitKind::CStr(ref bytes, StrStyle::Raw(n)) => {
                 // This can only be valid UTF-8.
                 let symbol = str::from_utf8(bytes.as_byte_str()).unwrap();
-                write!(
-                    f,
-                    "cr{delim}\"{symbol}\"{delim}",
-                    delim = "#".repeat(n as usize),
-                )?;
+                token::write_raw_string(f, "c", n, symbol)?;
             }
             LitKind::Int(n, ty) => {
                 write!(f, "{n}")?;
@@ -321,13 +307,9 @@ fn filtered_float_lit(
     Ok(match suffix {
         Some(suffix) => LitKind::Float(
             symbol,
-            ast::LitFloatType::Suffixed(match suffix {
-                sym::f16 => ast::FloatTy::F16,
-                sym::f32 => ast::FloatTy::F32,
-                sym::f64 => ast::FloatTy::F64,
-                sym::f128 => ast::FloatTy::F128,
-                _ => return Err(LitError::InvalidFloatSuffix(suffix)),
-            }),
+            ast::LitFloatType::Suffixed(
+                ast::FloatTy::from_suffix(suffix).ok_or(LitError::InvalidFloatSuffix(suffix))?,
+            ),
         ),
         None => LitKind::Float(symbol, ast::LitFloatType::Unsuffixed),
     })
@@ -351,25 +333,15 @@ fn integer_lit(symbol: Symbol, suffix: Option<Symbol>) -> Result<LitKind, LitErr
     };
 
     let ty = match suffix {
-        Some(suf) => match suf {
-            sym::isize => ast::LitIntType::Signed(ast::IntTy::Isize),
-            sym::i8 => ast::LitIntType::Signed(ast::IntTy::I8),
-            sym::i16 => ast::LitIntType::Signed(ast::IntTy::I16),
-            sym::i32 => ast::LitIntType::Signed(ast::IntTy::I32),
-            sym::i64 => ast::LitIntType::Signed(ast::IntTy::I64),
-            sym::i128 => ast::LitIntType::Signed(ast::IntTy::I128),
-            sym::usize => ast::LitIntType::Unsigned(ast::UintTy::Usize),
-            sym::u8 => ast::LitIntType::Unsigned(ast::UintTy::U8),
-            sym::u16 => ast::LitIntType::Unsigned(ast::UintTy::U16),
-            sym::u32 => ast::LitIntType::Unsigned(ast::UintTy::U32),
-            sym::u64 => ast::LitIntType::Unsigned(ast::UintTy::U64),
-            sym::u128 => ast::LitIntType::Unsigned(ast::UintTy::U128),
-            // `1f64` and `2f32` etc. are valid float literals, and
-            // `fxxx` looks more like an invalid float literal than invalid integer literal.
-            _ if suf.as_str().starts_with('f') => return filtered_float_lit(symbol, suffix, base),
-            _ => return Err(LitError::InvalidIntSuffix(suf)),
-        },
-        _ => ast::LitIntType::Unsuffixed,
+        Some(suf) if suf.as_str().starts_with('f') => {
+            // A float suffix makes even an integer token such as `1f64` a float.
+            return filtered_float_lit(symbol, suffix, base);
+        }
+        Some(suf) => ast::IntTy::from_suffix(suf)
+            .map(ast::LitIntType::Signed)
+            .or_else(|| ast::UintTy::from_suffix(suf).map(ast::LitIntType::Unsigned))
+            .ok_or(LitError::InvalidIntSuffix(suf))?,
+        None => ast::LitIntType::Unsuffixed,
     };
 
     let s = &s[if base != 10 { 2 } else { 0 }..];

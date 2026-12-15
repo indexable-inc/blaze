@@ -75,52 +75,52 @@ const SPECIAL_CASE_ATTR: &[(&str, usize)] = &[
     ("fail", 0),
 ];
 
-#[derive(Debug)]
-pub(crate) enum OverflowableItem<'a> {
-    Expr(&'a ast::Expr),
-    GenericParam(&'a ast::GenericParam),
-    MacroArg(&'a MacroArg),
-    MetaItemInner(&'a ast::MetaItemInner),
-    SegmentParam(&'a SegmentParam<'a>),
-    FieldDef(&'a ast::FieldDef),
-    TuplePatField(&'a TuplePatField<'a>),
-    Ty(&'a ast::Ty),
-    Pat(&'a ast::Pat),
-    PreciseCapturingArg(&'a ast::PreciseCapturingArg),
-}
+// Keep variants, conversions and dispatch exhaustive from one type list.
+macro_rules! overflowable_items {
+    ($lt:lifetime, $($variant:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Debug)]
+        pub(crate) enum OverflowableItem<$lt> {
+            $($variant(&$lt $ty),)+
+        }
 
-/// `$body` with `$item` bound to the item inside each variant, as its own type.
-macro_rules! each_overflowable_item {
-    ($self:expr, $item:ident => $body:expr) => {
-        match *$self {
-            OverflowableItem::Expr($item) => $body,
-            OverflowableItem::GenericParam($item) => $body,
-            OverflowableItem::MacroArg($item) => $body,
-            OverflowableItem::MetaItemInner($item) => $body,
-            OverflowableItem::SegmentParam($item) => $body,
-            OverflowableItem::FieldDef($item) => $body,
-            OverflowableItem::TuplePatField($item) => $body,
-            OverflowableItem::Ty($item) => $body,
-            OverflowableItem::Pat($item) => $body,
-            OverflowableItem::PreciseCapturingArg($item) => $body,
+        $(
+            impl<$lt> IntoOverflowableItem<$lt> for $ty {
+                fn into_overflowable_item(&$lt self) -> OverflowableItem<$lt> {
+                    OverflowableItem::$variant(self)
+                }
+            }
+        )+
+
+        impl<$lt> Rewrite for OverflowableItem<$lt> {
+            fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+                match *self {
+                    $(Self::$variant(item) => Rewrite::rewrite_result(item, context, shape),)+
+                }
+            }
+        }
+
+        impl<$lt> Spanned for OverflowableItem<$lt> {
+            fn span(&self) -> Span {
+                match *self {
+                    $(Self::$variant(item) => Spanned::span(item),)+
+                }
+            }
         }
     };
 }
 
-impl<'a> Rewrite for OverflowableItem<'a> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        each_overflowable_item!(self, item => Rewrite::rewrite(item, context, shape))
-    }
-
-    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-        each_overflowable_item!(self, item => Rewrite::rewrite_result(item, context, shape))
-    }
-}
-
-impl<'a> Spanned for OverflowableItem<'a> {
-    fn span(&self) -> Span {
-        each_overflowable_item!(self, item => Spanned::span(item))
-    }
+overflowable_items! {
+    'a,
+    Expr: ast::Expr,
+    GenericParam: ast::GenericParam,
+    MacroArg: MacroArg,
+    MetaItemInner: ast::MetaItemInner,
+    SegmentParam: SegmentParam<'a>,
+    FieldDef: ast::FieldDef,
+    TuplePatField: TuplePatField<'a>,
+    Ty: ast::Ty,
+    Pat: ast::Pat,
+    PreciseCapturingArg: ast::PreciseCapturingArg,
 }
 
 impl<'a> OverflowableItem<'a> {
@@ -154,18 +154,11 @@ impl<'a> OverflowableItem<'a> {
     }
 
     pub(crate) fn is_expr(&self) -> bool {
-        matches!(
-            self,
-            OverflowableItem::Expr(..) | OverflowableItem::MacroArg(MacroArg::Expr(..))
-        )
+        self.to_expr().is_some()
     }
 
     pub(crate) fn is_nested_call(&self) -> bool {
-        match self {
-            OverflowableItem::Expr(expr) => is_nested_call(expr),
-            OverflowableItem::MacroArg(MacroArg::Expr(expr)) => is_nested_call(expr),
-            _ => false,
-        }
+        self.to_expr().is_some_and(is_nested_call)
     }
 
     pub(crate) fn to_expr(&self) -> Option<&'a ast::Expr> {
@@ -226,48 +219,6 @@ impl<'a, T: 'a + IntoOverflowableItem<'a>> IntoOverflowableItem<'a> for Box<T> {
         (**self).into_overflowable_item()
     }
 }
-
-macro_rules! impl_into_overflowable_item_for_ast_node {
-    ($($ast_node:ident),*) => {
-        $(
-            impl<'a> IntoOverflowableItem<'a> for ast::$ast_node {
-                fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
-                    OverflowableItem::$ast_node(self)
-                }
-            }
-        )*
-    }
-}
-
-macro_rules! impl_into_overflowable_item_for_rustfmt_types {
-    ([$($ty:ident),*], [$($ty_with_lifetime:ident),*]) => {
-        $(
-            impl<'a> IntoOverflowableItem<'a> for $ty {
-                fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
-                    OverflowableItem::$ty(self)
-                }
-            }
-        )*
-        $(
-            impl<'a> IntoOverflowableItem<'a> for $ty_with_lifetime<'a> {
-                fn into_overflowable_item(&'a self) -> OverflowableItem<'a> {
-                    OverflowableItem::$ty_with_lifetime(self)
-                }
-            }
-        )*
-    }
-}
-
-impl_into_overflowable_item_for_ast_node!(
-    Expr,
-    GenericParam,
-    MetaItemInner,
-    FieldDef,
-    Ty,
-    Pat,
-    PreciseCapturingArg
-);
-impl_into_overflowable_item_for_rustfmt_types!([MacroArg], [SegmentParam, TuplePatField]);
 
 pub(crate) fn into_overflowable_list<'a, T>(
     iter: impl Iterator<Item = &'a T>,

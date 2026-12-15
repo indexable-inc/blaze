@@ -2,8 +2,6 @@
 //!
 //! Redacts itself in `Debug` and wipes all key pad buffers on `Drop`.
 
-use core::fmt;
-
 use blaze_ed25519::sha512::{self, Sha384};
 use blaze_sha256::Sha256;
 
@@ -19,150 +17,83 @@ pub const SHA384_BLOCK_LEN: usize = 128;
 /// SHA-384 digest / HMAC-SHA384 tag length in bytes.
 pub const SHA384_TAG_LEN: usize = 48;
 
-/// Reusable HMAC-SHA256 key holding the pre-hashed inner and outer key pads.
-#[derive(Clone)]
-pub struct HmacSha256Key {
-    inner: Sha256,
-    outer: Sha256,
-}
+macro_rules! hmac_key {
+    ($name:ident, $hash:ident, $digest:path, $finish:ident, $block:ident, $tag:ident) => {
+        /// Reusable HMAC key holding the pre-hashed inner and outer key pads.
+        #[derive(Clone)]
+        pub struct $name {
+            inner: $hash,
+            outer: $hash,
+        }
 
-impl HmacSha256Key {
-    /// Derive the inner and outer padded hash states from `key` (RFC 2104 §2).
-    #[must_use]
-    pub fn new(key: &[u8]) -> Self {
-        let mut block = [0u8; SHA256_BLOCK_LEN];
-        if key.len() > SHA256_BLOCK_LEN {
-            let mut digest = blaze_sha256::digest(key);
-            if let Some(dst) = block.get_mut(..SHA256_TAG_LEN) {
-                dst.copy_from_slice(&digest);
+        impl $name {
+            /// Derive the inner and outer padded hash states from `key` (RFC 2104 §2).
+            #[must_use]
+            pub fn new(key: &[u8]) -> Self {
+                let mut block = [0u8; $block];
+                if key.len() > $block {
+                    let mut digest = $digest(key);
+                    if let Some(dst) = block.get_mut(..$tag) {
+                        dst.copy_from_slice(&digest);
+                    }
+                    zeroize_bytes(&mut digest);
+                } else if let Some(dst) = block.get_mut(..key.len()) {
+                    dst.copy_from_slice(key);
+                }
+
+                let mut ipad = [0x36u8; $block];
+                let mut opad = [0x5cu8; $block];
+                for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(block.iter()) {
+                    *ip ^= kb;
+                    *op ^= kb;
+                }
+                zeroize_bytes(&mut block);
+
+                let mut inner = $hash::new();
+                inner.update(&ipad);
+                let mut outer = $hash::new();
+                outer.update(&opad);
+
+                zeroize_bytes(&mut ipad);
+                zeroize_bytes(&mut opad);
+                Self { inner, outer }
             }
-            zeroize_bytes(&mut digest);
-        } else if let Some(dst) = block.get_mut(..key.len()) {
-            dst.copy_from_slice(key);
+
+            /// Compute the HMAC tag over `first || middle[0] || ... || last`.
+            #[must_use]
+            pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; $tag] {
+                let mut inner = self.inner.clone();
+                inner.update(first);
+                for &part in middle {
+                    inner.update(part);
+                }
+                inner.update(last);
+                let mut inner_tag = inner.$finish();
+
+                let mut outer = self.outer.clone();
+                outer.update(&inner_tag);
+                zeroize_bytes(&mut inner_tag);
+                outer.$finish()
+            }
+
+            /// Compute the HMAC tag over `parts` concatenated.
+            #[must_use]
+            pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; $tag] {
+                self.sign_concat(&[], parts, &[])
+            }
         }
 
-        let mut ipad = [0x36u8; SHA256_BLOCK_LEN];
-        let mut opad = [0x5cu8; SHA256_BLOCK_LEN];
-        for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(block.iter()) {
-            *ip ^= kb;
-            *op ^= kb;
-        }
-        zeroize_bytes(&mut block);
-
-        let mut inner = Sha256::new();
-        inner.update(&ipad);
-        let mut outer = Sha256::new();
-        outer.update(&opad);
-
-        zeroize_bytes(&mut ipad);
-        zeroize_bytes(&mut opad);
-        Self { inner, outer }
-    }
-
-    /// Compute the 32-byte HMAC-SHA256 tag over `first || middle[0] || ... || last`.
-    #[must_use]
-    pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; SHA256_TAG_LEN] {
-        let mut inner = self.inner.clone();
-        inner.update(first);
-        for &part in middle {
-            inner.update(part);
-        }
-        inner.update(last);
-        let mut inner_tag = inner.finish();
-
-        let mut outer = self.outer.clone();
-        outer.update(&inner_tag);
-        zeroize_bytes(&mut inner_tag);
-        outer.finish()
-    }
-
-    /// Compute the 32-byte HMAC-SHA256 tag over `parts` concatenated.
-    #[must_use]
-    pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; SHA256_TAG_LEN] {
-        self.sign_concat(&[], parts, &[])
-    }
+        redacted_debug!($name);
+    };
 }
 
-impl fmt::Debug for HmacSha256Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HmacSha256Key([REDACTED])")
-    }
-}
+hmac_key!(HmacSha256Key, Sha256, blaze_sha256::digest, finish, SHA256_BLOCK_LEN, SHA256_TAG_LEN);
+hmac_key!(HmacSha384Key, Sha384, sha512::hash_384, finalize, SHA384_BLOCK_LEN, SHA384_TAG_LEN);
 
 /// One-shot HMAC-SHA256 over `parts` concatenated.
 #[must_use]
 pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; SHA256_TAG_LEN] {
     HmacSha256Key::new(key).sign_parts(parts)
-}
-
-/// Reusable HMAC-SHA384 key holding the pre-hashed inner and outer key pads.
-#[derive(Clone)]
-pub struct HmacSha384Key {
-    inner: Sha384,
-    outer: Sha384,
-}
-
-impl HmacSha384Key {
-    /// Derive the inner and outer padded hash states from `key` (RFC 2104 §2).
-    #[must_use]
-    pub fn new(key: &[u8]) -> Self {
-        let mut block = [0u8; SHA384_BLOCK_LEN];
-        if key.len() > SHA384_BLOCK_LEN {
-            let mut digest = sha512::hash_384(key);
-            if let Some(dst) = block.get_mut(..SHA384_TAG_LEN) {
-                dst.copy_from_slice(&digest);
-            }
-            zeroize_bytes(&mut digest);
-        } else if let Some(dst) = block.get_mut(..key.len()) {
-            dst.copy_from_slice(key);
-        }
-
-        let mut ipad = [0x36u8; SHA384_BLOCK_LEN];
-        let mut opad = [0x5cu8; SHA384_BLOCK_LEN];
-        for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(block.iter()) {
-            *ip ^= kb;
-            *op ^= kb;
-        }
-        zeroize_bytes(&mut block);
-
-        let mut inner = Sha384::new();
-        inner.update(&ipad);
-        let mut outer = Sha384::new();
-        outer.update(&opad);
-
-        zeroize_bytes(&mut ipad);
-        zeroize_bytes(&mut opad);
-        Self { inner, outer }
-    }
-
-    /// Compute the 48-byte HMAC-SHA384 tag over `first || middle[0] || ... || last`.
-    #[must_use]
-    pub fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> [u8; SHA384_TAG_LEN] {
-        let mut inner = self.inner.clone();
-        inner.update(first);
-        for &part in middle {
-            inner.update(part);
-        }
-        inner.update(last);
-        let mut inner_tag = inner.finalize();
-
-        let mut outer = self.outer.clone();
-        outer.update(&inner_tag);
-        zeroize_bytes(&mut inner_tag);
-        outer.finalize()
-    }
-
-    /// Compute the 48-byte HMAC-SHA384 tag over `parts` concatenated.
-    #[must_use]
-    pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; SHA384_TAG_LEN] {
-        self.sign_concat(&[], parts, &[])
-    }
-}
-
-impl fmt::Debug for HmacSha384Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HmacSha384Key([REDACTED])")
-    }
 }
 
 /// One-shot HMAC-SHA384 over `parts` concatenated.

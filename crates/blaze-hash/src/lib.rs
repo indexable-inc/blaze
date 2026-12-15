@@ -121,10 +121,12 @@
 #[macro_use]
 extern crate std;
 
-use core::hash::{BuildHasher, Hasher};
+use core::hash::BuildHasher;
 
 pub mod adaptive;
+#[macro_use]
 mod blake3;
+#[macro_use]
 pub mod cap;
 mod digest;
 pub mod fnv;
@@ -286,48 +288,6 @@ impl FixedHasher {
 impl Default for FixedHasher {
     #[inline]
     fn default() -> FixedHasher {
-        FixedHasher(fold::Fold::with_seed(0))
-    }
-}
-
-impl Hasher for FixedHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0.finish()
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.write(bytes);
-    }
-
-    #[inline]
-    fn write_u8(&mut self, it: u8) {
-        self.0.write_u8(it);
-    }
-
-    #[inline]
-    fn write_u16(&mut self, it: u16) {
-        self.0.write_u16(it);
-    }
-
-    #[inline]
-    fn write_u32(&mut self, it: u32) {
-        self.0.write_u32(it);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, it: u64) {
-        self.0.write_u64(it);
-    }
-
-    #[inline]
-    fn write_u128(&mut self, it: u128) {
-        self.0.write_u128(it);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, it: usize) {
-        self.0.write_usize(it);
+        FixedHasher::with_seed(0)
     }
 }

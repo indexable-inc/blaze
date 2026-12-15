@@ -460,20 +460,11 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     true
                 }
             }
-            // Module is inline, in this case we treat it like any other item.
-            _ if !is_mod_decl(item) => {
-                if self.visit_attrs(&item.attrs, ast::AttrStyle::Outer) {
-                    self.push_skipped_with_span(item.attrs.as_slice(), item.span(), item.span());
-                    false
-                } else {
-                    true
-                }
-            }
             // Module is not inline, but should be skipped.
-            ast::ItemKind::Mod(..) if contains_skip(&item.attrs) => false,
+            ast::ItemKind::Mod(..) if is_mod_decl(item) && contains_skip(&item.attrs) => false,
             // Module is not inline and should not be skipped. We want
             // to process only the attributes in the current file.
-            ast::ItemKind::Mod(..) => {
+            ast::ItemKind::Mod(..) if is_mod_decl(item) => {
                 filtered_attrs = filter_inline_attrs(&item.attrs, item.span());
                 // Assert because if we should skip it should be caught by
                 // the above case.
@@ -671,14 +662,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         }
 
         // TODO(calebcartwright): consider enabling box_patterns feature gate
-        match (&ai.kind, assoc_ctxt) {
-            (ast::AssocItemKind::Const(c), visit::AssocCtxt::Trait) => {
-                self.visit_static(&StaticParts::from_trait_item(ai, c.ident))
-            }
-            (ast::AssocItemKind::Const(c), visit::AssocCtxt::Impl { .. }) => {
-                self.visit_static(&StaticParts::from_impl_item(ai, c.ident))
-            }
-            (ast::AssocItemKind::Fn(fn_kind), _) => {
+        match &ai.kind {
+            ast::AssocItemKind::Const(c) => self.visit_static(&StaticParts::from_const(ai, c)),
+            ast::AssocItemKind::Fn(fn_kind) => {
                 let ast::Fn {
                     defaultness,
                     ref sig,
@@ -714,13 +700,13 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     self.push_rewrite(ai.span, rewrite);
                 }
             }
-            (ast::AssocItemKind::Type(ty_alias), _) => {
+            ast::AssocItemKind::Type(ty_alias) => {
                 self.visit_ty_alias_kind(ty_alias, &ai.vis, visitor_kind, ai.span);
             }
-            (ast::AssocItemKind::MacCall(mac), _) => {
+            ast::AssocItemKind::MacCall(mac) => {
                 self.visit_mac(mac, MacroPosition::Item);
             }
-            (ast::AssocItemKind::Delegation(_) | ast::AssocItemKind::DelegationMac(_), _) => {
+            ast::AssocItemKind::Delegation(_) | ast::AssocItemKind::DelegationMac(_) => {
                 // TODO(ytmimi) #![feature(fn_delegation)]
                 // add formatting for `AssocItemKind::Delegation` and `AssocItemKind::DelegationMac`
                 self.push_rewrite(ai.span, None);

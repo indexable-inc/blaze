@@ -29,12 +29,7 @@ src/config/style_edition.rs 3 8caebd6f1c8c1311
 src/coverage.rs 4 dd6a698483cbef1b
 src/emitter/checkstyle/xml.rs 3 09496e0827738f0b
 src/emitter/checkstyle.rs 7 a62e8092ff3f7032
-src/emitter/diff.rs 5 ecc8459eac753dce
-src/emitter/files.rs 4 fe51759b4cfeb55d
-src/emitter/files_with_backup.rs 4 7421c3362938e0b5
 src/emitter/json.rs 15 be0519f4ab97f342
-src/emitter/modified_lines.rs 4 838e8b343f402d99
-src/emitter/stdout.rs 4 6786de4d7c14d0b3
 src/emitter/tests.rs 13 656587563cae1bb8
 src/emitter.rs 25 b3a4ede71d1d6a29
 src/expand_module.rs 6 1e69dc55c5a41533

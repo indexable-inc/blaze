@@ -64,27 +64,34 @@ impl fmt::Display for XWingError {
 
 impl core::error::Error for XWingError {}
 
-/// Expand a 32-byte X-Wing seed via `SHAKE256(seed, 96)` into `(d, z, sk_x)` per spec §5.2.
-fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+// Both X-Wing and hybrid signatures concatenate two fixed-width wire components.
+pub(crate) fn join_components<const A: usize, const B: usize, const N: usize>(
+    first: &[u8; A],
+    second: &[u8; B],
+) -> [u8; N] {
+    const { assert!(N == A + B) };
+    let mut bytes = [0u8; N];
+    let (left, right) = bytes.split_at_mut(A);
+    left.copy_from_slice(first);
+    right.copy_from_slice(second);
+    bytes
+}
+
+/// Expand a 32-byte X-Wing seed via SHAKE256(seed, 96) per spec §5.2.
+fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN]) -> (MlKem768KeyPair, [u8; 32]) {
     let mut xof = Shake256::new();
     xof.update(seed);
-    let mut expanded = [0u8; 96];
-    xof.finalize_xof().read(&mut expanded);
-
+    let mut reader = xof.finalize_xof();
     let mut d = [0u8; 32];
     let mut z = [0u8; 32];
     let mut sk_x = [0u8; 32];
-    if let Some(s) = expanded.get(0..32) {
-        d.copy_from_slice(s);
-    }
-    if let Some(s) = expanded.get(32..64) {
-        z.copy_from_slice(s);
-    }
-    if let Some(s) = expanded.get(64..96) {
-        sk_x.copy_from_slice(s);
-    }
-    zeroize_bytes(&mut expanded);
-    (d, z, sk_x)
+    reader.read(&mut d);
+    reader.read(&mut z);
+    reader.read(&mut sk_x);
+    let kp_m = MlKem768KeyPair::generate(d, z);
+    zeroize_bytes(&mut d);
+    zeroize_bytes(&mut z);
+    (kp_m, sk_x)
 }
 
 /// X-Wing combiner: `SHA3-256(ss_M || ss_X || ct_X || pk_X || XWING_LABEL)`.
@@ -132,12 +139,7 @@ impl XWingPublicKey {
     /// Encapsulate a fresh hybrid shared secret using explicit 64-byte randomness `rand`
     /// (`rand[0..32]` -> ML-KEM-768 `m`, `rand[32..64]` -> X25519 ephemeral scalar `ek_x`).
     pub fn encapsulate(&self, mut rand: [u8; 64]) -> Result<(XWingCiphertext, SharedSecret), XWingError> {
-        let ek_slice = self.bytes.get(..MLKEM768_EK_LEN).ok_or(XWingError::InvalidMlKemKey)?;
-
-        let mut pk_x = [0u8; 32];
-        if let Some(s) = self.bytes.get(MLKEM768_EK_LEN..XWING_PK_LEN) {
-            pk_x.copy_from_slice(s);
-        }
+        let (ek_slice, pk_x) = self.bytes.split_last_chunk::<32>().ok_or(XWingError::InvalidMlKemKey)?;
 
         let mut m = [0u8; 32];
         let mut ek_x = [0u8; 32];
@@ -151,21 +153,14 @@ impl XWingPublicKey {
         zeroize_bytes(&mut m);
 
         let ct_x = x25519_public_key(ek_x);
-        let ss_x_res = x25519_checked(ek_x, pk_x);
+        let ss_x_res = x25519_checked(ek_x, *pk_x);
         zeroize_bytes(&mut ek_x);
         let mut ss_x = ss_x_res.map_err(|_| XWingError::WeakClassicalShare)?;
 
-        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, &ct_x, &pk_x);
+        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, &ct_x, pk_x);
         zeroize_bytes(&mut ss_x);
 
-        let mut ct_bytes = [0u8; XWING_CT_LEN];
-        if let Some(dst) = ct_bytes.get_mut(..MLKEM768_CT_LEN) {
-            dst.copy_from_slice(ct_m.as_bytes());
-        }
-        if let Some(dst) = ct_bytes.get_mut(MLKEM768_CT_LEN..XWING_CT_LEN) {
-            dst.copy_from_slice(&ct_x);
-        }
-
+        let ct_bytes = join_components(ct_m.as_bytes(), &ct_x);
         Ok((XWingCiphertext { bytes: ct_bytes }, ss))
     }
 }
@@ -188,44 +183,27 @@ impl XWingSecretKey {
     /// Decapsulate an X-Wing ciphertext, combining ML-KEM-768 implicit rejection with checked
     /// X25519 agreement.
     pub fn decapsulate(&self, ct: &XWingCiphertext) -> Result<SharedSecret, XWingError> {
-        let (mut d, mut z, mut sk_x) = expand_xwing_seed(&self.seed);
-        let kp_m = MlKem768KeyPair::generate(d, z);
-        zeroize_bytes(&mut d);
-        zeroize_bytes(&mut z);
-
+        let (kp_m, mut sk_x) = expand_xwing_seed(&self.seed);
         let pk_x = x25519_public_key(sk_x);
 
-        let ct_m_slice = ct.bytes.get(..MLKEM768_CT_LEN).unwrap_or(&[]);
+        let (ct_m_slice, ct_x) = ct.bytes.split_last_chunk::<32>().ok_or(
+            XWingError::InvalidLength { expected: XWING_CT_LEN, got: ct.bytes.len() },
+        )?;
         let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice).map_err(|_| {
             XWingError::InvalidLength { expected: MLKEM768_CT_LEN, got: ct_m_slice.len() }
         })?;
-        let mut ct_x = [0u8; 32];
-        if let Some(s) = ct.bytes.get(MLKEM768_CT_LEN..XWING_CT_LEN) {
-            ct_x.copy_from_slice(s);
-        }
-
         let ss_m = kp_m.decap_key().decapsulate(&ct_m);
-        let ss_x_res = x25519_checked(sk_x, ct_x);
+        let ss_x_res = x25519_checked(sk_x, *ct_x);
         zeroize_bytes(&mut sk_x);
         let mut ss_x = ss_x_res.map_err(|_| XWingError::WeakClassicalShare)?;
 
-        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, &ct_x, &pk_x);
+        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, ct_x, &pk_x);
         zeroize_bytes(&mut ss_x);
         Ok(ss)
     }
 }
 
-impl fmt::Debug for XWingSecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("XWingSecretKey([REDACTED])")
-    }
-}
-
-impl Drop for XWingSecretKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.seed);
-    }
-}
+redacted_debug!(XWingSecretKey, wipe seed);
 
 /// X-Wing ciphertext (`1120` bytes: `ML-KEM-768 ct || X25519 ephemeral pk`).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -234,22 +212,7 @@ pub struct XWingCiphertext {
 }
 
 impl XWingCiphertext {
-    /// Decode a 1120-byte X-Wing ciphertext.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, XWingError> {
-        if bytes.len() != XWING_CT_LEN {
-            return Err(XWingError::InvalidLength { expected: XWING_CT_LEN, got: bytes.len() });
-        }
-        let mut arr = [0u8; XWING_CT_LEN];
-        arr.copy_from_slice(bytes);
-        Ok(Self { bytes: arr })
-    }
-
-    /// Borrow the 1120-byte wire representation.
-    #[inline]
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; XWING_CT_LEN] {
-        &self.bytes
-    }
+    wire_codec!(XWING_CT_LEN, XWingError);
 }
 
 /// X-Wing hybrid KEM key pair (`ML-KEM-768 + X25519`).
@@ -262,21 +225,10 @@ impl XWingKeyPair {
     /// Deterministically generate an X-Wing key pair from a 32-byte seed (`SHAKE256(seed, 96)`).
     #[must_use]
     pub fn generate(seed: [u8; XWING_SEED_LEN]) -> Self {
-        let (mut d, mut z, mut sk_x) = expand_xwing_seed(&seed);
-        let kp_m = MlKem768KeyPair::generate(d, z);
+        let (kp_m, mut sk_x) = expand_xwing_seed(&seed);
         let pk_x = x25519_public_key(sk_x);
-        zeroize_bytes(&mut d);
-        zeroize_bytes(&mut z);
         zeroize_bytes(&mut sk_x);
-
-        let mut pk_bytes = [0u8; XWING_PK_LEN];
-        if let Some(dst) = pk_bytes.get_mut(..MLKEM768_EK_LEN) {
-            dst.copy_from_slice(kp_m.encap_key().as_bytes());
-        }
-        if let Some(dst) = pk_bytes.get_mut(MLKEM768_EK_LEN..XWING_PK_LEN) {
-            dst.copy_from_slice(&pk_x);
-        }
-
+        let pk_bytes = join_components(kp_m.encap_key().as_bytes(), &pk_x);
         Self { pk: XWingPublicKey { bytes: pk_bytes }, sk: XWingSecretKey { seed } }
     }
 
@@ -295,14 +247,7 @@ impl XWingKeyPair {
     }
 }
 
-impl fmt::Debug for XWingKeyPair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("XWingKeyPair")
-            .field("pk", &self.pk)
-            .field("sk", &"[REDACTED]")
-            .finish()
-    }
-}
+keypair_debug!(XWingKeyPair, pk, sk);
 
 // ---------------------------------------------------------------------------
 // Pre-Shared Key (PSK) defense-in-depth mixer
@@ -329,17 +274,7 @@ impl Psk {
     }
 }
 
-impl fmt::Debug for Psk {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Psk([REDACTED])")
-    }
-}
-
-impl Drop for Psk {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.0);
-    }
-}
+redacted_debug!(Psk, wipe 0);
 
 /// Mix a 256-bit pre-shared key `psk` and explicit `domain` into `shared_secret`:
 /// `SHA3-256("blaze-psk-mix-v1\0" || le64(domain.len()) || domain || shared_secret || psk)`.
@@ -397,13 +332,18 @@ impl core::error::Error for HybridSignError {}
 /// `SHA3-512("blaze-hybrid-sig-v1\0" || le64(ctx.len()) || ctx || msg)`.
 #[must_use]
 pub fn hybrid_sign_digest(ctx: &[u8], msg: &[u8]) -> [u8; 64] {
+    let mut h = signature_prefix(ctx);
+    h.update(msg);
+    h.finalize()
+}
+
+pub(crate) fn signature_prefix(ctx: &[u8]) -> Sha3_512 {
     let ctx_len = u64::try_from(ctx.len()).unwrap_or(u64::MAX).to_le_bytes();
     let mut h = Sha3_512::new();
     h.update(HYBRID_SIG_DOMAIN_PREFIX);
     h.update(&ctx_len);
     h.update(ctx);
-    h.update(msg);
-    h.finalize()
+    h
 }
 
 /// Dual verifying key requiring BOTH classical Ed25519 and hash-based SLH-DSA-SHAKE-128s

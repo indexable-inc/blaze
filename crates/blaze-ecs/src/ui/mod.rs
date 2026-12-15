@@ -140,12 +140,7 @@ impl<'a> ExplorerApp<'a> {
         })
     }
 
-    /// Free all Explorer buffers and its client-side [`World`] via `using alloc: Alloc<'a>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'a> {
-        self.drop_with(alloc);
-    }
+    free_with_alloc!('a, "Free all Explorer buffers and its client-side [`World`] via `using alloc: Alloc<'a>`.");
 
     #[inline]
     fn match_comp(&self, m: &FindMatch) -> &str {
@@ -303,7 +298,7 @@ impl<'a> ExplorerApp<'a> {
                 }
             }
             "find_step" => {
-                let delta = map_i64(map, "delta").unwrap_or(1);
+                let delta = map.get("delta").and_then(Value::as_i64).unwrap_or(1);
                 self.step_find(delta);
                 true
             }
@@ -400,7 +395,7 @@ impl<'a> ExplorerApp<'a> {
         let mut new_entries = guard(CapVec::<NodeEntry>::new(), alloc);
         let mut new_entry_names = guard(CapString::new(), alloc);
 
-        if let Some(ents) = self.snapshot_entities() {
+        if let Some(ents) = self.snapshot_list("entities") {
             let mut vis_idx = 0usize;
             for ev in ents {
                 let Some(em) = ev.as_map() else { continue };
@@ -569,7 +564,7 @@ impl<'a> ExplorerApp<'a> {
         let arch_cnt = self.snapshot_stat("archetypes");
         let comp_cnt = self.snapshot_stat("components");
         let ent_cnt = self.snapshot_stat("entities");
-        let has_builtins = self.snapshot_entities().is_some_and(|es| {
+        let has_builtins = self.snapshot_list("entities").is_some_and(|es| {
             es.iter().any(|v| {
                 v.as_map()
                     .and_then(|m| map_str(m, "name"))
@@ -628,13 +623,14 @@ impl<'a> ExplorerApp<'a> {
 
             let _ = out.write_str(r#"</div></details>"#);
 
-            let prefab_count = self.snapshot_prefabs().map_or(0, |p| p.len());
+            let prefabs = self.snapshot_list("prefabs");
+            let prefab_count = prefabs.map_or(0, |p| p.len());
             let _ = out.write_str(r#"<details class="sec" open><summary class="sechead">"#);
             write_icon(&mut out, Icon::Caret, 11, " chev");
             write_icon(&mut out, Icon::Diamond, 12, " sec-ico");
             let _ = write!(out, r#"<span>Prefabs</span><span class="cnt">{}</span></summary><div id="prefabs">"#, prefab_count);
 
-            if let Some(prefabs) = self.snapshot_prefabs() {
+            if let Some(prefabs) = prefabs {
                 if prefabs.is_empty() {
                     let _ = out.write_str(r#"<div class="empty-sm">None</div>"#);
                 } else {
@@ -689,7 +685,7 @@ impl<'a> ExplorerApp<'a> {
 
     /// Iterative (zero-recursion) hierarchy tree renderer using an explicit stack.
     fn write_hierarchy_tree(&self, out: &mut CapStringWriter<'_, '_>) using alloc: Alloc<'_> {
-        let Some(ents) = self.snapshot_entities() else {
+        let Some(ents) = self.snapshot_list("entities") else {
             let _ = out.write_str(r#"<div class="empty-sm">Loading…</div>"#);
             return;
         };
@@ -955,7 +951,7 @@ impl<'a> ExplorerApp<'a> {
         let _ = out.write_str(r#"<div class="props-bar"><div class="prop-group" title="Parent entity (ChildOf)">"#);
         write_icon(out, Icon::Parent, 13, " prop-ico");
         let _ = out.write_str(r#"<select class="flat-select" id="selParent" aria-label="Parent entity"><option value="">Root</option>"#);
-        if let Some(ents) = self.snapshot_entities() {
+        if let Some(ents) = self.snapshot_list("entities") {
             for ev in ents {
                 let Some(om) = ev.as_map() else { continue };
                 let Some(os) = map_u32(om, "slot") else { continue };
@@ -1017,7 +1013,7 @@ impl<'a> ExplorerApp<'a> {
         let _ = out.write_str(r#"</div><div class="comp-bar-r">"#);
 
         let mut attachable_any = false;
-        if let Some(all_comps) = self.snapshot_components() {
+        if let Some(all_comps) = self.snapshot_list("components") {
             let mut opts_buf = guard(CapString::new(), alloc);
             {
                 let mut opts = CapStringWriter::new(&mut opts_buf.0, alloc);
@@ -1058,8 +1054,10 @@ impl<'a> ExplorerApp<'a> {
                 let is_open = !self.collapsed_comps.as_slice().iter().any(|c| c.as_str() == cname);
                 let is_comp_cur =
                     cur_match.is_some_and(|m| m.slot == slot && self.match_comp(m) == cname);
-                let size_bytes = self.comp_size(cname);
-                let c_ico = self.component_shape_icon(cname, cval);
+                let component = self.component_by_name(cname);
+                let size_bytes = component.and_then(|m| map_u32(m, "size"));
+                let schema = component.and_then(|m| m.get("schema")).and_then(Value::as_map);
+                let c_ico = Self::component_shape_icon(schema, cval);
 
                 let _ = out.write_str(r#"<details class="comp-card" data-cname=""#);
                 write_html_escaped(out, cname);
@@ -1084,7 +1082,7 @@ impl<'a> ExplorerApp<'a> {
                 write_icon(out, Icon::Copy, 12, "");
                 let _ = out.write_str(r#"</button></summary><div class="comp-body">"#);
 
-                self.write_component_fields(out, cname, cval, cur_match, is_comp_cur);
+                self.write_component_fields(out, cname, cval, schema, cur_match, is_comp_cur);
 
                 let _ = out.write_str("</div></details>");
             }
@@ -1097,6 +1095,7 @@ impl<'a> ExplorerApp<'a> {
         out: &mut CapStringWriter<'_, '_>,
         cname: &str,
         cval: &Value<Alloc<'a>>,
+        schema: Option<&Map<Alloc<'a>>>,
         cur_match: Option<&FindMatch>,
         is_comp_cur: bool,
     ) using alloc: Alloc<'_> {
@@ -1106,8 +1105,7 @@ impl<'a> ExplorerApp<'a> {
         }
 
         let mut fields = guard(CapVec::<(&str, &str, Option<&Value<Alloc<'a>>>)>::new(), alloc);
-        let schema = self.comp_schema(cname);
-        if let Some(sm) = schema.and_then(Value::as_map) {
+        if let Some(sm) = schema {
             if map_str(sm, "kind") == Some("struct") {
                 if let Some(flist) = sm.get("fields").and_then(Value::as_list) {
                     let val_map = cval.as_map();
@@ -1136,7 +1134,6 @@ impl<'a> ExplorerApp<'a> {
                 }
             } else {
                 let ftype = schema
-                    .and_then(Value::as_map)
                     .and_then(|m| map_str(m, "type"))
                     .unwrap_or("f64");
                 let is_num = is_numeric_type(ftype);
@@ -1347,7 +1344,7 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn write_archetypes(&self, out: &mut CapStringWriter<'_, '_>) {
-        let archs = self.snapshot_archetypes();
+        let archs = self.snapshot_list("archetypes");
         let cnt = archs.map_or(0, |a| a.len());
         let ent_cnt = self.snapshot_stat("entities");
         let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
@@ -1449,7 +1446,7 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn write_schemas(&self, out: &mut CapStringWriter<'_, '_>) {
-        let comps = self.snapshot_components();
+        let comps = self.snapshot_list("components");
         let cnt = comps.map_or(0, |c| c.len());
         let _ = out.write_str(r#"<div class="view-head"><div class="vh-l">"#);
         write_icon(out, Icon::Code, 16, " title-ico");
@@ -1470,9 +1467,9 @@ impl<'a> ExplorerApp<'a> {
                     cid, sz
                 );
                 let sm = cm.get("schema").and_then(Value::as_map);
+                let _ = out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#);
+                write_html_escaped(out, cname);
                 if sm.and_then(|m| map_str(m, "kind")) == Some("struct") {
-                    let _ = out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#);
-                    write_html_escaped(out, cname);
                     let _ = out.write_str("</span> {\n");
                     if let Some(fl) = sm.and_then(|m| m.get("fields")).and_then(Value::as_list) {
                         for fv in fl {
@@ -1490,8 +1487,6 @@ impl<'a> ExplorerApp<'a> {
                     let _ = out.write_str("}</pre>");
                 } else {
                     let kind = sm.and_then(|m| map_str(m, "type")).unwrap_or("opaque");
-                    let _ = out.write_str(r#"<span class="kw">struct</span> <span class="ty">"#);
-                    write_html_escaped(out, cname);
                     let _ = out.write_str(r#"</span>(<span class="ty">"#);
                     write_html_escaped(out, kind);
                     let _ = out.write_str("</span>);</pre>");
@@ -1513,7 +1508,7 @@ impl<'a> ExplorerApp<'a> {
         let mut new_match_text = guard(CapString::new(), alloc);
         let q = self.find_query.as_str().trim();
         if !q.is_empty() {
-            if let Some(ents) = self.snapshot_entities() {
+            if let Some(ents) = self.snapshot_list("entities") {
                 for ev in ents {
                     let Some(em) = ev.as_map() else { continue };
                     let Some(slot) = map_u32(em, "slot") else { continue };
@@ -1726,7 +1721,7 @@ impl<'a> ExplorerApp<'a> {
                 return;
             }
         }
-        if let Some(ents) = self.snapshot_entities() {
+        if let Some(ents) = self.snapshot_list("entities") {
             for ev in ents {
                 let Some(em) = ev.as_map() else { continue };
                 let Some(slot) = map_u32(em, "slot") else { continue };
@@ -1783,20 +1778,8 @@ impl<'a> ExplorerApp<'a> {
         }
     }
 
-    fn snapshot_entities(&self) -> Option<&[Value<Alloc<'a>>]> {
-        self.snapshot.as_ref()?.as_map()?.get("entities")?.as_list()
-    }
-
-    fn snapshot_prefabs(&self) -> Option<&[Value<Alloc<'a>>]> {
-        self.snapshot.as_ref()?.as_map()?.get("prefabs")?.as_list()
-    }
-
-    fn snapshot_components(&self) -> Option<&[Value<Alloc<'a>>]> {
-        self.snapshot.as_ref()?.as_map()?.get("components")?.as_list()
-    }
-
-    fn snapshot_archetypes(&self) -> Option<&[Value<Alloc<'a>>]> {
-        self.snapshot.as_ref()?.as_map()?.get("archetypes")?.as_list()
+    fn snapshot_list(&self, key: &str) -> Option<&[Value<Alloc<'a>>]> {
+        self.snapshot.as_ref()?.as_map()?.get(key)?.as_list()
     }
 
     fn snapshot_stat(&self, key: &str) -> u32 {
@@ -1810,41 +1793,27 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn entity_map_by_slot(&self, slot: u32) -> Option<&Map<Alloc<'a>>> {
-        let ents = self.snapshot_entities()?;
-        for ev in ents {
-            if let Some(m) = ev.as_map() {
-                if map_u32(m, "slot") == Some(slot) {
-                    return Some(m);
-                }
-            }
-        }
-        None
+        self.snapshot_list("entities")?
+            .iter()
+            .filter_map(Value::as_map)
+            .find(|m| map_u32(m, "slot") == Some(slot))
     }
 
-    fn comp_size(&self, cname: &str) -> Option<u32> {
-        for cv in self.snapshot_components()? {
-            if let Some(m) = cv.as_map() {
-                if map_str(m, "name") == Some(cname) {
-                    return map_u32(m, "size");
-                }
-            }
-        }
-        None
+    fn component_by_name(&self, name: &str) -> Option<&Map<Alloc<'a>>> {
+        self.snapshot_list("components")?
+            .iter()
+            .filter_map(Value::as_map)
+            .find(|m| map_str(m, "name") == Some(name))
     }
 
-    fn component_shape_icon(&self, cname: &str, cval: &Value<Alloc<'a>>) -> Icon {
+    fn component_shape_icon(schema: Option<&Map<Alloc<'a>>>, cval: &Value<Alloc<'a>>) -> Icon {
         if cval.as_str() == Some("<opaque>") {
             return schema_icon(0, 0, 0, true);
         }
         let mut total = 0usize;
         let mut num = 0usize;
         let mut bools = 0usize;
-        if let Some(fl) = self
-            .comp_schema(cname)
-            .and_then(Value::as_map)
-            .and_then(|m| m.get("fields"))
-            .and_then(Value::as_list)
-        {
+        if let Some(fl) = schema.and_then(|m| m.get("fields")).and_then(Value::as_list) {
             for fv in fl {
                 if let Some(fm) = fv.as_map() {
                     total += 1;
@@ -1868,81 +1837,24 @@ impl<'a> ExplorerApp<'a> {
         }
         schema_icon(total, num, bools, false)
     }
-
-    fn comp_schema(&self, cname: &str) -> Option<&Value<Alloc<'a>>> {
-        for cv in self.snapshot_components()? {
-            if let Some(m) = cv.as_map() {
-                if map_str(m, "name") == Some(cname) {
-                    return m.get("schema");
-                }
-            }
-        }
-        None
-    }
 }
 
-impl<'a> DropWith<Alloc<'a>> for ExplorerApp<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.world.drop_with(alloc);
-        self.entries.drop_with(alloc);
-        self.entry_names.drop_with(alloc);
-        drop(self.snapshot);
-        self.collapsed_tree.drop_with(alloc);
-        self.collapsed_comps.drop_with_fn(alloc, |s| s.drop_with(alloc));
-        self.find_query.drop_with(alloc);
-        self.find_matches.drop_with(alloc);
-        self.find_match_text.drop_with(alloc);
-        self.query_with.drop_with(alloc);
-        self.query_without.drop_with(alloc);
-        drop(self.query_result);
-        self.gpu.drop_with(alloc);
-        self.out_buf.drop_with(alloc);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for ExplorerApp<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, bump: Bump<'a>) {
-        self.world.drop_with(bump);
-        self.entries.drop_with(bump);
-        self.entry_names.drop_with(bump);
-        drop(self.snapshot);
-        self.collapsed_tree.drop_with(bump);
-        self.collapsed_comps.drop_in_bump_fn(|s| s.drop_with(bump));
-        self.find_query.drop_with(bump);
-        self.find_matches.drop_with(bump);
-        self.find_match_text.drop_with(bump);
-        self.query_with.drop_with(bump);
-        self.query_without.drop_with(bump);
-        drop(self.query_result);
-        self.gpu.drop_with(bump);
-        self.out_buf.drop_with(bump);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for ExplorerApp<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, arena: Arena<'a>) {
-        self.world.drop_with(arena);
-        self.entries.drop_with(arena);
-        self.entry_names.drop_with(arena);
-        drop(self.snapshot);
-        self.collapsed_tree.drop_with(arena);
-        self.collapsed_comps.drop_in_bump_fn(|s| s.drop_with(arena));
-        self.find_query.drop_with(arena);
-        self.find_matches.drop_with(arena);
-        self.find_match_text.drop_with(arena);
-        self.query_with.drop_with(arena);
-        self.query_without.drop_with(arena);
-        drop(self.query_result);
-        self.gpu.drop_with(arena);
-        self.out_buf.drop_with(arena);
-    }
-}
+drop_fields!(['a] ExplorerApp<'a> {
+    world,
+    entries,
+    entry_names,
+    snapshot: plain,
+    collapsed_tree,
+    collapsed_comps: elements,
+    find_query,
+    find_matches,
+    find_match_text,
+    query_with,
+    query_without,
+    query_result: plain,
+    gpu,
+    out_buf,
+});
 
 fn extract_spatial<'a>(em: &Map<Alloc<'a>>) -> SpatialBody {
     let mut sb = SpatialBody {
@@ -1986,17 +1898,7 @@ fn map_str<'m, 'a>(m: &'m Map<Alloc<'a>>, key: &str) -> Option<&'m str> {
 }
 
 fn map_bool<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<bool> {
-    match m.get(key)? {
-        Value::Bool(b) => Some(*b),
-        _ => None,
-    }
-}
-
-fn map_i64<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<i64> {
-    match m.get(key)? {
-        Value::Int(n) => n.as_i64(),
-        _ => None,
-    }
+    m.get(key)?.as_bool()
 }
 
 fn map_u32<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<u32> {
@@ -2004,10 +1906,7 @@ fn map_u32<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<u32> {
 }
 
 fn val_u32<'a>(v: &Value<Alloc<'a>>) -> Option<u32> {
-    match v {
-        Value::Int(n) => n.as_u64().and_then(|u| u32::try_from(u).ok()),
-        _ => None,
-    }
+    u32::try_from(v.as_u64()?).ok()
 }
 
 fn map_f64<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<f64> {

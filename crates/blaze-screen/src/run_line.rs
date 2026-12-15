@@ -367,24 +367,12 @@ pub struct RunStatusOpts {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct StoredItem {
-    bytes: [u8; ITEM_LABEL_BYTES],
-    len: u8,
+    label: FixedStr<ITEM_LABEL_BYTES>,
     elapsed_ms: u64,
 }
 
 impl StoredItem {
-    const EMPTY: StoredItem = StoredItem { bytes: [0; ITEM_LABEL_BYTES], len: 0, elapsed_ms: 0 };
-
-    fn from_ref(item: ActiveItemRef<'_>) -> StoredItem {
-        let mut out = StoredItem { bytes: [0; ITEM_LABEL_BYTES], len: 0, elapsed_ms: item.elapsed_ms };
-        let take = copy_prefix(item.label, &mut out.bytes);
-        out.len = u8::try_from(take).unwrap_or(0);
-        out
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes.get(..usize::from(self.len)).and_then(|slice| core::str::from_utf8(slice).ok()).unwrap_or("")
-    }
+    const EMPTY: StoredItem = StoredItem { label: FixedStr::EMPTY, elapsed_ms: 0 };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -404,15 +392,10 @@ impl StoredGroup {
     };
 
     fn from_ref(group: ActiveGroupRef<'_>) -> StoredGroup {
-        let mut stored = StoredGroup {
-            kind: group.kind,
-            items: [StoredItem::EMPTY; MAX_GROUP_ITEMS],
-            count: 0,
-            extra: group.extra,
-        };
+        let mut stored = StoredGroup { kind: group.kind, extra: group.extra, ..Self::EMPTY };
         let mut count = 0usize;
         for (dst, src) in stored.items.iter_mut().zip(group.items.iter()) {
-            *dst = StoredItem::from_ref(*src);
+            *dst = StoredItem { label: FixedStr::new(src.label), elapsed_ms: src.elapsed_ms };
             count += 1;
         }
         stored.count = u8::try_from(count).unwrap_or(0);
@@ -425,8 +408,7 @@ struct StoredActivity {
     verb: &'static str,
     progress: Option<(u32, u32)>,
     active: u32,
-    hint: [u8; HINT_BYTES],
-    hint_len: u8,
+    hint: FixedStr<HINT_BYTES>,
     groups: [StoredGroup; WORK_KINDS],
     group_count: u8,
     recorded_at_ms: u64,
@@ -434,11 +416,6 @@ struct StoredActivity {
 
 impl StoredActivity {
     fn from_ref(activity: Activity<'_>, now_ms: u64) -> StoredActivity {
-        let mut hint = [0u8; HINT_BYTES];
-        let hint_len = match activity.hint {
-            Some(text) => u8::try_from(copy_prefix(text, &mut hint)).unwrap_or(0),
-            None => 0,
-        };
         let mut groups = [StoredGroup::EMPTY; WORK_KINDS];
         let mut count = 0usize;
         // Store non-empty groups in canonical WorkKind order (external work first).
@@ -457,34 +434,11 @@ impl StoredActivity {
             verb: activity.verb,
             progress: activity.progress,
             active: activity.active,
-            hint,
-            hint_len,
+            hint: FixedStr::new(activity.hint.unwrap_or_default()),
             groups,
             group_count: u8::try_from(count).unwrap_or(0),
             recorded_at_ms: now_ms,
         }
-    }
-
-    fn hint_str(&self) -> Option<&str> {
-        let len = usize::from(self.hint_len);
-        if len == 0 {
-            return None;
-        }
-        self.hint.get(..len).and_then(|slice| core::str::from_utf8(slice).ok()).filter(|s| !s.is_empty())
-    }
-}
-
-/// Copies the longest UTF-8 prefix of `src` that fits into `dst`, returning bytes copied.
-fn copy_prefix(src: &str, dst: &mut [u8]) -> usize {
-    let mut take = src.len().min(dst.len());
-    while take > 0 && !src.is_char_boundary(take) {
-        take -= 1;
-    }
-    if let (Some(out), Some(input)) = (dst.get_mut(..take), src.as_bytes().get(..take)) {
-        out.copy_from_slice(input);
-        take
-    } else {
-        0
     }
 }
 
@@ -531,8 +485,7 @@ pub struct RunStatus {
     /// Total worker pool size / cores from [`Step::Workers`] or [`DashboardSnapshot`].
     total_workers: u16,
     /// Persistent target/profile label (e.g. `rg (release)`), preserved across stages.
-    target: [u8; TARGET_BYTES],
-    target_len: u8,
+    target: FixedStr<TARGET_BYTES>,
     /// Maximum filled bar segments out of 10 (`10` = uncapped).
     progress_cap: u8,
     /// A function is being answered (since the last stage began).
@@ -576,8 +529,7 @@ impl RunStatus {
             core_util: CoreUtilization::EMPTY,
             throughput: ThroughputRing::EMPTY,
             total_workers: 0,
-            target: [0; TARGET_BYTES],
-            target_len: 0,
+            target: FixedStr::EMPTY,
             progress_cap: 10,
             item: false,
             path: [0; PATH_BYTES],
@@ -609,11 +561,11 @@ impl RunStatus {
     /// starts, without painting anything on a warm image hit (even if the disk is slow).
     pub fn remote_phase(&mut self, now_ms: u64, label: &str, active: bool) {
         self.at(now_ms);
-        if self.started || (self.target_str() == Some(label) && self.held != active) {
+        if self.started || (self.target.nonempty() == Some(label) && self.held != active) {
             return;
         }
-        self.target_len = u8::try_from(copy_prefix(label, &mut self.target)).expect("target length fits");
-        self.held = !active || self.target_len == 0;
+        self.target = FixedStr::new(label);
+        self.held = !active || self.target.is_empty();
         self.changed = true;
     }
 
@@ -660,27 +612,25 @@ impl RunStatus {
     /// Updates live per-core CPU / worker-slot utilization telemetry and merges it into any
     /// active dashboard or Test TUI snapshot.
     pub fn set_core_utilization(&mut self, util: CoreUtilization) {
-        let mut merged = self.core_util;
-        merged.merge_from(&util);
-        if merged != self.core_util {
-            self.core_util = merged;
-            self.changed = true;
+        fn update(current: &mut CoreUtilization, samples: &CoreUtilization) -> bool {
+            let before = *current;
+            current.merge_from(samples);
+            *current != before
         }
+
+        self.changed |= update(&mut self.core_util, &util);
         if let Some(stored) = &mut self.dashboard {
-            let mut next = stored.snapshot.core_util;
-            next.merge_from(&self.core_util);
-            if next != stored.snapshot.core_util {
-                stored.snapshot.core_util = next;
-                self.changed = true;
-            }
+            self.changed |= update(&mut stored.snapshot.core_util, &self.core_util);
         }
         if let Some(stored) = &mut self.test_tui {
-            let mut next = stored.snapshot.core_util;
-            next.merge_from(&self.core_util);
-            if next != stored.snapshot.core_util {
-                stored.snapshot.core_util = next;
-                self.changed = true;
-            }
+            self.changed |= update(&mut stored.snapshot.core_util, &self.core_util);
+        }
+    }
+
+    fn merge_snapshot_util(&mut self, samples: &mut CoreUtilization) {
+        self.core_util.merge_from(samples);
+        if !self.core_util.is_empty() {
+            *samples = self.core_util;
         }
     }
 
@@ -710,7 +660,7 @@ impl RunStatus {
                 match step {
                     Step::Started => self.started = true,
                     Step::Says => self.held = true,
-                    Step::Began(Stage::BodyIds | Stage::Linking) if self.held && self.target_len > 0 => {
+                    Step::Began(Stage::BodyIds | Stage::Linking) if self.held && !self.target.is_empty() => {
                         self.held = false;
                         self.changed = true;
                     }
@@ -790,7 +740,7 @@ impl RunStatus {
                 self.item = false;
             }
             Step::Target(label) => {
-                self.target_len = u8::try_from(copy_prefix(label, &mut self.target)).unwrap_or(0);
+                self.target = FixedStr::new(label);
             }
             Step::ProgressCap(cap) => {
                 self.progress_cap = cap.min(10);
@@ -800,14 +750,7 @@ impl RunStatus {
                     self.total_workers = snapshot.total_workers;
                 }
                 let mut snap = *snapshot;
-                if !snap.core_util.is_empty() {
-                    self.core_util.merge_from(&snap.core_util);
-                }
-                if !self.core_util.is_empty() {
-                    let mut merged = self.core_util;
-                    merged.merge_from(&snap.core_util);
-                    snap.core_util = merged;
-                }
+                self.merge_snapshot_util(&mut snap.core_util);
                 self.throughput.record(self.now, snap.done);
                 self.dashboard = Some(StoredDashboard { snapshot: snap, recorded_at_ms: self.now });
                 self.test_tui = None;
@@ -819,14 +762,7 @@ impl RunStatus {
                 let mut snap = *snapshot;
                 snap.jit_made = snap.jit_made.max(self.made);
                 snap.jit_found = snap.jit_found.max(self.found);
-                if !snap.core_util.is_empty() {
-                    self.core_util.merge_from(&snap.core_util);
-                }
-                if !self.core_util.is_empty() {
-                    let mut merged = self.core_util;
-                    merged.merge_from(&snap.core_util);
-                    snap.core_util = merged;
-                }
+                self.merge_snapshot_util(&mut snap.core_util);
                 if let Some(prev) = &self.test_tui {
                     if !snap.jit_active {
                         snap.jit_active = prev.snapshot.jit_active;
@@ -848,24 +784,12 @@ impl RunStatus {
         }
     }
 
-    fn target_str(&self) -> Option<&str> {
-        let len = usize::from(self.target_len);
-        if len == 0 {
-            return None;
-        }
-        self.target.get(..len).and_then(|slice| core::str::from_utf8(slice).ok()).filter(|s| !s.is_empty())
-    }
-
     /// The end of `path` that fits [`PATH_BYTES`], cut at a character's start.
     fn keep_path(&mut self, path: &str) {
-        let mut from = path.len().saturating_sub(PATH_BYTES);
-        while !path.is_char_boundary(from) {
-            from += 1;
-        }
-        let kept = &path.as_bytes()[from..];
+        let kept = crate::utf8_tail(path, PATH_BYTES).as_bytes();
         self.path[..kept.len()].copy_from_slice(kept);
         self.path_len = kept.len();
-        self.path_cut = from > 0;
+        self.path_cut = kept.len() < path.len();
     }
 
     /// Whether the current state wants the full-screen alt-screen dashboard or Test TUI.
@@ -958,7 +882,7 @@ impl RunStatus {
         let progress_cap = self.effective_progress_cap(&stored.snapshot);
         Some(DashboardFrame {
             command: self.command.word(),
-            target: self.target_str(),
+            target: self.target.nonempty(),
             snapshot: &stored.snapshot,
             throughput: &self.throughput,
             elapsed_ms: self.now.max(stored.snapshot.elapsed_ms),
@@ -977,14 +901,15 @@ impl RunStatus {
     /// when it may show and was not, or redrawn when what it says changed, at most once a
     /// [`RUN_EVERY_MS`].
     pub fn frame(&mut self) -> Option<StatusFrame<'_>> {
-        if !self.visible() {
-            if self.in_alt_screen {
-                self.in_alt_screen = false;
-                self.drawn_rows = 0;
-                self.changed = true;
-                self.last_draw = None;
-                return Some(StatusFrame::LeaveAltScreen);
-            }
+        let visible = self.visible();
+        if self.in_alt_screen && (!visible || (!self.remote && !self.wants_alt_screen())) {
+            self.in_alt_screen = false;
+            self.drawn_rows = 0;
+            self.changed = true;
+            self.last_draw = None;
+            return Some(StatusFrame::LeaveAltScreen);
+        }
+        if !visible {
             let prev = core::mem::replace(&mut self.drawn_rows, 0);
             if prev == 0 {
                 return None;
@@ -999,17 +924,10 @@ impl RunStatus {
             self.drawn_rows = 1;
             self.changed = false;
             return Some(StatusFrame::Remote {
-                label: self.target_str().expect("remote phase has a label"),
+                label: self.target.nonempty().expect("remote phase has a label"),
                 cols: self.caps.cols,
                 unicode: self.caps.unicode,
             });
-        }
-        if self.in_alt_screen && !self.wants_alt_screen() {
-            self.in_alt_screen = false;
-            self.drawn_rows = 0;
-            self.changed = true;
-            self.last_draw = None;
-            return Some(StatusFrame::LeaveAltScreen);
         }
         let tenth = self.now / 100;
         let entering_alt = self.wants_alt_screen() && !self.in_alt_screen;
@@ -1054,41 +972,39 @@ impl RunStatus {
                     return Some(StatusFrame::DrawTestInline { frame, prev_rows });
                 }
             }
-            if let Some(act) = &self.activity {
-                let kept = usize::from(act.group_count).min(self.max_group_rows());
-                self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
-                return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
-            }
-            if let Some(stored) = &self.dashboard {
-                let kept = self.dashboard_group_count(stored);
+            let kept = self.activity.as_ref().map(|act| usize::from(act.group_count).min(self.max_group_rows()))
+                .or_else(|| self.dashboard.as_ref().map(|stored| self.dashboard_group_count(stored)));
+            if let Some(kept) = kept {
                 self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
                 return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
             }
         }
         // If transitioning from a multi-line block back to single-line without an intervening erase,
         // emit a 1-row StatusBlock so stale bottom lines are cleared atomically in the same frame.
-        if prev_rows > 1 {
-            self.drawn_rows = 1;
-            let line = self.line();
-            let block = StatusBlock {
-                command: self.command.word(),
-                target: self.target_str(),
-                verb: line.word,
-                progress: line.progress,
-                progress_cap: self.progress_cap,
-                active: 0,
-                hint: line.path,
-                groups: [None; WORK_KINDS],
-                group_count: 0,
-                prev_rows,
-                elapsed_ms: self.now,
-                cols: self.caps.cols,
-                unicode: self.caps.unicode,
-            };
-            return Some(StatusFrame::DrawBlock(block));
-        }
         self.drawn_rows = 1;
+        if prev_rows > 1 {
+            return Some(StatusFrame::DrawBlock(self.line_block(prev_rows)));
+        }
         Some(StatusFrame::Draw(self.line()))
+    }
+
+    fn line_block(&self, prev_rows: u16) -> StatusBlock<'_> {
+        let line = self.line();
+        StatusBlock {
+            command: self.command.word(),
+            target: self.target.nonempty(),
+            verb: line.word,
+            progress: line.progress,
+            progress_cap: self.progress_cap,
+            active: 0,
+            hint: line.path,
+            groups: [None; WORK_KINDS],
+            group_count: 0,
+            prev_rows,
+            elapsed_ms: self.now,
+            cols: self.caps.cols,
+            unicode: self.caps.unicode,
+        }
     }
 
     /// Synthesizes a compact inline [`StatusBlock`] from a [`StoredDashboard`] snapshot when
@@ -1164,7 +1080,7 @@ impl RunStatus {
         let cap_segs = (self.effective_progress_cap(snap) / 10).min(10);
         StatusBlock {
             command: self.command.word(),
-            target: self.target_str(),
+            target: self.target.nonempty(),
             verb: snap.verb,
             progress,
             progress_cap: cap_segs,
@@ -1185,22 +1101,7 @@ impl RunStatus {
             if let Some(stored) = &self.dashboard {
                 return self.dashboard_block(stored, prev_rows);
             }
-            let line = self.line();
-            return StatusBlock {
-                command: self.command.word(),
-                target: self.target_str(),
-                verb: line.word,
-                progress: line.progress,
-                progress_cap: self.progress_cap,
-                active: 0,
-                hint: line.path,
-                groups: [None; WORK_KINDS],
-                group_count: 0,
-                prev_rows,
-                elapsed_ms: self.now,
-                cols: self.caps.cols,
-                unicode: self.caps.unicode,
-            };
+            return self.line_block(prev_rows);
         };
         let drift = self.now.saturating_sub(act.recorded_at_ms);
         let limit = self.max_group_rows();
@@ -1211,7 +1112,7 @@ impl RunStatus {
             let item_count = usize::from(src.count).min(MAX_GROUP_ITEMS);
             for (dst_item, src_item) in items.iter_mut().zip(src.items.iter().take(item_count)) {
                 *dst_item = Some(StatusItem {
-                    label: src_item.as_str(),
+                    label: src_item.label.as_str(),
                     elapsed_ms: src_item.elapsed_ms.saturating_add(drift),
                 });
             }
@@ -1224,12 +1125,12 @@ impl RunStatus {
         }
         StatusBlock {
             command: self.command.word(),
-            target: self.target_str(),
+            target: self.target.nonempty(),
             verb: act.verb,
             progress: act.progress,
             progress_cap: self.progress_cap,
             active: act.active,
-            hint: act.hint_str(),
+            hint: act.hint.nonempty(),
             groups,
             group_count: u8::try_from(kept).unwrap_or(0),
             prev_rows,

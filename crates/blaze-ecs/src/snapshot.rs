@@ -15,7 +15,7 @@
 //! Zero `unsafe`, zero `<A: Allocator>`, zero ambient I/O.
 
 use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::Alloc;
 
 use super::error::EcsError;
 use super::guarded::{dismiss, guard};
@@ -101,6 +101,9 @@ fn decode_entity_ref(
         .ok_or(EcsError::InvalidSnapshot { reason: "entity index out of bounds" })
 }
 
+// Entity reference, component, tick, enabled flag, and bounds in the section's payload blob.
+type ComponentRecord = (u32, ComponentId, u64, bool, usize, usize);
+
 struct BinWriter<'a> {
     out: &'a mut CapVec<u8>,
 }
@@ -116,6 +119,28 @@ impl BinWriter<'_> {
 
     fn u64(&mut self, v: u64) -> Result<(), EcsError> using alloc: Alloc<'_> {
         self.out.try_extend_from_slice(&v.to_le_bytes()).map_err(EcsError::Alloc)
+    }
+
+    fn count(&mut self, len: usize) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        self.u32(usize_to_u32(len).ok_or(EcsError::EntityCapacityExceeded)?)
+    }
+
+    fn components(
+        &mut self,
+        world: &World<'_>,
+        records: &[ComponentRecord],
+        blob: &[u8],
+    ) -> Result<(), EcsError>
+    using alloc: Alloc<'_> {
+        self.count(records.len())?;
+        for &(ent_code, cid, tick, enabled, start, end) in records {
+            self.u32(ent_code)?;
+            self.str(world.component_meta(cid).map_or("", |m| m.name()))?;
+            self.u64(tick)?;
+            self.u8(u8::from(enabled))?;
+            self.bytes(blob.get(start..end).unwrap_or(&[]))?;
+        }
+        Ok(())
     }
 
     fn bytes(&mut self, data: &[u8]) -> Result<(), EcsError> using alloc: Alloc<'_> {
@@ -229,9 +254,7 @@ using alloc: Alloc<'_> {
         }
 
         // Section 2: User entities & optional names.
-        let ent_count =
-            usize_to_u32(user_entities.0.len()).ok_or(EcsError::EntityCapacityExceeded)?;
-        w.u32(ent_count)?;
+        w.count(user_entities.0.len())?;
         for &ent in user_entities.0.as_slice() {
             match world.entity_name(ent) {
                 Some(name) => {
@@ -246,7 +269,7 @@ using alloc: Alloc<'_> {
         let parent_cid = world.component_id::<Parent>();
         let depth_cid = world.component_id::<super::id::ParentDepth>();
         let mut payload = guard(CapVec::<u8>::new(), alloc);
-        let mut dense_records = guard(CapVec::<(u32, ComponentId, u64, bool, usize, usize)>::new(), alloc);
+        let mut dense_records = guard(CapVec::<ComponentRecord>::new(), alloc);
         let mut dense_blob = guard(CapVec::<u8>::new(), alloc);
 
         for table in world.tables() {
@@ -280,19 +303,10 @@ using alloc: Alloc<'_> {
                 }
             }
         }
-        w.u32(usize_to_u32(dense_records.0.len()).ok_or(EcsError::EntityCapacityExceeded)?)?;
-        for &(ent_code, cid, tick, enabled, start, end) in dense_records.0.as_slice() {
-            let name = world.component_meta(cid).map_or("", |m| m.name());
-            w.u32(ent_code)?;
-            w.str(name)?;
-            w.u64(tick)?;
-            w.u8(u8::from(enabled))?;
-            w.bytes(dense_blob.0.as_slice().get(start..end).unwrap_or(&[]))?;
-        }
+        w.components(world, dense_records.0.as_slice(), dense_blob.0.as_slice())?;
 
         // Section 4: Sparse components.
-        let mut sparse_records =
-            guard(CapVec::<(u32, ComponentId, u64, bool, usize, usize)>::new(), alloc);
+        let mut sparse_records = guard(CapVec::<ComponentRecord>::new(), alloc);
         let mut sparse_blob = guard(CapVec::<u8>::new(), alloc);
         for (&cid, col) in world.sparse_component_entries() {
             for &ent in col.entities() {
@@ -319,15 +333,7 @@ using alloc: Alloc<'_> {
                 }
             }
         }
-        w.u32(usize_to_u32(sparse_records.0.len()).ok_or(EcsError::EntityCapacityExceeded)?)?;
-        for &(ent_code, cid, tick, enabled, start, end) in sparse_records.0.as_slice() {
-            let name = world.component_meta(cid).map_or("", |m| m.name());
-            w.u32(ent_code)?;
-            w.str(name)?;
-            w.u64(tick)?;
-            w.u8(u8::from(enabled))?;
-            w.bytes(sparse_blob.0.as_slice().get(start..end).unwrap_or(&[]))?;
-        }
+        w.components(world, sparse_records.0.as_slice(), sparse_blob.0.as_slice())?;
 
         // Section 5: Tags (archetype + sparse DontFragment tags).
         let mut tag_records = guard(CapVec::<(u32, u32)>::new(), alloc);
@@ -365,7 +371,7 @@ using alloc: Alloc<'_> {
                 }
             }
         }
-        w.u32(usize_to_u32(tag_records.0.len()).ok_or(EcsError::EntityCapacityExceeded)?)?;
+        w.count(tag_records.0.len())?;
         for &(e_code, t_code) in tag_records.0.as_slice() {
             w.u32(e_code)?;
             w.u32(t_code)?;
@@ -415,7 +421,7 @@ using alloc: Alloc<'_> {
             .0
             .as_mut_slice()
             .sort_unstable_by_key(|&(e, r, t)| (r != child_of_code, r, e, t));
-        w.u32(usize_to_u32(pair_records.0.len()).ok_or(EcsError::EntityCapacityExceeded)?)?;
+        w.count(pair_records.0.len())?;
         for &(e_code, r_code, t_code) in pair_records.0.as_slice() {
             w.u32(e_code)?;
             w.u32(r_code)?;
@@ -438,7 +444,7 @@ using alloc: Alloc<'_> {
             }
         }
         parent_links.0.as_mut_slice().sort_unstable_by_key(|&(d, c, _)| (d, c));
-        w.u32(usize_to_u32(parent_links.0.len()).ok_or(EcsError::EntityCapacityExceeded)?)?;
+        w.count(parent_links.0.len())?;
         for &(_, c_code, p_code) in parent_links.0.as_slice() {
             w.u32(c_code)?;
             w.u32(p_code)?;
@@ -478,7 +484,7 @@ using alloc: Alloc<'_> {
                 }
             }
         }
-        w.u32(usize_to_u32(dp_records.0.len()).ok_or(EcsError::EntityCapacityExceeded)?)?;
+        w.count(dp_records.0.len())?;
         for &(e_code, cid, t_code, tick, enabled, start, end) in dp_records.0.as_slice() {
             let name = world.component_meta(cid).map_or("", |m| m.name());
             w.u32(e_code)?;
@@ -529,8 +535,7 @@ using alloc: Alloc<'a> {
     }
 
     // Section 1: Component traits metadata.
-    let comp_count = u32_to_usize(r.u32()?);
-    for _ in 0..comp_count {
+    for _ in 0..r.u32()? {
         let name = r.str()?;
         let inst_tag = r.u8()?;
         let is_sparse = r.u8()? != 0;
@@ -566,79 +571,72 @@ using alloc: Alloc<'a> {
         user_entities.0.try_push(ent).map_err(|e| EcsError::Alloc(e.why))?;
     }
 
-    // Section 3: Dense archetype components.
-    let dense_count = u32_to_usize(r.u32()?);
-    for _ in 0..dense_count {
-        let ent_code = r.u32()?;
-        let comp_name = r.str()?;
-        let tick = r.u64()?;
-        let enabled = r.u8()? != 0;
-        let payload = r.bytes()?;
-        let ent = decode_entity_ref(ent_code, &builtins, user_entities.0.as_slice())?;
-        let cid = world
-            .component_id_by_name(comp_name)
-            .ok_or(EcsError::InvalidSnapshot { reason: "unknown component in snapshot" })?;
-        world.restore_dense_component_bytes(ent, cid, payload, tick, enabled)?;
-    }
+    let decode = |code| decode_entity_ref(code, &builtins, user_entities.0.as_slice());
 
-    // Section 4: Sparse components.
-    let sparse_count = u32_to_usize(r.u32()?);
-    for _ in 0..sparse_count {
-        let ent_code = r.u32()?;
-        let comp_name = r.str()?;
-        let tick = r.u64()?;
-        let enabled = r.u8()? != 0;
-        let payload = r.bytes()?;
-        let ent = decode_entity_ref(ent_code, &builtins, user_entities.0.as_slice())?;
-        let cid = world
-            .component_id_by_name(comp_name)
-            .ok_or(EcsError::InvalidSnapshot { reason: "unknown sparse component in snapshot" })?;
-        world.restore_sparse_component_bytes(ent, cid, payload, tick, enabled)?;
+    // Sections 3 and 4 have the same wire format, dense first and then sparse.
+    for sparse in [false, true] {
+        let reason = if sparse {
+            "unknown sparse component in snapshot"
+        } else {
+            "unknown component in snapshot"
+        };
+        for _ in 0..r.u32()? {
+            let ent_code = r.u32()?;
+            let comp_name = r.str()?;
+            let tick = r.u64()?;
+            let enabled = r.u8()? != 0;
+            let payload = r.bytes()?;
+            let ent = decode(ent_code)?;
+            let cid = world
+                .component_id_by_name(comp_name)
+                .ok_or(EcsError::InvalidSnapshot { reason })?;
+            if sparse {
+                world.restore_sparse_component_bytes(ent, cid, payload, tick, enabled)?;
+            } else {
+                world.restore_dense_component_bytes(ent, cid, payload, tick, enabled)?;
+            }
+        }
     }
 
     // Section 5: Tags.
-    let tag_count = u32_to_usize(r.u32()?);
-    for _ in 0..tag_count {
+    for _ in 0..r.u32()? {
         let e_code = r.u32()?;
         let t_code = r.u32()?;
-        let ent = decode_entity_ref(e_code, &builtins, user_entities.0.as_slice())?;
-        let tag = decode_entity_ref(t_code, &builtins, user_entities.0.as_slice())?;
+        let ent = decode(e_code)?;
+        let tag = decode(t_code)?;
         world.add_tag(ent, tag)?;
     }
 
     // Section 6: Pairs.
-    let pair_count = u32_to_usize(r.u32()?);
-    for _ in 0..pair_count {
+    for _ in 0..r.u32()? {
         let e_code = r.u32()?;
         let r_code = r.u32()?;
         let t_code = r.u32()?;
-        let ent = decode_entity_ref(e_code, &builtins, user_entities.0.as_slice())?;
-        let rel = decode_entity_ref(r_code, &builtins, user_entities.0.as_slice())?;
-        let tgt = decode_entity_ref(t_code, &builtins, user_entities.0.as_slice())?;
+        let ent = decode(e_code)?;
+        let rel = decode(r_code)?;
+        let tgt = decode(t_code)?;
         world.add_pair(ent, rel, tgt)?;
     }
 
     // Section 7: `Parent` hierarchy links (depth-ordered so depths compute cleanly).
-    let parent_count = u32_to_usize(r.u32()?);
-    for _ in 0..parent_count {
+    for _ in 0..r.u32()? {
         let c_code = r.u32()?;
         let p_code = r.u32()?;
-        let child = decode_entity_ref(c_code, &builtins, user_entities.0.as_slice())?;
-        let parent = decode_entity_ref(p_code, &builtins, user_entities.0.as_slice())?;
+        let child = decode(c_code)?;
+        let parent = decode(p_code)?;
         world.set_parent(child, parent)?;
     }
 
     // Section 8: Data-bearing `(Component, Target)` pairs.
-    let dp_count = u32_to_usize(r.u32()?);
-    for _ in 0..dp_count {
+    for _ in 0..r.u32()? {
         let e_code = r.u32()?;
         let comp_name = r.str()?;
         let t_code = r.u32()?;
         let tick = r.u64()?;
         let enabled = r.u8()? != 0;
         let payload = r.bytes()?;
-        let ent = decode_entity_ref(e_code, &builtins, user_entities.0.as_slice())?;
-        let tgt = decode_entity_ref(t_code, &builtins, user_entities.0.as_slice())?;
+        let ent = decode(e_code)?;
+        let tgt = decode(t_code)?;
         let cid = world
             .component_id_by_name(comp_name)
             .ok_or(EcsError::InvalidSnapshot { reason: "unknown pair component in snapshot" })?;

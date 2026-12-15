@@ -61,6 +61,23 @@ impl fmt::Debug for MonitorId {
 /// Non-reentrant observer callback invoked synchronously with the matching [`Event`].
 pub type ObserverCallback<'a> = ABox<'a, dyn FnMut(Event) + 'a>;
 
+// Full buffers still deliver callbacks. Allocation failures abort delivery.
+macro_rules! event_delivery {
+    () => {
+        fn emit(&mut self, event: Event) -> Result<(), EcsError> using alloc: Alloc<'_> {
+            if self.records.len() < self.max_events {
+                self.records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
+            } else {
+                self.dropped_events = self.dropped_events.saturating_add(1);
+            }
+            if let Some(cb) = self.callback.as_mut() {
+                cb(event);
+            }
+            Ok(())
+        }
+    };
+}
+
 /// Registered observer matching a specific `(EventKind, Id)` pattern (with wildcard/`Any` pair support).
 #[blaze::linear]
 pub(crate) struct Observer<'a> {
@@ -73,6 +90,8 @@ pub(crate) struct Observer<'a> {
 }
 
 impl<'a> Observer<'a> {
+    event_delivery!();
+
     #[inline]
     pub(crate) const fn new(
         kind: EventKind,
@@ -102,47 +121,11 @@ impl<'a> Observer<'a> {
         {
             return Ok(());
         }
-        if self.records.len() < self.max_events {
-            self.records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
-        } else {
-            self.dropped_events = self.dropped_events.saturating_add(1);
-        }
-        if let Some(cb) = self.callback.as_mut() {
-            cb(event);
-        }
-        Ok(())
+        self.emit(event)
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for Observer<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { records, callback, .. } = self;
-        drop(callback);
-        records.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for Observer<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { records, callback, .. } = self;
-        drop(callback);
-        records.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for Observer<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { records, callback, .. } = self;
-        drop(callback);
-        records.drop_with(cx);
-    }
-}
+drop_fields!(['a] Observer<'a> { callback: plain, records });
 
 /// Flecs 4.2 multi-term `Monitor` observer firing [`EventKind::OnEnter`] when an entity begins
 /// matching all terms and [`EventKind::OnLeave`] when it stops matching.
@@ -158,6 +141,8 @@ pub(crate) struct Monitor<'a> {
 }
 
 impl<'a> Monitor<'a> {
+    event_delivery!();
+
     #[inline]
     pub(crate) const fn new(
         #[blaze::consumes] terms: CapVec<QueryTerm>,
@@ -182,62 +167,18 @@ impl<'a> Monitor<'a> {
         now_matches: bool,
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let was_matching = self.matched.contains(&entity);
-        if !was_matching && now_matches {
+        if self.matched.contains(&entity) == now_matches {
+            return Ok(());
+        }
+        let kind = if now_matches {
             let _ = self.matched.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
-            self.emit(Event { kind: EventKind::OnEnter, entity, id: Id::Tag(entity) })?;
-        } else if was_matching && !now_matches {
-            let _ = self.matched.remove(&entity);
-            self.emit(Event { kind: EventKind::OnLeave, entity, id: Id::Tag(entity) })?;
-        }
-        Ok(())
-    }
-
-    fn emit(&mut self, event: Event) -> Result<(), EcsError> using alloc: Alloc<'_> {
-        if self.records.len() < self.max_events {
-            self.records.try_push(event).map_err(|r| EcsError::Alloc(r.why))?;
+            EventKind::OnEnter
         } else {
-            self.dropped_events = self.dropped_events.saturating_add(1);
-        }
-        if let Some(cb) = self.callback.as_mut() {
-            cb(event);
-        }
-        Ok(())
+            let _ = self.matched.remove(&entity);
+            EventKind::OnLeave
+        };
+        self.emit(Event { kind, entity, id: Id::Tag(entity) })
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for Monitor<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { terms, matched, records, callback, .. } = self;
-        drop(callback);
-        terms.drop_with(cx);
-        matched.drop_with(cx);
-        records.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for Monitor<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { terms, matched, records, callback, .. } = self;
-        drop(callback);
-        terms.drop_with(cx);
-        matched.drop_with(cx);
-        records.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for Monitor<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { terms, matched, records, callback, .. } = self;
-        drop(callback);
-        terms.drop_with(cx);
-        matched.drop_with(cx);
-        records.drop_with(cx);
-    }
-}
+drop_fields!(['a] Monitor<'a> { callback: plain, terms, matched, records });

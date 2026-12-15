@@ -357,6 +357,41 @@ pub struct CompletionItem {
     pub preview: Option<CompletionPreview>,
 }
 
+impl CompletionKind {
+    /// A text match whose displayed label is also the inserted token.
+    fn matched(self, label: String, detail: String, doc: String, match_indices: Vec<usize>) -> CompletionItem {
+        CompletionItem {
+            insert: label.clone(),
+            label,
+            detail,
+            doc,
+            kind: self,
+            icon: None,
+            avatar_path: None,
+            fs_meta: None,
+            match_indices,
+            preview: None,
+        }
+    }
+}
+
+impl CompletionItem {
+    fn hint(label: String, detail: String, doc: String) -> Self {
+        Self {
+            label,
+            insert: String::new(),
+            detail,
+            doc,
+            kind: CompletionKind::Hint,
+            icon: None,
+            avatar_path: None,
+            fs_meta: None,
+            match_indices: Vec::new(),
+            preview: None,
+        }
+    }
+}
+
 /// Scope filter for the Atuin-class `Ctrl+R` command history palette.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistoryScope {
@@ -486,6 +521,24 @@ pub const PALETTE_VISIBLE_ROWS: usize = 10;
 pub const COMPLETION_VISIBLE_ROWS: usize = 9;
 pub const HISTORY_VISIBLE_ROWS: usize = 12;
 
+fn scroll_rows(scroll: &mut usize, len: usize, visible: usize, delta: isize) -> bool {
+    let prev = *scroll;
+    *scroll = if delta > 0 {
+        prev.saturating_add(delta as usize).min(len.saturating_sub(visible))
+    } else {
+        prev.saturating_sub(delta.unsigned_abs())
+    };
+    *scroll != prev
+}
+
+fn reveal_row(scroll: &mut usize, selected: usize, visible: usize) {
+    if selected < *scroll {
+        *scroll = selected;
+    } else if selected >= *scroll + visible {
+        *scroll = selected + 1 - visible;
+    }
+}
+
 impl CommandPalette {
     pub fn open() -> Self {
         let mut p = Self {
@@ -533,15 +586,7 @@ impl CommandPalette {
     }
 
     pub fn scroll_by(&mut self, delta_rows: isize) -> bool {
-        let max_s = self.matches.len().saturating_sub(PALETTE_VISIBLE_ROWS);
-        let next = if delta_rows > 0 {
-            self.scroll.saturating_add(delta_rows as usize).min(max_s)
-        } else {
-            self.scroll.saturating_sub(delta_rows.unsigned_abs())
-        };
-        let changed = next != self.scroll;
-        self.scroll = next;
-        changed
+        scroll_rows(&mut self.scroll, self.matches.len(), PALETTE_VISIBLE_ROWS, delta_rows)
     }
 
     pub fn selected_action(&self) -> Option<PaletteAction> {
@@ -553,11 +598,7 @@ impl CommandPalette {
     }
 
     fn keep_selected_visible(&mut self) {
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + PALETTE_VISIBLE_ROWS {
-            self.scroll = self.selected + 1 - PALETTE_VISIBLE_ROWS;
-        }
+        reveal_row(&mut self.scroll, self.selected, PALETTE_VISIBLE_ROWS);
     }
 
     fn refresh(&mut self) {
@@ -914,23 +955,18 @@ impl Editor {
 
     /// `Cmd+Z` / Vim `u`: restore previous editor state from the unified `blaze-vim` undo stack.
     pub fn undo(&mut self) -> bool {
-        self.vim.set_cursor(&self.text, self.cursor);
-        let ok = self.vim.undo(&mut StdStringBuf(&mut self.text));
-        if ok {
-            self.cursor = clamp_char_boundary(&self.text, self.vim.cursor());
-            self.selection_anchor = None;
-            self.last_edit_op = EditOp::Other;
-            self.history_pos = None;
-            self.dismiss_completions();
-            self.ghost = None;
-        }
-        ok
+        self.restore_edit(false)
     }
 
     /// `Cmd+Shift+Z` / Vim `Ctrl+R`: reapply an undone edit.
     pub fn redo(&mut self) -> bool {
+        self.restore_edit(true)
+    }
+
+    fn restore_edit(&mut self, redo: bool) -> bool {
         self.vim.set_cursor(&self.text, self.cursor);
-        let ok = self.vim.redo(&mut StdStringBuf(&mut self.text));
+        let mut buf = StdStringBuf(&mut self.text);
+        let ok = if redo { self.vim.redo(&mut buf) } else { self.vim.undo(&mut buf) };
         if ok {
             self.cursor = clamp_char_boundary(&self.text, self.vim.cursor());
             self.selection_anchor = None;
@@ -1507,27 +1543,15 @@ impl Editor {
 
     /// `Ctrl+W` / `Alt+Backspace`: kill word before cursor.
     pub fn kill_word_back(&mut self) {
-        if self.selection_range().is_some() {
-            self.push_undo(EditOp::Other);
-            self.delete_selection_raw();
-            self.dismiss_completions();
-            return;
-        }
-        self.clamp_cursor();
-        let end = self.cursor;
-        let start = word_left_boundary(&self.text, end);
-        if start < end {
-            self.push_undo(EditOp::Other);
-            self.text.drain(start..end);
-            self.cursor = start;
-            self.selection_anchor = None;
-            self.history_pos = None;
-        }
-        self.dismiss_completions();
+        self.kill_word(word_left_boundary);
     }
 
     /// `Alt+Delete`: kill word after cursor.
     pub fn kill_word_forward(&mut self) {
+        self.kill_word(word_right_boundary);
+    }
+
+    fn kill_word(&mut self, boundary: impl FnOnce(&str, usize) -> usize) {
         if self.selection_range().is_some() {
             self.push_undo(EditOp::Other);
             self.delete_selection_raw();
@@ -1535,11 +1559,12 @@ impl Editor {
             return;
         }
         self.clamp_cursor();
-        let start = self.cursor;
-        let end = word_right_boundary(&self.text, start);
+        let other = boundary(&self.text, self.cursor);
+        let (start, end) = (self.cursor.min(other), self.cursor.max(other));
         if start < end {
             self.push_undo(EditOp::Other);
             self.text.drain(start..end);
+            self.cursor = start;
             self.selection_anchor = None;
             self.history_pos = None;
         }
@@ -1805,65 +1830,47 @@ impl Editor {
         self.reverse_search = Some(rs);
     }
 
-    pub fn reverse_search_cycle_scope(&mut self) {
+    fn edit_reverse_search(&mut self, edit: impl FnOnce(&mut ReverseSearch)) {
         if let Some(rs) = &mut self.reverse_search {
-            rs.scope = rs.scope.next();
+            edit(rs);
             rs.selected = 0;
             rs.scroll = 0;
             update_reverse_search(rs, &self.history_entries);
         }
+    }
+
+    pub fn reverse_search_cycle_scope(&mut self) {
+        self.edit_reverse_search(|rs| rs.scope = rs.scope.next());
     }
 
     pub fn reverse_search_push(&mut self, ch: char) {
-        if let Some(rs) = &mut self.reverse_search {
-            rs.query.push(ch);
-            rs.selected = 0;
-            rs.scroll = 0;
-            update_reverse_search(rs, &self.history_entries);
-        }
+        self.edit_reverse_search(|rs| rs.query.push(ch));
     }
 
     pub fn reverse_search_backspace(&mut self) {
-        if let Some(rs) = &mut self.reverse_search {
+        self.edit_reverse_search(|rs| {
             rs.query.pop();
-            rs.selected = 0;
-            rs.scroll = 0;
-            update_reverse_search(rs, &self.history_entries);
-        }
+        });
     }
 
     pub fn reverse_search_up(&mut self) {
-        if let Some(rs) = &mut self.reverse_search
-            && !rs.results.is_empty()
-        {
-            if rs.selected + 1 < rs.results.len() {
-                rs.selected += 1;
-            } else {
-                rs.selected = 0;
-            }
-            if rs.selected < rs.scroll {
-                rs.scroll = rs.selected;
-            } else if rs.selected >= rs.scroll + HISTORY_VISIBLE_ROWS {
-                rs.scroll = rs.selected + 1 - HISTORY_VISIBLE_ROWS;
-            }
-            rs.matched_text = rs.results.get(rs.selected).map(|m| m.entry.command.clone());
-        }
+        self.move_reverse_search(true);
     }
 
     pub fn reverse_search_down(&mut self) {
+        self.move_reverse_search(false);
+    }
+
+    fn move_reverse_search(&mut self, older: bool) {
         if let Some(rs) = &mut self.reverse_search
             && !rs.results.is_empty()
         {
-            if rs.selected == 0 {
-                rs.selected = rs.results.len() - 1;
+            rs.selected = if older {
+                if rs.selected + 1 < rs.results.len() { rs.selected + 1 } else { 0 }
             } else {
-                rs.selected -= 1;
-            }
-            if rs.selected < rs.scroll {
-                rs.scroll = rs.selected;
-            } else if rs.selected >= rs.scroll + HISTORY_VISIBLE_ROWS {
-                rs.scroll = rs.selected + 1 - HISTORY_VISIBLE_ROWS;
-            }
+                rs.selected.checked_sub(1).unwrap_or(rs.results.len() - 1)
+            };
+            reveal_row(&mut rs.scroll, rs.selected, HISTORY_VISIBLE_ROWS);
             rs.matched_text = rs.results.get(rs.selected).map(|m| m.entry.command.clone());
         }
     }
@@ -1873,15 +1880,7 @@ impl Editor {
         let Some(rs) = &mut self.reverse_search else {
             return false;
         };
-        let max_s = rs.results.len().saturating_sub(HISTORY_VISIBLE_ROWS);
-        let next = if delta_rows > 0 {
-            rs.scroll.saturating_add(delta_rows as usize).min(max_s)
-        } else {
-            rs.scroll.saturating_sub(delta_rows.unsigned_abs())
-        };
-        let changed = next != rs.scroll;
-        rs.scroll = next;
-        changed
+        scroll_rows(&mut rs.scroll, rs.results.len(), HISTORY_VISIBLE_ROWS, delta_rows)
     }
 
     pub fn reverse_search_next(&mut self) {
@@ -2124,11 +2123,7 @@ impl Editor {
     }
 
     fn sync_completion_scroll(&mut self) {
-        if self.completion_selected < self.completion_scroll {
-            self.completion_scroll = self.completion_selected;
-        } else if self.completion_selected >= self.completion_scroll + COMPLETION_VISIBLE_ROWS {
-            self.completion_scroll = self.completion_selected + 1 - COMPLETION_VISIBLE_ROWS;
-        }
+        reveal_row(&mut self.completion_scroll, self.completion_selected, COMPLETION_VISIBLE_ROWS);
     }
 
     /// Scroll the open autocomplete popup directly via trackpad/mouse wheel!
@@ -2136,15 +2131,7 @@ impl Editor {
         if self.completions.is_empty() {
             return false;
         }
-        let max_s = self.completions.len().saturating_sub(COMPLETION_VISIBLE_ROWS);
-        let next = if delta_rows > 0 {
-            self.completion_scroll.saturating_add(delta_rows as usize).min(max_s)
-        } else {
-            self.completion_scroll.saturating_sub(delta_rows.unsigned_abs())
-        };
-        let changed = next != self.completion_scroll;
-        self.completion_scroll = next;
-        changed
+        scroll_rows(&mut self.completion_scroll, self.completions.len(), COMPLETION_VISIBLE_ROWS, delta_rows)
     }
 
     fn ensure_path_bins(&mut self) {
@@ -2592,18 +2579,12 @@ impl Editor {
                             }
                             scored.push((
                                 score + 20,
-                                CompletionItem {
-                                    label: format!("${name}"),
-                                    insert: format!("${name}"),
-                                    detail: detail.to_owned(),
-                                    doc: doc.to_owned(),
-                                    kind: CompletionKind::Variable,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::Variable.matched(
+                                    format!("${name}"),
+                                    detail.to_owned(),
+                                    doc.to_owned(),
+                                    idxs,
+                                ),
                             ));
                         }
                     }
@@ -2657,18 +2638,7 @@ impl Editor {
                         let rank = (meta.flags.len().saturating_sub(idx)).min(16) as i32;
                         scored.push((
                             score + 65 + rank,
-                            CompletionItem {
-                                label: tok.to_owned(),
-                                insert: tok.to_owned(),
-                                detail: String::new(),
-                                doc: desc.to_owned(),
-                                kind: CompletionKind::Flag,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Flag.matched(tok.to_owned(), String::new(), desc.to_owned(), idxs),
                         ));
                     }
                 }
@@ -2679,56 +2649,17 @@ impl Editor {
                     && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub)
                 {
                     let cmd = entry.spec;
-                    for fl in cmd.flags.iter().chain(app.flags.iter()) {
-                        if fl.hidden {
-                            continue;
-                        }
-                        let tok = format!("--{}", fl.long);
+                    let flags = cmd.flags.iter().chain(app.flags.iter())
+                        .filter(|f| !f.hidden).map(|f| (f.long, f.short, f.help));
+                    let opts = cmd.opts.iter().chain(app.opts.iter())
+                        .filter(|o| !o.hidden).map(|o| (o.long, o.short, o.help));
+                    for (long, short, help) in flags.chain(opts) {
+                        let tok = format!("--{long}");
                         if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
                             && seen_flags.insert(tok.clone())
                         {
-                            let detail = fl.short.map(|c| format!("-{c}")).unwrap_or_default();
-                            scored.push((
-                                score + 65,
-                                CompletionItem {
-                                    label: tok.clone(),
-                                    insert: tok,
-                                    detail,
-                                    doc: fl.help.to_owned(),
-                                    kind: CompletionKind::Flag,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
-                            ));
-                        }
-                    }
-                    for opt in cmd.opts.iter().chain(app.opts.iter()) {
-                        if opt.hidden {
-                            continue;
-                        }
-                        let tok = format!("--{}", opt.long);
-                        if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
-                            && seen_flags.insert(tok.clone())
-                        {
-                            let detail = opt.short.map(|c| format!("-{c}")).unwrap_or_default();
-                            scored.push((
-                                score + 65,
-                                CompletionItem {
-                                    label: tok.clone(),
-                                    insert: tok,
-                                    detail,
-                                    doc: opt.help.to_owned(),
-                                    kind: CompletionKind::Flag,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
-                            ));
+                            let detail = short.map(|c| format!("-{c}")).unwrap_or_default();
+                            scored.push((score + 65, CompletionKind::Flag.matched(tok, detail, help.to_owned(), idxs)));
                         }
                     }
                 }
@@ -2745,18 +2676,7 @@ impl Editor {
                     {
                         scored.push((
                             score + 60,
-                            CompletionItem {
-                                label: long_tok.clone(),
-                                insert: long_tok,
-                                detail: "bgit".to_owned(),
-                                doc: f.help.to_owned(),
-                                kind: CompletionKind::Flag,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Flag.matched(long_tok, "bgit".to_owned(), f.help.to_owned(), idxs),
                         ));
                     }
                 }
@@ -2798,18 +2718,12 @@ impl Editor {
                         if seen_flags.insert(neg_tok.clone()) {
                             scored.push((
                                 score + 75,
-                                CompletionItem {
-                                    label: neg_tok.clone(),
-                                    insert: neg_tok,
-                                    detail: format!("desc · {col_ty}"),
-                                    doc: format!("sort by `{col_name}` descending"),
-                                    kind: CompletionKind::Column,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::Column.matched(
+                                    neg_tok,
+                                    format!("desc · {col_ty}"),
+                                    format!("sort by `{col_name}` descending"),
+                                    idxs,
+                                ),
                             ));
                         }
                     }
@@ -2822,18 +2736,12 @@ impl Editor {
                     {
                         scored.push((
                             score + 40,
-                            CompletionItem {
-                                label: flag.to_owned(),
-                                insert: flag.to_owned(),
-                                detail: "flag".to_owned(),
-                                doc: format!("{} {flag} — {}", spec.name, spec.summary),
-                                kind: CompletionKind::Flag,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Flag.matched(
+                                flag.to_owned(),
+                                "flag".to_owned(),
+                                format!("{} {flag} — {}", spec.name, spec.summary),
+                                idxs,
+                            ),
                         ));
                     }
                 }
@@ -2850,22 +2758,16 @@ impl Editor {
                     {
                         scored.push((
                             score + 60,
-                            CompletionItem {
-                                label: flag.to_owned(),
-                                insert: flag.to_owned(),
-                                detail: "custom".to_owned(),
-                                doc: if entry.desc.as_str().is_empty() {
+                            CompletionKind::Flag.matched(
+                                flag.to_owned(),
+                                "custom".to_owned(),
+                                if entry.desc.as_str().is_empty() {
                                     format!("{cmd_base} {flag}")
                                 } else {
                                     entry.desc.as_str().to_owned()
                                 },
-                                kind: CompletionKind::Flag,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                                idxs,
+                            ),
                         ));
                     }
                 }
@@ -2915,18 +2817,7 @@ impl Editor {
                         };
                         scored.push((
                             score + boost,
-                            CompletionItem {
-                                label: long.to_owned(),
-                                insert: long.to_owned(),
-                                detail,
-                                doc,
-                                kind: CompletionKind::Flag,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Flag.matched(long.to_owned(), detail, doc, idxs),
                         ));
                     }
 
@@ -2948,18 +2839,7 @@ impl Editor {
                         };
                         scored.push((
                             score + boost - 5,
-                            CompletionItem {
-                                label: short.to_owned(),
-                                insert: short.to_owned(),
-                                detail,
-                                doc,
-                                kind: CompletionKind::Flag,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Flag.matched(short.to_owned(), detail, doc, idxs),
                         ));
                     }
                 }
@@ -3045,18 +2925,12 @@ impl Editor {
                     if let Some((score, idxs)) = fuzzy_match_score(spec.name, prefix) {
                         scored.push((
                             score + 40,
-                            CompletionItem {
-                                label: spec.name.to_owned(),
-                                insert: spec.name.to_owned(),
-                                detail: "builtin".to_owned(),
-                                doc: spec.summary.to_owned(),
-                                kind: CompletionKind::Builtin,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Builtin.matched(
+                                spec.name.to_owned(),
+                                "builtin".to_owned(),
+                                spec.summary.to_owned(),
+                                idxs,
+                            ),
                         ));
                     }
                 }
@@ -3064,18 +2938,12 @@ impl Editor {
                     if let Some((score, idxs)) = fuzzy_match_score(k.as_ref(), prefix) {
                         scored.push((
                             score + 45,
-                            CompletionItem {
-                                label: k.as_ref().to_owned(),
-                                insert: k.as_ref().to_owned(),
-                                detail: "def".to_owned(),
-                                doc: format!("user command `{}`", k.as_ref()),
-                                kind: CompletionKind::Def,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Def.matched(
+                                k.as_ref().to_owned(),
+                                "def".to_owned(),
+                                format!("user command `{}`", k.as_ref()),
+                                idxs,
+                            ),
                         ));
                     }
                 });
@@ -3117,18 +2985,7 @@ impl Editor {
                             let (bin, dir) = &bins[idx];
                             scored.push((
                                 score,
-                                CompletionItem {
-                                    label: bin.clone(),
-                                    insert: bin.clone(),
-                                    detail: "bin".to_owned(),
-                                    doc: dir.clone(),
-                                    kind: CompletionKind::External,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::External.matched(bin.clone(), "bin".to_owned(), dir.clone(), idxs),
                             ));
                         }
                     }
@@ -3197,18 +3054,12 @@ impl Editor {
                             let tie_boost = if prefix.is_empty() { rank } else { rank.min(18) };
                             scored.push((
                                 score + 65 + tie_boost,
-                                CompletionItem {
-                                    label: sub.to_owned(),
-                                    insert: sub.to_owned(),
-                                    detail: "git".to_owned(),
-                                    doc: desc.to_owned(),
-                                    kind: CompletionKind::Subcommand,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::Subcommand.matched(
+                                    sub.to_owned(),
+                                    "git".to_owned(),
+                                    desc.to_owned(),
+                                    idxs,
+                                ),
                             ));
                         }
                     }
@@ -3217,26 +3068,7 @@ impl Editor {
                     subcmd,
                     Some("switch" | "checkout" | "co" | "merge" | "rebase" | "branch" | "diff" | "log" | "push" | "reset")
                 ) {
-                    let branches = crate::prompt::read_local_branches_for_cwd(state.cwd.as_ref(), 32);
-                    for br in branches {
-                        if let Some((score, idxs)) = fuzzy_match_score(&br, prefix) {
-                            scored.push((
-                                score + 60,
-                                CompletionItem {
-                                    label: br.clone(),
-                                    insert: br.clone(),
-                                    detail: "branch".to_owned(),
-                                    doc: format!("local git branch `{br}`"),
-                                    kind: CompletionKind::Keyword,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
-                            ));
-                        }
-                    }
+                    collect_branch_completions(state.cwd.as_ref(), prefix, &mut scored);
                     if matches!(subcmd, Some("switch" | "merge" | "rebase" | "branch")) && !scored.is_empty() {
                         handled_specialized = true;
                     }
@@ -3253,43 +3085,18 @@ impl Editor {
                             let rank = (total_subs.saturating_sub(idx)).min(16) as i32;
                             scored.push((
                                 score + 70 + rank,
-                                CompletionItem {
-                                    label: sub.name.to_owned(),
-                                    insert: sub.name.to_owned(),
-                                    detail: "bgit".to_owned(),
-                                    doc: sub.about.to_owned(),
-                                    kind: CompletionKind::Subcommand,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::Subcommand.matched(
+                                    sub.name.to_owned(),
+                                    "bgit".to_owned(),
+                                    sub.about.to_owned(),
+                                    idxs,
+                                ),
                             ));
                         }
                     }
                     handled_specialized = true;
                 } else if matches!(active_spec.name, "merge" | "merge-base" | "log" | "add") {
-                    let branches = crate::prompt::read_local_branches_for_cwd(state.cwd.as_ref(), 32);
-                    for br in branches {
-                        if let Some((score, idxs)) = fuzzy_match_score(&br, prefix) {
-                            scored.push((
-                                score + 60,
-                                CompletionItem {
-                                    label: br.clone(),
-                                    insert: br.clone(),
-                                    detail: "branch".to_owned(),
-                                    doc: format!("local git branch `{br}`"),
-                                    kind: CompletionKind::Keyword,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
-                            ));
-                        }
-                    }
+                    collect_branch_completions(state.cwd.as_ref(), prefix, &mut scored);
                 }
             } else if cmd_base == "blaze" && subcmd.is_none() {
                 let total_cmds = blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.len();
@@ -3340,18 +3147,12 @@ impl Editor {
                         {
                             scored.push((
                                 score + 70,
-                                CompletionItem {
-                                    label: sub.to_owned(),
-                                    insert: sub.to_owned(),
-                                    detail: cmd_base.to_owned(),
-                                    doc: entry.desc.as_str().to_owned(),
-                                    kind: CompletionKind::Subcommand,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::Subcommand.matched(
+                                    sub.to_owned(),
+                                    cmd_base.to_owned(),
+                                    entry.desc.as_str().to_owned(),
+                                    idxs,
+                                ),
                             ));
                         }
                     }
@@ -3369,18 +3170,12 @@ impl Editor {
                         {
                             scored.push((
                                 score + 62,
-                                CompletionItem {
-                                    label: sub.to_owned(),
-                                    insert: sub.to_owned(),
-                                    detail: cmd_base.to_owned(),
-                                    doc: s.description.as_str().to_owned(),
-                                    kind: CompletionKind::Subcommand,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: idxs,
-                                    preview: None,
-                                },
+                                CompletionKind::Subcommand.matched(
+                                    sub.to_owned(),
+                                    cmd_base.to_owned(),
+                                    s.description.as_str().to_owned(),
+                                    idxs,
+                                ),
                             ));
                         }
                     }
@@ -3396,18 +3191,12 @@ impl Editor {
                         added_col = true;
                         scored.push((
                             score + 55,
-                            CompletionItem {
-                                label: col_name.clone(),
-                                insert: col_name.clone(),
-                                detail: format!("col · {col_ty}"),
-                                doc: format!("column `{col_name}` · {col_ty}"),
-                                kind: CompletionKind::Column,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                    preview: None,
-                            },
+                            CompletionKind::Column.matched(
+                                col_name.clone(),
+                                format!("col · {col_ty}"),
+                                format!("column `{col_name}` · {col_ty}"),
+                                idxs,
+                            ),
                         ));
                     }
                 }
@@ -3437,72 +3226,44 @@ impl Editor {
                     crate::remote_driver::RemotePoll::Idle => {
                         scored.push((
                             1000,
-                            CompletionItem {
-                                label: rctx.hint.to_owned(),
-                                insert: String::new(),
-                                detail: provider_tag.to_owned(),
-                                doc: format!(
+                            CompletionItem::hint(
+                                rctx.hint.to_owned(),
+                                provider_tag.to_owned(),
+                                format!(
                                     "Live {provider_tag} search — type a repo or package name (e.g. ripgrep, owner/repo)"
                                 ),
-                                kind: CompletionKind::Hint,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: Vec::new(),
-                                preview: None,
-                            },
+                            ),
                         ));
                     }
                     crate::remote_driver::RemotePoll::Loading => {
                         scored.push((
                             1000,
-                            CompletionItem {
-                                label: format!("Searching {provider_tag} for \"{}\"…", rctx.query.as_str()),
-                                insert: String::new(),
-                                detail: "loading".to_owned(),
-                                doc: format!("Querying {provider_tag} asynchronously (non-blocking)"),
-                                kind: CompletionKind::Hint,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: Vec::new(),
-                                preview: None,
-                            },
+                            CompletionItem::hint(
+                                format!("Searching {provider_tag} for \"{}\"…", rctx.query.as_str()),
+                                "loading".to_owned(),
+                                format!("Querying {provider_tag} asynchronously (non-blocking)"),
+                            ),
                         ));
                     }
                     crate::remote_driver::RemotePoll::Failed { why } => {
                         scored.push((
                             1000,
-                            CompletionItem {
-                                label: format!("{provider_tag} search for \"{}\" failed", rctx.query.as_str()),
-                                insert: String::new(),
-                                detail: "error".to_owned(),
-                                doc: why,
-                                kind: CompletionKind::Hint,
-                                icon: None,
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: Vec::new(),
-                                preview: None,
-                            },
+                            CompletionItem::hint(
+                                format!("{provider_tag} search for \"{}\" failed", rctx.query.as_str()),
+                                "error".to_owned(),
+                                why,
+                            ),
                         ));
                     }
                     crate::remote_driver::RemotePoll::Ready(suggestions) => {
                         if suggestions.is_empty() {
                             scored.push((
                                 1000,
-                                CompletionItem {
-                                    label: format!("No {provider_tag} matches for \"{}\"", rctx.query.as_str()),
-                                    insert: String::new(),
-                                    detail: provider_tag.to_owned(),
-                                    doc: "Keep typing or check spelling".to_owned(),
-                                    kind: CompletionKind::Hint,
-                                    icon: None,
-                                    avatar_path: None,
-                                    fs_meta: None,
-                                    match_indices: Vec::new(),
-                                preview: None,
-                                },
+                                CompletionItem::hint(
+                                    format!("No {provider_tag} matches for \"{}\"", rctx.query.as_str()),
+                                    provider_tag.to_owned(),
+                                    "Keep typing or check spelling".to_owned(),
+                                ),
                             ));
                         } else {
                             for (rank, sug) in suggestions.into_iter().enumerate() {
@@ -3764,6 +3525,23 @@ impl Editor {
         self.dismiss_completions();
         self.ghost = None;
         true
+    }
+}
+
+fn collect_branch_completions(cwd: &str, prefix: &str, scored: &mut Vec<(i32, CompletionItem)>) {
+    let branches = crate::prompt::read_local_branches_for_cwd(cwd, 32);
+    for br in branches {
+        if let Some((score, idxs)) = fuzzy_match_score(&br, prefix) {
+            scored.push((
+                score + 60,
+                CompletionKind::Keyword.matched(
+                    br.clone(),
+                    "branch".to_owned(),
+                    format!("local git branch `{br}`"),
+                    idxs,
+                ),
+            ));
+        }
     }
 }
 
@@ -5102,94 +4880,40 @@ fn collect_path_completions(
 }
 
 fn word_left_boundary(s: &str, cursor: usize) -> usize {
-    let mut i = clamp_char_boundary(s, cursor);
-    // 1. Skip any whitespace right before the cursor.
-    while i > 0 {
-        let p = prev_char_boundary(s, i);
-        let ch = s[p..i].chars().next().unwrap_or(' ');
-        if !ch.is_whitespace() {
-            break;
-        }
-        i = p;
-    }
-    // 2. Skip any punctuation/path separator run (`/`, `-`, `.`, etc.) right at the cursor
-    // so `Option+Backspace` / `Ctrl+W` at `ls /Volumes/Projects/|` deletes `Projects/` instead
-    // of getting stuck at `/`!
-    let mut skipped_sep = false;
-    while i > 0 {
-        let p = prev_char_boundary(s, i);
-        let ch = s[p..i].chars().next().unwrap_or(' ');
-        if !is_word_sep(ch) {
-            break;
-        }
-        i = p;
-        skipped_sep = true;
-        // Stop after consuming one slash so `/Volumes/Projects/|` deletes `Projects/`, then `Volumes/`.
-        if ch == '/' {
-            break;
-        }
-    }
-    // 3. Skip the word segment itself.
-    let before_word = i;
-    while i > 0 {
-        let p = prev_char_boundary(s, i);
-        let ch = s[p..i].chars().next().unwrap_or(' ');
-        if ch.is_whitespace() || is_word_sep(ch) {
-            break;
-        }
-        i = p;
-    }
-    // If we only saw a leading separator like `/` with whitespace before it, keep the deletion of that `/`.
-    if i == before_word && !skipped_sep && i > 0 {
-        i = prev_char_boundary(s, i);
-    }
-    i
+    let i = clamp_char_boundary(s, cursor);
+    i - word_span(s[..i].chars().rev())
 }
 
 fn word_right_boundary(s: &str, cursor: usize) -> usize {
-    let mut i = clamp_char_boundary(s, cursor);
-    let len = s.len();
-    while i < len {
-        let n = next_char_boundary(s, i);
-        let ch = s[i..n].chars().next().unwrap_or(' ');
-        if !ch.is_whitespace() {
-            break;
-        }
-        i = n;
+    let i = clamp_char_boundary(s, cursor);
+    i + word_span(s[i..].chars())
+}
+
+/// Count bytes in either direction. Consume only one slash so repeated
+/// Option+Backspace removes one path segment at a time.
+fn word_span(chars: impl Iterator<Item = char>) -> usize {
+    let mut chars = chars.peekable();
+    let mut bytes = 0;
+    while let Some(ch) = chars.next_if(|c| c.is_whitespace()) {
+        bytes += ch.len_utf8();
     }
-    let mut skipped_sep = false;
-    while i < len {
-        let n = next_char_boundary(s, i);
-        let ch = s[i..n].chars().next().unwrap_or(' ');
-        if !is_word_sep(ch) {
-            break;
-        }
-        i = n;
-        skipped_sep = true;
+    while let Some(ch) = chars.next_if(|&c| is_word_sep(c)) {
+        bytes += ch.len_utf8();
         if ch == '/' {
             break;
         }
     }
-    let before_word = i;
-    while i < len {
-        let n = next_char_boundary(s, i);
-        let ch = s[i..n].chars().next().unwrap_or(' ');
-        if ch.is_whitespace() || is_word_sep(ch) {
-            break;
-        }
-        i = n;
+    while let Some(ch) = chars.next_if(|&c| !c.is_whitespace() && !is_word_sep(c)) {
+        bytes += ch.len_utf8();
     }
-    if i == before_word && !skipped_sep && i < len {
-        i = next_char_boundary(s, i);
-    }
-    i
+    bytes
 }
 
 fn is_word_sep(ch: char) -> bool {
     matches!(ch, '/' | '.' | '|' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '=' | ',')
 }
 
-fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+pub(crate) fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
         i -= 1;
@@ -5197,15 +4921,11 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len()).saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+pub(crate) fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    clamp_char_boundary(s, idx.min(s.len()).saturating_sub(1))
 }
 
-fn next_char_boundary(s: &str, idx: usize) -> usize {
+pub(crate) fn next_char_boundary(s: &str, idx: usize) -> usize {
     let len = s.len();
     if idx >= len {
         return len;

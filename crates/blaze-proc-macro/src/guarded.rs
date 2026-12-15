@@ -11,36 +11,52 @@ use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
 // Accept any allocator borrow in the teardown callback so the guard stays covariant in `'a`,
 // and hide the higher-ranked function pointer behind a nominal struct so generic callers never
 // instantiate `for<'b> fn(...)` directly.
-type Cleanup<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
-type SharedCleanup<'a, T> = LinearGuard<(T, SharedAlloc<'a>), for<'b> fn((T, SharedAlloc<'b>))>;
+macro_rules! guarded_collection {
+    ($name:ident, $allocator:ident, |$a:ident| $local:expr, $make:ident) => {
+        pub(crate) struct $name<'a, T> {
+            inner: LinearGuard<(T, $allocator<'a>), for<'b> fn((T, $allocator<'b>))>,
+        }
 
-pub(crate) struct Guarded<'a, T> {
-    inner: Cleanup<'a, T>,
+        impl<'a, T> Deref for $name<'a, T> {
+            type Target = (T, $allocator<'a>);
+
+            fn deref(&self) -> &Self::Target {
+                &self.inner
+            }
+        }
+
+        impl<T> DerefMut for $name<'_, T> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.inner
+            }
+        }
+
+        impl<T: fmt::Debug> fmt::Debug for $name<'_, T> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Debug::fmt(&self.inner.0, f)
+            }
+        }
+
+        pub(crate) fn $make<'a, T: for<'b> DropWith<Alloc<'b>>>(
+            #[blaze::consumes] value: T,
+            alloc: $allocator<'a>,
+        ) -> $name<'a, T> {
+            fn release<T: for<'b> DropWith<Alloc<'b>>>(
+                #[blaze::consumes] (value, $a): (T, $allocator<'_>),
+            ) {
+                value.drop_with($local);
+            }
+            $name { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, $allocator<'b>))) }
+        }
+    };
 }
+
+guarded_collection!(Guarded, Alloc, |a| a, guard);
+guarded_collection!(SharedGuarded, SharedAlloc, |a| a.local(), shared_guard);
 
 impl<'a, T> Guarded<'a, T> {
     pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
         LinearGuard::dismiss(self.inner)
-    }
-}
-
-impl<'a, T> Deref for Guarded<'a, T> {
-    type Target = (T, Alloc<'a>);
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<'a, T> DerefMut for Guarded<'a, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for Guarded<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.inner.0, f)
     }
 }
 
@@ -51,55 +67,6 @@ impl<T: PartialEq> PartialEq for Guarded<'_, T> {
 }
 
 impl<T: Eq> Eq for Guarded<'_, T> {}
-
-/// A guard that can travel with a collection allocated from a shared heap.
-pub(crate) struct SharedGuarded<'a, T> {
-    inner: SharedCleanup<'a, T>,
-}
-
-impl<'a, T> Deref for SharedGuarded<'a, T> {
-    type Target = (T, SharedAlloc<'a>);
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<'a, T> DerefMut for SharedGuarded<'a, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for SharedGuarded<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.inner.0, f)
-    }
-}
-
-pub(crate) fn shared_guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
-    #[blaze::consumes] value: T,
-    alloc: SharedAlloc<'a>,
-) -> SharedGuarded<'a, T> {
-    fn release<T: for<'b> DropWith<Alloc<'b>>>(
-        #[blaze::consumes] (value, alloc): (T, SharedAlloc<'_>),
-    ) {
-        value.drop_with(alloc.local());
-    }
-    SharedGuarded {
-        inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, SharedAlloc<'b>))),
-    }
-}
-
-pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
-    #[blaze::consumes] value: T,
-    alloc: Alloc<'a>,
-) -> Guarded<'a, T> {
-    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
-        value.drop_with(alloc);
-    }
-    Guarded { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))) }
-}
 
 /// A scratch vector whose guard releases the allocation on every exit path.
 pub(crate) struct Scratch<'a, T>(Guarded<'a, Vec<T>>);
@@ -152,6 +119,15 @@ pub(crate) fn format_scratch<'a>(
         format_into(&mut buffer.0, args);
     }
     buffer
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn join_parts<'a>(parts: &[&str]) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    let mut out = guard(String::new(), alloc);
+    for part in parts {
+        out.0.push_str(part);
+    }
+    out
 }
 
 /// Keep the first of each equal run in an already sorted vector.

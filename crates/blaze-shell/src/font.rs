@@ -455,98 +455,42 @@ impl Fonts {
             };
             let y = run.y + y_nudge;
 
-            if run.face == TextFace::Mono {
-                let style = (u8::from(run.bold)) | (u8::from(run.italic) << 1);
-                let bytes = run.text.as_bytes();
-                let mut i = 0usize;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    if b == b' ' || b == b'\t' {
-                        x += space_adv;
-                        i += 1;
-                        continue;
-                    }
-                    if b < 0x20 {
-                        i += 1;
-                        continue;
-                    }
-                    // Shape multi-char ASCII operator sequences (`->`, `-->`, `=>`, `!=`, `|>`,
-                    // `<=`, `>=`, `::`, `==`, etc.) via CoreText OpenType `calt`/`liga`!
-                    if is_ligature_op(b) {
-                        let mut end = i + 1;
-                        while end < bytes.len() && end - i < 4 && is_ligature_op(bytes[end]) {
-                            end += 1;
-                        }
-                        if end - i >= 2 {
-                            let mut matched = None;
-                            for cand_len in (2..=(end - i)).rev() {
-                                if let Some(s) = self.ligature_slot(atlas, style, &bytes[i..i + cand_len]) {
-                                    matched = Some((cand_len, s));
-                                    break;
-                                }
-                            }
-                            if let Some((cand_len, s)) = matched {
-                                let gw = s.w as f32 * inv_scale;
-                                let gh = s.h as f32 * inv_scale;
-                                let draw_x = x + s.x_off * inv_scale;
-                                emit(GlyphInst {
-                                    rect: [draw_x, y, draw_x + gw, y + gh],
-                                    uv: [
-                                        s.x as f32 * inv_atlas,
-                                        s.y as f32 * inv_atlas,
-                                        (s.x + s.w) as f32 * inv_atlas,
-                                        (s.y + s.h) as f32 * inv_atlas,
-                                    ],
-                                    color: run.color,
-                                    clip_info: [run.clip_id, 0, 0, 0],
-                                });
-                                x += s.advance * inv_scale;
-                                i += cand_len;
-                                continue;
-                            }
-                        }
-                    }
-
-                    let Some(ch) = run.text[i..].chars().next() else {
-                        break;
-                    };
-                    i += ch.len_utf8();
-                    let wide = is_wide_char(ch);
-                    let key = Key { ch, face: TextFace::Mono, bold: run.bold, italic: run.italic, wide };
-                    if let Some(s) = self.slot(atlas, key) {
-                        let gw = s.w as f32 * inv_scale;
-                        let gh = s.h as f32 * inv_scale;
-                        let draw_x = x + s.x_off * inv_scale;
-                        emit(GlyphInst {
-                            rect: [draw_x, y, draw_x + gw, y + gh],
-                            uv: [
-                                s.x as f32 * inv_atlas,
-                                s.y as f32 * inv_atlas,
-                                (s.x + s.w) as f32 * inv_atlas,
-                                (s.y + s.h) as f32 * inv_atlas,
-                            ],
-                            color: run.color,
-                            clip_info: [run.clip_id, 0, 0, 0],
-                        });
-                        x += s.advance * inv_scale;
-                    } else {
-                        x += if wide { cw * 2.0 } else { cw };
-                    }
-                }
-                continue;
-            }
-
-            for ch in run.text.chars() {
+            let mono = run.face == TextFace::Mono;
+            let style = u8::from(run.bold) | (u8::from(run.italic) << 1);
+            let mut remaining = run.text.as_str();
+            while let Some(ch) = remaining.chars().next() {
+                let bytes = remaining.as_bytes();
+                remaining = &remaining[ch.len_utf8()..];
                 if ch == ' ' || ch == '\t' {
                     x += space_adv;
                     continue;
                 }
-                if (ch as u32) < 0x20 {
+                if ch < ' ' {
                     continue;
                 }
-                let wide = run.face == TextFace::Mono && is_wide_char(ch);
-                let key = Key { ch, face: run.face, bold: run.bold, italic: run.italic, wide };
-                if let Some(s) = self.slot(atlas, key) {
+
+                // Match the longest available mono operator ligature. All consumed bytes
+                // are ASCII, so skipping the suffix always lands on a UTF-8 boundary.
+                let mut slot = None;
+                if mono && is_ligature_op(bytes[0]) {
+                    let mut end = 1;
+                    while end < bytes.len() && end < 4 && is_ligature_op(bytes[end]) {
+                        end += 1;
+                    }
+                    for len in (2..=end).rev() {
+                        slot = self.ligature_slot(atlas, style, &bytes[..len]);
+                        if slot.is_some() {
+                            remaining = &remaining[len - 1..];
+                            break;
+                        }
+                    }
+                }
+                let wide = mono && is_wide_char(ch);
+                if slot.is_none() {
+                    let key = Key { ch, face: run.face, bold: run.bold, italic: run.italic, wide };
+                    slot = self.slot(atlas, key);
+                }
+                if let Some(s) = slot {
                     let gw = s.w as f32 * inv_scale;
                     let gh = s.h as f32 * inv_scale;
                     let draw_x = x + s.x_off * inv_scale;
@@ -563,11 +507,7 @@ impl Fonts {
                     });
                     x += s.advance * inv_scale;
                 } else {
-                    x += if run.face == TextFace::Mono {
-                        if wide { cw * 2.0 } else { cw }
-                    } else {
-                        space_adv
-                    };
+                    x += if wide { cw * 2.0 } else { space_adv };
                 }
             }
         }

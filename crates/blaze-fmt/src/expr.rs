@@ -42,10 +42,6 @@ use crate::vertical::rewrite_with_alignment;
 use crate::visitor::FmtVisitor;
 
 impl Rewrite for ast::Expr {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         format_expr(self, ExprType::SubExpression, context, shape)
     }
@@ -605,10 +601,6 @@ pub(crate) fn rewrite_block_with_visitor(
 }
 
 impl Rewrite for ast::Block {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         rewrite_block(self, None, None, context, shape)
     }
@@ -713,67 +705,68 @@ fn extract_pats_and_cond(expr: &ast::Expr) -> (Option<&ast::Pat>, &ast::Expr) {
     }
 }
 
-// FIXME: Refactor this.
 fn to_control_flow(expr: &ast::Expr, expr_type: ExprType) -> Option<ControlFlow<'_>> {
-    let inner_attributes = inner_attributes(&expr.attrs);
-    match expr.kind {
-        ast::ExprKind::If(ref cond, ref if_block, ref else_block) => {
-            let (pat, cond) = extract_pats_and_cond(cond);
-            Some(ControlFlow::new_if(
-                cond,
-                pat,
-                if_block,
-                else_block.as_ref().map(|e| &**e),
-                expr_type == ExprType::SubExpression,
-                false,
-                expr.span,
-            ))
-        }
-        ast::ExprKind::ForLoop(ref f) => Some(ControlFlow::new_for(
-            inner_attributes,
-            &f.pat,
-            &f.iter,
-            &f.body,
-            f.label,
-            expr.span,
-            f.kind,
-        )),
-        ast::ExprKind::Loop(ref block, label, _) => Some(ControlFlow::new_loop(
-            inner_attributes,
+    let span = expr.span;
+    let loop_base = |block, label| ControlFlow {
+        inner_attributes: Some(inner_attributes(&expr.attrs)),
+        cond: None,
+        block,
+        else_block: None,
+        label,
+        pat: None,
+        keyword: "loop",
+        matcher: "",
+        connector: "",
+        allow_single_line: false,
+        nested_if: false,
+        is_loop: true,
+        span,
+    };
+    Some(match &expr.kind {
+        ast::ExprKind::If(cond, block, otherwise) => ControlFlow::new_if(
+            cond,
             block,
-            label,
-            expr.span,
-        )),
-        ast::ExprKind::While(ref cond, ref block, label) => {
+            otherwise.as_deref(),
+            expr_type == ExprType::SubExpression,
+            false,
+            span,
+        ),
+        ast::ExprKind::ForLoop(f) => ControlFlow {
+            cond: Some(&f.iter),
+            pat: Some(&f.pat),
+            keyword: match f.kind {
+                ForLoopKind::For => "for",
+                ForLoopKind::ForAwait => "for await",
+            },
+            connector: " in",
+            ..loop_base(&f.body, f.label)
+        },
+        ast::ExprKind::Loop(block, label, _) => loop_base(block, *label),
+        ast::ExprKind::While(cond, block, label) => {
             let (pat, cond) = extract_pats_and_cond(cond);
-            Some(ControlFlow::new_while(
-                inner_attributes,
+            ControlFlow {
+                cond: Some(cond),
                 pat,
-                cond,
-                block,
-                label,
-                expr.span,
-            ))
+                keyword: "while",
+                matcher: pat.map_or("", |_| "let"),
+                connector: " =",
+                ..loop_base(block, *label)
+            }
         }
-        _ => None,
-    }
-}
-
-fn choose_matcher(pat: Option<&ast::Pat>) -> &'static str {
-    pat.map_or("", |_| "let")
+        _ => return None,
+    })
 }
 
 impl<'a> ControlFlow<'a> {
     fn new_if(
         cond: &'a ast::Expr,
-        pat: Option<&'a ast::Pat>,
         block: &'a ast::Block,
         else_block: Option<&'a ast::Expr>,
         allow_single_line: bool,
         nested_if: bool,
         span: Span,
     ) -> ControlFlow<'a> {
-        let matcher = choose_matcher(pat);
+        let (pat, cond) = extract_pats_and_cond(cond);
         ControlFlow {
             inner_attributes: None,
             cond: Some(cond),
@@ -782,89 +775,11 @@ impl<'a> ControlFlow<'a> {
             label: None,
             pat,
             keyword: "if",
-            matcher,
+            matcher: pat.map_or("", |_| "let"),
             connector: " =",
             allow_single_line,
             nested_if,
             is_loop: false,
-            span,
-        }
-    }
-
-    fn new_loop(
-        inner_attributes: Vec<ast::Attribute>,
-        block: &'a ast::Block,
-        label: Option<ast::Label>,
-        span: Span,
-    ) -> ControlFlow<'a> {
-        ControlFlow {
-            inner_attributes: Some(inner_attributes),
-            cond: None,
-            block,
-            else_block: None,
-            label,
-            pat: None,
-            keyword: "loop",
-            matcher: "",
-            connector: "",
-            allow_single_line: false,
-            nested_if: false,
-            is_loop: true,
-            span,
-        }
-    }
-
-    fn new_while(
-        inner_attributes: Vec<ast::Attribute>,
-        pat: Option<&'a ast::Pat>,
-        cond: &'a ast::Expr,
-        block: &'a ast::Block,
-        label: Option<ast::Label>,
-        span: Span,
-    ) -> ControlFlow<'a> {
-        let matcher = choose_matcher(pat);
-        ControlFlow {
-            inner_attributes: Some(inner_attributes),
-            cond: Some(cond),
-            block,
-            else_block: None,
-            label,
-            pat,
-            keyword: "while",
-            matcher,
-            connector: " =",
-            allow_single_line: false,
-            nested_if: false,
-            is_loop: true,
-            span,
-        }
-    }
-
-    fn new_for(
-        inner_attributes: Vec<ast::Attribute>,
-        pat: &'a ast::Pat,
-        cond: &'a ast::Expr,
-        block: &'a ast::Block,
-        label: Option<ast::Label>,
-        span: Span,
-        kind: ForLoopKind,
-    ) -> ControlFlow<'a> {
-        ControlFlow {
-            inner_attributes: Some(inner_attributes),
-            cond: Some(cond),
-            block,
-            else_block: None,
-            label,
-            pat: Some(pat),
-            keyword: match kind {
-                ForLoopKind::For => "for",
-                ForLoopKind::ForAwait => "for await",
-            },
-            matcher: "",
-            connector: " in",
-            allow_single_line: false,
-            nested_if: false,
-            is_loop: true,
             span,
         }
     }
@@ -1195,10 +1110,6 @@ pub(crate) fn rewrite_else_kw_with_comments(
 }
 
 impl<'a> Rewrite for ControlFlow<'a> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         debug!("ControlFlow::rewrite {:?} {:?}", self, shape);
 
@@ -1249,12 +1160,10 @@ impl<'a> Rewrite for ControlFlow<'a> {
                 // Note how we're passing the original shape, as the
                 // cost of "else" should not cascade.
                 ast::ExprKind::If(ref cond, ref if_block, ref next_else_block) => {
-                    let (pats, cond) = extract_pats_and_cond(cond);
                     ControlFlow::new_if(
                         cond,
-                        pats,
                         if_block,
-                        next_else_block.as_ref().map(|e| &**e),
+                        next_else_block.as_deref(),
                         false,
                         true,
                         mk_sp(else_block.span.lo(), self.span.hi()),
@@ -1318,10 +1227,7 @@ pub(crate) fn is_simple_block(
     block: &ast::Block,
     attrs: Option<&[ast::Attribute]>,
 ) -> bool {
-    block.stmts.len() == 1
-        && stmt_is_expr(&block.stmts[0])
-        && !block_contains_comment(context, block)
-        && attrs.map_or(true, |a| a.is_empty())
+    block.stmts.first().is_some_and(stmt_is_expr) && is_simple_block_stmt(context, block, attrs)
 }
 
 /// Checks whether a block contains at most one statement or expression, and no

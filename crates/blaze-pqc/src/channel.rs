@@ -93,21 +93,19 @@ pub const RECORD_HEADER_LEN: usize = 4 + 8;
 /// Total per-record framing overhead (`4` B length + `8` B seq + `32` B [`CascadedAead`] tag = `44` B).
 pub const RECORD_OVERHEAD_LEN: usize = RECORD_HEADER_LEN + CASCADED_TAG_LEN;
 
-// Wire offsets inside `ClientInit` frame.
-const OFF_CI_MAGIC: usize = 4;
-const OFF_CI_VER: usize = 8;
-const OFF_CI_X25519: usize = 9;
-const OFF_CI_MLKEM: usize = OFF_CI_X25519 + X25519_PK_LEN;
-const OFF_CI_FRODO: usize = OFF_CI_MLKEM + MLKEM1024_EK_LEN;
+// Both handshake frames begin with length, magic, version and the X25519 key.
+const OFF_MAGIC: usize = 4;
+const OFF_VER: usize = OFF_MAGIC + CHANNEL_MAGIC.len();
+const OFF_X25519: usize = OFF_VER + 1;
+const OFF_MLKEM: usize = OFF_X25519 + X25519_PK_LEN;
+
+// Remaining ClientInit offsets.
+const OFF_CI_FRODO: usize = OFF_MLKEM + MLKEM1024_EK_LEN;
 const OFF_CI_HQC: usize = OFF_CI_FRODO + FRODO976_PK_LEN;
 const OFF_CI_MC: usize = OFF_CI_HQC + HQC128_PK_LEN;
 
 // Wire offsets inside `ServerResp` frame.
-const OFF_SR_MAGIC: usize = 4;
-const OFF_SR_VER: usize = 8;
-const OFF_SR_X25519: usize = 9;
-const OFF_SR_MLKEM: usize = OFF_SR_X25519 + X25519_PK_LEN;
-const OFF_SR_FRODO: usize = OFF_SR_MLKEM + MLKEM1024_CT_LEN;
+const OFF_SR_FRODO: usize = OFF_MLKEM + MLKEM1024_CT_LEN;
 const OFF_SR_HQC: usize = OFF_SR_FRODO + FRODO976_CT_LEN;
 const OFF_SR_SIG: usize = OFF_SR_HQC + HQC128_CT_LEN;
 
@@ -221,16 +219,9 @@ pub fn multi_hash_combine(domain: &[u8], inputs: &[&[u8]]) -> [u8; 32] {
 /// Encode an arbitrary payload (up to [`MAX_FRAME_PAYLOAD_LEN`] = 16 MiB, including 261 KiB
 /// Classic McEliece public keys) into `out` with a big-endian `u32` length prefix.
 pub fn encode_u32_frame(payload: &[u8], out: &mut [u8]) -> Result<usize, ChannelError> {
-    if payload.len() > MAX_FRAME_PAYLOAD_LEN {
-        return Err(ChannelError::FrameTooLarge {
-            len: payload.len(),
-            max: MAX_FRAME_PAYLOAD_LEN,
-        });
-    }
+    check_length(payload.len())?;
     let needed = payload.len().saturating_add(4);
-    if out.len() < needed {
-        return Err(ChannelError::BufferTooSmall { needed, available: out.len() });
-    }
+    check_output(out, needed)?;
     let len_u32 = u32::try_from(payload.len()).map_err(|_| ChannelError::FrameTooLarge {
         len: payload.len(),
         max: MAX_FRAME_PAYLOAD_LEN,
@@ -246,24 +237,90 @@ pub fn encode_u32_frame(payload: &[u8], out: &mut [u8]) -> Result<usize, Channel
 
 /// Decode a complete `u32`-length-prefixed frame and return the borrowed payload slice.
 pub fn decode_u32_frame(frame: &[u8]) -> Result<&[u8], ChannelError> {
-    let hdr = frame.get(..4).ok_or(ChannelError::TruncatedFrame {
-        expected: 4,
-        got: frame.len(),
-    })?;
-    let hdr_arr: [u8; 4] = hdr.try_into().map_err(|_| ChannelError::MalformedFrame)?;
-    let payload_len =
-        usize::try_from(u32::from_be_bytes(hdr_arr)).map_err(|_| ChannelError::MalformedFrame)?;
-    if payload_len > MAX_FRAME_PAYLOAD_LEN {
-        return Err(ChannelError::FrameTooLarge {
-            len: payload_len,
-            max: MAX_FRAME_PAYLOAD_LEN,
-        });
+    decode_length(frame, 0)?;
+    frame.get(4..).ok_or(ChannelError::MalformedFrame)
+}
+
+fn check_output(out: &[u8], needed: usize) -> Result<(), ChannelError> {
+    if out.len() < needed {
+        return Err(ChannelError::BufferTooSmall { needed, available: out.len() });
     }
-    let expected = payload_len.saturating_add(4);
-    if frame.len() != expected {
+    Ok(())
+}
+
+fn check_length(len: usize) -> Result<(), ChannelError> {
+    if len > MAX_FRAME_PAYLOAD_LEN {
+        return Err(ChannelError::FrameTooLarge { len, max: MAX_FRAME_PAYLOAD_LEN });
+    }
+    Ok(())
+}
+
+// The frame limit applies to plaintext, excluding any sequence number and authentication tag.
+fn decode_length(frame: &[u8], overhead: usize) -> Result<(u32, usize), ChannelError> {
+    let expected = 4 + overhead;
+    if frame.len() < expected {
+        return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
+    }
+    let header = frame.first_chunk::<4>().ok_or(ChannelError::MalformedFrame)?;
+    let wire_len = u32::from_be_bytes(*header);
+    let len = usize::try_from(wire_len).map_err(|_| ChannelError::MalformedFrame)?;
+    let body_len = len.checked_sub(overhead).ok_or(ChannelError::MalformedFrame)?;
+    check_length(body_len)?;
+    if frame.len() != len.saturating_add(4) {
         return Err(ChannelError::MalformedFrame);
     }
-    frame.get(4..expected).ok_or(ChannelError::MalformedFrame)
+    Ok((wire_len, body_len))
+}
+
+fn read_handshake(frame: &[u8], expected: usize) -> Result<[u8; X25519_PK_LEN], ChannelError> {
+    if frame.len() != expected {
+        return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
+    }
+    decode_u32_frame(frame)?;
+    if frame.get(OFF_MAGIC..OFF_VER).ok_or(ChannelError::MalformedFrame)? != CHANNEL_MAGIC {
+        return Err(ChannelError::InvalidMagic);
+    }
+    let version = *frame.get(OFF_VER).ok_or(ChannelError::MalformedFrame)?;
+    if version != CHANNEL_VERSION {
+        return Err(ChannelError::UnsupportedVersion { version });
+    }
+    frame.get(OFF_X25519..OFF_MLKEM)
+        .ok_or(ChannelError::MalformedFrame)?
+        .try_into()
+        .map_err(|_| ChannelError::MalformedFrame)
+}
+
+fn output_field<const N: usize>(out: &mut [u8], offset: usize) -> Result<&mut [u8; N], ChannelError> {
+    out.get_mut(offset..)
+        .and_then(|tail| tail.first_chunk_mut::<N>())
+        .ok_or(ChannelError::MalformedFrame)
+}
+
+fn write_handshake(
+    out: &mut [u8],
+    payload_len: usize,
+    pk: &[u8; X25519_PK_LEN],
+) -> Result<(), ChannelError> {
+    let len = u32::try_from(payload_len).map_err(|_| ChannelError::MalformedFrame)?;
+    *output_field(out, 0)? = len.to_be_bytes();
+    *output_field(out, OFF_MAGIC)? = CHANNEL_MAGIC;
+    *out.get_mut(OFF_VER).ok_or(ChannelError::MalformedFrame)? = CHANNEL_VERSION;
+    *output_field(out, OFF_X25519)? = *pk;
+    Ok(())
+}
+
+fn signature_digest(
+    response: &[u8],
+    client_init_hash: &[u8; 32],
+    mc_pk_hash: &[u8; 32],
+    server_slh_pk: &SlhDsaShake128sPublicKey,
+) -> Result<[u8; 32], ChannelError> {
+    let prefix = response.get(..OFF_SR_SIG).ok_or(ChannelError::MalformedFrame)?;
+    let response_hash = multi_hash_combine(DOMAIN_SRESP_HASH, &[prefix]);
+    Ok(multi_hash_combine(
+        DOMAIN_SIG_DIGEST,
+        &[client_init_hash, &response_hash, mc_pk_hash, server_slh_pk.as_bytes()],
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -337,11 +394,7 @@ pub struct ClientHandshakeState {
     server_slh_pk: SlhDsaShake128sPublicKey,
 }
 
-impl fmt::Debug for ClientHandshakeState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ClientHandshakeState([REDACTED])")
-    }
-}
+redacted_debug!(ClientHandshakeState);
 
 impl ClientHandshakeState {
     /// Complete the client side of the 5-family handshake using `server_resp_frame` and optional
@@ -352,56 +405,23 @@ impl ClientHandshakeState {
         server_resp_frame: &[u8],
     ) -> Result<SecureChannel, ChannelError> {
         // 1. Validate u32 frame length, magic, and version.
-        if server_resp_frame.len() != SERVER_RESP_FRAME_LEN {
-            return Err(ChannelError::TruncatedFrame {
-                expected: SERVER_RESP_FRAME_LEN,
-                got: server_resp_frame.len(),
-            });
-        }
-        let payload = decode_u32_frame(server_resp_frame)?;
-        if payload.len() != SERVER_RESP_PAYLOAD_LEN {
-            return Err(ChannelError::MalformedFrame);
-        }
-        let magic = server_resp_frame
-            .get(OFF_SR_MAGIC..OFF_SR_VER)
-            .ok_or(ChannelError::MalformedFrame)?;
-        if magic != CHANNEL_MAGIC {
-            return Err(ChannelError::InvalidMagic);
-        }
-        let ver = server_resp_frame
-            .get(OFF_SR_VER)
-            .copied()
-            .ok_or(ChannelError::MalformedFrame)?;
-        if ver != CHANNEL_VERSION {
-            return Err(ChannelError::UnsupportedVersion { version: ver });
-        }
-
-        // Ensure ephemeral secrets have not already been consumed.
-        if self.secrets.is_none() {
-            return Err(ChannelError::HandshakeAlreadyFinished);
-        }
+        let server_x25519_pk = read_handshake(server_resp_frame, SERVER_RESP_FRAME_LEN)?;
+        let secrets = self.secrets.as_ref().ok_or(ChannelError::HandshakeAlreadyFinished)?;
 
         // 2. Verify the server's SLH-DSA-SHAKE-128s signature over the transcript BEFORE
         //    decapsulating any ciphertexts or deriving traffic keys.
-        let unsigned_prefix = server_resp_frame
-            .get(..OFF_SR_SIG)
-            .ok_or(ChannelError::MalformedFrame)?;
         let sig_slice = server_resp_frame
             .get(OFF_SR_SIG..SERVER_RESP_FRAME_LEN)
             .ok_or(ChannelError::MalformedFrame)?;
         let slh_sig = SlhDsaShake128sSignature::from_bytes(sig_slice)
             .map_err(|_| ChannelError::SignatureVerificationFailed)?;
 
-        let sresp_body_hash = multi_hash_combine(DOMAIN_SRESP_HASH, &[unsigned_prefix]);
-        let sig_digest = multi_hash_combine(
-            DOMAIN_SIG_DIGEST,
-            &[
-                &self.client_init_hash,
-                &sresp_body_hash,
-                &self.mc_pk_hash,
-                self.server_slh_pk.as_bytes(),
-            ],
-        );
+        let sig_digest = signature_digest(
+            server_resp_frame,
+            &self.client_init_hash,
+            &self.mc_pk_hash,
+            &self.server_slh_pk,
+        )?;
         self.server_slh_pk
             .verify(&sig_digest, SLH_SIG_CONTEXT, &slh_sig)
             .map_err(|_| ChannelError::SignatureVerificationFailed)?;
@@ -410,22 +430,11 @@ impl ClientHandshakeState {
             multi_hash_combine(DOMAIN_FULL_TRANSCRIPT, &[&sig_digest, slh_sig.as_bytes()]);
 
         // 3. Parse and decapsulate the 4 ephemeral server responses in place.
-        let secrets = self
-            .secrets
-            .as_ref()
-            .ok_or(ChannelError::HandshakeAlreadyFinished)?;
-
-        let x25519_pk_slice = server_resp_frame
-            .get(OFF_SR_X25519..OFF_SR_MLKEM)
-            .ok_or(ChannelError::MalformedFrame)?;
-        let server_x25519_pk: [u8; 32] = x25519_pk_slice
-            .try_into()
-            .map_err(|_| ChannelError::MalformedFrame)?;
         let mut ss_x25519 = x25519_checked(secrets.x25519_sk.0, server_x25519_pk)
             .map_err(|_| ChannelError::InvalidPeerKey)?;
 
         let mlkem_ct_slice = server_resp_frame
-            .get(OFF_SR_MLKEM..OFF_SR_FRODO)
+            .get(OFF_MLKEM..OFF_SR_FRODO)
             .ok_or(ChannelError::MalformedFrame)?;
         let mlkem_ct = MlKem1024Ciphertext::from_bytes(mlkem_ct_slice)
             .map_err(|_| ChannelError::InvalidPeerKey)?;
@@ -483,13 +492,7 @@ impl MaxSkepticHandshake {
         mut client_entropy: [u8; 64],
         out: &mut [u8],
     ) -> Result<(ClientHandshakeState, usize), ChannelError> {
-        if out.len() < CLIENT_INIT_FRAME_LEN {
-            zeroize_bytes(&mut client_entropy);
-            return Err(ChannelError::BufferTooSmall {
-                needed: CLIENT_INIT_FRAME_LEN,
-                available: out.len(),
-            });
-        }
+        check_output(out, CLIENT_INIT_FRAME_LEN).inspect_err(|_| zeroize_bytes(&mut client_entropy))?;
 
         // Expand 512-bit explicit caller entropy into independent per-primitive seeds via SHAKE256.
         let mut xof = Shake256::new();
@@ -511,44 +514,21 @@ impl MaxSkepticHandshake {
         reader.read(&mut hqc_seed);
         reader.read(&mut mc_rand);
 
-        // Write u32 length prefix, magic, and version.
-        let payload_len_u32 =
-            u32::try_from(CLIENT_INIT_PAYLOAD_LEN).map_err(|_| ChannelError::MalformedFrame)?;
-        if let Some(dst) = out.get_mut(..OFF_CI_MAGIC) {
-            dst.copy_from_slice(&payload_len_u32.to_be_bytes());
-        }
-        if let Some(dst) = out.get_mut(OFF_CI_MAGIC..OFF_CI_VER) {
-            dst.copy_from_slice(&CHANNEL_MAGIC);
-        }
-        if let Some(dst) = out.get_mut(OFF_CI_VER) {
-            *dst = CHANNEL_VERSION;
-        }
-
         // 1. Ephemeral X25519 key pair.
         let x25519_pk = x25519_public_key(x25519_sk_bytes);
-        if let Some(dst) = out.get_mut(OFF_CI_X25519..OFF_CI_MLKEM) {
-            dst.copy_from_slice(&x25519_pk);
-        }
+        write_handshake(out, CLIENT_INIT_PAYLOAD_LEN, &x25519_pk)?;
 
         // 2. Ephemeral ML-KEM-1024 key pair.
         let mlkem_kp = MlKem1024KeyPair::generate(mlkem_d, mlkem_z);
         zeroize_bytes(&mut mlkem_d);
         zeroize_bytes(&mut mlkem_z);
-        if let Some(dst) = out.get_mut(OFF_CI_MLKEM..OFF_CI_FRODO) {
+        if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_CI_FRODO) {
             dst.copy_from_slice(mlkem_kp.encap_key().as_bytes());
         }
 
         // 3. Ephemeral FrodoKEM-976 key pair (written directly into `out` to avoid a 15 KB stack copy).
         let mut frodo_sk = Frodo976SecretKey::zeroed();
-        {
-            let frodo_pk_slice = out
-                .get_mut(OFF_CI_FRODO..OFF_CI_HQC)
-                .ok_or(ChannelError::MalformedFrame)?;
-            let frodo_pk_out: &mut [u8; FRODO976_PK_LEN] = frodo_pk_slice
-                .try_into()
-                .map_err(|_| ChannelError::MalformedFrame)?;
-            frodokem::keygen_into(&frodo_seed, frodo_pk_out, frodo_sk.as_bytes_mut());
-        }
+        frodokem::keygen_into(&frodo_seed, output_field(out, OFF_CI_FRODO)?, frodo_sk.as_bytes_mut());
         zeroize_bytes(&mut frodo_seed);
 
         // 4. Ephemeral HQC-128 key pair.
@@ -600,53 +580,14 @@ impl MaxSkepticHandshake {
         mut server_entropy: [u8; 64],
         out: &mut [u8],
     ) -> Result<(SecureChannel, usize), ChannelError> {
-        if out.len() < SERVER_RESP_FRAME_LEN {
-            zeroize_bytes(&mut server_entropy);
-            return Err(ChannelError::BufferTooSmall {
-                needed: SERVER_RESP_FRAME_LEN,
-                available: out.len(),
-            });
-        }
-        if client_init_frame.len() != CLIENT_INIT_FRAME_LEN {
-            zeroize_bytes(&mut server_entropy);
-            return Err(ChannelError::TruncatedFrame {
-                expected: CLIENT_INIT_FRAME_LEN,
-                got: client_init_frame.len(),
-            });
-        }
+        check_output(out, SERVER_RESP_FRAME_LEN).inspect_err(|_| zeroize_bytes(&mut server_entropy))?;
+        let client_x25519_pk = read_handshake(client_init_frame, CLIENT_INIT_FRAME_LEN)
+            .inspect_err(|_| zeroize_bytes(&mut server_entropy))?;
 
-        let payload = decode_u32_frame(client_init_frame).inspect_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-        })?;
-        if payload.len() != CLIENT_INIT_PAYLOAD_LEN {
-            zeroize_bytes(&mut server_entropy);
-            return Err(ChannelError::MalformedFrame);
-        }
-        let magic = client_init_frame
-            .get(OFF_CI_MAGIC..OFF_CI_VER)
-            .ok_or(ChannelError::MalformedFrame)?;
-        if magic != CHANNEL_MAGIC {
-            zeroize_bytes(&mut server_entropy);
-            return Err(ChannelError::InvalidMagic);
-        }
-        let ver = client_init_frame
-            .get(OFF_CI_VER)
-            .copied()
-            .ok_or(ChannelError::MalformedFrame)?;
-        if ver != CHANNEL_VERSION {
-            zeroize_bytes(&mut server_entropy);
-            return Err(ChannelError::UnsupportedVersion { version: ver });
-        }
-
-        // Parse & validate all 5 client handshake components up front.
-        let client_x25519_pk: [u8; 32] = client_init_frame
-            .get(OFF_CI_X25519..OFF_CI_MLKEM)
-            .ok_or(ChannelError::MalformedFrame)?
-            .try_into()
-            .map_err(|_| ChannelError::MalformedFrame)?;
+        // Parse & validate all remaining handshake components up front.
         let mlkem_ek = MlKem1024EncapKey::from_bytes(
             client_init_frame
-                .get(OFF_CI_MLKEM..OFF_CI_FRODO)
+                .get(OFF_MLKEM..OFF_CI_FRODO)
                 .ok_or(ChannelError::MalformedFrame)?,
         )
         .map_err(|_| {
@@ -713,39 +654,21 @@ impl MaxSkepticHandshake {
             }
         };
 
-        // Write u32 length prefix, magic, version, and X25519 PK.
-        let payload_len_u32 =
-            u32::try_from(SERVER_RESP_PAYLOAD_LEN).map_err(|_| ChannelError::MalformedFrame)?;
-        if let Some(dst) = out.get_mut(..OFF_SR_MAGIC) {
-            dst.copy_from_slice(&payload_len_u32.to_be_bytes());
-        }
-        if let Some(dst) = out.get_mut(OFF_SR_MAGIC..OFF_SR_VER) {
-            dst.copy_from_slice(&CHANNEL_MAGIC);
-        }
-        if let Some(dst) = out.get_mut(OFF_SR_VER) {
-            *dst = CHANNEL_VERSION;
-        }
-        if let Some(dst) = out.get_mut(OFF_SR_X25519..OFF_SR_MLKEM) {
-            dst.copy_from_slice(&server_x25519_pk);
-        }
+        write_handshake(out, SERVER_RESP_PAYLOAD_LEN, &server_x25519_pk)?;
 
         // 2. ML-KEM-1024 encapsulation.
         let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate(mlkem_m);
         zeroize_bytes(&mut mlkem_m);
-        if let Some(dst) = out.get_mut(OFF_SR_MLKEM..OFF_SR_FRODO) {
+        if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_SR_FRODO) {
             dst.copy_from_slice(mlkem_ct.as_bytes());
         }
 
         // 3. FrodoKEM-976 encapsulation (ciphertext written directly into `out`).
-        let ss_frodo = {
-            let frodo_ct_slice = out
-                .get_mut(OFF_SR_FRODO..OFF_SR_HQC)
-                .ok_or(ChannelError::MalformedFrame)?;
-            let frodo_ct_out: &mut [u8; FRODO976_CT_LEN] = frodo_ct_slice
-                .try_into()
-                .map_err(|_| ChannelError::MalformedFrame)?;
-            frodokem::encapsulate_ss32_into(frodo_pk, &frodo_mu, frodo_ct_out)
-        };
+        let ss_frodo = frodokem::encapsulate_ss32_into(
+            frodo_pk,
+            &frodo_mu,
+            output_field(out, OFF_SR_FRODO)?,
+        );
         zeroize_bytes(&mut frodo_mu);
 
         // 4. HQC-128 encapsulation.
@@ -762,19 +685,7 @@ impl MaxSkepticHandshake {
         let server_slh_pk = server_sk.slh_sk.public_key();
         let client_init_hash = multi_hash_combine(DOMAIN_CINIT_HASH, &[client_init_frame]);
         let mc_pk_hash = multi_hash_combine(DOMAIN_MCPK_HASH, &[server_sk.mc_pk]);
-        let unsigned_prefix = out
-            .get(..OFF_SR_SIG)
-            .ok_or(ChannelError::MalformedFrame)?;
-        let sresp_body_hash = multi_hash_combine(DOMAIN_SRESP_HASH, &[unsigned_prefix]);
-        let sig_digest = multi_hash_combine(
-            DOMAIN_SIG_DIGEST,
-            &[
-                &client_init_hash,
-                &sresp_body_hash,
-                &mc_pk_hash,
-                server_slh_pk.as_bytes(),
-            ],
-        );
+        let sig_digest = signature_digest(out, &client_init_hash, &mc_pk_hash, &server_slh_pk)?;
 
         let slh_sig = server_sk
             .slh_sk
@@ -936,19 +847,9 @@ impl SecureChannel {
         if self.tx_seq >= u64::MAX - 1 {
             return Err(ChannelError::NonceOverflow);
         }
-        if plaintext.len() > MAX_FRAME_PAYLOAD_LEN {
-            return Err(ChannelError::FrameTooLarge {
-                len: plaintext.len(),
-                max: MAX_FRAME_PAYLOAD_LEN,
-            });
-        }
+        check_length(plaintext.len())?;
         let total_len = plaintext.len().saturating_add(RECORD_OVERHEAD_LEN);
-        if out.len() < total_len {
-            return Err(ChannelError::BufferTooSmall {
-                needed: total_len,
-                available: out.len(),
-            });
-        }
+        check_output(out, total_len)?;
 
         let payload_len = plaintext.len().saturating_add(8 + CASCADED_TAG_LEN);
         let payload_len_u32 = u32::try_from(payload_len).map_err(|_| {
@@ -996,37 +897,7 @@ impl SecureChannel {
         if self.rx_seq >= u64::MAX - 1 {
             return Err(ChannelError::NonceOverflow);
         }
-        if frame.len() < RECORD_OVERHEAD_LEN {
-            return Err(ChannelError::TruncatedFrame {
-                expected: RECORD_OVERHEAD_LEN,
-                got: frame.len(),
-            });
-        }
-
-        let len_hdr: [u8; 4] = frame
-            .get(..4)
-            .ok_or(ChannelError::MalformedFrame)?
-            .try_into()
-            .map_err(|_| ChannelError::MalformedFrame)?;
-        let payload_len_u32 = u32::from_be_bytes(len_hdr);
-        let payload_len =
-            usize::try_from(payload_len_u32).map_err(|_| ChannelError::MalformedFrame)?;
-        let min_payload = 8 + CASCADED_TAG_LEN;
-        let max_payload = MAX_FRAME_PAYLOAD_LEN.saturating_add(min_payload);
-        if payload_len < min_payload {
-            return Err(ChannelError::MalformedFrame);
-        }
-        if payload_len > max_payload {
-            return Err(ChannelError::FrameTooLarge {
-                len: payload_len - min_payload,
-                max: MAX_FRAME_PAYLOAD_LEN,
-            });
-        }
-        let expected_frame_len = payload_len.saturating_add(4);
-        if frame.len() != expected_frame_len {
-            return Err(ChannelError::MalformedFrame);
-        }
-
+        let (payload_len_u32, pt_len) = decode_length(frame, 8 + CASCADED_TAG_LEN)?;
         let seq_hdr: [u8; 8] = frame
             .get(4..RECORD_HEADER_LEN)
             .ok_or(ChannelError::MalformedFrame)?
@@ -1037,17 +908,13 @@ impl SecureChannel {
             return Err(ChannelError::SequenceMismatch { expected: self.rx_seq, got: seq });
         }
 
-        let pt_len = payload_len - min_payload;
-        if out.len() < pt_len {
-            return Err(ChannelError::BufferTooSmall { needed: pt_len, available: out.len() });
-        }
-
+        check_output(out, pt_len)?;
         let ct_end = RECORD_HEADER_LEN.saturating_add(pt_len);
         let ct_src = frame
             .get(RECORD_HEADER_LEN..ct_end)
             .ok_or(ChannelError::MalformedFrame)?;
         let tag_arr: [u8; CASCADED_TAG_LEN] = frame
-            .get(ct_end..expected_frame_len)
+            .get(ct_end..)
             .ok_or(ChannelError::MalformedFrame)?
             .try_into()
             .map_err(|_| ChannelError::MalformedFrame)?;
@@ -1263,7 +1130,7 @@ mod tests {
         .expect("server_respond");
 
         let mut tampered_body = sresp.clone();
-        tampered_body[OFF_SR_MLKEM + 10] ^= 0x01;
+        *tampered_body.get_mut(OFF_MLKEM + 10).expect("ML-KEM ciphertext byte") ^= 0x01;
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate, None, &tampered_body).err(),
             Some(ChannelError::SignatureVerificationFailed)

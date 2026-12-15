@@ -19,7 +19,7 @@ use blaze_int::len32;
 use blaze_own::{AString, AVec, Alloc, format_in};
 
 use crate::cic_ir::{
-    CicFn, EvalVal, check_vacuity, cic_app2, cic_bool, cic_nat, cic_word_lit, eval_fn, falsify_fn,
+    CicFn, EvalVal, check_vacuity, cic_nat, cic_word_lit, eval_fn, falsify_fn,
     lower_fn_to_prop_cic, lower_ty_to_cic,
 };
 use crate::cic_prelude::Prelude;
@@ -248,8 +248,8 @@ fn compose_all_runs_theorem<'a>(
 
     // Bundle all three verified obligations into `And P_init (And P_step P_prop)` so the
     // all-runs theorem transitively depends on all three kernel-verified proofs.
-    let step_and_prop = cic_app2(env, prelude.prop_and, p_step, p_prop);
-    let bundle_prop = cic_app2(env, prelude.prop_and, p_init, step_and_prop);
+    let step_and_prop = prelude.mk_app2(env, prelude.prop_and, p_step, p_prop);
+    let bundle_prop = prelude.mk_app2(env, prelude.prop_and, p_init, step_and_prop);
 
     let and_intro = env.mk_const(prelude.and_intro, &[]);
     let pf_step_prop = env.mk_apps(and_intro, &[p_step, p_prop, pf_step, pf_prop]);
@@ -369,7 +369,7 @@ fn default_inhabitant<'a>(
     }
     let bool_ty = env.mk_const(prelude.ty_bool, &[]);
     if env.is_def_eq(ty, bool_ty).unwrap_or(false) {
-        return Some(cic_bool(env, prelude, false));
+        return Some(prelude.mk_bool(env, false));
     }
     let true_ty = env.mk_const(prelude.prop_true, &[]);
     if env.is_def_eq(ty, true_ty).unwrap_or(false) {

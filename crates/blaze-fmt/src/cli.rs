@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
-use core::str::FromStr;
 
 use blaze_own::Alloc;
 
@@ -182,35 +181,26 @@ impl core::error::Error for OperationError<'_> {
     }
 }
 
-impl From<IoError> for OperationError<'_> {
-    fn from(e: IoError) -> Self {
-        OperationError::IoError(e)
-    }
+macro_rules! operation_errors {
+    ($lifetime:lifetime, $($variant:ident($error:ty)),+ $(,)?) => {
+        $(
+            impl<$lifetime> From<$error> for OperationError<$lifetime> {
+                fn from(e: $error) -> Self {
+                    Self::$variant(e)
+                }
+            }
+        )+
+    };
 }
 
-impl From<Fail> for OperationError<'_> {
-    fn from(e: Fail) -> Self {
-        OperationError::Getopts(e)
-    }
-}
-
-impl From<FileLinesError> for OperationError<'_> {
-    fn from(e: FileLinesError) -> Self {
-        OperationError::FileLines(e)
-    }
-}
-
-impl From<ConfigError> for OperationError<'_> {
-    fn from(e: ConfigError) -> Self {
-        OperationError::Config(e)
-    }
-}
-
-impl<'a> From<ToTomlError<'a>> for OperationError<'a> {
-    fn from(e: ToTomlError<'a>) -> Self {
-        OperationError::ToToml(e)
-    }
-}
+operation_errors!(
+    'a,
+    IoError(IoError),
+    Getopts(Fail),
+    FileLines(FileLinesError),
+    Config(ConfigError),
+    ToToml(ToTomlError<'a>),
+);
 
 type Result<'a, T, E = OperationError<'a>> = core::result::Result<T, E>;
 
@@ -222,7 +212,7 @@ enum HelpOp {
 }
 
 fn make_opts() -> Options {
-    let mut opts = Options::new();
+    let mut opts = Options::default();
 
     opts.optflag(
         "",
@@ -230,7 +220,7 @@ fn make_opts() -> Options {
         "Run in 'check' mode. Exits with 0 if input is formatted correctly. Exits \
          with 1 and prints a diff if formatting is required.",
     );
-    let is_nightly = is_nightly();
+    let is_nightly = crate::is_nightly_channel!();
     let emit_opts = if is_nightly {
         "[files|stdout|coverage|checkstyle|json]"
     } else {
@@ -326,10 +316,6 @@ fn make_opts() -> Options {
     opts
 }
 
-fn is_nightly() -> bool {
-    option_env!("CFG_RELEASE_CHANNEL").map_or(true, |c| c == "nightly" || c == "dev")
-}
-
 // Returned i32 is an exit code
 fn execute<'a>(opts: &Options, args: Vec<String>, alloc: Alloc<'a>) -> Result<'a, i32> {
     let matches = opts.parse(args)?;
@@ -395,15 +381,9 @@ fn format_string<'a>(input: String, options: GetOptsOptions, alloc: Alloc<'a>) -
         match options.emit_mode {
             // Emit modes which work with standard input
             // None means default, which is Stdout.
-            None => {
-                config
-                    .set()
-                    .emit_mode(options.emit_mode.unwrap_or(EmitMode::Stdout));
-            }
-            Some(EmitMode::Stdout) | Some(EmitMode::Checkstyle) | Some(EmitMode::Json) => {
-                config
-                    .set_cli()
-                    .emit_mode(options.emit_mode.unwrap_or(EmitMode::Stdout));
+            None => config.set().emit_mode(EmitMode::Stdout),
+            Some(mode @ (EmitMode::Stdout | EmitMode::Checkstyle | EmitMode::Json)) => {
+                config.set_cli().emit_mode(mode);
             }
             Some(emit_mode) => {
                 return Err(OperationError::StdinBadEmit(emit_mode));
@@ -412,12 +392,7 @@ fn format_string<'a>(input: String, options: GetOptsOptions, alloc: Alloc<'a>) -
     }
     config.set().verbose(Verbosity::Quiet);
 
-    // parse file_lines
-    if options.file_lines.is_all() {
-        config.set().file_lines(options.file_lines);
-    } else {
-        config.set_cli().file_lines(options.file_lines);
-    }
+    apply_file_lines(&mut config, options.file_lines);
 
     for f in config.file_lines().files() {
         match *f {
@@ -430,12 +405,15 @@ fn format_string<'a>(input: String, options: GetOptsOptions, alloc: Alloc<'a>) -
     let mut session = Session::new(config, Some(out), alloc);
     format_and_emit_report(&mut session, Input::Text(input), alloc);
 
-    let exit_code = if session.has_operational_errors() || session.has_parsing_errors() {
-        1
+    Ok(exit_code(&session, false))
+}
+
+fn apply_file_lines(config: &mut Config, lines: FileLines) {
+    if lines.is_all() {
+        config.set().file_lines(lines);
     } else {
-        0
-    };
-    Ok(exit_code)
+        config.set_cli().file_lines(lines);
+    }
 }
 
 fn format<'a>(
@@ -495,15 +473,15 @@ fn format<'a>(
         file.write_all(toml.as_bytes())?;
     }
 
-    let exit_code = if session.has_operational_errors()
-        || session.has_parsing_errors()
-        || ((session.has_diff() || session.has_check_errors()) && options.check)
-    {
-        1
-    } else {
-        0
-    };
-    Ok(exit_code)
+    Ok(exit_code(&session, options.check))
+}
+
+fn exit_code<T: Write>(session: &Session<'_, T>, check: bool) -> i32 {
+    i32::from(
+        session.has_operational_errors()
+            || session.has_parsing_errors()
+            || (check && (session.has_diff() || session.has_check_errors())),
+    )
 }
 
 fn format_and_emit_report<T: Write>(session: &mut Session<'_, T>, input: Input, alloc: Alloc<'_>) {
@@ -589,7 +567,7 @@ fn determine_operation<'a>(matches: &Matches) -> Result<'a, Operation> {
 
         return match topic.as_str() {
             "config" => Ok(Operation::Help(HelpOp::Config)),
-            "file-lines" if is_nightly() => Ok(Operation::Help(HelpOp::FileLines)),
+            "file-lines" if crate::is_nightly_channel!() => Ok(Operation::Help(HelpOp::FileLines)),
             _ => Err(OperationError::UnknownHelpTopic(topic)),
         };
     }
@@ -674,7 +652,7 @@ impl GetOptsOptions {
             return Err(OperationError::VerboseAndQuiet);
         }
 
-        let rust_nightly = is_nightly();
+        let rust_nightly = crate::is_nightly_channel!();
 
         if rust_nightly {
             options.unstable_features = matches.opt_present("unstable-features");
@@ -712,20 +690,15 @@ impl GetOptsOptions {
             .opt_strs("config")
             .iter()
             .flat_map(|config| config.split(','))
-            .map(
-                |key_val| match key_val.char_indices().find(|(_, ch)| *ch == '=') {
-                    Some((middle, _)) => {
-                        let (key, val) = (&key_val[..middle], &key_val[middle + 1..]);
-                        if !Config::is_valid_key_val(key, val) {
-                            Err(OperationError::InvalidKeyVal(key_val.to_owned()))
-                        } else {
-                            Ok((key.to_string(), val.to_string()))
-                        }
-                    }
-
-                    None => Err(OperationError::ConfigNotKeyVal(key_val.to_owned())),
-                },
-            )
+            .map(|key_val| {
+                let (key, val) = key_val
+                    .split_once('=')
+                    .ok_or_else(|| OperationError::ConfigNotKeyVal(key_val.to_owned()))?;
+                if !Config::is_valid_key_val(key, val) {
+                    return Err(OperationError::InvalidKeyVal(key_val.to_owned()));
+                }
+                Ok((key.to_owned(), val.to_owned()))
+            })
             .collect::<Result<'_, HashMap<_, _>, _>>()?;
 
         options.check = matches.opt_present("check");
@@ -746,21 +719,17 @@ impl GetOptsOptions {
             }
         }
 
-        if let Some(ref edition_str) = matches.opt_str("edition") {
-            options.edition = Some(edition_from_edition_str(edition_str)?);
+        if let Some(edition) = matches.opt_str("edition") {
+            options.edition =
+                Some(Edition::parse_variant(&edition).ok_or(OperationError::InvalidEdition)?);
         }
-
-        if let Some(ref edition_str) = matches.opt_str("style-edition") {
-            options.style_edition = Some(style_edition_from_style_edition_str(edition_str)?);
+        if let Some(edition) = matches.opt_str("style-edition") {
+            options.style_edition = Some(
+                StyleEdition::parse_variant(&edition).ok_or(OperationError::InvalidStyleEdition)?,
+            );
         }
-
-        if matches.opt_present("backup") {
-            options.backup = true;
-        }
-
-        if matches.opt_present("files-with-diff") {
-            options.print_misformatted_file_names = true;
-        }
+        options.backup = matches.opt_present("backup");
+        options.print_misformatted_file_names = matches.opt_present("files-with-diff");
 
         if !rust_nightly {
             if let Some(ref emit_mode) = options.emit_mode {
@@ -770,15 +739,9 @@ impl GetOptsOptions {
             }
         }
 
-        if let Some(ref color) = matches.opt_str("color") {
-            match Color::from_str(color) {
-                Ok(color) => options.color = Some(color),
-                _ => return Err(OperationError::InvalidColor(color.to_owned())),
-            }
-        }
-
-        if let Some(ref edition_str) = matches.opt_str("style-edition") {
-            options.style_edition = Some(style_edition_from_style_edition_str(edition_str)?);
+        if let Some(color) = matches.opt_str("color") {
+            options.color =
+                Some(Color::parse_variant(&color).ok_or(OperationError::InvalidColor(color))?);
         }
 
         Ok(options)
@@ -807,11 +770,7 @@ impl CliOptions for GetOptsOptions {
             config.set().verbose(Verbosity::Normal);
         }
 
-        if self.file_lines.is_all() {
-            config.set().file_lines(self.file_lines);
-        } else {
-            config.set_cli().file_lines(self.file_lines);
-        }
+        apply_file_lines(config, self.file_lines);
 
         if self.unstable_features {
             config.set_cli().unstable_features(self.unstable_features);
@@ -857,41 +816,19 @@ impl CliOptions for GetOptsOptions {
     fn edition(&self) -> Option<Edition> {
         self.inline_config
             .get("edition")
-            .map_or(self.edition, |e| Edition::from_str(e).ok())
+            .map_or(self.edition, |e| Edition::parse_variant(e))
     }
 
     fn style_edition(&self) -> Option<StyleEdition> {
         self.inline_config
             .get("style_edition")
-            .map_or(self.style_edition, |se| StyleEdition::from_str(se).ok())
+            .map_or(self.style_edition, |e| StyleEdition::parse_variant(e))
     }
 
     fn version(&self) -> Option<Version> {
         self.inline_config
             .get("version")
-            .map(|version| Version::from_str(version).ok())
-            .flatten()
-    }
-}
-
-fn edition_from_edition_str<'a>(edition_str: &str) -> Result<'a, Edition> {
-    match edition_str {
-        "2015" => Ok(Edition::Edition2015),
-        "2018" => Ok(Edition::Edition2018),
-        "2021" => Ok(Edition::Edition2021),
-        "2024" => Ok(Edition::Edition2024),
-        _ => Err(OperationError::InvalidEdition),
-    }
-}
-
-fn style_edition_from_style_edition_str<'a>(edition_str: &str) -> Result<'a, StyleEdition> {
-    match edition_str {
-        "2015" => Ok(StyleEdition::Edition2015),
-        "2018" => Ok(StyleEdition::Edition2018),
-        "2021" => Ok(StyleEdition::Edition2021),
-        "2024" => Ok(StyleEdition::Edition2024),
-        "2027" => Ok(StyleEdition::Edition2027),
-        _ => Err(OperationError::InvalidStyleEdition),
+            .and_then(|v| Version::parse_variant(v))
     }
 }
 

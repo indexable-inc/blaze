@@ -3,10 +3,10 @@
 use core::cmp::max;
 
 use crate::ast;
-use crate::span::Span;
+use crate::span::{BytePos, Span};
 
 use crate::macros::MacroArg;
-use crate::utils::{mk_sp, outer_attributes};
+use crate::utils::mk_sp;
 
 /// Spanned returns a span including attributes, if available.
 pub(crate) trait Spanned {
@@ -25,71 +25,38 @@ impl<T> Spanned for crate::span::Spanned<T> {
     }
 }
 
-macro_rules! span_with_attrs_lo_hi {
-    ($this:ident, $lo:expr, $hi:expr) => {{
-        let attrs = outer_attributes(&$this.attrs);
-        if attrs.is_empty() {
-            mk_sp($lo, $hi)
-        } else {
-            mk_sp(attrs[0].span.lo(), $hi)
-        }
-    }};
-}
-
-macro_rules! span_with_attrs {
-    ($this:ident) => {
-        span_with_attrs_lo_hi!($this, $this.span.lo(), $this.span.hi())
-    };
+fn span_with_attrs(attrs: &[ast::Attribute], lo: BytePos, hi: BytePos) -> Span {
+    let first = attrs.iter().find(|attr| attr.style == ast::AttrStyle::Outer);
+    mk_sp(first.map_or(lo, |attr| attr.span.lo()), hi)
 }
 
 macro_rules! implement_spanned {
-    ($this:ty) => {
-        impl Spanned for $this {
-            fn span(&self) -> Span {
-                span_with_attrs!(self)
+    ($this:ident => $span:expr; $($node:ident),+) => {
+        $(
+            impl Spanned for ast::$node {
+                fn span(&$this) -> Span {
+                    $span
+                }
             }
-        }
+        )+
     };
 }
 
-// Implement `Spanned` for structs with `attrs` field.
-implement_spanned!(ast::AssocItem);
-implement_spanned!(ast::Expr);
-implement_spanned!(ast::ExprField);
-implement_spanned!(ast::ForeignItem);
-implement_spanned!(ast::Item);
-implement_spanned!(ast::Local);
-implement_spanned!(ast::WherePredicate);
+implement_spanned!(self => span_with_attrs(&self.attrs, self.span.lo(), self.span.hi());
+    AssocItem, Expr, ExprField, ForeignItem, Item, Local, WherePredicate);
+implement_spanned!(self => self.span; Pat, Ty);
+implement_spanned!(self => self.span(); FnRetTy, GenericBound, MetaItemInner);
 
 impl Spanned for ast::Stmt {
     fn span(&self) -> Span {
-        match self.kind {
-            ast::StmtKind::Let(ref local) => mk_sp(local.span().lo(), self.span.hi()),
-            ast::StmtKind::Item(ref item) => mk_sp(item.span().lo(), self.span.hi()),
-            ast::StmtKind::Expr(ref expr) | ast::StmtKind::Semi(ref expr) => {
-                mk_sp(expr.span().lo(), self.span.hi())
-            }
-            ast::StmtKind::MacCall(ref mac_stmt) => {
-                if mac_stmt.attrs.is_empty() {
-                    self.span
-                } else {
-                    mk_sp(mac_stmt.attrs[0].span.lo(), self.span.hi())
-                }
-            }
-            ast::StmtKind::Empty => self.span,
-        }
-    }
-}
-
-impl Spanned for ast::Pat {
-    fn span(&self) -> Span {
-        self.span
-    }
-}
-
-impl Spanned for ast::Ty {
-    fn span(&self) -> Span {
-        self.span
+        let lo = match &self.kind {
+            ast::StmtKind::Let(local) => local.span().lo(),
+            ast::StmtKind::Item(item) => item.span().lo(),
+            ast::StmtKind::Expr(expr) | ast::StmtKind::Semi(expr) => expr.span().lo(),
+            ast::StmtKind::MacCall(mac) if !mac.attrs.is_empty() => mac.attrs[0].span.lo(),
+            ast::StmtKind::MacCall(_) | ast::StmtKind::Empty => return self.span,
+        };
+        mk_sp(lo, self.span.hi())
     }
 }
 
@@ -105,7 +72,7 @@ impl Spanned for ast::Arm {
         } else {
             self.pat.span.hi()
         };
-        span_with_attrs_lo_hi!(self, lo, hi)
+        span_with_attrs(&self.attrs, lo, hi)
     }
 }
 
@@ -147,16 +114,7 @@ impl Spanned for ast::GenericParam {
 impl Spanned for ast::FieldDef {
     fn span(&self) -> Span {
         // FIXME(default_field_values): This needs to be adjusted.
-        span_with_attrs_lo_hi!(self, self.span.lo(), self.ty.span.hi())
-    }
-}
-
-impl Spanned for ast::FnRetTy {
-    fn span(&self) -> Span {
-        match *self {
-            ast::FnRetTy::Default(span) => span,
-            ast::FnRetTy::Ty(ref ty) => ty.span,
-        }
+        span_with_attrs(&self.attrs, self.span.lo(), self.ty.span.hi())
     }
 }
 
@@ -170,16 +128,6 @@ impl Spanned for ast::GenericArg {
     }
 }
 
-impl Spanned for ast::GenericBound {
-    fn span(&self) -> Span {
-        match *self {
-            ast::GenericBound::Trait(ref ptr) => ptr.span,
-            ast::GenericBound::Outlives(ref l) => l.ident.span,
-            ast::GenericBound::Use(_, span) => span,
-        }
-    }
-}
-
 impl Spanned for MacroArg {
     fn span(&self) -> Span {
         match *self {
@@ -189,12 +137,6 @@ impl Spanned for MacroArg {
             MacroArg::Item(ref item) => item.span(),
             MacroArg::Keyword(_, span) => span,
         }
-    }
-}
-
-impl Spanned for ast::MetaItemInner {
-    fn span(&self) -> Span {
-        self.span()
     }
 }
 

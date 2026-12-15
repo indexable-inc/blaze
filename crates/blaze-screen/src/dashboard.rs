@@ -14,12 +14,14 @@
 //! [`RowWriter`] and uses EL-only (`\x1b[K` / `\x1b[2K`) inside synchronized updates
 //! (`\x1b[?2026h`..`\x1b[?2026l`), never emitting `\x1b[2J` (tmux-safe).
 
+use core::cmp::Reverse;
 use core::fmt;
 use core::fmt::Write as _;
 
 use blaze_report::{palette::Token, terminal::Terminal};
 
 use crate::core_meter::{CoreUtilization, write_core_meter};
+use crate::encode::{columns as str_cols, fitting, spinner, styled, write_timer};
 use crate::run_line::{LineBuf, WorkKind};
 
 /// Maximum build phases shown in the pipeline bar.
@@ -55,8 +57,6 @@ const SPARK_UNICODE: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇
 const SPARK_ASCII: [char; 5] = ['.', '_', '-', '=', '#'];
 /// 1/8th-block fractional bar glyphs (`1/8..=7/8`, index 0 unused/empty).
 const SUBBLOCKS: [char; 8] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-/// Braille spinner frames (80 ms per step).
-const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
 
 /// Stack-allocated UTF-8 string of at most `N` bytes (`N <= 255`), zero-padded so derived
 /// `PartialEq`/`Eq` is exact.
@@ -73,24 +73,18 @@ impl<const N: usize> FixedStr<N> {
     /// Copies the longest valid UTF-8 prefix of `src` that fits in `N` bytes (capped at 255).
     pub fn new(src: &str) -> Self {
         let mut out = Self::EMPTY;
-        let max = N.min(usize::from(u8::MAX));
-        let mut take = src.len().min(max);
-        while take > 0 && !src.is_char_boundary(take) {
-            take -= 1;
-        }
-        if let (Some(dst), Some(input)) = (out.bytes.get_mut(..take), src.as_bytes().get(..take)) {
-            dst.copy_from_slice(input);
-            out.len = u8::try_from(take).unwrap_or(0);
-        }
+        let len = crate::copy_prefix(&mut out.bytes, src, usize::from(u8::MAX));
+        out.len = u8::try_from(len).unwrap_or(0);
         out
     }
 
     /// Borrowed UTF-8 slice.
     pub fn as_str(&self) -> &str {
-        self.bytes
-            .get(..usize::from(self.len))
-            .and_then(|slice| core::str::from_utf8(slice).ok())
-            .unwrap_or("")
+        crate::stored_str(&self.bytes, usize::from(self.len))
+    }
+
+    pub(super) fn nonempty(&self) -> Option<&str> {
+        (!self.is_empty()).then(|| self.as_str())
     }
 
     /// Whether zero bytes are stored.
@@ -365,6 +359,15 @@ pub struct DashboardSnapshot {
     pub core_util: CoreUtilization,
 }
 
+pub(super) fn push_row<T>(rows: &mut [T], count: &mut u8, item: T) -> bool {
+    let Some(slot) = rows.get_mut(usize::from(*count)) else {
+        return false;
+    };
+    *slot = item;
+    *count = count.saturating_add(1);
+    true
+}
+
 impl DashboardSnapshot {
     /// Empty snapshot with `progress_cap = 100` (uncapped).
     pub const EMPTY: Self = Self {
@@ -394,47 +397,19 @@ impl DashboardSnapshot {
     };
 
     pub fn push_phase(&mut self, phase: PhaseProgress) -> bool {
-        let idx = usize::from(self.phase_count);
-        if let Some(slot) = self.phases.get_mut(idx) {
-            *slot = phase;
-            self.phase_count = self.phase_count.saturating_add(1);
-            true
-        } else {
-            false
-        }
+        push_row(&mut self.phases, &mut self.phase_count, phase)
     }
 
     pub fn push_crate(&mut self, item: CrateProgress) -> bool {
-        let idx = usize::from(self.crate_count);
-        if let Some(slot) = self.crates.get_mut(idx) {
-            *slot = item;
-            self.crate_count = self.crate_count.saturating_add(1);
-            true
-        } else {
-            false
-        }
+        push_row(&mut self.crates, &mut self.crate_count, item)
     }
 
     pub fn push_worker(&mut self, worker: WorkerLane) -> bool {
-        let idx = usize::from(self.worker_count);
-        if let Some(slot) = self.workers.get_mut(idx) {
-            *slot = worker;
-            self.worker_count = self.worker_count.saturating_add(1);
-            true
-        } else {
-            false
-        }
+        push_row(&mut self.workers, &mut self.worker_count, worker)
     }
 
     pub fn push_slowest(&mut self, item: SlowItem) -> bool {
-        let idx = usize::from(self.slowest_count);
-        if let Some(slot) = self.slowest.get_mut(idx) {
-            *slot = item;
-            self.slowest_count = self.slowest_count.saturating_add(1);
-            true
-        } else {
-            false
-        }
+        push_row(&mut self.slowest, &mut self.slowest_count, item)
     }
 
     pub fn set_viewer_url(&mut self, url: &str) {
@@ -466,13 +441,11 @@ impl DashboardSnapshot {
     }
 
     pub fn viewer_url(&self) -> Option<&str> {
-        let s = self.viewer_url.as_str();
-        if s.is_empty() { None } else { Some(s) }
+        self.viewer_url.nonempty()
     }
 
     pub fn top_root_cause(&self) -> Option<&str> {
-        let s = self.top_root_cause.as_str();
-        if s.is_empty() { None } else { Some(s) }
+        self.top_root_cause.nonempty()
     }
 }
 
@@ -724,39 +697,29 @@ impl DashboardFrame<'_> {
 
     /// Progress percentage (`0..=100`) respecting `progress_cap` and active-task holdback.
     pub fn progress_percent(&self) -> u8 {
-        let total = self.snapshot.total;
-        if total == 0 {
-            return 0;
-        }
-        let done = self.snapshot.done.min(total);
-        let mut pct = u8::try_from(u64::from(done).saturating_mul(100) / u64::from(total))
-            .unwrap_or(100)
-            .min(100);
-        let cap = self.progress_cap.min(100);
-        if pct > cap {
-            pct = cap;
-        }
-        if self.snapshot.active_workers > 0 && done >= total && pct >= 100 {
-            pct = 99;
-        }
-        pct
+        progress_pct(self.snapshot.done, self.snapshot.total, self.progress_cap, self.snapshot.active_workers > 0)
     }
+}
+
+// Apply caps and the last-unit holdback at the display's own resolution.
+fn progress_units(done: u32, total: u32, cap_pct: u8, active: bool, units: u64) -> u64 {
+    if total == 0 || units == 0 {
+        return 0;
+    }
+    let raw = u64::from(done.min(total)).saturating_mul(units) / u64::from(total);
+    let cap = u64::from(cap_pct.min(100)).saturating_mul(units) / 100;
+    let filled = raw.min(cap);
+    if active && done >= total && filled >= units { units - 1 } else { filled }
+}
+
+pub(super) fn progress_pct(done: u32, total: u32, cap: u8, active: bool) -> u8 {
+    u8::try_from(progress_units(done, total, cap, active, 100)).expect("percent fits in u8")
 }
 
 /// Computes filled 1/8th-block units in `0..=(bar_cells * 8)` for a progress bar.
 pub fn bar_eighths(done: u32, total: u32, cap_pct: u8, active: bool, bar_cells: usize) -> usize {
-    if total == 0 || bar_cells == 0 {
-        return 0;
-    }
-    let clamped = done.min(total);
-    let total_eighths = u64::try_from(bar_cells).expect("bar width fits in u64").saturating_mul(8);
-    let raw = u64::from(clamped).saturating_mul(total_eighths) / u64::from(total);
-    let cap_eighths = u64::from(cap_pct.min(100)).saturating_mul(total_eighths) / 100;
-    let mut out = raw.min(cap_eighths);
-    if active && clamped >= total && out >= total_eighths {
-        out = total_eighths.saturating_sub(1);
-    }
-    usize::try_from(out).unwrap_or(0)
+    let units = u64::try_from(bar_cells).expect("bar width fits in u64").saturating_mul(8);
+    usize::try_from(progress_units(done, total, cap_pct, active, units)).unwrap_or(0)
 }
 
 /// Heat-color token for a worker/task elapsed duration:
@@ -774,34 +737,28 @@ pub const fn elapsed_heat_token(elapsed_ms: u64) -> Token {
 /// Structural row width guard: every visible character written through [`RowWriter`] is
 /// guaranteed to fit strictly within `budget` (`<= cols - 1`) display columns, with control
 /// characters stripped and SGR escapes balanced.
-struct RowWriter<'a> {
+pub(super) struct RowWriter<'a> {
     out: &'a mut dyn fmt::Write,
-    budget: usize,
-    used: usize,
+    pub(super) budget: usize,
+    pub(super) used: usize,
 }
 
 impl<'a> RowWriter<'a> {
-    fn new(out: &'a mut dyn fmt::Write, budget: usize) -> Self {
+    pub(super) fn new(out: &'a mut dyn fmt::Write, budget: usize) -> Self {
         Self { out, budget, used: 0 }
     }
 
-    fn remaining(&self) -> usize {
+    pub(super) fn remaining(&self) -> usize {
         self.budget.saturating_sub(self.used)
     }
 
-    fn write_plain(&mut self, text: &str) -> fmt::Result {
-        for c in text.chars().filter(|c| !c.is_control()) {
-            let w = blaze_unicode::char_width(c).unwrap_or(0);
-            if self.used + w > self.budget {
-                break;
-            }
-            self.out.write_char(c)?;
-            self.used += w;
-        }
+    pub(super) fn write_plain(&mut self, text: &str) -> fmt::Result {
+        let room = self.remaining();
+        self.used += fitting(self.out, text, room)?;
         Ok(())
     }
 
-    fn write_painted(&mut self, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
+    pub(super) fn write_painted(&mut self, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
         let room = self.remaining();
         if room == 0 || text.is_empty() {
             return Ok(());
@@ -814,18 +771,11 @@ impl<'a> RowWriter<'a> {
         if !has_any {
             return Ok(());
         }
-        let code = terminal.sgr(token);
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        self.write_plain(text)?;
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
+        self.used += styled(self.out, terminal, token, |out| fitting(out, text, room))?;
         Ok(())
     }
 
-    fn write_painted_trunc(
+    pub(super) fn write_painted_trunc(
         &mut self,
         terminal: &Terminal,
         token: Token,
@@ -843,58 +793,17 @@ impl<'a> RowWriter<'a> {
         }
         let ellipsis = if unicode { "…" } else { "..." };
         let ellipsis_w = str_cols(ellipsis);
-        if room <= ellipsis_w {
-            return self.write_painted_limit(terminal, token, text, room);
-        }
-        let keep = room - ellipsis_w;
-        let code = terminal.sgr(token);
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        self.write_plain_limit(text, keep)?;
-        self.write_plain(ellipsis)?;
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
-        Ok(())
-    }
-
-    fn write_plain_limit(&mut self, text: &str, max_cols: usize) -> fmt::Result {
-        let limit = self.used.saturating_add(max_cols).min(self.budget);
-        for c in text.chars().filter(|c| !c.is_control()) {
-            let w = blaze_unicode::char_width(c).unwrap_or(0);
-            if self.used + w > limit {
-                break;
+        self.used += styled(self.out, terminal, token, |out| {
+            if room <= ellipsis_w {
+                return fitting(out, text, room);
             }
-            self.out.write_char(c)?;
-            self.used += w;
-        }
+            let kept = fitting(out, text, room - ellipsis_w)?;
+            Ok(kept + fitting(out, ellipsis, ellipsis_w)?)
+        })?;
         Ok(())
     }
 
-    fn write_painted_limit(
-        &mut self,
-        terminal: &Terminal,
-        token: Token,
-        text: &str,
-        max_cols: usize,
-    ) -> fmt::Result {
-        let room = max_cols.min(self.remaining());
-        if room == 0 || text.is_empty() {
-            return Ok(());
-        }
-        let code = terminal.sgr(token);
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        self.write_plain_limit(text, room)?;
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
-        Ok(())
-    }
-
-    fn pad_to(&mut self, target_col: usize) -> fmt::Result {
+    pub(super) fn pad_to(&mut self, target_col: usize) -> fmt::Result {
         let goal = target_col.min(self.budget);
         while self.used < goal {
             self.out.write_char(' ')?;
@@ -903,7 +812,7 @@ impl<'a> RowWriter<'a> {
         Ok(())
     }
 
-    fn fill_char(&mut self, terminal: &Terminal, token: Token, ch: char, count: usize) -> fmt::Result {
+    pub(super) fn fill_char(&mut self, terminal: &Terminal, token: Token, ch: char, count: usize) -> fmt::Result {
         let w = blaze_unicode::char_width(ch).unwrap_or(0);
         if w == 0 || count == 0 {
             return Ok(());
@@ -913,31 +822,20 @@ impl<'a> RowWriter<'a> {
         if emit == 0 {
             return Ok(());
         }
-        let code = terminal.sgr(token);
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        for _ in 0..emit {
-            self.out.write_char(ch)?;
-            self.used += w;
-        }
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
+        styled(self.out, terminal, token, |out| {
+            for _ in 0..emit {
+                out.write_char(ch)?;
+            }
+            Ok(())
+        })?;
+        self.used += emit * w;
         Ok(())
     }
 }
 
-fn str_cols(text: &str) -> usize {
-    text.chars().filter(|c| !c.is_control()).map(|c| blaze_unicode::char_width(c).unwrap_or(0)).sum()
-}
-
-fn format_timer(ms: u64) -> Result<LineBuf<16>, fmt::Error> {
+pub(super) fn format_timer(ms: u64) -> Result<LineBuf<16>, fmt::Error> {
     let mut buf = LineBuf::<16>::new();
-    match ms {
-        0..60_000 => write!(buf, "{}.{}s", ms / 1000, ms % 1000 / 100)?,
-        _ => write!(buf, "{}m{:02}s", ms / 60_000, ms % 60_000 / 1000)?,
-    }
+    write_timer(&mut buf, ms)?;
     Ok(buf)
 }
 
@@ -977,19 +875,26 @@ fn format_rate(rate_x10: u32) -> Result<LineBuf<16>, fmt::Error> {
 }
 
 /// Writes a 1/8th-block (Unicode) or `#`/`.` (ASCII) progress bar of `cells` display columns.
-fn write_progress_bar(
+pub(super) fn write_progress_bar(
     row: &mut RowWriter<'_>,
     terminal: &Terminal,
     unicode: bool,
     eighths: usize,
     cells: usize,
+    has_failures: bool,
 ) -> fmt::Result {
     if cells == 0 {
         return Ok(());
     }
     let full = (eighths / 8).min(cells);
     let rem = eighths % 8;
-    let filled_token = if full == cells { Token::Success } else { Token::Running };
+    let filled_token = if has_failures {
+        Token::Failure
+    } else if full == cells {
+        Token::Success
+    } else {
+        Token::Running
+    };
     if unicode {
         let has_partial = full < cells && rem > 0;
         let empty = cells.saturating_sub(full + usize::from(has_partial));
@@ -1006,89 +911,21 @@ fn write_progress_bar(
     }
 }
 
-/// Sorts worker indices in-place: external work (`BuildScript`, `Fetch`, `ProcMacro`) pinned
-/// first in canonical `WorkKind` order (slowest-first within each kind), followed by `Blaze`
-/// workers sorted slowest-first.
-fn sorted_worker_indices(workers: &[WorkerLane]) -> ([u8; MAX_WORKERS], usize) {
-    let count = workers.len().min(MAX_WORKERS);
-    let mut indices = [0u8; MAX_WORKERS];
-    for (i, slot) in indices.iter_mut().take(count).enumerate() {
-        *slot = u8::try_from(i).unwrap_or(0);
-    }
-    // Deterministic insertion sort (O(n^2) over <= 64 elements, zero allocations).
-    for i in 1..count {
-        let key_idx = indices[i];
-        let key_w = workers[usize::from(key_idx)];
+/// Stable insertion sort of small fixed-capacity views. Move indices, never the rows.
+pub(super) fn sorted_indices<const N: usize, T, K: Ord>(
+    rows: &[T],
+    key: impl Fn(&T) -> K,
+) -> ([u8; N], usize) {
+    let count = rows.len().min(N);
+    let mut indices = [0u8; N];
+    for (i, row) in rows.iter().take(count).enumerate() {
+        let value = key(row);
         let mut j = i;
-        while j > 0 {
-            let prev_idx = indices[j - 1];
-            let prev_w = workers[usize::from(prev_idx)];
-            let comes_before = (key_w.kind.index() < prev_w.kind.index())
-                || (key_w.kind.index() == prev_w.kind.index() && key_w.elapsed_ms > prev_w.elapsed_ms);
-            if comes_before {
-                indices[j] = prev_idx;
-                j -= 1;
-            } else {
-                break;
-            }
+        while j > 0 && value < key(&rows[usize::from(indices[j - 1])]) {
+            indices[j] = indices[j - 1];
+            j -= 1;
         }
-        indices[j] = key_idx;
-    }
-    (indices, count)
-}
-
-/// Sorts crate indices: active crates first (slowest-first), blocked frontier crates below
-/// (slowest-first).
-fn sorted_crate_indices(crates: &[CrateProgress]) -> ([u8; MAX_CRATES], usize) {
-    let count = crates.len().min(MAX_CRATES);
-    let mut indices = [0u8; MAX_CRATES];
-    for (i, slot) in indices.iter_mut().take(count).enumerate() {
-        *slot = u8::try_from(i).unwrap_or(0);
-    }
-    for i in 1..count {
-        let key_idx = indices[i];
-        let key_c = crates[usize::from(key_idx)];
-        let key_blocked = u8::from(key_c.wait.is_blocked());
-        let mut j = i;
-        while j > 0 {
-            let prev_idx = indices[j - 1];
-            let prev_c = crates[usize::from(prev_idx)];
-            let prev_blocked = u8::from(prev_c.wait.is_blocked());
-            let comes_before = (key_blocked < prev_blocked)
-                || (key_blocked == prev_blocked && key_c.elapsed_ms > prev_c.elapsed_ms);
-            if comes_before {
-                indices[j] = prev_idx;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        indices[j] = key_idx;
-    }
-    (indices, count)
-}
-
-/// Sorts slowest items descending by `elapsed_ms`.
-fn sorted_slowest_indices(slowest: &[SlowItem]) -> ([u8; MAX_SLOWEST], usize) {
-    let count = slowest.len().min(MAX_SLOWEST);
-    let mut indices = [0u8; MAX_SLOWEST];
-    for (i, slot) in indices.iter_mut().take(count).enumerate() {
-        *slot = u8::try_from(i).unwrap_or(0);
-    }
-    for i in 1..count {
-        let key_idx = indices[i];
-        let key_ms = slowest[usize::from(key_idx)].elapsed_ms;
-        let mut j = i;
-        while j > 0 {
-            let prev_idx = indices[j - 1];
-            if key_ms > slowest[usize::from(prev_idx)].elapsed_ms {
-                indices[j] = prev_idx;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        indices[j] = key_idx;
+        indices[j] = u8::try_from(i).expect("dashboard row index fits in u8");
     }
     (indices, count)
 }
@@ -1110,9 +947,15 @@ pub(crate) fn encode_dashboard(
         0
     };
 
-    let (worker_order, worker_count) = sorted_worker_indices(frame.snapshot.workers());
-    let (crate_order, crate_count) = sorted_crate_indices(frame.snapshot.crates());
-    let (slow_order, slow_count) = sorted_slowest_indices(frame.snapshot.slowest());
+    // External work before Blaze, active crates before blocked, longest elapsed first within each.
+    let (worker_order, worker_count) = sorted_indices::<MAX_WORKERS, _, _>(frame.snapshot.workers(), |w| {
+        (w.kind.index(), Reverse(w.elapsed_ms))
+    });
+    let (crate_order, crate_count) = sorted_indices::<MAX_CRATES, _, _>(frame.snapshot.crates(), |c| {
+        (c.wait.is_blocked(), Reverse(c.elapsed_ms))
+    });
+    let (slow_order, slow_count) =
+        sorted_indices::<MAX_SLOWEST, _, _>(frame.snapshot.slowest(), |s| Reverse(s.elapsed_ms));
 
     // Begin synchronized update, autowrap off, cursor home (1,1).
     out.write_str("\x1b[?2026h\x1b[?7l\x1b[H")?;
@@ -1167,33 +1010,34 @@ pub(crate) fn encode_dashboard(
 
     // Body rows (`total_rows - 8`, reserving 3 rows for the bottom strip).
     let body_rows = total_rows.saturating_sub(row_idx + 3);
+    let crates = Pane::Crates(&crate_order[..crate_count]);
+    let workers = Pane::Workers(&worker_order[..worker_count]);
     match layout {
         LayoutMode::Wide => {
-            render_wide_body(
-                &mut row_idx,
-                total_rows,
-                body_rows,
-                wide_left,
-                budget,
-                frame,
-                terminal,
-                &crate_order[..crate_count],
-                &worker_order[..worker_count],
-                out,
-            )?;
+            let divider = if frame.unicode { "│" } else { "|" };
+            let right_w = budget.saturating_sub(wide_left + 1);
+            for r in 0..body_rows {
+                emit_row(&mut row_idx, out, &mut |row| {
+                    let mut left = RowWriter::new(row.out, wide_left);
+                    crates.render(&mut left, r, body_rows, frame, terminal)?;
+                    left.pad_to(wide_left)?;
+                    RowWriter::new(row.out, 1).write_painted(terminal, Token::Dim, divider)?;
+                    workers.render(&mut RowWriter::new(row.out, right_w), r, body_rows, frame, terminal)
+                })?;
+            }
         }
         LayoutMode::Medium | LayoutMode::Compact => {
-            render_medium_body(
-                &mut row_idx,
-                total_rows,
-                body_rows,
-                budget,
-                frame,
-                terminal,
-                &crate_order[..crate_count],
-                &worker_order[..worker_count],
-                out,
-            )?;
+            // Stack workers above crates, reserving two rows for crates when possible.
+            let worker_rows = if body_rows <= 3 {
+                body_rows
+            } else {
+                (body_rows * 65 / 100).max(3).min(body_rows - 2)
+            };
+            for (pane, height) in [(workers, worker_rows), (crates, body_rows - worker_rows)] {
+                for r in 0..height {
+                    emit_row(&mut row_idx, out, &mut |row| pane.render(row, r, height, frame, terminal))?;
+                }
+            }
         }
     }
 
@@ -1228,12 +1072,7 @@ fn render_header_title(
     terminal: &Terminal,
 ) -> fmt::Result {
     let sep = if frame.unicode { " · " } else { " - " };
-    let glyph = if frame.unicode {
-        let idx = usize::try_from((frame.elapsed_ms / 80) % 10).unwrap_or(0);
-        *SPINNER.get(idx).unwrap_or(&"▶ ")
-    } else {
-        "> "
-    };
+    let glyph = if frame.unicode { spinner(frame.elapsed_ms) } else { "> " };
 
     let mut cmd_buf = LineBuf::<32>::new();
     write!(cmd_buf, "blaze {}", frame.command)?;
@@ -1406,7 +1245,7 @@ fn render_header_progress(
     );
 
     row.write_plain(" ")?;
-    write_progress_bar(row, terminal, frame.unicode, eighths, bar_cells)?;
+    write_progress_bar(row, terminal, frame.unicode, eighths, bar_cells, false)?;
     row.write_plain("  ")?;
     row.write_painted(terminal, Token::Number, counts.as_str())?;
     if show_rate {
@@ -1426,7 +1265,7 @@ fn render_header_progress(
 
 /// Renders a horizontal divider across `row.budget`, optionally placing a junction glyph (`┬`/`┴`/`+`)
 /// at exact visual column `col`.
-fn render_rule(
+pub(super) fn render_rule(
     row: &mut RowWriter<'_>,
     terminal: &Terminal,
     unicode: bool,
@@ -1679,122 +1518,53 @@ fn render_phase_pipeline(
     Ok(())
 }
 
-/// Wide-mode 2-pane split body: left `CRATES & FRONTIER` (exact `left_w` cols), `│` at column
-/// `left_w`, right `WORKERS (<active>/<total>)` (up to `budget - left_w - 1` cols).
-fn render_wide_body(
-    row_idx: &mut usize,
-    total_rows: usize,
-    body_rows: usize,
-    left_w: usize,
-    budget: usize,
-    frame: &DashboardFrame<'_>,
-    terminal: &Terminal,
-    crate_order: &[u8],
-    worker_order: &[u8],
-    out: &mut dyn fmt::Write,
-) -> fmt::Result {
-    let divider = if frame.unicode { "│" } else { "|" };
-    let data_rows = body_rows.saturating_sub(1);
-    let crates = frame.snapshot.crates();
-    let workers = frame.snapshot.workers();
-
-    for r in 0..body_rows {
-        if *row_idx >= total_rows {
-            break;
-        }
-        if *row_idx > 0 {
-            out.write_str("\r\n")?;
-        }
-        // Left pane scoped strictly to `left_w` columns and padded to exact `left_w`.
-        {
-            let mut left = RowWriter::new(out, left_w);
-            if r == 0 {
-                render_crates_header(&mut left, crates.len(), terminal)?;
-            } else {
-                let item_row = r - 1;
-                render_crate_slot(&mut left, item_row, data_rows, crate_order, crates, frame, terminal)?;
-            }
-            left.pad_to(left_w)?;
-        }
-        // Exact column `left_w`: vertical pane divider.
-        {
-            let mut mid = RowWriter::new(out, 1);
-            mid.write_painted(terminal, Token::Dim, divider)?;
-        }
-        // Right pane scoped to remaining `budget - left_w - 1` columns.
-        let right_w = budget.saturating_sub(left_w + 1);
-        {
-            let mut right = RowWriter::new(out, right_w);
-            if r == 0 {
-                render_workers_header(&mut right, frame, terminal)?;
-            } else {
-                let item_row = r - 1;
-                render_worker_slot(&mut right, item_row, data_rows, worker_order, workers, frame, terminal)?;
-            }
-        }
-        out.write_str("\x1b[K")?;
-        *row_idx += 1;
-    }
-    Ok(())
+enum Pane<'a> {
+    Crates(&'a [u8]),
+    Workers(&'a [u8]),
 }
 
-/// Medium-mode stacked single-column body: top ~65% workers, bottom ~35% crates.
-fn render_medium_body(
-    row_idx: &mut usize,
-    total_rows: usize,
-    body_rows: usize,
-    budget: usize,
-    frame: &DashboardFrame<'_>,
-    terminal: &Terminal,
-    crate_order: &[u8],
-    worker_order: &[u8],
-    out: &mut dyn fmt::Write,
-) -> fmt::Result {
-    let crates = frame.snapshot.crates();
-    let workers = frame.snapshot.workers();
-    let workers_rows = if body_rows <= 3 {
-        body_rows
-    } else {
-        (body_rows * 65 / 100).max(3).min(body_rows.saturating_sub(2))
-    };
-    let crates_rows = body_rows.saturating_sub(workers_rows);
-
-    let worker_data_rows = workers_rows.saturating_sub(1);
-    for r in 0..workers_rows {
-        if *row_idx >= total_rows {
-            break;
+impl Pane<'_> {
+    fn render(
+        &self,
+        row: &mut RowWriter<'_>,
+        index: usize,
+        height: usize,
+        frame: &DashboardFrame<'_>,
+        terminal: &Terminal,
+    ) -> fmt::Result {
+        if index == 0 {
+            return match self {
+                Self::Crates(order) => render_crates_header(row, order.len(), terminal),
+                Self::Workers(_) => render_workers_header(row, frame, terminal),
+            };
         }
-        if *row_idx > 0 {
-            out.write_str("\r\n")?;
+        let (order, empty, noun) = match self {
+            Self::Crates(order) => (*order, "(no active crates)", "crates"),
+            Self::Workers(order) => (*order, "(idle)", "workers"),
+        };
+        if order.is_empty() {
+            if index == 1 {
+                row.write_plain(" ")?;
+                row.write_painted(terminal, Token::Dim, empty)?;
+            }
+            return Ok(());
         }
-        let mut row = RowWriter::new(out, budget);
-        if r == 0 {
-            render_workers_header(&mut row, frame, terminal)?;
-        } else {
-            render_worker_slot(&mut row, r - 1, worker_data_rows, worker_order, workers, frame, terminal)?;
+        if order.len() >= height && index + 1 == height {
+            let omitted = order.len() - (index - 1);
+            let mut msg = LineBuf::<32>::new();
+            let dots = if frame.unicode { "…" } else { "..." };
+            write!(msg, " {dots} +{omitted} more {noun}")?;
+            return row.write_painted(terminal, Token::Dim, msg.as_str());
         }
-        out.write_str("\x1b[K")?;
-        *row_idx += 1;
+        let Some(&idx) = order.get(index - 1) else {
+            return Ok(());
+        };
+        let i = usize::from(idx);
+        match self {
+            Self::Crates(_) => render_crate_row(row, &frame.snapshot.crates()[i], frame, terminal),
+            Self::Workers(_) => render_worker_row(row, &frame.snapshot.workers()[i], frame, terminal),
+        }
     }
-
-    let crate_data_rows = crates_rows.saturating_sub(1);
-    for r in 0..crates_rows {
-        if *row_idx >= total_rows {
-            break;
-        }
-        if *row_idx > 0 {
-            out.write_str("\r\n")?;
-        }
-        let mut row = RowWriter::new(out, budget);
-        if r == 0 {
-            render_crates_header(&mut row, crates.len(), terminal)?;
-        } else {
-            render_crate_slot(&mut row, r - 1, crate_data_rows, crate_order, crates, frame, terminal)?;
-        }
-        out.write_str("\x1b[K")?;
-        *row_idx += 1;
-    }
-    Ok(())
 }
 
 fn render_crates_header(row: &mut RowWriter<'_>, count: usize, terminal: &Terminal) -> fmt::Result {
@@ -1820,39 +1590,6 @@ fn render_workers_header(
     let mut tag = LineBuf::<24>::new();
     write!(tag, " ({active}/{total})")?;
     row.write_painted(terminal, Token::Number, tag.as_str())
-}
-
-fn render_crate_slot(
-    row: &mut RowWriter<'_>,
-    item_row: usize,
-    data_rows: usize,
-    order: &[u8],
-    crates: &[CrateProgress],
-    frame: &DashboardFrame<'_>,
-    terminal: &Terminal,
-) -> fmt::Result {
-    if order.is_empty() {
-        if item_row == 0 {
-            row.write_plain(" ")?;
-            row.write_painted(terminal, Token::Dim, "(no active crates)")?;
-        }
-        return Ok(());
-    }
-    let overflow = order.len() > data_rows;
-    if overflow && item_row + 1 == data_rows {
-        let omitted = order.len().saturating_sub(data_rows.saturating_sub(1));
-        let mut msg = LineBuf::<32>::new();
-        let dots = if frame.unicode { "…" } else { "..." };
-        write!(msg, " {dots} +{omitted} more crates")?;
-        return row.write_painted(terminal, Token::Dim, msg.as_str());
-    }
-    let Some(&idx) = order.get(item_row) else {
-        return Ok(());
-    };
-    let Some(item) = crates.get(usize::from(idx)) else {
-        return Ok(());
-    };
-    render_crate_row(row, item, frame, terminal)
 }
 
 fn render_crate_row(
@@ -1894,13 +1631,7 @@ fn render_crate_row(
     }
 
     // Active crate: ` <name>  <8-cell mini bar> <pct%> <elapsed>`.
-    let pct = if item.total > 0 {
-        u8::try_from(u64::from(item.done.min(item.total)).saturating_mul(100) / u64::from(item.total))
-            .unwrap_or(100)
-            .min(100)
-    } else {
-        0
-    };
+    let pct = progress_pct(item.done, item.total, 100, false);
     let mut pct_buf = LineBuf::<8>::new();
     write!(pct_buf, "{pct:3}%")?;
     let timer = format_timer(eff_ms)?;
@@ -1917,46 +1648,13 @@ fn render_crate_row(
     if bar_start >= row.used + 1 {
         row.pad_to(bar_start)?;
         let eighths = bar_eighths(item.done, item.total, 100, item.active_workers > 0, mini_cells);
-        write_progress_bar(row, terminal, frame.unicode, eighths, mini_cells)?;
+        write_progress_bar(row, terminal, frame.unicode, eighths, mini_cells, false)?;
         row.write_plain(" ")?;
         row.write_painted(terminal, Token::Number, pct_buf.as_str())?;
         row.write_plain(" ")?;
         row.write_painted(terminal, elapsed_heat_token(eff_ms), timer.as_str())?;
     }
     Ok(())
-}
-
-fn render_worker_slot(
-    row: &mut RowWriter<'_>,
-    item_row: usize,
-    data_rows: usize,
-    order: &[u8],
-    workers: &[WorkerLane],
-    frame: &DashboardFrame<'_>,
-    terminal: &Terminal,
-) -> fmt::Result {
-    if order.is_empty() {
-        if item_row == 0 {
-            row.write_plain(" ")?;
-            row.write_painted(terminal, Token::Dim, "(idle)")?;
-        }
-        return Ok(());
-    }
-    let overflow = order.len() > data_rows;
-    if overflow && item_row + 1 == data_rows {
-        let omitted = order.len().saturating_sub(data_rows.saturating_sub(1));
-        let mut msg = LineBuf::<32>::new();
-        let dots = if frame.unicode { "…" } else { "..." };
-        write!(msg, " {dots} +{omitted} more workers")?;
-        return row.write_painted(terminal, Token::Dim, msg.as_str());
-    }
-    let Some(&idx) = order.get(item_row) else {
-        return Ok(());
-    };
-    let Some(worker) = workers.get(usize::from(idx)) else {
-        return Ok(());
-    };
-    render_worker_row(row, worker, frame, terminal)
 }
 
 fn render_worker_row(

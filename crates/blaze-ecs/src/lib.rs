@@ -47,6 +47,48 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
+// List fields in teardown order. Only Alloc frees backing storage for nested
+// containers. Bump and Arena still have to consume their linear elements.
+macro_rules! drop_fields {
+    ([$lt:lifetime $($bounds:tt)*] $ty:ty { $($fields:tt)* }) => {
+        drop_fields!(@impl Alloc [$lt $($bounds)*] $ty { $($fields)* });
+        drop_fields!(@impl Bump [$lt $($bounds)*] $ty { $($fields)* });
+        drop_fields!(@impl Arena [$lt $($bounds)*] $ty { $($fields)* });
+    };
+    (@impl $cx:ident [$lt:lifetime $($bounds:tt)*] $ty:ty {
+        $($([$index:tt])? $field:ident $(: $kind:ident)?),+ $(,)?
+    }) => {
+        impl<$lt $($bounds)*> DropWith<$cx<$lt>> for $ty {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: $cx<$lt>) {
+                let Self { $($($index:)? $field,)+ .. } = self;
+                $(drop_fields!(@field $cx cx $field $($kind)?);)+
+            }
+        }
+    };
+    (@field $cx:ident $ctx:ident $f:ident) => { $f.drop_with($ctx) };
+    (@field $cx:ident $ctx:ident $f:ident plain) => { drop($f) };
+    (@field Alloc $ctx:ident $f:ident elements) => { $f.drop_with_alloc_elems($ctx) };
+    (@field $cx:ident $ctx:ident $f:ident elements) => { $f.drop_in_bump_each($ctx) };
+    (@field Alloc $ctx:ident $f:ident keys) => { drop_flatmap_linear_key($f, $ctx) };
+    (@field $cx:ident $ctx:ident $f:ident keys) => { bump_flatmap_linear_key($f, $ctx) };
+    (@field Alloc $ctx:ident $f:ident values) => { drop_flatmap_linear_val($f, $ctx) };
+    (@field $cx:ident $ctx:ident $f:ident values) => { bump_flatmap_linear_val($f, $ctx) };
+}
+
+// The explicit free method uses the same field order as allocator teardown.
+macro_rules! free_with_alloc {
+    ($lt:lifetime, $doc:literal) => {
+        #[doc = $doc]
+        #[inline]
+        #[blaze::consumes]
+        pub fn free(self) using alloc: Alloc<$lt> {
+            self.drop_with(alloc);
+        }
+    };
+}
+
 pub mod column;
 pub mod defer;
 pub mod error;

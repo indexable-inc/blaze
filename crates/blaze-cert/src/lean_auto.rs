@@ -32,10 +32,11 @@
 //! 7. **Deterministic seeded portfolio** ([`auto_prove_portfolio`]) partitioning fuel across
 //!    multiple strategies and seeds.
 
-use blaze_int::idx;
+use blaze_int::{Int, idx};
 use blaze_own::cap::Vec;
 use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
 
+use crate::opt_gate::splitmix64;
 use crate::guarded::{Guarded, guard};
 
 use crate::lean_kernel::{
@@ -230,35 +231,19 @@ impl<'a> AutoOutcome<'a> {
 // Deterministic SplitMix64 PRNG
 // =================================================================================================
 
-#[derive(Clone, Copy, Debug)]
-struct SplitMix64 {
-    state: u64,
+/// Preserve canonical heuristic order when seed is zero.
+fn tie_break(seed: u64, tag: u64) -> u64 {
+    if seed == 0 {
+        return 0;
+    }
+    let mut state = seed ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    splitmix64(&mut state)
 }
 
-impl SplitMix64 {
-    #[inline]
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Deterministic hash-based tie-breaker combining `seed` and `tag`.
-    /// When `seed == 0`, returns `0` so canonical heuristic order is preserved exactly.
-    #[inline]
-    fn tie_break(seed: u64, tag: u64) -> u64 {
-        if seed == 0 {
-            return 0;
-        }
-        let mut s = Self::new(seed ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        s.next_u64()
+fn shuffle<T>(items: &mut [T], state: &mut u64) {
+    for i in (1..items.len()).rev() {
+        let j = splitmix64(state).truncate_to::<usize>() % (i + 1);
+        items.swap(i, j);
     }
 }
 
@@ -412,7 +397,7 @@ pub fn auto_prove_portfolio<'a>(
         Strategy::BackwardWide,
     ];
 
-    let mut prng = SplitMix64::new(base_seed ^ 0x517C_C1B7_2722_0A95);
+    let mut prng = base_seed ^ 0x517C_C1B7_2722_0A95;
     let mut remaining = total_fuel;
     let mut cumulative_used: u32 = 0;
     let mut last_failure: Option<AutoFailure<'a>> = None;
@@ -428,7 +413,7 @@ pub fn auto_prove_portfolio<'a>(
             (remaining / slices_left).max(1)
         };
         let strategy = strategies[idx(i) % strategies.len()];
-        let seed = if i == 0 { base_seed } else { prng.next_u64() | 1 };
+        let seed = if i == 0 { base_seed } else { splitmix64(&mut prng) | 1 };
         let cfg = AutoConfig::new(slice_fuel, seed).with_strategy(strategy);
 
         match auto_prove(env, goal_ty, cfg) {
@@ -693,43 +678,15 @@ impl<'a> EnvIndex<'a> {
 // Core Expression Helpers & Pure-CIC Proof Combinators
 // =================================================================================================
 
-fn decompose_app<'a>(env: &KernelEnv<'a>, mut e: ExprId) -> (ExprId, Guarded<'a, Vec<ExprId>>) {
-    with alloc = env.alloc() {
-        let mut args = guard(Vec::new(), alloc);
-        while let Expr::App(f, a) = env.expr(e) {
-            args.0.push(a);
-            e = f;
-        }
-        args.0.reverse();
-        (e, args)
-    }
-}
-
 fn decompose_eq(
     env: &mut KernelEnv<'_>,
     idx_env: &EnvIndex<'_>,
     ty: ExprId,
 ) -> Option<(LevelId, ExprId, ExprId, ExprId)> {
-    let eq_n = idx_env.eq_n?;
-    let try_one = |env: &KernelEnv<'_>, e: ExprId| -> Option<(LevelId, ExprId, ExprId, ExprId)> {
-        let (head, args_storage) = decompose_app(env, e);
-        let args = &args_storage.0;
-        if args.len() == 3
-            && let Expr::Const { name, levels } = env.expr(head)
-            && name == eq_n
-        {
-            let lvls = env.const_levels(levels);
-            if lvls.len() == 1 {
-                return Some((lvls[0], args[0], args[1], args[2]));
-            }
-        }
-        None
-    };
-    if let Some(res) = try_one(env, ty) {
-        return Some(res);
-    }
-    let w = env.whnf(ty).ok()?;
-    if w != ty { try_one(env, w) } else { None }
+    env.match_const_app(ty, idx_env.eq_n?, |levels, args| match (levels, args) {
+        ([u], [alpha, lhs, rhs]) => Some((*u, *alpha, *lhs, *rhs)),
+        _ => None,
+    })
 }
 
 fn decompose_binary(
@@ -737,23 +694,10 @@ fn decompose_binary(
     expected_name: Option<NameId>,
     ty: ExprId,
 ) -> Option<(ExprId, ExprId)> {
-    let target = expected_name?;
-    let try_one = |env: &KernelEnv<'_>, e: ExprId| -> Option<(ExprId, ExprId)> {
-        let (head, args_storage) = decompose_app(env, e);
-        let args = &args_storage.0;
-        if args.len() == 2
-            && let Expr::Const { name, .. } = env.expr(head)
-            && name == target
-        {
-            return Some((args[0], args[1]));
-        }
-        None
-    };
-    if let Some(res) = try_one(env, ty) {
-        return Some(res);
-    }
-    let w = env.whnf(ty).ok()?;
-    if w != ty { try_one(env, w) } else { None }
+    env.match_const_app(ty, expected_name?, |_, args| match args {
+        [lhs, rhs] => Some((*lhs, *rhs)),
+        _ => None,
+    })
 }
 
 fn decompose_exists(
@@ -761,26 +705,10 @@ fn decompose_exists(
     idx_env: &EnvIndex<'_>,
     ty: ExprId,
 ) -> Option<(LevelId, ExprId, ExprId)> {
-    let ex_n = idx_env.exists_n?;
-    let try_one = |env: &KernelEnv<'_>, e: ExprId| -> Option<(LevelId, ExprId, ExprId)> {
-        let (head, args_storage) = decompose_app(env, e);
-        let args = &args_storage.0;
-        if args.len() == 2
-            && let Expr::Const { name, levels } = env.expr(head)
-            && name == ex_n
-        {
-            let lvls = env.const_levels(levels);
-            if lvls.len() == 1 {
-                return Some((lvls[0], args[0], args[1]));
-            }
-        }
-        None
-    };
-    if let Some(res) = try_one(env, ty) {
-        return Some(res);
-    }
-    let w = env.whnf(ty).ok()?;
-    if w != ty { try_one(env, w) } else { None }
+    env.match_const_app(ty, idx_env.exists_n?, |levels, args| match (levels, args) {
+        ([u], [alpha, pred]) => Some((*u, *alpha, *pred)),
+        _ => None,
+    })
 }
 
 fn is_const_named(env: &KernelEnv<'_>, e: ExprId, target: Option<NameId>) -> bool {
@@ -967,8 +895,8 @@ fn mk_ctor_ne_false(
     let true_intro_n = idx_env.true_intro_n?;
     let false_n = idx_env.false_n?;
 
-    let (l_head, _) = decompose_app(env, lhs);
-    let (r_head, _) = decompose_app(env, rhs);
+    let (l_head, _) = env.unpack_app_spine(lhs);
+    let (r_head, _) = env.unpack_app_spine(rhs);
     let Expr::Const { name: l_ctor, .. } = env.expr(l_head) else { return None };
     let Expr::Const { name: r_ctor, .. } = env.expr(r_head) else { return None };
 
@@ -1111,31 +1039,6 @@ fn replace_first_subterm(
             }
         }
         _ => Some((haystack, false)),
-    }
-}
-
-/// Check if `target_fvar` appears anywhere inside `expr`.
-fn expr_contains_fvar(env: &KernelEnv<'_>, expr: ExprId, target_fvar: u32, depth: u32) -> bool {
-    if depth > 64 {
-        return true;
-    }
-    match env.expr(expr) {
-        Expr::FVar { id, .. } => id == target_fvar,
-        Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => false,
-        Expr::App(f, a) => {
-            expr_contains_fvar(env, f, target_fvar, depth + 1)
-                || expr_contains_fvar(env, a, target_fvar, depth + 1)
-        }
-        Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
-            expr_contains_fvar(env, binder_ty, target_fvar, depth + 1)
-                || expr_contains_fvar(env, body, target_fvar, depth + 1)
-        }
-        Expr::LetE { ty, val, body } => {
-            expr_contains_fvar(env, ty, target_fvar, depth + 1)
-                || expr_contains_fvar(env, val, target_fvar, depth + 1)
-                || expr_contains_fvar(env, body, target_fvar, depth + 1)
-        }
-        Expr::Proj { expr, .. } => expr_contains_fvar(env, expr, target_fvar, depth + 1),
     }
 }
 
@@ -2120,7 +2023,7 @@ fn try_congruence_closure<'a>(
         let n = cc.nodes.0.len();
         for i in 0..n {
             let e = cc.nodes.0[i].expr;
-            let (head, _) = decompose_app(env, e);
+            let (head, _) = env.unpack_app_spine(e);
             if let Expr::Const { name: c_name, .. } = env.expr(head)
                 && let Some(DeclKind::Ctor { ind_name, ctor_idx, num_params: 0, .. }) =
                     env.decl_kind(c_name)
@@ -2310,7 +2213,7 @@ fn try_logical_non_invertible<'a>(
     // Goal `Or A B`: seeded order between `inl` and `inr`, backtracking cleanly.
     if let Some((a, b)) = decompose_binary(env, idx_env.or_n, goal_whnf) {
         let tag = (u64::from(depth) << 32) ^ u64::from(state.tactic_steps) ^ 0x0B0B_1001;
-        let try_right_first = SplitMix64::tie_break(state.config.seed, tag) & 1 == 1;
+        let try_right_first = tie_break(state.config.seed, tag) & 1 == 1;
         let sides = if try_right_first { [false, true] } else { [true, false] };
         for is_left in sides {
             if is_left {
@@ -2345,7 +2248,7 @@ fn try_logical_non_invertible<'a>(
             }
         }
         // Add nullary constructors of `alpha` (e.g. `Nat.zero`, `Bool.true`, `Bool.false`, `True.intro`).
-        let (alpha_head, alpha_args_storage) = decompose_app(env, alpha);
+        let (alpha_head, alpha_args_storage) = env.unpack_app_spine(alpha);
         let alpha_args = &alpha_args_storage.0;
         if alpha_args.is_empty()
             && let Expr::Const { name: ind_n, .. } = env.expr(alpha_head)
@@ -2369,14 +2272,9 @@ fn try_logical_non_invertible<'a>(
         }
         // Deterministic seeded ordering of witnesses (arena-ID independent).
         if state.config.seed != 0 && witnesses.0.len() > 1 {
-            let mut rng = SplitMix64::new(
-                state.config.seed ^ (u64::from(depth) << 32) ^ u64::from(state.tactic_steps) ^ 0xE715_7500,
-            );
-            let slice = witnesses.0.as_mut_slice();
-            for i in (1..slice.len()).rev() {
-                let j = (rng.next_u64() as usize) % (i + 1);
-                slice.swap(i, j);
-            }
+            let mut rng = state.config.seed ^ (u64::from(depth) << 32)
+                ^ u64::from(state.tactic_steps) ^ 0xE715_7500;
+            shuffle(witnesses.0.as_mut_slice(), &mut rng);
         }
 
         for &w in witnesses.0.as_slice() {
@@ -2456,23 +2354,10 @@ fn try_equational_rewrite<'a>(
         while local_end < rules.0.len() && rules.0[local_end].is_local {
             local_end += 1;
         }
-        let mut rng = SplitMix64::new(
-            state.config.seed ^ (u64::from(depth) << 32) ^ u64::from(rw_steps) ^ 0x5257_0000,
-        );
-        if local_end > 1 {
-            let s = &mut rules.0.as_mut_slice()[..local_end];
-            for i in (1..s.len()).rev() {
-                let j = (rng.next_u64() as usize) % (i + 1);
-                s.swap(i, j);
-            }
-        }
-        if rules.0.len() > local_end + 1 {
-            let s = &mut rules.0.as_mut_slice()[local_end..];
-            for i in (1..s.len()).rev() {
-                let j = (rng.next_u64() as usize) % (i + 1);
-                s.swap(i, j);
-            }
-        }
+        let mut rng = state.config.seed ^ (u64::from(depth) << 32) ^ u64::from(rw_steps) ^ 0x5257_0000;
+        let (local, global) = rules.0.as_mut_slice().split_at_mut(local_end);
+        shuffle(local, &mut rng);
+        shuffle(global, &mut rng);
     }
 
     // Collect all subterms of `g_lhs` and `g_rhs` (prefer original un-unfolded terms first so
@@ -2691,9 +2576,9 @@ fn try_equational_rewrite<'a>(
 /// Detect permutative / commutative rules such as `add a b = add b a` (same head constant and
 /// identical arity of pattern variables, just reordered).
 fn is_permutative_rule(env: &KernelEnv<'_>, lhs: ExprId, rhs: ExprId, mvars: &[u32]) -> bool {
-    let (lh, la_storage) = decompose_app(env, lhs);
+    let (lh, la_storage) = env.unpack_app_spine(lhs);
     let la = &la_storage.0;
-    let (rh, ra_storage) = decompose_app(env, rhs);
+    let (rh, ra_storage) = env.unpack_app_spine(rhs);
     let ra = &ra_storage.0;
     if lh != rh || la.len() != ra.len() || la.is_empty() {
         return false;
@@ -2934,7 +2819,7 @@ fn collect_backward_candidates<'a>(
                 binders,
                 assign: base_assign,
                 unassigned_premises: unassigned_props,
-                tie_score: SplitMix64::tie_break(seed, tag),
+                tie_score: tie_break(seed, tag),
             });
         }
         return;
@@ -2992,7 +2877,7 @@ fn collect_backward_candidates<'a>(
                         binders: binders_copy,
                         assign,
                         unassigned_premises: rem_props,
-                        tie_score: SplitMix64::tie_break(seed, tag ^ ((h_idx as u64) << 16)),
+                        tie_score: tie_break(seed, tag ^ (h_idx.widen_to::<u64>() << 16)),
                     });
                 }
             }
@@ -3021,7 +2906,7 @@ fn try_cases_and_induction<'a>(
 
     for h in ctx.hyps.0.as_slice() {
         let Some(fv_id) = h.fvar_id else { continue };
-        if !expr_contains_fvar(env, goal, fv_id, 0) {
+        if !env.contains_fvar(goal, Some(fv_id), 0) {
             continue;
         }
         let Ok(ty_w) = env.whnf(h.ty) else { continue };
@@ -3072,7 +2957,7 @@ fn try_cases_and_induction<'a>(
         let mut scored = guard(Vec::new(), env.alloc());
         for (pos, &(fv_id, fv_expr, ind_ty)) in nat_vars.0.as_slice().iter().enumerate() {
             let rec_score = score_nat_induction_var(env, goal, fv_id);
-            let tie = SplitMix64::tie_break(state.config.seed, (pos as u64) ^ 0x1D0C_7104);
+            let tie = tie_break(state.config.seed, pos.widen_to::<u64>() ^ 0x1D0C_7104);
             with alloc = scored.1 {
                 scored.0.push((rec_score, tie, pos, fv_id, fv_expr, ind_ty));
             }
@@ -3129,7 +3014,7 @@ fn score_nat_induction_var(env: &KernelEnv<'_>, goal: ExprId, fv_id: u32) -> u32
     let mut last_arg_hits = 0u32;
     let mut first_arg_hits = 0u32;
     for &s in subs.0.as_slice() {
-        let (head, args_storage) = decompose_app(env, s);
+        let (head, args_storage) = env.unpack_app_spine(s);
         let args = &args_storage.0;
         if let Expr::Const { name, .. } = env.expr(head)
             && matches!(env.decl_kind(name), Some(DeclKind::Def { is_theorem: false }))

@@ -32,6 +32,7 @@ use std::{
     },
 };
 use std::{
+    fs::write as write_file,
     io::{self, Write as _},
     path::Path,
     sync::Arc,
@@ -58,7 +59,6 @@ use blaze_fact_shim::{REPLY_V1, format_rustc_subject, pkg_config, reply_digest};
 use blaze_fact_shim::{make_fifo_path, open_fifo_rw_nonblock, read_file_capped};
 pub use blaze_fact_shim::{load_rpc_ready, rpc_ask_rustc_probe, shim_main};
 use blaze_ids::ContentId;
-use blaze_own::cap::String as CapString;
 use blaze_own::{Alloc, Heap, String, Vec};
 #[cfg(unix)]
 use blaze_sys::{
@@ -71,22 +71,10 @@ const MAX_RPC_DOORBELL_BUF: usize = 64 * 1024;
 #[cfg(unix)]
 const RPC_POLL_SLICE: Duration = Duration::from_millis(250);
 
-fn write_file(path: &str, bytes: &[u8]) -> io::Result<()> {
-    std::fs::write(path, bytes)
-}
-
-fn join_parts<'a>(parts: &[&str]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::new(), alloc);
-    for part in parts {
-        out.0.push_str(part);
-    }
-    out
-}
-
 #[cfg(unix)]
 use crate::script_probes;
 use crate::{
-    guarded::{Guarded, format_scratch, guard},
+    guarded::{format_scratch, join_parts},
     fact_pins::{FactNow, fact_now},
     script_probes::ScriptProbes,
     script_sandbox::{Read, file_answer},
@@ -331,6 +319,19 @@ fn write_rpc_response_and_wake(rpc_dir: &str, id: &str, resp: &ProbeRpcResponse<
 }
 
 #[cfg(unix)]
+fn refuse_rpc(rpc_dir: &str, id: &str, stderr: &str, alloc: Alloc<'_>) {
+    let resp = ProbeRpcResponse {
+        answered: false,
+        code: REFUSED_CODE,
+        probe_key: [0; 32],
+        digest: [0; 32],
+        stdout: b"",
+        stderr: stderr.as_bytes(),
+    };
+    write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
+}
+
+#[cfg(unix)]
 fn handle_one_probe_rpc(
     rpc_dir: &str,
     id: &str,
@@ -345,20 +346,16 @@ fn handle_one_probe_rpc(
             subject: "rustc\n<probe-rpc>".to_owned(),
             why: "unable to reserve scratch frame".to_owned(),
         });
-        let resp = ProbeRpcResponse {
-            answered: false,
-            code: REFUSED_CODE,
-            probe_key: [0; 32],
-            digest: [0; 32],
-            stdout: b"",
-            stderr: err_msg.as_bytes(),
-        };
-        let heap = Heap::process();
-        write_rpc_response_and_wake(rpc_dir, id, &resp, heap.alloc());
+        refuse_rpc(rpc_dir, id, &err_msg, Heap::process().alloc());
         return;
     };
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
+    let mut refuse_request = |why: std::string::String| {
+        let stderr = format!("{SHIM_NAME}: probe RPC refused (rule 3): {why}\n");
+        report.refused.push(ProbeRpcRefusal { subject: "rustc\n<probe-rpc>".to_owned(), why });
+        refuse_rpc(rpc_dir, id, &stderr, alloc);
+    };
     let req_path = format!("{rpc_dir}/q-{id}.req");
     let raw = match read_file_capped(Path::new(&req_path), MAX_RPC_REQ_BYTES, alloc) {
         Ok(bytes) => {
@@ -367,52 +364,16 @@ fn handle_one_probe_rpc(
         }
         Err(e) => {
             let _ = std::fs::remove_file(&req_path);
-            let why = format!("reading probe RPC request `{req_path}`: {e}");
-            let stderr = format!("{SHIM_NAME}: probe RPC refused (rule 3): {why}\n");
-            report.refused.push(ProbeRpcRefusal { subject: "rustc\n<probe-rpc>".to_owned(), why });
-            let resp = ProbeRpcResponse {
-                answered: false,
-                code: REFUSED_CODE,
-                probe_key: [0; 32],
-                digest: [0; 32],
-                stdout: b"",
-                stderr: stderr.as_bytes(),
-            };
-            write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
-            return;
+            return refuse_request(format!("reading probe RPC request `{req_path}`: {e}"));
         }
     };
     let req = match fact_shim::decode_probe_rpc_request(raw.as_slice(), alloc) {
         Ok(req) if &req.token == expected_token => req,
         Ok(_) => {
-            let why = "probe RPC authentication token mismatch".to_owned();
-            let stderr = format!("{SHIM_NAME}: probe RPC refused (rule 3): {why}\n");
-            report.refused.push(ProbeRpcRefusal { subject: "rustc\n<probe-rpc>".to_owned(), why });
-            let resp = ProbeRpcResponse {
-                answered: false,
-                code: REFUSED_CODE,
-                probe_key: [0; 32],
-                digest: [0; 32],
-                stdout: b"",
-                stderr: stderr.as_bytes(),
-            };
-            write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
-            return;
+            return refuse_request("probe RPC authentication token mismatch".to_owned());
         }
         Err(e) => {
-            let why = format!("decoding probe RPC request: {e}");
-            let stderr = format!("{SHIM_NAME}: probe RPC refused (rule 3): {why}\n");
-            report.refused.push(ProbeRpcRefusal { subject: "rustc\n<probe-rpc>".to_owned(), why });
-            let resp = ProbeRpcResponse {
-                answered: false,
-                code: REFUSED_CODE,
-                probe_key: [0; 32],
-                digest: [0; 32],
-                stdout: b"",
-                stderr: stderr.as_bytes(),
-            };
-            write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
-            return;
+            return refuse_request(format!("decoding probe RPC request: {e}"));
         }
     };
 
@@ -442,15 +403,7 @@ fn handle_one_probe_rpc(
             let why = err.to_string();
             let stderr = format!("{SHIM_NAME}: `{}` refused (rule 3): {why}\n", subject.replace('\n', " "));
             report.refused.push(ProbeRpcRefusal { subject, why });
-            let resp = ProbeRpcResponse {
-                answered: false,
-                code: REFUSED_CODE,
-                probe_key: [0; 32],
-                digest: [0; 32],
-                stdout: b"",
-                stderr: stderr.as_bytes(),
-            };
-            write_rpc_response_and_wake(rpc_dir, id, &resp, alloc);
+            refuse_rpc(rpc_dir, id, &stderr, alloc);
         }
     }
 }
@@ -556,15 +509,7 @@ impl ProbeRpcServer {
                                         subject: "rustc\n<probe-rpc>".to_owned(),
                                         why,
                                     });
-                                    let resp = ProbeRpcResponse {
-                                        answered: false,
-                                        code: REFUSED_CODE,
-                                        probe_key: [0; 32],
-                                        digest: [0; 32],
-                                        stdout: b"",
-                                        stderr: stderr.as_bytes(),
-                                    };
-                                    write_rpc_response_and_wake(&rpc_dir_thread, &id_owned, &resp, Heap::process().alloc());
+                                    refuse_rpc(&rpc_dir_thread, &id_owned, &stderr, Heap::process().alloc());
                                     continue;
                                 }
                                 handle_one_probe_rpc(

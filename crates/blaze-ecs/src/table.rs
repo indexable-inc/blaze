@@ -36,32 +36,7 @@ impl ArchetypeKey {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for ArchetypeKey {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self(v) = self;
-        v.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for ArchetypeKey {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self(v) = self;
-        v.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for ArchetypeKey {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self(v) = self;
-        v.drop_with(cx);
-    }
-}
+drop_fields!(['a] ArchetypeKey { [0] ids });
 
 impl PartialEq for ArchetypeKey {
     #[inline]
@@ -232,45 +207,23 @@ impl<'a> Table<'a> {
     /// Check whether `row` has component `cid` enabled (for Flecs 4.2 `CanToggle`).
     #[inline]
     pub fn row_is_enabled(&self, cid: ComponentId, row: usize) -> bool {
-        if let Some(idx) = self.column_index(cid) {
-            if let Some(entry) = self.columns.as_slice().get(idx) {
-                return entry.col.is_row_enabled(row);
-            }
-        }
-        true
+        self.entry(cid).map_or(true, |e| e.col.is_row_enabled(row))
     }
 
-    /// Check whether `row` has every component in `cids` enabled (for Flecs 4.2 `CanToggle`).
+    /// Check whether all queried components are enabled at this row.
     #[inline]
     pub fn row_is_enabled_for_all(&self, cids: &[ComponentId], row: usize) -> bool {
-        for &cid in cids {
-            if let Some(idx) = self.column_index(cid) {
-                if let Some(entry) = self.columns.as_slice().get(idx) {
-                    if !entry.col.is_row_enabled(row) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        cids.iter().all(|&cid| self.row_is_enabled(cid, row))
     }
 
-    /// Fast-path check: returns `true` iff any column in `cids` has at least one disabled row.
+    /// Check whether any queried column has a disabled row.
     #[inline]
     pub fn has_any_disabled_in(&self, cids: &[ComponentId]) -> bool {
-        let len = self.entities.len();
-        for &cid in cids {
-            if let Some(idx) = self.column_index(cid) {
-                if let Some(entry) = self.columns.as_slice().get(idx) {
-                    if let Some(bits) = entry.col.enabled_bits() {
-                        if bits.count_ones() < len {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        cids.iter().any(|&cid| {
+            self.entry(cid)
+                .and_then(|entry| entry.col.enabled_bits())
+                .is_some_and(|bits| bits.count_ones() < self.len())
+        })
     }
 
     /// Count rows in this table where all components in `cids` are enabled.
@@ -279,26 +232,29 @@ impl<'a> Table<'a> {
         if !self.has_any_disabled_in(cids) {
             return self.entities.len();
         }
-        let mut count = 0usize;
-        for row in 0..self.entities.len() {
-            if self.row_is_enabled_for_all(cids, row) {
-                count = count.saturating_add(1);
-            }
-        }
-        count
+        (0..self.len()).filter(|&row| self.row_is_enabled_for_all(cids, row)).count()
+    }
+
+    #[inline]
+    fn entry(&self, cid: ComponentId) -> Option<&TableColumn<'a>> {
+        self.columns.as_slice().get(self.column_index(cid)?)
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, cid: ComponentId) -> Option<&mut TableColumn<'a>> {
+        let idx = self.column_index(cid)?;
+        self.columns.get_mut_at(idx)
     }
 
     /// Contiguous read-only slice for component `cid`.
     pub fn column<T: 'static>(&self, cid: ComponentId) -> Result<&[T], EcsError> {
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_slice().get(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry(cid).ok_or(EcsError::MissingComponent(cid))?;
         downcast_slice::<T>(entry.col.as_ref(), cid)
     }
 
     /// Contiguous mutable slice for component `cid`.
     pub fn column_mut<T: 'static>(&mut self, cid: ComponentId) -> Result<&mut [T], EcsError> {
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry_mut(cid).ok_or(EcsError::MissingComponent(cid))?;
         downcast_slice_mut::<T>(entry.col.as_mut(), cid)
     }
 
@@ -313,24 +269,11 @@ impl<'a> Table<'a> {
         }
         let i1 = self.column_index(c1).ok_or(EcsError::MissingComponent(c1))?;
         let i2 = self.column_index(c2).ok_or(EcsError::MissingComponent(c2))?;
-        let slice = self.columns.as_mut_slice();
-        if i1 < i2 {
-            let (left, right) =
-                slice.split_at_mut_checked(i2).ok_or(EcsError::MissingComponent(c2))?;
-            let e1 = left.get_mut(i1).ok_or(EcsError::MissingComponent(c1))?;
-            let e2 = right.get_mut(0).ok_or(EcsError::MissingComponent(c2))?;
-            let s1 = downcast_slice_mut::<T1>(e1.col.as_mut(), c1)?;
-            let s2 = downcast_slice_mut::<T2>(e2.col.as_mut(), c2)?;
-            Ok((s1, s2))
-        } else {
-            let (left, right) =
-                slice.split_at_mut_checked(i1).ok_or(EcsError::MissingComponent(c1))?;
-            let e2 = left.get_mut(i2).ok_or(EcsError::MissingComponent(c2))?;
-            let e1 = right.get_mut(0).ok_or(EcsError::MissingComponent(c1))?;
-            let s1 = downcast_slice_mut::<T1>(e1.col.as_mut(), c1)?;
-            let s2 = downcast_slice_mut::<T2>(e2.col.as_mut(), c2)?;
-            Ok((s1, s2))
-        }
+        let (_, e1, _, e2, _, _, _) = split_2mut(self.columns.as_mut_slice(), i1, c1, i2, c2)?;
+        Ok((
+            downcast_slice_mut::<T1>(e1.col.as_mut(), c1)?,
+            downcast_slice_mut::<T2>(e2.col.as_mut(), c2)?,
+        ))
     }
 
     /// Safe disjoint borrow of one mutable component column and one shared component column.
@@ -344,24 +287,12 @@ impl<'a> Table<'a> {
         }
         let iw = self.column_index(cw).ok_or(EcsError::MissingComponent(cw))?;
         let ir = self.column_index(cr).ok_or(EcsError::MissingComponent(cr))?;
-        let slice = self.columns.as_mut_slice();
-        if iw < ir {
-            let (left, right) =
-                slice.split_at_mut_checked(ir).ok_or(EcsError::MissingComponent(cr))?;
-            let ew = left.get_mut(iw).ok_or(EcsError::MissingComponent(cw))?;
-            let er = right.get(0).ok_or(EcsError::MissingComponent(cr))?;
-            let sw = downcast_slice_mut::<W>(ew.col.as_mut(), cw)?;
-            let sr = downcast_slice::<R>(er.col.as_ref(), cr)?;
-            Ok((sw, sr))
-        } else {
-            let (left, right) =
-                slice.split_at_mut_checked(iw).ok_or(EcsError::MissingComponent(cw))?;
-            let er = left.get(ir).ok_or(EcsError::MissingComponent(cr))?;
-            let ew = right.get_mut(0).ok_or(EcsError::MissingComponent(cw))?;
-            let sw = downcast_slice_mut::<W>(ew.col.as_mut(), cw)?;
-            let sr = downcast_slice::<R>(er.col.as_ref(), cr)?;
-            Ok((sw, sr))
-        }
+        let (before, ew, after) = split_1mut(self.columns.as_mut_slice(), iw, cw)?;
+        let er = pick_ref_around_1(before, iw, after, ir, cr)?;
+        Ok((
+            downcast_slice_mut::<W>(ew.col.as_mut(), cw)?,
+            downcast_slice::<R>(er.col.as_ref(), cr)?,
+        ))
     }
 
     /// Shared borrows of two component columns.
@@ -531,8 +462,7 @@ impl<'a> Table<'a> {
 
     /// Read a single entity's component value at `row`.
     pub(crate) fn get_row<T: 'static>(&self, cid: ComponentId, row: usize) -> Result<&T, EcsError> {
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_slice().get(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry(cid).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed::<T>(entry.col.as_ref(), cid)?;
         typed.get(row).ok_or(EcsError::RowOutOfBounds { table: self.id, row, len: self.len() })
     }
@@ -545,8 +475,7 @@ impl<'a> Table<'a> {
     ) -> Result<&mut T, EcsError> {
         let tid = self.id;
         let len = self.len();
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry_mut(cid).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.get_mut(row).ok_or(EcsError::RowOutOfBounds { table: tid, row, len })
     }
@@ -560,8 +489,7 @@ impl<'a> Table<'a> {
         tick: u64,
     ) -> Result<(), EcsError> {
         let tid = self.id;
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry_mut(cid).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.set_tick(tid, row, value, tick)
     }
@@ -574,8 +502,7 @@ impl<'a> Table<'a> {
         tick: u64,
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry_mut(cid).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.push_tick(value, tick)
     }
@@ -583,24 +510,20 @@ impl<'a> Table<'a> {
     /// Highest change tick stored in component column `cid` (`0` if absent or untouched).
     #[inline]
     pub fn column_max_tick(&self, cid: ComponentId) -> u64 {
-        let Some(idx) = self.column_index(cid) else { return 0 };
-        self.columns.as_slice().get(idx).map_or(0, |e| e.col.max_tick())
+        self.entry(cid).map_or(0, |e| e.col.max_tick())
     }
 
     /// Change tick of `(cid, row)` (`0` if absent or untouched).
     #[inline]
     pub fn row_changed_tick(&self, cid: ComponentId, row: usize) -> u64 {
-        let Some(idx) = self.column_index(cid) else { return 0 };
-        self.columns.as_slice().get(idx).map_or(0, |e| e.col.changed_tick(row))
+        self.entry(cid).map_or(0, |e| e.col.changed_tick(row))
     }
 
     /// Stamp `(cid, row)` with `tick`.
     #[inline]
     pub(crate) fn mark_row_changed(&mut self, cid: ComponentId, row: usize, tick: u64) {
-        if let Some(idx) = self.column_index(cid) {
-            if let Some(entry) = self.columns.get_mut_at(idx) {
-                entry.col.set_changed_tick(row, tick);
-            }
+        if let Some(entry) = self.entry_mut(cid) {
+            entry.col.set_changed_tick(row, tick);
         }
     }
 
@@ -609,8 +532,7 @@ impl<'a> Table<'a> {
         &self,
         cid: ComponentId,
     ) -> Result<(&[T], &[u64]), EcsError> {
-        let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_slice().get(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.entry(cid).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed::<T>(entry.col.as_ref(), cid)?;
         Ok((typed.as_slice(), typed.changed_ticks()))
     }
@@ -622,8 +544,7 @@ impl<'a> Table<'a> {
         row: usize,
         alloc: Alloc<'b>,
     ) -> Result<Option<Value<Alloc<'b>>>, ReflectError> {
-        let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
-        let entry = self.columns.as_slice().get(idx).ok_or(ReflectError::MissingComponent(cid))?;
+        let entry = self.entry(cid).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.row_to_value(self.id, row, cid, alloc)
     }
 
@@ -636,9 +557,7 @@ impl<'a> Table<'a> {
         alloc: Alloc<'b>,
     ) -> Result<(), ReflectError> {
         let tid = self.id;
-        let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
-        let entry =
-            self.columns.get_mut_at(idx).ok_or(ReflectError::MissingComponent(cid))?;
+        let entry = self.entry_mut(cid).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.patch_row_from_value(tid, row, cid, patch, alloc)
     }
 
@@ -649,9 +568,7 @@ impl<'a> Table<'a> {
         val: &Value<Alloc<'b>>,
         alloc: Alloc<'b>,
     ) -> Result<(), ReflectError> {
-        let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
-        let entry =
-            self.columns.get_mut_at(idx).ok_or(ReflectError::MissingComponent(cid))?;
+        let entry = self.entry_mut(cid).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.push_from_value(cid, val, alloc)
     }
 
@@ -667,52 +584,11 @@ impl<'a> Table<'a> {
             entry.col.swap_remove_drop(tid, row)?;
         }
         let _ = self.entities.remove_swap(row);
-        if row < self.entities.len() {
-            Ok(self.entities.as_slice().get(row).copied())
-        } else {
-            Ok(None)
-        }
+        Ok(self.entities.as_slice().get(row).copied())
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for Table<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { archetype, entities, columns, add_edges, remove_edges, .. } = self;
-        columns.drop_with(cx);
-        entities.drop_with(cx);
-        archetype.drop_with(cx);
-        add_edges.drop_with(cx);
-        remove_edges.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for Table<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { archetype, entities, columns, add_edges, remove_edges, .. } = self;
-        columns.drop_with(cx);
-        entities.drop_with(cx);
-        archetype.drop_with(cx);
-        add_edges.drop_with(cx);
-        remove_edges.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for Table<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { archetype, entities, columns, add_edges, remove_edges, .. } = self;
-        columns.drop_with(cx);
-        entities.drop_with(cx);
-        archetype.drop_with(cx);
-        add_edges.drop_with(cx);
-        remove_edges.drop_with(cx);
-    }
-}
+drop_fields!(['a] Table<'a> { columns, entities, archetype, add_edges, remove_edges });
 
 /// Move all shared columns of `row` from `src` to `dst`, dropping any columns unique to `src`,
 /// and swap-removing the entity from `src` into `dst`.
@@ -753,11 +629,7 @@ using alloc: Alloc<'_> {
         si += 1;
     }
     let _ = src.entities.remove_swap(src_row);
-    let moved_in_src = if src_row < src.entities.len() {
-        src.entities.as_slice().get(src_row).copied()
-    } else {
-        None
-    };
+    let moved_in_src = src.entities.as_slice().get(src_row).copied();
     let dst_row = dst.entities.len();
     dst.entities.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
     Ok((dst_row, moved_in_src))
@@ -775,10 +647,19 @@ pub(crate) fn split_1mut<'t, 'a>(
     iw: usize,
     cw: ComponentId,
 ) -> Result<(&'t [TableColumn<'a>], &'t mut TableColumn<'a>, &'t [TableColumn<'a>]), EcsError> {
-    let (before, from_w) = cols.split_at_mut_checked(iw).ok_or(EcsError::MissingComponent(cw))?;
-    let (w_slice, after) = from_w.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(cw))?;
-    let w_col = w_slice.get_mut(0).ok_or(EcsError::MissingComponent(cw))?;
-    Ok((before, w_col, after))
+    let (before, col, after) = split_column(cols, iw, cw)?;
+    Ok((before, col, after))
+}
+
+#[inline]
+fn split_column<'t, 'a>(
+    cols: &'t mut [TableColumn<'a>],
+    idx: usize,
+    cid: ComponentId,
+) -> Result<(&'t [TableColumn<'a>], &'t mut TableColumn<'a>, &'t mut [TableColumn<'a>]), EcsError> {
+    let (before, tail) = cols.split_at_mut_checked(idx).ok_or(EcsError::MissingComponent(cid))?;
+    let (col, after) = tail.split_first_mut().ok_or(EcsError::MissingComponent(cid))?;
+    Ok((before, col, after))
 }
 
 /// Pick an immutable column at `ir` from the `before`/`after` halves produced by [`split_1mut`].
@@ -821,35 +702,13 @@ pub(crate) fn split_2mut<'t, 'a>(
     if i1 == i2 {
         return Err(EcsError::ConflictingAccess { id: Id::Component(c1) });
     }
-    if i1 < i2 {
-        let (seg0, from1) = cols.split_at_mut_checked(i1).ok_or(EcsError::MissingComponent(c1))?;
-        let (col1_s, after1) =
-            from1.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(c1))?;
-        let rel2 = i2
-            .checked_sub(i1.saturating_add(1))
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(c2) })?;
-        let (seg1, from2) =
-            after1.split_at_mut_checked(rel2).ok_or(EcsError::MissingComponent(c2))?;
-        let (col2_s, seg2) =
-            from2.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(c2))?;
-        let col1 = col1_s.get_mut(0).ok_or(EcsError::MissingComponent(c1))?;
-        let col2 = col2_s.get_mut(0).ok_or(EcsError::MissingComponent(c2))?;
-        Ok((seg0, col1, seg1, col2, seg2, i1, i2))
-    } else {
-        let (seg0, from2) = cols.split_at_mut_checked(i2).ok_or(EcsError::MissingComponent(c2))?;
-        let (col2_s, after2) =
-            from2.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(c2))?;
-        let rel1 = i1
-            .checked_sub(i2.saturating_add(1))
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(c1) })?;
-        let (seg1, from1) =
-            after2.split_at_mut_checked(rel1).ok_or(EcsError::MissingComponent(c1))?;
-        let (col1_s, seg2) =
-            from1.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(c1))?;
-        let col1 = col1_s.get_mut(0).ok_or(EcsError::MissingComponent(c1))?;
-        let col2 = col2_s.get_mut(0).ok_or(EcsError::MissingComponent(c2))?;
-        Ok((seg0, col1, seg1, col2, seg2, i2, i1))
-    }
+    let (lo, low_id, hi, high_id) = if i1 < i2 { (i1, c1, i2, c2) } else { (i2, c2, i1, c1) };
+    let (seg0, low, rest) = split_column(cols, lo, low_id)?;
+    let rel = hi.checked_sub(lo.saturating_add(1))
+        .ok_or(EcsError::ConflictingAccess { id: Id::Component(high_id) })?;
+    let (seg1, high, seg2) = split_1mut(rest, rel, high_id)?;
+    let (first, second) = if i1 < i2 { (low, high) } else { (high, low) };
+    Ok((seg0, first, seg1, second, seg2, lo, hi))
 }
 
 /// Pick an immutable column at `ir` from the three segments produced by [`split_2mut`].
@@ -896,9 +755,7 @@ pub(crate) fn split_3mut<'t, 'a>(
         let rel = idx
             .checked_sub(base)
             .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let (_, tail) = rest.split_at_mut_checked(rel).ok_or(EcsError::MissingComponent(cid))?;
-        let (head, after) = tail.split_at_mut_checked(1).ok_or(EcsError::MissingComponent(cid))?;
-        let col = head.get_mut(0).ok_or(EcsError::MissingComponent(cid))?;
+        let (_, col, after) = split_column(rest, rel, cid)?;
         match slot {
             0 => out0 = Some(col),
             1 => out1 = Some(col),

@@ -99,11 +99,7 @@ pub(crate) fn push_linear<T: for<'b> DropWith<Alloc<'b>>>(
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'_> {
-    if let Err(refused) = vec.try_push(value) {
-        refused.value.drop_with(alloc);
-        return Err(EcsError::Alloc(refused.why));
-    }
-    Ok(())
+    push_linear_in(vec, value)
 }
 
 /// Push a `#[blaze::linear]` element onto a [`CapVec`] where `T: DropWith<Alloc<'a>>` (for `'a`-bound
@@ -241,19 +237,6 @@ pub(crate) fn drop_flatmap_linear_val<'a, K, V: DropWith<Alloc<'a>>>(
     });
 }
 
-/// Tear down a [`CapFlatMap`] whose keys AND values are both `#[blaze::linear]`.
-#[inline]
-#[blaze::consumes]
-pub(crate) fn drop_flatmap_linear_kv<'a, K: DropWith<Alloc<'a>>, V: DropWith<Alloc<'a>>>(
-    map: CapFlatMap<K, V>,
-    alloc: Alloc<'a>,
-) {
-    map.into_vec().drop_with_fn(alloc, |(k, v)| {
-        k.drop_with(alloc);
-        v.drop_with(alloc);
-    });
-}
-
 /// Bump-teardown a [`CapFlatMap`] whose keys implement `DropWith<C>` and values are non-linear.
 #[inline]
 #[blaze::consumes]
@@ -268,19 +251,6 @@ pub(crate) fn bump_flatmap_linear_key<K: DropWith<C>, V, C: Copy>(map: CapFlatMa
 #[blaze::consumes]
 pub(crate) fn bump_flatmap_linear_val<K, V: DropWith<C>, C: Copy>(map: CapFlatMap<K, V>, cx: C) {
     map.into_vec().drop_in_bump_fn(|(_k, v)| {
-        v.drop_with(cx);
-    });
-}
-
-/// Bump-teardown a [`CapFlatMap`] whose keys and values both implement `DropWith<C>`.
-#[inline]
-#[blaze::consumes]
-pub(crate) fn bump_flatmap_linear_kv<K: DropWith<C>, V: DropWith<C>, C: Copy>(
-    map: CapFlatMap<K, V>,
-    cx: C,
-) {
-    map.into_vec().drop_in_bump_fn(|(k, v)| {
-        k.drop_with(cx);
         v.drop_with(cx);
     });
 }

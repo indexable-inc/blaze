@@ -157,32 +157,49 @@ impl Delimiter {
     // This exists because `InvisibleOrigin`s should not be compared. It is only used for
     // assertions.
     pub fn eq_ignoring_invisible_origin(&self, other: &Delimiter) -> bool {
-        match (self, other) {
-            (Delimiter::Parenthesis, Delimiter::Parenthesis) => true,
-            (Delimiter::Brace, Delimiter::Brace) => true,
-            (Delimiter::Bracket, Delimiter::Bracket) => true,
-            (Delimiter::Invisible(_), Delimiter::Invisible(_)) => true,
-            _ => false,
-        }
+        core::mem::discriminant(self) == core::mem::discriminant(other)
     }
+}
 
-    pub fn as_open_token_kind(&self) -> TokenKind {
-        match *self {
-            Delimiter::Parenthesis => OpenParen,
-            Delimiter::Brace => OpenBrace,
-            Delimiter::Bracket => OpenBracket,
-            Delimiter::Invisible(origin) => OpenInvisible(origin),
-        }
-    }
+macro_rules! delimiters {
+    ($($delim:ident $(($origin:ident))? => $open:ident, $close:ident;)+) => {
+        impl Delimiter {
+            pub fn as_open_token_kind(&self) -> TokenKind {
+                match *self {
+                    $(Self::$delim $(($origin))? => $open $(($origin))?,)+
+                }
+            }
 
-    pub fn as_close_token_kind(&self) -> TokenKind {
-        match *self {
-            Delimiter::Parenthesis => CloseParen,
-            Delimiter::Brace => CloseBrace,
-            Delimiter::Bracket => CloseBracket,
-            Delimiter::Invisible(origin) => CloseInvisible(origin),
+            pub fn as_close_token_kind(&self) -> TokenKind {
+                match *self {
+                    $(Self::$delim $(($origin))? => $close $(($origin))?,)+
+                }
+            }
         }
-    }
+
+        impl TokenKind {
+            pub fn open_delim(&self) -> Option<Delimiter> {
+                match *self {
+                    $($open $(($origin))? => Some(Delimiter::$delim $(($origin))?),)+
+                    _ => None,
+                }
+            }
+
+            pub fn close_delim(&self) -> Option<Delimiter> {
+                match *self {
+                    $($close $(($origin))? => Some(Delimiter::$delim $(($origin))?),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+delimiters! {
+    Parenthesis => OpenParen, CloseParen;
+    Brace => OpenBrace, CloseBrace;
+    Bracket => OpenBracket, CloseBracket;
+    Invisible(origin) => OpenInvisible, CloseInvisible;
 }
 
 // Note that the suffix is *not* considered when deciding the `LitKind` in this
@@ -254,6 +271,16 @@ impl Lit {
     }
 }
 
+pub(super) fn write_raw_string(
+    f: &mut fmt::Formatter<'_>,
+    prefix: &str,
+    hashes: u8,
+    text: &str,
+) -> fmt::Result {
+    let delim = "#".repeat(usize::from(hashes));
+    write!(f, "{prefix}r{delim}\"{text}\"{delim}")
+}
+
 impl fmt::Display for Lit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Lit {
@@ -265,25 +292,11 @@ impl fmt::Display for Lit {
             Byte => write!(f, "b'{symbol}'")?,
             Char => write!(f, "'{symbol}'")?,
             Str => write!(f, "\"{symbol}\"")?,
-            StrRaw(n) => write!(
-                f,
-                "r{delim}\"{string}\"{delim}",
-                delim = "#".repeat(n as usize),
-                string = symbol
-            )?,
+            StrRaw(n) => write_raw_string(f, "", n, symbol.as_str())?,
             ByteStr => write!(f, "b\"{symbol}\"")?,
-            ByteStrRaw(n) => write!(
-                f,
-                "br{delim}\"{string}\"{delim}",
-                delim = "#".repeat(n as usize),
-                string = symbol
-            )?,
+            ByteStrRaw(n) => write_raw_string(f, "b", n, symbol.as_str())?,
             CStr => write!(f, "c\"{symbol}\"")?,
-            CStrRaw(n) => write!(
-                f,
-                "cr{delim}\"{symbol}\"{delim}",
-                delim = "#".repeat(n as usize)
-            )?,
+            CStrRaw(n) => write_raw_string(f, "c", n, symbol.as_str())?,
             Integer | Float | Bool | Err(_) => write!(f, "{symbol}")?,
         }
 
@@ -544,6 +557,59 @@ pub struct Token {
     pub span: Span,
 }
 
+// An operator can have two valid splits (e.g. `<<=`). Use the same
+// spelling table in both directions, indexed by the left token's width.
+macro_rules! operators {
+    ($(($op:ident, $width:literal) => ($left:ident, $right:ident),)+) => {
+        impl TokenKind {
+            fn split_operator(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
+                match (self, n) {
+                    $(($op, $width) => Some(($left, $right)),)+
+                    _ => None,
+                }
+            }
+
+            fn glue_operator(&self, joint: &TokenKind) -> Option<TokenKind> {
+                match (self, joint) {
+                    $(($left, $right) => Some($op),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+operators! {
+    (Le, 1) => (Lt, Eq),
+    (EqEq, 1) => (Eq, Eq),
+    (Ne, 1) => (Bang, Eq),
+    (Ge, 1) => (Gt, Eq),
+    (AndAnd, 1) => (And, And),
+    (OrOr, 1) => (Or, Or),
+    (Shl, 1) => (Lt, Lt),
+    (Shr, 1) => (Gt, Gt),
+    (PlusEq, 1) => (Plus, Eq),
+    (MinusEq, 1) => (Minus, Eq),
+    (StarEq, 1) => (Star, Eq),
+    (SlashEq, 1) => (Slash, Eq),
+    (PercentEq, 1) => (Percent, Eq),
+    (CaretEq, 1) => (Caret, Eq),
+    (AndEq, 1) => (And, Eq),
+    (OrEq, 1) => (Or, Eq),
+    (ShlEq, 1) => (Lt, Le),
+    (ShlEq, 2) => (Shl, Eq),
+    (ShrEq, 1) => (Gt, Ge),
+    (ShrEq, 2) => (Shr, Eq),
+    (DotDot, 1) => (Dot, Dot),
+    (DotDotDot, 1) => (Dot, DotDot),
+    (DotDotDot, 2) => (DotDot, Dot),
+    (DotDotEq, 2) => (DotDot, Eq),
+    (PathSep, 1) => (Colon, Colon),
+    (RArrow, 1) => (Minus, Gt),
+    (LArrow, 1) => (Lt, Minus),
+    (FatArrow, 1) => (Eq, Gt),
+}
+
 impl TokenKind {
     pub fn lit(kind: LitKind, symbol: Symbol, suffix: Option<Symbol>) -> TokenKind {
         Literal(Lit::new(kind, symbol, suffix))
@@ -555,37 +621,7 @@ impl TokenKind {
     /// operation, otherwise it returns `None`.
     pub fn break_two_token_op(&self, n: u32) -> Option<(TokenKind, TokenKind)> {
         assert!(n == 1 || n == 2);
-        Some(match (self, n) {
-            (Le, 1) => (Lt, Eq),
-            (EqEq, 1) => (Eq, Eq),
-            (Ne, 1) => (Bang, Eq),
-            (Ge, 1) => (Gt, Eq),
-            (AndAnd, 1) => (And, And),
-            (OrOr, 1) => (Or, Or),
-            (Shl, 1) => (Lt, Lt),
-            (Shr, 1) => (Gt, Gt),
-            (PlusEq, 1) => (Plus, Eq),
-            (MinusEq, 1) => (Minus, Eq),
-            (StarEq, 1) => (Star, Eq),
-            (SlashEq, 1) => (Slash, Eq),
-            (PercentEq, 1) => (Percent, Eq),
-            (CaretEq, 1) => (Caret, Eq),
-            (AndEq, 1) => (And, Eq),
-            (OrEq, 1) => (Or, Eq),
-            (ShlEq, 1) => (Lt, Le),  // `<` + `<=`
-            (ShlEq, 2) => (Shl, Eq), // `<<` + `=`
-            (ShrEq, 1) => (Gt, Ge),  // `>` + `>=`
-            (ShrEq, 2) => (Shr, Eq), // `>>` + `=`
-            (DotDot, 1) => (Dot, Dot),
-            (DotDotDot, 1) => (Dot, DotDot), // `.` + `..`
-            (DotDotDot, 2) => (DotDot, Dot), // `..` + `.`
-            (DotDotEq, 2) => (DotDot, Eq),
-            (PathSep, 1) => (Colon, Colon),
-            (RArrow, 1) => (Minus, Gt),
-            (LArrow, 1) => (Lt, Minus),
-            (FatArrow, 1) => (Eq, Gt),
-            _ => return None,
-        })
+        self.split_operator(n)
     }
 
     /// Returns tokens that are likely to be typed accidentally instead of the current token.
@@ -608,31 +644,8 @@ impl TokenKind {
         self.open_delim().is_some() || self.close_delim().is_some()
     }
 
-    pub fn open_delim(&self) -> Option<Delimiter> {
-        match *self {
-            OpenParen => Some(Delimiter::Parenthesis),
-            OpenBrace => Some(Delimiter::Brace),
-            OpenBracket => Some(Delimiter::Bracket),
-            OpenInvisible(origin) => Some(Delimiter::Invisible(origin)),
-            _ => None,
-        }
-    }
-
-    pub fn close_delim(&self) -> Option<Delimiter> {
-        match *self {
-            CloseParen => Some(Delimiter::Parenthesis),
-            CloseBrace => Some(Delimiter::Brace),
-            CloseBracket => Some(Delimiter::Bracket),
-            CloseInvisible(origin) => Some(Delimiter::Invisible(origin)),
-            _ => None,
-        }
-    }
-
     pub fn is_close_delim_or_eof(&self) -> bool {
-        match self {
-            CloseParen | CloseBrace | CloseBracket | CloseInvisible(_) | Eof => true,
-            _ => false,
-        }
+        self.close_delim().is_some() || matches!(self, Eof)
     }
 }
 
@@ -1004,10 +1017,7 @@ impl Token {
         matches!(
             self.kind,
             Literal(Lit {
-                kind: LitKind::Integer,
-                ..
-            }) | Literal(Lit {
-                kind: LitKind::Float,
+                kind: LitKind::Integer | LitKind::Float,
                 ..
             })
         )
@@ -1035,68 +1045,11 @@ impl Token {
 
     pub fn glue(&self, joint: &Token) -> Option<Token> {
         let kind = match (&self.kind, &joint.kind) {
-            (Eq, Eq) => EqEq,
-            (Eq, Gt) => FatArrow,
-            (Eq, _) => return None,
-
-            (Lt, Eq) => Le,
-            (Lt, Lt) => Shl,
-            (Lt, Le) => ShlEq,
-            (Lt, Minus) => LArrow,
-            (Lt, _) => return None,
-
-            (Gt, Eq) => Ge,
-            (Gt, Gt) => Shr,
-            (Gt, Ge) => ShrEq,
-            (Gt, _) => return None,
-
-            (Bang, Eq) => Ne,
-            (Bang, _) => return None,
-
-            (Plus, Eq) => PlusEq,
-            (Plus, _) => return None,
-
-            (Minus, Eq) => MinusEq,
-            (Minus, Gt) => RArrow,
-            (Minus, _) => return None,
-
-            (Star, Eq) => StarEq,
-            (Star, _) => return None,
-
-            (Slash, Eq) => SlashEq,
-            (Slash, _) => return None,
-
-            (Percent, Eq) => PercentEq,
-            (Percent, _) => return None,
-
-            (Caret, Eq) => CaretEq,
-            (Caret, _) => return None,
-
-            (And, Eq) => AndEq,
-            (And, And) => AndAnd,
-            (And, _) => return None,
-
-            (Or, Eq) => OrEq,
-            (Or, Or) => OrOr,
-            (Or, _) => return None,
-
-            (Shl, Eq) => ShlEq,
-            (Shl, _) => return None,
-
-            (Shr, Eq) => ShrEq,
-            (Shr, _) => return None,
-
-            (Dot, Dot) => DotDot,
-            (Dot, DotDot) => DotDotDot,
-            (Dot, _) => return None,
-
-            (DotDot, Dot) => DotDotDot,
-            (DotDot, Eq) => DotDotEq,
-            (DotDot, _) => return None,
-
-            (Colon, Colon) => PathSep,
-            (Colon, _) => return None,
-
+            (
+                Eq | Lt | Gt | Bang | Plus | Minus | Star | Slash | Percent | Caret | And | Or
+                | Shl | Shr | Dot | DotDot | Colon,
+                right,
+            ) => self.kind.glue_operator(right)?,
             (SingleQuote, Ident(name, kind)) => {
                 Lifetime(Symbol::intern(&format!("'{name}")), *kind)
             }

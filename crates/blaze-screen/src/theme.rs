@@ -212,19 +212,11 @@ impl ThemePreset {
     /// ASCII case-insensitive).
     pub fn parse(name: &str) -> Option<ThemePreset> {
         let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("gruvbox") {
-            Some(ThemePreset::Gruvbox)
-        } else if trimmed.eq_ignore_ascii_case("tokyo") {
-            Some(ThemePreset::Tokyo)
-        } else if trimmed.eq_ignore_ascii_case("catppuccin") {
-            Some(ThemePreset::Catppuccin)
-        } else if trimmed.eq_ignore_ascii_case("nord") {
-            Some(ThemePreset::Nord)
-        } else if trimmed.eq_ignore_ascii_case("mono") {
-            Some(ThemePreset::Mono)
-        } else {
-            None
-        }
+        Self::ALL.into_iter().find(|preset| trimmed.eq_ignore_ascii_case(preset.name()))
+    }
+
+    fn parse_at(name: &str, line: usize) -> Result<Self, ThemeParseError> {
+        Self::parse(name).ok_or(ThemeParseError { line, kind: ThemeParseErrorKind::UnknownPreset })
     }
 
     /// Returns the full [`Theme`] palette for this preset.
@@ -397,16 +389,8 @@ impl Theme {
     ///
     /// Returns `Err(ThemeParseError)` if `BLAZE_THEME` is set to an unknown preset name.
     pub fn from_env<S: AsRef<str>>(var: impl Fn(&str) -> Option<S>) -> Result<Theme, ThemeParseError> {
-        let Some(raw) = var("BLAZE_THEME") else {
-            return Ok(Theme::GRUVBOX);
-        };
-        let name = raw.as_ref().trim();
-        if name.is_empty() {
-            return Ok(Theme::GRUVBOX);
-        }
-        ThemePreset::parse(name)
-            .map(ThemePreset::theme)
-            .ok_or(ThemeParseError { line: 1, kind: ThemeParseErrorKind::UnknownPreset })
+        let raw = var("BLAZE_THEME");
+        Self::load(None, raw.as_ref().map(AsRef::as_ref), None).map(|(theme, _)| theme)
     }
 
     /// Resolves a [`Theme`] and its active [`ThemePreset`] in canonical precedence order:
@@ -426,32 +410,18 @@ impl Theme {
         let mut preset = ThemePreset::Gruvbox;
 
         if let Some(src) = toml_config {
-            if let Some(parsed_preset) = extract_toml_preset(src)? {
+            if let Some(parsed_preset) = extract_toml_preset(src, false)? {
                 preset = parsed_preset;
             }
             theme.apply_toml(src)?;
         }
 
-        if let Some(raw_env) = env_theme {
-            let trimmed = raw_env.trim();
-            if !trimmed.is_empty() {
-                let parsed = ThemePreset::parse(trimmed)
-                    .ok_or(ThemeParseError { line: 1, kind: ThemeParseErrorKind::UnknownPreset })?;
-                preset = parsed;
-                theme = parsed.theme();
+        for name in [env_theme, cli_override].into_iter().flatten().map(str::trim) {
+            if !name.is_empty() {
+                preset = ThemePreset::parse_at(name, 1)?;
+                theme = preset.theme();
             }
         }
-
-        if let Some(raw_cli) = cli_override {
-            let trimmed = raw_cli.trim();
-            if !trimmed.is_empty() {
-                let parsed = ThemePreset::parse(trimmed)
-                    .ok_or(ThemeParseError { line: 1, kind: ThemeParseErrorKind::UnknownPreset })?;
-                preset = parsed;
-                theme = parsed.theme();
-            }
-        }
-
         Ok((theme, preset))
     }
 
@@ -463,45 +433,13 @@ impl Theme {
     /// typed [`ThemeParseError`] naming the 1-based line on malformed lines, unknown keys,
     /// unknown presets, or invalid hex colors.
     pub fn apply_toml(&mut self, src: &str) -> Result<(), ThemeParseError> {
-        let mut next = *self;
-
-        // Pass 1: validate syntax and resolve any canonical `preset` setting first.
-        for (idx, raw_line) in src.lines().enumerate() {
-            let line_no = idx + 1;
-            let stripped = strip_toml_comment(raw_line).trim();
-            if stripped.is_empty() || (stripped.starts_with('[') && stripped.ends_with(']')) {
-                continue;
-            }
-            let Some((raw_key, raw_val)) = stripped.split_once('=') else {
-                return Err(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::ExpectedEquals });
-            };
-            let key = raw_key.trim();
-            let val = unquote_toml_str(raw_val.trim())
-                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidValue })?;
-
-            if key == "preset" {
-                let preset = ThemePreset::parse(val)
-                    .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::UnknownPreset })?;
-                next = preset.theme();
-            }
-        }
-
-        // Pass 2: apply canonical color overrides on top of the resolved base preset.
-        for (idx, raw_line) in src.lines().enumerate() {
-            let line_no = idx + 1;
-            let stripped = strip_toml_comment(raw_line).trim();
-            if stripped.is_empty() || (stripped.starts_with('[') && stripped.ends_with(']')) {
-                continue;
-            }
-            let Some((raw_key, raw_val)) = stripped.split_once('=') else {
-                return Err(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::ExpectedEquals });
-            };
-            let key = raw_key.trim();
+        let mut next = extract_toml_preset(src, true)?.map_or(*self, ThemePreset::theme);
+        for entry in toml_entries(src) {
+            let (line_no, key, raw) = entry?;
             if key == "preset" {
                 continue;
             }
-            let val = unquote_toml_str(raw_val.trim())
-                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidValue })?;
+            let val = toml_value(raw, line_no)?;
             let rgb = Rgb::from_hex(val)
                 .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidHex })?;
             match key {
@@ -647,23 +585,29 @@ impl Theme {
     }
 }
 
-fn extract_toml_preset(src: &str) -> Result<Option<ThemePreset>, ThemeParseError> {
-    let mut found = None;
-    for (idx, raw_line) in src.lines().enumerate() {
-        let line_no = idx + 1;
-        let stripped = strip_toml_comment(raw_line).trim();
-        if stripped.is_empty() || (stripped.starts_with('[') && stripped.ends_with(']')) {
-            continue;
+fn toml_entries(src: &str) -> impl Iterator<Item = Result<(usize, &str, &str), ThemeParseError>> {
+    src.lines().enumerate().filter_map(|(idx, raw)| {
+        let text = strip_toml_comment(raw).trim();
+        if text.is_empty() || (text.starts_with('[') && text.ends_with(']')) {
+            return None;
         }
-        let Some((raw_key, raw_val)) = stripped.split_once('=') else {
-            return Err(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::ExpectedEquals });
-        };
-        if raw_key.trim() == "preset" {
-            let val = unquote_toml_str(raw_val.trim())
-                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::InvalidValue })?;
-            let preset = ThemePreset::parse(val)
-                .ok_or(ThemeParseError { line: line_no, kind: ThemeParseErrorKind::UnknownPreset })?;
-            found = Some(preset);
+        let line = idx + 1;
+        Some(text.split_once('=')
+            .map(|(key, val)| (line, key.trim(), val.trim()))
+            .ok_or(ThemeParseError { line, kind: ThemeParseErrorKind::ExpectedEquals }))
+    })
+}
+
+// load reports structural and preset errors first. Direct apply_toml also
+// checks quoting on color values in source order before applying any colors.
+fn extract_toml_preset(src: &str, validate_values: bool) -> Result<Option<ThemePreset>, ThemeParseError> {
+    let mut found = None;
+    for entry in toml_entries(src) {
+        let (line, key, raw) = entry?;
+        if key == "preset" {
+            found = Some(ThemePreset::parse_at(toml_value(raw, line)?, line)?);
+        } else if validate_values {
+            toml_value(raw, line)?;
         }
     }
     Ok(found)
@@ -720,14 +664,14 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn unquote_toml_str(s: &str) -> Option<&str> {
+fn toml_value(s: &str, line: usize) -> Result<&str, ThemeParseError> {
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"') || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')) {
-        Some(&s[1..s.len() - 1])
+        Ok(&s[1..s.len() - 1])
     } else if !s.is_empty() && !s.contains('"') && !s.contains('\'') {
-        Some(s)
+        Ok(s)
     } else {
-        None
+        Err(ThemeParseError { line, kind: ThemeParseErrorKind::InvalidValue })
     }
 }
 

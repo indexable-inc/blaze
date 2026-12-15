@@ -11,6 +11,14 @@ pub use blaze_diag_parse::{
 use crate::theme;
 use crate::view::{CellMetrics, HitAction, HitRect, HoverKind, Scene, TextFace};
 
+fn copy_target(scene: &mut Scene, hit: HitRect, clip_id: u32, title: String, hint: &str) {
+    scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(title.clone()));
+    scene.push_hover_clipped(hit, clip_id, HoverKind::Tooltip {
+        title,
+        subtitle: Some(hint.to_owned()),
+    });
+}
+
 fn severity_palette(sev: DiagSeverity) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     // (card_bg, rail_col, badge_bg, badge_fg)
     match sev {
@@ -212,15 +220,7 @@ pub fn layout_inline_markdown(
                 );
                 scene.text(cur_x + chip_pad_x, cur_y, &shown, chip_fg, false, false, clip_id);
                 let hit = HitRect::new(cur_x, cur_y - 1.0, cur_x + chip_w, cur_y + m.ch + 1.0);
-                scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(text.clone()));
-                scene.push_hover_clipped(
-                    hit,
-                    clip_id,
-                    HoverKind::Tooltip {
-                        title: text,
-                        subtitle: Some("click to copy".to_owned()),
-                    },
-                );
+                copy_target(scene, hit, clip_id, text, "click to copy");
                 cur_x += chip_w;
                 at_line_start = false;
             }
@@ -272,15 +272,7 @@ pub fn layout_inline_markdown(
                     }
                     if let Some(target) = copy {
                         let hit = HitRect::new(cur_x, cur_y, cur_x + w, cur_y + m.ch);
-                        scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(target.clone()));
-                        scene.push_hover_clipped(
-                            hit,
-                            clip_id,
-                            HoverKind::Tooltip {
-                                title: target,
-                                subtitle: Some("click to copy".to_owned()),
-                            },
-                        );
+                        copy_target(scene, hit, clip_id, target, "click to copy");
                     }
                     cur_x += w;
                 }
@@ -473,15 +465,7 @@ pub fn layout_stderr_diagnostic_group(
                 );
                 scene.text(hx + 5.0, cur_y, id, theme::INK_2, false, false, clip_id);
                 let hit = HitRect::new(hx, cur_y, hx + id_w, cur_y + m.ch);
-                scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(id.to_owned()));
-                scene.push_hover_clipped(
-                    hit,
-                    clip_id,
-                    HoverKind::Tooltip {
-                        title: id.to_owned(),
-                        subtitle: Some("click to copy fix id".to_owned()),
-                    },
-                );
+                copy_target(scene, hit, clip_id, id.to_owned(), "click to copy fix id");
                 hx += id_w + 8.0;
             }
 
@@ -492,15 +476,7 @@ pub fn layout_stderr_diagnostic_group(
                 let lw = shown.chars().count() as f32 * m.cw;
                 scene.text(hx, cur_y, &shown, theme::SERIES_BLUE, false, false, clip_id);
                 let hit = HitRect::new(hx, cur_y, hx + lw, cur_y + m.ch);
-                scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(loc.to_owned()));
-                scene.push_hover_clipped(
-                    hit,
-                    clip_id,
-                    HoverKind::Tooltip {
-                        title: loc.to_owned(),
-                        subtitle: Some("click to copy location".to_owned()),
-                    },
-                );
+                copy_target(scene, hit, clip_id, loc.to_owned(), "click to copy location");
             }
 
             if card.id.is_some() || card.header_loc.is_some() {
@@ -548,15 +524,7 @@ pub fn layout_stderr_diagnostic_group(
                         );
                         scene.text(sx + 5.0, cur_y, &shown, theme::INK_1, false, false, clip_id);
                         let hit = HitRect::new(sx, cur_y - 1.0, sx + cw, cur_y + m.ch + 1.0);
-                        scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(cmd.to_owned()));
-                        scene.push_hover_clipped(
-                            hit,
-                            clip_id,
-                            HoverKind::Tooltip {
-                                title: cmd.to_owned(),
-                                subtitle: Some("click to copy command".to_owned()),
-                            },
-                        );
+                        copy_target(scene, hit, clip_id, cmd.to_owned(), "click to copy command");
                     }
                     cur_y += m.ch + 3.0;
                 }
@@ -642,15 +610,7 @@ pub fn layout_stderr_diagnostic_group(
                     let lw = shown.chars().count() as f32 * m.cw;
                     scene.text(lx, cur_y, &shown, theme::SERIES_BLUE, false, false, clip_id);
                     let hit = HitRect::new(lx, cur_y, lx + lw, cur_y + m.ch);
-                    scene.push_hit_clipped(hit, clip_id, HitAction::CopyText(loc.to_owned()));
-                    scene.push_hover_clipped(
-                        hit,
-                        clip_id,
-                        HoverKind::Tooltip {
-                            title: loc.to_owned(),
-                            subtitle: Some("click to copy location".to_owned()),
-                        },
-                    );
+                    copy_target(scene, hit, clip_id, loc.to_owned(), "click to copy location");
                     cur_y += m.ch + 3.0;
                 }
                 CardEntry::CodeFrame(frame) => {

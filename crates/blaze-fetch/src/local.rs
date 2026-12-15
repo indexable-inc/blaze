@@ -88,22 +88,20 @@ pub fn git_db_folder(repo: &str, folder: &str) -> bool {
     is_lower_hex(hash, 16)
 }
 
+fn git_pack_component(name: &str, suffix: &str) -> bool {
+    name.strip_prefix("pack-").and_then(|rest| rest.strip_suffix(suffix)).is_some_and(|hex| is_lower_hex(hex, 40))
+}
+
 /// Whether `name`, a file listed in `<cargo home>/git/db/<folder>/objects/pack`, is a git
 /// pack index file (`pack-<40 lowercase hex digits>.idx`). Ensures a single safe path component.
 pub fn git_idx_file(name: &str) -> bool {
-    let Some(hex) = name.strip_prefix("pack-").and_then(|rest| rest.strip_suffix(".idx")) else {
-        return false;
-    };
-    is_lower_hex(hex, 40)
+    git_pack_component(name, ".idx")
 }
 
 /// Whether `name`, a file listed in `<cargo home>/git/db/<folder>/objects/pack`, is a git
 /// pack data file (`pack-<40 lowercase hex digits>.pack`). Ensures a single safe path component.
 pub fn git_pack_file(name: &str) -> bool {
-    let Some(hex) = name.strip_prefix("pack-").and_then(|rest| rest.strip_suffix(".pack")) else {
-        return false;
-    };
-    is_lower_hex(hex, 40)
+    git_pack_component(name, ".pack")
 }
 
 /// The longest crate name and version the plan lets through (plan.rs: `{1,64}` each).
@@ -307,7 +305,7 @@ mod tests {
     };
     use blaze_manifest::lock::LockId;
     use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
-    use blaze_tar::{Make, Writer};
+    use crate::tests::make_crate;
     use blaze_text::Writes as _;
 
     use super::{
@@ -449,20 +447,6 @@ mod tests {
         out
     }
 
-    /// A `.crate`: a gzip of a tar whose every entry is under `c-1.0.0/`.
-    fn archive(lib: &[u8]) -> OwnVec<u8, Alloc<'static>> {
-        let mut tar = OwnVec::new_in(blaze_own::testing::heap().alloc());
-        let mut w = Writer::new();
-        w.entry("c-1.0.0", Make::Dir, &[], &mut tar).expect("a folder entry");
-        w.entry("c-1.0.0/Cargo.toml", Make::File { exec: false }, b"[package]\nname = \"c\"\nversion = \"1.0.0\"\n", &mut tar)
-            .expect("a manifest entry");
-        w.entry("c-1.0.0/src/lib.rs", Make::File { exec: false }, lib, &mut tar).expect("a source entry");
-        w.finish(&mut tar).expect("the tar's end");
-        let mut gz = OwnVec::new_in(blaze_own::testing::heap().alloc());
-        blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, blaze_own::testing::heap().alloc(), &mut gz).expect("gzip");
-        gz
-    }
-
     /// The pin is the only thing believed (fetch.md, "Trust steps", step 3): an archive found on the
     /// machine under the lock's name and version is adopted when its SHA-256 is the lock's, and
     /// the record it makes is the network path's record of the same bytes, opening under the
@@ -472,8 +456,8 @@ mod tests {
     /// Expected: `test local::tests::an_archive_on_the_machine_is_adopted_only_by_the_locks_sha256 ... ok`
     #[test]
     fn an_archive_on_the_machine_is_adopted_only_by_the_locks_sha256() {
-        let pinned = archive(b"pub fn a() {}\n");
-        let other = archive(b"pub fn b() {}\n");
+        let pinned = make_crate("c", "1.0.0", b"pub fn a() {}\n");
+        let other = make_crate("c", "1.0.0", b"pub fn b() {}\n");
         let sha256 = blaze_sha256::digest(pinned.as_slice());
         let mut version = OwnString::new_in(blaze_own::testing::heap().alloc());
         version.str("1.0.0");

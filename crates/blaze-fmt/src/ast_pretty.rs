@@ -28,19 +28,11 @@ pub(crate) fn path_segment_to_string(p: &ast::PathSegment) -> String {
 /// in module style, so a segment never carries generic arguments here.
 fn print_path_segment(out: &mut String, segment: &ast::PathSegment) {
     if segment.ident.name != kw::PathRoot {
-        out.push_str(&print_ident(segment.ident));
+        out.push_str(&segment.ident.to_string());
         assert!(
             segment.args.is_none(),
             "rustfmt prints only module-style paths"
         );
-    }
-}
-
-fn print_ident(ident: Ident) -> String {
-    if ident.is_raw_guess() {
-        format!("r#{}", ident.name)
-    } else {
-        ident.name.to_string()
     }
 }
 
@@ -131,11 +123,12 @@ pub(crate) fn token_kind_to_string(tok: &TokenKind) -> Cow<'static, str> {
         tk::SingleQuote => "'".into(),
 
         /* Literals */
-        tk::Literal(lit) => literal_to_string(lit).into(),
+        tk::Literal(lit) => lit.to_string().into(),
 
         /* Name components */
-        tk::Ident(name, kind) => ident_kind_to_string(name, kind).into(),
-        tk::NtIdent(ident, kind) => ident_kind_to_string(ident.name, kind).into(),
+        tk::Ident(name, kind) | tk::NtIdent(Ident { name, .. }, kind) => {
+            ident_kind_to_string(name, kind).into()
+        }
 
         tk::Lifetime(name, kind) | tk::NtLifetime(Ident { name, .. }, kind) => {
             lifetime_kind_to_string(name, kind).into()
@@ -160,46 +153,4 @@ fn doc_comment_to_string(
         (tk::CommentKind::Block, ast::AttrStyle::Outer) => format!("/**{data}*/"),
         (tk::CommentKind::Block, ast::AttrStyle::Inner) => format!("/*!{data}*/"),
     }
-}
-
-fn literal_to_string(lit: tk::Lit) -> String {
-    let tk::Lit {
-        kind,
-        symbol,
-        suffix,
-    } = lit;
-    let mut out = match kind {
-        tk::Byte => format!("b'{symbol}'"),
-        tk::Char => format!("'{symbol}'"),
-        tk::Str => format!("\"{symbol}\""),
-        tk::StrRaw(n) => {
-            format!(
-                "r{delim}\"{string}\"{delim}",
-                delim = "#".repeat(n as usize),
-                string = symbol
-            )
-        }
-        tk::ByteStr => format!("b\"{symbol}\""),
-        tk::ByteStrRaw(n) => {
-            format!(
-                "br{delim}\"{string}\"{delim}",
-                delim = "#".repeat(n as usize),
-                string = symbol
-            )
-        }
-        tk::CStr => format!("c\"{symbol}\""),
-        tk::CStrRaw(n) => {
-            format!(
-                "cr{delim}\"{symbol}\"{delim}",
-                delim = "#".repeat(n as usize)
-            )
-        }
-        tk::Integer | tk::Float | tk::Bool | tk::Err(_) => symbol.to_string(),
-    };
-
-    if let Some(suffix) = suffix {
-        out.push_str(suffix.as_str())
-    }
-
-    out
 }

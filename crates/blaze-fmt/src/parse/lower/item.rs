@@ -140,9 +140,7 @@ impl Lower<'_> {
                 if let Some(list) = b.extern_item_list() {
                     inner = self.inner_attrs(list.syntax());
                     for it in list.extern_items() {
-                        if let Some(it) = self.foreign_item(it) {
-                            items.push(it);
-                        }
+                        items.push(self.foreign_item(it));
                     }
                 }
                 ast::ItemKind::ForeignMod(ast::ForeignMod {
@@ -417,15 +415,7 @@ impl Lower<'_> {
         if of_trait.is_none() && (i.unsafe_token().is_some() || i.default_token().is_some()) {
             self.unsupported(span, "an inherent impl with `unsafe` or `default`");
         }
-        let (items, attrs) = match i.assoc_item_list() {
-            Some(list) => (
-                list.assoc_items()
-                    .filter_map(|a| self.assoc_item(a))
-                    .collect(),
-                self.inner_attrs(list.syntax()),
-            ),
-            None => (ThinVec::new(), ThinVec::new()),
-        };
+        let (items, attrs) = self.assoc_items(i.assoc_item_list());
         (
             ast::Impl {
                 generics,
@@ -468,15 +458,7 @@ impl Lower<'_> {
             );
         }
         let generics = self.item_generics(t, ident.span, before_where);
-        let (items, attrs) = match t.assoc_item_list() {
-            Some(list) => (
-                list.assoc_items()
-                    .filter_map(|a| self.assoc_item(a))
-                    .collect(),
-                self.inner_attrs(list.syntax()),
-            ),
-            None => (ThinVec::new(), ThinVec::new()),
-        };
+        let (items, attrs) = self.assoc_items(t.assoc_item_list());
         let impl_restriction = match t.impl_restriction() {
             Some(r) => {
                 self.unsupported(self.nsp(r.syntax()), "an `impl` restriction");
@@ -519,7 +501,20 @@ impl Lower<'_> {
         (ast::ItemKind::Trait(Box::new(tr)), attrs)
     }
 
-    fn assoc_item(&self, a: ra::AssocItem<'_>) -> Option<Box<ast::AssocItem>> {
+    fn assoc_items(
+        &self,
+        list: Option<ra::AssocItemList<'_>>,
+    ) -> (ThinVec<Box<ast::AssocItem>>, ast::AttrVec) {
+        match list {
+            Some(list) => (
+                list.assoc_items().map(|a| self.assoc_item(a)).collect(),
+                self.inner_attrs(list.syntax()),
+            ),
+            None => (ThinVec::new(), ThinVec::new()),
+        }
+    }
+
+    fn assoc_item(&self, a: ra::AssocItem<'_>) -> Box<ast::AssocItem> {
         let node = a.syntax();
         let span = self.nsp(node);
         let (vis, inner, kind) = match a {
@@ -543,10 +538,10 @@ impl Lower<'_> {
                 ast::AssocItemKind::Type(self.ty_alias(t, span)),
             ),
         };
-        Some(self.mk_item(node, vis, inner, kind))
+        self.mk_item(node, vis, inner, kind)
     }
 
-    fn foreign_item(&self, a: ra::ExternItem<'_>) -> Option<Box<ast::ForeignItem>> {
+    fn foreign_item(&self, a: ra::ExternItem<'_>) -> Box<ast::ForeignItem> {
         let node = a.syntax();
         let span = self.nsp(node);
         let (vis, inner, kind) = match a {
@@ -570,7 +565,7 @@ impl Lower<'_> {
                 ast::ForeignItemKind::TyAlias(self.ty_alias(t, span)),
             ),
         };
-        Some(self.mk_item(node, vis, inner, kind))
+        self.mk_item(node, vis, inner, kind)
     }
 
     // ---- consts, statics, type aliases ----
@@ -606,11 +601,7 @@ impl Lower<'_> {
             ident,
             ty,
             safety: self.safety(s.unsafe_token(), s.safe_token()),
-            mutability: if s.mut_token().is_some() {
-                ast::Mutability::Mut
-            } else {
-                ast::Mutability::Not
-            },
+            mutability: super::mutability(s.mut_token()),
             expr: s.body().map(|e| self.expr(e)),
             define_opaque: None,
             eii_impl: None,

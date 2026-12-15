@@ -147,69 +147,52 @@ impl fmt::Display for SandboxError {
 
 impl core::error::Error for SandboxError {}
 
-/// Wire frame tags sent from host to confined worker over FD 4.
 #[cfg(any(unix, test))]
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HostTag {
-    Expand = 0x01,
-    DispatchReply = 0x02,
-    OutputAck = 0x03,
-    EnvVarReply = 0x04,
-    CurrentDirReply = 0x05,
-    ComptimeFrameReply = 0x06,
-    Abort = 0x07,
-    Shutdown = 0x08,
+macro_rules! frame_tags {
+    ($name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum $name { $($variant = $value),+ }
+
+        impl $name {
+            pub(crate) fn from_byte(b: u8) -> Option<Self> {
+                match b {
+                    $($value => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
+// Wire frame tags sent from host to confined worker over FD 4.
 #[cfg(any(unix, test))]
-impl HostTag {
-    pub(crate) fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0x01 => Some(Self::Expand),
-            0x02 => Some(Self::DispatchReply),
-            0x03 => Some(Self::OutputAck),
-            0x04 => Some(Self::EnvVarReply),
-            0x05 => Some(Self::CurrentDirReply),
-            0x06 => Some(Self::ComptimeFrameReply),
-            0x07 => Some(Self::Abort),
-            0x08 => Some(Self::Shutdown),
-            _ => None,
-        }
+frame_tags! {
+    HostTag {
+        Expand = 0x01,
+        DispatchReply = 0x02,
+        OutputAck = 0x03,
+        EnvVarReply = 0x04,
+        CurrentDirReply = 0x05,
+        ComptimeFrameReply = 0x06,
+        Abort = 0x07,
+        Shutdown = 0x08,
     }
 }
 
-/// Wire frame tags sent from confined worker to host over FD 4.
+// Wire frame tags sent from confined worker to host over FD 4.
 #[cfg(unix)]
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WorkerTag {
-    ReadyOk = 0x81,
-    ReadyErr = 0x82,
-    Dispatch = 0x83,
-    Output = 0x84,
-    EnvVar = 0x85,
-    CurrentDir = 0x86,
-    ComptimeFrame = 0x87,
-    ExpandDoneOk = 0x88,
-    ExpandDonePanic = 0x89,
-}
-
-#[cfg(unix)]
-impl WorkerTag {
-    pub(crate) fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0x81 => Some(Self::ReadyOk),
-            0x82 => Some(Self::ReadyErr),
-            0x83 => Some(Self::Dispatch),
-            0x84 => Some(Self::Output),
-            0x85 => Some(Self::EnvVar),
-            0x86 => Some(Self::CurrentDir),
-            0x87 => Some(Self::ComptimeFrame),
-            0x88 => Some(Self::ExpandDoneOk),
-            0x89 => Some(Self::ExpandDonePanic),
-            _ => None,
-        }
+frame_tags! {
+    WorkerTag {
+        ReadyOk = 0x81,
+        ReadyErr = 0x82,
+        Dispatch = 0x83,
+        Output = 0x84,
+        EnvVar = 0x85,
+        CurrentDir = 0x86,
+        ComptimeFrame = 0x87,
+        ExpandDoneOk = 0x88,
+        ExpandDonePanic = 0x89,
     }
 }
 
@@ -415,7 +398,7 @@ impl ConfinedWorker {
             drain_raw_pipe(fd, &mut |_| {});
         }
         if let Some(ref fd) = self.raw_stderr {
-            drain_raw_pipe(fd, &mut |chunk| push_tail(stderr_tail, chunk));
+            drain_raw_pipe(fd, &mut |chunk| push_tail(stderr_tail, chunk, STDERR_CAP));
         }
     }
 
@@ -904,7 +887,7 @@ fn write_all_nonblocking(fd: blaze_sys::Fd, mut bytes: &[u8], started_at: Instan
 }
 
 #[cfg(unix)]
-fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
+pub(crate) fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
     let mut buf = [0u8; 4096];
     let raw = blaze_sys::Fd::new(fd.as_raw_fd());
     for _ in 0..MOST_PIPE_READS {
@@ -922,10 +905,10 @@ fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
 }
 
 #[cfg(unix)]
-fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+pub(crate) fn push_tail(tail: &mut Vec<u8>, chunk: &[u8], cap: usize) {
     tail.extend_from_slice(chunk);
-    if tail.len() > STDERR_CAP {
-        let drop_len = tail.len() - STDERR_CAP;
+    if tail.len() > cap {
+        let drop_len = tail.len() - cap;
         tail.drain(..drop_len);
     }
 }
@@ -1238,26 +1221,30 @@ struct WorkerCallCtx {
     reply_buf: Vec<u8>,
     comptime_reply: Vec<u8>,
     /// Single-entry probe-then-fill cache for the shim's 2-call `answer()` pattern on `env_var`.
-    cached_env: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    cached_env: Option<(Vec<u8>, Vec<u8>)>,
     /// Single-entry probe-then-fill cache for `current_dir`.
     cached_cwd: Option<Vec<u8>>,
     aborted: bool,
 }
 
 #[cfg(unix)]
-unsafe fn worker_write_sized(into: *mut u8, capacity: usize, value: &[u8]) -> isize {
-    let Ok(n) = isize::try_from(value.len()) else {
-        return -2;
-    };
-    if !value.is_empty() && value.len() <= capacity {
-        if into.is_null() {
-            return -2;
+impl WorkerCallCtx {
+    /// Only a frame of the expected kind can complete a synchronous callback.
+    fn request(&mut self, tag: WorkerTag, bytes: &[u8], expected: HostTag) -> Option<Vec<u8>> {
+        if worker_send_frame(self.fd, tag, bytes).is_ok()
+            && let Ok(Some((reply, payload))) = worker_read_frame(self.fd)
+            && reply == expected
+        {
+            return Some(payload);
         }
-        // SAFETY: Caller guarantees `[into..into+capacity]` is writable; checked non-null and in bounds.
-        let dst = unsafe { core::slice::from_raw_parts_mut(into, value.len()) };
-        dst.copy_from_slice(value);
+        self.aborted = true;
+        None
     }
-    n
+
+    fn value(&mut self, tag: WorkerTag, bytes: &[u8], expected: HostTag) -> Option<Vec<u8>> {
+        let payload = self.request(tag, bytes, expected)?;
+        (payload.first() == Some(&1)).then(|| payload[1..].to_vec())
+    }
 }
 
 #[cfg(unix)]
@@ -1280,22 +1267,12 @@ unsafe extern "C" fn worker_cb_dispatch(ctx_ptr: *mut u8, request: *const u8, le
         // SAFETY: Guest guarantees `[request..request+len]` is readable for this call.
         unsafe { core::slice::from_raw_parts(request, len) }
     };
-    if worker_send_frame(ctx.fd, WorkerTag::Dispatch, req).is_err() {
-        ctx.aborted = true;
+    let Some(bytes) = ctx.request(WorkerTag::Dispatch, req, HostTag::DispatchReply) else {
         ctx.reply_buf.clear();
         return 0;
-    }
-    match worker_read_frame(ctx.fd) {
-        Ok(Some((HostTag::DispatchReply, bytes))) => {
-            ctx.reply_buf = bytes;
-            ctx.reply_buf.len()
-        }
-        _ => {
-            ctx.aborted = true;
-            ctx.reply_buf.clear();
-            0
-        }
-    }
+    };
+    ctx.reply_buf = bytes;
+    ctx.reply_buf.len()
 }
 
 #[cfg(unix)]
@@ -1332,14 +1309,7 @@ unsafe extern "C" fn worker_cb_output(ctx_ptr: *mut u8, bytes: *const u8, len: u
         // SAFETY: Guest guarantees `[bytes..bytes+len]` is readable for this call.
         unsafe { core::slice::from_raw_parts(bytes, len) }
     };
-    if worker_send_frame(ctx.fd, WorkerTag::Output, slice).is_err() {
-        ctx.aborted = true;
-        return;
-    }
-    match worker_read_frame(ctx.fd) {
-        Ok(Some((HostTag::OutputAck, _))) => {}
-        _ => ctx.aborted = true,
-    }
+    drop(ctx.request(WorkerTag::Output, slice, HostTag::OutputAck));
 }
 
 #[cfg(unix)]
@@ -1368,45 +1338,24 @@ unsafe extern "C" fn worker_cb_env_var(
         unsafe { core::slice::from_raw_parts(name, len) }
     };
 
-    if let Some((cached_name, cached_val)) = ctx.cached_env.take() {
-        if cached_name.as_slice() == name_bytes {
-            return match cached_val {
-                Some(ref val) => {
-                    // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
-                    let n = unsafe { worker_write_sized(into, capacity, val) };
-                    if val.len() > capacity {
-                        ctx.cached_env = Some((cached_name, Some(val.clone())));
-                    }
-                    n
-                }
-                None => -1,
+    let cached = ctx.cached_env.take().filter(|(key, _)| key.as_slice() == name_bytes);
+    let (key, val) = match cached {
+        Some(pair) => pair,
+        None => {
+            let Some(val) = ctx.value(WorkerTag::EnvVar, name_bytes, HostTag::EnvVarReply) else {
+                return -1;
             };
+            // Only keep an owned name if the caller still needs a second call.
+            let key = if val.len() > capacity { name_bytes.to_vec() } else { Vec::new() };
+            (key, val)
         }
+    };
+    // SAFETY: Guest guarantees a writable buffer of capacity bytes.
+    let n = unsafe { crate::host::write_sized_reply(None, into, capacity, &val) };
+    if val.len() > capacity {
+        ctx.cached_env = Some((key, val));
     }
-
-    if worker_send_frame(ctx.fd, WorkerTag::EnvVar, name_bytes).is_err() {
-        ctx.aborted = true;
-        return -1;
-    }
-    match worker_read_frame(ctx.fd) {
-        Ok(Some((HostTag::EnvVarReply, payload))) => {
-            if payload.first().copied() == Some(1) {
-                let val = payload[1..].to_vec();
-                // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
-                let n = unsafe { worker_write_sized(into, capacity, &val) };
-                if val.len() > capacity {
-                    ctx.cached_env = Some((name_bytes.to_vec(), Some(val)));
-                }
-                n
-            } else {
-                -1
-            }
-        }
-        _ => {
-            ctx.aborted = true;
-            -1
-        }
-    }
+    n
 }
 
 #[cfg(unix)]
@@ -1419,37 +1368,15 @@ unsafe extern "C" fn worker_cb_current_dir(ctx_ptr: *mut u8, into: *mut u8, capa
     if ctx.aborted {
         return -1;
     }
-    if let Some(val) = ctx.cached_cwd.take() {
-        // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
-        let n = unsafe { worker_write_sized(into, capacity, &val) };
-        if val.len() > capacity {
-            ctx.cached_cwd = Some(val);
-        }
-        return n;
-    }
-    if worker_send_frame(ctx.fd, WorkerTag::CurrentDir, &[]).is_err() {
-        ctx.aborted = true;
+    let Some(val) = ctx.cached_cwd.take().or_else(|| ctx.value(WorkerTag::CurrentDir, &[], HostTag::CurrentDirReply)) else {
         return -1;
+    };
+    // SAFETY: Guest guarantees a writable buffer of capacity bytes.
+    let n = unsafe { crate::host::write_sized_reply(None, into, capacity, &val) };
+    if val.len() > capacity {
+        ctx.cached_cwd = Some(val);
     }
-    match worker_read_frame(ctx.fd) {
-        Ok(Some((HostTag::CurrentDirReply, payload))) => {
-            if payload.first().copied() == Some(1) {
-                let val = payload[1..].to_vec();
-                // SAFETY: Guest guarantees `[into..into+capacity]` is writable.
-                let n = unsafe { worker_write_sized(into, capacity, &val) };
-                if val.len() > capacity {
-                    ctx.cached_cwd = Some(val);
-                }
-                n
-            } else {
-                -1
-            }
-        }
-        _ => {
-            ctx.aborted = true;
-            -1
-        }
-    }
+    n
 }
 
 #[cfg(unix)]
@@ -1480,32 +1407,21 @@ unsafe extern "C" fn worker_cb_comptime_frame(
         return -1;
     }
     match worker_read_frame(ctx.fd) {
-        Ok(Some((HostTag::ComptimeFrameReply, payload))) if payload.first().copied() == Some(1) => {
+        Ok(Some((HostTag::ComptimeFrameReply, payload))) if payload.first() == Some(&1) => {
             ctx.comptime_reply = payload[1..].to_vec();
-            // SAFETY: Out-pointers verified non-null; `ctx.comptime_reply` stays live until next call.
-            unsafe {
-                *reply_ptr_out = ctx.comptime_reply.as_ptr();
-                *reply_len_out = ctx.comptime_reply.len();
-            }
-            0
         }
         _ => {
             ctx.aborted = true;
             ctx.comptime_reply.clear();
-            -1
+            return -1;
         }
     }
-}
-
-#[cfg(unix)]
-fn worker_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "panic payload is not a string".to_owned()
+    // SAFETY: Out-pointers verified non-null; the reply stays live until the next call.
+    unsafe {
+        *reply_ptr_out = ctx.comptime_reply.as_ptr();
+        *reply_len_out = ctx.comptime_reply.len();
     }
+    0
 }
 
 /// Entry point of the OS-confined proc-macro worker child process.
@@ -1607,7 +1523,7 @@ pub fn run_worker_main() -> i32 {
                         }
                     }
                     Err(payload) => {
-                        let msg = worker_panic_message(&*payload);
+                        let msg = crate::host::panic_payload_message(&*payload);
                         if worker_send_frame(fd, WorkerTag::ExpandDonePanic, msg.as_bytes()).is_err() {
                             return 1;
                         }

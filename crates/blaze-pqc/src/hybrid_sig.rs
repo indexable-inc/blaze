@@ -24,12 +24,13 @@ use core::fmt;
 
 use crate::ct::zeroize_bytes;
 use crate::ed25519_sign::Ed25519SigningKey;
+use crate::hybrid::{join_components, signature_prefix};
 use crate::mldsa65::{
     ML_DSA_65_PK_LEN, ML_DSA_65_RND_LEN, ML_DSA_65_SEED_LEN, ML_DSA_65_SIG_LEN, MlDsa65PublicKey,
     MlDsa65SecretKey, MlDsa65Signature, MlDsaError, ml_dsa_65_keygen, ml_dsa_65_sign,
     ml_dsa_65_verify,
 };
-use crate::sha3::{Sha3_512, Shake256};
+use crate::sha3::Shake256;
 
 /// Classical Ed25519 public key length in bytes.
 pub const ED25519_PK_LEN: usize = 32;
@@ -44,7 +45,6 @@ pub const HYBRID_SIG_SEED_LEN: usize = 32;
 
 /// Domain-separation label for hybrid `Ed25519 + ML-DSA-65` transcripts and FIPS 204 context.
 pub const HYBRID_SIG_DOMAIN: &[u8] = b"blaze-hybrid-sig-v1";
-const HYBRID_SIG_TRANSCRIPT_PREFIX: &[u8] = b"blaze-hybrid-sig-v1\0";
 const HYBRID_KEYGEN_DOMAIN_PREFIX: &[u8] = b"blaze-hybrid-keygen-v1\0";
 
 const _: () = {
@@ -94,11 +94,7 @@ impl core::error::Error for HybridSigError {}
 /// `SHA3-512("blaze-hybrid-sig-v1\0" || le64(ctx.len()) || ctx || ed25519_pk || mldsa65_pk || msg)`.
 #[must_use]
 pub fn hybrid_sig_transcript(vk: &HybridVerifyingKey, ctx: &[u8], msg: &[u8]) -> [u8; 64] {
-    let ctx_len = u64::try_from(ctx.len()).unwrap_or(u64::MAX).to_le_bytes();
-    let mut h = Sha3_512::new();
-    h.update(HYBRID_SIG_TRANSCRIPT_PREFIX);
-    h.update(&ctx_len);
-    h.update(ctx);
+    let mut h = signature_prefix(ctx);
     h.update(&vk.ed25519);
     h.update(vk.mldsa65.as_bytes());
     h.update(msg);
@@ -129,11 +125,7 @@ impl HybridVerifyingKey {
                 got: bytes.len(),
             });
         }
-        let mut ed25519 = [0u8; ED25519_PK_LEN];
-        if let Some(src) = bytes.get(..ED25519_PK_LEN) {
-            ed25519.copy_from_slice(src);
-        }
-        let pq_slice = bytes.get(ED25519_PK_LEN..HYBRID_SIG_PK_LEN).ok_or(
+        let (&ed25519, pq_slice) = bytes.split_first_chunk::<ED25519_PK_LEN>().ok_or(
             HybridSigError::InvalidLength { expected: HYBRID_SIG_PK_LEN, got: bytes.len() },
         )?;
         let mldsa65 = MlDsa65PublicKey::from_bytes(pq_slice)?;
@@ -143,14 +135,7 @@ impl HybridVerifyingKey {
     /// Encode as a canonical 1984-byte array (`ed25519 (32) || mldsa65 (1952)`).
     #[must_use]
     pub fn to_bytes(&self) -> [u8; HYBRID_SIG_PK_LEN] {
-        let mut out = [0u8; HYBRID_SIG_PK_LEN];
-        if let Some(dst) = out.get_mut(..ED25519_PK_LEN) {
-            dst.copy_from_slice(&self.ed25519);
-        }
-        if let Some(dst) = out.get_mut(ED25519_PK_LEN..HYBRID_SIG_PK_LEN) {
-            dst.copy_from_slice(self.mldsa65.as_bytes());
-        }
-        out
+        join_components(&self.ed25519, self.mldsa65.as_bytes())
     }
 
     /// Borrow the 32-byte classical Ed25519 public key.
@@ -179,17 +164,9 @@ impl HybridVerifyingKey {
     ) -> Result<(), HybridSigError> {
         let transcript = hybrid_sig_transcript(self, ctx, msg);
 
-        let mut ed_sig = [0u8; ED25519_SIG_LEN];
-        if let Some(src) = sig.bytes.get(..ED25519_SIG_LEN) {
-            ed_sig.copy_from_slice(src);
-        }
-        blaze_ed25519::verify(&self.ed25519, &transcript, &ed_sig)
+        blaze_ed25519::verify(&self.ed25519, &transcript, &sig.ed25519_bytes())
             .map_err(|_| HybridSigError::Ed25519Invalid)?;
-
-        let pq_slice = sig.bytes.get(ED25519_SIG_LEN..HYBRID_SIG_LEN).ok_or(
-            HybridSigError::InvalidLength { expected: HYBRID_SIG_LEN, got: sig.bytes.len() },
-        )?;
-        let pq_sig = MlDsa65Signature::from_bytes(pq_slice)?;
+        let pq_sig = sig.mldsa65()?;
         ml_dsa_65_verify(&self.mldsa65, &transcript, HYBRID_SIG_DOMAIN, &pq_sig)
             .map_err(HybridSigError::from)
     }
@@ -204,28 +181,17 @@ pub struct HybridSignature {
 impl HybridSignature {
     /// Decode a 3373-byte hybrid signature.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HybridSigError> {
-        if bytes.len() != HYBRID_SIG_LEN {
-            return Err(HybridSigError::InvalidLength {
-                expected: HYBRID_SIG_LEN,
-                got: bytes.len(),
-            });
-        }
-        let mut arr = [0u8; HYBRID_SIG_LEN];
-        arr.copy_from_slice(bytes);
-        Ok(Self { bytes: arr })
+        let bytes = bytes.try_into().map_err(|_| HybridSigError::InvalidLength {
+            expected: HYBRID_SIG_LEN,
+            got: bytes.len(),
+        })?;
+        Ok(Self { bytes })
     }
 
     /// Assemble a hybrid signature from its 64-byte Ed25519 and 3309-byte `ML-DSA-65` components.
     #[must_use]
     pub fn from_parts(ed25519: &[u8; ED25519_SIG_LEN], mldsa65: &MlDsa65Signature) -> Self {
-        let mut bytes = [0u8; HYBRID_SIG_LEN];
-        if let Some(dst) = bytes.get_mut(..ED25519_SIG_LEN) {
-            dst.copy_from_slice(ed25519);
-        }
-        if let Some(dst) = bytes.get_mut(ED25519_SIG_LEN..HYBRID_SIG_LEN) {
-            dst.copy_from_slice(mldsa65.as_bytes());
-        }
-        Self { bytes }
+        Self { bytes: join_components(ed25519, mldsa65.as_bytes()) }
     }
 
     /// Borrow the canonical 3373-byte wire representation.
@@ -268,21 +234,15 @@ impl HybridSigningKey {
     /// master seed via `SHAKE256("blaze-hybrid-keygen-v1\0" || seed, 64)`.
     #[must_use]
     pub fn generate(seed: &[u8; HYBRID_SIG_SEED_LEN]) -> Self {
-        let mut expanded = [0u8; 64];
         let mut xof = Shake256::new();
         xof.update(HYBRID_KEYGEN_DOMAIN_PREFIX);
         xof.update(seed);
-        xof.finalize_xof().read(&mut expanded);
+        let mut reader = xof.finalize_xof();
 
         let mut ed_seed = [0u8; 32];
         let mut pq_seed = [0u8; ML_DSA_65_SEED_LEN];
-        if let Some(src) = expanded.get(0..32) {
-            ed_seed.copy_from_slice(src);
-        }
-        if let Some(src) = expanded.get(32..64) {
-            pq_seed.copy_from_slice(src);
-        }
-        zeroize_bytes(&mut expanded);
+        reader.read(&mut ed_seed);
+        reader.read(&mut pq_seed);
 
         let key = Self::from_seeds(&ed_seed, &pq_seed);
         zeroize_bytes(&mut ed_seed);
@@ -343,14 +303,7 @@ impl HybridSigningKey {
     }
 }
 
-impl fmt::Debug for HybridSigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HybridSigningKey")
-            .field("verifying_key", &self.verifying_key)
-            .field("secret", &"[REDACTED]")
-            .finish()
-    }
-}
+keypair_debug!(HybridSigningKey, verifying_key, secret);
 
 #[cfg(test)]
 mod tests {

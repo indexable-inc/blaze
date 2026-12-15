@@ -789,47 +789,27 @@ fn kind_byte(kind: ProcKind) -> u8 {
     }
 }
 
-fn edition_byte(edition: Edition) -> u8 {
-    edition as u8
+// Keep both directions of the record and pinned bridge tags in lockstep.
+macro_rules! byte_codec {
+    ($ty:ident, $encode:ident, $decode:ident, $($variant:ident = $tag:literal),+ $(,)?) => {
+        pub(crate) fn $encode(value: $ty) -> u8 {
+            match value { $($ty::$variant => $tag),+ }
+        }
+
+        pub(crate) fn $decode(tag: u8) -> Option<$ty> {
+            match tag {
+                $($tag => Some($ty::$variant),)+
+                _ => None,
+            }
+        }
+    };
 }
 
-fn delim_byte(delim: Delim) -> u8 {
-    match delim {
-        Delim::Paren => 0,
-        Delim::Brace => 1,
-        Delim::Bracket => 2,
-        Delim::Invisible => 3,
-    }
-}
+byte_codec!(Delim, delim_byte, delim_of, Paren = 0, Brace = 1, Bracket = 2, Invisible = 3);
+byte_codec!(Spacing, spacing_byte, spacing_of, Alone = 0, Joint = 1, JointHidden = 2);
+byte_codec!(ProcLevel, level_byte, level_of, Error = 0, Warning = 1, Note = 2, Help = 3);
 
-fn delim_of(byte: u8) -> Option<Delim> {
-    Some(match byte {
-        0 => Delim::Paren,
-        1 => Delim::Brace,
-        2 => Delim::Bracket,
-        3 => Delim::Invisible,
-        _ => return None,
-    })
-}
-
-fn spacing_byte(spacing: Spacing) -> u8 {
-    match spacing {
-        Spacing::Alone => 0,
-        Spacing::Joint => 1,
-        Spacing::JointHidden => 2,
-    }
-}
-
-fn spacing_of(byte: u8) -> Option<Spacing> {
-    Some(match byte {
-        0 => Spacing::Alone,
-        1 => Spacing::Joint,
-        2 => Spacing::JointHidden,
-        _ => return None,
-    })
-}
-
-fn lit_bytes(kind: LitKind) -> [u8; 2] {
+pub(crate) fn lit_bytes(kind: LitKind) -> [u8; 2] {
     match kind {
         LitKind::Byte => [0, 0],
         LitKind::Char => [1, 0],
@@ -846,7 +826,7 @@ fn lit_bytes(kind: LitKind) -> [u8; 2] {
     }
 }
 
-fn lit_of(tag: u8, n: u8) -> Option<LitKind> {
+pub(crate) fn lit_of(tag: u8, n: u8) -> Option<LitKind> {
     Some(match tag {
         0 => LitKind::Byte,
         1 => LitKind::Char,
@@ -949,7 +929,7 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
     hasher.update(&host_version.to_le_bytes()).update(b"module ").update(module_wasm_sha256.as_bytes());
     hasher.update(&export.index.to_le_bytes()).update(&[kind_byte(export.kind)]);
     hasher.update(&(export.name.len() as u32).to_le_bytes()).update(export.name.as_bytes());
-    hasher.update(&[kind_byte(call.kind), edition_byte(edition)]);
+    hasher.update(&[kind_byte(call.kind), edition as u8]);
     stream_pieces(call.input, |piece| {
         hasher.update(piece);
     });
@@ -1028,25 +1008,6 @@ fn origin_of(tag: u8, value: u32) -> Option<TokenOrigin> {
         (4, 0) => TokenOrigin::Made(Transparency::Transparent),
         (4, 1) => TokenOrigin::Made(Transparency::SemiOpaque),
         (4, 2) => TokenOrigin::Made(Transparency::Opaque),
-        _ => return None,
-    })
-}
-
-fn level_byte(level: ProcLevel) -> u8 {
-    match level {
-        ProcLevel::Error => 0,
-        ProcLevel::Warning => 1,
-        ProcLevel::Note => 2,
-        ProcLevel::Help => 3,
-    }
-}
-
-fn level_of(byte: u8) -> Option<ProcLevel> {
-    Some(match byte {
-        0 => ProcLevel::Error,
-        1 => ProcLevel::Warning,
-        2 => ProcLevel::Note,
-        3 => ProcLevel::Help,
         _ => return None,
     })
 }

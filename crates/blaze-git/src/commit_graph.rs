@@ -275,26 +275,23 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
 
     /// Fetch commit by global graph position.
     pub fn get(&self, graph_pos: u32) -> Option<(usize, GraphCommit)> {
-        if graph_pos >= self.total {
-            return None;
-        }
-        for (layer_idx, layer) in self.layers.0.iter().enumerate() {
-            if graph_pos >= layer.base_offset && graph_pos < layer.base_offset + layer.len() {
-                let local = graph_pos - layer.base_offset;
-                return Some((layer_idx, layer.commit_at_local(local)));
-            }
-        }
-        None
+        let (idx, layer, local) = self.locate(graph_pos)?;
+        Some((idx, layer.commit_at_local(local)))
     }
 
     /// Fetch OID by global graph position.
     pub fn oid_of(&self, graph_pos: u32) -> Option<Oid> {
+        let (_, layer, local) = self.locate(graph_pos)?;
+        Some(layer.oid_at_local(local))
+    }
+
+    fn locate(&self, graph_pos: u32) -> Option<(usize, &CommitGraphLayer<'b>, u32)> {
         if graph_pos >= self.total {
             return None;
         }
-        for layer in self.layers.0.iter() {
+        for (idx, layer) in self.layers.0.iter().enumerate() {
             if graph_pos >= layer.base_offset && graph_pos < layer.base_offset + layer.len() {
-                return Some(layer.oid_at_local(graph_pos - layer.base_offset));
+                return Some((idx, layer, graph_pos - layer.base_offset));
             }
         }
         None

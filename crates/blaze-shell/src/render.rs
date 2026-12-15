@@ -97,36 +97,18 @@ impl Renderer {
         let glyph = pipeline(&dev, &glyph_src, "ui_glyph_vs", "ui_glyph_fs");
         let sprite = pipeline(&dev, &sprite_src, "ui_glyph_vs", "ui_glyph_fs");
         let queue = dev.newCommandQueue().expect("Metal command queue");
-        // SAFETY: valid 2D A8Unorm descriptor of size ATLAS x ATLAS.
-        let td = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::A8Unorm,
-                ATLAS,
-                ATLAS,
-                false,
-            )
+        let make_atlas = |format, size, message: &str| {
+            // SAFETY: each caller supplies a valid pixel format and square atlas size.
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format, size, size, false,
+                )
+            };
+            dev.newTextureWithDescriptor(&desc).expect(message)
         };
-        let atlas = dev.newTextureWithDescriptor(&td).expect("Metal glyph atlas texture");
-        // SAFETY: valid 2D RGBA8Unorm descriptor of size ICON_ATLAS_SIZE x ICON_ATLAS_SIZE.
-        let itd = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::RGBA8Unorm,
-                ICON_ATLAS_SIZE,
-                ICON_ATLAS_SIZE,
-                false,
-            )
-        };
-        let icon_atlas = dev.newTextureWithDescriptor(&itd).expect("Metal icon atlas texture");
-        // SAFETY: valid 2D RGBA8Unorm descriptor of size IMAGE_ATLAS_SIZE x IMAGE_ATLAS_SIZE.
-        let imtd = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::RGBA8Unorm,
-                IMAGE_ATLAS_SIZE,
-                IMAGE_ATLAS_SIZE,
-                false,
-            )
-        };
-        let image_atlas = dev.newTextureWithDescriptor(&imtd).expect("Metal image atlas texture");
+        let atlas = make_atlas(MTLPixelFormat::A8Unorm, ATLAS, "Metal glyph atlas texture");
+        let icon_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, ICON_ATLAS_SIZE, "Metal icon atlas texture");
+        let image_atlas = make_atlas(MTLPixelFormat::RGBA8Unorm, IMAGE_ATLAS_SIZE, "Metal image atlas texture");
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Nearest);
         sd.setMagFilter(MTLSamplerMinMagFilter::Nearest);
@@ -154,50 +136,35 @@ impl Renderer {
     }
 
     pub fn upload(&self, slot: Slot, bytes: &[u8]) {
-        let region = MTLRegion {
-            origin: MTLOrigin { x: slot.x, y: slot.y, z: 0 },
-            size: MTLSize { width: slot.w, height: slot.h, depth: 1 },
-        };
-        // SAFETY: `bytes` holds `slot.w * slot.h` alpha texels and lives for the call; `region`
-        // lies strictly inside the `ATLAS x ATLAS` atlas texture.
-        unsafe {
-            self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>()).expect("non-null"),
-                slot.w,
-            );
-        }
+        Self::upload_region(&self.atlas, [slot.x, slot.y, slot.w, slot.h], bytes, 1);
     }
 
     pub fn upload_icon(&self, slot: IconSlot, rgba_bytes: &[u8]) {
-        let region = MTLRegion {
-            origin: MTLOrigin { x: slot.x, y: slot.y, z: 0 },
-            size: MTLSize { width: slot.w, height: slot.h, depth: 1 },
-        };
-        // SAFETY: `rgba_bytes` holds `slot.w * slot.h * 4` RGBA8 bytes inside `ICON_ATLAS_SIZE`.
-        unsafe {
-            self.icon_atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                NonNull::new(rgba_bytes.as_ptr().cast_mut().cast::<c_void>()).expect("non-null"),
-                slot.w * 4,
-            );
-        }
+        Self::upload_region(&self.icon_atlas, [slot.x, slot.y, slot.w, slot.h], rgba_bytes, 4);
     }
 
     pub fn upload_image(&self, slot: ImageSlot, rgba_bytes: &[u8]) {
+        Self::upload_region(&self.image_atlas, [slot.x, slot.y, slot.w, slot.h], rgba_bytes, 4);
+    }
+
+    fn upload_region(
+        atlas: &ProtocolObject<dyn MTLTexture>,
+        [x, y, width, height]: [usize; 4],
+        bytes: &[u8],
+        bytes_per_pixel: usize,
+    ) {
         let region = MTLRegion {
-            origin: MTLOrigin { x: slot.x, y: slot.y, z: 0 },
-            size: MTLSize { width: slot.w, height: slot.h, depth: 1 },
+            origin: MTLOrigin { x, y, z: 0 },
+            size: MTLSize { width, height, depth: 1 },
         };
-        // SAFETY: `rgba_bytes` holds `slot.w * slot.h * 4` RGBA8 bytes inside `IMAGE_ATLAS_SIZE`.
+        // SAFETY: the slot lies in its atlas and bytes holds its tightly packed alpha
+        // or RGBA texels for the duration of this synchronous copy.
         unsafe {
-            self.image_atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
                 0,
-                NonNull::new(rgba_bytes.as_ptr().cast_mut().cast::<c_void>()).expect("non-null"),
-                slot.w * 4,
+                NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>()).expect("non-null"),
+                width * bytes_per_pixel,
             );
         }
     }
@@ -267,45 +234,17 @@ impl Renderer {
             }
         };
 
-        draw_layer(&self.sdf, self.buffer(frame.rects), frame.rects.len(), None);
-        draw_layer(
-            &self.sprite,
-            self.buffer(frame.icons),
-            frame.icons.len(),
-            Some((&*self.icon_atlas, &*self.linear_sampler)),
-        );
-        draw_layer(
-            &self.sprite,
-            self.buffer(frame.images),
-            frame.images.len(),
-            Some((&*self.image_atlas, &*self.linear_sampler)),
-        );
-        draw_layer(
-            &self.glyph,
-            self.buffer(frame.glyphs),
-            frame.glyphs.len(),
-            Some((&*self.atlas, &*self.sampler)),
-        );
-        draw_layer(&self.sdf, self.buffer(frame.over_rects), frame.over_rects.len(), None);
-        draw_layer(&self.sdf, self.buffer(frame.overlay_rects), frame.overlay_rects.len(), None);
-        draw_layer(
-            &self.sprite,
-            self.buffer(frame.overlay_icons),
-            frame.overlay_icons.len(),
-            Some((&*self.icon_atlas, &*self.linear_sampler)),
-        );
-        draw_layer(
-            &self.sprite,
-            self.buffer(frame.overlay_images),
-            frame.overlay_images.len(),
-            Some((&*self.image_atlas, &*self.linear_sampler)),
-        );
-        draw_layer(
-            &self.glyph,
-            self.buffer(frame.overlay_glyphs),
-            frame.overlay_glyphs.len(),
-            Some((&*self.atlas, &*self.sampler)),
-        );
+        let draw_rects = |rects: &[RectInst]| draw_layer(&self.sdf, self.buffer(rects), rects.len(), None);
+        let draw_content = |icons: &[GlyphInst], images: &[GlyphInst], glyphs: &[GlyphInst]| {
+            draw_layer(&self.sprite, self.buffer(icons), icons.len(), Some((&self.icon_atlas, &self.linear_sampler)));
+            draw_layer(&self.sprite, self.buffer(images), images.len(), Some((&self.image_atlas, &self.linear_sampler)));
+            draw_layer(&self.glyph, self.buffer(glyphs), glyphs.len(), Some((&self.atlas, &self.sampler)));
+        };
+        draw_rects(frame.rects);
+        draw_content(frame.icons, frame.images, frame.glyphs);
+        draw_rects(frame.over_rects);
+        draw_rects(frame.overlay_rects);
+        draw_content(frame.overlay_icons, frame.overlay_images, frame.overlay_glyphs);
     }
 
     pub fn draw(&self, layer: &CAMetalLayer, frame: &FrameDraw<'_>) {

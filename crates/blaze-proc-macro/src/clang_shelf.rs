@@ -563,22 +563,12 @@ impl ArchiveFetcher for HttpArchiveFetcher<'_, '_> {
     }
 }
 
-/// Drop guard that removes a temporary `.part` file unless disarmed.
-struct RemoveFileOnDrop {
-    path: Option<PathBuf>,
-}
-
-impl RemoveFileOnDrop {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-}
+/// A partial archive is always removed, including after a successful publish.
+struct RemoveFileOnDrop(PathBuf);
 
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -711,22 +701,32 @@ fn ensure_with_default_transport(
     heap: &'static Heap,
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<EnsureOutcome, ClangShelfError> {
+    with_fetcher(&paths.dir, paths.pin.target, tls, heap, on_progress, |fetcher| {
+        ensure_shelf_with(pin_table, paths, mode, fetcher, &mut TarXzUnpacker, heap)
+    })
+}
+
+fn with_fetcher(
+    shelf_dir: &str,
+    host: &str,
+    tls: TlsCertPlaces<'_>,
+    heap: &'static Heap,
+    on_progress: Option<&mut dyn FnMut(u64, u64)>,
+    ensure: impl FnOnce(&mut dyn ArchiveFetcher) -> Result<EnsureOutcome, ClangShelfError>,
+) -> Result<EnsureOutcome, ClangShelfError> {
     #[cfg(feature = "clang-fetch")]
     {
-        let mut fetcher = HttpArchiveFetcher { tls, heap, on_progress };
-        let mut unpacker = TarXzUnpacker;
-        ensure_shelf_with(pin_table, paths, mode, &mut fetcher, &mut unpacker, heap)
+        let _ = (shelf_dir, host);
+        ensure(&mut HttpArchiveFetcher { tls, heap, on_progress })
     }
     #[cfg(not(feature = "clang-fetch"))]
     {
-        let (_tls, _on_progress) = (tls, on_progress);
-        // Still allow fast-path hit, offline error, or verified pre-staged archive before refusing.
-        let mut fetcher = NoFetch { shelf_dir: &paths.dir, host: paths.pin.target };
-        let mut unpacker = TarXzUnpacker;
-        match ensure_shelf_with(pin_table, paths, mode, &mut fetcher, &mut unpacker, heap) {
+        let _ = (tls, heap, on_progress);
+        // Preserve fast-path hits, offline errors and verified pre-staged archives.
+        match ensure(&mut NoFetch { shelf_dir, host }) {
             Err(ClangShelfError::Http { url, .. }) => Err(ClangShelfError::NoFetchSupport {
-                shelf_dir: cat_str(&[&paths.dir]),
-                host: cat_str(&[paths.pin.target]),
+                shelf_dir: cat_str(&[shelf_dir]),
+                host: cat_str(&[host]),
                 url,
             }),
             other => other,
@@ -756,7 +756,7 @@ fn download_verified_archive(
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let part_path = incoming_dir.join(std::format!("{stem}.{pid}.{seq}.tar.xz.part"));
-    let part_guard = RemoveFileOnDrop::new(part_path.clone());
+    let part_guard = RemoveFileOnDrop(part_path.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1330,36 +1330,9 @@ pub fn ensure_cross_sysroot(
     on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<EnsureOutcome, ClangShelfError> {
     let paths = resolve_cross_sysroot_paths(opts.home, opts.target)?;
-    ensure_cross_sysroot_with_default_transport(&paths, opts.mode, opts.tls, opts.heap, on_progress)
-}
-
-fn ensure_cross_sysroot_with_default_transport(
-    paths: &CrossSysrootPaths<'_>,
-    mode: ShelfMode,
-    tls: TlsCertPlaces<'_>,
-    heap: &'static Heap,
-    on_progress: Option<&mut dyn FnMut(u64, u64)>,
-) -> Result<EnsureOutcome, ClangShelfError> {
-    #[cfg(feature = "clang-fetch")]
-    {
-        let mut fetcher = HttpArchiveFetcher { tls, heap, on_progress };
-        let mut unpacker = TarXzUnpacker;
-        ensure_cross_sysroot_with(paths, mode, &mut fetcher, &mut unpacker)
-    }
-    #[cfg(not(feature = "clang-fetch"))]
-    {
-        let (_tls, _heap, _on_progress) = (tls, heap, on_progress);
-        let mut fetcher = NoFetch { shelf_dir: &paths.dir, host: paths.target };
-        let mut unpacker = TarXzUnpacker;
-        match ensure_cross_sysroot_with(paths, mode, &mut fetcher, &mut unpacker) {
-            Err(ClangShelfError::Http { url, .. }) => Err(ClangShelfError::NoFetchSupport {
-                shelf_dir: cat_str(&[&paths.dir]),
-                host: cat_str(&[paths.target]),
-                url,
-            }),
-            other => other,
-        }
-    }
+    with_fetcher(&paths.dir, paths.target, opts.tls, opts.heap, on_progress, |fetcher| {
+        ensure_cross_sysroot_with(&paths, opts.mode, fetcher, &mut TarXzUnpacker)
+    })
 }
 
 /// Typed readiness probe for an unpacked cross-compilation sysroot directory.
@@ -1480,7 +1453,7 @@ pub fn ensure_cross_sysroot_with(
     let _old_guard = if replacing_stale {
         let old_seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut seq_buf = [0u8; 20];
-        let seq_s = u64_decimal(old_seq, &mut seq_buf);
+        let seq_s = blaze_core::decimal::decimal(old_seq, &mut seq_buf);
         let old_path = sysroot_root.join(cat_str(&[".stale-", paths.target, ".", seq_s]));
         match fs::rename(sysroot_dir, &old_path) {
             Ok(()) => Some(RemoveDirOnDrop::new(old_path)),
@@ -1499,21 +1472,6 @@ pub fn ensure_cross_sysroot_with(
     publish_stage_dir(&stage_path, stage_guard, sysroot_dir, &paths.dir, got_size, |dir| {
         matches!(probe_cross_sysroot(dir, paths), SysrootReady::Ready)
     })
-}
-
-fn u64_decimal(mut n: u64, buf: &mut [u8; 20]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i = i.saturating_sub(1);
-        if let Some(slot) = buf.get_mut(i) {
-            *slot = b'0' + u8::try_from(n % 10).unwrap_or(0);
-        }
-        n /= 10;
-        if n == 0 || i == 0 {
-            break;
-        }
-    }
-    buf.get(i..).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("0")
 }
 
 /// Streams a regular file and computes `(byte_len, sha256)`.

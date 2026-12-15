@@ -13,7 +13,7 @@ use core::fmt;
 
 use blaze_own::{Alloc, AllocFailure, String};
 
-use crate::digest::{Algo, Hashed};
+use crate::digest::{Algo, Hashed, ct_eq_32};
 use crate::index::line::{IndexLimits, IndexRefused, parse_in};
 use crate::index::record::{IndexView, Status, Validator, ViewRefused};
 use crate::index::request::{NameRefused, check_name, crate_url_in, index_path_in};
@@ -214,12 +214,7 @@ pub fn sparse_index_url_in<'a>(
     let mut path = String::try_with_capacity_in(name.len().saturating_add(8), alloc)
         .map_err(CrateResolveError::Alloc)?;
     index_path_in(name, &mut path).map_err(CrateResolveError::InvalidName)?;
-    let mut url = String::try_with_capacity_in(trimmed.len() + 1 + path.len(), alloc)
-        .map_err(CrateResolveError::Alloc)?;
-    url.try_push_str(trimmed).map_err(CrateResolveError::Alloc)?;
-    url.try_push('/').map_err(CrateResolveError::Alloc)?;
-    url.try_push_str(path.as_str()).map_err(CrateResolveError::Alloc)?;
-    Ok(url)
+    crate::github::push_parts(&[trimmed, "/", path.as_str()], alloc).map_err(CrateResolveError::Alloc)
 }
 
 /// Builds the `.crate` download URL from a registry `dl` template (e.g. [`CRATES_IO_STATIC_DL`]).
@@ -247,15 +242,7 @@ pub fn crate_checkout_leaf_in<'a>(
 ) -> Result<String<Alloc<'a>>, AllocFailure> {
     let mut hex_buf = [0u8; 64];
     let hex = blaze_hex::encode_array_str::<32, 64>(sha256, &mut hex_buf);
-    let cap = 6 + name.len() + 1 + version.len() + 1 + 64;
-    let mut out = String::try_with_capacity_in(cap, alloc)?;
-    out.try_push_str("crate-")?;
-    out.try_push_str(name)?;
-    out.try_push('-')?;
-    out.try_push_str(version)?;
-    out.try_push('-')?;
-    out.try_push_str(hex)?;
-    Ok(out)
+    crate::github::push_parts(&["crate-", name, "-", version, "-", hex], alloc)
 }
 
 /// A resolved crates.io version + its pinned SHA-256 checksum from the sparse index.
@@ -427,13 +414,7 @@ pub fn verify_crate_tarball_sha256(
     if hashed.digest.bytes().len() == 32 {
         actual.copy_from_slice(hashed.digest.bytes());
     }
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= actual[i] ^ expected_sha256[i];
-        i += 1;
-    }
-    if diff != 0 {
+    if !ct_eq_32(&actual, expected_sha256) {
         return Err(CrateResolveError::ChecksumMismatch { expected: *expected_sha256, actual });
     }
     Ok(())

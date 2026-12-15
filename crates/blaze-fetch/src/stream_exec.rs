@@ -39,8 +39,8 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_own::{BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
-use blaze_text::{DebugForm, Put, Show, Writes};
+use blaze_own::{BrandedAlloc, FixedString, LinearGuard, UnmanagedVec};
+use blaze_text::{Put, Show, Writes};
 
 use crate::digest::ct_eq_32;
 pub use crate::p2p_swarm::{
@@ -140,11 +140,7 @@ impl Show for ChunkPriority {
     }
 }
 
-impl DebugForm for ChunkPriority {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(ChunkPriority);
 
 /// Evidence carried from the scheduler to the mapping step. Only this module
 /// can construct it, and the mapping step checks the destination descriptor.
@@ -199,11 +195,7 @@ impl Show for ChunkDesc {
     }
 }
 
-impl DebugForm for ChunkDesc {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(ChunkDesc);
 
 /// Mapping from a lazy `blaze-launch-rt` function slot to its owning chunk.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,11 +210,7 @@ impl Show for SlotChunkMap {
     }
 }
 
-impl DebugForm for SlotChunkMap {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(SlotChunkMap);
 
 /// Input code payload for one lazy function slot fed into [`pack_stream_bundle`].
 #[derive(Clone, Copy)]
@@ -307,13 +295,7 @@ impl<'id> PgoSpinePlan<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for PgoSpinePlan<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(PgoSpinePlan);
 
 /// Planner and verifier for PGO call-graph ordered contiguous offset-0 `StartupSpine` layouts.
 pub struct PgoSpinePlanner;
@@ -579,11 +561,7 @@ impl Show for ByteRange {
     }
 }
 
-impl DebugForm for ByteRange {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(ByteRange);
 
 /// Unique `(package, bin, target)` coordinates of one binary inside a monorepo.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -626,7 +604,7 @@ impl StreamBinaryRef {
         total_bytes: u64,
         startup_bytes: u64,
     ) -> Result<StreamBinaryRef, StreamExecError> {
-        let header_url = store_url(header_url)?;
+        let header_url = store_url(header_url, &["https://", "cas://"])?;
         if startup_bytes > total_bytes {
             return Err(StreamExecError::StartupBytesMismatch {
                 header_startup: startup_bytes,
@@ -672,11 +650,7 @@ impl Show for LaunchMode {
     }
 }
 
-impl DebugForm for LaunchMode {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(LaunchMode);
 
 /// Lifecycle state of one chunk inside [`StreamExecMachine`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -768,11 +742,7 @@ impl Show for StreamAction {
     }
 }
 
-impl DebugForm for StreamAction {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(StreamAction);
 
 /// Immediate outcome of a lazy-slot fault in [`StreamExecMachine::on_lazy_slot_fault`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -830,11 +800,7 @@ impl Show for SecurityFailure {
     }
 }
 
-impl DebugForm for SecurityFailure {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(SecurityFailure);
 
 /// Typed error for `BZST01` packing, verification, monorepo lookup, and streaming execution.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -974,11 +940,7 @@ impl Show for StreamExecError {
     }
 }
 
-impl DebugForm for StreamExecError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(StreamExecError);
 
 /// Planted-bug controls proven caught by the 256-seed DST oracle (rule 43 & rule 53).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1020,12 +982,15 @@ fn store_ident(raw: &str) -> Result<FixedString<MAX_IDENT_BYTES>, StreamExecErro
     Ok(out)
 }
 
-/// Validates and stores an HTTPS or `cas://` header URL.
-fn store_url(raw: &str) -> Result<FixedString<MAX_URL_BYTES>, StreamExecError> {
+/// Store a printable ASCII URL with a scheme accepted by this transport.
+pub(super) fn store_url(
+    raw: &str,
+    schemes: &[&str],
+) -> Result<FixedString<MAX_URL_BYTES>, StreamExecError> {
     if raw.is_empty() || raw.len() > MAX_URL_BYTES {
         return Err(StreamExecError::InvalidUrl);
     }
-    if !(raw.starts_with("https://") || raw.starts_with("cas://")) {
+    if !schemes.iter().any(|&scheme| raw.starts_with(scheme)) {
         return Err(StreamExecError::InvalidUrl);
     }
     for &b in raw.as_bytes() {
@@ -1359,55 +1324,61 @@ pub struct StreamBundle<'id> {
     header_bytes: UnmanagedVec<'id, u8>,
 }
 
+macro_rules! stream_metadata {
+    () => {
+        #[inline]
+        pub fn package(&self) -> &str {
+            self.package.as_str()
+        }
+
+        #[inline]
+        pub fn bin(&self) -> &str {
+            self.bin.as_str()
+        }
+
+        #[inline]
+        pub fn target(&self) -> &str {
+            self.target.as_str()
+        }
+
+        #[inline]
+        pub const fn cap_manifest_digest(&self) -> [u8; 32] {
+            self.cap_manifest_digest
+        }
+
+        #[inline]
+        pub const fn attestation_digest(&self) -> [u8; 32] {
+            self.attestation_digest
+        }
+
+        #[inline]
+        pub const fn merkle_root(&self) -> [u8; 32] {
+            self.merkle_root
+        }
+
+        #[inline]
+        pub const fn total_bytes(&self) -> u64 {
+            self.total_bytes
+        }
+
+        #[inline]
+        pub const fn startup_bytes(&self) -> u64 {
+            self.startup_bytes
+        }
+
+        #[inline]
+        pub fn chunks(&self) -> &[ChunkDesc] {
+            self.chunks.as_slice()
+        }
+    };
+}
+
 impl<'id> StreamBundle<'id> {
-    #[inline]
-    pub fn package(&self) -> &str {
-        self.package.as_str()
-    }
-
-    #[inline]
-    pub fn bin(&self) -> &str {
-        self.bin.as_str()
-    }
-
-    #[inline]
-    pub fn target(&self) -> &str {
-        self.target.as_str()
-    }
-
-    #[inline]
-    pub const fn cap_manifest_digest(&self) -> [u8; 32] {
-        self.cap_manifest_digest
-    }
-
-    #[inline]
-    pub const fn attestation_digest(&self) -> [u8; 32] {
-        self.attestation_digest
-    }
-
-    #[inline]
-    pub const fn merkle_root(&self) -> [u8; 32] {
-        self.merkle_root
-    }
+    stream_metadata!();
 
     #[inline]
     pub const fn header_digest(&self) -> [u8; 32] {
         self.header_digest
-    }
-
-    #[inline]
-    pub const fn total_bytes(&self) -> u64 {
-        self.total_bytes
-    }
-
-    #[inline]
-    pub const fn startup_bytes(&self) -> u64 {
-        self.startup_bytes
-    }
-
-    #[inline]
-    pub fn chunks(&self) -> &[ChunkDesc] {
-        self.chunks.as_slice()
     }
 
     #[inline]
@@ -1475,13 +1446,7 @@ impl<'id> StreamBundle<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StreamBundle<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(StreamBundle);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpineOrderMode {
@@ -1969,13 +1934,7 @@ impl<'id> MonorepoFetchPlan<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MonorepoFetchPlan<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(MonorepoFetchPlan);
 
 /// Per-binary isolated index of all streaming executables published from a monorepo.
 ///
@@ -2107,13 +2066,7 @@ impl<'id> MonorepoIndex<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MonorepoIndex<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(MonorepoIndex);
 
 /// Rule-74 verify-once proof that a `BZST01` header was authenticated, structurally validated,
 /// and cryptographically bound to its canonical BLAKE3 Merkle root.
@@ -2139,45 +2092,7 @@ pub struct VerifiedStreamHeader<'id> {
 }
 
 impl<'id> VerifiedStreamHeader<'id> {
-    #[inline]
-    pub fn package(&self) -> &str {
-        self.package.as_str()
-    }
-
-    #[inline]
-    pub fn bin(&self) -> &str {
-        self.bin.as_str()
-    }
-
-    #[inline]
-    pub fn target(&self) -> &str {
-        self.target.as_str()
-    }
-
-    #[inline]
-    pub const fn cap_manifest_digest(&self) -> [u8; 32] {
-        self.cap_manifest_digest
-    }
-
-    #[inline]
-    pub const fn attestation_digest(&self) -> [u8; 32] {
-        self.attestation_digest
-    }
-
-    #[inline]
-    pub const fn merkle_root(&self) -> [u8; 32] {
-        self.merkle_root
-    }
-
-    #[inline]
-    pub const fn total_bytes(&self) -> u64 {
-        self.total_bytes
-    }
-
-    #[inline]
-    pub const fn startup_bytes(&self) -> u64 {
-        self.startup_bytes
-    }
+    stream_metadata!();
 
     #[inline]
     pub const fn startup_chunk_count(&self) -> u32 {
@@ -2187,11 +2102,6 @@ impl<'id> VerifiedStreamHeader<'id> {
     #[inline]
     pub fn chunk_count(&self) -> u32 {
         u32::try_from(self.chunks.len()).unwrap_or(0)
-    }
-
-    #[inline]
-    pub fn chunks(&self) -> &[ChunkDesc] {
-        self.chunks.as_slice()
     }
 
     #[inline]
@@ -2243,13 +2153,7 @@ impl<'id> VerifiedStreamHeader<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for VerifiedStreamHeader<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(VerifiedStreamHeader);
 
 /// Cursor helper for bounds-checked little-endian wire decoding (zero `unsafe`, zero `as`).
 struct WireCursor<'a> {
@@ -2278,34 +2182,9 @@ impl<'a> WireCursor<'a> {
     }
 
     #[inline]
-    fn read_u8(&mut self) -> Result<u8, StreamExecError> {
-        let s = self.take_slice(1)?;
-        Ok(s[0])
-    }
-
-    #[inline]
-    fn read_u16_le(&mut self) -> Result<u16, StreamExecError> {
-        let s = self.take_slice(2)?;
-        Ok(u16::from_le_bytes([s[0], s[1]]))
-    }
-
-    #[inline]
-    fn read_u32_le(&mut self) -> Result<u32, StreamExecError> {
-        let s = self.take_slice(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    #[inline]
-    fn read_u64_le(&mut self) -> Result<u64, StreamExecError> {
-        let s = self.take_slice(8)?;
-        Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
-    }
-
-    #[inline]
-    fn read_32(&mut self) -> Result<[u8; 32], StreamExecError> {
-        let s = self.take_slice(32)?;
-        let mut out = [0u8; 32];
-        out.copy_from_slice(s);
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], StreamExecError> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.take_slice(N)?);
         Ok(out)
     }
 }
@@ -2351,33 +2230,33 @@ fn verify_stream_header_inner<'id, A: Allocator>(
     if magic != STREAM_MAGIC {
         return Err(StreamExecError::InvalidMagic);
     }
-    let version = cur.read_u16_le()?;
+    let version = u16::from_le_bytes(cur.read_array()?);
     if version != STREAM_VERSION {
         return Err(StreamExecError::UnsupportedVersion {
             found: version,
             expected: STREAM_VERSION,
         });
     }
-    let flags = cur.read_u8()?;
-    let rsv0 = cur.read_u8()?;
-    let rsv1 = cur.read_u8()?;
-    let rsv2 = cur.read_u8()?;
+    let flags = u8::from_le_bytes(cur.read_array()?);
+    let rsv0 = u8::from_le_bytes(cur.read_array()?);
+    let rsv1 = u8::from_le_bytes(cur.read_array()?);
+    let rsv2 = u8::from_le_bytes(cur.read_array()?);
     if (flags & !FLAG_ATTESTATION_VERIFIED) != 0 || rsv0 != 0 || rsv1 != 0 || rsv2 != 0 {
         return Err(StreamExecError::NonZeroReservedHeaderBytes);
     }
     let header_attestation_flag = (flags & FLAG_ATTESTATION_VERIFIED) != 0;
 
-    let cap_manifest_digest = cur.read_32()?;
-    let attestation_digest = cur.read_32()?;
-    let merkle_root = cur.read_32()?;
-    let total_bytes = cur.read_u64_le()?;
-    let startup_bytes = cur.read_u64_le()?;
-    let chunk_count = cur.read_u32_le()?;
-    let slot_count = cur.read_u32_le()?;
-    let pkg_len = usize::from(cur.read_u16_le()?);
-    let bin_len = usize::from(cur.read_u16_le()?);
-    let target_len = usize::from(cur.read_u16_le()?);
-    let rsv3 = cur.read_u16_le()?;
+    let cap_manifest_digest = cur.read_array::<32>()?;
+    let attestation_digest = cur.read_array::<32>()?;
+    let merkle_root = cur.read_array::<32>()?;
+    let total_bytes = u64::from_le_bytes(cur.read_array()?);
+    let startup_bytes = u64::from_le_bytes(cur.read_array()?);
+    let chunk_count = u32::from_le_bytes(cur.read_array()?);
+    let slot_count = u32::from_le_bytes(cur.read_array()?);
+    let pkg_len = usize::from(u16::from_le_bytes(cur.read_array()?));
+    let bin_len = usize::from(u16::from_le_bytes(cur.read_array()?));
+    let target_len = usize::from(u16::from_le_bytes(cur.read_array()?));
+    let rsv3 = u16::from_le_bytes(cur.read_array()?);
     if rsv3 != 0 {
         return Err(StreamExecError::NonZeroReservedHeaderBytes);
     }
@@ -2438,18 +2317,18 @@ fn verify_stream_header_inner<'id, A: Allocator>(
     let mut startup_chunk_count = 0u32;
 
     for expected_id in 0..chunk_count {
-        let chunk_id = cur.read_u32_le()?;
+        let chunk_id = u32::from_le_bytes(cur.read_array()?);
         if chunk_id != expected_id {
             return Err(StreamExecError::ChunkIdMismatch {
                 expected: expected_id,
                 actual: chunk_id,
             });
         }
-        let digest = cur.read_32()?;
-        let byte_offset = cur.read_u64_le()?;
-        let byte_len = cur.read_u32_le()?;
-        let priority = ChunkPriority::from_u8(cur.read_u8()?)?;
-        let shared_raw = cur.read_u8()?;
+        let digest = cur.read_array::<32>()?;
+        let byte_offset = u64::from_le_bytes(cur.read_array()?);
+        let byte_len = u32::from_le_bytes(cur.read_array()?);
+        let priority = ChunkPriority::from_u8(u8::from_le_bytes(cur.read_array()?))?;
+        let shared_raw = u8::from_le_bytes(cur.read_array()?);
         let shared_dep = match shared_raw {
             0 => false,
             1 => true,
@@ -2515,8 +2394,8 @@ fn verify_stream_header_inner<'id, A: Allocator>(
 
     let mut prev_slot_id: Option<u32> = None;
     for _ in 0..slot_count {
-        let slot_id = cur.read_u32_le()?;
-        let chunk_id = cur.read_u32_le()?;
+        let slot_id = u32::from_le_bytes(cur.read_array()?);
+        let chunk_id = u32::from_le_bytes(cur.read_array()?);
         if let Some(prev) = prev_slot_id {
             if slot_id == prev {
                 return Err(StreamExecError::DuplicateSlotId { slot_id });
@@ -2629,13 +2508,7 @@ impl<'id> StartOutcome<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StartOutcome<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(StartOutcome);
 
 /// Sans-IO Rule-74 verify-once streaming execution state machine.
 ///
@@ -3080,13 +2953,7 @@ impl<'id> StreamExecMachine<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StreamExecMachine<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(StreamExecMachine);
 
 /// Wire magic identifying a `BZBT01` single-flight framed boot stream (`.bzst01.boot`).
 pub const BOOT_STREAM_MAGIC: [u8; 6] = *b"BZBT01";
@@ -3519,13 +3386,7 @@ impl<'id> BootStreamDecoder<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BootStreamDecoder<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(BootStreamDecoder);
 
 #[cfg(test)]
 mod tests {

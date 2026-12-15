@@ -5,7 +5,7 @@
 
 use blaze_own::cap::{Vec, VecDeque};
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
-use blaze_text::{DebugForm, Put, Show, Writes};
+use blaze_text::{Put, Show, Writes};
 
 use crate::remote_cas::{
     BloomBlock, DEFAULT_MAX_RECORD_BYTES, FixedOrgId, MAX_BATCH_KEYS, MAX_BATCH_PAYLOAD_BYTES,
@@ -82,11 +82,7 @@ impl From<RemoteCasError> for DeltaSyncError {
     }
 }
 
-impl DebugForm for DeltaSyncError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(DeltaSyncError);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DeltaSyncPlant {
@@ -890,10 +886,31 @@ fn canonicalize(keys: &mut Vec<[u8; 32]>) {
     keys.truncate(len);
 }
 
-fn mix64(mut value: u64) -> u64 {
-    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
+// SplitMix64 avalanche shared by the Bloom and ribbon filters.
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn key_lanes(key: &[u8; 32], seed: u32) -> [u64; 4] {
+    let s = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let a = mix64(read_u64(key, 0) ^ 0x9e37_79b9_7f4a_7c15 ^ s);
+    let b = mix64(read_u64(key, 8) ^ 0xbf58_476d_1ce4_e5b9 ^ s.rotate_left(17));
+    let c = mix64(read_u64(key, 16) ^ 0x94d0_49bb_1331_11eb ^ s.rotate_left(33));
+    let d = mix64(read_u64(key, 24) ^ 0x517c_c1b7_2722_0a95 ^ s.rotate_left(49));
+    [a, b, c, d]
+}
+
+#[inline]
+pub(super) fn filter_hashes(key: &[u8; 32], seed: u32) -> (u64, u64, u64) {
+    let [a, b, c, d] = key_lanes(key, seed);
+    let h_start = mix64(a ^ b.rotate_left(17) ^ c.rotate_left(37) ^ d.rotate_left(53));
+    let h_coeff = mix64(c ^ d.rotate_left(19) ^ a.rotate_left(41) ^ b.rotate_left(59));
+    let h_rhs = mix64(b ^ a.rotate_left(23) ^ d.rotate_left(43) ^ c.rotate_left(11));
+    (h_start, h_coeff, h_rhs)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -917,14 +934,7 @@ fn fingerprint_mask(fp_bits: u8) -> u16 {
 }
 
 fn ribbon_equation(key: &[u8; 32], seed: u32, slots: u32, fp_bits: u8) -> (usize, Row) {
-    let s = u64::from(seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let a = mix64(read_u64(key, 0) ^ 0x9e37_79b9_7f4a_7c15 ^ s);
-    let b = mix64(read_u64(key, 8) ^ 0xbf58_476d_1ce4_e5b9 ^ s.rotate_left(17));
-    let c = mix64(read_u64(key, 16) ^ 0x94d0_49bb_1331_11eb ^ s.rotate_left(33));
-    let d = mix64(read_u64(key, 24) ^ 0x517c_c1b7_2722_0a95 ^ s.rotate_left(49));
-    let h_start = mix64(a ^ b.rotate_left(17) ^ c.rotate_left(37) ^ d.rotate_left(53));
-    let h_coeff = mix64(c ^ d.rotate_left(19) ^ a.rotate_left(41) ^ b.rotate_left(59));
-    let h_rhs = mix64(b ^ a.rotate_left(23) ^ d.rotate_left(43) ^ c.rotate_left(11));
+    let (h_start, h_coeff, h_rhs) = filter_hashes(key, seed);
     let starts = u64::from(slots - u32::from(RIBBON_BAND_WIDTH) + 1);
     let start = usize::try_from(((h_start >> 32) * starts) >> 32).expect("bounded slot");
     let [lo, hi, ..] = h_rhs.to_le_bytes();
@@ -1171,10 +1181,7 @@ pub const IBLT_STATUS_COMPLETE: u8 = 0;
 pub const IBLT_STATUS_NEED_MORE: u8 = 1;
 
 pub fn iblt_key_hash(key: &[u8; 32]) -> u64 {
-    let a = mix64(read_u64(key, 0) ^ 0x9e37_79b9_7f4a_7c15);
-    let b = mix64(read_u64(key, 8) ^ 0xbf58_476d_1ce4_e5b9);
-    let c = mix64(read_u64(key, 16) ^ 0x94d0_49bb_1331_11eb);
-    let d = mix64(read_u64(key, 24) ^ 0x517c_c1b7_2722_0a95);
+    let [a, b, c, d] = key_lanes(key, 0);
     let hash = mix64(a ^ b.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(47));
     if hash == 0 { 1 } else { hash }
 }
@@ -1756,11 +1763,7 @@ impl Show for DeltaSyncStats {
     }
 }
 
-impl DebugForm for DeltaSyncStats {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(DeltaSyncStats);
 
 #[derive(Clone, Copy)]
 pub struct DeltaSyncConfig {

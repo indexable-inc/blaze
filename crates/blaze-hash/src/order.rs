@@ -36,20 +36,16 @@ use blaze_own::Vec;
 use crate::{Equivalent, KeyHash, raw::RawTable};
 
 /// One entry: the key's hash, kept so that the table is rebuilt and searched without the key.
+#[derive(Clone)]
 struct Slot<K, V> {
     hash: u64,
     key: K,
     value: V,
 }
 
-impl<K: Clone, V: Clone> Clone for Slot<K, V> {
-    fn clone(&self) -> Self {
-        Slot { hash: self.hash, key: self.key.clone(), value: self.value.clone() }
-    }
-}
-
 /// A map that iterates in the order its keys were first inserted, on the hasher `S`, in the
 /// allocator `A`.
+#[derive(Clone)]
 pub struct OrderMap<K, V, S, A: Allocator + Clone> {
     entries: Vec<Slot<K, V>, A>,
     /// The index in `entries` of each entry, found by the entry's hash.
@@ -128,8 +124,7 @@ impl<K: Eq, V, S: KeyHash<K> + Default, A: Allocator + Clone> OrderMap<K, V, S, 
     /// then `extend`.
     pub fn from_iter_in<I: IntoIterator<Item = (K, V)>>(iter: I, alloc: A) -> Self {
         let iter = iter.into_iter();
-        let capacity = Some(iter.size_hint().0);
-        let mut map = OrderMap::new(OrderMapOpts { hasher: S::default(), alloc, capacity });
+        let mut map = Self::with_capacity_in(iter.size_hint().0, alloc);
         map.extend(iter);
         map
     }
@@ -446,80 +441,43 @@ impl<K, V> Clone for Iter<'_, K, V> {
     }
 }
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|it| (&it.key, &it.value))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K, V> DoubleEndedIterator for Iter<'_, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|it| (&it.key, &it.value))
-    }
-}
-
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
-
 /// The entries of an [`OrderMap`] in insertion order, their values to change.
 pub struct IterMut<'a, K, V>(core::slice::IterMut<'a, Slot<K, V>>);
-
-impl<'a, K, V> Iterator for IterMut<'a, K, V> {
-    type Item = (&'a K, &'a mut V);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|it| (&it.key, &mut it.value))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K, V> DoubleEndedIterator for IterMut<'_, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|it| (&it.key, &mut it.value))
-    }
-}
-
-impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {}
 
 /// The entries of an [`OrderMap`] taken by value, in insertion order.
 pub struct IntoIter<K, V, A: Allocator>(blaze_own::vec::IntoIter<Slot<K, V>, A>);
 
-impl<K, V, A: Allocator> Iterator for IntoIter<K, V, A> {
-    type Item = (K, V);
+// Both directions expose the same entry without its cached hash.
+macro_rules! order_iter {
+    ([$($params:tt)*] $iter:ty, $item:ty, $project:expr) => {
+        impl<$($params)*> Iterator for $iter {
+            type Item = $item;
 
-    #[inline]
-    fn next(&mut self) -> Option<(K, V)> {
-        self.0.next().map(|it| (it.key, it.value))
-    }
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                self.0.next().map($project)
+            }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.0.size_hint()
+            }
+        }
+
+        impl<$($params)*> DoubleEndedIterator for $iter {
+            #[inline]
+            fn next_back(&mut self) -> Option<Self::Item> {
+                self.0.next_back().map($project)
+            }
+        }
+
+        impl<$($params)*> ExactSizeIterator for $iter {}
+    };
 }
 
-impl<K, V, A: Allocator> DoubleEndedIterator for IntoIter<K, V, A> {
-    #[inline]
-    fn next_back(&mut self) -> Option<(K, V)> {
-        self.0.next_back().map(|it| (it.key, it.value))
-    }
-}
-
-impl<K, V, A: Allocator> ExactSizeIterator for IntoIter<K, V, A> {}
+order_iter!(['a, K, V] Iter<'a, K, V>, (&'a K, &'a V), |it| (&it.key, &it.value));
+order_iter!(['a, K, V] IterMut<'a, K, V>, (&'a K, &'a mut V), |it| (&it.key, &mut it.value));
+order_iter!([K, V, A: Allocator] IntoIter<K, V, A>, (K, V), |it| (it.key, it.value));
 
 impl<K, V, S, A: Allocator + Clone> IntoIterator for OrderMap<K, V, S, A> {
     type Item = (K, V);
@@ -571,16 +529,6 @@ impl<K, V, S: Default, A: Allocator + Clone + Default> Default for OrderMap<K, V
     }
 }
 
-impl<K: Clone, V: Clone, S: Clone, A: Allocator + Clone> Clone for OrderMap<K, V, S, A> {
-    fn clone(&self) -> Self {
-        OrderMap {
-            entries: self.entries.clone(),
-            table: self.table.clone(),
-            hasher: self.hasher.clone(),
-        }
-    }
-}
-
 impl<K: fmt::Debug, V: fmt::Debug, S, A: Allocator + Clone> fmt::Debug for OrderMap<K, V, S, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_map().entries(self.iter()).finish()
@@ -609,6 +557,7 @@ impl<K, V, S, A: Allocator + Clone> Index<usize> for OrderMap<K, V, S, A> {
 
 /// A set that iterates in the order its values were first inserted, on the hasher `S`, in the
 /// allocator `A`: an [`OrderMap`] of its values to nothing.
+#[derive(Clone)]
 pub struct OrderSet<T, S, A: Allocator + Clone>(OrderMap<T, (), S, A>);
 
 /// What an [`OrderSet`] is made from ([`OrderSet::new`]), as [`OrderMapOpts`] for a map:
@@ -668,8 +617,7 @@ impl<T: Eq, S: KeyHash<T> + Default, A: Allocator + Clone> OrderSet<T, S, A> {
     /// then `extend`.
     pub fn from_iter_in<I: IntoIterator<Item = T>>(iter: I, alloc: A) -> Self {
         let iter = iter.into_iter();
-        let capacity = Some(iter.size_hint().0);
-        let mut set = OrderSet::new(OrderSetOpts { hasher: S::default(), alloc, capacity });
+        let mut set = Self::with_capacity_in(iter.size_hint().0, alloc);
         set.extend(iter);
         set
     }
@@ -868,23 +816,13 @@ impl<T, S, A: Allocator + Clone> IntoIterator for OrderSet<T, S, A> {
 
 impl<T: Eq, S: KeyHash<T>, A: Allocator + Clone> Extend<T> for OrderSet<T, S, A> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        let iter = iter.into_iter();
-        self.reserve(iter.size_hint().0);
-        for value in iter {
-            self.insert(value);
-        }
+        self.0.extend(iter.into_iter().map(|value| (value, ())));
     }
 }
 
 impl<T, S: Default, A: Allocator + Clone + Default> Default for OrderSet<T, S, A> {
     fn default() -> Self {
         Self::new_in(A::default())
-    }
-}
-
-impl<T: Clone, S: Clone, A: Allocator + Clone> Clone for OrderSet<T, S, A> {
-    fn clone(&self) -> Self {
-        OrderSet(self.0.clone())
     }
 }
 

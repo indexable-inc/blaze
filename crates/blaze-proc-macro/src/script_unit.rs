@@ -284,15 +284,9 @@ enum ScriptClosureSource<'g, 'u> {
 }
 
 impl<'g, 'u> ScriptClosureSource<'g, 'u> {
-    fn graph(self) -> &'g UnitGraph<'u> {
+    fn graph_and_root(self) -> (&'g UnitGraph<'u>, UnitId) {
         match self {
-            Self::HostFallback { graph, .. } | Self::WasmExact { graph, .. } | Self::WasmSuperset { graph, .. } => graph,
-        }
-    }
-
-    fn root(self) -> UnitId {
-        match self {
-            Self::HostFallback { root, .. } | Self::WasmExact { root, .. } | Self::WasmSuperset { root, .. } => root,
+            Self::HostFallback { graph, root } | Self::WasmExact { graph, root } | Self::WasmSuperset { graph, root } => (graph, root),
         }
     }
 
@@ -437,8 +431,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             None => ScriptClosureSource::HostFallback { graph, root: script },
         };
 
-        let active_graph = source.graph();
-        let active_root = source.root();
+        let (active_graph, active_root) = source.graph_and_root();
         let active_root_unit = active_graph.units.get(active_root.index());
         if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.is_none_or(|u| u.deps.is_empty()) {
             return Ok(None);
@@ -774,33 +767,21 @@ fn module_where(
     let mut sorted = features.to_vec();
     sorted.sort_unstable();
     let lines = [format!("name {name}"), format!("version {version}"), format!("features {}", sorted.join(","))];
-    let target = host.map(|host| format!("target {host}"));
-    let files_line = files.map(|hex| format!("files {hex}"));
-    let deps_line = deps.map(|hex| format!("deps {hex}"));
 
     let mut exact_matches: Vec<PathBuf> = Vec::new();
     let mut fallback_matches: Vec<PathBuf> = Vec::new();
 
     for (dir, identity) in records(store)? {
         let first_line = identity.lines().next();
-        let header_fits = if target.is_some() {
-            first_line == Some(NATIVE_MODULE_HEADER) || first_line == Some(NATIVE_BOOTSTRAP_HEADER)
-        } else {
-            first_line == Some(NATIVE_BOOTSTRAP_HEADER)
+        let header_fits = first_line == Some(NATIVE_BOOTSTRAP_HEADER)
+            || (host.is_some() && first_line == Some(NATIVE_MODULE_HEADER));
+        let fits = |prefix: &str, value: Option<&str>| match value {
+            Some(want) => identity.lines().any(|line| line.strip_prefix(prefix) == Some(want)),
+            None => !identity.lines().any(|line| line.starts_with(prefix)),
         };
-        let runner_fits = match &target {
-            Some(want) => identity.lines().any(|l| l == want),
-            None => !identity.lines().any(|l| l.starts_with("target ")),
-        };
-        let files_fits = match &files_line {
-            Some(want) => identity.lines().any(|l| l == want),
-            None => !identity.lines().any(|l| l.starts_with("files ")),
-        };
-        let deps_fits = match &deps_line {
-            Some(want) => identity.lines().any(|l| l == want),
-            None => !identity.lines().any(|l| l.starts_with("deps ")),
-        };
-        if !(header_fits && runner_fits && files_fits && deps_fits && lines.iter().all(|want| identity.lines().any(|l| l == want))) {
+        if !header_fits || !fits("target ", host) || !fits("files ", files) || !fits("deps ", deps)
+            || !lines.iter().all(|want| identity.lines().any(|l| l == want))
+        {
             continue;
         }
         let record_producer = identity.lines().find_map(|l| l.strip_prefix(PRODUCED_ID_PREFIX));
@@ -842,6 +823,12 @@ pub fn served(graph: &UnitGraph<'_>, script: UnitId) -> Option<UnitId> {
         first.get_or_insert(id);
     }
     first
+}
+
+fn build_script<'g, 'u>(graph: &'g UnitGraph<'u>, script: UnitId) -> Result<&'g Unit<'u>, UnitScriptError> {
+    graph.units.get(script.index())
+        .filter(|unit| unit.kind == UnitKind::BuildScript)
+        .ok_or(UnitScriptError::NotAScript { unit: script })
 }
 
 fn package(unit: &Unit<'_>) -> String {
@@ -903,10 +890,7 @@ pub fn prepare_viewing_on<'a>(
     views: DepViews,
     alloc: Alloc<'a>,
 ) -> Result<Prepared<'a>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    if unit.kind != UnitKind::BuildScript {
-        return Err(UnitScriptError::NotAScript { unit: script });
-    }
+    let unit = build_script(graph, script)?;
     let package = package(unit);
     let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package.clone() })?;
     let serves = &graph.units[serves.index()];
@@ -972,13 +956,8 @@ pub fn outputs<'a>(
     deps: &[DepMetadata<'_>],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    if unit.kind != UnitKind::BuildScript {
-        return Err(UnitScriptError::NotAScript { unit: script });
-    }
-    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
     // No producers given: a `links` value is refused by name (brief N8), never passed as written.
-    native_outputs(setting, graph, script, serves, script, tree, root, deps, &[], alloc).map_err(UnitScriptError::Native)
+    outputs_viewing(_runtime, setting, graph, script, tree, root, deps, &[], alloc)
 }
 
 /// [`outputs`] for a script whose `links` dependencies' runs are `producers` (each with its
@@ -1014,10 +993,7 @@ pub fn outputs_viewing_on<'a>(
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    if unit.kind != UnitKind::BuildScript {
-        return Err(UnitScriptError::NotAScript { unit: script });
-    }
+    let unit = build_script(graph, script)?;
     if side_cfg.is_some() && setting.target != setting.host {
         return Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() });
     }

@@ -455,6 +455,21 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         self.approx_len.0.load(Ordering::Relaxed)
     }
 
+    // Map::new creates exactly SHARDS slots. Taking log2(SHARDS) high bits always fits.
+    fn shard_of(&self, hash: u64) -> &Shard<K, V, A, L> {
+        &self.shards[(hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize]
+    }
+
+    /// `key`'s hash, by the one seam every table hashes at ([`KeyHash`]): a `PlainKey` on
+    /// `FixedState` by its bytes, a `DigestKey` on `DigestState` its word.
+    #[inline(always)]
+    fn hash_of<Q: ?Sized>(&self, key: &Q) -> u64
+    where
+        S: KeyHash<Q>,
+    {
+        <S as KeyHash<Q>>::hash_key(&self.hasher, key)
+    }
+
     /// O(1) per-shard cap check: returns `true` when `key`'s shard already holds at least its
     /// fair share (`total_cap.div_ceil(SHARDS)`) of `total_cap`, enforcing caps like `MOST_CELLS`
     /// or `MOST_LISTINGS` in 1 cache line instead of scanning all 256 shards.
@@ -466,10 +481,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         if total_cap == 0 {
             return true;
         }
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        let idx = usize::try_from(hash >> (u64::BITS - SHARDS.trailing_zeros())).unwrap_or(0);
-        let shard_len = self.shards.get(idx).map_or(0, |shard| shard.len.0.load(Ordering::Relaxed));
-        shard_len >= total_cap.div_ceil(SHARDS)
+        let shard = self.shard_of(self.hash_of(key));
+        shard.len.0.load(Ordering::Relaxed) >= total_cap.div_ceil(SHARDS)
     }
 
     #[inline]
@@ -496,9 +509,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         if total_cap == 0 {
             return true;
         }
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        let idx = usize::try_from(hash >> (u64::BITS - SHARDS.trailing_zeros())).unwrap_or(0);
-        self.shards.get(idx).is_none_or(|shard| self.shard_at_cap(shard, total_cap))
+        let shard = self.shard_of(self.hash_of(key));
+        self.shard_at_cap(shard, total_cap)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -547,21 +559,14 @@ pub struct Pinned<'m, K, V, S, A: Allocator + Clone, L: ShardLock> {
 }
 
 /// A [`Pinned::try_insert`] of a key the table holds: what it holds, and the value not put.
+#[derive(Debug)]
 pub struct OccupiedError<'g, V> {
     pub current: &'g V,
     pub not_inserted: V,
 }
 
-impl<V: fmt::Debug> fmt::Debug for OccupiedError<'_, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OccupiedError")
-            .field("current", self.current)
-            .field("not_inserted", &self.not_inserted)
-            .finish()
-    }
-}
-
 /// Why [`Pinned::insert_if_under_cap`] did not insert a new entry.
+#[derive(Debug)]
 pub enum InsertCapped<'g, V> {
     /// The key was already held: its current value and the value not put.
     Occupied(OccupiedError<'g, V>),
@@ -569,34 +574,36 @@ pub enum InsertCapped<'g, V> {
     Full(V),
 }
 
-impl<V: fmt::Debug> fmt::Debug for InsertCapped<'_, V> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            InsertCapped::Occupied(err) => f.debug_tuple("Occupied").field(err).finish(),
-            InsertCapped::Full(val) => f.debug_tuple("Full").field(val).finish(),
+// Pinned maps and both set views report counts through their backing map.
+macro_rules! map_counts {
+    ($field:tt) => {
+        pub fn len(&self) -> usize {
+            self.$field.len()
         }
-    }
+
+        /// O(1) approximate entry count ([`Map::approx_len`]).
+        #[inline]
+        pub fn approx_len(&self) -> usize {
+            self.$field.approx_len()
+        }
+
+        /// O(1) per-shard cap check ([`Map::shard_len_exceeds`]).
+        #[inline]
+        pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
+        where
+            S: KeyHash<Q>,
+        {
+            self.$field.shard_len_exceeds(key, total_cap)
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.$field.is_empty()
+        }
+    };
 }
 
 impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    /// O(1) approximate entry count ([`Map::approx_len`]).
-    #[inline]
-    pub fn approx_len(&self) -> usize {
-        self.map.approx_len()
-    }
-
-    /// O(1) per-shard cap check ([`Map::shard_len_exceeds`]).
-    #[inline]
-    pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.map.shard_len_exceeds(key, total_cap)
-    }
+    map_counts!(map);
 
     /// Cap check matching [`Pinned::insert_if_under_cap`] ([`Map::is_at_cap`]).
     #[inline]
@@ -605,10 +612,6 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
         S: KeyHash<Q>,
     {
         self.map.is_at_cap(key, total_cap)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
     }
 
     /// Every entry, shard by shard: each one present for the whole walk is met once; one
@@ -632,29 +635,13 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
     pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
         self.iter().map(|(key, _)| key)
     }
-}
-
-impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
-    fn shard_of(&self, hash: u64) -> &Shard<K, V, A, L> {
-        &self.map.shards[(hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize]
-    }
-
-    /// `key`'s hash, by the one seam every table hashes at ([`KeyHash`]): a `PlainKey` on
-    /// `FixedState` by its bytes, a `DigestKey` on `DigestState` its word.
-    #[inline(always)]
-    fn hash_of<Q: ?Sized>(&self, key: &Q) -> u64
-    where
-        S: KeyHash<Q>,
-    {
-        <S as KeyHash<Q>>::hash_key(&self.map.hasher, key)
-    }
 
     fn entry<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&Entry<K, V>>
     where
         S: KeyHash<Q>,
     {
-        let hash = self.hash_of(key);
-        self.shard_of(hash).current()?.find(hash, key)
+        let hash = self.map.hash_of(key);
+        self.map.shard_of(hash).current()?.find(hash, key)
     }
 
     /// The value of `key`, read with no lock.
@@ -671,8 +658,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
     where
         S: KeyHash<Q>,
     {
-        let hash = self.hash_of(key);
-        if let Some(table) = self.shard_of(hash).current() {
+        let hash = self.map.hash_of(key);
+        if let Some(table) = self.map.shard_of(hash).current() {
             table.prefetch_slot(hash);
         }
     }
@@ -696,8 +683,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
             let mut hashes = [0u64; CHUNK];
             let mut tables = [None; CHUNK];
             for at in 0..len {
-                hashes[at] = self.hash_of(key(start + at));
-                tables[at] = self.shard_of(hashes[at]).current();
+                hashes[at] = self.map.hash_of(key(start + at));
+                tables[at] = self.map.shard_of(hashes[at]).current();
                 if let Some(table) = tables[at] {
                     table.prefetch_slot(hashes[at]);
                 }
@@ -814,8 +801,8 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     /// `<= total_cap`. When `0 < total_cap < SHARDS`, checks [`Map::len`] against `total_cap`.
     /// Existing keys always return [`InsertCapped::Occupied`], even at cap.
     pub fn insert_if_under_cap(&self, key: K, value: V, total_cap: usize) -> Result<&V, InsertCapped<'_, V>> {
-        let hash = self.hash_of::<K>(&key);
-        let shard = self.shard_of(hash);
+        let hash = self.map.hash_of::<K>(&key);
+        let shard = self.map.shard_of(hash);
         if let Some(entry) = shard.current().and_then(|table| table.find(hash, &key)) {
             return Err(InsertCapped::Occupied(OccupiedError {
                 current: &entry.value,
@@ -864,13 +851,13 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     where
         S: KeyHash<Q>,
     {
-        let hash = self.hash_of(key);
-        if let Some(entry) = self.shard_of(hash).current().and_then(|table| table.find(hash, key)) {
+        let hash = self.map.hash_of(key);
+        if let Some(entry) = self.map.shard_of(hash).current().and_then(|table| table.find(hash, key)) {
             return &entry.value;
         }
         let (owned, value) = make(key);
         debug_assert!(
-            key.equivalent(&owned) && self.hash_of::<K>(&owned) == hash,
+            key.equivalent(&owned) && self.map.hash_of::<K>(&owned) == hash,
             "get_or_insert_with: `make` built a key that is not equal to the one asked"
         );
         match self.write_hashed(hash, owned, value, Held::Keep, None, NoPlant) {
@@ -965,8 +952,8 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     where
         S: KeyHash<Q>,
     {
-        let hash = self.hash_of(key);
-        let shard = self.shard_of(hash);
+        let hash = self.map.hash_of(key);
+        let shard = self.map.shard_of(hash);
         if shard.current().is_none_or(|table| table.find(hash, key).is_none()) {
             return Ok(None);
         }
@@ -1003,7 +990,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
 
     /// Puts `key` and `value` under the shard's lock, doing `held` to a slot that holds the key.
     fn write(&self, key: K, value: V, held: Held, plant: impl Planted<Plant>) -> Wrote<'_, K, V> {
-        let hash = self.hash_of::<K>(&key);
+        let hash = self.map.hash_of::<K>(&key);
         self.write_hashed(hash, key, value, held, None, plant)
     }
 
@@ -1017,7 +1004,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         cap: Option<usize>,
         plant: impl Planted<Plant>,
     ) -> Wrote<'_, K, V> {
-        let shard = self.shard_of(hash);
+        let shard = self.map.shard_of(hash);
         let horizon = self.horizon(shard);
         let (wrote, passed) = {
             let mut writer = lock(shard);
@@ -1229,26 +1216,7 @@ impl<K, S, A: Allocator + Clone, L: ShardLock> Set<K, S, A, L> {
         PinnedSet(self.0.pin())
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
-    pub fn approx_len(&self) -> usize {
-        self.0.approx_len()
-    }
-
-    #[inline]
-    pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.0.shard_len_exceeds(key, total_cap)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+    map_counts!(0);
 }
 
 impl<K: fmt::Debug, S, A: Allocator + Clone, L: ShardLock> fmt::Debug for Set<K, S, A, L> {
@@ -1262,33 +1230,12 @@ impl<K: fmt::Debug, S, A: Allocator + Clone, L: ShardLock> fmt::Debug for Set<K,
 pub struct PinnedSet<'m, K, S, A: Allocator + Clone, L: ShardLock>(Pinned<'m, K, (), S, A, L>);
 
 impl<K, S, A: Allocator + Clone, L: ShardLock> PinnedSet<'_, K, S, A, L> {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    #[inline]
-    pub fn approx_len(&self) -> usize {
-        self.0.approx_len()
-    }
-
-    #[inline]
-    pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.0.shard_len_exceeds(key, total_cap)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+    map_counts!(0);
 
     pub fn iter(&self) -> impl Iterator<Item = &K> + '_ {
         self.0.keys()
     }
-}
 
-impl<K, S, A: Allocator + Clone, L: ShardLock> PinnedSet<'_, K, S, A, L> {
     pub fn contains<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
     where
         S: KeyHash<Q>,

@@ -5,6 +5,8 @@
 
 use core::fmt;
 
+use crate::ct::Choice;
+use crate::limb::u128_lo;
 use crate::{ct_eq, zeroize_bytes};
 
 /// Canonical RFC 7748 X25519 basepoint (`u = 9`).
@@ -26,28 +28,20 @@ impl fmt::Display for WeakSharedSecret {
 impl core::error::Error for WeakSharedSecret {}
 
 const MASK51: u64 = (1u64 << 51) - 1;
-const MASK51_128: u128 = (1u128 << 51) - 1;
 
 #[derive(Clone, Copy)]
-struct Fe([u64; 5]);
+pub(crate) struct Fe([u64; 5]);
 
 #[inline]
 const fn u128_low51(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = (x & MASK51_128).to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn u128_low64(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+    u128_lo(x) & MASK51
 }
 
 impl Fe {
-    const ZERO: Self = Self([0, 0, 0, 0, 0]);
-    const ONE: Self = Self([1, 0, 0, 0, 0]);
+    pub(crate) const ZERO: Self = Self([0, 0, 0, 0, 0]);
+    pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
 
-    const fn from_bytes(bytes: &[u8; 32]) -> Self {
+    pub(crate) const fn from_bytes(bytes: &[u8; 32]) -> Self {
         let [
             b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18,
             b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
@@ -67,13 +61,53 @@ impl Fe {
         ])
     }
 
-    const fn add(self, rhs: Self) -> Self {
+    pub(crate) fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        Self([
+            cond.select_u64(if_true.0[0], if_false.0[0]),
+            cond.select_u64(if_true.0[1], if_false.0[1]),
+            cond.select_u64(if_true.0[2], if_false.0[2]),
+            cond.select_u64(if_true.0[3], if_false.0[3]),
+            cond.select_u64(if_true.0[4], if_false.0[4]),
+        ])
+    }
+
+    #[inline]
+    const fn reduce_weak(mut self) -> Self {
+        let c0 = self.0[0] >> 51;
+        self.0[0] &= MASK51;
+        self.0[1] += c0;
+        let c1 = self.0[1] >> 51;
+        self.0[1] &= MASK51;
+        self.0[2] += c1;
+        let c2 = self.0[2] >> 51;
+        self.0[2] &= MASK51;
+        self.0[3] += c2;
+        let c3 = self.0[3] >> 51;
+        self.0[3] &= MASK51;
+        self.0[4] += c3;
+        let c4 = self.0[4] >> 51;
+        self.0[4] &= MASK51;
+        self.0[0] += c4 * 19;
+        self
+    }
+
+    // Edwards formulas chain additions and need weak reduction between them.
+    // The Montgomery ladder consumes the loose results directly in products.
+    pub(crate) const fn add(self, rhs: Self) -> Self {
+        self.add_loose(rhs).reduce_weak()
+    }
+
+    pub(crate) const fn sub(self, rhs: Self) -> Self {
+        self.sub_loose(rhs).reduce_weak()
+    }
+
+    const fn add_loose(self, rhs: Self) -> Self {
         let [a0, a1, a2, a3, a4] = self.0;
         let [b0, b1, b2, b3, b4] = rhs.0;
         Self([a0 + b0, a1 + b1, a2 + b2, a3 + b3, a4 + b4])
     }
 
-    const fn sub(self, rhs: Self) -> Self {
+    const fn sub_loose(self, rhs: Self) -> Self {
         // Add 2*p to prevent underflow (inputs bounded < 2^52).
         const TWO_P0: u64 = 0x000f_ffff_ffff_ffda;
         const TWO_P1234: u64 = 0x000f_ffff_ffff_fffe;
@@ -88,7 +122,7 @@ impl Fe {
         ])
     }
 
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         let [s0, s1, s2, s3, s4] = self.0;
         let [o0, o1, o2, o3, o4] = rhs.0;
         let a0 = u128::from(s0);
@@ -122,7 +156,7 @@ impl Fe {
         let r2 = u128_low51(t2);
         t4 += t3 >> 51;
         let r3 = u128_low51(t3);
-        let carry = u128_low64(t4 >> 51);
+        let carry = u128_lo(t4 >> 51);
         let r4 = u128_low51(t4);
 
         r0 += carry * 19;
@@ -132,7 +166,7 @@ impl Fe {
         Self([r0, r1, r2, r3, r4])
     }
 
-    fn sq(self) -> Self {
+    pub(crate) fn sq(self) -> Self {
         self.mul(self)
     }
 
@@ -145,7 +179,7 @@ impl Fe {
         let t3 = u128::from(s3) * A24 + (t2 >> 51);
         let t4 = u128::from(s4) * A24 + (t3 >> 51);
 
-        let mut r0 = u128_low51(t0) + u128_low64(t4 >> 51) * 19;
+        let mut r0 = u128_low51(t0) + u128_lo(t4 >> 51) * 19;
         let r1 = u128_low51(t1) + (r0 >> 51);
         r0 &= MASK51;
         Self([r0, r1, u128_low51(t2), u128_low51(t3), u128_low51(t4)])
@@ -160,7 +194,7 @@ impl Fe {
     }
 
     /// Compute `self^(p - 2) mod p` (multiplicative inverse in `GF(2^255 - 19)`).
-    fn invert(self) -> Self {
+    pub(crate) fn invert(self) -> Self {
         let t0 = self.sq();
         let t1 = t0.sq().sq();
         let t2 = self.mul(t1);
@@ -178,23 +212,8 @@ impl Fe {
     }
 
     /// Canonical little-endian encoding modulo `2^255 - 19`.
-    fn to_bytes(self) -> [u8; 32] {
-        let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.0;
-
-        let mut pass = 0u8;
-        while pass < 2 {
-            h1 += h0 >> 51;
-            h0 &= MASK51;
-            h2 += h1 >> 51;
-            h1 &= MASK51;
-            h3 += h2 >> 51;
-            h2 &= MASK51;
-            h4 += h3 >> 51;
-            h3 &= MASK51;
-            h0 += (h4 >> 51) * 19;
-            h4 &= MASK51;
-            pass += 1;
-        }
+    pub(crate) fn to_bytes(self) -> [u8; 32] {
+        let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.reduce_weak().reduce_weak().0;
 
         // Subtract p if h >= p (constant-time with optimization barrier).
         let mut q = (h0 + 19) >> 51;
@@ -280,19 +299,19 @@ pub fn x25519(mut scalar: [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
         cswap(swap, &mut z_2, &mut z_3);
         swap = k_t;
 
-        let a = x_2.add(z_2);
+        let a = x_2.add_loose(z_2);
         let aa = a.sq();
-        let b = x_2.sub(z_2);
+        let b = x_2.sub_loose(z_2);
         let bb = b.sq();
-        let e = aa.sub(bb);
-        let c = x_3.add(z_3);
-        let d = x_3.sub(z_3);
+        let e = aa.sub_loose(bb);
+        let c = x_3.add_loose(z_3);
+        let d = x_3.sub_loose(z_3);
         let da = d.mul(a);
         let cb = c.mul(b);
-        x_3 = da.add(cb).sq();
-        z_3 = x_1.mul(da.sub(cb).sq());
+        x_3 = da.add_loose(cb).sq();
+        z_3 = x_1.mul(da.sub_loose(cb).sq());
         x_2 = aa.mul(bb);
-        z_2 = e.mul(aa.add(e.mul_a24()));
+        z_2 = e.mul(aa.add_loose(e.mul_a24()));
     }
 
     cswap(swap, &mut x_2, &mut x_3);

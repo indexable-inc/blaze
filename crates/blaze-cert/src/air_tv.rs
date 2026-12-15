@@ -22,6 +22,8 @@
 use core::fmt::{self, Write as _};
 
 use blaze_int::Int;
+use crate::bv_lrat::{width_mask as mask_width, sign_extend_u64 as to_signed};
+use crate::opt_gate::splitmix64;
 use blaze_own::{AString, AVec, Alloc};
 
 /// Maximum number of scalar parameters supported per validated AIR function.
@@ -237,24 +239,8 @@ impl fmt::Display for AirTvResult {
 }
 
 #[inline]
-const fn mask_width(width: u8) -> u64 {
-    if width >= 64 { u64::MAX } else { (1u64 << width) - 1 }
-}
-
-#[inline]
 const fn sign_bit(width: u8) -> u64 {
     1u64 << (width - 1)
-}
-
-#[inline]
-const fn to_signed(val: u64, width: u8) -> i64 {
-    let masked = val & mask_width(width);
-    if width >= 64 {
-        masked.cast_signed()
-    } else {
-        let shift = (64 - width) as u32;
-        masked.wrapping_shl(shift).cast_signed().wrapping_shr(shift)
-    }
 }
 
 #[inline]
@@ -551,29 +537,6 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> AirOutcome
     }
 }
 
-fn check_single_vector(
-    before: &AirFunc<'_>,
-    after: &AirFunc<'_>,
-    width: u8,
-    inputs: &[u64; MAX_AIR_PARAMS],
-    fuel_used: &mut u64,
-    fuel_limit: u64,
-    vectors_checked: &mut u64,
-) -> Result<Option<(AirOutcome, AirOutcome)>, ()> {
-    let Some(b_out) = eval_air_at_width(before, width, inputs, fuel_used, fuel_limit) else {
-        return Err(());
-    };
-    let Some(a_out) = eval_air_at_width(after, width, inputs, fuel_used, fuel_limit) else {
-        return Err(());
-    };
-    *vectors_checked += 1;
-    if air_refines(b_out, a_out) {
-        Ok(None)
-    } else {
-        Ok(Some((b_out, a_out)))
-    }
-}
-
 fn edge_values_for_width(width: u8) -> ([u64; 12], usize) {
     let mask = mask_width(width);
     let sbit = sign_bit(width);
@@ -601,14 +564,6 @@ fn edge_values_for_width(width: u8) -> ([u64; 12], usize) {
         }
     }
     (out, len)
-}
-
-fn splitmix64_next(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 fn choose_reduced_exhaustive_width(before: &AirFunc<'_>, after: &AirFunc<'_>) -> u8 {
@@ -673,40 +628,39 @@ pub fn validate_air_refinement(
         return AirTvResult::BudgetExhausted { fuel_used: 0, fuel_limit: 0, vectors_checked: 0 };
     }
 
+    // A reduced-width mismatch is only a candidate until rechecked at full width.
+    let mut check = |bits: u8, inputs: &[u64; MAX_AIR_PARAMS]| {
+        let outcomes = eval_air_at_width(before, bits, inputs, &mut fuel_used, fuel).and_then(|b| {
+            eval_air_at_width(after, bits, inputs, &mut fuel_used, fuel).map(|a| (b, a))
+        });
+        let Some((before_outcome, after_outcome)) = outcomes else {
+            return Some(AirTvResult::BudgetExhausted { fuel_used, fuel_limit: fuel, vectors_checked });
+        };
+        vectors_checked += 1;
+        if air_refines(before_outcome, after_outcome) {
+            return None;
+        }
+        Some(AirTvResult::Counterexample(AirCounterexample {
+            inputs: *inputs,
+            param_count: params,
+            width: bits,
+            before_outcome,
+            after_outcome,
+        }))
+    };
+
     // Special case: 0-parameter constant function — 1 exact evaluation suffices.
     if params == 0 {
-        let inputs = [0u64; MAX_AIR_PARAMS];
-        return match check_single_vector(
-            before,
-            after,
+        if let Some(result) = check(width, &[0; MAX_AIR_PARAMS]) {
+            return result;
+        }
+        return AirTvResult::Verified {
             width,
-            &inputs,
-            &mut fuel_used,
-            fuel,
-            &mut vectors_checked,
-        ) {
-            Err(()) => AirTvResult::BudgetExhausted {
-                fuel_used,
-                fuel_limit: fuel,
-                vectors_checked,
-            },
-            Ok(Some((before_outcome, after_outcome))) => {
-                AirTvResult::Counterexample(AirCounterexample {
-                    inputs,
-                    param_count: 0,
-                    width,
-                    before_outcome,
-                    after_outcome,
-                })
-            }
-            Ok(None) => AirTvResult::Verified {
-                width,
-                exhaustive_width: width,
-                exact_exhaustive: true,
-                vectors_checked,
-                fuel_used,
-                rlimit,
-            },
+            exhaustive_width: width,
+            exact_exhaustive: true,
+            vectors_checked,
+            fuel_used,
+            rlimit,
         };
     }
 
@@ -717,32 +671,8 @@ pub fn validate_air_refinement(
             for &e0 in &edges[..edge_len] {
                 let mut inputs = [0u64; MAX_AIR_PARAMS];
                 inputs[0] = e0;
-                match check_single_vector(
-                    before,
-                    after,
-                    width,
-                    &inputs,
-                    &mut fuel_used,
-                    fuel,
-                    &mut vectors_checked,
-                ) {
-                    Err(()) => {
-                        return AirTvResult::BudgetExhausted {
-                            fuel_used,
-                            fuel_limit: fuel,
-                            vectors_checked,
-                        };
-                    }
-                    Ok(Some((before_outcome, after_outcome))) => {
-                        return AirTvResult::Counterexample(AirCounterexample {
-                            inputs,
-                            param_count: params,
-                            width,
-                            before_outcome,
-                            after_outcome,
-                        });
-                    }
-                    Ok(None) => {}
+                if let Some(result) = check(width, &inputs) {
+                    return result;
                 }
             }
         }
@@ -752,32 +682,8 @@ pub fn validate_air_refinement(
                     let mut inputs = [0u64; MAX_AIR_PARAMS];
                     inputs[0] = e0;
                     inputs[1] = e1;
-                    match check_single_vector(
-                        before,
-                        after,
-                        width,
-                        &inputs,
-                        &mut fuel_used,
-                        fuel,
-                        &mut vectors_checked,
-                    ) {
-                        Err(()) => {
-                            return AirTvResult::BudgetExhausted {
-                                fuel_used,
-                                fuel_limit: fuel,
-                                vectors_checked,
-                            };
-                        }
-                        Ok(Some((before_outcome, after_outcome))) => {
-                            return AirTvResult::Counterexample(AirCounterexample {
-                                inputs,
-                                param_count: params,
-                                width,
-                                before_outcome,
-                                after_outcome,
-                            });
-                        }
-                        Ok(None) => {}
+                    if let Some(result) = check(width, &inputs) {
+                        return result;
                     }
                 }
             }
@@ -789,32 +695,8 @@ pub fn validate_air_refinement(
                 for p in usize::from(params)..MAX_AIR_PARAMS {
                     inputs[p] = 0;
                 }
-                match check_single_vector(
-                    before,
-                    after,
-                    width,
-                    &inputs,
-                    &mut fuel_used,
-                    fuel,
-                    &mut vectors_checked,
-                ) {
-                    Err(()) => {
-                        return AirTvResult::BudgetExhausted {
-                            fuel_used,
-                            fuel_limit: fuel,
-                            vectors_checked,
-                        };
-                    }
-                    Ok(Some((before_outcome, after_outcome))) => {
-                        return AirTvResult::Counterexample(AirCounterexample {
-                            inputs,
-                            param_count: params,
-                            width,
-                            before_outcome,
-                            after_outcome,
-                        });
-                    }
-                    Ok(None) => {}
+                if let Some(result) = check(width, &inputs) {
+                    return result;
                 }
             }
         }
@@ -840,69 +722,20 @@ pub fn validate_air_refinement(
                 tmp >>= exh_w;
                 idx += 1;
             }
-            match check_single_vector(
-                before,
-                after,
-                exh_w,
-                &rw_inputs,
-                &mut fuel_used,
-                fuel,
-                &mut vectors_checked,
-            ) {
-                Err(()) => {
-                    return AirTvResult::BudgetExhausted {
-                        fuel_used,
-                        fuel_limit: fuel,
-                        vectors_checked,
-                    };
+            if let Some(result) = check(exh_w, &rw_inputs) {
+                if exh_w == width || !matches!(result, AirTvResult::Counterexample(_)) {
+                    return result;
                 }
-                Ok(Some((b_out, a_out))) => {
-                    if exh_w == width {
-                        return AirTvResult::Counterexample(AirCounterexample {
-                            inputs: rw_inputs,
-                            param_count: params,
-                            width,
-                            before_outcome: b_out,
-                            after_outcome: a_out,
-                        });
-                    }
-                    // Lift reduced-width counterexample (zero-extended and sign-extended) to full
-                    // `width` so we never report a spurious reduced-width artifact.
-                    let mut sext_inputs = [0u64; MAX_AIR_PARAMS];
-                    for i in 0..usize::from(params) {
-                        sext_inputs[i] = sign_extend_from_to(rw_inputs[i], exh_w, width);
-                    }
-                    for cand in [rw_inputs, sext_inputs] {
-                        match check_single_vector(
-                            before,
-                            after,
-                            width,
-                            &cand,
-                            &mut fuel_used,
-                            fuel,
-                            &mut vectors_checked,
-                        ) {
-                            Err(()) => {
-                                return AirTvResult::BudgetExhausted {
-                                    fuel_used,
-                                    fuel_limit: fuel,
-                                    vectors_checked,
-                                };
-                            }
-                            Ok(Some((fb, fa))) => {
-                                return AirTvResult::Counterexample(AirCounterexample {
-                                    inputs: cand,
-                                    param_count: params,
-                                    width,
-                                    before_outcome: fb,
-                                    after_outcome: fa,
-                                });
-                            }
-                            Ok(None) => {}
-                        }
+                // Lift the candidate both zero-extended and sign-extended.
+                let mut sext_inputs = [0u64; MAX_AIR_PARAMS];
+                for i in 0..usize::from(params) {
+                    sext_inputs[i] = sign_extend_from_to(rw_inputs[i], exh_w, width);
+                }
+                for cand in [rw_inputs, sext_inputs] {
+                    if let Some(result) = check(width, &cand) {
+                        return result;
                     }
                 }
-                Ok(None) => {}
             }
             code += 1;
         }
@@ -917,34 +750,10 @@ pub fn validate_air_refinement(
         while i < DEFAULT_SEEDED_VECTORS {
             let mut inputs = [0u64; MAX_AIR_PARAMS];
             for slot in inputs.iter_mut().take(usize::from(params)) {
-                *slot = splitmix64_next(&mut rng) & mask;
+                *slot = splitmix64(&mut rng) & mask;
             }
-            match check_single_vector(
-                before,
-                after,
-                width,
-                &inputs,
-                &mut fuel_used,
-                fuel,
-                &mut vectors_checked,
-            ) {
-                Err(()) => {
-                    return AirTvResult::BudgetExhausted {
-                        fuel_used,
-                        fuel_limit: fuel,
-                        vectors_checked,
-                    };
-                }
-                Ok(Some((before_outcome, after_outcome))) => {
-                    return AirTvResult::Counterexample(AirCounterexample {
-                        inputs,
-                        param_count: params,
-                        width,
-                        before_outcome,
-                        after_outcome,
-                    });
-                }
-                Ok(None) => {}
+            if let Some(result) = check(width, &inputs) {
+                return result;
             }
             i += 1;
         }

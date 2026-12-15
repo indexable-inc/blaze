@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 
 use crate::ast;
 use crate::ast::ThinVec;
-use crate::ast::visit::Visitor;
 use crate::span::Span;
 use crate::span::symbol::{self, Symbol, sym};
 
 use crate::attr::MetaVisitor;
 use crate::config::FileName;
 use crate::items::is_mod_decl;
+use crate::parse::macros::cfg_if::parse_cfg_if;
+use crate::parse::macros::cfg_select::parse_items_from_cfg_select;
 use crate::parse::parser::{
     Directory, DirectoryOwnership, ModError, ModulePathSuccess, Parser, ParserError,
 };
@@ -209,41 +210,32 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         (self.file_map, errors)
     }
 
-    /// Visit `cfg_if` macro and look for module declarations.
-    fn visit_cfg_if(&mut self, item: &ast::Item) -> Result<(), ModuleResolutionError> {
-        let mut visitor = visitor::CfgIfVisitor::new(self.psess);
-        visitor.visit_item(item);
-        for module_item in visitor.mods() {
-            if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = module_item.item.kind {
-                self.visit_sub_mod(
-                    &module_item.item,
-                    Module::new(
-                        module_item.item.span,
-                        Some(Cow::Owned(sub_mod_kind.clone())),
-                        Cow::Owned(Vec::new()),
-                        &[],
-                    ),
-                )?;
+    fn visit_cfg_items(
+        &mut self,
+        parsed: Result<Vec<ast::Item>, &'static str>,
+    ) -> Result<(), ModuleResolutionError> {
+        match parsed {
+            Ok(items) => {
+                for item in items {
+                    self.visit_owned_mod(&item)?;
+                }
             }
+            Err(e) => blaze_trace::debug!("{}", e),
         }
         Ok(())
     }
 
-    fn visit_cfg_select(&mut self, item: &ast::Item) -> Result<(), ModuleResolutionError> {
-        let mut visitor = visitor::CfgSelectVisitor::new(self.psess);
-        visitor.visit_item(item);
-        for module_item in visitor.mods() {
-            if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = module_item.item.kind {
-                self.visit_sub_mod(
-                    &module_item.item,
-                    Module::new(
-                        module_item.item.span,
-                        Some(Cow::Owned(sub_mod_kind.clone())),
-                        Cow::Owned(Vec::new()),
-                        &[],
-                    ),
-                )?;
-            }
+    fn visit_owned_mod(&mut self, item: &ast::Item) -> Result<(), ModuleResolutionError> {
+        if let ast::ItemKind::Mod(_, _, kind) = &item.kind {
+            self.visit_sub_mod(
+                item,
+                Module::new(
+                    item.span,
+                    Some(Cow::Owned(kind.clone())),
+                    Cow::Owned(Vec::new()),
+                    &[],
+                ),
+            )?;
         }
         Ok(())
     }
@@ -254,27 +246,14 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         items: ThinVec<Box<ast::Item>>,
     ) -> Result<(), ModuleResolutionError> {
         for item in items {
-            if is_cfg_if(&item) {
-                self.visit_cfg_if(&item)?;
-                continue;
-            }
-
-            if is_cfg_select(&item) {
-                self.visit_cfg_select(&item)?;
-                continue;
-            }
-
-            if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = item.kind {
-                let span = item.span;
-                self.visit_sub_mod(
-                    &item,
-                    Module::new(
-                        span,
-                        Some(Cow::Owned(sub_mod_kind.clone())),
-                        Cow::Owned(Vec::new()),
-                        &[],
-                    ),
-                )?;
+            match &item.kind {
+                ast::ItemKind::MacCall(mac) if is_cfg_if(mac) => {
+                    self.visit_cfg_items(parse_cfg_if(self.psess, mac))?;
+                }
+                ast::ItemKind::MacCall(mac) if is_cfg_select(mac) => {
+                    self.visit_cfg_items(parse_items_from_cfg_select(self.psess, mac))?;
+                }
+                _ => self.visit_owned_mod(&item)?,
             }
         }
         Ok(())
@@ -286,12 +265,13 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         items: &'ast [Box<ast::Item>],
     ) -> Result<(), ModuleResolutionError> {
         for item in items {
-            if is_cfg_if(item) {
-                self.visit_cfg_if(item)?;
-            }
-
-            if is_cfg_select(item) {
-                self.visit_cfg_select(item)?;
+            if let ast::ItemKind::MacCall(mac) = &item.kind {
+                if is_cfg_if(mac) {
+                    self.visit_cfg_items(parse_cfg_if(self.psess, mac))?;
+                }
+                if is_cfg_select(mac) {
+                    self.visit_cfg_items(parse_items_from_cfg_select(self.psess, mac))?;
+                }
             }
 
             if let ast::ItemKind::Mod(_, _, ref sub_mod_kind) = item.kind {
@@ -432,146 +412,96 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         attrs: &[ast::Attribute],
         sub_mod: &Module<'ast>,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
-        let relative = match self.directory.ownership {
-            DirectoryOwnership::Owned { relative } => relative,
-            DirectoryOwnership::UnownedViaBlock => None,
+        let error = |kind| ModuleResolutionError {
+            module: mod_name.to_string(),
+            declared_at: String::new(),
+            kind,
         };
-        if let Some(path) = Parser::submod_path_from_attr(attrs, &self.directory.path) {
-            if self.psess.is_file_parsed(&path) {
-                return Ok(None);
-            }
-            return match Parser::parse_file_as_module(self.psess, &path, sub_mod.span) {
-                Ok((ref attrs, _, _)) if contains_skip(attrs) => Ok(None),
-                Ok((attrs, items, span)) => Ok(Some(SubModKind::External(
-                    path,
-                    DirectoryOwnership::Owned { relative: None },
-                    Module::new(
-                        span,
-                        Some(Cow::Owned(ast::ModKind::Unloaded)),
-                        Cow::Owned(items),
-                        &attrs,
-                    ),
-                ))),
-                Err(ParserError::ParseError) => Err(ModuleResolutionError {
-                    module: mod_name.to_string(),
-                    declared_at: String::new(),
-                    kind: ModuleResolutionErrorKind::ParseError { file: path },
-                }),
-                Err(..) => Err(ModuleResolutionError {
-                    module: mod_name.to_string(),
-                    declared_at: String::new(),
-                    kind: ModuleResolutionErrorKind::NotFound { file: path },
-                }),
-            };
-        }
-
-        // Look for nested path, like `#[cfg_attr(feature = "foo", path = "bar.rs")]`.
-        let mut mods_outside_ast = self.find_mods_outside_of_ast(attrs, sub_mod);
-
-        match self
-            .psess
-            .default_submod_path(mod_name, relative, &self.directory.path)
+        // A direct #[path] takes precedence over nested paths and the default location.
+        let (file_path, dir_ownership, mut outside) = if let Some(path) =
+            Parser::submod_path_from_attr(attrs, &self.directory.path)
         {
-            Ok(ModulePathSuccess {
-                file_path,
-                dir_ownership,
-                ..
-            }) => {
-                let outside_mods_empty = mods_outside_ast.is_empty();
-                let should_insert = !mods_outside_ast
-                    .iter()
-                    .any(|(outside_path, _, _)| outside_path == &file_path);
-                if self.psess.is_file_parsed(&file_path) {
-                    if outside_mods_empty {
-                        return Ok(None);
-                    } else {
-                        if should_insert {
-                            mods_outside_ast.push((file_path, dir_ownership, sub_mod.clone()));
-                        }
-                        return Ok(Some(SubModKind::MultiExternal(mods_outside_ast)));
-                    }
+            (
+                path,
+                DirectoryOwnership::Owned { relative: None },
+                Vec::new(),
+            )
+        } else {
+            let outside = self.find_mods_outside_of_ast(attrs, sub_mod);
+            let relative = match self.directory.ownership {
+                DirectoryOwnership::Owned { relative } => relative,
+                DirectoryOwnership::UnownedViaBlock => None,
+            };
+            match self
+                .psess
+                .default_submod_path(mod_name, relative, &self.directory.path)
+            {
+                Ok(ModulePathSuccess {
+                    file_path,
+                    dir_ownership,
+                }) => (file_path, dir_ownership, outside),
+                Err(_) if !outside.is_empty() => {
+                    return Ok(Some(SubModKind::MultiExternal(outside)));
                 }
-                match Parser::parse_file_as_module(self.psess, &file_path, sub_mod.span) {
-                    Ok((ref attrs, _, _)) if contains_skip(attrs) => Ok(None),
-                    Ok((attrs, items, span)) if outside_mods_empty => {
-                        Ok(Some(SubModKind::External(
-                            file_path,
-                            dir_ownership,
-                            Module::new(
-                                span,
-                                Some(Cow::Owned(ast::ModKind::Unloaded)),
-                                Cow::Owned(items),
-                                &attrs,
-                            ),
-                        )))
-                    }
-                    Ok((attrs, items, span)) => {
-                        mods_outside_ast.push((
-                            file_path.clone(),
-                            dir_ownership,
-                            Module::new(
-                                span,
-                                Some(Cow::Owned(ast::ModKind::Unloaded)),
-                                Cow::Owned(items),
-                                &attrs,
-                            ),
-                        ));
-                        if should_insert {
-                            mods_outside_ast.push((file_path, dir_ownership, sub_mod.clone()));
-                        }
-                        Ok(Some(SubModKind::MultiExternal(mods_outside_ast)))
-                    }
-                    Err(ParserError::ParseError) => Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::ParseError { file: file_path },
-                    }),
-                    Err(..) if outside_mods_empty => Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::NotFound { file: file_path },
-                    }),
-                    Err(..) => {
-                        if should_insert {
-                            mods_outside_ast.push((file_path, dir_ownership, sub_mod.clone()));
-                        }
-                        Ok(Some(SubModKind::MultiExternal(mods_outside_ast)))
-                    }
-                }
-            }
-            Err(_) if !mods_outside_ast.is_empty() => {
-                Ok(Some(SubModKind::MultiExternal(mods_outside_ast)))
-            }
-            Err(e) => match e {
-                ModError::FileNotFound(default_path, _secondary_path) => {
+                Err(ModError::FileNotFound(file, _)) => {
+                    // A custom macro may consume the module tokens before expansion.
                     if contains_custom_attributes(attrs) {
-                        // It's possible that at least one of the attributes is a custom proc macro
-                        // that takes the module tokens as an input. It's hard to know for sure
-                        // since rustfmt only operates on the AST pre-expansion. In this case we'll
-                        // be overly permissive and just ignore the file not found error so rustfmt
-                        // can still try formatting the input.
                         blaze_trace::warn!("Couldn't find file for mod {};`", mod_name.to_string());
                         return Ok(None);
                     }
+                    return Err(error(ModuleResolutionErrorKind::NotFound { file }));
+                }
+                Err(ModError::MultipleCandidates(default_path, secondary_path)) => {
+                    return Err(error(ModuleResolutionErrorKind::MultipleCandidates {
+                        default_path,
+                        secondary_path,
+                    }));
+                }
+            }
+        };
 
-                    Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::NotFound { file: default_path },
-                    })
+        // Remember which paths were present before adding the freshly parsed module.
+        let add_declaration = !outside.iter().any(|(path, _, _)| path == &file_path);
+        if self.psess.is_file_parsed(&file_path) {
+            if outside.is_empty() {
+                return Ok(None);
+            }
+        } else {
+            match self.parse_external(&file_path, sub_mod.span) {
+                Ok(None) => return Ok(None),
+                Ok(Some(module)) if outside.is_empty() => {
+                    return Ok(Some(SubModKind::External(file_path, dir_ownership, module)));
                 }
-                ModError::MultipleCandidates(default_path, secondary_path) => {
-                    Err(ModuleResolutionError {
-                        module: mod_name.to_string(),
-                        declared_at: String::new(),
-                        kind: ModuleResolutionErrorKind::MultipleCandidates {
-                            default_path,
-                            secondary_path,
-                        },
-                    })
+                Ok(Some(module)) => outside.push((file_path.clone(), dir_ownership, module)),
+                Err(ParserError::ParseError) => {
+                    return Err(error(ModuleResolutionErrorKind::ParseError {
+                        file: file_path,
+                    }));
                 }
-            },
+                Err(_) if outside.is_empty() => {
+                    return Err(error(ModuleResolutionErrorKind::NotFound {
+                        file: file_path,
+                    }));
+                }
+                Err(_) => {} // Nested paths still supply the module.
+            }
         }
+        if add_declaration {
+            outside.push((file_path, dir_ownership, sub_mod.clone()));
+        }
+        Ok(Some(SubModKind::MultiExternal(outside)))
+    }
+
+    fn parse_external(&self, path: &Path, span: Span) -> Result<Option<Module<'ast>>, ParserError> {
+        let (attrs, items, span) = Parser::parse_file_as_module(self.psess, path, span)?;
+        Ok((!contains_skip(&attrs)).then(|| {
+            Module::new(
+                span,
+                Some(Cow::Owned(ast::ModKind::Unloaded)),
+                Cow::Owned(items),
+                &attrs,
+            )
+        }))
     }
 
     fn push_inline_mod_directory(&mut self, id: symbol::Ident, attrs: &[ast::Attribute]) {
@@ -620,31 +550,18 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             if !actual_path.exists() {
                 continue;
             }
-            if self.psess.is_file_parsed(&actual_path) {
-                // If the specified file is already parsed, then we just use that.
-                result.push((
-                    actual_path,
-                    DirectoryOwnership::Owned { relative: None },
-                    sub_mod.clone(),
-                ));
-                continue;
-            }
-            let (attrs, items, span) =
-                match Parser::parse_file_as_module(self.psess, &actual_path, sub_mod.span) {
-                    Ok((ref attrs, _, _)) if contains_skip(attrs) => continue,
-                    Ok(m) => m,
-                    Err(..) => continue,
-                };
-
+            let module = if self.psess.is_file_parsed(&actual_path) {
+                sub_mod.clone()
+            } else {
+                match self.parse_external(&actual_path, sub_mod.span) {
+                    Ok(Some(module)) => module,
+                    Ok(None) | Err(_) => continue,
+                }
+            };
             result.push((
                 actual_path,
                 DirectoryOwnership::Owned { relative: None },
-                Module::new(
-                    span,
-                    Some(Cow::Owned(ast::ModKind::Unloaded)),
-                    Cow::Owned(items),
-                    &attrs,
-                ),
+                module,
             ));
         }
         result
@@ -666,30 +583,17 @@ fn find_path_value(attrs: &[ast::Attribute]) -> Option<Symbol> {
     attrs.iter().flat_map(path_value).next()
 }
 
-fn is_cfg_if(item: &ast::Item) -> bool {
-    match item.kind {
-        ast::ItemKind::MacCall(ref mac) => {
-            if let Some(first_segment) = mac.path.segments.first() {
-                if first_segment.ident.name == Symbol::intern("cfg_if") {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
-    }
+// Accept both cfg_if! and cfg_if::cfg_if!, and any qualified cfg_select!.
+fn is_cfg_if(mac: &ast::MacCall) -> bool {
+    mac.path
+        .segments
+        .first()
+        .is_some_and(|s| s.ident.name == Symbol::intern("cfg_if"))
 }
 
-fn is_cfg_select(item: &ast::Item) -> bool {
-    match item.kind {
-        ast::ItemKind::MacCall(ref mac) => {
-            if let Some(last_segment) = mac.path.segments.last() {
-                if last_segment.ident.name == Symbol::intern("cfg_select") {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
-    }
+fn is_cfg_select(mac: &ast::MacCall) -> bool {
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident.name == Symbol::intern("cfg_select"))
 }

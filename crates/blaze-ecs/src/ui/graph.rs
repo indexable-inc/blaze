@@ -84,44 +84,10 @@ impl GraphBuffers {
         Self { nodes: CapVec::new(), edges: CapVec::new(), labels: CapString::new() }
     }
 
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.nodes.free();
-        self.edges.free();
-        self.labels.free();
-    }
+    free_with_alloc!('_, "Free the backing buffers with the active allocator.");
 }
 
-impl DropWith<Alloc<'_>> for GraphBuffers {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'_>) {
-        self.nodes.drop_with(alloc);
-        self.edges.drop_with(alloc);
-        self.labels.drop_with(alloc);
-    }
-}
-
-impl DropWith<Bump<'_>> for GraphBuffers {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, bump: Bump<'_>) {
-        self.nodes.drop_with(bump);
-        self.edges.drop_with(bump);
-        self.labels.drop_with(bump);
-    }
-}
-
-impl DropWith<Arena<'_>> for GraphBuffers {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, arena: Arena<'_>) {
-        self.nodes.drop_with(arena);
-        self.edges.drop_with(arena);
-        self.labels.drop_with(arena);
-    }
-}
+drop_fields!(['a] GraphBuffers { nodes, edges, labels });
 
 #[derive(Clone, Copy)]
 struct SimNode {

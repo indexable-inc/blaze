@@ -518,7 +518,7 @@ impl<'b, T: Write + 'b> Session<'b, T> {
     /// The session `format_snippet` formats a snippet in: its config's emit mode is `Stdout`
     /// (which `Emitter::new` maps to the stdout emitter), so it needs no allocator.
     fn for_snippet(config: Config, out: Option<&'b mut T>) -> Session<'b, T> {
-        let emitter = Emitter::Stdout(emitter::StdoutEmitter::new(config.verbose()));
+        let emitter = Emitter::Stdout(config.verbose());
         Session::with_emitter(config, out, emitter)
     }
 

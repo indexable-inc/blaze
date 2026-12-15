@@ -977,6 +977,24 @@ pub struct IconSlot {
 }
 
 #[cfg(target_os = "macos")]
+impl IconSlot {
+    fn glyph(self, [x, y, w, h]: [f32; 4], color: [f32; 4], clip_id: u32) -> blaze_ui::shaders::GlyphInst {
+        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
+        blaze_ui::shaders::GlyphInst {
+            rect: [x, y, x + w, y + h],
+            uv: [
+                self.x as f32 * inv,
+                self.y as f32 * inv,
+                (self.x + self.w) as f32 * inv,
+                (self.y + self.h) as f32 * inv,
+            ],
+            color,
+            clip_info: [clip_id, 0, 0, 0],
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub struct IconAtlas {
     cell_px: usize,
     slots: HashMap<&'static str, Option<IconSlot>>,
@@ -1019,23 +1037,12 @@ impl IconAtlas {
         &mut self,
         quads: &[crate::view::IconQuad],
     ) -> Vec<blaze_ui::shaders::GlyphInst> {
-        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
         let mut out = Vec::with_capacity(quads.len());
         for q in quads {
             let Some(slot) = self.slot(q.name) else {
                 continue;
             };
-            out.push(blaze_ui::shaders::GlyphInst {
-                rect: [q.x, q.y, q.x + q.w, q.y + q.h],
-                uv: [
-                    slot.x as f32 * inv,
-                    slot.y as f32 * inv,
-                    (slot.x + slot.w) as f32 * inv,
-                    (slot.y + slot.h) as f32 * inv,
-                ],
-                color: [1.0, 1.0, 1.0, q.alpha],
-                clip_info: [q.clip_id, 0, 0, 0],
-            });
+            out.push(slot.glyph([q.x, q.y, q.w, q.h], [1.0, 1.0, 1.0, q.alpha], q.clip_id));
         }
         out
     }
@@ -1047,7 +1054,6 @@ impl IconAtlas {
         quads: &[crate::view::EmojiQuad],
         out: &mut Vec<blaze_ui::shaders::GlyphInst>,
     ) {
-        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
         for q in quads {
             if q.text.is_empty() || q.h <= 0.0 {
                 continue;
@@ -1057,17 +1063,7 @@ impl IconAtlas {
             let Some(slot) = self.emoji_slot(&q.text, w_px) else {
                 continue;
             };
-            out.push(blaze_ui::shaders::GlyphInst {
-                rect: [q.x, q.y, q.x + q.w, q.y + q.h],
-                uv: [
-                    slot.x as f32 * inv,
-                    slot.y as f32 * inv,
-                    (slot.x + slot.w) as f32 * inv,
-                    (slot.y + slot.h) as f32 * inv,
-                ],
-                color: [1.0, 1.0, 1.0, q.alpha],
-                clip_info: [q.clip_id, 0, 0, 0],
-            });
+            out.push(slot.glyph([q.x, q.y, q.w, q.h], [1.0, 1.0, 1.0, q.alpha], q.clip_id));
         }
     }
 
@@ -1078,7 +1074,6 @@ impl IconAtlas {
         quads: &[crate::view::CustomSymbolQuad],
         out: &mut Vec<blaze_ui::shaders::GlyphInst>,
     ) {
-        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
         for q in quads {
             if q.name.is_empty() || q.w <= 0.0 || q.h <= 0.0 {
                 continue;
@@ -1097,17 +1092,7 @@ impl IconAtlas {
             } else {
                 [1.0, 1.0, 1.0, q.alpha]
             };
-            out.push(blaze_ui::shaders::GlyphInst {
-                rect: [q.x, q.y, q.x + q.w, q.y + q.h],
-                uv: [
-                    slot.x as f32 * inv,
-                    slot.y as f32 * inv,
-                    (slot.x + slot.w) as f32 * inv,
-                    (slot.y + slot.h) as f32 * inv,
-                ],
-                color,
-                clip_info: [q.clip_id, 0, 0, 0],
-            });
+            out.push(slot.glyph([q.x, q.y, q.w, q.h], color, q.clip_id));
         }
     }
 
@@ -1144,19 +1129,15 @@ impl IconAtlas {
                 crate::image_atlas::rasterize_png_bytes_rgba(data, w_px, h_px)
             }
             crate::term_server::SymbolSourceSnapshot::Text { text } => {
-                rasterize_coretext_rgba(text, w_px, h_px)
+                crate::image_atlas::rasterize_coretext_rgba(text, w_px, h_px)
             }
         };
-        let slot = rgba.and_then(|bytes| {
-            let s = self.alloc_rect(w_px, h_px)?;
-            self.pending.push((s, bytes));
-            Some(s)
-        });
+        let slot = rgba.and_then(|bytes| self.enqueue(w_px, h_px, bytes));
         self.custom_slots.insert(key, slot);
         slot
     }
 
-    fn alloc_rect(&mut self, w_px: usize, h_px: usize) -> Option<IconSlot> {
+    fn enqueue(&mut self, w_px: usize, h_px: usize, rgba: Vec<u8>) -> Option<IconSlot> {
         let step_w = w_px + 2;
         let step_h = h_px + 2;
         if step_w > ICON_ATLAS_SIZE || step_h > ICON_ATLAS_SIZE {
@@ -1173,6 +1154,7 @@ impl IconAtlas {
         let slot = IconSlot { x: self.next_x + 1, y: self.next_y + 1, w: w_px, h: h_px };
         self.next_x += step_w;
         self.row_h = self.row_h.max(step_h);
+        self.pending.push((slot, rgba));
         Some(slot)
     }
 
@@ -1181,17 +1163,11 @@ impl IconAtlas {
         if let Some(&cached) = self.emoji_slots.get(&key) {
             return cached;
         }
-        let s = self.rasterize_emoji(text, w_px);
+        let h_px = self.cell_px;
+        let s = crate::image_atlas::rasterize_coretext_rgba(text, w_px, h_px)
+            .and_then(|rgba| self.enqueue(w_px, h_px, rgba));
         self.emoji_slots.insert(key, s);
         s
-    }
-
-    fn rasterize_emoji(&mut self, text: &str, w_px: usize) -> Option<IconSlot> {
-        let h_px = self.cell_px;
-        let rgba = rasterize_coretext_rgba(text, w_px, h_px)?;
-        let slot = self.alloc_rect(w_px, h_px)?;
-        self.pending.push((slot, rgba));
-        Some(slot)
     }
 
     fn slot(&mut self, name: &'static str) -> Option<IconSlot> {
@@ -1212,9 +1188,7 @@ impl IconAtlas {
         };
         let sz = self.cell_px;
         let buf = rasterize_svg_art_rgba(&art, sz, sz, false)?;
-        let slot = self.alloc_rect(sz, sz)?;
-        self.pending.push((slot, buf));
-        Some(slot)
+        self.enqueue(sz, sz, buf)
     }
 }
 
@@ -1256,6 +1230,13 @@ fn rasterize_svg_art_rgba(
         // CoreGraphics origin is bottom-left; SVG y goes down, so flip y into [0, h_px].
         let map = |p: [f64; 2]| -> (f64, f64) { (ox + p[0] * s, h_px as f64 - (oy + p[1] * s)) };
 
+        let color = |ink: [f32; 4]| {
+            if monochrome {
+                [1.0, 1.0, 1.0, f64::from(ink[3])]
+            } else {
+                ink.map(f64::from)
+            }
+        };
         for layer in &art.layers {
             let emit_path = |ctx: &CGContext| {
                 CGContext::begin_path(Some(ctx));
@@ -1287,11 +1268,7 @@ fn rasterize_svg_art_rgba(
 
             if let Some(ink) = layer.fill {
                 emit_path(&ctx);
-                let (r, g, b, a) = if monochrome {
-                    (1.0, 1.0, 1.0, f64::from(ink[3]))
-                } else {
-                    (f64::from(ink[0]), f64::from(ink[1]), f64::from(ink[2]), f64::from(ink[3]))
-                };
+                let [r, g, b, a] = color(ink);
                 CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, a);
                 if layer.even_odd {
                     CGContext::eo_fill_path(Some(&ctx));
@@ -1301,11 +1278,7 @@ fn rasterize_svg_art_rgba(
             }
             if let Some((ink, w)) = layer.stroke {
                 emit_path(&ctx);
-                let (r, g, b, a) = if monochrome {
-                    (1.0, 1.0, 1.0, f64::from(ink[3]))
-                } else {
-                    (f64::from(ink[0]), f64::from(ink[1]), f64::from(ink[2]), f64::from(ink[3]))
-                };
+                let [r, g, b, a] = color(ink);
                 CGContext::set_rgb_stroke_color(Some(&ctx), r, g, b, a);
                 CGContext::set_line_width(Some(&ctx), (w * s).max(0.75));
                 CGContext::stroke_path(Some(&ctx));
@@ -1329,13 +1302,6 @@ fn rasterize_svg_art_rgba(
     }
 
     Some(buf)
-}
-
-/// Rasterize a UTF-8 emoji or custom symbol string (`"🦑"`, `"👋🌎"`, `"🔥"`, `"λ"`) into a
-/// straight-RGBA8 Retina bitmap using CoreText + Apple Color Emoji cascade.
-#[cfg(target_os = "macos")]
-fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> Option<Vec<u8>> {
-    crate::image_atlas::rasterize_coretext_rgba(text, w_px, h_px)
 }
 
 #[cfg(test)]

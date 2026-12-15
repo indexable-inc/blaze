@@ -19,14 +19,15 @@ use core::fmt::{self, Write};
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, format_in};
+use blaze_own::{AString, AVec, Alloc, format_in};
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert,
-    PredId, prove_bv,
+    PredId, eval_bin_bv, eval_cmp_bv, eval_un_bv, prove_bv, width_mask,
 };
 use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
 use crate::guarded::{Guarded, format_scratch, guard};
+use crate::report::{and_all, lookup_bv};
 use crate::pcc::{
     EffectManifest, PccEnvelope, VerifiedArtifact, seal_bitvec_lrat, seal_coinductive_lrat,
     verify_pcc_envelope,
@@ -35,37 +36,6 @@ use crate::pcc::{
 // ============================================================================
 // Small Bitvector & Sibling-Interface Helpers
 // ============================================================================
-
-#[inline]
-fn bv_mask(width: u8) -> u64 {
-    if width == 0 {
-        0
-    } else if width >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << u32::from(width)) - 1
-    }
-}
-
-#[inline]
-fn bv_sign_extend(val: u64, width: u8) -> i64 {
-    let mask = bv_mask(width);
-    let masked = val & mask;
-    if width == 0 || width >= 64 {
-        return masked.cast_signed();
-    }
-    let sign_bit = 1u64 << u32::from(width - 1);
-    if (masked & sign_bit) != 0 {
-        (masked | !mask).cast_signed()
-    } else {
-        masked.cast_signed()
-    }
-}
-
-#[inline]
-fn mk_const(b: &mut BvBuilder<'_>, width: u8, value: u64) -> BvId {
-    b.bv_const(value & bv_mask(width), width)
-}
 
 #[inline]
 fn cert_cnf_lrat<'a>(cert: &'a LratCert<'_>) -> (&'a str, &'a str) {
@@ -168,20 +138,6 @@ fn state_frame(states: &[BvId], width: usize, frame: usize) -> &[BvId] {
     &states[start..start + width]
 }
 
-fn pred_and_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return b.pred_const(true);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = b.pred_and(acc, next);
-        i += 1;
-    }
-    acc
-}
-
 fn extract_ce_param_values<'a>(
     ce: &BvCounterexample<'_>,
     params: &[(&str, u8)],
@@ -189,21 +145,9 @@ fn extract_ce_param_values<'a>(
 ) -> Option<Guarded<'a, Vec<u64>>> {
     let mut vals = with alloc = alloc { guard(Vec::with_capacity(params.len()), alloc) };
     for (pos, &(name, width)) in params.iter().enumerate() {
-        let mask = bv_mask(width);
-        let mut found: Option<u64> = None;
-        for entry in ce.bv_values.as_slice() {
-            if entry.0.as_str() == name {
-                found = Some(entry.2 & mask);
-                break;
-            }
-        }
-        let value = if let Some(v) = found {
-            v
-        } else if pos < ce.bv_values.len() {
-            ce.bv_values[pos].2 & mask
-        } else {
-            return None;
-        };
+        let value = lookup_bv(ce, name)
+            .or_else(|| ce.bv_values.as_slice().get(pos).map(|entry| entry.2))?
+            & width_mask(width);
         with alloc = alloc {
             vals.0.push(value);
         }
@@ -325,6 +269,19 @@ pub enum CoindVerdict<'a> {
     },
 }
 
+macro_rules! coind_cert {
+    ($verdict:expr, $violation:ident, $phase:literal) => {
+        match $verdict {
+            BvVerdict::Proved(cert) => cert,
+            BvVerdict::Refuted(ce) => return CoindVerdict::$violation(ce),
+            BvVerdict::BudgetExceeded { conflicts } => {
+                return CoindVerdict::BudgetExceeded { phase: $phase, conflicts };
+            }
+            BvVerdict::Refused { reason } => return CoindVerdict::Refused { reason },
+        }
+    };
+}
+
 /// Prove that `sys`'s invariant holds across all unbounded runs via coinduction:
 /// 1. Initiation: `Init(s) -> Inv(s)`
 /// 2. Consecution: `Inv(s) && Step(s, e, s') -> Inv(s')`
@@ -359,14 +316,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     init_b.add_assume(init_pred);
     init_b.set_goal(init_inv);
 
-    let init_cert = match prove_bv(&init_b, opts, alloc) {
-        BvVerdict::Proved(cert) => cert,
-        BvVerdict::Refuted(ce) => return CoindVerdict::InitViolated(ce),
-        BvVerdict::BudgetExceeded { conflicts, .. } => {
-            return CoindVerdict::BudgetExceeded { phase: "init", conflicts };
-        }
-        BvVerdict::Refused { reason } => return CoindVerdict::Refused { reason },
-    };
+    let init_cert = coind_cert!(prove_bv(&init_b, opts, alloc), InitViolated, "init");
 
     // Phase 2: Consecution (`Inv(s) && Step(s, e, s') => Inv(s')`).
     let mut step_b = BvBuilder::new_in(alloc);
@@ -381,26 +331,33 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     step_b.add_assume(step_rel);
     step_b.set_goal(inv_next);
 
-    let step_cert = match prove_bv(&step_b, opts, alloc) {
-        BvVerdict::Proved(cert) => cert,
-        BvVerdict::Refuted(ce) => return CoindVerdict::StepViolated(ce),
-        BvVerdict::BudgetExceeded { conflicts, .. } => {
-            return CoindVerdict::BudgetExceeded { phase: "step", conflicts };
-        }
-        BvVerdict::Refused { reason } => return CoindVerdict::Refused { reason },
-    };
+    let step_cert = coind_cert!(prove_bv(&step_b, opts, alloc), StepViolated, "step");
 
     // Phase 3: Seal both LRAT certificates into a canonical PCC envelope and verify it.
     let spec_desc = format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
     let impl_desc = format_scratch(alloc, format_args!("coind_transition_system:{sys_name}"));
+    seal_coinduction(
+        "coind", sys_name, spec_desc.0.as_bytes(), impl_desc.0.as_bytes(), init_cert, step_cert, alloc,
+    )
+}
+
+fn seal_coinduction<'a>(
+    kind: &str,
+    name: &str,
+    spec_desc: &[u8],
+    impl_desc: &[u8],
+    init_cert: LratCert<'a>,
+    step_cert: LratCert<'a>,
+    alloc: Alloc<'a>,
+) -> CoindVerdict<'a> {
     let manifest = EffectManifest::pure_total();
     let (init_cnf, init_lrat) = cert_cnf_lrat(&init_cert);
     let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
     let envelope = seal_coinductive_lrat(
-        sys_name,
+        name,
         manifest,
-        spec_desc.0.as_bytes(),
-        impl_desc.0.as_bytes(),
+        spec_desc,
+        impl_desc,
         init_cnf,
         init_lrat,
         step_cnf,
@@ -414,7 +371,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
             return CoindVerdict::Refused {
                 reason: format_in!(
                     alloc,
-                    "coind `{sys_name}` failed PCC envelope audit: {}",
+                    "{kind} `{name}` failed PCC envelope audit: {}",
                     err.as_str()
                 ),
             };
@@ -422,7 +379,7 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     };
 
     CoindVerdict::Proved {
-        name: AString::from_str_in(sys_name, alloc),
+        name: AString::from_str_in(name, alloc),
         init_cert,
         step_cert,
         envelope,
@@ -473,14 +430,7 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     init_b.add_assume(init_s);
     init_b.set_goal(rel0);
 
-    let init_cert = match prove_bv(&init_b, opts, alloc) {
-        BvVerdict::Proved(cert) => cert,
-        BvVerdict::Refuted(ce) => return CoindVerdict::InitViolated(ce),
-        BvVerdict::BudgetExceeded { conflicts, .. } => {
-            return CoindVerdict::BudgetExceeded { phase: "refinement::init", conflicts };
-        }
-        BvVerdict::Refused { reason } => return CoindVerdict::Refused { reason },
-    };
+    let init_cert = coind_cert!(prove_bv(&init_b, opts, alloc), InitViolated, "refinement::init");
 
     // Phase 2: Lockstep preservation.
     let mut step_b = BvBuilder::new_in(alloc);
@@ -502,52 +452,13 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     step_b.add_assume(step_s);
     step_b.set_goal(rel_next);
 
-    let step_cert = match prove_bv(&step_b, opts, alloc) {
-        BvVerdict::Proved(cert) => cert,
-        BvVerdict::Refuted(ce) => return CoindVerdict::StepViolated(ce),
-        BvVerdict::BudgetExceeded { conflicts, .. } => {
-            return CoindVerdict::BudgetExceeded { phase: "refinement::step", conflicts };
-        }
-        BvVerdict::Refused { reason } => return CoindVerdict::Refused { reason },
-    };
+    let step_cert = coind_cert!(prove_bv(&step_b, opts, alloc), StepViolated, "refinement::step");
 
     let spec_desc = format_machine_spec_bytes(ref_name, spec_widths, event_widths, alloc);
     let impl_desc = format_machine_spec_bytes(ref_name, impl_widths, event_widths, alloc);
-    let manifest = EffectManifest::pure_total();
-    let (init_cnf, init_lrat) = cert_cnf_lrat(&init_cert);
-    let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
-    let envelope = seal_coinductive_lrat(
-        ref_name,
-        manifest,
-        spec_desc.0.as_bytes(),
-        impl_desc.0.as_bytes(),
-        init_cnf,
-        init_lrat,
-        step_cnf,
-        step_lrat,
-        alloc,
-    );
-
-    let verified = match verify_pcc_envelope(&envelope, &manifest, alloc) {
-        Ok(v) => v,
-        Err(err) => {
-            return CoindVerdict::Refused {
-                reason: format_in!(
-                    alloc,
-                    "refinement `{ref_name}` failed PCC envelope audit: {}",
-                    err.as_str()
-                ),
-            };
-        }
-    };
-
-    CoindVerdict::Proved {
-        name: AString::from_str_in(ref_name, alloc),
-        init_cert,
-        step_cert,
-        envelope,
-        verified,
-    }
+    seal_coinduction(
+        "refinement", ref_name, spec_desc.0.as_bytes(), impl_desc.0.as_bytes(), init_cert, step_cert, alloc,
+    )
 }
 
 // ============================================================================
@@ -582,29 +493,29 @@ impl TransitionSystem for RingBufferMachine {
         let head = state[0];
         let len = state[1];
         let cap = state[2];
-        let zero = mk_const(b, 8, 0);
-        let one = mk_const(b, 8, 1);
-        let max_cap = mk_const(b, 8, 128);
+        let zero = b.bv_const(0, 8);
+        let one = b.bv_const(1, 8);
+        let max_cap = b.bv_const(128, 8);
 
         let head_zero = b.cmp(BvCmp::Eq, head, zero);
         let len_zero = b.cmp(BvCmp::Eq, len, zero);
         let cap_ge_1 = b.cmp(BvCmp::Uge, cap, one);
         let cap_le_max = b.cmp(BvCmp::Ule, cap, max_cap);
-        pred_and_all(b, &[head_zero, len_zero, cap_ge_1, cap_le_max])
+        and_all(b, &[head_zero, len_zero, cap_ge_1, cap_le_max])
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
         let head = state[0];
         let len = state[1];
         let cap = state[2];
-        let one = mk_const(b, 8, 1);
-        let max_cap = mk_const(b, 8, 128);
+        let one = b.bv_const(1, 8);
+        let max_cap = b.bv_const(128, 8);
 
         let cap_ge_1 = b.cmp(BvCmp::Uge, cap, one);
         let cap_le_max = b.cmp(BvCmp::Ule, cap, max_cap);
         let head_lt_cap = b.cmp(BvCmp::Ult, head, cap);
         let len_le_cap = b.cmp(BvCmp::Ule, len, cap);
-        pred_and_all(b, &[cap_ge_1, cap_le_max, head_lt_cap, len_le_cap])
+        and_all(b, &[cap_ge_1, cap_le_max, head_lt_cap, len_le_cap])
     }
 
     fn step(
@@ -622,11 +533,11 @@ impl TransitionSystem for RingBufferMachine {
         let n_len = next_state[1];
         let n_cap = next_state[2];
 
-        let zero8 = mk_const(b, 8, 0);
-        let one8 = mk_const(b, 8, 1);
-        let op_noop = mk_const(b, 2, 0);
-        let op_push = mk_const(b, 2, 1);
-        let op_pop = mk_const(b, 2, 2);
+        let zero8 = b.bv_const(0, 8);
+        let one8 = b.bv_const(1, 8);
+        let op_noop = b.bv_const(0, 2);
+        let op_push = b.bv_const(1, 2);
+        let op_pop = b.bv_const(2, 2);
 
         let is_noop = b.cmp(BvCmp::Eq, op, op_noop);
         let is_push = b.cmp(BvCmp::Eq, op, op_push);
@@ -659,7 +570,7 @@ impl TransitionSystem for RingBufferMachine {
         let eq_head = b.cmp(BvCmp::Eq, n_head, expected_head);
         let eq_len = b.cmp(BvCmp::Eq, n_len, expected_len);
         let eq_cap = b.cmp(BvCmp::Eq, n_cap, cap);
-        pred_and_all(b, &[eq_head, eq_len, eq_cap])
+        and_all(b, &[eq_head, eq_len, eq_cap])
     }
 }
 
@@ -694,16 +605,16 @@ impl TransitionSystem for BoundedRetryMachine {
         let max_retries = state[1];
         let phase = state[2];
 
-        let zero8 = mk_const(b, 8, 0);
-        let one8 = mk_const(b, 8, 1);
-        let cap200 = mk_const(b, 8, 200);
-        let phase_idle = mk_const(b, 2, 0);
+        let zero8 = b.bv_const(0, 8);
+        let one8 = b.bv_const(1, 8);
+        let cap200 = b.bv_const(200, 8);
+        let phase_idle = b.bv_const(0, 2);
 
         let r_zero = b.cmp(BvCmp::Eq, retries, zero8);
         let max_ge_1 = b.cmp(BvCmp::Uge, max_retries, one8);
         let max_le_200 = b.cmp(BvCmp::Ule, max_retries, cap200);
         let p_idle = b.cmp(BvCmp::Eq, phase, phase_idle);
-        pred_and_all(b, &[r_zero, max_ge_1, max_le_200, p_idle])
+        and_all(b, &[r_zero, max_ge_1, max_le_200, p_idle])
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
@@ -711,9 +622,9 @@ impl TransitionSystem for BoundedRetryMachine {
         let max_retries = state[1];
         let phase = state[2];
 
-        let one8 = mk_const(b, 8, 1);
-        let cap200 = mk_const(b, 8, 200);
-        let phase_exhausted = mk_const(b, 2, 2);
+        let one8 = b.bv_const(1, 8);
+        let cap200 = b.bv_const(200, 8);
+        let phase_exhausted = b.bv_const(2, 2);
 
         let max_ge_1 = b.cmp(BvCmp::Uge, max_retries, one8);
         let max_le_200 = b.cmp(BvCmp::Ule, max_retries, cap200);
@@ -721,7 +632,7 @@ impl TransitionSystem for BoundedRetryMachine {
         let is_exhausted = b.cmp(BvCmp::Eq, phase, phase_exhausted);
         let at_limit = b.cmp(BvCmp::Eq, retries, max_retries);
         let exhausted_at_limit = b.pred_implies(is_exhausted, at_limit);
-        pred_and_all(b, &[max_ge_1, max_le_200, bounded, exhausted_at_limit])
+        and_all(b, &[max_ge_1, max_le_200, bounded, exhausted_at_limit])
     }
 
     fn step(
@@ -739,16 +650,16 @@ impl TransitionSystem for BoundedRetryMachine {
         let n_max = next_state[1];
         let n_phase = next_state[2];
 
-        let zero8 = mk_const(b, 8, 0);
-        let one8 = mk_const(b, 8, 1);
-        let p_idle = mk_const(b, 2, 0);
-        let p_retrying = mk_const(b, 2, 1);
-        let p_exhausted = mk_const(b, 2, 2);
-        let p_succeeded = mk_const(b, 2, 3);
+        let zero8 = b.bv_const(0, 8);
+        let one8 = b.bv_const(1, 8);
+        let p_idle = b.bv_const(0, 2);
+        let p_retrying = b.bv_const(1, 2);
+        let p_exhausted = b.bv_const(2, 2);
+        let p_succeeded = b.bv_const(3, 2);
 
-        let ev_tick = mk_const(b, 2, 0);
-        let ev_reset = mk_const(b, 2, 1);
-        let ev_succeed = mk_const(b, 2, 2);
+        let ev_tick = b.bv_const(0, 2);
+        let ev_reset = b.bv_const(1, 2);
+        let ev_succeed = b.bv_const(2, 2);
 
         let is_tick = b.cmp(BvCmp::Eq, ev, ev_tick);
         let is_reset = b.cmp(BvCmp::Eq, ev, ev_reset);
@@ -774,7 +685,7 @@ impl TransitionSystem for BoundedRetryMachine {
         let eq_r = b.cmp(BvCmp::Eq, n_retries, expected_r);
         let eq_max = b.cmp(BvCmp::Eq, n_max, max_retries);
         let eq_phase = b.cmp(BvCmp::Eq, n_phase, expected_phase);
-        pred_and_all(b, &[eq_r, eq_max, eq_phase])
+        and_all(b, &[eq_r, eq_max, eq_phase])
     }
 }
 
@@ -1019,13 +930,13 @@ impl TransitionSystem for PipelineStageMachine {
 
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
         let stage = state[0];
-        let zero = mk_const(b, 8, 0);
+        let zero = b.bv_const(0, 8);
         b.cmp(BvCmp::Eq, stage, zero)
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
         let stage = state[0];
-        let fault = mk_const(b, 8, 3);
+        let fault = b.bv_const(3, 8);
         b.cmp(BvCmp::Ne, stage, fault)
     }
 
@@ -1040,12 +951,12 @@ impl TransitionSystem for PipelineStageMachine {
         let advance = event[0];
         let n_stage = next_state[0];
 
-        let c0 = mk_const(b, 8, 0);
-        let c1 = mk_const(b, 8, 1);
-        let c2 = mk_const(b, 8, 2);
-        let c3 = mk_const(b, 8, 3);
-        let c4 = mk_const(b, 8, 4);
-        let one1 = mk_const(b, 1, 1);
+        let c0 = b.bv_const(0, 8);
+        let c1 = b.bv_const(1, 8);
+        let c2 = b.bv_const(2, 8);
+        let c3 = b.bv_const(3, 8);
+        let c4 = b.bv_const(4, 8);
+        let one1 = b.bv_const(1, 1);
 
         let do_adv = b.cmp(BvCmp::Eq, advance, one1);
         let is_0 = b.cmp(BvCmp::Eq, stage, c0);
@@ -1224,24 +1135,24 @@ impl TransitionSystem for CountdownProgressMachine {
     fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
         let retries = state[0];
         let max_retries = state[1];
-        let zero = mk_const(b, 8, 0);
-        let one = mk_const(b, 8, 1);
-        let cap = mk_const(b, 8, 200);
+        let zero = b.bv_const(0, 8);
+        let one = b.bv_const(1, 8);
+        let cap = b.bv_const(200, 8);
         let r0 = b.cmp(BvCmp::Eq, retries, zero);
         let m_lo = b.cmp(BvCmp::Uge, max_retries, one);
         let m_hi = b.cmp(BvCmp::Ule, max_retries, cap);
-        pred_and_all(b, &[r0, m_lo, m_hi])
+        and_all(b, &[r0, m_lo, m_hi])
     }
 
     fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
         let retries = state[0];
         let max_retries = state[1];
-        let one = mk_const(b, 8, 1);
-        let cap = mk_const(b, 8, 200);
+        let one = b.bv_const(1, 8);
+        let cap = b.bv_const(200, 8);
         let m_lo = b.cmp(BvCmp::Uge, max_retries, one);
         let m_hi = b.cmp(BvCmp::Ule, max_retries, cap);
         let bounded = b.cmp(BvCmp::Ule, retries, max_retries);
-        pred_and_all(b, &[m_lo, m_hi, bounded])
+        and_all(b, &[m_lo, m_hi, bounded])
     }
 
     fn step(
@@ -1256,7 +1167,7 @@ impl TransitionSystem for CountdownProgressMachine {
         let n_retries = next_state[0];
         let n_max = next_state[1];
 
-        let one = mk_const(b, 8, 1);
+        let one = b.bv_const(1, 8);
         let can_inc = b.cmp(BvCmp::Ult, retries, max_retries);
         let inc_r = b.bv_bin(BvBinOp::Add, retries, one);
         let expected_r = b.bv_ite(can_inc, inc_r, max_retries);
@@ -1304,93 +1215,12 @@ pub struct SynthProgram<'a> {
     pub width: u8,
 }
 
-fn eval_un_bv(op: BvUnOp, val: u64, width: u8) -> u64 {
-    let mask = bv_mask(width);
-    let v = val & mask;
-    match op {
-        BvUnOp::Not => (!v) & mask,
-        BvUnOp::Neg => v.wrapping_neg() & mask,
-    }
-}
-
-fn eval_bin_bv(op: BvBinOp, lhs: u64, rhs: u64, width: u8) -> u64 {
-    let mask = bv_mask(width);
-    let a = lhs & mask;
-    let b = rhs & mask;
-    let w64 = u64::from(width);
-    match op {
-        BvBinOp::Add => a.wrapping_add(b) & mask,
-        BvBinOp::Sub => a.wrapping_sub(b) & mask,
-        BvBinOp::Mul => a.wrapping_mul(b) & mask,
-        BvBinOp::BitAnd => (a & b) & mask,
-        BvBinOp::BitOr => (a | b) & mask,
-        BvBinOp::BitXor => (a ^ b) & mask,
-        BvBinOp::Shl => {
-            if b >= w64 {
-                0
-            } else {
-                let sh = b.truncate_to::<u32>();
-                (a << sh) & mask
-            }
-        }
-        BvBinOp::LShr => {
-            if b >= w64 {
-                0
-            } else {
-                let sh = b.truncate_to::<u32>();
-                (a >> sh) & mask
-            }
-        }
-        BvBinOp::AShr => {
-            let sa = bv_sign_extend(a, width);
-            if b >= w64 {
-                if sa < 0 { mask } else { 0 }
-            } else {
-                let sh = b.truncate_to::<u32>();
-                (sa >> sh).cast_unsigned() & mask
-            }
-        }
-        BvBinOp::UDiv => {
-            if b == 0 {
-                0
-            } else {
-                (a / b) & mask
-            }
-        }
-        BvBinOp::URem => {
-            if b == 0 {
-                a
-            } else {
-                (a % b) & mask
-            }
-        }
-    }
-}
-
-fn eval_cmp_bv(cmp: BvCmp, lhs: u64, rhs: u64, width: u8) -> bool {
-    let mask = bv_mask(width);
-    let a = lhs & mask;
-    let b = rhs & mask;
-    match cmp {
-        BvCmp::Eq => a == b,
-        BvCmp::Ne => a != b,
-        BvCmp::Ult => a < b,
-        BvCmp::Ule => a <= b,
-        BvCmp::Ugt => a > b,
-        BvCmp::Uge => a >= b,
-        BvCmp::Slt => bv_sign_extend(a, width) < bv_sign_extend(b, width),
-        BvCmp::Sle => bv_sign_extend(a, width) <= bv_sign_extend(b, width),
-        BvCmp::Sgt => bv_sign_extend(a, width) > bv_sign_extend(b, width),
-        BvCmp::Sge => bv_sign_extend(a, width) >= bv_sign_extend(b, width),
-    }
-}
-
 fn eval_node_rec(nodes: &[SynthExpr], node_id: u32, width: u8, env: &[u64]) -> u64 {
     let pos = idx(node_id);
     if pos >= nodes.len() {
         return 0;
     }
-    let mask = bv_mask(width);
+    let mask = width_mask(width);
     match nodes[pos] {
         SynthExpr::Var(i) => {
             let p = idx(i);
@@ -1404,7 +1234,7 @@ fn eval_node_rec(nodes: &[SynthExpr], node_id: u32, width: u8, env: &[u64]) -> u
         SynthExpr::Bin(op, a, c) => {
             let va = eval_node_rec(nodes, a, width, env);
             let vc = eval_node_rec(nodes, c, width, env);
-            eval_bin_bv(op, va, vc, width)
+            eval_bin_bv::<false>(op, va, vc, width)
         }
         SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
             let vl = eval_node_rec(nodes, lhs, width, env);
@@ -1428,7 +1258,7 @@ fn lower_node_rec(
     let pos = idx(node_id);
     match nodes[pos] {
         SynthExpr::Var(i) => param_ids[idx(i)],
-        SynthExpr::Const(v) => mk_const(b, width, v),
+        SynthExpr::Const(v) => b.bv_const(v, width),
         SynthExpr::Un(op, a) => {
             let va = lower_node_rec(nodes, a, width, b, param_ids);
             b.bv_un(op, va)
@@ -1606,17 +1436,13 @@ pub enum SynthVerdict<'a> {
 // Compact Sub-DAG Extraction & Observational-Equivalence Deduplication Table
 // ----------------------------------------------------------------------------
 
-fn copy_reachable_node<'a>(
+fn remap_children(
+    expr: SynthExpr,
     pool: &[SynthExpr],
-    node_id: u32,
     remap: &mut [u32],
-    out: &mut AVec<'a, SynthExpr>,
-) -> u32 {
-    let pos = idx(node_id);
-    if remap[pos] != u32::MAX {
-        return remap[pos];
-    }
-    let mapped = match pool[pos] {
+    out: &mut AVec<'_, SynthExpr>,
+) -> SynthExpr {
+    match expr {
         SynthExpr::Var(i) => SynthExpr::Var(i),
         SynthExpr::Const(v) => SynthExpr::Const(v),
         SynthExpr::Un(op, a) => {
@@ -1635,7 +1461,20 @@ fn copy_reachable_node<'a>(
             let me = copy_reachable_node(pool, else_e, remap, out);
             SynthExpr::Ite { cmp, lhs: ml, rhs: mr, then_e: mt, else_e: me }
         }
-    };
+    }
+}
+
+fn copy_reachable_node<'a>(
+    pool: &[SynthExpr],
+    node_id: u32,
+    remap: &mut [u32],
+    out: &mut AVec<'a, SynthExpr>,
+) -> u32 {
+    let pos = idx(node_id);
+    if remap[pos] != u32::MAX {
+        return remap[pos];
+    }
+    let mapped = remap_children(pool[pos], pool, remap, out);
     let new_id = len32(out.len()).unwrap_or(u32::MAX);
     out.push(mapped);
     remap[pos] = new_id;
@@ -1653,26 +1492,7 @@ fn extract_minimal_program<'a>(
     };
     let remap = &mut remap_storage.0;
     let mut nodes = AVec::new_in(alloc);
-    let root_expr = match candidate {
-        SynthExpr::Var(i) => SynthExpr::Var(i),
-        SynthExpr::Const(v) => SynthExpr::Const(v),
-        SynthExpr::Un(op, a) => {
-            let ma = copy_reachable_node(pool, a, remap.as_mut_slice(), &mut nodes);
-            SynthExpr::Un(op, ma)
-        }
-        SynthExpr::Bin(op, a, c) => {
-            let ma = copy_reachable_node(pool, a, remap.as_mut_slice(), &mut nodes);
-            let mc = copy_reachable_node(pool, c, remap.as_mut_slice(), &mut nodes);
-            SynthExpr::Bin(op, ma, mc)
-        }
-        SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
-            let ml = copy_reachable_node(pool, lhs, remap.as_mut_slice(), &mut nodes);
-            let mr = copy_reachable_node(pool, rhs, remap.as_mut_slice(), &mut nodes);
-            let mt = copy_reachable_node(pool, then_e, remap.as_mut_slice(), &mut nodes);
-            let me = copy_reachable_node(pool, else_e, remap.as_mut_slice(), &mut nodes);
-            SynthExpr::Ite { cmp, lhs: ml, rhs: mr, then_e: mt, else_e: me }
-        }
-    };
+    let root_expr = remap_children(candidate, pool, remap.as_mut_slice(), &mut nodes);
     let root = len32(nodes.len()).unwrap_or(u32::MAX);
     nodes.push(root_expr);
     SynthProgram { nodes, root, width }
@@ -1777,7 +1597,7 @@ fn eval_expr_across_corpus(
     scratch_outs: &mut Vec<u64>,
 ) using alloc: Alloc<'_> {
     scratch_outs.clear();
-    let mask = bv_mask(width);
+    let mask = width_mask(width);
     match expr {
         SynthExpr::Var(p) => {
             let pi = idx(p);
@@ -1809,7 +1629,7 @@ fn eval_expr_across_corpus(
             let sc = pool.sig_slice(idx(c));
             let mut row = 0usize;
             while row < corpus_len {
-                scratch_outs.push(eval_bin_bv(op, sa[row], sc[row], width));
+                scratch_outs.push(eval_bin_bv::<false>(op, sa[row], sc[row], width));
                 row += 1;
             }
         }
@@ -1905,7 +1725,7 @@ fn seed_initial_corpus<'a>(
         }
         let mut p = 0usize;
         while p < num_params {
-            let mask = bv_mask(params[p].1);
+            let mask = width_mask(params[p].1);
             let val = pat[p % 4] & mask;
             eval_env[p] = val;
             p += 1;
@@ -2018,7 +1838,19 @@ fn enumerate_candidate_for_corpus<'a>(
     let mut pruned: u32 = 0;
     let store_d0 = opts.max_depth >= 1;
     let store_d1 = opts.max_depth >= 2;
-    let mask = bv_mask(out_width);
+    let mask = width_mask(out_width);
+
+    // Every depth shares one corpus, pool, and budget. Stop at the first passing candidate.
+    macro_rules! consider {
+        ($expr:expr, $store:expr) => {
+            if let Some(prog) = test_and_maybe_store(
+                $expr, $store, out_width, eval_b, ens_pred, corpus, num_params, corpus_len,
+                &mut pool, scratch_outs, eval_env, &mut checked, &mut pruned, alloc,
+            ) {
+                return RoundSearchResult { candidate: Some(prog), checked, pruned };
+            }
+        };
+    }
 
     // ------------------------------------------------------------------------
     // Depth 0: parameters matching `out_width` + canonical constants `{0, 1, 2, mask}`.
@@ -2027,24 +1859,7 @@ fn enumerate_candidate_for_corpus<'a>(
     while p < num_params && checked < opts.max_candidates {
         if params[p].1 == out_width {
             let pid = len32(p).unwrap_or(0);
-            if let Some(prog) = test_and_maybe_store(
-                SynthExpr::Var(pid),
-                store_d0,
-                out_width,
-                eval_b,
-                ens_pred,
-                corpus,
-                num_params,
-                corpus_len,
-                &mut pool,
-                scratch_outs,
-                eval_env,
-                &mut checked,
-                &mut pruned,
-                alloc,
-            ) {
-                return RoundSearchResult { candidate: Some(prog), checked, pruned };
-            }
+            consider!(SynthExpr::Var(pid), store_d0);
         }
         p += 1;
     }
@@ -2054,24 +1869,7 @@ fn enumerate_candidate_for_corpus<'a>(
         if checked >= opts.max_candidates {
             break;
         }
-        if let Some(prog) = test_and_maybe_store(
-            SynthExpr::Const(c & mask),
-            store_d0,
-            out_width,
-            eval_b,
-            ens_pred,
-            corpus,
-            num_params,
-            corpus_len,
-            &mut pool,
-            scratch_outs,
-            eval_env,
-            &mut checked,
-            &mut pruned,
-            alloc,
-        ) {
-            return RoundSearchResult { candidate: Some(prog), checked, pruned };
-        }
+        consider!(SynthExpr::Const(c & mask), store_d0);
     }
 
     if opts.max_depth == 0 {
@@ -2087,24 +1885,7 @@ fn enumerate_candidate_for_corpus<'a>(
         let mut i = 0usize;
         while i < d0_end && checked < opts.max_candidates {
             let id_i = len32(i).unwrap_or(0);
-            if let Some(prog) = test_and_maybe_store(
-                SynthExpr::Un(op, id_i),
-                store_d1,
-                out_width,
-                eval_b,
-                ens_pred,
-                corpus,
-                num_params,
-                corpus_len,
-                &mut pool,
-                scratch_outs,
-                eval_env,
-                &mut checked,
-                &mut pruned,
-                alloc,
-            ) {
-                return RoundSearchResult { candidate: Some(prog), checked, pruned };
-            }
+            consider!(SynthExpr::Un(op, id_i), store_d1);
             i += 1;
         }
     }
@@ -2122,24 +1903,7 @@ fn enumerate_candidate_for_corpus<'a>(
                 }
                 let id_i = len32(i).unwrap_or(0);
                 let id_j = len32(j).unwrap_or(0);
-                if let Some(prog) = test_and_maybe_store(
-                    SynthExpr::Bin(op, id_i, id_j),
-                    store_d1,
-                    out_width,
-                    eval_b,
-                    ens_pred,
-                    corpus,
-                    num_params,
-                    corpus_len,
-                    &mut pool,
-                    scratch_outs,
-                    eval_env,
-                    &mut checked,
-                    &mut pruned,
-                    alloc,
-                ) {
-                    return RoundSearchResult { candidate: Some(prog), checked, pruned };
-                }
+                consider!(SynthExpr::Bin(op, id_i, id_j), store_d1);
                 j += 1;
             }
             i += 1;
@@ -2179,24 +1943,7 @@ fn enumerate_candidate_for_corpus<'a>(
                             then_e: len32(then_e).unwrap_or(0),
                             else_e: len32(else_e).unwrap_or(0),
                         };
-                        if let Some(prog) = test_and_maybe_store(
-                            expr,
-                            false,
-                            out_width,
-                            eval_b,
-                            ens_pred,
-                            corpus,
-                            num_params,
-                            corpus_len,
-                            &mut pool,
-                            scratch_outs,
-                            eval_env,
-                            &mut checked,
-                            &mut pruned,
-                            alloc,
-                        ) {
-                            return RoundSearchResult { candidate: Some(prog), checked, pruned };
-                        }
+                        consider!(expr, false);
                         else_e += 1;
                     }
                     then_e += 1;
@@ -2218,43 +1965,9 @@ fn enumerate_candidate_for_corpus<'a>(
             while j < d1_end && checked < opts.max_candidates {
                 let id_i = len32(i).unwrap_or(0);
                 let id_j = len32(j).unwrap_or(0);
-                if let Some(prog) = test_and_maybe_store(
-                    SynthExpr::Bin(op, id_i, id_j),
-                    false,
-                    out_width,
-                    eval_b,
-                    ens_pred,
-                    corpus,
-                    num_params,
-                    corpus_len,
-                    &mut pool,
-                    scratch_outs,
-                    eval_env,
-                    &mut checked,
-                    &mut pruned,
-                    alloc,
-                ) {
-                    return RoundSearchResult { candidate: Some(prog), checked, pruned };
-                }
+                consider!(SynthExpr::Bin(op, id_i, id_j), false);
                 if !comm && checked < opts.max_candidates {
-                    if let Some(prog) = test_and_maybe_store(
-                        SynthExpr::Bin(op, id_j, id_i),
-                        false,
-                        out_width,
-                        eval_b,
-                        ens_pred,
-                        corpus,
-                        num_params,
-                        corpus_len,
-                        &mut pool,
-                        scratch_outs,
-                        eval_env,
-                        &mut checked,
-                        &mut pruned,
-                        alloc,
-                    ) {
-                        return RoundSearchResult { candidate: Some(prog), checked, pruned };
-                    }
+                    consider!(SynthExpr::Bin(op, id_j, id_i), false);
                 }
                 j += 1;
             }
@@ -2269,24 +1982,7 @@ fn enumerate_candidate_for_corpus<'a>(
         let mut j = d0_end;
         while j < d1_end && checked < opts.max_candidates {
             let id_j = len32(j).unwrap_or(0);
-            if let Some(prog) = test_and_maybe_store(
-                SynthExpr::Un(op, id_j),
-                false,
-                out_width,
-                eval_b,
-                ens_pred,
-                corpus,
-                num_params,
-                corpus_len,
-                &mut pool,
-                scratch_outs,
-                eval_env,
-                &mut checked,
-                &mut pruned,
-                alloc,
-            ) {
-                return RoundSearchResult { candidate: Some(prog), checked, pruned };
-            }
+            consider!(SynthExpr::Un(op, id_j), false);
             j += 1;
         }
     }
@@ -2476,7 +2172,7 @@ impl SynthSpec for MaxU8Spec {
         let eq_x = b.cmp(BvCmp::Eq, result, x);
         let eq_y = b.cmp(BvCmp::Eq, result, y);
         let is_one = b.pred_or(eq_x, eq_y);
-        pred_and_all(b, &[ge_x, ge_y, is_one])
+        and_all(b, &[ge_x, ge_y, is_one])
     }
 }
 
@@ -2637,7 +2333,7 @@ fn lower_signed_div_or_rem(
     width: u8,
     is_rem: bool,
 ) -> BvId {
-    let zero = mk_const(b, width, 0);
+    let zero = b.bv_const(0, width);
     let lhs_neg = b.cmp(BvCmp::Slt, lhs, zero);
     let rhs_neg = b.cmp(BvCmp::Slt, rhs, zero);
     let neg_lhs = b.bv_un(BvUnOp::Neg, lhs);
@@ -2672,8 +2368,8 @@ fn lower_cic_bv(
     match expr {
         CicExpr::Param(p) => params.get(idx(p)).copied(),
         CicExpr::Result => result,
-        CicExpr::UintLit(v) => Some(mk_const(b, expected_width, v)),
-        CicExpr::IntLit(n) => Some(mk_const(b, expected_width, low_u64_of_i128(n))),
+        CicExpr::UintLit(v) => Some(b.bv_const(v, expected_width)),
+        CicExpr::IntLit(n) => Some(b.bv_const(low_u64_of_i128(n), expected_width)),
         CicExpr::UnOp { op, arg } => match op {
             CicUnOp::Neg => {
                 let inner = lower_cic_bv(spec_fn, arg, expected_width, b, params, result, depth + 1)?;
@@ -3080,24 +2776,24 @@ mod tests {
         fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
             let len = state[0];
             let cap = state[1];
-            let zero = mk_const(b, 8, 0);
-            let one = mk_const(b, 8, 1);
-            let max_cap = mk_const(b, 8, 128);
+            let zero = b.bv_const(0, 8);
+            let one = b.bv_const(1, 8);
+            let max_cap = b.bv_const(128, 8);
             let l0 = b.cmp(BvCmp::Eq, len, zero);
             let c1 = b.cmp(BvCmp::Uge, cap, one);
             let c2 = b.cmp(BvCmp::Ule, cap, max_cap);
-            pred_and_all(b, &[l0, c1, c2])
+            and_all(b, &[l0, c1, c2])
         }
 
         fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
             let len = state[0];
             let cap = state[1];
-            let one = mk_const(b, 8, 1);
-            let max_cap = mk_const(b, 8, 128);
+            let one = b.bv_const(1, 8);
+            let max_cap = b.bv_const(128, 8);
             let c1 = b.cmp(BvCmp::Uge, cap, one);
             let c2 = b.cmp(BvCmp::Ule, cap, max_cap);
             let le = b.cmp(BvCmp::Ule, len, cap);
-            pred_and_all(b, &[c1, c2, le])
+            and_all(b, &[c1, c2, le])
         }
 
         fn step(
@@ -3113,8 +2809,8 @@ mod tests {
             let n_len = next_state[0];
             let n_cap = next_state[1];
 
-            let one8 = mk_const(b, 8, 1);
-            let one1 = mk_const(b, 1, 1);
+            let one8 = b.bv_const(1, 8);
+            let one1 = b.bv_const(1, 1);
             let do_push = b.cmp(BvCmp::Eq, push, one1);
             // BUG: increments `len` without checking `len < cap`!
             let inc_len = b.bv_bin(BvBinOp::Add, len, one8);
@@ -3278,27 +2974,27 @@ mod tests {
         }
 
         fn init_impl(&self, b: &mut BvBuilder<'_>, s_impl: &[BvId]) -> PredId {
-            let z8 = mk_const(b, 8, 0);
-            let z1 = mk_const(b, 1, 0);
+            let z8 = b.bv_const(0, 8);
+            let z1 = b.bv_const(0, 1);
             let c0 = b.cmp(BvCmp::Eq, s_impl[0], z8);
             let f0 = b.cmp(BvCmp::Eq, s_impl[1], z1);
             b.pred_and(c0, f0)
         }
 
         fn init_spec(&self, b: &mut BvBuilder<'_>, s_spec: &[BvId]) -> PredId {
-            let z8 = mk_const(b, 8, 0);
+            let z8 = b.bv_const(0, 8);
             b.cmp(BvCmp::Eq, s_spec[0], z8)
         }
 
         fn relation(&self, b: &mut BvBuilder<'_>, s_impl: &[BvId], s_spec: &[BvId]) -> PredId {
-            let ten = mk_const(b, 8, 10);
-            let one1 = mk_const(b, 1, 1);
+            let ten = b.bv_const(10, 8);
+            let one1 = b.bv_const(1, 1);
             let same = b.cmp(BvCmp::Eq, s_impl[0], s_spec[0]);
             let bounded = b.cmp(BvCmp::Ule, s_impl[0], ten);
             let is_ten = b.cmp(BvCmp::Eq, s_impl[0], ten);
             let is_full = b.cmp(BvCmp::Eq, s_impl[1], one1);
             let flag_ok = b.pred_iff(is_full, is_ten);
-            pred_and_all(b, &[same, bounded, flag_ok])
+            and_all(b, &[same, bounded, flag_ok])
         }
 
         fn step_impl(
@@ -3311,10 +3007,10 @@ mod tests {
             let count = s_impl[0];
             let full = s_impl[1];
             let inc = event[0];
-            let one8 = mk_const(b, 8, 1);
-            let ten = mk_const(b, 8, 10);
-            let zero1 = mk_const(b, 1, 0);
-            let one1 = mk_const(b, 1, 1);
+            let one8 = b.bv_const(1, 8);
+            let ten = b.bv_const(10, 8);
+            let zero1 = b.bv_const(0, 1);
+            let one1 = b.bv_const(1, 1);
 
             let do_inc = b.cmp(BvCmp::Eq, inc, one1);
             let not_full = b.cmp(BvCmp::Eq, full, zero1);
@@ -3338,9 +3034,9 @@ mod tests {
         ) -> PredId {
             let count = s_spec[0];
             let inc = event[0];
-            let one8 = mk_const(b, 8, 1);
-            let ten = mk_const(b, 8, 10);
-            let one1 = mk_const(b, 1, 1);
+            let one8 = b.bv_const(1, 8);
+            let ten = b.bv_const(10, 8);
+            let one1 = b.bv_const(1, 1);
 
             let do_inc = b.cmp(BvCmp::Eq, inc, one1);
             let lt_ten = b.cmp(BvCmp::Ult, count, ten);
@@ -3431,12 +3127,12 @@ mod tests {
         }
 
         fn init(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-            let zero = mk_const(b, 8, 0);
+            let zero = b.bv_const(0, 8);
             b.cmp(BvCmp::Eq, state[0], zero)
         }
 
         fn invariant(&self, b: &mut BvBuilder<'_>, state: &[BvId]) -> PredId {
-            let two = mk_const(b, 8, 2);
+            let two = b.bv_const(2, 8);
             b.cmp(BvCmp::Ult, state[0], two)
         }
 
@@ -3447,7 +3143,7 @@ mod tests {
             _event: &[BvId],
             next_state: &[BvId],
         ) -> PredId {
-            let one = mk_const(b, 8, 1);
+            let one = b.bv_const(1, 8);
             let next = b.bv_bin(BvBinOp::Add, state[0], one);
             b.cmp(BvCmp::Eq, next_state[0], next)
         }
@@ -3519,8 +3215,8 @@ mod tests {
             let retries = state[0];
             let max_retries = state[1];
             let stall = event[0];
-            let one8 = mk_const(b, 8, 1);
-            let one1 = mk_const(b, 1, 1);
+            let one8 = b.bv_const(1, 8);
+            let one1 = b.bv_const(1, 1);
             let is_stall = b.cmp(BvCmp::Eq, stall, one1);
             let can_inc = b.cmp(BvCmp::Ult, retries, max_retries);
             let inc_r = b.bv_bin(BvBinOp::Add, retries, one8);

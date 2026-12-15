@@ -240,23 +240,16 @@ pub fn handle_rpc_call<'a>(
     }
 
     match prog {
-        PROG_MOUNT => {
-            if vers != 3 {
-                write_rpc_reply_header(xid, ACCEPT_PROG_MISMATCH, out);
-                put_u32(out, 3);
-                put_u32(out, 3);
-                return;
-            }
-            handle_mount3(xid, proc_id, &mut r, out);
+        PROG_MOUNT | PROG_NFS if vers != 3 => {
+            write_rpc_reply_header(xid, ACCEPT_PROG_MISMATCH, out);
+            put_u32(out, 3);
+            put_u32(out, 3);
         }
+        PROG_MOUNT => handle_mount3(xid, proc_id, &mut r, out),
         PROG_NFS => {
-            if vers != 3 {
-                write_rpc_reply_header(xid, ACCEPT_PROG_MISMATCH, out);
-                put_u32(out, 3);
-                put_u32(out, 3);
-                return;
+            if handle_nfs3(xid, proc_id, &mut r, vfs, store, now_sec, out).is_none() {
+                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
             }
-            handle_nfs3(xid, proc_id, &mut r, vfs, store, now_sec, out);
         }
         _ => {
             write_rpc_reply_header(xid, ACCEPT_PROG_UNAVAIL, out);
@@ -300,6 +293,7 @@ using alloc: Alloc<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
+// Decode all arguments before writing a reply. None signals malformed XDR to the caller.
 fn handle_nfs3<'a>(
     xid: u32,
     proc_id: u32,
@@ -308,17 +302,14 @@ fn handle_nfs3<'a>(
     store: &impl ObjectStore<'a>,
     now_sec: u32,
     out: &mut CapVec<u8>,
-) using alloc: Alloc<'a> {
+) -> Option<()> using alloc: Alloc<'a> {
     match proc_id {
         NFS_PROC_NULL => {
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
         }
 
         NFS_PROC_GETATTR => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             match vfs.getattr(ino, store) {
                 Ok(attr) => {
@@ -330,22 +321,13 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_SETATTR => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(sattr) = r.sattr3(now_sec) else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
+            let sattr = r.sattr3(now_sec)?;
             // guard: sattrguard3 (bool + optional nfstime3)
-            let Some(check_guard) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            if check_guard != 0 && (r.u32().is_none() || r.u32().is_none()) {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
+            let check_guard = r.u32()?;
+            if check_guard != 0 {
+                r.u32()?;
+                r.u32()?;
             }
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             match vfs.setattr(ino, sattr.mode, sattr.size, sattr.mtime_sec, now_sec, store) {
@@ -361,10 +343,7 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_LOOKUP => {
-            let Some((dir_ino, name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let (dir_ino, name) = r.diropargs()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             match vfs.lookup(dir_ino, name, store) {
                 Ok((child_ino, child_attr)) => {
@@ -381,14 +360,8 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_ACCESS => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(want) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
+            let want = r.u32()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             match vfs.getattr(ino, store) {
                 Ok(attr) => {
@@ -411,10 +384,7 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_READLINK => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             let mut target = Scratch::new();
             match vfs.readlink_into(ino, store, &mut target) {
@@ -431,18 +401,9 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_READ => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(offset) = r.u64() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(count) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
+            let offset = r.u64()?;
+            let count = r.u32()?;
             let clamped = (count as usize).min(1024 * 1024);
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             let mut data = Scratch::new();
@@ -462,26 +423,11 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_WRITE => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(offset) = r.u64() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(count) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(_stable) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(data) = r.opaque() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
+            let offset = r.u64()?;
+            let count = r.u32()?;
+            let _stable = r.u32()?;
+            let data = r.opaque()?;
             let slice = &data[..data.len().min(count as usize)];
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             match vfs.write(ino, offset, slice, now_sec, store) {
@@ -499,203 +445,88 @@ fn handle_nfs3<'a>(
             }
         }
 
-        NFS_PROC_CREATE => {
-            let Some((dir_ino, name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(how) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let (mode, exclusive) = match how {
-                0 => {
-                    // UNCHECKED
-                    let Some(s) = r.sattr3(now_sec) else {
-                        write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                        return;
-                    };
-                    (s.mode.unwrap_or(0o644), false)
-                }
-                1 => {
-                    // GUARDED
-                    let Some(s) = r.sattr3(now_sec) else {
-                        write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                        return;
-                    };
-                    (s.mode.unwrap_or(0o644), true)
-                }
-                2 => {
-                    // EXCLUSIVE (8-byte createverf3)
-                    if r.fixed(8).is_none() {
-                        write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                        return;
+        NFS_PROC_CREATE | NFS_PROC_MKDIR | NFS_PROC_SYMLINK => {
+            let (dir_ino, name) = r.diropargs()?;
+            let result = if proc_id == NFS_PROC_CREATE {
+                let how = r.u32()?;
+                let mode = match how {
+                    0 | 1 => r.sattr3(now_sec)?.mode.unwrap_or(0o644), // UNCHECKED or GUARDED
+                    2 => {
+                        r.fixed(8)?; // EXCLUSIVE createverf3
+                        0o644
                     }
-                    (0o644, true)
-                }
-                _ => {
-                    write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                    return;
+                    _ => return None,
+                };
+                write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
+                vfs.create(dir_ino, name, mode, how != 0, now_sec, store)
+            } else {
+                r.sattr3(now_sec)?;
+                if proc_id == NFS_PROC_MKDIR {
+                    write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
+                    vfs.mkdir(dir_ino, name, now_sec, store)
+                } else {
+                    let target = r.opaque()?;
+                    write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
+                    vfs.symlink(dir_ino, name, target, now_sec, store)
                 }
             };
-            write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            match vfs.create(dir_ino, name, mode, exclusive, now_sec, store) {
+            match result {
                 Ok((child_ino, child_attr)) => {
                     put_u32(out, NFS3_OK);
                     put_u32(out, 1); // post_op_fh3 present
                     put_fh(out, child_ino);
                     put_post_op_attr(out, Some(child_attr));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
                 }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
+                Err(e) => put_u32(out, vfs_err_to_nfs3(e)),
             }
+            put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
         }
 
-        NFS_PROC_MKDIR => {
-            let Some((dir_ino, name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            if r.sattr3(now_sec).is_none() {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            }
+        NFS_PROC_REMOVE | NFS_PROC_RMDIR => {
+            let (dir_ino, name) = r.diropargs()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            match vfs.mkdir(dir_ino, name, now_sec, store) {
-                Ok((child_ino, child_attr)) => {
-                    put_u32(out, NFS3_OK);
-                    put_u32(out, 1);
-                    put_fh(out, child_ino);
-                    put_post_op_attr(out, Some(child_attr));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-            }
-        }
-
-        NFS_PROC_SYMLINK => {
-            let Some((dir_ino, name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
+            let result = if proc_id == NFS_PROC_REMOVE {
+                vfs.remove(dir_ino, name, now_sec, store)
+            } else {
+                vfs.rmdir(dir_ino, name, now_sec, store)
             };
-            if r.sattr3(now_sec).is_none() {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            }
-            let Some(target) = r.opaque() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            match vfs.symlink(dir_ino, name, target, now_sec, store) {
-                Ok((child_ino, child_attr)) => {
-                    put_u32(out, NFS3_OK);
-                    put_u32(out, 1);
-                    put_fh(out, child_ino);
-                    put_post_op_attr(out, Some(child_attr));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-            }
-        }
-
-        NFS_PROC_REMOVE => {
-            let Some((dir_ino, name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            match vfs.remove(dir_ino, name, now_sec, store) {
-                Ok(()) => {
-                    put_u32(out, NFS3_OK);
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-            }
-        }
-
-        NFS_PROC_RMDIR => {
-            let Some((dir_ino, name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            match vfs.rmdir(dir_ino, name, now_sec, store) {
-                Ok(()) => {
-                    put_u32(out, NFS3_OK);
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
-                }
-            }
+            put_u32(out, result.map_or_else(vfs_err_to_nfs3, |()| NFS3_OK));
+            put_wcc_data(out, vfs.getattr(dir_ino, store).ok());
         }
 
         NFS_PROC_RENAME => {
-            let Some((from_dir, from_name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some((to_dir, to_name)) = r.diropargs() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let (from_dir, from_name) = r.diropargs()?;
+            let (to_dir, to_name) = r.diropargs()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            match vfs.rename(from_dir, from_name, to_dir, to_name, now_sec, store) {
-                Ok(()) => {
-                    put_u32(out, NFS3_OK);
-                    put_wcc_data(out, vfs.getattr(from_dir, store).ok());
-                    put_wcc_data(out, vfs.getattr(to_dir, store).ok());
-                }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_wcc_data(out, vfs.getattr(from_dir, store).ok());
-                    put_wcc_data(out, vfs.getattr(to_dir, store).ok());
-                }
-            }
+            let result = vfs.rename(from_dir, from_name, to_dir, to_name, now_sec, store);
+            put_u32(out, result.map_or_else(vfs_err_to_nfs3, |()| NFS3_OK));
+            put_wcc_data(out, vfs.getattr(from_dir, store).ok());
+            put_wcc_data(out, vfs.getattr(to_dir, store).ok());
         }
 
-        NFS_PROC_READDIR => {
-            let Some(dir_ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
+        NFS_PROC_READDIR | NFS_PROC_READDIRPLUS => {
+            let dir_ino = r.fh()?;
+            let cookie = r.u64()?;
+            r.fixed(8)?; // cookieverf
+            let plus = proc_id == NFS_PROC_READDIRPLUS;
+            let (entry_size, limit, overhead, extra) = if plus {
+                r.u32()?; // dircount
+                (140, 512, 256, 88 + 16)
+            } else {
+                (48, 2048, 128, 0)
             };
-            let Some(cookie) = r.u64() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            if r.fixed(8).is_none() {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            }
-            let Some(count) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let count = r.u32()? as usize;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            let max_entries = ((count as usize) / 48).clamp(1, 2048);
+            let max_entries = (count / entry_size).clamp(1, limit);
             match vfs.readdir(dir_ino, cookie, max_entries, store) {
                 Ok((entries, mut eof)) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(dir_ino, store).ok());
                     out.extend_from_slice(&[0u8; 8]); // cookieverf
                     let start_len = out.len();
-                    let budget = (count as usize).saturating_sub(128);
+                    let budget = count.saturating_sub(overhead);
                     for (idx, e) in entries.iter().enumerate() {
-                        let est = 4 + 8 + 4 + pad4(e.name.len()) + 8;
+                        let est = 4 + 8 + 4 + pad4(e.name.len()) + 8 + extra;
                         if idx > 0 && (out.len() - start_len) + est > budget {
                             eof = false;
                             break;
@@ -704,6 +535,11 @@ fn handle_nfs3<'a>(
                         put_u64(out, e.ino);
                         put_opaque(out, e.name.as_bytes());
                         put_u64(out, e.cookie);
+                        if plus {
+                            put_post_op_attr(out, Some(e.attr));
+                            put_u32(out, 1); // name_handle present
+                            put_fh(out, e.ino);
+                        }
                     }
                     put_u32(out, 0); // end of list
                     put_u32(out, u32::from(eof));
@@ -715,65 +551,8 @@ fn handle_nfs3<'a>(
             }
         }
 
-        NFS_PROC_READDIRPLUS => {
-            let Some(dir_ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(cookie) = r.u64() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            if r.fixed(8).is_none() {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            }
-            let Some(_dircount) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            let Some(maxcount) = r.u32() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            let max_entries = ((maxcount as usize) / 140).clamp(1, 512);
-            match vfs.readdir(dir_ino, cookie, max_entries, store) {
-                Ok((entries, mut eof)) => {
-                    put_u32(out, NFS3_OK);
-                    put_post_op_attr(out, vfs.getattr(dir_ino, store).ok());
-                    out.extend_from_slice(&[0u8; 8]); // cookieverf
-                    let start_len = out.len();
-                    let budget = (maxcount as usize).saturating_sub(256);
-                    for (idx, e) in entries.iter().enumerate() {
-                        let est = 4 + 8 + 4 + pad4(e.name.len()) + 8 + 88 + 16;
-                        if idx > 0 && (out.len() - start_len) + est > budget {
-                            eof = false;
-                            break;
-                        }
-                        put_u32(out, 1); // value_follows
-                        put_u64(out, e.ino);
-                        put_opaque(out, e.name.as_bytes());
-                        put_u64(out, e.cookie);
-                        put_post_op_attr(out, Some(e.attr));
-                        put_u32(out, 1); // name_handle present
-                        put_fh(out, e.ino);
-                    }
-                    put_u32(out, 0);
-                    put_u32(out, u32::from(eof));
-                }
-                Err(e) => {
-                    put_u32(out, vfs_err_to_nfs3(e));
-                    put_post_op_attr(out, vfs.getattr(dir_ino, store).ok());
-                }
-            }
-        }
-
         NFS_PROC_FSSTAT => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             put_u32(out, NFS3_OK);
             put_post_op_attr(out, vfs.getattr(ino, store).ok());
@@ -789,10 +568,7 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_FSINFO => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             put_u32(out, NFS3_OK);
             put_post_op_attr(out, vfs.getattr(ino, store).ok());
@@ -810,10 +586,7 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_PATHCONF => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
+            let ino = r.fh()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             put_u32(out, NFS3_OK);
             put_post_op_attr(out, vfs.getattr(ino, store).ok());
@@ -826,14 +599,9 @@ fn handle_nfs3<'a>(
         }
 
         NFS_PROC_COMMIT => {
-            let Some(ino) = r.fh() else {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            };
-            if r.u64().is_none() || r.u32().is_none() {
-                write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
-                return;
-            }
+            let ino = r.fh()?;
+            r.u64()?;
+            r.u32()?;
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             put_u32(out, NFS3_OK);
             put_wcc_data(out, vfs.getattr(ino, store).ok());
@@ -844,6 +612,7 @@ fn handle_nfs3<'a>(
             write_rpc_reply_header(xid, ACCEPT_PROC_UNAVAIL, out);
         }
     }
+    Some(())
 }
 
 fn vfs_err_to_nfs3(e: VfsError) -> u32 {

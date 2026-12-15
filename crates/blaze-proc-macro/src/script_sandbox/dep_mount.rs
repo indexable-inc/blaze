@@ -273,6 +273,10 @@ impl DepViews {
         let Some(mounted) = self.mounts.get(index) else {
             return Ok(None);
         };
+        self.lookup_node(mounted, rel, reader_tree, false)
+    }
+
+    fn lookup_node(&self, mounted: &Mounted, rel: &str, reader_tree: &Tree, show_area: bool) -> Result<Option<Node<'static>>, String> {
         match &mounted.served {
             Served::Keyed { files, submodules } => {
                 let tree = Tree::Mem { files: Arc::clone(files), submodules: Arc::clone(submodules), git: None };
@@ -295,13 +299,15 @@ impl DepViews {
                             Some(Ok(hex)) => hex,
                             Some(Err(_)) | None => "",
                         };
-                        let area_root = RealRoot::resolve(area).map_err(|err| {
-                            format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}` ({}): {err}", mounted.links, area.join(hex).display())
-                        })?;
+                        let read_err = |msg: &dyn fmt::Display, show_path: bool| {
+                            let at = if show_path { format!(" ({})", area.join(hex).display()) } else { String::new() };
+                            format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`{at}: {msg}", mounted.links)
+                        };
+                        let area_root = RealRoot::resolve(area).map_err(|err| read_err(&err, true))?;
                         return match Tree::Dir(area_root).node(hex) {
                             Ok(Some(Node::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes.into_owned())))),
-                            Ok(_) => Err(format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`: not found", mounted.links)),
-                            Err(err) => Err(format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`: {err}", mounted.links)),
+                            Ok(_) => Err(read_err(&"not found", show_area)),
+                            Err(err) => Err(read_err(&err, show_area)),
                         };
                     }
                 }
@@ -731,101 +737,17 @@ impl ScriptSandbox {
 
     /// Serve the operation through the mount whose grant the script used.
     fn dep_node(&mut self, mount: usize, rel: String, op: super::NodeRead) -> Result<Option<Node<'static>>, Stop> {
-        let script = Arc::clone(&self.script);
-        let (files, subs) = match &script.deps.mounts[mount].served {
-            Served::Keyed { files, submodules } => (files, Some(submodules)),
-            Served::Stored { .. } => {
-                return self.dep_stored_node(mount, &rel);
-            }
-            Served::ReaderTree => {
-                let found = match script.tree.node(&rel) {
-                    Ok(found) => found.map(owned),
-                    Err(why) => return Err(self.refuse(Refusal::Path(why.to_string()))),
-                };
-                // The same subjects as the reader's own reads of its tree: the same folder.
-                self.record_node(rel, op, found.as_ref());
-                return Ok(found);
-            }
-            Served::Native { files, .. } => {
-                return match files.node(&rel) {
-                    Ok(None) => Ok(None),
-                    Ok(Some(NativeNode::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes)))),
-                    Ok(Some(NativeNode::Folder(entries))) => Ok(Some(Node::Folder(entries))),
-                    Err(why) => {
-                        let name = &script.deps.mounts[mount].links;
-                        Err(self.refuse(Refusal::Path(format!("the native input `{name}` at `{rel}`: {why}"))))
-                    }
-                };
-            }
+        let script = &self.script;
+        let mounted = &script.deps.mounts[mount];
+        let found = match script.deps.lookup_node(mounted, &rel, &script.tree, true) {
+            Ok(found) => found,
+            Err(why) => return Err(self.refuse(Refusal::Path(why))),
         };
-        let tree = Tree::Mem { files: Arc::clone(files), submodules: subs.map_or_else(|| Arc::from([]), Arc::clone), git: None };
-        match tree.node(&rel) {
-            Ok(found) => Ok(found.map(owned)),
-            Err(why) => Err(self.refuse(Refusal::Path(why.to_string()))),
+        if matches!(&mounted.served, Served::ReaderTree) {
+            // Reads of the reader's own tree use the same subjects through either grant.
+            self.record_node(rel, op, found.as_ref());
         }
-    }
-
-    fn dep_stored_node(&mut self, mount: usize, rel: &str) -> Result<Option<Node<'static>>, Stop> {
-        let script = Arc::clone(&self.script);
-        let Served::Stored { inline, stored } = &script.deps.mounts[mount].served else {
-            return Ok(None);
-        };
-        let file_area = script.deps.file_area.as_deref();
-        if !rel.is_empty() {
-            if let Ok(i) = inline.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
-                return Ok(Some(Node::File(Cow::Owned(inline[i].1.to_vec()))));
-            }
-            if let Ok(i) = stored.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
-                let Some(area) = file_area else {
-                    let links = &self.script.deps.mounts[mount].links;
-                    return Err(self.refuse(Refusal::Path(format!(
-                        "a `links = \"{links}\"` OUT_DIR stored file `{rel}` was read with no file area configured"
-                    ))));
-                };
-                let mut hex_buf = [0u8; 64];
-                let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
-                    Some(Ok(hex)) => hex,
-                    Some(Err(_)) | None => "",
-                };
-                let read_err = |msg: &dyn fmt::Display| {
-                    let links = &script.deps.mounts[mount].links;
-                    Refusal::Path(format!(
-                        "reading `links = \"{links}\"` stored OUT_DIR file `{rel}` ({}): {msg}",
-                        area.join(hex).display()
-                    ))
-                };
-                let area_root = RealRoot::resolve(area).map_err(|err| self.refuse(read_err(&err)))?;
-                let bytes = match Tree::Dir(area_root).node(hex) {
-                    Ok(Some(Node::File(bytes))) => bytes.into_owned(),
-                    Ok(_) => return Err(self.refuse(read_err(&"not found"))),
-                    Err(err) => return Err(self.refuse(read_err(&err))),
-                };
-                return Ok(Some(Node::File(Cow::Owned(bytes))));
-            }
-        }
-        let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
-        for path in inline.iter().map(|(p, _)| p.as_str()).chain(stored.iter().map(|(p, _)| p.as_str())) {
-            let Some(rest) = (if rel.is_empty() {
-                Some(path)
-            } else {
-                path.strip_prefix(rel).and_then(|s| s.strip_prefix('/'))
-            }) else {
-                continue;
-            };
-            if rest.is_empty() {
-                continue;
-            }
-            match rest.split_once('/') {
-                Some((dir, _)) => entries.push((dir.as_bytes().to_vec(), Filetype::Directory)),
-                None => entries.push((rest.as_bytes().to_vec(), Filetype::RegularFile)),
-            }
-        }
-        if rel.is_empty() || !entries.is_empty() {
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            entries.dedup_by(|a, b| a.0 == b.0);
-            return Ok(Some(Node::Folder(entries)));
-        }
-        Ok(None)
+        Ok(found)
     }
 
     /// `path_open` under a mount: read-only; `path` is the whole path, for a folder's entries.

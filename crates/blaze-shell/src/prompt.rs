@@ -1373,6 +1373,25 @@ impl Drop for GitStatusWorker {
     }
 }
 
+/// Each command requests avatars for at most 16 distinct authors.
+fn commit_authors(cwd: &str) -> impl FnMut(&str, &str, i64) -> blaze_sh::Value<'static> {
+    let gh_repo = crate::git_meta_driver::github_repo_for_dir(Path::new(cwd));
+    let mut warmed = std::collections::HashSet::new();
+    move |email: &str, sha: &str, secs: i64| {
+        if !email.is_empty() && warmed.len() < 16 && warmed.insert(email.to_owned()) {
+            let _ = crate::git_meta_driver::request_avatar(email, Some(sha), gh_repo.as_ref());
+        }
+        if secs > 0 {
+            blaze_sh::Value::Date(blaze_sh::DateTime {
+                utc_ns: secs.saturating_mul(1_000_000_000),
+                offset_secs: 0,
+            })
+        } else {
+            blaze_sh::Value::Nothing
+        }
+    }
+}
+
 /// Native `blaze-git` rich command overrides for `git status` / `git st`, `git branch`, and
 /// `git stash list` (bypassed automatically if raw-text flags like `--porcelain` or `^git`
 /// are passed). Returns structured typed `blaze_sh::Value` tables with IntelliJ SVG file icons,
@@ -1522,26 +1541,10 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             tbl.hide_col_by_name("sha");
             tbl.default_grid = false;
 
-            let gh_repo = crate::git_meta_driver::github_repo_for_dir(Path::new(cwd));
-            let mut warmed: std::collections::HashSet<String> = std::collections::HashSet::new();
-
+            let mut author_date = commit_authors(cwd);
             for bl in &lines {
                 let email = bl.author_email.as_str();
-                if !email.is_empty() && warmed.len() < 16 && warmed.insert(email.to_owned()) {
-                    let _ = crate::git_meta_driver::request_avatar(
-                        email,
-                        Some(bl.full_sha.as_str()),
-                        gh_repo.as_ref(),
-                    );
-                }
-                let dt_val = if bl.author_time_secs > 0 {
-                    blaze_sh::Value::Date(blaze_sh::DateTime {
-                        utc_ns: bl.author_time_secs.saturating_mul(1_000_000_000),
-                        offset_secs: 0,
-                    })
-                } else {
-                    blaze_sh::Value::Nothing
-                };
+                let dt_val = author_date(email, bl.full_sha.as_str(), bl.author_time_secs);
                 tbl.push_row_values(&[
                     blaze_sh::Value::Int(i64::from(bl.line_no)),
                     blaze_sh::Value::string(bl.short_sha.as_str(), alloc),
@@ -1589,27 +1592,9 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             tbl.hide_col_by_name("sha");
             tbl.default_grid = false;
 
-            let gh_repo = crate::git_meta_driver::github_repo_for_dir(Path::new(cwd));
-            let mut warmed: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut author_date = commit_authors(cwd);
             for e in &entries {
-                if !e.author_email.is_empty()
-                    && warmed.len() < 16
-                    && warmed.insert(e.author_email.clone())
-                {
-                    let _ = crate::git_meta_driver::request_avatar(
-                        &e.author_email,
-                        Some(&e.oid),
-                        gh_repo.as_ref(),
-                    );
-                }
-                let dt_val = if e.timestamp_secs > 0 {
-                    blaze_sh::Value::Date(blaze_sh::DateTime {
-                        utc_ns: e.timestamp_secs.saturating_mul(1_000_000_000),
-                        offset_secs: 0,
-                    })
-                } else {
-                    blaze_sh::Value::Nothing
-                };
+                let dt_val = author_date(&e.author_email, &e.oid, e.timestamp_secs);
                 tbl.push_row_values(&[
                     blaze_sh::Value::string(&e.short_oid, alloc),
                     blaze_sh::Value::string(&e.author_name, alloc),

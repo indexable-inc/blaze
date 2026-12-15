@@ -2,8 +2,8 @@
 
 // Formatting top-level items - functions, structs, enums, traits, impls.
 
-use std::borrow::Cow;
 use core::cmp::{Ordering, max, min};
+use std::borrow::Cow;
 
 use crate::ast;
 use crate::ast::visit;
@@ -49,10 +49,6 @@ fn type_annotation_separator(config: &Config) -> &str {
 // Statements of the form
 // let pat: ty = init; or let pat: ty = init else { .. };
 impl Rewrite for ast::Local {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         debug!(
             "Local::rewrite {:?} {} {:?}",
@@ -245,55 +241,7 @@ fn same_line_else_kw_and_brace(
 }
 
 fn allow_single_line_let_else_block(result: &str, block: &ast::Block) -> bool {
-    if result.contains('\n') {
-        return false;
-    }
-
-    if block.stmts.len() <= 1 {
-        return true;
-    }
-
-    false
-}
-
-// FIXME convert to using rewrite style rather than visitor
-// FIXME format modules in this style
-#[allow(dead_code)]
-#[derive(Debug)]
-struct Item<'a> {
-    safety: ast::Safety,
-    abi: Cow<'static, str>,
-    vis: Option<&'a ast::Visibility>,
-    body: Vec<BodyElement<'a>>,
-    span: Span,
-}
-
-impl<'a> Item<'a> {
-    fn from_foreign_mod(fm: &'a ast::ForeignMod, span: Span, config: &Config) -> Item<'a> {
-        Item {
-            safety: fm.safety,
-            abi: format_extern(
-                ast::Extern::from_abi(fm.abi, DUMMY_SP),
-                config.force_explicit_abi(),
-            ),
-            vis: None,
-            body: fm
-                .items
-                .iter()
-                .map(|i| BodyElement::ForeignItem(i))
-                .collect(),
-            span,
-        }
-    }
-}
-
-#[derive(Debug)]
-enum BodyElement<'a> {
-    // Stmt(&'a ast::Stmt),
-    // Field(&'a ast::ExprField),
-    // Variant(&'a ast::Variant),
-    // Item(&'a ast::Item),
-    ForeignItem(&'a ast::ForeignItem),
+    !result.contains('\n') && block.stmts.len() <= 1
 }
 
 /// Represents a fn's signature.
@@ -368,45 +316,35 @@ impl<'a> FnSig<'a> {
 }
 
 impl<'a> FmtVisitor<'a> {
-    fn format_item(&mut self, item: &Item<'_>) {
-        self.buffer.push_str(format_safety(item.safety));
-        self.buffer.push_str(&item.abi);
+    pub(crate) fn format_foreign_mod(&mut self, fm: &ast::ForeignMod, span: Span) {
+        self.buffer.push_str(format_safety(fm.safety));
+        self.buffer.push_str(&format_extern(
+            ast::Extern::from_abi(fm.abi, DUMMY_SP),
+            self.config.force_explicit_abi(),
+        ));
 
-        let snippet = self.snippet(item.span);
+        let snippet = self.snippet(span);
         let brace_pos = snippet.find_uncommented("{").unwrap();
 
         self.push_str("{");
-        if !item.body.is_empty() || contains_comment(&snippet[brace_pos..]) {
+        if !fm.items.is_empty() || contains_comment(&snippet[brace_pos..]) {
             // FIXME: this skips comments between the extern keyword and the opening
             // brace.
-            self.last_pos = item.span.lo() + BytePos(brace_pos as u32 + 1);
+            self.last_pos = span.lo() + BytePos(brace_pos as u32 + 1);
             self.block_indent = self.block_indent.block_indent(self.config);
 
-            if !item.body.is_empty() {
-                for item in &item.body {
-                    self.format_body_element(item);
-                }
+            for item in &fm.items {
+                self.format_foreign_item(item);
             }
 
-            self.format_missing_no_indent(item.span.hi() - BytePos(1));
+            self.format_missing_no_indent(span.hi() - BytePos(1));
             self.block_indent = self.block_indent.block_unindent(self.config);
             let indent_str = self.block_indent.to_string(self.config);
             self.push_str(&indent_str);
         }
 
         self.push_str("}");
-        self.last_pos = item.span.hi();
-    }
-
-    fn format_body_element(&mut self, element: &BodyElement<'_>) {
-        match *element {
-            BodyElement::ForeignItem(item) => self.format_foreign_item(item),
-        }
-    }
-
-    pub(crate) fn format_foreign_mod(&mut self, fm: &ast::ForeignMod, span: Span) {
-        let item = Item::from_foreign_mod(fm, span, self.config);
-        self.format_item(&item);
+        self.last_pos = span.hi();
     }
 
     fn format_foreign_item(&mut self, item: &ast::ForeignItem) {
@@ -1355,10 +1293,6 @@ pub(crate) struct TraitAliasBounds<'a> {
 }
 
 impl<'a> Rewrite for TraitAliasBounds<'a> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         let generic_bounds_str = self.generic_bounds.rewrite_result(context, shape)?;
 
@@ -1932,10 +1866,6 @@ pub(crate) fn rewrite_struct_field_prefix(
 }
 
 impl Rewrite for ast::FieldDef {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         rewrite_struct_field(context, self, shape, 0)
     }
@@ -2027,83 +1957,36 @@ pub(crate) struct StaticParts<'a> {
 
 impl<'a> StaticParts<'a> {
     pub(crate) fn from_item(item: &'a ast::Item) -> Self {
-        let (defaultness, prefix, safety, ident, ty, mutability, expr_opt, generics) =
-            match &item.kind {
-                ast::ItemKind::Static(s) => (
-                    None,
-                    "static",
-                    s.safety,
-                    s.ident,
-                    &s.ty,
-                    s.mutability,
-                    s.expr.as_deref(),
-                    None,
-                ),
-                ast::ItemKind::Const(c) => (
-                    Some(c.defaultness),
-                    "const",
-                    ast::Safety::Default,
-                    c.ident,
-                    &c.ty,
-                    ast::Mutability::Not,
-                    c.body.as_deref(),
-                    Some(&c.generics),
-                ),
-                _ => unreachable!(),
-            };
-        StaticParts {
-            prefix,
-            safety,
+        match &item.kind {
+            ast::ItemKind::Static(s) => Self {
+                prefix: "static",
+                safety: s.safety,
+                vis: &item.vis,
+                ident: s.ident,
+                generics: None,
+                ty: &s.ty,
+                mutability: s.mutability,
+                expr_opt: s.expr.as_deref(),
+                defaultness: None,
+                span: item.span,
+            },
+            ast::ItemKind::Const(c) => Self::from_const(item, c),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn from_const<K>(item: &'a ast::Item<K>, c: &'a ast::ConstItem) -> Self {
+        Self {
+            prefix: "const",
+            safety: ast::Safety::Default,
             vis: &item.vis,
-            ident,
-            generics,
-            ty,
-            mutability,
-            expr_opt,
-            defaultness,
+            ident: c.ident,
+            generics: Some(&c.generics),
+            ty: &c.ty,
+            mutability: ast::Mutability::Not,
+            expr_opt: c.body.as_deref(),
+            defaultness: Some(c.defaultness),
             span: item.span,
-        }
-    }
-
-    pub(crate) fn from_trait_item(ti: &'a ast::AssocItem, ident: Ident) -> Self {
-        let (defaultness, ty, expr_opt, generics) = match &ti.kind {
-            ast::AssocItemKind::Const(c) => {
-                (c.defaultness, &c.ty, c.body.as_deref(), Some(&c.generics))
-            }
-            _ => unreachable!(),
-        };
-        StaticParts {
-            prefix: "const",
-            safety: ast::Safety::Default,
-            vis: &ti.vis,
-            ident,
-            generics,
-            ty,
-            mutability: ast::Mutability::Not,
-            expr_opt,
-            defaultness: Some(defaultness),
-            span: ti.span,
-        }
-    }
-
-    pub(crate) fn from_impl_item(ii: &'a ast::AssocItem, ident: Ident) -> Self {
-        let (defaultness, ty, expr_opt, generics) = match &ii.kind {
-            ast::AssocItemKind::Const(c) => {
-                (c.defaultness, &c.ty, c.body.as_deref(), Some(&c.generics))
-            }
-            _ => unreachable!(),
-        };
-        StaticParts {
-            prefix: "const",
-            safety: ast::Safety::Default,
-            vis: &ii.vis,
-            ident,
-            generics,
-            ty,
-            mutability: ast::Mutability::Not,
-            expr_opt,
-            defaultness: Some(defaultness),
-            span: ii.span,
         }
     }
 }
@@ -2205,19 +2088,16 @@ struct OpaqueType<'a> {
 }
 
 impl<'a> Rewrite for OpaqueType<'a> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        let shape = shape.offset_left_opt(5)?; // `impl `
+    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        let shape = shape.offset_left_opt(5).unknown_error()?; // `impl `
         self.bounds
             .rewrite(context, shape)
             .map(|s| format!("impl {}", s))
+            .unknown_error()
     }
 }
 
 impl Rewrite for ast::FnRetTy {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         match *self {
             ast::FnRetTy::Default(_) => Ok(String::new()),
@@ -2293,10 +2173,6 @@ fn get_missing_param_comments(
 }
 
 impl Rewrite for ast::Param {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         let param_attrs_result = self
             .attrs
@@ -3479,10 +3355,6 @@ fn format_generics(
 }
 
 impl Rewrite for ast::ForeignItem {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         let attrs_str = self.attrs.rewrite_result(context, shape)?;
         // Drop semicolon or it will be interpreted as comment.

@@ -17,34 +17,13 @@ use core::fmt;
 use blaze_ed25519::sha512;
 
 use crate::ct::{Choice, zeroize_bytes, zeroize_u64};
-use crate::hmac::{HmacSha256Key, HmacSha384Key};
+use crate::der::{read_der_tlv, read_der_uint_bytes};
+use crate::hmac::{hmac_sha256_parts, hmac_sha384_parts};
+use crate::limb::{compute_n0_inv, u128_hi, u128_lo};
 
 // ---------------------------------------------------------------------------
 // Generic const-N Constant-Time Montgomery Arithmetic (N = 4 for P-256, N = 6 for P-384)
 // ---------------------------------------------------------------------------
-
-#[inline]
-const fn u128_lo(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn u128_hi(x: u128) -> u64 {
-    let [.., b8, b9, b10, b11, b12, b13, b14, b15] = x.to_le_bytes();
-    u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15])
-}
-
-/// Compute `-m0^(-1) mod 2^64` for odd `m0` via 6 Newton-Raphson iterations.
-const fn compute_n0_inv(m0: u64) -> u64 {
-    let mut inv = 1u64;
-    let mut i = 0u8;
-    while i < 6 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
-        i += 1;
-    }
-    inv.wrapping_neg()
-}
 
 /// Constant-time `a >= b` for little-endian `N`-limb integers (const-compatible).
 const fn ge_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
@@ -638,67 +617,25 @@ const P384: Curve<6> = Curve {
 // Strict ASN.1 DER Helpers for ECDSA Signatures and EC Private Keys
 // ---------------------------------------------------------------------------
 
-fn read_der_tlv(input: &[u8], expected_tag: u8) -> Option<(&[u8], &[u8])> {
-    let (&tag, rest) = input.split_first()?;
-    if tag != expected_tag {
-        return None;
-    }
-    let (&len_byte, rest) = rest.split_first()?;
-    let (len, rest) = if (len_byte & 0x80) == 0 {
-        (usize::from(len_byte), rest)
-    } else {
-        let count = usize::from(len_byte & 0x7f);
-        if count == 0 || count > 2 {
-            return None;
-        }
-        let (len_bytes, rest) = rest.split_at_checked(count)?;
-        if len_bytes[0] == 0 {
-            return None;
-        }
-        let mut val = 0usize;
-        for &b in len_bytes {
-            val = (val << 8) | usize::from(b);
-        }
-        if val < 128 {
-            return None;
-        }
-        (val, rest)
-    };
-    rest.split_at_checked(len)
-}
-
 /// Parse a strictly canonical positive ASN.1 DER `INTEGER` into `N`-limb big-endian scalar.
 fn read_der_positive_uint<const N: usize>(input: &[u8]) -> Option<([u64; N], &[u8])> {
-    let (bytes, rest) = read_der_tlv(input, 0x02)?;
-    if bytes.is_empty() {
+    let (trimmed, rest) = read_der_uint_bytes::<2>(input)?;
+    if trimmed == [0] {
         return None;
     }
-    // Reject negative integers.
-    if (bytes[0] & 0x80) != 0 {
-        return None;
-    }
-    // Reject non-minimal leading zeros (0x00 is only legal if next byte has MSB set).
-    let trimmed = if bytes[0] == 0x00 {
-        if bytes.len() == 1 || (bytes[1] & 0x80) == 0 {
-            return None;
-        }
-        &bytes[1..]
-    } else {
-        bytes
-    };
     let width = N * 8;
     if trimmed.len() > width {
         return None;
     }
     let mut padded = [0u8; 48]; // supports N <= 6
     let dst = padded.get_mut(..width)?;
-    dst[width - trimmed.len()..].copy_from_slice(trimmed);
+    dst.get_mut(width - trimmed.len()..)?.copy_from_slice(trimmed);
     let limbs = limbs_from_be_slice::<N>(dst)?;
     Some((limbs, rest))
 }
 
 fn parse_ecdsa_der_sig<const N: usize>(sig_der: &[u8]) -> Option<([u64; N], [u64; N])> {
-    let (seq, trailing) = read_der_tlv(sig_der, 0x30)?;
+    let (seq, trailing) = read_der_tlv::<2>(sig_der, 0x30)?;
     if !trailing.is_empty() {
         return None;
     }
@@ -768,58 +705,57 @@ fn encode_ecdsa_der_sig<const N: usize>(
     pos
 }
 
-/// Extract raw `coord_len`-byte private scalar from SEC1 `ECPrivateKey` DER, verifying optional
+/// Extract raw `B`-byte private scalar from SEC1 `ECPrivateKey` DER, verifying optional
 /// curve OID if present.
-fn parse_sec1_ec_private_key(der: &[u8], coord_len: usize, expected_oid: &[u8]) -> Option<[u8; 48]> {
-    let (seq, trailing) = read_der_tlv(der, 0x30)?;
+fn parse_sec1_ec_private_key<const B: usize>(der: &[u8], expected_oid: &[u8]) -> Option<[u8; B]> {
+    let (seq, trailing) = read_der_tlv::<2>(der, 0x30)?;
     if !trailing.is_empty() {
         return None;
     }
-    let (ver, rest) = read_der_tlv(seq, 0x02)?;
+    let (ver, rest) = read_der_tlv::<2>(seq, 0x02)?;
     if ver != [0x01] {
         return None;
     }
-    let (priv_octets, mut rest) = read_der_tlv(rest, 0x04)?;
-    if priv_octets.len() > coord_len || priv_octets.is_empty() {
+    let (priv_octets, mut rest) = read_der_tlv::<2>(rest, 0x04)?;
+    if priv_octets.len() > B || priv_octets.is_empty() {
         return None;
     }
     // Optional [0] parameters (namedCurve OID)
-    if let Some((params, next)) = read_der_tlv(rest, 0xa0) {
+    if let Some((params, next)) = read_der_tlv::<2>(rest, 0xa0) {
         if params != expected_oid {
             return None;
         }
         rest = next;
     }
     // Optional [1] publicKey BIT STRING
-    if let Some((_pub_key, next)) = read_der_tlv(rest, 0xa1) {
+    if let Some((_pub_key, next)) = read_der_tlv::<2>(rest, 0xa1) {
         rest = next;
     }
     if !rest.is_empty() {
         return None;
     }
-    let mut out = [0u8; 48];
-    out[coord_len - priv_octets.len()..coord_len].copy_from_slice(priv_octets);
+    let mut out = [0u8; B];
+    out.get_mut(B - priv_octets.len()..)?.copy_from_slice(priv_octets);
     Some(out)
 }
 
-/// Extract raw `coord_len`-byte private scalar from PKCS#8 `PrivateKeyInfo` DER for `expected_alg_id`.
-fn parse_pkcs8_ec_private_key(
+/// Extract raw `B`-byte private scalar from PKCS#8 `PrivateKeyInfo` DER for `expected_alg_id`.
+fn parse_pkcs8_ec_private_key<const B: usize>(
     der: &[u8],
-    coord_len: usize,
     expected_alg_id: &[u8],
     expected_curve_oid: &[u8],
-) -> Option<[u8; 48]> {
-    let (seq, trailing) = read_der_tlv(der, 0x30)?;
+) -> Option<[u8; B]> {
+    let (seq, trailing) = read_der_tlv::<2>(der, 0x30)?;
     if !trailing.is_empty() {
         return None;
     }
-    let (ver, rest) = read_der_tlv(seq, 0x02)?;
+    let (ver, rest) = read_der_tlv::<2>(seq, 0x02)?;
     if ver != [0x00] && ver != [0x01] {
         return None;
     }
     let rest = rest.strip_prefix(expected_alg_id)?;
-    let (priv_inner, _rest) = read_der_tlv(rest, 0x04)?;
-    parse_sec1_ec_private_key(priv_inner, coord_len, expected_curve_oid)
+    let (priv_inner, _rest) = read_der_tlv::<2>(rest, 0x04)?;
+    parse_sec1_ec_private_key(priv_inner, expected_curve_oid)
 }
 
 const OID_P256_TLV: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
@@ -850,108 +786,86 @@ impl fmt::Display for InvalidEccInput {
 
 impl core::error::Error for InvalidEccInput {}
 
-/// Derive a valid P-256 ephemeral scalar in `[1, n-1]` from 32 uniform random bytes via
-/// `(raw mod (n - 1)) + 1` (zero rejection retries, constant-time).
+impl<const N: usize> Curve<N> {
+    fn scalar_from_random<const B: usize>(&self, rand: &mut [u8; B]) -> [u8; B] {
+        let raw = limbs_from_be_slice(rand).unwrap_or([0; N]);
+        zeroize_bytes(rand);
+        // Reduce mod n; if 0, substitute 1.
+        let mut s = self.fq.reduce_limbs(raw);
+        let is_zero = ct_is_zero_limbs(&s);
+        if let Some(low) = s.first_mut() {
+            *low = is_zero.select_u64(1, *low);
+        }
+        let mut out = [0u8; B];
+        limbs_to_be_bytes(&s, &mut out);
+        zeroize_u64(&mut s);
+        out
+    }
+
+    fn checked_mul(&self, scalar: &[u8], peer: Option<&[u8]>) -> Result<Point<N>, InvalidEccInput> {
+        let mut s = limbs_from_be_slice(scalar).ok_or(InvalidEccInput)?;
+        let point = if !self.is_valid_scalar(&s) {
+            None
+        } else if let Some(bytes) = peer {
+            self.decode_uncompressed(bytes)
+        } else {
+            Some(self.generator())
+        };
+        let product = point.map(|p| self.scalar_mul_ct(&s, p));
+        zeroize_u64(&mut s);
+        product.ok_or(InvalidEccInput)
+    }
+
+    fn public_key<const P: usize>(&self, scalar: &[u8]) -> Result<[u8; P], InvalidEccInput> {
+        let pt = self.checked_mul(scalar, None)?;
+        let mut out = [0u8; P];
+        if !self.encode_uncompressed(pt, &mut out) {
+            return Err(InvalidEccInput);
+        }
+        Ok(out)
+    }
+
+    fn ecdh<const B: usize>(&self, scalar: &[u8; B], peer_pub: &[u8]) -> Result<[u8; B], InvalidEccInput> {
+        let shared = self.checked_mul(scalar, Some(peer_pub))?;
+        let (mut x, mut y) = self.to_affine(shared).ok_or(InvalidEccInput)?;
+        let mut out = [0u8; B];
+        limbs_to_be_bytes(&x, &mut out);
+        zeroize_u64(&mut x);
+        zeroize_u64(&mut y);
+        Ok(out)
+    }
+}
+
+/// Derive a valid P-256 ephemeral scalar in `[1, n-1]` from 32 uniform random bytes.
 #[must_use]
 pub fn p256_scalar_from_random(mut rand: [u8; 32]) -> [u8; 32] {
-    let raw = limbs_from_be_slice::<4>(&rand).unwrap_or([0; 4]);
-    zeroize_bytes(&mut rand);
-    // Reduce mod n; if 0, substitute 1.
-    let mut s = P256.fq.reduce_limbs(raw);
-    let is_zero = ct_is_zero_limbs(&s);
-    s[0] = is_zero.select_u64(1, s[0]);
-    let mut out = [0u8; 32];
-    limbs_to_be_bytes(&s, &mut out);
-    zeroize_u64(&mut s);
-    out
+    P256.scalar_from_random(&mut rand)
 }
 
 /// Derive a valid P-384 ephemeral scalar in `[1, n-1]` from 48 uniform random bytes.
 #[must_use]
 pub fn p384_scalar_from_random(mut rand: [u8; 48]) -> [u8; 48] {
-    let raw = limbs_from_be_slice::<6>(&rand).unwrap_or([0; 6]);
-    zeroize_bytes(&mut rand);
-    let mut s = P384.fq.reduce_limbs(raw);
-    let is_zero = ct_is_zero_limbs(&s);
-    s[0] = is_zero.select_u64(1, s[0]);
-    let mut out = [0u8; 48];
-    limbs_to_be_bytes(&s, &mut out);
-    zeroize_u64(&mut s);
-    out
+    P384.scalar_from_random(&mut rand)
 }
 
 /// Compute the 65-byte uncompressed SEC1 P-256 public key for `scalar` (`1 <= scalar < n`).
 pub fn p256_public_key(scalar: &[u8; 32]) -> Result<[u8; 65], InvalidEccInput> {
-    let mut s = limbs_from_be_slice::<4>(scalar).ok_or(InvalidEccInput)?;
-    if !P256.is_valid_scalar(&s) {
-        zeroize_u64(&mut s);
-        return Err(InvalidEccInput);
-    }
-    let pt = P256.scalar_mul_ct(&s, P256.generator());
-    zeroize_u64(&mut s);
-    let mut out = [0u8; 65];
-    if !P256.encode_uncompressed(pt, &mut out) {
-        return Err(InvalidEccInput);
-    }
-    Ok(out)
+    P256.public_key(scalar)
 }
 
 /// Compute the 32-byte P-256 ECDH shared secret (`x`-coordinate of `[scalar]peer_pub`).
 pub fn p256_ecdh(scalar: &[u8; 32], peer_pub: &[u8]) -> Result<[u8; 32], InvalidEccInput> {
-    let mut s = limbs_from_be_slice::<4>(scalar).ok_or(InvalidEccInput)?;
-    if !P256.is_valid_scalar(&s) {
-        zeroize_u64(&mut s);
-        return Err(InvalidEccInput);
-    }
-    let peer = P256.decode_uncompressed(peer_pub).ok_or_else(|| {
-        zeroize_u64(&mut s);
-        InvalidEccInput
-    })?;
-    let shared = P256.scalar_mul_ct(&s, peer);
-    zeroize_u64(&mut s);
-    let (mut x, mut y) = P256.to_affine(shared).ok_or(InvalidEccInput)?;
-    let mut out = [0u8; 32];
-    limbs_to_be_bytes(&x, &mut out);
-    zeroize_u64(&mut x);
-    zeroize_u64(&mut y);
-    Ok(out)
+    P256.ecdh(scalar, peer_pub)
 }
 
 /// Compute the 97-byte uncompressed SEC1 P-384 public key for `scalar` (`1 <= scalar < n`).
 pub fn p384_public_key(scalar: &[u8; 48]) -> Result<[u8; 97], InvalidEccInput> {
-    let mut s = limbs_from_be_slice::<6>(scalar).ok_or(InvalidEccInput)?;
-    if !P384.is_valid_scalar(&s) {
-        zeroize_u64(&mut s);
-        return Err(InvalidEccInput);
-    }
-    let pt = P384.scalar_mul_ct(&s, P384.generator());
-    zeroize_u64(&mut s);
-    let mut out = [0u8; 97];
-    if !P384.encode_uncompressed(pt, &mut out) {
-        return Err(InvalidEccInput);
-    }
-    Ok(out)
+    P384.public_key(scalar)
 }
 
 /// Compute the 48-byte P-384 ECDH shared secret (`x`-coordinate of `[scalar]peer_pub`).
 pub fn p384_ecdh(scalar: &[u8; 48], peer_pub: &[u8]) -> Result<[u8; 48], InvalidEccInput> {
-    let mut s = limbs_from_be_slice::<6>(scalar).ok_or(InvalidEccInput)?;
-    if !P384.is_valid_scalar(&s) {
-        zeroize_u64(&mut s);
-        return Err(InvalidEccInput);
-    }
-    let peer = P384.decode_uncompressed(peer_pub).ok_or_else(|| {
-        zeroize_u64(&mut s);
-        InvalidEccInput
-    })?;
-    let shared = P384.scalar_mul_ct(&s, peer);
-    zeroize_u64(&mut s);
-    let (mut x, mut y) = P384.to_affine(shared).ok_or(InvalidEccInput)?;
-    let mut out = [0u8; 48];
-    limbs_to_be_bytes(&x, &mut out);
-    zeroize_u64(&mut x);
-    zeroize_u64(&mut y);
-    Ok(out)
+    P384.ecdh(scalar, peer_pub)
 }
 
 /// Verify an ASN.1 DER ECDSA P-256 signature with SHA-256.
@@ -1000,120 +914,144 @@ pub fn p384_verify_ecdsa_sha256(public_key: &[u8], message: &[u8], sig_der: &[u8
 // Deterministic RFC 6979 ECDSA Signing Keys (P-256 & P-384)
 // ---------------------------------------------------------------------------
 
-/// RFC 6979 §3.2 deterministic ECDSA nonce generator for P-256 (SHA-256).
-fn rfc6979_p256_k(priv_be: &[u8; 32], h1_reduced_be: &[u8; 32], extra_attempt: u32) -> [u64; 4] {
-    let mut v = [0x01u8; 32];
-    let mut k = [0x00u8; 32];
+impl<const N: usize> Curve<N> {
+    /// RFC 6979 §3.2 for curves whose order and HMAC tag both occupy B bytes.
+    fn rfc6979_k<const B: usize>(
+        &self,
+        priv_be: &[u8; B],
+        h1_reduced_be: &[u8; B],
+        extra_attempt: u32,
+        mac: &impl Fn(&[u8], &[&[u8]]) -> [u8; B],
+    ) -> [u64; N] {
+        let mut v = [0x01u8; B];
+        let mut k = [0x00u8; B];
 
-    k = HmacSha256Key::new(&k).sign_parts(&[&v, &[0x00], priv_be, h1_reduced_be]);
-    v = HmacSha256Key::new(&k).sign_parts(&[&v]);
-    k = HmacSha256Key::new(&k).sign_parts(&[&v, &[0x01], priv_be, h1_reduced_be]);
-    v = HmacSha256Key::new(&k).sign_parts(&[&v]);
+        k = mac(&k, &[&v, &[0x00], priv_be, h1_reduced_be]);
+        v = mac(&k, &[&v]);
+        k = mac(&k, &[&v, &[0x01], priv_be, h1_reduced_be]);
+        v = mac(&k, &[&v]);
 
-    let mut skips = extra_attempt;
-    loop {
-        v = HmacSha256Key::new(&k).sign_parts(&[&v]);
-        let candidate = limbs_from_be_slice::<4>(&v).unwrap_or([0; 4]);
-        if P256.is_valid_scalar(&candidate) {
-            if skips == 0 {
-                zeroize_bytes(&mut v);
-                zeroize_bytes(&mut k);
-                return candidate;
+        let mut skips = extra_attempt;
+        loop {
+            v = mac(&k, &[&v]);
+            let candidate = limbs_from_be_slice::<N>(&v).unwrap_or([0; N]);
+            if self.is_valid_scalar(&candidate) {
+                if skips == 0 {
+                    zeroize_bytes(&mut v);
+                    zeroize_bytes(&mut k);
+                    return candidate;
+                }
+                skips -= 1;
             }
-            skips -= 1;
+            k = mac(&k, &[&v, &[0x00]]);
+            v = mac(&k, &[&v]);
         }
-        k = HmacSha256Key::new(&k).sign_parts(&[&v, &[0x00]]);
-        v = HmacSha256Key::new(&k).sign_parts(&[&v]);
     }
-}
 
-/// RFC 6979 §3.2 deterministic ECDSA nonce generator for P-384 (SHA-384).
-fn rfc6979_p384_k(priv_be: &[u8; 48], h1_reduced_be: &[u8; 48], extra_attempt: u32) -> [u64; 6] {
-    let mut v = [0x01u8; 48];
-    let mut k = [0x00u8; 48];
+    fn sign_digest<const B: usize>(
+        &self,
+        scalar: &[u64; N],
+        scalar_be: &[u8; B],
+        digest: [u8; B],
+        mac: impl Fn(&[u8], &[&[u8]]) -> [u8; B],
+    ) -> ([u8; 104], usize) {
+        let z_raw = limbs_from_be_slice::<N>(&digest).unwrap_or([0; N]);
+        let z = self.fq.reduce_limbs(z_raw);
+        let mut z_be = [0u8; B];
+        limbs_to_be_bytes(&z, &mut z_be);
 
-    k = HmacSha384Key::new(&k).sign_parts(&[&v, &[0x00], priv_be, h1_reduced_be]);
-    v = HmacSha384Key::new(&k).sign_parts(&[&v]);
-    k = HmacSha384Key::new(&k).sign_parts(&[&v, &[0x01], priv_be, h1_reduced_be]);
-    v = HmacSha384Key::new(&k).sign_parts(&[&v]);
+        let d_m = self.fq.to_mont(*scalar);
+        let z_m = self.fq.to_mont(z);
 
-    let mut skips = extra_attempt;
-    loop {
-        v = HmacSha384Key::new(&k).sign_parts(&[&v]);
-        let candidate = limbs_from_be_slice::<6>(&v).unwrap_or([0; 6]);
-        if P384.is_valid_scalar(&candidate) {
-            if skips == 0 {
-                zeroize_bytes(&mut v);
-                zeroize_bytes(&mut k);
-                return candidate;
+        let mut attempt = 0u32;
+        loop {
+            let mut k = self.rfc6979_k(scalar_be, &z_be, attempt, &mac);
+            attempt = attempt.wrapping_add(1);
+
+            let r_pt = self.scalar_mul_ct(&k, self.generator());
+            let Some((x_aff, _)) = self.to_affine(r_pt) else {
+                zeroize_u64(&mut k);
+                continue;
+            };
+            let r = self.fq.reduce_limbs(x_aff);
+            if ct_is_zero_limbs(&r).declassify_bool() {
+                zeroize_u64(&mut k);
+                continue;
             }
-            skips -= 1;
+            let k_m = self.fq.to_mont(k);
+            zeroize_u64(&mut k);
+            let k_inv_m = self.fq.mont_inv(k_m);
+            let r_m = self.fq.to_mont(r);
+            let rd_m = self.fq.mont_mul(r_m, d_m);
+            let z_plus_rd = self.fq.add(z_m, rd_m);
+            let s = self.fq.from_mont(self.fq.mont_mul(k_inv_m, z_plus_rd));
+            if ct_is_zero_limbs(&s).declassify_bool() {
+                continue;
+            }
+            let mut out = [0u8; 104];
+            let len = encode_ecdsa_der_sig(&r, &s, &mut out);
+            return (out, len);
         }
-        k = HmacSha384Key::new(&k).sign_parts(&[&v, &[0x00]]);
-        v = HmacSha384Key::new(&k).sign_parts(&[&v]);
     }
 }
 
-/// Deterministic RFC 6979 ECDSA P-256 signing key.
-pub struct P256SigningKey {
-    scalar: [u64; 4],
-    scalar_be: [u8; 32],
-    public_key: [u8; 65],
+macro_rules! signing_key {
+    ($key:ident, $curve:ident, $limbs:literal, $bytes:literal, $public:literal, $oid:ident, $alg:ident) => {
+        /// Deterministic RFC 6979 ECDSA signing key.
+        pub struct $key {
+            scalar: [u64; $limbs],
+            scalar_be: [u8; $bytes],
+            public_key: [u8; $public],
+        }
+
+        impl Drop for $key {
+            fn drop(&mut self) {
+                zeroize_u64(&mut self.scalar);
+                zeroize_bytes(&mut self.scalar_be);
+            }
+        }
+
+        redacted_debug!($key);
+
+        impl $key {
+            /// Construct from a big-endian private scalar (`1 <= d < n`).
+            pub fn from_scalar_be(bytes: &[u8; $bytes]) -> Result<Self, InvalidEccInput> {
+                // Public-key derivation checks the scalar range before multiplication.
+                let public_key = $curve.public_key::<$public>(bytes)?;
+                let scalar = limbs_from_be_slice::<$limbs>(bytes).ok_or(InvalidEccInput)?;
+                Ok(Self { scalar, scalar_be: *bytes, public_key })
+            }
+
+            /// Parse a SEC1 DER `ECPrivateKey`.
+            pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
+                let mut raw = parse_sec1_ec_private_key::<$bytes>(der, $oid).ok_or(InvalidEccInput)?;
+                let res = Self::from_scalar_be(&raw);
+                zeroize_bytes(&mut raw);
+                res
+            }
+
+            /// Parse a PKCS#8 DER `PrivateKeyInfo`.
+            pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
+                let mut raw = parse_pkcs8_ec_private_key::<$bytes>(der, $alg, $oid)
+                    .ok_or(InvalidEccInput)?;
+                let res = Self::from_scalar_be(&raw);
+                zeroize_bytes(&mut raw);
+                res
+            }
+
+            /// Return the uncompressed SEC1 public key (`0x04 || x || y`).
+            #[must_use]
+            pub fn public_key_uncompressed(&self) -> &[u8; $public] {
+                &self.public_key
+            }
+        }
+    };
 }
 
-impl Drop for P256SigningKey {
-    fn drop(&mut self) {
-        zeroize_u64(&mut self.scalar);
-        zeroize_bytes(&mut self.scalar_be);
-    }
-}
-
-impl fmt::Debug for P256SigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("P256SigningKey([REDACTED])")
-    }
-}
+signing_key!(P256SigningKey, P256, 4, 32, 65, OID_P256_TLV, PKCS8_ALG_ID_P256);
+signing_key!(P384SigningKey, P384, 6, 48, 97, OID_P384_TLV, PKCS8_ALG_ID_P384);
 
 impl P256SigningKey {
-    /// Construct from a 32-byte big-endian private scalar (`1 <= d < n`).
-    pub fn from_scalar_be(bytes: &[u8; 32]) -> Result<Self, InvalidEccInput> {
-        let scalar = limbs_from_be_slice::<4>(bytes).ok_or(InvalidEccInput)?;
-        if !P256.is_valid_scalar(&scalar) {
-            return Err(InvalidEccInput);
-        }
-        let public_key = p256_public_key(bytes)?;
-        Ok(Self { scalar, scalar_be: *bytes, public_key })
-    }
-
-    /// Parse a SEC1 DER `ECPrivateKey` for P-256.
-    pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-        let mut raw = parse_sec1_ec_private_key(der, 32, OID_P256_TLV).ok_or(InvalidEccInput)?;
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&raw[..32]);
-        zeroize_bytes(&mut raw);
-        let res = Self::from_scalar_be(&bytes);
-        zeroize_bytes(&mut bytes);
-        res
-    }
-
-    /// Parse a PKCS#8 DER `PrivateKeyInfo` for P-256.
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-        let mut raw = parse_pkcs8_ec_private_key(der, 32, PKCS8_ALG_ID_P256, OID_P256_TLV)
-            .ok_or(InvalidEccInput)?;
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&raw[..32]);
-        zeroize_bytes(&mut raw);
-        let res = Self::from_scalar_be(&bytes);
-        zeroize_bytes(&mut bytes);
-        res
-    }
-
-    /// Return the 65-byte uncompressed SEC1 public key (`0x04 || x || y`).
-    #[must_use]
-    pub fn public_key_uncompressed(&self) -> &[u8; 65] {
-        &self.public_key
-    }
-
     /// Encode this P-256 key as a canonical PKCS#8 DER `PrivateKeyInfo` (67 bytes).
     #[must_use]
     pub fn to_pkcs8_der(&self) -> [u8; 67] {
@@ -1134,141 +1072,16 @@ impl P256SigningKey {
     #[must_use]
     pub fn sign_sha256_der(&self, message: &[u8]) -> ([u8; 104], usize) {
         let digest = blaze_sha256::digest(message);
-        let z_raw = limbs_from_be_slice::<4>(&digest).unwrap_or([0; 4]);
-        let z = P256.fq.reduce_limbs(z_raw);
-        let mut z_be = [0u8; 32];
-        limbs_to_be_bytes(&z, &mut z_be);
-
-        let d_m = P256.fq.to_mont(self.scalar);
-        let z_m = P256.fq.to_mont(z);
-
-        let mut attempt = 0u32;
-        loop {
-            let mut k = rfc6979_p256_k(&self.scalar_be, &z_be, attempt);
-            attempt = attempt.wrapping_add(1);
-
-            let r_pt = P256.scalar_mul_ct(&k, P256.generator());
-            let Some((x_aff, _)) = P256.to_affine(r_pt) else {
-                zeroize_u64(&mut k);
-                continue;
-            };
-            let r = P256.fq.reduce_limbs(x_aff);
-            if ct_is_zero_limbs(&r).declassify_bool() {
-                zeroize_u64(&mut k);
-                continue;
-            }
-            let k_m = P256.fq.to_mont(k);
-            zeroize_u64(&mut k);
-            let k_inv_m = P256.fq.mont_inv(k_m);
-            let r_m = P256.fq.to_mont(r);
-            let rd_m = P256.fq.mont_mul(r_m, d_m);
-            let z_plus_rd = P256.fq.add(z_m, rd_m);
-            let s = P256.fq.from_mont(P256.fq.mont_mul(k_inv_m, z_plus_rd));
-            if ct_is_zero_limbs(&s).declassify_bool() {
-                continue;
-            }
-            let mut out = [0u8; 104];
-            let len = encode_ecdsa_der_sig(&r, &s, &mut out);
-            return (out, len);
-        }
-    }
-}
-
-/// Deterministic RFC 6979 ECDSA P-384 signing key.
-pub struct P384SigningKey {
-    scalar: [u64; 6],
-    scalar_be: [u8; 48],
-    public_key: [u8; 97],
-}
-
-impl Drop for P384SigningKey {
-    fn drop(&mut self) {
-        zeroize_u64(&mut self.scalar);
-        zeroize_bytes(&mut self.scalar_be);
-    }
-}
-
-impl fmt::Debug for P384SigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("P384SigningKey([REDACTED])")
+        P256.sign_digest(&self.scalar, &self.scalar_be, digest, hmac_sha256_parts)
     }
 }
 
 impl P384SigningKey {
-    /// Construct from a 48-byte big-endian private scalar (`1 <= d < n`).
-    pub fn from_scalar_be(bytes: &[u8; 48]) -> Result<Self, InvalidEccInput> {
-        let scalar = limbs_from_be_slice::<6>(bytes).ok_or(InvalidEccInput)?;
-        if !P384.is_valid_scalar(&scalar) {
-            return Err(InvalidEccInput);
-        }
-        let public_key = p384_public_key(bytes)?;
-        Ok(Self { scalar, scalar_be: *bytes, public_key })
-    }
-
-    /// Parse a SEC1 DER `ECPrivateKey` for P-384.
-    pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-        let mut raw = parse_sec1_ec_private_key(der, 48, OID_P384_TLV).ok_or(InvalidEccInput)?;
-        let res = Self::from_scalar_be(&raw);
-        zeroize_bytes(&mut raw);
-        res
-    }
-
-    /// Parse a PKCS#8 DER `PrivateKeyInfo` for P-384.
-    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-        let mut raw = parse_pkcs8_ec_private_key(der, 48, PKCS8_ALG_ID_P384, OID_P384_TLV)
-            .ok_or(InvalidEccInput)?;
-        let res = Self::from_scalar_be(&raw);
-        zeroize_bytes(&mut raw);
-        res
-    }
-
-    /// Return the 97-byte uncompressed SEC1 public key (`0x04 || x || y`).
-    #[must_use]
-    pub fn public_key_uncompressed(&self) -> &[u8; 97] {
-        &self.public_key
-    }
-
     /// Sign `message` with ECDSA P-384 / SHA-384 (RFC 6979), returning `(der_bytes, len)`.
     #[must_use]
     pub fn sign_sha384_der(&self, message: &[u8]) -> ([u8; 104], usize) {
         let digest = sha512::hash_384(message);
-        let z_raw = limbs_from_be_slice::<6>(&digest).unwrap_or([0; 6]);
-        let z = P384.fq.reduce_limbs(z_raw);
-        let mut z_be = [0u8; 48];
-        limbs_to_be_bytes(&z, &mut z_be);
-
-        let d_m = P384.fq.to_mont(self.scalar);
-        let z_m = P384.fq.to_mont(z);
-
-        let mut attempt = 0u32;
-        loop {
-            let mut k = rfc6979_p384_k(&self.scalar_be, &z_be, attempt);
-            attempt = attempt.wrapping_add(1);
-
-            let r_pt = P384.scalar_mul_ct(&k, P384.generator());
-            let Some((x_aff, _)) = P384.to_affine(r_pt) else {
-                zeroize_u64(&mut k);
-                continue;
-            };
-            let r = P384.fq.reduce_limbs(x_aff);
-            if ct_is_zero_limbs(&r).declassify_bool() {
-                zeroize_u64(&mut k);
-                continue;
-            }
-            let k_m = P384.fq.to_mont(k);
-            zeroize_u64(&mut k);
-            let k_inv_m = P384.fq.mont_inv(k_m);
-            let r_m = P384.fq.to_mont(r);
-            let rd_m = P384.fq.mont_mul(r_m, d_m);
-            let z_plus_rd = P384.fq.add(z_m, rd_m);
-            let s = P384.fq.from_mont(P384.fq.mont_mul(k_inv_m, z_plus_rd));
-            if ct_is_zero_limbs(&s).declassify_bool() {
-                continue;
-            }
-            let mut out = [0u8; 104];
-            let len = encode_ecdsa_der_sig(&r, &s, &mut out);
-            return (out, len);
-        }
+        P384.sign_digest(&self.scalar, &self.scalar_be, digest, hmac_sha384_parts)
     }
 }
 

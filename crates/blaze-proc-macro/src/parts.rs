@@ -7,10 +7,26 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// One part of a call. The order is the order a call passes them in.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum Part {
+macro_rules! parts {
+    ($($(#[$doc:meta])* $part:ident),+ $(,)?) => {
+        /// One part of a call. The order is the order a call passes them in.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(u8)]
+        pub enum Part { $($(#[$doc])* $part),+ }
+
+        impl Part {
+            /// Every part, in order.
+            pub const ALL: [Part; 16] = [$(Part::$part),+];
+
+            /// The part's name, as a profile prints it.
+            pub const fn name(self) -> &'static str {
+                match self { $(Part::$part => stringify!($part)),+ }
+            }
+        }
+    };
+}
+
+parts! {
     /// The call's key hashed from its tokens (`record::base_key`).
     Key,
     /// The kept answer looked for: the lookup, its reads' check and the decode.
@@ -45,50 +61,6 @@ pub enum Part {
     Keep,
 }
 
-impl Part {
-    /// Every part, in order.
-    pub const ALL: [Part; 16] = [
-        Part::Key,
-        Part::Find,
-        Part::Load,
-        Part::Serve,
-        Part::Setup,
-        Part::Instantiate,
-        Part::Initialize,
-        Part::Exports,
-        Part::Input,
-        Part::Guest,
-        Part::Bridge,
-        Part::Free,
-        Part::Outcome,
-        Part::Reads,
-        Part::Produce,
-        Part::Keep,
-    ];
-
-    /// The part's name, as a profile prints it.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Part::Key => "Key",
-            Part::Find => "Find",
-            Part::Load => "Load",
-            Part::Serve => "Serve",
-            Part::Setup => "Setup",
-            Part::Instantiate => "Instantiate",
-            Part::Initialize => "Initialize",
-            Part::Exports => "Exports",
-            Part::Input => "Input",
-            Part::Guest => "Guest",
-            Part::Bridge => "Bridge",
-            Part::Free => "Free",
-            Part::Outcome => "Outcome",
-            Part::Reads => "Reads",
-            Part::Produce => "Produce",
-            Part::Keep => "Keep",
-        }
-    }
-}
-
 /// A monotonic clock: nanoseconds since any fixed instant of the process.
 pub type Clock = fn() -> u64;
 
@@ -117,7 +89,7 @@ impl Parts {
 
     /// Counts entries and sums the time `clock` gives.
     pub const fn timed(clock: Clock) -> Parts {
-        Parts { clock: Some(clock), nanos: [const { AtomicU64::new(0) }; 16], entered: [const { AtomicU64::new(0) }; 16] }
+        Parts { clock: Some(clock), ..Self::counted() }
     }
 
     /// The clock, when the parts are timed.

@@ -451,22 +451,8 @@ fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
     best
 }
 
-/// Each file of `listed` (as [`listed_under`] gave them for `out_dir`) taken into `outputs`
-/// as a stored file (name, length, mode, SHA-256), its bytes put in the home's file area
-/// `area` at `<area>/<sha256 hex>` (`blaze_build_script::outputs::FILE_AREA` under the
-/// store).
-///
-/// No byte of a file passes through the command's memory but one [`CHUNK`] at a time, for its
-/// digest, through one buffer of a named arena (its high-water mark is
-/// [`StoredOutputs::peak`]); and none is copied: the file is renamed into the area (one name
-/// change, on the one volume both folders are under: a second volume is the driver's error,
-/// naming both, and nothing copies in its place, rule 3). A digest the area holds already
-/// leaves the file where it was (`OUT_DIR` is emptied before the key's next run). A link, or
-/// anything else that is not a plain file, is refused by name: its target is not an output
-/// the record can hold. No length is limited; the count of files is (`limits.files`).
-///
-/// `out_dir` and `area` are canonical and `area` exists.
-fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
+/// Detect a nonempty host path in generated output.
+pub(super) fn slice_contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
@@ -617,6 +603,21 @@ fn build_forbidden_hosts<'a, 's>(c: &CInputs<'s>, linux_cfg_dir: Option<&'s str>
     forbidden_hosts
 }
 
+/// Each file of `listed` (as [`listed_under`] gave them for `out_dir`) taken into `outputs`
+/// as a stored file (name, length, mode, SHA-256), its bytes put in the home's file area
+/// `area` at `<area>/<sha256 hex>` (`blaze_build_script::outputs::FILE_AREA` under the
+/// store).
+///
+/// No byte of a file passes through the command's memory but one [`CHUNK`] at a time, for its
+/// digest, through one buffer of a named arena (its high-water mark is
+/// [`StoredOutputs::peak`]); and none is copied: the file is renamed into the area (one name
+/// change, on the one volume both folders are under: a second volume is the driver's error,
+/// naming both, and nothing copies in its place, rule 3). A digest the area holds already
+/// leaves the file where it was (`OUT_DIR` is emptied before the key's next run). A link, or
+/// anything else that is not a plain file, is refused by name: its target is not an output
+/// the record can hold. No length is limited; the count of files is (`limits.files`).
+///
+/// `out_dir` and `area` are canonical and `area` exists.
 pub fn store_out_dir<'a>(
     fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     out_dir: &str,
@@ -1392,12 +1393,6 @@ fn build_script_roots_and_mounts<'a, 's>(
     Ok(ScriptRootsMounts { roots, mounts, output, package_root })
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut sha = blaze_sha256::Sha256::new();
-    sha.update(bytes);
-    sha.finish()
-}
-
 /// How a native run ended.
 struct Ran {
     exit: Exit,
@@ -2038,7 +2033,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
             let path = bstd::path::Path::new(under).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: not a relative path") })?;
             let mut bytes = Bytes::new_in(sys_cx.frame(), "a sysroot header a native script's compile read");
             sys_root.read_all(&sys_cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: {e}") })?;
-            *digest = sha256(bytes.as_slice());
+            *digest = blaze_sha256::digest(bytes.as_slice());
         }
     }
     let mut keyed: std::vec::Vec<(&str, [u8; 32])> = headers.iter().map(|(p, d)| (p.as_str(), *d)).collect();

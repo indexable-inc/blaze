@@ -24,8 +24,8 @@ use blaze_own::{
 };
 
 use super::column::{
-    AnyColumn, AnySparseColumn, ComponentMeta, SnapshotCodec, downcast_sparse, downcast_sparse_mut,
-    downcast_typed_mut, enable_codec_any, enable_codec_sparse_any, enable_copy_any,
+    AnyColumn, AnySparseColumn, ComponentMeta, SnapshotCodec, TypedColumn, downcast_sparse,
+    downcast_sparse_mut, downcast_typed_mut, enable_codec_any, enable_codec_sparse_any, enable_copy_any,
     enable_copy_sparse_any, enable_reflect_any, enable_reflect_sparse_any, make_column_plain,
     make_sparse_plain, validate_reflected_value,
 };
@@ -71,32 +71,7 @@ struct EntitySlot {
     name: Option<CapString>,
 }
 
-impl<'a> DropWith<Alloc<'a>> for EntitySlot {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for EntitySlot {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for EntitySlot {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
+drop_fields!(['a] EntitySlot { name });
 
 /// Internal options bundle for [`World::register_component_inner`] (eliminates argument sprawl).
 struct ComponentRegisterOpts {
@@ -137,39 +112,30 @@ impl ComponentRegisterOpts {
             validate_value_fn: None,
         }
     }
-}
 
-#[blaze::linear]
-struct SlotMeta {
-    owner: Entity,
-    name: CapString,
-}
+    fn reflected<T: ReflectComponent + 'static>() -> Self {
+        let mut opts = Self::plain();
+        opts.enable_reflect_col = Some(enable_reflect_any::<T>);
+        opts.enable_reflect_sparse = Some(enable_reflect_sparse_any::<T>);
+        opts.reflected = true;
+        opts.type_reflect = T::type_reflect();
+        opts.schema_fn = Some(schema_bridge::<T>);
+        opts.validate_value_fn = Some(validate_reflected_value::<T>);
+        opts
+    }
 
-impl<'a> DropWith<Alloc<'a>> for SlotMeta {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
+    fn with_copy<T: Copy + 'static>(mut self) -> Self {
+        self.enable_copy_col = Some(enable_copy_any::<T>);
+        self.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
+        self.can_copy = true;
+        self
     }
 }
 
-impl<'a> DropWith<Bump<'a>> for SlotMeta {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for SlotMeta {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
+fn schema_bridge<'b, T: ReflectComponent>(
+    alloc: Alloc<'b>,
+) -> Result<Value<Alloc<'b>>, AllocFailure> {
+    with alloc = alloc { T::schema() }
 }
 
 #[blaze::linear]
@@ -201,32 +167,7 @@ impl Ord for SlotKey {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for SlotKey {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for SlotKey {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for SlotKey {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { name, .. } = self;
-        name.drop_with(cx);
-    }
-}
+drop_fields!(['a] SlotKey { name });
 
 /// Complete Flecs 4.2 archetype Entity-Component-System world with zero `<A: Allocator>` generics
 /// and zero stored allocator bytes on all containers (`using alloc: Alloc<'a>` + `DropWith`).
@@ -274,7 +215,7 @@ pub struct World<'a> {
     /// Flecs 4.2 `OnDeleteTarget` policy per relation (`Remove`, `Delete`, `Panic`).
     on_delete_target_policy: CapFlatMap<Entity, OnDeletePolicy>,
     /// Flecs 4.2 prefab slot metadata (`prefab_child -> (slot_owner_prefab, slot_name)`).
-    slot_meta: CapFlatMap<Entity, SlotMeta>,
+    slot_meta: CapFlatMap<Entity, SlotKey>,
     /// Resolved slot lookup (`(owner_prefab_or_instance, slot_name) -> child_entity`).
     resolved_slots: CapFlatMap<SlotKey, Entity>,
     /// Cached compiled `TreeSpawner`s keyed by `root_prefab`.
@@ -290,6 +231,57 @@ pub struct World<'a> {
     plant_skip_swap_row_update: bool,
 }
 
+// Declaration order fixes the entity IDs assigned during bootstrap.
+macro_rules! world_builtins {
+    ($($field:ident: $label:literal $(=> $(#[$attr:meta])* $getter:ident)?),+ $(,)?) => {
+        impl<'a> World<'a> {
+            const EMPTY_BUILTINS: Builtins = Builtins { $($field: Entity::NULL),+ };
+
+            fn spawn_builtins(&mut self) -> Result<Builtins, EcsError> using alloc: Alloc<'_> {
+                Ok(Builtins { $($field: self.spawn_named($label)?),+ })
+            }
+
+            $($(
+                $(#[$attr])*
+                #[inline]
+                pub fn $getter(&self) -> Entity {
+                    self.builtins.$field
+                }
+            )?)+
+        }
+    };
+}
+
+world_builtins! {
+    child_of: "ChildOf" => child_of,
+    is_a: "IsA" => is_a,
+    prefab: "Prefab" => prefab,
+    wildcard: "Wildcard" => wildcard,
+    any: "Any" => #[doc = "Built-in Flecs 4.2 `Any` (`_`) sentinel."] any,
+    exclusive: "Exclusive" => exclusive,
+    transitive: "Transitive" => transitive,
+    symmetric: "Symmetric" => symmetric,
+    on_delete_cascade: "OnDeleteCascade" => on_delete_cascade,
+    dont_fragment: "DontFragment" => dont_fragment,
+    ordered_children: "OrderedChildren" => ordered_children,
+    traversable: "Traversable" => traversable,
+    acyclic: "Acyclic" => acyclic,
+    slot_of: "SlotOf" => slot_of,
+    sparse: "Sparse" => sparse_trait,
+    can_toggle: "CanToggle" => can_toggle_trait,
+    one_of: "OneOf" => one_of,
+    union_rel: "Union" => union_rel,
+    with_trait: "With" => with_trait,
+    on_delete_target: "OnDeleteTarget" => on_delete_target,
+    remove_policy: "Remove",
+    delete_policy: "Delete",
+    panic_policy: "Panic",
+    on_instantiate: "OnInstantiate",
+    inst_copy: "Copy",
+    inst_inherit: "Inherit",
+    inst_dont_inherit: "DontInherit",
+}
+
 impl<'a> World<'a> {
     /// Create a new Flecs 4.2 ECS world with all built-in relation/trait entities.
     pub fn new() -> Result<Self, EcsError> using alloc: Alloc<'a> {
@@ -301,39 +293,9 @@ impl<'a> World<'a> {
             guard_flatmap_linear_key(CapFlatMap::<ArchetypeKey, TableId>::new(), alloc);
         let _ = insert_linear_key(&mut table_by_archetype.0, ArchetypeKey(CapVec::new()), TableId(0))?;
 
-        let placeholder_builtins = Builtins {
-            child_of: Entity::NULL,
-            is_a: Entity::NULL,
-            prefab: Entity::NULL,
-            wildcard: Entity::NULL,
-            any: Entity::NULL,
-            exclusive: Entity::NULL,
-            transitive: Entity::NULL,
-            symmetric: Entity::NULL,
-            on_delete_cascade: Entity::NULL,
-            dont_fragment: Entity::NULL,
-            ordered_children: Entity::NULL,
-            traversable: Entity::NULL,
-            acyclic: Entity::NULL,
-            slot_of: Entity::NULL,
-            sparse: Entity::NULL,
-            can_toggle: Entity::NULL,
-            one_of: Entity::NULL,
-            union_rel: Entity::NULL,
-            with_trait: Entity::NULL,
-            on_delete_target: Entity::NULL,
-            remove_policy: Entity::NULL,
-            delete_policy: Entity::NULL,
-            panic_policy: Entity::NULL,
-            on_instantiate: Entity::NULL,
-            inst_copy: Entity::NULL,
-            inst_inherit: Entity::NULL,
-            inst_dont_inherit: Entity::NULL,
-        };
-
         let mut world = guard_in(
             Self {
-                builtins: placeholder_builtins,
+                builtins: Self::EMPTY_BUILTINS,
                 slots: CapVec::new(),
                 free_slots: CapVec::new(),
                 names: CapFlatMap::new(),
@@ -374,63 +336,12 @@ impl<'a> World<'a> {
         );
 
         let w = &mut world.0;
-        let child_of = w.spawn_named("ChildOf")?;
-        let is_a = w.spawn_named("IsA")?;
-        let prefab = w.spawn_named("Prefab")?;
-        let wildcard = w.spawn_named("Wildcard")?;
-        let any = w.spawn_named("Any")?;
-        let exclusive = w.spawn_named("Exclusive")?;
-        let transitive = w.spawn_named("Transitive")?;
-        let symmetric = w.spawn_named("Symmetric")?;
-        let on_delete_cascade = w.spawn_named("OnDeleteCascade")?;
-        let dont_fragment = w.spawn_named("DontFragment")?;
-        let ordered_children = w.spawn_named("OrderedChildren")?;
-        let traversable = w.spawn_named("Traversable")?;
-        let acyclic = w.spawn_named("Acyclic")?;
-        let slot_of = w.spawn_named("SlotOf")?;
-        let sparse = w.spawn_named("Sparse")?;
-        let can_toggle = w.spawn_named("CanToggle")?;
-        let one_of = w.spawn_named("OneOf")?;
-        let union_rel = w.spawn_named("Union")?;
-        let with_trait = w.spawn_named("With")?;
-        let on_delete_target = w.spawn_named("OnDeleteTarget")?;
-        let remove_policy = w.spawn_named("Remove")?;
-        let delete_policy = w.spawn_named("Delete")?;
-        let panic_policy = w.spawn_named("Panic")?;
-        let on_instantiate = w.spawn_named("OnInstantiate")?;
-        let inst_copy = w.spawn_named("Copy")?;
-        let inst_inherit = w.spawn_named("Inherit")?;
-        let inst_dont_inherit = w.spawn_named("DontInherit")?;
-
-        w.builtins = Builtins {
-            child_of,
-            is_a,
-            prefab,
-            wildcard,
-            any,
-            exclusive,
-            transitive,
-            symmetric,
-            on_delete_cascade,
-            dont_fragment,
-            ordered_children,
-            traversable,
-            acyclic,
-            slot_of,
-            sparse,
-            can_toggle,
-            one_of,
-            union_rel,
-            with_trait,
-            on_delete_target,
-            remove_policy,
-            delete_policy,
-            panic_policy,
-            on_instantiate,
-            inst_copy,
-            inst_inherit,
-            inst_dont_inherit,
-        };
+        let builtins = w.spawn_builtins()?;
+        w.builtins = builtins;
+        let Builtins {
+            child_of, is_a, exclusive, on_delete_cascade, traversable, acyclic,
+            on_delete_target, on_instantiate, ..
+        } = builtins;
 
         // Built-in relation traits (Flecs 4.2).
         w.add_tag(child_of, exclusive)?;
@@ -456,12 +367,7 @@ impl<'a> World<'a> {
         self.plant_skip_swap_row_update = plant;
     }
 
-    /// Free all world tables, components, indices, and metadata via `using alloc: Alloc<'a>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'a> {
-        self.drop_with(alloc);
-    }
+    free_with_alloc!('a, "Free all world tables, components, indices, and metadata via `using alloc: Alloc<'a>`.");
 
     // -------------------------------------------------------------------------
     // Builtins & World Telemetry
@@ -470,107 +376,6 @@ impl<'a> World<'a> {
     #[inline]
     pub fn builtins(&self) -> Builtins {
         self.builtins
-    }
-
-    #[inline]
-    pub fn child_of(&self) -> Entity {
-        self.builtins.child_of
-    }
-
-    #[inline]
-    pub fn is_a(&self) -> Entity {
-        self.builtins.is_a
-    }
-
-    #[inline]
-    pub fn prefab(&self) -> Entity {
-        self.builtins.prefab
-    }
-
-    #[inline]
-    pub fn wildcard(&self) -> Entity {
-        self.builtins.wildcard
-    }
-
-    /// Built-in Flecs 4.2 `Any` (`_`) sentinel.
-    #[inline]
-    pub fn any(&self) -> Entity {
-        self.builtins.any
-    }
-
-    #[inline]
-    pub fn exclusive(&self) -> Entity {
-        self.builtins.exclusive
-    }
-
-    #[inline]
-    pub fn transitive(&self) -> Entity {
-        self.builtins.transitive
-    }
-
-    #[inline]
-    pub fn symmetric(&self) -> Entity {
-        self.builtins.symmetric
-    }
-
-    #[inline]
-    pub fn on_delete_cascade(&self) -> Entity {
-        self.builtins.on_delete_cascade
-    }
-
-    #[inline]
-    pub fn dont_fragment(&self) -> Entity {
-        self.builtins.dont_fragment
-    }
-
-    #[inline]
-    pub fn ordered_children(&self) -> Entity {
-        self.builtins.ordered_children
-    }
-
-    #[inline]
-    pub fn traversable(&self) -> Entity {
-        self.builtins.traversable
-    }
-
-    #[inline]
-    pub fn acyclic(&self) -> Entity {
-        self.builtins.acyclic
-    }
-
-    #[inline]
-    pub fn slot_of(&self) -> Entity {
-        self.builtins.slot_of
-    }
-
-    #[inline]
-    pub fn sparse_trait(&self) -> Entity {
-        self.builtins.sparse
-    }
-
-    #[inline]
-    pub fn can_toggle_trait(&self) -> Entity {
-        self.builtins.can_toggle
-    }
-
-    #[inline]
-    pub fn one_of(&self) -> Entity {
-        self.builtins.one_of
-    }
-
-    #[inline]
-    pub fn union_rel(&self) -> Entity {
-        self.builtins.union_rel
-    }
-
-    #[inline]
-    pub fn with_trait(&self) -> Entity {
-        self.builtins.with_trait
-    }
-
-    #[inline]
-    pub fn on_delete_target(&self) -> Entity {
-        self.builtins.on_delete_target
     }
 
     #[inline]
@@ -787,19 +592,7 @@ impl<'a> World<'a> {
         name: &str,
     ) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
-        fn schema_bridge<'b, T: ReflectComponent>(
-            alloc: Alloc<'b>,
-        ) -> Result<Value<Alloc<'b>>, AllocFailure> {
-            with alloc = alloc { T::schema() }
-        }
-        let mut opts = ComponentRegisterOpts::plain();
-        opts.enable_reflect_col = Some(enable_reflect_any::<T>);
-        opts.enable_reflect_sparse = Some(enable_reflect_sparse_any::<T>);
-        opts.reflected = true;
-        opts.type_reflect = T::type_reflect();
-        opts.schema_fn = Some(schema_bridge::<T>);
-        opts.validate_value_fn = Some(validate_reflected_value::<T>);
-        self.register_component_inner::<T>(name, opts)
+        self.register_component_inner::<T>(name, ComponentRegisterOpts::reflected::<T>())
     }
 
     #[inline]
@@ -815,21 +608,7 @@ impl<'a> World<'a> {
         name: &str,
     ) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
-        fn schema_bridge<'b, T: ReflectComponent>(
-            alloc: Alloc<'b>,
-        ) -> Result<Value<Alloc<'b>>, AllocFailure> {
-            with alloc = alloc { T::schema() }
-        }
-        let mut opts = ComponentRegisterOpts::plain();
-        opts.enable_copy_col = Some(enable_copy_any::<T>);
-        opts.enable_reflect_col = Some(enable_reflect_any::<T>);
-        opts.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
-        opts.enable_reflect_sparse = Some(enable_reflect_sparse_any::<T>);
-        opts.can_copy = true;
-        opts.reflected = true;
-        opts.type_reflect = T::type_reflect();
-        opts.schema_fn = Some(schema_bridge::<T>);
-        opts.validate_value_fn = Some(validate_reflected_value::<T>);
+        let opts = ComponentRegisterOpts::reflected::<T>().with_copy::<T>();
         self.register_component_inner::<T>(name, opts)
     }
 
@@ -841,31 +620,38 @@ impl<'a> World<'a> {
         self.register_component::<T>(short_type_name::<T>())
     }
 
+    fn upgrade_columns<T: 'static>(
+        &mut self,
+        cid: ComponentId,
+        dense: fn(&mut TypedColumn<T>),
+        sparse: fn(&mut dyn AnySparseColumn),
+    ) -> Result<(), EcsError> {
+        for table in self.tables.as_mut_slice() {
+            if let Some(idx) = table.column_index(cid) {
+                if let Some(entry) = table.columns.get_mut_at(idx) {
+                    dense(downcast_typed_mut::<T>(entry.col.as_mut(), cid)?);
+                }
+            }
+        }
+        if let Some(col) = self.sparse_components.get_mut(&cid) {
+            sparse(col.as_mut());
+        }
+        Ok(())
+    }
+
     pub fn component_copy<T: Copy + 'static>(&mut self) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
         if let Some(cid) = self.component_id::<T>() {
-            let needs_upgrade = self
-                .components
-                .as_slice()
-                .get(u32_to_usize(cid.0))
-                .is_some_and(|meta| !meta.can_copy);
+            let needs_upgrade = self.component_meta(cid).is_some_and(|meta| !meta.can_copy);
             if needs_upgrade {
                 if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
                     meta.enable_copy_col = Some(enable_copy_any::<T>);
                     meta.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
                     meta.can_copy = true;
                 }
-                for table in self.tables.as_mut_slice() {
-                    if let Some(idx) = table.column_index(cid) {
-                        if let Some(entry) = table.columns.get_mut_at(idx) {
-                            let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
-                            typed.enable_copy();
-                        }
-                    }
-                }
-                if let Some(col) = self.sparse_components.get_mut(&cid) {
-                    enable_copy_sparse_any::<T>(col.as_mut());
-                }
+                self.upgrade_columns::<T>(
+                    cid, TypedColumn::<T>::enable_copy, enable_copy_sparse_any::<T>,
+                )?;
             }
             return Ok(cid);
         }
@@ -876,17 +662,8 @@ impl<'a> World<'a> {
         &mut self,
     ) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
-        fn schema_bridge<'b, T: ReflectComponent>(
-            alloc: Alloc<'b>,
-        ) -> Result<Value<Alloc<'b>>, AllocFailure> {
-            with alloc = alloc { T::schema() }
-        }
         if let Some(cid) = self.component_id::<T>() {
-            let needs_upgrade = self
-                .components
-                .as_slice()
-                .get(u32_to_usize(cid.0))
-                .is_some_and(|meta| !meta.reflected);
+            let needs_upgrade = self.component_meta(cid).is_some_and(|meta| !meta.reflected);
             if needs_upgrade {
                 if let Some(meta) = self.components.get_mut_at(u32_to_usize(cid.0)) {
                     meta.enable_reflect_col = Some(enable_reflect_any::<T>);
@@ -896,17 +673,9 @@ impl<'a> World<'a> {
                     meta.schema_fn = Some(schema_bridge::<T>);
                     meta.validate_value_fn = Some(validate_reflected_value::<T>);
                 }
-                for table in self.tables.as_mut_slice() {
-                    if let Some(idx) = table.column_index(cid) {
-                        if let Some(entry) = table.columns.get_mut_at(idx) {
-                            let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
-                            typed.enable_reflect();
-                        }
-                    }
-                }
-                if let Some(col) = self.sparse_components.get_mut(&cid) {
-                    enable_reflect_sparse_any::<T>(col.as_mut());
-                }
+                self.upgrade_columns::<T>(
+                    cid, TypedColumn::<T>::enable_reflect, enable_reflect_sparse_any::<T>,
+                )?;
             }
             return Ok(cid);
         }
@@ -943,11 +712,7 @@ impl<'a> World<'a> {
         name: &str,
     ) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
-        let mut opts = ComponentRegisterOpts::plain();
-        opts.enable_copy_col = Some(enable_copy_any::<T>);
-        opts.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
-        opts.can_copy = true;
-        self.register_component_inner::<T>(name, opts)
+        self.register_component_inner::<T>(name, ComponentRegisterOpts::plain().with_copy::<T>())
     }
 
     pub fn register_copy_component_with_schema<T: Copy + 'static>(
@@ -956,11 +721,8 @@ impl<'a> World<'a> {
         schema_id: u64,
     ) -> Result<ComponentId, EcsError>
     using alloc: Alloc<'a> {
-        let mut opts = ComponentRegisterOpts::plain();
+        let mut opts = ComponentRegisterOpts::plain().with_copy::<T>();
         opts.schema_id = Some(schema_id);
-        opts.enable_copy_col = Some(enable_copy_any::<T>);
-        opts.enable_copy_sparse = Some(enable_copy_sparse_any::<T>);
-        opts.can_copy = true;
         self.register_component_inner::<T>(name, opts)
     }
 
@@ -1083,13 +845,7 @@ impl<'a> World<'a> {
 
     #[inline]
     pub fn is_alive(&self, entity: Entity) -> bool {
-        if entity.is_null() {
-            return false;
-        }
-        match self.slots.get(u32_to_usize(entity.slot())) {
-            Some(slot) => slot.alive && slot.generation == entity.generation(),
-            None => false,
-        }
+        self.live_slot(entity).is_ok()
     }
 
     #[inline]
@@ -1565,7 +1321,7 @@ impl<'a> World<'a> {
         insert_linear_val(
             &mut self.slot_meta,
             prefab_child,
-            SlotMeta { owner: owner_prefab, name: dismiss(name_copy) },
+            SlotKey { owner: owner_prefab, name: dismiss(name_copy) },
         )?;
         let slot_key = SlotKey { owner: owner_prefab, name: dismiss(key_name) };
         let _ = insert_linear_key(&mut self.resolved_slots, slot_key, prefab_child)?;
@@ -1798,7 +1554,7 @@ impl<'a> World<'a> {
                 Some(n) => n.prefab_node,
                 None => return Err(EcsError::DeadEntity(root_prefab)),
             };
-            let inst = self.instantiate_single(prefab_node)?;
+            let inst = self.instantiate(prefab_node)?;
             spawned.0.try_push(inst).map_err(|r| EcsError::Alloc(r.why))?;
         }
 
@@ -1964,11 +1720,6 @@ impl<'a> World<'a> {
     /// `OnInstantiate::Copy` components from `prefab` and its `IsA` ancestor chain (nearest
     /// ancestor wins). Honors `OnInstantiate::{Copy, Inherit, DontInherit}`!
     pub fn instantiate(&mut self, prefab: Entity) -> Result<Entity, EcsError>
-    using alloc: Alloc<'a> {
-        self.instantiate_single(prefab)
-    }
-
-    fn instantiate_single(&mut self, prefab: Entity) -> Result<Entity, EcsError>
     using alloc: Alloc<'a> {
         let _ = self.live_slot(prefab)?;
         if prefab == self.builtins.wildcard || prefab == self.builtins.any {
@@ -2481,11 +2232,8 @@ impl<'a> World<'a> {
         value: T,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'a> {
-        let _ = self.live_slot(entity)?;
-        if let Some(existing) = self.get::<T>(entity)? {
-            if *existing == value {
-                return Ok(false);
-            }
+        if self.get::<T>(entity)?.is_some_and(|existing| *existing == value) {
+            return Ok(false);
         }
         self.set(entity, value)?;
         Ok(true)
@@ -2497,11 +2245,8 @@ impl<'a> World<'a> {
         value: T,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'a> {
-        let _ = self.live_slot(entity)?;
-        if let Some(existing) = self.get::<T>(entity)? {
-            if *existing == value {
-                return Ok(false);
-            }
+        if self.get::<T>(entity)?.is_some_and(|existing| *existing == value) {
+            return Ok(false);
         }
         self.set_copy(entity, value)?;
         Ok(true)
@@ -2587,13 +2332,7 @@ impl<'a> World<'a> {
         let (dst_row, moved_in_src) = self.move_entity_tables(src_tid, src_row, dst_tid)?;
         self.table_mut(dst_tid)?.push_component_tick(cid, value, tick)?;
 
-        if let Some(slot) = self.slots.get_mut_at(u32_to_usize(entity.slot())) {
-            slot.table_id = dst_tid;
-            slot.row = dst_row;
-        }
-        if let Some(moved) = moved_in_src {
-            self.update_moved_row(moved, src_row);
-        }
+        self.record_move(entity, src_row, dst_tid, dst_row, moved_in_src);
 
         self.emit_event(EventKind::OnAdd, entity, id)?;
         self.emit_event(EventKind::OnSet, entity, id)?;
@@ -2883,14 +2622,12 @@ impl<'a> World<'a> {
         let Some(cid) = self.component_id::<T>() else {
             return Ok(None);
         };
-        if let Some(meta) = self.component_meta(cid) {
-            if meta.is_sparse {
-                let Some(col) = self.sparse_components.get(&cid) else {
-                    return Ok(None);
-                };
-                let typed = downcast_sparse::<T>(col.as_ref(), cid)?;
-                return Ok(typed.get(entity));
-            }
+        if self.is_sparse_comp(cid) {
+            let Some(col) = self.sparse_components.get(&cid) else {
+                return Ok(None);
+            };
+            let typed = downcast_sparse::<T>(col.as_ref(), cid)?;
+            return Ok(typed.get(entity));
         }
         let table = self.table(tid)?;
         if !table.has_id(Id::Component(cid)) {
@@ -2905,14 +2642,12 @@ impl<'a> World<'a> {
         let Some(cid) = self.component_id::<T>() else {
             return Ok(None);
         };
-        if let Some(meta) = self.component_meta(cid) {
-            if meta.is_sparse {
-                let Some(col) = self.sparse_components.get_mut(&cid) else {
-                    return Ok(None);
-                };
-                let typed = downcast_sparse_mut::<T>(col.as_mut(), cid)?;
-                return Ok(typed.get_mut(entity));
-            }
+        if self.is_sparse_comp(cid) {
+            let Some(col) = self.sparse_components.get_mut(&cid) else {
+                return Ok(None);
+            };
+            let typed = downcast_sparse_mut::<T>(col.as_mut(), cid)?;
+            return Ok(typed.get_mut(entity));
         }
         let tick = self.tick;
         let table = self.table_mut(tid)?;
@@ -3692,27 +3427,19 @@ impl<'a> World<'a> {
         Ok(ent)
     }
 
+    fn singleton_entity<T: 'static>(&self) -> Option<Entity> {
+        self.tag_entity_id::<T>().or_else(|| self.entity_by_name(short_type_name::<T>()))
+    }
+
     #[inline]
     pub fn singleton<T: 'static>(&self) -> Result<Option<&T>, EcsError> {
-        let ent = match self.tag_entity_id::<T>() {
-            Some(e) => e,
-            None => match self.entity_by_name(short_type_name::<T>()) {
-                Some(e) => e,
-                None => return Ok(None),
-            },
-        };
+        let Some(ent) = self.singleton_entity::<T>() else { return Ok(None) };
         self.get::<T>(ent)
     }
 
     #[inline]
     pub fn singleton_mut<T: 'static>(&mut self) -> Result<Option<&mut T>, EcsError> {
-        let ent = match self.tag_entity_id::<T>() {
-            Some(e) => e,
-            None => match self.entity_by_name(short_type_name::<T>()) {
-                Some(e) => e,
-                None => return Ok(None),
-            },
-        };
+        let Some(ent) = self.singleton_entity::<T>() else { return Ok(None) };
         self.get_mut::<T>(ent)
     }
 
@@ -3935,9 +3662,9 @@ impl<'a> World<'a> {
         TypedQuery::new(self)
     }
 
-    pub fn each<Q: QueryFetch>(
+    fn each_query_table<Q: QueryFetch>(
         &mut self,
-        mut f: impl for<'r> FnMut(Q::Item<'r>),
+        mut visit: impl FnMut(&mut Table<'a>, &[ComponentId]) -> Result<(), EcsError>,
     ) -> Result<(), EcsError> {
         Q::check_conflicts(self)?;
         let Some(fetch_ids) = Q::lookup_ids(self) else {
@@ -3952,53 +3679,30 @@ impl<'a> World<'a> {
             if !table_has_all_components(table, ids) {
                 continue;
             }
-            Q::for_each_in_table(table, ids, &mut f)?;
+            visit(table, ids)?;
         }
         Ok(())
+    }
+
+    pub fn each<Q: QueryFetch>(
+        &mut self,
+        mut f: impl for<'r> FnMut(Q::Item<'r>),
+    ) -> Result<(), EcsError> {
+        self.each_query_table::<Q>(|table, ids| Q::for_each_in_table(table, ids, &mut f))
     }
 
     pub fn each_chunk<Q: QueryFetch>(
         &mut self,
         mut f: impl for<'r> FnMut(Q::Chunk<'r>),
     ) -> Result<(), EcsError> {
-        Q::check_conflicts(self)?;
-        let Some(fetch_ids) = Q::lookup_ids(self) else {
-            return Ok(());
-        };
-        let ids = fetch_ids.as_slice();
-        let prefab_tag = self.builtins.prefab;
-        for table in self.tables.as_mut_slice() {
-            if table.is_empty() || table.has_id(Id::Tag(prefab_tag)) {
-                continue;
-            }
-            if !table_has_all_components(table, ids) {
-                continue;
-            }
-            Q::for_each_chunk_in_table(table, ids, &mut f)?;
-        }
-        Ok(())
+        self.each_query_table::<Q>(|table, ids| Q::for_each_chunk_in_table(table, ids, &mut f))
     }
 
     pub fn each_with_entity<Q: QueryFetch>(
         &mut self,
         mut f: impl for<'r> FnMut(Entity, Q::Item<'r>),
     ) -> Result<(), EcsError> {
-        Q::check_conflicts(self)?;
-        let Some(fetch_ids) = Q::lookup_ids(self) else {
-            return Ok(());
-        };
-        let ids = fetch_ids.as_slice();
-        let prefab_tag = self.builtins.prefab;
-        for table in self.tables.as_mut_slice() {
-            if table.is_empty() || table.has_id(Id::Tag(prefab_tag)) {
-                continue;
-            }
-            if !table_has_all_components(table, ids) {
-                continue;
-            }
-            Q::for_each_with_entity_in_table(table, ids, &mut f)?;
-        }
-        Ok(())
+        self.each_query_table::<Q>(|table, ids| Q::for_each_with_entity_in_table(table, ids, &mut f))
     }
 
     fn is_dont_fragment_tag(&self, tag: Entity) -> bool {
@@ -4027,33 +3731,21 @@ impl<'a> World<'a> {
         self.sparse_components.get(&cid).map_or(0, |col| col.entity_changed_tick(entity))
     }
 
-    fn spec_has_row_level_terms(&self, spec: &QuerySpec) -> bool {
-        if spec.changed_filter().is_some() {
-            return true;
-        }
-        for &term in spec.terms() {
-            match term {
-                QueryTerm::With(Id::Tag(t)) | QueryTerm::Without(Id::Tag(t)) => {
-                    if self.is_dont_fragment_tag(t) {
-                        return true;
-                    }
-                }
-                QueryTerm::With(Id::Component(cid)) | QueryTerm::Without(Id::Component(cid)) => {
-                    if self.is_sparse_comp(cid) {
-                        return true;
-                    }
-                }
-                QueryTerm::With(Id::Pair(r, _)) | QueryTerm::Without(Id::Pair(r, _)) => {
-                    if r == self.builtins.wildcard
-                        || r == self.builtins.any
-                        || self.is_sparse_rel(r)
-                    {
-                        return true;
-                    }
-                }
+    fn is_row_term(&self, term: QueryTerm) -> bool {
+        let id = match term {
+            QueryTerm::With(id) | QueryTerm::Without(id) => id,
+        };
+        match id {
+            Id::Tag(t) => self.is_dont_fragment_tag(t),
+            Id::Component(cid) => self.is_sparse_comp(cid),
+            Id::Pair(r, _) => {
+                r == self.builtins.wildcard || r == self.builtins.any || self.is_sparse_rel(r)
             }
         }
-        false
+    }
+
+    fn spec_has_row_level_terms(&self, spec: &QuerySpec) -> bool {
+        spec.changed_filter().is_some() || spec.terms().iter().any(|&term| self.is_row_term(term))
     }
 
     fn table_matches_non_sparse(&self, table: &Table<'_>, spec: &QuerySpec) -> bool {
@@ -4067,26 +3759,12 @@ impl<'a> World<'a> {
         }
         let wildcard = self.builtins.wildcard;
         let any = self.builtins.any;
-        for &term in spec.terms() {
-            match term {
-                QueryTerm::With(Id::Tag(t)) | QueryTerm::Without(Id::Tag(t)) if self.is_dont_fragment_tag(t) => {}
-                QueryTerm::With(Id::Component(cid)) | QueryTerm::Without(Id::Component(cid))
-                    if self.is_sparse_comp(cid) => {}
-                QueryTerm::With(Id::Pair(r, _)) | QueryTerm::Without(Id::Pair(r, _))
-                    if r == wildcard || r == any || self.is_sparse_rel(r) => {}
-                QueryTerm::With(pattern) => {
-                    if !table.matches_id_pattern_with_any(pattern, wildcard, any) {
-                        return false;
-                    }
-                }
-                QueryTerm::Without(pattern) => {
-                    if table.matches_id_pattern_with_any(pattern, wildcard, any) {
-                        return false;
-                    }
-                }
+        spec.terms().iter().all(|&term| {
+            self.is_row_term(term) || match term {
+                QueryTerm::With(pat) => table.matches_id_pattern_with_any(pat, wildcard, any),
+                QueryTerm::Without(pat) => !table.matches_id_pattern_with_any(pat, wildcard, any),
             }
-        }
-        true
+        })
     }
 
     pub(crate) fn entity_matches_id(&self, entity: Entity, pattern: Id) -> bool {
@@ -4149,7 +3827,7 @@ impl<'a> World<'a> {
     fn entity_matches_row_filters(&self, entity: Entity, table: &Table<'_>, row: usize, spec: &QuerySpec) -> bool {
         if let Some((cid, since)) = spec.changed_filter() {
             let tick = if self.is_sparse_comp(cid) {
-                self.sparse_components.get(&cid).map_or(0, |c| c.entity_changed_tick(entity))
+                self.sparse_comp_changed_tick(entity, cid)
             } else {
                 table.row_changed_tick(cid, row)
             };
@@ -4157,21 +3835,7 @@ impl<'a> World<'a> {
                 return false;
             }
         }
-        for &term in spec.terms() {
-            match term {
-                QueryTerm::With(pat) => {
-                    if !self.entity_matches_id(entity, pat) {
-                        return false;
-                    }
-                }
-                QueryTerm::Without(pat) => {
-                    if self.entity_matches_id(entity, pat) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.matches_patterns(entity, spec.terms())
     }
 
     fn cascade_table_order(
@@ -4223,11 +3887,23 @@ impl<'a> World<'a> {
             return Ok(());
         };
         let ids = fetch_ids.as_slice();
+        self.each_filtered_table(ids, extra, |table, ids| {
+            Q::for_each_chunk_in_table(table, ids, &mut f)
+        })
+    }
+
+    fn each_filtered_table(
+        &mut self,
+        ids: &[ComponentId],
+        extra: &QuerySpec,
+        mut visit: impl FnMut(&mut Table<'a>, &[ComponentId]) -> Result<(), EcsError>,
+    ) -> Result<(), EcsError>
+    using alloc: Alloc<'_> {
         if let Some(rel) = extra.cascade_relation() {
             let order = guard(self.cascade_table_order(ids, extra, rel)?, alloc);
             for &ti in order.0.as_slice() {
                 if let Some(table) = self.tables.get_mut_at(ti) {
-                    Q::for_each_chunk_in_table(table, ids, &mut f)?;
+                    visit(table, ids)?;
                 }
             }
             return Ok(());
@@ -4242,7 +3918,7 @@ impl<'a> World<'a> {
             if !extra.matches_table(table, prefab_tag, wildcard, any) {
                 continue;
             }
-            Q::for_each_chunk_in_table(table, ids, &mut f)?;
+            visit(table, ids)?;
         }
         Ok(())
     }
@@ -4258,80 +3934,42 @@ impl<'a> World<'a> {
             return Ok(());
         };
         let ids = fetch_ids.as_slice();
-        let has_row_filters = self.spec_has_row_level_terms(extra);
-
-        if let Some(rel) = extra.cascade_relation() {
-            let order = guard(self.cascade_table_order(ids, extra, rel)?, alloc);
-            if !has_row_filters {
-                for &ti in order.0.as_slice() {
-                    if let Some(table) = self.tables.get_mut_at(ti) {
-                        Q::for_each_with_entity_in_table(table, ids, &mut f)?;
-                    }
-                }
-                return Ok(());
-            }
-            let mut keep = guard(CapVec::<bool>::new(), alloc);
-            for &ti in order.0.as_slice() {
-                keep.0.clear();
-                if let Some(table) = self.tables.get(ti) {
-                    for (row, &ent) in table.entities().iter().enumerate() {
-                        let ok = self.entity_matches_row_filters(ent, table, row, extra);
-                        keep.0.try_push(ok).map_err(|r| EcsError::Alloc(r.why))?;
-                    }
-                }
-                if let Some(table) = self.tables.get_mut_at(ti) {
-                    Q::for_each_with_row_in_table(table, ids, &mut |row, ent, item| {
-                        if keep.0.as_slice().get(row).copied().unwrap_or(false) {
-                            f(ent, item);
-                        }
-                    })?;
-                }
-            }
-            return Ok(());
+        if !self.spec_has_row_level_terms(extra) {
+            return self.each_filtered_table(ids, extra, |table, ids| {
+                Q::for_each_with_entity_in_table(table, ids, &mut f)
+            });
         }
 
-        if !has_row_filters {
-            let prefab_tag = self.builtins.prefab;
-            let wildcard = self.builtins.wildcard;
-            let any = self.builtins.any;
-            for table in self.tables.as_mut_slice() {
-                if table.is_empty() || !table_has_all_components(table, ids) {
-                    continue;
-                }
-                if !extra.matches_table(table, prefab_tag, wildcard, any) {
-                    continue;
-                }
-                Q::for_each_with_entity_in_table(table, ids, &mut f)?;
-            }
-            return Ok(());
-        }
-
+        let order = match extra.cascade_relation() {
+            Some(rel) => Some(guard(self.cascade_table_order(ids, extra, rel)?, alloc)),
+            None => None,
+        };
         let mut keep = guard(CapVec::<bool>::new(), alloc);
-        let n_tables = self.tables.len();
-        for ti in 0..n_tables {
-            let matched = match self.tables.get(ti) {
-                Some(t) => {
-                    !t.is_empty()
-                        && table_has_all_components(t, ids)
-                        && self.table_matches_non_sparse(t, extra)
+        let count = order.as_ref().map_or(self.tables.len(), |o| o.0.len());
+        for i in 0..count {
+            let ti = match &order {
+                Some(o) => {
+                    let Some(&ti) = o.0.get(i) else { continue };
+                    ti
                 }
-                None => false,
+                None => i,
             };
-            if !matched {
+            let Some(table) = self.tables.get(ti) else { continue };
+            if order.is_none() && (table.is_empty()
+                || !table_has_all_components(table, ids)
+                || !self.table_matches_non_sparse(table, extra))
+            {
                 continue;
             }
             keep.0.clear();
-            let mut any_keep = false;
-            if let Some(table) = self.tables.get(ti) {
-                for (row, &ent) in table.entities().iter().enumerate() {
-                    let ok = self.entity_matches_row_filters(ent, table, row, extra);
-                    if ok {
-                        any_keep = true;
-                    }
-                    keep.0.try_push(ok).map_err(|r| EcsError::Alloc(r.why))?;
-                }
+            // Cascade fetches must still visit the table when no row passes.
+            let mut visit = order.is_some();
+            for (row, &ent) in table.entities().iter().enumerate() {
+                let ok = self.entity_matches_row_filters(ent, table, row, extra);
+                visit |= ok;
+                keep.0.try_push(ok).map_err(|r| EcsError::Alloc(r.why))?;
             }
-            if !any_keep {
+            if !visit {
                 continue;
             }
             if let Some(table) = self.tables.get_mut_at(ti) {
@@ -4694,21 +4332,14 @@ impl<'a> World<'a> {
         if !include_prefabs && self.entity_has_tag_raw(entity, self.builtins.prefab) {
             return false;
         }
-        for &term in terms {
-            match term {
-                QueryTerm::With(pat) => {
-                    if !self.entity_matches_id(entity, pat) {
-                        return false;
-                    }
-                }
-                QueryTerm::Without(pat) => {
-                    if self.entity_matches_id(entity, pat) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.matches_patterns(entity, terms)
+    }
+
+    fn matches_patterns(&self, entity: Entity, terms: &[QueryTerm]) -> bool {
+        terms.iter().all(|&term| match term {
+            QueryTerm::With(pat) => self.entity_matches_id(entity, pat),
+            QueryTerm::Without(pat) => !self.entity_matches_id(entity, pat),
+        })
     }
 
     fn evaluate_monitors_for(&mut self, entity: Entity) -> Result<(), EcsError>
@@ -4800,13 +4431,7 @@ impl<'a> World<'a> {
         }
         let dst_tid = self.get_or_create_add_edge(src_tid, id)?;
         let (dst_row, moved_in_src) = self.move_entity_tables(src_tid, src_row, dst_tid)?;
-        if let Some(slot) = self.slots.get_mut_at(u32_to_usize(entity.slot())) {
-            slot.table_id = dst_tid;
-            slot.row = dst_row;
-        }
-        if let Some(moved) = moved_in_src {
-            self.update_moved_row(moved, src_row);
-        }
+        self.record_move(entity, src_row, dst_tid, dst_row, moved_in_src);
         if let Id::Pair(rel, target) = id {
             self.index_pair_added(entity, rel, target)?;
         }
@@ -4822,13 +4447,7 @@ impl<'a> World<'a> {
         }
         let dst_tid = self.get_or_create_remove_edge(src_tid, id)?;
         let (dst_row, moved_in_src) = self.move_entity_tables(src_tid, src_row, dst_tid)?;
-        if let Some(slot) = self.slots.get_mut_at(u32_to_usize(entity.slot())) {
-            slot.table_id = dst_tid;
-            slot.row = dst_row;
-        }
-        if let Some(moved) = moved_in_src {
-            self.update_moved_row(moved, src_row);
-        }
+        self.record_move(entity, src_row, dst_tid, dst_row, moved_in_src);
         if let Id::Pair(rel, target) = id {
             self.index_pair_removed(entity, rel, target);
         }
@@ -4900,6 +4519,23 @@ impl<'a> World<'a> {
         push_linear_in(&mut self.tables, table)?;
         let _ = insert_linear_key(&mut self.table_by_archetype, dismiss(key), tid)?;
         Ok(tid)
+    }
+
+    fn record_move(
+        &mut self,
+        entity: Entity,
+        src_row: usize,
+        dst_tid: TableId,
+        dst_row: usize,
+        moved_in_src: Option<Entity>,
+    ) {
+        if let Some(slot) = self.slots.get_mut_at(u32_to_usize(entity.slot())) {
+            slot.table_id = dst_tid;
+            slot.row = dst_row;
+        }
+        if let Some(moved) = moved_in_src {
+            self.update_moved_row(moved, src_row);
+        }
     }
 
     fn move_entity_tables(
@@ -4993,13 +4629,7 @@ impl<'a> World<'a> {
                 reason: "component has no registered SnapshotCodec or ReflectComponent",
             });
         }
-        if let Some(slot) = self.slots.get_mut_at(u32_to_usize(entity.slot())) {
-            slot.table_id = dst_tid;
-            slot.row = dst_row;
-        }
-        if let Some(moved) = moved_in_src {
-            self.update_moved_row(moved, src_row);
-        }
+        self.record_move(entity, src_row, dst_tid, dst_row, moved_in_src);
         Ok(())
     }
 
@@ -5157,13 +4787,7 @@ impl<'a> World<'a> {
         let (dst_row, moved_in_src) = self.move_entity_tables(src_tid, src_row, dst_tid)?;
         self.table_mut(dst_tid)?.push_component_from_value(cid, val, alloc)?;
 
-        if let Some(s) = self.slots.get_mut_at(u32_to_usize(entity.slot())) {
-            s.table_id = dst_tid;
-            s.row = dst_row;
-        }
-        if let Some(moved) = moved_in_src {
-            self.update_moved_row(moved, src_row);
-        }
+        self.record_move(entity, src_row, dst_tid, dst_row, moved_in_src);
 
         self.emit_event(EventKind::OnAdd, entity, id)?;
         self.emit_event(EventKind::OnSet, entity, id)?;
@@ -5613,209 +5237,37 @@ impl<'a> World<'a> {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for World<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self {
-            slots,
-            free_slots,
-            names,
-            components,
-            component_by_type,
-            tag_by_type,
-            relation_by_type,
-            prefab_by_type,
-            tables,
-            table_by_archetype,
-            observers,
-            monitors,
-            children_index,
-            parent_children_index,
-            isa_dependents,
-            sparse_tags,
-            sparse_pairs,
-            sparse_components,
-            pair_data,
-            pair_rel_by_comp,
-            one_of_scope,
-            with_rules,
-            on_delete_target_policy,
-            slot_meta,
-            resolved_slots,
-            tree_spawners,
-            template_rules,
-            active_template_bindings,
-            defer,
-            ..
-        } = self;
-        defer.drop_with(cx);
-        template_rules.drop_with_alloc_elems(cx);
-        drop_flatmap_linear_val(active_template_bindings, cx);
-        drop_flatmap_linear_val(tree_spawners, cx);
-        drop_flatmap_linear_key(resolved_slots, cx);
-        drop_flatmap_linear_val(slot_meta, cx);
-        on_delete_target_policy.drop_with(cx);
-        drop_flatmap_linear_val(with_rules, cx);
-        one_of_scope.drop_with(cx);
-        pair_rel_by_comp.drop_with(cx);
-        pair_data.drop_with(cx);
-        sparse_components.drop_with(cx);
-        drop_flatmap_linear_val(sparse_pairs, cx);
-        drop_flatmap_linear_val(sparse_tags, cx);
-        drop_flatmap_linear_val(isa_dependents, cx);
-        drop_flatmap_linear_val(parent_children_index, cx);
-        drop_flatmap_linear_val(children_index, cx);
-        monitors.drop_with_alloc_elems(cx);
-        observers.drop_with_alloc_elems(cx);
-        drop_flatmap_linear_key(table_by_archetype, cx);
-        tables.drop_with_alloc_elems(cx);
-        prefab_by_type.drop_with(cx);
-        relation_by_type.drop_with(cx);
-        tag_by_type.drop_with(cx);
-        component_by_type.drop_with(cx);
-        components.drop_with_alloc_elems(cx);
-        drop_flatmap_linear_key(names, cx);
-        free_slots.drop_with(cx);
-        slots.drop_with_alloc_elems(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for World<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self {
-            slots,
-            free_slots,
-            names,
-            components,
-            component_by_type,
-            tag_by_type,
-            relation_by_type,
-            prefab_by_type,
-            tables,
-            table_by_archetype,
-            observers,
-            monitors,
-            children_index,
-            parent_children_index,
-            isa_dependents,
-            sparse_tags,
-            sparse_pairs,
-            sparse_components,
-            pair_data,
-            pair_rel_by_comp,
-            one_of_scope,
-            with_rules,
-            on_delete_target_policy,
-            slot_meta,
-            resolved_slots,
-            tree_spawners,
-            template_rules,
-            active_template_bindings,
-            defer,
-            ..
-        } = self;
-        defer.drop_with(cx);
-        template_rules.drop_in_bump_each(cx);
-        bump_flatmap_linear_val(active_template_bindings, cx);
-        bump_flatmap_linear_val(tree_spawners, cx);
-        bump_flatmap_linear_key(resolved_slots, cx);
-        bump_flatmap_linear_val(slot_meta, cx);
-        on_delete_target_policy.drop_with(cx);
-        bump_flatmap_linear_val(with_rules, cx);
-        one_of_scope.drop_with(cx);
-        pair_rel_by_comp.drop_with(cx);
-        pair_data.drop_with(cx);
-        sparse_components.drop_with(cx);
-        bump_flatmap_linear_val(sparse_pairs, cx);
-        bump_flatmap_linear_val(sparse_tags, cx);
-        bump_flatmap_linear_val(isa_dependents, cx);
-        bump_flatmap_linear_val(parent_children_index, cx);
-        bump_flatmap_linear_val(children_index, cx);
-        monitors.drop_in_bump_each(cx);
-        observers.drop_in_bump_each(cx);
-        bump_flatmap_linear_key(table_by_archetype, cx);
-        tables.drop_in_bump_each(cx);
-        prefab_by_type.drop_with(cx);
-        relation_by_type.drop_with(cx);
-        tag_by_type.drop_with(cx);
-        component_by_type.drop_with(cx);
-        components.drop_in_bump_each(cx);
-        bump_flatmap_linear_key(names, cx);
-        free_slots.drop_with(cx);
-        slots.drop_in_bump_each(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for World<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self {
-            slots,
-            free_slots,
-            names,
-            components,
-            component_by_type,
-            tag_by_type,
-            relation_by_type,
-            prefab_by_type,
-            tables,
-            table_by_archetype,
-            observers,
-            monitors,
-            children_index,
-            parent_children_index,
-            isa_dependents,
-            sparse_tags,
-            sparse_pairs,
-            sparse_components,
-            pair_data,
-            pair_rel_by_comp,
-            one_of_scope,
-            with_rules,
-            on_delete_target_policy,
-            slot_meta,
-            resolved_slots,
-            tree_spawners,
-            template_rules,
-            active_template_bindings,
-            defer,
-            ..
-        } = self;
-        defer.drop_with(cx);
-        template_rules.drop_in_bump_each(cx);
-        bump_flatmap_linear_val(active_template_bindings, cx);
-        bump_flatmap_linear_val(tree_spawners, cx);
-        bump_flatmap_linear_key(resolved_slots, cx);
-        bump_flatmap_linear_val(slot_meta, cx);
-        on_delete_target_policy.drop_with(cx);
-        bump_flatmap_linear_val(with_rules, cx);
-        one_of_scope.drop_with(cx);
-        pair_rel_by_comp.drop_with(cx);
-        pair_data.drop_with(cx);
-        sparse_components.drop_with(cx);
-        bump_flatmap_linear_val(sparse_pairs, cx);
-        bump_flatmap_linear_val(sparse_tags, cx);
-        bump_flatmap_linear_val(isa_dependents, cx);
-        bump_flatmap_linear_val(parent_children_index, cx);
-        bump_flatmap_linear_val(children_index, cx);
-        monitors.drop_in_bump_each(cx);
-        observers.drop_in_bump_each(cx);
-        bump_flatmap_linear_key(table_by_archetype, cx);
-        tables.drop_in_bump_each(cx);
-        prefab_by_type.drop_with(cx);
-        relation_by_type.drop_with(cx);
-        tag_by_type.drop_with(cx);
-        component_by_type.drop_with(cx);
-        components.drop_in_bump_each(cx);
-        bump_flatmap_linear_key(names, cx);
-        free_slots.drop_with(cx);
-        slots.drop_in_bump_each(cx);
-    }
-}
+drop_fields!(['a] World<'a> {
+    defer,
+    template_rules: elements,
+    active_template_bindings: values,
+    tree_spawners: values,
+    resolved_slots: keys,
+    slot_meta: values,
+    on_delete_target_policy,
+    with_rules: values,
+    one_of_scope,
+    pair_rel_by_comp,
+    pair_data,
+    sparse_components,
+    sparse_pairs: values,
+    sparse_tags: values,
+    isa_dependents: values,
+    parent_children_index: values,
+    children_index: values,
+    monitors: elements,
+    observers: elements,
+    table_by_archetype: keys,
+    tables: elements,
+    prefab_by_type,
+    relation_by_type,
+    tag_by_type,
+    component_by_type,
+    components: elements,
+    names: keys,
+    free_slots,
+    slots: elements,
+});
 
 #[inline]
 fn table_has_all_components(table: &Table<'_>, cids: &[ComponentId]) -> bool {

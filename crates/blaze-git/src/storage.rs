@@ -30,6 +30,49 @@ use crate::{
 /// The 20-byte all-zero OID used in Git wire protocols to represent absence (create / delete).
 pub const ZERO_OID: Oid = Oid([0u8; 20]);
 
+pub(crate) fn kind_to_u8(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Commit => 1,
+        ObjectKind::Tree => 2,
+        ObjectKind::Blob => 3,
+        ObjectKind::Tag => 4,
+    }
+}
+
+pub(crate) fn kind_from_u8(v: u8) -> Option<ObjectKind> {
+    match v {
+        1 => Some(ObjectKind::Commit),
+        2 => Some(ObjectKind::Tree),
+        3 => Some(ObjectKind::Blob),
+        4 => Some(ObjectKind::Tag),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) const fn u16_le(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+#[inline]
+pub(crate) const fn u32_le(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+#[inline]
+pub(crate) const fn u64_le(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        b[at],
+        b[at + 1],
+        b[at + 2],
+        b[at + 3],
+        b[at + 4],
+        b[at + 5],
+        b[at + 6],
+        b[at + 7],
+    ])
+}
+
 /// Target of a Git reference (`HEAD` or `refs/...`).
 #[derive(PartialEq, Eq, Debug)]
 pub enum RefTarget<'a> {

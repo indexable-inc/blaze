@@ -17,7 +17,7 @@ use blaze_report::{palette::Token, terminal::Terminal};
 
 use crate::live_slot::{LIVE_FLAG_AOT, LIVE_FLAG_JIT, LIVE_FLAG_LIVE_RELOAD, LiveKind, LiveSlot};
 use crate::run_line::LineBuf;
-use crate::split_pane::{MAX_HUD_CORES, SparklineRing, hud_block_glyph, io_bps_to_pct};
+use crate::split_pane::{MAX_HUD_CORES, SparklineRing, fold_core_samples, hud_block_glyph, io_bps_to_pct};
 use crate::theme::{Rgb, Theme, ThemePreset};
 
 /// Maximum live Blaze processes tracked and rendered in one [`TopSnapshot`] (Rule 18 bound).
@@ -62,19 +62,9 @@ impl TopSort {
     /// Parses a sort key name (`cpu`, `footprint`, `io`, `pid`, `uptime`, ASCII case-insensitive).
     pub fn parse(raw: &str) -> Option<TopSort> {
         let s = raw.trim();
-        if s.eq_ignore_ascii_case("cpu") {
-            Some(TopSort::Cpu)
-        } else if s.eq_ignore_ascii_case("footprint") {
-            Some(TopSort::Footprint)
-        } else if s.eq_ignore_ascii_case("io") {
-            Some(TopSort::Io)
-        } else if s.eq_ignore_ascii_case("pid") {
-            Some(TopSort::Pid)
-        } else if s.eq_ignore_ascii_case("uptime") {
-            Some(TopSort::Uptime)
-        } else {
-            None
-        }
+        [Self::Cpu, Self::Footprint, Self::Io, Self::Pid, Self::Uptime]
+            .into_iter()
+            .find(|sort| s.eq_ignore_ascii_case(sort.name()))
     }
 
     /// Cycles to the next sort column (`cpu -> footprint -> io -> pid -> uptime -> cpu`).
@@ -121,13 +111,10 @@ pub fn parse_key_bytes(bytes: &[u8]) -> Option<(TopKey, usize)> {
         b'g' => Some((TopKey::Home, 1)),
         b'G' => Some((TopKey::End, 1)),
         0x1b => match rest {
-            [b'[', b'A', ..] => Some((TopKey::Up, 3)),
-            [b'[', b'B', ..] => Some((TopKey::Down, 3)),
+            [b'[' | b'O', b'A', ..] => Some((TopKey::Up, 3)),
+            [b'[' | b'O', b'B', ..] => Some((TopKey::Down, 3)),
             [b'[', b'H', ..] => Some((TopKey::Home, 3)),
             [b'[', b'F', ..] => Some((TopKey::End, 3)),
-            [b'O', b'A', ..] => Some((TopKey::Up, 3)),
-            [b'O', b'B', ..] => Some((TopKey::Down, 3)),
-            [] => Some((TopKey::Quit, 1)),
             _ => Some((TopKey::Quit, 1)),
         },
         _ => None,
@@ -183,32 +170,14 @@ impl HostSnapshot {
     /// Populates `core_busy_pct` (folding >64 cores into uniform buckets) and computes
     /// `cpu_total_pct` as the rounded mean across all sampled cores.
     pub fn set_core_busy_pct(&mut self, samples: &[u8]) {
-        if samples.is_empty() {
-            self.core_count = 0;
-            self.cpu_total_pct = 0;
-            return;
+        fn mean(samples: &[u8]) -> u8 {
+            let sum: u64 = samples.iter().map(|&p| u64::from(p.min(100))).sum();
+            let count = u64::try_from(samples.len().max(1)).expect("sample count fits in u64");
+            u8::try_from(((sum + count / 2) / count).min(100)).expect("percentage fits in u8")
         }
-        let sum_all: u64 = samples.iter().map(|&p| u64::from(p.min(100))).sum();
-        let count_all = u64::try_from(samples.len()).expect("sample count fits in u64");
-        self.cpu_total_pct = u8::try_from(((sum_all + count_all / 2) / count_all).min(100))
-            .expect("percentage fits in u8");
 
-        if samples.len() <= MAX_HUD_CORES {
-            for (dst, &src) in self.core_busy_pct.iter_mut().zip(samples.iter()) {
-                *dst = src.min(100);
-            }
-            self.core_count = u8::try_from(samples.len()).expect("HUD core count fits in u8");
-            return;
-        }
-        let step = samples.len().div_ceil(MAX_HUD_CORES);
-        let mut count = 0usize;
-        for (dst, chunk) in self.core_busy_pct.iter_mut().zip(samples.chunks(step)) {
-            let s: u64 = chunk.iter().map(|&p| u64::from(p.min(100))).sum();
-            let c = u64::try_from(chunk.len().max(1)).expect("sample count fits in u64");
-            *dst = u8::try_from(((s + c / 2) / c).min(100)).expect("percentage fits in u8");
-            count += 1;
-        }
-        self.core_count = u8::try_from(count).expect("HUD core count fits in u8");
+        self.cpu_total_pct = mean(samples);
+        self.core_count = fold_core_samples(&mut self.core_busy_pct, samples, mean);
     }
 
     /// Valid slice of per-core busy percentages.
@@ -500,15 +469,15 @@ impl TopView {
                 self.theme = self.preset.theme();
                 TopAction::ThemeChanged(self.preset)
             }
-            TopKey::Faster => {
-                let next = next_faster_interval(self.interval_ms);
-                self.interval_ms = next;
-                TopAction::IntervalChanged(next)
-            }
-            TopKey::Slower => {
-                let next = next_slower_interval(self.interval_ms);
-                self.interval_ms = next;
-                TopAction::IntervalChanged(next)
+            TopKey::Faster | TopKey::Slower => {
+                const STEPS: [u64; 5] = [100, 250, 500, 1_000, 2_000];
+                let current = self.interval_ms;
+                self.interval_ms = if key == TopKey::Faster {
+                    STEPS.into_iter().rev().find(|&step| step < current).unwrap_or(MIN_TOP_INTERVAL_MS)
+                } else {
+                    STEPS.into_iter().find(|&step| step > current).unwrap_or(MAX_TOP_INTERVAL_MS)
+                };
+                TopAction::IntervalChanged(self.interval_ms)
             }
             TopKey::TogglePause => {
                 self.paused = !self.paused;
@@ -749,6 +718,28 @@ impl TopView {
         Ok(())
     }
 
+    fn write_gauge(
+        &self,
+        out: &mut dyn fmt::Write,
+        terminal: &Terminal,
+        theme: &Theme,
+        pct: u8,
+        cells: usize,
+    ) -> fmt::Result {
+        theme.write_styled(out, terminal, theme.border, Token::Dim, false, "[")?;
+        let filled = (usize::from(pct) * cells + 50) / 100;
+        let (fill, empty) = if self.unicode { ("█", "░") } else { ("#", ".") };
+        for i in 0..cells {
+            if i < filled {
+                let stop = u8::try_from(((i + 1) * 100) / cells).expect("percentage fits in u8");
+                theme.write_styled(out, terminal, theme.thermal_color(stop), Theme::thermal_token(stop), false, fill)?;
+            } else {
+                theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty)?;
+            }
+        }
+        theme.write_styled(out, terminal, theme.border, Token::Dim, false, "] ")
+    }
+
     fn render_cpu_strip(
         &self,
         cols: usize,
@@ -773,20 +764,7 @@ impl TopView {
         // Gauge bar [████░░░]
         let gauge_cells = if inner >= 80 { 12 } else if inner >= 50 { 8 } else { 5 };
         if used + gauge_cells + 3 <= inner {
-            theme.write_styled(out, terminal, theme.border, Token::Dim, false, "[")?;
-            let filled = (usize::from(cpu_pct) * gauge_cells + 50) / 100;
-            let fill_ch = if uni { "█" } else { "#" };
-            let empty_ch = if uni { "░" } else { "." };
-            for i in 0..gauge_cells {
-                if i < filled {
-                    let stop_pct = u8::try_from((((i + 1) * 100) / gauge_cells).min(100))
-                        .expect("percentage fits in u8");
-                    theme.write_styled(out, terminal, theme.thermal_color(stop_pct), Theme::thermal_token(stop_pct), false, fill_ch)?;
-                } else {
-                    theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty_ch)?;
-                }
-            }
-            theme.write_styled(out, terminal, theme.border, Token::Dim, false, "] ")?;
+            self.write_gauge(out, terminal, theme, cpu_pct, gauge_cells)?;
             used += gauge_cells + 3;
         }
 
@@ -813,17 +791,7 @@ impl TopView {
             if let Some(window) = recent.get_mut(..spark_w) {
                 self.cpu_history.copy_recent_into(window);
                 for &pct in window.iter() {
-                    let glyph = hud_block_glyph(pct, uni);
-                    let mut gbuf = [0u8; 4];
-                    let gstr = glyph.encode_utf8(&mut gbuf);
-                    theme.write_styled(
-                        out,
-                        terminal,
-                        theme.thermal_color(pct),
-                        Theme::thermal_token(pct),
-                        false,
-                        gstr,
-                    )?;
+                    write_load_glyph(out, terminal, theme, pct, uni)?;
                 }
                 used += spark_w;
             }
@@ -874,17 +842,7 @@ impl TopView {
                     let mut lbl = LineBuf::<8>::new();
                     let _ = write!(lbl, "C{core_id:02} ");
                     theme.write_styled(out, terminal, theme.muted, Token::Dim, false, lbl.as_str())?;
-                    let glyph = hud_block_glyph(pct, uni);
-                    let mut gbuf = [0u8; 4];
-                    let gstr = glyph.encode_utf8(&mut gbuf);
-                    theme.write_styled(
-                        out,
-                        terminal,
-                        theme.thermal_color(pct),
-                        Theme::thermal_token(pct),
-                        false,
-                        gstr,
-                    )?;
+                    write_load_glyph(out, terminal, theme, pct, uni)?;
                     let mut num = LineBuf::<8>::new();
                     let _ = write!(num, "{pct:>3}% ");
                     theme.write_styled(out, terminal, theme.text, Token::Code, false, num.as_str())?;
@@ -917,10 +875,7 @@ impl TopView {
             let count = u64::try_from(chunk.len()).expect("sample count fits in u64");
             let pct = u8::try_from(((sum + count / 2) / count.max(1)).min(100))
                 .expect("percentage fits in u8");
-            let glyph = hud_block_glyph(pct, uni);
-            let mut gbuf = [0u8; 4];
-            let gstr = glyph.encode_utf8(&mut gbuf);
-            theme.write_styled(out, terminal, theme.thermal_color(pct), Theme::thermal_token(pct), false, gstr)?;
+            write_load_glyph(out, terminal, theme, pct, uni)?;
             used += 1;
         }
         write_spaces(out, inner.saturating_sub(used))?;
@@ -952,20 +907,7 @@ impl TopView {
 
         let bar_cells = if inner >= 80 { 16 } else if inner >= 50 { 10 } else { 5 };
         if used + bar_cells + 3 <= inner {
-            theme.write_styled(out, terminal, theme.border, Token::Dim, false, "[")?;
-            let filled = (usize::from(mem_pct) * bar_cells + 50) / 100;
-            let fill_ch = if uni { "█" } else { "#" };
-            let empty_ch = if uni { "░" } else { "." };
-            for i in 0..bar_cells {
-                if i < filled {
-                    let stop_pct = u8::try_from((((i + 1) * 100) / bar_cells).min(100))
-                        .expect("percentage fits in u8");
-                    theme.write_styled(out, terminal, theme.thermal_color(stop_pct), Theme::thermal_token(stop_pct), false, fill_ch)?;
-                } else {
-                    theme.write_styled(out, terminal, theme.track, Token::Dim, false, empty_ch)?;
-                }
-            }
-            theme.write_styled(out, terminal, theme.border, Token::Dim, false, "] ")?;
+            self.write_gauge(out, terminal, theme, mem_pct, bar_cells)?;
             used += bar_cells + 3;
         }
 
@@ -1003,18 +945,10 @@ impl TopView {
             (true, false) => "v",
             (false, false) => "^",
         };
-        let inner = cols.saturating_sub(2);
-        let mut used = 0usize;
-
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
         out.write_str("  ")?;
-        used += 2;
-
-        let write_col = |out: &mut dyn fmt::Write, used: &mut usize, width: usize, name: &str, active: bool, right_align: bool| -> fmt::Result {
-            if width == 0 || *used >= inner {
-                return Ok(());
-            }
-            let take = width.min(inner.saturating_sub(*used));
+        let mut cells = TableCells { out, terminal, theme, remaining: cols.saturating_sub(4), selected: false };
+        let mut write_col = |width, name: &str, active, right_align| {
             let mut buf = LineBuf::<32>::new();
             if active {
                 let _ = write!(buf, "{name}{arrow}");
@@ -1023,31 +957,21 @@ impl TopView {
             }
             let color = if active { theme.accent } else { theme.muted };
             let token = if active { Token::Running } else { Token::Dim };
-            let styled = theme.write_fg(out, terminal, color, token, active)?;
-            write_padded(out, buf.as_str(), take, right_align)?;
-            if styled {
-                out.write_str("\x1b[0m")?;
-            }
-            *used += take;
-            if *used < inner {
-                out.write_char(' ')?;
-                *used += 1;
-            }
-            Ok(())
+            cells.cell(width, buf.as_str(), right_align, color, token, active)
         };
 
-        write_col(out, &mut used, layout.pid_w, "PID", self.sort == TopSort::Pid, true)?;
-        write_col(out, &mut used, layout.kind_w, "KIND", false, false)?;
-        write_col(out, &mut used, layout.target_w, "TARGET", false, false)?;
-        write_col(out, &mut used, layout.phase_w, "PHASE", false, false)?;
-        write_col(out, &mut used, layout.cpu_w, "CPU%", self.sort == TopSort::Cpu, true)?;
-        write_col(out, &mut used, layout.mem_w, "FOOTPRINT", self.sort == TopSort::Footprint, true)?;
-        write_col(out, &mut used, layout.io_w, "IO R/W", self.sort == TopSort::Io, true)?;
-        write_col(out, &mut used, layout.tasks_w, "TASKS", false, true)?;
-        write_col(out, &mut used, layout.uptime_w, "UPTIME", self.sort == TopSort::Uptime, true)?;
-        write_col(out, &mut used, layout.ws_w, "WORKSPACE", false, false)?;
+        write_col(layout.pid_w, "PID", self.sort == TopSort::Pid, true)?;
+        write_col(layout.kind_w, "KIND", false, false)?;
+        write_col(layout.target_w, "TARGET", false, false)?;
+        write_col(layout.phase_w, "PHASE", false, false)?;
+        write_col(layout.cpu_w, "CPU%", self.sort == TopSort::Cpu, true)?;
+        write_col(layout.mem_w, "FOOTPRINT", self.sort == TopSort::Footprint, true)?;
+        write_col(layout.io_w, "IO R/W", self.sort == TopSort::Io, true)?;
+        write_col(layout.tasks_w, "TASKS", false, true)?;
+        write_col(layout.uptime_w, "UPTIME", self.sort == TopSort::Uptime, true)?;
+        write_col(layout.ws_w, "WORKSPACE", false, false)?;
 
-        write_spaces(out, inner.saturating_sub(used))?;
+        cells.finish()?;
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
         Ok(())
     }
@@ -1069,80 +993,31 @@ impl TopView {
         } else {
             "  "
         };
-        let inner = cols.saturating_sub(2);
-        let mut used = 0usize;
-
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
-
-        if selected {
-            // Render the whole inner row inside the selection highlight for crisp readability.
-            let styled = theme.write_selected_start(out, terminal)?;
-            out.write_str(cursor)?;
-            used += 2;
-
-            let mut pid_s = LineBuf::<16>::new();
-            let _ = write!(pid_s, "{}", row.slot.pid);
-            let mut cpu_s = LineBuf::<16>::new();
-            let _ = write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10);
-            let mut mem_s = LineBuf::<16>::new();
-            format_bytes_short(row.slot.footprint_bytes, &mut mem_s);
-            let mut io_s = LineBuf::<24>::new();
-            format_io_pair(row.io_read_bps, row.io_write_bps, &mut io_s);
-            let mut tasks_s = LineBuf::<24>::new();
-            format_tasks(row.slot.tasks_done, row.slot.tasks_total, &mut tasks_s);
-            let mut up_s = LineBuf::<16>::new();
-            format_uptime_short(row.uptime_ms, &mut up_s);
-            let target = if row.slot.target_str().is_empty() { "-" } else { row.slot.target_str() };
-            let phase = if row.slot.phase_str().is_empty() { "-" } else { row.slot.phase_str() };
-            let ws = if row.slot.workspace_str().is_empty() { "-" } else { row.slot.workspace_str() };
-
-            used += write_plain_cell(out, inner, used, layout.pid_w, pid_s.as_str(), true)?;
-            used += write_plain_cell(out, inner, used, layout.kind_w, row.slot.kind.label(), false)?;
-            used += write_plain_cell(out, inner, used, layout.target_w, target, false)?;
-            used += write_plain_cell(out, inner, used, layout.phase_w, phase, false)?;
-            used += write_plain_cell(out, inner, used, layout.cpu_w, cpu_s.as_str(), true)?;
-            used += write_plain_cell(out, inner, used, layout.mem_w, mem_s.as_str(), true)?;
-            used += write_plain_cell(out, inner, used, layout.io_w, io_s.as_str(), true)?;
-            used += write_plain_cell(out, inner, used, layout.tasks_w, tasks_s.as_str(), true)?;
-            used += write_plain_cell(out, inner, used, layout.uptime_w, up_s.as_str(), true)?;
-            used += write_plain_cell(out, inner, used, layout.ws_w, ws, false)?;
-
-            write_spaces(out, inner.saturating_sub(used))?;
-            if styled {
-                out.write_str("\x1b[0m")?;
-            }
-            theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
-            return Ok(());
-        }
-
+        let highlighted = selected && theme.write_selected_start(out, terminal)?;
         out.write_str(cursor)?;
-        used += 2;
+        let mut cells = TableCells { out, terminal, theme, remaining: cols.saturating_sub(4), selected };
 
         let mut pid_s = LineBuf::<16>::new();
         let _ = write!(pid_s, "{}", row.slot.pid);
-        used += write_styled_cell(out, inner, used, layout.pid_w, pid_s.as_str(), true, terminal, theme, theme.muted, Token::Dim, false)?;
+        cells.cell(layout.pid_w, pid_s.as_str(), true, theme.muted, Token::Dim, false)?;
 
         let kind_rgb = kind_color(row.slot.kind, theme);
-        used += write_styled_cell(out, inner, used, layout.kind_w, row.slot.kind.label(), false, terminal, theme, kind_rgb, Token::Running, true)?;
+        cells.cell(layout.kind_w, row.slot.kind.label(), false, kind_rgb, Token::Running, true)?;
 
         let target = if row.slot.target_str().is_empty() { "-" } else { row.slot.target_str() };
-        used += write_styled_cell(out, inner, used, layout.target_w, target, false, terminal, theme, theme.text, Token::Code, false)?;
+        cells.cell(layout.target_w, target, false, theme.text, Token::Code, false)?;
 
         let phase = if row.slot.phase_str().is_empty() { "-" } else { row.slot.phase_str() };
-        used += write_styled_cell(out, inner, used, layout.phase_w, phase, false, terminal, theme, theme.accent_alt, Token::Warning, false)?;
+        cells.cell(layout.phase_w, phase, false, theme.accent_alt, Token::Warning, false)?;
 
         let mut cpu_s = LineBuf::<16>::new();
         let _ = write!(cpu_s, "{}.{}%", row.slot.cpu_pct_x10 / 10, row.slot.cpu_pct_x10 % 10);
         let cpu_heat = u8::try_from((row.slot.cpu_pct_x10 / 10).min(100)).expect("percentage fits in u8");
-        used += write_styled_cell(
-            out,
-            inner,
-            used,
+        cells.cell(
             layout.cpu_w,
             cpu_s.as_str(),
             true,
-            terminal,
-            theme,
             if row.slot.cpu_pct_x10 == 0 { theme.muted } else { theme.thermal_color(cpu_heat) },
             Theme::thermal_token(cpu_heat),
             cpu_heat >= 75,
@@ -1151,15 +1026,10 @@ impl TopView {
         let mut mem_s = LineBuf::<16>::new();
         format_bytes_short(row.slot.footprint_bytes, &mut mem_s);
         let mem_heat = footprint_heat_pct(row.slot.footprint_bytes);
-        used += write_styled_cell(
-            out,
-            inner,
-            used,
+        cells.cell(
             layout.mem_w,
             mem_s.as_str(),
             true,
-            terminal,
-            theme,
             if row.slot.footprint_bytes == 0 { theme.muted } else { theme.thermal_color(mem_heat) },
             Theme::thermal_token(mem_heat),
             false,
@@ -1168,15 +1038,10 @@ impl TopView {
         let mut io_s = LineBuf::<24>::new();
         format_io_pair(row.io_read_bps, row.io_write_bps, &mut io_s);
         let io_heat = io_bps_to_pct(row.io_total_bps());
-        used += write_styled_cell(
-            out,
-            inner,
-            used,
+        cells.cell(
             layout.io_w,
             io_s.as_str(),
             true,
-            terminal,
-            theme,
             if io_heat == 0 { theme.muted } else { theme.thermal_color(io_heat) },
             Theme::thermal_token(io_heat),
             false,
@@ -1184,16 +1049,19 @@ impl TopView {
 
         let mut tasks_s = LineBuf::<24>::new();
         format_tasks(row.slot.tasks_done, row.slot.tasks_total, &mut tasks_s);
-        used += write_styled_cell(out, inner, used, layout.tasks_w, tasks_s.as_str(), true, terminal, theme, theme.text, Token::Code, false)?;
+        cells.cell(layout.tasks_w, tasks_s.as_str(), true, theme.text, Token::Code, false)?;
 
         let mut up_s = LineBuf::<16>::new();
         format_uptime_short(row.uptime_ms, &mut up_s);
-        used += write_styled_cell(out, inner, used, layout.uptime_w, up_s.as_str(), true, terminal, theme, theme.muted, Token::Dim, false)?;
+        cells.cell(layout.uptime_w, up_s.as_str(), true, theme.muted, Token::Dim, false)?;
 
         let ws = if row.slot.workspace_str().is_empty() { "-" } else { row.slot.workspace_str() };
-        used += write_styled_cell(out, inner, used, layout.ws_w, ws, false, terminal, theme, theme.muted, Token::Dim, false)?;
+        cells.cell(layout.ws_w, ws, false, theme.muted, Token::Dim, false)?;
 
-        write_spaces(out, inner.saturating_sub(used))?;
+        cells.finish()?;
+        if highlighted {
+            out.write_str("\x1b[0m")?;
+        }
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, vbar)?;
         Ok(())
     }
@@ -1311,52 +1179,19 @@ impl TableLayout {
         let cpu_w = 7;
         let mem_w = 9;
 
-        if avail < 52 {
-            // Narrow mode (`40x12`): PID KIND TARGET CPU% FOOTPRINT
-            let fixed = pid_w + kind_w + cpu_w + mem_w + 4;
-            let target_w = avail.saturating_sub(fixed).max(6);
-            return TableLayout {
-                pid_w,
-                kind_w,
-                target_w,
-                phase_w: 0,
-                cpu_w,
-                mem_w,
-                io_w: 0,
-                tasks_w: 0,
-                uptime_w: 0,
-                ws_w: 0,
-            };
-        }
-
-        if avail < 92 {
-            // Medium mode (`80x24`): PID KIND TARGET PHASE CPU% FOOTPRINT UPTIME
-            let phase_w = 10;
-            let uptime_w = 7;
-            let fixed = pid_w + kind_w + phase_w + cpu_w + mem_w + uptime_w + 6;
-            let target_w = avail.saturating_sub(fixed).max(10);
-            return TableLayout {
-                pid_w,
-                kind_w,
-                target_w,
-                phase_w,
-                cpu_w,
-                mem_w,
-                io_w: 0,
-                tasks_w: 0,
-                uptime_w,
-                ws_w: 0,
-            };
-        }
-
-        // Full `btop` mode (`>= 96` cols): all 10 columns
-        let phase_w = 11;
-        let io_w = 15;
-        let tasks_w = 9;
-        let uptime_w = 8;
-        let fixed = pid_w + kind_w + phase_w + cpu_w + mem_w + io_w + tasks_w + uptime_w + 9;
+        // Narrow and medium layouts reserve all flexible space for the target.
+        let (phase_w, io_w, tasks_w, uptime_w, gaps) = match avail {
+            0..52 => (0, 0, 0, 0, 4),
+            52..92 => (10, 0, 0, 7, 6),
+            _ => (11, 15, 9, 8, 9),
+        };
+        let fixed = pid_w + kind_w + phase_w + cpu_w + mem_w + io_w + tasks_w + uptime_w + gaps;
         let flex = avail.saturating_sub(fixed);
-        let target_w = (flex * 2 / 5).clamp(12, 34);
+        let target_w = match avail {
+            0..52 => flex.max(6),
+            52..92 => flex.max(10),
+            _ => (flex * 2 / 5).clamp(12, 34),
+        };
         let ws_w = flex.saturating_sub(target_w);
 
         TableLayout {
@@ -1396,38 +1231,6 @@ const fn clamp_interval_ms(ms: u64) -> u64 {
     }
 }
 
-const fn next_faster_interval(cur: u64) -> u64 {
-    if cur > 2_000 {
-        2_000
-    } else if cur > 1_000 {
-        1_000
-    } else if cur > 500 {
-        500
-    } else if cur > 250 {
-        250
-    } else if cur > 100 {
-        100
-    } else {
-        MIN_TOP_INTERVAL_MS
-    }
-}
-
-const fn next_slower_interval(cur: u64) -> u64 {
-    if cur < 100 {
-        100
-    } else if cur < 250 {
-        250
-    } else if cur < 500 {
-        500
-    } else if cur < 1_000 {
-        1_000
-    } else if cur < 2_000 {
-        2_000
-    } else {
-        MAX_TOP_INTERVAL_MS
-    }
-}
-
 const fn compute_scroll(selected: usize, current_scroll: usize, count: usize, visible: usize) -> usize {
     if count == 0 || visible == 0 {
         return 0;
@@ -1449,8 +1252,7 @@ const fn kind_color(kind: LiveKind, theme: &Theme) -> Rgb {
         LiveKind::Build => theme.accent_alt,
         LiveKind::Run => theme.ok,
         LiveKind::Test => theme.thermal_high,
-        LiveKind::Top => theme.muted,
-        LiveKind::Unknown => theme.muted,
+        LiveKind::Top | LiveKind::Unknown => theme.muted,
     }
 }
 
@@ -1596,56 +1398,57 @@ fn write_clipped(
     Ok(width)
 }
 
-fn write_plain_cell(
+fn write_load_glyph(
     out: &mut dyn fmt::Write,
-    inner: usize,
-    used: usize,
-    width: usize,
-    text: &str,
-    right_align: bool,
-) -> Result<usize, fmt::Error> {
-    if width == 0 || used >= inner {
-        return Ok(0);
-    }
-    let take = width.min(inner.saturating_sub(used));
-    write_padded(out, text, take, right_align)?;
-    let mut written = take;
-    if used + written < inner {
-        out.write_char(' ')?;
-        written += 1;
-    }
-    Ok(written)
-}
-
-#[expect(clippy::too_many_arguments, reason = "cell formatting with width, alignment, terminal, and theme")]
-fn write_styled_cell(
-    out: &mut dyn fmt::Write,
-    inner: usize,
-    used: usize,
-    width: usize,
-    text: &str,
-    right_align: bool,
     terminal: &Terminal,
     theme: &Theme,
-    rgb: Rgb,
-    fallback: Token,
-    bold: bool,
-) -> Result<usize, fmt::Error> {
-    if width == 0 || used >= inner {
-        return Ok(0);
+    pct: u8,
+    unicode: bool,
+) -> fmt::Result {
+    let mut buf = [0u8; 4];
+    let glyph = hud_block_glyph(pct, unicode).encode_utf8(&mut buf);
+    theme.write_styled(out, terminal, theme.thermal_color(pct), Theme::thermal_token(pct), false, glyph)
+}
+
+/// Selected rows keep their highlight across all cells, including padding.
+struct TableCells<'a> {
+    out: &'a mut dyn fmt::Write,
+    terminal: &'a Terminal,
+    theme: &'a Theme,
+    remaining: usize,
+    selected: bool,
+}
+
+impl TableCells<'_> {
+    fn cell(
+        &mut self,
+        width: usize,
+        text: &str,
+        right_align: bool,
+        rgb: Rgb,
+        fallback: Token,
+        bold: bool,
+    ) -> fmt::Result {
+        let take = width.min(self.remaining);
+        if take == 0 {
+            return Ok(());
+        }
+        let styled = !self.selected && self.theme.write_fg(self.out, self.terminal, rgb, fallback, bold)?;
+        write_padded(self.out, text, take, right_align)?;
+        if styled {
+            self.out.write_str("\x1b[0m")?;
+        }
+        self.remaining -= take;
+        if self.remaining > 0 {
+            self.out.write_char(' ')?;
+            self.remaining -= 1;
+        }
+        Ok(())
     }
-    let take = width.min(inner.saturating_sub(used));
-    let styled = theme.write_fg(out, terminal, rgb, fallback, bold)?;
-    write_padded(out, text, take, right_align)?;
-    if styled {
-        out.write_str("\x1b[0m")?;
+
+    fn finish(self) -> fmt::Result {
+        write_spaces(self.out, self.remaining)
     }
-    let mut written = take;
-    if used + written < inner {
-        out.write_char(' ')?;
-        written += 1;
-    }
-    Ok(written)
 }
 
 fn write_padded(out: &mut dyn fmt::Write, text: &str, width: usize, right_align: bool) -> fmt::Result {
@@ -1728,14 +1531,10 @@ fn format_tasks(done: u32, total: u32, out: &mut dyn fmt::Write) {
 }
 
 fn format_uptime_short(uptime_ms: u64, out: &mut dyn fmt::Write) {
-    let secs = uptime_ms / 1_000;
-    if secs < 60 {
-        let tenths = (uptime_ms % 1_000) / 100;
-        let _ = write!(out, "{secs}.{tenths}s");
-    } else if secs < 3_600 {
-        let _ = write!(out, "{}m{:02}s", secs / 60, secs % 60);
+    if uptime_ms < 3_600_000 {
+        let _ = crate::encode::write_timer(out, uptime_ms);
     } else {
-        let _ = write!(out, "{}h{:02}m", secs / 3_600, (secs % 3_600) / 60);
+        let _ = write!(out, "{}h{:02}m", uptime_ms / 3_600_000, uptime_ms % 3_600_000 / 60_000);
     }
 }
 

@@ -20,9 +20,9 @@
 
 use core::cmp::Ordering;
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
-use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::cap::String as CapString;
 
 use crate::{
     ErrorKind, GitError, GitFile,
@@ -30,7 +30,7 @@ use crate::{
     guarded::{Guarded, Scratch, guard},
     merge::{
         BlobMerge, MergeConflict, MergeLimits, MergeOpts, MergeStatus, find_merge_bases_in,
-        merge_blobs, merge_commits,
+        commit_tree, merge_blobs, merge_commits, read_blob, read_tree,
     },
     objects::{TreeEntry, TreeIter},
     storage::{ObjectStore, RefStore, git_tree_name_cmp},
@@ -264,28 +264,7 @@ pub fn commit_tree_oid<'a>(
     commit_oid: Oid,
     alloc: Alloc<'a>,
 ) -> Result<Oid, GitError> {
-    let mut raw = with alloc = alloc { Scratch::new() };
-    let kind = with alloc = alloc { store.read_object_into(&commit_oid, &mut raw) }?;
-    let Some(kind) = kind else {
-        return Err(GitError {
-            file: GitFile::CommitObject(commit_oid),
-            at: 0,
-            kind: ErrorKind::ObjectMissing(commit_oid),
-        });
-    };
-    if kind != ObjectKind::Commit {
-        return Err(GitError {
-            file: GitFile::CommitObject(commit_oid),
-            at: 0,
-            kind: ErrorKind::WrongObjectKind { want: ObjectKind::Commit, got: kind },
-        });
-    }
-    let commit = Commit::parse(&raw).map_err(|(at, why)| GitError {
-        file: GitFile::CommitObject(commit_oid),
-        at,
-        kind: ErrorKind::CommitParse(why),
-    })?;
-    Ok(commit.tree)
+    with alloc = alloc { commit_tree(store, None, commit_oid) }
 }
 
 /// Evaluate whether `record` should be fast-forwarded, 3-way auto-merged from `track_branch`,
@@ -310,73 +289,37 @@ where
         return Ok(WorktreeSyncDecision::MissingTrackedBranch);
     };
 
-    // Same commit: either untouched (`branch_oid == base_commit`) or fast-forward merged into
-    // `track_branch` (`branch_oid != base_commit`, meaning this branch made commits that `track_branch`
-    // has now fast-forwarded onto!).
-    if branch_oid == track_oid {
+    // A merged branch with local commits may be deleted. An untouched branch follows its track.
+    let new_commit = if is_ancestor(store, graph, branch_oid, track_oid, opts.limits, alloc)? {
         if record.auto_delete_on_merge
             && record.branch.as_str() != record.track_branch.as_str()
             && branch_oid != record.base_commit
         {
             return Ok(WorktreeSyncDecision::MergedIntoTracked { branch_oid, track_oid });
         }
-        if record.head_commit != branch_oid {
-            let new_tree = commit_tree_oid(store, branch_oid, alloc)?;
-            return Ok(WorktreeSyncDecision::FastForward {
-                old_commit: record.head_commit,
-                new_commit: branch_oid,
-                old_tree: record.head_tree,
-                new_tree,
-            });
-        }
-        return Ok(WorktreeSyncDecision::UpToDate);
-    }
-
-    // Check if `branch_oid` is an ancestor of `track_oid`.
-    if is_ancestor(store, graph, branch_oid, track_oid, opts.limits, alloc)? {
-        // Distinguish:
-        // - `branch_oid != record.base_commit`: this branch MADE commits and those commits are now
-        //   merged into `track_branch` -> auto-delete worktree (when `auto_delete_on_merge`)!
-        // - `branch_oid == record.base_commit`: this branch has no local commits yet, and
-        //   `track_branch` simply moved forward -> fast-forward it!
-        if record.auto_delete_on_merge
-            && record.branch.as_str() != record.track_branch.as_str()
-            && branch_oid != record.base_commit
-        {
-            return Ok(WorktreeSyncDecision::MergedIntoTracked { branch_oid, track_oid });
-        }
-        let new_tree = commit_tree_oid(store, track_oid, alloc)?;
-        return Ok(WorktreeSyncDecision::FastForward {
-            old_commit: record.head_commit,
-            new_commit: track_oid,
+        track_oid
+    } else if is_ancestor(store, graph, track_oid, branch_oid, opts.limits, alloc)? {
+        branch_oid
+    } else {
+        let merge_res = merge_commits(store, graph, branch_oid, track_oid, opts, alloc)?;
+        return Ok(WorktreeSyncDecision::AutoMerge {
+            old_commit: branch_oid,
+            track_oid,
             old_tree: record.head_tree,
-            new_tree,
+            merged_tree: merge_res.tree,
+            status: merge_res.status,
+            conflicts: merge_res.conflicts,
         });
-    }
+    };
 
-    // Check if `track_oid` is already an ancestor of `branch_oid` (branch is strictly ahead).
-    if is_ancestor(store, graph, track_oid, branch_oid, opts.limits, alloc)? {
-        if record.head_commit != branch_oid {
-            let new_tree = commit_tree_oid(store, branch_oid, alloc)?;
-            return Ok(WorktreeSyncDecision::FastForward {
-                old_commit: record.head_commit,
-                new_commit: branch_oid,
-                old_tree: record.head_tree,
-                new_tree,
-            });
-        }
+    if new_commit == branch_oid && record.head_commit == branch_oid {
         return Ok(WorktreeSyncDecision::UpToDate);
     }
-
-    // Diverged! Run sans-IO ORT 3-way merge of `branch_oid` (ours) with `track_oid` (theirs).
-    let merge_res = merge_commits(store, graph, branch_oid, track_oid, opts, alloc)?;
-    Ok(WorktreeSyncDecision::AutoMerge {
-        old_commit: branch_oid,
-        track_oid,
+    Ok(WorktreeSyncDecision::FastForward {
+        old_commit: record.head_commit,
+        new_commit,
         old_tree: record.head_tree,
-        merged_tree: merge_res.tree,
-        status: merge_res.status,
-        conflicts: merge_res.conflicts,
+        new_tree: commit_tree_oid(store, new_commit, alloc)?,
     })
 }
 
@@ -461,10 +404,6 @@ where
         auto_merged_files: 0,
         subtrees_skipped: 0,
     };
-    if base_tree == target_tree {
-        plan.subtrees_skipped = 1;
-        return Ok(plan);
-    }
     with alloc = alloc {
         diff_trees_for_fs(
             store,
@@ -506,14 +445,14 @@ where
         });
     }
 
-    let mut base_raw = Scratch::new();
-    let mut target_raw = Scratch::new();
-    if let Some(bt) = base_tree {
-        read_tree_raw(store, bt, &mut base_raw)?;
-    }
-    if let Some(tt) = target_tree {
-        read_tree_raw(store, tt, &mut target_raw)?;
-    }
+    let base_raw = match base_tree {
+        Some(oid) => read_tree(store, oid)?,
+        None => Scratch::new(),
+    };
+    let target_raw = match target_tree {
+        Some(oid) => read_tree(store, oid)?,
+        None => Scratch::new(),
+    };
 
     let mut bi = base_tree.map(|oid| TreeIter::new(oid, &base_raw));
     let mut ti = target_tree.map(|oid| TreeIter::new(oid, &target_raw));
@@ -564,10 +503,7 @@ where
                                 opts,
                                 plan,
                             )?;
-                        } else if b.is_dir() && !t.is_dir() {
-                            handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
-                            handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
-                        } else if !b.is_dir() && t.is_dir() {
+                        } else if b.is_dir() != t.is_dir() {
                             handle_base_only(store, b, prefix, depth, read_disk, opts, plan)?;
                             handle_target_only(store, t, prefix, depth, read_disk, opts, plan)?;
                         } else {
@@ -658,8 +594,7 @@ where
             plan,
         );
     }
-    let mut t_bytes = Scratch::new();
-    read_blob_raw(store, t.oid, &mut t_bytes)?;
+    let t_bytes = read_blob(store, t.oid)?;
     if let Some(disk) = read_disk(path) {
         if disk.bytes.as_slice() == t_bytes.as_slice() {
             return Ok(());
@@ -671,13 +606,7 @@ where
         });
         return Ok(());
     }
-    let path = String::from_str_in(path, alloc);
-    let t_bytes = Vec::from_slice_in(&t_bytes, alloc);
-    if (t.mode & 0o170000) == 0o120000 {
-        plan.actions.push(FsAction::WriteSymlink { path, target: t_bytes });
-    } else {
-        plan.actions.push(FsAction::WriteFile { path, mode: t.mode, bytes: t_bytes });
-    }
+    plan.actions.push(write_action(path, t.mode, &t_bytes, alloc));
     Ok(())
 }
 
@@ -694,8 +623,7 @@ fn reconcile_modified_file<'a, F>(
 where
     F: FnMut(&str) -> Option<DiskFile<'a>>,
 {
-    let mut t_bytes = Scratch::new();
-    read_blob_raw(store, t.oid, &mut t_bytes)?;
+    let t_bytes = read_blob(store, t.oid)?;
 
     let Some(disk) = read_disk(path) else {
         plan.conflicts.push(FsConflict {
@@ -713,19 +641,12 @@ where
     }
     // Untouched on disk relative to `base_tree` -> fast-path direct write!
     if disk_oid == b.oid {
-        let path = String::from_str_in(path, alloc);
-        let t_bytes = Vec::from_slice_in(&t_bytes, alloc);
-        if (t.mode & 0o170000) == 0o120000 {
-            plan.actions.push(FsAction::WriteSymlink { path, target: t_bytes });
-        } else {
-            plan.actions.push(FsAction::WriteFile { path, mode: t.mode, bytes: t_bytes });
-        }
+        plan.actions.push(write_action(path, t.mode, &t_bytes, alloc));
         return Ok(());
     }
 
     // Both local disk and upstream modified this file! Run 3-way line-level merge!
-    let mut b_bytes = Scratch::new();
-    read_blob_raw(store, b.oid, &mut b_bytes)?;
+    let b_bytes = read_blob(store, b.oid)?;
     let path = String::from_str_in(path, alloc);
     match merge_blobs(&b_bytes, &disk.bytes, &t_bytes, opts, alloc) {
         BlobMerge::Clean(merged) => {
@@ -755,56 +676,22 @@ where
     Ok(())
 }
 
+fn write_action<'a>(path: &str, mode: u32, bytes: &[u8], alloc: Alloc<'a>) -> FsAction<'a> {
+    let path = String::from_str_in(path, alloc);
+    let bytes = Vec::from_slice_in(bytes, alloc);
+    if (mode & 0o170000) == 0o120000 {
+        FsAction::WriteSymlink { path, target: bytes }
+    } else {
+        FsAction::WriteFile { path, mode, bytes }
+    }
+}
+
 fn normalize_mode(mode: u32) -> u32 {
     match mode & 0o170000 {
         0o120000 => 0o120000,
         _ if mode & 0o111 != 0 => 0o100755,
         _ => 0o100644,
     }
-}
-
-fn read_tree_raw<'a>(
-    store: &impl ObjectStore<'a>,
-    oid: Oid,
-    out: &mut CapVec<u8>,
-) -> Result<(), GitError> using alloc: Alloc<'a> {
-    let Some(kind) = store.read_object_into(&oid, out)? else {
-        return Err(GitError {
-            file: GitFile::TreeObject(oid),
-            at: 0,
-            kind: ErrorKind::ObjectMissing(oid),
-        });
-    };
-    if kind != ObjectKind::Tree {
-        return Err(GitError {
-            file: GitFile::TreeObject(oid),
-            at: 0,
-            kind: ErrorKind::WrongObjectKind { want: ObjectKind::Tree, got: kind },
-        });
-    }
-    Ok(())
-}
-
-fn read_blob_raw<'a>(
-    store: &impl ObjectStore<'a>,
-    oid: Oid,
-    out: &mut CapVec<u8>,
-) -> Result<(), GitError> using alloc: Alloc<'a> {
-    let Some(kind) = store.read_object_into(&oid, out)? else {
-        return Err(GitError {
-            file: GitFile::LooseObject(oid),
-            at: 0,
-            kind: ErrorKind::ObjectMissing(oid),
-        });
-    };
-    if kind != ObjectKind::Blob {
-        return Err(GitError {
-            file: GitFile::LooseObject(oid),
-            at: 0,
-            kind: ErrorKind::WrongObjectKind { want: ObjectKind::Blob, got: kind },
-        });
-    }
-    Ok(())
 }
 
 fn join_rel<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, GitError>

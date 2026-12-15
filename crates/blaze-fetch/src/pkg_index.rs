@@ -37,7 +37,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_own::{AllocFailure, Vec as OwnVec};
-use blaze_text::{DebugForm, Put, Show, Writes as _};
+use blaze_text::{Put, Show, Writes as _};
 
 /// 6-byte magic header identifying a Blaze zero-copy package index.
 pub const MAGIC: &[u8; 6] = b"BZIX01";
@@ -214,11 +214,7 @@ impl Show for PkgIndexError {
     }
 }
 
-impl DebugForm for PkgIndexError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(PkgIndexError);
 
 impl fmt::Display for PkgIndexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -306,33 +302,19 @@ impl<'a> PkgIndexView<'a> {
         let pool_bytes = bytes.get(pool_start..expected_total).ok_or(PkgIndexError::OffsetOverflow)?;
         let pool = core::str::from_utf8(pool_bytes).map_err(|_| PkgIndexError::InvalidUtf8Pool)?;
 
-        // Verify every entry row once up front (Rule 74).
-        for idx in 0..count {
-            let base = idx * ENTRY_BYTES;
-            let row = table.get(base..base + ENTRY_BYTES).ok_or(PkgIndexError::OffsetOverflow)?;
-            let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-            let alias_off = read_u32_le(row, 0).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let alias_len = read_u16_le(row, 4).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let target_len = read_u16_le(row, 6).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let target_off = read_u32_le(row, 8).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let summary_off = read_u32_le(row, 12).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let summary_len = read_u16_le(row, 16).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let flags = read_u16_le(row, 18).ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
+        let view = Self { table, pool, count };
+        for (idx, row) in table.chunks_exact(ENTRY_BYTES).enumerate() {
+            let index = u32::try_from(idx).map_err(|_| PkgIndexError::OffsetOverflow)?;
+            let flags = read_u16_le(row, 18).ok_or(PkgIndexError::EntryOutOfBounds { index })?;
             if flags != 0 {
-                return Err(PkgIndexError::NonZeroFlags { index: idx_u32, flags });
+                return Err(PkgIndexError::NonZeroFlags { index, flags });
             }
-            if target_len == 0 {
-                return Err(PkgIndexError::EmptyTarget { index: idx_u32 });
+            if read_u16_le(row, 6) == Some(0) {
+                return Err(PkgIndexError::EmptyTarget { index });
             }
-            let _ = slice_pool(pool, alias_off, alias_len)
-                .ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let _ = slice_pool(pool, target_off, target_len)
-                .ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
-            let _ = slice_pool(pool, summary_off, summary_len)
-                .ok_or(PkgIndexError::EntryOutOfBounds { index: idx_u32 })?;
+            view.get(idx).ok_or(PkgIndexError::EntryOutOfBounds { index })?;
         }
-
-        Ok(Self { table, pool, count })
+        Ok(view)
     }
 
     /// Number of entries in this index.
@@ -376,14 +358,11 @@ impl<'a> PkgIndexView<'a> {
     /// Returns `true` if any entry in this index has the same `target` (ASCII case-insensitive).
     #[must_use]
     pub fn contains_target(self, target: &str) -> bool {
-        for i in 0..self.count {
-            if let Some(entry) = self.get(i)
-                && entry.target.eq_ignore_ascii_case(target)
-            {
-                return true;
-            }
-        }
-        false
+        self.entries().any(|entry| entry.target.eq_ignore_ascii_case(target))
+    }
+
+    fn entries(self) -> impl Iterator<Item = PkgEntry<'a>> + 'a {
+        (0..self.count).filter_map(move |i| self.get(i))
     }
 }
 
@@ -537,28 +516,18 @@ pub fn score_entry(entry: PkgEntry<'_>, q: &str) -> u8 {
 /// `out.len()` ranked matches into `out` and returning the number of matches written.
 #[must_use]
 pub fn search_builtin(raw_query: &str, out: &mut [PkgMatch<'static>]) -> usize {
-    let q = normalize_query(raw_query);
-    let mut len = 0usize;
-    for &entry in BUILTIN_SEED {
-        let score = score_entry(entry, q);
-        if score > 0 {
-            insert_ranked(out, &mut len, PkgMatch { entry, score });
-        }
-    }
-    len
+    search_with_overlay(None, raw_query, out)
 }
 
 /// Searches a single verified `BZIX01` [`PkgIndexView`] with zero heap allocation.
 #[must_use]
 pub fn search_view<'a>(view: PkgIndexView<'a>, raw_query: &str, out: &mut [PkgMatch<'a>]) -> usize {
     let q = normalize_query(raw_query);
-    let mut len = 0usize;
-    for i in 0..view.len() {
-        if let Some(entry) = view.get(i) {
-            let score = score_entry(entry, q);
-            if score > 0 {
-                insert_ranked(out, &mut len, PkgMatch { entry, score });
-            }
+    let mut len = 0;
+    for entry in view.entries() {
+        let score = score_entry(entry, q);
+        if score > 0 {
+            insert_ranked(out, &mut len, PkgMatch { entry, score });
         }
     }
     len
@@ -573,19 +542,7 @@ pub fn search_with_overlay<'a>(
     out: &mut [PkgMatch<'a>],
 ) -> usize {
     let q = normalize_query(raw_query);
-    let mut len = 0usize;
-
-    if let Some(view) = overlay {
-        for i in 0..view.len() {
-            if let Some(entry) = view.get(i) {
-                let score = score_entry(entry, q);
-                if score > 0 {
-                    insert_ranked(out, &mut len, PkgMatch { entry, score });
-                }
-            }
-        }
-    }
-
+    let mut len = overlay.map_or(0, |view| search_view(view, raw_query, out));
     for &entry in BUILTIN_SEED {
         let score = score_entry(entry, q);
         if score == 0 {
@@ -722,19 +679,12 @@ pub const BUILTIN_SEED: &[PkgEntry<'static>] = &[
 
 #[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice = bytes.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([*slice.first()?, *slice.get(1)?]))
+    Some(u16::from_le_bytes(*bytes.get(off..)?.first_chunk::<2>()?))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([
-        *slice.first()?,
-        *slice.get(1)?,
-        *slice.get(2)?,
-        *slice.get(3)?,
-    ]))
+    Some(u32::from_le_bytes(*bytes.get(off..)?.first_chunk::<4>()?))
 }
 
 #[inline]
@@ -746,8 +696,7 @@ fn slice_pool(pool: &str, off: u32, len: u16) -> Option<&str> {
 
 #[inline]
 fn strip_prefix_ascii_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = haystack.get(..prefix.len())?;
-    if head.eq_ignore_ascii_case(prefix) {
+    if starts_with_ascii_ci(haystack, prefix) {
         haystack.get(prefix.len()..)
     } else {
         None
@@ -755,10 +704,8 @@ fn strip_prefix_ascii_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str>
 }
 
 #[inline]
-fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
-    haystack
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    haystack.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {

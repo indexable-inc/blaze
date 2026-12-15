@@ -30,9 +30,10 @@ use blaze_sha1::Sha1;
 use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Guarded, Scratch, guard},
+    pack_write::format_usize_dec,
     plant::GitEnginePlant,
     slab::SlabPayload,
-    storage::{ObjectStore, Signature, ZERO_OID, encode_commit_into, git_tree_name_cmp},
+    storage::{ObjectStore, Signature, ZERO_OID, encode_commit_into, git_tree_name_cmp, u16_le, u32_le, u64_le},
 };
 
 /// BLAKE3 `derive_key` context string for `bgit` blob leaves (`file_b3`).
@@ -223,30 +224,6 @@ impl B3TreeEntry<'_> {
     }
 }
 
-#[inline]
-fn u16_le(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-#[inline]
-fn u32_le(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-#[inline]
-fn u64_le(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
-}
-
 /// Formats a Git octal mode without leading zeros (e.g. `40000`, `100644`, `100755`, `120000`).
 #[inline]
 fn format_octal_mode(mode: u32, buf: &mut [u8; 11]) -> &[u8] {
@@ -260,20 +237,6 @@ fn format_octal_mode(mode: u32, buf: &mut [u8; 11]) -> &[u8] {
             pos -= 1;
             buf[pos] = b'0' + (m & 7) as u8;
             m >>= 3;
-        }
-    }
-    &buf[pos..]
-}
-
-#[inline]
-fn format_usize_dec(mut v: usize, buf: &mut [u8; 20]) -> &[u8] {
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
         }
     }
     &buf[pos..]

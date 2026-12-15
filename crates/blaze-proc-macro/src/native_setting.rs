@@ -25,7 +25,7 @@
 
 use core::time::Duration;
 use std::{
-    fs,
+    fs::{self, metadata as stat_meta},
     io::{self, Read as _},
 };
 
@@ -34,7 +34,7 @@ use blaze_pins::{CLANG_JSON, CLANG_PATH};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_own::cap::String as CapString;
 
-use crate::guarded::{Guarded, Scratch, guard};
+use crate::guarded::{Guarded, Scratch, guard, join_parts as text};
 use crate::native_unit::{NativeSetting, Rpaths, sdk_version};
 
 const SHELF_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::TOOLCHAIN.join("clang");
@@ -287,14 +287,6 @@ impl core::fmt::Display for NativeSettingError<'_> {
 
 impl core::error::Error for NativeSettingError<'_> {}
 
-fn text<'a>(parts: &[&str]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::new(), alloc);
-    for part in parts {
-        out.0.push_str(part);
-    }
-    out
-}
-
 /// `path` resolved (Seatbelt matches resolved paths), as text in `alloc`; `missing` makes the
 /// error for a path that cannot be resolved.
 fn resolved<'a>(
@@ -351,6 +343,21 @@ pub fn command_native_setting_with_lib<'a>(
     )
 }
 
+fn command_paths<'a>(
+    home: &str,
+    command: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<(Guarded<'a, CapString>, Guarded<'a, CapString>), NativeSettingError<'a>> {
+    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    let digest = blaze_hex::encode_in(&pin.sha256, alloc);
+    with alloc = alloc {
+        let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()]);
+        let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command]);
+        Ok((shelf, work))
+    }
+}
+
 /// Same as [`command_native_setting`], with full optional NixOS Linux runtime link inputs
 /// (`lib_dir`, `dynamic_linker`, and preserved `rpaths`).
 pub fn command_native_setting_with_link<'a>(
@@ -361,12 +368,8 @@ pub fn command_native_setting_with_link<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let digest = blaze_hex::encode_in(&toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?.sha256, alloc);
-    with alloc = alloc {
-        let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()]);
-        let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command]);
-        native_setting_with_link(shelf.0.as_str(), sdk, link, work.0.as_str(), host, alloc)
-    }
+    let (shelf, work) = command_paths(home, command, host, alloc)?;
+    native_setting_with_link(shelf.0.as_str(), sdk, link, work.0.as_str(), host, alloc)
 }
 
 /// The native setting from a named `shelf`, `sdk` and `work` folder (an example or a test that
@@ -389,10 +392,6 @@ pub fn native_setting<'a>(
 /// in an ambient Nix rpath must hash cleanly without failing sysroot resolution).
 const MAX_SDK_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn stat_meta(path: &str) -> io::Result<fs::Metadata> {
-    fs::metadata(path)
-}
-
 fn open_regular(path: &str) -> io::Result<(fs::File, u64)> {
     let meta = stat_meta(path)?;
     if !meta.is_file() {
@@ -413,42 +412,32 @@ fn read_bounded<'a>(path: &str) -> io::Result<Scratch<'a, u8>> using alloc: Allo
     }
     let cap = usize::try_from(expected_len).unwrap_or(0);
     let mut out = Scratch::with_capacity(cap);
+    stream_file(&mut file, MAX_SDK_FILE_BYTES, |chunk| { out.extend_from_slice(chunk); })?;
+    Ok(out)
+}
+
+fn stream_file(file: &mut fs::File, limit: u64, mut consume: impl FnMut(&[u8])) -> io::Result<u64> {
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(total);
         }
         total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if total > MAX_SDK_FILE_BYTES {
+        if total > limit {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
         if let Some(chunk) = buf.get(..n) {
-            out.extend_from_slice(chunk);
+            consume(chunk);
         }
     }
-    Ok(out)
 }
 
 fn hash_regular(sha: &mut blaze_sha256::Sha256, path: &str) -> io::Result<()> {
     let (mut file, expected_len) = open_regular(path)?;
     sha.update(&expected_len.to_le_bytes());
-    let mut buf = [0u8; 16 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if total > expected_len {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        if let Some(chunk) = buf.get(..n) {
-            sha.update(chunk);
-        }
-    }
+    let total = stream_file(&mut file, expected_len, |chunk| { sha.update(chunk); })?;
     if total != expected_len {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
@@ -1182,13 +1171,8 @@ pub fn command_native_setting_from_resolved_linux<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    let digest = blaze_hex::encode_in(&pin.sha256, alloc);
-    with alloc = alloc {
-        let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()]);
-        let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command]);
-        native_setting_from_resolved_linux(shelf.0.as_str(), linux, work.0.as_str(), host, alloc)
-    }
+    let (shelf, work) = command_paths(home, command, host, alloc)?;
+    native_setting_from_resolved_linux(shelf.0.as_str(), linux, work.0.as_str(), host, alloc)
 }
 
 /// [`native_setting_with_link`] reusing an already-verified [`ResolvedLinuxSetting`] (validates
@@ -1396,13 +1380,8 @@ pub fn command_native_setting_for_pinned<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
-    let digest = blaze_hex::encode_in(&pin.sha256, alloc);
-    with alloc = alloc {
-        let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()]);
-        let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command]);
-        native_setting_for_pinned(shelf.0.as_str(), verified, work.0.as_str(), host, alloc)
-    }
+    let (shelf, work) = command_paths(home, command, host, alloc)?;
+    native_setting_for_pinned(shelf.0.as_str(), verified, work.0.as_str(), host, alloc)
 }
 
 /// [`command_native_setting_for_pinned`] with explicit `shelf` and `work` paths (also used by
@@ -1430,17 +1409,8 @@ pub fn native_setting_for_pinned_no_shelf<'a>(
     native_setting_for_pinned_with_shelf(String::new_in(alloc), verified, work, alloc)
 }
 
-fn native_setting_for_pinned_with_shelf<'a>(
-    shelf: AString<'a>,
-    verified: &toolchain::VerifiedPinnedSysroot<'_>,
-    work: &str,
-    alloc: Alloc<'a>,
-) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let sdk = resolved(
-        verified.path(),
-        |path, error| NativeSettingError::NoSdk { path, error },
-        alloc,
-    )?;
+fn pinned_sdk<'a>(path: &str, alloc: Alloc<'a>) -> Result<AString<'a>, NativeSettingError<'a>> {
+    let sdk = resolved(path, |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
     let meta = stat_meta(sdk.as_str()).map_err(|error| NativeSettingError::NoSdk {
         path: String::from_str_in(sdk.as_str(), alloc),
         error,
@@ -1451,6 +1421,16 @@ fn native_setting_for_pinned_with_shelf<'a>(
             error: io::Error::new(io::ErrorKind::NotADirectory, "pinned sysroot path is not a directory"),
         });
     }
+    Ok(sdk)
+}
+
+fn native_setting_for_pinned_with_shelf<'a>(
+    shelf: AString<'a>,
+    verified: &toolchain::VerifiedPinnedSysroot<'_>,
+    work: &str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let sdk = pinned_sdk(verified.path(), alloc)?;
     let sdk_version = blaze_hex::encode_in(&verified.sha256(), alloc);
     finish_native_setting(
         shelf,
@@ -1631,17 +1611,7 @@ fn native_setting_with_validated_shelf<'a>(
             )
         }
         Sysroot::Pinned { sha256 } => {
-            let sdk = resolved(sdk, |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
-            let meta = stat_meta(sdk.as_str()).map_err(|error| NativeSettingError::NoSdk {
-                path: String::from_str_in(sdk.as_str(), alloc),
-                error,
-            })?;
-            if !meta.is_dir() {
-                return Err(NativeSettingError::NoSdk {
-                    path: sdk,
-                    error: io::Error::new(io::ErrorKind::NotADirectory, "pinned sysroot path is not a directory"),
-                });
-            }
+            let sdk = pinned_sdk(sdk, alloc)?;
             let version = blaze_hex::encode_in(&sha256, alloc);
             (sdk, None, None, None, None, Vec::new_in(alloc), Vec::new_in(alloc), version)
         }

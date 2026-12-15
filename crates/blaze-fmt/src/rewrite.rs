@@ -17,16 +17,16 @@ use crate::visitor::SnippetProvider;
 pub(crate) type RewriteResult = Result<String, RewriteError>;
 pub(crate) trait Rewrite {
     /// Rewrite self into shape.
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String>;
-
-    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
-        self.rewrite(context, shape).unknown_error()
+    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
+        self.rewrite_result(context, shape).ok()
     }
+
+    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult;
 }
 
 impl<T: Rewrite> Rewrite for Box<T> {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        (**self).rewrite(context, shape)
+    fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
+        (**self).rewrite(context, shape).unknown_error()
     }
 }
 

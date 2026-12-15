@@ -97,15 +97,7 @@ impl<'a> IgnoreStack<'a> {
         plant: impl Planted<GitStatusPlant>,
     ) -> Scratch<'a, IgnoreRule<'a>> using alloc: Alloc<'a> {
         let mut out = Scratch::new();
-        let mut pos = 0;
-        while pos < bytes.len() {
-            let nl = memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
-            let mut line = &bytes[pos..nl];
-            if let Some(stripped) = line.strip_suffix(b"\r") {
-                line = stripped;
-            }
-            pos = nl + 1;
-
+        for line in crate::metadata_lines(bytes) {
             if let Some(rule) = parse_rule_line(line, plant) {
                 if self.total_rules >= self.max_rules {
                     self.rules_capped = true;
@@ -124,43 +116,21 @@ impl<'a> IgnoreStack<'a> {
     pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
         let mut ignored = false;
 
-        if let Some(rules) = &self.global_exclude
-            && let Some(val) = eval_rules(rules, "", path, is_dir)
-        {
-            ignored = val;
-        }
-        if let Some(rules) = &self.exclude
-            && let Some(val) = eval_rules(rules, "", path, is_dir)
-        {
-            ignored = val;
-        }
-
-        // Check root `.gitignore` (`base_dir == ""`), then each ancestor directory down to parent.
-        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-        if let Ok(at) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(b""))
-            && let Some(val) = eval_rules(&self.folders.0[at].rules, "", path, is_dir)
-        {
-            ignored = val;
-        }
-        if !parent.is_empty() {
-            let pb = parent.as_bytes();
-            let mut at_slash = 0;
-            loop {
-                let end = memchr(b'/', &pb[at_slash..]).map_or(pb.len(), |i| at_slash + i);
-                let base = &parent[..end];
-                if let Ok(idx) =
-                    self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes()))
-                    && let Some(val) = eval_rules(&self.folders.0[idx].rules, base, path, is_dir)
-                {
-                    ignored = val;
-                }
-                if end == pb.len() {
-                    break;
-                }
-                at_slash = end + 1;
+        for rules in [&self.global_exclude, &self.exclude].into_iter().flatten() {
+            if let Some(val) = eval_rules(rules, "", path, is_dir) {
+                ignored = val;
             }
         }
 
+        // Root first, then each directory prefix in increasing order of precedence.
+        for end in core::iter::once(0).chain(blaze_memchr::memchr_iter(b'/', path.as_bytes())) {
+            let base = &path[..end];
+            if let Ok(idx) = self.folders.0.binary_search_by(|f| f.base_dir.0.as_bytes().cmp(base.as_bytes()))
+                && let Some(val) = eval_rules(&self.folders.0[idx].rules, base, path, is_dir)
+            {
+                ignored = val;
+            }
+        }
         ignored
     }
 }

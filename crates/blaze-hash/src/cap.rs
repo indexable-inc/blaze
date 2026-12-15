@@ -40,11 +40,11 @@ use crate::{
 type Word = Ctrl<SLOTS>;
 
 /// `SLOTS - 1` as `u32` (7 live/dead slots per 8-slot group).
-const GROUP_LIMIT_U32: u32 = 7;
+pub(crate) const GROUP_LIMIT_U32: u32 = 7;
 
 /// Zero-cost lossless widening from `u32` to `usize` without an `as` cast.
 #[inline(always)]
-fn u32_usize(v: u32) -> usize {
+pub(crate) fn u32_usize(v: u32) -> usize {
     usize::try_from(v).unwrap_or(0)
 }
 
@@ -99,10 +99,12 @@ unsafe impl<T: Send, S: Send> Send for Set<T, S> {}
 // SAFETY: as above.
 unsafe impl<T: Sync, S: Sync> Sync for Set<T, S> {}
 
+/// # Safety
+/// `ctrl` points to a raw allocation for `groups` groups of `T`, or is dangling for zero groups.
 #[inline]
-fn slots_of<K, V>(ctrl: NonNull<u64>, groups: usize) -> NonNull<(K, V)> {
-    let offset = (groups * mem::size_of::<u64>()).next_multiple_of(mem::align_of::<(K, V)>());
-    // SAFETY: matches `raw::layout::<(K, V)>(groups)` offset inside the allocation.
+pub(crate) unsafe fn slots_of<T>(ctrl: NonNull<u64>, groups: usize) -> NonNull<T> {
+    let offset = (groups * size_of::<u64>()).next_multiple_of(mem::align_of::<T>());
+    // SAFETY: this is the offset of the slots in raw::layout::<T>(groups).
     unsafe { ctrl.cast::<u8>().add(offset).cast() }
 }
 
@@ -112,11 +114,12 @@ fn slots_of<K, V>(ctrl: NonNull<u64>, groups: usize) -> NonNull<(K, V)> {
 /// `ctrl` and `groups` must describe a valid `raw::allocate::<(K, V), _>` block (or `groups == 0`)
 /// with exactly `items` live initialized slots; those slots must never be read or dropped again.
 #[inline]
-unsafe fn drop_live_entries<K, V>(ctrl: NonNull<u64>, groups: usize, items: usize) {
+pub(crate) unsafe fn drop_live_entries<K, V>(ctrl: NonNull<u64>, groups: usize, items: usize) {
     if !mem::needs_drop::<(K, V)>() || items == 0 {
         return;
     }
-    let slots = slots_of::<K, V>(ctrl, groups);
+    // SAFETY: the caller guarantees the layout of this slab.
+    let slots = unsafe { slots_of::<(K, V)>(ctrl, groups) };
     let mut live = Live::over(ctrl, groups, items);
     while let Some(index) = live.next_in(ctrl, groups) {
         // SAFETY: `index` is a live initialized slot owned by this table and dropped once.
@@ -168,6 +171,204 @@ where
     }
 }
 
+// These maps share the same control block and counters. Keep allocator-specific growth,
+// ownership and destruction on the concrete types, without changing their layouts.
+macro_rules! compact_map_methods {
+    ($leave_empty:expr) => {
+        #[inline(always)]
+        fn groups_usize(&self) -> usize {
+            crate::cap::u32_usize(self.groups)
+        }
+
+        #[inline]
+        fn word(&self, group: usize) -> Word {
+            debug_assert!(group < self.groups_usize());
+            // SAFETY: `group < self.groups`, within the allocated control words.
+            Ctrl::<SLOTS>(unsafe { *self.ctrl.as_ptr().add(group) })
+        }
+
+        #[inline]
+        fn set_word(&mut self, group: usize, word: Word) {
+            debug_assert!(group < self.groups_usize());
+            // SAFETY: `group < self.groups`, exclusive access via `&mut self`.
+            unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
+        }
+
+        #[inline]
+        fn slots(&self) -> NonNull<(K, V)> {
+            // SAFETY: the map owns the raw allocation for these groups of pairs.
+            unsafe { crate::cap::slots_of::<(K, V)>(self.ctrl, self.groups_usize()) }
+        }
+
+        #[inline]
+        fn parts(&self) -> raw::Parts<(K, V)> {
+            raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups_usize() }
+        }
+
+        #[inline]
+        fn slot_ptr(&self, index: usize) -> *mut (K, V) {
+            debug_assert!(index < self.groups_usize() * SLOTS);
+            // SAFETY: `index < groups * SLOTS`, within the slots region.
+            unsafe { self.slots().as_ptr().add(index) }
+        }
+
+        #[inline]
+        fn slot_entry(&self, index: usize) -> &(K, V) {
+            // SAFETY: caller passes a live slot index from a probe or `Live` walk.
+            unsafe { &*self.slot_ptr(index) }
+        }
+
+        #[inline]
+        fn slot_entry_mut(&mut self, index: usize) -> &mut (K, V) {
+            // SAFETY: caller passes a live slot index with unique `&mut self`.
+            unsafe { &mut *self.slot_ptr(index) }
+        }
+
+        #[inline]
+        fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<usize> {
+            if self.groups == 0 {
+                return None;
+            }
+            find(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
+                let index = at.index();
+                key.equivalent(&self.slot_entry(index).0).then_some(index)
+            })
+        }
+
+        #[inline]
+        fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
+            debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
+            let index = at.index();
+            // SAFETY: `at` is an EMPTY slot in this table's allocation.
+            unsafe { raw::fill(self.parts(), at, hash, entry) };
+            self.items += 1;
+            self.growth_left -= 1;
+            index
+        }
+
+        #[inline]
+        fn live(&self) -> Live {
+            Live::over(self.ctrl, self.groups_usize(), self.len())
+        }
+
+        /// Takes the entry out of live slot `index`, leaving its tag as `raw`'s removal does.
+        fn take(&mut self, index: usize) -> (K, V) {
+            let (group, slot) = (index / SLOTS, index % SLOTS);
+            let word = self.word(group);
+            debug_assert!(word.tag_at(slot) != DEAD && word.tag_at(slot) != EMPTY);
+            let planted = $leave_empty;
+            let (mut left, room) = raw::removal(word);
+            if room {
+                self.growth_left += 1;
+            } else if planted {
+                // The planted bug leaves the room count alone, so the table keeps an empty slot
+                // per group and a probe still ends: the bug shows as a lookup that stops short.
+                left = EMPTY;
+            }
+            self.set_word(group, word.with(slot, left));
+            self.items -= 1;
+            // SAFETY: the slot was live and its tag no longer is, so the entry is read once.
+            unsafe { self.slot_ptr(index).read() }
+        }
+
+        /// Iterates live `(&K, &V)` entries in slot order.
+        #[inline]
+        pub fn iter(&self) -> Iter<'_, K, V> {
+            Iter {
+                live: self.live(),
+                ctrl: self.ctrl,
+                groups: self.groups_usize(),
+                slots: self.slots(),
+                marker: PhantomData,
+            }
+        }
+
+        /// Drops every entry and resets all control tags to empty, keeping the allocation.
+        pub fn clear(&mut self) {
+            let (ctrl, groups, items) = (self.ctrl, self.groups_usize(), self.len());
+            self.items = 0;
+            // Even if a destructor panics, no tag may still identify a dropped slot.
+            let _untag = core::mem::DropGuard::new(self, |map| {
+                for group in 0..groups {
+                    map.set_word(group, Ctrl::<SLOTS>(0));
+                }
+                map.growth_left = map.groups * crate::cap::GROUP_LIMIT_U32;
+            });
+            // SAFETY: the table owned exactly these live slots before resetting its count.
+            unsafe { crate::cap::drop_live_entries::<K, V>(ctrl, groups, items) };
+        }
+
+        /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
+        pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+            let mut live = self.live();
+            let ctrl = self.ctrl;
+            let groups = self.groups_usize();
+            while let Some(index) = live.next_in(ctrl, groups) {
+                let (key, value) = self.slot_entry_mut(index);
+                if !keep(key, value) {
+                    drop(self.take(index));
+                }
+            }
+        }
+
+        #[inline]
+        fn probe<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Result<usize, blaze_swiss::At<SLOTS>> {
+            find_or_vacant(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
+                let index = at.index();
+                key.equivalent(&self.slot_entry(index).0).then_some(index)
+            })
+        }
+    };
+}
+
+macro_rules! compact_lookup {
+    () => {
+        #[inline]
+        fn hash_of(&self, key: &K) -> u64 {
+            <S as KeyHash<K>>::hash_key(&self.hasher, key)
+        }
+
+        /// The live slot of `key`.
+        #[inline]
+        fn find_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<usize>
+        where
+            S: KeyHash<Q>,
+        {
+            let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+            self.find(hash, key)
+        }
+
+        /// Looks up `key` without requiring an allocator.
+        #[inline]
+        pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
+        where
+            S: KeyHash<Q>,
+        {
+            let index = self.find_key(key)?;
+            Some(&self.slot_entry(index).1)
+        }
+
+        /// Looks up `key` mutably without requiring an allocator.
+        #[inline]
+        pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
+        where
+            S: KeyHash<Q>,
+        {
+            let index = self.find_key(key)?;
+            Some(&mut self.slot_entry_mut(index).1)
+        }
+
+        /// Returns `true` if `key` is present.
+        #[inline]
+        pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
+        where
+            S: KeyHash<Q>,
+        {
+            self.find_key(key).is_some()
+        }
+    };
+}
+
 impl<K, V, S> Map<K, V, S> {
     /// Creates an empty map on `hasher` with zero allocations (requires no `Alloc`).
     #[inline]
@@ -206,106 +407,7 @@ impl<K, V, S> Map<K, V, S> {
         &self.hasher
     }
 
-    #[inline(always)]
-    fn groups_usize(&self) -> usize {
-        u32_usize(self.groups)
-    }
-
-    #[inline]
-    fn word(&self, group: usize) -> Word {
-        debug_assert!(group < self.groups_usize());
-        // SAFETY: `group < self.groups`, within the allocated control words.
-        Ctrl::<SLOTS>(unsafe { *self.ctrl.as_ptr().add(group) })
-    }
-
-    #[inline]
-    fn set_word(&mut self, group: usize, word: Word) {
-        debug_assert!(group < self.groups_usize());
-        // SAFETY: `group < self.groups`, exclusive access via `&mut self`.
-        unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
-    }
-
-    #[inline]
-    fn slots(&self) -> NonNull<(K, V)> {
-        slots_of::<K, V>(self.ctrl, self.groups_usize())
-    }
-
-    #[inline]
-    fn parts(&self) -> raw::Parts<(K, V)> {
-        raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups_usize() }
-    }
-
-    #[inline]
-    fn slot_ptr(&self, index: usize) -> *mut (K, V) {
-        debug_assert!(index < self.groups_usize() * SLOTS);
-        // SAFETY: `index < groups * SLOTS`, within the slots region.
-        unsafe { self.slots().as_ptr().add(index) }
-    }
-
-    #[inline]
-    fn slot_entry(&self, index: usize) -> &(K, V) {
-        // SAFETY: caller passes a live slot index from a probe or `Live` walk.
-        unsafe { &*self.slot_ptr(index) }
-    }
-
-    #[inline]
-    fn slot_entry_mut(&mut self, index: usize) -> &mut (K, V) {
-        // SAFETY: caller passes a live slot index with unique `&mut self`.
-        unsafe { &mut *self.slot_ptr(index) }
-    }
-
-    #[inline]
-    fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<usize> {
-        if self.groups == 0 {
-            return None;
-        }
-        find(hash, live_tag(hash), self.groups_usize(), |group| self.word(group), |at| {
-            let index = at.index();
-            key.equivalent(&self.slot_entry(index).0).then_some(index)
-        })
-    }
-
-    #[inline]
-    fn put(&mut self, at: At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
-        debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
-        let index = at.index();
-        // SAFETY: `at` is an EMPTY slot in this table's allocation.
-        unsafe { raw::fill(self.parts(), at, hash, entry) };
-        self.items += 1;
-        self.growth_left -= 1;
-        index
-    }
-
-    #[inline]
-    fn live(&self) -> Live {
-        Live::over(self.ctrl, self.groups_usize(), self.len())
-    }
-
-    fn take(&mut self, index: usize) -> (K, V) {
-        let (group, slot) = (index / SLOTS, index % SLOTS);
-        let word = self.word(group);
-        debug_assert!(word.tag_at(slot) != DEAD && word.tag_at(slot) != EMPTY);
-        let (left, room) = raw::removal(word);
-        if room {
-            self.growth_left += 1;
-        }
-        self.set_word(group, word.with(slot, left));
-        self.items -= 1;
-        // SAFETY: slot was live and has just been untagged, so read once.
-        unsafe { self.slot_ptr(index).read() }
-    }
-
-    /// Iterates live `(&K, &V)` entries in slot order.
-    #[inline]
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter {
-            live: self.live(),
-            ctrl: self.ctrl,
-            groups: self.groups_usize(),
-            slots: self.slots(),
-            marker: PhantomData,
-        }
-    }
+    compact_map_methods!(false);
 
     /// Iterates live `(&K, &mut V)` entries in slot order.
     #[inline]
@@ -335,45 +437,6 @@ impl<K, V, S> Map<K, V, S> {
     #[inline]
     pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
         ValuesMut(self.iter_mut())
-    }
-
-    /// Drops every entry and resets all control tags to empty, keeping the allocation.
-    pub fn clear(&mut self) {
-        struct Untag<'m, K, V, S>(&'m mut Map<K, V, S>);
-        impl<K, V, S> Drop for Untag<'_, K, V, S> {
-            fn drop(&mut self) {
-                let groups = self.0.groups_usize();
-                for group in 0..groups {
-                    self.0.set_word(group, Ctrl::<SLOTS>(0));
-                }
-                self.0.growth_left = self.0.groups * GROUP_LIMIT_U32;
-            }
-        }
-        let mut live = self.live();
-        self.items = 0;
-        let (ctrl, groups) = (self.ctrl, self.groups_usize());
-        let _untag = Untag(self);
-        if mem::needs_drop::<(K, V)>() {
-            let slots = slots_of::<K, V>(ctrl, groups);
-            while let Some(index) = live.next_in(ctrl, groups) {
-                // SAFETY: `index` was live before `clear` and is dropped once.
-                unsafe { slots.as_ptr().add(index).drop_in_place() };
-            }
-        }
-    }
-
-    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut live = self.live();
-        let ctrl = self.ctrl;
-        let groups = self.groups_usize();
-        while let Some(index) = live.next_in(ctrl, groups) {
-            // SAFETY: `index` is live and exclusively borrowed.
-            let (key, value) = unsafe { &mut *self.slot_ptr(index) };
-            if !keep(key, value) {
-                drop(self.take(index));
-            }
-        }
     }
 
     /// Clones `self` into a new map backed by the active `using alloc: Alloc<'_>`, preserving slot
@@ -532,10 +595,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         }
     }
 
-    #[inline]
-    fn hash_of(&self, key: &K) -> u64 {
-        <S as KeyHash<K>>::hash_key(&self.hasher, key)
-    }
+    compact_lookup!();
 
     /// Reserves room for at least `additional` more entries without reallocating.
     #[inline]
@@ -612,7 +672,8 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
             return Err(overflow);
         };
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&alloc, groups)?;
-        debug_assert_eq!(slots, slots_of::<K, V>(ctrl, groups));
+        // SAFETY: this block was just allocated for these groups of pairs.
+        debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
         let fresh_guard = DropGuard::new((ctrl, groups), |(c, g)| {
             // SAFETY: fresh block allocated above in `alloc`, owns no live values on panic.
             unsafe { raw::deallocate::<(K, V), _>(c, g, &alloc) };
@@ -643,16 +704,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     using alloc: Alloc<'_>
     {
         if self.growth_left > 0 {
-            return Ok(find_or_vacant(
-                hash,
-                live_tag(hash),
-                self.groups_usize(),
-                |group| self.word(group),
-                |at| {
-                    let index = at.index();
-                    key.equivalent(&self.slot_entry(index).0).then_some(index)
-                },
-            ));
+            return Ok(self.probe(hash, key));
         }
         if let Some(index) = self.find(hash, key) {
             return Ok(Ok(index));
@@ -729,16 +781,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
             }
             self.try_reserve(1)?;
         }
-        let slot = find_or_vacant(
-            hash,
-            live_tag(hash),
-            self.groups_usize(),
-            |group| self.word(group),
-            |at| {
-                let index = at.index();
-                key.equivalent(&self.slot_entry(index).0).then_some(index)
-            },
-        );
+        let slot = self.probe(hash, key);
         let index = match slot {
             Ok(index) => index,
             Err(at) => {
@@ -771,47 +814,15 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         }
     }
 
-    /// Looks up `key` without requiring an allocator.
-    #[inline]
-    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
-    where
-        S: KeyHash<Q>,
-    {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        let index = self.find(hash, key)?;
-        Some(&self.slot_entry(index).1)
-    }
-
-    /// Looks up `key` mutably without requiring an allocator.
-    #[inline]
-    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        S: KeyHash<Q>,
-    {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        let index = self.find(hash, key)?;
-        Some(&mut self.slot_entry_mut(index).1)
-    }
-
     /// Looks up `key`, returning both `&K` and `&V`.
     #[inline]
     pub fn get_key_value<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<(&K, &V)>
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        let index = self.find(hash, key)?;
+        let index = self.find_key(key)?;
         let (k, v) = self.slot_entry(index);
         Some((k, v))
-    }
-
-    /// Returns `true` if `key` is present.
-    #[inline]
-    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.get(key).is_some()
     }
 
     /// Removes `key`, returning its value if present.
@@ -828,8 +839,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
-        let index = self.find(hash, key)?;
+        let index = self.find_key(key)?;
         Some(self.take(index))
     }
 }
@@ -1075,32 +1085,22 @@ impl<T, S> Set<T, S> {
     }
 }
 
-impl<'a, T, S> DropWith<Alloc<'a>> for Set<T, S> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { map } = self;
-        map.drop_with(cx);
-    }
+macro_rules! set_drop {
+    ($set:ident, $context:ident) => {
+        impl<'a, T, S> DropWith<$context<'a>> for $set<T, S> {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: $context<'a>) {
+                let Self { map } = self;
+                map.drop_with(cx);
+            }
+        }
+    };
 }
 
-impl<'a, T, S> DropWith<Bump<'a>> for Set<T, S> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { map } = self;
-        map.drop_with(cx);
-    }
-}
-
-impl<'a, T, S> DropWith<Arena<'a>> for Set<T, S> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { map } = self;
-        map.drop_with(cx);
-    }
-}
+set_drop!(Set, Alloc);
+set_drop!(Set, Bump);
+set_drop!(Set, Arena);
 
 impl<T: Eq, S: KeyHash<T>> Set<T, S> {
     #[inline]
@@ -1250,32 +1250,38 @@ pub struct Iter<'a, K, V> {
     marker: PhantomData<&'a (K, V)>,
 }
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
+macro_rules! compact_iter {
+    () => {
+        impl<'a, K, V> Iterator for Iter<'a, K, V> {
+            type Item = (&'a K, &'a V);
 
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        let index = self.live.next_in(self.ctrl, self.groups)?;
-        // SAFETY: `index` is live and borrowed for `'a`.
-        let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
-        Some((k, v))
-    }
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                let index = self.live.next_in(self.ctrl, self.groups)?;
+                // SAFETY: `index` is live and borrowed for `'a`.
+                let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
+                Some((k, v))
+            }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.live.left();
-        (rem, Some(rem))
-    }
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let rem = self.live.left();
+                (rem, Some(rem))
+            }
+        }
+
+        impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
+            #[inline]
+            fn len(&self) -> usize {
+                self.live.left()
+            }
+        }
+
+        impl<K, V> FusedIterator for Iter<'_, K, V> {}
+    };
 }
 
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.live.left()
-    }
-}
-
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
+compact_iter!();
 
 /// Mutable iterator over live `(&K, &mut V)` entries of a [`Map`].
 pub struct IterMut<'a, K, V> {
@@ -1316,80 +1322,36 @@ impl<K, V> FusedIterator for IterMut<'_, K, V> {}
 /// Iterator over live `&K` keys of a [`Map`].
 pub struct Keys<'a, K, V>(Iter<'a, K, V>);
 
-impl<'a, K, V> Iterator for Keys<'a, K, V> {
-    type Item = &'a K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(k, _)| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for Keys<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl<K, V> FusedIterator for Keys<'_, K, V> {}
-
 /// Iterator over live `&V` values of a [`Map`].
 pub struct Values<'a, K, V>(Iter<'a, K, V>);
-
-impl<'a, K, V> Iterator for Values<'a, K, V> {
-    type Item = &'a V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for Values<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl<K, V> FusedIterator for Values<'_, K, V> {}
 
 /// Iterator over live `&mut V` values of a [`Map`].
 pub struct ValuesMut<'a, K, V>(IterMut<'a, K, V>);
 
-impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
-    type Item = &'a mut V;
+macro_rules! project_iter {
+    ($name:ident, $item:ty, $project:expr) => {
+        impl<'a, K, V> Iterator for $name<'a, K, V> {
+            type Item = $item;
 
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(_, v)| v)
-    }
+            #[inline]
+            fn next(&mut self) -> Option<Self::Item> {
+                self.0.next().map($project)
+            }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.0.size_hint()
+            }
+        }
+
+        impl<K, V> ExactSizeIterator for $name<'_, K, V> {}
+        impl<K, V> FusedIterator for $name<'_, K, V> {}
+    };
 }
 
-impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
+project_iter!(Keys, &'a K, |(k, _)| k);
+project_iter!(Values, &'a V, |(_, v)| v);
+project_iter!(ValuesMut, &'a mut V, |(_, v)| v);
 
 /// Iterator over live `&T` elements of a [`Set`].
 pub struct SetIter<'a, T>(Keys<'a, T, ()>);
@@ -1433,13 +1395,6 @@ fn order_held(at: usize) -> u32 {
         Ok(v) => v,
         Err(_) => panic!("blaze_hash::cap::OrderMap: exceeds u32::MAX entries"),
     }
-}
-
-#[inline]
-fn idx_slots_of(ctrl: NonNull<u64>, groups: usize) -> NonNull<u32> {
-    let offset = (groups * size_of::<u64>()).next_multiple_of(mem::align_of::<u32>());
-    // SAFETY: matches `raw::layout::<u32>(groups)` offset inside the allocation.
-    unsafe { ctrl.cast::<u8>().add(offset).cast() }
 }
 
 /// Zero-stored-allocator insertion-ordered hash map (**40 B** on 64-bit with a zero-sized hasher,
@@ -1577,7 +1532,8 @@ impl<K, V, S> OrderMap<K, V, S> {
 
     #[inline]
     fn idx_slots(&self) -> NonNull<u32> {
-        idx_slots_of(self.idx_ctrl, self.idx_groups_usize())
+        // SAFETY: the index slab stores u32 entry positions.
+        unsafe { slots_of::<u32>(self.idx_ctrl, self.idx_groups_usize()) }
     }
 
     #[inline]
@@ -2297,32 +2253,9 @@ impl<T: Eq, S: KeyHash<T>> OrderSet<T, S> {
     }
 }
 
-impl<'a, T, S> DropWith<Alloc<'a>> for OrderSet<T, S> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { map } = self;
-        map.drop_with(cx);
-    }
-}
-
-impl<'a, T, S> DropWith<Bump<'a>> for OrderSet<T, S> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { map } = self;
-        map.drop_with(cx);
-    }
-}
-
-impl<'a, T, S> DropWith<Arena<'a>> for OrderSet<T, S> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { map } = self;
-        map.drop_with(cx);
-    }
-}
+set_drop!(OrderSet, Alloc);
+set_drop!(OrderSet, Bump);
+set_drop!(OrderSet, Arena);
 
 impl<T: PartialEq, S> PartialEq for OrderSet<T, S> {
     fn eq(&self, other: &Self) -> bool {
@@ -2995,32 +2928,9 @@ pub mod shared {
         }
     }
 
-    impl<'a, T, S> DropWith<Alloc<'a>> for Set<T, S> {
-        #[inline]
-        #[blaze::consumes]
-        fn drop_with(self, cx: Alloc<'a>) {
-            let Self { map } = self;
-            map.drop_with(cx);
-        }
-    }
-
-    impl<'a, T, S> DropWith<Bump<'a>> for Set<T, S> {
-        #[inline]
-        #[blaze::consumes]
-        fn drop_with(self, cx: Bump<'a>) {
-            let Self { map } = self;
-            map.drop_with(cx);
-        }
-    }
-
-    impl<'a, T, S> DropWith<Arena<'a>> for Set<T, S> {
-        #[inline]
-        #[blaze::consumes]
-        fn drop_with(self, cx: Arena<'a>) {
-            let Self { map } = self;
-            map.drop_with(cx);
-        }
-    }
+    set_drop!(Set, Alloc);
+    set_drop!(Set, Bump);
+    set_drop!(Set, Arena);
 }
 
 #[cfg(test)]

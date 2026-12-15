@@ -370,13 +370,23 @@ impl<'a> Checker<'a> {
         &self.expected.0
     }
 
-    fn decode_goal<T: Tys>(&mut self, tys: &mut T, view: View<'_>, step: StepId, cost: &mut Cost) -> Result<Pred, CheckError> {
+    fn decode_words<T: Tys>(
+        &mut self,
+        tys: &mut T,
+        words: crate::derivation::Words<'_>,
+        step: StepId,
+        cost: &mut Cost,
+    ) -> Result<Option<Pred>, CheckError> {
         self.words.0.clear();
         with alloc = self.alloc {
-            self.words.0.extend_from_iter(view.goal(step).iter());
+            self.words.0.extend_from_iter(words.iter());
         }
         cost.words_decoded += self.words.0.len().widen_to::<u64>();
-        let p = self.decode.run(tys, &self.words.0).map_err(|error| CheckError::Goal { step, error })?;
+        self.decode.run(tys, &self.words.0).map_err(|error| CheckError::Goal { step, error })
+    }
+
+    fn decode_goal<T: Tys>(&mut self, tys: &mut T, view: View<'_>, step: StepId, cost: &mut Cost) -> Result<Pred, CheckError> {
+        let p = self.decode_words(tys, view.goal(step), step, cost)?;
         let mut extra = false;
         while self.decode.take_ty().is_some() {
             extra = true;
@@ -389,12 +399,7 @@ impl<'a> Checker<'a> {
 
     /// The row's argument terms into `self.terms`, in order.
     fn decode_args<T: Tys>(&mut self, tys: &mut T, args: crate::derivation::Words<'_>, step: StepId, cost: &mut Cost) -> Result<(), CheckError> {
-        self.words.0.clear();
-        with alloc = self.alloc {
-            self.words.0.extend_from_iter(args.iter());
-        }
-        cost.words_decoded += self.words.0.len().widen_to::<u64>();
-        let p = self.decode.run(tys, &self.words.0).map_err(|error| CheckError::Goal { step, error })?;
+        let p = self.decode_words(tys, args, step, cost)?;
         self.terms.0.clear();
         while let Some(t) = self.decode.take_ty() {
             with alloc = self.alloc {

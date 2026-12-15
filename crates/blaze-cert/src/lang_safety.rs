@@ -12,13 +12,18 @@
 
 use blaze_own::{AString, AVec, Alloc, format_in};
 
-use crate::report::format_counterexample;
+use crate::report::{
+    and_all, expect_step_violation, failed_report, format_counterexample, or_all, prove_invariant,
+};
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, PredId, prove_bv,
 };
-use crate::cic_prelude::Prelude;
-use crate::coind_cegis::{CoindVerdict, TransitionSystem, prove_coinductive_invariant};
+use crate::cic_prelude::{
+    Prelude, avec as cic_avec, check_def as cic_check_def, fresh as cic_fresh, lam as cic_lam,
+    lams as cic_lams, pi as cic_pi, pis as cic_pis,
+};
+use crate::coind_cegis::TransitionSystem;
 use crate::lean_kernel::{Decl, ExprId, KernelEnv, KernelError, NameId, RecRule};
 use crate::pcc::{
     EffectManifest, VerifiedArtifact, seal_bitvec_lrat, seal_cic_export, serialize_envelope,
@@ -58,58 +63,6 @@ pub struct LangPropertyReport<'a> {
     pub verified: Option<VerifiedArtifact<'a>>,
     pub pcc_wire: Option<AString<'a>>,
     pub counterexample: Option<AString<'a>>,
-}
-
-// =================================================================================================
-// Shared Bitvector & Report Helpers
-// =================================================================================================
-
-#[inline]
-fn and_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return b.pred_const(true);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = b.pred_and(acc, next);
-        i += 1;
-    }
-    acc
-}
-
-#[inline]
-fn or_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return b.pred_const(false);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = b.pred_or(acc, next);
-        i += 1;
-    }
-    acc
-}
-
-fn failed_report<'a>(
-    name: &str,
-    kind: LangPropertyKind,
-    summary: AString<'a>,
-    counterexample: Option<AString<'a>>,
-    alloc: Alloc<'a>,
-) -> LangPropertyReport<'a> {
-    LangPropertyReport {
-        name: AString::from_str_in(name, alloc),
-        kind,
-        passed: false,
-        summary,
-        verified: None,
-        pcc_wire: None,
-        counterexample,
-    }
 }
 
 // =================================================================================================
@@ -423,94 +376,31 @@ impl TransitionSystem for BorrowRegionMachine {
 /// frame-lifetime non-dangling invariant over all unbounded traces.
 pub fn prove_memory_and_borrow_safety<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
     let machine = BorrowRegionMachine { allow_shared_while_mut: false };
-    let name = machine.name();
-    match prove_coinductive_invariant(&machine, BvOpts::default_fast(), alloc) {
-        CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
-            let wire = serialize_envelope(&envelope, alloc);
-            let summary = format_in!(
-                alloc,
-                "coinductively proved XOR mutability, zero UAF/double-free, and frame-region non-dangling (init {} LRAT steps, step {} LRAT steps)",
-                init_cert.num_proof_steps,
-                step_cert.num_proof_steps
-            );
-            LangPropertyReport {
-                name: AString::from_str_in(name, alloc),
-                kind: LangPropertyKind::MemoryAndBorrowSafety,
-                passed: true,
-                summary,
-                verified: Some(verified),
-                pcc_wire: Some(wire),
-                counterexample: None,
-            }
-        }
-        CoindVerdict::InitViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                LangPropertyKind::MemoryAndBorrowSafety,
-                format_in!(alloc, "init violated borrow invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                LangPropertyKind::MemoryAndBorrowSafety,
-                format_in!(alloc, "step violated borrow invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::BudgetExceeded { phase, conflicts } => failed_report(
-            name,
-            LangPropertyKind::MemoryAndBorrowSafety,
-            format_in!(alloc, "coind budget exceeded in `{phase}` after {conflicts} conflicts"),
-            None,
+    prove_invariant(
+        &machine,
+        LangPropertyKind::MemoryAndBorrowSafety,
+        alloc,
+        |init, step, _| format_in!(
             alloc,
+            "coinductively proved XOR mutability, zero UAF/double-free, and frame-region non-dangling (init {} LRAT steps, step {} LRAT steps)",
+            init, step
         ),
-        CoindVerdict::Refused { reason } => failed_report(
-            name,
-            LangPropertyKind::MemoryAndBorrowSafety,
-            reason,
-            None,
-            alloc,
-        ),
-    }
+        |phase, ce| format_in!(alloc, "{phase} violated borrow invariant: {}", ce),
+        |phase, conflicts| format_in!(alloc, "coind budget exceeded in `{phase}` after {conflicts} conflicts"),
+    )
 }
 
 /// Control 1: dropping the `mut_active == 0` exclusivity guard from `BorrowShared` MUST be
 /// caught as `CoindVerdict::StepViolated` with an exact aliasing counterexample.
 pub fn verify_planted_mut_aliasing_control<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
     let broken = BorrowRegionMachine { allow_shared_while_mut: true };
-    let name = broken.name();
-    match prove_coinductive_invariant(&broken, BvOpts::default_fast(), alloc) {
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            let summary = format_in!(
-                alloc,
-                "planted &mut + & aliasing hole refuted at consecution step ({})",
-                ce_str.as_str()
-            );
-            LangPropertyReport {
-                name: AString::from_str_in(name, alloc),
-                kind: LangPropertyKind::PlantedSoundnessControl,
-                passed: true,
-                summary,
-                verified: None,
-                pcc_wire: None,
-                counterexample: Some(ce_str),
-            }
-        }
-        other => failed_report(
-            name,
-            LangPropertyKind::PlantedSoundnessControl,
-            format_in!(alloc, "expected StepViolated for planted mut aliasing hole, got {other:?}"),
-            None,
-            alloc,
-        ),
-    }
+    expect_step_violation(
+        &broken,
+        LangPropertyKind::PlantedSoundnessControl,
+        alloc,
+        "planted &mut + & aliasing hole refuted at consecution step",
+        "expected StepViolated for planted mut aliasing hole",
+    )
 }
 
 // =================================================================================================
@@ -680,94 +570,31 @@ impl TransitionSystem for LinearResourceMachine {
 /// Coinductively prove `#[blaze::linear]` zero-leak and exact-once consumption safety.
 pub fn prove_linear_resource_safety<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
     let machine = LinearResourceMachine { allow_leak_on_scope_exit: false };
-    let name = machine.name();
-    match prove_coinductive_invariant(&machine, BvOpts::default_fast(), alloc) {
-        CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
-            let wire = serialize_envelope(&envelope, alloc);
-            let summary = format_in!(
-                alloc,
-                "coinductively proved #[blaze::linear] zero-leak and exact-once consumption (init {} LRAT steps, step {} LRAT steps)",
-                init_cert.num_proof_steps,
-                step_cert.num_proof_steps
-            );
-            LangPropertyReport {
-                name: AString::from_str_in(name, alloc),
-                kind: LangPropertyKind::LinearResourceSafety,
-                passed: true,
-                summary,
-                verified: Some(verified),
-                pcc_wire: Some(wire),
-                counterexample: None,
-            }
-        }
-        CoindVerdict::InitViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                LangPropertyKind::LinearResourceSafety,
-                format_in!(alloc, "init violated linear invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            failed_report(
-                name,
-                LangPropertyKind::LinearResourceSafety,
-                format_in!(alloc, "step violated linear invariant: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            )
-        }
-        CoindVerdict::BudgetExceeded { phase, conflicts } => failed_report(
-            name,
-            LangPropertyKind::LinearResourceSafety,
-            format_in!(alloc, "coind budget exceeded in `{phase}` after {conflicts} conflicts"),
-            None,
+    prove_invariant(
+        &machine,
+        LangPropertyKind::LinearResourceSafety,
+        alloc,
+        |init, step, _| format_in!(
             alloc,
+            "coinductively proved #[blaze::linear] zero-leak and exact-once consumption (init {} LRAT steps, step {} LRAT steps)",
+            init, step
         ),
-        CoindVerdict::Refused { reason } => failed_report(
-            name,
-            LangPropertyKind::LinearResourceSafety,
-            reason,
-            None,
-            alloc,
-        ),
-    }
+        |phase, ce| format_in!(alloc, "{phase} violated linear invariant: {}", ce),
+        |phase, conflicts| format_in!(alloc, "coind budget exceeded in `{phase}` after {conflicts} conflicts"),
+    )
 }
 
 /// Control 2: removing the `state != Live` guard on `ScopeExit` MUST be refuted as
 /// `CoindVerdict::StepViolated` (catches linear resource leak on early return).
 pub fn verify_planted_linear_leak_control<'a>(alloc: Alloc<'a>) -> LangPropertyReport<'a> {
     let broken = LinearResourceMachine { allow_leak_on_scope_exit: true };
-    let name = broken.name();
-    match prove_coinductive_invariant(&broken, BvOpts::default_fast(), alloc) {
-        CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            let summary = format_in!(
-                alloc,
-                "planted linear-resource early-return leak refuted at consecution step ({})",
-                ce_str.as_str()
-            );
-            LangPropertyReport {
-                name: AString::from_str_in(name, alloc),
-                kind: LangPropertyKind::PlantedSoundnessControl,
-                passed: true,
-                summary,
-                verified: None,
-                pcc_wire: None,
-                counterexample: Some(ce_str),
-            }
-        }
-        other => failed_report(
-            name,
-            LangPropertyKind::PlantedSoundnessControl,
-            format_in!(alloc, "expected StepViolated for planted linear leak hole, got {other:?}"),
-            None,
-            alloc,
-        ),
-    }
+    expect_step_violation(
+        &broken,
+        LangPropertyKind::PlantedSoundnessControl,
+        alloc,
+        "planted linear-resource early-return leak refuted at consecution step",
+        "expected StepViolated for planted linear leak hole",
+    )
 }
 
 // =================================================================================================
@@ -919,70 +746,6 @@ pub fn prove_effect_and_capability_soundness<'a>(alloc: Alloc<'a>) -> LangProper
 // =================================================================================================
 // 4. Constructive Zero-Axiom CIC Type Preservation & Progress for Core-Blaze in KernelEnv
 // =================================================================================================
-
-#[derive(Clone, Copy)]
-struct CicVar {
-    id: u32,
-    ty: ExprId,
-    expr: ExprId,
-}
-
-#[inline]
-fn cic_fresh(env: &mut KernelEnv<'_>, ty: ExprId) -> CicVar {
-    let (id, expr) = env.mk_fresh_fvar(ty);
-    CicVar { id, ty, expr }
-}
-
-#[inline]
-fn cic_lam(env: &mut KernelEnv<'_>, v: CicVar, body: ExprId) -> Result<ExprId, KernelError> {
-    let abs = env.abstract_fvar(body, v.id)?;
-    Ok(env.mk_lam(v.ty, abs))
-}
-
-#[inline]
-fn cic_pi(env: &mut KernelEnv<'_>, v: CicVar, body: ExprId) -> Result<ExprId, KernelError> {
-    let abs = env.abstract_fvar(body, v.id)?;
-    Ok(env.mk_forall(v.ty, abs))
-}
-
-fn cic_lams(
-    env: &mut KernelEnv<'_>,
-    vars: &[CicVar],
-    mut body: ExprId,
-) -> Result<ExprId, KernelError> {
-    for &v in vars.iter().rev() {
-        body = cic_lam(env, v, body)?;
-    }
-    Ok(body)
-}
-
-fn cic_pis(
-    env: &mut KernelEnv<'_>,
-    vars: &[CicVar],
-    mut body: ExprId,
-) -> Result<ExprId, KernelError> {
-    for &v in vars.iter().rev() {
-        body = cic_pi(env, v, body)?;
-    }
-    Ok(body)
-}
-
-fn cic_avec<'a, T: Copy>(alloc: Alloc<'a>, items: &[T]) -> AVec<'a, T> {
-    AVec::from_slice_in(items, alloc)
-}
-
-fn cic_check_def<'a>(
-    env: &mut KernelEnv<'a>,
-    name: NameId,
-    level_params: &[NameId],
-    ty: ExprId,
-    value: ExprId,
-    is_theorem: bool,
-) -> Result<(), KernelError> {
-    let alloc = env.alloc();
-    let lps = cic_avec(alloc, level_params);
-    env.check_decl(Decl::Def { name, level_params: lps, ty, value, is_theorem })
-}
 
 struct CoreBlazeCicHandles {
     preservation: NameId,

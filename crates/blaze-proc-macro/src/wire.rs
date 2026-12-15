@@ -39,14 +39,6 @@ pub(crate) struct Reader<'a> {
     bytes: cursor::Reader<'a>,
 }
 
-fn short(what: &'static str) -> Malformed {
-    Malformed::Short(what)
-}
-
-fn bad(what: &'static str, value: u8) -> Malformed {
-    Malformed::Tag(what, value)
-}
-
 impl<'a> Reader<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Reader<'a> {
         Reader { bytes: cursor::Reader::new(bytes) }
@@ -56,29 +48,28 @@ impl<'a> Reader<'a> {
         self.bytes.is_done()
     }
 
-    /// The bytes not read yet.
-    pub(crate) fn rest(&self) -> &'a [u8] {
-        self.bytes.remaining()
-    }
-
     pub(crate) fn u8(&mut self) -> Result<u8, Malformed> {
-        self.bytes.u8().map_err(|_| short("a byte"))
+        self.bytes.u8().map_err(|_| Malformed::Short("a byte"))
     }
 
-    pub(crate) fn bool(&mut self) -> Result<bool, Malformed> {
+    fn flag(&mut self, what: &'static str) -> Result<bool, Malformed> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            other => Err(bad("the bool", other)),
+            other => Err(Malformed::Tag(what, other)),
         }
     }
 
+    pub(crate) fn bool(&mut self) -> Result<bool, Malformed> {
+        self.flag("the bool")
+    }
+
     pub(crate) fn u32(&mut self) -> Result<u32, Malformed> {
-        self.bytes.u32().map_err(|_| short("a u32"))
+        self.bytes.u32().map_err(|_| Malformed::Short("a u32"))
     }
 
     pub(crate) fn usize(&mut self) -> Result<u64, Malformed> {
-        self.bytes.u64().map_err(|_| short("a usize"))
+        self.bytes.u64().map_err(|_| Malformed::Short("a usize"))
     }
 
     pub(crate) fn handle(&mut self) -> Result<u32, Malformed> {
@@ -91,17 +82,13 @@ impl<'a> Reader<'a> {
     pub(crate) fn str(&mut self) -> Result<&'a str, Malformed> {
         self.bytes.str_u64().map_err(|err| match err.wanted {
             cursor::Wanted::Utf8 { .. } => Malformed::NotUtf8,
-            _ => short("a string"),
+            _ => Malformed::Short("a string"),
         })
     }
 
     /// The tag of an `Option`: whether it is `Some`.
     pub(crate) fn some(&mut self) -> Result<bool, Malformed> {
-        match self.u8()? {
-            0 => Ok(true),
-            1 => Ok(false),
-            other => Err(bad("the Option tag", other)),
-        }
+        Ok(!self.flag("the Option tag")?)
     }
 
     pub(crate) fn bound(&mut self) -> Result<Bound<u64>, Malformed> {
@@ -109,14 +96,14 @@ impl<'a> Reader<'a> {
             0 => Ok(Bound::Included(self.usize()?)),
             1 => Ok(Bound::Excluded(self.usize()?)),
             2 => Ok(Bound::Unbounded),
-            other => Err(bad("the Bound tag", other)),
+            other => Err(Malformed::Tag("the Bound tag", other)),
         }
     }
 
     /// The length of a `Vec`.
     pub(crate) fn count(&mut self) -> Result<usize, Malformed> {
         // Each element is at least a byte: a length past the bytes left is no request.
-        self.bytes.count_u64(1).map_err(|_| short("a list"))
+        self.bytes.count_u64(1).map_err(|_| Malformed::Short("a list"))
     }
 }
 
@@ -159,11 +146,11 @@ impl Writer<'_> {
     }
 
     pub(crate) fn some(&mut self, some: bool) {
-        self.out.put_u8(if some { 0 } else { 1 });
+        self.bool(!some);
     }
 
     pub(crate) fn ok(&mut self, ok: bool) {
-        self.out.put_u8(if ok { 0 } else { 1 });
+        self.bool(!ok);
     }
 }
 

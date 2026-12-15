@@ -7,10 +7,12 @@
 
 use core::fmt;
 
-use blaze_int::{Int, idx, len32};
+use blaze_int::{Int, idx};
 use blaze_own::cap::Vec;
 use blaze_own::{AString, AVec, Alloc, format_in};
 
+use crate::opt_gate::splitmix64;
+use crate::bv_lrat::count32;
 use crate::guarded::{Guarded, guard};
 
 use crate::cic_prelude::Prelude;
@@ -170,14 +172,14 @@ impl<'a> CicFn<'a> {
 
     /// Append a typed parameter and return its 0-based parameter index.
     pub fn add_param(&mut self, name: &'a str, ty: CicTy) -> u32 {
-        let id = len32(self.params.len()).unwrap_or_else(|e| e.stop());
+        let id = count32(self.params.len());
         self.params.push(CicParam { name, ty });
         id
     }
 
     /// Append an expression node and return its [`CicExprId`].
     pub fn push_expr(&mut self, expr: CicExpr) -> CicExprId {
-        let id = len32(self.exprs.len()).unwrap_or_else(|e| e.stop());
+        let id = count32(self.exprs.len());
         self.exprs.push(expr);
         CicExprId(id)
     }
@@ -701,27 +703,6 @@ fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
 // Deterministic SplitMix64 & SMT Corner-Case Generator
 // =================================================================================================
 
-#[derive(Clone, Copy, Debug)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    #[inline]
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
 /// Harvest integer constants appearing anywhere in `funcs` so corner-case generation
 /// automatically hits boundaries (`k - 1`, `k`, `k + 1`).
 fn harvest_literals<'a>(funcs: &[&CicFn<'_>]) -> Guarded<'a, Vec<i128>> using alloc: Alloc<'a> {
@@ -900,15 +881,15 @@ fn corner_values_for_ty<'a>(
     storage
 }
 
-fn sample_val(ty: CicTy, rng: &mut SplitMix64, corners: &[EvalVal], draw_idx: u32) -> EvalVal {
+fn sample_val(ty: CicTy, rng: &mut u64, corners: &[EvalVal], draw_idx: u32) -> EvalVal {
     // 25% pick a corner value, 25% pick a small-magnitude value, 50% full range.
     let mode = draw_idx & 3;
     if mode == 0 && !corners.is_empty() {
         let len_u64: u64 = corners.len().widen_to();
-        let pick_u32: u32 = (rng.next_u64() % len_u64).truncate_to();
+        let pick_u32: u32 = (splitmix64(rng) % len_u64).truncate_to();
         return corners[idx(pick_u32)];
     }
-    let r = rng.next_u64();
+    let r = splitmix64(rng);
     match ty {
         CicTy::Unit => EvalVal::Unit,
         CicTy::Bool => EvalVal::Bool((r & 1) != 0),
@@ -1048,7 +1029,7 @@ fn visit_test_inputs<T>(
     }
 
     // 3. Deterministic SplitMix64 random sampling.
-    let mut rng = SplitMix64::new(seed ^ 0xA24B_AED4_963E_E407);
+    let mut rng = seed ^ 0xA24B_AED4_963E_E407;
     let draw_count = samples.max(64);
     for draw in 0..draw_count {
         for i in 0..arity {
@@ -1236,34 +1217,6 @@ pub fn check_vacuity<'a>(
 // Adaptive CIC Builders (Over Prelude's NameId Fields + KernelEnv Introspection)
 // =================================================================================================
 
-#[inline]
-pub(crate) fn cic_app2<'a>(
-    env: &mut KernelEnv<'a>,
-    name: NameId,
-    a: ExprId,
-    b: ExprId,
-) -> ExprId {
-    let c = env.mk_const(name, &[]);
-    env.mk_apps(c, &[a, b])
-}
-
-#[inline]
-pub(crate) fn cic_app3<'a>(
-    env: &mut KernelEnv<'a>,
-    name: NameId,
-    a: ExprId,
-    b: ExprId,
-    c3: ExprId,
-) -> ExprId {
-    let c = env.mk_const(name, &[]);
-    env.mk_apps(c, &[a, b, c3])
-}
-
-#[inline]
-pub(crate) fn cic_bool<'a>(env: &mut KernelEnv<'a>, prelude: &Prelude, b: bool) -> ExprId {
-    env.mk_const(if b { prelude.bool_true } else { prelude.bool_false }, &[])
-}
-
 /// Construct a CIC `Nat` constant: uses `Nat.zero` / `Nat.succ` for small numerals (`<= 16`)
 /// so pattern matching and recursor iota-reduction fire syntactically, and `Expr::Lit(Nat)` above.
 pub(crate) fn cic_nat<'a>(env: &mut KernelEnv<'a>, prelude: &Prelude, n: u64) -> ExprId {
@@ -1297,6 +1250,17 @@ pub(crate) fn decl_takes_leading_type(env: &KernelEnv<'_>, name: NameId) -> bool
     )
 }
 
+/// Apply the type argument, inferring its universe only for polymorphic declarations.
+fn apply_type(env: &mut KernelEnv<'_>, name: NameId, ty: ExprId) -> Result<ExprId, KernelError> {
+    let head = if env.decl_level_params(name).len() == 1 {
+        let u = env.infer_sort(ty)?;
+        env.mk_const(name, &[u])
+    } else {
+        env.mk_const(name, &[])
+    };
+    Ok(env.mk_app(head, ty))
+}
+
 /// Construct `Eq α a b` adapting cleanly to `Eq`'s universe level parameter count (`0` or `1`).
 pub(crate) fn cic_eq<'a>(
     env: &mut KernelEnv<'a>,
@@ -1305,14 +1269,8 @@ pub(crate) fn cic_eq<'a>(
     lhs: ExprId,
     rhs: ExprId,
 ) -> Result<ExprId, KernelError> {
-    let lp_len = env.decl_level_params(prelude.eq).len();
-    let eq_c = if lp_len == 1 {
-        let u = env.infer_sort(ty)?;
-        env.mk_const(prelude.eq, &[u])
-    } else {
-        env.mk_const(prelude.eq, &[])
-    };
-    Ok(env.mk_apps(eq_c, &[ty, lhs, rhs]))
+    let eq = apply_type(env, prelude.eq, ty)?;
+    Ok(env.mk_apps(eq, &[lhs, rhs]))
 }
 
 /// Construct `Eq.refl α a` adapting cleanly to `Eq.refl`'s universe level parameter count.
@@ -1322,14 +1280,8 @@ pub(crate) fn cic_eq_refl<'a>(
     ty: ExprId,
     a: ExprId,
 ) -> Result<ExprId, KernelError> {
-    let lp_len = env.decl_level_params(prelude.eq_refl).len();
-    let refl_c = if lp_len == 1 {
-        let u = env.infer_sort(ty)?;
-        env.mk_const(prelude.eq_refl, &[u])
-    } else {
-        env.mk_const(prelude.eq_refl, &[])
-    };
-    Ok(env.mk_apps(refl_c, &[ty, a]))
+    let refl = apply_type(env, prelude.eq_refl, ty)?;
+    Ok(env.mk_app(refl, a))
 }
 
 /// Construct `Eq.rec α a (fun x _ => motive_fn x) minor b h_ab` with zero axioms.
@@ -1565,7 +1517,7 @@ fn lift_to_word_if_needed<'a>(
     if env.is_def_eq(val_ty, bool_ty).unwrap_or(false) {
         let w1 = cic_word_lit(env, prelude, 1);
         let w0 = cic_word_lit(env, prelude, 0);
-        return cic_app3(env, prelude.word_select, val, w1, w0);
+        return prelude.mk_app3(env, prelude.word_select, val, w1, w0);
     }
     cic_word_lit(env, prelude, 0)
 }
@@ -1578,53 +1530,23 @@ pub(crate) fn cic_outcome_ok<'a>(
     val: ExprId,
 ) -> Result<ExprId, KernelError> {
     if decl_takes_leading_type(env, prelude.outcome_ok) {
-        let ok_c = if env.decl_level_params(prelude.outcome_ok).len() == 1 {
-            let u = env.infer_sort(val_ty)?;
-            env.mk_const(prelude.outcome_ok, &[u])
-        } else {
-            env.mk_const(prelude.outcome_ok, &[])
-        };
-        Ok(env.mk_apps(ok_c, &[val_ty, val]))
+        let ok = apply_type(env, prelude.outcome_ok, val_ty)?;
+        Ok(env.mk_app(ok, val))
     } else {
         let w = lift_to_word_if_needed(env, prelude, val_ty, val);
-        let ok_c = env.mk_const(prelude.outcome_ok, &[]);
-        Ok(env.mk_app(ok_c, w))
+        Ok(prelude.mk_outcome_ok(env, w))
     }
 }
 
-pub(crate) fn cic_outcome_trap<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
+fn adaptive_head(
+    env: &mut KernelEnv<'_>,
+    name: NameId,
     val_ty: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if decl_takes_leading_type(env, prelude.outcome_trap) {
-        let trap_c = if env.decl_level_params(prelude.outcome_trap).len() == 1 {
-            let u = env.infer_sort(val_ty)?;
-            env.mk_const(prelude.outcome_trap, &[u])
-        } else {
-            env.mk_const(prelude.outcome_trap, &[])
-        };
-        Ok(env.mk_app(trap_c, val_ty))
+    if decl_takes_leading_type(env, name) {
+        apply_type(env, name, val_ty)
     } else {
-        Ok(env.mk_const(prelude.outcome_trap, &[]))
-    }
-}
-
-pub(crate) fn cic_outcome_ub<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
-    val_ty: ExprId,
-) -> Result<ExprId, KernelError> {
-    if decl_takes_leading_type(env, prelude.outcome_ub) {
-        let ub_c = if env.decl_level_params(prelude.outcome_ub).len() == 1 {
-            let u = env.infer_sort(val_ty)?;
-            env.mk_const(prelude.outcome_ub, &[u])
-        } else {
-            env.mk_const(prelude.outcome_ub, &[])
-        };
-        Ok(env.mk_app(ub_c, val_ty))
-    } else {
-        Ok(env.mk_const(prelude.outcome_ub, &[]))
+        Ok(env.mk_const(name, &[]))
     }
 }
 
@@ -1635,17 +1557,8 @@ pub(crate) fn cic_outcome_refines<'a>(
     after_out: ExprId,
     before_out: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if decl_takes_leading_type(env, prelude.outcome_refines) {
-        let ref_c = if env.decl_level_params(prelude.outcome_refines).len() == 1 {
-            let u = env.infer_sort(val_ty)?;
-            env.mk_const(prelude.outcome_refines, &[u])
-        } else {
-            env.mk_const(prelude.outcome_refines, &[])
-        };
-        Ok(env.mk_apps(ref_c, &[val_ty, after_out, before_out]))
-    } else {
-        Ok(cic_app2(env, prelude.outcome_refines, after_out, before_out))
-    }
+    let head = adaptive_head(env, prelude.outcome_refines, val_ty)?;
+    Ok(env.mk_apps(head, &[after_out, before_out]))
 }
 
 pub(crate) fn cic_refines_refl<'a>(
@@ -1654,18 +1567,8 @@ pub(crate) fn cic_refines_refl<'a>(
     val_ty: ExprId,
     out: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if decl_takes_leading_type(env, prelude.refines_refl) {
-        let c = if env.decl_level_params(prelude.refines_refl).len() == 1 {
-            let u = env.infer_sort(val_ty)?;
-            env.mk_const(prelude.refines_refl, &[u])
-        } else {
-            env.mk_const(prelude.refines_refl, &[])
-        };
-        Ok(env.mk_apps(c, &[val_ty, out]))
-    } else {
-        let c = env.mk_const(prelude.refines_refl, &[]);
-        Ok(env.mk_app(c, out))
-    }
+    let head = adaptive_head(env, prelude.refines_refl, val_ty)?;
+    Ok(env.mk_apps(head, &[out]))
 }
 
 pub(crate) fn cic_refines_ub<'a>(
@@ -1674,18 +1577,8 @@ pub(crate) fn cic_refines_ub<'a>(
     val_ty: ExprId,
     after_out: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if decl_takes_leading_type(env, prelude.refines_ub) {
-        let c = if env.decl_level_params(prelude.refines_ub).len() == 1 {
-            let u = env.infer_sort(val_ty)?;
-            env.mk_const(prelude.refines_ub, &[u])
-        } else {
-            env.mk_const(prelude.refines_ub, &[])
-        };
-        Ok(env.mk_apps(c, &[val_ty, after_out]))
-    } else {
-        let c = env.mk_const(prelude.refines_ub, &[]);
-        Ok(env.mk_app(c, after_out))
-    }
+    let head = adaptive_head(env, prelude.refines_ub, val_ty)?;
+    Ok(env.mk_apps(head, &[after_out]))
 }
 
 pub(crate) fn cic_bool_cond<'a>(
@@ -1696,17 +1589,8 @@ pub(crate) fn cic_bool_cond<'a>(
     then_v: ExprId,
     else_v: ExprId,
 ) -> Result<ExprId, KernelError> {
-    if decl_takes_leading_type(env, prelude.bool_cond) {
-        let c = if env.decl_level_params(prelude.bool_cond).len() == 1 {
-            let u = env.infer_sort(branch_ty)?;
-            env.mk_const(prelude.bool_cond, &[u])
-        } else {
-            env.mk_const(prelude.bool_cond, &[])
-        };
-        Ok(env.mk_apps(c, &[branch_ty, cond, then_v, else_v]))
-    } else {
-        Ok(cic_app3(env, prelude.bool_cond, cond, then_v, else_v))
-    }
+    let head = adaptive_head(env, prelude.bool_cond, branch_ty)?;
+    Ok(env.mk_apps(head, &[cond, then_v, else_v]))
 }
 
 // =================================================================================================
@@ -1730,7 +1614,7 @@ pub fn bool_expr_to_prop<'a>(
     bool_expr: ExprId,
 ) -> Result<ExprId, KernelError> {
     let bool_ty = env.mk_const(prelude.ty_bool, &[]);
-    let true_val = cic_bool(env, prelude, true);
+    let true_val = prelude.mk_bool(env, true);
     cic_eq(env, prelude, bool_ty, bool_expr, true_val)
 }
 
@@ -1770,7 +1654,7 @@ fn lower_expr_rec<'a>(
             .copied()
             .ok_or(KernelError::LooseBVar(i)),
         CicExpr::Result => ret_expr.ok_or(KernelError::LooseBVar(u32::MAX)),
-        CicExpr::BoolLit(b) => Ok(cic_bool(env, prelude, b)),
+        CicExpr::BoolLit(b) => Ok(prelude.mk_bool(env, b)),
         CicExpr::UintLit(n) => {
             if func.ret_ty == CicTy::Nat
                 && func.params.as_slice().iter().all(|p| p.ty == CicTy::Nat)
@@ -1879,7 +1763,7 @@ fn lower_expr_rec<'a>(
                     cic_bool_cond(env, prelude, nat_ty, c, t, e)
                 }
                 CicTy::Uint(_) | CicTy::Int(_) | CicTy::Unit => {
-                    Ok(cic_app3(env, prelude.word_select, c, t, e))
+                    Ok(prelude.mk_app3(env, prelude.word_select, c, t, e))
                 }
             }
         }
@@ -1902,14 +1786,14 @@ fn lower_expr_with_expected_ty<'a>(
                 let u = if n <= 0 { 0 } else { u64::try_from(n).unwrap_or(u64::MAX) };
                 Ok(cic_nat(env, prelude, u))
             }
-            CicTy::Bool => Ok(cic_bool(env, prelude, n != 0)),
+            CicTy::Bool => Ok(prelude.mk_bool(env, n != 0)),
             CicTy::Uint(_) | CicTy::Int(_) | CicTy::Unit => {
                 Ok(cic_word_lit(env, prelude, low_u64_of_i128(n)))
             }
         },
         Some(CicExpr::UintLit(n)) => match expected {
             CicTy::Nat => Ok(cic_nat(env, prelude, n)),
-            CicTy::Bool => Ok(cic_bool(env, prelude, n != 0)),
+            CicTy::Bool => Ok(prelude.mk_bool(env, n != 0)),
             CicTy::Uint(_) | CicTy::Int(_) | CicTy::Unit => Ok(cic_word_lit(env, prelude, n)),
         },
         _ => lower_expr_rec(env, prelude, func, expr_id, param_fvars, ret_expr, depth),
@@ -1924,31 +1808,31 @@ fn lower_bool_binop<'a>(
     r: ExprId,
 ) -> ExprId {
     match op {
-        CicBinOp::And | CicBinOp::BitAnd => cic_app2(env, prelude.bool_and, l, r),
-        CicBinOp::Or | CicBinOp::BitOr => cic_app2(env, prelude.bool_or, l, r),
-        CicBinOp::BitXor | CicBinOp::Ne => cic_app2(env, prelude.bool_xor, l, r),
-        CicBinOp::Eq => cic_app2(env, prelude.bool_beq, l, r),
+        CicBinOp::And | CicBinOp::BitAnd => prelude.mk_app2(env, prelude.bool_and, l, r),
+        CicBinOp::Or | CicBinOp::BitOr => prelude.mk_app2(env, prelude.bool_or, l, r),
+        CicBinOp::BitXor | CicBinOp::Ne => prelude.mk_app2(env, prelude.bool_xor, l, r),
+        CicBinOp::Eq => prelude.mk_app2(env, prelude.bool_beq, l, r),
         CicBinOp::Implies | CicBinOp::Le => {
             let not_c = env.mk_const(prelude.bool_not, &[]);
             let not_l = env.mk_app(not_c, l);
-            cic_app2(env, prelude.bool_or, not_l, r)
+            prelude.mk_app2(env, prelude.bool_or, not_l, r)
         }
         CicBinOp::Lt => {
             let not_c = env.mk_const(prelude.bool_not, &[]);
             let not_l = env.mk_app(not_c, l);
-            cic_app2(env, prelude.bool_and, not_l, r)
+            prelude.mk_app2(env, prelude.bool_and, not_l, r)
         }
         CicBinOp::Gt => {
             let not_c = env.mk_const(prelude.bool_not, &[]);
             let not_r = env.mk_app(not_c, r);
-            cic_app2(env, prelude.bool_and, l, not_r)
+            prelude.mk_app2(env, prelude.bool_and, l, not_r)
         }
         CicBinOp::Ge => {
             let not_c = env.mk_const(prelude.bool_not, &[]);
             let not_r = env.mk_app(not_c, r);
-            cic_app2(env, prelude.bool_or, l, not_r)
+            prelude.mk_app2(env, prelude.bool_or, l, not_r)
         }
-        _ => cic_app2(env, prelude.bool_beq, l, r),
+        _ => prelude.mk_app2(env, prelude.bool_beq, l, r),
     }
 }
 
@@ -1960,19 +1844,19 @@ fn lower_nat_binop<'a>(
     r: ExprId,
 ) -> ExprId {
     match op {
-        CicBinOp::Add => cic_app2(env, prelude.nat_add, l, r),
-        CicBinOp::Sub => cic_app2(env, prelude.nat_sub, l, r),
-        CicBinOp::Mul => cic_app2(env, prelude.nat_mul, l, r),
-        CicBinOp::Eq => cic_app2(env, prelude.nat_beq, l, r),
+        CicBinOp::Add => prelude.mk_app2(env, prelude.nat_add, l, r),
+        CicBinOp::Sub => prelude.mk_app2(env, prelude.nat_sub, l, r),
+        CicBinOp::Mul => prelude.mk_app2(env, prelude.nat_mul, l, r),
+        CicBinOp::Eq => prelude.mk_app2(env, prelude.nat_beq, l, r),
         CicBinOp::Ne => {
-            let eq = cic_app2(env, prelude.nat_beq, l, r);
+            let eq = prelude.mk_app2(env, prelude.nat_beq, l, r);
             let not_c = env.mk_const(prelude.bool_not, &[]);
             env.mk_app(not_c, eq)
         }
-        CicBinOp::Le => cic_app2(env, prelude.nat_ble, l, r),
-        CicBinOp::Lt => cic_app2(env, prelude.nat_blt, l, r),
-        CicBinOp::Ge => cic_app2(env, prelude.nat_ble, r, l),
-        CicBinOp::Gt => cic_app2(env, prelude.nat_blt, r, l),
+        CicBinOp::Le => prelude.mk_app2(env, prelude.nat_ble, l, r),
+        CicBinOp::Lt => prelude.mk_app2(env, prelude.nat_blt, l, r),
+        CicBinOp::Ge => prelude.mk_app2(env, prelude.nat_ble, r, l),
+        CicBinOp::Gt => prelude.mk_app2(env, prelude.nat_blt, r, l),
         _ => {
             let mk_c = env.mk_const(prelude.word_mk, &[]);
             let wl = env.mk_app(mk_c, l);
@@ -2010,7 +1894,7 @@ fn lower_word_binop<'a>(
         CicBinOp::Ge => prelude.word_ge,
         CicBinOp::Implies => prelude.word_or,
     };
-    cic_app2(env, op_name, l, r)
+    prelude.mk_app2(env, op_name, l, r)
 }
 
 /// Lower a [`CicFn`] body directly into a CIC `Outcome` expression (`Outcome.ok`,
@@ -2023,8 +1907,8 @@ pub fn lower_fn_to_outcome_cic<'a>(
 ) -> Result<ExprId, KernelError> {
     let val_ty = lower_ty_to_cic(env, prelude, func.ret_ty);
     match func.expr(func.body) {
-        Some(CicExpr::Trap) => cic_outcome_trap(env, prelude, val_ty),
-        Some(CicExpr::Ub) => cic_outcome_ub(env, prelude, val_ty),
+        Some(CicExpr::Trap) => adaptive_head(env, prelude.outcome_trap, val_ty),
+        Some(CicExpr::Ub) => adaptive_head(env, prelude.outcome_ub, val_ty),
         _ => {
             let val = lower_expr_to_cic(env, prelude, func, func.body, param_fvars, None)?;
             cic_outcome_ok(env, prelude, val_ty, val)
@@ -2096,7 +1980,7 @@ pub fn lower_fn_to_prop_cic<'a>(
             let ens_p = bool_expr_to_prop(env, prelude, ens_b)?;
             conj = Some(match conj {
                 None => ens_p,
-                Some(prev) => cic_app2(env, prelude.prop_and, prev, ens_p),
+                Some(prev) => prelude.mk_app2(env, prelude.prop_and, prev, ens_p),
             });
         }
         conj.unwrap_or_else(|| env.mk_const(prelude.prop_true, &[]))

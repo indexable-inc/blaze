@@ -17,21 +17,13 @@ impl Lower<'_> {
         let span = self.nsp(pat.syntax());
         let kind = match pat {
             ra::Pat::IdentPat(p) => {
-                let by_ref = match p.ref_token() {
-                    Some(_) => ast::ByRef::Yes(
-                        ast::Pinnedness::Not,
-                        if p.mut_token().is_some() {
-                            ast::Mutability::Mut
-                        } else {
-                            ast::Mutability::Not
-                        },
+                let mutbl = super::mutability(p.mut_token());
+                let (by_ref, mutbl) = match p.ref_token() {
+                    Some(_) => (
+                        ast::ByRef::Yes(ast::Pinnedness::Not, mutbl),
+                        ast::Mutability::Not,
                     ),
-                    None => ast::ByRef::No,
-                };
-                let mutbl = if p.ref_token().is_none() && p.mut_token().is_some() {
-                    ast::Mutability::Mut
-                } else {
-                    ast::Mutability::Not
+                    None => (ast::ByRef::No, mutbl),
                 };
                 let ident = match p.name() {
                     Some(n) => self.name(n),
@@ -57,12 +49,7 @@ impl Lower<'_> {
             },
             ra::Pat::RangePat(p) => {
                 use syntax::view::RangeItem as _;
-                let op = p
-                    .syntax()
-                    .children_with_tokens()
-                    .filter_map(|e| e.into_token())
-                    .find(|t| matches!(t.kind(), T![..] | T![..=] | T![...]));
-                let Some(op) = op else {
+                let Some(op) = super::expr::range_op(p.syntax()) else {
                     return self.pat_err(span);
                 };
                 let end = match op.kind() {
@@ -79,10 +66,7 @@ impl Lower<'_> {
                 ast::PatKind::Range(start, hi, re)
             }
             ra::Pat::RecordPat(p) => {
-                let (qself, path) = match p.path() {
-                    Some(path) => self.path(path),
-                    None => (None, self.err_path(span)),
-                };
+                let (qself, path) = self.opt_path(p.path(), span);
                 let mut fields = ThinVec::new();
                 let mut rest = ast::PatFieldsRest::None;
                 if let Some(list) = p.record_pat_field_list() {
@@ -96,10 +80,7 @@ impl Lower<'_> {
                 ast::PatKind::Struct(qself, path, fields, rest)
             }
             ra::Pat::TupleStructPat(p) => {
-                let (qself, path) = match p.path() {
-                    Some(path) => self.path(path),
-                    None => (None, self.err_path(span)),
-                };
+                let (qself, path) = self.opt_path(p.path(), span);
                 ast::PatKind::TupleStruct(
                     qself,
                     path,
@@ -132,11 +113,7 @@ impl Lower<'_> {
                 ast::PatKind::Slice(p.pats().map(|f| self.pat_val(f)).collect())
             }
             ra::Pat::RefPat(p) => {
-                let mutbl = if p.mut_token().is_some() {
-                    ast::Mutability::Mut
-                } else {
-                    ast::Mutability::Not
-                };
+                let mutbl = super::mutability(p.mut_token());
                 match p.pat() {
                     Some(inner) => ast::PatKind::Ref(self.pat(inner), ast::Pinnedness::Not, mutbl),
                     None => self.pat_kind_err(span),
@@ -207,13 +184,11 @@ impl Lower<'_> {
             ra::Pat::ConstBlockPat(p) => match p.block_expr() {
                 Some(b) => {
                     let block = self.block_expr_inner(b);
-                    let value = Box::new(ast::Expr {
-                        id: DUMMY_NODE_ID,
-                        kind: ast::ExprKind::Block(block, None),
-                        span: self.nsp(b.syntax()),
-                        attrs: ThinVec::new(),
-                        tokens: None,
-                    });
+                    let value = self.mk_expr(
+                        self.nsp(b.syntax()),
+                        ast::ExprKind::Block(block, None),
+                        ThinVec::new(),
+                    );
                     ast::ExprKind::ConstBlock(ast::AnonConst {
                         id: DUMMY_NODE_ID,
                         value,
@@ -235,13 +210,7 @@ impl Lower<'_> {
                 return self.expr_err(span);
             }
         };
-        Box::new(ast::Expr {
-            id: DUMMY_NODE_ID,
-            kind,
-            span,
-            attrs: ThinVec::new(),
-            tokens: None,
-        })
+        self.mk_expr(span, kind, ThinVec::new())
     }
 
     /// rustc's `parse_pat_field`: from the field name (after attributes) to the end of the

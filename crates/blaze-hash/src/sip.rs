@@ -151,7 +151,7 @@ impl LazyKey {
     /// have moved.
     #[inline]
     pub fn get(&self) -> SipKey {
-        *self.0.get_or_init(SipKey::random)
+        self.get_or(SipKey::random)
     }
 }
 

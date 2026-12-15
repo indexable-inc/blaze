@@ -21,6 +21,7 @@
 //!   exact `blaze_unicode` width clamping (`<= cols - 1`), and OSC 9;4 native terminal progress
 //!   via [`crate::osc_progress::write_osc_progress`].
 
+use core::cmp::Reverse;
 use core::fmt;
 use core::fmt::Write as _;
 
@@ -28,7 +29,10 @@ use blaze_report::{palette::Token, terminal::Terminal};
 
 use crate::caps::Caps;
 use crate::core_meter::{CoreUtilization, write_core_meter};
-use crate::dashboard::{FixedStr, bar_eighths};
+use crate::dashboard::{
+    FixedStr, RowWriter, bar_eighths, format_timer, push_row, render_rule, sorted_indices, write_progress_bar,
+};
+use crate::encode::{columns as str_cols, encode_erase_lines};
 use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
 
@@ -51,8 +55,6 @@ pub const SLOW_TEST_WARN_MS: u64 = 5_000;
 /// Elapsed duration (ms) above which an executing test highlights in bold red (`>= 15s`).
 pub const SLOW_TEST_ALERT_MS: u64 = 15_000;
 
-const SUBBLOCKS: [char; 8] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
 const MIN_COLS: u16 = 10;
 
 /// Lifecycle state of one test suite / binary in the `SUITES` pane.
@@ -129,7 +131,7 @@ impl SuiteState {
 }
 
 /// Progress and status of one test suite / binary in the `SUITES` pane.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct SuiteRow {
     pub name: FixedStr<SUITE_NAME_BYTES>,
     pub total: u32,
@@ -190,12 +192,6 @@ impl SuiteRow {
     }
 }
 
-impl Default for SuiteRow {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
 /// Kind of live executing row in the `EXECUTING` pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RunningSlotKind {
@@ -207,7 +203,7 @@ pub enum RunningSlotKind {
 }
 
 /// One live row in the `EXECUTING` pane.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct RunningTestSlot {
     pub kind: RunningSlotKind,
     pub suite_idx: u8,
@@ -251,14 +247,8 @@ impl RunningTestSlot {
     }
 }
 
-impl Default for RunningTestSlot {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
 /// Compact preview of one failed or not-run test shown live in the bottom strip.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FailedPreview {
     pub suite: FixedStr<SUITE_NAME_BYTES>,
     pub name: FixedStr<TEST_NAME_BYTES>,
@@ -281,12 +271,6 @@ impl FailedPreview {
             reason: FixedStr::new(reason),
             duration_ms,
         }
-    }
-}
-
-impl Default for FailedPreview {
-    fn default() -> Self {
-        Self::EMPTY
     }
 }
 
@@ -315,8 +299,25 @@ pub enum CompletedTestKind {
     NotRun,
 }
 
+impl CompletedTestKind {
+    fn style(self) -> (&'static str, Token, Token) {
+        match self {
+            Self::Pass => ("  PASS", Token::Success, Token::Running),
+            Self::Fail => ("  FAIL", Token::Failure, Token::Failure),
+            Self::Cached => ("CACHED", Token::Path, Token::Dim),
+            Self::NotRun => ("NOTRUN", Token::Warning, Token::Running),
+        }
+    }
+}
+
+fn format_duration(ms: u64) -> Result<LineBuf<24>, fmt::Error> {
+    let mut dur = LineBuf::<24>::new();
+    write!(dur, "[{:2}.{:03}s]", ms / 1_000, ms % 1_000)?;
+    Ok(dur)
+}
+
 /// Fixed-capacity recent completed test row shown in the live TUI's `RECENT` strip.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct RecentTestRow {
     pub kind: CompletedTestKind,
     pub suite: FixedStr<SUITE_NAME_BYTES>,
@@ -342,12 +343,6 @@ impl RecentTestRow {
     }
 }
 
-impl Default for RecentTestRow {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
 /// One completed test line in `cargo nextest`-grade layout:
 /// `  PASS [ 0.021s] ripgrep::bin/rg flags::defs::test_word_regexp`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -367,17 +362,8 @@ pub fn format_completed_test_line(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    let (badge, badge_token) = match row.kind {
-        CompletedTestKind::Pass => ("  PASS", Token::Success),
-        CompletedTestKind::Fail => ("  FAIL", Token::Failure),
-        CompletedTestKind::Cached => ("CACHED", Token::Path),
-        CompletedTestKind::NotRun => ("NOTRUN", Token::Warning),
-    };
-    let mut dur = LineBuf::<24>::new();
-    let secs = row.duration_ms / 1_000;
-    let millis = row.duration_ms % 1_000;
-    write!(dur, "[{secs:2}.{millis:03}s]")?;
-
+    let (badge, badge_token, name_token) = row.kind.style();
+    let dur = format_duration(row.duration_ms)?;
     write_styled(out, terminal, badge_token, badge)?;
     out.write_char(' ')?;
     write_styled(out, terminal, Token::Dim, dur.as_str())?;
@@ -387,11 +373,6 @@ pub fn format_completed_test_line(
     }
     if !row.name.is_empty() {
         out.write_char(' ')?;
-        let name_token = match row.kind {
-            CompletedTestKind::Fail => Token::Failure,
-            CompletedTestKind::Cached => Token::Dim,
-            CompletedTestKind::Pass | CompletedTestKind::NotRun => Token::Running,
-        };
         write_styled(out, terminal, name_token, row.name)?;
     }
     out.write_char('\n')
@@ -409,11 +390,7 @@ pub fn format_test_summary_line(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    let secs = elapsed_ms / 1_000;
-    let millis = elapsed_ms % 1_000;
-    let mut dur = LineBuf::<24>::new();
-    write!(dur, "[{secs:2}.{millis:03}s]")?;
-
+    let dur = format_duration(elapsed_ms)?;
     let ran = passed.saturating_add(failed);
     let label_token = if failed > 0 || not_run > 0 { Token::Failure } else { Token::Success };
     write_styled(out, terminal, label_token, "Summary")?;
@@ -421,32 +398,24 @@ pub fn format_test_summary_line(
     write_styled(out, terminal, Token::Dim, dur.as_str())?;
     write!(out, " {ran} {} run: ", if ran == 1 { "test" } else { "tests" })?;
 
-    let mut pass_buf = LineBuf::<24>::new();
-    write!(pass_buf, "{passed} passed")?;
-    write_styled(out, terminal, if passed > 0 { Token::Success } else { Token::Dim }, pass_buf.as_str())?;
-
-    out.write_str(", ")?;
-    let mut fail_buf = LineBuf::<24>::new();
-    write!(fail_buf, "{failed} failed")?;
-    write_styled(out, terminal, if failed > 0 { Token::Failure } else { Token::Dim }, fail_buf.as_str())?;
-
-    if reused > 0 {
-        out.write_str(", ")?;
-        let mut reused_buf = LineBuf::<24>::new();
-        write!(reused_buf, "{reused} reused")?;
-        write_styled(out, terminal, Token::Path, reused_buf.as_str())?;
-    }
-    if not_run > 0 {
-        out.write_str(", ")?;
-        let mut nr_buf = LineBuf::<24>::new();
-        write!(nr_buf, "{not_run} not run")?;
-        write_styled(out, terminal, Token::Warning, nr_buf.as_str())?;
-    }
-    if ignored > 0 {
-        out.write_str(", ")?;
-        let mut ign_buf = LineBuf::<24>::new();
-        write!(ign_buf, "{ignored} ignored")?;
-        write_styled(out, terminal, Token::Dim, ign_buf.as_str())?;
+    let mut first = true;
+    for (count, label, token, required) in [
+        (passed, "passed", Token::Success, true),
+        (failed, "failed", Token::Failure, true),
+        (reused, "reused", Token::Path, false),
+        (not_run, "not run", Token::Warning, false),
+        (ignored, "ignored", Token::Dim, false),
+    ] {
+        if count == 0 && !required {
+            continue;
+        }
+        if !first {
+            out.write_str(", ")?;
+        }
+        first = false;
+        let mut buf = LineBuf::<24>::new();
+        write!(buf, "{count} {label}")?;
+        write_styled(out, terminal, if count == 0 { Token::Dim } else { token }, buf.as_str())?;
     }
     out.write_char('\n')
 }
@@ -482,6 +451,14 @@ pub struct TestTuiSnapshot {
     pub recent_count: u8,
     /// Live per-core CPU and per-worker-slot utilization telemetry (`CoreUtilization::EMPTY` = omitted).
     pub core_util: CoreUtilization,
+}
+
+fn push_preview<T>(rows: &mut [T], count: &mut u8, extra: &mut u16, item: T) -> bool {
+    let pushed = push_row(rows, count, item);
+    if !pushed {
+        *extra = extra.saturating_add(1);
+    }
+    pushed
 }
 
 impl TestTuiSnapshot {
@@ -526,17 +503,7 @@ impl TestTuiSnapshot {
 
     /// Progress percentage (`0..=100`), holding back at 99% while tests are still executing.
     pub fn progress_percent(&self) -> u8 {
-        if self.total_tests == 0 {
-            return 0;
-        }
-        let done = self.done_tests().min(self.total_tests);
-        let mut pct = u8::try_from(u64::from(done).saturating_mul(100) / u64::from(self.total_tests))
-            .unwrap_or(100)
-            .min(100);
-        if self.running_count > 0 && done >= self.total_tests && pct >= 100 {
-            pct = 99;
-        }
-        pct
+        crate::dashboard::progress_pct(self.done_tests(), self.total_tests, 100, self.running_count > 0)
     }
 
     /// Honest JIT phase label: `"loading cached"` when `made == 0 && found > 0`, `"compiling"`
@@ -566,39 +533,15 @@ impl TestTuiSnapshot {
     }
 
     pub fn push_suite(&mut self, row: SuiteRow) -> bool {
-        let idx = usize::from(self.suite_count);
-        if let Some(slot) = self.suites.get_mut(idx) {
-            *slot = row;
-            self.suite_count = self.suite_count.saturating_add(1);
-            true
-        } else {
-            self.extra_suites = self.extra_suites.saturating_add(1);
-            false
-        }
+        push_preview(&mut self.suites, &mut self.suite_count, &mut self.extra_suites, row)
     }
 
     pub fn push_executing(&mut self, slot: RunningTestSlot) -> bool {
-        let idx = usize::from(self.executing_count);
-        if let Some(dst) = self.executing.get_mut(idx) {
-            *dst = slot;
-            self.executing_count = self.executing_count.saturating_add(1);
-            true
-        } else {
-            self.extra_executing = self.extra_executing.saturating_add(1);
-            false
-        }
+        push_preview(&mut self.executing, &mut self.executing_count, &mut self.extra_executing, slot)
     }
 
     pub fn push_failure(&mut self, preview: FailedPreview) -> bool {
-        let idx = usize::from(self.failure_count);
-        if let Some(dst) = self.failures.get_mut(idx) {
-            *dst = preview;
-            self.failure_count = self.failure_count.saturating_add(1);
-            true
-        } else {
-            self.extra_failures = self.extra_failures.saturating_add(1);
-            false
-        }
+        push_preview(&mut self.failures, &mut self.failure_count, &mut self.extra_failures, preview)
     }
 
     pub fn push_recent(&mut self, row: RecentTestRow) {
@@ -847,62 +790,37 @@ impl TestTui {
             }
             suite.refresh_state(self.snapshot.jit_made, self.snapshot.jit_found);
         }
-        match outcome {
+        let (kind, duration_ms, failure) = match outcome {
             TestOutcome::Pass { duration_ms, not_cached } => {
                 self.snapshot.passed = self.snapshot.passed.saturating_add(1);
                 if not_cached {
                     self.snapshot.not_cached = self.snapshot.not_cached.saturating_add(1);
                 }
-                self.snapshot.push_recent(RecentTestRow::new(
-                    CompletedTestKind::Pass,
-                    suite_name.as_str(),
-                    test_name,
-                    duration_ms,
-                ));
+                (CompletedTestKind::Pass, duration_ms, None)
             }
             TestOutcome::Fail { duration_ms, reason } => {
                 self.snapshot.failed = self.snapshot.failed.saturating_add(1);
-                let _ = self.snapshot.push_failure(FailedPreview::new(
-                    suite_name.as_str(),
-                    test_name,
-                    reason,
-                    duration_ms,
-                ));
-                self.snapshot.push_recent(RecentTestRow::new(
-                    CompletedTestKind::Fail,
-                    suite_name.as_str(),
-                    test_name,
-                    duration_ms,
-                ));
+                (CompletedTestKind::Fail, duration_ms, Some(reason))
             }
             TestOutcome::Cached => {
                 self.snapshot.reused = self.snapshot.reused.saturating_add(1);
-                self.snapshot.push_recent(RecentTestRow::new(
-                    CompletedTestKind::Cached,
-                    suite_name.as_str(),
-                    test_name,
-                    0,
-                ));
+                (CompletedTestKind::Cached, 0, None)
             }
             TestOutcome::Ignored => {
                 self.snapshot.ignored = self.snapshot.ignored.saturating_add(1);
+                self.changed = true;
+                return;
             }
             TestOutcome::NotRun { reason } => {
                 self.snapshot.not_run = self.snapshot.not_run.saturating_add(1);
-                let _ = self.snapshot.push_failure(FailedPreview::new(
-                    suite_name.as_str(),
-                    test_name,
-                    reason,
-                    0,
-                ));
-                self.snapshot.push_recent(RecentTestRow::new(
-                    CompletedTestKind::NotRun,
-                    suite_name.as_str(),
-                    test_name,
-                    0,
-                ));
+                (CompletedTestKind::NotRun, 0, Some(reason))
             }
+        };
+        if let Some(reason) = failure {
+            let preview = FailedPreview::new(suite_name.as_str(), test_name, reason, duration_ms);
+            let _ = self.snapshot.push_failure(preview);
         }
+        self.snapshot.push_recent(RecentTestRow::new(kind, suite_name.as_str(), test_name, duration_ms));
         self.changed = true;
     }
 
@@ -1105,43 +1023,31 @@ pub fn encode_test_tui_action(
     terminal: &Terminal,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    match action {
-        TestTuiAction::EnterAltScreen(frame) => {
-            if frame.prev_inline_rows > 0 {
-                encode_erase_inline(frame.prev_inline_rows, out)?;
+    let progress = match action {
+        TestTuiAction::EnterAltScreen(frame) | TestTuiAction::DrawAltScreen(frame) => {
+            if matches!(action, TestTuiAction::EnterAltScreen(_)) {
+                if frame.prev_inline_rows > 0 {
+                    encode_erase_lines(frame.prev_inline_rows, out)?;
+                }
+                out.write_str("\x1b[?1049h\x1b[?25l")?;
             }
-            out.write_str("\x1b[?1049h\x1b[?25l")?;
             encode_test_tui_frame(frame, terminal, out)?;
-            write_osc_progress(out, frame.osc_progress(), terminal.progress, terminal.tmux)
-        }
-        TestTuiAction::DrawAltScreen(frame) => {
-            encode_test_tui_frame(frame, terminal, out)?;
-            write_osc_progress(out, frame.osc_progress(), terminal.progress, terminal.tmux)
+            frame.osc_progress()
         }
         TestTuiAction::DrawInline { frame, prev_rows } => {
             encode_test_tui_inline(frame, *prev_rows, terminal, out)?;
-            write_osc_progress(out, frame.osc_progress(), terminal.progress, terminal.tmux)
+            frame.osc_progress()
         }
         TestTuiAction::LeaveAltScreen => {
             out.write_str("\x1b[?25h\x1b[?7h\x1b[?1049l")?;
-            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
+            OscProgress::Clear
         }
         TestTuiAction::EraseInline { rows } => {
-            encode_erase_inline(*rows, out)?;
-            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
+            encode_erase_lines(*rows, out)?;
+            OscProgress::Clear
         }
-    }
-}
-
-fn encode_erase_inline(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
-    if rows <= 1 {
-        return out.write_str("\x1b[K");
-    }
-    out.write_str("\x1b[?2026h\r\x1b[2K")?;
-    for _ in 1..rows {
-        out.write_str("\r\n\x1b[2K")?;
-    }
-    write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
+    };
+    write_osc_progress(out, progress, terminal.progress, terminal.tmux)
 }
 
 /// Encodes one compact inline Test TUI block (`cols < 60` or `rows < 12` or `BLAZE_UI=inline`).
@@ -1204,8 +1110,11 @@ pub fn encode_test_tui_frame(
         0
     };
 
-    let (suite_order, suite_count) = sorted_suite_indices(frame.snapshot.suites());
-    let (exec_order, exec_count) = sorted_executing_indices(frame.snapshot.executing());
+    let (suite_order, suite_count) = sorted_indices::<MAX_SUITES, _, _>(frame.snapshot.suites(), |suite| {
+        (suite.state.sort_rank(), Reverse(suite.running), Reverse(suite.elapsed_ms))
+    });
+    let (exec_order, exec_count) =
+        sorted_indices::<MAX_RUNNING_TESTS, _, _>(frame.snapshot.executing(), |slot| Reverse(slot.elapsed_ms));
     let has_failures = frame.snapshot.failure_count > 0 || frame.snapshot.extra_failures > 0;
     let footer_rows = if has_failures { 3usize } else { 2usize };
 
@@ -1329,8 +1238,7 @@ fn render_header_title(
     let snap = frame.snapshot;
     let sep = if frame.unicode { " · " } else { " - " };
     let glyph = if frame.unicode {
-        let idx = usize::try_from((frame.elapsed_ms / 80) % 10).unwrap_or(0);
-        *SPINNER.get(idx).unwrap_or(&"▶ ")
+        crate::encode::spinner(frame.elapsed_ms)
     } else {
         "> "
     };
@@ -1572,8 +1480,7 @@ fn render_medium_body(
     };
     let suite_rows = body_rows.saturating_sub(exec_rows);
 
-    let exec_data_rows = exec_rows.saturating_sub(1);
-    for r in 0..exec_rows {
+    for r in 0..body_rows {
         if *row_idx >= total_rows {
             break;
         }
@@ -1583,26 +1490,12 @@ fn render_medium_body(
         let mut row = RowWriter::new(out, budget);
         if r == 0 {
             render_executing_header(&mut row, frame, terminal)?;
-        } else {
-            render_executing_slot(&mut row, r - 1, exec_data_rows, exec_order, executing, show_jit, frame, terminal)?;
-        }
-        out.write_str("\x1b[K")?;
-        *row_idx += 1;
-    }
-
-    let suite_data_rows = suite_rows.saturating_sub(1);
-    for r in 0..suite_rows {
-        if *row_idx >= total_rows {
-            break;
-        }
-        if *row_idx > 0 {
-            out.write_str("\r\n")?;
-        }
-        let mut row = RowWriter::new(out, budget);
-        if r == 0 {
+        } else if r < exec_rows {
+            render_executing_slot(&mut row, r - 1, exec_rows - 1, exec_order, executing, show_jit, frame, terminal)?;
+        } else if r == exec_rows {
             render_suites_header(&mut row, frame.snapshot, terminal)?;
         } else {
-            render_suite_slot(&mut row, r - 1, suite_data_rows, suite_order, suites, frame, terminal)?;
+            render_suite_slot(&mut row, r - exec_rows - 1, suite_rows - 1, suite_order, suites, frame, terminal)?;
         }
         out.write_str("\x1b[K")?;
         *row_idx += 1;
@@ -1647,28 +1540,14 @@ fn render_recent_row(
     unicode: bool,
     terminal: &Terminal,
 ) -> fmt::Result {
-    let (badge, badge_token) = match entry.kind {
-        CompletedTestKind::Pass => ("  PASS", Token::Success),
-        CompletedTestKind::Fail => ("  FAIL", Token::Failure),
-        CompletedTestKind::Cached => ("CACHED", Token::Path),
-        CompletedTestKind::NotRun => ("NOTRUN", Token::Warning),
-    };
-    let secs = entry.duration_ms / 1_000;
-    let millis = entry.duration_ms % 1_000;
-    let mut dur = LineBuf::<24>::new();
-    write!(dur, "[{secs:2}.{millis:03}s]")?;
-
+    let (badge, badge_token, name_token) = entry.kind.style();
+    let dur = format_duration(entry.duration_ms)?;
     row.write_plain(" ")?;
     row.write_painted(terminal, badge_token, badge)?;
     row.write_plain(" ")?;
     row.write_painted(terminal, Token::Dim, dur.as_str())?;
     let suite = entry.suite.as_str();
     let name = entry.name.as_str();
-    let name_token = match entry.kind {
-        CompletedTestKind::Fail => Token::Failure,
-        CompletedTestKind::Cached => Token::Dim,
-        CompletedTestKind::Pass | CompletedTestKind::NotRun => Token::Running,
-    };
     if !suite.is_empty() && row.remaining() > 10 {
         row.write_plain(" ")?;
         let suite_w = str_cols(suite);
@@ -2047,272 +1926,10 @@ fn render_compact_executing_line(
     }
 }
 
-fn render_rule(
-    row: &mut RowWriter<'_>,
-    terminal: &Terminal,
-    unicode: bool,
-    junction: Option<(usize, char)>,
-) -> fmt::Result {
-    let dash = if unicode { '─' } else { '-' };
-    let total = row.budget;
-    match junction {
-        Some((col, glyph)) if col < total => {
-            row.fill_char(terminal, Token::Dim, dash, col)?;
-            row.fill_char(terminal, Token::Dim, glyph, 1)?;
-            row.fill_char(terminal, Token::Dim, dash, total.saturating_sub(col + 1))
-        }
-        _ => row.fill_char(terminal, Token::Dim, dash, total),
-    }
-}
-
-fn write_progress_bar(
-    row: &mut RowWriter<'_>,
-    terminal: &Terminal,
-    unicode: bool,
-    eighths: usize,
-    cells: usize,
-    has_failures: bool,
-) -> fmt::Result {
-    if cells == 0 {
-        return Ok(());
-    }
-    let full = (eighths / 8).min(cells);
-    let rem = eighths % 8;
-    let filled_token = if has_failures {
-        Token::Failure
-    } else if full == cells {
-        Token::Success
-    } else {
-        Token::Running
-    };
-    if unicode {
-        let has_partial = full < cells && rem > 0;
-        let empty = cells.saturating_sub(full + usize::from(has_partial));
-        row.fill_char(terminal, filled_token, '█', full)?;
-        if has_partial {
-            let sub = *SUBBLOCKS.get(rem).unwrap_or(&'▏');
-            row.fill_char(terminal, filled_token, sub, 1)?;
-        }
-        row.fill_char(terminal, Token::Dim, '░', empty)
-    } else {
-        let empty = cells.saturating_sub(full);
-        row.fill_char(terminal, filled_token, '#', full)?;
-        row.fill_char(terminal, Token::Dim, '.', empty)
-    }
-}
-
-fn sorted_suite_indices(suites: &[SuiteRow]) -> ([u8; MAX_SUITES], usize) {
-    let count = suites.len().min(MAX_SUITES);
-    let mut indices = [0u8; MAX_SUITES];
-    for (i, slot) in indices.iter_mut().take(count).enumerate() {
-        *slot = u8::try_from(i).unwrap_or(0);
-    }
-    for i in 1..count {
-        let key_idx = indices[i];
-        let key_s = suites[usize::from(key_idx)];
-        let mut j = i;
-        while j > 0 {
-            let prev_idx = indices[j - 1];
-            let prev_s = suites[usize::from(prev_idx)];
-            let comes_before = (key_s.state.sort_rank() < prev_s.state.sort_rank())
-                || (key_s.state.sort_rank() == prev_s.state.sort_rank() && key_s.running > prev_s.running)
-                || (key_s.state.sort_rank() == prev_s.state.sort_rank()
-                    && key_s.running == prev_s.running
-                    && key_s.elapsed_ms > prev_s.elapsed_ms);
-            if comes_before {
-                indices[j] = prev_idx;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        indices[j] = key_idx;
-    }
-    (indices, count)
-}
-
-fn sorted_executing_indices(executing: &[RunningTestSlot]) -> ([u8; MAX_RUNNING_TESTS], usize) {
-    let count = executing.len().min(MAX_RUNNING_TESTS);
-    let mut indices = [0u8; MAX_RUNNING_TESTS];
-    for (i, slot) in indices.iter_mut().take(count).enumerate() {
-        *slot = u8::try_from(i).unwrap_or(0);
-    }
-    // Longest-running tests first so slow/hanging tests float to the top immediately.
-    for i in 1..count {
-        let key_idx = indices[i];
-        let key_ms = executing[usize::from(key_idx)].elapsed_ms;
-        let mut j = i;
-        while j > 0 {
-            let prev_idx = indices[j - 1];
-            if key_ms > executing[usize::from(prev_idx)].elapsed_ms {
-                indices[j] = prev_idx;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        indices[j] = key_idx;
-    }
-    (indices, count)
-}
-
-fn format_timer(ms: u64) -> Result<LineBuf<16>, fmt::Error> {
-    let mut buf = LineBuf::<16>::new();
-    match ms {
-        0..60_000 => write!(buf, "{}.{}s", ms / 1000, ms % 1000 / 100)?,
-        _ => write!(buf, "{}m{:02}s", ms / 60_000, ms % 60_000 / 1000)?,
-    }
-    Ok(buf)
-}
-
 fn write_styled(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
     match terminal.sgr(token) {
         "" => out.write_str(text),
         code => write!(out, "\x1b[{code}m{text}\x1b[0m"),
-    }
-}
-
-fn str_cols(text: &str) -> usize {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .map(|c| blaze_unicode::char_width(c).unwrap_or(0))
-        .sum()
-}
-
-/// Structural row width guard: every visible character fits strictly within `budget` (`<= cols - 1`).
-struct RowWriter<'a> {
-    out: &'a mut dyn fmt::Write,
-    budget: usize,
-    used: usize,
-}
-
-impl<'a> RowWriter<'a> {
-    fn new(out: &'a mut dyn fmt::Write, budget: usize) -> Self {
-        Self { out, budget, used: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.budget.saturating_sub(self.used)
-    }
-
-    fn write_plain(&mut self, text: &str) -> fmt::Result {
-        for c in text.chars().filter(|c| !c.is_control()) {
-            let w = blaze_unicode::char_width(c).unwrap_or(0);
-            if self.used + w > self.budget {
-                break;
-            }
-            self.out.write_char(c)?;
-            self.used += w;
-        }
-        Ok(())
-    }
-
-    fn write_plain_limit(&mut self, text: &str, max_cols: usize) -> fmt::Result {
-        let limit = self.used.saturating_add(max_cols).min(self.budget);
-        for c in text.chars().filter(|c| !c.is_control()) {
-            let w = blaze_unicode::char_width(c).unwrap_or(0);
-            if self.used + w > limit {
-                break;
-            }
-            self.out.write_char(c)?;
-            self.used += w;
-        }
-        Ok(())
-    }
-
-    fn write_painted(&mut self, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
-        let room = self.remaining();
-        if room == 0 || text.is_empty() {
-            return Ok(());
-        }
-        let has_any = text
-            .chars()
-            .find(|c| !c.is_control())
-            .is_some_and(|c| blaze_unicode::char_width(c).unwrap_or(0) <= room);
-        if !has_any {
-            return Ok(());
-        }
-        let code = terminal.sgr(token);
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        self.write_plain(text)?;
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
-        Ok(())
-    }
-
-    fn write_painted_trunc(
-        &mut self,
-        terminal: &Terminal,
-        token: Token,
-        text: &str,
-        max_cols: usize,
-        unicode: bool,
-    ) -> fmt::Result {
-        let room = max_cols.min(self.remaining());
-        if room == 0 || text.is_empty() {
-            return Ok(());
-        }
-        if str_cols(text) <= room {
-            return self.write_painted(terminal, token, text);
-        }
-        let ellipsis = if unicode { "…" } else { "..." };
-        let ellipsis_w = str_cols(ellipsis);
-        let code = terminal.sgr(token);
-        if room <= ellipsis_w {
-            if !code.is_empty() {
-                write!(self.out, "\x1b[{code}m")?;
-            }
-            self.write_plain_limit(text, room)?;
-            if !code.is_empty() {
-                self.out.write_str("\x1b[0m")?;
-            }
-            return Ok(());
-        }
-        let keep = room - ellipsis_w;
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        self.write_plain_limit(text, keep)?;
-        self.write_plain(ellipsis)?;
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
-        Ok(())
-    }
-
-    fn pad_to(&mut self, target_col: usize) -> fmt::Result {
-        let goal = target_col.min(self.budget);
-        while self.used < goal {
-            self.out.write_char(' ')?;
-            self.used += 1;
-        }
-        Ok(())
-    }
-
-    fn fill_char(&mut self, terminal: &Terminal, token: Token, ch: char, count: usize) -> fmt::Result {
-        let w = blaze_unicode::char_width(ch).unwrap_or(0);
-        if w == 0 || count == 0 {
-            return Ok(());
-        }
-        let emit = count.min(self.remaining() / w);
-        if emit == 0 {
-            return Ok(());
-        }
-        let code = terminal.sgr(token);
-        if !code.is_empty() {
-            write!(self.out, "\x1b[{code}m")?;
-        }
-        for _ in 0..emit {
-            self.out.write_char(ch)?;
-            self.used += w;
-        }
-        if !code.is_empty() {
-            self.out.write_str("\x1b[0m")?;
-        }
-        Ok(())
     }
 }
 

@@ -28,7 +28,7 @@ pub use crate::p2p_swarm::{
     RaceAction, RaceDelivery, RaceError, RaceFetchSpec, RaceStartStatus, RaceStats,
     RaceTargetKind, RaceTransport, ReqId, SourceId, SpeculativeRaceCoordinator,
 };
-use blaze_text::{DebugForm, Put, Show, Writes};
+use blaze_text::{Put, Show, Writes};
 
 // ---------------------------------------------------------------------------
 // Wire & Protocol Constants
@@ -155,11 +155,7 @@ impl Show for RemoteCasPlant {
     }
 }
 
-impl DebugForm for RemoteCasPlant {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(RemoteCasPlant);
 
 // ---------------------------------------------------------------------------
 // Typed Errors (`blaze_text::Show` + `DebugForm`)
@@ -333,11 +329,7 @@ impl Show for RemoteCasError {
     }
 }
 
-impl DebugForm for RemoteCasError {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(RemoteCasError);
 
 impl From<DeltaSyncError> for RemoteCasError {
     fn from(error: DeltaSyncError) -> Self {
@@ -590,13 +582,7 @@ pub fn bloom_blocks_might_have(blocks: &[BloomBlock], key: &[u8; 32]) -> bool {
     true
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BloomHaveIndex<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+branded_drop!(BloomHaveIndex);
 
 // ---------------------------------------------------------------------------
 // 2. Namespace Isolation, OIDC Auth, URL Builders & Verify-Once Records
@@ -656,11 +642,7 @@ impl Show for RecordNamespace {
     }
 }
 
-impl DebugForm for RecordNamespace {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(RecordNamespace);
 
 /// Content-addressed BLAKE3 key tagged with its strict [`RecordNamespace`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -988,7 +970,7 @@ impl<'a> VerifiedPullBatchReq<'a> {
             return None;
         }
         let start = index.checked_mul(32)?;
-        read_array_32(self.keys_bytes, start).ok()
+        read_array(self.keys_bytes, start).ok()
     }
 }
 
@@ -997,46 +979,20 @@ pub fn encode_pull_batch_req<'id, A: Allocator>(
     keys: &[[u8; 32]],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    if keys.is_empty() || keys.len() > MAX_BATCH_KEYS {
-        return Err(RemoteCasError::InvalidBatchCount {
-            count: keys.len(),
-            max: MAX_BATCH_KEYS,
-        });
-    }
-    let count_u16 = u16::try_from(keys.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-    let body_len = keys
-        .len()
-        .checked_mul(32)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let total_len = BATCH_HEADER_BYTES
-        .checked_add(body_len)
-        .and_then(|n| n.checked_add(BATCH_TRAILER_BYTES))
-        .ok_or(RemoteCasError::LengthOverflow)?;
-
-    let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-    let mut hasher = blaze_ids::b3::Hasher::new();
-    hasher.update(BATCH_TRAILER_DOMAIN);
-
-    write_batch_header(&mut out, &mut hasher, BATCH_KIND_PULL_REQ, count_u16, alloc)?;
-    for key in keys {
-        push_and_hash(&mut out, &mut hasher, key, alloc)?;
-    }
-    let trailer = hasher.finalize();
-    out.try_extend_from_slice(alloc, &trailer)
-        .map_err(|_| RemoteCasError::AllocFailure)?;
-    Ok(LinearGuard::dismiss(out))
+    let count = batch_count(keys.len(), BATCH_KIND_PULL_REQ)?;
+    let body_len = keys.len().checked_mul(32).ok_or(RemoteCasError::LengthOverflow)?;
+    encode_batch(BATCH_KIND_PULL_REQ, count, body_len, alloc, |out, hasher| {
+        for key in keys {
+            push_and_hash(out, hasher, key, alloc)?;
+        }
+        Ok(())
+    })
 }
 
 /// Decodes and verifies a `BLZBAT01` 1-RTT pull batch request (zero-copy).
 pub fn decode_pull_batch_req<'a>(bytes: &'a [u8]) -> Result<VerifiedPullBatchReq<'a>, RemoteCasError> {
     let (count, body, trailer) = parse_batch_envelope(bytes, BATCH_KIND_PULL_REQ)?;
-    if count == 0 || count > MAX_BATCH_KEYS {
-        return Err(RemoteCasError::InvalidBatchCount { count, max: MAX_BATCH_KEYS });
-    }
+    batch_count(count, BATCH_KIND_PULL_REQ)?;
     let expected_body = count.checked_mul(32).ok_or(RemoteCasError::LengthOverflow)?;
     if body.len() != expected_body {
         return Err(RemoteCasError::FrameLengthMismatch {
@@ -1102,69 +1058,9 @@ pub fn encode_pull_batch_resp<'id, A: Allocator>(
     max_payload_bytes: usize,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    if items.len() > MAX_BATCH_KEYS {
-        return Err(RemoteCasError::InvalidBatchCount {
-            count: items.len(),
-            max: MAX_BATCH_KEYS,
-        });
-    }
-    let count_u16 = u16::try_from(items.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-
-    let mut total_payload = 0usize;
-    for item in items {
-        if item.status == BatchItemStatus::Missing && !item.payload.is_empty() {
-            let len_u32 = u32::try_from(item.payload.len()).unwrap_or(u32::MAX);
-            return Err(RemoteCasError::MissingItemHasPayload { payload_len: len_u32 });
-        }
-        total_payload = total_payload
-            .checked_add(item.payload.len())
-            .ok_or(RemoteCasError::LengthOverflow)?;
-        if total_payload > max_payload_bytes {
-            return Err(RemoteCasError::BatchPayloadTooLarge {
-                actual: total_payload,
-                max: max_payload_bytes,
-            });
-        }
-    }
-
-    // Per-item header = 32 (key) + 1 (status) + 1 (sig_ok) + 2 (reserved) + 4 (payload_len) = 40 B.
-    let item_headers = items
-        .len()
-        .checked_mul(40)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let total_len = BATCH_HEADER_BYTES
-        .checked_add(item_headers)
-        .and_then(|n| n.checked_add(total_payload))
-        .and_then(|n| n.checked_add(BATCH_TRAILER_BYTES))
-        .ok_or(RemoteCasError::LengthOverflow)?;
-
-    let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-    let mut hasher = blaze_ids::b3::Hasher::new();
-    hasher.update(BATCH_TRAILER_DOMAIN);
-
-    write_batch_header(&mut out, &mut hasher, BATCH_KIND_PULL_RESP, count_u16, alloc)?;
-    for item in items {
-        let status_byte = match item.status {
-            BatchItemStatus::Missing => 0u8,
-            BatchItemStatus::Found => 1u8,
-        };
-        let sig_byte = if item.signature_verified { 1u8 } else { 0u8 };
-        let payload_len =
-            u32::try_from(item.payload.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-        push_and_hash(&mut out, &mut hasher, &item.key, alloc)?;
-        push_and_hash(&mut out, &mut hasher, &[status_byte, sig_byte, 0, 0], alloc)?;
-        push_and_hash(&mut out, &mut hasher, &payload_len.to_le_bytes(), alloc)?;
-        push_and_hash(&mut out, &mut hasher, item.payload, alloc)?;
-    }
-
-    let trailer = hasher.finalize();
-    out.try_extend_from_slice(alloc, &trailer)
-        .map_err(|_| RemoteCasError::AllocFailure)?;
-    Ok(LinearGuard::dismiss(out))
+    encode_items(BATCH_KIND_PULL_RESP, items, max_payload_bytes, alloc, |item| {
+        (&item.key, Some((item.status, item.signature_verified)), item.payload)
+    })
 }
 
 /// Decodes and verifies a `BLZBAT01` 1-RTT pull batch response (zero-copy payload slices).
@@ -1173,88 +1069,34 @@ pub fn decode_pull_batch_resp<'a, 'id, A: Allocator>(
     max_payload_bytes: usize,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<DecodedPullBatchResp<'a, 'id>, RemoteCasError> {
-    let (count, body, trailer) = parse_batch_envelope(bytes, BATCH_KIND_PULL_RESP)?;
-    if count > MAX_BATCH_KEYS {
-        return Err(RemoteCasError::InvalidBatchCount { count, max: MAX_BATCH_KEYS });
-    }
-
-    let mut items = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, count)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, BatchRespItem<'a>>| v.free(alloc),
-    );
-
-    let mut cursor = 0usize;
-    let mut total_payload = 0usize;
-    let mut i = 0usize;
-    while i < count {
-        let head_end = cursor.checked_add(40).ok_or(RemoteCasError::LengthOverflow)?;
-        if head_end > body.len() {
-            return Err(RemoteCasError::TruncatedFrame {
-                actual: bytes.len(),
-                expected_min: BATCH_HEADER_BYTES + head_end + BATCH_TRAILER_BYTES,
-            });
-        }
-        let key = read_array_32(body, cursor)?;
-        let status_byte = body[cursor + 32];
-        let sig_byte = body[cursor + 33];
-        let r0 = body[cursor + 34];
-        let r1 = body[cursor + 35];
-        if r0 != 0 || r1 != 0 {
-            return Err(RemoteCasError::NonZeroReservedField);
-        }
-        let status = match status_byte {
-            0 => BatchItemStatus::Missing,
-            1 => BatchItemStatus::Found,
-            other => return Err(RemoteCasError::InvalidItemStatus { status: other }),
-        };
-        let signature_verified = match sig_byte {
-            0 => false,
-            1 => true,
-            other => return Err(RemoteCasError::InvalidSignatureFlag { flag: other }),
-        };
-        let payload_len_u32 = read_u32_le(body, cursor + 36)?;
-        if status == BatchItemStatus::Missing && payload_len_u32 != 0 {
-            return Err(RemoteCasError::MissingItemHasPayload {
-                payload_len: payload_len_u32,
-            });
-        }
-        let payload_len =
-            usize::try_from(payload_len_u32).map_err(|_| RemoteCasError::LengthOverflow)?;
-        total_payload = total_payload
-            .checked_add(payload_len)
-            .ok_or(RemoteCasError::LengthOverflow)?;
-        if total_payload > max_payload_bytes {
-            return Err(RemoteCasError::BatchPayloadTooLarge {
-                actual: total_payload,
-                max: max_payload_bytes,
-            });
-        }
-        let payload_end = head_end
-            .checked_add(payload_len)
-            .ok_or(RemoteCasError::LengthOverflow)?;
-        let payload = body.get(head_end..payload_end).ok_or(RemoteCasError::TruncatedFrame {
-            actual: bytes.len(),
-            expected_min: BATCH_HEADER_BYTES + payload_end + BATCH_TRAILER_BYTES,
-        })?;
-        items
-            .try_push(
-                alloc,
-                BatchRespItem { key, status, signature_verified, payload },
-            )
-            .map_err(|_| RemoteCasError::AllocFailure)?;
-        cursor = payload_end;
-        i += 1;
-    }
-
-    if cursor != body.len() {
-        return Err(RemoteCasError::FrameLengthMismatch {
-            declared: BATCH_HEADER_BYTES + cursor + BATCH_TRAILER_BYTES,
-            actual: bytes.len(),
-        });
-    }
-
-    Ok(DecodedPullBatchResp { items: LinearGuard::dismiss(items), trailer })
+    let (items, trailer) = decode_items(
+        bytes,
+        BATCH_KIND_PULL_RESP,
+        max_payload_bytes,
+        alloc,
+        |meta| {
+            if meta[2] != 0 || meta[3] != 0 {
+                return Err(RemoteCasError::NonZeroReservedField);
+            }
+            let status = match meta[0] {
+                0 => BatchItemStatus::Missing,
+                1 => BatchItemStatus::Found,
+                status => return Err(RemoteCasError::InvalidItemStatus { status }),
+            };
+            let verified = match meta[1] {
+                0 => false,
+                1 => true,
+                flag => return Err(RemoteCasError::InvalidSignatureFlag { flag }),
+            };
+            let payload_len = read_u32_le(meta, 4)?;
+            if status == BatchItemStatus::Missing && payload_len != 0 {
+                return Err(RemoteCasError::MissingItemHasPayload { payload_len });
+            }
+            Ok((payload_len, (status, verified)))
+        },
+        |key, (status, signature_verified), payload| BatchRespItem { key, status, signature_verified, payload },
+    )?;
+    Ok(DecodedPullBatchResp { items, trailer })
 }
 
 /// One record item inside a `BLZBAT01` delta-only push batch request.
@@ -1303,59 +1145,9 @@ pub fn encode_push_batch_req<'id, A: Allocator>(
     max_payload_bytes: usize,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    if items.is_empty() || items.len() > MAX_BATCH_KEYS {
-        return Err(RemoteCasError::InvalidBatchCount {
-            count: items.len(),
-            max: MAX_BATCH_KEYS,
-        });
-    }
-    let count_u16 = u16::try_from(items.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-    let mut total_payload = 0usize;
-    for item in items {
-        total_payload = total_payload
-            .checked_add(item.payload.len())
-            .ok_or(RemoteCasError::LengthOverflow)?;
-        if total_payload > max_payload_bytes {
-            return Err(RemoteCasError::BatchPayloadTooLarge {
-                actual: total_payload,
-                max: max_payload_bytes,
-            });
-        }
-    }
-
-    // Per-item header = 32 (key) + 4 (payload_len) + 4 (reserved) = 40 B.
-    let item_headers = items
-        .len()
-        .checked_mul(40)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let total_len = BATCH_HEADER_BYTES
-        .checked_add(item_headers)
-        .and_then(|n| n.checked_add(total_payload))
-        .and_then(|n| n.checked_add(BATCH_TRAILER_BYTES))
-        .ok_or(RemoteCasError::LengthOverflow)?;
-
-    let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-    let mut hasher = blaze_ids::b3::Hasher::new();
-    hasher.update(BATCH_TRAILER_DOMAIN);
-
-    write_batch_header(&mut out, &mut hasher, BATCH_KIND_PUSH_REQ, count_u16, alloc)?;
-    for item in items {
-        let payload_len =
-            u32::try_from(item.payload.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-        push_and_hash(&mut out, &mut hasher, &item.key, alloc)?;
-        push_and_hash(&mut out, &mut hasher, &payload_len.to_le_bytes(), alloc)?;
-        push_and_hash(&mut out, &mut hasher, &0u32.to_le_bytes(), alloc)?;
-        push_and_hash(&mut out, &mut hasher, item.payload, alloc)?;
-    }
-
-    let trailer = hasher.finalize();
-    out.try_extend_from_slice(alloc, &trailer)
-        .map_err(|_| RemoteCasError::AllocFailure)?;
-    Ok(LinearGuard::dismiss(out))
+    encode_items(BATCH_KIND_PUSH_REQ, items, max_payload_bytes, alloc, |item| {
+        (&item.key, None, item.payload)
+    })
 }
 
 /// Decodes and verifies a `BLZBAT01` delta-only push batch request (zero-copy payload slices).
@@ -1364,67 +1156,21 @@ pub fn decode_push_batch_req<'a, 'id, A: Allocator>(
     max_payload_bytes: usize,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<DecodedPushBatchReq<'a, 'id>, RemoteCasError> {
-    let (count, body, trailer) = parse_batch_envelope(bytes, BATCH_KIND_PUSH_REQ)?;
-    if count == 0 || count > MAX_BATCH_KEYS {
-        return Err(RemoteCasError::InvalidBatchCount { count, max: MAX_BATCH_KEYS });
-    }
-
-    let mut items = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, count)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, BatchPushItem<'a>>| v.free(alloc),
-    );
-
-    let mut cursor = 0usize;
-    let mut total_payload = 0usize;
-    let mut i = 0usize;
-    while i < count {
-        let head_end = cursor.checked_add(40).ok_or(RemoteCasError::LengthOverflow)?;
-        if head_end > body.len() {
-            return Err(RemoteCasError::TruncatedFrame {
-                actual: bytes.len(),
-                expected_min: BATCH_HEADER_BYTES + head_end + BATCH_TRAILER_BYTES,
-            });
-        }
-        let key = read_array_32(body, cursor)?;
-        let payload_len_u32 = read_u32_le(body, cursor + 32)?;
-        let reserved = read_u32_le(body, cursor + 36)?;
-        if reserved != 0 {
-            return Err(RemoteCasError::NonZeroReservedField);
-        }
-        let payload_len =
-            usize::try_from(payload_len_u32).map_err(|_| RemoteCasError::LengthOverflow)?;
-        total_payload = total_payload
-            .checked_add(payload_len)
-            .ok_or(RemoteCasError::LengthOverflow)?;
-        if total_payload > max_payload_bytes {
-            return Err(RemoteCasError::BatchPayloadTooLarge {
-                actual: total_payload,
-                max: max_payload_bytes,
-            });
-        }
-        let payload_end = head_end
-            .checked_add(payload_len)
-            .ok_or(RemoteCasError::LengthOverflow)?;
-        let payload = body.get(head_end..payload_end).ok_or(RemoteCasError::TruncatedFrame {
-            actual: bytes.len(),
-            expected_min: BATCH_HEADER_BYTES + payload_end + BATCH_TRAILER_BYTES,
-        })?;
-        items
-            .try_push(alloc, BatchPushItem { key, payload })
-            .map_err(|_| RemoteCasError::AllocFailure)?;
-        cursor = payload_end;
-        i += 1;
-    }
-
-    if cursor != body.len() {
-        return Err(RemoteCasError::FrameLengthMismatch {
-            declared: BATCH_HEADER_BYTES + cursor + BATCH_TRAILER_BYTES,
-            actual: bytes.len(),
-        });
-    }
-
-    Ok(DecodedPushBatchReq { items: LinearGuard::dismiss(items), trailer })
+    let (items, trailer) = decode_items(
+        bytes,
+        BATCH_KIND_PUSH_REQ,
+        max_payload_bytes,
+        alloc,
+        |meta| {
+            let len = read_u32_le(meta, 0)?;
+            if read_u32_le(meta, 4)? != 0 {
+                return Err(RemoteCasError::NonZeroReservedField);
+            }
+            Ok((len, ()))
+        },
+        |key, (), payload| BatchPushItem { key, payload },
+    )?;
+    Ok(DecodedPushBatchReq { items, trailer })
 }
 
 /// Fixed 64-byte `BLZBAT01` delta push acknowledgement response.
@@ -1540,11 +1286,7 @@ impl Show for PushEnqueueOutcome {
     }
 }
 
-impl DebugForm for PushEnqueueOutcome {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(PushEnqueueOutcome);
 
 /// Network work emitted by the remote CAS state machine.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1620,11 +1362,7 @@ impl Show for RemoteCasStats {
     }
 }
 
-impl DebugForm for RemoteCasStats {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
-}
+debug_via_show!(RemoteCasStats);
 
 /// Remote CAS protocol adapter. DeltaSyncMachine owns all reconciliation and batch state.
 #[blaze::linear]
@@ -1883,40 +1621,10 @@ fn validate_block_count(blocks: usize) -> Result<(), RemoteCasError> {
     Ok(())
 }
 
-/// SplitMix64 avalanche mixer so even non-cryptographic synthetic keys achieve uniform block and
-/// lane distribution across all 256-bit split blocks.
-#[inline]
-const fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
 /// Computes `(block_idx, [lane_bit_mask; 8])` for a 32-byte key in a `block_count`-block filter.
 #[inline]
 fn split_block_probe(key: &[u8; 32], block_count: usize) -> (usize, [u32; BLOOM_BLOCK_WORDS]) {
-    let w0 = u64::from_le_bytes([
-        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-    ]);
-    let w1 = u64::from_le_bytes([
-        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
-    ]);
-    let w2 = u64::from_le_bytes([
-        key[16], key[17], key[18], key[19], key[20], key[21], key[22], key[23],
-    ]);
-    let w3 = u64::from_le_bytes([
-        key[24], key[25], key[26], key[27], key[28], key[29], key[30], key[31],
-    ]);
-
-    let a = mix64(w0 ^ 0x9e37_79b9_7f4a_7c15);
-    let b = mix64(w1 ^ 0xbf58_476d_1ce4_e5b9);
-    let c = mix64(w2 ^ 0x94d0_49bb_1331_11eb);
-    let d = mix64(w3 ^ 0x517c_c1b7_2722_0a95);
-
-    let h_lanes = mix64(a ^ b.rotate_left(17) ^ c.rotate_left(37) ^ d.rotate_left(53));
-    let h_block = mix64(c ^ d.rotate_left(19) ^ a.rotate_left(41) ^ b.rotate_left(59));
+    let (h_lanes, h_block, _) = crate::delta_sync::filter_hashes(key, 0);
 
     let count_u64 = u64::try_from(block_count).unwrap_or(1);
     let block_u64 = ((h_block >> 32).wrapping_mul(count_u64)) >> 32;
@@ -1981,6 +1689,133 @@ fn validate_oidc_jwt(jwt: &str) -> Result<(), RemoteCasError> {
     Ok(())
 }
 
+fn batch_count(count: usize, kind: u8) -> Result<u16, RemoteCasError> {
+    if (count == 0 && kind != BATCH_KIND_PULL_RESP) || count > MAX_BATCH_KEYS {
+        return Err(RemoteCasError::InvalidBatchCount { count, max: MAX_BATCH_KEYS });
+    }
+    u16::try_from(count).map_err(|_| RemoteCasError::LengthOverflow)
+}
+
+fn add_payload(total: usize, len: usize, max: usize) -> Result<usize, RemoteCasError> {
+    let actual = total.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
+    if actual > max {
+        return Err(RemoteCasError::BatchPayloadTooLarge { actual, max });
+    }
+    Ok(actual)
+}
+
+// Both item formats have a 32-byte key and 8 bytes of kind-specific metadata.
+const ITEM_HEADER_BYTES: usize = 40;
+
+fn encode_batch<'id, A: Allocator>(
+    kind: u8,
+    count: u16,
+    body_len: usize,
+    alloc: &BrandedAlloc<'id, A>,
+    write_body: impl FnOnce(&mut UnmanagedVec<'id, u8>, &mut blaze_ids::b3::Hasher) -> Result<(), RemoteCasError>,
+) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
+    let total_len = BATCH_HEADER_BYTES
+        .checked_add(body_len)
+        .and_then(|n| n.checked_add(BATCH_TRAILER_BYTES))
+        .ok_or(RemoteCasError::LengthOverflow)?;
+    let mut out = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, total_len)
+            .map_err(|_| RemoteCasError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+    );
+    let mut hasher = blaze_ids::b3::Hasher::new();
+    hasher.update(BATCH_TRAILER_DOMAIN);
+    write_batch_header(&mut out, &mut hasher, kind, count, alloc)?;
+    write_body(&mut out, &mut hasher)?;
+    out.try_extend_from_slice(alloc, &hasher.finalize())
+        .map_err(|_| RemoteCasError::AllocFailure)?;
+    Ok(LinearGuard::dismiss(out))
+}
+
+fn encode_items<'id, A: Allocator, T>(
+    kind: u8,
+    items: &[T],
+    max_payload_bytes: usize,
+    alloc: &BrandedAlloc<'id, A>,
+    parts: impl Fn(&T) -> (&[u8; 32], Option<(BatchItemStatus, bool)>, &[u8]),
+) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
+    let count = batch_count(items.len(), kind)?;
+    let mut total = 0;
+    for item in items {
+        let (_, meta, payload) = parts(item);
+        if matches!(meta, Some((BatchItemStatus::Missing, _))) && !payload.is_empty() {
+            let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+            return Err(RemoteCasError::MissingItemHasPayload { payload_len });
+        }
+        total = add_payload(total, payload.len(), max_payload_bytes)?;
+    }
+    let body_len = items.len().checked_mul(ITEM_HEADER_BYTES)
+        .and_then(|n| n.checked_add(total))
+        .ok_or(RemoteCasError::LengthOverflow)?;
+    encode_batch(kind, count, body_len, alloc, |out, hasher| {
+        for item in items {
+            let (key, meta, payload) = parts(item);
+            let len = u32::try_from(payload.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
+            push_and_hash(out, hasher, key, alloc)?;
+            if let Some((status, verified)) = meta {
+                let status = match status {
+                    BatchItemStatus::Missing => 0,
+                    BatchItemStatus::Found => 1,
+                };
+                push_and_hash(out, hasher, &[status, u8::from(verified), 0, 0], alloc)?;
+                push_and_hash(out, hasher, &len.to_le_bytes(), alloc)?;
+            } else {
+                push_and_hash(out, hasher, &len.to_le_bytes(), alloc)?;
+                push_and_hash(out, hasher, &[0; 4], alloc)?;
+            }
+            push_and_hash(out, hasher, payload, alloc)?;
+        }
+        Ok(())
+    })
+}
+
+fn decode_items<'a, 'id, A: Allocator, T: Copy, M>(
+    bytes: &'a [u8],
+    kind: u8,
+    max_payload_bytes: usize,
+    alloc: &BrandedAlloc<'id, A>,
+    read_meta: impl Fn(&[u8]) -> Result<(u32, M), RemoteCasError>,
+    make_item: impl Fn([u8; 32], M, &'a [u8]) -> T,
+) -> Result<(UnmanagedVec<'id, T>, [u8; 32]), RemoteCasError> {
+    let (count, body, trailer) = parse_batch_envelope(bytes, kind)?;
+    batch_count(count, kind)?;
+    let mut items = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, count)
+            .map_err(|_| RemoteCasError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, T>| v.free(alloc),
+    );
+    let truncated = |end: usize| RemoteCasError::TruncatedFrame {
+        actual: bytes.len(),
+        expected_min: BATCH_HEADER_BYTES + end + BATCH_TRAILER_BYTES,
+    };
+    let mut cursor = 0usize;
+    let mut total = 0;
+    for _ in 0..count {
+        let head_end = cursor.checked_add(ITEM_HEADER_BYTES).ok_or(RemoteCasError::LengthOverflow)?;
+        let header = body.get(cursor..head_end).ok_or_else(|| truncated(head_end))?;
+        let key = read_array(header, 0)?;
+        let (len, meta) = read_meta(&header[32..])?;
+        let len = usize::try_from(len).map_err(|_| RemoteCasError::LengthOverflow)?;
+        total = add_payload(total, len, max_payload_bytes)?;
+        cursor = head_end.checked_add(len).ok_or(RemoteCasError::LengthOverflow)?;
+        let payload = body.get(head_end..cursor).ok_or(truncated(cursor))?;
+        items.try_push(alloc, make_item(key, meta, payload))
+            .map_err(|_| RemoteCasError::AllocFailure)?;
+    }
+    if cursor != body.len() {
+        return Err(RemoteCasError::FrameLengthMismatch {
+            declared: BATCH_HEADER_BYTES + cursor + BATCH_TRAILER_BYTES,
+            actual: bytes.len(),
+        });
+    }
+    Ok((LinearGuard::dismiss(items), trailer))
+}
+
 fn push_and_hash<'id, A: Allocator>(
     out: &mut UnmanagedVec<'id, u8>,
     hasher: &mut blaze_ids::b3::Hasher,
@@ -2038,7 +1873,7 @@ fn parse_batch_envelope<'a>(
     if flags != 0 {
         return Err(RemoteCasError::NonZeroReservedField);
     }
-    let count = usize::from(read_u16_le(bytes, 14)?);
+    let count = usize::from(u16::from_le_bytes(read_array(bytes, 14)?));
 
     let trailer_offset = bytes
         .len()
@@ -2048,7 +1883,7 @@ fn parse_batch_envelope<'a>(
     let body = bytes
         .get(BATCH_HEADER_BYTES..trailer_offset)
         .ok_or(RemoteCasError::LengthOverflow)?;
-    let wire_trailer = read_array_32(bytes, trailer_offset)?;
+    let wire_trailer = read_array(bytes, trailer_offset)?;
 
     let mut hasher = blaze_ids::b3::Hasher::new();
     hasher.update(BATCH_TRAILER_DOMAIN);
@@ -2062,36 +1897,18 @@ fn parse_batch_envelope<'a>(
 }
 
 #[inline]
-fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, RemoteCasError> {
-    let end = offset.checked_add(2).ok_or(RemoteCasError::LengthOverflow)?;
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], RemoteCasError> {
+    let end = offset.checked_add(N).ok_or(RemoteCasError::LengthOverflow)?;
     let slice = bytes.get(offset..end).ok_or(RemoteCasError::TruncatedFrame {
         actual: bytes.len(),
         expected_min: end,
     })?;
-    let arr: [u8; 2] = slice.try_into().map_err(|_| RemoteCasError::LengthOverflow)?;
-    Ok(u16::from_le_bytes(arr))
+    slice.try_into().map_err(|_| RemoteCasError::LengthOverflow)
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, RemoteCasError> {
-    let end = offset.checked_add(4).ok_or(RemoteCasError::LengthOverflow)?;
-    let slice = bytes.get(offset..end).ok_or(RemoteCasError::TruncatedFrame {
-        actual: bytes.len(),
-        expected_min: end,
-    })?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| RemoteCasError::LengthOverflow)?;
-    Ok(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_array_32(bytes: &[u8], offset: usize) -> Result<[u8; 32], RemoteCasError> {
-    let end = offset.checked_add(32).ok_or(RemoteCasError::LengthOverflow)?;
-    let slice = bytes.get(offset..end).ok_or(RemoteCasError::TruncatedFrame {
-        actual: bytes.len(),
-        expected_min: end,
-    })?;
-    let arr: [u8; 32] = slice.try_into().map_err(|_| RemoteCasError::LengthOverflow)?;
-    Ok(arr)
+    Ok(u32::from_le_bytes(read_array(bytes, offset)?))
 }
 
 // ---------------------------------------------------------------------------

@@ -19,65 +19,6 @@ pub(crate) trait AnyDeferredSet<'a> {
     using alloc: Alloc<'a>;
 }
 
-struct TypedDeferredSet<T: 'static> {
-    value: Option<T>,
-    copyable: bool,
-    copy_apply: Option<for<'w> fn(&mut World<'w>, Entity, T, Alloc<'w>) -> Result<(), EcsError>>,
-}
-
-impl<'a, T: 'static> AnyDeferredSet<'a> for TypedDeferredSet<T> {
-    fn apply(&mut self, world: &mut World<'a>, entity: Entity) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let Some(val) = self.value.take() else {
-            return Ok(());
-        };
-        if self.copyable {
-            if let Some(f) = self.copy_apply {
-                return f(world, entity, val, alloc);
-            }
-        }
-        world.set_immediate(entity, val)
-    }
-}
-
-pub(crate) fn box_deferred_set<'a, T: 'static>(
-    value: T,
-) -> Result<ABox<'a, dyn AnyDeferredSet<'a> + 'a>, EcsError>
-using alloc: Alloc<'a> {
-    let boxed: ABox<'a, TypedDeferredSet<T>> = OwnBox::try_new_in(
-        TypedDeferredSet { value: Some(value), copyable: false, copy_apply: None },
-        alloc,
-    )
-    .map_err(|r| EcsError::Alloc(r.why))?;
-    let dyn_box: ABox<'a, dyn AnyDeferredSet<'a> + 'a> = boxed;
-    Ok(dyn_box)
-}
-
-pub(crate) fn box_deferred_set_copy<'a, T: Copy + 'static>(
-    value: T,
-) -> Result<ABox<'a, dyn AnyDeferredSet<'a> + 'a>, EcsError>
-using alloc: Alloc<'a> {
-    fn apply_copy<'w, T: Copy + 'static>(
-        world: &mut World<'w>,
-        entity: Entity,
-        value: T,
-        alloc: Alloc<'w>,
-    ) -> Result<(), EcsError> {
-        with alloc = alloc { world.set_copy_immediate(entity, value) }
-    }
-    let boxed: ABox<'a, TypedDeferredSet<T>> = OwnBox::try_new_in(
-        TypedDeferredSet {
-            value: Some(value),
-            copyable: true,
-            copy_apply: Some(apply_copy::<T>),
-        },
-        alloc,
-    )
-    .map_err(|r| EcsError::Alloc(r.why))?;
-    let dyn_box: ABox<'a, dyn AnyDeferredSet<'a> + 'a> = boxed;
-    Ok(dyn_box)
-}
-
 /// Type-erased deferred data-bearing pair write (`set_pair<T>`).
 pub(crate) trait AnyDeferredPairSet<'a> {
     fn apply(
@@ -89,35 +30,47 @@ pub(crate) trait AnyDeferredPairSet<'a> {
     using alloc: Alloc<'a>;
 }
 
-struct TypedDeferredPairSet<T: 'static> {
-    value: Option<T>,
+// The erased payload's vtable chooses the setter. A copy write can only be
+// constructed for T: Copy, and taking the value makes every write one-shot.
+macro_rules! deferred_write {
+    ($payload:ident, $boxed:ident, $op:ident, [$($bounds:tt)+], $setter:ident($($arg:ident),+)) => {
+        struct $payload<T>(Option<T>);
+
+        impl<'a, T: $($bounds)+> $op<'a> for $payload<T> {
+            fn apply(
+                &mut self,
+                world: &mut World<'a>,
+                $($arg: Entity,)+
+            ) -> Result<(), EcsError>
+            using alloc: Alloc<'a> {
+                let Some(value) = self.0.take() else {
+                    return Ok(());
+                };
+                world.$setter($($arg,)+ value)
+            }
+        }
+
+        pub(crate) fn $boxed<'a, T: $($bounds)+>(
+            value: T,
+        ) -> Result<ABox<'a, dyn $op<'a> + 'a>, EcsError>
+        using alloc: Alloc<'a> {
+            let boxed: ABox<'a, $payload<T>> =
+                OwnBox::try_new_in($payload(Some(value)), alloc).map_err(|r| EcsError::Alloc(r.why))?;
+            let erased: ABox<'a, dyn $op<'a> + 'a> = boxed;
+            Ok(erased)
+        }
+    };
 }
 
-impl<'a, T: 'static> AnyDeferredPairSet<'a> for TypedDeferredPairSet<T> {
-    fn apply(
-        &mut self,
-        world: &mut World<'a>,
-        entity: Entity,
-        target: Entity,
-    ) -> Result<(), EcsError>
-    using alloc: Alloc<'a> {
-        let Some(val) = self.value.take() else {
-            return Ok(());
-        };
-        world.set_pair_immediate(entity, target, val)
-    }
-}
-
-pub(crate) fn box_deferred_pair_set<'a, T: 'static>(
-    value: T,
-) -> Result<ABox<'a, dyn AnyDeferredPairSet<'a> + 'a>, EcsError>
-using alloc: Alloc<'a> {
-    let boxed: ABox<'a, TypedDeferredPairSet<T>> =
-        OwnBox::try_new_in(TypedDeferredPairSet { value: Some(value) }, alloc)
-            .map_err(|r| EcsError::Alloc(r.why))?;
-    let dyn_box: ABox<'a, dyn AnyDeferredPairSet<'a> + 'a> = boxed;
-    Ok(dyn_box)
-}
+deferred_write!(TypedDeferredSet, box_deferred_set, AnyDeferredSet, ['static], set_immediate(entity));
+deferred_write!(
+    TypedDeferredSetCopy, box_deferred_set_copy, AnyDeferredSet, [Copy + 'static],
+    set_copy_immediate(entity)
+);
+deferred_write!(
+    TypedDeferredPairSet, box_deferred_pair_set, AnyDeferredPairSet, ['static],
+    set_pair_immediate(entity, target)
+);
 
 /// One queued structural command executed when defer depth returns to `0`.
 pub(crate) enum DeferredOp<'a> {
@@ -159,32 +112,7 @@ impl<'a> DeferQueue<'a> {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for DeferQueue<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { ops, .. } = self;
-        ops.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for DeferQueue<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { ops, .. } = self;
-        ops.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for DeferQueue<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { ops, .. } = self;
-        ops.drop_with(cx);
-    }
-}
+drop_fields!(['a] DeferQueue<'a> { ops });
 
 /// Linear RAII proof token returned by [`World::defer_guard`], enforcing that every opened
 /// deferred block is paired with an explicit [`DeferGuard::end`] flush.

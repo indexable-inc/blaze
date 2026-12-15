@@ -17,7 +17,7 @@ use blaze_sim::{Config, check};
 use crate::{
     ErrorKind,
     guarded::{Guarded, Scratch, guard},
-    merge::MergeOpts,
+    merge::{MergeOpts, copy_bytes},
     merkle::{
         B3Id, DualId, DualObjectStore, FILE_DOMAIN, SimDualStore, empty_tree_b3,
         empty_tree_dual, encode_git_tree_from_b3, file_b3,
@@ -682,12 +682,6 @@ impl<'a> SimCrashDisk<'a> {
             });
         }
     }
-}
-
-fn copy_bytes<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
-    let mut copy = Scratch::with_capacity(bytes.len());
-    copy.extend_from_slice(bytes);
-    copy
 }
 
 /// Read-only recovered view over a `SimCrashDisk`, implementing `DualObjectStore` for verification.

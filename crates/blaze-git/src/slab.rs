@@ -28,7 +28,7 @@ use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Scratch, guard},
     plant::GitEnginePlant,
-    storage::{ObjectStore, RefEntry, RefTarget},
+    storage::{ObjectStore, RefEntry, RefTarget, kind_from_u8, kind_to_u8, u32_le, u64_le},
 };
 
 pub const BGOB_MAGIC: &[u8; 4] = b"BGOB";
@@ -55,52 +55,14 @@ impl SlabCodec {
     }
 }
 
-fn kind_to_u8(kind: ObjectKind) -> u8 {
-    match kind {
-        ObjectKind::Commit => 1,
-        ObjectKind::Tree => 2,
-        ObjectKind::Blob => 3,
-        ObjectKind::Tag => 4,
-    }
-}
-
-fn kind_from_u8(v: u8) -> Option<ObjectKind> {
-    match v {
-        1 => Some(ObjectKind::Commit),
-        2 => Some(ObjectKind::Tree),
-        3 => Some(ObjectKind::Blob),
-        4 => Some(ObjectKind::Tag),
-        _ => None,
-    }
-}
-
 #[inline]
 fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
 #[inline]
-fn u32_le(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-#[inline]
 fn u32_be(b: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-#[inline]
-fn u64_le(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
 }
 
 /// Compression policy for [`SlabWriter`].
@@ -168,14 +130,31 @@ fn encode_slab_record(
     body: &[u8],
     compression: SlabCompression,
     offset: usize,
-    mut write: impl FnMut(&[u8]),
+    write: impl FnMut(&[u8]),
 ) -> Result<EncodedSlabRecord, GitError> using alloc: Alloc<'_> {
-    let raw_len = u32::try_from(body.len()).map_err(|_| GitError {
-        file: GitFile::Slab,
-        at: offset as u64,
-        kind: ErrorKind::BudgetExceeded,
-    })?;
+    let mut hdr = [0u8; RECORD_HEADER_LEN];
+    hdr[..20].copy_from_slice(&oid.0);
+    let (raw_len, stored_len, _) = write_record(
+        &mut hdr, kind, body, compression, GitFile::Slab, offset as u64, write,
+    )?;
+    Ok(EncodedSlabRecord { oid, raw_len, stored_len })
+}
 
+// Both slab versions end the header in kind, codec, flags, lengths and CRC.
+// Callers initialize the version-specific IDs and flags.
+const RECORD_TAIL: usize = 16;
+
+pub(crate) fn write_record(
+    hdr: &mut [u8],
+    kind: ObjectKind,
+    body: &[u8],
+    compression: SlabCompression,
+    file: GitFile,
+    offset: u64,
+    mut write: impl FnMut(&[u8]),
+) -> Result<(u32, u32, u32), GitError> using alloc: Alloc<'_> {
+    let budget = GitError { file, at: offset, kind: ErrorKind::BudgetExceeded };
+    let raw_len = u32::try_from(body.len()).map_err(|_| budget)?;
     let mut zstd_buf = None;
     let codec = match compression {
         SlabCompression::RawOnly => SlabCodec::Raw,
@@ -191,30 +170,28 @@ fn encode_slab_record(
         SlabCompression::AutoZstd => SlabCodec::Raw,
     };
     let payload: &[u8] = zstd_buf.as_deref().unwrap_or(body);
-    let stored_len = u32::try_from(payload.len()).map_err(|_| GitError {
-        file: GitFile::Slab,
-        at: offset as u64,
-        kind: ErrorKind::BudgetExceeded,
-    })?;
-
-    let mut hdr = [0u8; RECORD_HEADER_LEN];
-    hdr[0..20].copy_from_slice(&oid.0);
-    hdr[20] = kind_to_u8(kind);
-    hdr[21] = codec as u8;
-    hdr[22..24].copy_from_slice(&0u16.to_le_bytes());
-    hdr[24..28].copy_from_slice(&raw_len.to_le_bytes());
-    hdr[28..32].copy_from_slice(&stored_len.to_le_bytes());
-    let mut crc = blaze_deflate::Crc32::new();
-    crc.update(&hdr[0..32]);
-    crc.update(payload);
-    hdr[32..36].copy_from_slice(&crc.finish().to_le_bytes());
+    let stored_len = u32::try_from(payload.len()).map_err(|_| budget)?;
+    let tail = hdr.len() - RECORD_TAIL;
+    hdr[tail] = kind_to_u8(kind);
+    hdr[tail + 1] = codec as u8;
+    hdr[tail + 4..tail + 8].copy_from_slice(&raw_len.to_le_bytes());
+    hdr[tail + 8..tail + 12].copy_from_slice(&stored_len.to_le_bytes());
+    let crc = record_crc(&hdr[..tail + 12], payload);
+    hdr[tail + 12..].copy_from_slice(&crc.to_le_bytes());
 
     let rec_len = hdr.len() + payload.len();
-    write(&hdr);
+    let padded = align8(rec_len);
+    write(hdr);
     write(payload);
-    write(&[0; 7][..align8(rec_len) - rec_len]);
+    write(&[0; 7][..padded - rec_len]);
+    Ok((raw_len, stored_len, padded as u32))
+}
 
-    Ok(EncodedSlabRecord { oid, raw_len, stored_len })
+fn record_crc(header: &[u8], payload: &[u8]) -> u32 {
+    let mut crc = blaze_deflate::Crc32::new();
+    crc.update(header);
+    crc.update(payload);
+    crc.finish()
 }
 
 /// Append-only encoder for a `BGOB` v1 object slab.
@@ -334,17 +311,7 @@ pub struct SlabReader<'b> {
 
 impl<'b> SlabReader<'b> {
     pub fn parse(bytes: &'b [u8]) -> Result<SlabReader<'b>, GitError> {
-        if bytes.len() < SLAB_HEADER_LEN || &bytes[0..4] != BGOB_MAGIC {
-            return Err(GitError { file: GitFile::Slab, at: 0, kind: ErrorKind::Malformed });
-        }
-        let version = u32_le(bytes, 4);
-        if version != 1 {
-            return Err(GitError {
-                file: GitFile::Slab,
-                at: 4,
-                kind: ErrorKind::UnsupportedVersion(version),
-            });
-        }
+        verify_header(bytes, SLAB_HEADER_LEN, BGOB_MAGIC, 1, GitFile::Slab)?;
         Ok(SlabReader { bytes })
     }
 
@@ -372,95 +339,14 @@ impl<'b> SlabReader<'b> {
         out: &mut AVec<'a, u8>,
         plant: P,
     ) -> Result<SlabRecord<'b>, GitError> {
-        let off = usize::try_from(offset).map_err(|_| GitError {
-            file: GitFile::Slab,
-            at: offset,
-            kind: ErrorKind::Malformed,
-        })?;
-        if off < SLAB_HEADER_LEN || off + RECORD_HEADER_LEN > self.bytes.len() {
-            return Err(GitError { file: GitFile::Slab, at: offset, kind: ErrorKind::Malformed });
-        }
-        let hdr = &self.bytes[off..off + RECORD_HEADER_LEN];
-        let oid = Oid(hdr[0..20].try_into().expect("20 bytes"));
-        let kind = kind_from_u8(hdr[20]).ok_or(GitError {
-            file: GitFile::Slab,
-            at: offset + 20,
-            kind: ErrorKind::Malformed,
-        })?;
-        let codec = SlabCodec::from_u8(hdr[21]).ok_or(GitError {
-            file: GitFile::Slab,
-            at: offset + 21,
-            kind: ErrorKind::Malformed,
-        })?;
-        let raw_len = u32_le(hdr, 24) as usize;
-        let stored_len = u32_le(hdr, 28) as usize;
-        let want_crc = u32_le(hdr, 32);
-
-        if raw_len > max_bytes {
-            return Err(GitError {
-                file: GitFile::Slab,
-                at: offset + 24,
-                kind: ErrorKind::BudgetExceeded,
-            });
-        }
-        let payload_start = off + RECORD_HEADER_LEN;
-        let payload_end = payload_start.checked_add(stored_len).ok_or(GitError {
-            file: GitFile::Slab,
-            at: offset + 28,
-            kind: ErrorKind::Malformed,
-        })?;
-        if payload_end > self.bytes.len() {
-            return Err(GitError { file: GitFile::Slab, at: offset, kind: ErrorKind::Malformed });
-        }
-        let payload = &self.bytes[payload_start..payload_end];
-
-        if !plant.has(GitEnginePlant::SkipSlabCrcCheck) {
-            let mut crc = blaze_deflate::Crc32::new();
-            crc.update(&hdr[0..32]);
-            crc.update(payload);
-            if crc.finish() != want_crc {
-                return Err(GitError {
-                    file: GitFile::Slab,
-                    at: offset + 32,
-                    kind: ErrorKind::ChecksumMismatch,
-                });
-            }
-        }
-
-        match codec {
-            SlabCodec::Raw => {
-                if payload.len() != raw_len {
-                    return Err(GitError {
-                        file: GitFile::Slab,
-                        at: offset,
-                        kind: ErrorKind::Malformed,
-                    });
-                }
-                Ok(SlabRecord { oid, kind, codec, payload: SlabPayload::Borrowed(payload) })
-            }
-            SlabCodec::Zstd => {
-                let limits = ZstdLimits {
-                    most_output_bytes: max_bytes,
-                    most_window_bytes: 8 << 20,
-                    most_frames: 4,
-                };
-                let dec = decompress_in(payload, limits, alloc).map_err(|_| GitError {
-                    file: GitFile::Slab,
-                    at: offset,
-                    kind: ErrorKind::Compression,
-                })?;
-                if dec.len() != raw_len {
-                    return Err(GitError {
-                        file: GitFile::Slab,
-                        at: offset,
-                        kind: ErrorKind::Malformed,
-                    });
-                }
+        let rec = RecordHeader::parse(self.bytes, offset, RECORD_HEADER_LEN, GitFile::Slab)?;
+        let (codec, payload, _) = rec.decode(
+            max_bytes, GitEnginePlant::SkipSlabCrcCheck, plant, alloc, |decoded| {
                 out.clear();
-                out.extend_from_slice(&dec);
-                Ok(SlabRecord { oid, kind, codec, payload: SlabPayload::InOut })
-            }
-        }
+                out.extend_from_slice(decoded);
+            },
+        )?;
+        Ok(SlabRecord { oid: rec.oid(), kind: rec.kind, codec, payload })
     }
 
     /// Reads the record at `offset` directly into `out` (always populated regardless of codec).
@@ -487,41 +373,140 @@ impl<'b> SlabReader<'b> {
     ) -> Result<(), GitError> {
         let mut pos = SLAB_HEADER_LEN;
         while pos < self.bytes.len() {
-            if pos + RECORD_HEADER_LEN > self.bytes.len() {
-                return Err(GitError {
-                    file: GitFile::Slab,
-                    at: pos as u64,
-                    kind: ErrorKind::Malformed,
-                });
-            }
-            let hdr = &self.bytes[pos..pos + RECORD_HEADER_LEN];
-            let oid = Oid(hdr[0..20].try_into().expect("20 bytes"));
-            let _kind = kind_from_u8(hdr[20]).ok_or(GitError {
-                file: GitFile::Slab,
-                at: (pos + 20) as u64,
-                kind: ErrorKind::Malformed,
-            })?;
-            let raw_len = u32_le(hdr, 24);
-            let stored_len = u32_le(hdr, 28) as usize;
-            let end = pos
-                .checked_add(RECORD_HEADER_LEN)
-                .and_then(|v| v.checked_add(stored_len))
-                .ok_or(GitError {
-                    file: GitFile::Slab,
-                    at: pos as u64,
-                    kind: ErrorKind::Malformed,
-                })?;
-            if end > self.bytes.len() {
-                return Err(GitError {
-                    file: GitFile::Slab,
-                    at: pos as u64,
-                    kind: ErrorKind::Malformed,
-                });
-            }
-            out.push(SlabIndexEntry { oid, slab_id, offset: pos as u64, raw_len });
-            pos = align8(end);
+            let rec = RecordHeader::parse(self.bytes, pos as u64, RECORD_HEADER_LEN, GitFile::Slab)?;
+            let next = rec.scan_next()?;
+            out.push(SlabIndexEntry { oid: rec.oid(), slab_id, offset: pos as u64, raw_len: rec.raw_len });
+            pos = next;
         }
         Ok(())
+    }
+}
+
+// A header scan needs kind and lengths only. Full reads and WAL replay also
+// validate the codec and CRC, but only full reads decompress the payload.
+pub(crate) struct RecordHeader<'b> {
+    bytes: &'b [u8],
+    pub(crate) hdr: &'b [u8],
+    file: GitFile,
+    pos: usize,
+    pub(crate) kind: ObjectKind,
+    pub(crate) raw_len: u32,
+    pub(crate) stored_len: u32,
+}
+
+impl<'b> RecordHeader<'b> {
+    pub(crate) fn parse(
+        bytes: &'b [u8],
+        offset: u64,
+        len: usize,
+        file: GitFile,
+    ) -> Result<Self, GitError> {
+        let error = GitError { file, at: offset, kind: ErrorKind::Malformed };
+        let pos = usize::try_from(offset).map_err(|_| error)?;
+        if pos < SLAB_HEADER_LEN || pos > bytes.len().saturating_sub(len) {
+            return Err(error);
+        }
+        let hdr = &bytes[pos..pos + len];
+        let tail = len - RECORD_TAIL;
+        let kind = kind_from_u8(hdr[tail]).ok_or(GitError { at: offset + tail as u64, ..error })?;
+        Ok(Self {
+            bytes, hdr, file, pos, kind,
+            raw_len: u32_le(hdr, tail + 4),
+            stored_len: u32_le(hdr, tail + 8),
+        })
+    }
+
+    fn oid(&self) -> Oid {
+        Oid(self.hdr[..20].try_into().expect("20 bytes"))
+    }
+
+    fn error(&self, relative: usize, kind: ErrorKind) -> GitError {
+        GitError { file: self.file, at: (self.pos + relative) as u64, kind }
+    }
+
+    pub(crate) fn codec(&self) -> Result<SlabCodec, GitError> {
+        let at = self.hdr.len() - RECORD_TAIL + 1;
+        SlabCodec::from_u8(self.hdr[at]).ok_or(self.error(at, ErrorKind::Malformed))
+    }
+
+    fn end(&self, overflow_at: usize) -> Result<usize, GitError> {
+        (self.pos + self.hdr.len())
+            .checked_add(self.stored_len as usize)
+            .ok_or(self.error(overflow_at, ErrorKind::Malformed))
+    }
+
+    fn next(&self, end: usize) -> Result<usize, GitError> {
+        // Only v2 requires the trailing alignment bytes on the last record.
+        if end > self.bytes.len() {
+            return Err(self.error(0, ErrorKind::Malformed));
+        }
+        let next = align8(end);
+        if self.hdr.len() != RECORD_HEADER_LEN && next > self.bytes.len() {
+            return Err(self.error(0, ErrorKind::Malformed));
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn scan_next(&self) -> Result<usize, GitError> {
+        self.next(self.end(0)?)
+    }
+
+    pub(crate) fn payload(&self) -> Result<&'b [u8], GitError> {
+        let end = self.end(self.hdr.len() - 8)?;
+        if end > self.bytes.len() {
+            return Err(self.error(0, ErrorKind::Malformed));
+        }
+        Ok(&self.bytes[self.pos + self.hdr.len()..end])
+    }
+
+    pub(crate) fn verify_crc(&self, payload: &[u8]) -> Result<(), GitError> {
+        let at = self.hdr.len() - 4;
+        if record_crc(&self.hdr[..at], payload) != u32_le(self.hdr, at) {
+            return Err(self.error(at, ErrorKind::ChecksumMismatch));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode<P: Planted<GitEnginePlant>>(
+        &self,
+        max_bytes: usize,
+        skip_crc: GitEnginePlant,
+        plant: P,
+        alloc: Alloc<'_>,
+        mut write: impl FnMut(&[u8]),
+    ) -> Result<(SlabCodec, SlabPayload<'b>, usize), GitError> {
+        let codec = self.codec()?;
+        if self.raw_len as usize > max_bytes {
+            return Err(self.error(self.hdr.len() - 12, ErrorKind::BudgetExceeded));
+        }
+        let payload = self.payload()?;
+        if !plant.has(skip_crc) {
+            self.verify_crc(payload)?;
+        }
+        let next = self.next(self.pos + self.hdr.len() + payload.len())?;
+        let decoded = match codec {
+            SlabCodec::Raw => {
+                if payload.len() != self.raw_len as usize {
+                    return Err(self.error(0, ErrorKind::Malformed));
+                }
+                SlabPayload::Borrowed(payload)
+            }
+            SlabCodec::Zstd => {
+                let limits = ZstdLimits {
+                    most_output_bytes: max_bytes,
+                    most_window_bytes: 8 << 20,
+                    most_frames: 4,
+                };
+                let dec = decompress_in(payload, limits, alloc)
+                    .map_err(|_| self.error(0, ErrorKind::Compression))?;
+                if dec.len() != self.raw_len as usize {
+                    return Err(self.error(0, ErrorKind::Malformed));
+                }
+                write(&dec);
+                SlabPayload::InOut
+            }
+        };
+        Ok((codec, decoded, next))
     }
 }
 
@@ -536,6 +521,85 @@ pub struct SlabLoc {
 const BGIX_HEADER_LEN: usize = 16;
 const BGIX_FANOUT_LEN: usize = 256 * 4;
 const BGIX_OIDS_OFF: usize = BGIX_HEADER_LEN + BGIX_FANOUT_LEN;
+
+pub(crate) fn verify_header(
+    bytes: &[u8],
+    min_len: usize,
+    magic: &[u8; 4],
+    expected_version: u32,
+    file: GitFile,
+) -> Result<(), GitError> {
+    if bytes.len() < min_len || &bytes[..4] != magic {
+        return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
+    }
+    let version = u32_le(bytes, 4);
+    if version != expected_version {
+        return Err(GitError { file, at: 4, kind: ErrorKind::UnsupportedVersion(version) });
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_crc(bytes: &[u8], file: GitFile) -> Result<(), GitError> {
+    let end = bytes.len() - 4;
+    if crc32(&bytes[..end]) != u32_le(bytes, end) {
+        return Err(GitError { file, at: end as u64, kind: ErrorKind::ChecksumMismatch });
+    }
+    Ok(())
+}
+
+pub(crate) fn index_count(
+    bytes: &[u8],
+    min_len: usize,
+    version: u32,
+    most: u32,
+) -> Result<u32, GitError> {
+    let file = GitFile::SlabIndex;
+    verify_header(bytes, min_len, BGIX_MAGIC, version, file)?;
+    let count = u32_le(bytes, 8);
+    if count > most {
+        return Err(GitError { file, at: 8, kind: ErrorKind::TooManyEntries { count, most } });
+    }
+    Ok(count)
+}
+
+pub(crate) fn verify_fanout(bytes: &[u8], fanout_off: usize, count: u32) -> Result<(), GitError> {
+    let mut prev = 0u32;
+    for b in 0..256usize {
+        let cur = u32_be(bytes, fanout_off + b * 4);
+        if cur < prev || cur > count {
+            return Err(GitError {
+                file: GitFile::SlabIndex,
+                at: (fanout_off + b * 4) as u64,
+                kind: ErrorKind::Malformed,
+            });
+        }
+        prev = cur;
+    }
+    if prev != count {
+        return Err(GitError {
+            file: GitFile::SlabIndex,
+            at: (fanout_off + 255 * 4) as u64,
+            kind: ErrorKind::Malformed,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn lookup_key(bytes: &[u8], fanout: usize, keys: usize, key: &[u8]) -> Option<u32> {
+    let first = usize::from(key[0]);
+    let mut lo = if first == 0 { 0 } else { u32_be(bytes, fanout + (first - 1) * 4) };
+    let mut hi = u32_be(bytes, fanout + first * 4);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let start = keys + (mid as usize) * key.len();
+        match bytes[start..start + key.len()].cmp(key) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
 
 /// Encodes a sorted `BGIX` v1 binary fanout index from `entries` (deduplicating identical OIDs).
 pub fn encode_slab_index<'a>(
@@ -628,61 +692,18 @@ impl<'b> SlabIndex<'b> {
     /// CRC-32 verification (`fsck` / tests). Every object read from the slab still verifies its
     /// own per-record CRC-32 inside [`SlabReader::read_at`].
     pub fn parse_header_fast(bytes: &'b [u8], max_entries: u32) -> Result<SlabIndex<'b>, GitError> {
-        if bytes.len() < BGIX_OIDS_OFF + 4 || &bytes[0..4] != BGIX_MAGIC {
-            return Err(GitError { file: GitFile::SlabIndex, at: 0, kind: ErrorKind::Malformed });
-        }
-        let version = u32_le(bytes, 4);
-        if version != 1 {
-            return Err(GitError {
-                file: GitFile::SlabIndex,
-                at: 4,
-                kind: ErrorKind::UnsupportedVersion(version),
-            });
-        }
-        let count = u32_le(bytes, 8);
-        if count > max_entries {
-            return Err(GitError {
-                file: GitFile::SlabIndex,
-                at: 8,
-                kind: ErrorKind::TooManyEntries { count, most: max_entries },
-            });
-        }
+        let count = index_count(bytes, BGIX_OIDS_OFF + 4, 1, max_entries)?;
         let expected = BGIX_OIDS_OFF + (count as usize) * (20 + 8 + 4) + 4;
         if bytes.len() != expected {
             return Err(GitError { file: GitFile::SlabIndex, at: 0, kind: ErrorKind::Malformed });
         }
-        let mut prev = 0u32;
-        for b in 0..256usize {
-            let cur = u32_be(bytes, BGIX_HEADER_LEN + b * 4);
-            if cur < prev || cur > count {
-                return Err(GitError {
-                    file: GitFile::SlabIndex,
-                    at: (BGIX_HEADER_LEN + b * 4) as u64,
-                    kind: ErrorKind::Malformed,
-                });
-            }
-            prev = cur;
-        }
-        if prev != count {
-            return Err(GitError {
-                file: GitFile::SlabIndex,
-                at: (BGIX_OIDS_OFF - 4) as u64,
-                kind: ErrorKind::Malformed,
-            });
-        }
+        verify_fanout(bytes, BGIX_HEADER_LEN, count)?;
         Ok(SlabIndex { bytes, count })
     }
 
     pub fn parse(bytes: &'b [u8], max_entries: u32) -> Result<SlabIndex<'b>, GitError> {
         let idx = SlabIndex::parse_header_fast(bytes, max_entries)?;
-        let want_crc = u32_le(bytes, bytes.len() - 4);
-        if crc32(&bytes[..bytes.len() - 4]) != want_crc {
-            return Err(GitError {
-                file: GitFile::SlabIndex,
-                at: (bytes.len() - 4) as u64,
-                kind: ErrorKind::ChecksumMismatch,
-            });
-        }
+        verify_crc(bytes, GitFile::SlabIndex)?;
         Ok(idx)
     }
 
@@ -726,18 +747,8 @@ impl<'b> SlabIndex<'b> {
 
     /// O(log N) lookup by OID using the 256-entry fanout table, zero allocations.
     pub fn lookup(&self, oid: &Oid) -> Option<SlabLoc> {
-        let first = usize::from(oid.0[0]);
-        let mut lo = if first == 0 { 0 } else { u32_be(self.bytes, BGIX_HEADER_LEN + (first - 1) * 4) };
-        let mut hi = u32_be(self.bytes, BGIX_HEADER_LEN + first * 4);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match self.oid_at(mid).cmp(&oid.0[..]) {
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => return Some(self.loc_at(mid)),
-            }
-        }
-        None
+        let idx = lookup_key(self.bytes, BGIX_HEADER_LEN, BGIX_OIDS_OFF, &oid.0)?;
+        Some(self.loc_at(idx))
     }
 }
 
@@ -970,32 +981,20 @@ impl<'b> RefTableView<'b> {
     }
 
     fn entry_at_offset(&self, pos: usize) -> Result<(BorrowedRefEntry<'b>, usize), GitError> {
-        if pos + 6 > self.entries_end {
-            return Err(GitError {
-                file: GitFile::RefTable,
-                at: pos as u64,
-                kind: ErrorKind::Malformed,
-            });
-        }
-        let name_len = u16::from_le_bytes([self.bytes[pos], self.bytes[pos + 1]]) as usize;
+        let name = self.name_at_offset(pos)?;
         let kind_b = self.bytes[pos + 2];
         let has_peeled = self.bytes[pos + 3];
         let target_len = u16::from_le_bytes([self.bytes[pos + 4], self.bytes[pos + 5]]) as usize;
         let mut cur = pos + 6;
         let extra_peeled = if has_peeled != 0 { 20 } else { 0 };
-        if cur + name_len + target_len + extra_peeled > self.entries_end {
+        if cur + name.len() + target_len + extra_peeled > self.entries_end {
             return Err(GitError {
                 file: GitFile::RefTable,
                 at: cur as u64,
                 kind: ErrorKind::Malformed,
             });
         }
-        let name = core::str::from_utf8(&self.bytes[cur..cur + name_len]).map_err(|_| GitError {
-            file: GitFile::RefTable,
-            at: cur as u64,
-            kind: ErrorKind::Malformed,
-        })?;
-        cur += name_len;
+        cur += name.len();
         let target = match kind_b {
             1 => {
                 if target_len != 20 {
@@ -1039,8 +1038,7 @@ impl<'b> RefTableView<'b> {
         u32_le(self.bytes, self.offsets_start + (idx as usize) * 4) as usize
     }
 
-    fn name_at_index(&self, idx: u32) -> Result<&'b str, GitError> {
-        let pos = self.offset_of(idx);
+    fn name_at_offset(&self, pos: usize) -> Result<&'b str, GitError> {
         if pos + 6 > self.entries_end {
             return Err(GitError {
                 file: GitFile::RefTable,
@@ -1070,7 +1068,7 @@ impl<'b> RefTableView<'b> {
         let mut hi = self.count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let name = self.name_at_index(mid)?;
+            let name = self.name_at_offset(self.offset_of(mid))?;
             if name < key {
                 lo = mid + 1;
             } else {
@@ -1131,28 +1129,13 @@ impl<'b> RefTableView<'b> {
         alloc: Alloc<'a>,
         out: &mut AVec<'a, RefEntry<'a>>,
     ) -> Result<(), GitError> {
-        if self.version == 2 {
-            let mut idx = if prefix.is_empty() { 0 } else { self.lower_bound(prefix)? };
-            while idx < self.count {
-                let (entry, _) = self.entry_at_offset(self.offset_of(idx))?;
-                if !entry.name.starts_with(prefix) {
-                    break;
-                }
-                let target = match entry.target {
-                    BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
-                    BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(String::from_str_in(s, alloc)),
-                };
-                out.push(RefEntry {
-                    name: String::from_str_in(entry.name, alloc),
-                    target,
-                    peeled: entry.peeled,
-                });
-                idx += 1;
-            }
-            return Ok(());
-        }
+        let indexed = self.version == 2;
+        let first = if indexed && !prefix.is_empty() { self.lower_bound(prefix)? } else { 0 };
         let mut pos = self.entries_start;
-        for _ in 0..self.count {
+        for idx in first..self.count {
+            if indexed {
+                pos = self.offset_of(idx);
+            }
             let (entry, next) = self.entry_at_offset(pos)?;
             if entry.name.starts_with(prefix) {
                 let target = match entry.target {
@@ -1164,7 +1147,7 @@ impl<'b> RefTableView<'b> {
                     target,
                     peeled: entry.peeled,
                 });
-            } else if !prefix.is_empty() && entry.name > prefix {
+            } else if indexed || (!prefix.is_empty() && entry.name > prefix) {
                 break;
             }
             pos = next;
@@ -1186,15 +1169,7 @@ pub fn decode_reftable<'a>(
     alloc: Alloc<'a>,
 ) -> Result<DecodedRefTable<'a>, GitError> {
     let view = RefTableView::parse_fast(bytes, max_refs)?;
-    let body_end = bytes.len() - 4;
-    let want_crc = u32_le(bytes, body_end);
-    if crc32(&bytes[..body_end]) != want_crc {
-        return Err(GitError {
-            file: GitFile::RefTable,
-            at: body_end as u64,
-            kind: ErrorKind::ChecksumMismatch,
-        });
-    }
+    verify_crc(bytes, GitFile::RefTable)?;
     let head = view.head()?.map(|t| match t {
         BorrowedRefTarget::Direct(o) => RefTarget::Direct(o),
         BorrowedRefTarget::Symbolic(s) => RefTarget::Symbolic(String::from_str_in(s, alloc)),
@@ -1436,11 +1411,7 @@ fn build_commit_graph_from_store_into<'a, S: ObjectStore<'a> + ?Sized>(
         if kind != ObjectKind::Commit {
             continue;
         }
-        let parsed = blaze_git_fetch::store::Commit::parse(&obj_buf).map_err(|(at, why)| GitError {
-            file: GitFile::CommitObject(oid),
-            at,
-            kind: ErrorKind::CommitParse(why),
-        })?;
+        let parsed = crate::objects::parse_commit(oid, &obj_buf)?;
         let mut parents = Scratch::new();
         parents.extend_from_iter(parsed.parents());
         commits.push((

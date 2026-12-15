@@ -44,9 +44,10 @@
 use core::fmt;
 use core::hint::black_box;
 
+use crate::ct::{zeroize_i16, zeroize_u16, zeroize_u64};
 use crate::ml_kem::SharedSecret;
-use crate::sha3::{Sha3_256, Shake256, XofReader, sha3_256};
-use crate::{ct_eq, ct_eq_mask, zeroize_bytes};
+use crate::sha3::{Sha3_256, Shake256, XofReader, sha3_256, shake256_parts};
+use crate::{ct_eq, ct_eq_mask, ct_select_bytes, zeroize_bytes};
 
 // ---------------------------------------------------------------------------
 // Public constants
@@ -245,30 +246,6 @@ fn write_slice(dst: &mut [u8], offset: usize, src: &[u8]) {
     if let Some(slot) = dst.get_mut(offset..offset + src.len()) {
         slot.copy_from_slice(src);
     }
-}
-
-#[inline]
-fn zeroize_i16(words: &mut [i16]) {
-    for w in words.iter_mut() {
-        *w = 0;
-    }
-    black_box(words);
-}
-
-#[inline]
-fn zeroize_u16(words: &mut [u16]) {
-    for w in words.iter_mut() {
-        *w = 0;
-    }
-    black_box(words);
-}
-
-#[inline]
-fn zeroize_u64(words: &mut [u64]) {
-    for w in words.iter_mut() {
-        *w = 0;
-    }
-    black_box(words);
 }
 
 // ---------------------------------------------------------------------------
@@ -853,12 +830,7 @@ fn poly_mul_sparse_ct(dense: &Poly, sparse: &[u16]) -> Poly {
 
 /// Expand dense public polynomial $h \in \mathcal{R}$ from `pk_seed`.
 fn expand_h(pk_seed: &[u8; SEED_SIZE]) -> Poly {
-    let mut xof = Shake256::new();
-    xof.update(DS_H);
-    xof.update(pk_seed);
-    let mut reader = xof.finalize_xof();
-    let mut bytes = [0u8; VEC_N_SIZE_BYTES];
-    reader.read(&mut bytes);
+    let mut bytes = shake256_parts::<VEC_N_SIZE_BYTES>(&[DS_H, pk_seed]);
     if let Some(last) = bytes.get_mut(VEC_N_SIZE_BYTES - 1) {
         *last &= TOP_BYTE_MASK;
     }
@@ -937,11 +909,13 @@ fn hash_shared_secret(
 /// Deterministic HQC-128 PKE encryption driven by `theta = SHAKE256(DS_THETA || m || H(pk) || salt)`.
 fn pke_encrypt(
     pk_bytes: &[u8; HQC128_PK_LEN],
-    h: &Poly,
-    s: &Poly,
     m: &[u8; PARAM_K],
     salt: &[u8; SALT_SIZE],
 ) -> ([u8; VEC_N_SIZE_BYTES], [u8; VEC_N_SIZE_BYTES]) {
+    let pk_seed = read_array::<SEED_SIZE>(pk_bytes, 0);
+    let s_bytes = read_array::<VEC_N_SIZE_BYTES>(pk_bytes, SEED_SIZE);
+    let h = expand_h(&pk_seed);
+    let s = poly_from_bytes(&s_bytes);
     let pk_hash = sha3_256(pk_bytes);
     let mut xof = Shake256::new();
     xof.update(DS_THETA);
@@ -955,13 +929,13 @@ fn pke_encrypt(
     let mut e = sample_fixed_weight::<PARAM_OMEGA_E>(&mut reader);
 
     // u = r1 + h * r2
-    let mut u = poly_mul_sparse_ct(h, &r2);
+    let mut u = poly_mul_sparse_ct(&h, &r2);
     let mut r1_dense = poly_from_sparse(&r1);
     u.xor_assign(&r1_dense);
 
     // v = encode(m) + s * r2 + e
     let mut v = code_encode(m);
-    let mut sr2 = poly_mul_sparse_ct(s, &r2);
+    let mut sr2 = poly_mul_sparse_ct(&s, &r2);
     let mut e_dense = poly_from_sparse(&e);
     v.xor_assign(&sr2);
     v.xor_assign(&e_dense);
@@ -989,16 +963,12 @@ fn hqc128_decaps(
     let mut sk_seed = read_array::<SEED_SIZE>(sk_bytes, 0);
     let mut sigma = read_array::<SIGMA_SIZE>(sk_bytes, SEED_SIZE);
     let pk_bytes = read_array::<HQC128_PK_LEN>(sk_bytes, SEED_SIZE + SIGMA_SIZE);
-    let pk_seed = read_array::<SEED_SIZE>(&pk_bytes, 0);
-    let s_bytes = read_array::<VEC_N_SIZE_BYTES>(&pk_bytes, SEED_SIZE);
 
     let u_bytes = read_array::<VEC_N_SIZE_BYTES>(ct_bytes, 0);
     let v_bytes = read_array::<VEC_N_SIZE_BYTES>(ct_bytes, VEC_N_SIZE_BYTES);
     let salt = read_array::<SALT_SIZE>(ct_bytes, 2 * VEC_N_SIZE_BYTES);
 
     let (mut x, mut y) = expand_xy(&sk_seed);
-    let h = expand_h(&pk_seed);
-    let s = poly_from_bytes(&s_bytes);
     let u = poly_from_bytes(&u_bytes);
     let v = poly_from_bytes(&v_bytes);
 
@@ -1008,7 +978,7 @@ fn hqc128_decaps(
     let mut m_prime = code_decode(&noisy);
 
     // Re-encrypt (u', v') and compare in constant time.
-    let (mut u_prime_bytes, mut v_prime_bytes) = pke_encrypt(&pk_bytes, &h, &s, &m_prime, &salt);
+    let (mut u_prime_bytes, mut v_prime_bytes) = pke_encrypt(&pk_bytes, &m_prime, &salt);
     let valid_mask = if skip_fo_check {
         0xff
     } else {
@@ -1019,9 +989,7 @@ fn hqc128_decaps(
     let mut k_ok = hash_shared_secret(DS_KEY, &m_prime, &u_bytes, &v_bytes, &salt);
     let mut k_rej = hash_shared_secret(DS_REJ, &sigma, &u_bytes, &v_bytes, &salt);
     let mut out = [0u8; 32];
-    for ((dst, &ok), &rej) in out.iter_mut().zip(k_ok.iter()).zip(k_rej.iter()) {
-        *dst = ct_select_u8(valid_mask, ok, rej);
-    }
+    ct_select_bytes(valid_mask, &k_ok, &k_rej, &mut out);
 
     zeroize_bytes(&mut sk_seed);
     zeroize_bytes(&mut sigma);
@@ -1088,12 +1056,7 @@ impl Hqc128PublicKey {
         let mut m = read_array::<PARAM_K>(rand, 0);
         let salt = read_array::<SALT_SIZE>(rand, PARAM_K);
 
-        let pk_seed = read_array::<SEED_SIZE>(&self.bytes, 0);
-        let s_bytes = read_array::<VEC_N_SIZE_BYTES>(&self.bytes, SEED_SIZE);
-        let h = expand_h(&pk_seed);
-        let s = poly_from_bytes(&s_bytes);
-
-        let (u_bytes, v_bytes) = pke_encrypt(&self.bytes, &h, &s, &m, &salt);
+        let (u_bytes, v_bytes) = pke_encrypt(&self.bytes, &m, &salt);
         let mut key_bytes = hash_shared_secret(DS_KEY, &m, &u_bytes, &v_bytes, &salt);
 
         let mut ct_bytes = [0u8; HQC128_CT_LEN];
@@ -1147,11 +1110,7 @@ impl Hqc128SecretKey {
     }
 }
 
-impl fmt::Debug for Hqc128SecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Hqc128SecretKey([REDACTED])")
-    }
-}
+redacted_debug!(Hqc128SecretKey, wipe bytes);
 
 impl PartialEq for Hqc128SecretKey {
     fn eq(&self, other: &Self) -> bool {
@@ -1160,12 +1119,6 @@ impl PartialEq for Hqc128SecretKey {
 }
 
 impl Eq for Hqc128SecretKey {}
-
-impl Drop for Hqc128SecretKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.bytes);
-    }
-}
 
 /// Validated HQC-128 ciphertext (`4434` bytes: `u (2209) || v (2209) || salt (16)`).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1260,14 +1213,7 @@ impl Hqc128KeyPair {
     }
 }
 
-impl fmt::Debug for Hqc128KeyPair {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hqc128KeyPair")
-            .field("pk", &self.pk)
-            .field("sk", &"[REDACTED]")
-            .finish()
-    }
-}
+keypair_debug!(Hqc128KeyPair, pk, sk);
 
 // ---------------------------------------------------------------------------
 // Unit tests

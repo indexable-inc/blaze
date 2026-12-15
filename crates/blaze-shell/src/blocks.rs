@@ -368,22 +368,7 @@ impl BlockStore {
             None => vec![block_id],
         };
 
-        let id = BranchId(self.next_branch_id);
-        self.next_branch_id += 1;
-        let name = match label {
-            Some(l) if !l.trim().is_empty() => l.trim().to_owned(),
-            _ => format!("fork-{}", id.0 - 1),
-        };
-        self.branches.push(Branch {
-            id,
-            name,
-            parent_branch: Some(parent_branch),
-            parent_block: Some(block_id),
-            state: forked_state,
-            blocks: prefix,
-        });
-        self.active_branch = id;
-        Some(id)
+        Some(self.push_fork(parent_branch, Some(block_id), forked_state, prefix, label))
     }
 
     /// Fork the tip of the currently active branch in O(1).
@@ -392,8 +377,17 @@ impl BlockStore {
         let cur = self.active_branch();
         let forked_state = cur.state.fork();
         let prefix = cur.blocks.clone();
-        let parent_block = prefix.last().copied();
+        self.push_fork(parent_branch, prefix.last().copied(), forked_state, prefix, label)
+    }
 
+    fn push_fork(
+        &mut self,
+        parent_branch: BranchId,
+        parent_block: Option<BlockId>,
+        forked_state: EngineState<'static>,
+        prefix: Vec<BlockId>,
+        label: Option<&str>,
+    ) -> BranchId {
         let id = BranchId(self.next_branch_id);
         self.next_branch_id += 1;
         let name = match label {

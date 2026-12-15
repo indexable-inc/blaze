@@ -357,108 +357,105 @@ pub fn read_agent_transcript_tail(
     }
 
     let kind_lower = kind.trim().to_ascii_lowercase();
-    if kind_lower.contains("claude") {
-        let Some(path) = find_latest_claude_transcript(cwd, home) else {
-            return Vec::new();
-        };
-        let Some(tail) = read_file_tail(&path, MAX_TAIL_BYTES) else {
-            return Vec::new();
-        };
-        parse_claude_jsonl_tail(&tail, max_entries)
+    let (path, format) = if kind_lower.contains("claude") {
+        (find_latest_claude_transcript(cwd, home), TranscriptFormat::Claude)
     } else if kind_lower.contains("codex") {
-        let Some(path) = find_latest_codex_transcript(cwd, home) else {
-            return Vec::new();
-        };
-        let Some(tail) = read_file_tail(&path, MAX_TAIL_BYTES) else {
-            return Vec::new();
-        };
-        parse_codex_jsonl_tail(&tail, max_entries)
+        (find_latest_codex_transcript(cwd, home), TranscriptFormat::Codex)
     } else {
-        Vec::new()
-    }
+        return Vec::new();
+    };
+    let Some(tail) = path.and_then(|path| read_file_tail(&path, MAX_TAIL_BYTES)) else {
+        return Vec::new();
+    };
+    parse_jsonl_tail(&tail, max_entries, format)
 }
 
 /// Parses Claude Code JSONL transcript lines into clean, bounded preview entries.
 pub fn parse_claude_jsonl_tail(text: &str, max_entries: usize) -> Vec<TranscriptEntry> {
+    parse_jsonl_tail(text, max_entries, TranscriptFormat::Claude)
+}
+
+/// Parses Codex CLI rollout JSONL lines into clean, bounded preview entries.
+pub fn parse_codex_jsonl_tail(text: &str, max_entries: usize) -> Vec<TranscriptEntry> {
+    parse_jsonl_tail(text, max_entries, TranscriptFormat::Codex)
+}
+
+#[derive(Clone, Copy)]
+enum TranscriptFormat {
+    Claude,
+    Codex,
+}
+
+fn parse_jsonl_tail(text: &str, max_entries: usize, format: TranscriptFormat) -> Vec<TranscriptEntry> {
     if max_entries == 0 {
         return Vec::new();
     }
 
-    let mut entries: Vec<TranscriptEntry> = Vec::new();
+    let mut entries = Vec::new();
     let alloc = Alloc::global();
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || !line.starts_with('{') {
-            continue;
-        }
+    for line in text.lines().map(str::trim).filter(|line| line.starts_with('{')) {
         let Ok(val) = blaze_json::read_in(line.as_bytes(), TRANSCRIPT_JSON_LIMITS, alloc) else {
             continue;
         };
-        if val.get("isMeta").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
         let Some(top_type) = val.get("type").and_then(Value::as_str) else {
             continue;
         };
-        if top_type != "user" && top_type != "assistant" {
-            continue;
-        }
-        let Some(message) = val.get("message") else {
-            continue;
+        let message = match format {
+            TranscriptFormat::Claude => {
+                if !matches!(top_type, "user" | "assistant")
+                    || val.get("isMeta").and_then(Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                let Some(message) = val.get("message") else { continue };
+                message
+            }
+            TranscriptFormat::Codex => {
+                if top_type != "response_item" {
+                    continue;
+                }
+                let Some(payload) = val.get("payload") else { continue };
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("message") => payload,
+                    Some("function_call" | "custom_tool_call") => {
+                        let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let args = payload.get("arguments").or_else(|| payload.get("input"));
+                        push_entry(&mut entries, PreviewRole::Tool, &format_codex_tool_call(name, args, alloc));
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
         };
-        let role_str = message
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or(top_type);
-        let base_role = match role_str {
+        // Claude can omit the role. Codex's "response_item" is never a valid role.
+        let role = match message.get("role").and_then(Value::as_str).unwrap_or(top_type) {
             "user" => PreviewRole::User,
             "assistant" => PreviewRole::Assistant,
             _ => continue,
         };
-        let Some(content) = message.get("content") else {
-            continue;
-        };
-
-        match content {
-            Value::Text(s) => {
-                if !is_meta_noise(s.as_str())
-                    && let Some(snippet) = clean_snippet(s.as_str(), MAX_SNIPPET_CHARS)
-                {
-                    push_entry(&mut entries, base_role, snippet);
-                }
-            }
-            Value::List(blocks) => {
+        match message.get("content") {
+            Some(Value::Text(s)) => push_entry(&mut entries, role, s.as_str()),
+            Some(Value::List(blocks)) => {
                 for block in blocks.as_slice() {
-                    let block_type = block.get("type").and_then(Value::as_str);
-                    match block_type {
-                        Some("text") | None => {
-                            if let Some(t) = block.get("text").and_then(Value::as_str)
-                                && !is_meta_noise(t)
-                                && let Some(snippet) = clean_snippet(t, MAX_SNIPPET_CHARS)
-                            {
-                                push_entry(&mut entries, base_role, snippet);
+                    let kind = block.get("type").and_then(Value::as_str);
+                    match (format, kind) {
+                        (TranscriptFormat::Codex, _) | (TranscriptFormat::Claude, Some("text") | None) => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                push_entry(&mut entries, role, text);
                             }
                         }
-                        Some("tool_use") => {
+                        (TranscriptFormat::Claude, Some("tool_use")) => {
                             let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                             let summary = format_tool_call(name, block.get("input"));
-                            if let Some(snippet) = clean_snippet(&summary, MAX_SNIPPET_CHARS) {
-                                push_entry(&mut entries, PreviewRole::Tool, snippet);
-                            }
+                            push_entry(&mut entries, PreviewRole::Tool, &summary);
                         }
-                        Some("tool_result") => {
+                        (TranscriptFormat::Claude, Some("tool_result")) => {
                             if block.get("is_error").and_then(Value::as_bool) == Some(true)
-                                && let Some(err_txt) = extract_content_text(block.get("content"))
-                                && let Some(snippet) = clean_snippet(
-                                    &format!("error: {err_txt}"),
-                                    MAX_SNIPPET_CHARS,
-                                )
+                                && let Some(err) = extract_content_text(block.get("content"))
                             {
-                                push_entry(&mut entries, PreviewRole::Tool, snippet);
+                                push_entry(&mut entries, PreviewRole::Tool, &format!("error: {err}"));
                             }
                         }
-                        // Skip "thinking" and any other non-preview block types.
                         _ => {}
                     }
                 }
@@ -466,85 +463,10 @@ pub fn parse_claude_jsonl_tail(text: &str, max_entries: usize) -> Vec<Transcript
             _ => {}
         }
     }
-
-    keep_last_n(&mut entries, max_entries);
-    entries
-}
-
-/// Parses Codex CLI rollout JSONL lines into clean, bounded preview entries.
-pub fn parse_codex_jsonl_tail(text: &str, max_entries: usize) -> Vec<TranscriptEntry> {
-    if max_entries == 0 {
-        return Vec::new();
+    if entries.len() > max_entries {
+        let drop_count = entries.len() - max_entries;
+        entries.drain(..drop_count);
     }
-
-    let mut entries: Vec<TranscriptEntry> = Vec::new();
-    let alloc = Alloc::global();
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || !line.starts_with('{') {
-            continue;
-        }
-        let Ok(val) = blaze_json::read_in(line.as_bytes(), TRANSCRIPT_JSON_LIMITS, alloc) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("response_item") {
-            continue;
-        }
-        let Some(payload) = val.get("payload") else {
-            continue;
-        };
-        let Some(ptype) = payload.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-
-        match ptype {
-            "message" => {
-                let role = match payload.get("role").and_then(Value::as_str) {
-                    Some("user") => PreviewRole::User,
-                    Some("assistant") => PreviewRole::Assistant,
-                    _ => continue,
-                };
-                let Some(content) = payload.get("content") else {
-                    continue;
-                };
-                match content {
-                    Value::Text(s) => {
-                        if !is_meta_noise(s.as_str())
-                            && let Some(snippet) = clean_snippet(s.as_str(), MAX_SNIPPET_CHARS)
-                        {
-                            push_entry(&mut entries, role, snippet);
-                        }
-                    }
-                    Value::List(items) => {
-                        for item in items.as_slice() {
-                            if let Some(t) = item.get("text").and_then(Value::as_str)
-                                && !is_meta_noise(t)
-                                && let Some(snippet) = clean_snippet(t, MAX_SNIPPET_CHARS)
-                            {
-                                push_entry(&mut entries, role, snippet);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "function_call" | "custom_tool_call" => {
-                let name = payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
-                let summary = format_codex_tool_call(name, raw_args, alloc);
-                if let Some(snippet) = clean_snippet(&summary, MAX_SNIPPET_CHARS) {
-                    push_entry(&mut entries, PreviewRole::Tool, snippet);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    keep_last_n(&mut entries, max_entries);
     entries
 }
 
@@ -889,7 +811,13 @@ fn clean_snippet(raw: &str, max_chars: usize) -> Option<String> {
     Some(out)
 }
 
-fn push_entry(entries: &mut Vec<TranscriptEntry>, role: PreviewRole, text: String) {
+fn push_entry(entries: &mut Vec<TranscriptEntry>, role: PreviewRole, raw: &str) {
+    if role != PreviewRole::Tool && is_meta_noise(raw) {
+        return;
+    }
+    let Some(text) = clean_snippet(raw, MAX_SNIPPET_CHARS) else {
+        return;
+    };
     if entries
         .last()
         .is_some_and(|prev| prev.role == role && prev.text == text)
@@ -897,13 +825,6 @@ fn push_entry(entries: &mut Vec<TranscriptEntry>, role: PreviewRole, text: Strin
         return;
     }
     entries.push(TranscriptEntry { role, text });
-}
-
-fn keep_last_n(entries: &mut Vec<TranscriptEntry>, max_entries: usize) {
-    if entries.len() > max_entries {
-        let drop_count = entries.len() - max_entries;
-        entries.drain(..drop_count);
-    }
 }
 
 // ============================================================================

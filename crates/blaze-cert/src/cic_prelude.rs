@@ -444,47 +444,42 @@ impl Prelude {
 // =================================================================================================
 
 #[derive(Clone, Copy)]
-struct Var {
-    id: u32,
-    ty: ExprId,
-    expr: ExprId,
+pub(crate) struct Var {
+    pub(crate) id: u32,
+    pub(crate) ty: ExprId,
+    pub(crate) expr: ExprId,
 }
 
 #[inline]
-fn fresh(env: &mut KernelEnv<'_>, ty: ExprId) -> Var {
+pub(crate) fn fresh(env: &mut KernelEnv<'_>, ty: ExprId) -> Var {
     let (id, expr) = env.mk_fresh_fvar(ty);
     Var { id, ty, expr }
 }
 
 #[inline]
-fn lam(env: &mut KernelEnv<'_>, v: Var, body: ExprId) -> Result<ExprId, KernelError> {
+pub(crate) fn lam(env: &mut KernelEnv<'_>, v: Var, body: ExprId) -> Result<ExprId, KernelError> {
     let abs = env.abstract_fvar(body, v.id)?;
     Ok(env.mk_lam(v.ty, abs))
 }
 
 #[inline]
-fn pi(env: &mut KernelEnv<'_>, v: Var, body: ExprId) -> Result<ExprId, KernelError> {
+pub(crate) fn pi(env: &mut KernelEnv<'_>, v: Var, body: ExprId) -> Result<ExprId, KernelError> {
     let abs = env.abstract_fvar(body, v.id)?;
     Ok(env.mk_forall(v.ty, abs))
 }
 
-fn lams(env: &mut KernelEnv<'_>, vars: &[Var], mut body: ExprId) -> Result<ExprId, KernelError> {
+pub(crate) fn lams(env: &mut KernelEnv<'_>, vars: &[Var], mut body: ExprId) -> Result<ExprId, KernelError> {
     for &v in vars.iter().rev() {
         body = lam(env, v, body)?;
     }
     Ok(body)
 }
 
-fn pis(env: &mut KernelEnv<'_>, vars: &[Var], mut body: ExprId) -> Result<ExprId, KernelError> {
+pub(crate) fn pis(env: &mut KernelEnv<'_>, vars: &[Var], mut body: ExprId) -> Result<ExprId, KernelError> {
     for &v in vars.iter().rev() {
         body = pi(env, v, body)?;
     }
     Ok(body)
-}
-
-#[inline]
-fn arrow(env: &mut KernelEnv<'_>, dom: ExprId, cod: ExprId) -> Result<ExprId, KernelError> {
-    env.mk_arrow(dom, cod)
 }
 
 #[inline]
@@ -494,8 +489,8 @@ fn arrow2(
     b: ExprId,
     c: ExprId,
 ) -> Result<ExprId, KernelError> {
-    let bc = arrow(env, b, c)?;
-    arrow(env, a, bc)
+    let bc = env.mk_arrow(b, c)?;
+    env.mk_arrow(a, bc)
 }
 
 #[inline]
@@ -506,17 +501,15 @@ fn arrow3(
     c: ExprId,
     d: ExprId,
 ) -> Result<ExprId, KernelError> {
-    let cd = arrow(env, c, d)?;
+    let cd = env.mk_arrow(c, d)?;
     arrow2(env, a, b, cd)
 }
 
-fn avec<'a, T: Copy>(alloc: Alloc<'a>, items: &[T]) -> AVec<'a, T> {
-    let mut out = AVec::with_capacity_in(items.len(), alloc);
-    out.extend_from_slice(items);
-    out
+pub(crate) fn avec<'a, T: Copy>(alloc: Alloc<'a>, items: &[T]) -> AVec<'a, T> {
+    AVec::from_slice_in(items, alloc)
 }
 
-fn check_def<'a>(
+pub(crate) fn check_def<'a>(
     env: &mut KernelEnv<'a>,
     name: NameId,
     level_params: &[NameId],
@@ -661,7 +654,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         ctors: avec(alloc, &[]),
     })?;
     let false_rec_ty = {
-        let m_ty = arrow(env, false_c, sort_u)?;
+        let m_ty = env.mk_arrow(false_c, sort_u)?;
         let m = fresh(env, m_ty);
         let t = fresh(env, false_c);
         let mt = env.mk_app(m.expr, t.expr);
@@ -681,10 +674,10 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
 
     // --- Not : Prop → Prop := λ P => P → False ---
     let prop_not = env.intern_name("Not");
-    let not_ty = arrow(env, prop, prop)?;
+    let not_ty = env.mk_arrow(prop, prop)?;
     let not_val = {
         let p = fresh(env, prop);
-        let body = arrow(env, p.expr, false_c)?;
+        let body = env.mk_arrow(p.expr, false_c)?;
         lam(env, p, body)?
     };
     check_def(env, prop_not, &[], not_ty, not_val, false)?;
@@ -727,7 +720,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         let a = fresh(env, prop);
         let b = fresh(env, prop);
         let and_ab = env.mk_apps(and_c, &[a.expr, b.expr]);
-        let m_ty = arrow(env, and_ab, prop)?;
+        let m_ty = env.mk_arrow(and_ab, prop)?;
         let m = fresh(env, m_ty);
         let ha = fresh(env, a.expr);
         let hb = fresh(env, b.expr);
@@ -818,7 +811,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
         let a = fresh(env, prop);
         let b = fresh(env, prop);
         let or_ab = env.mk_apps(or_c, &[a.expr, b.expr]);
-        let m_ty = arrow(env, or_ab, prop)?;
+        let m_ty = env.mk_arrow(or_ab, prop)?;
         let m = fresh(env, m_ty);
         let ha = fresh(env, a.expr);
         let inl_app = env.mk_apps(or_inl_c, &[a.expr, b.expr, ha.expr]);
@@ -877,8 +870,8 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     {
         let a = fresh(env, prop);
         let b = fresh(env, prop);
-        let ab = arrow(env, a.expr, b.expr)?;
-        let ba = arrow(env, b.expr, a.expr)?;
+        let ab = env.mk_arrow(a.expr, b.expr)?;
+        let ba = env.mk_arrow(b.expr, a.expr)?;
         let iff_ab = env.mk_apps(iff_c, &[a.expr, b.expr]);
         let mp = fresh(env, ab);
         let mpr = fresh(env, ba);
@@ -1025,7 +1018,7 @@ fn install_core_logic<'a>(env: &mut KernelEnv<'a>) -> Result<CoreLogic, KernelEr
     {
         let alpha = fresh(env, sort_u);
         let beta = fresh(env, sort_v);
-        let f_ty = arrow(env, alpha.expr, beta.expr)?;
+        let f_ty = env.mk_arrow(alpha.expr, beta.expr)?;
         let f = fresh(env, f_ty);
         let a = fresh(env, alpha.expr);
         let b = fresh(env, alpha.expr);
@@ -1160,7 +1153,7 @@ fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDe
     })?;
 
     let (bool_rec_ty, bf_rhs, bt_rhs) = {
-        let m_ty = arrow(env, bool_c, sort_u)?;
+        let m_ty = env.mk_arrow(bool_c, sort_u)?;
         let m = fresh(env, m_ty);
         let m_bf = env.mk_app(m.expr, bf_c);
         let f_case = fresh(env, m_bf);
@@ -1193,7 +1186,7 @@ fn install_bool<'a>(env: &mut KernelEnv<'a>, logic: &CoreLogic) -> Result<BoolDe
 
     let bool_rec_1 = env.mk_const(bool_rec, &[one_lvl]);
     let bool_rec_0 = env.mk_const(bool_rec, &[zero_lvl]);
-    let bool_to_bool = arrow(env, bool_c, bool_c)?;
+    let bool_to_bool = env.mk_arrow(bool_c, bool_c)?;
     let bool2_to_bool = arrow2(env, bool_c, bool_c, bool_c)?;
     let const_bool_m = {
         let b = fresh(env, bool_c);
@@ -1425,7 +1418,7 @@ fn install_nat<'a>(
         level_params: avec(alloc, &[]),
         ty: nat_c,
     })?;
-    let nat_to_nat = arrow(env, nat_c, nat_c)?;
+    let nat_to_nat = env.mk_arrow(nat_c, nat_c)?;
     env.check_decl(Decl::Ctor {
         name: nat_succ,
         ind_name: ty_nat,
@@ -1439,7 +1432,7 @@ fn install_nat<'a>(
     // Nat.rec.{u}
     let rec_u = env.mk_const(nat_rec, &[u_lvl]);
     let (nat_rec_ty, z_rhs, s_rhs) = {
-        let m_ty = arrow(env, nat_c, sort_u)?;
+        let m_ty = env.mk_arrow(nat_c, sort_u)?;
         let m = fresh(env, m_ty);
         let m_zero = env.mk_app(m.expr, zero_c);
         let z_case = fresh(env, m_zero);
@@ -1483,7 +1476,7 @@ fn install_nat<'a>(
     let nat_rec_1 = env.mk_const(nat_rec, &[one_lvl]);
     let nat_rec_0 = env.mk_const(nat_rec, &[zero_lvl]);
     let nat2_to_nat = arrow2(env, nat_c, nat_c, nat_c)?;
-    let nat_to_bool = arrow(env, nat_c, bool_c)?;
+    let nat_to_bool = env.mk_arrow(nat_c, bool_c)?;
     let nat2_to_bool = arrow2(env, nat_c, nat_c, bool_c)?;
     let const_nat_m = {
         let n = fresh(env, nat_c);
@@ -2209,7 +2202,7 @@ fn install_word<'a>(
     // Word.mk : Nat → Word := λ n => n
     let word_mk = env.intern_name("Word.mk");
     {
-        let ty = arrow(env, nat_c, word_c)?;
+        let ty = env.mk_arrow(nat_c, word_c)?;
         let n = fresh(env, nat_c);
         let val = lam(env, n, n.expr)?;
         check_def(env, word_mk, &[], ty, val, false)?;
@@ -2219,7 +2212,7 @@ fn install_word<'a>(
     // Word.val : Word → Nat := λ w => w
     let word_val = env.intern_name("Word.val");
     {
-        let ty = arrow(env, word_c, nat_c)?;
+        let ty = env.mk_arrow(word_c, nat_c)?;
         let w = fresh(env, word_c);
         let val = lam(env, w, w.expr)?;
         check_def(env, word_val, &[], ty, val, false)?;
@@ -2229,7 +2222,7 @@ fn install_word<'a>(
     let lit1 = env.mk_lit_nat(1);
     let word0 = env.mk_app(word_mk_c, lit0);
     let word1 = env.mk_app(word_mk_c, lit1);
-    let w_to_w = arrow(env, word_c, word_c)?;
+    let w_to_w = env.mk_arrow(word_c, word_c)?;
     let w2_to_w = arrow2(env, word_c, word_c, word_c)?;
     let w2_to_b = arrow2(env, word_c, word_c, bool_c)?;
 
@@ -2942,7 +2935,7 @@ fn install_word_eq_symm<'a>(
     let eq_ba = env.mk_apps(c.word_eq_c, &[b.expr, a.expr]);
     let h_ab = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_ab, c.bt_c);
     let h_ba = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_ba, c.bt_c);
-    let body_ab = arrow(env, h_ab, h_ba)?;
+    let body_ab = env.mk_arrow(h_ab, h_ba)?;
     let ty = pis(env, &[a, b], body_ab)?;
 
     let motive_a_body = pi(env, b, body_ab)?;
@@ -2954,7 +2947,7 @@ fn install_word_eq_symm<'a>(
     let eq_b0 = env.mk_apps(c.beq_c, &[b0.expr, c.zero_c]);
     let h_0b_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_0b, c.bt_c);
     let h_b0_ty = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_b0, c.bt_c);
-    let m_b0_body = arrow(env, h_0b_ty, h_b0_ty)?;
+    let m_b0_body = env.mk_arrow(h_0b_ty, h_b0_ty)?;
     let m_b0 = lam(env, b0, m_b0_body)?;
     let eq_tt = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bt_c, c.bt_c);
     let h_00 = fresh(env, eq_tt);
@@ -2965,7 +2958,7 @@ fn install_word_eq_symm<'a>(
     let bk_eq_1 = env.mk_apps(c.beq_c, &[bk.expr, c.zero_c]);
     let p_bk0 = logic.eq_expr(env, c.one_lvl, c.bool_c, bk_eq_0, c.bt_c);
     let p_bk1 = logic.eq_expr(env, c.one_lvl, c.bool_c, bk_eq_1, c.bt_c);
-    let ih_bk_ty = arrow(env, p_bk0, p_bk1)?;
+    let ih_bk_ty = env.mk_arrow(p_bk0, p_bk1)?;
     let ih_bk = fresh(env, ih_bk_ty);
     let sbk = env.mk_app(c.succ_c, bk.expr);
     let beq_0_sbk = env.mk_apps(c.beq_c, &[c.zero_c, sbk]);
@@ -2984,7 +2977,7 @@ fn install_word_eq_symm<'a>(
     let b_ak = env.mk_apps(c.beq_c, &[b_ih.expr, a_k.expr]);
     let p_ak_b = logic.eq_expr(env, c.one_lvl, c.bool_c, ak_b, c.bt_c);
     let p_b_ak = logic.eq_expr(env, c.one_lvl, c.bool_c, b_ak, c.bt_c);
-    let ih_a_inner = arrow(env, p_ak_b, p_b_ak)?;
+    let ih_a_inner = env.mk_arrow(p_ak_b, p_b_ak)?;
     let ih_a_ty = pi(env, b_ih, ih_a_inner)?;
     let ih_a = fresh(env, ih_a_ty);
     let sak = env.mk_app(c.succ_c, a_k.expr);
@@ -2994,7 +2987,7 @@ fn install_word_eq_symm<'a>(
     let eq_bs = env.mk_apps(c.beq_c, &[bs.expr, sak]);
     let p_sb = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_sb, c.bt_c);
     let p_bs = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_bs, c.bt_c);
-    let m_bs_body = arrow(env, p_sb, p_bs)?;
+    let m_bs_body = env.mk_arrow(p_sb, p_bs)?;
     let m_bs = lam(env, bs, m_bs_body)?;
 
     let beq_sak_0 = env.mk_apps(c.beq_c, &[sak, c.zero_c]);
@@ -3010,7 +3003,7 @@ fn install_word_eq_symm<'a>(
     let beq_b2_sak = env.mk_apps(c.beq_c, &[b2.expr, sak]);
     let p_sak_b2 = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_sak_b2, c.bt_c);
     let p_b2_sak = logic.eq_expr(env, c.one_lvl, c.bool_c, beq_b2_sak, c.bt_c);
-    let ih_b2_ty = arrow(env, p_sak_b2, p_b2_sak)?;
+    let ih_b2_ty = env.mk_arrow(p_sak_b2, p_b2_sak)?;
     let ih_b2 = fresh(env, ih_b2_ty);
     let sb2 = env.mk_app(c.succ_c, b2.expr);
     let beq_sak_sb2 = env.mk_apps(c.beq_c, &[sak, sb2]);
@@ -3302,7 +3295,7 @@ fn install_nat_div_fuel_mul_ble<'a>(
     let mul_cond = env.mk_apps(c.mul_c, &[cond_c, b_s.expr]);
     let ble_mul_a = env.mk_apps(c.ble_c, &[mul_cond, a_s.expr]);
     let goal_c = logic.eq_expr(env, c.one_lvl, c.bool_c, ble_mul_a, c.bt_c);
-    let arr_c = arrow(env, hc_ty, goal_c)?;
+    let arr_c = env.mk_arrow(hc_ty, goal_c)?;
     let motive_c = lam(env, c_v, arr_c)?;
 
     // c = false: cond false sq_sub 0 ≡ 0
@@ -3509,7 +3502,7 @@ fn install_word_rem_zero_mul_div<'a>(
     let eq_mul_a = env.mk_apps(c.word_eq_c, &[mul_qb, a.expr]);
     let p_rem = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_rem_0, c.bt_c);
     let p_mul = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_mul_a, c.bt_c);
-    let inner = arrow(env, p_rem, p_mul)?;
+    let inner = env.mk_arrow(p_rem, p_mul)?;
     let ty = pis(env, &[a, b], inner)?;
 
     let motive_b = lam(env, b, inner)?;
@@ -3523,7 +3516,7 @@ fn install_word_rem_zero_mul_div<'a>(
     let eq_mul_a0 = env.mk_apps(c.word_eq_c, &[mul_a0, a_m.expr]);
     let p_rem_a0 = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_rem_a0, c.bt_c);
     let p_mul_a0 = logic.eq_expr(env, c.one_lvl, c.bool_c, eq_mul_a0, c.bt_c);
-    let m_a0_body = arrow(env, p_rem_a0, p_mul_a0)?;
+    let m_a0_body = env.mk_arrow(p_rem_a0, p_mul_a0)?;
     let m_a0 = lam(env, a_m, m_a0_body)?;
     let eq_tt = logic.eq_expr(env, c.one_lvl, c.bool_c, c.bt_c, c.bt_c);
     let h_00 = fresh(env, eq_tt);
@@ -3539,7 +3532,7 @@ fn install_word_rem_zero_mul_div<'a>(
         let em = env.mk_apps(c.word_eq_c, &[m, a_k.expr]);
         let pr = logic.eq_expr(env, c.one_lvl, c.bool_c, er, c.bt_c);
         let pm = logic.eq_expr(env, c.one_lvl, c.bool_c, em, c.bt_c);
-        arrow(env, pr, pm)?
+        env.mk_arrow(pr, pm)?
     };
     let ih_ak = fresh(env, ih_ak_ty);
     let sak = env.mk_app(c.succ_c, a_k.expr);
@@ -3565,7 +3558,7 @@ fn install_word_rem_zero_mul_div<'a>(
         let em = env.mk_apps(c.word_eq_c, &[m, a.expr]);
         let pr = logic.eq_expr(env, c.one_lvl, c.bool_c, er, c.bt_c);
         let pm = logic.eq_expr(env, c.one_lvl, c.bool_c, em, c.bt_c);
-        arrow(env, pr, pm)?
+        env.mk_arrow(pr, pm)?
     };
     let ih_bk = fresh(env, ih_bk_ty);
     let sbk = env.mk_app(c.succ_c, b_k.expr);
@@ -3812,7 +3805,7 @@ fn install_outcome<'a>(
         ty: type0,
         ctors: avec(alloc, &[outcome_ok, outcome_trap, outcome_ub, outcome_diverge]),
     })?;
-    let ok_ty = arrow(env, word_c, outcome_c)?;
+    let ok_ty = env.mk_arrow(word_c, outcome_c)?;
     env.check_decl(Decl::Ctor {
         name: outcome_ok,
         ind_name: ty_outcome,
@@ -3851,7 +3844,7 @@ fn install_outcome<'a>(
     })?;
 
     let (rec_ty, r_ok, r_trap, r_ub, r_div) = {
-        let m_ty = arrow(env, outcome_c, sort_u)?;
+        let m_ty = env.mk_arrow(outcome_c, sort_u)?;
         let m = fresh(env, m_ty);
         let w = fresh(env, word_c);
         let ok_w = env.mk_app(ok_c, w.expr);
@@ -4116,7 +4109,7 @@ fn install_preds<'a>(
     // Pred.NonZero : Word → Prop := λ w => Eq Bool (Word.ne w (Word.mk 0)) Bool.true
     let pred_non_zero = env.intern_name("Pred.NonZero");
     {
-        let ty = arrow(env, word_c, prop)?;
+        let ty = env.mk_arrow(word_c, prop)?;
         let w = fresh(env, word_c);
         let ne_w_0 = env.mk_apps(word_ne_c, &[w.expr, word0]);
         let body = logic.eq_expr(env, one_lvl, bool_c, ne_w_0, bt_c);
@@ -4183,7 +4176,7 @@ fn install_list_and_machine<'a>(
     let list_nil = env.intern_name("List.nil");
     let list_cons = env.intern_name("List.cons");
     let list_rec = env.intern_name("List.rec");
-    let list_ty = arrow(env, type_u, type_u)?;
+    let list_ty = env.mk_arrow(type_u, type_u)?;
 
     env.check_decl(Decl::Inductive {
         name: ty_list,
@@ -4233,7 +4226,7 @@ fn install_list_and_machine<'a>(
     let (list_rec_ty, nil_rhs, cons_rhs) = {
         let alpha = fresh(env, type_u);
         let list_a = env.mk_app(list_u, alpha.expr);
-        let m_ty = arrow(env, list_a, sort_v)?;
+        let m_ty = env.mk_arrow(list_a, sort_v)?;
         let m = fresh(env, m_ty);
         let nil_a = env.mk_app(nil_u, alpha.expr);
         let m_nil_a = env.mk_app(m.expr, nil_a);
@@ -4297,7 +4290,7 @@ fn install_list_and_machine<'a>(
         let evs = fresh(env, list_e);
         let ty = pis(env, &[s_ty, e_ty, step, s0, evs], s_ty.expr)?;
 
-        let s_to_s = arrow(env, s_ty.expr, s_ty.expr)?;
+        let s_to_s = env.mk_arrow(s_ty.expr, s_ty.expr)?;
         let m_l = fresh(env, list_e);
         let motive = lam(env, m_l, s_to_s)?;
         let s_id = fresh(env, s_ty.expr);
@@ -4330,7 +4323,7 @@ fn install_list_and_machine<'a>(
         let evs = fresh(env, list_e);
         let ty = pis(env, &[s_ty, e_ty, allows, step, s0, evs], prop)?;
 
-        let s_to_prop = arrow(env, s_ty.expr, prop)?;
+        let s_to_prop = env.mk_arrow(s_ty.expr, prop)?;
         let m_l = fresh(env, list_e);
         let motive = lam(env, m_l, s_to_prop)?;
         let s_nil = fresh(env, s_ty.expr);
@@ -4363,7 +4356,7 @@ fn install_list_and_machine<'a>(
     {
         let s_ty = fresh(env, type0);
         let e_ty = fresh(env, type0);
-        let s_to_prop = arrow(env, s_ty.expr, prop)?;
+        let s_to_prop = env.mk_arrow(s_ty.expr, prop)?;
         let allows_ty = arrow2(env, s_ty.expr, e_ty.expr, prop)?;
         let step_ty = arrow2(env, s_ty.expr, e_ty.expr, s_ty.expr)?;
         let wf = fresh(env, s_to_prop);

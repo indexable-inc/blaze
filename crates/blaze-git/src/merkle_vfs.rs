@@ -18,7 +18,7 @@ use blaze_own::{
 use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Guarded, Scratch, dedup_sorted, guard},
-    merge::{BlobMerge, ConflictKind, MergeOpts, merge_blobs},
+    merge::{BlobMerge, ConflictKind, MergeOpts, copy_bytes, merge_blobs},
     merkle::{
         B3CommitInput, B3Id, B3TreeBuildEntry, DualId, DualObjectStore, empty_tree_b3,
         empty_tree_dual, encode_b3_tree_into_planted, tree_name_valid,
@@ -200,7 +200,7 @@ fn load_tree_entries<'a>(
         } else {
             (1, store.blob_len_b3(&e.child_b3).unwrap_or(0))
         };
-        let name = scratch_name(e.name);
+        let name = copy_bytes(e.name);
         out.push(OwnedB3Entry {
             mode: e.mode,
             name,
@@ -211,12 +211,6 @@ fn load_tree_entries<'a>(
         });
     }
     Ok(out)
-}
-
-fn scratch_name<'a>(name: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
-    let mut copy = Scratch::with_capacity(name.len());
-    copy.extend_from_slice(name);
-    copy
 }
 
 fn write_owned_tree_planted<'a, P: Planted<GitEnginePlant>>(
@@ -1054,7 +1048,7 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         }
         if !replaced {
             with alloc = alloc {
-            let name = scratch_name(comp);
+            let name = copy_bytes(comp);
             entries.push(OwnedB3Entry {
                 mode: leaf.mode,
                 name,
@@ -1104,7 +1098,7 @@ fn insert_rec_planted<'a, P: Planted<GitEnginePlant>>(
         }
         None => {
             with alloc = alloc {
-            let name = scratch_name(comp);
+            let name = copy_bytes(comp);
             entries.push(OwnedB3Entry {
                 mode: 0o040000,
                 name,
@@ -1287,110 +1281,54 @@ fn diff_trees_rec<'a, P: Planted<GitEnginePlant>>(
     let mut j = 0u32;
 
     while i < old_len || j < new_len {
-        let ord = match (i < old_len, j < new_len) {
-            (true, true) => {
-                let eo = old_view.expect("old").entry(i)?;
-                let en = new_view.expect("new").entry(j)?;
-                git_tree_name_cmp(eo.name, eo.is_dir(), en.name, en.is_dir())
-            }
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => break,
+        let old = if i < old_len { Some(old_view.expect("old").entry(i)?) } else { None };
+        let new = if j < new_len { Some(new_view.expect("new").entry(j)?) } else { None };
+        // Only consume the smaller name, or both when the two cursors agree.
+        let (old, new) = match (old, new) {
+            (Some(a), Some(b)) => match git_tree_name_cmp(a.name, a.is_dir(), b.name, b.is_dir()) {
+                Ordering::Less => (old, None),
+                Ordering::Greater => (None, new),
+                Ordering::Equal => (old, new),
+            },
+            pair => pair,
         };
-
-        match ord {
-            Ordering::Less => {
-                let eo = old_view.expect("old").entry(i)?;
-                let path = join_rel_path(prefix, eo.name)?;
-                if eo.is_dir() {
-                    diff_trees_rec(store, Some(eo.child_b3), None, path.0.as_str(), depth + 1, emit, plant)?;
-                } else {
-                    emit(MerkleDiffEntry {
-                        path: String::from_str_in(path.0.as_str(), alloc),
-                        kind: MerkleDiffKind::Removed,
-                        old_mode: eo.mode,
-                        new_mode: 0,
-                        old_b3: Some(eo.child_b3),
-                        new_b3: None,
-                        old_sha1: Some(eo.child_sha1),
-                        new_sha1: None,
-                    });
+        i += u32::from(old.is_some());
+        j += u32::from(new.is_some());
+        let (name, recurse, kind) = match (old, new) {
+            (Some(a), None) => (a.name, a.is_dir(), MerkleDiffKind::Removed),
+            (None, Some(b)) => (b.name, b.is_dir(), MerkleDiffKind::Added),
+            (Some(a), Some(b)) => {
+                let same = a.child_b3 == b.child_b3;
+                if same && (a.mode == b.mode || plant.has(GitEnginePlant::SkipDiffWhenModeChanged)) {
+                    continue;
                 }
-                i += 1;
-            }
-            Ordering::Greater => {
-                let en = new_view.expect("new").entry(j)?;
-                let path = join_rel_path(prefix, en.name)?;
-                if en.is_dir() {
-                    diff_trees_rec(store, None, Some(en.child_b3), path.0.as_str(), depth + 1, emit, plant)?;
+                let kind = if (a.mode & 0o170000) != (b.mode & 0o170000) {
+                    MerkleDiffKind::TypeChanged
+                } else if same {
+                    MerkleDiffKind::ModeChanged
                 } else {
-                    emit(MerkleDiffEntry {
-                        path: String::from_str_in(path.0.as_str(), alloc),
-                        kind: MerkleDiffKind::Added,
-                        old_mode: 0,
-                        new_mode: en.mode,
-                        old_b3: None,
-                        new_b3: Some(en.child_b3),
-                        old_sha1: None,
-                        new_sha1: Some(en.child_sha1),
-                    });
-                }
-                j += 1;
+                    MerkleDiffKind::Modified
+                };
+                (b.name, !same && a.is_dir() && b.is_dir(), kind)
             }
-            Ordering::Equal => {
-                let eo = old_view.expect("old").entry(i)?;
-                let en = new_view.expect("new").entry(j)?;
-                if eo.child_b3 == en.child_b3 {
-                    if eo.mode != en.mode && !plant.has(GitEnginePlant::SkipDiffWhenModeChanged) {
-                        let path = join_rel_path(prefix, en.name)?;
-                        let kind = if (eo.mode & 0o170000) != (en.mode & 0o170000) {
-                            MerkleDiffKind::TypeChanged
-                        } else {
-                            MerkleDiffKind::ModeChanged
-                        };
-                        emit(MerkleDiffEntry {
-                            path: String::from_str_in(path.0.as_str(), alloc),
-                            kind,
-                            old_mode: eo.mode,
-                            new_mode: en.mode,
-                            old_b3: Some(eo.child_b3),
-                            new_b3: Some(en.child_b3),
-                            old_sha1: Some(eo.child_sha1),
-                            new_sha1: Some(en.child_sha1),
-                        });
-                    }
-                } else if eo.is_dir() && en.is_dir() {
-                    let path = join_rel_path(prefix, en.name)?;
-                    diff_trees_rec(
-                        store,
-                        Some(eo.child_b3),
-                        Some(en.child_b3),
-                        path.0.as_str(),
-                        depth + 1,
-                        emit,
-                        plant,
-                    )?;
-                } else {
-                    let path = join_rel_path(prefix, en.name)?;
-                    let kind = if (eo.mode & 0o170000) != (en.mode & 0o170000) {
-                        MerkleDiffKind::TypeChanged
-                    } else {
-                        MerkleDiffKind::Modified
-                    };
-                    emit(MerkleDiffEntry {
-                        path: String::from_str_in(path.0.as_str(), alloc),
-                        kind,
-                        old_mode: eo.mode,
-                        new_mode: en.mode,
-                        old_b3: Some(eo.child_b3),
-                        new_b3: Some(en.child_b3),
-                        old_sha1: Some(eo.child_sha1),
-                        new_sha1: Some(en.child_sha1),
-                    });
-                }
-                i += 1;
-                j += 1;
-            }
+            (None, None) => break,
+        };
+        let path = join_rel_path(prefix, name)?;
+        let old_b3 = old.map(|e| e.child_b3);
+        let new_b3 = new.map(|e| e.child_b3);
+        if recurse {
+            diff_trees_rec(store, old_b3, new_b3, path.0.as_str(), depth + 1, emit, plant)?;
+        } else {
+            emit(MerkleDiffEntry {
+                path: String::from_str_in(path.0.as_str(), alloc),
+                kind,
+                old_mode: old.map_or(0, |e| e.mode),
+                new_mode: new.map_or(0, |e| e.mode),
+                old_b3,
+                new_b3,
+                old_sha1: old.map(|e| e.child_sha1),
+                new_sha1: new.map(|e| e.child_sha1),
+            });
         }
     }
     Ok(())
@@ -1422,17 +1360,10 @@ fn merge_trees_rec<'a>(
     let t = theirs_opt.filter(|&id| id != empty);
 
     // O(1) Merkle subtree pruning!
-    if o == t {
+    if o == t || b == o || b == t {
         *subtrees_skipped = subtrees_skipped.saturating_add(1);
-        return Ok(o.map(|b3| DualId { b3, sha1: store.b3_to_sha1(&b3).unwrap_or(empty_tree_dual().sha1) }));
-    }
-    if b == o {
-        *subtrees_skipped = subtrees_skipped.saturating_add(1);
-        return Ok(t.map(|b3| DualId { b3, sha1: store.b3_to_sha1(&b3).unwrap_or(empty_tree_dual().sha1) }));
-    }
-    if b == t {
-        *subtrees_skipped = subtrees_skipped.saturating_add(1);
-        return Ok(o.map(|b3| DualId { b3, sha1: store.b3_to_sha1(&b3).unwrap_or(empty_tree_dual().sha1) }));
+        let keep = if b == o { t } else { o };
+        return Ok(keep.map(|b3| DualId { b3, sha1: store.b3_to_sha1(&b3).unwrap_or(empty_tree_dual().sha1) }));
     }
 
     let b_entries = match b {
@@ -1467,36 +1398,13 @@ fn merge_trees_rec<'a>(
         let oe = o_entries.iter().find(|e| e.name.as_slice() == name_sl);
         let te = t_entries.iter().find(|e| e.name.as_slice() == name_sl);
 
-        let same_ot = match (oe, te) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x.mode == y.mode && x.child_b3 == y.child_b3,
-            _ => false,
-        };
-        if same_ot {
-            if let Some(x) = oe {
-                result_entries.push(clone_owned_entry(x));
-            }
-            continue;
-        }
-        let same_bo = match (be, oe) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x.mode == y.mode && x.child_b3 == y.child_b3,
-            _ => false,
-        };
-        if same_bo {
-            if let Some(y) = te {
-                result_entries.push(clone_owned_entry(y));
-            }
-            continue;
-        }
-        let same_bt = match (be, te) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x.mode == y.mode && x.child_b3 == y.child_b3,
-            _ => false,
-        };
-        if same_bt {
-            if let Some(x) = oe {
-                result_entries.push(clone_owned_entry(x));
+        let key = |entry: &OwnedB3Entry<'_>| (entry.mode, entry.child_b3);
+        let (base, ours, theirs) = (be.map(key), oe.map(key), te.map(key));
+        if ours == theirs || base == ours || base == theirs {
+            // Prefer ours on ties, including when the SHA-1 metadata differs.
+            let keep = if ours != theirs && base == ours { te } else { oe };
+            if let Some(entry) = keep {
+                result_entries.push(clone_owned_entry(entry));
             }
             continue;
         }
@@ -1527,7 +1435,7 @@ fn merge_trees_rec<'a>(
                 } else {
                     (0, 0)
                 };
-                let ncopy = scratch_name(name_sl);
+                let ncopy = copy_bytes(name_sl);
                 result_entries.push(OwnedB3Entry {
                     mode: 0o040000,
                     name: ncopy,
@@ -1540,14 +1448,15 @@ fn merge_trees_rec<'a>(
             continue;
         }
 
+        let conflict = |kind| MerkleMergeConflict {
+            path,
+            kind,
+            base: stage(be),
+            ours: stage(oe),
+            theirs: stage(te),
+        };
         if any_dir && any_non_dir {
-            conflicts.push(MerkleMergeConflict {
-                path,
-                kind: ConflictKind::DirectoryFile,
-                base: stage(be),
-                ours: stage(oe),
-                theirs: stage(te),
-            });
+            conflicts.push(conflict(ConflictKind::DirectoryFile));
             if let Some(keep) = oe.or(te) {
                 result_entries.push(clone_owned_entry(keep));
             }
@@ -1555,25 +1464,9 @@ fn merge_trees_rec<'a>(
         }
 
         match (be, oe, te) {
-            (Some(_), None, Some(t_e)) => {
-                conflicts.push(MerkleMergeConflict {
-                    path,
-                    kind: ConflictKind::ModifyDelete,
-                    base: stage(be),
-                    ours: None,
-                    theirs: stage(te),
-                });
-                result_entries.push(clone_owned_entry(t_e));
-            }
-            (Some(_), Some(o_e), None) => {
-                conflicts.push(MerkleMergeConflict {
-                    path,
-                    kind: ConflictKind::ModifyDelete,
-                    base: stage(be),
-                    ours: stage(oe),
-                    theirs: None,
-                });
-                result_entries.push(clone_owned_entry(o_e));
+            (Some(_), None, Some(keep)) | (Some(_), Some(keep), None) => {
+                conflicts.push(conflict(ConflictKind::ModifyDelete));
+                result_entries.push(clone_owned_entry(keep));
             }
             (b_e, Some(o_e), Some(t_e)) => {
                 let mode = if o_e.mode == t_e.mode {
@@ -1583,25 +1476,14 @@ fn merge_trees_rec<'a>(
                 } else if b_e.is_some_and(|x| x.mode == t_e.mode) {
                     o_e.mode
                 } else {
-                    conflicts.push(MerkleMergeConflict {
-                        path,
-                        kind: ConflictKind::Mode,
-                        base: stage(be),
-                        ours: stage(oe),
-                        theirs: stage(te),
-                    });
+                    conflicts.push(conflict(ConflictKind::Mode));
                     result_entries.push(clone_owned_entry(o_e));
                     continue;
                 };
 
+                let content = if b_e.is_none() { ConflictKind::AddAdd } else { ConflictKind::Content };
                 if (mode & 0o170000) != 0o100000 {
-                    conflicts.push(MerkleMergeConflict {
-                        path,
-                        kind: if b_e.is_none() { ConflictKind::AddAdd } else { ConflictKind::Content },
-                        base: stage(be),
-                        ours: stage(oe),
-                        theirs: stage(te),
-                    });
+                    conflicts.push(conflict(content));
                     result_entries.push(clone_owned_entry(o_e));
                     continue;
                 }
@@ -1614,49 +1496,27 @@ fn merge_trees_rec<'a>(
                 let _ = store.read_canonical_into(&t_e.child_b3, &mut t_blob)?;
 
                 *blobs_merged = blobs_merged.saturating_add(1);
-                match merge_blobs(&b_blob, &o_blob, &t_blob, opts, alloc) {
-                    BlobMerge::Clean(merged) => {
-                        let dual = store.write_blob(&merged)?;
-                        let ncopy = scratch_name(name_sl);
-                        result_entries.push(OwnedB3Entry {
-                            mode,
-                            name: ncopy,
-                            child_b3: dual.b3,
-                            child_sha1: dual.sha1,
-                            subtree_files: 1,
-                            subtree_bytes: merged.len() as u64,
-                        });
-                    }
-                    BlobMerge::Conflicted(marked) => {
-                        let dual = store.write_blob(&marked)?;
-                        conflicts.push(MerkleMergeConflict {
-                            path,
-                            kind: if b_e.is_none() { ConflictKind::AddAdd } else { ConflictKind::Content },
-                            base: stage(be),
-                            ours: stage(oe),
-                            theirs: stage(te),
-                        });
-                        let ncopy = scratch_name(name_sl);
-                        result_entries.push(OwnedB3Entry {
-                            mode,
-                            name: ncopy,
-                            child_b3: dual.b3,
-                            child_sha1: dual.sha1,
-                            subtree_files: 1,
-                            subtree_bytes: marked.len() as u64,
-                        });
-                    }
+                let (merged, conflicted) = match merge_blobs(&b_blob, &o_blob, &t_blob, opts, alloc) {
+                    BlobMerge::Clean(bytes) => (bytes, false),
+                    BlobMerge::Conflicted(bytes) => (bytes, true),
                     BlobMerge::BinaryConflict => {
-                        conflicts.push(MerkleMergeConflict {
-                            path,
-                            kind: ConflictKind::Binary,
-                            base: stage(be),
-                            ours: stage(oe),
-                            theirs: stage(te),
-                        });
+                        conflicts.push(conflict(ConflictKind::Binary));
                         result_entries.push(clone_owned_entry(o_e));
+                        continue;
                     }
+                };
+                let dual = store.write_blob(&merged)?;
+                if conflicted {
+                    conflicts.push(conflict(content));
                 }
+                result_entries.push(OwnedB3Entry {
+                    mode,
+                    name: copy_bytes(name_sl),
+                    child_b3: dual.b3,
+                    child_sha1: dual.sha1,
+                    subtree_files: 1,
+                    subtree_bytes: merged.len() as u64,
+                });
             }
             _ => {}
         }
@@ -1672,7 +1532,7 @@ fn merge_trees_rec<'a>(
 fn clone_owned_entry<'a>(e: &OwnedB3Entry<'a>) -> OwnedB3Entry<'a> using alloc: Alloc<'a> {
     OwnedB3Entry {
         mode: e.mode,
-        name: scratch_name(&e.name),
+        name: copy_bytes(&e.name),
         child_b3: e.child_b3,
         child_sha1: e.child_sha1,
         subtree_files: e.subtree_files,

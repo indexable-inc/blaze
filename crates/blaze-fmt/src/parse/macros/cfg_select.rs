@@ -10,40 +10,31 @@ use crate::ast;
 use crate::ast::token;
 use crate::ast::token::{Token, TokenKind};
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{AllowConstBlockItems, ForceCollect, exp};
+use crate::parse::stream::{ForceCollect, Parser, exp};
 use crate::span::Span;
 use blaze_trace::debug;
 
 use crate::comment::contains_comment;
 use crate::expr::is_unsafe_block;
-use crate::parse::macros::build_stream_parser;
 use crate::parse::session::ParseSess;
 use crate::rewrite::RewriteContext;
 use crate::spanned::Spanned;
-
-// NB: parser recovery can return `Ok(expr)` (or other non-terminals) and still emit errors. We need
-// to properly reset the shared error count.
 
 pub(crate) fn parse_items_from_cfg_select<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
 ) -> Result<Vec<ast::Item>, &'static str> {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         parse_items_from_cfg_select_inner(psess, mac)
-    }));
-    let recovered = false;
-    match result {
-        Ok(Ok(_)) if recovered => Err("cfg_select! parsed with recovery"),
-        Ok(res) => res,
-        Err(..) => Err("failed to parse cfg_select!"),
-    }
+    }))
+    .map_err(|_| "failed to parse cfg_select!")?
 }
 
 fn parse_items_from_cfg_select_inner<'a>(
     psess: &'a ParseSess,
     mac: &'a ast::MacCall,
 ) -> Result<Vec<ast::Item>, &'static str> {
-    let mut parser = build_stream_parser(psess, &mac.args.tokens);
+    let mut parser = Parser::new(psess, &mac.args.tokens);
 
     if parser.token == TokenKind::OpenBrace {
         return Err("Expression position cfg_select! not yet supported");
@@ -63,36 +54,7 @@ fn parse_items_from_cfg_select_inner<'a>(
             return Err("Expected a fat arrow");
         }
 
-        if !parser.eat(exp!(OpenBrace)) {
-            return Err("Expected an opening brace");
-        }
-
-        while parser.token != TokenKind::CloseBrace && parser.token.kind != TokenKind::Eof {
-            let item = match parser
-                .parse_item(ForceCollect::No, AllowConstBlockItems::DoesNotMatter)
-            {
-                Ok(Some(item_ptr)) => *item_ptr,
-                Ok(None) => {
-                    // Advance the parser by at least one token to prevent an infinite loop
-                    parser.bump();
-                    continue;
-                }
-                Err(err) => {
-                    err.cancel();
-                    return Err(
-                        "Expected item inside cfg_select block, but failed to parse it as an item",
-                    );
-                }
-            };
-            if let ast::ItemKind::Mod(..) = item.kind {
-                items.push(item);
-            }
-        }
-
-        if !parser.eat(exp!(CloseBrace)) {
-            return Err("Expected a closing brace");
-        }
-
+        super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::Select)?;
         if parser.eat(exp!(Eof)) {
             break;
         }
@@ -210,12 +172,7 @@ pub(crate) fn parse_cfg_select_arms(
     ts: &TokenStream,
 ) -> Option<Vec<CfgSelectArm>> {
     let result = catch_unwind(AssertUnwindSafe(|| parse_cfg_select_arms_inner(psess, ts)));
-    let recovered = false;
     match result {
-        Ok(Some(_)) if recovered => {
-            debug!("cfg_select! arms parsed with recovery");
-            None
-        }
         Ok(arms) => arms,
         Err(..) => {
             debug!("failed to parse cfg_select! arms");
@@ -226,7 +183,7 @@ pub(crate) fn parse_cfg_select_arms(
 
 fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Vec<CfgSelectArm>> {
     let mut cfg_select_predicates = vec![];
-    let mut parser = build_stream_parser(psess, ts);
+    let mut parser = Parser::new(psess, ts);
 
     while parser.token != token::Eof {
         let predicate = if parser.eat_keyword(exp!(Underscore)) {

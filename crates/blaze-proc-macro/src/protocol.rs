@@ -28,77 +28,50 @@ sources!(
     "symbol.rs",
 );
 
-/// The server's methods, in `with_api!`'s order, which is `ApiTags`' and so the number a
-/// request starts with.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Method {
-    TrackEnvVar,
-    TrackPath,
-    LiteralFromStr,
-    EmitDiagnostic,
-    TsDrop,
-    TsClone,
-    TsIsEmpty,
-    TsExpandExpr,
-    TsFromStr,
-    TsToString,
-    TsFromTokenTree,
-    TsConcatTrees,
-    TsConcatStreams,
-    TsIntoTrees,
-    SpanDebug,
-    SpanParent,
-    SpanSource,
-    SpanByteRange,
-    SpanStart,
-    SpanEnd,
-    SpanLine,
-    SpanColumn,
-    SpanFile,
-    SpanLocalFile,
-    SpanJoin,
-    SpanSubspan,
-    SpanResolvedAt,
-    SpanSourceText,
-    SpanSaveSpan,
-    SpanRecoverProcMacroSpan,
-    SymbolNormalizeAndValidateIdent,
+macro_rules! bridge_methods {
+    ($($method:ident => $name:literal),+ $(,)?) => {
+        /// The server's methods in `with_api!` order. Each discriminant starts a request.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Method { $($method),+ }
+
+        /// The methods by their tag, with their names in `with_api!`.
+        pub const METHODS: [(Method, &str); 31] = [$( (Method::$method, $name) ),+];
+    };
 }
 
-/// The methods by their tag, with their names in `with_api!`.
-pub const METHODS: [(Method, &str); 31] = [
-    (Method::TrackEnvVar, "track_env_var"),
-    (Method::TrackPath, "track_path"),
-    (Method::LiteralFromStr, "literal_from_str"),
-    (Method::EmitDiagnostic, "emit_diagnostic"),
-    (Method::TsDrop, "ts_drop"),
-    (Method::TsClone, "ts_clone"),
-    (Method::TsIsEmpty, "ts_is_empty"),
-    (Method::TsExpandExpr, "ts_expand_expr"),
-    (Method::TsFromStr, "ts_from_str"),
-    (Method::TsToString, "ts_to_string"),
-    (Method::TsFromTokenTree, "ts_from_token_tree"),
-    (Method::TsConcatTrees, "ts_concat_trees"),
-    (Method::TsConcatStreams, "ts_concat_streams"),
-    (Method::TsIntoTrees, "ts_into_trees"),
-    (Method::SpanDebug, "span_debug"),
-    (Method::SpanParent, "span_parent"),
-    (Method::SpanSource, "span_source"),
-    (Method::SpanByteRange, "span_byte_range"),
-    (Method::SpanStart, "span_start"),
-    (Method::SpanEnd, "span_end"),
-    (Method::SpanLine, "span_line"),
-    (Method::SpanColumn, "span_column"),
-    (Method::SpanFile, "span_file"),
-    (Method::SpanLocalFile, "span_local_file"),
-    (Method::SpanJoin, "span_join"),
-    (Method::SpanSubspan, "span_subspan"),
-    (Method::SpanResolvedAt, "span_resolved_at"),
-    (Method::SpanSourceText, "span_source_text"),
-    (Method::SpanSaveSpan, "span_save_span"),
-    (Method::SpanRecoverProcMacroSpan, "span_recover_proc_macro_span"),
-    (Method::SymbolNormalizeAndValidateIdent, "symbol_normalize_and_validate_ident"),
-];
+bridge_methods! {
+    TrackEnvVar => "track_env_var",
+    TrackPath => "track_path",
+    LiteralFromStr => "literal_from_str",
+    EmitDiagnostic => "emit_diagnostic",
+    TsDrop => "ts_drop",
+    TsClone => "ts_clone",
+    TsIsEmpty => "ts_is_empty",
+    TsExpandExpr => "ts_expand_expr",
+    TsFromStr => "ts_from_str",
+    TsToString => "ts_to_string",
+    TsFromTokenTree => "ts_from_token_tree",
+    TsConcatTrees => "ts_concat_trees",
+    TsConcatStreams => "ts_concat_streams",
+    TsIntoTrees => "ts_into_trees",
+    SpanDebug => "span_debug",
+    SpanParent => "span_parent",
+    SpanSource => "span_source",
+    SpanByteRange => "span_byte_range",
+    SpanStart => "span_start",
+    SpanEnd => "span_end",
+    SpanLine => "span_line",
+    SpanColumn => "span_column",
+    SpanFile => "span_file",
+    SpanLocalFile => "span_local_file",
+    SpanJoin => "span_join",
+    SpanSubspan => "span_subspan",
+    SpanResolvedAt => "span_resolved_at",
+    SpanSourceText => "span_source_text",
+    SpanSaveSpan => "span_save_span",
+    SpanRecoverProcMacroSpan => "span_recover_proc_macro_span",
+    SymbolNormalizeAndValidateIdent => "symbol_normalize_and_validate_ident",
+}
 
 impl Method {
     pub fn of(tag: u8) -> Option<Method> {

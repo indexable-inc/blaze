@@ -34,41 +34,7 @@ pub(crate) struct TreeNodeSpec {
     pub(crate) pairs: CapVec<(Entity, Entity, Option<usize>)>,
 }
 
-impl<'a> DropWith<Alloc<'a>> for TreeNodeSpec {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { slot_name, copy_components, tags, pairs, .. } = self;
-        slot_name.drop_with(cx);
-        copy_components.drop_with(cx);
-        tags.drop_with(cx);
-        pairs.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for TreeNodeSpec {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { slot_name, copy_components, tags, pairs, .. } = self;
-        slot_name.drop_with(cx);
-        copy_components.drop_with(cx);
-        tags.drop_with(cx);
-        pairs.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for TreeNodeSpec {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { slot_name, copy_components, tags, pairs, .. } = self;
-        slot_name.drop_with(cx);
-        copy_components.drop_with(cx);
-        tags.drop_with(cx);
-        pairs.drop_with(cx);
-    }
-}
+drop_fields!(['a] TreeNodeSpec { slot_name, copy_components, tags, pairs });
 
 /// Cached recursive Flecs 4.2 prefab tree spawner.
 ///
@@ -94,40 +60,10 @@ impl TreeSpawner {
         self.nodes.len()
     }
 
-    /// Free all backing buffers via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.drop_with(alloc);
-    }
+    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
 }
 
-impl<'a> DropWith<Alloc<'a>> for TreeSpawner {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { nodes, .. } = self;
-        nodes.drop_with_alloc_elems(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for TreeSpawner {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { nodes, .. } = self;
-        nodes.drop_in_bump_each(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for TreeSpawner {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { nodes, .. } = self;
-        nodes.drop_in_bump_each(cx);
-    }
-}
+drop_fields!(['a] TreeSpawner { nodes: elements });
 
 /// Result handle returned by [`World::instantiate_tree`], providing O(log S) lookup of resolved
 /// prefab slots (`instance.slot("body") -> Option<Entity>`).
@@ -157,43 +93,10 @@ impl TreeInstance {
         self.entities.is_empty()
     }
 
-    /// Free the handle's metadata buffers (the spawned entities remain live in `World`).
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.drop_with(alloc);
-    }
+    free_with_alloc!('_, "Free the handle's metadata buffers (the spawned entities remain live in `World`).");
 }
 
-impl<'a> DropWith<Alloc<'a>> for TreeInstance {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { entities, slots, .. } = self;
-        entities.drop_with(cx);
-        drop_flatmap_linear_key(slots, cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for TreeInstance {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { entities, slots, .. } = self;
-        entities.drop_with(cx);
-        bump_flatmap_linear_key(slots, cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for TreeInstance {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { entities, slots, .. } = self;
-        entities.drop_with(cx);
-        bump_flatmap_linear_key(slots, cx);
-    }
-}
+drop_fields!(['a] TreeInstance { entities, slots: keys });
 
 /// Type-erased reactive template computation (`Prop -> TargetComp`) registered on a template prefab.
 pub(crate) trait AnyTemplateApply<'a> {
@@ -238,35 +141,7 @@ pub(crate) struct TemplateBindingRule<'a> {
     pub(crate) applier: Option<ABox<'a, dyn AnyTemplateApply<'a> + 'a>>,
 }
 
-impl<'a> DropWith<Alloc<'a>> for TemplateBindingRule<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Alloc<'a>) {
-        let Self { slot_name, applier, .. } = self;
-        drop(applier);
-        slot_name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Bump<'a>> for TemplateBindingRule<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Bump<'a>) {
-        let Self { slot_name, applier, .. } = self;
-        drop(applier);
-        slot_name.drop_with(cx);
-    }
-}
-
-impl<'a> DropWith<Arena<'a>> for TemplateBindingRule<'a> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: Arena<'a>) {
-        let Self { slot_name, applier, .. } = self;
-        drop(applier);
-        slot_name.drop_with(cx);
-    }
-}
+drop_fields!(['a] TemplateBindingRule<'a> { applier: plain, slot_name });
 
 /// Active reactive template link on a live instantiated root entity.
 #[derive(Clone, Copy)]

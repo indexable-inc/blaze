@@ -462,7 +462,7 @@ fn read_dir_entries(
 ) -> Result<AVec<'static, DirEntry<'static>>, String> {
     let rd = fs::read_dir(path).map_err(|e| format!("ls `{}`: {e}", path.display()))?;
     let tz = local_tz_offset_secs();
-    let mut rows: Vec<(String, FileKind, String, Bytes, DateTime, bool)> = Vec::new();
+    let mut rows = Vec::new();
     for item in rd {
         let Ok(ent) = item else { continue };
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -474,29 +474,14 @@ fn read_dir_entries(
             Ok(m) => m,
             Err(_) => continue,
         };
-        let kind = file_kind_from_meta(&meta);
-        let analysis = sniff_entry_label(&ent_path, &name, kind);
-        let size = Bytes(meta.len().min(i64::MAX as u64) as i64);
-        let modified = meta
-            .modified()
-            .map(|t| system_time_to_datetime(t, tz))
-            .unwrap_or_default();
-        let readonly = meta.permissions().readonly();
-        rows.push((name, kind, analysis, size, modified, readonly));
+        rows.push(dir_entry(&ent_path, &name, &meta, tz, alloc));
     }
     // Deterministic ordering by name (rule 25).
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
     let mut out = AVec::with_capacity_in(rows.len(), alloc);
-    for (name, kind, analysis, size, modified, readonly) in rows {
-        out.push(DirEntry {
-            name: AString::from_str_in(&name, alloc),
-            kind,
-            analysis: Some(AString::from_str_in(&analysis, alloc)),
-            size,
-            modified,
-            readonly,
-        });
+    for row in rows {
+        out.push(row);
     }
     Ok(out)
 }
@@ -507,11 +492,20 @@ fn stat_entry(path: &Path, alloc: Alloc<'static>) -> Result<DirEntry<'static>, S
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    let tz = local_tz_offset_secs();
-    let kind = file_kind_from_meta(&meta);
-    let analysis = sniff_entry_label(path, &name, kind);
-    Ok(DirEntry {
-        name: AString::from_str_in(&name, alloc),
+    Ok(dir_entry(path, &name, &meta, local_tz_offset_secs(), alloc))
+}
+
+fn dir_entry(
+    path: &Path,
+    name: &str,
+    meta: &fs::Metadata,
+    tz: i32,
+    alloc: Alloc<'static>,
+) -> DirEntry<'static> {
+    let kind = file_kind_from_meta(meta);
+    let analysis = sniff_entry_label(path, name, kind);
+    DirEntry {
+        name: AString::from_str_in(name, alloc),
         kind,
         analysis: Some(AString::from_str_in(&analysis, alloc)),
         size: Bytes(meta.len().min(i64::MAX as u64) as i64),
@@ -520,7 +514,7 @@ fn stat_entry(path: &Path, alloc: Alloc<'static>) -> Result<DirEntry<'static>, S
             .map(|t| system_time_to_datetime(t, tz))
             .unwrap_or_default(),
         readonly: meta.permissions().readonly(),
-    })
+    }
 }
 
 fn read_file_bounded(path: &Path, alloc: Alloc<'static>) -> Result<AVec<'static, u8>, String> {
@@ -677,7 +671,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn which_lookup(name: &str, path_env: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn which_lookup(name: &str, path_env: Option<&str>) -> Option<PathBuf> {
     if name.contains('/') {
         let p = PathBuf::from(name);
         return if is_exec(&p) { Some(p) } else { None };

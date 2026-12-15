@@ -65,23 +65,11 @@ impl EffectManifest {
     }
 
     pub fn encode_flags(&self) -> u8 {
-        let mut bits = 0u8;
-        if self.pure {
-            bits |= 1 << 0;
-        }
-        if self.no_alloc {
-            bits |= 1 << 1;
-        }
-        if self.no_panic {
-            bits |= 1 << 2;
-        }
-        if self.non_blocking {
-            bits |= 1 << 3;
-        }
-        if self.sans_io {
-            bits |= 1 << 4;
-        }
-        bits
+        u8::from(self.pure)
+            | (u8::from(self.no_alloc) << 1)
+            | (u8::from(self.no_panic) << 2)
+            | (u8::from(self.non_blocking) << 3)
+            | (u8::from(self.sans_io) << 4)
     }
 
     pub fn decode_flags(bits: u8) -> Self {
@@ -253,26 +241,13 @@ fn hex_decode_32<'a>(hex: &str, field: &str, alloc: Alloc<'a>) -> Result<[u8; 32
         ));
     }
     let mut out = [0u8; 32];
-    let mut i = 0usize;
-    while i < 32 {
-        let hi_b = bytes[i * 2];
-        let lo_b = bytes[i * 2 + 1];
-        let Some(hi) = hex_nibble(hi_b) else {
-            return Err(format_in!(
-                alloc,
-                "pcc: invalid lowercase hex character in `{field}` at byte {}",
-                i * 2
-            ));
-        };
-        let Some(lo) = hex_nibble(lo_b) else {
-            return Err(format_in!(
-                alloc,
-                "pcc: invalid lowercase hex character in `{field}` at byte {}",
-                i * 2 + 1
-            ));
-        };
-        out[i] = (hi << 4) | lo;
-        i += 1;
+    let nibble = |i: usize| {
+        hex_nibble(bytes[i]).ok_or_else(|| {
+            format_in!(alloc, "pcc: invalid lowercase hex character in `{field}` at byte {i}")
+        })
+    };
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = (nibble(i * 2)? << 4) | nibble(i * 2 + 1)?;
     }
     Ok(out)
 }
@@ -607,37 +582,18 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AStrin
     let item_hdr = format_scratch(alloc, format_args!("item_len: {}\n", env.item.len()));
     let pa_hdr = format_scratch(alloc, format_args!("payload_a_len: {}\n", env.payload_a.len()));
     let pb_hdr = format_scratch(alloc, format_args!("payload_b_len: {}\n", env.payload_b.len()));
-    let header = header.0.as_str();
-    let item_hdr = item_hdr.0.as_str();
-    let pa_hdr = pa_hdr.0.as_str();
-    let pb_hdr = pb_hdr.0.as_str();
-
-    let total = header.len()
-        + item_hdr.len()
-        + env.item.len()
-        + 1
-        + pa_hdr.len()
-        + env.payload_a.len()
-        + 1
-        + pb_hdr.len()
-        + env.payload_b.len()
-        + 1
-        + WIRE_END.len()
-        + 1;
-
+    let parts = [
+        header.0.as_str(),
+        item_hdr.0.as_str(), env.item.as_str(), "\n",
+        pa_hdr.0.as_str(), env.payload_a.as_str(), "\n",
+        pb_hdr.0.as_str(), env.payload_b.as_str(), "\n",
+        WIRE_END, "\n",
+    ];
+    let total = parts.iter().map(|part| part.len()).sum();
     let mut out = AString::with_capacity_in(total, alloc);
-    out.push_str(header);
-    out.push_str(item_hdr);
-    out.push_str(env.item.as_str());
-    out.push('\n');
-    out.push_str(pa_hdr);
-    out.push_str(env.payload_a.as_str());
-    out.push('\n');
-    out.push_str(pb_hdr);
-    out.push_str(env.payload_b.as_str());
-    out.push('\n');
-    out.push_str(WIRE_END);
-    out.push('\n');
+    for part in parts {
+        out.push_str(part);
+    }
     out
 }
 

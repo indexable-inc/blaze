@@ -43,67 +43,31 @@ pub enum Pinnedness {
     Pinned,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum IntTy {
-    Isize,
-    I8,
-    I16,
-    I32,
-    I64,
-    I128,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum UintTy {
-    Usize,
-    U8,
-    U16,
-    U32,
-    U64,
-    U128,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum FloatTy {
-    F16,
-    F32,
-    F64,
-    F128,
-}
-
-impl IntTy {
-    pub fn name_str(&self) -> &'static str {
-        match *self {
-            IntTy::Isize => "isize",
-            IntTy::I8 => "i8",
-            IntTy::I16 => "i16",
-            IntTy::I32 => "i32",
-            IntTy::I64 => "i64",
-            IntTy::I128 => "i128",
+// Keep parsing and printing of numeric suffixes inverse by construction.
+macro_rules! numeric_type {
+    ($ty:ident { $($variant:ident => $suffix:ident),+ }) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum $ty {
+            $($variant),+
         }
-    }
+
+        impl $ty {
+            pub fn name_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($suffix)),+
+                }
+            }
+
+            pub(super) fn from_suffix(suffix: crate::span::Symbol) -> Option<Self> {
+                match suffix {
+                    $(crate::span::sym::$suffix => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl UintTy {
-    pub fn name_str(&self) -> &'static str {
-        match *self {
-            UintTy::Usize => "usize",
-            UintTy::U8 => "u8",
-            UintTy::U16 => "u16",
-            UintTy::U32 => "u32",
-            UintTy::U64 => "u64",
-            UintTy::U128 => "u128",
-        }
-    }
-}
-
-impl FloatTy {
-    pub fn name_str(&self) -> &'static str {
-        match *self {
-            FloatTy::F16 => "f16",
-            FloatTy::F32 => "f32",
-            FloatTy::F64 => "f64",
-            FloatTy::F128 => "f128",
-        }
-    }
-}
+numeric_type!(IntTy { Isize => isize, I8 => i8, I16 => i16, I32 => i32, I64 => i64, I128 => i128 });
+numeric_type!(UintTy { Usize => usize, U8 => u8, U16 => u16, U32 => u32, U64 => u64, U128 => u128 });
+numeric_type!(FloatTy { F16 => f16, F32 => f32, F64 => f64, F128 => f128 });

@@ -31,37 +31,10 @@ pub struct ExplorerResponse {
 }
 
 impl ExplorerResponse {
-    /// Free response body bytes via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.body.free();
-    }
+    free_with_alloc!('_, "Free response body bytes via `using alloc: Alloc<'_>`.");
 }
 
-impl DropWith<Alloc<'_>> for ExplorerResponse {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'_>) {
-        self.body.drop_with(alloc);
-    }
-}
-
-impl DropWith<Bump<'_>> for ExplorerResponse {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, bump: Bump<'_>) {
-        self.body.drop_with(bump);
-    }
-}
-
-impl DropWith<Arena<'_>> for ExplorerResponse {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, arena: Arena<'_>) {
-        self.body.drop_with(arena);
-    }
-}
+drop_fields!(['a] ExplorerResponse { body });
 
 const CT_HTML: &str = "text/html; charset=utf-8";
 const CT_JSON: &str = "application/json";
@@ -97,7 +70,7 @@ using alloc: Alloc<'a> {
         });
     }
 
-    let (route_path, query_str) = split_path_query(path);
+    let (route_path, query_str) = path.split_once('?').unwrap_or((path, ""));
 
     if method == "GET" && (route_path == "/" || route_path == "/index.html") {
         return bytes_response(200, CT_HTML, EXPLORER_HTML.as_bytes());
@@ -110,18 +83,14 @@ using alloc: Alloc<'a> {
         };
     }
 
-    if method == "GET" && route_path == "/api/world" {
-        return match world.world_to_value() {
-            Ok(val) => json_value_response(200, &val),
-            Err(err) => reflect_error_response(err),
-        };
-    }
-
-    if method == "GET" && route_path == "/api/world.tab" {
+    if method == "GET" && matches!(route_path, "/api/world" | "/api/world.tab") {
         let val = match world.world_to_value() {
             Ok(v) => v,
             Err(err) => return reflect_error_response(err),
         };
+        if route_path == "/api/world" {
+            return json_value_response(200, &val);
+        }
         return match blaze_tab::write_pretty(&val, alloc) {
             Ok(text) => bytes_response(200, CT_TEXT, text.as_str().as_bytes()),
             Err(_) => json_error(500, "failed to serialize TAB snapshot"),
@@ -202,11 +171,11 @@ using alloc: Alloc<'a> {
     let Some(slot_str) = parts.next() else {
         return json_error(404, "not found");
     };
+    let Ok(slot) = slot_str.parse::<u32>() else {
+        return json_error(400, "invalid entity slot");
+    };
     let Some(seg1) = parts.next() else {
         // `/api/entity/<slot>`
-        let Ok(slot) = slot_str.parse::<u32>() else {
-            return json_error(400, "invalid entity slot");
-        };
         let Some(entity) = world.entity_by_slot(slot) else {
             return json_error(404, "entity not found");
         };
@@ -227,10 +196,6 @@ using alloc: Alloc<'a> {
             };
         }
         return json_error(404, "not found");
-    };
-
-    let Ok(slot) = slot_str.parse::<u32>() else {
-        return json_error(400, "invalid entity slot");
     };
 
     match seg1 {
@@ -277,14 +242,7 @@ using alloc: Alloc<'a> {
                 return json_error(400, "tag name cannot be empty");
             }
             if method == "POST" {
-                let tag_ent = match world.entity_by_name(tag_name.0.as_str()) {
-                    Some(existing) => existing,
-                    None => match world.spawn_named(tag_name.0.as_str()) {
-                        Ok(created) => created,
-                        Err(err) => return ecs_error_response(err),
-                    },
-                };
-                return match world.add_tag(entity, tag_ent) {
+                return match add_named_tag(world, entity, tag_name.0.as_str()) {
                     Ok(()) => entity_json_response(world, 200, entity),
                     Err(err) => ecs_error_response(err),
                 };
@@ -344,12 +302,21 @@ using alloc: Alloc<'a> {
     }
 }
 
+fn add_named_tag<'a>(world: &mut World<'a>, entity: Entity, name: &str) -> Result<(), EcsError>
+using alloc: Alloc<'a> {
+    let tag = match world.entity_by_name(name) {
+        Some(existing) => existing,
+        None => world.spawn_named(name)?,
+    };
+    world.add_tag(entity, tag)
+}
+
 fn handle_post_entity<'a>(
     world: &mut World<'a>,
     body: &[u8],
 ) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'a> {
-    let trimmed = trim_ascii_bytes(body);
+    let trimmed = body.trim_ascii();
     let parsed_doc = if trimmed.is_empty() {
         Value::Map(Map::new_in(alloc))
     } else {
@@ -379,36 +346,19 @@ using alloc: Alloc<'a> {
         }
     }
 
-    let mut parent_opt: Option<Entity> = None;
-    if let Some(parent_val) = map.get("parent") {
-        if !parent_val.is_null() {
-            let Some(slot_u64) = parent_val.as_u64() else {
-                return json_error(400, "field `parent` must be a non-negative integer slot");
-            };
-            let Ok(slot_u32) = u32::try_from(slot_u64) else {
-                return json_error(400, "parent slot out of range");
-            };
-            let Some(parent_ent) = world.entity_by_slot(slot_u32) else {
-                return json_error(400, "parent entity not found");
-            };
-            parent_opt = Some(parent_ent);
-        }
-    }
-
-    let mut prefab_opt: Option<Entity> = None;
-    if let Some(prefab_val) = map.get("prefab") {
-        if !prefab_val.is_null() {
-            let Some(slot_u64) = prefab_val.as_u64() else {
-                return json_error(400, "field `prefab` must be a non-negative integer slot");
-            };
-            let Ok(slot_u32) = u32::try_from(slot_u64) else {
-                return json_error(400, "prefab slot out of range");
-            };
-            let Some(prefab_ent) = world.entity_by_slot(slot_u32) else {
-                return json_error(400, "prefab entity not found");
-            };
-            prefab_opt = Some(prefab_ent);
-        }
+    let mut parent_opt = None;
+    let mut prefab_opt = None;
+    for (key, dst, invalid, overflow, missing) in [
+        ("parent", &mut parent_opt, "field `parent` must be a non-negative integer slot",
+            "parent slot out of range", "parent entity not found"),
+        ("prefab", &mut prefab_opt, "field `prefab` must be a non-negative integer slot",
+            "prefab slot out of range", "prefab entity not found"),
+    ] {
+        let Some(value) = map.get(key).filter(|v| !v.is_null()) else { continue };
+        let Some(slot) = value.as_u64() else { return json_error(400, invalid) };
+        let Ok(slot) = u32::try_from(slot) else { return json_error(400, overflow) };
+        let Some(entity) = world.entity_by_slot(slot) else { return json_error(400, missing) };
+        *dst = Some(entity);
     }
 
     let mut tag_names = guard(CapVec::<&str>::new(), alloc);
@@ -451,15 +401,13 @@ using alloc: Alloc<'a> {
     }
 
     // Spawn or instantiate from prefab.
-    let entity = match prefab_opt {
-        Some(prefab_ent) => match world.instantiate(prefab_ent) {
-            Ok(e) => e,
-            Err(err) => return ecs_error_response(err),
-        },
-        None => match world.spawn() {
-            Ok(e) => e,
-            Err(err) => return ecs_error_response(err),
-        },
+    let spawned = match prefab_opt {
+        Some(prefab_ent) => world.instantiate(prefab_ent),
+        None => world.spawn(),
+    };
+    let entity = match spawned {
+        Ok(e) => e,
+        Err(err) => return ecs_error_response(err),
     };
 
     if let Some(name) = name_opt {
@@ -478,17 +426,7 @@ using alloc: Alloc<'a> {
     }
 
     for &tag_s in tag_names.0.as_slice() {
-        let tag_ent = match world.entity_by_name(tag_s) {
-            Some(existing) => existing,
-            None => match world.spawn_named(tag_s) {
-                Ok(created) => created,
-                Err(err) => {
-                    let _ = world.despawn(entity);
-                    return ecs_error_response(err);
-                }
-            },
-        };
-        if let Err(err) = world.add_tag(entity, tag_ent) {
+        if let Err(err) = add_named_tag(world, entity, tag_s) {
             let _ = world.despawn(entity);
             return ecs_error_response(err);
         }
@@ -519,10 +457,7 @@ using alloc: Alloc<'a> {
         if pair.is_empty() {
             continue;
         }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         match k {
             "with" => with_raw = Some(v),
             "without" => without_raw = Some(v),
@@ -536,51 +471,36 @@ using alloc: Alloc<'a> {
     let mut spec = guard(QuerySpec::new(), alloc);
     let mut impossible = false;
 
-    if let Some(raw) = with_raw {
+    for (required, raw) in [(true, with_raw), (false, without_raw)] {
+        let Some(raw) = raw else { continue };
         for tok in raw.split(',') {
             let decoded = guard(percent_decode(tok)?, alloc);
             let name = decoded.0.as_str().trim();
             if name.is_empty() {
                 continue;
             }
-            if name == "Prefab" {
+            if required && name == "Prefab" {
                 include_prefabs = true;
             }
             let id = if let Some(cid) = world.component_id_by_name(name) {
                 Id::Component(cid)
             } else if let Some(tag_ent) = world.entity_by_name(name) {
                 Id::Tag(tag_ent)
-            } else {
+            } else if required {
                 impossible = true;
                 break;
+            } else {
+                continue;
             };
-            spec = match dismiss(spec).with(id) {
+            let current = dismiss(spec);
+            let updated = if required { current.with(id) } else { current.without(id) };
+            spec = match updated {
                 Ok(updated) => guard(updated, alloc),
                 Err(err) => return ecs_error_response(err),
             };
         }
-    }
-
-    if !impossible {
-        if let Some(raw) = without_raw {
-            for tok in raw.split(',') {
-                let decoded = guard(percent_decode(tok)?, alloc);
-                let name = decoded.0.as_str().trim();
-                if name.is_empty() {
-                    continue;
-                }
-                let id = if let Some(cid) = world.component_id_by_name(name) {
-                    Id::Component(cid)
-                } else if let Some(tag_ent) = world.entity_by_name(name) {
-                    Id::Tag(tag_ent)
-                } else {
-                    continue;
-                };
-                spec = match dismiss(spec).without(id) {
-                    Ok(updated) => guard(updated, alloc),
-                    Err(err) => return ecs_error_response(err),
-                };
-            }
+        if impossible {
+            break;
         }
     }
 
@@ -685,32 +605,6 @@ fn status_reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         _ => "Internal Server Error",
     }
-}
-
-fn split_path_query(path: &str) -> (&str, &str) {
-    match path.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (path, ""),
-    }
-}
-
-fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&first) = bytes.first() {
-        if first.is_ascii_whitespace() {
-            bytes = bytes.get(1..).unwrap_or(&[]);
-        } else {
-            break;
-        }
-    }
-    while let Some(&last) = bytes.last() {
-        if last.is_ascii_whitespace() {
-            let new_len = bytes.len().saturating_sub(1);
-            bytes = bytes.get(..new_len).unwrap_or(&[]);
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 fn percent_decode(input: &str) -> Result<CapString, AllocFailure> using alloc: Alloc<'_> {

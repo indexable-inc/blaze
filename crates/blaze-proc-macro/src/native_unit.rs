@@ -33,7 +33,7 @@ use bstd::{
 };
 
 use crate::{
-    guarded::{Guarded, Scratch, format_scratch, guard},
+    guarded::{Guarded, Scratch, format_scratch, guard, join_parts},
     native_facts,
     native_script::{ConfinedFiles, NativeScript, NativeScriptError, NativeScriptRun, listed_under, remove, run_script, walk_tree},
     record::subdir_for_abs,
@@ -703,35 +703,6 @@ impl Drop for RunWorkGuard<'_, '_> {
 
 static NEXT_PRIVATE_CFG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-fn join_parts<'a>(parts: &[&str]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::new(), alloc);
-    for part in parts {
-        out.0.push_str(part);
-    }
-    out
-}
-
-fn push_u64_decimal(mut n: u64, out: &mut CapString) using alloc: Alloc<'_> {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        let digit = u8::try_from(n % 10).unwrap_or(0);
-        if let Some(slot) = digits.get_mut(at) {
-            *slot = b'0' + digit;
-        }
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Some(tail) = digits.get(at..) {
-        for &d in tail {
-            out.push(char::from(d));
-        }
-    }
-}
-
 /// Ensures `path` exists as a private mode-`0700` leaf directory (creating missing ancestor
 /// directories first, never calling `remove_dir_all` on an existing path).
 fn ensure_private_parent_dir(path: &str) -> Result<(), ()> {
@@ -782,9 +753,9 @@ fn create_private_cfg_dir_in<'a>(
             let seq = NEXT_PRIVATE_CFG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let mut rel = guard(CapString::from_str(tag), alloc);
             rel.0.push('-');
-            push_u64_decimal(seq, &mut rel.0);
+            rel.0.push_str(blaze_core::decimal::decimal(seq, &mut [0; 20]));
             rel.0.push('-');
-            push_u64_decimal(attempt, &mut rel.0);
+            rel.0.push_str(blaze_core::decimal::decimal(attempt, &mut [0; 20]));
             let full = join_parts(&[base, "/", rel.0.as_str()]);
             let mut builder = DirBuilder::new();
             builder.recursive(false);
@@ -1209,7 +1180,7 @@ fn native_outputs_in<'a>(
     // - `TracedConfinedChild`: OS-confined zero-ambient-FS FD-4 child (`comptime_script::run_traced`)
     // - `HermeticNative`: OS-confined `OUT_DIR`-only write jail (`native_script::run_script`)
     match select_build_script_tier(&module)? {
-        BuildScriptExecTier::InProcVerifiedSafe => {
+        tier @ (BuildScriptExecTier::InProcVerifiedSafe | BuildScriptExecTier::TracedConfinedChild) => {
             let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
             let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
             let pkg_label = pkg();
@@ -1231,33 +1202,13 @@ fn native_outputs_in<'a>(
                 deadline: native.deadline,
                 fuel: blaze_comptime::Fuel::SCRIPT,
             };
-            let inproc_lib = format!("{module}/{}", crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
-            return crate::comptime_script::run_traced_inproc(&traced, &inproc_lib, alloc)
-                .map_err(NativeUnitError::Traced);
-        }
-        BuildScriptExecTier::TracedConfinedChild => {
-            let area = setting.store.join(blaze_build_script::outputs::FILE_AREA);
-            let dep_views = if area.exists() { viewed.views.with_file_area(area) } else { viewed.views };
-            let pkg_label = pkg();
-            let traced = crate::comptime_script::TracedScript {
-                key: base,
-                package: &pkg_label,
-                program: &program,
-                tree: &tree,
-                root: &root,
-                env: &env,
-                deps: &dep_views,
-                target: setting.target,
-                host: setting.host,
-                c_mode: setting.c_mode,
-                pins: setting.spawn_setting.pins.as_ref(),
-                table: &setting.table,
-                probes: setting.probes.as_ref(),
-                limits: RunLimits::STANDARD,
-                deadline: native.deadline,
-                fuel: blaze_comptime::Fuel::SCRIPT,
-            };
-            return crate::comptime_script::run_traced(&traced, alloc).map_err(NativeUnitError::Traced);
+            return if tier == BuildScriptExecTier::InProcVerifiedSafe {
+                let inproc_lib = format!("{module}/{}", crate::comptime_script::INPROC_SCRIPT_LIB_FILE);
+                crate::comptime_script::run_traced_inproc(&traced, &inproc_lib, alloc)
+            } else {
+                crate::comptime_script::run_traced(&traced, alloc)
+            }
+            .map_err(NativeUnitError::Traced);
         }
         BuildScriptExecTier::HermeticNative => {}
     }
@@ -1729,6 +1680,35 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
         None => None,
     };
 
+    let certify = |run: &NativeScript<'_>| {
+        let cert_rpc = match (&cert_facts, input.probes) {
+            (Some(cf), Some(probes)) => {
+                Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
+            }
+            _ => None,
+        };
+        let cert_res = run_script(run, alloc);
+        let cert_rpc_report = match cert_rpc {
+            Some(server) => Some(server.finish().ok()?),
+            None => None,
+        };
+        cleanup_cert_dir(fs_root, &cert_out_dir);
+        let cert = cert_res.ok()?;
+        if let Some(ref cf) = cert_facts {
+            let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
+            if !cert_asked.refused.is_empty()
+                || cert_asked.reads != input.asked.reads
+                || cert_asked.probes != input.asked.probes
+            {
+                return None;
+            }
+        }
+        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs {
+            return None;
+        }
+        Some(())
+    };
+
     if !input.ran.rerun_if_changed.is_empty() {
         let mut candidates = Scratch::new();
         for raw in input.ran.rerun_if_changed.iter() {
@@ -1848,31 +1828,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
             confined: Some(ConfinedFiles { workspace: input.ws_real, files: &confined_refs }),
             ..*input.run
         };
-        let cert_rpc = match (&cert_facts, input.probes) {
-            (Some(cf), Some(probes)) => {
-                Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
-            }
-            _ => None,
-        };
-        let cert_res = run_script(&cert_run, alloc);
-        let cert_rpc_report = match cert_rpc {
-            Some(server) => Some(server.finish().ok()?),
-            None => None,
-        };
-        cleanup_cert_dir(fs_root, &cert_out_dir);
-        let cert = cert_res.ok()?;
-        if let Some(ref cf) = cert_facts {
-            let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
-            if !cert_asked.refused.is_empty()
-                || cert_asked.reads != input.asked.reads
-                || cert_asked.probes != input.asked.probes
-            {
-                return None;
-            }
-        }
-        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs {
-            return None;
-        }
+        certify(&cert_run)?;
 
         specs.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.0.as_str().cmp(b.1.0.as_str())));
         let mut kept = 0;
@@ -1900,31 +1856,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<Scratch<'a
             confined: None,
             ..*input.run
         };
-        let cert_rpc = match (&cert_facts, input.probes) {
-            (Some(cf), Some(probes)) => {
-                Some(native_facts::ProbeRpcServer::start(cf, input.host, probes.clone(), input.run.deadline).ok()?)
-            }
-            _ => None,
-        };
-        let cert_res = run_script(&cert_run, alloc);
-        let cert_rpc_report = match cert_rpc {
-            Some(server) => Some(server.finish().ok()?),
-            None => None,
-        };
-        cleanup_cert_dir(fs_root, &cert_out_dir);
-        let cert = cert_res.ok()?;
-        if let Some(ref cf) = cert_facts {
-            let cert_asked = native_facts::reads_with_rpc(cf, input.pins, cert_rpc_report.as_ref(), alloc).ok()?;
-            if !cert_asked.refused.is_empty()
-                || cert_asked.reads != input.asked.reads
-                || cert_asked.probes != input.asked.probes
-            {
-                return None;
-            }
-        }
-        if cert.headers_read != 0 || cert.headers != input.ran.headers || cert.outputs != input.ran.outputs {
-            return None;
-        }
+        certify(&cert_run)?;
         let pkg_listing = TreeRead::Listing.answer(input.tree, pkg_rel).ok()?;
         let pkg_cap = match subdir_for_abs(fs_root, input.pkg_real) {
             Ok(dir) => dir,

@@ -340,87 +340,31 @@ pub fn format_long_status(
         }
     }
 
-    if has_staged {
-        writeln!(out, "\nChanges to be committed:")?;
+    enum Section { Staged, Unmerged, Unstaged, Untracked }
+    for (enabled, heading, tint, section) in [
+        (has_staged, "Changes to be committed:", GREEN, Section::Staged),
+        (has_unmerged, "Unmerged paths:", RED, Section::Unmerged),
+        (has_unstaged, "Changes not staged for commit:", RED, Section::Unstaged),
+        (has_untracked, "Untracked files:", RED, Section::Untracked),
+    ] {
+        if !enabled {
+            continue;
+        }
+        writeln!(out, "\n{heading}")?;
         for e in status.entries.iter() {
-            if !e.is_staged() {
-                continue;
-            }
-            let label = match e.index {
-                FileStatus::Added => "new file:   ",
-                FileStatus::Modified => "modified:   ",
-                FileStatus::Deleted => "deleted:    ",
-                FileStatus::TypeChanged => "typechange: ",
-                _ => "modified:   ",
+            let label = match section {
+                Section::Staged if e.is_staged() => change_label(e.index),
+                Section::Unmerged if e.unmerged => unmerged_label(e),
+                Section::Unstaged if e.is_unstaged() => change_label(e.worktree),
+                Section::Untracked if e.is_untracked() => "",
+                _ => continue,
             };
             out.write_str("\t")?;
             if color {
-                out.write_str(GREEN)?;
+                out.write_str(tint)?;
             }
-            out.write_str(label)?;
-            out.write_str(e.path.as_str())?;
-            if color {
-                out.write_str(RESET)?;
-            }
-            out.write_str("\n")?;
-        }
-    }
-
-    if has_unmerged {
-        writeln!(out, "\nUnmerged paths:")?;
-        for e in status.entries.iter() {
-            if !e.unmerged {
-                continue;
-            }
-            let label = unmerged_label(e);
-            out.write_str("\t")?;
-            if color {
-                out.write_str(RED)?;
-            }
-            out.write_str(label)?;
-            out.write_str(e.path.as_str())?;
-            if color {
-                out.write_str(RESET)?;
-            }
-            out.write_str("\n")?;
-        }
-    }
-
-    if has_unstaged {
-        writeln!(out, "\nChanges not staged for commit:")?;
-        for e in status.entries.iter() {
-            if !e.is_unstaged() {
-                continue;
-            }
-            let label = match e.worktree {
-                FileStatus::Added => "new file:   ",
-                FileStatus::Modified => "modified:   ",
-                FileStatus::Deleted => "deleted:    ",
-                FileStatus::TypeChanged => "typechange: ",
-                _ => "modified:   ",
-            };
-            out.write_str("\t")?;
-            if color {
-                out.write_str(RED)?;
-            }
-            out.write_str(label)?;
-            out.write_str(e.path.as_str())?;
-            if color {
-                out.write_str(RESET)?;
-            }
-            out.write_str("\n")?;
-        }
-    }
-
-    if has_untracked {
-        writeln!(out, "\nUntracked files:")?;
-        for e in status.entries.iter() {
-            if !e.is_untracked() {
-                continue;
-            }
-            out.write_str("\t")?;
-            if color {
-                out.write_str(RED)?;
+            if !label.is_empty() {
+                out.write_str(label)?;
             }
             out.write_str(e.path.as_str())?;
             if color {
@@ -487,6 +431,15 @@ fn write_short_divergence(div: Divergence, out: &mut impl fmt::Write) -> fmt::Re
         }
         Divergence::UpstreamMissing => out.write_str(" [gone]"),
         _ => Ok(()),
+    }
+}
+
+fn change_label(status: FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "new file:   ",
+        FileStatus::Deleted => "deleted:    ",
+        FileStatus::TypeChanged => "typechange: ",
+        _ => "modified:   ",
     }
 }
 

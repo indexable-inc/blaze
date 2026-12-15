@@ -134,12 +134,7 @@ impl Packages {
         let Ok(file) = file.canonicalize() else {
             return Ok(None);
         };
-        let Some(manifest) = file
-            .ancestors()
-            .skip(1)
-            .map(|dir| dir.join("Cargo.toml"))
-            .find(|it| it.is_file())
-        else {
+        let Some(manifest) = file.parent().and_then(workspace::nearest_manifest) else {
             return Ok(None);
         };
         let members = self.members(&manifest, alloc)?;

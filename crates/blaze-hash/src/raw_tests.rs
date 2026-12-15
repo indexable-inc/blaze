@@ -169,7 +169,7 @@ impl Drop for Counted {
 
 /// A table that grows, has a key removed from a full group and another inserted into the
 /// DEAD slot it left, then is walked mutably: the unsafe paths of `resize`, `remove` and
-/// `insert_no_grow` on a reused slot, and `IterMut`, at Miri's size.
+/// `insert_at` on a reused slot, and `IterMut`, at Miri's size.
 #[test]
 fn a_dead_slot_is_reused_after_growth() {
     let mut map: Map<u16, u32, Clustered, Global> = Map::with_hasher_in(Clustered, Global);
@@ -256,6 +256,27 @@ fn a_set_of_borrowed_keys_outlives_its_owner_by_its_drop() {
         map.insert(format!("key {key}"), key);
     }
     assert_eq!(keep(map).len(), 12);
+}
+
+/// After a destructor unwinds, no lookup may reach a slot that clear already dropped.
+#[test]
+fn clear_restores_empty_slots_on_unwind() {
+    struct Brittle(bool);
+
+    impl Drop for Brittle {
+        fn drop(&mut self) {
+            assert!(!self.0, "the old value panics on drop");
+        }
+    }
+
+    let mut map: Map<u32, Brittle, FixedState, Global> = Map::new_in(Global);
+    map.insert(7, Brittle(true));
+    let capacity = map.capacity();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| map.clear()));
+    assert!(result.is_err());
+    assert_eq!(map.capacity(), capacity);
+    assert!(!map.contains_key(&7));
+    assert!(map.insert(7, Brittle(false)).is_none());
 }
 
 /// A clone whose value's `clone` panics partway leaves a copy that drops exactly the values

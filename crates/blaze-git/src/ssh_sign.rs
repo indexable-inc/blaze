@@ -15,9 +15,9 @@ use blaze_base64::STANDARD;
 use blaze_ed25519::sha512::Sha512;
 use blaze_memchr::memchr;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, Alloc, LinearGuard};
+use blaze_own::{AString, Alloc};
 
-use crate::guarded::{Scratch, guard};
+use crate::{guarded::{Scratch, guard}, storage::u64_le, wire::find_subslice};
 
 // ---------------------------------------------------------------------------
 // Constant-time GF(2^255 - 19) field arithmetic (five 51-bit limbs)
@@ -31,20 +31,6 @@ struct Fe([u64; 5]);
 #[inline]
 const fn wide(x: u64) -> u128 {
     x as u128
-}
-
-#[inline]
-const fn load8_le(b: &[u8; 32], at: usize) -> u64 {
-    u64::from_le_bytes([
-        b[at],
-        b[at + 1],
-        b[at + 2],
-        b[at + 3],
-        b[at + 4],
-        b[at + 5],
-        b[at + 6],
-        b[at + 7],
-    ])
 }
 
 #[inline]
@@ -71,11 +57,11 @@ impl Fe {
 
     const fn from_bytes(bytes: &[u8; 32]) -> Fe {
         Fe([
-            load8_le(bytes, 0) & MASK51,
-            (load8_le(bytes, 6) >> 3) & MASK51,
-            (load8_le(bytes, 12) >> 6) & MASK51,
-            (load8_le(bytes, 19) >> 1) & MASK51,
-            (load8_le(bytes, 24) >> 12) & MASK51,
+            u64_le(bytes, 0) & MASK51,
+            (u64_le(bytes, 6) >> 3) & MASK51,
+            (u64_le(bytes, 12) >> 6) & MASK51,
+            (u64_le(bytes, 19) >> 1) & MASK51,
+            (u64_le(bytes, 24) >> 12) & MASK51,
         ])
     }
 
@@ -382,10 +368,10 @@ fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
 #[inline]
 fn scalar_from_32(bytes: &[u8; 32]) -> [u64; 4] {
     [
-        load8_le(bytes, 0),
-        load8_le(bytes, 8),
-        load8_le(bytes, 16),
-        load8_le(bytes, 24),
+        u64_le(bytes, 0),
+        u64_le(bytes, 8),
+        u64_le(bytes, 16),
+        u64_le(bytes, 24),
     ]
 }
 
@@ -519,9 +505,7 @@ impl Ed25519SigningKey {
     /// `gh ssh-key add --type signing` and GitHub Settings -> SSH and GPG keys (Signing Key).
     pub fn encode_openssh_public_key<'a>(&self, comment: &str, alloc: Alloc<'a>) -> AString<'a> {
         with alloc = alloc {
-            let mut blob = Scratch::with_capacity(51);
-            push_ssh_str(&mut blob, b"ssh-ed25519");
-            push_ssh_str(&mut blob, &self.public_key);
+            let blob = ed25519_blob(&self.public_key);
             let b64 = encode_base64(blob.as_slice());
             let mut out = guard(String::new(), alloc);
             out.0.push_str("ssh-ed25519 ");
@@ -554,15 +538,12 @@ impl Ed25519SigningKey {
         comment: &str,
         checkint: u32,
     ) -> crate::guarded::Guarded<'a, String> using alloc: Alloc<'a> {
-        let mut pub_blob = Scratch::with_capacity(51);
-        push_ssh_str(&mut pub_blob, b"ssh-ed25519");
-        push_ssh_str(&mut pub_blob, &self.public_key);
+        let pub_blob = ed25519_blob(&self.public_key);
 
         let mut priv_sec = Scratch::with_capacity(160);
         priv_sec.extend_from_slice(&checkint.to_be_bytes());
         priv_sec.extend_from_slice(&checkint.to_be_bytes());
-        push_ssh_str(&mut priv_sec, b"ssh-ed25519");
-        push_ssh_str(&mut priv_sec, &self.public_key);
+        priv_sec.extend_from_slice(&pub_blob);
         let mut sk64 = [0u8; 64];
         sk64[0..32].copy_from_slice(&self.seed);
         sk64[32..64].copy_from_slice(&self.public_key);
@@ -658,6 +639,13 @@ impl Ed25519SigningKey {
     }
 }
 
+fn ed25519_blob<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+    let mut blob = Scratch::with_capacity(19 + bytes.len());
+    push_ssh_str(&mut blob, b"ssh-ed25519");
+    push_ssh_str(&mut blob, bytes);
+    blob
+}
+
 #[inline]
 fn push_ssh_str(out: &mut Vec<u8>, s: &[u8]) using alloc: Alloc<'_> {
     out.extend_from_slice(&(s.len() as u32).to_be_bytes());
@@ -716,20 +704,6 @@ fn decode_pem_block<'a>(
     Ok(decoded)
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    let mut i = 0usize;
-    while i + needle.len() <= haystack.len() {
-        if &haystack[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Builds the exact OpenSSH `PROTOCOL.sshsig` v1 pre-image bytes signed by Ed25519 for
 /// `namespace = "git"` and `hash = "sha512"`.
 fn build_sshsig_preimage<'a>(payload: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
@@ -758,13 +732,9 @@ pub fn sign_sshsig_git(
     let preimage = build_sshsig_preimage(payload);
     let sig64 = key.sign(&preimage);
 
-    let mut pub_blob = Scratch::with_capacity(51);
-    push_ssh_str(&mut pub_blob, b"ssh-ed25519");
-    push_ssh_str(&mut pub_blob, &key.public_key);
+    let pub_blob = ed25519_blob(&key.public_key);
 
-    let mut sig_blob = Scratch::with_capacity(83);
-    push_ssh_str(&mut sig_blob, b"ssh-ed25519");
-    push_ssh_str(&mut sig_blob, &sig64);
+    let sig_blob = ed25519_blob(&sig64);
 
     let mut wire = Scratch::with_capacity(192);
     wire.extend_from_slice(b"SSHSIG");

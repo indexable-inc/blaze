@@ -565,7 +565,7 @@ pub fn tarball_url<'a>(
     )
 }
 
-fn push_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
+pub(crate) fn push_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
     let cap: usize = parts.iter().map(|p| p.len()).sum();
     let mut out = String::try_with_capacity_in(cap, alloc)?;
     for part in parts {

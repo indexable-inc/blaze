@@ -21,11 +21,12 @@
 
 use core::fmt;
 
-use blaze_int::{Int, idx, len32};
+use blaze_int::{Int, idx};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc, format_in};
 
 use crate::bv_lrat::{
+    count32, width_mask as bv_mask, sign_extend_u64 as bv_sign_extend,
     BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, LratTrimStats, PredId, prove_bv,
 };
 use crate::guarded::{Guarded, format_into, format_scratch, guard};
@@ -62,6 +63,45 @@ pub enum RuleExpr {
     Select { cond: RuleExprId, then_val: RuleExprId, else_val: RuleExprId },
     IcmpEq(RuleExprId, RuleExprId),
     IcmpNe(RuleExprId, RuleExprId),
+}
+
+impl RuleExpr {
+    // Traversal order also fixes substitution, rewrite enumeration, and KBO order.
+    fn child_slots(&mut self) -> [Option<&mut RuleExprId>; 3] {
+        match self {
+            Self::Var(_) | Self::Const(_) => [None, None, None],
+            Self::Neg(a) | Self::Not(a) => [Some(a), None, None],
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::And(a, b)
+            | Self::Or(a, b)
+            | Self::Xor(a, b)
+            | Self::Shl(a, b)
+            | Self::Lshr(a, b)
+            | Self::Ashr(a, b)
+            | Self::IcmpEq(a, b)
+            | Self::IcmpNe(a, b) => [Some(a), Some(b), None],
+            Self::Select { cond, then_val, else_val } => [Some(cond), Some(then_val), Some(else_val)],
+        }
+    }
+
+    fn children(mut self) -> impl Iterator<Item = RuleExprId> {
+        self.child_slots().map(|slot| slot.copied()).into_iter().flatten()
+    }
+
+    fn same_head(self, other: Self) -> bool {
+        match self {
+            Self::Var(_) | Self::Const(_) => self == other,
+            Self::Neg(_) | Self::Not(_) | Self::Select { .. }
+            | Self::Add(_, _) | Self::Sub(_, _) | Self::Mul(_, _)
+            | Self::And(_, _) | Self::Or(_, _) | Self::Xor(_, _)
+            | Self::Shl(_, _) | Self::Lshr(_, _) | Self::Ashr(_, _)
+            | Self::IcmpEq(_, _) | Self::IcmpNe(_, _) => {
+                core::mem::discriminant(&self) == core::mem::discriminant(&other)
+            }
+        }
+    }
 }
 
 /// Rewrite orientation semantics.
@@ -362,41 +402,7 @@ pub struct OptGateCert<'a> {
 // ============================================================================
 
 #[inline]
-fn count32(len: usize) -> u32 {
-    match len32(len) {
-        Ok(n) => n,
-        Err(e) => e.stop(),
-    }
-}
-
-#[inline]
-const fn bv_mask(width: u8) -> u64 {
-    if width == 0 {
-        0
-    } else if width >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << width) - 1
-    }
-}
-
-#[inline]
-const fn bv_sign_extend(val: u64, width: u8) -> i64 {
-    let mask = bv_mask(width);
-    let masked = val & mask;
-    if width == 0 || width >= 64 {
-        return masked.cast_signed();
-    }
-    let sign_bit = 1u64 << (width - 1);
-    if (masked & sign_bit) != 0 {
-        (masked | !mask).cast_signed()
-    } else {
-        masked.cast_signed()
-    }
-}
-
-#[inline]
-fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -416,29 +422,10 @@ fn validate_expr_dag<'a>(
     let Some(expr) = arena.get(id) else {
         return Err(format_in!(alloc, "rule expression id {} out of bounds", id.0));
     };
-    match expr {
-        RuleExpr::Var(_) | RuleExpr::Const(_) => Ok(()),
-        RuleExpr::Neg(a) | RuleExpr::Not(a) => validate_expr_dag(arena, a, depth + 1, alloc),
-        RuleExpr::Add(a, b)
-        | RuleExpr::Sub(a, b)
-        | RuleExpr::Mul(a, b)
-        | RuleExpr::And(a, b)
-        | RuleExpr::Or(a, b)
-        | RuleExpr::Xor(a, b)
-        | RuleExpr::Shl(a, b)
-        | RuleExpr::Lshr(a, b)
-        | RuleExpr::Ashr(a, b)
-        | RuleExpr::IcmpEq(a, b)
-        | RuleExpr::IcmpNe(a, b) => {
-            validate_expr_dag(arena, a, depth + 1, alloc)?;
-            validate_expr_dag(arena, b, depth + 1, alloc)
-        }
-        RuleExpr::Select { cond, then_val, else_val } => {
-            validate_expr_dag(arena, cond, depth + 1, alloc)?;
-            validate_expr_dag(arena, then_val, depth + 1, alloc)?;
-            validate_expr_dag(arena, else_val, depth + 1, alloc)
-        }
+    for child in expr.children() {
+        validate_expr_dag(arena, child, depth + 1, alloc)?;
     }
+    Ok(())
 }
 
 fn collect_vars(arena: &RuleArena<'_>, id: RuleExprId, out: &mut Vec<u16>, depth: u32) using alloc: Alloc<'_> {
@@ -448,33 +435,13 @@ fn collect_vars(arena: &RuleArena<'_>, id: RuleExprId, out: &mut Vec<u16>, depth
     let Some(expr) = arena.get(id) else {
         return;
     };
-    match expr {
-        RuleExpr::Var(v) => {
-            if !out.as_slice().contains(&v) {
-                out.push(v);
-            }
-        }
-        RuleExpr::Const(_) => {}
-        RuleExpr::Neg(a) | RuleExpr::Not(a) => collect_vars(arena, a, out, depth + 1),
-        RuleExpr::Add(a, b)
-        | RuleExpr::Sub(a, b)
-        | RuleExpr::Mul(a, b)
-        | RuleExpr::And(a, b)
-        | RuleExpr::Or(a, b)
-        | RuleExpr::Xor(a, b)
-        | RuleExpr::Shl(a, b)
-        | RuleExpr::Lshr(a, b)
-        | RuleExpr::Ashr(a, b)
-        | RuleExpr::IcmpEq(a, b)
-        | RuleExpr::IcmpNe(a, b) => {
-            collect_vars(arena, a, out, depth + 1);
-            collect_vars(arena, b, out, depth + 1);
-        }
-        RuleExpr::Select { cond, then_val, else_val } => {
-            collect_vars(arena, cond, out, depth + 1);
-            collect_vars(arena, then_val, out, depth + 1);
-            collect_vars(arena, else_val, out, depth + 1);
-        }
+    if let RuleExpr::Var(v) = expr
+        && !out.as_slice().contains(&v)
+    {
+        out.push(v);
+    }
+    for child in expr.children() {
+        collect_vars(arena, child, out, depth + 1);
     }
 }
 
@@ -723,54 +690,8 @@ fn expr_structurally_eq(arena: &RuleArena<'_>, a: RuleExprId, b: RuleExprId, dep
     let (Some(ea), Some(eb)) = (arena.get(a), arena.get(b)) else {
         return false;
     };
-    match (ea, eb) {
-        (RuleExpr::Var(x), RuleExpr::Var(y)) => x == y,
-        (RuleExpr::Const(x), RuleExpr::Const(y)) => x == y,
-        (RuleExpr::Neg(x), RuleExpr::Neg(y)) | (RuleExpr::Not(x), RuleExpr::Not(y)) => {
-            expr_structurally_eq(arena, x, y, depth + 1)
-        }
-        (RuleExpr::Add(a1, a2), RuleExpr::Add(b1, b2))
-        | (RuleExpr::Sub(a1, a2), RuleExpr::Sub(b1, b2))
-        | (RuleExpr::Mul(a1, a2), RuleExpr::Mul(b1, b2))
-        | (RuleExpr::And(a1, a2), RuleExpr::And(b1, b2))
-        | (RuleExpr::Or(a1, a2), RuleExpr::Or(b1, b2))
-        | (RuleExpr::Xor(a1, a2), RuleExpr::Xor(b1, b2))
-        | (RuleExpr::Shl(a1, a2), RuleExpr::Shl(b1, b2))
-        | (RuleExpr::Lshr(a1, a2), RuleExpr::Lshr(b1, b2))
-        | (RuleExpr::Ashr(a1, a2), RuleExpr::Ashr(b1, b2))
-        | (RuleExpr::IcmpEq(a1, a2), RuleExpr::IcmpEq(b1, b2))
-        | (RuleExpr::IcmpNe(a1, a2), RuleExpr::IcmpNe(b1, b2)) => {
-            expr_structurally_eq(arena, a1, b1, depth + 1)
-                && expr_structurally_eq(arena, a2, b2, depth + 1)
-        }
-        (
-            RuleExpr::Select { cond: c1, then_val: t1, else_val: e1 },
-            RuleExpr::Select { cond: c2, then_val: t2, else_val: e2 },
-        ) => {
-            expr_structurally_eq(arena, c1, c2, depth + 1)
-                && expr_structurally_eq(arena, t1, t2, depth + 1)
-                && expr_structurally_eq(arena, e1, e2, depth + 1)
-        }
-        (
-            RuleExpr::Var(_)
-            | RuleExpr::Const(_)
-            | RuleExpr::Add(_, _)
-            | RuleExpr::Sub(_, _)
-            | RuleExpr::Mul(_, _)
-            | RuleExpr::And(_, _)
-            | RuleExpr::Or(_, _)
-            | RuleExpr::Xor(_, _)
-            | RuleExpr::Shl(_, _)
-            | RuleExpr::Lshr(_, _)
-            | RuleExpr::Ashr(_, _)
-            | RuleExpr::Neg(_)
-            | RuleExpr::Not(_)
-            | RuleExpr::Select { .. }
-            | RuleExpr::IcmpEq(_, _)
-            | RuleExpr::IcmpNe(_, _),
-            _,
-        ) => false,
-    }
+    ea.same_head(eb)
+        && ea.children().zip(eb.children()).all(|(x, y)| expr_structurally_eq(arena, x, y, depth + 1))
 }
 
 fn match_pattern(
@@ -798,53 +719,15 @@ fn match_pattern(
     let Some(te) = arena.get(target) else {
         return false;
     };
-    match (pe, te) {
-        (RuleExpr::Const(a), RuleExpr::Const(b)) => a == b,
-        (RuleExpr::Neg(a), RuleExpr::Neg(b)) | (RuleExpr::Not(a), RuleExpr::Not(b)) => {
-            match_pattern(arena, a, b, subst, depth + 1)
-        }
-        (RuleExpr::Add(a1, a2), RuleExpr::Add(b1, b2))
-        | (RuleExpr::Sub(a1, a2), RuleExpr::Sub(b1, b2))
-        | (RuleExpr::Mul(a1, a2), RuleExpr::Mul(b1, b2))
-        | (RuleExpr::And(a1, a2), RuleExpr::And(b1, b2))
-        | (RuleExpr::Or(a1, a2), RuleExpr::Or(b1, b2))
-        | (RuleExpr::Xor(a1, a2), RuleExpr::Xor(b1, b2))
-        | (RuleExpr::Shl(a1, a2), RuleExpr::Shl(b1, b2))
-        | (RuleExpr::Lshr(a1, a2), RuleExpr::Lshr(b1, b2))
-        | (RuleExpr::Ashr(a1, a2), RuleExpr::Ashr(b1, b2))
-        | (RuleExpr::IcmpEq(a1, a2), RuleExpr::IcmpEq(b1, b2))
-        | (RuleExpr::IcmpNe(a1, a2), RuleExpr::IcmpNe(b1, b2)) => {
-            match_pattern(arena, a1, b1, subst, depth + 1)
-                && match_pattern(arena, a2, b2, subst, depth + 1)
-        }
-        (
-            RuleExpr::Select { cond: c1, then_val: t1, else_val: e1 },
-            RuleExpr::Select { cond: c2, then_val: t2, else_val: e2 },
-        ) => {
-            match_pattern(arena, c1, c2, subst, depth + 1)
-                && match_pattern(arena, t1, t2, subst, depth + 1)
-                && match_pattern(arena, e1, e2, subst, depth + 1)
-        }
-        (
-            RuleExpr::Var(_)
-            | RuleExpr::Const(_)
-            | RuleExpr::Add(_, _)
-            | RuleExpr::Sub(_, _)
-            | RuleExpr::Mul(_, _)
-            | RuleExpr::And(_, _)
-            | RuleExpr::Or(_, _)
-            | RuleExpr::Xor(_, _)
-            | RuleExpr::Shl(_, _)
-            | RuleExpr::Lshr(_, _)
-            | RuleExpr::Ashr(_, _)
-            | RuleExpr::Neg(_)
-            | RuleExpr::Not(_)
-            | RuleExpr::Select { .. }
-            | RuleExpr::IcmpEq(_, _)
-            | RuleExpr::IcmpNe(_, _),
-            _,
-        ) => false,
+    if !pe.same_head(te) {
+        return false;
     }
+    for (x, y) in pe.children().zip(te.children()) {
+        if !match_pattern(arena, x, y, subst, depth + 1) {
+            return false;
+        }
+    }
+    true
 }
 
 fn instantiate_subst(
@@ -859,86 +742,22 @@ fn instantiate_subst(
     let Some(expr) = arena.get(template) else {
         return template;
     };
-    match expr {
-        RuleExpr::Var(v) => {
-            for &(bv, bid) in subst {
-                if bv == v {
-                    return bid;
-                }
+    if let RuleExpr::Var(v) = expr {
+        for &(bv, bid) in subst {
+            if bv == v {
+                return bid;
             }
-            template
         }
-        RuleExpr::Const(_) => template,
-        RuleExpr::Neg(a) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            arena.neg(na)
-        }
-        RuleExpr::Not(a) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            arena.not(na)
-        }
-        RuleExpr::Add(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.add(na, nb)
-        }
-        RuleExpr::Sub(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.sub(na, nb)
-        }
-        RuleExpr::Mul(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.mul(na, nb)
-        }
-        RuleExpr::And(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.and(na, nb)
-        }
-        RuleExpr::Or(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.or(na, nb)
-        }
-        RuleExpr::Xor(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.xor(na, nb)
-        }
-        RuleExpr::Shl(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.shl(na, nb)
-        }
-        RuleExpr::Lshr(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.lshr(na, nb)
-        }
-        RuleExpr::Ashr(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.ashr(na, nb)
-        }
-        RuleExpr::IcmpEq(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.icmp_eq(na, nb)
-        }
-        RuleExpr::IcmpNe(a, b) => {
-            let na = instantiate_subst(arena, a, subst, depth + 1);
-            let nb = instantiate_subst(arena, b, subst, depth + 1);
-            arena.icmp_ne(na, nb)
-        }
-        RuleExpr::Select { cond, then_val, else_val } => {
-            let nc = instantiate_subst(arena, cond, subst, depth + 1);
-            let nt = instantiate_subst(arena, then_val, subst, depth + 1);
-            let ne = instantiate_subst(arena, else_val, subst, depth + 1);
-            arena.select(nc, nt, ne)
-        }
+        return template;
     }
+    if matches!(expr, RuleExpr::Const(_)) {
+        return template;
+    }
+    let mut parent = expr;
+    for child in parent.child_slots().into_iter().flatten() {
+        *child = instantiate_subst(arena, *child, subst, depth + 1);
+    }
+    arena.push(parent)
 }
 
 /// Collects every single-step rewrite of `term` obtained by applying `rule_lhs => rule_rhs` at the
@@ -966,82 +785,14 @@ fn collect_one_step_rewrites(
     let Some(expr) = arena.get(term) else {
         return;
     };
-    match expr {
-        RuleExpr::Var(_) | RuleExpr::Const(_) => {}
-        RuleExpr::Neg(a) => {
-            let mut sub = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, a, rule_lhs, rule_rhs, &mut sub.0, depth + 1);
-            for &na in sub.0.as_slice() {
-                out.push(arena.neg(na));
-            }
+    for (i, child) in expr.children().enumerate() {
+        let mut sub = guard(Vec::new(), alloc);
+        collect_one_step_rewrites(arena, child, rule_lhs, rule_rhs, &mut sub.0, depth + 1);
+        for &replacement in sub.0.as_slice() {
+            let mut parent = expr;
+            *parent.child_slots()[i].take().expect("enumerated child slot") = replacement;
+            out.push(arena.push(parent));
         }
-        RuleExpr::Not(a) => {
-            let mut sub = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, a, rule_lhs, rule_rhs, &mut sub.0, depth + 1);
-            for &na in sub.0.as_slice() {
-                out.push(arena.not(na));
-            }
-        }
-        RuleExpr::Add(a, b)
-        | RuleExpr::Sub(a, b)
-        | RuleExpr::Mul(a, b)
-        | RuleExpr::And(a, b)
-        | RuleExpr::Or(a, b)
-        | RuleExpr::Xor(a, b)
-        | RuleExpr::Shl(a, b)
-        | RuleExpr::Lshr(a, b)
-        | RuleExpr::Ashr(a, b)
-        | RuleExpr::IcmpEq(a, b)
-        | RuleExpr::IcmpNe(a, b) => {
-            let mut sub_a = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, a, rule_lhs, rule_rhs, &mut sub_a.0, depth + 1);
-            for &na in sub_a.0.as_slice() {
-                out.push(rebuild_bin(arena, expr, na, b));
-            }
-            let mut sub_b = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, b, rule_lhs, rule_rhs, &mut sub_b.0, depth + 1);
-            for &nb in sub_b.0.as_slice() {
-                out.push(rebuild_bin(arena, expr, a, nb));
-            }
-        }
-        RuleExpr::Select { cond, then_val, else_val } => {
-            let mut sc = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, cond, rule_lhs, rule_rhs, &mut sc.0, depth + 1);
-            for &nc in sc.0.as_slice() {
-                out.push(arena.select(nc, then_val, else_val));
-            }
-            let mut st = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, then_val, rule_lhs, rule_rhs, &mut st.0, depth + 1);
-            for &nt in st.0.as_slice() {
-                out.push(arena.select(cond, nt, else_val));
-            }
-            let mut se = guard(Vec::new(), alloc);
-            collect_one_step_rewrites(arena, else_val, rule_lhs, rule_rhs, &mut se.0, depth + 1);
-            for &ne in se.0.as_slice() {
-                out.push(arena.select(cond, then_val, ne));
-            }
-        }
-    }
-}
-
-fn rebuild_bin(arena: &mut RuleArena<'_>, proto: RuleExpr, a: RuleExprId, b: RuleExprId) -> RuleExprId {
-    match proto {
-        RuleExpr::Add(_, _) => arena.add(a, b),
-        RuleExpr::Sub(_, _) => arena.sub(a, b),
-        RuleExpr::Mul(_, _) => arena.mul(a, b),
-        RuleExpr::And(_, _) => arena.and(a, b),
-        RuleExpr::Or(_, _) => arena.or(a, b),
-        RuleExpr::Xor(_, _) => arena.xor(a, b),
-        RuleExpr::Shl(_, _) => arena.shl(a, b),
-        RuleExpr::Lshr(_, _) => arena.lshr(a, b),
-        RuleExpr::Ashr(_, _) => arena.ashr(a, b),
-        RuleExpr::IcmpEq(_, _) => arena.icmp_eq(a, b),
-        RuleExpr::IcmpNe(_, _) => arena.icmp_ne(a, b),
-        RuleExpr::Var(_)
-        | RuleExpr::Const(_)
-        | RuleExpr::Neg(_)
-        | RuleExpr::Not(_)
-        | RuleExpr::Select { .. } => a,
     }
 }
 
@@ -1060,29 +811,7 @@ fn expr_contains_subterm(
     let Some(expr) = arena.get(haystack) else {
         return false;
     };
-    match expr {
-        RuleExpr::Var(_) | RuleExpr::Const(_) => false,
-        RuleExpr::Neg(a) | RuleExpr::Not(a) => expr_contains_subterm(arena, a, needle, depth + 1),
-        RuleExpr::Add(a, b)
-        | RuleExpr::Sub(a, b)
-        | RuleExpr::Mul(a, b)
-        | RuleExpr::And(a, b)
-        | RuleExpr::Or(a, b)
-        | RuleExpr::Xor(a, b)
-        | RuleExpr::Shl(a, b)
-        | RuleExpr::Lshr(a, b)
-        | RuleExpr::Ashr(a, b)
-        | RuleExpr::IcmpEq(a, b)
-        | RuleExpr::IcmpNe(a, b) => {
-            expr_contains_subterm(arena, a, needle, depth + 1)
-                || expr_contains_subterm(arena, b, needle, depth + 1)
-        }
-        RuleExpr::Select { cond, then_val, else_val } => {
-            expr_contains_subterm(arena, cond, needle, depth + 1)
-                || expr_contains_subterm(arena, then_val, needle, depth + 1)
-                || expr_contains_subterm(arena, else_val, needle, depth + 1)
-        }
-    }
+    expr.children().any(|child| expr_contains_subterm(arena, child, needle, depth + 1))
 }
 
 /// Gate 1b: checks whether any rule in `existing_rules` already subsumes `candidate`
@@ -1373,30 +1102,9 @@ fn kbo_weight_inner(arena: &RuleArena<'_>, id: RuleExprId, depth: u32) -> u32 {
     let Some(expr) = arena.get(id) else {
         return 0;
     };
-    let w = kbo_op_weight(expr);
-    match expr {
-        RuleExpr::Var(_) | RuleExpr::Const(_) => w,
-        RuleExpr::Neg(a) | RuleExpr::Not(a) => {
-            w.saturating_add(kbo_weight_inner(arena, a, depth + 1))
-        }
-        RuleExpr::Add(a, b)
-        | RuleExpr::Sub(a, b)
-        | RuleExpr::Mul(a, b)
-        | RuleExpr::And(a, b)
-        | RuleExpr::Or(a, b)
-        | RuleExpr::Xor(a, b)
-        | RuleExpr::Shl(a, b)
-        | RuleExpr::Lshr(a, b)
-        | RuleExpr::Ashr(a, b)
-        | RuleExpr::IcmpEq(a, b)
-        | RuleExpr::IcmpNe(a, b) => w
-            .saturating_add(kbo_weight_inner(arena, a, depth + 1))
-            .saturating_add(kbo_weight_inner(arena, b, depth + 1)),
-        RuleExpr::Select { cond, then_val, else_val } => w
-            .saturating_add(kbo_weight_inner(arena, cond, depth + 1))
-            .saturating_add(kbo_weight_inner(arena, then_val, depth + 1))
-            .saturating_add(kbo_weight_inner(arena, else_val, depth + 1)),
-    }
+    expr.children().fold(kbo_op_weight(expr), |weight, child| {
+        weight.saturating_add(kbo_weight_inner(arena, child, depth + 1))
+    })
 }
 
 fn count_var_occurrences(arena: &RuleArena<'_>, id: RuleExprId, target_var: u16, depth: u32) -> u32 {
@@ -1406,30 +1114,12 @@ fn count_var_occurrences(arena: &RuleArena<'_>, id: RuleExprId, target_var: u16,
     let Some(expr) = arena.get(id) else {
         return 0;
     };
-    match expr {
-        RuleExpr::Var(v) => u32::from(v == target_var),
-        RuleExpr::Const(_) => 0,
-        RuleExpr::Neg(a) | RuleExpr::Not(a) => {
-            count_var_occurrences(arena, a, target_var, depth + 1)
-        }
-        RuleExpr::Add(a, b)
-        | RuleExpr::Sub(a, b)
-        | RuleExpr::Mul(a, b)
-        | RuleExpr::And(a, b)
-        | RuleExpr::Or(a, b)
-        | RuleExpr::Xor(a, b)
-        | RuleExpr::Shl(a, b)
-        | RuleExpr::Lshr(a, b)
-        | RuleExpr::Ashr(a, b)
-        | RuleExpr::IcmpEq(a, b)
-        | RuleExpr::IcmpNe(a, b) => count_var_occurrences(arena, a, target_var, depth + 1)
-            .saturating_add(count_var_occurrences(arena, b, target_var, depth + 1)),
-        RuleExpr::Select { cond, then_val, else_val } => {
-            count_var_occurrences(arena, cond, target_var, depth + 1)
-                .saturating_add(count_var_occurrences(arena, then_val, target_var, depth + 1))
-                .saturating_add(count_var_occurrences(arena, else_val, target_var, depth + 1))
-        }
+    if let RuleExpr::Var(v) = expr {
+        return u32::from(v == target_var);
     }
+    expr.children().fold(0u32, |count, child| {
+        count.saturating_add(count_var_occurrences(arena, child, target_var, depth + 1))
+    })
 }
 
 /// Checks whether `lhs ≻_KBO rhs` strictly holds under static Knuth-Bendix Order
@@ -1492,60 +1182,19 @@ fn kbo_gt_inner(
         return false;
     }
 
-    match (el, er) {
-        (RuleExpr::Const(cl), RuleExpr::Const(cr)) => cl > cr,
-        (RuleExpr::Neg(a), RuleExpr::Neg(b)) | (RuleExpr::Not(a), RuleExpr::Not(b)) => {
-            kbo_gt_inner(arena, a, b, alloc, depth + 1)
-        }
-        (RuleExpr::Add(a1, a2), RuleExpr::Add(b1, b2))
-        | (RuleExpr::Sub(a1, a2), RuleExpr::Sub(b1, b2))
-        | (RuleExpr::Mul(a1, a2), RuleExpr::Mul(b1, b2))
-        | (RuleExpr::And(a1, a2), RuleExpr::And(b1, b2))
-        | (RuleExpr::Or(a1, a2), RuleExpr::Or(b1, b2))
-        | (RuleExpr::Xor(a1, a2), RuleExpr::Xor(b1, b2))
-        | (RuleExpr::Shl(a1, a2), RuleExpr::Shl(b1, b2))
-        | (RuleExpr::Lshr(a1, a2), RuleExpr::Lshr(b1, b2))
-        | (RuleExpr::Ashr(a1, a2), RuleExpr::Ashr(b1, b2))
-        | (RuleExpr::IcmpEq(a1, a2), RuleExpr::IcmpEq(b1, b2))
-        | (RuleExpr::IcmpNe(a1, a2), RuleExpr::IcmpNe(b1, b2)) => {
-            if !expr_structurally_eq(arena, a1, b1, 0) {
-                kbo_gt_inner(arena, a1, b1, alloc, depth + 1)
-            } else {
-                kbo_gt_inner(arena, a2, b2, alloc, depth + 1)
-            }
-        }
-        (
-            RuleExpr::Select { cond: c1, then_val: t1, else_val: e1 },
-            RuleExpr::Select { cond: c2, then_val: t2, else_val: e2 },
-        ) => {
-            if !expr_structurally_eq(arena, c1, c2, 0) {
-                kbo_gt_inner(arena, c1, c2, alloc, depth + 1)
-            } else if !expr_structurally_eq(arena, t1, t2, 0) {
-                kbo_gt_inner(arena, t1, t2, alloc, depth + 1)
-            } else {
-                kbo_gt_inner(arena, e1, e2, alloc, depth + 1)
-            }
-        }
-        (
-            RuleExpr::Var(_)
-            | RuleExpr::Const(_)
-            | RuleExpr::Add(_, _)
-            | RuleExpr::Sub(_, _)
-            | RuleExpr::Mul(_, _)
-            | RuleExpr::And(_, _)
-            | RuleExpr::Or(_, _)
-            | RuleExpr::Xor(_, _)
-            | RuleExpr::Shl(_, _)
-            | RuleExpr::Lshr(_, _)
-            | RuleExpr::Ashr(_, _)
-            | RuleExpr::Neg(_)
-            | RuleExpr::Not(_)
-            | RuleExpr::Select { .. }
-            | RuleExpr::IcmpEq(_, _)
-            | RuleExpr::IcmpNe(_, _),
-            _,
-        ) => false,
+    if let (RuleExpr::Const(cl), RuleExpr::Const(cr)) = (el, er) {
+        return cl > cr;
     }
+    if !el.same_head(er) {
+        return false;
+    }
+    let mut pairs = el.children().zip(er.children()).peekable();
+    while let Some((a, b)) = pairs.next() {
+        if pairs.peek().is_none() || !expr_structurally_eq(arena, a, b, 0) {
+            return kbo_gt_inner(arena, a, b, alloc, depth + 1);
+        }
+    }
+    false
 }
 
 /// Gate 3a + 3b: detects 1-step & 2-step DAG rewrite cycles (self-composition and cross-rule with

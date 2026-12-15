@@ -106,103 +106,69 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
     let ty_g = adt.ty_generics();
     let where_c = adt.where_clause_with_bounds(&[]);
 
+    // The one-field derives all use the same member, by name or by tuple index.
+    let member = || {
+        let variant = adt.variants.first()?;
+        let field = variant.fields.first()?;
+        let key = match variant.shape {
+            FieldsShape::Tuple => "0",
+            FieldsShape::Named => field.name.as_deref()?,
+            FieldsShape::Unit => return None,
+        };
+        Some((key, &field.ty))
+    };
+
     match which {
-        DeriveMoreMacro::From => match adt.kind {
-            AdtKind::Struct => {
-                let v = &adt.variants[0];
-                let f = &v.fields[0];
-                let body = match v.shape {
-                    FieldsShape::Tuple => format!("{name}(__v)"),
-                    FieldsShape::Named => format!("{name} {{ {}: __v }}", f.name.as_deref()?),
-                    FieldsShape::Unit => return None,
-                };
-                Some(format!(
-                    "#[automatically_derived] impl{impl_g} ::core::convert::From<{}> for {name}{ty_g}{where_c} {{ #[inline] fn from(__v: {}) -> Self {{ {body} }} }}",
-                    f.ty, f.ty
-                ))
-            }
-            AdtKind::Enum => {
-                // `plan_derive_more`: every variant holds one field of a type no other holds.
-                let mut out = String::new();
-                for v in &adt.variants {
-                    let ty = v.fields.first()?.ty.as_str();
-                    let vname = &v.name;
-                    let body = match v.shape {
-                        FieldsShape::Tuple => format!("{name}::{vname}(__v)"),
-                        FieldsShape::Named => {
-                            format!("{name}::{vname} {{ {}: __v }}", v.fields[0].name.as_deref()?)
-                        }
-                        FieldsShape::Unit => return None,
-                    };
-                    let _ = writeln!(
-                        out,
-                        "#[automatically_derived] impl{impl_g} ::core::convert::From<{ty}> for {name}{ty_g}{where_c} {{ #[inline] fn from(__v: {ty}) -> Self {{ {body} }} }}"
-                    );
+        DeriveMoreMacro::From => {
+            let mut out = String::new();
+            for v in &adt.variants {
+                let field = v.fields.first()?;
+                let ty = &field.ty;
+                let _ = write!(out, "#[automatically_derived] impl{impl_g} ::core::convert::From<{ty}> for {name}{ty_g}{where_c} {{ #[inline] fn from(__v: {ty}) -> Self {{ {name}");
+                if adt.kind == AdtKind::Enum {
+                    let _ = write!(out, "::{}", v.name);
                 }
-                Some(out)
+                match v.shape {
+                    FieldsShape::Tuple => out.push_str("(__v)"),
+                    FieldsShape::Named => {
+                        let _ = write!(out, " {{ {}: __v }}", field.name.as_deref()?);
+                    }
+                    FieldsShape::Unit => return None,
+                }
+                out.push_str(" } }");
+                if adt.kind == AdtKind::Enum {
+                    out.push('\n');
+                }
             }
-        },
+            Some(out)
+        }
         DeriveMoreMacro::Into => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "__v.0".to_owned(),
-                FieldsShape::Named => format!("__v.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
+            let (key, ty) = member()?;
             Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::convert::From<{name}{ty_g}> for {}{where_c} {{ #[inline] fn from(__v: {name}{ty_g}) -> Self {{ {acc} }} }}",
-                f.ty
+                "#[automatically_derived] impl{impl_g} ::core::convert::From<{name}{ty_g}> for {ty}{where_c} {{ #[inline] fn from(__v: {name}{ty_g}) -> Self {{ __v.{key} }} }}"
             ))
         }
         DeriveMoreMacro::Deref => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&self.0".to_owned(),
-                FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
+            let (key, ty) = member()?;
             Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::ops::Deref for {name}{ty_g}{where_c} {{ type Target = {}; #[inline] fn deref(&self) -> &Self::Target {{ {acc} }} }}",
-                f.ty
+                "#[automatically_derived] impl{impl_g} ::core::ops::Deref for {name}{ty_g}{where_c} {{ type Target = {ty}; #[inline] fn deref(&self) -> &Self::Target {{ &self.{key} }} }}"
             ))
         }
         DeriveMoreMacro::DerefMut => {
-            let v = &adt.variants[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&mut self.0".to_owned(),
-                FieldsShape::Named => format!("&mut self.{}", v.fields[0].name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
+            let (key, _) = member()?;
             Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::ops::DerefMut for {name}{ty_g}{where_c} {{ #[inline] fn deref_mut(&mut self) -> &mut Self::Target {{ {acc} }} }}"
+                "#[automatically_derived] impl{impl_g} ::core::ops::DerefMut for {name}{ty_g}{where_c} {{ #[inline] fn deref_mut(&mut self) -> &mut Self::Target {{ &mut self.{key} }} }}"
             ))
         }
-        DeriveMoreMacro::AsRef => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&self.0".to_owned(),
-                FieldsShape::Named => format!("&self.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
+        DeriveMoreMacro::AsRef | DeriveMoreMacro::AsMut => {
+            let (key, ty) = member()?;
+            let (trait_name, method, qualifier) = if which == DeriveMoreMacro::AsMut {
+                ("AsMut", "as_mut", "mut ")
+            } else {
+                ("AsRef", "as_ref", "")
             };
             Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::convert::AsRef<{}> for {name}{ty_g}{where_c} {{ #[inline] fn as_ref(&self) -> &{} {{ {acc} }} }}",
-                f.ty, f.ty
-            ))
-        }
-        DeriveMoreMacro::AsMut => {
-            let v = &adt.variants[0];
-            let f = &v.fields[0];
-            let acc = match v.shape {
-                FieldsShape::Tuple => "&mut self.0".to_owned(),
-                FieldsShape::Named => format!("&mut self.{}", f.name.as_deref()?),
-                FieldsShape::Unit => return None,
-            };
-            Some(format!(
-                "#[automatically_derived] impl{impl_g} ::core::convert::AsMut<{}> for {name}{ty_g}{where_c} {{ #[inline] fn as_mut(&mut self) -> &mut {} {{ {acc} }} }}",
-                f.ty, f.ty
+                "#[automatically_derived] impl{impl_g} ::core::convert::{trait_name}<{ty}> for {name}{ty_g}{where_c} {{ #[inline] fn {method}(&{qualifier}self) -> &{qualifier}{ty} {{ &{qualifier}self.{key} }} }}"
             ))
         }
         DeriveMoreMacro::Constructor => {
@@ -249,19 +215,14 @@ pub(crate) fn emit_derive_more(adt: &ParsedAdt, which: DeriveMoreMacro) -> Optio
         DeriveMoreMacro::Display => {
             match adt.kind {
                 AdtKind::Struct if adt.variants[0].fields.len() == 1 => {
-                    let v = &adt.variants[0];
-                    let acc = match v.shape {
-                        FieldsShape::Tuple => "&self.0".to_owned(),
-                        FieldsShape::Named => format!("&self.{}", v.fields[0].name.as_deref()?),
-                        FieldsShape::Unit => return None,
-                    };
+                    let (key, ty) = member()?;
                     let mut disp_where = where_c;
                     if adt.generics.iter().any(|param| param.kind == GenericParamKind::Type) {
                         disp_where.push_str(if disp_where.is_empty() { " where " } else { ", " });
-                        let _ = write!(disp_where, "{}: ::core::fmt::Display", v.fields[0].ty);
+                        let _ = write!(disp_where, "{ty}: ::core::fmt::Display");
                     }
                     Some(format!(
-                        "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{disp_where} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Display::fmt({acc}, __f) }} }}"
+                        "#[automatically_derived] impl{impl_g} ::core::fmt::Display for {name}{ty_g}{disp_where} {{ fn fmt(&self, __f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{ ::core::fmt::Display::fmt(&self.{key}, __f) }} }}"
                     ))
                 }
                 AdtKind::Enum if adt.variants.iter().all(|v| v.shape == FieldsShape::Unit) => {

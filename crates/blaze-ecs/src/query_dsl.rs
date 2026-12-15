@@ -50,6 +50,15 @@ use super::error::EcsError;
 use super::id::{ComponentId, Entity, Id, Parent, TableId, u32_to_usize};
 use super::world::World;
 
+// Keep the guarded value directly dereferenceable while releasing it on early returns.
+#[inline]
+fn query_guard<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T)> {
+    LinearGuard::new(value, move |item: T| item.drop_with(alloc))
+}
+
 /// Maximum query DSL input length in bytes (Rule 18).
 pub const MAX_DSL_BYTES: usize = 64 * 1024;
 
@@ -459,8 +468,7 @@ impl<'a> EcsQueryAst<'a> {
     /// allocated this AST).
     #[inline]
     pub fn free(self) using alloc: Alloc<'_> {
-        self.terms.free();
-        self.clauses.free();
+        self.drop_with(alloc);
     }
 }
 
@@ -566,20 +574,30 @@ impl<'a> DslCursor<'a> {
                 self.pos += 1;
                 Ok(())
             }
-            Some(_) => {
-                let found = self.peek_token_preview();
-                let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-                Err(EcsQueryError::UnexpectedToken {
-                    expected: label,
-                    found: TextHead::of(found),
-                    span: DslSpan::new(start, start.saturating_add(found_len)),
-                })
-            }
+            Some(_) => Err(self.unexpected_token(label, start)),
             None => Err(EcsQueryError::UnexpectedEof {
                 expected: label,
                 span: DslSpan::new(start, start),
             }),
         }
+    }
+
+    fn unexpected_token(&self, expected: &'static str, start: u32) -> EcsQueryError {
+        let found = self.peek_token_preview();
+        let len = u32::try_from(found.len()).unwrap_or(1).max(1);
+        EcsQueryError::UnexpectedToken {
+            expected,
+            found: TextHead::of(found),
+            span: DslSpan::new(start, self.pos_u32().saturating_add(len)),
+        }
+    }
+
+    fn finish_clause(&mut self, expected: &'static str) -> Result<(), EcsQueryError> {
+        // Allow a trailing comma.
+        if self.eat_byte(b',') || self.is_eof() {
+            return Ok(());
+        }
+        Err(self.unexpected_token(expected, self.pos_u32()))
     }
 
     fn peek_token_preview(&self) -> &'a str {
@@ -608,14 +626,7 @@ impl<'a> DslCursor<'a> {
             return Err(EcsQueryError::UnexpectedEof { expected, span: DslSpan::new(p, p) });
         };
         if !is_ident_start_byte(u32::from(first)) {
-            let found = self.peek_token_preview();
-            let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-            let s = self.pos_u32();
-            return Err(EcsQueryError::UnexpectedToken {
-                expected,
-                found: TextHead::of(found),
-                span: DslSpan::new(s, s.saturating_add(found_len)),
-            });
+            return Err(self.unexpected_token(expected, self.pos_u32()));
         }
         self.pos += 1;
         while let Some(b) = self.peek() {
@@ -650,13 +661,7 @@ impl<'a> DslCursor<'a> {
                 });
             };
             if !is_ident_start_byte(u32::from(next)) {
-                let found = self.peek_token_preview();
-                let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-                return Err(EcsQueryError::UnexpectedToken {
-                    expected: "path segment immediately after `::`",
-                    found: TextHead::of(found),
-                    span: DslSpan::new(seg_pos, seg_pos.saturating_add(found_len)),
-                });
+                return Err(self.unexpected_token("path segment immediately after `::`", seg_pos));
             }
             let _ = self.parse_ident("path segment after `::`")?;
         }
@@ -677,13 +682,7 @@ impl<'a> DslCursor<'a> {
             });
         };
         if !is_ident_start_byte(u32::from(next)) {
-            let found = self.peek_token_preview();
-            let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-            return Err(EcsQueryError::UnexpectedToken {
-                expected: "variable identifier after `$`",
-                found: TextHead::of(found),
-                span: DslSpan::new(dollar_start, self.pos_u32().saturating_add(found_len)),
-            });
+            return Err(self.unexpected_token("variable identifier after `$`", dollar_start));
         }
         let (name, span) = self.parse_ident("variable identifier")?;
         Ok((name, DslSpan::new(dollar_start, span.start.saturating_add(span.len))))
@@ -708,9 +707,7 @@ using alloc: Alloc<'_> {
         return Err(EcsQueryError::EmptyQuery);
     }
 
-    let mut ast = LinearGuard::new(EcsQueryAst::empty(), move |a: EcsQueryAst<'a>| {
-        a.drop_with(alloc);
-    });
+    let mut ast = query_guard(EcsQueryAst::empty(), alloc);
 
     while !cur.is_eof() {
         cur.skip_ws_and_comments();
@@ -733,19 +730,7 @@ using alloc: Alloc<'_> {
                 });
             }
             ast.group_by_rel = Some(rel);
-            if cur.eat_byte(b',') {
-                continue;
-            }
-            if !cur.is_eof() {
-                let p = cur.pos_u32();
-                let found = cur.peek_token_preview();
-                let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-                return Err(EcsQueryError::UnexpectedToken {
-                    expected: "`,` or end of query",
-                    found: TextHead::of(found),
-                    span: DslSpan::new(p, p.saturating_add(found_len)),
-                });
-            }
+            cur.finish_clause("`,` or end of query")?;
             continue;
         }
         if let Some(comp) = try_parse_directive_arg(&mut cur, "order_by")? {
@@ -757,19 +742,7 @@ using alloc: Alloc<'_> {
                 });
             }
             ast.order_by_comp = Some(comp);
-            if cur.eat_byte(b',') {
-                continue;
-            }
-            if !cur.is_eof() {
-                let p = cur.pos_u32();
-                let found = cur.peek_token_preview();
-                let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-                return Err(EcsQueryError::UnexpectedToken {
-                    expected: "`,` or end of query",
-                    found: TextHead::of(found),
-                    span: DslSpan::new(p, p.saturating_add(found_len)),
-                });
-            }
+            cur.finish_clause("`,` or end of query")?;
             continue;
         }
 
@@ -818,20 +791,7 @@ using alloc: Alloc<'_> {
                 .map_err(|_| EcsQueryError::AllocFailed)?;
         }
 
-        if cur.eat_byte(b',') {
-            // Trailing comma is allowed before EOF.
-            continue;
-        }
-        if !cur.is_eof() {
-            let p = cur.pos_u32();
-            let found = cur.peek_token_preview();
-            let found_len = u32::try_from(found.len()).unwrap_or(1).max(1);
-            return Err(EcsQueryError::UnexpectedToken {
-                expected: "`,` or `||` or end of query",
-                found: TextHead::of(found),
-                span: DslSpan::new(p, p.saturating_add(found_len)),
-            });
-        }
+        cur.finish_clause("`,` or `||` or end of query")?;
     }
 
     if ast.terms.is_empty() {
@@ -856,24 +816,14 @@ fn validate_or_branch(term: EcsQueryTerm<'_>) -> Result<(), EcsQueryError> {
     }
     if term.access.is_mutable() {
         return Err(EcsQueryError::InvalidModifier {
-            modifier: TextHead::of(match term.access {
-                TermAccess::Out => "[out]",
-                TermAccess::InOut => "[inout]",
-                TermAccess::In => "[in]",
-                TermAccess::None => "[none]",
-            }),
+            modifier: TextHead::of(access_label(term.access)),
             reason: "mutable access (`[inout]`/`[out]`) is not permitted inside `||` disjunctions",
             span: term.span,
         });
     }
-    if matches!(term.traversal, TermTraversal::Cascade { .. }) {
+    if let TermTraversal::Cascade { rel } = term.traversal {
         return Err(EcsQueryError::InvalidCascade {
-            relation: TextHead::of(match term.traversal {
-                TermTraversal::Cascade { rel } => rel,
-                TermTraversal::SelfOnly | TermTraversal::Up { .. } | TermTraversal::SelfUp { .. } => {
-                    ""
-                }
-            }),
+            relation: TextHead::of(rel),
             reason: "`cascade(...)` cannot appear inside an `||` disjunction",
             span: term.span,
         });
@@ -893,69 +843,43 @@ fn parse_single_term<'a>(cur: &mut DslCursor<'a>) -> Result<EcsQueryTerm<'a>, Ec
     loop {
         cur.skip_ws_and_comments();
         let mod_start = cur.pos_u32();
-        match cur.peek() {
+        let (parsed, label) = match cur.peek() {
             Some(b'[') => {
                 let parsed = parse_bracket_access(cur)?;
-                if access.is_some() {
-                    return Err(EcsQueryError::InvalidModifier {
-                        modifier: TextHead::of(access_label(parsed)),
-                        reason: "duplicate access modifier on the same query term",
-                        span: DslSpan::new(mod_start, cur.pos_u32()),
-                    });
-                }
-                access = Some(parsed);
+                (parsed, access_label(parsed))
             }
-            Some(b'!') => {
+            Some(op @ (b'!' | b'?')) => {
                 cur.pos += 1;
                 if oper.is_some() {
                     return Err(EcsQueryError::InvalidModifier {
-                        modifier: TextHead::of("!"),
+                        modifier: TextHead::of(if op == b'!' { "!" } else { "?" }),
                         reason: "duplicate or conflicting term operator",
                         span: DslSpan::new(mod_start, cur.pos_u32()),
                     });
                 }
-                oper = Some(TermOper::Not);
-            }
-            Some(b'?') => {
-                cur.pos += 1;
-                if oper.is_some() {
-                    return Err(EcsQueryError::InvalidModifier {
-                        modifier: TextHead::of("?"),
-                        reason: "duplicate or conflicting term operator",
-                        span: DslSpan::new(mod_start, cur.pos_u32()),
-                    });
-                }
-                oper = Some(TermOper::Optional);
+                oper = Some(if op == b'!' { TermOper::Not } else { TermOper::Optional });
+                continue;
             }
             Some(b'&') => {
                 cur.pos += 1;
                 cur.skip_ws_and_comments();
-                let parsed = if try_eat_keyword(cur, "mut") {
-                    TermAccess::InOut
+                if try_eat_keyword(cur, "mut") {
+                    (TermAccess::InOut, "&mut")
                 } else {
-                    TermAccess::In
-                };
-                if access.is_some() {
-                    return Err(EcsQueryError::InvalidModifier {
-                        modifier: TextHead::of(if parsed.is_mutable() { "&mut" } else { "&" }),
-                        reason: "duplicate access modifier on the same query term",
-                        span: DslSpan::new(mod_start, cur.pos_u32()),
-                    });
+                    (TermAccess::In, "&")
                 }
-                access = Some(parsed);
             }
-            Some(b'm') if try_eat_keyword(cur, "mut") => {
-                if access.is_some() {
-                    return Err(EcsQueryError::InvalidModifier {
-                        modifier: TextHead::of("mut"),
-                        reason: "duplicate access modifier on the same query term",
-                        span: DslSpan::new(mod_start, cur.pos_u32()),
-                    });
-                }
-                access = Some(TermAccess::InOut);
-            }
+            Some(b'm') if try_eat_keyword(cur, "mut") => (TermAccess::InOut, "mut"),
             _ => break,
+        };
+        if access.is_some() {
+            return Err(EcsQueryError::InvalidModifier {
+                modifier: TextHead::of(label),
+                reason: "duplicate access modifier on the same query term",
+                span: DslSpan::new(mod_start, cur.pos_u32()),
+            });
         }
+        access = Some(parsed);
     }
 
     let final_oper = oper.unwrap_or(TermOper::And);
@@ -1197,63 +1121,23 @@ fn parse_term_modifiers<'a>(
             let (word, word_span) = cur.parse_scoped_ident("source or traversal modifier")?;
             cur.skip_ws_and_comments();
 
-            match word {
-                "self" => {
-                    if cur.eat_byte(b'|') {
-                        let (rhs, rhs_span) = cur.parse_ident("`up` after `self|`")?;
-                        if rhs != "up" {
-                            return Err(EcsQueryError::InvalidModifier {
-                                modifier: TextHead::of(rhs),
-                                reason: "expected `up` after `self|` (e.g. `self|up(IsA)`)",
-                                span: rhs_span,
-                            });
-                        }
-                        let rel = parse_optional_rel_arg(cur, "IsA")?;
-                        if saw_traversal {
-                            return Err(EcsQueryError::InvalidModifier {
-                                modifier: TextHead::of("self|up"),
-                                reason: "duplicate traversal modifier on query term",
-                                span: DslSpan::new(arg_start, cur.pos_u32()),
-                            });
-                        }
-                        *traversal = TermTraversal::SelfUp { rel };
-                        saw_traversal = true;
-                    } else {
-                        if saw_traversal {
-                            return Err(EcsQueryError::InvalidModifier {
-                                modifier: TextHead::of("self"),
-                                reason: "duplicate traversal modifier on query term",
-                                span: word_span,
-                            });
-                        }
-                        *traversal = TermTraversal::SelfOnly;
-                        saw_traversal = true;
-                    }
-                }
-                "up" => {
-                    let rel = parse_optional_rel_arg(cur, "ChildOf")?;
-                    if saw_traversal {
+            let parsed = match word {
+                "self" if cur.eat_byte(b'|') => {
+                    let (rhs, rhs_span) = cur.parse_ident("`up` after `self|`")?;
+                    if rhs != "up" {
                         return Err(EcsQueryError::InvalidModifier {
-                            modifier: TextHead::of("up"),
-                            reason: "duplicate traversal modifier on query term",
-                            span: DslSpan::new(arg_start, cur.pos_u32()),
+                            modifier: TextHead::of(rhs),
+                            reason: "expected `up` after `self|` (e.g. `self|up(IsA)`)",
+                            span: rhs_span,
                         });
                     }
-                    *traversal = TermTraversal::Up { rel };
-                    saw_traversal = true;
+                    Some(TermTraversal::SelfUp { rel: parse_optional_rel_arg(cur, "IsA")? })
                 }
-                "cascade" => {
-                    let rel = parse_optional_rel_arg(cur, "ChildOf")?;
-                    if saw_traversal {
-                        return Err(EcsQueryError::InvalidModifier {
-                            modifier: TextHead::of("cascade"),
-                            reason: "duplicate traversal modifier on query term",
-                            span: DslSpan::new(arg_start, cur.pos_u32()),
-                        });
-                    }
-                    *traversal = TermTraversal::Cascade { rel };
-                    saw_traversal = true;
-                }
+                "self" => Some(TermTraversal::SelfOnly),
+                "up" => Some(TermTraversal::Up { rel: parse_optional_rel_arg(cur, "ChildOf")? }),
+                "cascade" => Some(TermTraversal::Cascade {
+                    rel: parse_optional_rel_arg(cur, "ChildOf")?,
+                }),
                 other => {
                     // Reject unknown call-like modifiers such as `foo(ChildOf)`.
                     if cur.peek() == Some(b'(') {
@@ -1272,7 +1156,26 @@ fn parse_term_modifiers<'a>(
                     }
                     *subject = TermSubject::Entity(other);
                     saw_subject_arg = true;
+                    None
                 }
+            };
+            if let Some(next) = parsed {
+                if saw_traversal {
+                    let label =
+                        if matches!(next, TermTraversal::SelfUp { .. }) { "self|up" } else { word };
+                    let span = if next == TermTraversal::SelfOnly {
+                        word_span
+                    } else {
+                        DslSpan::new(arg_start, cur.pos_u32())
+                    };
+                    return Err(EcsQueryError::InvalidModifier {
+                        modifier: TextHead::of(label),
+                        reason: "duplicate traversal modifier on query term",
+                        span,
+                    });
+                }
+                *traversal = next;
+                saw_traversal = true;
             }
         }
 
@@ -1316,6 +1219,21 @@ pub enum EcsItemKind {
     Entity,
 }
 
+#[inline]
+fn span_text(text: &[u8], span: TextSpan) -> &str {
+    let lo = u32_to_usize(span.start);
+    let hi = lo.saturating_add(u32_to_usize(span.len));
+    text.get(lo..hi).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
+}
+
+fn intern_text(text: &mut CapVec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
+using alloc: Alloc<'_> {
+    let start = u32::try_from(text.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+    let len = u32::try_from(s.len()).map_err(|_| EcsQueryError::AllocFailed)?;
+    text.try_extend_from_slice(s.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
+    Ok(TextSpan { start, len })
+}
+
 /// Zero-stored-allocator schema describing registered ECS components, tags, relations, and
 /// named entities for compile-time validation and `Type::struct_from` row synthesis.
 pub struct EcsSchema {
@@ -1348,9 +1266,7 @@ impl EcsSchema {
     /// (`ChildOf`, `IsA`, `Prefab`, `Exclusive`, `Transitive`, `Symmetric`, `OnDeleteCascade`,
     /// `DontFragment`, `OrderedChildren`, `Traversable`, `Acyclic`).
     pub fn with_builtins() -> Result<Self, EcsQueryError> using alloc: Alloc<'_> {
-        let mut schema = LinearGuard::new(Self::new(), move |s: Self| {
-            s.drop_with(alloc);
-        });
+        let mut schema = query_guard(Self::new(), alloc);
         schema.register_relation_full("ChildOf", true, true, false, false)?;
         schema.register_relation_full("IsA", true, false, false, false)?;
         for tag in [
@@ -1381,9 +1297,7 @@ impl EcsSchema {
     /// Construct an [`EcsSchema`] directly from all components, built-ins, and named entities
     /// currently registered in a live [`World`].
     pub fn from_world(world: &World<'_>) -> Result<Self, EcsQueryError> using alloc: Alloc<'_> {
-        let mut schema = LinearGuard::new(Self::new(), move |s: Self| {
-            s.drop_with(alloc);
-        });
+        let mut schema = query_guard(Self::new(), alloc);
 
         for meta in world.components() {
             let name = meta.name();
@@ -1428,24 +1342,6 @@ impl EcsSchema {
         Ok(LinearGuard::dismiss(schema))
     }
 
-    #[inline]
-    fn str_at(&self, span: TextSpan) -> &str {
-        let lo = u32_to_usize(span.start);
-        let hi = lo.saturating_add(u32_to_usize(span.len));
-        self.text
-            .as_slice()
-            .get(lo..hi)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
-    }
-
-    fn intern(&mut self, s: &str) -> Result<TextSpan, EcsQueryError> using alloc: Alloc<'_> {
-        let start = u32::try_from(self.text.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-        let len = u32::try_from(s.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-        self.text.try_extend_from_slice(s.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
-        Ok(TextSpan { start, len })
-    }
-
     fn push_item(&mut self, name: &str, kind: EcsItemKind) -> Result<(), EcsQueryError>
     using alloc: Alloc<'_> {
         if self.names.len() >= MAX_SCHEMA_ITEMS {
@@ -1455,7 +1351,7 @@ impl EcsSchema {
             return Err(EcsQueryError::DuplicateSchemaItem { name: TextHead::of(name) });
         }
         let saved_text = self.text.len();
-        let name_span = self.intern(name)?;
+        let name_span = intern_text(&mut self.text, name)?;
         if self.names.try_push(name_span).is_err() {
             self.text.truncate(saved_text);
             return Err(EcsQueryError::AllocFailed);
@@ -1480,7 +1376,7 @@ impl EcsSchema {
             return Err(EcsQueryError::DuplicateSchemaItem { name: TextHead::of(name) });
         }
         let saved_text = self.text.len();
-        let rust_type_span = self.intern(rust_type)?;
+        let rust_type_span = intern_text(&mut self.text, rust_type)?;
         if let Err(err) = self.push_item(
             name,
             EcsItemKind::Component { type_key, rust_type: rust_type_span },
@@ -1541,7 +1437,7 @@ impl EcsSchema {
     /// Look up a registered symbol by exact name.
     pub fn lookup(&self, name: &str) -> Option<EcsItemKind> {
         for (&span, &kind) in self.names.as_slice().iter().zip(self.kinds.as_slice().iter()) {
-            if self.str_at(span) == name {
+            if span_text(self.text.as_slice(), span) == name {
                 return Some(kind);
             }
         }
@@ -1551,7 +1447,7 @@ impl EcsSchema {
     /// Resolve the Rust type spelling of a registered component's `rust_type` span.
     #[inline]
     pub fn rust_type_str(&self, span: TextSpan) -> &str {
-        self.str_at(span)
+        span_text(self.text.as_slice(), span)
     }
 
     /// Deterministic BLAKE3 content-addressed key of this schema.
@@ -1573,7 +1469,7 @@ impl EcsSchema {
                     }
                     EcsItemKind::Entity => TypeKey::of_named("blaze_ecs::schema::Entity"),
                 };
-                (self.str_at(name_span), FieldVis::Pub, kind_key)
+                (span_text(self.text.as_slice(), name_span), FieldVis::Pub, kind_key)
             },
         );
         SynthesizedStructKey::derive(
@@ -1595,9 +1491,7 @@ impl EcsSchema {
     /// populated this schema).
     #[inline]
     pub fn free(self) using alloc: Alloc<'_> {
-        self.names.free();
-        self.kinds.free();
-        self.text.free();
+        self.drop_with(alloc);
     }
 }
 
@@ -1653,11 +1547,7 @@ fn collect_bound_vars<'a>(
     ast: &EcsQueryAst<'a>,
 ) -> Result<CapVec<BoundVar<'a>>, EcsQueryError>
 using alloc: Alloc<'_> {
-    let mut vars = LinearGuard::new(CapVec::<BoundVar<'a>>::new(), move |v: CapVec<BoundVar<'a>>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
+    let mut vars = query_guard(CapVec::<BoundVar<'a>>::new(), alloc);
 
     // Fixed-point binding over positive required (`And`) pairs: `$this` is depth 0; any pair
     // anchored at depth `d` binds its `$var` slots at depth `d + 1`.
@@ -1719,20 +1609,9 @@ using alloc: Alloc<'_> {
         return Err(EcsQueryError::EmptyQuery);
     }
 
-    let bound_vars = LinearGuard::new(collect_bound_vars(ast)?, move |v: CapVec<BoundVar<'_>>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
+    let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut accesses = LinearGuard::new(
-        CapVec::<AccessRecord<'_>>::new(),
-        move |v: CapVec<AccessRecord<'_>>| {
-            with alloc = alloc {
-                v.free();
-            }
-        },
-    );
+    let mut accesses = query_guard(CapVec::<AccessRecord<'_>>::new(), alloc);
 
     let mut cascade_rel: Option<&str> = None;
 
@@ -1969,33 +1848,11 @@ using alloc: Alloc<'_> {
     // Strict read-only validation BEFORE mutating `arena`!
     validate_ecs_query(schema, ast)?;
 
-    let bound_vars = LinearGuard::new(collect_bound_vars(ast)?, move |v: CapVec<BoundVar<'_>>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
+    let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut name_buf = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
-    let mut planned = LinearGuard::new(
-        CapVec::<PlannedRowField>::new(),
-        move |v: CapVec<PlannedRowField>| {
-            with alloc = alloc {
-                v.free();
-            }
-        },
-    );
-    let mut seen_comp_fields = LinearGuard::new(
-        CapVec::<(TermSubject<'_>, &str)>::new(),
-        move |v: CapVec<(TermSubject<'_>, &str)>| {
-            with alloc = alloc {
-                v.free();
-            }
-        },
-    );
+    let mut name_buf = query_guard(CapVec::<u8>::new(), alloc);
+    let mut planned = query_guard(CapVec::<PlannedRowField>::new(), alloc);
+    let mut seen_comp_fields = query_guard(CapVec::<(TermSubject<'_>, &str)>::new(), alloc);
 
     // Phase 1 (read-only wrt `arena`): collect all field names and kinds, validate identifiers
     // and pairwise field-name uniqueness BEFORE touching `arena`.
@@ -2086,14 +1943,7 @@ using alloc: Alloc<'_> {
 
     // Phase 2: all validation passed — materialize field types into `arena` and synthesize via
     // `ComptimeTypeArena::struct_from` (`Type::struct_from`).
-    let mut descs = LinearGuard::new(
-        CapVec::<ComptimeFieldDesc<'_>>::new(),
-        move |v: CapVec<ComptimeFieldDesc<'_>>| {
-            with alloc = alloc {
-                v.free();
-            }
-        },
-    );
+    let mut descs = query_guard(CapVec::<ComptimeFieldDesc<'_>>::new(), alloc);
 
     let mut entity_ty: Option<ComptimeType> = None;
     for field in planned.as_slice() {
@@ -2171,11 +2021,7 @@ using alloc: Alloc<'_> {
     if matches!(written, "crate" | "self" | "Self" | "super" | "_") {
         out.try_extend_from_slice(b"_comp").map_err(|_| EcsQueryError::AllocFailed)?;
     } else if is_rust_keyword(written) {
-        let mut tmp = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| {
-            with alloc = alloc {
-                v.free();
-            }
-        });
+        let mut tmp = query_guard(CapVec::<u8>::new(), alloc);
         tmp.try_extend_from_slice(b"r#").map_err(|_| EcsQueryError::AllocFailed)?;
         tmp.try_extend_from_slice(written.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
         out.truncate(start);
@@ -2418,24 +2264,6 @@ impl EcsQueryPlan {
         }
     }
 
-    #[inline]
-    fn str_at(&self, span: TextSpan) -> &str {
-        let lo = u32_to_usize(span.start);
-        let hi = lo.saturating_add(u32_to_usize(span.len));
-        self.text
-            .as_slice()
-            .get(lo..hi)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
-    }
-
-    fn intern(&mut self, s: &str) -> Result<TextSpan, EcsQueryError> using alloc: Alloc<'_> {
-        let start = u32::try_from(self.text.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-        let len = u32::try_from(s.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-        self.text.try_extend_from_slice(s.as_bytes()).map_err(|_| EcsQueryError::AllocFailed)?;
-        Ok(TextSpan { start, len })
-    }
-
     /// Planned execution steps sorted from most selective / lowest cost to broadest.
     #[inline]
     pub fn steps(&self) -> &[PlanStep] {
@@ -2445,7 +2273,7 @@ impl EcsQueryPlan {
     /// Top-down `cascade(Rel)` relation name, if any term requested hierarchical cascade ordering.
     #[inline]
     pub fn cascade_relation(&self) -> Option<&str> {
-        self.cascade_rel.map(|span| self.str_at(span))
+        self.cascade_rel.map(|span| span_text(self.text.as_slice(), span))
     }
 
     /// Number of bound `$var` variables in this plan.
@@ -2457,16 +2285,14 @@ impl EcsQueryPlan {
     /// Name of bound variable slot `idx` (without `$`).
     #[inline]
     pub fn var_name(&self, idx: usize) -> Option<&str> {
-        self.var_names.as_slice().get(idx).copied().map(|s| self.str_at(s))
+        self.var_names.as_slice().get(idx).map(|&s| span_text(self.text.as_slice(), s))
     }
 
     /// Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that
     /// populated this schema).
     #[inline]
     pub fn free(self) using alloc: Alloc<'_> {
-        self.steps.free();
-        self.var_names.free();
-        self.text.free();
+        self.drop_with(alloc);
     }
 }
 
@@ -2605,18 +2431,12 @@ where
 {
     validate_ecs_query(schema, ast)?;
 
-    let bound_vars = LinearGuard::new(collect_bound_vars(ast)?, move |v: CapVec<BoundVar<'_>>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
+    let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut plan = LinearGuard::new(EcsQueryPlan::empty(), move |p: EcsQueryPlan| {
-        p.drop_with(alloc);
-    });
+    let mut plan = query_guard(EcsQueryPlan::empty(), alloc);
 
     for var in bound_vars.as_slice() {
-        let span = plan.intern(var.name)?;
+        let span = intern_text(&mut plan.text, var.name)?;
         plan.var_names.try_push(span).map_err(|_| EcsQueryError::AllocFailed)?;
     }
 
@@ -2630,7 +2450,7 @@ where
                 if let TermTraversal::Cascade { rel } = term.traversal
                     && plan.cascade_rel.is_none()
                 {
-                    plan.cascade_rel = Some(plan.intern(rel)?);
+                    plan.cascade_rel = Some(intern_text(&mut plan.text, rel)?);
                 }
                 let tier = classify_term_tier(schema, term);
                 let depth = term_required_depth(term, bound_vars.as_slice());
@@ -2860,27 +2680,6 @@ impl CompiledEcsQuery {
         }
     }
 
-    #[inline]
-    fn str_at(&self, span: TextSpan) -> &str {
-        let lo = u32_to_usize(span.start);
-        let hi = lo.saturating_add(u32_to_usize(span.len));
-        self.var_text
-            .as_slice()
-            .get(lo..hi)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
-    }
-
-    fn intern_var(&mut self, name: &str) -> Result<TextSpan, EcsQueryError>
-    using alloc: Alloc<'_> {
-        let start = u32::try_from(self.var_text.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-        let len = u32::try_from(name.len()).map_err(|_| EcsQueryError::AllocFailed)?;
-        self.var_text
-            .try_extend_from_slice(name.as_bytes())
-            .map_err(|_| EcsQueryError::AllocFailed)?;
-        Ok(TextSpan { start, len })
-    }
-
     /// Cost-ordered compiled execution steps.
     #[inline]
     pub fn steps(&self) -> &[CompiledStep] {
@@ -2902,7 +2701,7 @@ impl CompiledEcsQuery {
     /// Look up the zero-based variable slot index of `$name` (without `$`).
     pub fn var_index(&self, name: &str) -> Option<usize> {
         for (i, &span) in self.var_names.as_slice().iter().enumerate() {
-            if self.str_at(span) == name {
+            if span_text(self.var_text.as_slice(), span) == name {
                 return Some(i);
             }
         }
@@ -2912,7 +2711,7 @@ impl CompiledEcsQuery {
     /// Name of variable slot `idx` (without `$`).
     #[inline]
     pub fn var_name(&self, idx: usize) -> Option<&str> {
-        self.var_names.as_slice().get(idx).copied().map(|s| self.str_at(s))
+        self.var_names.as_slice().get(idx).map(|&s| span_text(self.var_text.as_slice(), s))
     }
 
     /// Control whether `Prefab`-tagged entities are matched (defaults to `false`, matching Flecs 4.2).
@@ -2951,54 +2750,10 @@ impl CompiledEcsQuery {
         self.order_by_cid
     }
 
-    /// Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that
-    /// populated this schema).
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.steps.free();
-        self.or_branches.free();
-        self.accesses.free();
-        self.var_names.free();
-        self.var_text.free();
-    }
+    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>` (must be the same allocator that populated this schema).");
 }
 
-impl DropWith<Alloc<'_>> for CompiledEcsQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'_>) {
-        self.steps.drop_with(alloc);
-        self.or_branches.drop_with(alloc);
-        self.accesses.drop_with(alloc);
-        self.var_names.drop_with(alloc);
-        self.var_text.drop_with(alloc);
-    }
-}
-
-impl DropWith<Bump<'_>> for CompiledEcsQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, bump: Bump<'_>) {
-        self.steps.drop_with(bump);
-        self.or_branches.drop_with(bump);
-        self.accesses.drop_with(bump);
-        self.var_names.drop_with(bump);
-        self.var_text.drop_with(bump);
-    }
-}
-
-impl DropWith<Arena<'_>> for CompiledEcsQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, arena: Arena<'_>) {
-        self.steps.drop_with(arena);
-        self.or_branches.drop_with(arena);
-        self.accesses.drop_with(arena);
-        self.var_names.drop_with(arena);
-        self.var_text.drop_with(arena);
-    }
-}
+drop_fields!(['a] CompiledEcsQuery { steps, or_branches, accesses, var_names, var_text });
 
 /// Incrementally cached Flecs 4.2 DSL query handle (`compile_cached_dsl_query` /
 /// `exec_cached_dsl_query`).
@@ -3074,41 +2829,10 @@ impl CachedDslQuery {
         Ok(())
     }
 
-    /// Free all backing buffers via `using alloc: Alloc<'_>`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.compiled.free();
-        self.matched_tables.free();
-    }
+    free_with_alloc!('_, "Free all backing buffers via `using alloc: Alloc<'_>`.");
 }
 
-impl DropWith<Alloc<'_>> for CachedDslQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'_>) {
-        self.compiled.drop_with(alloc);
-        self.matched_tables.drop_with(alloc);
-    }
-}
-
-impl DropWith<Bump<'_>> for CachedDslQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, bump: Bump<'_>) {
-        self.compiled.drop_with(bump);
-        self.matched_tables.drop_with(bump);
-    }
-}
-
-impl DropWith<Arena<'_>> for CachedDslQuery {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, arena: Arena<'_>) {
-        self.compiled.drop_with(arena);
-        self.matched_tables.drop_with(arena);
-    }
-}
+drop_fields!(['a] CachedDslQuery { compiled, matched_tables });
 
 fn resolve_world_id(
     world: &World<'_>,
@@ -3189,12 +2913,8 @@ pub fn compile_ecs_query(
     dsl: &str,
 ) -> Result<CompiledEcsQuery, EcsQueryError>
 using alloc: Alloc<'_> {
-    let schema = LinearGuard::new(EcsSchema::from_world(world)?, move |s: EcsSchema| {
-        s.drop_with(alloc);
-    });
-    let ast = LinearGuard::new(parse_ecs_query(dsl)?, move |a: EcsQueryAst<'_>| {
-        a.drop_with(alloc);
-    });
+    let schema = query_guard(EcsSchema::from_world(world)?, alloc);
+    let ast = query_guard(parse_ecs_query(dsl)?, alloc);
     compile_parsed_ecs_query(world, &schema, &ast)
 }
 
@@ -3206,12 +2926,8 @@ pub fn compile_ecs_query_with_row(
     dsl: &str,
 ) -> Result<(CompiledEcsQuery, SynthesizedEcsQueryRow), EcsQueryError>
 using alloc: Alloc<'_> {
-    let schema = LinearGuard::new(EcsSchema::from_world(world)?, move |s: EcsSchema| {
-        s.drop_with(alloc);
-    });
-    let ast = LinearGuard::new(parse_ecs_query(dsl)?, move |a: EcsQueryAst<'_>| {
-        a.drop_with(alloc);
-    });
+    let schema = query_guard(EcsSchema::from_world(world)?, alloc);
+    let ast = query_guard(parse_ecs_query(dsl)?, alloc);
     let row = synthesize_ecs_query_row(arena, &schema, &ast)?;
     let compiled = compile_parsed_ecs_query(world, &schema, &ast)?;
     Ok((compiled, row))
@@ -3223,7 +2939,7 @@ fn compile_parsed_ecs_query(
     ast: &EcsQueryAst<'_>,
 ) -> Result<CompiledEcsQuery, EcsQueryError>
 using alloc: Alloc<'_> {
-    let plan = LinearGuard::new(
+    let plan = query_guard(
         plan_ecs_query_with_estimator(schema, ast, |clause, tier| match clause {
             EcsQueryClause::Single(idx) => match ast.terms().get(u32_to_usize(idx)) {
                 Some(&term)
@@ -3240,16 +2956,14 @@ using alloc: Alloc<'_> {
             },
             EcsQueryClause::OrGroup { .. } => static_estimate_for_tier(tier),
         })?,
-        move |p: EcsQueryPlan| p.drop_with(alloc),
+        alloc,
     );
 
-    let mut compiled = LinearGuard::new(CompiledEcsQuery::empty(), move |c: CompiledEcsQuery| {
-        c.drop_with(alloc);
-    });
+    let mut compiled = query_guard(CompiledEcsQuery::empty(), alloc);
 
     for i in 0..plan.var_count() {
         if let Some(name) = plan.var_name(i) {
-            let span = compiled.intern_var(name)?;
+            let span = intern_text(&mut compiled.var_text, name)?;
             compiled.var_names.try_push(span).map_err(|_| EcsQueryError::AllocFailed)?;
         }
     }
@@ -3763,108 +3477,105 @@ impl<'a> DslRow<'_, 'a> {
             .find(|a| a.subject == subject && a.cid == cid)
     }
 
+    fn component_id<T: 'static>(&self) -> Result<ComponentId, EcsError> {
+        self.world.component_id::<T>().ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))
+    }
+
+    fn read_component<T: 'static>(
+        &self,
+        cid: ComponentId,
+        subject: CompiledSubject,
+    ) -> Result<Option<&T>, EcsError> {
+        let access = self
+            .find_access(subject, cid)
+            .filter(|a| a.can_read)
+            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
+        let target = match (subject, access.traversed_slot) {
+            (CompiledSubject::This, Some(slot)) => self.traversed.get(usize::from(slot)).copied(),
+            _ => resolve_live_subject(self.entity, subject, self.vars),
+        };
+        match target {
+            Some(ent) if !ent.is_null() => self.world.get::<T>(ent),
+            _ => Ok(None),
+        }
+    }
+
+    fn var_subject(&self, name: &str, cid: ComponentId) -> Result<CompiledSubject, EcsError> {
+        self.compiled.var_index(name)
+            .and_then(|idx| u16::try_from(idx).ok())
+            .map(CompiledSubject::Var)
+            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })
+    }
+
+    fn require_direct<const WRITE: bool>(&self, cid: ComponentId) -> Result<(), EcsError> {
+        self.find_access(CompiledSubject::This, cid)
+            .filter(|a| a.traversed_slot.is_none() && if WRITE { a.can_write } else { a.can_read })
+            .map(|_| ())
+            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })
+    }
+
+    fn pair_table<const WRITE_SECOND: bool>(
+        &mut self,
+        first: ComponentId,
+        second: ComponentId,
+    ) -> Result<(&mut super::table::Table<'a>, TableId, usize), EcsError> {
+        if first == second {
+            return Err(EcsError::AliasedComponentAccess(first));
+        }
+        self.require_direct::<true>(first)?;
+        self.require_direct::<WRITE_SECOND>(second)?;
+        let (tid, row) = self.world.entity_table(self.entity)?;
+        let tick = self.world.tick();
+        let table = self.world.table_mut(tid)?;
+        for cid in [first, second] {
+            if !table.has_id(Id::Component(cid)) {
+                return Err(EcsError::MissingComponent(cid));
+            }
+        }
+        table.mark_row_changed(first, row, tick);
+        if WRITE_SECOND {
+            table.mark_row_changed(second, row, tick);
+        }
+        Ok((table, tid, row))
+    }
+
     /// Borrow a required readable component `T` on `$this` (or its resolved `up`/`self|up`
     /// ancestor when declared with a traversal modifier).
     pub fn get<T: 'static>(&self) -> Result<&T, EcsError> {
-        let cid = self
-            .world
-            .component_id::<T>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let access = self
-            .find_access(CompiledSubject::This, cid)
-            .filter(|a| a.can_read)
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let target = match access.traversed_slot {
-            Some(slot) => self.traversed.get(usize::from(slot)).copied().unwrap_or(Entity::NULL),
-            None => self.entity,
-        };
-        if target.is_null() {
-            return Err(EcsError::MissingComponent(cid));
-        }
-        self.world.get::<T>(target)?.ok_or(EcsError::MissingComponent(cid))
+        let cid = self.component_id::<T>()?;
+        self.read_component::<T>(cid, CompiledSubject::This)?
+            .ok_or(EcsError::MissingComponent(cid))
     }
 
     /// Borrow an optional (or `||`-branch) readable component `T` on `$this` (or its resolved
     /// traversal ancestor), returning `Ok(None)` if absent.
     pub fn get_opt<T: 'static>(&self) -> Result<Option<&T>, EcsError> {
-        let cid = self
-            .world
-            .component_id::<T>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let access = self
-            .find_access(CompiledSubject::This, cid)
-            .filter(|a| a.can_read)
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let target = match access.traversed_slot {
-            Some(slot) => self.traversed.get(usize::from(slot)).copied().unwrap_or(Entity::NULL),
-            None => self.entity,
-        };
-        if target.is_null() {
-            return Ok(None);
-        }
-        self.world.get::<T>(target)
+        let cid = self.component_id::<T>()?;
+        self.read_component::<T>(cid, CompiledSubject::This)
     }
 
     /// Mutably borrow a writable (`[inout]` or `[out]`) component `T` on `$this` and stamp its
     /// change tick. Refuses `[in]`-only or undeclared components with
     /// [`EcsError::ConflictingAccess`].
     pub fn get_mut<T: 'static>(&mut self) -> Result<&mut T, EcsError> {
-        let cid = self
-            .world
-            .component_id::<T>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let _ = self
-            .find_access(CompiledSubject::This, cid)
-            .filter(|a| a.can_write && a.traversed_slot.is_none())
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
+        let cid = self.component_id::<T>()?;
+        self.require_direct::<true>(cid)?;
         self.world.get_mut::<T>(self.entity)?.ok_or(EcsError::MissingComponent(cid))
     }
 
     /// Mutably borrow an optional writable (`[inout] ?T` / `?mut T`) component `T` on `$this`.
     pub fn get_opt_mut<T: 'static>(&mut self) -> Result<Option<&mut T>, EcsError> {
-        let cid = self
-            .world
-            .component_id::<T>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let _ = self
-            .find_access(CompiledSubject::This, cid)
-            .filter(|a| a.can_write && a.traversed_slot.is_none())
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
+        let cid = self.component_id::<T>()?;
+        self.require_direct::<true>(cid)?;
         self.world.get_mut::<T>(self.entity)
     }
 
     /// Simultaneously borrow one writable (`&mut W`) and one readable (`&R`) component on `$this`
     /// with zero `unsafe` (using `Table::columns_1_mut_1_ref`).
     pub fn get_1_mut_1_ref<W: 'static, R: 'static>(&mut self) -> Result<(&mut W, &R), EcsError> {
-        let cw = self
-            .world
-            .component_id::<W>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let cr = self
-            .world
-            .component_id::<R>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        if cw == cr {
-            return Err(EcsError::AliasedComponentAccess(cw));
-        }
-        let _ = self
-            .find_access(CompiledSubject::This, cw)
-            .filter(|a| a.can_write && a.traversed_slot.is_none())
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cw) })?;
-        let _ = self
-            .find_access(CompiledSubject::This, cr)
-            .filter(|a| a.can_read && a.traversed_slot.is_none())
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cr) })?;
-        let (tid, row) = self.world.entity_table(self.entity)?;
-        let tick = self.world.tick();
-        let table = self.world.table_mut(tid)?;
-        if !table.has_id(Id::Component(cw)) {
-            return Err(EcsError::MissingComponent(cw));
-        }
-        if !table.has_id(Id::Component(cr)) {
-            return Err(EcsError::MissingComponent(cr));
-        }
-        table.mark_row_changed(cw, row, tick);
+        let cw = self.component_id::<W>()?;
+        let cr = self.component_id::<R>()?;
+        let (table, tid, row) = self.pair_table::<false>(cw, cr)?;
         let (ws, rs) = table.columns_1_mut_1_ref::<W, R>(cw, cr)?;
         let w_len = ws.len();
         let r_len = rs.len();
@@ -3876,36 +3587,9 @@ impl<'a> DslRow<'_, 'a> {
     /// Simultaneously borrow two distinct writable (`&mut T1`, `&mut T2`) components on `$this`
     /// with zero `unsafe` (using `Table::columns_2_mut`).
     pub fn get_2_mut<T1: 'static, T2: 'static>(&mut self) -> Result<(&mut T1, &mut T2), EcsError> {
-        let c1 = self
-            .world
-            .component_id::<T1>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let c2 = self
-            .world
-            .component_id::<T2>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        if c1 == c2 {
-            return Err(EcsError::AliasedComponentAccess(c1));
-        }
-        let _ = self
-            .find_access(CompiledSubject::This, c1)
-            .filter(|a| a.can_write && a.traversed_slot.is_none())
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(c1) })?;
-        let _ = self
-            .find_access(CompiledSubject::This, c2)
-            .filter(|a| a.can_write && a.traversed_slot.is_none())
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(c2) })?;
-        let (tid, row) = self.world.entity_table(self.entity)?;
-        let tick = self.world.tick();
-        let table = self.world.table_mut(tid)?;
-        if !table.has_id(Id::Component(c1)) {
-            return Err(EcsError::MissingComponent(c1));
-        }
-        if !table.has_id(Id::Component(c2)) {
-            return Err(EcsError::MissingComponent(c2));
-        }
-        table.mark_row_changed(c1, row, tick);
-        table.mark_row_changed(c2, row, tick);
+        let c1 = self.component_id::<T1>()?;
+        let c2 = self.component_id::<T2>()?;
+        let (table, tid, row) = self.pair_table::<true>(c1, c2)?;
         let (s1, s2) = table.columns_2_mut::<T1, T2>(c1, c2)?;
         let len1 = s1.len();
         let len2 = s2.len();
@@ -3916,44 +3600,16 @@ impl<'a> DslRow<'_, 'a> {
 
     /// Borrow a required readable component `T` on a bound `$var` entity (e.g. `$parent.Position`).
     pub fn get_on_var<T: 'static>(&self, var_name: &str) -> Result<&T, EcsError> {
-        let cid = self
-            .world
-            .component_id::<T>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let idx = self
-            .compiled
-            .var_index(var_name)
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let slot = u16::try_from(idx)
-            .map_err(|_| EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let _ = self
-            .find_access(CompiledSubject::Var(slot), cid)
-            .filter(|a| a.can_read)
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let ent = self.var_by_index(idx).ok_or(EcsError::MissingComponent(cid))?;
-        self.world.get::<T>(ent)?.ok_or(EcsError::MissingComponent(cid))
+        let cid = self.component_id::<T>()?;
+        let subject = self.var_subject(var_name, cid)?;
+        self.read_component::<T>(cid, subject)?.ok_or(EcsError::MissingComponent(cid))
     }
 
     /// Borrow an optional readable component `T` on a bound `$var` entity (e.g. `?$parent.Health`).
     pub fn get_opt_on_var<T: 'static>(&self, var_name: &str) -> Result<Option<&T>, EcsError> {
-        let cid = self
-            .world
-            .component_id::<T>()
-            .ok_or(EcsError::MissingComponent(ComponentId(u32::MAX)))?;
-        let idx = self
-            .compiled
-            .var_index(var_name)
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let slot = u16::try_from(idx)
-            .map_err(|_| EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let _ = self
-            .find_access(CompiledSubject::Var(slot), cid)
-            .filter(|a| a.can_read)
-            .ok_or(EcsError::ConflictingAccess { id: Id::Component(cid) })?;
-        let Some(ent) = self.var_by_index(idx) else {
-            return Ok(None);
-        };
-        self.world.get::<T>(ent)
+        let cid = self.component_id::<T>()?;
+        let subject = self.var_subject(var_name, cid)?;
+        self.read_component::<T>(cid, subject)
     }
 }
 
@@ -3979,7 +3635,7 @@ impl<'a> World<'a> {
     pub fn compile_cached_dsl_query(&self, dsl: &str) -> Result<CachedDslQuery, EcsQueryError>
     using alloc: Alloc<'_> {
         let compiled = compile_ecs_query(self, dsl)?;
-        let mut cached = LinearGuard::new(
+        let mut cached = query_guard(
             CachedDslQuery {
                 compiled,
                 matched_tables: CapVec::new(),
@@ -3987,7 +3643,7 @@ impl<'a> World<'a> {
                 last_exec_tick: 0,
                 table_sync_hits: 0,
             },
-            move |c: CachedDslQuery| c.drop_with(alloc),
+            alloc,
         );
         cached.sync(self)?;
         Ok(LinearGuard::dismiss(cached))
@@ -4003,9 +3659,7 @@ impl<'a> World<'a> {
     where
         F: FnMut(&mut DslRow<'_, 'a>) -> Result<(), EcsError>,
     {
-        let compiled = LinearGuard::new(compile_ecs_query(self, dsl)?, move |c: CompiledEcsQuery| {
-            c.drop_with(alloc);
-        });
+        let compiled = query_guard(compile_ecs_query(self, dsl)?, alloc);
         self.exec_compiled_query(&compiled, f)
     }
 
@@ -4023,9 +3677,10 @@ impl<'a> World<'a> {
         cached.sync(self)?;
         let since = cached.last_exec_tick;
         let tables_count = cached.matched_tables.len();
-        let mut table_ids = LinearGuard::new(
-            CapVec::<TableId>::try_with_capacity(tables_count).map_err(|_| EcsQueryError::AllocFailed)?,
-            move |v: CapVec<TableId>| with alloc = alloc { v.free() },
+        let mut table_ids = query_guard(
+            CapVec::<TableId>::try_with_capacity(tables_count)
+                .map_err(|_| EcsQueryError::AllocFailed)?,
+            alloc,
         );
         table_ids
             .try_extend_from_slice(cached.matched_tables.as_slice())
@@ -4072,36 +3727,15 @@ impl<'a> World<'a> {
         let var_count = compiled.var_count();
         let trav_count = usize::from(compiled.traversed_slot_count);
 
-        let mut matched_rows = LinearGuard::new(
-            CapVec::<MatchedRow>::new(),
-            move |v: CapVec<MatchedRow>| with alloc = alloc { v.free() },
-        );
-        let mut matched_vars = LinearGuard::new(
-            CapVec::<Entity>::new(),
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
-        let mut matched_traversed = LinearGuard::new(
-            CapVec::<Entity>::new(),
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
+        let mut matched_rows = query_guard(CapVec::<MatchedRow>::new(), alloc);
+        let mut matched_vars = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut matched_traversed = query_guard(CapVec::<Entity>::new(), alloc);
 
         // Reusable flat scratch buffers for candidate variable/traversal frames per entity.
-        let mut cur_vars = LinearGuard::new(
-            CapVec::<Entity>::new(),
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
-        let mut next_vars = LinearGuard::new(
-            CapVec::<Entity>::new(),
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
-        let mut cur_trav = LinearGuard::new(
-            CapVec::<Entity>::new(),
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
-        let mut next_trav = LinearGuard::new(
-            CapVec::<Entity>::new(),
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
+        let mut cur_vars = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut next_vars = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut cur_trav = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut next_trav = query_guard(CapVec::<Entity>::new(), alloc);
 
         let wildcard = self.wildcard();
         let prefab_tag = self.prefab();
@@ -4441,10 +4075,7 @@ impl<'a> World<'a> {
                     let group_id = if compiled.group_by_parent {
                         self.get::<Parent>(entity)?.map(|p| p.0)
                     } else if let Some(rel) = compiled.group_by_rel {
-                        let ts = LinearGuard::new(
-                            self.targets_of(entity, rel)?,
-                            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-                        );
+                        let ts = query_guard(self.targets_of(entity, rel)?, alloc);
                         ts.as_slice().first().copied()
                     } else {
                         None
@@ -4872,10 +4503,7 @@ using alloc: Alloc<'_> {
     if rel_is_sparse
         && let CompiledPairElem::Concrete(rel_ent) = rel_elem
     {
-        let targets = LinearGuard::new(
-            world.targets_of(subject, rel_ent)?,
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
+        let targets = query_guard(world.targets_of(subject, rel_ent)?, alloc);
         for &t in targets.as_slice() {
             if emitted >= max_emit {
                 break;
@@ -4915,62 +4543,36 @@ fn find_component_up(
     include_self: bool,
 ) -> Result<Option<Entity>, EcsQueryError>
 using alloc: Alloc<'_> {
-    let mut queue = LinearGuard::new(CapVec::<Entity>::new(), move |v: CapVec<Entity>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
-    let mut visited = LinearGuard::new(CapVec::<Entity>::new(), move |v: CapVec<Entity>| {
-        with alloc = alloc {
-            v.free();
-        }
-    });
-
-    if include_self {
-        queue.try_push(start).map_err(|_| EcsQueryError::AllocFailed)?;
-        visited.try_push(start).map_err(|_| EcsQueryError::AllocFailed)?;
-    } else {
-        visited.try_push(start).map_err(|_| EcsQueryError::AllocFailed)?;
-        let targets = LinearGuard::new(
-            world.targets_of(start, rel)?,
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
-        for &t in targets.as_slice() {
-            if !visited.as_slice().contains(&t) {
-                visited.try_push(t).map_err(|_| EcsQueryError::AllocFailed)?;
-                queue.try_push(t).map_err(|_| EcsQueryError::AllocFailed)?;
-            }
-        }
-    }
-
+    let mut queue = query_guard(CapVec::<Entity>::new(), alloc);
+    // Keep the consumed prefix so the queue doubles as the visited set.
+    queue.try_push(start).map_err(|_| EcsQueryError::AllocFailed)?;
     let step_cap = world.live_count().saturating_add(1).min(MAX_TRAVERSAL_DEPTH);
     let mut head = 0usize;
     let mut steps = 0usize;
 
     while let Some(&cur) = queue.as_slice().get(head) {
         head += 1;
-        steps += 1;
-        if steps > step_cap {
-            return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
-        }
-        let Ok((tid, row)) = world.entity_table(cur) else {
-            continue;
-        };
-        let table = world.table(tid)?;
-        if world.is_sparse_comp(cid) {
-            if world.has_sparse_comp(cur, cid) {
+        // An excluded root seeds the search but never consumes a traversal step.
+        if include_self || cur != start {
+            steps += 1;
+            if steps > step_cap {
+                return Err(EcsQueryError::Ecs(EcsError::TraversalBoundExceeded { limit: step_cap }));
+            }
+            let Ok((tid, row)) = world.entity_table(cur) else {
+                continue;
+            };
+            let table = world.table(tid)?;
+            if world.is_sparse_comp(cid) {
+                if world.has_sparse_comp(cur, cid) {
+                    return Ok(Some(cur));
+                }
+            } else if table.has_id(Id::Component(cid)) && table.row_is_enabled(cid, row) {
                 return Ok(Some(cur));
             }
-        } else if table.has_id(Id::Component(cid)) && table.row_is_enabled(cid, row) {
-            return Ok(Some(cur));
         }
-        let targets = LinearGuard::new(
-            world.targets_of(cur, rel)?,
-            move |v: CapVec<Entity>| with alloc = alloc { v.free() },
-        );
+        let targets = query_guard(world.targets_of(cur, rel)?, alloc);
         for &next in targets.as_slice() {
-            if !visited.as_slice().contains(&next) {
-                visited.try_push(next).map_err(|_| EcsQueryError::AllocFailed)?;
+            if !queue.as_slice().contains(&next) {
                 queue.try_push(next).map_err(|_| EcsQueryError::AllocFailed)?;
             }
         }

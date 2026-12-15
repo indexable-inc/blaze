@@ -18,20 +18,21 @@
 //! Everything here is `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO, and explicitly allocated
 //! via [`Alloc`].
 
-use blaze_int::{idx, len32};
+use blaze_int::idx;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, format_in};
 
-use crate::report::format_counterexample;
+use crate::report::{
+    and_all, failed_report, format_counterexample, lookup_bv, seal_and_audit_bv_proof,
+};
 
 use crate::guarded::{Guarded, format_scratch, guard};
 
 use crate::bv_lrat::{
-    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, PredId, prove_bv,
+    count32,
+    BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvVerdict, prove_bv,
 };
-use crate::pcc::{
-    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
-};
+use crate::pcc::VerifiedArtifact;
 
 // =================================================================================================
 // Public Functional Array Theory (`QF_ABV` on `BvBuilder`)
@@ -267,150 +268,6 @@ pub struct MemoryArrayReport<'a> {
 // Internal Helpers
 // =================================================================================================
 
-#[inline]
-fn count32(len: usize) -> u32 {
-    match len32(len) {
-        Ok(n) => n,
-        Err(e) => e.stop(),
-    }
-}
-
-const fn array_proof_opts() -> BvOpts {
-    BvOpts { max_conflicts: 200_000, max_vars: 250_000, verify_fresh: true }
-}
-
-#[inline]
-fn and_all(bv: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
-    if preds.is_empty() {
-        return bv.pred_const(true);
-    }
-    let mut acc = preds[0];
-    let mut i = 1usize;
-    while i < preds.len() {
-        let next = preds[i];
-        acc = bv.pred_and(acc, next);
-        i += 1;
-    }
-    acc
-}
-
-fn lookup_bv_value(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {
-    for entry in ce.bv_values.as_slice() {
-        if entry.0.as_str() == name {
-            return Some(entry.2);
-        }
-    }
-    None
-}
-
-fn failed_report<'a>(
-    name: &str,
-    kind: MemoryArrayKind,
-    summary: AString<'a>,
-    counterexample: Option<AString<'a>>,
-    alloc: Alloc<'a>,
-) -> MemoryArrayReport<'a> {
-    MemoryArrayReport {
-        name: AString::from_str_in(name, alloc),
-        kind,
-        passed: false,
-        summary,
-        verified: None,
-        pcc_wire: None,
-        counterexample,
-    }
-}
-
-fn seal_and_audit_bv_proof<'a>(
-    name: &str,
-    kind: MemoryArrayKind,
-    spec_bytes: &[u8],
-    impl_bytes: &[u8],
-    bv: &BvBuilder<'a>,
-    opts: BvOpts,
-    detail: &str,
-    alloc: Alloc<'a>,
-) -> MemoryArrayReport<'a> {
-    let cert = match prove_bv(bv, opts, alloc) {
-        BvVerdict::Proved(c) => c,
-        BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
-            return failed_report(
-                name,
-                kind,
-                format_in!(alloc, "{detail} refuted: {}", ce_str.as_str()),
-                Some(ce_str),
-                alloc,
-            );
-        }
-        BvVerdict::BudgetExceeded { conflicts } => {
-            return failed_report(
-                name,
-                kind,
-                format_in!(alloc, "{detail} exceeded SAT conflict budget ({conflicts} conflicts)"),
-                None,
-                alloc,
-            );
-        }
-        BvVerdict::Refused { reason } => {
-            return failed_report(name, kind, reason, None, alloc);
-        }
-    };
-
-    if !cert.fresh_verified {
-        return failed_report(
-            name,
-            kind,
-            format_in!(alloc, "{detail}: LRAT certificate was not fresh-verified by TCB"),
-            None,
-            alloc,
-        );
-    }
-
-    let manifest = EffectManifest::pure_total();
-    let pcc_env = seal_bitvec_lrat(
-        name,
-        manifest,
-        spec_bytes,
-        impl_bytes,
-        cert.cnf_text.as_str(),
-        cert.lrat_text.as_str(),
-        alloc,
-    );
-    let verified = match verify_pcc_envelope(&pcc_env, &manifest, alloc) {
-        Ok(v) => v,
-        Err(err) => {
-            return failed_report(
-                name,
-                kind,
-                format_in!(alloc, "{detail}: BLAZE-PCC-V1 audit failed: {}", err.as_str()),
-                None,
-                alloc,
-            );
-        }
-    };
-    let wire = serialize_envelope(&pcc_env, alloc);
-    let summary = format_in!(
-        alloc,
-        "proved {detail} ({} vars, {} clauses, {} LRAT steps, {} conflicts, {} audited steps)",
-        cert.num_vars,
-        cert.num_orig_clauses,
-        cert.num_proof_steps,
-        cert.conflicts,
-        verified.checked_steps()
-    );
-
-    MemoryArrayReport {
-        name: AString::from_str_in(name, alloc),
-        kind,
-        passed: true,
-        summary,
-        verified: Some(verified),
-        pcc_wire: Some(wire),
-        counterexample: None,
-    }
-}
-
 fn swap_array(
     arrs: &mut ArrayTheory<'_>,
     bv: &mut BvBuilder<'_>,
@@ -483,7 +340,6 @@ pub fn prove_mccarthy_read_over_write<'a>(alloc: Alloc<'a>) -> MemoryArrayReport
         b"qf_abv:u64:row_same/\\row_diff/\\overwrite_shadow",
         b"ArrayTheory::select+store(McCarthy+Ackermann)",
         &bv,
-        array_proof_opts(),
         detail.0.as_str(),
         alloc,
     )
@@ -528,7 +384,6 @@ pub fn prove_swap_involution_with_aliasing<'a>(alloc: Alloc<'a>) -> MemoryArrayR
         b"qf_abv:u32:forall A,i,j,k. select(swap(swap(A,i,j),i,j),k)==select(A,k)",
         b"swap(A,i,j)=store(store(A,i,select(A,j)),j,select(A,i))",
         &bv,
-        array_proof_opts(),
         detail.0.as_str(),
         alloc,
     )
@@ -591,7 +446,6 @@ pub fn prove_zip_exact_bounds_elimination<'a>(alloc: Alloc<'a>) -> MemoryArrayRe
         b"qf_abv:u64:zip_exact(a_len==b_len/\\i<a_len)=>i<a_len/\\i<b_len/\\i+1>i/\\i+1<=a_len/\\out'[i]==a[i]^b[i]",
         b"zip_exact_lockstep_xor_kernel_u64",
         &bv,
-        array_proof_opts(),
         "64-bit zip_exact lockstep bounds-check elimination + XOR store coherence",
         alloc,
     )
@@ -646,7 +500,6 @@ pub fn prove_frame_slice_subslice_bounds<'a>(alloc: Alloc<'a>) -> MemoryArrayRep
         b"bv64:base<=start<=end<=cap/\\offset<end-start=>start+offset>=start/\\start+offset>=base/\\start+offset<end/\\start+offset<cap",
         b"Frame::subslice_index_bounds_elimination_u64",
         &bv,
-        array_proof_opts(),
         "64-bit Frame subslice carving overflow-free & bounds-check-free indexing",
         alloc,
     )
@@ -679,8 +532,8 @@ pub fn verify_planted_oob_control<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a>
     match prove_bv(&bv, BvOpts::default_fast(), alloc) {
         BvVerdict::Refuted(ce) => {
             let ce_str = format_counterexample(&ce, alloc);
-            let len_val = lookup_bv_value(&ce, "len");
-            let i_val = lookup_bv_value(&ce, "i");
+            let len_val = lookup_bv(&ce, "len");
+            let i_val = lookup_bv(&ce, "i");
             match (len_val, i_val) {
                 (Some(lv), Some(iv)) if lv > 0 && iv == lv => MemoryArrayReport {
                     name: AString::from_str_in(NAME, alloc),

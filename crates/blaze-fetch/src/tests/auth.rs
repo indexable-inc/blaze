@@ -16,7 +16,6 @@ use blaze_own::{
     VecDeque, with_brand,
 };
 use blaze_sim::{Broke, Config, Tape};
-use blaze_tar::{Make, Writer};
 use blaze_text::{Writes as _, text_in};
 
 use crate::auth::{
@@ -158,25 +157,6 @@ impl EnvLookup for DeniedEnv {
     fn get(&self, _name: &str) -> Result<Option<&str>, EnvReadError> {
         Err(EnvReadError::NotAllowed)
     }
-}
-
-fn archive_of(name: &str, version: &str, lib_rs: &[u8]) -> OwnVec<u8, Alloc<'static>> {
-    let a = alloc();
-    let mut tar = OwnVec::new_in(a);
-    let mut w = Writer::new();
-    let folder = text_in(a, |o| o.str(name).str("-").str(version));
-    w.entry(folder.as_str(), Make::Dir, &[], &mut tar).expect("dir");
-    let manifest_path = text_in(a, |o| o.str(folder.as_str()).str("/Cargo.toml"));
-    let manifest_body = text_in(a, |o| {
-        o.str("[package]\nname = \"").str(name).str("\"\nversion = \"").str(version).str("\"\n")
-    });
-    w.entry(manifest_path.as_str(), Make::File { exec: false }, manifest_body.as_bytes(), &mut tar).expect("manifest");
-    let lib_path = text_in(a, |o| o.str(folder.as_str()).str("/src/lib.rs"));
-    w.entry(lib_path.as_str(), Make::File { exec: false }, lib_rs, &mut tar).expect("lib");
-    w.finish(&mut tar).expect("tar end");
-    let mut gz = OwnVec::new_in(a);
-    blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, a, &mut gz).expect("gzip");
-    gz
 }
 
 #[test]
@@ -787,7 +767,7 @@ fn crate_auth_case_inner(tape: &Tape) -> Result<(), Broke> {
     let wrong_token = tape.one_in(4, "wrong_token");
     let auth_required = tape.one_in(2, "auth_required");
 
-    let archive = archive_of("exp-verdict", "0.4.0", b"pub fn verdict() -> u32 { 7 }\n");
+    let archive = super::make_crate("exp-verdict", "0.4.0", b"pub fn verdict() -> u32 { 7 }\n");
     let sha256 = blaze_sha256::digest(archive.as_slice());
     let (truth, _) = unpack::crate_record("exp-verdict", "0.4.0", sha256, archive.as_slice(), &Limits::REAL.unpack, a)
         .map_err(|e| oracle(shown(&e).as_str()))?;

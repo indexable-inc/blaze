@@ -21,7 +21,7 @@ use blaze_swiss::{Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag};
 
 use crate::{
     Equivalent, FixedState, KeyHash,
-    raw::{self, Live, SLOTS, WHAT, fail, limit},
+    raw::{self, Live, SLOTS, WHAT, fail},
 };
 
 type Word = Ctrl<SLOTS>;
@@ -118,102 +118,7 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
         &self.hasher
     }
 
-    #[inline]
-    fn word(&self, group: usize) -> Word {
-        debug_assert!(group < self.groups as usize);
-        // SAFETY: `group < self.groups`, within the allocated control words.
-        Ctrl::<SLOTS>(unsafe { *self.ctrl.as_ptr().add(group) })
-    }
-
-    #[inline]
-    fn set_word(&mut self, group: usize, word: Word) {
-        debug_assert!(group < self.groups as usize);
-        // SAFETY: `group < self.groups`, exclusive access via `&mut self`.
-        unsafe { *self.ctrl.as_ptr().add(group) = word.0 };
-    }
-
-    #[inline]
-    fn slots_of(ctrl: NonNull<u64>, groups: usize) -> NonNull<(K, V)> {
-        let offset = (groups * mem::size_of::<u64>()).next_multiple_of(mem::align_of::<(K, V)>());
-        // SAFETY: matches `raw::layout::<(K, V)>(groups)` offset inside the allocation.
-        unsafe { ctrl.cast::<u8>().add(offset).cast() }
-    }
-
-    #[inline]
-    fn slots(&self) -> NonNull<(K, V)> {
-        Self::slots_of(self.ctrl, self.groups as usize)
-    }
-
-    #[inline]
-    fn parts(&self) -> raw::Parts<(K, V)> {
-        raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups as usize }
-    }
-
-    #[inline]
-    fn slot_ptr(&self, index: usize) -> *mut (K, V) {
-        debug_assert!(index < self.groups as usize * SLOTS);
-        // SAFETY: `index < groups * SLOTS`, within the slots region.
-        unsafe { self.slots().as_ptr().add(index) }
-    }
-
-    #[inline]
-    fn slot_entry(&self, index: usize) -> &(K, V) {
-        // SAFETY: caller passes a live slot index from a probe or `Live` walk.
-        unsafe { &*self.slot_ptr(index) }
-    }
-
-    #[inline]
-    fn find<Q: ?Sized + Equivalent<K>>(&self, hash: u64, key: &Q) -> Option<usize> {
-        if self.groups == 0 {
-            return None;
-        }
-        find(hash, live_tag(hash), self.groups as usize, |group| self.word(group), |at| {
-            let index = at.index();
-            key.equivalent(&self.slot_entry(index).0).then_some(index)
-        })
-    }
-
-    #[inline]
-    fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
-        debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
-        let index = at.index();
-        // SAFETY: `at` is an EMPTY slot in this table's allocation.
-        unsafe { raw::fill(self.parts(), at, hash, entry) };
-        self.items += 1;
-        self.growth_left -= 1;
-        index
-    }
-
-    #[inline]
-    fn live(&self) -> Live {
-        Live::over(self.ctrl, self.groups as usize, self.len())
-    }
-
-    fn take(&mut self, index: usize) -> (K, V) {
-        let (group, slot) = (index / SLOTS, index % SLOTS);
-        let word = self.word(group);
-        debug_assert!(word.tag_at(slot) != DEAD && word.tag_at(slot) != EMPTY);
-        let (left, room) = raw::removal(word);
-        if room {
-            self.growth_left += 1;
-        }
-        self.set_word(group, word.with(slot, left));
-        self.items -= 1;
-        // SAFETY: slot was live and has just been untagged, so read once.
-        unsafe { self.slot_ptr(index).read() }
-    }
-
-    /// Iterates live `(&K, &V)` entries in slot order.
-    #[inline]
-    pub fn iter(&self) -> Iter<'_, K, V> {
-        Iter {
-            live: self.live(),
-            ctrl: self.ctrl,
-            groups: self.groups as usize,
-            slots: self.slots(),
-            marker: PhantomData,
-        }
-    }
+    compact_map_methods!(false);
 
     /// Iterates live keys in slot order.
     #[inline]
@@ -225,40 +130,6 @@ impl<'id, K, V, S> UnmanagedMap<'id, K, V, S> {
     #[inline]
     pub fn values(&self) -> impl ExactSizeIterator<Item = &V> + FusedIterator + '_ {
         self.iter().map(|(_, v)| v)
-    }
-
-    /// Drops every entry and resets all control tags to empty, keeping the allocation.
-    pub fn clear(&mut self) {
-        struct Untag<'m, 'id, K, V, S>(&'m mut UnmanagedMap<'id, K, V, S>);
-        impl<K, V, S> Drop for Untag<'_, '_, K, V, S> {
-            fn drop(&mut self) {
-                let groups = self.0.groups as usize;
-                for group in 0..groups {
-                    self.0.set_word(group, Ctrl::<SLOTS>(0));
-                }
-                self.0.growth_left = limit(groups) as u32;
-            }
-        }
-        let mut live = self.live();
-        self.items = 0;
-        let (ctrl, groups) = (self.ctrl, self.groups as usize);
-        let _untag = Untag(self);
-        while let Some(index) = live.next_in(ctrl, groups) {
-            // SAFETY: `index` was live before `clear` and is dropped once.
-            unsafe { Self::slots_of(ctrl, groups).as_ptr().add(index).drop_in_place() };
-        }
-    }
-
-    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
-    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, self.groups as usize) {
-            // SAFETY: `index` is live and exclusively borrowed.
-            let (key, value) = unsafe { &mut *self.slot_ptr(index) };
-            if !keep(key, value) {
-                drop(self.take(index));
-            }
-        }
     }
 
     /// Drops every live entry and frees the backing slab in `alloc`.
@@ -318,10 +189,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         }
     }
 
-    #[inline]
-    fn hash_of(&self, key: &K) -> u64 {
-        <S as KeyHash<K>>::hash_key(&self.hasher, key)
-    }
+    compact_lookup!();
 
     /// Reserves room for `additional` more entries without reallocating.
     pub fn try_reserve<A: Allocator>(
@@ -364,7 +232,8 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
             return Err(overflow);
         };
         let (ctrl, slots) = raw::allocate::<(K, V), _>(alloc.alloc(), groups)?;
-        debug_assert_eq!(slots, Self::slots_of(ctrl, groups));
+        // SAFETY: this block was just allocated for these groups of pairs.
+        debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
         // If `hash_of` panics during rehash, `self` still owns every entry and the fresh slab
         // owns nothing, so free the fresh slab on unwind.
         let fresh_guard = DropGuard::new((ctrl, groups), |(c, g)| {
@@ -400,16 +269,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         key: &K,
     ) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
         if self.growth_left > 0 {
-            return Ok(find_or_vacant(
-                hash,
-                live_tag(hash),
-                self.groups as usize,
-                |group| self.word(group),
-                |at| {
-                    let index = at.index();
-                    key.equivalent(&self.slot_entry(index).0).then_some(index)
-                },
-            ));
+            return Ok(self.probe(hash, key));
         }
         if let Some(index) = self.find(hash, key) {
             return Ok(Ok(index));
@@ -427,11 +287,7 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
     ) -> Result<Option<V>, Refused<(K, V)>> {
         let hash = self.hash_of(&key);
         match self.slot_for(alloc, hash, &key) {
-            Ok(Ok(index)) => {
-                // SAFETY: `index` is a live slot; replace its value in place.
-                let slot = unsafe { &mut *self.slot_ptr(index) };
-                Ok(Some(mem::replace(&mut slot.1, value)))
-            }
+            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.slot_entry_mut(index).1, value))),
             Ok(Err(at)) => {
                 self.put(at, hash, (key, value));
                 Ok(None)
@@ -454,45 +310,12 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         }
     }
 
-    /// Looks up `key`.
-    #[inline]
-    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
-    where
-        S: KeyHash<Q>,
-    {
-        let hash = self.hasher.hash_key(key);
-        let index = self.find(hash, key)?;
-        Some(&self.slot_entry(index).1)
-    }
-
-    /// Looks up `key` mutably.
-    #[inline]
-    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
-    where
-        S: KeyHash<Q>,
-    {
-        let hash = self.hasher.hash_key(key);
-        let index = self.find(hash, key)?;
-        // SAFETY: `index` is live and uniquely borrowed via `&mut self`.
-        Some(&mut unsafe { &mut *self.slot_ptr(index) }.1)
-    }
-
-    /// Whether `key` is present.
-    #[inline]
-    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
-    where
-        S: KeyHash<Q>,
-    {
-        self.get(key).is_some()
-    }
-
     /// Removes `key`, returning its value if present.
     pub fn remove<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<V>
     where
         S: KeyHash<Q>,
     {
-        let hash = self.hasher.hash_key(key);
-        let index = self.find(hash, key)?;
+        let index = self.find_key(key)?;
         Some(self.take(index).1)
     }
 }
@@ -512,32 +335,7 @@ pub struct Iter<'a, K, V> {
     marker: PhantomData<&'a (K, V)>,
 }
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
-    type Item = (&'a K, &'a V);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        let index = self.live.next_in(self.ctrl, self.groups)?;
-        // SAFETY: `index` is live and borrowed for `'a`.
-        let (k, v) = unsafe { &*self.slots.as_ptr().add(index) };
-        Some((k, v))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.live.left();
-        (rem, Some(rem))
-    }
-}
-
-impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.live.left()
-    }
-}
-
-impl<K, V> FusedIterator for Iter<'_, K, V> {}
+compact_iter!();
 
 #[cfg(test)]
 mod tests {

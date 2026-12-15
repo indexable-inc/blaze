@@ -1,8 +1,8 @@
 // Follows `src/tools/rustfmt/src/imports.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::borrow::Cow;
 use core::cmp::Ordering;
 use core::fmt;
+use std::borrow::Cow;
 
 use core::hash::{Hash, Hasher};
 
@@ -461,21 +461,18 @@ impl UseTree {
 
         let style_edition = context.config.style_edition();
 
-        match a.kind {
-            UseTreeKind::Glob(_) => {
-                // in case of a global path and the glob starts at the root, e.g., "::*"
-                if a.prefix.segments.len() == 1 && leading_modsep {
-                    let kind = UseSegmentKind::Ident("".to_owned(), None);
-                    result.path.push(UseSegment {
-                        kind,
-                        style_edition,
-                    });
-                }
-                result.path.push(UseSegment {
-                    kind: UseSegmentKind::Glob,
-                    style_edition,
-                });
-            }
+        // Preserve the root in `::*` and `::{foo, bar}`.
+        if leading_modsep
+            && a.prefix.segments.len() == 1
+            && !matches!(a.kind, UseTreeKind::Simple(_))
+        {
+            result.path.push(UseSegment {
+                kind: UseSegmentKind::Ident(String::new(), None),
+                style_edition,
+            });
+        }
+        let kind = match a.kind {
+            UseTreeKind::Glob(_) => UseSegmentKind::Glob,
             UseTreeKind::Nested {
                 items: ref list, ..
             } => {
@@ -494,27 +491,14 @@ impl UseTree {
                     false,
                 );
 
-                // in case of a global path and the nested list starts at the root,
-                // e.g., "::{foo, bar}"
-                if a.prefix.segments.len() == 1 && leading_modsep {
-                    let kind = UseSegmentKind::Ident("".to_owned(), None);
-                    result.path.push(UseSegment {
-                        kind,
-                        style_edition,
-                    });
-                }
-                let kind = UseSegmentKind::List(
+                UseSegmentKind::List(
                     list.iter()
                         .zip(items)
                         .map(|(t, list_item)| {
                             Self::from_ast(context, &t.inner, Some(list_item), None, None, None)
                         })
                         .collect(),
-                );
-                result.path.push(UseSegment {
-                    kind,
-                    style_edition,
-                });
+                )
             }
             UseTreeKind::Simple(ref rename) => {
                 // If the path has leading double colons and is composed of only 2 segments, then we
@@ -536,23 +520,20 @@ impl UseTree {
                         Some(rewrite_ident(context, ident).to_owned())
                     }
                 });
-                let kind = match name.as_ref() {
+                // The prefix already includes the final identifier without its alias.
+                result.path.pop();
+                match name.as_ref() {
                     "self" => UseSegmentKind::Slf(alias),
                     "super" => UseSegmentKind::Super(alias),
                     "crate" => UseSegmentKind::Crate(alias),
                     _ => UseSegmentKind::Ident(name, alias),
-                };
-
-                let segment = UseSegment {
-                    kind,
-                    style_edition,
-                };
-
-                // `name` is already in result.
-                result.path.pop();
-                result.path.push(segment);
+                }
             }
-        }
+        };
+        result.path.push(UseSegment {
+            kind,
+            style_edition,
+        });
         result
     }
 
@@ -938,17 +919,14 @@ impl Ord for UseSegment {
                 .all(|c| c.is_uppercase() || c == '_' || c.is_numeric())
         }
 
+        let compare_aliases = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(sa), Some(sb)) if self.style_edition >= StyleEdition::Edition2024 => {
+                version_sort(sa.trim_start_matches("r#"), sb.trim_start_matches("r#"))
+            }
+            _ => a.cmp(b),
+        };
         match (&self.kind, &other.kind) {
-            (Slf(a), Slf(b)) | (Super(a), Super(b)) | (Crate(a), Crate(b)) => match (a, b) {
-                (Some(sa), Some(sb)) => {
-                    if self.style_edition >= StyleEdition::Edition2024 {
-                        version_sort(sa.trim_start_matches("r#"), sb.trim_start_matches("r#"))
-                    } else {
-                        a.cmp(b)
-                    }
-                }
-                (_, _) => a.cmp(b),
-            },
+            (Slf(a), Slf(b)) | (Super(a), Super(b)) | (Crate(a), Crate(b)) => compare_aliases(a, b),
             (Glob, Glob) => Ordering::Equal,
             (Ident(pia, aa), Ident(pib, ab)) => {
                 let (ia, ib) = if self.style_edition >= StyleEdition::Edition2024 {
@@ -972,21 +950,7 @@ impl Ord for UseSegment {
                     sorting_key(ia).cmp(&sorting_key(ib))
                 };
 
-                if ident_ord != Ordering::Equal {
-                    return ident_ord;
-                }
-                match (aa, ab) {
-                    (None, Some(_)) => Ordering::Less,
-                    (Some(_), None) => Ordering::Greater,
-                    (Some(aas), Some(abs)) => {
-                        if self.style_edition >= StyleEdition::Edition2024 {
-                            version_sort(aas.trim_start_matches("r#"), abs.trim_start_matches("r#"))
-                        } else {
-                            aas.cmp(abs)
-                        }
-                    }
-                    (None, None) => Ordering::Equal,
-                }
+                ident_ord.then_with(|| compare_aliases(aa, ab))
             }
             (List(a), List(b)) => a.iter().cmp(b.iter()),
             (Slf(_), _) => Ordering::Less,
@@ -1097,10 +1061,6 @@ fn rewrite_nested_use_tree(
 }
 
 impl Rewrite for UseSegment {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     fn rewrite_result(&self, context: &RewriteContext<'_>, shape: Shape) -> RewriteResult {
         Ok(match self.kind {
             UseSegmentKind::Ident(ref ident, Some(ref rename)) => {
@@ -1130,10 +1090,6 @@ impl Rewrite for UseSegment {
 }
 
 impl Rewrite for UseTree {
-    fn rewrite(&self, context: &RewriteContext<'_>, shape: Shape) -> Option<String> {
-        self.rewrite_result(context, shape).ok()
-    }
-
     // This does NOT format attributes and visibility or add a trailing `;`.
     fn rewrite_result(&self, context: &RewriteContext<'_>, mut shape: Shape) -> RewriteResult {
         let mut result = String::with_capacity(256);

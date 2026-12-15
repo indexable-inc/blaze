@@ -70,9 +70,9 @@ use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
 use bstd::procs::Exit;
 use bstd::procs::hermetic::{Capture, ClockSpec, Fault, Hermetic, HermeticCapOpts, HermeticOpts, HermeticSpec, HermeticStreams, Level, Program, ReportSpec, Stop};
 
-use crate::guarded::{Guarded, Scratch, SharedGuarded, guard, shared_guard};
-use crate::native_c::{DiskFacts, FileArea, GuestToday, Laid, ShelfClang};
-use crate::native_script::{NATIVE_BUDGET, OutDir, listed_under, store_out_dir};
+use crate::guarded::{Guarded, Scratch, SharedGuarded, guard, join_parts as joined, shared_guard};
+use crate::native_c::{DiskFacts, FileArea, GuestToday, Laid, ShelfClang, refused, replace_all};
+use crate::native_script::{NATIVE_BUDGET, OutDir, listed_under, slice_contains as holds, store_out_dir};
 use crate::record::subdir_for_abs;
 
 /// Each compile's deadline: the slowest of aws-lc's objects is far under it.
@@ -299,7 +299,7 @@ pub fn run_tasks<'a, 'b>(
                 folder.0.push_str("/states/");
                 folder.0.push_str(record.as_str());
                 folder.0.push('/');
-                folder.0.push_str(itoa(state as u32, &mut [0u8; 10]));
+                folder.0.push_str(blaze_core::decimal::decimal(u64::from(state as u32), &mut [0; 20]));
                 lay_state(outputs, state as u32, folder.0.as_str())
                     .map_err(|words| TasksError::Lay {
                         package,
@@ -451,20 +451,6 @@ fn lay_state<'a>(
         done.map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{path}: {e}")))?;
     }
     Ok(())
-}
-
-/// `n` in decimal, written into `buf`.
-fn itoa(mut n: u32, buf: &mut [u8; 10]) -> &str {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    core::str::from_utf8(&buf[at..]).expect("native_c_tasks itoa: digits are ASCII")
 }
 
 /// A request's text as a command line (its argv, `\0` a space): guest paths, as the script ran.
@@ -806,18 +792,6 @@ fn to_guest<'a>(text: &str, pairs: &[(&str, &str)]) -> Guarded<'a, CapString> us
     shown
 }
 
-fn replace_all<'a>(text: &str, from: &str, to: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::new(), alloc);
-    let mut rest = text;
-    while let Some(at) = rest.find(from) {
-        out.0.push_str(&rest[..at]);
-        out.0.push_str(to);
-        rest = &rest[at + from.len()..];
-    }
-    out.0.push_str(rest);
-    out
-}
-
 /// The shelf program a C toolchain variable's first word names, by its file name: the tree's
 /// compiler and archiver are always the pinned ones (`cc`, `gcc` and `clang` are the shelf's
 /// `clang`; `c++`, `g++`, `clang++` its `clang++`; `ar` its `llvm-ar`); `None` leaves the word.
@@ -831,30 +805,11 @@ fn shelf_program(word: &str) -> Option<&'static str> {
     }
 }
 
-/// A variable's value made one string from parts.
-fn joined<'a>(parts: &[&str]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
-    let mut out = guard(CapString::new(), alloc);
-    for &part in parts {
-        out.0.push_str(part);
-    }
-    out
-}
-
-fn refused_words<'a>(parts: &[&str], alloc: Alloc<'a>) -> Refused<'a> {
-    let words = with alloc = alloc { joined(parts) };
-    Refused { words: String::from_str_in(words.0.as_str(), alloc) }
-}
-
 fn scratch_text<'a>(text: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
     guard(CapString::from_str(text), alloc)
 }
 
 type StepVars<'a> = CapVec<(Guarded<'a, CapString>, Guarded<'a, CapString>)>;
-
-/// Whether `bytes` holds `needle` anywhere.
-fn holds(bytes: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == needle)
-}
 
 /// Writes `bytes` to `path` inside a process tree's staging directory.
 fn write_tree_file<E>(path: &str, bytes: &[u8], on_err: impl FnOnce(&dyn fmt::Display) -> E) -> Result<(), E> {
@@ -986,7 +941,7 @@ fn build_tree_mounts<'a, 'b>(
     output_folder: &'b str,
     key: ContentId,
 ) -> Result<(Scratch<'a, Root<'static>>, Scratch<'a, Mount<'b>>, RootId), Refused<'a>> using alloc: Alloc<'a> {
-    let fail = |parts: &[&str]| refused_words(parts, alloc);
+    let fail = |parts: &[&str]| refused(alloc, parts);
     let mut root_list = Scratch::with_capacity(read_roots.len() + 2);
     let mut mounts = Scratch::with_capacity(read_roots.len() + 2);
     for (at, (folder, digest)) in read_roots.iter().enumerate() {
@@ -1009,7 +964,7 @@ impl TreeRunner for ShelfTree<'_> {
     fn run<'a>(&mut self, job: &TreeJob<'_, '_>, outputs: &OutputsRef<'_>, key: ContentId, alloc: Alloc<'a>) -> Result<TreeRan<'a>, Refused<'a>> {
         let setting = self.setting;
         let (shelf, sdk) = (setting.shelf.host, setting.sdk.host);
-        let fail = |parts: &[&str]| refused_words(parts, alloc);
+        let fail = |parts: &[&str]| refused(alloc, parts);
 
         // 1. The tree's folder made anew, the state laid as its `out`, its own `tmp`.
         let named = blaze_hex::encode_in(&key.0, alloc);
@@ -1340,14 +1295,14 @@ impl TreeRunner for ShelfTree<'_> {
                 level: Level::Inputs,
                 report: ReportSpec::WholeRoots,
             })
-            .map_err(|error| refused_words(&["the process tree's spec was refused: ", &format!("{:?} ({:?})", error.fault, error.rule)], alloc))?;
+            .map_err(|error| refused(alloc, &["the process tree's spec was refused: ", &format!("{:?} ({:?})", error.fault, error.rule)]))?;
             let ran = match hermetic.run(&cx, &spec, &files, alloc) {
                 Ok(ran) => ran,
                 Err(error) => {
                     return match error.fault {
                         Fault::Stopped(Stop::Deadline) => Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: String::new_in(alloc) }),
                         Fault::Stopped(_) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: String::new_in(alloc) }),
-                        fault => Err(refused_words(&["the process tree was refused: ", &format!("{fault:?} ({:?})", error.rule)], alloc)),
+                        fault => Err(refused(alloc, &["the process tree was refused: ", &format!("{fault:?} ({:?})", error.rule)])),
                     };
                 }
             };

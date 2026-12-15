@@ -8,57 +8,15 @@
 //! over extended twisted Edwards coordinates `(X : Y : Z : T)` on `GF(2^255 - 19)`.
 
 use core::fmt;
-use core::hint::black_box;
 
 use blaze_ed25519::sha512::Sha512;
 
 use crate::ct::{Choice, zeroize_bytes, zeroize_u64};
-
-const MASK51: u64 = (1u64 << 51) - 1;
-const MASK51_128: u128 = (1u128 << 51) - 1;
-
-#[inline]
-const fn u128_low51(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = (x & MASK51_128).to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn u128_low64(x: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = x.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-// ---------------------------------------------------------------------------
-// Constant-time GF(2^255 - 19) field arithmetic (5x51-bit limbs)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct Fe([u64; 5]);
+use crate::der::read_der_tlv;
+use crate::limb::u128_lo;
+use crate::x25519::Fe;
 
 impl Fe {
-    const ZERO: Self = Self([0, 0, 0, 0, 0]);
-    const ONE: Self = Self([1, 0, 0, 0, 0]);
-
-    const fn from_bytes(bytes: &[u8; 32]) -> Self {
-        let [
-            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18,
-            b19, b20, b21, b22, b23, b24, b25, b26, b27, b28, b29, b30, b31,
-        ] = *bytes;
-        let l0 = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-        let l1 = u64::from_le_bytes([b6, b7, b8, b9, b10, b11, b12, b13]);
-        let l2 = u64::from_le_bytes([b12, b13, b14, b15, b16, b17, b18, b19]);
-        let l3 = u64::from_le_bytes([b19, b20, b21, b22, b23, b24, b25, b26]);
-        let l4 = u64::from_le_bytes([b24, b25, b26, b27, b28, b29, b30, b31]);
-        Self([
-            l0 & MASK51,
-            (l1 >> 3) & MASK51,
-            (l2 >> 6) & MASK51,
-            (l3 >> 1) & MASK51,
-            (l4 >> 12) & MASK51,
-        ])
-    }
-
     /// `d = -121665 / 121666 mod (2^255 - 19)` (RFC 8032 §5.1).
     const D: Self = Self::from_bytes(&[
         0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75, 0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70,
@@ -82,180 +40,6 @@ impl Fe {
         0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
         0x66, 0x66,
     ]);
-
-    #[inline]
-    const fn reduce_weak(mut self) -> Self {
-        let c0 = self.0[0] >> 51;
-        self.0[0] &= MASK51;
-        self.0[1] += c0;
-        let c1 = self.0[1] >> 51;
-        self.0[1] &= MASK51;
-        self.0[2] += c1;
-        let c2 = self.0[2] >> 51;
-        self.0[2] &= MASK51;
-        self.0[3] += c2;
-        let c3 = self.0[3] >> 51;
-        self.0[3] &= MASK51;
-        self.0[4] += c3;
-        let c4 = self.0[4] >> 51;
-        self.0[4] &= MASK51;
-        self.0[0] += c4 * 19;
-        self
-    }
-
-    #[inline]
-    const fn add(self, rhs: Self) -> Self {
-        Self([
-            self.0[0] + rhs.0[0],
-            self.0[1] + rhs.0[1],
-            self.0[2] + rhs.0[2],
-            self.0[3] + rhs.0[3],
-            self.0[4] + rhs.0[4],
-        ])
-        .reduce_weak()
-    }
-
-    #[inline]
-    const fn sub(self, rhs: Self) -> Self {
-        // Add 2*p so every limb subtraction is non-negative (inputs weakly reduced < 2^52).
-        const TWO_P0: u64 = 0x000f_ffff_ffff_ffda;
-        const TWO_P1234: u64 = 0x000f_ffff_ffff_fffe;
-        Self([
-            (self.0[0] + TWO_P0) - rhs.0[0],
-            (self.0[1] + TWO_P1234) - rhs.0[1],
-            (self.0[2] + TWO_P1234) - rhs.0[2],
-            (self.0[3] + TWO_P1234) - rhs.0[3],
-            (self.0[4] + TWO_P1234) - rhs.0[4],
-        ])
-        .reduce_weak()
-    }
-
-    fn mul(self, rhs: Self) -> Self {
-        let [s0, s1, s2, s3, s4] = self.0;
-        let [o0, o1, o2, o3, o4] = rhs.0;
-        let (a0, a1, a2, a3, a4) = (
-            u128::from(s0),
-            u128::from(s1),
-            u128::from(s2),
-            u128::from(s3),
-            u128::from(s4),
-        );
-        let (b0, b1, b2, b3, b4) = (
-            u128::from(o0),
-            u128::from(o1),
-            u128::from(o2),
-            u128::from(o3),
-            u128::from(o4),
-        );
-        let (b1_19, b2_19, b3_19, b4_19) = (b1 * 19, b2 * 19, b3 * 19, b4 * 19);
-
-        let t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-        let mut t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-        let mut t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-        let mut t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-        let mut t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-
-        t1 += t0 >> 51;
-        let mut r0 = u128_low51(t0);
-        t2 += t1 >> 51;
-        let mut r1 = u128_low51(t1);
-        t3 += t2 >> 51;
-        let r2 = u128_low51(t2);
-        t4 += t3 >> 51;
-        let r3 = u128_low51(t3);
-        let carry = u128_low64(t4 >> 51);
-        let r4 = u128_low51(t4);
-
-        r0 += carry * 19;
-        r1 += r0 >> 51;
-        r0 &= MASK51;
-        Self([r0, r1, r2, r3, r4])
-    }
-
-    #[inline]
-    fn sq(self) -> Self {
-        self.mul(self)
-    }
-
-    fn pow2k(mut self, mut k: u32) -> Self {
-        while k > 0 {
-            self = self.sq();
-            k -= 1;
-        }
-        self
-    }
-
-    fn invert(self) -> Self {
-        let t0 = self.sq();
-        let t1 = t0.sq().sq();
-        let t2 = self.mul(t1);
-        let t3 = t0.mul(t2);
-        let t4 = t3.sq();
-        let t5 = t2.mul(t4);
-        let t6 = t5.pow2k(5).mul(t5);
-        let t7 = t6.pow2k(10).mul(t6);
-        let t8 = t7.pow2k(20).mul(t7);
-        let t9 = t8.pow2k(10).mul(t6);
-        let t10 = t9.pow2k(50).mul(t9);
-        let t11 = t10.pow2k(100).mul(t10);
-        let t12 = t11.pow2k(50).mul(t9);
-        t12.pow2k(5).mul(t3)
-    }
-
-    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
-        Self([
-            cond.select_u64(if_true.0[0], if_false.0[0]),
-            cond.select_u64(if_true.0[1], if_false.0[1]),
-            cond.select_u64(if_true.0[2], if_false.0[2]),
-            cond.select_u64(if_true.0[3], if_false.0[3]),
-            cond.select_u64(if_true.0[4], if_false.0[4]),
-        ])
-    }
-
-    fn to_bytes(self) -> [u8; 32] {
-        let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.0;
-        for _ in 0..2u8 {
-            h1 += h0 >> 51;
-            h0 &= MASK51;
-            h2 += h1 >> 51;
-            h1 &= MASK51;
-            h3 += h2 >> 51;
-            h2 &= MASK51;
-            h4 += h3 >> 51;
-            h3 &= MASK51;
-            h0 += (h4 >> 51) * 19;
-            h4 &= MASK51;
-        }
-        let mut q = (h0 + 19) >> 51;
-        q = (h1 + q) >> 51;
-        q = (h2 + q) >> 51;
-        q = (h3 + q) >> 51;
-        q = black_box((h4 + q) >> 51);
-
-        h0 += 19 * q;
-        h1 += h0 >> 51;
-        h0 &= MASK51;
-        h2 += h1 >> 51;
-        h1 &= MASK51;
-        h3 += h2 >> 51;
-        h2 &= MASK51;
-        h4 += h3 >> 51;
-        h3 &= MASK51;
-        h4 &= MASK51;
-
-        let [w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7] = (h0 | (h1 << 51)).to_le_bytes();
-        let [w1_0, w1_1, w1_2, w1_3, w1_4, w1_5, w1_6, w1_7] =
-            ((h1 >> 13) | (h2 << 38)).to_le_bytes();
-        let [w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7] =
-            ((h2 >> 26) | (h3 << 25)).to_le_bytes();
-        let [w3_0, w3_1, w3_2, w3_3, w3_4, w3_5, w3_6, w3_7] =
-            ((h3 >> 39) | (h4 << 12)).to_le_bytes();
-        [
-            w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7, w1_0, w1_1, w1_2, w1_3, w1_4, w1_5,
-            w1_6, w1_7, w2_0, w2_1, w2_2, w2_3, w2_4, w2_5, w2_6, w2_7, w3_0, w3_1, w3_2, w3_3,
-            w3_4, w3_5, w3_6, w3_7,
-        ]
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +211,7 @@ fn scalar_mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u64; 4] {
     let mut carry = 0u128;
     for (dst, &p) in wide_limbs.iter_mut().zip(prod.iter()) {
         let total = p + carry;
-        *dst = u128_low64(total);
+        *dst = u128_lo(total);
         carry = total >> 64;
     }
     let mut wide_bytes = [0u8; 64];
@@ -464,18 +248,7 @@ pub struct Ed25519SigningKey {
     public: [u8; 32],
 }
 
-impl Drop for Ed25519SigningKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.scalar);
-        zeroize_bytes(&mut self.prefix);
-    }
-}
-
-impl fmt::Debug for Ed25519SigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Ed25519SigningKey([REDACTED])")
-    }
-}
+redacted_debug!(Ed25519SigningKey, wipe scalar, prefix);
 
 impl Ed25519SigningKey {
     /// Construct an Ed25519 signing key from a 32-byte seed (RFC 8032 §5.1.5).
@@ -503,17 +276,17 @@ impl Ed25519SigningKey {
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEd25519Key> {
         const ED25519_ALG_ID: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
 
-        let outer = read_der_tlv(der, 0x30)?;
+        let outer = read_der_tlv::<2>(der, 0x30).ok_or(InvalidEd25519Key)?;
         if !outer.1.is_empty() {
             return Err(InvalidEd25519Key);
         }
-        let (ver, rest) = read_der_tlv(outer.0, 0x02)?;
+        let (ver, rest) = read_der_tlv::<2>(outer.0, 0x02).ok_or(InvalidEd25519Key)?;
         if ver != [0x00] && ver != [0x01] {
             return Err(InvalidEd25519Key);
         }
         let rest = rest.strip_prefix(ED25519_ALG_ID).ok_or(InvalidEd25519Key)?;
-        let (priv_outer, rest) = read_der_tlv(rest, 0x04)?;
-        let (seed_slice, priv_tail) = read_der_tlv(priv_outer, 0x04)?;
+        let (priv_outer, rest) = read_der_tlv::<2>(rest, 0x04).ok_or(InvalidEd25519Key)?;
+        let (seed_slice, priv_tail) = read_der_tlv::<2>(priv_outer, 0x04).ok_or(InvalidEd25519Key)?;
         if !priv_tail.is_empty() || seed_slice.len() != 32 {
             return Err(InvalidEd25519Key);
         }
@@ -524,11 +297,11 @@ impl Ed25519SigningKey {
 
         // Optional trailing v2 attributes ([0]) and/or publicKey ([1]).
         let mut tail = rest;
-        if let Some((_attrs, next)) = read_der_tlv(tail, 0xa0).ok() {
+        if let Some((_attrs, next)) = read_der_tlv::<2>(tail, 0xa0) {
             tail = next;
         }
         if !tail.is_empty() {
-            let (pub_bits, after) = read_der_tlv(tail, 0x81)?;
+            let (pub_bits, after) = read_der_tlv::<2>(tail, 0x81).ok_or(InvalidEd25519Key)?;
             if !after.is_empty() {
                 return Err(InvalidEd25519Key);
             }
@@ -594,35 +367,6 @@ impl Ed25519SigningKey {
         sig[32..].copy_from_slice(&s_bytes);
         sig
     }
-}
-
-fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), InvalidEd25519Key> {
-    let (&tag, rest) = input.split_first().ok_or(InvalidEd25519Key)?;
-    if tag != expected_tag {
-        return Err(InvalidEd25519Key);
-    }
-    let (&len_byte, rest) = rest.split_first().ok_or(InvalidEd25519Key)?;
-    let (len, rest) = if (len_byte & 0x80) == 0 {
-        (usize::from(len_byte), rest)
-    } else {
-        let count = usize::from(len_byte & 0x7f);
-        if count == 0 || count > 2 {
-            return Err(InvalidEd25519Key);
-        }
-        let (len_bytes, rest) = rest.split_at_checked(count).ok_or(InvalidEd25519Key)?;
-        if len_bytes[0] == 0 {
-            return Err(InvalidEd25519Key);
-        }
-        let mut val = 0usize;
-        for &b in len_bytes {
-            val = (val << 8) | usize::from(b);
-        }
-        if val < 128 {
-            return Err(InvalidEd25519Key);
-        }
-        (val, rest)
-    };
-    rest.split_at_checked(len).ok_or(InvalidEd25519Key)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
 use blaze_own::Alloc;
 
 use super::*;
-use crate::rustfmt_diff::{DiffLine, Mismatch, make_diff};
+use crate::rustfmt_diff::{DiffLine, Mismatch};
 
 /// rustfmt's JSON (serde_json's `to_writer` over serde's derive): one line, no blanks, each
 /// struct's keys in declaration order. blaze-json escapes a string as serde_json does (`\"`,
@@ -26,12 +26,30 @@ pub(crate) struct JsonEmitter<'a> {
 
 #[derive(Debug, Default, PartialEq)]
 struct MismatchedBlock {
-    original_begin_line: u32,
-    original_end_line: u32,
-    expected_begin_line: u32,
-    expected_end_line: u32,
-    original: String,
-    expected: String,
+    original: ChangedLines,
+    expected: ChangedLines,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ChangedLines {
+    begin: u32,
+    end: u32,
+    text: String,
+}
+
+impl ChangedLines {
+    fn new(begin: u32) -> Self {
+        Self { begin, end: begin, text: String::new() }
+    }
+
+    fn push(&mut self, line: &str) {
+        // Even an empty line contributes a newline. The end is inclusive.
+        if !self.text.is_empty() {
+            self.end += 1;
+        }
+        self.text.push_str(line);
+        self.text.push('\n');
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -54,12 +72,12 @@ impl<A: Allocator + Clone> ToValue<A> for MismatchedBlock {
         let a = || alloc.clone();
         map_of(
             [
-                ("original_begin_line", self.original_begin_line.to_value(a())),
-                ("original_end_line", self.original_end_line.to_value(a())),
-                ("expected_begin_line", self.expected_begin_line.to_value(a())),
-                ("expected_end_line", self.expected_end_line.to_value(a())),
-                ("original", self.original.to_value(a())),
-                ("expected", self.expected.to_value(a())),
+                ("original_begin_line", self.original.begin.to_value(a())),
+                ("original_end_line", self.original.end.to_value(a())),
+                ("expected_begin_line", self.expected.begin.to_value(a())),
+                ("expected_end_line", self.expected.end.to_value(a())),
+                ("original", self.original.text.to_value(a())),
+                ("expected", self.expected.text.to_value(a())),
             ],
             a(),
         )
@@ -90,75 +108,23 @@ impl<'a> JsonEmitter<'a> {
         writeln!(output)
     }
 
-    pub(crate) fn emit_formatted_file(
-        &mut self,
-        _output: &mut impl Write,
-        FormattedFile {
-            filename,
-            original_text,
-            formatted_text,
-        }: FormattedFile<'_>,
-    ) -> Result<EmitterResult, io::Error> {
-        const CONTEXT_SIZE: usize = 0;
-        let diff = make_diff(original_text, formatted_text, CONTEXT_SIZE);
-        let has_diff = !diff.is_empty();
-
-        if has_diff {
-            self.add_misformatted_file(filename, diff)?;
-        }
-
-        Ok(EmitterResult { has_diff })
-    }
-}
-
-impl JsonEmitter<'_> {
-    fn add_misformatted_file(
-        &mut self,
-        filename: &FileName,
-        diff: Vec<Mismatch>,
-    ) -> Result<(), io::Error> {
+    pub(super) fn add_misformatted_file(&mut self, filename: &FileName, diff: Vec<Mismatch>) {
         let mut mismatches = Vec::with_capacity(diff.len());
         for mismatch in diff {
-            let original_begin_line = mismatch.line_number_orig;
-            let expected_begin_line = mismatch.line_number;
-            let mut original_end_line = original_begin_line;
-            let mut expected_end_line = expected_begin_line;
-            let mut original_line_counter = 0;
-            let mut expected_line_counter = 0;
-            let mut original = String::new();
-            let mut expected = String::new();
-
+            let mut original = ChangedLines::new(mismatch.line_number_orig);
+            let mut expected = ChangedLines::new(mismatch.line_number);
             for line in mismatch.lines {
                 match line {
-                    DiffLine::Expected(msg) => {
-                        expected_end_line = expected_begin_line + expected_line_counter;
-                        expected_line_counter += 1;
-                        expected.push_str(&msg);
-                        expected.push('\n');
-                    }
-                    DiffLine::Resulting(msg) => {
-                        original_end_line = original_begin_line + original_line_counter;
-                        original_line_counter += 1;
-                        original.push_str(&msg);
-                        original.push('\n');
-                    }
+                    DiffLine::Expected(msg) => expected.push(&msg),
+                    DiffLine::Resulting(msg) => original.push(&msg),
                     DiffLine::Context(_) => continue,
                 }
             }
-
-            mismatches.push(MismatchedBlock {
-                original_begin_line,
-                original_end_line,
-                expected_begin_line,
-                expected_end_line,
-                original,
-                expected,
-            });
+            mismatches.push(MismatchedBlock { original, expected });
         }
         self.mismatched_files.push(MismatchedFile {
             name: format!("{filename}"),
             mismatches,
         });
-        Ok(())
     }
 }

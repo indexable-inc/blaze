@@ -11,6 +11,29 @@ mod peer_race;
 mod sim;
 mod submodule;
 
+pub(crate) fn make_crate(name: &str, version: &str, lib_rs: &[u8]) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
+    use blaze_own::Vec as OwnVec;
+    use blaze_tar::{Make, Writer};
+    use blaze_text::{Writes as _, text_in};
+
+    let a = blaze_own::testing::heap().alloc();
+    let mut tar = OwnVec::new_in(a);
+    let mut w = Writer::new();
+    let folder = text_in(a, |o| o.str(name).str("-").str(version));
+    w.entry(folder.as_str(), Make::Dir, &[], &mut tar).expect("dir");
+    let manifest_path = text_in(a, |o| o.str(folder.as_str()).str("/Cargo.toml"));
+    let manifest_body = text_in(a, |o| {
+        o.str("[package]\nname = \"").str(name).str("\"\nversion = \"").str(version).str("\"\n")
+    });
+    w.entry(manifest_path.as_str(), Make::File { exec: false }, manifest_body.as_bytes(), &mut tar).expect("manifest");
+    let lib_path = text_in(a, |o| o.str(folder.as_str()).str("/src/lib.rs"));
+    w.entry(lib_path.as_str(), Make::File { exec: false }, lib_rs, &mut tar).expect("lib");
+    w.finish(&mut tar).expect("tar end");
+    let mut gz = OwnVec::new_in(a);
+    blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, a, &mut gz).expect("gzip");
+    gz
+}
+
 #[test]
 fn digests_parse_and_print_as_algo_colon_hex() {
     let sha256 = Digest::of(Algo::Sha256, b"abc");

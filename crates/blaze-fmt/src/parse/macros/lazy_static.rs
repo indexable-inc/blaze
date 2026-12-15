@@ -3,7 +3,7 @@
 use crate::ast;
 use crate::ast::token;
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{FollowedByType, exp};
+use crate::parse::stream::{FollowedByType, PErr, Parser, exp};
 use crate::span::symbol;
 
 use crate::rewrite::RewriteContext;
@@ -13,38 +13,22 @@ pub(crate) fn parse_lazy_static(
     ts: &TokenStream,
 ) -> Option<Vec<(ast::Visibility, symbol::Ident, Box<ast::Ty>, Box<ast::Expr>)>> {
     let mut result = vec![];
-    let mut parser = super::build_parser(context, ts);
-    macro_rules! parse_or {
-        ($method:ident $(,)* $($arg:expr),* $(,)*) => {
-            match parser.$method($($arg,)*) {
-                Ok(val) => {
-                    if parser.dcx().has_errors().is_some() {
-                        parser.dcx().reset_err_count();
-                        return None;
-                    } else {
-                        val
-                    }
-                }
-                Err(err) => {
-                    err.cancel();
-                    parser.dcx().reset_err_count();
-                    return None;
-                }
-            }
-        }
-    }
+    let mut parser = Parser::new(context.psess, ts);
     while parser.token.kind != token::Eof {
         // Parse a `lazy_static!` item.
-        // FIXME: These `eat_*` calls should be converted to `parse_or` to avoid
+        // FIXME: These `eat_*` calls should be required to avoid
         // silently formatting malformed lazy-statics.
-        let vis = parse_or!(parse_visibility, FollowedByType::No);
+        let vis = parser
+            .parse_visibility(FollowedByType::No)
+            .map_err(PErr::cancel)
+            .ok()?;
         let _ = parser.eat_keyword(exp!(Static));
         let _ = parser.eat_keyword(exp!(Ref));
-        let id = parse_or!(parse_ident);
+        let id = parser.parse_ident().map_err(PErr::cancel).ok()?;
         let _ = parser.eat(exp!(Colon));
-        let ty = parse_or!(parse_ty);
+        let ty = parser.parse_ty().map_err(PErr::cancel).ok()?;
         let _ = parser.eat(exp!(Eq));
-        let expr = parse_or!(parse_expr);
+        let expr = parser.parse_expr().map_err(PErr::cancel).ok()?;
         let _ = parser.eat(exp!(Semi));
         result.push((vis, id, ty, expr));
     }

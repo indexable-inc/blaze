@@ -863,39 +863,28 @@ pub(crate) fn answer_rustc_print<'e>(
     // Extract `--crate-name` and `--crate-type` flags (matching `PINNED_RUSTC_SH_BODY`).
     let mut crate_name: Option<&str> = None;
     let mut crate_types: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i];
-        if let Some(val) = arg.strip_prefix("--crate-name=") {
-            crate_name = Some(val);
-        } else if arg == "--crate-name" {
-            if let Some(&val) = args.get(i + 1) {
-                crate_name = Some(val);
-                i += 1;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some(pair) => pair,
+            None if matches!(arg, "--crate-name" | "--crate-type") => {
+                let Some(value) = args.next() else { break };
+                (arg, value)
             }
-        } else if let Some(val) = arg.strip_prefix("--crate-type=") {
-            for ct in val.split(',').filter(|s| !s.is_empty()) {
-                crate_types.push(ct);
-            }
-        } else if arg == "--crate-type" {
-            if let Some(&val) = args.get(i + 1) {
-                for ct in val.split(',').filter(|s| !s.is_empty()) {
-                    crate_types.push(ct);
-                }
-                i += 1;
-            }
+            None => continue,
+        };
+        match flag {
+            "--crate-name" => crate_name = Some(value),
+            "--crate-type" => crate_types.extend(value.split(',').filter(|s| !s.is_empty())),
+            _ => {}
         }
-        i += 1;
     }
+    let cn = crate_name.filter(|s| !s.is_empty()).unwrap_or("rust_out");
 
     match what {
         "cfg" => {
             let same_target = req_target.is_none_or(|t| t.is_empty() || t == default_target);
-            if same_target {
-                Ok(pinned_cfg_text(env, eff_target))
-            } else {
-                Ok(pinned_cfg_text(&[], eff_target))
-            }
+            Ok(pinned_cfg_text(if same_target { env } else { &[] }, eff_target))
         }
         "target-list" => Ok(pinned_target_list_text(host, eff_target)),
         "target-features" => {
@@ -910,51 +899,33 @@ pub(crate) fn answer_rustc_print<'e>(
             out.push('\n');
             Ok(out)
         }
-        "crate-name" => {
-            let cn = crate_name.filter(|s| !s.is_empty()).unwrap_or("rust_out");
-            Ok(format!("{cn}\n"))
-        }
+        "crate-name" => Ok(format!("{cn}\n")),
         "sysroot" => Ok("/blaze-pinned-sysroot\n".to_owned()),
         "target-libdir" => Ok(format!("/blaze-pinned-sysroot/lib/rustlib/{eff_target}/lib\n")),
         "file-names" => {
-            let cn = crate_name.filter(|s| !s.is_empty()).unwrap_or("rust_out");
             let (lib_prefix, dylib_ext, bin_ext) = if eff_target.contains("apple-darwin") || eff_target.contains("apple-ios") {
-                ("lib", "dylib", "")
+                ("lib", ".dylib", "")
             } else if eff_target.contains("windows") {
-                ("", "dll", ".exe")
+                ("", ".dll", ".exe")
             } else {
-                ("lib", "so", "")
+                ("lib", ".so", "")
             };
             if crate_types.is_empty() {
                 crate_types.push("bin");
             }
             let mut out = String::new();
             for ct in crate_types {
-                match ct {
-                    "lib" | "rlib" => {
-                        out.push_str("lib");
-                        out.push_str(cn);
-                        out.push_str(".rlib\n");
-                    }
-                    "staticlib" => {
-                        out.push_str("lib");
-                        out.push_str(cn);
-                        out.push_str(".a\n");
-                    }
-                    "cdylib" | "dylib" | "proc-macro" => {
-                        out.push_str(lib_prefix);
-                        out.push_str(cn);
-                        out.push('.');
-                        out.push_str(dylib_ext);
-                        out.push('\n');
-                    }
-                    "bin" => {
-                        out.push_str(cn);
-                        out.push_str(bin_ext);
-                        out.push('\n');
-                    }
-                    _ => {}
-                }
+                let (prefix, suffix) = match ct {
+                    "lib" | "rlib" => ("lib", ".rlib"),
+                    "staticlib" => ("lib", ".a"),
+                    "cdylib" | "dylib" | "proc-macro" => (lib_prefix, dylib_ext),
+                    "bin" => ("", bin_ext),
+                    _ => continue,
+                };
+                out.push_str(prefix);
+                out.push_str(cn);
+                out.push_str(suffix);
+                out.push('\n');
             }
             Ok(out)
         }

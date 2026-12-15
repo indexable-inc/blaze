@@ -387,12 +387,6 @@ impl<T, A: Allocator> RawTable<T, A> {
         if self.growth_left == 0 {
             self.reserve(1, hasher);
         }
-        self.insert_no_grow(hash, value)
-    }
-
-    /// Puts `value` in the first empty slot from its home: there is room (`growth_left > 0`).
-    #[inline]
-    fn insert_no_grow(&mut self, hash: u64, value: T) -> usize {
         debug_assert!(self.growth_left > 0);
         let at = vacant(hash, self.groups, |group| self.word(group));
         self.insert_at(at, hash, value)
@@ -515,23 +509,18 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Frees the allocation; the values must already be dropped or moved.
     fn free(&mut self) {
-        if self.groups != 0 {
-            let (layout, _) = layout::<T>(self.groups).expect("the layout this table was made with");
-            // SAFETY: `ctrl` is the start of the allocation made in `alloc` with this layout.
-            unsafe { self.alloc.deallocate(self.ctrl.cast(), layout) };
-        }
+        // SAFETY: the table owns the allocation, and its values were dropped or moved.
+        unsafe { deallocate::<T, A>(self.ctrl, self.groups, &self.alloc) };
     }
 
     /// Drops every value and marks every slot empty; the allocation is kept.
     pub(crate) fn clear(&mut self) {
-        let mut live = self.live();
-        // Counted first: a value whose drop panics leaks the rest, and none is dropped twice.
-        self.items = 0;
-        while let Some(index) = live.next(self) {
-            // SAFETY: `index` was live before this clear, and is dropped once.
-            unsafe { self.slot_ptr(index).drop_in_place() };
+        if mem::needs_drop::<T>() {
+            // Drain's guard clears the tags even when a destructor unwinds.
+            drop(self.drain());
+        } else {
+            self.clear_no_drop();
         }
-        self.clear_no_drop();
     }
 
     /// Marks every slot empty, the values already moved out.
@@ -546,11 +535,7 @@ impl<T, A: Allocator> RawTable<T, A> {
     /// The live slots now, for [`Live::next`] to walk.
     #[inline]
     pub(crate) fn live(&self) -> Live {
-        Live {
-            group: 0,
-            slots: if self.groups == 0 { Ctrl::<SLOTS>(0).live() } else { self.word(0).live() },
-            left: self.items,
-        }
+        Live::over(self.ctrl, self.groups, self.items)
     }
 
     /// A walk of the values by reference.
@@ -584,7 +569,7 @@ impl<T, A: Allocator> RawTable<T, A> {
     #[inline]
     pub(crate) fn drain(&mut self) -> Drain<'_, T, A> {
         let live = self.live();
-        let held = Held { ctrl: self.ctrl, slots: self.slots, groups: self.groups };
+        let held = self.parts();
         self.ctrl = NonNull::dangling();
         self.slots = NonNull::dangling();
         self.groups = 0;
@@ -673,10 +658,9 @@ impl<T, A: Allocator> Moving<'_, T, A> {
 
 impl<T, A: Allocator> Drop for Moving<'_, T, A> {
     fn drop(&mut self) {
-        let (layout, _) = layout::<T>(self.groups).expect("the layout just allocated");
-        // SAFETY: the allocation was made in the table's allocator with this layout, and the
+        // SAFETY: the allocation was made in the table's allocator for `self.groups`, and the
         // values copied into it are still owned by the old table.
-        unsafe { self.table.alloc.deallocate(self.ctrl.cast(), layout) };
+        unsafe { deallocate::<T, A>(self.ctrl, self.groups, &self.table.alloc) };
     }
 }
 
@@ -900,17 +884,10 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     }
 }
 
-/// The allocation a [`Drain`] took from its table, given back by its drop.
-struct Held<T> {
-    ctrl: NonNull<u64>,
-    slots: NonNull<T>,
-    groups: usize,
-}
-
 /// A table's values taken by value, leaving it empty with its allocation.
 pub(crate) struct Drain<'a, T, A: Allocator> {
     live: Live,
-    held: Held<T>,
+    held: Parts<T>,
     table: &'a mut RawTable<T, A>,
 }
 
@@ -923,7 +900,7 @@ unsafe impl<T: Sync, A: Allocator + Sync> Sync for Drain<'_, T, A> {}
 impl<T, A: Allocator> Drain<'_, T, A> {
     /// The values not yet taken, by reference: what `Debug` lists.
     pub(crate) fn rest(&self) -> Iter<'_, T> {
-        let Held { ctrl, slots, groups } = self.held;
+        let Parts { ctrl, slots, groups } = self.held;
         Iter { live: self.live.clone(), ctrl, groups, slots, marker: PhantomData }
     }
 }
@@ -966,7 +943,7 @@ impl<T, A: Allocator> Drop for Drain<'_, T, A> {
                 self.table.clear_no_drop();
             }
         }
-        let Held { ctrl, slots, groups } = self.held;
+        let Parts { ctrl, slots, groups } = self.held;
         let mut live = self.live.clone();
         let _give_back = GiveBack { table: &mut *self.table, ctrl, slots, groups };
         while let Some(index) = live.next_in(ctrl, groups) {
