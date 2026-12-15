@@ -33,7 +33,7 @@ test -s "$out/bootstrap_chain.bzhc01"
 
 # These Stage 0 miscompilations first surfaced deep in the optimized CLI build.
 # Exercise them on the native ABI before publishing the Stage 1 artifact.
-for case in 31_emit_c99_slices 42_double_ended_iterators 70_write_args 84_range_bounds 85_move_capture_drop; do
+for case in 31_emit_c99_slices 38_index_trait_and_slice_eq 42_double_ended_iterators 70_write_args 84_range_bounds 85_move_capture_drop; do
   src="tools/mblaze/tests/$case.rs"
   "$out/stage0/mblaze.exe" --check "$src"
   "$out/stage0/mblaze.exe" "$src" -o "$out/$case.c"

@@ -308,7 +308,7 @@ fn side_toolchain<'a>(
     let [Some(core), Some(alloc_unit), Some(std), Some(proc_macro)] = found else { return Ok(None) };
 
     let mut keep = guard(Vec::from_elem(false, all.len()), alloc);
-    let mut todo = guard(Vec::new(), alloc);
+    let mut todo = guard(Vec::<usize>::new(), alloc);
     todo.0.extend_from_iter([core, alloc_unit, std, proc_macro]);
     while let Some(u) = todo.0.pop() {
         if keep.0[u] {

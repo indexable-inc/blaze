@@ -758,17 +758,18 @@ impl<M: core::ops::Deref<Target = [Option<ScopeItemKey>]>> BlockText<'_, M> {
 }
 
 /// Calls and value paths can see imports in both written and macro-generated blocks.
-struct BodyScopes<'s, 'n> {
+struct BodyScopes<'n> {
     scope: Scoped<'n, 'n>,
     held: Option<crate::scope::OwnerScope<'n, 'n>>,
     krate: &'n blaze_scope::resolve::CrateNames<'n>,
     alloc: Alloc<'n>,
-    // Keep the block_modules result in its original allocation.
-    hand: Option<BlockText<'n, blaze_own::AVec<'n, Option<ScopeItemKey>>>>,
+    // Keep block_modules' concrete owner in place. Stage 0 cannot resolve
+    // the generic Deref bound on a borrowed slice of module keys.
+    hand: Option<BlockText<'n, blaze_own::Vec<Option<ScopeItemKey>, Alloc<'n>>>>,
     expanded: core::cell::RefCell<Buffer<'n, BlockText<'n>>>,
 }
 
-impl<'n> BodyScopes<'_, 'n> {
+impl<'n> BodyScopes<'n> {
     /// A local item's source anchor is its enclosing item, but its blocks
     /// belong to the declaration in the block module, when one was filed.
     /// Never number a local body's blocks under the enclosing item's key.
@@ -798,33 +799,6 @@ impl<'n> BodyScopes<'_, 'n> {
         let a = crate::index(signature_start(declared.text, edition, world.alloc)?);
         let b = crate::index(signature_start(info.text, edition, world.alloc)?);
         (declared.text.get(a..)? == info.text.get(b..)?).then_some(found.key)
-    }
-
-    fn new(world: &BootstrapWorld<'_, 'n>, owner: ItemKey, info: IndexedItem<'n>, expanded_const: bool) -> Self {
-        let scope = Scoped {
-            names: world.names,
-            module: info.module,
-            prepared: Some(world.prepared),
-        };
-        let krate = world.names.krate(info.krate);
-        let owner = if expanded_const { None } else { Self::block_owner(world, owner, info) };
-        let hand = if let Some(body) = owner.filter(|&body| {
-            krate.expansions.get(&blaze_scope::task::key_of(krate.key, body, "blocks", "", 0)).is_some()
-        }) {
-            let nested = blaze_zir::nested::scan(info.text, world.alloc);
-            let modules = blaze_scope::blocks::block_modules(
-                krate.key, body, &nested, world.alloc,
-            );
-            let head = blaze_scope::blocks::head_call_module(krate.key, body);
-            Some(BlockText { nested, modules, head: Some(head) })
-        } else {
-            None
-        };
-        Self {
-            scope, krate, hand,
-            alloc: world.alloc,
-            expanded: core::cell::RefCell::new(Buffer::new_in(world.alloc)),
-        }
     }
 
     fn module_at(&self, start: u32, end: u32) -> ScopeItemKey {
@@ -907,7 +881,7 @@ impl<'n> BodyScopes<'_, 'n> {
     }
 }
 
-impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'_, 'n> {
+impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'n> {
     fn expansion_block(
         &self,
         expansions: blaze_zir::body::Expansions<'_>,
@@ -979,7 +953,7 @@ impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'_, 'n> {
 
 /// Offline `ValueNames` adapter querying `blaze_scope::resolve::Names::path` in the item's module.
 struct ModuleValues<'w, 'n> {
-    scoped: &'w BodyScopes<'w, 'n>,
+    scoped: &'w BodyScopes<'n>,
     uses: &'w mut BlockUses<'n>,
     names: &'n Names<'n>,
     module: ScopeItemKey,
@@ -6000,15 +5974,13 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         } else {
             BodyScopes::block_owner(self, owner, info)
         };
-        // Borrow scope's output in place for the duration of this body check.
-        let hand_modules;
         let hand = if let Some(body) = written.filter(|&body| {
             names.expansions.get(&blaze_scope::task::key_of(names.key, body, "blocks", "", 0)).is_some()
         }) {
             let nested = with alloc = self.alloc { blaze_zir::nested::scan(text) };
             hand_modules = blaze_scope::blocks::block_modules(names.key, body, &nested, self.alloc);
             let head = blaze_scope::blocks::head_call_module(names.key, body);
-            Some(BlockText { nested, modules: hand_modules.as_slice(), head: Some(head) })
+            Some(BlockText { nested, modules, head: Some(head) })
         } else {
             None
         };
@@ -6021,6 +5993,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             scope,
             held,
             krate: names,
+            alloc: self.alloc,
             hand,
             expanded: core::cell::RefCell::new(Buffer::new_in(self.alloc)),
         };

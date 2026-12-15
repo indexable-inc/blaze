@@ -23,6 +23,25 @@ fn a() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+#[test]
+fn retaining_graph_entries_preserves_order_and_releases_removed_entries() {
+    let counting = blaze_own::testing::Counting::new(a());
+    let erased = blaze_own::Erased::new(&counting);
+    let alloc = erased.handle();
+    let mut entries = scratch::<blaze_own::Box<u32, Alloc<'_>>>(alloc);
+    for value in [2, 1, 4, 3] {
+        entries.push(blaze_own::Box::new_in(value, alloc));
+    }
+    let before = counting.live();
+    entries.retain(|entry| **entry % 2 == 1);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(*entries[0], 1);
+    assert_eq!(*entries[1], 3);
+    assert_eq!(counting.live() + 2, before);
+    drop(entries);
+    counting.assert_empty();
+}
+
 /// Text in the test heap.
 type Txt = crate::Text<'static>;
 

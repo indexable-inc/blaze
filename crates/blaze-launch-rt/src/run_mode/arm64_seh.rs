@@ -20,7 +20,7 @@ pub(super) fn test_entry(
 ) -> Result<u64, RunModeError> {
     use blaze_code::a64::{self, Reg};
     use blaze_code::unwind::{Action, Frame, Row};
-    use blaze_tier::record::{Emitted, encode, seal};
+    use blaze_tier::record::{Emitted, encoded, seal};
     use super::{At, CodeSymbol, RecordId, Step, prepare_placing, read_record};
 
     // The test thunk sees argc/argv in x0/x1 for a report shim. A unit
@@ -36,21 +36,22 @@ pub(super) fn test_entry(
         a64::movz(Reg::new(0), 1, 2), // catch: mov x0, #1 << 32
         a64::mov_sp(Reg::SP, Reg::FP), a64::LDP_FP_LR, a64::RET,
     ] {
-        body.code.extend_from_slice(&word.to_le_bytes());
+        with alloc = alloc { body.code.extend_from_slice(&word.to_le_bytes()); }
     }
     let row = Row { start: 24, len: 4, landing: 36, action: Action::Catch };
     body.unwind_frame = Some(Frame::PLAIN);
-    body.unwind.push(row);
-    body.pads.push(row.pad());
+    with alloc = alloc {
+        body.unwind.push(row);
+        body.pads.push(row.pad());
+    }
     let sealed = seal(body).map_err(|_| RunModeError::NotBuilt { what: "Windows test entry record" })?;
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    encode(&sealed, &mut bytes);
+    let bytes = encoded(&sealed, alloc);
     let record = RecordId(blaze_blake3::hash(&bytes));
     let view = read_record(&bytes).map_err(|why| RunModeError::Decode { record, why })?;
     let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
     let at = At { code: memory.reserve(view.code().len(), 16)?, relro: memory.reserve(0, 8)? };
     let name = CodeSymbol::of_name("blaze_windows_test_entry");
-    let mut table = blaze_own::Vec::new_in(alloc);
+    let mut table = super::guard(blaze_own::cap::Vec::new(), alloc);
     let placing = prepare_placing(memory, entry, record, name, view, &unwind, at, view.code(), &[], Some(cookie), &mut table)?;
     if placing.arm64.is_none() {
         return Err(RunModeError::NotBuilt { what: "Windows test entry SEH table" });

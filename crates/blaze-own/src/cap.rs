@@ -6211,6 +6211,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cap_vec_transfers_the_same_allocation_and_spare_capacity() {
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let (ptr, len, cap) = with alloc = handle {
+            let mut values = Vec::<u32>::with_capacity(16);
+            values.extend_from_slice(&[11, 22, 33]);
+            values.into_raw_parts()
+        };
+        assert_eq!(counting.live(), 1);
+        assert_eq!(len, 3);
+        assert!(cap >= 16);
+        // SAFETY: the unique buffer came from into_raw_parts above, with its exact
+        // initialized length, capacity and the allocator used to reserve it.
+        let mut owned = unsafe { crate::Vec::from_raw_parts_in(ptr, len, cap, handle) };
+        owned.push(44);
+        assert_eq!(owned.as_ptr(), ptr.as_ptr().cast_const());
+        assert_eq!(owned.as_slice(), &[11, 22, 33, 44]);
+        drop(owned);
+        counting.assert_empty();
+    }
+
+    #[test]
     fn cap_vec_scoped_inline_arena_resets_in_o1() {
         let mut inline = Inline::<1024>::new();
         {

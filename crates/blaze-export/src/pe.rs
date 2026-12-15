@@ -5091,8 +5091,7 @@ mod tests {
     fn windows_arm64_jit_tables_follow_the_run_view_and_validate_placed_code() {
         use blaze_code::record::Symbol;
         use blaze_code::unwind::Frame;
-        use blaze_own::AVec;
-        use blaze_tier::record::{Emitted, encode, read, seal};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -5104,9 +5103,8 @@ mod tests {
             emitted.code.extend_from_slice(&code);
             emitted.unwind_frame = Some(Frame::PLAIN);
             let sealed = ok(seal(emitted), "seal frame");
-            let mut encoded = AVec::new_in(alloc);
-            encode(&sealed, &mut encoded);
-            let record = ok(read(&encoded), "read frame");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(&bytes), "read frame");
             let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             for (body, table) in [(0x1000, 0x2000), (0x7000_0000, 0x3000)] {
                 assert_eq!(arm64_jit_unwind(symbol, record, &code, body, table, &mut out), Ok(1));
@@ -5134,7 +5132,7 @@ mod tests {
         use blaze_code::record::Symbol;
         use blaze_code::unwind::{Action, Frame, Row};
         use blaze_own::AVec;
-        use blaze_tier::record::{Emitted, encode, read, seal};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -5142,15 +5140,16 @@ mod tests {
         let symbol = Symbol::of_name("cleanup");
         for action in [Action::Cleanup, Action::Catch, Action::Terminate] {
             let mut emitted = Emitted::new_in(alloc);
-            emitted.code.extend_from_slice(&arm64_framed_main());
             emitted.unwind_frame = Some(Frame::PLAIN);
             let row = Row { start: 8, len: 4, landing: 12, action };
-            emitted.unwind.push(row);
-            emitted.pads.push(row.pad());
+            with alloc = alloc {
+                emitted.code.extend_from_slice(&arm64_framed_main());
+                emitted.unwind.push(row);
+                emitted.pads.push(row.pad());
+            }
             let sealed = ok(seal(emitted), "seal record with landing pad");
-            let mut encoded = AVec::new_in(alloc);
-            encode(&sealed, &mut encoded);
-            let record = ok(read(&encoded), "read landing pad");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(&bytes), "read landing pad");
             let member = Member { record, symbol, tier: Some(crate::input::Tier::Fast) };
             assert_eq!(Arm64Unwind::frame(&member, false), Err(PeEmitError::UnsupportedArm64LandingPad { symbol }));
             with alloc = alloc {
@@ -5175,10 +5174,9 @@ mod tests {
 
             let personality = Symbol::of_name("rust_eh_personality");
             let mut leaf = Emitted::new_in(alloc);
-            leaf.code.extend_from_slice(&blaze_code::a64::RET.to_le_bytes());
+            with alloc = alloc { leaf.code.extend_from_slice(&blaze_code::a64::RET.to_le_bytes()); }
             let routine = ok(seal(leaf), "seal personality");
-            let mut body = AVec::new_in(alloc);
-            encode(&routine, &mut body);
+            let body = encoded(&routine, alloc);
             let functions = [
                 RecordFunction { symbol, record, tier: Tier::Fast },
                 RecordFunction { symbol: personality, record: ok(read(&body), "read personality"), tier: Tier::Fast },
@@ -5214,8 +5212,7 @@ mod tests {
     #[test]
     fn windows_arm64_unwind_includes_variadic_argument_homes_in_caller_sp() {
         use blaze_code::{a64, record::Symbol};
-        use blaze_own::AVec;
-        use blaze_tier::record::{Emitted, encode, read, seal};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
 
         let mut code = [0u8; 40];
         for (i, word) in [
@@ -5229,13 +5226,12 @@ mod tests {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
-        {
+        with alloc = alloc {
             let mut emitted = Emitted::new_in(alloc);
             emitted.code.extend_from_slice(&code);
             let sealed = ok(seal(emitted), "seal variadic frame without a portable frame word");
-            let mut encoded = AVec::new_in(alloc);
-            encode(&sealed, &mut encoded);
-            let record = ok(read(&encoded), "read variadic frame");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(&bytes), "read variadic frame");
             let member = Member { record, symbol: Symbol::of_name("va_start"), tier: Some(crate::input::Tier::Fast) };
             assert_eq!(Arm64Unwind::frame(&member, false), Ok(Some(Arm64Saves::Variadic)));
             // A startup thunk must always carry the expected plain frame.
@@ -5246,9 +5242,8 @@ mod tests {
             emitted.code.extend_from_slice(&code);
             emitted.unwind_frame = Some(blaze_code::unwind::Frame::PLAIN);
             let sealed = ok(seal(emitted), "seal conflicting frame word");
-            let mut encoded = AVec::new_in(alloc);
-            encode(&sealed, &mut encoded);
-            let record = ok(read(&encoded), "read conflicting frame word");
+            let bytes = encoded(&sealed, alloc);
+            let record = ok(read(&bytes), "read conflicting frame word");
             let malformed = Member { record, ..member };
             assert_eq!(Arm64Unwind::frame(&malformed, false), Err(PeEmitError::InvalidArm64Frame { symbol: member.symbol }));
         }
@@ -5480,7 +5475,7 @@ mod tests {
         use core::fmt::Write as _;
         use std::io::Write as _;
         use blaze_code::a64::{self, Reg};
-        use blaze_tier::record::{Emitted, encode, read, seal};
+        use blaze_tier::record::{Emitted, encoded, read, seal};
 
         let w4 = Reg::new(4);
         let code = [
@@ -5502,11 +5497,10 @@ mod tests {
         ];
         let mut main = Emitted::new_in(alloc);
         for word in code {
-            main.code.extend_from_slice(&word.to_le_bytes());
+            with alloc = alloc { main.code.extend_from_slice(&word.to_le_bytes()); }
         }
-        let mut encoded = blaze_own::AVec::new_in(alloc);
-        encode(&ok(seal(main), "seal argv main"), &mut encoded);
-        let functions = [crate::RecordFunction { record: ok(read(&encoded), "read argv main"), ..prog.functions[0] }];
+        let bytes = encoded(&ok(seal(main), "seal argv main"), alloc);
+        let functions = [crate::RecordFunction { record: ok(read(&bytes), "read argv main"), ..prog.functions[0] }];
         let input = crate::RecordsProgramIn { functions: &functions, ..*prog };
         let mut image = blaze_own::AVec::new_in(alloc);
         ok(crate::export_records(&input, Platform::WindowsArm64, &mut image, alloc), "export argv check");
