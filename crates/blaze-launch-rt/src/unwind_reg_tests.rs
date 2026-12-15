@@ -2,9 +2,140 @@
 //! refuses what would make a lookup wrong, and a placed record that a panic unwinds through runs
 //! its landing pad and the panic reaches `catch_unwind` above it.
 
-use blaze_own::{Alloc, SharedAlloc, cap};
+use std::sync::Arc;
 
-use super::{RegError, Registry, Span, find, insert, remove};
+use blaze_core::lock::Lock;
+use blaze_own::{Alloc, LinearGuard, SharedAlloc, cap};
+
+use super::{RegError, Registry, RunRegistry, Span, active, find, insert, remove};
+use crate::sys::Code;
+
+static INSTALLED: Lock<()> = Lock::new("unwind_reg::tests", ());
+
+fn code_area() -> LinearGuard<Code, fn(Code)> {
+    fn release(area: Code) {
+        // SAFETY: all test calls have returned or unwound and the later-declared run guards
+        // have deregistered the entries before this mapping is released.
+        unsafe { area.release() };
+    }
+    let page = crate::sys::page().expect("page size");
+    LinearGuard::new(Code::map(page).expect("a code area"), release)
+}
+
+/// Place a leaf with a plain frame. Keep its real, zero-terminated entry alive across runs
+/// so Linux can register and deregister the same bytes through libgcc.
+fn place_leaf(area: &mut Code, offset: usize) -> (crate::guarded::Guarded<'static, cap::Vec<u8>>, Span) {
+    #[cfg(target_arch = "aarch64")]
+    let bytes = [
+        0xfd, 0x7b, 0xbf, 0xa9, 0xfd, 0x03, 0x00, 0x91, // stp x29, x30, [sp, #-16]!; mov x29, sp
+        0xfd, 0x7b, 0xc1, 0xa8, 0xc0, 0x03, 0x5f, 0xd6, // ldp x29, x30, [sp], #16; ret
+    ];
+    #[cfg(target_arch = "x86_64")]
+    let bytes = [0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]; // push rbp; mov rbp, rsp; pop rbp; ret
+    area.write(offset, &bytes).expect("place leaf");
+    let code_lo = (area.base() + offset) as u64;
+    let alloc = Alloc::global();
+    with alloc = alloc {
+        let mut record = blaze_tier::Emitted::new_in(alloc);
+        record.is_x86_64 = cfg!(target_arch = "x86_64");
+        record.code.extend_from_slice(&bytes);
+        record.unwind_frame = Some(blaze_code::unwind::Frame::PLAIN);
+        let mut eh = crate::guarded::guard(cap::Vec::with_capacity(256), alloc);
+        let eh_at = eh.as_ptr() as u64;
+        let at = blaze_code::eh::Placed { entry_at: eh_at, code_at: code_lo, personality: None };
+        let made = super::eh_bytes(&record, at, &mut eh).expect("leaf entry");
+        assert_eq!(eh.as_ptr() as u64, eh_at);
+        (eh, Span { code_lo, code_hi: code_lo + bytes.len() as u64, eh_at, eh_len: made.eh_len, id: 0 })
+    }
+}
+
+#[test]
+fn sequential_runs_reuse_the_same_addresses_without_retaining_entries() {
+    let _serial = INSTALLED.lock();
+    let mut area = code_area();
+    let (_eh, mut leaf) = place_leaf(&mut area, 0);
+    let pc = leaf.code_lo + 4;
+    for id in 1..=4 {
+        leaf.id = id;
+        assert_eq!(active::lookup(pc), None);
+        let run = RunRegistry::install(1, SharedAlloc::global()).expect("install run");
+        let weak = Arc::downgrade(&run);
+        let mut writer = run.writer().expect("writer");
+        // SAFETY: area and _eh precede the run and stay unchanged until it drops. No thread
+        // executes the leaf, including when the run guard drops during unwinding.
+        unsafe { writer.add(leaf) }.expect("register leaf");
+        drop(writer);
+        assert_eq!(active::lookup(pc), Some(leaf));
+        if id == 2 {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _run = run;
+                panic!("unwind out of an installed run");
+            }));
+            assert!(caught.is_err());
+        } else {
+            drop(run);
+        }
+        assert_eq!(active::lookup(pc), None);
+        assert!(weak.upgrade().is_none(), "run registry retained after teardown");
+        #[cfg(target_os = "macos")]
+        assert!(super::macos::call_find(pc).is_none());
+    }
+}
+
+#[test]
+fn dropping_an_older_run_preserves_the_other_runs_entries() {
+    let _serial = INSTALLED.lock();
+    let mut area = code_area();
+    let (_first_eh, first) = place_leaf(&mut area, 0);
+    let (_second_eh, second) = place_leaf(&mut area, 64);
+    let older = RunRegistry::install(1, SharedAlloc::global()).expect("first run");
+    let newer = RunRegistry::install(1, SharedAlloc::global()).expect("overlapping run");
+    for (run, leaf) in [(&older, first), (&newer, second)] {
+        let mut writer = run.writer().expect("independent writer");
+        // SAFETY: the two leaves occupy disjoint ranges, never execute, and both the code and
+        // their entry buffers outlive both registrations, even on an assertion failure.
+        unsafe { writer.add(leaf) }.expect("register leaf");
+    }
+    assert_eq!(active::lookup(first.code_lo), Some(first));
+    assert_eq!(active::lookup(second.code_lo), Some(second));
+    let writer = older.writer().expect("reacquire older writer");
+    drop(older);
+    assert_eq!(active::lookup(first.code_lo), Some(first), "the writer still owns its run");
+    std::thread::scope(|scope| {
+        // The newer run stays searchable while the older node is unlinked and freed.
+        let reader = scope.spawn(|| {
+            for _ in 0..256 {
+                assert_eq!(active::lookup(second.code_lo), Some(second));
+                assert_eq!(active::lookup(first.code_hi), None);
+            }
+        });
+        drop(writer);
+        reader.join().expect("concurrent unwind lookup");
+    });
+    assert_eq!(active::lookup(first.code_lo), None);
+    assert_eq!(active::lookup(second.code_lo), Some(second));
+    drop(newer);
+    assert_eq!(active::lookup(second.code_lo), None);
+}
+
+#[test]
+fn failed_publication_drops_only_the_successfully_registered_entries() {
+    let _serial = INSTALLED.lock();
+    let mut area = code_area();
+    let (_eh, leaf) = place_leaf(&mut area, 0);
+    let publish = || -> Result<(), RegError> {
+        let run = RunRegistry::install(1, SharedAlloc::global())?;
+        let mut writer = run.writer()?;
+        // SAFETY: the mapping and entry outlive this closure. The second add is
+        // rejected before OS registration and no thread executes the leaf.
+        unsafe { writer.add(leaf) }?;
+        // SAFETY: same live leaf and entry as above.
+        unsafe { writer.add(leaf) }?;
+        Ok(())
+    };
+    assert!(matches!(publish(), Err(RegError::Overlaps { .. })));
+    assert_eq!(active::lookup(leaf.code_lo), None);
+}
 
 fn span(code_lo: u64, code_hi: u64) -> Span {
     Span { code_lo, code_hi, eh_at: code_lo + 0x10_0000, eh_len: 40, id: code_lo }
@@ -62,12 +193,12 @@ fn the_finder_finds_a_pcs_row() {
     // The registry's own edit (what `add` and `remove` run before telling the system): these
     // spans name no real entry, so they are never told to an unwinder.
     for (lo, hi) in [(0x2000, 0x2040), (0x1000, 0x1100), (0x3000, 0x3004)] {
-        writer.edit(lo, |spans, alloc| with alloc = alloc { insert(spans, span(lo, hi)) }).expect("add");
+        writer.add_table(span(lo, hi)).expect("add");
     }
     assert_eq!(registry.lookup(0x10ff).map(|s| s.code_lo), Some(0x1000));
     assert_eq!(registry.lookup(0x2040), None);
     assert_eq!(registry.lookup(0x3000).map(|s| s.code_lo), Some(0x3000));
-    writer.edit(0x1000, |spans, _| remove(spans, 0x1000)).expect("remove");
+    writer.remove_table(0x1000).expect("remove");
     assert_eq!(registry.lookup(0x1000), None);
     assert_eq!(registry.lookup(0x2000).map(|s| s.code_lo), Some(0x2000));
     assert_eq!(registry.missed(), 0);
@@ -76,7 +207,7 @@ fn the_finder_finds_a_pcs_row() {
     println!("unwind_reg: the finder finds a pc's row");
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 mod placed {
     use core::ffi::{c_int, c_void};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -86,7 +217,7 @@ mod placed {
     use blaze_own::{Alloc, SharedAlloc, cap::Vec};
     use blaze_tier::Emitted;
 
-    use super::super::{Registry, Span, eh_bytes};
+    use super::super::{Registry, RunRegistry, Span, eh_bytes};
 
     /// Set by the placed record's landing pad (a `strb` of 1 through the literal at 48).
     static LANDED: AtomicBool = AtomicBool::new(false);
@@ -174,15 +305,10 @@ mod placed {
     /// below a placed record ran its landing pad and reached catch_unwind".
     #[test]
     fn a_placed_record_that_panics_unwinds_through_its_landing_pad() {
-        // The only test that installs: the system keeps one finder of ours for the process.
-        let made = Registry::new_in(16, SharedAlloc::global()).expect("registry");
-        let registry: &'static Registry = std::boxed::Box::leak(std::boxed::Box::new(made));
-        #[cfg(target_os = "macos")]
-        super::super::install(registry).expect("the finder installs");
-        let page = crate::sys::page().expect("page size");
-        let mut area = crate::sys::Code::map(page).expect("a code area");
+        let _serial = super::INSTALLED.lock();
+        let mut area = super::code_area();
         let base = area.base() as u64;
-        let bytes = code(core::ptr::from_ref(&LANDED) as u64, _Unwind_Resume as usize as u64);
+        let bytes = code(core::ptr::from_ref(&LANDED) as u64, _Unwind_Resume as *const () as u64);
 
         let alloc = Alloc::global();
         let (eh, eh_at, made) = with alloc = alloc {
@@ -194,7 +320,7 @@ mod placed {
 
             let mut eh = crate::guarded::guard(Vec::with_capacity(1024), alloc);
             let eh_at = eh.as_ptr() as u64;
-            let at = Placed { entry_at: eh_at, code_at: base, personality: Some(personality as usize as u64) };
+            let at = Placed { entry_at: eh_at, code_at: base, personality: Some(personality as *const () as u64) };
             let made = eh_bytes(&record, at, &mut eh).expect("the entry");
             (eh, eh_at, made)
         };
@@ -203,6 +329,7 @@ mod placed {
 
         area.write(0, &bytes).expect("the code written");
         let span = Span { code_lo: base, code_hi: base + bytes.len() as u64, eh_at, eh_len: made.eh_len, id: 1 };
+        let registry = RunRegistry::install(16, SharedAlloc::global()).expect("install run");
         #[cfg(target_os = "macos")]
         assert!(super::super::macos::call_find(base + 8).is_none(), "nothing found before the record is added");
         let mut writer = registry.writer().expect("the one writer");
@@ -226,7 +353,9 @@ mod placed {
 
         // SAFETY: no thread is in the placed code (the call returned by unwinding).
         unsafe { writer.remove(base) }.expect("taken back");
-        assert_eq!(registry.lookup(base + 8), None);
+        assert_eq!(super::active::lookup(base + 8), None);
+        drop(writer);
+        drop(registry);
         drop(eh);
         println!("unwind_reg: a panic below a placed record ran its landing pad and reached catch_unwind");
     }

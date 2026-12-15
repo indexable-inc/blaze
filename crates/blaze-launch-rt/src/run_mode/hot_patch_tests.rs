@@ -421,10 +421,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let store = MemStore { records };
 
     let shared_alloc = blaze_own::SharedAlloc::global();
-    let reg = blaze_own::Box::leak_static(blaze_own::Box::new_in(
-        crate::unwind_reg::Registry::new_in(256, shared_alloc).expect("reg"),
-        shared_alloc,
-    ));
+    let reg = crate::unwind_reg::RunRegistry::install(256, shared_alloc).expect("reg");
     let unwind = reg.writer().expect("unwind writer");
     let mut mem = NativeMemory::new(TestBind, alloc, shared_alloc, unwind).expect("native mem");
     let mut mode = RunMode::new(alloc);
