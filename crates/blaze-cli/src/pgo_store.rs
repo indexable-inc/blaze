@@ -637,36 +637,6 @@ pub(crate) fn pgo_body_entries_in<'a>(
     Ok(entries)
 }
 
-/// Applies the startup opt-promotion threshold through the body guard.
-pub(crate) struct PgoTierGuard(PgoBodyGuard);
-
-impl PgoTierGuard {
-    pub(crate) fn new(seed: u64) -> Self {
-        Self(PgoBodyGuard::new(seed, DEFAULT_GUARD_LAMBDA_MILLI))
-    }
-
-    pub(crate) fn admit_body(&mut self, symbol: [u8; 32], weight: u64) -> GuardDecision {
-        self.0.admission(symbol, weight, PGO_OPT_PROMOTE_THRESHOLD)
-    }
-}
-
-/// Body profiles admitted for Stage B optimization, in symbol order for lookup in ThinLTO.
-pub(crate) fn stage_b_admissions<'a>(
-    bytes: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, BodyId>, PgoRecordError> {
-    let entries = pgo_body_entries_in(bytes, alloc)?;
-    let mut admitted = Vec::new_in(alloc);
-    let mut guard = PgoTierGuard::new(0);
-    for (symbol, weight) in entries {
-        if matches!(guard.admit_body(symbol, weight), GuardDecision::Hit | GuardDecision::Admit) {
-            admitted.push(BodyId(symbol));
-        }
-    }
-    admitted.sort_unstable();
-    Ok(admitted)
-}
-
 /// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
 /// speculative scheduling and proactive opt promotion (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
 pub(crate) fn hot_symbols_in<'a>(
@@ -675,9 +645,9 @@ pub(crate) fn hot_symbols_in<'a>(
 ) -> Result<ByHash<[u8; 32], u64, Alloc<'a>>, PgoRecordError> {
     let entries = pgo_body_entries_in(bpg1_bytes, alloc)?;
     let mut map: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
-    let mut tier = PgoTierGuard::new(0);
+    let mut tier = PgoBodyGuard::new(0, DEFAULT_GUARD_LAMBDA_MILLI);
     for (sym, weight) in entries {
-        let admitted_weight = match tier.admit_body(sym, weight) {
+        let admitted_weight = match tier.admission(sym, weight, PGO_OPT_PROMOTE_THRESHOLD) {
             GuardDecision::Bypass => weight.min(PGO_OPT_PROMOTE_THRESHOLD - 1),
             GuardDecision::Hit | GuardDecision::Admit => weight,
         };

@@ -149,7 +149,7 @@ impl<'a> TypeLayout<'a> {
 /// exact [`LayoutKind::FlatEnum`] / [`EnumTag`] path with zero duplicate codegen.
 ///
 /// Direct-tagged canonical layout rules (matching `blaze_ty::union_ty::UnionLayout`; full compiler
-/// builds via `blaze-build::air_stage_b` additionally apply niche & uninhabited optimizations over
+/// builds via `blaze-build::air_layout` additionally apply niche & uninhabited optimizations over
 /// the exact same [`LayoutKind::FlatEnum`] representation):
 /// - `0` members -> ZST (`size = 0, align = 1`, `LayoutKind::Aggregate`)
 /// - `1` member -> transparent single-variant (`EnumTag::Single { variant: 0, discriminant: 0 }`)
@@ -5835,8 +5835,7 @@ mod tests {
 
     #[test]
     fn bit_packed_header_roundtrip_via_interp() {
-        use blaze_emit::stage_b::interp::{EvalMem, EvalOutcome, eval_stage_b};
-        use blaze_emit::stage_b::NoCallees;
+        use blaze_lir::interp::{EvalMem, EvalOutcome, NoCallees, eval};
 
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -5961,7 +5960,7 @@ mod tests {
             let mut facts = BitfieldFacts { header_fields: &header_fields, pair_fields: &[] };
             let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
             let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
-            let report = eval_stage_b(lowered.view(), &[], &mut mem, &NoCallees, alloc);
+            let report = eval(lowered.view(), &[], &mut mem, &NoCallees, alloc);
             let expected = (4u128 << 12) | (5u128 << 8) | (46u128 << 2) | 3u128;
             assert!(
                 matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val == expected),
@@ -5973,8 +5972,7 @@ mod tests {
 
     #[test]
     fn signed_i5_sign_extend_and_unsigned_u5_zero_extend_via_interp() {
-        use blaze_emit::stage_b::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
-        use blaze_emit::stage_b::NoCallees;
+        use blaze_lir::interp::{EvalMem, EvalOutcome, NoCallees, SimVal, eval};
 
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -6011,7 +6009,7 @@ mod tests {
             let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
             for (input, expected_i32) in [(0u32, 1i32), (14, 15), (15, -16), (16, -15), (31, 0)] {
                 let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
-                let report = eval_stage_b(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
+                let report = eval(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
                 let expected_bits = u128::from(expected_i32 as u32);
                 assert!(
                     matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if (val & 0xFFFF_FFFF) == expected_bits),
@@ -6051,7 +6049,7 @@ mod tests {
             let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
             for (input, expected_u32) in [(0u32, 1u32), (30, 31), (31, 0), (0xFF, 0)] {
                 let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
-                let report = eval_stage_b(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
+                let report = eval(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
                 assert!(
                     matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val == u128::from(expected_u32)),
                     "u5 input={input}: expected {expected_u32}, got {:?}",
@@ -6112,8 +6110,7 @@ mod tests {
 
     #[test]
     fn portable_ty_union_canonical_layout_is_order_independent_and_lowers_via_flat_enum() {
-        use blaze_emit::stage_b::interp::{EvalMem, EvalOutcome, eval_stage_b};
-        use blaze_emit::stage_b::NoCallees;
+        use blaze_lir::interp::{EvalMem, EvalOutcome, NoCallees, eval};
 
         struct UnionFacts<'a> {
             union_ab: (AirTy, &'a UnionStageBLayout),
@@ -6298,7 +6295,7 @@ mod tests {
             let mut facts = UnionFacts { union_ab: (u_ab, &lay_ab), union_ba: (u_ba, &lay_ba) };
             let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
             let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
-            let report = eval_stage_b(lowered.view(), &[], &mut mem, &NoCallees, alloc);
+            let report = eval(lowered.view(), &[], &mut mem, &NoCallees, alloc);
             assert!(
                 matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val == 0x015A),
                 "expected tag=1, payload=0x5A (0x015A), got {:?}",

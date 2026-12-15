@@ -16,7 +16,7 @@ use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 use blaze_tier::{Arch, Machine, Names};
 use blaze_typeck::typed_body::{self, Callee, LoweringHints, StmtKind, VerifiedLowering};
 
-use crate::lower_stage_b::{
+use crate::lower_lir::{
     StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB,
     lower_lowering_to_b_with_allocator, lower_lowering_to_sink_in,
 };
@@ -597,18 +597,18 @@ fn finish_stage_a_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lower_stage_b::{
+    use crate::lower_lir::{
         CoroutinePlan, LayoutKind, NeedsDrop, StageBError, StageBLowerCx, StageBOpts, TypeLayout,
         WitnessPlan, lower_stage_a_to_b,
     };
     use blaze_emit::opt::CallMode;
     use blaze_emit::opt::misel::{MIseOpts, emit_mfunc_ssa_a64};
-    use blaze_emit::stage_b::{OptLevel, StageBOptConfig, optimize_stage_b_pipeline};
     use blaze_format::SpanRef;
     use blaze_ids::ContentId;
     use blaze_lir::builder::{Builder, Param, Variadic};
     use blaze_lir::eval::{Outcome as LirOutcome, Val, run_in};
     use blaze_lir::func::{Conv, RefKind, SlotKind};
+    use blaze_lir::simplify::rules::{RuleFuel, apply_rules};
     use blaze_lir::simplify::{AegraphOpts, aegraph_optimize};
     use blaze_own::testing::heap;
     use blaze_sim::{Broken, Config, Planted, Tape};
@@ -1029,11 +1029,9 @@ mod tests {
         let folded = aegraph_optimize(rich.view(), AegraphOpts::new(true), alloc)
             .expect("fold XOR constants");
         assert!(folded.stats.constants_folded > 0);
-        let config = StageBOptConfig::for_arch(MACHINE.arch, OptLevel::O3);
-        let stage = optimize_stage_b_pipeline(folded.func.view(), &config, alloc)
-            .expect("optimize rich XOR");
-        assert!(stage.outlined_helpers.is_empty());
-        let optimized = stage.drop_helpers_with(alloc);
+        let optimized = apply_rules(folded.func.view(), RuleFuel::aggressive(), alloc)
+            .expect("rewrite rich XOR")
+            .unwrap_or(folded.func);
         let verified = blaze_lir::verify_in(optimized.view(), alloc).expect("verify optimized XOR");
         let (emitted, _, stats) = emit_mfunc_ssa_a64(verified, &FixtureNames, hot_opts(), alloc)
             .expect("emit optimized AArch64");

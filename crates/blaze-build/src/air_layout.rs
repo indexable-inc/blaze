@@ -23,7 +23,7 @@ use crate::instance::PtyMap;
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which};
 use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
-use crate::lower_stage_b::{
+use crate::lower_lir::{
     BitFieldLayout, BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState,
     DropTarget, DynamicReceiverPlan, EnumTag, FieldLayout, IndirectReceiver, IntrinsicResult,
     IntrinsicValue, LayoutKind, NeedsDrop, StageBAsm, StageBError, StageBIntrinsic, StageBLowerCx,

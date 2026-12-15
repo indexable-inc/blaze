@@ -1226,7 +1226,7 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
         .expect("the AIR literal lowers to verified Stage B");
     let (func, coroutine) = stage.lir.into_parts();
     assert!(coroutine.is_none());
-    let built = crate::air_stage_b::build_from_stage_b(func, stage.refs, stage.statics, stage.vtables, Global);
+    let built = crate::air_layout::build_from_stage_b(func, stage.refs, stage.statics, stage.vtables, Global);
     assert_eq!(one(&built, &[]), 42);
 }
 
@@ -1325,8 +1325,7 @@ fn union_case(reversed_source: bool) -> (TestWorld, BodyBuf, ExprId) {
 
 #[test]
 fn union_widen_lowers_and_remaps_tags_via_air_interp() {
-    use blaze_emit::stage_b::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
-    use blaze_emit::stage_b::NoCallees;
+    use blaze_lir::interp::{EvalMem, EvalOutcome, NoCallees, SimVal, eval};
     use blaze_typeck::AdjustKind;
 
     let run_case = |reversed_source: bool| {
@@ -1375,14 +1374,14 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
         let tag0 = layouts.tag_write(abc_lay, 0).expect("tag 0");
         let tag1 = layouts.tag_write(abc_lay, 1).expect("tag 1");
 
-        // Evaluate `cond = true` and `cond = false` via `blaze_emit::stage_b::interp::eval_stage_b`.
+        // Evaluate `cond = true` and `cond = false` via `blaze_lir::interp::eval`.
         for cond_val in [1u128, 0u128] {
             let mut mem = blaze_own::LinearGuard::new(EvalMem::new(), |m| {
                 blaze_own::DropWith::drop_with(m, alloc)
             });
             let sret_buf = [0u8; 16];
             let sret = mem.alloc_bytes(&sret_buf[..abc_size], false, abc_align, alloc);
-            let report = eval_stage_b(
+            let report = eval(
                 stage.lir.view(),
                 &[SimVal::Ptr { alloc: sret.0, offset: 0 }, SimVal::Scalar(cond_val)],
                 &mut mem,

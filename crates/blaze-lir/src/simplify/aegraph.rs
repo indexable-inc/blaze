@@ -225,7 +225,7 @@ fn is_pow2_gt1(v: u128) -> Option<u32> {
 }
 
 #[inline]
-fn is_commutative(op: Op) -> bool {
+pub(super) fn is_commutative(op: Op) -> bool {
     matches!(
         op,
         Op::Add | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Umin | Op::Umax | Op::Smin | Op::Smax
@@ -4371,7 +4371,7 @@ fn push_raw_inst(
     id
 }
 
-fn emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> u32 {
+pub(super) fn emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> u32 {
     let bits = ty.bits(func.head.ptr_bits);
     let masked = val & arith::mask(bits);
     if bits <= 32 {
@@ -4959,6 +4959,50 @@ mod tests {
         b.begin(exit);
         b.ret(&[acc]);
         b.finish_verified().expect("bench LIR verifies")
+    }
+
+    #[test]
+    fn folds_both_rotates_at_every_scalar_integer_width() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for ty in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
+            let width = ty.bits(64);
+            let high = 1u128 << (width - 1);
+            let input = high | 1;
+            // Use explicit bit patterns as the oracle. Folding and eval share arith::binary.
+            let left = if width == 1 { 1 } else { 3 };
+            let right = high | (high >> 1);
+            for (count, l, r) in [
+                (0, input, input),
+                (width, input, input),
+                (width + 1, left, right),
+                (width - 1, right, left),
+            ] {
+                let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+                let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(ty), Param::of(ty)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let x = b.iconst(ty, input);
+                let n = b.iconst(ty, u128::from(count));
+                let a = b.binary(Op::Rotl, Flags::NONE, x, n);
+                let c = b.binary(Op::Rotr, Flags::NONE, x, n);
+                b.ret(&[a, c]);
+                let func = b.finish_verified().expect("rotate inputs");
+                let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).expect("fold rotates");
+                let rules = crate::simplify::rules::apply_rules(
+                    func.view(), crate::simplify::rules::RuleFuel::default(), alloc,
+                ).expect("apply verified rules").expect("rotate constants must fold");
+                assert_eq!(out.stats.constants_folded, 2);
+                for view in [out.func.view(), rules.view()] {
+                    assert!((0..view.len()).all(|i| !matches!(view.op(i), Op::Rotl | Op::Rotr)));
+                    let Outcome::Returned(vals) = eval::run_in(view, &[], 100, alloc).expect("folded values") else {
+                        panic!("rotate did not return at width {width} count {count}");
+                    };
+                    assert_eq!(vals.as_slice(), &[Val::Int(l), Val::Int(r)], "width {width} count {count}");
+                }
+            }
+        }
     }
 
     #[test]

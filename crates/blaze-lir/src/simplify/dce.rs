@@ -1701,7 +1701,7 @@ impl<A, V, B, E> RewriteSink for RemapSink<'_, A, V, B>
 where
     A: Allocator,
     V: FnMut(u32, bool, usize) -> Result<u32, E>,
-    B: FnMut(u32) -> Result<u32, E>,
+    B: FnMut(u32, bool, usize) -> Result<u32, E>,
 {
     type Error = E;
 
@@ -1712,7 +1712,8 @@ where
     }
 
     fn put_block(&mut self, block: u32) -> Result<(), E> {
-        self.extra.push((self.map_blk)(block)?);
+        let mapped = (self.map_blk)(block, true, self.extra.len())?;
+        self.extra.push(mapped);
         Ok(())
     }
 
@@ -1758,28 +1759,32 @@ where
     }
 }
 
-/// Core instruction copier: appends instruction `inst` from `view` into `func`, remapping every
-/// value operand via `map_val(old_val, is_extra, pos)` and every block operand via `map_blk`.
-fn copy_remapped_impl<A: Allocator, E>(
+/// Append a verified instruction. Both callbacks receive `(old_id, is_extra, pos)`
+/// so forward references can be patched in `func.extra[pos]` or `func.data[pos]`.
+pub(super) fn copy_remapped_impl<A: Allocator, E>(
     view: &View<'_>,
     inst: usize,
     func: &mut Func<A>,
     mut map_val: impl FnMut(u32, bool, usize) -> Result<u32, E>,
-    mut map_blk: impl FnMut(u32) -> Result<u32, E>,
+    mut map_blk: impl FnMut(u32, bool, usize) -> Result<u32, E>,
     edges: EdgeEdit<'_>,
 ) -> Result<u32, E> {
     let op = view.op(inst);
-    let flags = view.flags.get(inst).copied().unwrap_or(0);
-    let ty = view.tys.get(inst).copied().unwrap_or(0);
-    let attr = view.attrs.get(inst).copied().unwrap_or(0);
-    let loc = view.locs.get(inst).copied().unwrap_or(0);
-    let inst_data = view.data.get(inst).copied().unwrap_or(0);
+    let flags = view.flags[inst];
+    let ty = view.tys[inst];
+    let attr = view.attrs[inst];
+    let loc = view.locs[inst];
+    let inst_data = view.data[inst];
     let new_inst = func.ops.len();
     let data = match op.info().layout {
         Layout::None => 0,
         Layout::Data(Field::Value) => map_val(inst_data, false, new_inst)?,
-        Layout::Data(Field::Block) => map_blk(inst_data)?,
-        Layout::Data(_) => inst_data,
+        Layout::Data(Field::Block) => map_blk(inst_data, false, new_inst)?,
+        Layout::Data(
+            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+            | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+            | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+        ) => inst_data,
         Layout::Extra(fields) => {
             let src = super::to_idx(inst_data);
             let dst = to_u32(func.extra.len());
@@ -1910,9 +1915,9 @@ pub(super) fn copy_recording_fixups<A: Allocator>(
                 Ok(0)
             }
         },
-        |b| {
+        |b, _, _| {
             Ok(match blk_map {
-                Some(m) => m.get(usize::try_from(b).unwrap_or(usize::MAX)).copied().unwrap_or(0),
+                Some(m) => m[super::to_idx(b)],
                 None => b,
             })
         },
@@ -1940,7 +1945,7 @@ pub(crate) fn copy_remapped_checked<A: Allocator>(
             Some(NONE) | None => Err(SimplifyError::Refused { inst, what: "a use of an unmapped value" }),
             Some(mapped) => Ok(mapped),
         },
-        |b| match blk_map {
+        |b, _, _| match blk_map {
             Some(m) => match m.get(usize::try_from(b).unwrap_or(usize::MAX)).copied() {
                 Some(NONE) | None => Err(SimplifyError::Refused { inst, what: "an edge to an unmapped block" }),
                 Some(mapped) => Ok(mapped),
@@ -1961,6 +1966,40 @@ mod tests {
         eval::{self, Outcome, Trap, Val},
         func::{BlockKind, Conv},
     };
+
+    #[test]
+    fn block_fixups_point_to_output_words_after_edge_arguments() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I1)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let yes = b.create_block(BlockKind::Normal);
+        let no = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let flag = b.param(Ty::I1);
+        b.br(Flags::NONE, flag, (yes, &[flag]), (no, &[]));
+        b.begin(yes);
+        let arg = b.param(Ty::I1);
+        b.ret(&[arg]);
+        b.begin(no);
+        b.ret(&[flag]);
+        let input = b.finish_checked().expect("valid branch");
+        let view = input.view();
+        let mut out = view.to_func_in(TestHeap);
+        let start = out.extra.len();
+        let mut sites = Vec::new_in(TestHeap);
+        copy_remapped_impl::<_, core::convert::Infallible>(
+            &view, view.terminator(entry), &mut out,
+            |v, _, _| Ok(v),
+            |block, extra, pos| {
+                sites.push((block, extra, pos));
+                Ok(NONE)
+            },
+            EdgeEdit::Keep,
+        ).expect("copy branch");
+        assert_eq!(sites.as_slice(), &[(yes.0, true, start + 1), (no.0, true, start + 4)]);
+        assert_eq!(&out.extra[start..], &[flag.0, NONE, 1, flag.0, NONE, 0]);
+    }
 
     #[test]
     fn dead_eliminates_trap_free_const_div_rem_and_preserves_trapping_div_rem() {

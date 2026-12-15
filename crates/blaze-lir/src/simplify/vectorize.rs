@@ -31,7 +31,7 @@ use core::alloc::Allocator;
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
 
 use super::{
-    decode::{BoolMode, IntMode::ZeroIndex},
+    decode::{BoolMode, IntMode::ZeroIndex, disjoint_or_const},
     SimplifyError,
     alias::{LoopExtent, LoopMemAccess, provably_noalias_bases, provably_noalias_loop_accesses},
     bce_hoist::{AssumeRel, collect_dominating_assumes, extract_assume_rels},
@@ -843,6 +843,17 @@ fn match_unit_stride_addr(
             }
         }
         None
+    };
+    // Only move a byte displacement outside pointer-width arithmetic. The
+    // remaining producer must still match the exact element stride below.
+    let (by, extra_off) = if view.op(to_idx(by)) == Op::Or {
+        if view.head.ptr_bits != 64 || Ty(at(view.tys, to_idx(by))) != Ty::I64 {
+            return None;
+        }
+        let (scaled, field) = disjoint_or_const(view, to_idx(by))?;
+        (scaled, extra_off.checked_add(i32::try_from(field).ok()?)?)
+    } else {
+        (by, extra_off)
     };
     let bi = to_idx(by);
     let elem_bytes = 1u64 << elem_shift;
@@ -5635,6 +5646,32 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn unit_stride_or_preserves_displacement_and_rejects_overlap() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let i = b.param(Ty::I64);
+        let three = b.iconst(Ty::I64, 3);
+        let eight = b.iconst(Ty::I64, 8);
+        let scaled = b.binary(Op::Shl, Flags::NONE, i, three);
+        let off = b.binary(Op::Or, Flags::NONE, scaled, three);
+        let overlap = b.binary(Op::Or, Flags::NONE, eight, scaled);
+        let good = b.ptr_add(Flags::NONE, ptr, off);
+        let bad = b.ptr_add(Flags::NONE, ptr, overlap);
+        b.ret(&[good]);
+        let func = b.finish_checked().unwrap();
+        let view = func.view();
+        let blocks = filled(view.len(), 0u32, &TestHeap);
+        let address = |p, delta| match_unit_stride_addr(&view, p, delta, i.0, 3, |_| false, &blocks);
+        assert_eq!(address(good.0, -1), Some((ptr.0, 2, None)));
+        assert_eq!(address(good.0, i32::MAX), None);
+        assert_eq!(address(bad.0, 0), None);
+    }
 
     #[test]
     fn auto_vectorizes_u64_sum_loop_into_2x_unrolled_simd_and_verifies() {

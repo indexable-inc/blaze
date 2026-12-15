@@ -1,4 +1,4 @@
-//! In-process Tier-0 AIR dispatch policy, lock-free slot state machine, and persistent-store
+//! In-process Tier-0 dispatch policy, lock-free slot state machine, and persistent-store
 //! background promotion adapter (`BackgroundPromoteService`).
 //!
 //! Replaces Blaze's synchronous 1-at-a-time blocking Unix-socket `Up::Need` path for cold
@@ -6,7 +6,7 @@
 //!
 //! 1. **Cold 1-shot functions execute immediately in-process at Tier-0 (`0` blocking IPC, `0`
 //!    native compile wait):** `on_cold_call` increments the slot's hit counter and dispatches
-//!    straight into the Tier-0 AIR interpreter (`Tier0Interpreter`).
+//!    straight into the Tier-0 interpreter (`Tier0Interpreter`).
 //! 2. **Non-blocking hotness promotion (`ShmPromoteRing`):** only when a slot reaches
 //!    `HOT_PROMOTE_THRESHOLD` (default `64`) or a loop backedge reaches `OSR_BACKEDGE_THRESHOLD`
 //!    (default `256`) does the runtime CAS `ColdTier0 -> Promoting` and push a non-blocking
@@ -46,7 +46,7 @@ const PHASE_NATIVE: u8 = 2;
 /// Monotonic steady-state lifecycle: `ColdTier0 -> Promoting -> Native` (with non-blocking rollback
 /// `Promoting -> ColdTier0` if the promotion ring was full so a later hot stride retries).
 pub enum SlotRuntimeState {
-    /// Cold function executing in-process via the Tier-0 AIR interpreter (`0` blocking IPC).
+    /// Cold function executing in-process via the Tier-0 interpreter (`0` blocking IPC).
     ColdTier0 { hits: AtomicU32 },
     /// Hot threshold reached; background native promotion enqueued non-blockingly while callers
     /// continue executing immediately in Tier-0.
@@ -163,7 +163,7 @@ impl core::error::Error for DispatchInitError {}
 /// Which execution tier actually ran a call dispatched through [`Tier0DispatchRuntime::on_cold_call`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExecutedTier {
-    /// Executed immediately in-process via the Tier-0 AIR interpreter (`0` blocking IPC).
+    /// Executed immediately in-process via the Tier-0 interpreter (`0` blocking IPC).
     Tier0Interp { hits: u32 },
     /// Executed directly via native machine code installed at `addr`.
     Native { addr: usize },
@@ -208,7 +208,7 @@ pub enum OsrPollOutcome {
 /// Exact causal runtime telemetry snapshot for Rule-23 verification.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct DispatchMetricsSnapshot {
-    /// Calls executed in-process on the Tier-0 AIR interpreter.
+    /// Calls executed in-process on the Tier-0 interpreter.
     pub tier0_executions: u64,
     /// Calls dispatched directly to installed native machine code.
     pub native_executions: u64,
@@ -226,7 +226,7 @@ pub struct DispatchMetricsSnapshot {
     pub blocking_waits: u64,
 }
 
-/// In-process Tier-0 AIR interpreter seam (plugs in `blaze_emit::stage_b::interp` without a crate cycle).
+/// Callers can adapt `blaze_lir::interp` to this trait without adding a runtime dependency on LIR.
 pub trait Tier0Interpreter {
     type Args;
     type Output;
@@ -561,7 +561,7 @@ impl Tier0DispatchRuntime {
             self.record_enqueue_metrics(status, PromoteKind::HotCall);
         }
 
-        // Execute immediately in-process on the Tier-0 AIR interpreter (`0` blocking waits!).
+        // Execute immediately in-process on the Tier-0 interpreter (`0` blocking waits!).
         let value = interp
             .eval_tier0(slot_idx, item_key, args)
             .map_err(DispatchError::Tier0Eval)?;

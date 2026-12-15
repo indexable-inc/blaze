@@ -2,7 +2,7 @@
 
 use core::alloc::Allocator;
 
-use crate::lower_stage_b::{
+use crate::lower_lir::{
     DropField, DropFlags, DropPlan, DropProjection, DropState, DropStep, StageBError, VariantDrop,
 };
 use blaze_typeck::typed_body::{

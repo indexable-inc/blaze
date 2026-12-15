@@ -2,7 +2,7 @@
 
 use core::alloc::Allocator;
 
-use crate::lower_stage_b::{LayoutKind, StageBError};
+use crate::lower_lir::{LayoutKind, StageBError};
 use blaze_typeck::typed_body::{ConstDecl, ConstId, ConstKind};
 use blaze_lir::builder::{DataReloc, Sink};
 use blaze_lir::func::{RefId, RefKind};
@@ -49,7 +49,11 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                         return Ok(true);
                     }
                 }
-                _ => {}
+                ConstKind::Scalar { .. }
+                | ConstKind::Bytes(_)
+                | ConstKind::FnItem { .. }
+                | ConstKind::Param(_)
+                | ConstKind::CStr(_) => {}
             }
         }
         Ok(false)
@@ -82,7 +86,12 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                     .ok_or(BuildError::NoPromotedValue { expr, owner: self.owner })?;
                 (record, Some(expr))
             }
-            _ => return Err(malformed("an AIR constant without an evaluator record")),
+            ConstKind::Scalar { .. }
+            | ConstKind::Bytes(_)
+            | ConstKind::FnItem { .. }
+            | ConstKind::StaticAddr(_)
+            | ConstKind::Param(_)
+            | ConstKind::CStr(_) => return Err(malformed("an AIR constant without an evaluator record")),
         };
         record.check().map_err(|_| malformed("a constant record that breaks the data form"))?;
         Ok(Evaluated { record, expr })
@@ -234,7 +243,9 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
         }
         match rows[0] {
             Allocation::Emitted(root) => Ok(root),
-            _ => Err(malformed("a constant whose root allocation was not emitted")),
+            Allocation::Unvisited | Allocation::Visiting => {
+                Err(malformed("a constant whose root allocation was not emitted"))
+            }
         }
     }
 }

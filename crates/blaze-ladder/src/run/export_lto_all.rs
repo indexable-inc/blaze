@@ -22,10 +22,6 @@
 //!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
 //!    consuming in-memory `BuiltLir`s with zero `BLZLIR03` encode/decode round-trip.
 
-use blaze_emit::stage_b::{
-    CallSiteWeight, CalleeInfo, CalleeProvider, OptLevel, PgoProfileView, StageBOptConfig,
-    StageBOptError, TargetSimdWidth, optimize_stage_b_pipeline,
-};
 use blaze_code::datum::{DatumView, OWN_DATUM};
 use blaze_code::record::{Space, Symbol, Target as CodeTarget};
 use blaze_emit::{
@@ -55,7 +51,9 @@ use blaze_lir::{
             DirectTarget, IndirectTarget, direct_devirt, find_direct_func_addr_site,
             find_vtable_load_site, sig_fingerprint, speculative_devirt,
         },
+        rules::{RuleFuel, apply_rules},
         simplify_linear,
+        stack_color::color_stack,
     },
     summary::FnSummary,
     verify,
@@ -92,12 +90,11 @@ pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Magic + format version for per-item ThinLTO inline summary records (`Namespace::LOCAL`).
 pub const LTO_THIN_SUMMARY_MAGIC: &[u8; 8] = b"BLZTNS01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25, Rule 54).
-/// Includes the per-body GUARD decisions that govern the Stage B pass.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 14";
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 15";
 /// Hash domain for per-item ThinLTO inline summary cache keys (`BLZTNS01`).
 const EXPORT_LTO_THIN_SUMMARY_DOMAIN: &str = "blaze v2 export lto thin summary 1";
 /// Hash domain for item-incremental ThinLTO post-LTO `BLZOLT01` keys (`LtoMode::Thin`).
-const EXPORT_LTO_THIN_KEY_DOMAIN: &str = "blaze v2 export lto thin 1";
+const EXPORT_LTO_THIN_KEY_DOMAIN: &str = "blaze v2 export lto thin 2";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -1162,14 +1159,12 @@ fn hash_lto_member(
     sym: Symbol,
     lk: [u8; 32],
     member_flags: u8,
-    opts: &ExportLtoOpts<'_>,
     persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
 ) {
     let bid = BodyId(sym.0);
     h.update(&sym.0);
     h.update(&lk);
     h.update(&[member_flags]);
-    h.update(&[u8::from(opts.stage_b_admitted.binary_search(&bid).is_ok())]);
     let (bw, sites_slice, indirect_slice) = match persisted_pgo {
         Some(pgo) => {
             let bw = pgo.body_weight(bid);
@@ -1299,7 +1294,7 @@ fn compute_scc_lto_keys<'a>(
         h.update(&base_digest);
         h.update(&u64::try_from(members.0.len()).unwrap_or(u64::MAX).to_le_bytes());
         for &(sym, lk, member_flags, _) in members.0.iter() {
-            hash_lto_member(&mut h, sym, lk, member_flags, opts, persisted_pgo);
+            hash_lto_member(&mut h, sym, lk, member_flags, persisted_pgo);
         }
         hash_lto_callees(&mut h, &mut ext_callees.0, |h, key| {
             h.update(&key);
@@ -2287,7 +2282,7 @@ fn is_inlineable_post_lto(view: blaze_lir::View<'_>, opts: &ExportLtoOpts<'_>) -
 fn build_batch_pgo_par<R: LtoRunner>(
     mod_bodies: &[ModuleBody<SharedAlloc<'static>>],
     persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
-    stage_b_rewritten: &[BodyId],
+    renumbered: &CapSet<BodyId>,
     shared: SharedAlloc<'static>,
     runner: &R,
 ) -> Result<PgoSiteTable<SharedAlloc<'static>>, ExportLtoError> {
@@ -2308,7 +2303,9 @@ fn build_batch_pgo_par<R: LtoRunner>(
         {
             sub_bodies.push(entry);
         }
-        if stage_b_rewritten.binary_search(&mb.id).is_ok() {
+        // Body weights survive devirtualization. Instruction offsets do not. For these
+        // bodies the static table above already describes the new call sites.
+        if renumbered.contains(&mb.id) {
             continue;
         }
         let start = all_sites.partition_point(|s| s.caller < mb.id);
@@ -2330,76 +2327,6 @@ fn build_batch_pgo_par<R: LtoRunner>(
         shared,
     );
     Ok(sub_persisted.merge_decayed(&static_pgo, PGO_DECAY_NUM, PGO_DECAY_DEN, shared))
-}
-
-struct StageBCallees<'a> {
-    body: BodyId,
-    directory: &'a dyn Bodies,
-}
-
-impl CalleeProvider for StageBCallees<'_> {
-    fn lookup_callee(&self, ref_id: RefId) -> Option<CalleeInfo<'_>> {
-        let (_, view) = self.directory.callee(self.body, ref_id)?;
-        Some(CalleeInfo {
-            // The frontier uses symbol identities, with cold/noreturn attributes in LIR.
-            name: "",
-            is_cold: view.head.attrs & FnAttrs::COLD != 0,
-            is_panic: view.head.attrs & FnAttrs::NORETURN != 0,
-            view,
-        })
-    }
-}
-
-fn optimize_export_stage_b(
-    body: &mut ModuleBody<SharedAlloc<'static>>,
-    level: OptLevel,
-    machine: Machine,
-    directory: &dyn Bodies,
-    profile: Option<&PgoSiteTable<SharedAlloc<'static>>>,
-    scratch: Alloc<'_>,
-    shared: SharedAlloc<'static>,
-) -> Result<bool, StageBOptError> {
-    let view = body.func.view();
-    let mut call_sites = Vec::new_in(scratch);
-    let entry_count = profile.map_or(0, |profile| profile.body_weight(body.id));
-    if let Some(profile) = profile {
-        let sites = profile.site_entries();
-        let start = sites.partition_point(|row| row.caller < body.id);
-        call_sites.extend(
-            sites[start..].iter().take_while(|row| row.caller == body.id)
-                .filter(|row| view.ops.get(row.site_inst as usize) == Some(&(Op::Call as u8)))
-                .map(|row| CallSiteWeight { inst: row.site_inst, count: row.weight }),
-        );
-    }
-    let defaults = StageBOptConfig::for_arch(machine.arch, level);
-    let simd_width = if machine.arch == Arch::X86_64 && machine.features & Machine::AVX2 == 0 {
-        TargetSimdWidth::Neon128
-    } else {
-        defaults.simd_width
-    };
-    let mut pgo_config = defaults.pgo_config;
-    // Per-body LTO rewrites one `ModuleBody` in place without registering synthesized helper bodies.
-    pgo_config.enable_fastpath_split = false;
-    pgo_config.enable_sese_outline = false;
-    let config = StageBOptConfig {
-        opt_level: defaults.opt_level,
-        simd_width,
-        egraph_fuel: defaults.egraph_fuel,
-        autovec_fuel: defaults.autovec_fuel,
-        rust_mem_config: defaults.rust_mem_config,
-        pgo_config,
-        dependence_oracle: defaults.dependence_oracle,
-        // The F4 record projects body and call-site weights, independently of block/edge counters.
-        pgo_profile: PgoProfileView { entry_count, call_sites: call_sites.as_slice(), ..PgoProfileView::default() },
-        callees: StageBCallees { body: body.id, directory },
-    };
-    let out = optimize_stage_b_pipeline(view, &config, scratch)?;
-    let optimized_func = out.drop_helpers_with(scratch);
-    if optimized_func.view() == view {
-        return Ok(false);
-    }
-    body.func = optimized_func.view().to_func_in(shared);
-    Ok(true)
 }
 
 /// Canonical `RefKind::Func` word (`RefKind::from_word(0) == Some(RefKind::Func)`).
@@ -2492,6 +2419,7 @@ fn find_callee_decl<'a, F: FrontierView + ?Sized>(
 #[expect(clippy::too_many_arguments, reason = "SCC-pure devirt over mod_bodies, batch_origins, SCC/adj graph, hot mask, frontier, and allocators")]
 fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
     mod_bodies: &mut [ModuleBody<SharedAlloc<'static>>],
+    renumbered: &mut CapSet<BodyId>,
     batch_origins: &mut [BatchOrigin],
     batch_by_sym: &SymIndexMap,
     node_symbols: &[Symbol],
@@ -2762,6 +2690,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 let dev = direct_devirt(mb.func.view(), direct_ready.0.as_slice(), alloc)
                     .map_err(ExportLtoError::Optimize)?;
                 if dev.stats.sites_devirtualized > 0 {
+                    // This is an in-place opcode replacement, preserving instruction offsets.
                     mb.func = dev.func.view().to_func_in(shared);
                 }
             }
@@ -2785,6 +2714,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 )
                 .map_err(ExportLtoError::Optimize)?;
                 if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
+                    renumbered.insert(mb.id);
                     mb.func = def_func.view().to_func_in(shared);
                 }
             }
@@ -2901,6 +2831,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     let dev = speculative_devirt(mb.func.view(), targets.0.as_slice(), 80, alloc)
                         .map_err(ExportLtoError::Optimize)?;
                     if dev.stats.sites_devirtualized > 0 {
+                        renumbered.insert(mb.id);
                         mb.func = dev.func.view().to_func_in(shared);
                     }
                 }
@@ -3052,6 +2983,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     let (def_func, def_stats) = defunctionalize(mb.func.view(), sites.0.as_slice(), alloc)
                         .map_err(ExportLtoError::Optimize)?;
                     if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
+                        renumbered.insert(mb.id);
                         mb.func = def_func.view().to_func_in(shared);
                     }
                 }
@@ -4578,7 +4510,11 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     let mut resolved = LtoNames::reconstruct(
         orig.symbol, &c_text, &funcs_owned, &c_statics, &statics, &vtables, &tls, fn_alloc,
     )?;
-    let emit_profile = batch_profiles_slice.get(b_idx).copied().unwrap_or(EmitProfile::Fast);
+    let emit_profile = *batch_profiles_slice.get(b_idx).ok_or(ParLtoErr::BadRef {
+        symbol: orig.symbol.0,
+        what: "LTO batch profile index",
+        ref_id: b_idx.saturate::<u32>(),
+    })?;
     let is_hot = emit_profile != EmitProfile::Fast;
     let lookup_callee_escape =
         |funcs: &[Callee<'_>], view_refs: &[RefRec], ref_id: RefId| -> Option<u64> {
@@ -4650,7 +4586,28 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         None
     };
     let promoted_any = promoted_func.is_some();
-    let final_view = promoted_func.as_ref().map_or_else(|| opt.view(), |f| f.view());
+    let input = promoted_func.as_ref().map_or_else(|| opt.view(), |f| f.view());
+    // Run after the module inliner has finished consuming instruction-indexed PGO.
+    // Color the slots created by inlining and heap promotion too. Neither pass remaps trap ordinals.
+    let fuel = match emit_profile {
+        EmitProfile::Opt => Some(RuleFuel::aggressive()),
+        EmitProfile::MidOpt => Some(RuleFuel::default()),
+        EmitProfile::Fast => None,
+    };
+    let rewritten = if let Some(fuel) = fuel
+        && orig.traps.is_empty()
+        && matches!(machine.arch, Arch::Arm64 | Arch::X86_64)
+    {
+        let colored = color_stack(input, fn_alloc)
+            .map_err(|error| ParLtoErr::Verify { symbol: orig.symbol.0, error })?;
+        let view = colored.as_ref().map_or(input, |func| func.view());
+        apply_rules(view, fuel, fn_alloc)
+            .map_err(|error| ParLtoErr::Rewrite { symbol: orig.symbol.0, error })?
+            .or(colored)
+    } else {
+        None
+    };
+    let final_view = rewritten.as_ref().map_or(input, |func| func.view());
 
     let (routines, verified) = CompileSession::bind_lto(
         orig.symbol, final_view, bound_routines, &mut resolved.funcs,
@@ -5915,7 +5872,6 @@ impl SccCompleted {
 /// Covers every error reachable inside worker SCC execution (excluding coordinator-only `BuildLir`).
 enum DagSccErr {
     Optimize(SimplifyError),
-    StageB { symbol: [u8; 32], error: StageBOptError },
     Par(ParLtoErr),
     CorruptBuiltLir { key: [u8; 32], error: super::BuiltLirDecodeError },
     DecodeRecord { symbol: [u8; 32], what: &'static str },
@@ -5926,7 +5882,6 @@ impl From<DagSccErr> for ExportLtoError {
     fn from(err: DagSccErr) -> Self {
         match err {
             DagSccErr::Optimize(e) => ExportLtoError::Optimize(e),
-            DagSccErr::StageB { symbol, error } => ExportLtoError::StageB { symbol, error },
             DagSccErr::Par(e) => ExportLtoError::from(e),
             DagSccErr::CorruptBuiltLir { key, error } => ExportLtoError::CorruptBuiltLir { key, error },
             DagSccErr::DecodeRecord { symbol, what } => ExportLtoError::DecodeRecord { symbol, what },
@@ -5938,7 +5893,7 @@ impl From<DagSccErr> for ExportLtoError {
 fn into_dag_scc_err(err: ExportLtoError) -> DagSccErr {
     match err {
         ExportLtoError::Optimize(e) => DagSccErr::Optimize(e),
-        ExportLtoError::StageB { symbol, error } => DagSccErr::StageB { symbol, error },
+        ExportLtoError::Rewrite { symbol, error } => DagSccErr::Par(ParLtoErr::Rewrite { symbol, error }),
         ExportLtoError::Verify { symbol, error } => DagSccErr::Par(ParLtoErr::Verify { symbol, error }),
         ExportLtoError::UnresolvedImport { symbol, source } => {
             DagSccErr::Par(ParLtoErr::UnresolvedImport { symbol, source })
@@ -6540,7 +6495,7 @@ impl ClobbersLookup for DagFrontierView<'_> {
 /// Executes ONE missed Tarjan SCC end-to-end inside a continuous Kahn DAG worker:
 /// 1. Load pre-LTO `BuiltLir` (direct zero-decode in-memory handoff or lazy mmap `BLZLIR03` decode),
 /// 2. Filter cold/noreturn/oversized bodies,
-/// 3. Classify hot/cold + build SCC PGO + SCC-pure devirt + ThinLTO/ColdFast + Zero-ABI,
+/// 3. Classify hot/cold + SCC-pure devirt + build SCC PGO + ThinLTO/ColdFast + Zero-ABI,
 /// 4. Emit every kept member in LPT order + verify targets + encode `BLZOLT01` + SCC clobber union.
 #[expect(clippy::too_many_arguments, reason = "end-to-end single-SCC continuous Kahn worker execution over read-only DAG snapshot")]
 fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
@@ -6721,57 +6676,15 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     )
     .map_err(into_dag_scc_err)?;
     let bn = scc_origins.len();
+    if scc_profiles.0.len() != bn || mod_bodies.len() != bn {
+        return Err(DagSccErr::DecodeRecord {
+            symbol: scc_origins[0].symbol.0,
+            what: "SCC profiles, origins and module bodies differ in length",
+        });
+    }
     let hot_count = scc_profiles.0.iter().filter(|&&p| p != EmitProfile::Fast).count();
     let mut inline_ns = 0u64;
-    let mut stage_b_rewritten = Vec::new_in(scratch);
-    if hot_count > 0 && matches!(machine.arch, Arch::Arm64 | Arch::X86_64) {
-        let directory = LtoFrontierBodies {
-            batch_origins: scc_origins.as_slice(),
-            batch_by_sym: &scc_by_sym,
-            node_by_sym,
-            node_sccs,
-            adj_offsets,
-            adj,
-            max_adj_hops: 1,
-            cold_batch_funcs: &[],
-            allow_intra_batch: false,
-            frontier: dag_frontier,
-            empty_func,
-        };
-        for ((body, origin), &profile) in mod_bodies.iter_mut()
-            .zip(scc_origins.iter())
-            .zip(scc_profiles.0.iter())
-        {
-            // Stage B provides no trap-ordinal map for its rewrites.
-            if !origin.traps.is_empty() {
-                continue;
-            }
-            let level = match profile {
-                EmitProfile::Opt => OptLevel::O3,
-                EmitProfile::MidOpt => OptLevel::O2,
-                EmitProfile::Fast => continue,
-            };
-            let admitted = opts.stage_b_admitted.binary_search(&body.id).is_ok();
-            if optimize_export_stage_b(
-                body, level, machine, &directory, persisted_pgo.filter(|_| admitted), scratch, shared,
-            )
-            .map_err(|error| DagSccErr::StageB { symbol: body.id.0, error })?
-            {
-                stage_b_rewritten.push(body.id);
-            }
-        }
-        stage_b_rewritten.sort_unstable();
-    }
-    let scc_pgo: Option<PgoSiteTable<SharedAlloc<'static>>> = if hot_count == 0 {
-        None
-    } else {
-        Some(
-            build_batch_pgo_par(
-                mod_bodies.as_slice(), persisted_pgo, stage_b_rewritten.as_slice(), shared, &seq_runner,
-            )
-                .map_err(into_dag_scc_err)?,
-        )
-    };
+    let mut scc_pgo: Option<PgoSiteTable<SharedAlloc<'static>>> = None;
 
     let optimize_cold = |indices: &[usize], source: ColdFuncSource<'_>,
                          origins: &[BatchOrigin], elapsed: &mut u64| {
@@ -6821,14 +6734,12 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         }
         out
     } else {
-        let scc_pgo_ref = scc_pgo.as_ref().ok_or_else(|| DagSccErr::DecodeRecord {
-            symbol: scc_origins.first().map_or([0u8; 32], |o| o.symbol.0),
-            what: "missing SCC PGO table for non-ColdFast SCC",
-        })?;
+        let mut renumbered = guard(CapSet::<BodyId>::new(), scratch);
         if !is_thin {
             with alloc = scratch {
                 devirt_batch_cha_and_vtable(
                     mod_bodies.as_mut_slice(),
+                    &mut renumbered.0,
                     scc_origins.as_mut_slice(),
                     &scc_by_sym,
                     node_symbols,
@@ -6842,6 +6753,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 .map_err(into_dag_scc_err)?;
             }
         }
+        let scc_pgo_ref = &*scc_pgo.insert(
+            build_batch_pgo_par(mod_bodies.as_slice(), persisted_pgo, &renumbered.0, shared, &seq_runner)
+                .map_err(into_dag_scc_err)?,
+        );
         let reg_budget = match machine.arch {
             Arch::X86_64 => RegBudget::X86_64,
             _ => RegBudget::AARCH64,
@@ -6907,12 +6822,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 guard(CapVec::<usize>::with_capacity(bn.saturating_sub(hot_count)), alloc)
             };
             for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
-                if scc_profiles.0.get(b_idx).copied().unwrap_or(EmitProfile::Fast) != EmitProfile::Fast {
+                if scc_profiles.0[b_idx] != EmitProfile::Fast {
                     hot_mod_bodies.push(mb);
-                    if let Some(orig) = scc_origins.get(b_idx) {
-                        with alloc = scratch {
-                            hot_rows.0.push(orig.row);
-                        }
+                    with alloc = scratch {
+                        hot_rows.0.push(scc_origins[b_idx].row);
                     }
                     cold_batch_funcs.push(None);
                 } else {
@@ -7486,7 +7399,7 @@ fn compute_thin_lto_keys<'a>(
 
         let mut h = blaze_ids::Hasher::new(EXPORT_LTO_THIN_KEY_DOMAIN);
         h.update(&base_digest);
-        hash_lto_member(&mut h, sym, lk, member_flags, thin_opts, persisted_pgo);
+        hash_lto_member(&mut h, sym, lk, member_flags, persisted_pgo);
         hash_lto_callees(&mut h, &mut direct_callees.0, |h, token| {
             h.update(&[u8::from(token.is_some())]);
             if let Some((summary_hash, callee_lk)) = token {

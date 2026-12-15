@@ -222,7 +222,6 @@ mod scalar;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
-pub mod stage_b;
 pub mod tpde_a64;
 /// Declarative Lean-4-verified AArch64 ISel rule table (`BlazeSemantics.TransVal.verifiedIselRules`).
 pub mod verified_isel;

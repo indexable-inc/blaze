@@ -1,16 +1,16 @@
 //! Declarative, zero-TCB verified E-Graph rewrite rules as data (`rules.blzrules`).
 //!
 //! All shipped rules in [`SHIPPED_RULES`] are parsed and validated **at compile time** from
-//! `crates/blaze-emit/src/stage_b/rules.blzrules` via a zero-dependency, zero-allocation `const fn` parser.
+//! `crates/blaze-lir/src/simplify/rules/rules.blzrules` via a zero-dependency, zero-allocation `const fn` parser.
 //! Any syntax error, unbound RHS variable, unguarded trapping RHS op, or rule lacking zero-TCB
 //! certification (`LeanVerified` or `ExhaustiveWidth(1..=8)`) fails compilation immediately.
 #![blaze::sans_io]
 
 use core::fmt;
 
-use blaze_lir::{Flags, Op, Ty, Value, View};
+use crate::{Flags, Op, Ty, Value, View};
 
-use crate::stage_b::{FixupSite, FuncWriter, NONE_U32, width_mask};
+use super::{FixupSite, FuncWriter, NONE_U32, width_mask};
 
 const MAX_RULES: usize = 128;
 const MAX_PAT_NODES: usize = 24;
@@ -57,7 +57,7 @@ impl<const N: usize> SmallStr<N> {
     const fn as_str(&self) -> &str {
         match core::str::from_utf8(self.as_bytes()) {
             Ok(s) => s,
-            Err(_) => "",
+            Err(_) => panic!("invalid UTF-8 in validated rewrite rule"),
         }
     }
 
@@ -418,7 +418,7 @@ impl ConstFoldOp {
         }
     }
 
-    const fn eval(self, a: u128, b: u128, width: u32) -> u128 {
+    fn eval(self, a: u128, b: u128, width: u32) -> u128 {
         let m = width_mask(width);
         let ua = a & m;
         let ub = b & m;
@@ -430,7 +430,7 @@ impl ConstFoldOp {
             Self::Or => ua | ub,
             Self::Xor => ua ^ ub,
             Self::Dec => ua.wrapping_sub(1),
-            Self::Ctz => ua.trailing_zeros() as u128,
+            Self::Ctz => crate::arith::unary(Op::Ctz, ua, width),
             Self::Neg => ua.wrapping_neg(),
             Self::Not => !ua,
         };
@@ -513,7 +513,8 @@ impl IsaMask {
     const ANY: Self = Self(0xFF);
 
     const fn matches(self, target: Self) -> bool {
-        (self.0 & target.0) != 0
+        // A target-independent pass needs the rule to hold on every target.
+        (self.0 & target.0) == target.0
     }
 }
 
@@ -536,7 +537,7 @@ enum SideCond {
 /// Verification provenance carried by every [`DataRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProofTag {
-    /// Exhaustively checked over all bit patterns at fixed bit width `w <= 8` (zero SMT TCB).
+    /// Exhaustively checked at every allowed bit width up to `w <= 8`.
     ExhaustiveWidth(u8),
     /// Fast search-time `QF_BV` SMT filter result (awaiting Lean 4 zero-TCB certification).
     SmtVerified { solver_hash: u64 },
@@ -557,10 +558,10 @@ enum AdmissionPolicy {
 }
 
 impl ProofTag {
-    const fn is_zero_tcb_certified(&self) -> bool {
+    fn certifies_width(&self, width: u32) -> bool {
         match *self {
             Self::LeanVerified { theorem } => !theorem.is_empty(),
-            Self::ExhaustiveWidth(w) => w >= 1 && w <= MAX_EXHAUSTIVE_WIDTH,
+            Self::ExhaustiveWidth(w) => width > 0 && width <= u32::from(w) && w <= MAX_EXHAUSTIVE_WIDTH,
             Self::SmtVerified { .. } | Self::DifferentialFuzz { .. } => false,
         }
     }
@@ -785,6 +786,10 @@ const fn parse_rule_line(
         Ok(p) => p,
         Err(e) => return Err(e),
     };
+    // A bare variable binds the instruction itself, creating a cyclic replacement.
+    if !matches!(lhs.root_node(), PatNode::Op { .. }) {
+        return Err(RuleParseError::InvalidPattern { line: line_no });
+    }
 
     // Structural soundness checks: all RHS vars/consts must be bound by LHS;
     // never introduce a trapping op on RHS unless LHS already contains a trapping op.
@@ -1251,6 +1256,17 @@ pub(super) struct MatchedRhs {
     consts: [u128; MAX_CONSTS],
 }
 
+impl MatchedRhs {
+    /// Visit the SSA operands the replacement will actually emit, including repeated uses.
+    pub(super) fn each_value(&self, mut f: impl FnMut(u32)) {
+        for node in &self.expr.nodes[..self.expr.len as usize] {
+            if let PatNode::Var(slot) = *node {
+                f(self.vars[slot as usize]);
+            }
+        }
+    }
+}
+
 /// Lowered rewrite action returned by [`match_first_rule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DataRuleMatch {
@@ -1267,7 +1283,7 @@ pub(super) struct DataRuleHit {
     pub(super) used_color: bool,
 }
 
-/// Read-only environment provided by `egraph_bce` so `rule_data` stays decoupled from pass locals.
+/// Read-only environment provided by the LIR rewrite pass.
 pub(super) trait RuleMatchEnv {
     fn resolve_alias(&self, v: u32) -> u32;
     fn resolve_const(&self, v: u32) -> (Option<(u128, u32)>, bool);
@@ -1317,7 +1333,7 @@ pub(super) fn match_first_rule<E: RuleMatchEnv>(
     let root_flags = view.flags(inst);
 
     for rule in table.as_slice() {
-        if !rule.proof.is_zero_tcb_certified() {
+        if !rule.proof.certifies_width(width) {
             continue;
         }
         // Fast root-op prefilter before touching operands or bindings.
@@ -1341,6 +1357,13 @@ pub(super) fn match_first_rule<E: RuleMatchEnv>(
             continue;
         }
         if !check_side_conds(rule.cond_slice(), root_flags, width, env, &mut binds) {
+            continue;
+        }
+        // Data rules use one bit width for every operand. The dedicated verified
+        // select rules handle wide arms with an i1 condition.
+        if width != 1 && rule.rhs.nodes[..rule.rhs.len as usize].iter().any(|node| {
+            matches!(node, PatNode::Op { op: AirOpKind::Select, .. })
+        }) {
             continue;
         }
         let outcome = lower_rhs(&rule.rhs, &binds, width)?;
@@ -1546,13 +1569,8 @@ fn match_pat_at<E: RuleMatchEnv>(
                     let c = o.value().0;
                     let t = o.value().0;
                     let f = o.value().0;
-                    let c_ty = view.ty(Value(env.resolve_alias(c)));
-                    if !c_ty.is_scalar() || !c_ty.is_int() {
-                        return false;
-                    }
-                    let c_w = c_ty.bits(view.head.ptr_bits);
                     let saved = *binds;
-                    if match_pat_at(pat, args[0], c, c_ty, c_w, view, env, binds, depth + 1)
+                    if match_pat_at(pat, args[0], c, expected_ty, width, view, env, binds, depth + 1)
                         && match_pat_at(
                             pat,
                             args[1],
@@ -1582,7 +1600,7 @@ fn match_pat_at<E: RuleMatchEnv>(
                         false
                     }
                 }
-                0 | 4.. => false,
+                0 | 4.. => panic!("invalid arity in validated rewrite LHS"),
             }
         }
     }
@@ -1830,7 +1848,7 @@ pub(super) fn emit_matched_rhs(
                         }
                         emitted[i] = v.0;
                     }
-                    0 | 4.. => {}
+                    0 | 4.. => panic!("invalid arity in validated rewrite RHS"),
                 }
             }
         }
@@ -2016,16 +2034,16 @@ const fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_lir::builder::{Builder, Param, Variadic};
-    use blaze_lir::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
-    use blaze_lir::func::{BlockKind, Conv};
-    use blaze_lir::{IntCond, Op, Ty};
+    use crate::builder::{Builder, Param, Variadic};
+    use crate::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
+    use crate::func::{BlockKind, Conv};
+    use crate::{IntCond, Op, Ty};
     use blaze_own::cap::String;
     use blaze_own::testing::heap;
     use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_sim::{Broken, Config, Tape};
 
-    use crate::stage_b::egraph_bce::{EgraphBceFuel, optimize_egraph_and_bce};
+    use super::super::{RuleFuel, apply_rules_owned as apply_rules};
 
     struct CapStrWriter<'a, F: FnOnce(String)> {
         buf: LinearGuard<String, F>,
@@ -2056,7 +2074,7 @@ mod tests {
         assert_eq!(SHIPPED_RULES.len(), 24);
         for rule in SHIPPED_RULES.as_slice() {
             assert!(
-                rule.proof.is_zero_tcb_certified(),
+                rule.proof.is_admitted(AdmissionPolicy::ZeroTcbLeanDefault),
                 "shipped rule `{}` must carry zero-TCB proof certification",
                 rule.name
             );
@@ -2077,6 +2095,18 @@ mod tests {
 
     #[test]
     fn admission_gate_rejects_unverified_and_ub_introducing_rules() {
+        let cyclic = "version 1\nrule cycle | ?0 => (not ?0) | cond=none | delta=1 | hits=1 | proof=exhaustive:8\n";
+        assert_eq!(
+            parse_rules(cyclic, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+            Some(RuleParseError::InvalidPattern { line: 2 })
+        );
+        assert_eq!(ConstFoldOp::Ctz.eval(0, 0, 8), 8);
+        let bounded = ProofTag::ExhaustiveWidth(8);
+        assert!(bounded.certifies_width(8));
+        assert!(!bounded.certifies_width(16));
+        assert!(!ProofTag::ExhaustiveWidth(16).certifies_width(8));
+        assert!(!IsaMask::AARCH64.matches(IsaMask::ANY));
+        assert!(IsaMask::ANY.matches(IsaMask::AARCH64));
         let fuzz_doc = "version 1\nrule bad_fuzz | (add ?0 ?1) => (or ?0 ?1) | cond=none | delta=1000 | hits=10 | proof=fuzz:99999\n";
         assert_eq!(
             parse_rules(fuzz_doc, AdmissionPolicy::ZeroTcbLeanDefault).err(),
@@ -2193,8 +2223,8 @@ mod tests {
         b.ret(&[sum_v]);
         let func = b.finish_verified().expect("valid func").into_func();
 
-        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
-            .expect("optimize_egraph_and_bce");
+        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
+            .expect("apply_rules");
         assert!(out.changed, "DataRule add_and_xor_to_or must fire");
         assert!(out.stats.egraph_rewrites_applied >= 1);
         let has_or = (0..out.func.view().len()).any(|i| out.func.view().op(i) == Op::Or);
@@ -2217,7 +2247,9 @@ mod tests {
                 LirOutcome::Returned(vals) => {
                     assert_eq!(vals[0], LirVal::Int(u128::from(vx | vy)));
                 }
-                other => panic!("unexpected outcome: {other:?}"),
+                other @ (LirOutcome::Trapped(_) | LirOutcome::Undefined { .. } | LirOutcome::OutOfFuel) => {
+                    panic!("unexpected outcome: {other:?}")
+                }
             }
         }
     }
@@ -2246,8 +2278,8 @@ mod tests {
         b.ret(&[res]);
         let func = b.finish_verified().expect("valid func").into_func();
 
-        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
-            .expect("optimize_egraph_and_bce");
+        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
+            .expect("apply_rules");
         assert!(out.changed);
         assert!(out.stats.egraph_rewrites_applied >= 2);
 
@@ -2287,8 +2319,8 @@ mod tests {
         b.ret(&[z]);
         let func = b.finish_verified().expect("valid func").into_func();
 
-        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
-            .expect("optimize_egraph_and_bce");
+        let out = apply_rules(func.view(), RuleFuel::default(), alloc)
+            .expect("apply_rules");
         assert!(out.changed);
         assert!(out.stats.colored_branch_facts_used >= 1, "expected colored equality to enable DataRule");
         let args_eq = [LirVal::Int(0xCAFE), LirVal::Int(0xCAFE), LirVal::Int(0x1234)];
@@ -2347,8 +2379,8 @@ mod tests {
             };
             b.ret(&[res]);
             let func = b.finish_verified().expect("valid dst func").into_func();
-            let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
-                .map_err(|_| Broken::Oracle(DataRuleMismatch("egraph_bce failed")))?;
+            let out = apply_rules(func.view(), RuleFuel::default(), alloc)
+                .map_err(|_| Broken::Oracle(DataRuleMismatch("apply_rules failed")))?;
             if out.stats.egraph_rewrites_applied == 0 {
                 return Err(Broken::Oracle(DataRuleMismatch("expected DataRule rewrite to fire")));
             }

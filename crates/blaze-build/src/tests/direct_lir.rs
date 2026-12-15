@@ -27,7 +27,7 @@ pub(super) fn compare_machine<'a>(
     let plan = with alloc = alloc { crate::air_machine::prepare(&mut air.0, &mut subst, adts, 2, alloc).unwrap() };
     let (air, _) = blaze_own::LinearGuard::dismiss(air);
     let owned = guard(air.into_owned(alloc).unwrap(), alloc);
-    let (reference, expected) = crate::air_stage_b::owned_pre_split(&owned.0, &mut subst, adts, plan, alloc);
+    let (reference, expected) = crate::air_layout::owned_pre_split(&owned.0, &mut subst, adts, plan, alloc);
     let copies = assert_owned_counts();
     assert!(copies > 0, "machine argument initializers precede the original entry");
     assert_eq!(func.view(), reference.view());

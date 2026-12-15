@@ -28,7 +28,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
     counted::{CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header},
-    decode::{BoolMode, IntMode::Unflagged},
+    decode::{BoolMode, IntMode::Unflagged, disjoint_or_const},
     SimplifyError,
     dce::{
         Item, NONE, ValFixup, coalesce_cfg, copy_with_exit_args, dead, each, emit_folded_br, filled, for_each_use,
@@ -869,56 +869,37 @@ fn eval_idx_expr<A: Allocator + Copy>(
                 res_opt = Some(IdxExpr::Inv(cur));
                 break;
             }
-            match view.op(vi) {
-                Op::Freeze => {
-                    cur = at(view.data, vi);
-                    depth += 1;
-                }
-                Op::Add => {
-                    if sp >= frames.len() {
-                        res_opt = Some(IdxExpr::Unknown);
-                        break;
-                    }
-                    let pos = to_idx(at(view.data, vi));
-                    let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    set_at(&mut frames, sp, MatchFrame::AddWaitLhs { rhs: b, depth: depth + 1 });
-                    sp += 1;
-                    cur = a;
-                    depth += 1;
-                }
-                Op::Mul => {
-                    if sp >= frames.len() {
-                        res_opt = Some(IdxExpr::Unknown);
-                        break;
-                    }
-                    let pos = to_idx(at(view.data, vi));
-                    let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    set_at(&mut frames, sp, MatchFrame::MulWaitLhs { rhs: b, depth: depth + 1 });
-                    sp += 1;
-                    cur = a;
-                    depth += 1;
-                }
-                Op::Shl => {
-                    if sp >= frames.len() {
-                        res_opt = Some(IdxExpr::Unknown);
-                        break;
-                    }
-                    let pos = to_idx(at(view.data, vi));
-                    let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    let Some(sh) = Unflagged.const_u64(view, to_idx(b)).filter(|&k| k < max_shift) else {
-                        res_opt = Some(IdxExpr::Unknown);
-                        break;
-                    };
-                    set_at(&mut frames, sp, MatchFrame::ShlWait { shift_amt: sh });
-                    sp += 1;
-                    cur = a;
-                    depth += 1;
-                }
-                _ => {
+            let op = view.op(vi);
+            if op == Op::Freeze {
+                cur = at(view.data, vi);
+                depth += 1;
+                continue;
+            }
+            if sp >= frames.len() || !matches!(op, Op::Add | Op::Mul | Op::Shl | Op::Or) {
+                res_opt = Some(IdxExpr::Unknown);
+                break;
+            }
+            let pos = to_idx(at(view.data, vi));
+            let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
+            let frame = if op == Op::Shl {
+                let Some(sh) = Unflagged.const_u64(view, to_idx(b)).filter(|&k| k < max_shift) else {
+                    res_opt = Some(IdxExpr::Unknown);
+                    break;
+                };
+                MatchFrame::ShlWait { shift_amt: sh }
+            } else if op == Op::Mul {
+                MatchFrame::MulWaitLhs { rhs: b, depth: depth + 1 }
+            } else {
+                if op == Op::Or && disjoint_or_const(view, vi).is_none() {
                     res_opt = Some(IdxExpr::Unknown);
                     break;
                 }
-            }
+                MatchFrame::AddWaitLhs { rhs: b, depth: depth + 1 }
+            };
+            set_at(&mut frames, sp, frame);
+            sp += 1;
+            cur = a;
+            depth += 1;
         }
 
         let mut val = res_opt.unwrap_or(IdxExpr::Unknown);

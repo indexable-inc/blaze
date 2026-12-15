@@ -53,8 +53,8 @@ The crates to know first:
     crates/rustc_abi/         rustc's layout crate at the pinned nightly's commit
     vendor/source.rev         the commit of the old development branch this tree last took from
 
-`blaze_build::lower_stage_b` lowers verified bodies from `blaze_typeck::typed_body`
-to `blaze-lir`. `blaze-emit` optimizes LIR and emits machine code.
+`blaze_build::lower_lir` lowers verified bodies from `blaze_typeck::typed_body`
+to LIR. `blaze_lir::simplify` optimizes LIR and `blaze-emit` emits machine code.
 The front end's crates depend on none of blaze's machinery
 (the code generator, the store).
 

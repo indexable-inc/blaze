@@ -1,4 +1,4 @@
-//! Checked integer constants and bounded boolean wrapper recognition.
+//! Checked integer constants, affine offsets and bounded boolean wrapper recognition.
 
 use super::{idx_or_zero, to_idx};
 use crate::{
@@ -65,6 +65,42 @@ pub(super) fn const_int(view: &View<'_>, inst: usize) -> Option<(u128, u32)> {
 pub(super) fn const_i64(view: &View<'_>, inst: usize) -> Option<i64> {
     let (value, width) = IntMode::Narrow.integer(view, inst)?;
     i64::try_from(sext(value, width)).ok()
+}
+
+/// The low `trailing_zeros(stride)` bits of `i * stride + offset` equal those of
+/// `offset` even after wrapping. OR is addition only if every mask bit is known zero.
+#[inline]
+pub(super) fn disjoint_field(stride: u64, offset: u64, mask: u64) -> bool {
+    mask & offset == 0 && u64::BITS - mask.leading_zeros() <= stride.trailing_zeros()
+}
+
+/// Recognize `(i << k) | field`, `(i * stride) | field` or `(i & bits) | field`
+/// in either operand order. Inspect just the immediate producer, without walking the DAG.
+pub(super) fn disjoint_or_const(view: &View<'_>, inst: usize) -> Option<(u32, u64)> {
+    let pair = |i: usize| {
+        let args = view.extra.get(to_idx(*view.data.get(i)?)..)?;
+        Some((*args.first()?, *args.get(1)?))
+    };
+    let constant = |v| IntMode::Unflagged.const_u64(view, to_idx(v));
+    if view.op(inst) != Op::Or || *view.flags.get(inst)? != 0 {
+        return None;
+    }
+    let (l, r) = pair(inst)?;
+    let (base, field) = if let Some(c) = constant(r) { (l, c) } else { (r, constant(l)?) };
+    let bi = to_idx(base);
+    let op = view.op(bi);
+    if !matches!(op, Op::Shl | Op::Mul | Op::And) || *view.flags.get(bi)? != 0 {
+        return None;
+    }
+    let (a, b) = pair(bi)?;
+    let disjoint = if op == Op::Shl {
+        let shift = u32::try_from(constant(b)?).ok()?;
+        shift < Ty(*view.tys.get(bi)?).bits(view.head.ptr_bits) && disjoint_field(1u64.checked_shl(shift)?, 0, field)
+    } else {
+        let k = constant(b).or_else(|| constant(a))?;
+        if op == Op::And { k & field == 0 } else { disjoint_field(k, 0, field) }
+    };
+    disjoint.then_some((base, field))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

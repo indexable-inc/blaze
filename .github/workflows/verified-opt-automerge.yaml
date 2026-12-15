@@ -22,10 +22,9 @@ name: verified-opt-automerge
 on:
   pull_request:
     paths:
-      - "lean/BlazeSemantics/VerifiedRules.lean"
       - "lean/BlazeSemantics/RewriteVerify.lean"
       - "lean/BlazeLir/BlazeAirRules.lean"
-      - "crates/blaze-emit/src/stage_b/rules.blzrules"
+      - "crates/blaze-lir/src/simplify/rules/rules.blzrules"
       - ".github/workflows/verified-opt-automerge.yaml"
   workflow_dispatch:
 
@@ -92,10 +91,9 @@ jobs:
           # lakefile.toml, lean-toolchain, or theorems.json) is strictly ineligible for auto-merge.
           is_allowlisted_rule_file() {
             case "$1" in
-              lean/BlazeSemantics/VerifiedRules.lean|\
               lean/BlazeSemantics/RewriteVerify.lean|\
               lean/BlazeLir/BlazeAirRules.lean|\
-              crates/blaze-emit/src/stage_b/rules.blzrules)
+              crates/blaze-lir/src/simplify/rules/rules.blzrules)
                 return 0 ;;
               *)
                 return 1 ;;
@@ -108,7 +106,7 @@ jobs:
               echo "eligible=false"
               echo "status=MANUAL_AUDIT"
               echo "reason=workflow_dispatch run (non-PR)"
-              echo "touched_rules=lean/BlazeLir/BlazeAirRules.lean,crates/blaze-emit/src/stage_b/rules.blzrules"
+              echo "touched_rules=lean/BlazeLir/BlazeAirRules.lean,crates/blaze-lir/src/simplify/rules/rules.blzrules"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -195,7 +193,6 @@ jobs:
           banned_hits="$RUNNER_TEMP/gate1_banned.txt"
           : > "$banned_hits"
           for lean_file in \
-            lean/BlazeSemantics/VerifiedRules.lean \
             lean/BlazeSemantics/RewriteVerify.lean \
             lean/BlazeLir/BlazeAirRules.lean; do
             if [ -f "$lean_file" ]; then
@@ -289,7 +286,10 @@ jobs:
           emit_module_audit() {
             local file="$1"
             local module="$2"
-            [ -f "$file" ] || return 0
+            if [ ! -f "$file" ]; then
+              echo "::error file=$file::Gate 2 requires the Lean rule module $module"
+              return 1
+            fi
             printf 'import %s\n' "$module" >> "$audit_file"
             tr -d '\r' < "$file" | awk '
               BEGIN { depth = 0; in_block = 0 }
@@ -352,7 +352,6 @@ jobs:
           }
 
           emit_module_audit "lean/BlazeLir/BlazeAirRules.lean" "BlazeLir.BlazeAirRules"
-          emit_module_audit "lean/BlazeSemantics/VerifiedRules.lean" "BlazeSemantics.VerifiedRules"
           emit_module_audit "lean/BlazeSemantics/RewriteVerify.lean" "BlazeSemantics.RewriteVerify"
 
           sort -u -o "$verified_theorems" "$verified_theorems"
@@ -436,7 +435,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          rules_file="crates/blaze-emit/src/stage_b/rules.blzrules"
+          rules_file="crates/blaze-lir/src/simplify/rules/rules.blzrules"
           if [ ! -f "$rules_file" ]; then
             echo "::error file=$rules_file::Gate 3 requires the shipped rewrite rules."
             exit 1
@@ -693,12 +692,11 @@ jobs:
           # `.github/**` or any non-allowlisted file can ever pass auto-merge.
           gh api "repos/$REPO/pulls/$EXPECTED_PR/files" --paginate --slurp |
             jq -e '
-              add | length > 0 and length <= 4 and all(.[];
+              add | length > 0 and length <= 3 and all(.[];
                 (.status == "modified" or .status == "added") and
-                (.filename == "lean/BlazeSemantics/VerifiedRules.lean" or
-                 .filename == "lean/BlazeSemantics/RewriteVerify.lean" or
+                (.filename == "lean/BlazeSemantics/RewriteVerify.lean" or
                  .filename == "lean/BlazeLir/BlazeAirRules.lean" or
-                 .filename == "crates/blaze-emit/src/stage_b/rules.blzrules"))
+                 .filename == "crates/blaze-lir/src/simplify/rules/rules.blzrules"))
             ' >/dev/null
 
           # Enable squash auto-merge pinned to the exact verified head commit SHA.
