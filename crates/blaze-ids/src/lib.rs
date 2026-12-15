@@ -46,6 +46,8 @@ pub mod git_oid;
 /// (docs/plan/design/key-parts.md).
 pub mod key;
 pub mod keyed;
+pub mod lthash;
+pub use lthash::{LtHash16, LtHashMap, LtHashSet};
 #[cfg(feature = "radix")]
 mod many;
 #[cfg(feature = "radix")]
