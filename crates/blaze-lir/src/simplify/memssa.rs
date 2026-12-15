@@ -33,16 +33,16 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::{IntMode::Fitting, const_i64},
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled, for_each_use},
-    set_at, to_idx, to_u32,
+    dce::{NONE, copy_remapped_checked, dead, filled, for_each_use, owners},
+    at_u16, at_u32, set_at, to_idx, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
-    arith::{iconst_value, sext, wide_value},
+    arith::{iconst_value, sext},
     cfg::{CfgAnalysis, LoopAnalysis},
     func::{MemAttrsRec, ParamFactsRec, RefId, RefKind, SlotId},
-    op::{Field, Layout},
     verify,
 };
 
@@ -213,21 +213,6 @@ pub struct MemLoc {
 // ============================================================================
 
 #[inline]
-fn trunc_u32(v: u128) -> u32 {
-    u32::try_from(v & u128::from(u32::MAX)).unwrap_or(0)
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -245,44 +230,6 @@ fn at_bool(s: &[bool], i: usize) -> bool {
 #[inline]
 fn at_ver(s: &[MemVersion], i: usize) -> MemVersion {
     s.get(i).copied().unwrap_or(MemVersion::LIVE_ON_ENTRY)
-}
-
-#[inline]
-fn const_i64(view: &View<'_>, inst: usize) -> Option<i64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data.get(inst).copied()?, width),
-        Op::IconstWide => {
-            let at = to_idx(view.data.get(inst).copied()?);
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    i64::try_from(sext(v, width)).ok()
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    if !ty.is_scalar() || !ty.is_int() {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data.get(inst).copied()?, width),
-        Op::IconstWide => {
-            let at = to_idx(view.data.get(inst).copied()?);
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
 }
 
 #[inline]
@@ -1053,7 +1000,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                 let at = to_idx(at_u32(view.data, inst));
                 let dst = at_u32(view.extra, at);
                 let len_val = at_u32(view.extra, at.saturating_add(2));
-                const_u64(view, to_idx(len_val)).is_some_and(|n| n > 0)
+                Fitting.const_u64(view, to_idx(len_val)).is_some_and(|n| n > 0)
                     && matches!(
                         self.base_of(dst),
                         BaseObj::Param { index, is_noalias: true } if index == param_idx
@@ -1295,45 +1242,20 @@ fn resolve_slot_copy_range(view: &View<'_>, ptr: u32, copy_len: u64) -> Option<(
 // ============================================================================
 
 struct CfgInfo<A: Allocator> {
-    blocks: usize,
     /// Per instruction: owning block id.
     inst_block: Vec<u32, A>,
     /// Canonical flat CSR CFG + dominators.
-    cfg: CfgAnalysis<A>,
+    graph: CfgAnalysis<A>,
     /// Loop header & irreducibility classification.
     loops: LoopAnalysis<A>,
 }
 
 impl<A: Allocator + Copy> CfgInfo<A> {
     fn build(view: &View<'_>, alloc: A) -> Self {
-        let blocks = view.blocks();
-        let len = view.len();
-        let mut inst_block = filled(len, 0u32, &alloc);
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            for inst in view.block(Block(b32)) {
-                set_at(&mut inst_block, inst, b32);
-            }
-        }
-        let cfg = CfgAnalysis::build(view, alloc);
-        let loops = cfg.loops(alloc);
-        Self { blocks, inst_block, cfg, loops }
-    }
-
-    #[inline]
-    fn preds(&self, b: u32) -> &[u32] {
-        self.cfg.preds(b)
-    }
-
-    #[inline]
-    fn reachable(&self, b: u32) -> bool {
-        self.cfg.is_reachable(b)
-    }
-
-    /// Returns `true` when block `a` dominates block `b` (both reachable).
-    #[inline]
-    fn dominates(&self, a: u32, b: u32) -> bool {
-        self.cfg.dominates(a, b)
+        let inst_block = owners(view, &alloc);
+        let graph = CfgAnalysis::build(view, alloc);
+        let loops = graph.loops(alloc);
+        Self { inst_block, graph, loops }
     }
 
     /// Collects all blocks in the natural loop of reducible header `header` into `out_body`,
@@ -1354,11 +1276,8 @@ impl<A: Allocator + Copy> CfgInfo<A> {
         set_at(in_loop, to_idx(header), true);
         out_body.push(header);
 
-        for &p in self.preds(header) {
-            if !self.reachable(p) {
-                continue;
-            }
-            if self.dominates(header, p) {
+        for &p in self.graph.preds(header) {
+            if self.graph.dominates(header, p) {
                 if !at_bool(in_loop, to_idx(p)) {
                     set_at(in_loop, to_idx(p), true);
                     out_body.push(p);
@@ -1370,15 +1289,12 @@ impl<A: Allocator + Copy> CfgInfo<A> {
             }
         }
 
-        let bound = self.blocks.saturating_add(2);
+        let bound = self.graph.blocks.saturating_add(2);
         for _ in 0..bound {
             let Some(cur) = work.pop() else {
                 break;
             };
-            for &p in self.preds(cur) {
-                if !self.reachable(p) {
-                    continue;
-                }
+            for &p in self.graph.preds(cur) {
                 let pi = to_idx(p);
                 if !at_bool(in_loop, pi) {
                     set_at(in_loop, pi, true);
@@ -1625,7 +1541,7 @@ fn emit_int_const<A: Allocator>(
         } else {
             (1u32 << bits).saturating_sub(1)
         };
-        let word = trunc_u32(value) & mask;
+        let word = trunc_u32(trunc_u64(value)) & mask;
         return push_data_inst(func, iconst_op, ty, word, loc);
     }
     let signed = sext(value, bits);
@@ -1636,7 +1552,7 @@ fn emit_int_const<A: Allocator>(
     let words = ty.const_words();
     for w in 0..words {
         let shift = w.saturating_mul(32);
-        func.extra.push(trunc_u32(value >> shift));
+        func.extra.push(trunc_u32(trunc_u64(value >> shift)));
     }
     push_data_inst(func, iconst_wide_op, ty, start, loc)
 }
@@ -1899,7 +1815,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                             let dst_base_obj = alias.base_of(dst);
                             let (dst_base, dst_off, dst_slot, dst_off_known) =
                                 alias.resolve_ptr_const(view, dst, 0);
-                            let const_len = const_u64(view, to_idx(len_val))
+                            let const_len = Fitting.const_u64(view, to_idx(len_val))
                                 .and_then(|n| i64::try_from(n).ok())
                                 .filter(|&n| n > 0);
                             if let Some(clen) = const_len
@@ -2034,10 +1950,6 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         move |v: blaze_own::cap::Vec<ActiveWrite>| with alloc = wave_alloc { v.free() },
     );
     let mut cur_slot_ver = filled(ne_count, MemVersion::LIVE_ON_ENTRY, &alloc);
-    let mut reach_preds = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
     let mut phi_scratch = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<MemVersion>| with alloc = wave_alloc { v.free() },
@@ -2066,15 +1978,10 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     );
 
     // Walk reachable blocks in RPO order!
-    for &b in &cfg.cfg.rpo {
+    for &b in &cfg.graph.rpo {
         let bi = to_idx(b);
         cur_writes.clear();
-        reach_preds.clear();
-        for &p in cfg.preds(b) {
-            if cfg.reachable(p) {
-                with alloc = wave_alloc { reach_preds.push(p) };
-            }
-        }
+        let reach_preds = cfg.graph.preds(b);
 
         let mut cur_heap_ver = MemVersion::LIVE_ON_ENTRY;
         for v in cur_slot_ver.iter_mut() {
@@ -2086,7 +1993,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         } else if cfg.loops.is_irreducible(b) {
             // Irreducible loop header: opaque `MemPhi` barrier on mutable partitions;
             // immutable `DataAddr` loads from `idom[b]` remain valid forever.
-            let idom_b = cfg.cfg.idom(b);
+            let idom_b = cfg.graph.idom(b);
             if idom_b != NONE && at_bool(&block_done, to_idx(idom_b)) {
                 let di = to_idx(idom_b);
                 let ws = to_idx(at_u32(&exit_write_start, di));
@@ -2098,7 +2005,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 }
             }
             phi_scratch.clear();
-            for &p in reach_preds.iter() {
+            for &p in reach_preds {
                 let pv = if at_bool(&block_done, to_idx(p)) {
                     at_ver(&block_exit_heap, to_idx(p))
                 } else {
@@ -2139,7 +2046,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             let imm_src = if single_pre_ready {
                 preheader
             } else {
-                cfg.cfg.idom(b)
+                cfg.graph.idom(b)
             };
             if imm_src != NONE && at_bool(&block_done, to_idx(imm_src)) {
                 let si = to_idx(imm_src);
@@ -2165,7 +2072,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 }
             } else {
                 phi_scratch.clear();
-                for &p in reach_preds.iter() {
+                for &p in reach_preds {
                     let pv = if at_bool(&block_done, to_idx(p)) {
                         at_ver(&block_exit_heap, to_idx(p))
                     } else {
@@ -2235,7 +2142,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     }
                 } else {
                     phi_scratch.clear();
-                    for &p in reach_preds.iter() {
+                    for &p in reach_preds {
                         let pv = if track_cross_block_slots && at_bool(&block_done, to_idx(p)) {
                             at_ver(
                                 &block_exit_slot,
@@ -2252,7 +2159,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             }
         } else if reach_preds.len() == 1 {
             // Single-predecessor dominator chain: inherit predecessor's exact exit state.
-            let p = at_u32(&reach_preds, 0);
+            let p = at_u32(reach_preds, 0);
             let pi = to_idx(p);
             if at_bool(&block_done, pi) {
                 cur_heap_ver = at_ver(&block_exit_heap, pi);
@@ -2275,7 +2182,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         } else {
             // Multi-predecessor acyclic join: preserve partitions unmodified across all incoming
             // paths from `idom[b]`; insert `MemPhi` barriers on any partition modified on any path.
-            let idom_b = cfg.cfg.idom(b);
+            let idom_b = cfg.graph.idom(b);
             let idom_ready = idom_b != NONE && at_bool(&block_done, to_idx(idom_b));
             // Immutable `DataAddr` loads from `idom[b]` are always valid across any join.
             if idom_ready {
@@ -2295,7 +2202,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             };
             let mut heap_all_match = idom_ready;
             phi_scratch.clear();
-            for &p in reach_preds.iter() {
+            for &p in reach_preds {
                 let pv = if at_bool(&block_done, to_idx(p)) {
                     at_ver(&block_exit_heap, to_idx(p))
                 } else {
@@ -2334,7 +2241,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     };
                     let mut slot_all_match = idom_ready;
                     phi_scratch.clear();
-                    for &p in reach_preds.iter() {
+                    for &p in reach_preds {
                         let pv = if at_bool(&block_done, to_idx(p)) {
                             at_ver(
                                 &block_exit_slot,
@@ -2471,7 +2378,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     let dst_base_obj = alias.base_of(dst);
                     let (dst_base, dst_off, dst_slot, dst_off_known) =
                         alias.resolve_ptr_const(&view, dst, 0);
-                    let const_len = const_u64(&view, to_idx(len_val))
+                    let const_len = Fitting.const_u64(&view, to_idx(len_val))
                         .and_then(|n| i64::try_from(n).ok())
                         .filter(|&n| n > 0);
                     let const_byte = const_u8(&view, to_idx(byte_val));
@@ -2559,7 +2466,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     let dst_base_obj = alias.base_of(dst);
                     let (dst_base, dst_off, dst_slot, dst_off_known) =
                         alias.resolve_ptr_const(&view, dst, 0);
-                    let const_len = const_u64(&view, to_idx(len_val))
+                    let const_len = Fitting.const_u64(&view, to_idx(len_val))
                         .and_then(|n| i64::try_from(n).ok())
                         .filter(|&n| n > 0);
                     if dst_slot != NONE && alias.is_non_escaping(dst_slot) {
@@ -2661,7 +2568,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                                 if w.off == loc.off
                                     && w.len == loc.size
                                     && ty == load_ty
-                                    && cfg.dominates(at_u32(&cfg.inst_block, to_idx(val)), b)
+                                    && cfg.graph.dominates(at_u32(&cfg.inst_block, to_idx(val)), b)
                                 {
                                     set_at(&mut rewrites, inst, LoadRewrite::ForwardVal(val));
                                     forwarded = forwarded.saturating_add(1);
@@ -2707,7 +2614,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                                 && load_bytes < st_bytes
                                 && loc.off >= w.off
                                 && w.off.checked_add(st_bytes).is_some_and(|w_end| load_end <= w_end)
-                                && cfg.dominates(at_u32(&cfg.inst_block, to_idx(val)), b)
+                                && cfg.graph.dominates(at_u32(&cfg.inst_block, to_idx(val)), b)
                                 && let Some(delta) = loc.off.checked_sub(w.off)
                                 && let Some(bits_i64) = delta.checked_mul(8)
                                 && let Ok(shift_bits) = u32::try_from(bits_i64)
@@ -2752,7 +2659,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                                     partial_conflict = true;
                                     break;
                                 };
-                                if !cfg.dominates(at_u32(&cfg.inst_block, to_idx(val)), b) {
+                                if !cfg.graph.dominates(at_u32(&cfg.inst_block, to_idx(val)), b) {
                                     partial_conflict = true;
                                     break;
                                 }
@@ -3006,7 +2913,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             let rw = rewrites.get(inst).copied().unwrap_or(LoadRewrite::Keep);
             match rw {
                 LoadRewrite::Keep => {
-                    let _ = copy_inst_same_blocks(&view, inst, &val_map, &mut func);
+                    let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
                 }
                 LoadRewrite::ForwardVal(_) => {
                     // Eliminated: every user reads the dominating SSA value via `val_map`.
@@ -3051,7 +2958,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(ForwardResult {
         func: Some(func),
         loads_forwarded: forwarded,
@@ -3338,7 +3245,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     let dst_base_obj = alias.base_of(dst);
                     let (_, dst_off, dst_slot, dst_off_known) =
                         alias.resolve_ptr_const(&view, dst, 0);
-                    let const_len = const_u64(&view, to_idx(len_val))
+                    let const_len = Fitting.const_u64(&view, to_idx(len_val))
                         .and_then(|n| i64::try_from(n).ok())
                         .filter(|&n| n > 0);
 
@@ -3448,7 +3355,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         alias.resolve_ptr_const(&view, dst, 0);
                     let (src_base, src_off, src_slot, src_off_known) =
                         alias.resolve_ptr_const(&view, src, 0);
-                    let const_len = const_u64(&view, to_idx(len_val))
+                    let const_len = Fitting.const_u64(&view, to_idx(len_val))
                         .and_then(|n| i64::try_from(n).ok())
                         .filter(|&n| n > 0);
 
@@ -3618,10 +3525,10 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
             if at_bool(&kill, inst) {
                 continue;
             }
-            let _ = copy_inst_same_blocks(&view, inst, &val_map, &mut func);
+            let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
         }
     }
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok((Some(func), killed_count))
 }
 
@@ -3778,7 +3685,7 @@ fn collect_invariant_addr_deps<A: Allocator + Copy>(
         let vi = to_idx(v);
         let vb = at_u32(&cfg.inst_block, vi);
         if !at_bool(in_loop, to_idx(vb)) {
-            return cfg.dominates(vb, preheader) && at_u32(hoist_to, vi) == NONE;
+            return cfg.graph.dominates(vb, preheader) && at_u32(hoist_to, vi) == NONE;
         }
         let existing_hoist = at_u32(hoist_to, vi);
         if existing_hoist == preheader {
@@ -3945,7 +3852,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                         let dst_base_obj = alias.base_of(dst);
                         let (dst_base, dst_off, dst_slot, dst_off_known) =
                             alias.resolve_ptr_const(&view, dst, 0);
-                        let const_len = const_u64(&view, to_idx(len_val))
+                        let const_len = Fitting.const_u64(&view, to_idx(len_val))
                             .and_then(|n| i64::try_from(n).ok())
                             .filter(|&n| n > 0);
                         if volatile {
@@ -4006,7 +3913,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             }
         }
 
-        body.sort_unstable_by_key(|&bb| (cfg.cfg.rpo_num(bb), bb));
+        body.sort_unstable_by_key(|&bb| (cfg.graph.rpo_num(bb), bb));
         for &bb in body.iter() {
             for inst in view.block(Block(bb)) {
                 if at_u32(&hoist_to, inst) != NONE || view.op(inst) != Op::Load {
@@ -4132,12 +4039,12 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     if at_u32(&hoist_to, dep) == NONE {
                         set_at(&mut hoist_to, dep, preheader);
                         let db = at_u32(&cfg.inst_block, dep);
-                        let drpo = cfg.cfg.rpo_num(db);
+                        let drpo = cfg.graph.rpo_num(db);
                         hoisted_insts.push((preheader, drpo, dep));
                     }
                 }
                 set_at(&mut hoist_to, inst, preheader);
-                let irpo = cfg.cfg.rpo_num(bb);
+                let irpo = cfg.graph.rpo_num(bb);
                 hoisted_insts.push((preheader, irpo, inst));
                 total_hoisted = total_hoisted.saturating_add(1);
             }
@@ -4202,18 +4109,18 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             if at_u32(&hoist_to, inst) != NONE {
                 continue;
             }
-            let _ = copy_inst_same_blocks(&view, inst, &val_map, &mut func);
+            let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
         }
         let h_start = hoisted_insts.partition_point(|&(pre, _, _)| pre < b32);
         let h_rest = hoisted_insts.get(h_start..).unwrap_or(&[]);
         let h_len = h_rest.partition_point(|&(pre, _, _)| pre == b32);
         for &(_, _, hi) in h_rest.get(..h_len).unwrap_or(&[]) {
-            let _ = copy_inst_same_blocks(&view, hi, &val_map, &mut func);
+            let _ = copy_remapped_checked(&view, hi, &val_map, None, &mut func)?;
         }
-        let _ = copy_inst_same_blocks(&view, term, &val_map, &mut func);
+        let _ = copy_remapped_checked(&view, term, &val_map, None, &mut func)?;
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok((Some(func), total_hoisted))
 }
 
@@ -4515,7 +4422,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                 if dst_slot != NONE {
                     let s_idx = to_idx(dst_slot);
                     let const_len = if Flags(at_u8(view.flags, inst)).0 == 0 {
-                        const_u64(&view, to_idx(len_val))
+                        Fitting.const_u64(&view, to_idx(len_val))
                             .filter(|&n| n > 0 && slot_range_in_bounds(&view, dst_slot, 0, n))
                     } else {
                         None
@@ -4552,7 +4459,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                 }
 
                 let const_len = if Flags(at_u8(view.flags, inst)).0 == 0 {
-                    const_u64(&view, to_idx(len_val)).filter(|&n| n > 0)
+                    Fitting.const_u64(&view, to_idx(len_val)).filter(|&n| n > 0)
                 } else {
                     None
                 };
@@ -4862,7 +4769,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                         func.attrs.push(at_u32(view.attrs, inst));
                         func.locs.push(loc);
                     } else {
-                        let _ = copy_inst_same_blocks(&view, inst, &val_map, &mut func);
+                        let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
                     }
                 }
                 TempCopyRewrite::ToMemset { dst, byte_val, len_val, dst_align } => {
@@ -4902,7 +4809,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(Some((func, eliminated_count)))
 }
 
@@ -5035,12 +4942,12 @@ fn compact_dead_slots<A: Allocator + Copy>(
                 func.attrs.push(at_u32(view.attrs, inst));
                 func.locs.push(at_u32(view.locs, inst));
             } else {
-                let _ = copy_inst_same_blocks(&view, inst, &val_map, &mut func);
+                let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
             }
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(Some((func, dead_slots)))
 }
 
@@ -5124,7 +5031,7 @@ fn bulk_small_memop(view: &View<'_>, inst: usize) -> Option<BulkMemop> {
     let dst = at_u32(view.extra, at);
     let src = at_u32(view.extra, at.checked_add(1)?);
     let len_val = at_u32(view.extra, at.checked_add(2)?);
-    let len = const_u64(view, to_idx(len_val))?;
+    let len = Fitting.const_u64(view, to_idx(len_val))?;
     if len == 0 || len > MAX_SMALL_SLOT_COPY_BYTES {
         return None;
     }
@@ -5443,12 +5350,12 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
                     func.locs.push(loc);
                 }
             } else {
-                let _ = copy_inst_same_blocks(&work_view, inst, &val_map, &mut func);
+                let _ = copy_remapped_checked(&work_view, inst, &val_map, None, &mut func)?;
             }
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(Some(func))
 }
 
@@ -5560,122 +5467,6 @@ fn intern_bulk_attr<A: Allocator>(func: &mut Func<A>, align: u8, src_align: u8) 
     let row = to_u32(func.mem_attrs.len());
     func.mem_attrs.push(rec);
     row.saturating_add(1)
-}
-
-fn copy_inst_same_blocks<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at_u32(val_map, to_idx(inst_data)),
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p))));
-                        p = p.saturating_add(1);
-                    }
-                    Field::Values => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        for k in 0..n {
-                            func.extra.push(at_u32(
-                                val_map,
-                                to_idx(at_u32(view.extra, p.saturating_add(k))),
-                            ));
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Target => {
-                        func.extra.push(at_u32(view.extra, p));
-                        let n_u32 = at_u32(view.extra, p.saturating_add(1));
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(2);
-                        for k in 0..n {
-                            func.extra.push(at_u32(
-                                val_map,
-                                to_idx(at_u32(view.extra, p.saturating_add(k))),
-                            ));
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Cases => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        let scrutinee = at_u32(view.extra, src);
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p.saturating_add(k)));
-                            }
-                            p = p.saturating_add(w);
-                            func.extra.push(at_u32(view.extra, p));
-                            let an_u32 = at_u32(view.extra, p.saturating_add(1));
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p = p.saturating_add(2);
-                            for k in 0..an {
-                                func.extra.push(at_u32(
-                                    val_map,
-                                    to_idx(at_u32(view.extra, p.saturating_add(k))),
-                                ));
-                            }
-                            p = p.saturating_add(an);
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p.saturating_add(k)));
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p.saturating_add(k)));
-                        }
-                        p = p.saturating_add(w);
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p = p.saturating_add(1);
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
 }
 
 // ============================================================================

@@ -18,12 +18,13 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, dead, each, filled, for_each_use,
-        forward_fixups_with_aliases, map_data_val, push_emit_val, push_mapped_extra, resolve_or_forward_fixups,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, br_arm_target, coalesce_cfg, copy_with_exit_args, dead,
+        each, emit_folded_br, filled, for_each_use, forward_fixups_with_aliases, push_emit_val, push_mapped_extra,
+        owners, resolve_or_forward_fixups,
     },
-    at, set_at, to_u32,
+    at, idx_or_zero as to_idx, set_at, to_u32,
 };
-use crate::{Block, BlockKind, Func, Op, Ty, View, verify};
+use crate::{Block, BlockKind, Func, Op, Ty, View, cfg::AllPreds, verify};
 
 /// Telemetry returned by [`unswitch_loops`].
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -40,11 +41,6 @@ pub struct UnswitchOutput<A: Allocator> {
 
 /// Maximum total instructions inside a loop eligible for cloning during unswitching.
 const MAX_UNSWITCH_INSTS: usize = 128;
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
-}
 
 #[inline]
 fn is_pure_const(view: &View<'_>, inst: usize) -> bool {
@@ -114,17 +110,6 @@ enum UnswitchKind<A: Allocator> {
     },
 }
 
-#[inline]
-fn br_arm_target(view: &View<'_>, br_inst: usize, take_then: bool) -> (u32, usize, usize) {
-    let idx = to_idx(at(view.data, br_inst));
-    let t_blk = at(view.extra, idx + 1);
-    let t_argc = to_idx(at(view.extra, idx + 2));
-    let e_at = idx + 3 + t_argc;
-    let e_blk = at(view.extra, e_at);
-    let e_argc = to_idx(at(view.extra, e_at + 1));
-    if take_then { (t_blk, idx + 3, t_argc) } else { (e_blk, e_at + 2, e_argc) }
-}
-
 struct UnswitchPlan<A: Allocator> {
     preheader: u32,
     header: u32,
@@ -154,7 +139,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
     loop_blocks: &[u32],
     in_loop: &[bool],
     inst_block: &[u32],
-    preds: &[Vec<u32, A>],
+    preds: &AllPreds<A>,
     escaped_vals: &[u32],
     alloc: A,
 ) -> Option<UnswitchKind<A>> {
@@ -175,7 +160,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
         );
         let mut self_loop = false;
-        for &p in preds.get(ih_idx).map(Vec::as_slice).unwrap_or(&[]) {
+        for &p in preds.get(ih_idx).unwrap_or(&[]) {
             if p == ih {
                 self_loop = true;
                 break;
@@ -232,7 +217,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         }
         let mut bad_inner = false;
         while let Some(cur) = work.pop() {
-            for &p in preds.get(to_idx(cur)).map(Vec::as_slice).unwrap_or(&[]) {
+            for &p in preds.get(to_idx(cur)).unwrap_or(&[]) {
                 if p < ih || !at(in_loop, to_idx(p)) {
                     bad_inner = true;
                     break;
@@ -287,7 +272,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         if body_argc != 0
             || !view.params(Block(inner_body)).is_empty()
             || view.block_kind(Block(inner_body)) != BlockKind::Normal
-            || preds.get(to_idx(inner_body)).map(Vec::as_slice) != Some(&[ih])
+            || preds.get(to_idx(inner_body)) != Some(&[ih])
         {
             for &ib in &inner_blocks {
                 set_at(&mut in_inner, to_idx(ib), false);
@@ -531,7 +516,7 @@ fn collect_copy_reach<A: Allocator + Copy>(
     let mut exit_from_copy = filled(blocks, false, &alloc);
     let mut copy_blocks: Vec<u32, A> = Vec::new_in(alloc);
     let mut work: Vec<u32, A> = Vec::new_in(alloc);
-    let (folded_target, _, _) = br_arm_target(view, br_inst, take_then);
+    let (folded_target, _, _) = br_arm_target(view, br_inst, take_then, to_idx);
 
     set_at(&mut in_copy, to_idx(header), true);
     copy_blocks.push(header);
@@ -614,7 +599,7 @@ fn check_copy_defs(
     br_inst: usize,
     take_then: bool,
 ) -> bool {
-    let (_, br_args_start, br_argc) = br_arm_target(view, br_inst, take_then);
+    let (_, br_args_start, br_argc) = br_arm_target(view, br_inst, take_then, to_idx);
     for &lb in copy_blocks {
         for inst in view.block(Block(lb)) {
             let mut ok = true;
@@ -669,7 +654,7 @@ fn check_exit_edges_have_escaped_defs(
     shared_exit: u32,
     shared_escaped_vals: &[u32],
 ) -> bool {
-    let (folded_target, _, _) = br_arm_target(view, br_inst, take_then);
+    let (folded_target, _, _) = br_arm_target(view, br_inst, take_then, to_idx);
     for &lb in copy_blocks {
         let term = view.terminator(Block(lb));
         let jumps_to_exit = if lb == br_blk {
@@ -707,7 +692,7 @@ fn analyze_invariant_br<A: Allocator + Copy>(
     in_loop: &[bool],
     exit_blocks: &[u32],
     inst_block: &[u32],
-    preds: &[Vec<u32, A>],
+    preds: &AllPreds<A>,
     br_blk: u32,
     br_inst: usize,
     alloc: A,
@@ -834,7 +819,7 @@ fn analyze_invariant_br<A: Allocator + Copy>(
         {
             return None;
         }
-        let ps = preds.get(to_idx(shared_exit)).map(Vec::as_slice).unwrap_or(&[]);
+        let ps = preds.get(to_idx(shared_exit)).unwrap_or(&[]);
         if ps.is_empty() {
             return None;
         }
@@ -916,33 +901,12 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
-    let len = view.len();
     if blocks < 3 {
         return None;
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-        let term = view.terminator(Block(b_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.as_slice().last() != Some(&b_u32)
-                {
-                    p.push(b_u32);
-                }
-            }
-        });
-    }
+    let inst_block = owners(view, &alloc);
+    let preds = AllPreds::build(view, alloc);
 
     let mut in_loop = filled(blocks, false, &alloc);
     for h in 1..blocks {
@@ -953,7 +917,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         );
         let mut outside_preds = 0u32;
         let mut preheader = NONE;
-        for &p in preds.get(h).map(Vec::as_slice).unwrap_or(&[]) {
+        for &p in preds.get(h).unwrap_or(&[]) {
             if p >= header {
                 with alloc = wave_alloc { latches.push(p) };
             } else {
@@ -982,7 +946,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         }
         let mut malformed = false;
         while let Some(cur) = work.pop() {
-            for &p in preds.get(to_idx(cur)).map(Vec::as_slice).unwrap_or(&[]) {
+            for &p in preds.get(to_idx(cur)).unwrap_or(&[]) {
                 if p < header {
                     malformed = true;
                     break;
@@ -1126,7 +1090,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         } else if exit_blocks.len() == 1
             && let Some(&ex) = exit_blocks.first()
         {
-            let ps = preds.get(to_idx(ex)).map(Vec::as_slice).unwrap_or(&[]);
+            let ps = preds.get(to_idx(ex)).unwrap_or(&[]);
             let all_preds_in_loop = !ps.is_empty()
                 && ex > preheader
                 && !view.block_kind(Block(ex)).is_landing()
@@ -1213,182 +1177,6 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
         });
     }
     None
-}
-
-fn emit_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: &[u32],
-    direct_exit: Option<u32>,
-    escaped_vals: &[u32],
-    func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    use crate::op::{Field, Layout};
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let new_inst = func.ops.len();
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => map_data_val(new_inst, val_map, at(view.data, inst), fixups),
-        Layout::Data(Field::Block) => at(blk_map, to_idx(at(view.data, inst))),
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        push_mapped_extra(func, val_map, at(view.extra, p), fixups);
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at(blk_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            push_mapped_extra(func, val_map, at(view.extra, p + k), fixups);
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(blk_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b_u32 = at(view.extra, p);
-                        let b = to_idx(b_u32);
-                        let n = to_idx(at(view.extra, p + 1));
-                        let extra_esc = if direct_exit == Some(b_u32) { escaped_vals.len() } else { 0 };
-                        func.extra.push(at(blk_map, b));
-                        func.extra.push(to_u32(n + extra_esc));
-                        p += 2;
-                        for k in 0..n {
-                            push_mapped_extra(func, val_map, at(view.extra, p + k), fixups);
-                        }
-                        for &ev in escaped_vals.iter().take(extra_esc) {
-                            push_mapped_extra(func, val_map, ev, fixups);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            let b_u32 = at(view.extra, p);
-                            let b = to_idx(b_u32);
-                            let an = to_idx(at(view.extra, p + 1));
-                            let extra_esc = if direct_exit == Some(b_u32) { escaped_vals.len() } else { 0 };
-                            func.extra.push(at(blk_map, b));
-                            func.extra.push(to_u32(an + extra_esc));
-                            p += 2;
-                            for k in 0..an {
-                                push_mapped_extra(func, val_map, at(view.extra, p + k), fixups);
-                            }
-                            for &ev in escaped_vals.iter().take(extra_esc) {
-                                push_mapped_extra(func, val_map, ev, fixups);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
-}
-
-fn emit_folded_br<A: Allocator>(
-    view: &View<'_>,
-    br_inst: usize,
-    take_then: bool,
-    val_map: &[u32],
-    blk_map: &[u32],
-    direct_exit: Option<u32>,
-    escaped_vals: &[u32],
-    func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) {
-    let idx = to_idx(at(view.data, br_inst));
-    let t_blk = at(view.extra, idx + 1);
-    let t_argc = to_idx(at(view.extra, idx + 2));
-    let e_at = idx + 3 + t_argc;
-    let e_blk = at(view.extra, e_at);
-    let e_argc = to_idx(at(view.extra, e_at + 1));
-    let (tgt_old, args_start, argc) = if take_then {
-        (t_blk, idx + 3, t_argc)
-    } else {
-        (e_blk, e_at + 2, e_argc)
-    };
-    let extra_esc = if direct_exit == Some(tgt_old) { escaped_vals.len() } else { 0 };
-    let dst_at = to_u32(func.extra.len());
-    func.extra.push(at(blk_map, to_idx(tgt_old)));
-    func.extra.push(to_u32(argc + extra_esc));
-    for k in 0..argc {
-        push_mapped_extra(func, val_map, at(view.extra, args_start + k), fixups);
-    }
-    for &ev in escaped_vals.iter().take(extra_esc) {
-        push_mapped_extra(func, val_map, ev, fixups);
-    }
-    func.ops.push(Op::Jump.to_byte());
-    func.flags.push(0);
-    func.tys.push(Ty::NONE.0);
-    func.data.push(dst_at);
-    func.attrs.push(0);
-    func.locs.push(at(view.locs, br_inst));
 }
 
 fn emit_jump_with_args<A: Allocator>(
@@ -1562,7 +1350,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             if b_u32 == plan.preheader {
                 let term = range.end.saturating_sub(1);
                 for inst in range.start..term {
-                    let nv = emit_remapped(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_true, inst, nv);
                     set_at(&mut val_map_false, inst, nv);
@@ -1580,7 +1368,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 let op_v = at(v.extra, cat + off);
                                 let op_i = to_idx(op_v);
                                 if at(&pre_map, op_i) == NONE && is_pure_const(&v, op_i) {
-                                    let c_nv = emit_remapped(
+                                    let c_nv = copy_with_exit_args(
                                         &v,
                                         op_i,
                                         &pre_map,
@@ -1593,7 +1381,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                     set_at(&mut pre_map, op_i, c_nv);
                                 }
                             }
-                            EmitVal::New(emit_remapped(
+                            EmitVal::New(copy_with_exit_args(
                                 &v,
                                 cmp_inst,
                                 &pre_map,
@@ -1648,7 +1436,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 let c_nv = if existing != NONE {
                                     existing
                                 } else {
-                                    let nv = emit_remapped(
+                                    let nv = copy_with_exit_args(
                                         &v,
                                         ai,
                                         &pre_map,
@@ -1668,7 +1456,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             for_each_use(&v, hi, |u| {
                                 let ui = to_idx(u);
                                 if at(&pre_map, ui) == NONE && is_pure_const(&v, ui) {
-                                    let c_nv = emit_remapped(
+                                    let c_nv = copy_with_exit_args(
                                         &v,
                                         ui,
                                         &pre_map,
@@ -1683,7 +1471,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             });
                         }
                         for hi in h_body_start..h_body_end {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 hi,
                                 &pre_map,
@@ -1742,7 +1530,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             } else {
                 let params = v.params(Block(b_u32));
                 for inst in params.start..params.end {
-                    let nv = emit_remapped(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_true, inst, nv);
                     set_at(&mut val_map_false, inst, nv);
@@ -1769,7 +1557,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     &mut fixups_out
                 };
                 for inst in params.end..range.end {
-                    let nv = emit_remapped(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, blk_fixups);
+                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, blk_fixups);
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_true, inst, nv);
                     set_at(&mut val_map_false, inst, nv);
@@ -1790,6 +1578,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 &v,
                                 inst,
                                 true,
+                                to_idx,
                                 &val_map_true,
                                 &blk_map_true,
                                 plan.direct_exit,
@@ -1798,7 +1587,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 &mut fixups_true,
                             );
                         } else {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_true,
@@ -1832,7 +1621,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     let term = range.end.saturating_sub(1);
                     if lb == *outer_entry_blk {
                         for inst in range.start..term {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_true,
@@ -1868,7 +1657,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             set_at(&mut val_map_true, hp, p_idx);
                         }
                         for inst in range {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_true,
@@ -1900,7 +1689,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                             with alloc = wave_alloc { ih_true_params.push(p_idx) };
                         }
                         for inst in ih_params.end..term {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_true,
@@ -1933,7 +1722,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                         );
                     } else {
                         for inst in range {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_true,
@@ -1963,6 +1752,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 &v,
                                 inst,
                                 false,
+                                to_idx,
                                 &val_map_false,
                                 &blk_map_false,
                                 plan.direct_exit,
@@ -1971,7 +1761,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                                 &mut fixups_false,
                             );
                         } else {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_false,
@@ -2002,7 +1792,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     let term = range.end.saturating_sub(1);
                     if lb == *outer_entry_blk {
                         for inst in range.start..term {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_false,
@@ -2044,7 +1834,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                         forward_fixups_with_aliases(&mut local_false_fixups, &false_aliases, &mut fixups_false);
                     } else {
                         for inst in range {
-                            let nv = emit_remapped(
+                            let nv = copy_with_exit_args(
                                 &v,
                                 inst,
                                 &val_map_false,
@@ -2074,7 +1864,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             let range = v.block(Block(b_u32));
             let params = v.params(Block(b_u32));
             for inst in params.start..params.end {
-                let nv = emit_remapped(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                 set_at(&mut val_map_out, inst, nv);
             }
             if plan.direct_exit == Some(b_u32) {
@@ -2109,13 +1899,13 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     }
                 }
                 for inst in params.end..range.end {
-                    let nv = emit_remapped(&v, inst, &val_map_tmp, &blk_map_outside, None, &[], &mut func, blk_fixups);
+                    let nv = copy_with_exit_args(&v, inst, &val_map_tmp, &blk_map_outside, None, &[], &mut func, blk_fixups);
                     set_at(&mut val_map_out, inst, nv);
                     set_at(&mut val_map_tmp, inst, nv);
                 }
             } else {
                 for inst in params.end..range.end {
-                    let nv = emit_remapped(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
+                    let nv = copy_with_exit_args(&v, inst, &val_map_out, &blk_map_outside, None, &[], &mut func, &mut fixups_out);
                     set_at(&mut val_map_out, inst, nv);
                 }
             }
@@ -2124,7 +1914,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         resolve_or_forward_fixups(&mut func, &val_map_true, &fixups_true, &mut fixups_out);
         resolve_or_forward_fixups(&mut func, &val_map_false, &fixups_false, &mut fixups_out);
         apply_val_fixups(&mut func, &val_map_out, &fixups_out, "unmapped operand in unswitch_loops")?;
-        crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+        verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         let cleaned = dead(func.view(), alloc)?;
         cur = coalesce_cfg(cleaned.view(), alloc)?;
         total += 1;

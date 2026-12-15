@@ -25,7 +25,9 @@ pub mod cert_validate;
 pub mod certified_opt;
 pub mod coldsplit;
 pub mod coro_opt;
+mod counted;
 pub(crate) mod dce;
+mod decode;
 pub mod devirt;
 pub mod escape;
 pub mod gemm;
@@ -154,13 +156,19 @@ fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
+/// Passes that use zero as the sentinel for a non-representable index.
+#[inline]
+fn idx_or_zero(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(0)
+}
+
 #[inline]
 fn to_u32(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
 #[inline]
-fn trunc_u32(v: u64) -> u32 {
+const fn trunc_u32(v: u64) -> u32 {
     let [b0, b1, b2, b3, ..] = v.to_le_bytes();
     u32::from_le_bytes([b0, b1, b2, b3])
 }
@@ -174,6 +182,16 @@ fn trunc_u64(v: u128) -> u64 {
 #[inline]
 fn at<T: Copy + Default>(s: &[T], i: usize) -> T {
     s.get(i).copied().unwrap_or_default()
+}
+
+#[inline]
+fn at_u32(s: &[u32], i: usize) -> u32 {
+    at(s, i)
+}
+
+#[inline]
+fn at_u16(s: &[u16], i: usize) -> u16 {
+    at(s, i)
 }
 
 #[inline]

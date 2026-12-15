@@ -18,13 +18,16 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::IntMode::ZeroIndex,
     SimplifyError,
-    dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, dead, each, filled},
-    at, set_at, to_u32,
+    dce::{
+        Item, NONE, ValFixup, copy_remapped_with_fixups, dead, each, filled,
+        push_bin, push_br, push_icmp, push_icmp_at, push_iconst, push_inst,
+    },
+    at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, View,
-    arith::{iconst_value, wide_value},
     verify,
 };
 
@@ -54,52 +57,6 @@ pub struct MemchrOutput<A: Allocator> {
     pub stats: MemchrStats,
 }
 
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
-}
-
-#[inline]
-fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-#[inline]
-const fn int_cond_word(c: IntCond) -> u32 {
-    match c {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(at(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(at(view.data, inst), width),
-        Op::IconstWide => {
-            let idx = to_idx(at(view.data, inst));
-            let words = view.extra.get(idx..idx + to_idx(ty.const_words()))?;
-            wide_value(words, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
-}
-
 /// Decomposes a pointer expression into `(base_ptr, byte_offset)` across one `PtrAdd(base, const)`.
 #[inline]
 fn decompose_ptr_off(view: &View<'_>, ptr: u32, extra_off: i32) -> (u32, i64) {
@@ -107,7 +64,7 @@ fn decompose_ptr_off(view: &View<'_>, ptr: u32, extra_off: i32) -> (u32, i64) {
     if view.op(pi) == Op::PtrAdd {
         let idx = to_idx(at(view.data, pi));
         let (base, by) = (at(view.extra, idx), at(view.extra, idx + 1));
-        if let Some(c) = const_u64(view, to_idx(by)) {
+        if let Some(c) = ZeroIndex.const_u64(view, to_idx(by)) {
             return (base, c.cast_signed().wrapping_add(i64::from(extra_off)));
         }
     }
@@ -262,49 +219,6 @@ fn build_slp_tree<A: Allocator + Copy>(
     results.pop()
 }
 
-fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32, attr: u32) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(0);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked, 0)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val), 0)
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned(), 0)
-    } else {
-        let idx = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, idx, 0)
-    }
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u32, b: u32) -> u32 {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, flags, ty, idx, 0)
-}
-
-fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: IntCond, ty: Ty, a: u32, b: u32) -> u32 {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(int_cond_word(cond));
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, Op::Icmp, Flags::NONE, ty, idx, 0)
-}
-
 fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) {
     let idx = to_u32(func.extra.len());
     func.extra.push(target);
@@ -313,22 +227,6 @@ fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) {
         func.extra.push(a);
     }
     push_inst(func, Op::Jump, Flags::NONE, Ty::NONE, idx, 0);
-}
-
-fn push_br<A: Allocator>(func: &mut Func<A>, cond: u32, t_blk: u32, t_args: &[u32], e_blk: u32, e_args: &[u32]) {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(cond);
-    func.extra.push(t_blk);
-    func.extra.push(to_u32(t_args.len()));
-    for &a in t_args {
-        func.extra.push(a);
-    }
-    func.extra.push(e_blk);
-    func.extra.push(to_u32(e_args.len()));
-    for &a in e_args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx, 0);
 }
 
 struct SlpPlan<A: Allocator> {
@@ -564,7 +462,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
     Ok(SlpOutput {
         func: cleaned,
@@ -742,8 +640,8 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         }
         let aat = to_idx(at(view.data, iv_next));
         let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
-        let step1 = (al == iv_inst && const_u64(&view, to_idx(ar)) == Some(1))
-            || (ar == iv_inst && const_u64(&view, to_idx(al)) == Some(1));
+        let step1 = (al == iv_inst && ZeroIndex.const_u64(&view, to_idx(ar)) == Some(1))
+            || (ar == iv_inst && ZeroIndex.const_u64(&view, to_idx(al)) == Some(1));
         if !step1 {
             continue;
         }
@@ -820,10 +718,10 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
                 return Ok(MemchrOutput { func: view.to_func_in(alloc), stats: MemchrStats::default() });
             }
 
-            let has_rem = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_init, bound);
+            let has_rem = push_icmp(&mut func, IntCond::Ult, iv_init, bound);
             let rem = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, bound, iv_init);
             let k64 = push_iconst(&mut func, Ty::I64, 64);
-            let enough = push_icmp(&mut func, IntCond::Uge, Ty::I1, rem, k64);
+            let enough = push_icmp(&mut func, IntCond::Uge, rem, k64);
             let go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, enough);
             push_br(&mut func, go_vec, vpre_blk, &[], orig_hdr_new, &[iv_init]);
 
@@ -851,7 +749,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
                 func.extra.push(p);
                 func.extra.push(to_u32(u * 16));
                 let chunk = push_inst(&mut func, Op::Load, Flags::NONE, vec_ty, lat, plan.mem_attr);
-                let vmask = push_icmp(&mut func, IntCond::Eq, mask_ty, chunk, vneedle);
+                let vmask = push_icmp_at(&mut func, IntCond::Eq, mask_ty, chunk, vneedle, 0);
                 let sat = to_u32(func.extra.len());
                 func.extra.push(vmask);
                 func.extra.push(vff);
@@ -862,14 +760,14 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
             let h23 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[2], hits[3]);
             let hall = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, h01, h23);
             let any = push_inst(&mut func, Op::ReduceUmax, Flags::NONE, Ty::I8, hall, 0);
-            let matched = push_icmp(&mut func, IntCond::Ne, Ty::I1, any, z8);
+            let matched = push_icmp(&mut func, IntCond::Ne, any, z8);
             push_br(&mut func, matched, orig_hdr_new, &[iv], vstep_blk, &[]);
 
             // --- `vstep`: advance by 64 bytes ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv_next = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv, k64);
-            let keep = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_next, vend);
+            let keep = push_icmp(&mut func, IntCond::Ult, iv_next, vend);
             push_br(&mut func, keep, vloop_blk, &[iv_next], orig_hdr_new, &[iv_next]);
         } else {
             for inst in range {
@@ -898,7 +796,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(MemchrOutput {
         func,
         stats: MemchrStats { loops_vectorized: 1 },

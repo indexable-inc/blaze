@@ -510,61 +510,71 @@ pub(crate) fn fp_control_mem<A: Allocator>(
     emit_mem_base_disp(buf, extension, base, disp);
 }
 
+#[derive(Clone, Copy)]
+enum GprMemOp {
+    Load,
+    Store,
+    Xchg,
+    LockXadd,
+    LockCmpxchg,
+}
+
+#[inline]
+fn emit_gpr_mem<A: Allocator>(
+    buf: &mut Vec<u8, A>,
+    op: GprMemOp,
+    bytes: u8,
+    reg: XReg,
+    base: XReg,
+    index: Option<(XReg, u8)>,
+    disp: i32,
+) {
+    let idx = match index {
+        Some((idx, _)) => idx,
+        None => 0,
+    };
+    if matches!(op, GprMemOp::LockXadd | GprMemOp::LockCmpxchg) {
+        buf.push(0xf0);
+    }
+    // Narrow loads use MOVZX into a 32-bit register. Other byte operations
+    // need even the bare REX prefix to select SPL..DIL instead of AH..BH.
+    let load = matches!(op, GprMemOp::Load);
+    if bytes == 2 && !load {
+        buf.push(0x66);
+    }
+    if bytes == 1 && !load && (reg >= 4 || base >= 8 || idx >= 8) {
+        buf.push(rex(false, reg, idx, base));
+    } else {
+        emit_rex(buf, !matches!(bytes, 1 | 2 | 4), reg, idx, base);
+    }
+    let byte = bytes == 1;
+    match op {
+        GprMemOp::Load => {
+            if byte || bytes == 2 {
+                buf.extend_from_slice(&[0x0f, if byte { 0xb6 } else { 0xb7 }]);
+            } else {
+                buf.push(0x8b);
+            }
+        }
+        GprMemOp::Store => buf.push(if byte { 0x88 } else { 0x89 }),
+        GprMemOp::Xchg => buf.push(if byte { 0x86 } else { 0x87 }),
+        GprMemOp::LockXadd => buf.extend_from_slice(&[0x0f, if byte { 0xc0 } else { 0xc1 }]),
+        GprMemOp::LockCmpxchg => buf.extend_from_slice(&[0x0f, if byte { 0xb0 } else { 0xb1 }]),
+    }
+    match index {
+        Some((idx, scale)) => emit_mem_sib(buf, reg, base, idx, scale, disp),
+        None => emit_mem_base_disp(buf, reg, base, disp),
+    }
+}
+
 /// Load `[base + disp]` into `dst` (bytes: 1, 2, 4, or 8; zero-extended to 64-bit).
 pub(crate) fn load_disp<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, dst: XReg, base: XReg, disp: i32) {
-    match bytes {
-        1 => {
-            emit_rex(buf, false, dst, 0, base);
-            buf.push(0x0f);
-            buf.push(0xb6);
-            emit_mem_base_disp(buf, dst, base, disp);
-        }
-        2 => {
-            emit_rex(buf, false, dst, 0, base);
-            buf.push(0x0f);
-            buf.push(0xb7);
-            emit_mem_base_disp(buf, dst, base, disp);
-        }
-        4 => {
-            emit_rex(buf, false, dst, 0, base);
-            buf.push(0x8b);
-            emit_mem_base_disp(buf, dst, base, disp);
-        }
-        _ => {
-            buf.push(rex(true, dst, 0, base));
-            buf.push(0x8b);
-            emit_mem_base_disp(buf, dst, base, disp);
-        }
-    }
+    emit_gpr_mem(buf, GprMemOp::Load, bytes, dst, base, None, disp);
 }
 
 /// Store `src` into `[base + disp]` (bytes: 1, 2, 4, or 8).
 pub(crate) fn store_disp<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, src: XReg, base: XReg, disp: i32) {
-    match bytes {
-        1 => {
-            if src >= 4 || base >= 8 {
-                buf.push(rex(false, src, 0, base));
-            }
-            buf.push(0x88);
-            emit_mem_base_disp(buf, src, base, disp);
-        }
-        2 => {
-            buf.push(0x66);
-            emit_rex(buf, false, src, 0, base);
-            buf.push(0x89);
-            emit_mem_base_disp(buf, src, base, disp);
-        }
-        4 => {
-            emit_rex(buf, false, src, 0, base);
-            buf.push(0x89);
-            emit_mem_base_disp(buf, src, base, disp);
-        }
-        _ => {
-            buf.push(rex(true, src, 0, base));
-            buf.push(0x89);
-            emit_mem_base_disp(buf, src, base, disp);
-        }
-    }
+    emit_gpr_mem(buf, GprMemOp::Store, bytes, src, base, None, disp);
 }
 
 /// Load `[base + idx*(1<<scale_log2)]` into `dst` (SIB scaled addressing!).
@@ -589,30 +599,7 @@ pub(crate) fn load_sib_disp<A: Allocator>(
     scale_log2: u8,
     disp: i32,
 ) {
-    match bytes {
-        1 => {
-            emit_rex(buf, false, dst, idx, base);
-            buf.push(0x0f);
-            buf.push(0xb6);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
-        }
-        2 => {
-            emit_rex(buf, false, dst, idx, base);
-            buf.push(0x0f);
-            buf.push(0xb7);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
-        }
-        4 => {
-            emit_rex(buf, false, dst, idx, base);
-            buf.push(0x8b);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
-        }
-        _ => {
-            buf.push(rex(true, dst, idx, base));
-            buf.push(0x8b);
-            emit_mem_sib(buf, dst, base, idx, scale_log2, disp);
-        }
-    }
+    emit_gpr_mem(buf, GprMemOp::Load, bytes, dst, base, Some((idx, scale_log2)), disp);
 }
 
 /// `mov dst, qword ptr fs:[0]` (reads System V AMD64 ELF thread pointer `TP`).
@@ -634,31 +621,7 @@ pub(crate) fn store_sib<A: Allocator>(
     idx: XReg,
     scale_log2: u8,
 ) {
-    match bytes {
-        1 => {
-            if src >= 4 || base >= 8 || idx >= 8 {
-                buf.push(rex(false, src, idx, base));
-            }
-            buf.push(0x88);
-            emit_mem_sib(buf, src, base, idx, scale_log2, 0);
-        }
-        2 => {
-            buf.push(0x66);
-            emit_rex(buf, false, src, idx, base);
-            buf.push(0x89);
-            emit_mem_sib(buf, src, base, idx, scale_log2, 0);
-        }
-        4 => {
-            emit_rex(buf, false, src, idx, base);
-            buf.push(0x89);
-            emit_mem_sib(buf, src, base, idx, scale_log2, 0);
-        }
-        _ => {
-            buf.push(rex(true, src, idx, base));
-            buf.push(0x89);
-            emit_mem_sib(buf, src, base, idx, scale_log2, 0);
-        }
-    }
+    emit_gpr_mem(buf, GprMemOp::Store, bytes, src, base, Some((idx, scale_log2)), 0);
 }
 
 /// `mfence` (SeqCst full memory barrier).
@@ -668,82 +631,17 @@ pub(crate) fn mfence<A: Allocator>(buf: &mut Vec<u8, A>) {
 
 /// `lock xadd [ptr], val` across 1, 2, 4, or 8 bytes (returns old value in `val`).
 pub(crate) fn lock_xadd<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
-    buf.push(0xf0); // LOCK
-    match bytes {
-        1 => {
-            if val >= 4 || ptr >= 8 {
-                buf.push(rex(false, val, 0, ptr));
-            }
-            buf.extend_from_slice(&[0x0f, 0xc0]);
-        }
-        2 => {
-            buf.push(0x66);
-            emit_rex(buf, false, val, 0, ptr);
-            buf.extend_from_slice(&[0x0f, 0xc1]);
-        }
-        4 => {
-            emit_rex(buf, false, val, 0, ptr);
-            buf.extend_from_slice(&[0x0f, 0xc1]);
-        }
-        _ => {
-            buf.push(rex(true, val, 0, ptr));
-            buf.extend_from_slice(&[0x0f, 0xc1]);
-        }
-    }
-    emit_mem_base_disp(buf, val, ptr, 0);
+    emit_gpr_mem(buf, GprMemOp::LockXadd, bytes, val, ptr, None, 0);
 }
 
 /// `xchg [ptr], val` across 1, 2, 4, or 8 bytes (implicit LOCK on x86-64; returns old value in `val`).
 pub(crate) fn xchg_mem<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, val: XReg) {
-    match bytes {
-        1 => {
-            if val >= 4 || ptr >= 8 {
-                buf.push(rex(false, val, 0, ptr));
-            }
-            buf.push(0x86);
-        }
-        2 => {
-            buf.push(0x66);
-            emit_rex(buf, false, val, 0, ptr);
-            buf.push(0x87);
-        }
-        4 => {
-            emit_rex(buf, false, val, 0, ptr);
-            buf.push(0x87);
-        }
-        _ => {
-            buf.push(rex(true, val, 0, ptr));
-            buf.push(0x87);
-        }
-    }
-    emit_mem_base_disp(buf, val, ptr, 0);
+    emit_gpr_mem(buf, GprMemOp::Xchg, bytes, val, ptr, None, 0);
 }
 
 /// `lock cmpxchg [ptr], new_val` across 1, 2, 4, or 8 bytes (compares against `RAX`, sets `ZF=1` on swap).
 pub(crate) fn lock_cmpxchg<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, ptr: XReg, new_val: XReg) {
-    buf.push(0xf0); // LOCK
-    match bytes {
-        1 => {
-            if new_val >= 4 || ptr >= 8 {
-                buf.push(rex(false, new_val, 0, ptr));
-            }
-            buf.extend_from_slice(&[0x0f, 0xb0]);
-        }
-        2 => {
-            buf.push(0x66);
-            emit_rex(buf, false, new_val, 0, ptr);
-            buf.extend_from_slice(&[0x0f, 0xb1]);
-        }
-        4 => {
-            emit_rex(buf, false, new_val, 0, ptr);
-            buf.extend_from_slice(&[0x0f, 0xb1]);
-        }
-        _ => {
-            buf.push(rex(true, new_val, 0, ptr));
-            buf.extend_from_slice(&[0x0f, 0xb1]);
-        }
-    }
-    emit_mem_base_disp(buf, new_val, ptr, 0);
+    emit_gpr_mem(buf, GprMemOp::LockCmpxchg, bytes, new_val, ptr, None, 0);
 }
 
 // --- Scalar SSE2 Floating-Point (`f32`/`f64`) ---

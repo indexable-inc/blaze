@@ -32,6 +32,9 @@
 
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Machine, Os};
+use crate::scalar::{
+    at, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of, vec_filled,
+};
 
 use super::facile::{
     FACILE_MAX_INSTS, FacileTarget, ParetoVerdict, analyze_mfunc_block, analyze_window_with_order,
@@ -88,43 +91,8 @@ const MAX_BEAM_BRANCH: usize = 4;
 const NO_LOCAL_OP: u8 = u8::MAX;
 
 // -----------------------------------------------------------------------------
-// Zero-`as` numeric helpers
+// Scheduling table updates
 // -----------------------------------------------------------------------------
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn u32_of(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn u8_of(v: usize) -> u8 {
-    u8::try_from(v).unwrap_or(u8::MAX)
-}
-
-fn vec_filled<'a, T: Copy>(len: usize, val: T, alloc: Alloc<'a>) -> Vec<T, Alloc<'a>> {
-    let mut v = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        v.push(val);
-    }
-    v
-}
-
-#[inline]
-fn at<T: Copy>(s: &[T], i: usize, def: T) -> T {
-    s.get(i).copied().unwrap_or(def)
-}
-
-#[inline]
-fn set<T>(s: &mut [T], i: usize, val: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = val;
-    }
-}
 
 #[inline]
 fn bitor_at<T: core::ops::BitOrAssign>(s: &mut [T], i: usize, bits: T) {
@@ -338,31 +306,27 @@ enum MemKind {
     Barrier,
 }
 
-/// Compact per-instruction dependency and resource metadata for one schedulable `MOp`.
+/// Operand dependencies shared by the list scheduler and the Facile cost model.
 #[derive(Clone, Copy, Debug)]
-struct InstInfo {
+pub(super) struct RegEffects {
     /// Physical GPR mask: bits `0..=30` = `X0..=X30`, bit `31` = `SP` (`XZR` sets 0).
-    phys_gpr_defs: u32,
-    phys_gpr_uses: u32,
+    pub(super) phys_gpr_defs: u32,
+    pub(super) phys_gpr_uses: u32,
     /// Physical SIMD/FP mask: bits `0..=31` = `V0..=V31`.
-    phys_fp_defs: u32,
-    phys_fp_uses: u32,
+    pub(super) phys_fp_defs: u32,
+    pub(super) phys_fp_uses: u32,
     /// Virtual register defs (`VReg.0`), max 3 (e.g. `Ldp` with writeback).
     vreg_defs: [u32; 3],
     vreg_def_len: u8,
     /// Virtual register uses (`VReg.0`), max 4.
     vreg_uses: [u32; 4],
     vreg_use_len: u8,
-    writes_flags: bool,
-    reads_flags: bool,
-    mem: MemKind,
-    may_trap: bool,
-    pipe: ExecPipe,
-    lat: u8,
+    pub(super) writes_flags: bool,
+    pub(super) reads_flags: bool,
 }
 
-impl InstInfo {
-    const EMPTY: Self = Self {
+impl RegEffects {
+    pub(super) const EMPTY: Self = Self {
         phys_gpr_defs: 0,
         phys_gpr_uses: 0,
         phys_fp_defs: 0,
@@ -373,81 +337,52 @@ impl InstInfo {
         vreg_use_len: 0,
         writes_flags: false,
         reads_flags: false,
-        mem: MemKind::None,
-        may_trap: false,
-        pipe: ExecPipe::Alu,
-        lat: 1,
     };
 
     #[inline]
-    fn add_def(&mut self, reg: MReg) {
+    fn add_reg(reg: MReg, gpr: &mut u32, fp: &mut u32, flags: &mut bool, ids: &mut [u32], len: &mut u8) {
         match reg {
-            MReg::P(PReg::Gpr(r)) if r <= 30 => {
-                self.phys_gpr_defs |= 1u32 << r;
-            }
-            MReg::P(PReg::Sp) => {
-                self.phys_gpr_defs |= 1u32 << 31;
-            }
-            MReg::P(PReg::V(r)) if r <= 31 => {
-                self.phys_fp_defs |= 1u32 << r;
-            }
-            MReg::P(PReg::Nzcv) => {
-                self.writes_flags = true;
-            }
+            MReg::P(PReg::Gpr(r)) if r <= 30 => *gpr |= 1u32 << r,
+            MReg::P(PReg::Sp) => *gpr |= 1u32 << 31,
+            MReg::P(PReg::V(r)) if r <= 31 => *fp |= 1u32 << r,
+            MReg::P(PReg::Nzcv) => *flags = true,
             MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Xzr) => {}
             MReg::V(v) => {
-                let len = usize::from(self.vreg_def_len);
-                for &existing in self.vreg_defs.get(..len).unwrap_or(&[]) {
-                    if existing == v.0 {
-                        return;
-                    }
+                let n = usize::from(*len);
+                if ids.get(..n).unwrap_or(&[]).contains(&v.0) {
+                    return;
                 }
-                if let Some(slot) = self.vreg_defs.get_mut(len) {
+                if let Some(slot) = ids.get_mut(n) {
                     *slot = v.0;
-                    self.vreg_def_len = self.vreg_def_len.saturating_add(1);
+                    *len = (*len).saturating_add(1);
                 }
             }
         }
+    }
+
+    #[inline]
+    fn add_def(&mut self, reg: MReg) {
+        Self::add_reg(
+            reg, &mut self.phys_gpr_defs, &mut self.phys_fp_defs, &mut self.writes_flags,
+            &mut self.vreg_defs, &mut self.vreg_def_len,
+        );
     }
 
     #[inline]
     fn add_use(&mut self, reg: MReg) {
-        match reg {
-            MReg::P(PReg::Gpr(r)) if r <= 30 => {
-                self.phys_gpr_uses |= 1u32 << r;
-            }
-            MReg::P(PReg::Sp) => {
-                self.phys_gpr_uses |= 1u32 << 31;
-            }
-            MReg::P(PReg::V(r)) if r <= 31 => {
-                self.phys_fp_uses |= 1u32 << r;
-            }
-            MReg::P(PReg::Nzcv) => {
-                self.reads_flags = true;
-            }
-            MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Xzr) => {}
-            MReg::V(v) => {
-                let len = usize::from(self.vreg_use_len);
-                for &existing in self.vreg_uses.get(..len).unwrap_or(&[]) {
-                    if existing == v.0 {
-                        return;
-                    }
-                }
-                if let Some(slot) = self.vreg_uses.get_mut(len) {
-                    *slot = v.0;
-                    self.vreg_use_len = self.vreg_use_len.saturating_add(1);
-                }
-            }
-        }
+        Self::add_reg(
+            reg, &mut self.phys_gpr_uses, &mut self.phys_fp_uses, &mut self.reads_flags,
+            &mut self.vreg_uses, &mut self.vreg_use_len,
+        );
     }
 
     #[inline]
-    fn vreg_defs_slice(&self) -> &[u32] {
+    pub(super) fn vreg_defs_slice(&self) -> &[u32] {
         self.vreg_defs.get(..usize::from(self.vreg_def_len)).unwrap_or(&[])
     }
 
     #[inline]
-    fn vreg_uses_slice(&self) -> &[u32] {
+    pub(super) fn vreg_uses_slice(&self) -> &[u32] {
         self.vreg_uses.get(..usize::from(self.vreg_use_len)).unwrap_or(&[])
     }
 
@@ -469,39 +404,59 @@ impl InstInfo {
     }
 }
 
-#[inline]
-fn vreg_slices_intersect(a: &[u32], b: &[u32]) -> bool {
-    for &va in a {
-        for &vb in b {
-            if va == vb {
-                return true;
-            }
-        }
-    }
-    false
+/// Decoded operation and address facts. Each consumer assigns its own costs and resources.
+#[derive(Clone, Copy)]
+pub(super) enum OpClass {
+    Alu,
+    MovImm { imm: u64, wide: bool },
+    Step { reg: MReg, delta: i32 },
+    Mul,
+    Div,
+    Branch,
+    Load { addr: AddrMode, bytes: u32 },
+    Store { addr: AddrMode, bytes: u32 },
+    LoadPair { base: MReg, off: i16, post_idx: bool, pre_idx: bool, bytes: u32 },
+    StorePair { base: MReg, off: i16, post_idx: bool, pre_idx: bool, bytes: u32 },
+    Fp,
+    FpExtended,
+    FpDivSqrt,
+    Prefetch,
+    Crc,
+    AtomicLoad { base: MReg, bytes: u32 },
+    ReleaseStore { base: MReg, bytes: u32 },
+    ExclusiveStore { base: MReg, bytes: u32 },
+    AtomicRmw { base: MReg, bytes: u32 },
+    RawBarrier,
+    Nop,
+    ParallelCopy,
 }
 
-/// Classifies one instruction's register operands, memory effect, execution pipe, and latency.
-fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo {
-    let op = at(&func.ops, idx, MOp::Nop);
-    let flags = at(&func.flags, idx, MInstFlags::NONE);
-    let mut info = InstInfo::EMPTY;
-    info.writes_flags = op.writes_flags() || at(&func.vflag_def, idx, NO_VFLAG) != NO_VFLAG;
-    info.reads_flags = op.reads_flags() || at(&func.vflag_use, idx, NO_VFLAG) != NO_VFLAG;
-    info.may_trap = flags.contains(MInstFlags::MAY_TRAP);
-
-    let load_lat = target.load_latency.max(1);
-    let mul_lat = target.mul_latency.max(1);
-    let fp_lat = target.fp_latency.max(1);
-
+pub(super) fn classify_op(op: MOp, vflag_def: u32, vflag_use: u32, info: &mut RegEffects) -> OpClass {
+    info.writes_flags = op.writes_flags() || vflag_def != NO_VFLAG;
+    info.reads_flags = op.reads_flags() || vflag_use != NO_VFLAG;
     match op {
-        MOp::MovImm { dst, .. } | MOp::Adrp { dst } | MOp::AdrTable { dst, .. } => {
+        MOp::MovImm { dst, imm, wide } => {
             info.add_def(dst);
+            OpClass::MovImm { imm, wide }
+        }
+        MOp::Adrp { dst } | MOp::AdrTable { dst, .. } => {
+            info.add_def(dst);
+            OpClass::Alu
+        }
+        MOp::AddImm { dst, rn, imm12, shift12, .. }
+        | MOp::SubImm { dst, rn, imm12, shift12, .. } => {
+            info.add_def(dst);
+            info.add_use(rn);
+            if dst == rn {
+                let delta = if shift12 { i32::from(imm12) << 12 } else { i32::from(imm12) };
+                let delta = if matches!(op, MOp::SubImm { .. }) { delta.saturating_neg() } else { delta };
+                OpClass::Step { reg: dst, delta }
+            } else {
+                OpClass::Alu
+            }
         }
         MOp::Mov { dst, src: rn, .. }
         | MOp::MovSp { dst, src: rn }
-        | MOp::AddImm { dst, rn, .. }
-        | MOp::SubImm { dst, rn, .. }
         | MOp::LogicalImm { dst, rn, .. }
         | MOp::Ubfm { dst, rn, .. }
         | MOp::Sbfm { dst, rn, .. }
@@ -512,12 +467,14 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
         | MOp::Mvn { dst, rm: rn, .. } => {
             info.add_def(dst);
             info.add_use(rn);
+            OpClass::Alu
         }
         MOp::Bfxil { dst, rn, .. } => {
             // `bfxil` preserves unmodified bits of `dst`, so it both reads and writes `dst`.
             info.add_use(dst);
             info.add_use(rn);
             info.add_def(dst);
+            OpClass::Alu
         }
         MOp::AddReg { dst, rn, rm, .. }
         | MOp::SubReg { dst, rn, rm, .. }
@@ -538,6 +495,7 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             info.add_def(dst);
             info.add_use(rn);
             info.add_use(rm);
+            OpClass::Alu
         }
         MOp::Mul { dst, rn, rm, .. }
         | MOp::Umulh { dst, rn, rm }
@@ -545,74 +503,72 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             info.add_def(dst);
             info.add_use(rn);
             info.add_use(rm);
-            info.pipe = ExecPipe::Mul;
-            info.lat = mul_lat;
+            OpClass::Mul
         }
         MOp::Madd { dst, rn, rm, ra, .. } | MOp::Msub { dst, rn, rm, ra, .. } => {
             info.add_def(dst);
             info.add_use(rn);
             info.add_use(rm);
             info.add_use(ra);
-            info.pipe = ExecPipe::Mul;
-            info.lat = mul_lat;
+            OpClass::Mul
         }
         MOp::Udiv { dst, rn, rm, .. } | MOp::Sdiv { dst, rn, rm, .. } => {
             info.add_def(dst);
             info.add_use(rn);
             info.add_use(rm);
-            info.pipe = ExecPipe::Mul;
-            info.lat = mul_lat.saturating_mul(3);
+            OpClass::Div
         }
         MOp::CmpImm { rn: reg, .. }
         | MOp::TstImm { rn: reg, .. }
-        | MOp::CcmpImm { rn: reg, .. }
-        | MOp::Blr { target: reg }
+        | MOp::CcmpImm { rn: reg, .. } => {
+            info.add_use(reg);
+            OpClass::Alu
+        }
+        MOp::Blr { target: reg }
         | MOp::Br { target: reg }
         | MOp::Cbz { rt: reg, .. }
         | MOp::Cbnz { rt: reg, .. }
         | MOp::Tbz { rt: reg, .. }
         | MOp::Tbnz { rt: reg, .. } => {
             info.add_use(reg);
+            OpClass::Branch
         }
         MOp::CmpReg { rn, rm, .. } | MOp::TstReg { rn, rm, .. } | MOp::CcmpReg { rn, rm, .. } => {
             info.add_use(rn);
             info.add_use(rm);
+            OpClass::Alu
         }
-        MOp::Ldr { dst, addr, .. } => {
+        MOp::Ldr { dst, addr, size, .. } => {
             info.add_addr(addr);
             info.add_def(dst);
-            info.mem = MemKind::Load;
-            info.pipe = ExecPipe::LdSt;
-            info.lat = load_lat;
+            OpClass::Load { addr, bytes: size.byte_size() }
         }
-        MOp::Str { src, addr, .. } => {
+        MOp::Str { src, addr, size } => {
             info.add_use(src);
             info.add_addr(addr);
-            info.mem = MemKind::Store;
-            info.pipe = ExecPipe::LdSt;
-            info.lat = 1;
+            OpClass::Store { addr, bytes: size.byte_size() }
         }
-        MOp::Ldp { dst0, dst1, base, post_idx, pre_idx, .. } => {
+        MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
             info.add_use(base);
             info.add_def(dst0);
             info.add_def(dst1);
             if post_idx || pre_idx {
                 info.add_def(base);
             }
-            info.mem = MemKind::Load;
-            info.pipe = ExecPipe::LdSt;
-            info.lat = load_lat;
+            OpClass::LoadPair {
+                base, off, post_idx, pre_idx, bytes: size.byte_size().saturating_mul(2),
+            }
         }
-        MOp::Stp { src0, src1, base, post_idx, pre_idx, .. } => {
+        MOp::Stp { src0, src1, base, off, size, post_idx, pre_idx } => {
             info.add_use(src0);
             info.add_use(src1);
             info.add_use(base);
             if post_idx || pre_idx {
                 info.add_def(base);
             }
-            info.mem = MemKind::Store;
-            info.pipe = ExecPipe::LdSt;
-            info.lat = 1;
+            OpClass::StorePair {
+                base, off, post_idx, pre_idx, bytes: size.byte_size().saturating_mul(2),
+            }
         }
         MOp::FpAlu { op: fp_op, dst, rn, rm, ra, .. } => {
             info.add_def(dst);
@@ -623,27 +579,24 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             if let Some(a) = ra {
                 info.add_use(a);
             }
-            info.pipe = ExecPipe::Fp;
-            info.lat = if matches!(fp_op, FpAluOp::Div | FpAluOp::Sqrt) {
-                fp_lat.saturating_mul(3)
+            if matches!(fp_op, FpAluOp::Div | FpAluOp::Sqrt) {
+                OpClass::FpDivSqrt
             } else if matches!(fp_op, FpAluOp::Madd | FpAluOp::Msub) {
-                fp_lat.saturating_add(1)
+                OpClass::FpExtended
             } else {
-                fp_lat
-            };
+                OpClass::Fp
+            }
         }
         MOp::FpCmp { rn, rm, .. } => {
             info.add_use(rn);
             info.add_use(rm);
-            info.pipe = ExecPipe::Fp;
-            info.lat = fp_lat;
+            OpClass::Fp
         }
         MOp::Fcsel { dst, rn, rm, .. } => {
             info.add_def(dst);
             info.add_use(rn);
             info.add_use(rm);
-            info.pipe = ExecPipe::Fp;
-            info.lat = fp_lat;
+            OpClass::Fp
         }
         MOp::VecAlu { op: vec_op, dst, rn, rm, .. } => {
             if !matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
@@ -669,8 +622,7 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
                 info.add_use(dst);
             }
             info.add_def(dst);
-            info.pipe = ExecPipe::Fp;
-            info.lat = if matches!(
+            if matches!(
                 vec_op,
                 VecAluOp::Mul
                     | VecAluOp::Mla
@@ -683,30 +635,27 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
                     | VecAluOp::Umull2d
                     | VecAluOp::Umull2_2d
             ) {
-                fp_lat.saturating_add(1)
+                OpClass::FpExtended
             } else {
-                fp_lat
-            };
+                OpClass::Fp
+            }
         }
         MOp::RawWord { defs_gpr, uses_gpr, defs_fp, uses_fp, is_mem_barrier, .. } => {
             info.phys_gpr_defs = defs_gpr;
             info.phys_gpr_uses = uses_gpr;
             info.phys_fp_defs = defs_fp;
             info.phys_fp_uses = uses_fp;
-            if is_mem_barrier {
-                info.mem = MemKind::Barrier;
-            }
+            if is_mem_barrier { OpClass::RawBarrier } else { OpClass::Alu }
         }
         MOp::Prfm { base, .. } => {
             info.add_use(base);
-            info.mem = MemKind::Load;
+            OpClass::Prefetch
         }
         MOp::Crc32 { dst, rn, rm, .. } => {
             info.add_def(dst);
             info.add_use(rn);
             info.add_use(rm);
-            info.pipe = ExecPipe::Alu;
-            info.lat = 2;
+            OpClass::Crc
         }
         MOp::Sha256H { dst, rn, rm }
         | MOp::Sha256H2 { dst, rn, rm }
@@ -715,64 +664,120 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
             info.add_use(rn);
             info.add_use(rm);
             info.add_def(dst);
-            info.pipe = ExecPipe::Fp;
-            info.lat = fp_lat.saturating_add(1);
+            OpClass::FpExtended
         }
         MOp::Sha256Su0 { dst, rn } => {
             info.add_use(dst);
             info.add_use(rn);
             info.add_def(dst);
-            info.pipe = ExecPipe::Fp;
-            info.lat = fp_lat;
+            OpClass::Fp
         }
-        MOp::Ldar { dst, base, .. } | MOp::Ldxr { dst, base, .. } => {
+        MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
             info.add_def(dst);
             info.add_use(base);
-            info.pipe = ExecPipe::LdSt;
-            info.mem = MemKind::Barrier;
-            info.lat = 4;
+            OpClass::AtomicLoad { base, bytes: size.byte_size() }
         }
-        MOp::Stlr { src, base, .. } => {
+        MOp::Stlr { src, base, size } => {
             info.add_use(src);
             info.add_use(base);
-            info.pipe = ExecPipe::LdSt;
-            info.mem = MemKind::Barrier;
+            OpClass::ReleaseStore { base, bytes: size.byte_size() }
         }
-        MOp::LseRmw { dst, val, base, .. } => {
+        MOp::LseRmw { dst, val, base, size, .. } => {
             info.add_def(dst);
             info.add_use(val);
             info.add_use(base);
-            info.pipe = ExecPipe::LdSt;
-            info.mem = MemKind::Barrier;
-            info.lat = 5;
+            OpClass::AtomicRmw { base, bytes: size.byte_size() }
         }
-        MOp::LseCas { dst_expected, new_val, base, .. } => {
+        MOp::LseCas { dst_expected, new_val, base, size, .. } => {
             info.add_use(dst_expected);
             info.add_use(new_val);
             info.add_use(base);
             info.add_def(dst_expected);
-            info.pipe = ExecPipe::LdSt;
-            info.mem = MemKind::Barrier;
-            info.lat = 5;
+            OpClass::AtomicRmw { base, bytes: size.byte_size() }
         }
-        MOp::Stxr { status, src, base, .. } => {
+        MOp::Stxr { status, src, base, size, .. } => {
             info.add_use(src);
             info.add_use(base);
             info.add_def(status);
-            info.pipe = ExecPipe::LdSt;
-            info.mem = MemKind::Barrier;
-            info.lat = 4;
+            OpClass::ExclusiveStore { base, bytes: size.byte_size() }
         }
-        MOp::Bl
-        | MOp::BExt
-        | MOp::B { .. }
-        | MOp::BCond { .. }
-        | MOp::Ret
-        | MOp::Brk { .. }
-        | MOp::Udf
-        | MOp::Nop
-        | MOp::ParallelCopy { .. } => {}
+        MOp::Bl | MOp::BExt | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret
+        | MOp::Brk { .. } | MOp::Udf => OpClass::Branch,
+        MOp::Nop => OpClass::Nop,
+        MOp::ParallelCopy { .. } => OpClass::ParallelCopy,
     }
+}
+
+/// Compact per-instruction dependency and resource metadata for one schedulable `MOp`.
+#[derive(Clone, Copy, Debug)]
+struct InstInfo {
+    regs: RegEffects,
+    mem: MemKind,
+    may_trap: bool,
+    pipe: ExecPipe,
+    lat: u8,
+}
+
+impl InstInfo {
+    const EMPTY: Self = Self {
+        regs: RegEffects::EMPTY,
+        mem: MemKind::None,
+        may_trap: false,
+        pipe: ExecPipe::Alu,
+        lat: 1,
+    };
+}
+
+#[inline]
+fn vreg_slices_intersect(a: &[u32], b: &[u32]) -> bool {
+    for &va in a {
+        for &vb in b {
+            if va == vb {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classifies one instruction's register operands, memory effect, execution pipe, and latency.
+fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo {
+    let op = at(&func.ops, idx, MOp::Nop);
+    let flags = at(&func.flags, idx, MInstFlags::NONE);
+    let mut info = InstInfo::EMPTY;
+    info.may_trap = flags.contains(MInstFlags::MAY_TRAP);
+    let class = classify_op(
+        op,
+        at(&func.vflag_def, idx, NO_VFLAG),
+        at(&func.vflag_use, idx, NO_VFLAG),
+        &mut info.regs,
+    );
+    let mul_lat = target.mul_latency.max(1);
+    let fp_lat = target.fp_latency.max(1);
+    let (pipe, lat, mem) = match class {
+        OpClass::Alu | OpClass::Step { .. } | OpClass::MovImm { .. } | OpClass::Branch
+        | OpClass::Nop | OpClass::ParallelCopy => (ExecPipe::Alu, 1, MemKind::None),
+        OpClass::Crc => (ExecPipe::Alu, 2, MemKind::None),
+        OpClass::Mul => (ExecPipe::Mul, mul_lat, MemKind::None),
+        OpClass::Div => (ExecPipe::Mul, mul_lat.saturating_mul(3), MemKind::None),
+        OpClass::Fp => (ExecPipe::Fp, fp_lat, MemKind::None),
+        OpClass::FpExtended => (ExecPipe::Fp, fp_lat.saturating_add(1), MemKind::None),
+        OpClass::FpDivSqrt => (ExecPipe::Fp, fp_lat.saturating_mul(3), MemKind::None),
+        OpClass::Load { .. } | OpClass::LoadPair { .. } => {
+            (ExecPipe::LdSt, target.load_latency.max(1), MemKind::Load)
+        }
+        OpClass::Store { .. } | OpClass::StorePair { .. } => (ExecPipe::LdSt, 1, MemKind::Store),
+        OpClass::Prefetch => (ExecPipe::Alu, 1, MemKind::Load),
+        OpClass::RawBarrier => (ExecPipe::Alu, 1, MemKind::Barrier),
+        OpClass::AtomicLoad { .. } | OpClass::ExclusiveStore { .. } => {
+            (ExecPipe::LdSt, 4, MemKind::Barrier)
+        }
+        OpClass::ReleaseStore { .. } => (ExecPipe::LdSt, 1, MemKind::Barrier),
+        OpClass::AtomicRmw { .. } => (ExecPipe::LdSt, 5, MemKind::Barrier),
+    };
+    info.pipe = pipe;
+    info.lat = lat;
+    info.mem = mem;
 
     // Reconcile memory effect with explicit `MInstFlags` attributes (taking the stronger effect).
     if flags.contains(MInstFlags::MEM_BARRIER) {
@@ -833,14 +838,14 @@ fn is_sched_barrier(func: &MFunc<'_>, idx: usize) -> bool {
 
 /// Returns `true` if instruction `op` is a conditional flag-reading branch (`b.cc`, not `al`/`nv`).
 #[inline]
-fn is_flag_cond_branch(op: &MOp) -> bool {
+pub(super) fn is_flag_cond_branch(op: &MOp) -> bool {
     matches!(*op, MOp::BCond { cond, .. } if !matches!(cond, MCond::Al | MCond::Nv))
 }
 
 /// Returns `true` if `op` macro-op fuses with an immediately following `BCond` on Apple Silicon
 /// and Arm Neoverse V3 (`cmp`/`tst`/`adds`/`subs`/`ands`).
 #[inline]
-fn is_cmp_br_fusible(op: &MOp) -> bool {
+pub(super) fn is_cmp_br_fusible(op: &MOp) -> bool {
     matches!(
         *op,
         MOp::CmpImm { .. }
@@ -860,19 +865,12 @@ fn is_cmp_br_fusible(op: &MOp) -> bool {
 /// fuse on Apple Silicon / Neoverse V3 through the same base register.
 #[inline]
 fn is_adrp_fusion_pair(first: &MOp, second: &MOp) -> bool {
-    let MOp::Adrp { dst } = *first else {
-        return false;
-    };
-    match *second {
-        MOp::AddLo12 { rn, .. } => rn == dst,
-        MOp::Ldr { addr: AddrMode::BaseOff { base, .. }, .. } => base == dst,
-        _ => false,
-    }
+    super::facile::is_adrp_add_pair(first, second) || super::facile::is_adrp_ldr_pair(first, second)
 }
 
 /// Returns the tested register if `op` is `Cbz` or `Cbnz`.
 #[inline]
-fn cbz_tested_reg(op: &MOp) -> Option<MReg> {
+pub(super) fn cbz_tested_reg(op: &MOp) -> Option<MReg> {
     match *op {
         MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } => Some(rt),
         _ => None,
@@ -881,7 +879,7 @@ fn cbz_tested_reg(op: &MOp) -> Option<MReg> {
 
 /// Returns `true` if `op` (`and` or `ubfm`) macro-op fuses with an adjacent `Cbz`/`Cbnz` testing `rt`.
 #[inline]
-fn is_cbz_fusible(op: &MOp, rt: MReg) -> bool {
+pub(super) fn is_cbz_fusible(op: &MOp, rt: MReg) -> bool {
     match *op {
         MOp::LogicalReg { dst, kind: LogicalKind::And, .. } | MOp::Ubfm { dst, .. } => dst == rt,
         _ => false,
@@ -1156,11 +1154,11 @@ fn compute_block_use_def(
 
         let info = classify_inst(func, i, target);
         // Uses BEFORE defs (e.g. `add x1, x1, #8` is an upward-exposed read of `x1`).
-        let ug = info.phys_gpr_uses & 0x7fff_ffff;
-        let uf = info.phys_fp_uses;
+        let ug = info.regs.phys_gpr_uses & 0x7fff_ffff;
+        let uf = info.regs.phys_fp_uses;
         u_gpr |= ug & !d_gpr;
         u_fp |= uf & !d_fp;
-        for &v in info.vreg_uses_slice() {
+        for &v in info.regs.vreg_uses_slice() {
             let w = to_idx(v >> 6);
             let bit = 1u64 << (v & 63);
             if w < num_vwords && (at(def_v, vbase + w, 0u64) & bit) == 0 {
@@ -1168,9 +1166,9 @@ fn compute_block_use_def(
             }
         }
 
-        d_gpr |= info.phys_gpr_defs & 0x7fff_ffff;
-        d_fp |= info.phys_fp_defs;
-        for &v in info.vreg_defs_slice() {
+        d_gpr |= info.regs.phys_gpr_defs & 0x7fff_ffff;
+        d_fp |= info.regs.phys_fp_defs;
+        for &v in info.regs.vreg_defs_slice() {
             let w = to_idx(v >> 6);
             if w < num_vwords {
                 bitor_at(def_v, vbase + w, 1u64 << (v & 63));
@@ -1379,7 +1377,7 @@ fn analyze_loop_recurrences<'a>(
                         continue;
                     }
                     let info = classify_inst(func, i, target);
-                    for &v in info.vreg_uses_slice() {
+                    for &v in info.regs.vreg_uses_slice() {
                         let vi = to_idx(v);
                         if vi < num_vregs
                             && at(&def_stamp, vi, 0u32) != stamp
@@ -1390,7 +1388,7 @@ fn analyze_loop_recurrences<'a>(
                             local_to_vreg.push(v);
                         }
                     }
-                    for &v in info.vreg_defs_slice() {
+                    for &v in info.regs.vreg_defs_slice() {
                         let vi = to_idx(v);
                         if vi < num_vregs {
                             set(&mut def_stamp, vi, stamp);
@@ -1483,12 +1481,12 @@ fn analyze_loop_recurrences<'a>(
                 }
 
                 let info = classify_inst(func, i, target);
-                let ug = info.phys_gpr_uses & 0x7fff_ffff;
-                let uf = info.phys_fp_uses;
+                let ug = info.regs.phys_gpr_uses & 0x7fff_ffff;
+                let uf = info.regs.phys_fp_uses;
                 u_gpr |= ug & !d_gpr;
                 u_fp |= uf & !d_fp;
                 if active_vwords > 0 {
-                    for &v in info.vreg_uses_slice() {
+                    for &v in info.regs.vreg_uses_slice() {
                         let lid = at(&vreg_to_local, to_idx(v), u32::MAX);
                         if lid != u32::MAX {
                             let w = to_idx(lid >> 6);
@@ -1499,10 +1497,10 @@ fn analyze_loop_recurrences<'a>(
                         }
                     }
                 }
-                d_gpr |= info.phys_gpr_defs & 0x7fff_ffff;
-                d_fp |= info.phys_fp_defs;
+                d_gpr |= info.regs.phys_gpr_defs & 0x7fff_ffff;
+                d_fp |= info.regs.phys_fp_defs;
                 if active_vwords > 0 {
-                    for &v in info.vreg_defs_slice() {
+                    for &v in info.regs.vreg_defs_slice() {
                         let lid = at(&vreg_to_local, to_idx(v), u32::MAX);
                         if lid != u32::MAX {
                             let w = to_idx(lid >> 6);
@@ -1670,21 +1668,21 @@ fn analyze_loop_recurrences<'a>(
                 }
 
                 let info = classify_inst(func, i, target);
-                let vdefs = info.vreg_defs_slice();
-                let vuses = info.vreg_uses_slice();
+                let vdefs = info.regs.vreg_defs_slice();
+                let vuses = info.regs.vreg_uses_slice();
 
                 if !is_sched_barrier(func, i)
-                    && needed.hits_unexcluded(&consumed_later, info.phys_gpr_defs, info.phys_fp_defs, vdefs)
+                    && needed.hits_unexcluded(&consumed_later, info.regs.phys_gpr_defs, info.regs.phys_fp_defs, vdefs)
                 {
                     set(&mut is_recurrence, i, true);
                 }
 
                 // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
-                needed.remove_info_mask(info.phys_gpr_defs, info.phys_fp_defs, vdefs);
+                needed.remove_info_mask(info.regs.phys_gpr_defs, info.regs.phys_fp_defs, vdefs);
 
                 // Record uses as in-block consumers (except a trailing branch-feeding compare).
                 if i != branch_cmp_idx {
-                    consumed_later.insert_info_mask(info.phys_gpr_uses, info.phys_fp_uses, vuses);
+                    consumed_later.insert_info_mask(info.regs.phys_gpr_uses, info.regs.phys_fp_uses, vuses);
                 }
             }
         }
@@ -1886,10 +1884,10 @@ impl<'a> SsaLiveness<'a> {
             return;
         }
         let info = classify_inst(func, idx, target);
-        for &v in info.vreg_defs_slice() {
+        for &v in info.regs.vreg_defs_slice() {
             self.cur_live_remove(v);
         }
-        for &v in info.vreg_uses_slice() {
+        for &v in info.regs.vreg_uses_slice() {
             self.cur_live_insert(v);
         }
     }
@@ -1917,7 +1915,7 @@ impl<'a> SsaLiveness<'a> {
 
         // 1. Count intra-window remaining uses for every VReg used in the window.
         for ci in window {
-            for &v in ci.vreg_uses_slice() {
+            for &v in ci.regs.vreg_uses_slice() {
                 if let Some(slot) = self.rem_uses.get_mut(to_idx(v)) {
                     *slot = slot.saturating_add(1);
                 }
@@ -1927,7 +1925,7 @@ impl<'a> SsaLiveness<'a> {
         // 2. Add a +1 sentinel to `rem_uses[v]` for any window VReg still live after `w_end`
         //    so no intra-window consumer treats a live-out VReg as killed.
         for ci in window {
-            for &v in ci.vreg_uses_slice() {
+            for &v in ci.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
                 if vi < self.num_vregs && !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
                     set(&mut self.vreg_live, vi, true);
@@ -1936,7 +1934,7 @@ impl<'a> SsaLiveness<'a> {
                     }
                 }
             }
-            for &v in ci.vreg_defs_slice() {
+            for &v in ci.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
                 if vi < self.num_vregs && !at(&self.vreg_live, vi, true) && self.cur_live_contains(v) {
                     set(&mut self.vreg_live, vi, true);
@@ -1949,21 +1947,21 @@ impl<'a> SsaLiveness<'a> {
 
         // 3. Step `cur_live_v` backward across `[w_start..w_end]` to produce exact `live_in` at `w_start`.
         for ci in window.iter().rev() {
-            for &v in ci.vreg_defs_slice() {
+            for &v in ci.regs.vreg_defs_slice() {
                 self.cur_live_remove(v);
             }
-            for &v in ci.vreg_uses_slice() {
+            for &v in ci.regs.vreg_uses_slice() {
                 self.cur_live_insert(v);
             }
         }
 
         // 4. Populate `vreg_live` at `w_start` for every VReg appearing in the window.
         for ci in window {
-            for &v in ci.vreg_uses_slice() {
+            for &v in ci.regs.vreg_uses_slice() {
                 let live = self.cur_live_contains(v);
                 set(&mut self.vreg_live, to_idx(v), live);
             }
-            for &v in ci.vreg_defs_slice() {
+            for &v in ci.regs.vreg_defs_slice() {
                 let live = self.cur_live_contains(v);
                 set(&mut self.vreg_live, to_idx(v), live);
             }
@@ -1976,12 +1974,12 @@ impl<'a> SsaLiveness<'a> {
     fn cleanup_window(&mut self, info: &[InstInfo], len: usize) {
         let window = info.get(..len).unwrap_or(&[]);
         for ci in window {
-            for &v in ci.vreg_uses_slice() {
+            for &v in ci.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
                 set(&mut self.rem_uses, vi, 0u16);
                 set(&mut self.vreg_live, vi, false);
             }
-            for &v in ci.vreg_defs_slice() {
+            for &v in ci.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
                 set(&mut self.rem_uses, vi, 0u16);
                 set(&mut self.vreg_live, vi, false);
@@ -2692,7 +2690,7 @@ fn schedule_window(
         let ga = w_start + a;
         let ci = classify_inst(func, ga, target);
         set(&mut info, a, ci);
-        if ci.writes_flags {
+        if ci.regs.writes_flags {
             last_flag_writer = Some(a);
         }
         if at(is_recurrence, ga, false) {
@@ -2708,29 +2706,29 @@ fn schedule_window(
 
     for a in 0..len {
         let ia = at(&info, a, InstInfo::EMPTY);
-        let a_vdefs = ia.vreg_defs_slice();
-        let a_vuses = ia.vreg_uses_slice();
+        let a_vdefs = ia.regs.vreg_defs_slice();
+        let a_vuses = ia.regs.vreg_uses_slice();
 
         for b in (a + 1)..len {
             let ib = at(&info, b, InstInfo::EMPTY);
-            let b_vdefs = ib.vreg_defs_slice();
-            let b_vuses = ib.vreg_uses_slice();
+            let b_vdefs = ib.regs.vreg_defs_slice();
+            let b_vuses = ib.regs.vreg_uses_slice();
 
             // Exact RAW / WAR / WAW across physical GPRs, physical FPs, VRegs, and NZCV/VFlags.
             // Serializing all flag writers (`WAW`) and bracketing flag readers (`RAW` + `WAR`)
             // guarantees two live `VFlag` chains never interleave (`mverify` single-live-`VFlag`).
-            let raw = (ia.phys_gpr_defs & ib.phys_gpr_uses) != 0
-                || (ia.phys_fp_defs & ib.phys_fp_uses) != 0
+            let raw = (ia.regs.phys_gpr_defs & ib.regs.phys_gpr_uses) != 0
+                || (ia.regs.phys_fp_defs & ib.regs.phys_fp_uses) != 0
                 || vreg_slices_intersect(a_vdefs, b_vuses)
-                || (ia.writes_flags && ib.reads_flags);
-            let war = (ia.phys_gpr_uses & ib.phys_gpr_defs) != 0
-                || (ia.phys_fp_uses & ib.phys_fp_defs) != 0
+                || (ia.regs.writes_flags && ib.regs.reads_flags);
+            let war = (ia.regs.phys_gpr_uses & ib.regs.phys_gpr_defs) != 0
+                || (ia.regs.phys_fp_uses & ib.regs.phys_fp_defs) != 0
                 || vreg_slices_intersect(a_vuses, b_vdefs)
-                || (ia.reads_flags && ib.writes_flags);
-            let waw = (ia.phys_gpr_defs & ib.phys_gpr_defs) != 0
-                || (ia.phys_fp_defs & ib.phys_fp_defs) != 0
+                || (ia.regs.reads_flags && ib.regs.writes_flags);
+            let waw = (ia.regs.phys_gpr_defs & ib.regs.phys_gpr_defs) != 0
+                || (ia.regs.phys_fp_defs & ib.regs.phys_fp_defs) != 0
                 || vreg_slices_intersect(a_vdefs, b_vdefs)
-                || (ia.writes_flags && ib.writes_flags);
+                || (ia.regs.writes_flags && ib.regs.writes_flags);
 
             // Loads reorder freely past loads; stores order against loads and stores.
             let mem_dep = !matches!(
@@ -3059,7 +3057,7 @@ fn schedule_window(
                 let mut gpr_defs: i16 = 0;
                 let mut fp_defs: i16 = 0;
                 if let Some(ssa) = ssa_live.as_deref() {
-                    for &v in u_info.vreg_uses_slice() {
+                    for &v in u_info.regs.vreg_uses_slice() {
                         let vi = to_idx(v);
                         if vi < ssa.num_vregs
                             && at(&ssa.rem_uses, vi, 0u16) == 1
@@ -3072,7 +3070,7 @@ fn schedule_window(
                             }
                         }
                     }
-                    for &v in u_info.vreg_defs_slice() {
+                    for &v in u_info.regs.vreg_defs_slice() {
                         let vi = to_idx(v);
                         if vi < ssa.num_vregs
                             && let Some(&cls) = func.vreg_class.get(vi)
@@ -3218,7 +3216,7 @@ fn schedule_window(
 
         // Update SSA live GPR/FP VReg counts after scheduling `best_u`.
         if let Some(ssa) = ssa_live.as_deref_mut() {
-            for &v in best_info.vreg_uses_slice() {
+            for &v in best_info.regs.vreg_uses_slice() {
                 let vi = to_idx(v);
                 if vi < ssa.num_vregs {
                     let new_rem = if let Some(slot) = ssa.rem_uses.get_mut(vi) {
@@ -3239,7 +3237,7 @@ fn schedule_window(
                     }
                 }
             }
-            for &v in best_info.vreg_defs_slice() {
+            for &v in best_info.regs.vreg_defs_slice() {
                 let vi = to_idx(v);
                 if vi < ssa.num_vregs
                     && at(&ssa.rem_uses, vi, 0u16) > 0
@@ -4194,24 +4192,24 @@ mod tests {
         let mut is_raw = [0u128; WINDOW_MAX];
         for a in 0..len {
             let ia = info[a];
-            let a_vdefs = &ia.vreg_defs[..usize::from(ia.vreg_def_len)];
-            let a_vuses = &ia.vreg_uses[..usize::from(ia.vreg_use_len)];
+            let a_vdefs = &ia.regs.vreg_defs[..usize::from(ia.regs.vreg_def_len)];
+            let a_vuses = &ia.regs.vreg_uses[..usize::from(ia.regs.vreg_use_len)];
             for b in (a + 1)..len {
                 let ib = info[b];
-                let b_vdefs = &ib.vreg_defs[..usize::from(ib.vreg_def_len)];
-                let b_vuses = &ib.vreg_uses[..usize::from(ib.vreg_use_len)];
-                let raw = (ia.phys_gpr_defs & ib.phys_gpr_uses) != 0
-                    || (ia.phys_fp_defs & ib.phys_fp_uses) != 0
+                let b_vdefs = &ib.regs.vreg_defs[..usize::from(ib.regs.vreg_def_len)];
+                let b_vuses = &ib.regs.vreg_uses[..usize::from(ib.regs.vreg_use_len)];
+                let raw = (ia.regs.phys_gpr_defs & ib.regs.phys_gpr_uses) != 0
+                    || (ia.regs.phys_fp_defs & ib.regs.phys_fp_uses) != 0
                     || vreg_slices_intersect(a_vdefs, b_vuses)
-                    || (ia.writes_flags && ib.reads_flags);
-                let war = (ia.phys_gpr_uses & ib.phys_gpr_defs) != 0
-                    || (ia.phys_fp_uses & ib.phys_fp_defs) != 0
+                    || (ia.regs.writes_flags && ib.regs.reads_flags);
+                let war = (ia.regs.phys_gpr_uses & ib.regs.phys_gpr_defs) != 0
+                    || (ia.regs.phys_fp_uses & ib.regs.phys_fp_defs) != 0
                     || vreg_slices_intersect(a_vuses, b_vdefs)
-                    || (ia.reads_flags && ib.writes_flags);
-                let waw = (ia.phys_gpr_defs & ib.phys_gpr_defs) != 0
-                    || (ia.phys_fp_defs & ib.phys_fp_defs) != 0
+                    || (ia.regs.reads_flags && ib.regs.writes_flags);
+                let waw = (ia.regs.phys_gpr_defs & ib.regs.phys_gpr_defs) != 0
+                    || (ia.regs.phys_fp_defs & ib.regs.phys_fp_defs) != 0
                     || vreg_slices_intersect(a_vdefs, b_vdefs)
-                    || (ia.writes_flags && ib.writes_flags);
+                    || (ia.regs.writes_flags && ib.regs.writes_flags);
                 let mem_dep = !matches!(
                     (ia.mem, ib.mem),
                     (MemKind::None, _) | (_, MemKind::None) | (MemKind::Load, MemKind::Load)

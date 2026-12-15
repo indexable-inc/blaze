@@ -420,6 +420,43 @@ pub fn emit_and_mask_pht_store<A: Allocator>(
     8
 }
 
+enum TenantAccess {
+    Load(u8),
+    Store(u8),
+}
+
+fn emit_tenant_access<A: Allocator>(
+    code: &mut Vec<u8, A>,
+    mode: SpectreMitigationMode,
+    access: TenantAccess,
+    masked_reg: u8,
+    idx_reg: u8,
+    oob_trap_rel_words: i32,
+) -> usize {
+    match mode {
+        SpectreMitigationMode::Uxtw4GiB => match access {
+            TenantAccess::Load(rt) => emit_uxtw_load(code, rt, idx_reg),
+            TenantAccess::Store(rt) => emit_uxtw_store(code, rt, idx_reg),
+        },
+        SpectreMitigationMode::AndMaskPht => match access {
+            TenantAccess::Load(rt) => emit_and_mask_pht_load(code, rt, masked_reg, idx_reg),
+            TenantAccess::Store(rt) => emit_and_mask_pht_store(code, rt, masked_reg, idx_reg),
+        },
+        SpectreMitigationMode::CselSlh => {
+            push_word(code, encode_cmp_slice_len(masked_reg));
+            push_word(code, encode_b_cond(COND_HS, oob_trap_rel_words));
+            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
+            push_word(code, CSDB);
+            let word = match access {
+                TenantAccess::Load(rt) => encode_ldr_reg64_base(rt, masked_reg),
+                TenantAccess::Store(rt) => encode_str_reg64_base(rt, masked_reg),
+            };
+            push_word(code, word);
+            20
+        }
+    }
+}
+
 /// Emits a hardened 64-bit tenant slice load under `mode`.
 ///
 /// - [`SpectreMitigationMode::Uxtw4GiB`]: 4 bytes (`ldr Xt, [x26, W<idx_reg>, uxtw]`).
@@ -433,18 +470,7 @@ pub fn emit_tenant_load<A: Allocator>(
     idx_reg: u8,
     oob_trap_rel_words: i32,
 ) -> usize {
-    match mode {
-        SpectreMitigationMode::Uxtw4GiB => emit_uxtw_load(code, rt, idx_reg),
-        SpectreMitigationMode::AndMaskPht => emit_and_mask_pht_load(code, rt, masked_reg, idx_reg),
-        SpectreMitigationMode::CselSlh => {
-            push_word(code, encode_cmp_slice_len(masked_reg));
-            push_word(code, encode_b_cond(COND_HS, oob_trap_rel_words));
-            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
-            push_word(code, CSDB);
-            push_word(code, encode_ldr_reg64_base(rt, masked_reg));
-            20
-        }
-    }
+    emit_tenant_access(code, mode, TenantAccess::Load(rt), masked_reg, idx_reg, oob_trap_rel_words)
 }
 
 /// Emits a hardened 64-bit tenant slice store under `mode`.
@@ -460,18 +486,7 @@ pub fn emit_tenant_store<A: Allocator>(
     idx_reg: u8,
     oob_trap_rel_words: i32,
 ) -> usize {
-    match mode {
-        SpectreMitigationMode::Uxtw4GiB => emit_uxtw_store(code, rt, idx_reg),
-        SpectreMitigationMode::AndMaskPht => emit_and_mask_pht_store(code, rt, masked_reg, idx_reg),
-        SpectreMitigationMode::CselSlh => {
-            push_word(code, encode_cmp_slice_len(masked_reg));
-            push_word(code, encode_b_cond(COND_HS, oob_trap_rel_words));
-            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
-            push_word(code, CSDB);
-            push_word(code, encode_str_reg64_base(rt, masked_reg));
-            20
-        }
-    }
+    emit_tenant_access(code, mode, TenantAccess::Store(rt), masked_reg, idx_reg, oob_trap_rel_words)
 }
 
 #[cfg(test)]

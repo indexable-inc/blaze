@@ -207,12 +207,15 @@ pub(crate) fn iconst_value(word: u32, width: u32) -> u128 {
 
 /// The value of `iconst_wide` with the little-endian words `words`, of a `width`-bit type.
 pub(crate) fn wide_value(words: &[u32], width: u32) -> u128 {
-    let value = words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word));
+    let mut value = 0u128;
+    for &word in words.iter().rev() {
+        value = (value << 32) | u128::from(word);
+    }
     value & mask(width)
 }
 
 #[inline]
-fn low_u32(v: u128) -> u32 {
+pub(crate) fn low_u32(v: u128) -> u32 {
     let b = v.to_le_bytes();
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }

@@ -23,13 +23,13 @@ use blaze_own::{
 use blaze_own::cap::{Soa, Vec};
 
 use super::{
-    dce::{Edge, Item, NONE, each},
+    dce::{Item, NONE, each},
     set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, IntCond, Op, Ty, View,
     arith::{compare, iconst_value, sext, wide_value},
-    cfg::CfgAnalysis,
+    cfg::{CfgAnalysis, build_csr},
 };
 
 /// Maximum block count analyzed with full dominator + branch-refinement tracking.
@@ -121,38 +121,6 @@ const fn signed_max(width: u32) -> i128 {
         0 => 0,
         1..=127 => (1i128 << (width - 1)) - 1,
         128.. => i128::MAX,
-    }
-}
-
-#[inline]
-const fn invert_cond(cond: IntCond) -> IntCond {
-    match cond {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sge => IntCond::Slt,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-    }
-}
-
-#[inline]
-const fn swap_cond(cond: IntCond) -> IntCond {
-    match cond {
-        IntCond::Eq => IntCond::Eq,
-        IntCond::Ne => IntCond::Ne,
-        IntCond::Ult => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ult,
-        IntCond::Ule => IntCond::Uge,
-        IntCond::Uge => IntCond::Ule,
-        IntCond::Slt => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Slt,
-        IntCond::Sle => IntCond::Sge,
-        IntCond::Sge => IntCond::Sle,
     }
 }
 
@@ -1461,7 +1429,7 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
         let scratch_alloc = scratch_allocator.handle();
         let blocks = view.blocks();
 
-        let mut in_counts = LinearGuard::new(
+        let mut in_start = LinearGuard::new(
             with alloc = scratch_alloc { Vec::from_elem(0u32, blocks + 1) },
             move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
@@ -1482,64 +1450,35 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
             }
         }
 
-        for &b in inner.rpo.iter() {
-            each(view, view.terminator(Block(b)), |item| {
-                if let Item::Edge(edge) = item {
-                    let to = to_idx(edge.block);
-                    if to >= blocks {
-                        return;
-                    }
-                    let param_len = view.params(Block(edge.block)).len();
-                    match edge.args {
-                        Some((_, argc)) if argc == param_len => {
-                            if let Some(c) = in_counts.get_mut(to + 1) {
-                                *c += 1;
-                            }
-                        }
-                        _ => {
-                            set_at(targets_only.as_mut_slice(), to, false);
-                        }
-                    }
-                }
-            });
-        }
-
-        for b in 0..blocks {
-            let prev = at(in_counts.as_slice(), b, 0);
-            if let Some(cur) = in_counts.get_mut(b + 1) {
-                *cur += prev;
-            }
-        }
-        let in_start = in_counts;
-        let total_in = to_idx(at(in_start.as_slice(), blocks, 0));
-        let mut in_fill = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::from_elem(0u32, blocks) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
-        );
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0 };
         let mut in_edges = LinearGuard::new(
-            with alloc = scratch_alloc { Vec::from_elem(dummy, total_in) },
-            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
+            Vec::new(),
+            move |v: Vec<InEdge>| with alloc = scratch_alloc { v.free() },
         );
-        for &b in inner.rpo.iter() {
-            each(view, view.terminator(Block(b)), |item| {
-                if let Item::Edge(Edge { block: target, args: Some((args_start, argc)), ordinal }) = item {
-                    let to = to_idx(target);
-                    if to >= blocks || argc != view.params(Block(target)).len() {
-                        return;
-                    }
-                    let pos = to_idx(at(in_start.as_slice(), to, 0)) + to_idx(at(in_fill.as_slice(), to, 0));
-                    set_at(
-                        in_edges.as_mut_slice(),
-                        pos,
-                        InEdge { pred: b, ordinal, args_start: to_u32(args_start) },
-                    );
-                    if let Some(f) = in_fill.get_mut(to) {
-                        *f += 1;
-                    }
+        build_csr(
+            in_start.as_mut_slice(),
+            &mut *in_edges,
+            |v, n| with alloc = scratch_alloc { v.resize(n, dummy); },
+            |emit| {
+                for &pred in &inner.rpo {
+                    each(view, view.terminator(Block(pred)), |item| {
+                        if let Item::Edge(edge) = item {
+                            let to = to_idx(edge.block);
+                            if to >= blocks {
+                                return;
+                            }
+                            if let Some((start, argc)) = edge.args
+                                && argc == view.params(Block(edge.block)).len()
+                            {
+                                emit(to, InEdge { pred, ordinal: edge.ordinal, args_start: to_u32(start) });
+                            } else {
+                                set_at(targets_only.as_mut_slice(), to, false);
+                            }
+                        }
+                    });
                 }
-            });
-        }
+            },
+        );
 
         let mut dom_preorder = LinearGuard::new(
             if inner.dom_settled && blocks > 0 {
@@ -2821,7 +2760,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             return;
         }
         let wmask = width_mask(w);
-        let eff = if want_true { raw_cond } else { invert_cond(raw_cond) };
+        let eff = if want_true { raw_cond } else { raw_cond.invert() };
 
         let fl = self.fact_at_block(pred, None, to_idx(lhs), work);
         let fr = self.fact_at_block(pred, None, to_idx(rhs), work);
@@ -2829,7 +2768,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         let (expr, rel, c) = if let Some(rc) = fr.is_constant() {
             (lhs, eff, rc & wmask)
         } else if let Some(lc) = fl.is_constant() {
-            (rhs, swap_cond(eff), lc & wmask)
+            (rhs, eff.swap(), lc & wmask)
         } else {
             // Non-constant comparison refinements between two variables.
             match eff {

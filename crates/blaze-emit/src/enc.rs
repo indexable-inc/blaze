@@ -147,11 +147,6 @@ pub(crate) const fn add_lsl(rd: Reg, rn: Reg, rm: Reg, shift: u32) -> u32 {
     0x8b00_0000 | (rm << 16) | ((shift & 63) << 10) | (rn << 5) | rd
 }
 
-/// `add xd, xn, xm, lsr #shift` (`shift` in `0..=63`).
-pub(crate) const fn add_lsr(rd: Reg, rn: Reg, rm: Reg, shift: u32) -> u32 {
-    0x8b40_0000 | (rm << 16) | ((shift & 63) << 10) | (rn << 5) | rd
-}
-
 /// `add xd, xn, wm, uxtb` (C6.2.3: ADD extended register, `option = 000`, `imm3 = 0`).
 /// Note: `rd == 31` or `rn == 31` encodes `sp`, never `xzr`.
 pub(crate) const fn add_uxtb(rd: Reg, rn: Reg, rm: Reg) -> u32 {

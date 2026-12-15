@@ -19,12 +19,12 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, soa, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 
 use super::{
     SimplifyError,
     dce::{Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_operand_use, for_each_use},
-    set_at, to_idx, to_u32,
+    at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -148,11 +148,6 @@ const MULTI_BLOCK: u32 = u32::MAX - 1;
 
 #[inline]
 fn at_u64(s: &[u64], i: usize) -> u64 { s.get(i).copied().unwrap_or(0) }
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 { s.get(i).copied().unwrap_or(0) }
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 { s.get(i).copied().unwrap_or(0) }
-
 #[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
@@ -1913,7 +1908,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     }
 
     apply_val_fixups(&mut func, func_inst.val_maps(), &fixups, "unmapped operand in schedule_dag")?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SchedOutput { func, stats })
     })
 }

@@ -37,21 +37,22 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::{BoolMode, IntMode::Narrow},
     SimplifyError,
     alias::provably_noalias_bases,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, each, filled, for_each_use, push_bin_emit,
+        EdgeEdit, EmitVal, NONE, ValFixup, apply_val_fixups, copy_recording_fixups,
+        copy_remapped_with_edges, filled, for_each_use, push_bin_emit,
         push_br_emit, push_emit_val, push_icmp_emit, push_jump_emit, push_unary_emit,
+        clear_code_columns, push_bin, push_br, push_icmp, push_iconst_full, push_inst,
     },
-    prefetch::PREFETCH_READ_L1_INTRINSIC,
-    set_at, to_idx, to_u32,
+    prefetch::ensure_prefetch_intrinsic,
+    at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
-    func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigId, SigRec},
-    op::{Field, Layout},
+    func::IntrinsicId,
     verify,
 };
 
@@ -147,21 +148,6 @@ pub struct AmacOutput<A: Allocator> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn trunc_u32(v: u64) -> u32 {
-    u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -171,75 +157,8 @@ fn at_bool(s: &[bool], i: usize) -> bool {
     s.get(i).copied().unwrap_or(false)
 }
 
-#[inline]
-const fn int_cond_word(c: IntCond) -> u32 {
-    match c {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(at_u16(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(at_u32(view.data, inst), width),
-        Op::IconstWide => {
-            let at = to_idx(at_u32(view.data, inst));
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
-}
-
-fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32, attr: u32) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(0);
-    idx
-}
-
 fn push_param<A: Allocator>(func: &mut Func<A>, ty: Ty) -> u32 {
     push_inst(func, Op::Param, Flags::NONE, ty, 0, 0)
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked, 0)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val), 0)
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned(), 0)
-    } else {
-        let at = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        if bits == 128 {
-            func.extra.push(0);
-            func.extra.push(0);
-        }
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, at, 0)
-    }
 }
 
 fn push_dummy_of_ty<A: Allocator>(func: &mut Func<A>, ty: Ty) -> Option<u32> {
@@ -247,7 +166,7 @@ fn push_dummy_of_ty<A: Allocator>(func: &mut Func<A>, ty: Ty) -> Option<u32> {
         return None;
     }
     if ty.is_int() {
-        Some(push_iconst(func, ty, 0))
+        Some(push_iconst_full(func, ty, 0))
     } else if ty == Ty::PTR {
         Some(push_inst(func, Op::Null, Flags::NONE, Ty::PTR, 0, 0))
     } else if ty == Ty::F16 || ty == Ty::F32 {
@@ -265,21 +184,6 @@ fn push_dummy_of_ty<A: Allocator>(func: &mut Func<A>, ty: Ty) -> Option<u32> {
 #[inline]
 fn is_latchable_scalar_ty(ty: Ty) -> bool {
     ty.is_scalar() && (ty.is_int() || ty == Ty::PTR || ty == Ty::F16 || ty == Ty::F32 || ty == Ty::F64)
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u32, b: u32) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, flags, ty, at, 0)
-}
-
-fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: IntCond, a: u32, b: u32) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(int_cond_word(cond));
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, Op::Icmp, Flags::NONE, Ty::I1, at, 0)
 }
 
 fn push_select<A: Allocator>(func: &mut Func<A>, ty: Ty, cond: u32, a: u32, b: u32) -> u32 {
@@ -339,118 +243,11 @@ fn push_prefetch_emit<A: Allocator>(
     push_inst(func, Op::TargetIntrinsic, Flags::NONE, Ty::NONE, at, 0)
 }
 
-fn push_br<A: Allocator>(
-    func: &mut Func<A>,
-    cond: u32,
-    t_blk: u32,
-    t_args: &[u32],
-    e_blk: u32,
-    e_args: &[u32],
-) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(cond);
-    func.extra.push(t_blk);
-    func.extra.push(to_u32(t_args.len()));
-    for &a in t_args {
-        func.extra.push(a);
-    }
-    func.extra.push(e_blk);
-    func.extra.push(to_u32(e_args.len()));
-    for &a in e_args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Br, Flags::NONE, Ty::NONE, at, 0)
-}
-
 fn begin_block<A: Allocator>(func: &mut Func<A>, kind: BlockKind) -> u32 {
     let id = to_u32(func.block_starts.len());
     func.block_starts.push(to_u32(func.ops.len()));
     func.block_kinds.push(kind.to_byte());
     id
-}
-
-fn clear_code_columns<A: Allocator>(func: &mut Func<A>) {
-    func.ops.clear();
-    func.flags.clear();
-    func.tys.clear();
-    func.data.clear();
-    func.extra.clear();
-    func.attrs.clear();
-    func.locs.clear();
-    func.block_starts.clear();
-    func.block_kinds.clear();
-}
-
-/// Ensures `"blaze.prefetch.r1"` with signature `(ptr) -> ()` exists in `func.intrinsics`,
-/// preserving canonical CSR tiling of `sigs`/`sig_params` and `intrinsics`/`names`.
-fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> IntrinsicId {
-    let want = PREFETCH_READ_L1_INTRINSIC.as_bytes();
-    for (row, rec) in func.intrinsics.iter().enumerate() {
-        let start = to_idx(rec.name_first);
-        let Some(end) = start.checked_add(to_idx(rec.name_len)) else {
-            continue;
-        };
-        if func.names.get(start..end) == Some(want)
-            && let Some(&sig) = func.sigs.get(to_idx(rec.sig))
-            && sig.params == 1
-            && sig.rets == 0
-            && sig.bits == 0
-            && func.sig_params.get(to_idx(sig.first)).map(|p| p.ty) == Some(Ty::PTR.0)
-        {
-            return IntrinsicId(to_u32(row));
-        }
-    }
-
-    let c_conv = Conv::C.to_byte();
-    let no_ext = Ext::None.to_byte();
-    let val_kind = ParamKind::Value.to_byte();
-
-    let existing_sig = func.sigs.iter().enumerate().find_map(|(r, s)| {
-        (s.conv == c_conv
-            && s.bits == 0
-            && s.params == 1
-            && s.rets == 0
-            && func.sig_params.get(to_idx(s.first)).copied()
-                == Some(ParamRec {
-                    facts: 0,
-                    ty: Ty::PTR.0,
-                    ext: no_ext,
-                    kind: val_kind,
-                }))
-        .then_some(to_u32(r))
-    });
-    let sig_row = match existing_sig {
-        Some(row) => row,
-        None => {
-            let first = to_u32(func.sig_params.len());
-            func.sig_params.push(ParamRec {
-                facts: 0,
-                ty: Ty::PTR.0,
-                ext: no_ext,
-                kind: val_kind,
-            });
-            let row = to_u32(func.sigs.len());
-            func.sigs.push(SigRec {
-                first,
-                params: 1,
-                rets: 0,
-                conv: c_conv,
-                bits: 0,
-                pad: [0; 2],
-            });
-            row
-        }
-    };
-
-    let name_first = to_u32(func.names.len());
-    func.names.extend_from_slice(want);
-    let id = to_u32(func.intrinsics.len());
-    func.intrinsics.push(IntrinsicRec {
-        name_first,
-        name_len: to_u32(want.len()),
-        sig: sig_row,
-    });
-    IntrinsicId(id)
 }
 
 #[inline]
@@ -531,7 +328,7 @@ fn is_pure_speculable_op(view: &View<'_>, inst: usize) -> bool {
         Op::Udiv | Op::Urem => {
             let at = to_idx(at_u32(view.data, inst));
             let rhs = at_u32(view.extra, at + 1);
-            const_u64(view, to_idx(rhs)).is_some_and(|c| c != 0)
+            Narrow.const_u64(view, to_idx(rhs)).is_some_and(|c| c != 0)
         }
         _ => false,
     }
@@ -581,83 +378,16 @@ fn is_unit_scaled_iv(view: &View<'_>, off_v: u32, iv: u32) -> bool {
         Op::Shl => {
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            lhs == iv && const_u64(view, to_idx(rhs)).is_some_and(|k| k < 64)
+            lhs == iv && Narrow.const_u64(view, to_idx(rhs)).is_some_and(|k| k < 64)
         }
         Op::Mul => {
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            (lhs == iv && const_u64(view, to_idx(rhs)).is_some_and(|c| c >= 1))
-                || (rhs == iv && const_u64(view, to_idx(lhs)).is_some_and(|c| c >= 1))
+            (lhs == iv && Narrow.const_u64(view, to_idx(rhs)).is_some_and(|c| c >= 1))
+                || (rhs == iv && Narrow.const_u64(view, to_idx(lhs)).is_some_and(|c| c >= 1))
         }
         _ => false,
     }
-}
-
-/// Unwraps up to 4 boolean negation/zext wrappers (`Not`, `Xor(_, 1)`, `Icmp(Eq|Ne, i1|zext(i1), 0|1)`).
-fn unwrap_bool_cond(view: &View<'_>, mut cond_val: u32) -> (u32, bool) {
-    let mut flipped = false;
-    for _ in 0..4 {
-        let ci = to_idx(cond_val);
-        if ci >= view.len() {
-            break;
-        }
-        match view.op(ci) {
-            Op::Not => {
-                cond_val = at_u32(view.data, ci);
-                flipped = !flipped;
-            }
-            Op::Xor => {
-                let pos = to_idx(at_u32(view.data, ci));
-                let (l, r) = (at_u32(view.extra, pos), at_u32(view.extra, pos + 1));
-                if const_u64(view, to_idx(r)) == Some(1) {
-                    cond_val = l;
-                    flipped = !flipped;
-                } else if const_u64(view, to_idx(l)) == Some(1) {
-                    cond_val = r;
-                    flipped = !flipped;
-                } else {
-                    break;
-                }
-            }
-            Op::Icmp => {
-                let cat = to_idx(at_u32(view.data, ci));
-                let Some(ic) = IntCond::from_word(at_u32(view.extra, cat)) else {
-                    break;
-                };
-                if ic != IntCond::Eq && ic != IntCond::Ne {
-                    break;
-                }
-                let (lhs, rhs) = (at_u32(view.extra, cat + 1), at_u32(view.extra, cat + 2));
-                let (val, c) = if let Some(k) = const_u64(view, to_idx(rhs)).filter(|&k| k <= 1) {
-                    (lhs, k)
-                } else if let Some(k) = const_u64(view, to_idx(lhs)).filter(|&k| k <= 1) {
-                    (rhs, k)
-                } else {
-                    break;
-                };
-                let vi = to_idx(val);
-                let inner_i1 = if Ty(at_u16(view.tys, vi)) == Ty::I1 {
-                    val
-                } else if view.op(vi) == Op::Zext {
-                    let src = at_u32(view.data, vi);
-                    if Ty(at_u16(view.tys, to_idx(src))) == Ty::I1 {
-                        src
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                };
-                let is_inv = (c == 0 && ic == IntCond::Eq) || (c == 1 && ic == IntCond::Ne);
-                cond_val = inner_i1;
-                if is_inv {
-                    flipped = !flipped;
-                }
-            }
-            _ => break,
-        }
-    }
-    (cond_val, flipped)
 }
 
 #[inline]
@@ -750,8 +480,8 @@ fn is_add_one(view: &View<'_>, val: u32, base: u32) -> bool {
     }
     let aat = to_idx(at_u32(view.data, vi));
     let (al, ar) = (at_u32(view.extra, aat), at_u32(view.extra, aat + 1));
-    (al == base && const_u64(view, to_idx(ar)) == Some(1))
-        || (ar == base && const_u64(view, to_idx(al)) == Some(1))
+    (al == base && Narrow.const_u64(view, to_idx(ar)) == Some(1))
+        || (ar == base && Narrow.const_u64(view, to_idx(al)) == Some(1))
 }
 
 /// Matches `val == ptr_add(base, stride)` for a constant byte stride `1..=MAX_PTR_STRIDE`.
@@ -766,7 +496,7 @@ fn match_ptr_step(view: &View<'_>, val: u32, base: u32) -> Option<u64> {
     if ptr != base {
         return None;
     }
-    let stride = const_u64(view, to_idx(off))?;
+    let stride = Narrow.const_u64(view, to_idx(off))?;
     (1..=MAX_PTR_STRIDE).contains(&stride).then_some(stride)
 }
 
@@ -1175,7 +905,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
         // Match outer IV: either unit-step counted integer (`q_next = q + 1`, `q < bound` / `q != bound`)
         // or constant-stride pointer IV (`p_next = ptr_add(p, stride)`, `p != end` / `p < end`).
-        let (outer_cmp_val, outer_cond_flipped) = unwrap_bool_cond(view, to_u32(outer_cond_inst));
+        let (outer_cmp_val, outer_cond_flipped) = BoolMode::Basic.unwrap_bool_cond(view, to_u32(outer_cond_inst));
         let outer_cmp_idx = to_idx(outer_cmp_val);
         let eff_outer_cont = outer_continue_on_then ^ outer_cond_flipped;
         let mut found_iv = None;
@@ -2306,181 +2036,35 @@ fn detect_amac_nest<A: Allocator + Copy>(
 // Instruction cloning & lockstep load-wave emitter
 // ---------------------------------------------------------------------------
 
-fn copy_orig_inst<A: Allocator>(
+fn copy_amac_blocks<A: Allocator>(
     view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
+    blocks: core::ops::Range<usize>,
+    plan: &AmacPlan<A>,
+    val_map: &mut [u32],
     blk_map: &[u32],
-    redirect_edge: Option<(u32, u32)>,
     func: &mut Func<A>,
     fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let new_inst = func.ops.len();
-
-    let map_blk = |old_b: u32, ordinal: u32| -> u32 {
-        if let Some((want_ord, target_b)) = redirect_edge
-            && ordinal == want_ord
-        {
-            target_b
-        } else {
-            at_u32(blk_map, to_idx(old_b))
-        }
-    };
-
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let mapped = at_u32(val_map, to_idx(inst_data));
-            if mapped == NONE {
-                fixups.push(ValFixup::Data { inst: new_inst, old_val: inst_data });
-                0
+) {
+    let pre_term = view.terminator(Block(plan.preheader));
+    for b in blocks {
+        let block = Block(to_u32(b));
+        func.block_starts.push(to_u32(func.ops.len()));
+        func.block_kinds.push(at_u8(view.block_kinds, b));
+        for inst in view.block(block) {
+            let edges = if inst == pre_term {
+                let ordinal = match plan.pre_edge {
+                    PreheaderEdge::Jump | PreheaderEdge::BrThen => 0,
+                    PreheaderEdge::BrElse => 1,
+                };
+                // The AMAC entry occupies the old outer header's block number.
+                EdgeEdit::Redirect { ordinal, block: plan.outer_shape.outer_hdr(), drop_args: false }
             } else {
-                mapped
-            }
+                EdgeEdit::Keep
+            };
+            let mapped = copy_remapped_with_edges(view, inst, val_map, Some(blk_map), func, fixups, edges);
+            set_at(val_map, inst, mapped);
         }
-        Layout::Data(Field::Block) => at_u32(blk_map, to_idx(inst_data)),
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            let mut target_ord = 0u32;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let old = at_u32(view.extra, p);
-                        let mapped = at_u32(val_map, to_idx(old));
-                        if mapped == NONE {
-                            fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                            func.extra.push(0);
-                        } else {
-                            func.extra.push(mapped);
-                        }
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at_u32(blk_map, to_idx(at_u32(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            let old = at_u32(view.extra, p + k);
-                            let mapped = at_u32(val_map, to_idx(old));
-                            if mapped == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                func.extra.push(0);
-                            } else {
-                                func.extra.push(mapped);
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(blk_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let old_b = at_u32(view.extra, p);
-                        func.extra.push(map_blk(old_b, target_ord));
-                        target_ord += 1;
-                        let n_u32 = at_u32(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            let old = at_u32(view.extra, p + k);
-                            let mapped = at_u32(val_map, to_idx(old));
-                            if mapped == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                func.extra.push(0);
-                            } else {
-                                func.extra.push(mapped);
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at_u32(view.extra, src);
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            let old_b = at_u32(view.extra, p);
-                            func.extra.push(map_blk(old_b, target_ord));
-                            target_ord += 1;
-                            let an_u32 = at_u32(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                let old = at_u32(view.extra, p + k);
-                                let mapped = at_u32(val_map, to_idx(old));
-                                if mapped == NONE {
-                                    fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                    func.extra.push(0);
-                                } else {
-                                    func.extra.push(mapped);
-                                }
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    to_u32(new_inst)
+    }
 }
 
 #[inline]
@@ -2504,59 +2088,18 @@ fn emit_lane_inst<A: Allocator>(
     func: &mut Func<A>,
     fixups: &mut Vec<ValFixup, A>,
 ) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let new_inst_idx = func.ops.len();
-    let new_inst = to_u32(new_inst_idx);
-
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => match resolve_lane_val(inst_data, lane_map, val_map) {
-            EmitVal::New(v) => v,
-            EmitVal::Pending(old) => {
-                fixups.push(ValFixup::Data { inst: new_inst_idx, old_val: old });
-                0
-            }
-        },
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let old = at_u32(view.extra, p);
-                        push_emit_val(func, resolve_lane_val(old, lane_map, val_map), fixups);
-                        p += 1;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(op_raw);
-    func.flags.push(Flags::NONE.0);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    new_inst
+    let new_inst = func.ops.len();
+    let mapped = copy_recording_fixups(
+        view,
+        inst,
+        |old| resolve_lane_val(old, lane_map, val_map),
+        None,
+        func,
+        |fix| fixups.push(fix),
+        EdgeEdit::Keep,
+    );
+    set_at(&mut func.flags, new_inst, Flags::NONE.0);
+    mapped
 }
 
 /// Emits the inner body instructions across `K` lanes in **lockstep load-wave order**:
@@ -2741,7 +2284,7 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
                     if let Some(safe_ptrs) = safe_ptrs_per_load.get(li) {
                         for &sp in safe_ptrs.iter() {
                             let pf_ptr = if load_off != 0 {
-                                let off_c = push_iconst(func, Ty::I64, i64::from(load_off).cast_unsigned());
+                                let off_c = push_iconst_full(func, Ty::I64, i64::from(load_off).cast_unsigned());
                                 EmitVal::New(push_bin_emit(
                                     func,
                                     Op::PtrAdd,
@@ -2914,25 +2457,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     // 1. Copy original blocks `0..outer_hdr`, redirecting `preheader`'s edge to `b_amac_entry`.
-    for b in 0..outer_hdr_idx {
-        let b32 = to_u32(b);
-        func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(at_u8(view.block_kinds, b));
-        let range = view.block(Block(b32));
-        let term = view.terminator(Block(b32));
-        for inst in range {
-            let redirect = if b32 == plan.preheader && inst == term {
-                match plan.pre_edge {
-                    PreheaderEdge::Jump | PreheaderEdge::BrThen => Some((0, b_amac_entry)),
-                    PreheaderEdge::BrElse => Some((1, b_amac_entry)),
-                }
-            } else {
-                None
-            };
-            let mapped = copy_orig_inst(view, inst, &val_map, &blk_map, redirect, &mut func, &mut fixups);
-            set_at(&mut val_map, inst, mapped);
-        }
-    }
+    copy_amac_blocks(view, 0..outer_hdr_idx, plan, &mut val_map, &blk_map, &mut func, &mut fixups);
 
     let bound_new = EmitVal::resolve(&val_map, plan.bound);
 
@@ -2962,13 +2487,13 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 EmitVal::New(q0),
                 &mut fixups,
             );
-            let kc = push_iconst(&mut func, ty, u64::from(to_u32(k_width)));
+            let kc = push_iconst_full(&mut func, ty, u64::from(to_u32(k_width)));
             let ge_k = push_icmp(&mut func, IntCond::Uge, diff, kc);
             push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, is_lt, ge_k)
         }
         OuterIvKind::Pointer { stride } => {
             let k_bytes = u64::from(to_u32(k_width)).saturating_mul(stride);
-            let neg_k_bytes = push_iconst(&mut func, Ty::I64, (0u64).wrapping_sub(k_bytes));
+            let neg_k_bytes = push_iconst_full(&mut func, Ty::I64, (0u64).wrapping_sub(k_bytes));
             ptr_end_minus_k = push_bin_emit(
                 &mut func,
                 Op::PtrAdd,
@@ -2992,7 +2517,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                     bound_new,
                     &mut fixups,
                 );
-                let k_bytes_c = push_iconst(&mut func, Ty::I64, k_bytes);
+                let k_bytes_c = push_iconst_full(&mut func, Ty::I64, k_bytes);
                 let ge_k = push_icmp_emit(
                     &mut func,
                     IntCond::Uge,
@@ -3005,9 +2530,9 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 // Opaque-pointer fallback: check `q0 + k_width * stride <= bound_new` without
                 // `Op::PtrAddr` and without ever comparing an out-of-bounds pointer by stepping
                 // at most `k_width` times while `p < bound_new`.
-                let step_c = push_iconst(&mut func, Ty::I64, stride);
+                let step_c = push_iconst_full(&mut func, Ty::I64, stride);
                 let mut p = q0;
-                let mut ok = push_iconst(&mut func, Ty::I1, 1);
+                let mut ok = push_iconst_full(&mut func, Ty::I1, 1);
                 for _ in 0..k_width {
                     let lt = push_icmp_emit(
                         &mut func,
@@ -3061,8 +2586,8 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 continue;
             }
             let ity = Ty(at_u16(view.tys, oi));
-            if matches!(ity, Ty::I64 | Ty::I32) && const_u64(view, oi).is_none() {
-                let min_c = push_iconst(&mut func, ity, opts.min_var_trip_bound);
+            if matches!(ity, Ty::I64 | Ty::I32) && Narrow.const_u64(view, oi).is_none() {
+                let min_c = push_iconst_full(&mut func, ity, opts.min_var_trip_bound);
                 let big_enough = push_icmp(&mut func, IntCond::Uge, mapped, min_c);
                 has_k = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_k, big_enough);
                 break;
@@ -3097,12 +2622,12 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
     for lane in 1..k_width {
         match plan.iv_kind {
             OuterIvKind::Counted { ty, .. } => {
-                let off_c = push_iconst(&mut func, ty, u64::from(to_u32(lane)));
+                let off_c = push_iconst_full(&mut func, ty, u64::from(to_u32(lane)));
                 with alloc = wave_alloc { q_lanes.push(push_bin(&mut func, Op::Add, Flags::NONE, ty, q_cur, off_c)) };
             }
             OuterIvKind::Pointer { stride } => {
                 let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);
-                let off_c = push_iconst(&mut func, Ty::I64, off_bytes);
+                let off_c = push_iconst_full(&mut func, Ty::I64, off_bytes);
                 with alloc = wave_alloc { q_lanes.push(push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, q_cur, off_c)) };
             }
         }
@@ -3185,7 +2710,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
         }
     }
     if matches!(plan.inner_shape, InnerShape::SingleBlock { .. }) && !plan.inner_is_uniform {
-        let true_c = push_iconst(&mut func, Ty::I1, 1);
+        let true_c = push_iconst_full(&mut func, Ty::I1, 1);
         for _ in 0..k_width {
             with alloc = wave_alloc { inner_init_packed.push(EmitVal::New(true_c)) };
         }
@@ -3728,13 +3253,13 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
     // reference to `iv_next_inst` maps cleanly.
     let (k_c_latch, q_next, diff_ty) = match plan.iv_kind {
         OuterIvKind::Counted { ty, .. } => {
-            let kc = push_iconst(&mut func, ty, u64::from(to_u32(k_width)));
+            let kc = push_iconst_full(&mut func, ty, u64::from(to_u32(k_width)));
             let qn = push_bin(&mut func, Op::Add, Flags::NONE, ty, q_cur, kc);
             (kc, qn, ty)
         }
         OuterIvKind::Pointer { stride } => {
             let k_bytes = u64::from(to_u32(k_width)).saturating_mul(stride);
-            let kc = push_iconst(&mut func, Ty::I64, k_bytes);
+            let kc = push_iconst_full(&mut func, Ty::I64, k_bytes);
             let qn = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, q_cur, kc);
             (kc, qn, Ty::I64)
         }
@@ -3824,7 +3349,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
             let _ = begin_block(&mut func, BlockKind::Normal);
             let has_tail = match rem_opt {
                 Some(rem) => {
-                    let zero_c = push_iconst(&mut func, diff_ty, 0);
+                    let zero_c = push_iconst_full(&mut func, diff_ty, 0);
                     push_icmp(&mut func, IntCond::Ne, rem, zero_c)
                 }
                 None => push_icmp_emit(
@@ -3870,30 +3395,12 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
 
     // 7. Copy untouched original blocks `outer_hdr..blocks` (scalar tail loop + exits + sibling arms),
     //    also redirecting `plan.preheader` when non-RPO layout places it after `outer_hdr`.
-    for b in outer_hdr_idx..blocks {
-        let b32 = to_u32(b);
-        func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(at_u8(view.block_kinds, b));
-        let range = view.block(Block(b32));
-        let term = view.terminator(Block(b32));
-        for inst in range {
-            let redirect = if b32 == plan.preheader && inst == term {
-                match plan.pre_edge {
-                    PreheaderEdge::Jump | PreheaderEdge::BrThen => Some((0, b_amac_entry)),
-                    PreheaderEdge::BrElse => Some((1, b_amac_entry)),
-                }
-            } else {
-                None
-            };
-            let mapped = copy_orig_inst(view, inst, &val_map, &blk_map, redirect, &mut func, &mut fixups);
-            set_at(&mut val_map, inst, mapped);
-        }
-    }
+    copy_amac_blocks(view, outer_hdr_idx..blocks, plan, &mut val_map, &blk_map, &mut func, &mut fixups);
 
     // Resolve any deferred forward-layout value operands.
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in interleave_amac_loops")?;
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok((func, prefetches_inserted))
 }
 
@@ -3944,7 +3451,8 @@ mod tests {
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
-        func::SlotKind,
+        func::{Conv, SlotKind},
+        simplify::prefetch::PREFETCH_READ_L1_INTRINSIC,
         simplify::{ifconv::if_convert, unroll::rotate_loops, unswitch::unswitch_loops},
     };
 
@@ -3959,10 +3467,6 @@ mod tests {
         let len = view.len();
         let blocks = view.blocks();
         let mut val_map = filled(len, NONE, &TestHeap);
-        let mut blk_map = filled(blocks, 0u32, &TestHeap);
-        for b in 0..blocks {
-            blk_map[b] = b as u32;
-        }
         let mut fixups: Vec<ValFixup, TestHeap> = Vec::new_in(TestHeap);
         for b in 0..blocks {
             func.block_starts.push(func.ops.len() as u32);
@@ -3974,16 +3478,14 @@ mod tests {
                 if is_pf {
                     continue;
                 }
-                let mapped = copy_orig_inst(&view, inst, &val_map, &blk_map, None, &mut func, &mut fixups);
+                let mapped = crate::simplify::dce::copy_remapped_with_fixups(
+                    &view, inst, &val_map, None, &mut func, &mut fixups,
+                );
                 val_map[inst] = mapped;
             }
         }
-        for fixup in &fixups {
-            match *fixup {
-                ValFixup::Data { inst, old_val } => func.data[inst] = val_map[old_val as usize],
-                ValFixup::Extra { pos, old_val } => func.extra[pos] = val_map[old_val as usize],
-            }
-        }
+        apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand after stripping prefetch")
+            .expect("all retained operands must resolve");
         verify(func.view()).expect("stripped AMAC function must verify");
         func
     }

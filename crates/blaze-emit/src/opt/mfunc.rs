@@ -20,6 +20,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 use blaze_tier::{Os, RelocKind};
 
 use crate::enc::{self, Cond, Ftype, Lse, Size};
+use crate::scalar::{to_idx, trunc_u32, u32_of};
 
 /// Sentinel `vflag_def` / `vflag_use` value meaning "no virtual flag".
 pub const NO_VFLAG: u32 = u32::MAX;
@@ -200,26 +201,10 @@ const fn u16_to_u32(v: u16) -> u32 {
 }
 
 #[inline]
-const fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-#[inline]
 const fn chunk16(v: u64, hw: u32) -> u32 {
     let shifted = v >> (hw * 16);
     let b = shifted.to_le_bytes();
     u32::from_le_bytes([b[0], b[1], 0, 0])
-}
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn u32_of(v: usize) -> Option<u32> {
-    u32::try_from(v).ok()
 }
 
 // -----------------------------------------------------------------------------
@@ -972,34 +957,122 @@ pub enum MOp {
     },
 }
 
+/// The size class is independent of fallthrough. Even B.cond AL/NV has the
+/// relaxable encoding, although it is an unconditional terminator.
+enum EncodingSize {
+    One,
+    Relaxable,
+    MovImm { dst: MReg, imm: u64, wide: bool },
+    ParallelCopy,
+}
+
+struct InstFacts {
+    writes_flags: bool,
+    reads_flags: bool,
+    is_unconditional_terminator: bool,
+    is_conditional_branch: bool,
+    branch_target: Option<MBlock>,
+    max_fp_uses: usize,
+    size: EncodingSize,
+}
+
 impl MOp {
-    /// True if this instruction writes the architectural `NZCV` flags (including calls).
     #[inline]
-    pub const fn writes_flags(&self) -> bool {
+    const fn facts(&self) -> InstFacts {
+        let mut facts = InstFacts {
+            writes_flags: false,
+            reads_flags: false,
+            is_unconditional_terminator: false,
+            is_conditional_branch: false,
+            branch_target: None,
+            max_fp_uses: 0,
+            size: EncodingSize::One,
+        };
         match *self {
+            Self::MovImm { dst, imm, wide } => facts.size = EncodingSize::MovImm { dst, imm, wide },
+            Self::ParallelCopy { .. } => facts.size = EncodingSize::ParallelCopy,
             Self::AddImm { sets_flags, .. }
             | Self::SubImm { sets_flags, .. }
             | Self::AddReg { sets_flags, .. }
             | Self::SubReg { sets_flags, .. }
             | Self::AddExt { sets_flags, .. }
-            | Self::SubExt { sets_flags, .. }
-            | Self::CarryAddSub { sets_flags, .. } => sets_flags,
+            | Self::SubExt { sets_flags, .. } => facts.writes_flags = sets_flags,
+            Self::CarryAddSub { sets_flags, .. } => {
+                facts.writes_flags = sets_flags;
+                facts.reads_flags = true;
+            }
             Self::LogicalImm { kind, .. } | Self::LogicalReg { kind, .. } => {
-                matches!(kind, LogicalKind::Ands)
+                facts.writes_flags = matches!(kind, LogicalKind::Ands);
             }
             Self::CmpImm { .. }
             | Self::CmpReg { .. }
             | Self::TstImm { .. }
             | Self::TstReg { .. }
-            | Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::FpCmp { .. }
             | Self::Bl
-            | Self::BExt
-            | Self::Blr { .. } => true,
-            Self::RawWord { writes_flags, .. } => writes_flags,
+            | Self::Blr { .. } => facts.writes_flags = true,
+            Self::CcmpImm { .. } | Self::CcmpReg { .. } => {
+                facts.writes_flags = true;
+                facts.reads_flags = true;
+            }
+            Self::Csel { .. } | Self::Csinc { .. } | Self::Csinv { .. } | Self::Csneg { .. } => {
+                facts.reads_flags = true;
+            }
+            Self::BExt => {
+                facts.writes_flags = true;
+                facts.is_unconditional_terminator = true;
+            }
+            Self::Br { .. } | Self::Ret | Self::Brk { .. } | Self::Udf => {
+                facts.is_unconditional_terminator = true;
+            }
+            Self::B { target } => {
+                facts.branch_target = Some(target);
+                facts.is_unconditional_terminator = true;
+            }
+            Self::BCond { cond, target } => {
+                let conditional = !matches!(cond, MCond::Al | MCond::Nv);
+                facts.reads_flags = conditional;
+                facts.is_conditional_branch = conditional;
+                facts.is_unconditional_terminator = !conditional;
+                facts.branch_target = Some(target);
+                facts.size = EncodingSize::Relaxable;
+            }
+            Self::Cbz { target, .. }
+            | Self::Cbnz { target, .. }
+            | Self::Tbz { target, .. }
+            | Self::Tbnz { target, .. } => {
+                facts.is_conditional_branch = true;
+                facts.branch_target = Some(target);
+                facts.size = EncodingSize::Relaxable;
+            }
+            Self::Sha256H { .. } | Self::Sha256H2 { .. } | Self::Sha256Su1 { .. } => {
+                facts.max_fp_uses = 3;
+            }
+            Self::Sha256Su0 { .. } => facts.max_fp_uses = 2,
+            Self::FpCmp { .. } => {
+                facts.writes_flags = true;
+                facts.max_fp_uses = 2;
+            }
+            Self::Fcsel { .. } => {
+                facts.reads_flags = true;
+                facts.max_fp_uses = 2;
+            }
+            Self::FpAlu { rm, ra, .. } => {
+                facts.max_fp_uses = 1 + (rm.is_some() as usize) + (ra.is_some() as usize);
+            }
+            Self::VecAlu { op, rm, .. } => {
+                if !matches!(op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
+                    facts.max_fp_uses = (op.is_rmw() as usize) + 1 + (rm.is_some() as usize);
+                }
+            }
+            Self::Stp { size, .. } => facts.max_fp_uses = if size.is_fp_or_vec() { 2 } else { 0 },
+            Self::Str { size, .. } => facts.max_fp_uses = size.is_fp_or_vec() as usize,
+            Self::RawWord { word, writes_flags, reads_flags, uses_fp, .. } => {
+                facts.writes_flags = writes_flags;
+                facts.reads_flags = reads_flags;
+                facts.is_unconditional_terminator = enc::is_unconditional_terminator(word);
+                facts.max_fp_uses = uses_fp.count_ones() as usize;
+            }
             Self::Mov { .. }
-            | Self::MovImm { .. }
             | Self::MovSp { .. }
             | Self::Mvn { .. }
             | Self::ShiftVar { .. }
@@ -1021,390 +1094,53 @@ impl MOp {
             | Self::Umax { .. }
             | Self::Smin { .. }
             | Self::Smax { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
             | Self::Ldr { .. }
-            | Self::Str { .. }
             | Self::Ldp { .. }
-            | Self::Stp { .. }
-            | Self::FpAlu { .. }
-            | Self::Fcsel { .. }
-            | Self::VecAlu { .. }
             | Self::Adrp { .. }
             | Self::AddLo12 { .. }
             | Self::AdrTable { .. }
-            | Self::Br { .. }
-            | Self::B { .. }
-            | Self::BCond { .. }
-            | Self::Cbz { .. }
-            | Self::Cbnz { .. }
-            | Self::Tbz { .. }
-            | Self::Tbnz { .. }
-            | Self::Ret
-            | Self::Brk { .. }
             | Self::Prfm { .. }
             | Self::Crc32 { .. }
-            | Self::Sha256H { .. }
-            | Self::Sha256H2 { .. }
-            | Self::Sha256Su0 { .. }
-            | Self::Sha256Su1 { .. }
             | Self::Ldar { .. }
             | Self::Stlr { .. }
             | Self::LseRmw { .. }
             | Self::LseCas { .. }
             | Self::Ldxr { .. }
             | Self::Stxr { .. }
-            | Self::Udf
-            | Self::Nop
-            | Self::ParallelCopy { .. } => false,
+            | Self::Nop => {}
         }
+        facts
+    }
+
+    /// True if this instruction writes the architectural `NZCV` flags (including calls).
+    #[inline]
+    pub const fn writes_flags(&self) -> bool {
+        self.facts().writes_flags
     }
 
     /// True if this instruction reads the architectural `NZCV` flags.
     #[inline]
     pub const fn reads_flags(&self) -> bool {
-        match *self {
-            Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::CarryAddSub { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
-            | Self::Fcsel { .. } => true,
-            Self::BCond { cond, .. } => !matches!(cond, MCond::Al | MCond::Nv),
-            Self::RawWord { reads_flags, .. } => reads_flags,
-            Self::Mov { .. }
-            | Self::MovImm { .. }
-            | Self::MovSp { .. }
-            | Self::AddImm { .. }
-            | Self::SubImm { .. }
-            | Self::AddReg { .. }
-            | Self::SubReg { .. }
-            | Self::AddExt { .. }
-            | Self::SubExt { .. }
-            | Self::LogicalImm { .. }
-            | Self::LogicalReg { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::Ldr { .. }
-            | Self::Str { .. }
-            | Self::Ldp { .. }
-            | Self::Stp { .. }
-            | Self::FpAlu { .. }
-            | Self::FpCmp { .. }
-            | Self::VecAlu { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Bl
-            | Self::BExt
-            | Self::Blr { .. }
-            | Self::Br { .. }
-            | Self::B { .. }
-            | Self::Cbz { .. }
-            | Self::Cbnz { .. }
-            | Self::Tbz { .. }
-            | Self::Tbnz { .. }
-            | Self::Ret
-            | Self::Brk { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Sha256H { .. }
-            | Self::Sha256H2 { .. }
-            | Self::Sha256Su0 { .. }
-            | Self::Sha256Su1 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Udf
-            | Self::Nop
-            | Self::ParallelCopy { .. } => false,
-        }
+        self.facts().reads_flags
     }
 
     /// True if this instruction never falls through to the next instruction.
     #[inline]
     pub const fn is_unconditional_terminator(&self) -> bool {
-        match *self {
-            Self::B { .. } | Self::BExt | Self::Br { .. } | Self::Ret | Self::Brk { .. } | Self::Udf => true,
-            Self::BCond { cond, .. } => matches!(cond, MCond::Al | MCond::Nv),
-            Self::RawWord { word, .. } => enc::is_unconditional_terminator(word),
-            Self::Mov { .. }
-            | Self::MovImm { .. }
-            | Self::MovSp { .. }
-            | Self::AddImm { .. }
-            | Self::SubImm { .. }
-            | Self::AddReg { .. }
-            | Self::SubReg { .. }
-            | Self::AddExt { .. }
-            | Self::SubExt { .. }
-            | Self::LogicalImm { .. }
-            | Self::LogicalReg { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::CarryAddSub { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
-            | Self::Ldr { .. }
-            | Self::Str { .. }
-            | Self::Ldp { .. }
-            | Self::Stp { .. }
-            | Self::FpAlu { .. }
-            | Self::FpCmp { .. }
-            | Self::Fcsel { .. }
-            | Self::VecAlu { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Bl
-            | Self::Blr { .. }
-            | Self::Cbz { .. }
-            | Self::Cbnz { .. }
-            | Self::Tbz { .. }
-            | Self::Tbnz { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Sha256H { .. }
-            | Self::Sha256H2 { .. }
-            | Self::Sha256Su0 { .. }
-            | Self::Sha256Su1 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Nop
-            | Self::ParallelCopy { .. } => false,
-        }
+        self.facts().is_unconditional_terminator
     }
 
     /// True if this instruction is a conditional branch to an internal [`MBlock`] (exhaustive over
     /// all `MOp` variants so new branch opcodes cannot silently fall through).
     #[inline]
     pub const fn is_conditional_branch(&self) -> bool {
-        match *self {
-            Self::BCond { cond, .. } => !matches!(cond, MCond::Al | MCond::Nv),
-            Self::Cbz { .. } | Self::Cbnz { .. } | Self::Tbz { .. } | Self::Tbnz { .. } => true,
-            Self::Mov { .. }
-            | Self::MovImm { .. }
-            | Self::MovSp { .. }
-            | Self::AddImm { .. }
-            | Self::SubImm { .. }
-            | Self::AddReg { .. }
-            | Self::SubReg { .. }
-            | Self::AddExt { .. }
-            | Self::SubExt { .. }
-            | Self::LogicalImm { .. }
-            | Self::LogicalReg { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::CarryAddSub { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
-            | Self::Ldr { .. }
-            | Self::Str { .. }
-            | Self::Ldp { .. }
-            | Self::Stp { .. }
-            | Self::FpAlu { .. }
-            | Self::FpCmp { .. }
-            | Self::Fcsel { .. }
-            | Self::VecAlu { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Bl
-            | Self::BExt
-            | Self::Blr { .. }
-            | Self::Br { .. }
-            | Self::B { .. }
-            | Self::Ret
-            | Self::Brk { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Sha256H { .. }
-            | Self::Sha256H2 { .. }
-            | Self::Sha256Su0 { .. }
-            | Self::Sha256Su1 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Udf
-            | Self::Nop
-            | Self::RawWord { .. }
-            | Self::ParallelCopy { .. } => false,
-        }
+        self.facts().is_conditional_branch
     }
 
     /// Returns the internal [`MBlock`] branch target, if any (exhaustive over all `MOp` variants).
     #[inline]
     pub const fn branch_target(&self) -> Option<MBlock> {
-        match *self {
-            Self::B { target }
-            | Self::BCond { target, .. }
-            | Self::Cbz { target, .. }
-            | Self::Cbnz { target, .. }
-            | Self::Tbz { target, .. }
-            | Self::Tbnz { target, .. } => Some(target),
-            Self::Mov { .. }
-            | Self::MovImm { .. }
-            | Self::MovSp { .. }
-            | Self::AddImm { .. }
-            | Self::SubImm { .. }
-            | Self::AddReg { .. }
-            | Self::SubReg { .. }
-            | Self::AddExt { .. }
-            | Self::SubExt { .. }
-            | Self::LogicalImm { .. }
-            | Self::LogicalReg { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::CarryAddSub { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
-            | Self::Ldr { .. }
-            | Self::Str { .. }
-            | Self::Ldp { .. }
-            | Self::Stp { .. }
-            | Self::FpAlu { .. }
-            | Self::FpCmp { .. }
-            | Self::Fcsel { .. }
-            | Self::VecAlu { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Bl
-            | Self::BExt
-            | Self::Blr { .. }
-            | Self::Br { .. }
-            | Self::Ret
-            | Self::Brk { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Sha256H { .. }
-            | Self::Sha256H2 { .. }
-            | Self::Sha256Su0 { .. }
-            | Self::Sha256Su1 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Udf
-            | Self::Nop
-            | Self::RawWord { .. }
-            | Self::ParallelCopy { .. } => None,
-        }
+        self.facts().branch_target
     }
 
     /// Retargets an internal [`MBlock`] branch in place, returning `true` if `self` had a target
@@ -1510,92 +1246,7 @@ impl MOp {
     /// all variants so any new FP/NEON instruction must declare its scratch demand here).
     #[inline]
     pub const fn max_fp_uses(&self) -> usize {
-        match *self {
-            Self::Sha256H { .. } | Self::Sha256H2 { .. } | Self::Sha256Su1 { .. } => 3,
-            Self::FpAlu { rm, ra, .. } => 1 + (rm.is_some() as usize) + (ra.is_some() as usize),
-            Self::VecAlu { op, rm, .. } => match op {
-                VecAluOp::Zero | VecAluOp::MoviImm { .. } => 0,
-                _ => (op.is_rmw() as usize) + 1 + (rm.is_some() as usize),
-            },
-            Self::Sha256Su0 { .. } | Self::FpCmp { .. } | Self::Fcsel { .. } => 2,
-            Self::Stp { size, .. } => {
-                if size.is_fp_or_vec() { 2 } else { 0 }
-            }
-            Self::Str { size, .. } => {
-                if size.is_fp_or_vec() { 1 } else { 0 }
-            }
-            Self::RawWord { uses_fp, .. } => uses_fp.count_ones() as usize,
-            Self::Mov { .. }
-            | Self::MovImm { .. }
-            | Self::MovSp { .. }
-            | Self::AddImm { .. }
-            | Self::SubImm { .. }
-            | Self::AddReg { .. }
-            | Self::SubReg { .. }
-            | Self::AddExt { .. }
-            | Self::SubExt { .. }
-            | Self::LogicalImm { .. }
-            | Self::LogicalReg { .. }
-            | Self::Mvn { .. }
-            | Self::ShiftVar { .. }
-            | Self::Ubfm { .. }
-            | Self::Sbfm { .. }
-            | Self::Bfxil { .. }
-            | Self::Extr { .. }
-            | Self::Rbit { .. }
-            | Self::Clz { .. }
-            | Self::Rev { .. }
-            | Self::Mul { .. }
-            | Self::Madd { .. }
-            | Self::Msub { .. }
-            | Self::Umulh { .. }
-            | Self::Smulh { .. }
-            | Self::CarryAddSub { .. }
-            | Self::Udiv { .. }
-            | Self::Sdiv { .. }
-            | Self::Umin { .. }
-            | Self::Umax { .. }
-            | Self::Smin { .. }
-            | Self::Smax { .. }
-            | Self::CmpImm { .. }
-            | Self::CmpReg { .. }
-            | Self::TstImm { .. }
-            | Self::TstReg { .. }
-            | Self::CcmpImm { .. }
-            | Self::CcmpReg { .. }
-            | Self::Csel { .. }
-            | Self::Csinc { .. }
-            | Self::Csinv { .. }
-            | Self::Csneg { .. }
-            | Self::Ldr { .. }
-            | Self::Ldp { .. }
-            | Self::Adrp { .. }
-            | Self::AddLo12 { .. }
-            | Self::AdrTable { .. }
-            | Self::Bl
-            | Self::BExt
-            | Self::Blr { .. }
-            | Self::Br { .. }
-            | Self::B { .. }
-            | Self::BCond { .. }
-            | Self::Cbz { .. }
-            | Self::Cbnz { .. }
-            | Self::Tbz { .. }
-            | Self::Tbnz { .. }
-            | Self::Ret
-            | Self::Brk { .. }
-            | Self::Prfm { .. }
-            | Self::Crc32 { .. }
-            | Self::Ldar { .. }
-            | Self::Stlr { .. }
-            | Self::LseRmw { .. }
-            | Self::LseCas { .. }
-            | Self::Ldxr { .. }
-            | Self::Stxr { .. }
-            | Self::Udf
-            | Self::Nop
-            | Self::ParallelCopy { .. } => 0,
-        }
+        self.facts().max_fp_uses
     }
 }
 
@@ -3181,7 +2832,7 @@ impl fmt::Display for MEncodeError {
 /// instruction is an unconditional terminator (so execution cannot fall through into the next
 /// layout block).
 #[inline]
-fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool {
+pub(super) fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool {
     let b = to_idx(blk.0);
     let Some(&(start_u, end_u)) = func.block_insts.get(b) else {
         return false;
@@ -3663,213 +3314,95 @@ fn req_vec(inst: MInst, reg: MReg) -> Result<u32, MEncodeError> {
     }
 }
 
-/// Encodes `MovImm` into 1..=4 AArch64 words using `movz`/`movn`+`movk` (or 1-word `orr #imm`
-/// when `rd != XZR` and `movz`/`movn` would require 2+ words).
+/// Each bit in the move-wide mask selects one halfword to materialize, low first.
+enum MovImmPlan {
+    Logical(u32),
+    MoveWide { invert: bool, mask: u32 },
+}
+
+impl MovImmPlan {
+    #[inline]
+    fn word_count(self) -> u32 {
+        match self {
+            Self::Logical(_) => 1,
+            Self::MoveWide { mask, .. } => mask.count_ones(),
+        }
+    }
+}
+
+/// Prefer MOVZ over MOVN on ties. ORR is only worthwhile for a multiword
+/// sequence, and its destination encoding 31 denotes SP instead of ZR.
+#[inline]
+fn mov_imm_plan(imm: u64, wide: bool, allow_orr: bool) -> MovImmPlan {
+    let mut movz = 0u32;
+    let mut movn = 0u32;
+    let halfwords = if wide { 4 } else { 2 };
+    for hw in 0..halfwords {
+        let half = chunk16(imm, hw);
+        if half != 0 {
+            movz |= 1 << hw;
+        }
+        if half != 0xffff {
+            movn |= 1 << hw;
+        }
+    }
+    let invert = movn.count_ones() < movz.count_ones();
+    let mask = if invert { movn } else { movz };
+    if allow_orr && mask.count_ones() > 1 {
+        let (value, bits) = if wide { (imm, 64) } else { (imm & 0xffff_ffff, 32) };
+        if let Some(nrs) = enc::logical_imm(value, bits) {
+            return MovImmPlan::Logical(trunc_u32(nrs));
+        }
+    }
+    // Even an all-zero or all-one value needs a seed instruction.
+    MovImmPlan::MoveWide { invert, mask: if mask == 0 { 1 } else { mask } }
+}
+
+/// Cost for a general-purpose destination where ORR is legal.
+#[inline]
+pub(super) fn mov_imm_inst_cost(imm: u64, wide: bool) -> u32 {
+    mov_imm_plan(imm, wide, true).word_count()
+}
+
 fn encode_mov_imm_words(rd: u32, imm: u64, wide: bool) -> ([u32; 4], u32) {
     let mut out = [0u32; 4];
-    if !wide {
-        let val = imm & 0xffff_ffff;
-        let lo = chunk16(val, 0);
-        let hi = chunk16(val, 1);
-        if hi == 0 {
-            out[0] = enc::sf(false, enc::movz(rd, lo, 0));
-            return (out, 1);
+    match mov_imm_plan(imm, wide, rd != enc::ZR) {
+        MovImmPlan::Logical(nrs) => {
+            out[0] = enc::sf(wide, enc::orr_imm_nrs(rd, enc::ZR, nrs));
+            (out, 1)
         }
-        if lo == 0 {
-            out[0] = enc::sf(false, enc::movz(rd, hi, 1));
-            return (out, 1);
-        }
-        if hi == 0xffff {
-            out[0] = enc::sf(false, enc::movn(rd, (!lo) & 0xffff, 0));
-            return (out, 1);
-        }
-        if lo == 0xffff {
-            out[0] = enc::sf(false, enc::movn(rd, (!hi) & 0xffff, 1));
-            return (out, 1);
-        }
-        if rd != enc::ZR
-            && let Some(nrs) = enc::logical_imm(val, 32)
-        {
-            out[0] = enc::sf(false, enc::orr_imm_nrs(rd, enc::ZR, trunc_u32(nrs)));
-            return (out, 1);
-        }
-        out[0] = enc::sf(false, enc::movz(rd, lo, 0));
-        out[1] = enc::sf(false, enc::movk(rd, hi, 1));
-        return (out, 2);
-    }
-
-    let chunks = [
-        chunk16(imm, 0),
-        chunk16(imm, 1),
-        chunk16(imm, 2),
-        chunk16(imm, 3),
-    ];
-    let mut zero_cnt: u32 = 0;
-    let mut ones_cnt: u32 = 0;
-    for &c in &chunks {
-        if c == 0 {
-            zero_cnt += 1;
-        }
-        if c == 0xffff {
-            ones_cnt += 1;
-        }
-    }
-
-    if zero_cnt == 4 {
-        out[0] = enc::movz(rd, 0, 0);
-        return (out, 1);
-    }
-    if ones_cnt == 4 {
-        out[0] = enc::movn(rd, 0, 0);
-        return (out, 1);
-    }
-    if zero_cnt == 3 {
-        for (hw, &c) in chunks.iter().enumerate() {
-            if c != 0 {
-                out[0] = enc::movz(rd, c, u32_of(hw).unwrap_or(0));
-                return (out, 1);
-            }
-        }
-    }
-    if ones_cnt == 3 {
-        for (hw, &c) in chunks.iter().enumerate() {
-            if c != 0xffff {
-                out[0] = enc::movn(rd, (!c) & 0xffff, u32_of(hw).unwrap_or(0));
-                return (out, 1);
-            }
-        }
-    }
-    if rd != enc::ZR
-        && let Some(nrs) = enc::logical_imm(imm, 64)
-    {
-        out[0] = enc::orr_imm_nrs(rd, enc::ZR, trunc_u32(nrs));
-        return (out, 1);
-    }
-
-    let mut len: usize = 0;
-    if ones_cnt > zero_cnt {
-        let mut first = true;
-        for (hw, &c) in chunks.iter().enumerate() {
-            if c != 0xffff {
-                let hw32 = u32_of(hw).unwrap_or(0);
-                let word = if first {
-                    first = false;
-                    enc::movn(rd, (!c) & 0xffff, hw32)
-                } else {
-                    enc::movk(rd, c, hw32)
-                };
-                if let Some(slot) = out.get_mut(len) {
-                    *slot = word;
-                    len += 1;
+        MovImmPlan::MoveWide { invert, mut mask } => {
+            let count = mask.count_ones();
+            for (i, slot) in out.iter_mut().enumerate() {
+                if mask == 0 {
+                    break;
                 }
-            }
-        }
-    } else {
-        let mut first = true;
-        for (hw, &c) in chunks.iter().enumerate() {
-            if c != 0 {
-                let hw32 = u32_of(hw).unwrap_or(0);
-                let word = if first {
-                    first = false;
-                    enc::movz(rd, c, hw32)
+                let hw = mask.trailing_zeros();
+                mask &= mask - 1;
+                let half = chunk16(imm, hw);
+                let word = if i != 0 {
+                    enc::movk(rd, half, hw)
+                } else if invert {
+                    enc::movn(rd, (!half) & 0xffff, hw)
                 } else {
-                    enc::movk(rd, c, hw32)
+                    enc::movz(rd, half, hw)
                 };
-                if let Some(slot) = out.get_mut(len) {
-                    *slot = word;
-                    len += 1;
-                }
+                *slot = enc::sf(wide, word);
             }
+            (out, count)
         }
     }
-    (out, u32_of(len).unwrap_or(1))
 }
 
 fn inst_word_count(op: &MOp, is_relaxed: bool, inst: MInst) -> Result<u32, MEncodeError> {
-    match *op {
-        MOp::MovImm { dst, imm, wide } => {
+    match op.facts().size {
+        EncodingSize::One => Ok(1),
+        EncodingSize::Relaxable => Ok(if is_relaxed { 2 } else { 1 }),
+        EncodingSize::MovImm { dst, imm, wide } => {
             let rd = req_gpr_or_zr(inst, dst)?;
-            let (_, count) = encode_mov_imm_words(rd, imm, wide);
-            Ok(count)
+            Ok(mov_imm_plan(imm, wide, rd != enc::ZR).word_count())
         }
-        MOp::BCond { .. } | MOp::Cbz { .. } | MOp::Cbnz { .. } | MOp::Tbz { .. } | MOp::Tbnz { .. } => {
-            Ok(if is_relaxed { 2 } else { 1 })
-        }
-        MOp::ParallelCopy { .. } => Err(MEncodeError::UnloweredParallelCopy { inst }),
-        MOp::Mov { .. }
-        | MOp::MovSp { .. }
-        | MOp::AddImm { .. }
-        | MOp::SubImm { .. }
-        | MOp::AddReg { .. }
-        | MOp::SubReg { .. }
-        | MOp::AddExt { .. }
-        | MOp::SubExt { .. }
-        | MOp::LogicalImm { .. }
-        | MOp::LogicalReg { .. }
-        | MOp::Mvn { .. }
-        | MOp::ShiftVar { .. }
-        | MOp::Ubfm { .. }
-        | MOp::Sbfm { .. }
-        | MOp::Bfxil { .. }
-        | MOp::Extr { .. }
-        | MOp::Rbit { .. }
-        | MOp::Clz { .. }
-        | MOp::Rev { .. }
-        | MOp::Mul { .. }
-        | MOp::Madd { .. }
-        | MOp::Msub { .. }
-        | MOp::Umulh { .. }
-        | MOp::Smulh { .. }
-        | MOp::CarryAddSub { .. }
-        | MOp::Udiv { .. }
-        | MOp::Sdiv { .. }
-        | MOp::Umin { .. }
-        | MOp::Umax { .. }
-        | MOp::Smin { .. }
-        | MOp::Smax { .. }
-        | MOp::CmpImm { .. }
-        | MOp::CmpReg { .. }
-        | MOp::TstImm { .. }
-        | MOp::TstReg { .. }
-        | MOp::CcmpImm { .. }
-        | MOp::CcmpReg { .. }
-        | MOp::Csel { .. }
-        | MOp::Csinc { .. }
-        | MOp::Csinv { .. }
-        | MOp::Csneg { .. }
-        | MOp::Ldr { .. }
-        | MOp::Str { .. }
-        | MOp::Ldp { .. }
-        | MOp::Stp { .. }
-        | MOp::FpAlu { .. }
-        | MOp::FpCmp { .. }
-        | MOp::Fcsel { .. }
-        | MOp::VecAlu { .. }
-        | MOp::Adrp { .. }
-        | MOp::AddLo12 { .. }
-        | MOp::AdrTable { .. }
-        | MOp::Bl
-        | MOp::BExt
-        | MOp::Blr { .. }
-        | MOp::Br { .. }
-        | MOp::B { .. }
-        | MOp::Ret
-        | MOp::Brk { .. }
-        | MOp::Prfm { .. }
-        | MOp::Crc32 { .. }
-        | MOp::Sha256H { .. }
-        | MOp::Sha256H2 { .. }
-        | MOp::Sha256Su0 { .. }
-        | MOp::Sha256Su1 { .. }
-        | MOp::Ldar { .. }
-        | MOp::Stlr { .. }
-        | MOp::LseRmw { .. }
-        | MOp::LseCas { .. }
-        | MOp::Ldxr { .. }
-        | MOp::Stxr { .. }
-        | MOp::Udf
-        | MOp::Nop
-        | MOp::RawWord { .. } => Ok(1),
+        EncodingSize::ParallelCopy => Err(MEncodeError::UnloweredParallelCopy { inst }),
     }
 }
 

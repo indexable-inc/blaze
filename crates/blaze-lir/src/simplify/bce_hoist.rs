@@ -27,16 +27,19 @@ use core::alloc::Allocator;
 use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
+    counted::{CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header},
+    decode::{BoolMode, IntMode::Unflagged},
     SimplifyError,
-    dce::{Item, NONE, coalesce_cfg, dead, each, filled, for_each_use},
+    dce::{
+        Item, NONE, ValFixup, coalesce_cfg, copy_with_exit_args, dead, each, emit_folded_br, filled, for_each_use,
+        push_bin_at, push_br_at, push_icmp_at, push_iconst_at, push_inst_at, push_mapped_extra,
+    },
     value_info::{ValueInfo, scalar_int_width},
-    at, set_at, to_idx, to_u32, trunc_u32, trunc_u64,
+    at, set_at, to_idx, to_u32, trunc_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
-    op::{Field, Layout},
     verify,
 };
 
@@ -98,52 +101,14 @@ pub struct BceHoistOutput<A: Allocator> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-const fn int_cond_word(c: IntCond) -> u32 {
-    match c {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(view.head.ptr_bits) > 64 {
-        return None;
-    }
-    if at(view.flags, inst) != 0 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data.get(inst).copied()?, width),
-        Op::IconstWide => {
-            let start = to_idx(view.data.get(inst).copied()?);
-            let end = start.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(start..end)?, width)
-        }
-        _ => return None,
-    };
-    Some(trunc_u64(v))
-}
-
-#[inline]
 fn same_val_or_const(view: &View<'_>, a: u32, b: u32) -> bool {
     if a == b {
         return true;
     }
     let (ai, bi) = (to_idx(a), to_idx(b));
     at(view.tys, ai) == at(view.tys, bi)
-        && const_u64(view, ai).is_some()
-        && const_u64(view, ai) == const_u64(view, bi)
+        && Unflagged.const_u64(view, ai).is_some()
+        && Unflagged.const_u64(view, ai) == Unflagged.const_u64(view, bi)
 }
 
 #[inline]
@@ -157,128 +122,9 @@ fn fits_in_ty(c: u64, ty: Ty) -> bool {
     }
 }
 
-fn push_inst<A: Allocator>(
-    func: &mut Func<A>,
-    op: Op,
-    flags: Flags,
-    ty: Ty,
-    data: u32,
-    attrs: u32,
-    loc: u32,
-) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.bits());
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(attrs);
-    func.locs.push(loc);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64, loc: u32) -> u32 {
-    let bits = ty.bits(func.head.ptr_bits);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked, 0, loc)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val), 0, loc)
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned(), 0, loc)
-    } else {
-        let pos = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, pos, 0, loc)
-    }
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32, b: u32, loc: u32) -> u32 {
-    let pos = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, Flags::NONE, ty, pos, 0, loc)
-}
-
-fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: IntCond, a: u32, b: u32, loc: u32) -> u32 {
-    let pos = to_u32(func.extra.len());
-    func.extra.push(int_cond_word(cond));
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, Op::Icmp, Flags::NONE, Ty::I1, pos, 0, loc)
-}
-
-fn push_br<A: Allocator>(
-    func: &mut Func<A>,
-    cond: u32,
-    t_blk: u32,
-    t_args: &[u32],
-    e_blk: u32,
-    e_args: &[u32],
-    loc: u32,
-) -> u32 {
-    let pos = to_u32(func.extra.len());
-    func.extra.push(cond);
-    func.extra.push(t_blk);
-    func.extra.push(to_u32(t_args.len()));
-    for &a in t_args {
-        func.extra.push(a);
-    }
-    func.extra.push(e_blk);
-    func.extra.push(to_u32(e_args.len()));
-    for &a in e_args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Br, Flags::NONE, Ty::NONE, pos, 0, loc)
-}
-
-fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
-    let mut dst = Vec::with_capacity_in(src.len(), alloc);
-    for &v in src {
-        dst.push(v);
-    }
-    dst
-}
-
 // ---------------------------------------------------------------------------
 // CFG, Dominators, & Panic-Sink Detection
 // ---------------------------------------------------------------------------
-
-struct CfgInfo<A: Allocator> {
-    inst_block: Vec<u32, A>,
-    cfg: CfgAnalysis<A>,
-}
-
-impl<A: Allocator + Copy> CfgInfo<A> {
-    fn build(view: &View<'_>, alloc: A) -> Self {
-        let blocks = view.blocks();
-        let len = view.len();
-        let mut inst_block = filled(len, 0u32, &alloc);
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            for inst in view.block(Block(b32)) {
-                set_at(&mut inst_block, inst, b32);
-            }
-        }
-        let cfg = CfgAnalysis::build(view, alloc);
-        Self { inst_block, cfg }
-    }
-
-    #[inline]
-    fn is_reachable(&self, b: u32) -> bool {
-        self.cfg.is_reachable(b)
-    }
-
-    #[inline]
-    fn preds(&self, b: u32) -> &[u32] {
-        self.cfg.preds(b)
-    }
-
-    #[inline]
-    fn dominates(&self, a: u32, b: u32) -> bool {
-        self.cfg.dominates(a, b)
-    }
-}
 
 /// Returns `true` if block `b` is a cold panic/trap sink outside `in_loop`:
 ///
@@ -322,137 +168,9 @@ fn is_panic_sink_block(view: &View<'_>, mut b: u32, in_loop: &[bool]) -> bool {
     false
 }
 
-/// Unwraps up to 6 layers of boolean wrappers (`Op::Freeze`, `Op::Not`, `Op::Xor(_, 1)`,
-/// `Op::Trunc(Op::Zext(i1))`, or `Op::Icmp(Eq|Ne, bool_or_zext_bool, 0|1)`) around an `i1`
-/// condition, returning `(inner_cond, flipped)`.
-fn unwrap_bool_cond(view: &View<'_>, mut cond_val: u32) -> (u32, bool) {
-    let mut flipped = false;
-    for _ in 0..6 {
-        let ci = to_idx(cond_val);
-        if ci >= view.len() {
-            break;
-        }
-        match view.op(ci) {
-            Op::Freeze => {
-                cond_val = at(view.data, ci);
-            }
-            Op::Not => {
-                cond_val = at(view.data, ci);
-                flipped = !flipped;
-            }
-            Op::Trunc => {
-                let src = at(view.data, ci);
-                let si = to_idx(src);
-                if si < view.len() && view.op(si) == Op::Zext {
-                    let inner = at(view.data, si);
-                    if Ty(at(view.tys, to_idx(inner))) == Ty::I1 {
-                        cond_val = inner;
-                        continue;
-                    }
-                }
-                break;
-            }
-            Op::Xor => {
-                let pos = to_idx(at(view.data, ci));
-                let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                if const_u64(view, to_idx(r)) == Some(1) {
-                    cond_val = l;
-                    flipped = !flipped;
-                } else if const_u64(view, to_idx(l)) == Some(1) {
-                    cond_val = r;
-                    flipped = !flipped;
-                } else {
-                    break;
-                }
-            }
-            Op::Icmp => {
-                let cat = to_idx(at(view.data, ci));
-                let Some(ic) = IntCond::from_word(at(view.extra, cat)) else {
-                    break;
-                };
-                if ic != IntCond::Eq && ic != IntCond::Ne {
-                    break;
-                }
-                let (lhs, rhs) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
-                let (val, c) = if let Some(k) = const_u64(view, to_idx(rhs)).filter(|&k| k <= 1) {
-                    (lhs, k)
-                } else if let Some(k) = const_u64(view, to_idx(lhs)).filter(|&k| k <= 1) {
-                    (rhs, k)
-                } else {
-                    break;
-                };
-                let vi = to_idx(val);
-                let inner_i1 = if Ty(at(view.tys, vi)) == Ty::I1 {
-                    val
-                } else if view.op(vi) == Op::Zext {
-                    let src = at(view.data, vi);
-                    if Ty(at(view.tys, to_idx(src))) == Ty::I1 {
-                        src
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                };
-                let is_inverted = (c == 0 && ic == IntCond::Eq) || (c == 1 && ic == IntCond::Ne);
-                cond_val = inner_i1;
-                if is_inverted {
-                    flipped = !flipped;
-                }
-            }
-            _ => break,
-        }
-    }
-    (cond_val, flipped)
-}
-
 // ---------------------------------------------------------------------------
 // Counted Loop Discovery (`0..n` or `start..end`, `Ult`/`Slt`, step `+1`)
 // ---------------------------------------------------------------------------
-
-struct BrInfo<A: Allocator> {
-    cond: u32,
-    t_blk: u32,
-    t_args: Vec<u32, A>,
-    e_blk: u32,
-    e_args: Vec<u32, A>,
-}
-
-fn read_br<A: Allocator + Copy>(view: &View<'_>, term: usize, alloc: A) -> Option<BrInfo<A>> {
-    if view.op(term) != Op::Br {
-        return None;
-    }
-    let pos = to_idx(at(view.data, term));
-    let cond = at(view.extra, pos);
-    let t_blk = at(view.extra, pos + 1);
-    let t_argc = to_idx(at(view.extra, pos + 2));
-    let mut t_args = Vec::with_capacity_in(t_argc, alloc);
-    for k in 0..t_argc {
-        t_args.push(at(view.extra, pos + 3 + k));
-    }
-    let e_at = pos + 3 + t_argc;
-    let e_blk = at(view.extra, e_at);
-    let e_argc = to_idx(at(view.extra, e_at + 1));
-    let mut e_args = Vec::with_capacity_in(e_argc, alloc);
-    for k in 0..e_argc {
-        e_args.push(at(view.extra, e_at + 2 + k));
-    }
-    Some(BrInfo { cond, t_blk, t_args, e_blk, e_args })
-}
-
-fn read_jump<A: Allocator + Copy>(view: &View<'_>, term: usize, alloc: A) -> Option<(u32, Vec<u32, A>)> {
-    if view.op(term) != Op::Jump {
-        return None;
-    }
-    let pos = to_idx(at(view.data, term));
-    let target = at(view.extra, pos);
-    let argc = to_idx(at(view.extra, pos + 1));
-    let mut args = Vec::with_capacity_in(argc, alloc);
-    for k in 0..argc {
-        args.push(at(view.extra, pos + 2 + k));
-    }
-    Some((target, args))
-}
 
 #[inline]
 fn match_add_operands(view: &View<'_>, inst: u32) -> Option<(u32, u32)> {
@@ -486,8 +204,8 @@ fn is_step_one(view: &View<'_>, inst: u32, iv: u32) -> bool {
     let Some((a, b)) = match_add_operands(view, inst) else {
         return false;
     };
-    (a == iv && const_u64(view, to_idx(b)) == Some(1))
-        || (b == iv && const_u64(view, to_idx(a)) == Some(1))
+    (a == iv && Unflagged.const_u64(view, to_idx(b)) == Some(1))
+        || (b == iv && Unflagged.const_u64(view, to_idx(a)) == Some(1))
 }
 
 #[inline]
@@ -512,7 +230,7 @@ fn parse_lt_cond(
     start_is_zero: bool,
     stay_is_then: bool,
 ) -> Option<(u32, bool)> {
-    let (inner_cond, flipped) = unwrap_bool_cond(view, cond_val);
+    let (inner_cond, flipped) = BoolMode::FreezeUnflagged.unwrap_bool_cond(view, cond_val);
     let stay = stay_is_then ^ flipped;
     let ci = to_idx(inner_cond);
     if view.op(ci) != Op::Icmp {
@@ -563,7 +281,7 @@ fn preheader_guards_entry(
     is_signed: bool,
     enter_is_then: bool,
 ) -> bool {
-    let (inner_cond, flipped) = unwrap_bool_cond(view, cond_val);
+    let (inner_cond, flipped) = BoolMode::FreezeUnflagged.unwrap_bool_cond(view, cond_val);
     let enter = enter_is_then ^ flipped;
     let ci = to_idx(inner_cond);
     if view.op(ci) != Op::Icmp {
@@ -574,7 +292,7 @@ fn preheader_guards_entry(
         return false;
     };
     let (lhs, rhs) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
-    let start_is_zero = const_u64(view, to_idx(start)) == Some(0);
+    let start_is_zero = Unflagged.const_u64(view, to_idx(start)) == Some(0);
     let lhs_start = same_val_or_const(view, lhs, start);
     let rhs_start = same_val_or_const(view, rhs, start);
     let lhs_bound = same_val_or_const(view, lhs, bound);
@@ -611,47 +329,6 @@ struct CountedLoop<A: Allocator> {
     pre_args: Vec<u32, A>,
     in_loop: Vec<bool, A>,
     loop_blocks: Vec<u32, A>,
-}
-
-/// Reads the argument list on a pre-tested loop's back-edge from `latch` to `header`:
-/// either `Op::Jump(header, args)` or an `Op::Br` arm targeting `header` whose OTHER arm stays
-/// inside `in_loop` (e.g. an inner loop header exiting directly back to an outer loop header after
-/// `Range::next` jump-threading collapses empty latch blocks).
-fn read_pretested_back_edge_to_header<A: Allocator + Copy>(
-    view: &View<'_>,
-    latch: u32,
-    header: u32,
-    expected_argc: usize,
-    in_loop: &[bool],
-    alloc: A,
-) -> Option<Vec<u32, A>> {
-    if latch == header {
-        return None;
-    }
-    let term = view.terminator(Block(latch));
-    if let Some((tgt, args)) = read_jump(view, term, alloc) {
-        if tgt == header && args.len() == expected_argc {
-            return Some(args);
-        }
-        return None;
-    }
-    if let Some(br) = read_br(view, term, alloc) {
-        if br.t_blk == header
-            && br.e_blk != header
-            && at(in_loop, to_idx(br.e_blk))
-            && br.t_args.len() == expected_argc
-        {
-            return Some(br.t_args);
-        }
-        if br.e_blk == header
-            && br.t_blk != header
-            && at(in_loop, to_idx(br.t_blk))
-            && br.e_args.len() == expected_argc
-        {
-            return Some(br.e_args);
-        }
-    }
-    None
 }
 
 /// Resolves a loop-invariant `Op::Param` on `header` (every back-edge passes the param itself) to
@@ -701,7 +378,7 @@ fn collect_scaled_ivs<A: Allocator + Copy>(
         if Ty(at(view.tys, p_idx)) != iv_ty {
             continue;
         }
-        if const_u64(view, to_idx(at(pre_args, q))) != Some(0) {
+        if Unflagged.const_u64(view, to_idx(at(pre_args, q))) != Some(0) {
             continue;
         }
         let mut common_stride: Option<u32> = None;
@@ -740,32 +417,17 @@ fn discover_counted_loops<A: Allocator + Copy>(
     cfg: &CfgInfo<A>,
     alloc: A,
 ) -> (Vec<CountedLoop<A>, A>, Vec<bool, A>) {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    let mut back_latches = Vec::new_in(alloc);
     let blocks = view.blocks();
     let mut counted: Vec<CountedLoop<A>, A> = Vec::new_in(alloc);
     let mut loop_header_or_exit_br = filled(blocks, false, &alloc);
 
     for h in 1..blocks {
         let header = to_u32(h);
-        if !cfg.is_reachable(header) {
+        if !cfg.graph.is_reachable(header) {
             continue;
         }
-        let mut back_latches = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
-        let mut outside_preds = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
-        for &p in cfg.preds(header) {
-            if cfg.dominates(header, p) {
-                with alloc = wave_alloc { back_latches.push(p) };
-            } else {
-                with alloc = wave_alloc { outside_preds.push(p) };
-            }
-        }
+        let preheader = cfg.loop_entries(header, &mut back_latches);
         if back_latches.is_empty() {
             continue;
         }
@@ -786,57 +448,19 @@ fn discover_counted_loops<A: Allocator + Copy>(
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
         }
-        if outside_preds.len() != 1 {
+        let Some(preheader) = preheader else {
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
-        }
-        let preheader = at(&outside_preds, 0);
+        };
         if view.block_kind(Block(preheader)) != BlockKind::Normal || !cfg.dominates(preheader, header) {
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
         }
 
-        // Collect natural loop blocks via iterative backward BFS from all `back_latches` to `header`.
-        let mut in_loop = filled(blocks, false, &alloc);
-        let mut loop_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        let mut work = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
-        set_at(&mut in_loop, h, true);
-        loop_blocks.push(header);
-        for &bl in back_latches.iter() {
-            if bl != header && !at(&in_loop, to_idx(bl)) {
-                set_at(&mut in_loop, to_idx(bl), true);
-                loop_blocks.push(bl);
-                with alloc = wave_alloc { work.push(bl) };
-            }
-        }
-        let max_bfs = blocks.saturating_mul(4).saturating_add(8);
-        let mut malformed = false;
-        for _ in 0..max_bfs {
-            let Some(cur) = work.pop() else {
-                break;
-            };
-            for &pred in cfg.preds(cur) {
-                if !cfg.dominates(header, pred) {
-                    malformed = true;
-                    break;
-                }
-                if !at(&in_loop, to_idx(pred)) {
-                    set_at(&mut in_loop, to_idx(pred), true);
-                    loop_blocks.push(pred);
-                    with alloc = wave_alloc { work.push(pred) };
-                }
-            }
-            if malformed {
-                break;
-            }
-        }
-        if malformed {
+        let Some((in_loop, mut loop_blocks)) = cfg.loop_members(header, &back_latches, alloc) else {
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
-        }
+        };
         loop_blocks.sort_unstable();
 
         // Reject loops containing landing blocks.
@@ -854,27 +478,11 @@ fn discover_counted_loops<A: Allocator + Copy>(
         // Read preheader edge into `header`.
         // For pre-tested `HeaderBody` loops, `preheader` may end in `Op::Jump` OR any `Op::Br`
         // (e.g. a preceding sibling loop header `z_hdr` exiting directly into `k_hdr(0)`).
-        let pre_term = view.terminator(Block(preheader));
-        let (pre_args, preheader_is_jump, pre_br_skip) =
-            if let Some((tgt, args)) = read_jump(view, pre_term, alloc) {
-                if tgt != header || args.len() != h_params.len() {
-                    mark_header_as_exit(&mut loop_header_or_exit_br);
-                    continue;
-                }
-                (args, true, None)
-            } else if let Some(br) = read_br(view, pre_term, alloc) {
-                if br.t_blk == header && br.e_blk != header && br.t_args.len() == h_params.len() {
-                    (br.t_args, false, Some((br.cond, true, br.e_blk)))
-                } else if br.e_blk == header && br.t_blk != header && br.e_args.len() == h_params.len() {
-                    (br.e_args, false, Some((br.cond, false, br.t_blk)))
-                } else {
-                    mark_header_as_exit(&mut loop_header_or_exit_br);
-                    continue;
-                }
-            } else {
-                mark_header_as_exit(&mut loop_header_or_exit_br);
-                continue;
-            };
+        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), alloc) else {
+            mark_header_as_exit(&mut loop_header_or_exit_br);
+            continue;
+        };
+        let preheader_is_jump = pre_br_skip.is_none();
 
         // Check pre-tested (`HeaderBody`) loop first: every back-latch either ends in
         // `Op::Jump(header, ...)` or in an `Op::Br` whose non-header arm stays inside `in_loop`.
@@ -893,20 +501,11 @@ fn discover_counted_loops<A: Allocator + Copy>(
 
         if all_pretested {
             mark_header_as_exit(&mut loop_header_or_exit_br);
-            let h_term = view.terminator(Block(header));
-            let Some(h_br) = read_br(view, h_term, alloc) else {
+            let Some(h_br) = read_loop_exit(view, header, &in_loop, alloc) else {
                 continue;
             };
-            let t_in = at(&in_loop, to_idx(h_br.t_blk));
-            let e_in = at(&in_loop, to_idx(h_br.e_blk));
-            let (stay_is_then, header_exit) = if t_in && !e_in {
-                (true, h_br.e_blk)
-            } else if e_in && !t_in {
-                (false, h_br.t_blk)
-            } else {
-                continue;
-            };
-            if is_panic_sink_block(view, header_exit, &in_loop) {
+            let stay_is_then = h_br.stay_is_then;
+            if is_panic_sink_block(view, h_br.exit, &in_loop) {
                 continue;
             }
 
@@ -922,7 +521,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 if !pretested_edges.iter().all(|be| is_step_one(view, at(be, pos), p_inst)) {
                     continue;
                 }
-                let start_is_zero = const_u64(view, to_idx(start_v)) == Some(0);
+                let start_is_zero = Unflagged.const_u64(view, to_idx(start_v)) == Some(0);
                 if let Some((raw_bound, is_signed)) =
                     parse_lt_cond(view, h_br.cond, p_inst, start_is_zero, stay_is_then)
                 {
@@ -967,24 +566,17 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 loop_blocks,
             });
         } else if back_latches.len() == 1
-            && let Some(l_br) = read_br(view, view.terminator(Block(at(&back_latches, 0))), alloc)
+            && let Some(l_br) = read_loop_exit(view, at(&back_latches, 0), &in_loop, alloc)
         {
             let latch = at(&back_latches, 0);
-            // Post-tested / rotated loop (`SingleBlock` or multi-block with latch `Br`).
-            let (stay_is_then, back_args, exit_blk) =
-                if l_br.t_blk == header && !at(&in_loop, to_idx(l_br.e_blk)) && l_br.t_args.len() == h_params.len() {
-                    (true, l_br.t_args, l_br.e_blk)
-                } else if l_br.e_blk == header
-                    && !at(&in_loop, to_idx(l_br.t_blk))
-                    && l_br.e_args.len() == h_params.len()
-                {
-                    (false, l_br.e_args, l_br.t_blk)
-                } else {
-                    mark_header_as_exit(&mut loop_header_or_exit_br);
-                    continue;
-                };
-
-            let single_back = [back_args];
+            // Post-tested / rotated loop (single block or multiple blocks with a latch test).
+            if l_br.stay != header || l_br.stay_args.len() != h_params.len() {
+                mark_header_as_exit(&mut loop_header_or_exit_br);
+                continue;
+            }
+            let stay_is_then = l_br.stay_is_then;
+            let exit_blk = l_br.exit;
+            let single_back = [l_br.stay_args];
             let mut found = None;
             for pos in 0..h_params.len() {
                 let p_idx = h_params.start + pos;
@@ -998,7 +590,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 if !is_step_one(view, back_v, p_inst) {
                     continue;
                 }
-                let start_is_zero = const_u64(view, to_idx(start_v)) == Some(0);
+                let start_is_zero = Unflagged.const_u64(view, to_idx(start_v)) == Some(0);
                 if let Some((raw_bound, is_signed)) =
                     parse_lt_cond(view, l_br.cond, back_v, start_is_zero, stay_is_then)
                 {
@@ -1021,14 +613,14 @@ fn discover_counted_loops<A: Allocator + Copy>(
 
             // Rotated loops must guarantee `start < bound` on entry (via preheader guard or constant).
             let entry_guarded = match pre_br_skip {
-                Some((guard_cond, enter_is_then, skip_blk)) => {
+                Some((guard_cond, enter_is_then, skip_blk, _)) => {
                     skip_blk == exit_blk
                         && preheader_guards_entry(view, guard_cond, start, bound, is_signed, enter_is_then)
                 }
                 None => {
-                    const_u64(view, to_idx(start)) == Some(0)
-                        && const_u64(view, to_idx(bound))
-                            .is_some_and(|c| c > 0 && (!is_signed || c.cast_signed() > 0))
+                    Unflagged.const_u64(view, to_idx(start)) == Some(0)
+                        && view.flags.get(to_idx(bound)).copied() == Some(Flags::NONE.0)
+                        && positive_const_bound(view, bound, is_signed)
                 }
             };
             if !entry_guarded {
@@ -1096,7 +688,7 @@ fn classify_invariant<A: Allocator + Copy>(
     if Ty(at(view.tys, vi)) != expected_ty {
         return None;
     }
-    if let Some(c) = const_u64(view, vi) {
+    if let Some(c) = Unflagged.const_u64(view, vi) {
         return Some(TermVal::Const(c));
     }
     let vb = at(&cfg.inst_block, vi);
@@ -1245,7 +837,7 @@ fn eval_idx_expr<A: Allocator + Copy>(
                 res_opt = Some(IdxExpr::Unknown);
                 break;
             }
-            if let Some(c) = const_u64(view, vi) {
+            if let Some(c) = Unflagged.const_u64(view, vi) {
                 res_opt = Some(IdxExpr::Const(c));
                 break;
             }
@@ -1313,7 +905,7 @@ fn eval_idx_expr<A: Allocator + Copy>(
                     }
                     let pos = to_idx(at(view.data, vi));
                     let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    let Some(sh) = const_u64(view, to_idx(b)).filter(|&k| k < max_shift) else {
+                    let Some(sh) = Unflagged.const_u64(view, to_idx(b)).filter(|&k| k < max_shift) else {
                         res_opt = Some(IdxExpr::Unknown);
                         break;
                     };
@@ -1405,10 +997,10 @@ fn proven_bounded_max(view: &View<'_>, mut cur: u32) -> Option<u64> {
             Op::And => {
                 let pos = to_idx(at(view.data, ci));
                 let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                if let Some(m) = const_u64(view, to_idx(r)) {
+                if let Some(m) = Unflagged.const_u64(view, to_idx(r)) {
                     return Some(best.map_or(m, |b| b.min(m)));
                 }
-                if let Some(m) = const_u64(view, to_idx(l)) {
+                if let Some(m) = Unflagged.const_u64(view, to_idx(l)) {
                     return Some(best.map_or(m, |b| b.min(m)));
                 }
                 break;
@@ -1417,7 +1009,7 @@ fn proven_bounded_max(view: &View<'_>, mut cur: u32) -> Option<u64> {
                 let pos = to_idx(at(view.data, ci));
                 let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
                 let lty = Ty(at(view.tys, to_idx(l)));
-                if let Some(k) = const_u64(view, to_idx(r))
+                if let Some(k) = Unflagged.const_u64(view, to_idx(r))
                     && lty.is_scalar()
                     && lty.is_int()
                 {
@@ -1455,7 +1047,7 @@ fn proves_ule(view: &View<'_>, lhs: u32, rhs: u32) -> bool {
         if ci >= view.len() {
             continue;
         }
-        if let (Some(a), Some(b)) = (const_u64(view, ci), const_u64(view, to_idx(rhs)))
+        if let (Some(a), Some(b)) = (Unflagged.const_u64(view, ci), Unflagged.const_u64(view, to_idx(rhs)))
             && a <= b
         {
             return true;
@@ -1480,7 +1072,7 @@ fn proves_ule(view: &View<'_>, lhs: u32, rhs: u32) -> bool {
                     at(view.extra, pos + 1),
                     at(view.extra, pos + 2),
                 );
-                let (inner_c, flipped) = unwrap_bool_cond(view, cv);
+                let (inner_c, flipped) = BoolMode::FreezeUnflagged.unwrap_bool_cond(view, cv);
                 let ii = to_idx(inner_c);
                 if view.op(ii) == Op::Icmp {
                     let cat = to_idx(at(view.data, ii));
@@ -1572,22 +1164,6 @@ pub(crate) struct AssumeRel {
     pub(crate) b: u32,
 }
 
-#[inline]
-const fn invert_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sge => IntCond::Slt,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-    }
-}
-
 /// Unpacks relational [`AssumeRel`] facts from a boolean SSA condition `cond_val` known to be
 /// `expect_true` (unpacking up to 8 `Op::And` conjuncts when `expect_true`, or `Op::Or`
 /// disjuncts when `!expect_true`).
@@ -1608,7 +1184,7 @@ pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
         if cv == NONE {
             continue;
         }
-        let (raw, flipped) = unwrap_bool_cond(view, cv);
+        let (raw, flipped) = BoolMode::FreezeUnflagged.unwrap_bool_cond(view, cv);
         let eff_true = is_true ^ flipped;
         let ri = to_idx(raw);
         if ri >= view.len() {
@@ -1643,7 +1219,7 @@ pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
                 let cat = to_idx(at(view.data, ri));
                 if let Some(ic) = IntCond::from_word(at(view.extra, cat)) {
                     let (a, b) = (at(view.extra, cat + 1), at(view.extra, cat + 2));
-                    let cond = if eff_true { ic } else { invert_cond(ic) };
+                    let cond = if eff_true { ic } else { ic.invert() };
                     let rel = AssumeRel { cond, a, b };
                     if !out.iter().any(|&x| x == rel) {
                         out.push(rel);
@@ -1762,12 +1338,12 @@ fn is_guard_trivially_true(
                         || value_info.eval_icmp(preheader, IntCond::Ule, to_idx(bv), to_idx(lv)) == Some(true)
                 }
                 (TermVal::Inv(bv), TermVal::Const(l)) => {
-                    const_u64(view, to_idx(bv)).is_some_and(|b| b <= l)
+                    Unflagged.const_u64(view, to_idx(bv)).is_some_and(|b| b <= l)
                         || b_hi <= u128::from(l)
                 }
                 (TermVal::Const(b), TermVal::Inv(lv)) => {
                     u128::from(b) <= l_lo
-                        || const_u64(view, to_idx(lv)).is_some_and(|l| b <= l)
+                        || Unflagged.const_u64(view, to_idx(lv)).is_some_and(|l| b <= l)
                 }
             }
         }
@@ -1820,7 +1396,7 @@ fn is_guard_trivially_true(
             }
             match len {
                 TermVal::Const(l) => max_val < l,
-                TermVal::Inv(lv) => const_u64(view, to_idx(lv)).is_some_and(|l| max_val < l),
+                TermVal::Inv(lv) => Unflagged.const_u64(view, to_idx(lv)).is_some_and(|l| max_val < l),
             }
         }
         _ => false,
@@ -1861,7 +1437,7 @@ fn parse_bounds_check_br(
         return None;
     };
 
-    let (inner_cond, flipped) = unwrap_bool_cond(view, cond_val);
+    let (inner_cond, flipped) = BoolMode::FreezeUnflagged.unwrap_bool_cond(view, cond_val);
     let ci = to_idx(inner_cond);
     if view.op(ci) != Op::Icmp || at(view.flags, ci) != 0 {
         return None;
@@ -2101,7 +1677,7 @@ fn find_version_plan<A: Allocator + Copy>(
 
         // Collect dominating `Op::Assume` relations at `outer.preheader` once for this nest.
         let preheader_blk = Block(outer.preheader);
-        let preheader_assumes = collect_dominating_assumes(view, &cfg.cfg, outer.preheader, alloc);
+        let preheader_assumes = collect_dominating_assumes(view, &cfg.graph, outer.preheader, alloc);
 
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
         let mut checks: Vec<HoistedBranch, A> = Vec::new_in(alloc);
@@ -2232,7 +1808,7 @@ fn find_version_plan<A: Allocator + Copy>(
         let mut slow_only_sinks = filled(blocks, false, &alloc);
         for b in 1..blocks {
             if !at(&outer.in_loop, b) && at(&trap_targets, b) && !at(&fast_reaches_outside, b) {
-                let ps = cfg.preds(to_u32(b));
+                let ps = cfg.graph.preds(to_u32(b));
                 let all_preds_in_loop =
                     !ps.is_empty() && ps.iter().all(|&p| at(&outer.in_loop, to_idx(p)));
                 if all_preds_in_loop {
@@ -2257,7 +1833,7 @@ fn find_version_plan<A: Allocator + Copy>(
                             && !at(&slow_only_sinks, nb)
                             && !at(&fast_reaches_outside, nb)
                         {
-                            let ps = cfg.preds(edge.block);
+                            let ps = cfg.graph.preds(edge.block);
                             let all_preds_sink = !ps.is_empty()
                                 && ps.iter().all(|&p| at(&slow_only_sinks, to_idx(p)));
                             if all_preds_sink {
@@ -2318,7 +1894,7 @@ fn find_version_plan<A: Allocator + Copy>(
         } else if shared_exits.len() == 1
             && let Some(&ex) = shared_exits.first()
         {
-            let ps = cfg.preds(ex);
+            let ps = cfg.graph.preds(ex);
             let ex_ok = ex != 0
                 && !view.block_kind(Block(ex)).is_landing()
                 && !ps.is_empty()
@@ -2337,8 +1913,8 @@ fn find_version_plan<A: Allocator + Copy>(
             preheader: outer.preheader,
             header: outer.header,
             preheader_is_jump: outer.preheader_is_jump,
-            pre_args: copy_u32_vec(&outer.pre_args, alloc),
-            loop_blocks: copy_u32_vec(&outer.loop_blocks, alloc),
+            pre_args: Vec::from_slice_in(&outer.pre_args, alloc),
+            loop_blocks: Vec::from_slice_in(&outer.loop_blocks, alloc),
             in_loop: {
                 let mut v = Vec::with_capacity_in(outer.in_loop.len(), alloc);
                 for &b in &outer.in_loop {
@@ -2365,7 +1941,7 @@ fn find_version_plan<A: Allocator + Copy>(
 #[inline]
 fn emit_term_val<A: Allocator>(func: &mut Func<A>, ty: Ty, tv: TermVal, val_map_out: &[u32], loc: u32) -> u32 {
     match tv {
-        TermVal::Const(c) => push_iconst(func, ty, c, loc),
+        TermVal::Const(c) => push_iconst_at(func.head.ptr_bits, func, ty, c, loc),
         TermVal::Inv(v) => at(val_map_out, to_idx(v)),
     }
 }
@@ -2380,27 +1956,27 @@ fn emit_guard_cond<A: Allocator>(
         GuardCond::Bound1D { ty, start, is_signed, bound, offset, len } => {
             let bound_v = emit_term_val(func, ty, bound, val_map_out, loc);
             let len_v = emit_term_val(func, ty, len, val_map_out, loc);
-            let mut acc = push_icmp(func, IntCond::Ule, bound_v, len_v, loc);
+            let mut acc = push_icmp_at(func, IntCond::Ule, Ty::I1, bound_v, len_v, loc);
 
             if start != TermVal::Const(0) {
                 let start_v = emit_term_val(func, ty, start, val_map_out, loc);
                 if is_signed {
-                    let zero_v = push_iconst(func, ty, 0, loc);
-                    let non_neg = push_icmp(func, IntCond::Sge, start_v, zero_v, loc);
-                    let ordered = push_icmp(func, IntCond::Sle, start_v, bound_v, loc);
-                    let s_ok = push_bin(func, Op::And, Ty::I1, non_neg, ordered, loc);
-                    acc = push_bin(func, Op::And, Ty::I1, s_ok, acc, loc);
+                    let zero_v = push_iconst_at(func.head.ptr_bits, func, ty, 0, loc);
+                    let non_neg = push_icmp_at(func, IntCond::Sge, Ty::I1, start_v, zero_v, loc);
+                    let ordered = push_icmp_at(func, IntCond::Sle, Ty::I1, start_v, bound_v, loc);
+                    let s_ok = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, non_neg, ordered, loc);
+                    acc = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, s_ok, acc, loc);
                 } else {
-                    let ordered = push_icmp(func, IntCond::Ule, start_v, bound_v, loc);
-                    acc = push_bin(func, Op::And, Ty::I1, ordered, acc, loc);
+                    let ordered = push_icmp_at(func, IntCond::Ule, Ty::I1, start_v, bound_v, loc);
+                    acc = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, ordered, acc, loc);
                 }
             }
 
             if offset > 0 {
-                let rem = push_bin(func, Op::Sub, ty, len_v, bound_v, loc);
-                let off_v = push_iconst(func, ty, offset, loc);
-                let off_ok = push_icmp(func, IntCond::Uge, rem, off_v, loc);
-                acc = push_bin(func, Op::And, Ty::I1, acc, off_ok, loc);
+                let rem = push_bin_at(func, Op::Sub, Flags::NONE, ty, len_v, bound_v, loc);
+                let off_v = push_iconst_at(func.head.ptr_bits, func, ty, offset, loc);
+                let off_ok = push_icmp_at(func, IntCond::Uge, Ty::I1, rem, off_v, loc);
+                acc = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, acc, off_ok, loc);
             }
             acc
         }
@@ -2424,25 +2000,25 @@ fn emit_guard_cond<A: Allocator>(
             };
             let len_v = emit_term_val(func, ty, len, val_map_out, loc);
 
-            let zero_v = push_iconst(func, ty, 0, loc);
+            let zero_v = push_iconst_at(func.head.ptr_bits, func, ty, 0, loc);
             let bo_empty_cond = if outer_signed { IntCond::Sle } else { IntCond::Eq };
-            let bo_empty = push_icmp(func, bo_empty_cond, bo_v, zero_v, loc);
+            let bo_empty = push_icmp_at(func, bo_empty_cond, Ty::I1, bo_v, zero_v, loc);
             let empty = if bi_is_one || (bi_same_as_bo && inner_signed == outer_signed) {
                 bo_empty
             } else {
                 let bi_empty_cond = if inner_signed { IntCond::Sle } else { IntCond::Eq };
-                let bi_empty = push_icmp(func, bi_empty_cond, bi_v, zero_v, loc);
-                push_bin(func, Op::Or, Ty::I1, bo_empty, bi_empty, loc)
+                let bi_empty = push_icmp_at(func, bi_empty_cond, Ty::I1, bi_v, zero_v, loc);
+                push_bin_at(func, Op::Or, Flags::NONE, Ty::I1, bo_empty, bi_empty, loc)
             };
 
             // Exact overflow-free upper-bound guard:
             //   max_a = bound_outer - 1, max_b = bound_inner - 1
             //   umulhi(max_a, stride) == 0 && (max_a * stride + max_b + offset) <u len (no wrap).
-            let one_v = push_iconst(func, ty, 1, loc);
-            let max_a = push_bin(func, Op::Sub, ty, bo_v, one_v, loc);
-            let hi = push_bin(func, Op::Umulhi, ty, max_a, st_v, loc);
-            let mul_ok = push_icmp(func, IntCond::Eq, hi, zero_v, loc);
-            let prod = push_bin(func, Op::Mul, ty, max_a, st_v, loc);
+            let one_v = push_iconst_at(func.head.ptr_bits, func, ty, 1, loc);
+            let max_a = push_bin_at(func, Op::Sub, Flags::NONE, ty, bo_v, one_v, loc);
+            let hi = push_bin_at(func, Op::Umulhi, Flags::NONE, ty, max_a, st_v, loc);
+            let mul_ok = push_icmp_at(func, IntCond::Eq, Ty::I1, hi, zero_v, loc);
+            let prod = push_bin_at(func, Op::Mul, Flags::NONE, ty, max_a, st_v, loc);
 
             let (mut sum, mut in_bounds) = if bi_is_one {
                 (prod, mul_ok)
@@ -2450,33 +2026,33 @@ fn emit_guard_cond<A: Allocator>(
                 let max_b = if bi_same_as_bo {
                     max_a
                 } else {
-                    push_bin(func, Op::Sub, ty, bi_v, one_v, loc)
+                    push_bin_at(func, Op::Sub, Flags::NONE, ty, bi_v, one_v, loc)
                 };
-                let s = push_bin(func, Op::Add, ty, prod, max_b, loc);
-                let add_ok = push_icmp(func, IntCond::Uge, s, prod, loc);
-                (s, push_bin(func, Op::And, Ty::I1, mul_ok, add_ok, loc))
+                let s = push_bin_at(func, Op::Add, Flags::NONE, ty, prod, max_b, loc);
+                let add_ok = push_icmp_at(func, IntCond::Uge, Ty::I1, s, prod, loc);
+                (s, push_bin_at(func, Op::And, Flags::NONE, Ty::I1, mul_ok, add_ok, loc))
             };
 
             if offset > 0 {
-                let off_v = push_iconst(func, ty, offset, loc);
-                let s2 = push_bin(func, Op::Add, ty, sum, off_v, loc);
-                let off_ok = push_icmp(func, IntCond::Uge, s2, sum, loc);
-                in_bounds = push_bin(func, Op::And, Ty::I1, in_bounds, off_ok, loc);
+                let off_v = push_iconst_at(func.head.ptr_bits, func, ty, offset, loc);
+                let s2 = push_bin_at(func, Op::Add, Flags::NONE, ty, sum, off_v, loc);
+                let off_ok = push_icmp_at(func, IntCond::Uge, Ty::I1, s2, sum, loc);
+                in_bounds = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, in_bounds, off_ok, loc);
                 sum = s2;
             }
 
-            let lt_len = push_icmp(func, IntCond::Ult, sum, len_v, loc);
-            in_bounds = push_bin(func, Op::And, Ty::I1, in_bounds, lt_len, loc);
-            push_bin(func, Op::Or, Ty::I1, empty, in_bounds, loc)
+            let lt_len = push_icmp_at(func, IntCond::Ult, Ty::I1, sum, len_v, loc);
+            in_bounds = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, in_bounds, lt_len, loc);
+            push_bin_at(func, Op::Or, Flags::NONE, Ty::I1, empty, in_bounds, loc)
         }
         GuardCond::BoundMax { ty, bound_outer, max_val, len } => {
             let bo_v = emit_term_val(func, ty, bound_outer, val_map_out, loc);
             let len_v = emit_term_val(func, ty, len, val_map_out, loc);
-            let zero_v = push_iconst(func, ty, 0, loc);
-            let empty = push_icmp(func, IntCond::Eq, bo_v, zero_v, loc);
-            let max_v = push_iconst(func, ty, max_val, loc);
-            let ok = push_icmp(func, IntCond::Ult, max_v, len_v, loc);
-            push_bin(func, Op::Or, Ty::I1, empty, ok, loc)
+            let zero_v = push_iconst_at(func.head.ptr_bits, func, ty, 0, loc);
+            let empty = push_icmp_at(func, IntCond::Eq, Ty::I1, bo_v, zero_v, loc);
+            let max_v = push_iconst_at(func.head.ptr_bits, func, ty, max_val, loc);
+            let ok = push_icmp_at(func, IntCond::Ult, Ty::I1, max_v, len_v, loc);
+            push_bin_at(func, Op::Or, Flags::NONE, Ty::I1, empty, ok, loc)
         }
     }
 }
@@ -2493,238 +2069,14 @@ fn emit_combined_guard<A: Allocator>(
         combined = if combined == NONE {
             g_val
         } else {
-            push_bin(func, Op::And, Ty::I1, combined, g_val, loc)
+            push_bin_at(func, Op::And, Flags::NONE, Ty::I1, combined, g_val, loc)
         };
     }
     if combined == NONE {
-        push_iconst(func, Ty::I1, 1, loc)
+        push_iconst_at(func.head.ptr_bits, func, Ty::I1, 1, loc)
     } else {
         combined
     }
-}
-
-#[derive(Clone, Copy)]
-enum ValFixup {
-    Data { inst: usize, old_val: u32 },
-    Extra { pos: usize, old_val: u32 },
-}
-
-fn resolve_val<A: Allocator>(
-    val_map: &[u32],
-    old_val: u32,
-    extra_pos: Option<usize>,
-    inst_idx: Option<usize>,
-    fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    let mapped = at(val_map, to_idx(old_val));
-    if mapped != NONE {
-        return mapped;
-    }
-    if let Some(pos) = extra_pos {
-        fixups.push(ValFixup::Extra { pos, old_val });
-    } else if let Some(inst) = inst_idx {
-        fixups.push(ValFixup::Data { inst, old_val });
-    }
-    0
-}
-
-fn emit_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: &[u32],
-    direct_exit: Option<u32>,
-    escaped_vals: &[u32],
-    func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let out_inst = func.ops.len();
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let old = at(view.data, inst);
-            resolve_val(val_map, old, None, Some(out_inst), fixups)
-        }
-        Layout::Data(Field::Block) => at(blk_map, to_idx(at(view.data, inst))),
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let old = at(view.extra, p);
-                        let pos = func.extra.len();
-                        let v = resolve_val(val_map, old, Some(pos), None, fixups);
-                        func.extra.push(v);
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at(blk_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            let old = at(view.extra, p + k);
-                            let pos = func.extra.len();
-                            let v = resolve_val(val_map, old, Some(pos), None, fixups);
-                            func.extra.push(v);
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(blk_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b_u32 = at(view.extra, p);
-                        let b = to_idx(b_u32);
-                        let n = to_idx(at(view.extra, p + 1));
-                        let extra_esc = if direct_exit == Some(b_u32) { escaped_vals.len() } else { 0 };
-                        func.extra.push(at(blk_map, b));
-                        func.extra.push(to_u32(n + extra_esc));
-                        p += 2;
-                        for k in 0..n {
-                            let old = at(view.extra, p + k);
-                            let pos = func.extra.len();
-                            let v = resolve_val(val_map, old, Some(pos), None, fixups);
-                            func.extra.push(v);
-                        }
-                        for &ev in escaped_vals.iter().take(extra_esc) {
-                            let pos = func.extra.len();
-                            let v = resolve_val(val_map, ev, Some(pos), None, fixups);
-                            func.extra.push(v);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            let b_u32 = at(view.extra, p);
-                            let b = to_idx(b_u32);
-                            let an = to_idx(at(view.extra, p + 1));
-                            let extra_esc = if direct_exit == Some(b_u32) { escaped_vals.len() } else { 0 };
-                            func.extra.push(at(blk_map, b));
-                            func.extra.push(to_u32(an + extra_esc));
-                            p += 2;
-                            for k in 0..an {
-                                let old = at(view.extra, p + k);
-                                let pos = func.extra.len();
-                                let v = resolve_val(val_map, old, Some(pos), None, fixups);
-                                func.extra.push(v);
-                            }
-                            for &ev in escaped_vals.iter().take(extra_esc) {
-                                let pos = func.extra.len();
-                                let v = resolve_val(val_map, ev, Some(pos), None, fixups);
-                                func.extra.push(v);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
-}
-
-fn emit_folded_bounds_br<A: Allocator>(
-    view: &View<'_>,
-    br_inst: usize,
-    ok_is_then: bool,
-    val_map: &[u32],
-    blk_map: &[u32],
-    direct_exit: Option<u32>,
-    escaped_vals: &[u32],
-    func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) {
-    let idx = to_idx(at(view.data, br_inst));
-    let t_blk = at(view.extra, idx + 1);
-    let t_argc = to_idx(at(view.extra, idx + 2));
-    let e_at = idx + 3 + t_argc;
-    let e_blk = at(view.extra, e_at);
-    let e_argc = to_idx(at(view.extra, e_at + 1));
-    let (tgt_old, args_start, argc) = if ok_is_then {
-        (t_blk, idx + 3, t_argc)
-    } else {
-        (e_blk, e_at + 2, e_argc)
-    };
-    let extra_esc = if direct_exit == Some(tgt_old) { escaped_vals.len() } else { 0 };
-    let dst_at = to_u32(func.extra.len());
-    func.extra.push(at(blk_map, to_idx(tgt_old)));
-    func.extra.push(to_u32(argc + extra_esc));
-    for k in 0..argc {
-        let old = at(view.extra, args_start + k);
-        let pos = func.extra.len();
-        let v = resolve_val(val_map, old, Some(pos), None, fixups);
-        func.extra.push(v);
-    }
-    for &ev in escaped_vals.iter().take(extra_esc) {
-        let pos = func.extra.len();
-        let v = resolve_val(val_map, ev, Some(pos), None, fixups);
-        func.extra.push(v);
-    }
-    func.ops.push(Op::Jump.to_byte());
-    func.flags.push(0);
-    func.tys.push(Ty::NONE.0);
-    func.data.push(dst_at);
-    func.attrs.push(0);
-    func.locs.push(at(view.locs, br_inst));
 }
 
 fn emit_redirected_br_preheader<A: Allocator>(
@@ -2746,9 +2098,7 @@ fn emit_redirected_br_preheader<A: Allocator>(
     let e_argc = to_idx(at(view.extra, e_at + 1));
 
     let dst = to_u32(func.extra.len());
-    let cpos = func.extra.len();
-    let cond_new = resolve_val(val_map, cond_old, Some(cpos), None, fixups);
-    func.extra.push(cond_new);
+    push_mapped_extra(func, val_map, cond_old, fixups);
 
     if t_blk == old_header {
         func.extra.push(dispatch_blk);
@@ -2758,9 +2108,7 @@ fn emit_redirected_br_preheader<A: Allocator>(
         func.extra.push(to_u32(t_argc));
         for k in 0..t_argc {
             let old = at(view.extra, src + 3 + k);
-            let pos = func.extra.len();
-            let v = resolve_val(val_map, old, Some(pos), None, fixups);
-            func.extra.push(v);
+            push_mapped_extra(func, val_map, old, fixups);
         }
     }
 
@@ -2772,13 +2120,11 @@ fn emit_redirected_br_preheader<A: Allocator>(
         func.extra.push(to_u32(e_argc));
         for k in 0..e_argc {
             let old = at(view.extra, e_at + 2 + k);
-            let pos = func.extra.len();
-            let v = resolve_val(val_map, old, Some(pos), None, fixups);
-            func.extra.push(v);
+            push_mapped_extra(func, val_map, old, fixups);
         }
     }
 
-    push_inst(
+    push_inst_at(
         func,
         Op::Br,
         Flags(at(view.flags, term)),
@@ -2801,23 +2147,15 @@ fn emit_pre_jump<A: Allocator>(
     func.extra.push(target);
     func.extra.push(to_u32(pre_args.len()));
     for &a in pre_args {
-        let pos = func.extra.len();
-        let v = resolve_val(val_map_out, a, Some(pos), None, fixups);
-        func.extra.push(v);
+        push_mapped_extra(func, val_map_out, a, fixups);
     }
-    push_inst(func, Op::Jump, Flags::NONE, Ty::NONE, dst, 0, loc);
+    push_inst_at(func, Op::Jump, Flags::NONE, Ty::NONE, dst, 0, loc);
 }
 
-fn apply_fixups<A: Allocator>(func: &mut Func<A>, fixups: &[ValFixup], val_map: &[u32]) {
-    for &fx in fixups {
-        match fx {
-            ValFixup::Data { inst, old_val } => {
-                set_at(&mut func.data, inst, at(val_map, to_idx(old_val)));
-            }
-            ValFixup::Extra { pos, old_val } => {
-                set_at(&mut func.extra, pos, at(val_map, to_idx(old_val)));
-            }
-        }
+/// This pass leaves unresolved operands as NONE for the verifier to diagnose in the clone.
+fn patch_clone<A: Allocator>(func: &mut Func<A>, fixups: &[ValFixup], val_map: &[u32]) {
+    for &fix in fixups {
+        fix.write(func, at(val_map, to_idx(fix.old_val())));
     }
 }
 
@@ -2913,7 +2251,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         if b32 == plan.preheader {
             let term = range.end.saturating_sub(1);
             for inst in range.start..term {
-                let nv = emit_remapped(
+                let nv = copy_with_exit_args(
                     v,
                     inst,
                     &val_map_out,
@@ -2944,7 +2282,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         } else if plan.direct_exit == Some(b32) {
             let params = v.params(Block(b32));
             for inst in params.start..params.end {
-                let nv = emit_remapped(
+                let nv = copy_with_exit_args(
                     v,
                     inst,
                     &val_map_out,
@@ -2958,7 +2296,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
             }
             for &ev in &plan.escaped_vals {
                 let ev_i = to_idx(ev);
-                let new_param = push_inst(
+                let new_param = push_inst_at(
                     &mut func,
                     Op::Param,
                     Flags::NONE,
@@ -2970,7 +2308,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
                 set_at(&mut val_map_out, ev_i, new_param);
             }
             for inst in params.end..range.end {
-                let nv = emit_remapped(
+                let nv = copy_with_exit_args(
                     v,
                     inst,
                     &val_map_out,
@@ -2984,7 +2322,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
             }
         } else {
             for inst in range {
-                let nv = emit_remapped(
+                let nv = copy_with_exit_args(
                     v,
                     inst,
                     &val_map_out,
@@ -3005,7 +2343,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
     func.block_starts.push(to_u32(func.ops.len()));
     func.block_kinds.push(BlockKind::Normal.to_byte());
     let guard = emit_combined_guard(&mut func, plan.unique_guards.as_slice(), &val_map_out, pre_loc);
-    push_br(&mut func, guard, fast_pre_blk, &[], slow_pre_blk, &[], pre_loc);
+    push_br_at(&mut func, guard, fast_pre_blk, &[], slow_pre_blk, &[], pre_loc);
 
     // 3. Emit `fast_pre` (`BlockKind::Normal`) and `L_fast` (`BlockKind::Normal`).
     func.block_starts.push(to_u32(func.ops.len()));
@@ -3025,10 +2363,11 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         let range = v.block(Block(lb));
         for inst in range {
             if let Some(ch) = plan.checks.iter().find(|c| c.br_inst == inst).copied() {
-                emit_folded_bounds_br(
+                emit_folded_br(
                     v,
                     inst,
                     ch.ok_is_then,
+                    to_idx,
                     &val_map_fast,
                     &blk_map_fast,
                     plan.direct_exit,
@@ -3037,7 +2376,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
                     &mut fixups_fast,
                 );
             } else {
-                let nv = emit_remapped(
+                let nv = copy_with_exit_args(
                     v,
                     inst,
                     &val_map_fast,
@@ -3069,7 +2408,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         func.block_kinds.push(BlockKind::Cold.to_byte());
         let range = v.block(Block(lb));
         for inst in range {
-            let nv = emit_remapped(
+            let nv = copy_with_exit_args(
                 v,
                 inst,
                 &val_map_slow,
@@ -3093,7 +2432,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         func.block_kinds.push(at(v.block_kinds, b));
         let range = v.block(Block(b32));
         for inst in range {
-            let nv = emit_remapped(
+            let nv = copy_with_exit_args(
                 v,
                 inst,
                 &val_map_slow,
@@ -3108,11 +2447,11 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         }
     }
 
-    apply_fixups(&mut func, fixups_out.as_slice(), &val_map_out);
-    apply_fixups(&mut func, fixups_fast.as_slice(), &val_map_fast);
-    apply_fixups(&mut func, fixups_slow.as_slice(), &val_map_slow);
+    patch_clone(&mut func, fixups_out.as_slice(), &val_map_out);
+    patch_clone(&mut func, fixups_fast.as_slice(), &val_map_fast);
+    patch_clone(&mut func, fixups_slow.as_slice(), &val_map_slow);
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
     coalesce_cfg(cleaned.view(), alloc)
 }
@@ -3142,7 +2481,7 @@ pub fn hoist_loop_bounds_checks<A: Allocator + Copy>(
         stats.checks_hoisted = stats.checks_hoisted.saturating_add(hoisted_now);
     }
 
-    crate::verify::verify_in(cur.view(), cur.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(cur.view(), cur.allocator()).map_err(SimplifyError::Verify)?;
     Ok(BceHoistOutput { func: cur, stats })
 }
 
@@ -3909,6 +3248,40 @@ mod tests {
         assert_eq!(rot_hoisted.stats.checks_hoisted, 1);
     }
 
+    #[test]
+    fn rotated_negative_i32_bound_preserves_first_iteration_trap() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
+        b.set_signature(sig);
+        let [entry, body, latch, oob, exit] = [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let len = b.param(Ty::I32);
+        let zero = b.iconst(Ty::I32, 0);
+        let one = b.iconst(Ty::I32, 1);
+        let two = b.iconst(Ty::I32, 2);
+        let minus_one = b.iconst(Ty::I32, u128::from(u32::MAX));
+        b.jump((body, &[zero]));
+        b.begin(body);
+        let i = b.param(Ty::I32);
+        let idx = b.binary(Op::Mul, Flags::NONE, i, two);
+        let ok = b.icmp(IntCond::Ult, idx, len);
+        b.br(Flags::NONE, ok, (latch, &[]), (oob, &[]));
+        b.begin(latch);
+        let next = b.binary(Op::Add, Flags::NONE, i, one);
+        let keep = b.icmp(IntCond::Slt, next, minus_one);
+        b.br(Flags::NONE, keep, (body, &[next]), (exit, &[]));
+        b.begin(oob);
+        b.trap(42);
+        b.begin(exit);
+        b.ret(&[]);
+        let orig = b.finish_checked().unwrap();
+        let out = hoist_loop_bounds_checks(orig.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
+        for view in [orig.view(), out.func.view()] {
+            let result = eval::run_in(view, &[Val::Int(0)], 100, TestHeap).unwrap();
+            assert_eq!(result, Outcome::<TestHeap>::Trapped(Trap::Code(42)));
+        }
+    }
+
     /// Builds the exact `showdown_blaze_w3b` safe-Rust `matmul_f32` (`is_i8 = false`) or
     /// `matmul_i8_i32` (`is_i8 = true`) CFG:
     /// - outer `i` loop (`0..n`),
@@ -4166,7 +3539,7 @@ mod tests {
                 .expect("expected Auto-SME2 intrinsic call");
             assert_eq!(args.len(), 7);
             assert_eq!(
-                const_u64(&gemm.func.view(), args[6] as usize),
+                Unflagged.const_u64(&gemm.func.view(), args[6] as usize),
                 Some(0),
                 "sibling zero-init matmul must lower with flags = 0 (overwrite mode, is_i8={is_i8})"
             );

@@ -30,17 +30,19 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::IntMode::Narrow,
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled,
+        EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled,
         for_each_operand_use, for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit,
         push_icmp_emit, push_jump_emit,
+        owners, push_bin, push_iconst, push_raw_inst,
     },
-    at, set_at, to_idx, to_u32, trunc_u32,
+    at, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
+    cfg::AllPreds,
     func::BlockKind,
     verify,
 };
@@ -167,25 +169,6 @@ fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
     out
 }
 
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(at(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(at(view.data, inst), width),
-        Op::IconstWide => {
-            let idx = to_idx(at(view.data, inst));
-            let words = view.extra.get(idx..idx + to_idx(ty.const_words()))?;
-            wide_value(words, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
-}
-
 /// Apple M5 intra-iteration latency model (cycles).
 #[inline]
 fn m5_op_latency(op: Op) -> u32 {
@@ -297,7 +280,7 @@ fn parse_mem_addr(
             let lhs = at(view.extra, iat);
             let rhs = at(view.extra, iat + 1);
             if is_iv(lhs)
-                && let Some(sh) = const_u64(view, to_idx(rhs))
+                && let Some(sh) = Narrow.const_u64(view, to_idx(rhs))
                 && sh <= 12
             {
                 return Some(MemAddrPattern {
@@ -313,7 +296,7 @@ fn parse_mem_addr(
             let lhs = at(view.extra, iat);
             let rhs = at(view.extra, iat + 1);
             if is_iv(lhs)
-                && let Some(c) = const_u64(view, to_idx(rhs))
+                && let Some(c) = Narrow.const_u64(view, to_idx(rhs))
                 && c > 0
                 && c <= 4096
             {
@@ -325,7 +308,7 @@ fn parse_mem_addr(
                 });
             }
             if is_iv(rhs)
-                && let Some(c) = const_u64(view, to_idx(lhs))
+                && let Some(c) = Narrow.const_u64(view, to_idx(lhs))
                 && c > 0
                 && c <= 4096
             {
@@ -547,35 +530,15 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         return None;
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-        let term = view.terminator(Block(b_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.as_slice().last() != Some(&b_u32)
-                {
-                    p.push(b_u32);
-                }
-            }
-        });
-    }
+    let inst_block = owners(view, &alloc);
+    let preds = AllPreds::build(view, alloc);
 
     for h in 1..blocks {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let (p0, p1) = match preds.get(h).map(Vec::as_slice) {
+        let (p0, p1) = match preds.get(h) {
             Some(&[p0, p1]) => (p0, p1),
             _ => continue,
         };
@@ -683,7 +646,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 ex,
             )
         } else {
-            let latch_single = preds.get(to_idx(latch)).map(Vec::as_slice) == Some(&[header]);
+            let latch_single = preds.get(to_idx(latch)) == Some(&[header]);
             if !latch_single
                 || view.block_kind(Block(latch)) != BlockKind::Normal
                 || !view.params(Block(latch)).is_empty()
@@ -771,8 +734,8 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             }
             let aat = to_idx(at(view.data, back_i));
             let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
-            let is_step1 = (al == p_inst && const_u64(view, to_idx(ar)) == Some(1))
-                || (ar == p_inst && const_u64(view, to_idx(al)) == Some(1));
+            let is_step1 = (al == p_inst && Narrow.const_u64(view, to_idx(ar)) == Some(1))
+                || (ar == p_inst && Narrow.const_u64(view, to_idx(al)) == Some(1));
             if !is_step1 {
                 continue;
             }
@@ -833,7 +796,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 Op::Udiv | Op::Urem => {
                     let idx = to_idx(at(view.data, inst));
                     let rhs = to_idx(at(view.extra, idx + 1));
-                    if const_u64(view, rhs).is_none_or(|d| d == 0) {
+                    if Narrow.const_u64(view, rhs).is_none_or(|d| d == 0) {
                         body_ok = false;
                         break;
                     }
@@ -972,7 +935,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         let mut bad_escape = false;
         let mut promoted_header_params: Vec<usize, A> = Vec::new_in(alloc);
         let mut single_escaped_stage1: Vec<u32, A> = Vec::new_in(alloc);
-        let exit_sole_pred_is_header = preds.get(to_idx(exit_block)).map(Vec::as_slice) == Some(&[header]);
+        let exit_sole_pred_is_header = preds.get(to_idx(exit_block)) == Some(&[header]);
         for b in 0..blocks {
             let b_u32 = to_u32(b);
             if is_loop_blk(b_u32) {
@@ -1255,41 +1218,6 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
     None
 }
 
-fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(0);
-    func.locs.push(0);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
-    } else {
-        let idx = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, idx)
-    }
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32, b: u32) -> u32 {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, Flags::NONE, ty, idx)
-}
-
 fn pipeline_one_loop<A: Allocator + Copy>(
     view: View<'_>,
     opts: ModuloSchedOpts,
@@ -1496,7 +1424,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             );
             for pos in 0..plan.pre_args.len() {
                 let p_ty = Ty(at(view.tys, h_params.start + pos));
-                with alloc = wave_alloc { k_params.push(push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0)) };
+                with alloc = wave_alloc { k_params.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0)) };
             }
             let mut k_loaded = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.stage0_loads.len()) },
@@ -1504,11 +1432,11 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             );
             for &ld in &plan.stage0_loads {
                 let l_ty = Ty(at(view.tys, to_idx(ld)));
-                with alloc = wave_alloc { k_loaded.push(push_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
+                with alloc = wave_alloc { k_loaded.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
             }
             let k1 = push_iconst(&mut func, plan.iv_ty, 1);
             let i_k = at(&k_params, plan.iv_pos);
-            let i_next = push_bin(&mut func, Op::Add, plan.iv_ty, i_k, k1);
+            let i_next = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_k, k1);
 
             // Emit Stage 0 for iteration `i_next` at the very top of `kernel`.
             let mut s0_map = copy_u32_vec(&val_map, alloc);
@@ -1539,7 +1467,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                     push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(i_next), bound_emit, &mut fixups)
                 }
                 _ => {
-                    let i_next2 = push_bin(&mut func, Op::Add, plan.iv_ty, i_next, k1);
+                    let i_next2 = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_next, k1);
                     push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(i_next2), bound_emit, &mut fixups)
                 }
             };
@@ -1569,7 +1497,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             );
             for pos in 0..plan.pre_args.len() {
                 let p_ty = Ty(at(view.tys, h_params.start + pos));
-                with alloc = wave_alloc { e_params.push(push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0)) };
+                with alloc = wave_alloc { e_params.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0)) };
             }
             let mut e_loaded = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.stage0_loads.len()) },
@@ -1577,10 +1505,10 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             );
             for &ld in &plan.stage0_loads {
                 let l_ty = Ty(at(view.tys, to_idx(ld)));
-                with alloc = wave_alloc { e_loaded.push(push_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
+                with alloc = wave_alloc { e_loaded.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, l_ty, 0)) };
             }
             let ek1 = push_iconst(&mut func, plan.iv_ty, 1);
-            let i_after = push_bin(&mut func, Op::Add, plan.iv_ty, at(&e_params, plan.iv_pos), ek1);
+            let i_after = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, at(&e_params, plan.iv_pos), ek1);
 
             let mut e_map = copy_u32_vec(&val_map, alloc);
             for pos in 0..plan.pre_args.len() {
@@ -1658,7 +1586,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             }
             for &pos in &plan.promoted_header_params {
                 let p_ty = Ty(at(view.tys, h_params.start + pos));
-                let new_p = push_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0);
+                let new_p = push_raw_inst(&mut func, Op::Param, Flags::NONE, p_ty, 0);
                 set_at(&mut val_map, h_params.start + pos, new_p);
             }
             for inst in params_end..range.end {
@@ -1674,7 +1602,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in swing_modulo_schedule")?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let stats = ModuloSchedStats {
         loops_pipelined: 1,
         loads_hoisted: to_u32(plan.stage0_loads.len()),

@@ -27,6 +27,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{NONE, filled, for_each_use},
+    at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis, ty::Form};
 
@@ -58,28 +59,8 @@ pub struct CoroFramePlan<A: Allocator> {
 }
 
 #[inline]
-fn to_idx(x: u32) -> usize {
-    usize::try_from(x).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(x: usize) -> u32 {
-    u32::try_from(x).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn at_u32(slice: &[u32], idx: usize) -> u32 {
-    slice.get(idx).copied().unwrap_or(0)
-}
-
-#[inline]
 fn at_u32_or(slice: &[u32], idx: usize, default: u32) -> u32 {
     slice.get(idx).copied().unwrap_or(default)
-}
-
-#[inline]
-fn at_u16(slice: &[u16], idx: usize) -> u16 {
-    slice.get(idx).copied().unwrap_or(0)
 }
 
 #[inline]

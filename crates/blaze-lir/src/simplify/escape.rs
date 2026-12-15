@@ -20,6 +20,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, for_each_use, owners},
+    at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -76,16 +77,6 @@ const MAX_STACK_PROMOTE_ALIGN: u128 = 64;
 const DEFAULT_ALIGN_LOG2: u8 = 3; // 8 bytes
 
 #[inline]
-fn to_idx(x: u32) -> usize {
-    usize::try_from(x).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(x: usize) -> u32 {
-    u32::try_from(x).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn u128_to_u32(x: u128) -> u32 {
     u32::try_from(x).unwrap_or(u32::MAX)
 }
@@ -106,17 +97,7 @@ const fn slot_kind_byte(kind: SlotKind) -> u8 {
 }
 
 #[inline]
-fn at_u32(slice: &[u32], i: usize) -> u32 {
-    slice.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
 fn at_u64(slice: &[u64], i: usize) -> u64 {
-    slice.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u16(slice: &[u16], i: usize) -> u16 {
     slice.get(i).copied().unwrap_or(0)
 }
 
@@ -155,6 +136,21 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
         return EscapeSummary::default();
     }
 
+    let sources = escape_sources(view, alloc);
+    EscapeSummary { param_escapes: sources.local | sources.calls, returns_fresh_alloc: false }
+}
+
+/// Direct calls can be refined by LTO. Keep their contribution separate even when the
+/// same parameter also escapes locally, and retain the provenance needed to filter arguments.
+pub(crate) struct EscapeSources<A: Allocator> {
+    pub(crate) taint: Vec<u64, A>,
+    pub(crate) local: u64,
+    pub(crate) calls: u64,
+}
+
+/// Compute once for a nonempty function, before consulting any callee summaries.
+pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> EscapeSources<A> {
+    let len = view.len();
     // Per-SSA-value bitmask of entry parameters (0..64) from which this value may be derived.
     let mut taint = filled(len, 0u64, &alloc);
     let entry_params = view.params(Block(0));
@@ -229,6 +225,7 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
 
     // Phase 2: inspect every use of every tainted value and record escaping parameters.
     let mut param_escapes = 0u64;
+    let mut call_escapes = 0u64;
     for inst in 0..len {
         let op = view.op(inst);
         match op {
@@ -329,13 +326,78 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
             | Op::Fround
             | Op::Fma
             | Op::Fmuladd => {}
-            // Everything else (Return, Call, CallIndirect, Invoke, TailCall, PtrAddr, Expose,
-            // FromExposed, Resume, Suspend, TargetIntrinsic, Asm, AsmBr, Scatter, Gather, vector
-            // packing of pointers, etc.) conservatively escapes every value operand it reads.
-            // Edge arguments too: Phase 1 follows only `jump`/`br`/`switch` arguments into their
-            // parameters, so should another op ever pass block arguments, a pointer passed there
-            // reaches a parameter nobody taints: it escapes here instead of unseen.
-            _ => {
+            Op::Call | Op::TailCall | Op::Invoke => {
+                for_each_use(&view, inst, |v| {
+                    call_escapes |= at_u64(&taint, to_idx(v));
+                });
+            }
+            // All other uses escape, including arguments of edges we did not propagate.
+            Op::Param
+            | Op::Iconst
+            | Op::IconstWide
+            | Op::Fconst
+            | Op::FconstWide
+            | Op::Vconst
+            | Op::Null
+            | Op::Uninit
+            | Op::PtrAddr
+            | Op::Expose
+            | Op::FromExposed
+            | Op::FuncAddr
+            | Op::DataAddr
+            | Op::TlsAddr
+            | Op::SlotAddr
+            | Op::SlotLive
+            | Op::SlotDead
+            | Op::Fence
+            | Op::Splat
+            | Op::Extract
+            | Op::Insert
+            | Op::Shuffle
+            | Op::Swizzle
+            | Op::ReduceAdd
+            | Op::ReduceMul
+            | Op::ReduceAnd
+            | Op::ReduceOr
+            | Op::ReduceXor
+            | Op::ReduceUmin
+            | Op::ReduceUmax
+            | Op::ReduceSmin
+            | Op::ReduceSmax
+            | Op::ReduceFadd
+            | Op::ReduceFmul
+            | Op::ReduceFmin
+            | Op::ReduceFmax
+            | Op::Bitmask
+            | Op::Gather
+            | Op::Scatter
+            | Op::CallIndirect
+            | Op::TargetIntrinsic
+            | Op::Asm
+            | Op::Project
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::Return
+            | Op::Unreachable
+            | Op::Trap
+            | Op::Resume
+            | Op::InvokeIndirect
+            | Op::TailCallIndirect
+            | Op::AsmBr
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore => {
                 for_each_use(&view, inst, |v| {
                     param_escapes |= at_u64(&taint, to_idx(v));
                 });
@@ -343,7 +405,7 @@ pub fn summarize_escape<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Escape
         }
     }
 
-    EscapeSummary { param_escapes, returns_fresh_alloc: false }
+    EscapeSources { taint, local: param_escapes, calls: call_escapes }
 }
 
 /// Candidate fixed-size heap allocation discovered during scan.
@@ -819,7 +881,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     if u32::try_from(func.ops.len()).is_err() || u32::try_from(func.extra.len()).is_err() {
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
     }
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(EscapeOutput { func, stats })
 }
 

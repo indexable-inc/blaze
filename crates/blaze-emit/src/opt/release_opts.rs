@@ -6,7 +6,7 @@
 
 use blaze_lir::{
     Block, Op, Ty, View,
-    func::{Conv, ParamKind, SigId},
+    func::{Conv, ParamKind, Sig, SigId},
     op::{Field, Layout},
 };
 use blaze_own::{Alloc, Vec};
@@ -349,122 +349,14 @@ pub(crate) fn compute_magic_udiv64(d: u64) -> Option<MagicUdiv64> {
     None
 }
 
-/// Marks direct/indirect call instructions eligible for Tail-Call Optimization (`b` / `br` after
-/// epilogue instead of `bl`/`blr` + epilogue + `ret`).
-///
-/// A call at `inst` is tail-callable when:
-/// - The immediately following instruction in the same block is `Op::Return` returning the call's
-///   exact result (or void for void calls).
-/// - Callee signature has the same C ABI, no `sret`/`byval`, and matching return types/extensions.
-/// - No stack slots are used in the function (guarantees no pointer to a local stack slot can
-///   escape into the tail-called callee after the frame is torn down!).
-/// - For direct `Op::Call`, `allow_direct_tco` is `true` (direct `Branch26` mode for export).
+/// Marks AArch64 tail calls (`b` / `br` after the epilogue). Direct calls require Branch26 mode.
 pub(crate) fn detect_tail_calls<'a>(
     view: &View<'_>,
     allow_direct_tco: bool,
     os: crate::Os,
     alloc: Alloc<'a>,
 ) -> Vec<bool, Alloc<'a>> {
-    let len = view.len();
-    let mut is_tail: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
-    for inst in 0..len {
-        is_tail.push(matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect));
-    }
-    // Only bail on implicit TCO when a local stack slot's address can actually escape into memory
-    // or a call (dead/SROA'd slots and purely local non-escaping scratch slots do NOT block TCO!).
-    // Explicit `Op::TailCall`/`Op::TailCallIndirect` (RFC 3407 `become`) already dropped all locals
-    // and stays marked true above.
-    if any_slot_escapes(view, alloc) {
-        return is_tail;
-    }
-    let func_sig_id = SigId(view.head.sig);
-    let func_sig = view.sig(func_sig_id);
-    if Conv::from_byte(func_sig.conv) != Some(Conv::C) {
-        return is_tail;
-    }
-    let has_stacked = |sig: blaze_lir::func::Sig<'_>| -> bool {
-        let mut regs = crate::pass::Regs::new(os);
-        for p in sig.params {
-            if ParamKind::from_byte(p.kind) == Some(ParamKind::Sret) {
-                continue;
-            }
-            let pty = Ty(p.ty);
-            if !pty.is_scalar() || regs.next(pty).is_none() {
-                return true;
-            }
-        }
-        false
-    };
-    if func_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value)) || has_stacked(func_sig) {
-        return is_tail;
-    }
-
-    for b in 0..view.blocks() {
-        let range = view.block(Block(u32_of(b)));
-        if range.len() < 2 {
-            continue;
-        }
-        let term = range.end - 1;
-        let prev = term - 1;
-        if view.op(term) != Op::Return {
-            continue;
-        }
-        let op = view.op(prev);
-        let eligible_op = (op == Op::Call && allow_direct_tco) || op == Op::CallIndirect;
-        if !eligible_op {
-            continue;
-        }
-        let Some(&call_at_raw) = view.data.get(prev) else {
-            continue;
-        };
-        let call_at = idx(call_at_raw);
-        let Some(&call_sig_raw) = view.extra.get(call_at + 1) else {
-            continue;
-        };
-        let call_sig_id = SigId(call_sig_raw);
-        let call_sig = view.sig(call_sig_id);
-        if Conv::from_byte(call_sig.conv) != Some(Conv::C) {
-            continue;
-        }
-        // A C-variadic call is never made a tail call: its `...` values may sit in the
-        // caller's outgoing area, which the tail call tears down (the explicit form is refused
-        // the same way: isel.rs `SigSite::TailCall`, pass.rs `tail_call`).
-        if call_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
-            continue;
-        }
-        if call_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value)) || has_stacked(call_sig) {
-            continue;
-        }
-        // Return signatures must match identically (types, count, sign/zero ext).
-        if call_sig.rets.len() != func_sig.rets.len() {
-            continue;
-        }
-        let rets_match = call_sig.rets.iter().zip(func_sig.rets.iter()).all(|(a, b)| {
-            a.ty == b.ty && a.kind == b.kind && a.ext == b.ext
-        });
-        if !rets_match {
-            continue;
-        }
-        let Some(&ret_at_raw) = view.data.get(term) else {
-            continue;
-        };
-        let ret_at = idx(ret_at_raw);
-        let Some(&retc_raw) = view.extra.get(ret_at) else {
-            continue;
-        };
-        let retc = idx(retc_raw);
-        let returns_call = match retc {
-            0 => view.tys.get(prev).copied().map(Ty) == Some(Ty::NONE),
-            1 => view.extra.get(ret_at + 1).copied().map(idx) == Some(prev),
-            _ => false,
-        };
-        if returns_call {
-            if let Some(slot) = is_tail.get_mut(prev) {
-                *slot = true;
-            }
-        }
-    }
-    is_tail
+    tail_call_sites(view, allow_direct_tco, TailTarget::Aarch64(os), alloc)
 }
 
 /// Marks direct/indirect call instructions eligible for x86-64 Tail-Call Optimization
@@ -479,45 +371,81 @@ pub(crate) fn detect_tail_calls_x64<'a>(
     allow_direct_tco: bool,
     alloc: Alloc<'a>,
 ) -> Vec<bool, Alloc<'a>> {
+    tail_call_sites(view, allow_direct_tco, TailTarget::X64, alloc)
+}
+
+#[derive(Clone, Copy)]
+enum TailTarget {
+    Aarch64(crate::Os),
+    X64,
+}
+
+impl TailTarget {
+    /// Canonical ABI for a signature with only by-value, register-passed arguments.
+    fn register_abi(self, sig: Sig<'_>) -> Option<Conv> {
+        if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value)) {
+            return None;
+        }
+        let conv = Conv::from_byte(sig.conv)?;
+        match self {
+            Self::Aarch64(os) => {
+                if conv != Conv::C {
+                    return None;
+                }
+                let mut regs = crate::pass::Regs::new(os);
+                for p in sig.params {
+                    let ty = Ty(p.ty);
+                    if !ty.is_scalar() || regs.next(ty).is_none() {
+                        return None;
+                    }
+                }
+                Some(Conv::C)
+            }
+            Self::X64 => {
+                if conv == Conv::Win64 {
+                    return (sig.params.len() <= 4).then_some(Conv::Win64);
+                }
+                if conv != Conv::C && conv != Conv::SysV64 {
+                    return None;
+                }
+                let (mut gpr, mut fp) = (0usize, 0usize);
+                for p in sig.params {
+                    let ty = Ty(p.ty);
+                    if ty.is_scalar() && ty.is_float() {
+                        fp += 1;
+                    } else {
+                        gpr += 1;
+                    }
+                }
+                (gpr <= 6 && fp <= 8).then_some(Conv::SysV64)
+            }
+        }
+    }
+}
+
+/// Implicit tail calls must immediately precede a return of the exact call result or void.
+fn tail_call_sites<'a>(
+    view: &View<'_>,
+    allow_direct_tco: bool,
+    target: TailTarget,
+    alloc: Alloc<'a>,
+) -> Vec<bool, Alloc<'a>> {
     let len = view.len();
     let mut is_tail: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
     for inst in 0..len {
         is_tail.push(matches!(view.op(inst), Op::TailCall | Op::TailCallIndirect));
     }
+    // Only bail on implicit TCO when a local stack slot's address can actually escape into memory
+    // or a call (dead/SROA'd slots and purely local non-escaping scratch slots do NOT block TCO!).
+    // Explicit `Op::TailCall`/`Op::TailCallIndirect` (RFC 3407 `become`) already dropped all locals
+    // and stays marked true above.
     if any_slot_escapes(view, alloc) {
         return is_tail;
     }
-    let abi_of = |conv_byte: u8| -> Option<bool> {
-        match Conv::from_byte(conv_byte) {
-            Some(Conv::C | Conv::SysV64) => Some(false), // SysV64
-            Some(Conv::Win64) => Some(true),             // Win64
-            _ => None,
-        }
-    };
     let func_sig = view.sig(SigId(view.head.sig));
-    let Some(func_is_win64) = abi_of(func_sig.conv) else {
+    let Some(abi) = target.register_abi(func_sig) else {
         return is_tail;
     };
-    let has_stacked = |sig: blaze_lir::func::Sig<'_>, is_win64: bool| -> bool {
-        if is_win64 {
-            return sig.params.len() > 4;
-        }
-        let (mut gpr, mut fp) = (0usize, 0usize);
-        for p in sig.params {
-            let ty = Ty(p.ty);
-            if ty.is_scalar() && ty.is_float() {
-                fp += 1;
-            } else {
-                gpr += 1;
-            }
-        }
-        gpr > 6 || fp > 8
-    };
-    if func_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value))
-        || has_stacked(func_sig, func_is_win64)
-    {
-        return is_tail;
-    }
 
     for b in 0..view.blocks() {
         let range = view.block(Block(u32_of(b)));
@@ -542,17 +470,13 @@ pub(crate) fn detect_tail_calls_x64<'a>(
             continue;
         };
         let call_sig = view.sig(SigId(call_sig_raw));
-        if abi_of(call_sig.conv) != Some(func_is_win64) {
-            continue;
-        }
-        if call_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
-            continue;
-        }
-        if call_sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value))
-            || has_stacked(call_sig, func_is_win64)
+        // Variadic arguments may live in the outgoing area torn down by the epilogue.
+        if call_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0
+            || target.register_abi(call_sig) != Some(abi)
         {
             continue;
         }
+        // Return signatures must match identically (types, count, sign/zero ext).
         if call_sig.rets.len() != func_sig.rets.len() {
             continue;
         }

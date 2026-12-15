@@ -32,7 +32,7 @@ use crate::{
     op::{Field, Layout, Op, Word, walk},
     summary::{FnSummary, carried},
     ty::Ty,
-    verify::{VerifyError, verify},
+    VerifyError, verify,
 };
 
 /// How much the trivial inliner may splice.
@@ -408,12 +408,6 @@ fn too_large(table: &'static str) -> InlineError {
 
 fn row(len: usize, table: &'static str) -> Result<u32, InlineError> {
     u32::try_from(len).map_err(|_| too_large(table))
-}
-
-fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
-    let mut column = Vec::with_capacity_in(len, *alloc);
-    column.resize(len, item);
-    column
 }
 
 fn own_filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> OwnVec<T, A> {
@@ -2734,7 +2728,7 @@ fn emit<A: Allocator + Copy>(
     let view = nodes[0].view;
     // No-op fast path: nothing spliced -> verify and copy directly.
     if nodes.len() == 1 {
-        crate::verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
+        verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
         return Ok((view.to_func_in(*alloc), Vec::new_in(*alloc)));
     }
     let mut out = view.to_func_in(*alloc);
@@ -2952,7 +2946,7 @@ fn emit<A: Allocator + Copy>(
         }
     }
     row(out.extra.len(), "extra")?;
-    crate::verify::verify_in(out.view(), out.allocator()).map_err(InlineError::Verify)?;
+    verify::verify_in(out.view(), out.allocator()).map_err(InlineError::Verify)?;
     Ok((out, imported_refs))
 }
 

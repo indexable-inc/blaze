@@ -20,11 +20,11 @@
 //!    `t_loop_millicycles` (loops) or `l_crit_millicycles` (straight-line) with zero regression on
 //!    `fused_uops`, `peak_regs`, and `code_bytes`.
 
-use super::mfunc::{
-    AddrMode, FpAluOp, LogicalKind, MBlock, MCond, MFunc, MInstFlags, MOp, MReg, NO_VFLAG, PReg,
-    VecAluOp,
+use super::mfunc::{AddrMode, MBlock, MFunc, MInstFlags, MOp, MReg, NO_VFLAG, PReg};
+use super::msched::{
+    OpClass, RegEffects, TargetModel, cbz_tested_reg, classify_op, is_cbz_fusible,
+    is_cmp_br_fusible, is_flag_cond_branch,
 };
-use super::msched::TargetModel;
 
 /// Maximum instructions analyzed in one stack-only `Facile` slice (matches `msched::WINDOW_MAX`).
 pub const FACILE_MAX_INSTS: usize = 128;
@@ -439,16 +439,7 @@ impl MemAccess {
 
 #[derive(Clone, Copy, Debug)]
 struct FacileOpInfo {
-    phys_gpr_defs: u32,
-    phys_gpr_uses: u32,
-    phys_fp_defs: u32,
-    phys_fp_uses: u32,
-    vreg_defs: [u32; 3],
-    vreg_def_len: u8,
-    vreg_uses: [u32; 4],
-    vreg_use_len: u8,
-    writes_flags: bool,
-    reads_flags: bool,
+    regs: RegEffects,
     decode_uops: u8,
     issue_uops: u8,
     port_uops: u8,
@@ -462,16 +453,7 @@ struct FacileOpInfo {
 
 impl FacileOpInfo {
     const EMPTY: Self = Self {
-        phys_gpr_defs: 0,
-        phys_gpr_uses: 0,
-        phys_fp_defs: 0,
-        phys_fp_uses: 0,
-        vreg_defs: [0; 3],
-        vreg_def_len: 0,
-        vreg_uses: [0; 4],
-        vreg_use_len: 0,
-        writes_flags: false,
-        reads_flags: false,
+        regs: RegEffects::EMPTY,
         decode_uops: 0,
         issue_uops: 0,
         port_uops: 0,
@@ -482,128 +464,25 @@ impl FacileOpInfo {
         stride_update: None,
     };
 
-    #[inline]
-    fn add_def(&mut self, reg: MReg) {
-        match reg {
-            MReg::P(PReg::Gpr(r)) if r <= 30 => self.phys_gpr_defs |= 1u32 << r,
-            MReg::P(PReg::Sp) => self.phys_gpr_defs |= 1u32 << 31,
-            MReg::P(PReg::V(r)) if r <= 31 => self.phys_fp_defs |= 1u32 << r,
-            MReg::P(PReg::Nzcv) => self.writes_flags = true,
-            MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Xzr) => {}
-            MReg::V(v) => {
-                let len = usize::from(self.vreg_def_len);
-                for &existing in self.vreg_defs.get(..len).unwrap_or(&[]) {
-                    if existing == v.0 {
-                        return;
-                    }
-                }
-                if let Some(slot) = self.vreg_defs.get_mut(len) {
-                    *slot = v.0;
-                    self.vreg_def_len = self.vreg_def_len.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn add_use(&mut self, reg: MReg) {
-        match reg {
-            MReg::P(PReg::Gpr(r)) if r <= 30 => self.phys_gpr_uses |= 1u32 << r,
-            MReg::P(PReg::Sp) => self.phys_gpr_uses |= 1u32 << 31,
-            MReg::P(PReg::V(r)) if r <= 31 => self.phys_fp_uses |= 1u32 << r,
-            MReg::P(PReg::Nzcv) => self.reads_flags = true,
-            MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Xzr) => {}
-            MReg::V(v) => {
-                let len = usize::from(self.vreg_use_len);
-                for &existing in self.vreg_uses.get(..len).unwrap_or(&[]) {
-                    if existing == v.0 {
-                        return;
-                    }
-                }
-                if let Some(slot) = self.vreg_uses.get_mut(len) {
-                    *slot = v.0;
-                    self.vreg_use_len = self.vreg_use_len.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn add_addr(&mut self, addr: AddrMode, bytes: u32, is_load: bool, is_store: bool) {
-        match addr {
-            AddrMode::BaseOff { base, off } => {
-                self.add_use(base);
-                self.mem = MemAccess {
-                    is_load,
-                    is_store,
-                    base: Some(base),
-                    off: Some(off),
-                    bytes,
-                };
-            }
-            AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
-                self.add_use(base);
-                self.add_use(idx);
-                self.mem = MemAccess {
-                    is_load,
-                    is_store,
-                    base: Some(base),
-                    off: None,
-                    bytes,
-                };
-            }
+    fn set_addr(&mut self, addr: AddrMode, bytes: u32, is_load: bool) {
+        let (base, off) = match addr {
+            AddrMode::BaseOff { base, off } => (base, Some(off)),
+            AddrMode::ScaledIdx { base, .. } | AddrMode::UxtwIdx { base, .. } => (base, None),
             AddrMode::PostIdx { base, off } => {
-                self.add_use(base);
-                self.add_def(base);
-                self.mem = MemAccess {
-                    is_load,
-                    is_store,
-                    base: Some(base),
-                    off: Some(0),
-                    bytes,
-                };
                 self.stride_update = Some((base, i32::from(off)));
+                (base, Some(0))
             }
             AddrMode::PreIdx { base, off } => {
-                self.add_use(base);
-                self.add_def(base);
-                self.mem = MemAccess {
-                    is_load,
-                    is_store,
-                    base: Some(base),
-                    off: Some(i32::from(off)),
-                    bytes,
-                };
                 self.stride_update = Some((base, i32::from(off)));
+                (base, Some(i32::from(off)))
             }
-        }
+        };
+        self.mem = MemAccess { is_load, is_store: !is_load, base: Some(base), off, bytes };
     }
 }
 
 #[inline]
-fn is_flag_cond_branch(op: &MOp) -> bool {
-    matches!(*op, MOp::BCond { cond, .. } if !matches!(cond, MCond::Al | MCond::Nv))
-}
-
-#[inline]
-fn is_cmp_br_fusible(op: &MOp) -> bool {
-    matches!(
-        *op,
-        MOp::CmpImm { .. }
-            | MOp::CmpReg { .. }
-            | MOp::TstImm { .. }
-            | MOp::TstReg { .. }
-            | MOp::AddImm { sets_flags: true, .. }
-            | MOp::SubImm { sets_flags: true, .. }
-            | MOp::AddReg { sets_flags: true, .. }
-            | MOp::SubReg { sets_flags: true, .. }
-            | MOp::LogicalImm { kind: LogicalKind::Ands, .. }
-            | MOp::LogicalReg { kind: LogicalKind::Ands, .. }
-    )
-}
-
-#[inline]
-fn is_adrp_add_pair(first: &MOp, second: &MOp) -> bool {
+pub(super) fn is_adrp_add_pair(first: &MOp, second: &MOp) -> bool {
     let MOp::Adrp { dst } = *first else {
         return false;
     };
@@ -611,7 +490,7 @@ fn is_adrp_add_pair(first: &MOp, second: &MOp) -> bool {
 }
 
 #[inline]
-fn is_adrp_ldr_pair(first: &MOp, second: &MOp) -> bool {
+pub(super) fn is_adrp_ldr_pair(first: &MOp, second: &MOp) -> bool {
     let MOp::Adrp { dst } = *first else {
         return false;
     };
@@ -620,14 +499,7 @@ fn is_adrp_ldr_pair(first: &MOp, second: &MOp) -> bool {
 
 #[inline]
 fn is_cbz_pair(first: &MOp, second: &MOp) -> bool {
-    let rt = match *second {
-        MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } => rt,
-        _ => return false,
-    };
-    matches!(
-        *first,
-        MOp::LogicalReg { dst, kind: LogicalKind::And, .. } | MOp::Ubfm { dst, .. } if dst == rt
-    )
+    cbz_tested_reg(second).is_some_and(|rt| is_cbz_fusible(first, rt))
 }
 
 #[inline]
@@ -677,380 +549,86 @@ fn classify_facile_op(
     let fp_lat = target.fp_latency.max(1);
 
     let mut info = FacileOpInfo {
-        writes_flags: op.writes_flags() || vflag_def != NO_VFLAG,
-        reads_flags: op.reads_flags() || vflag_use != NO_VFLAG,
         decode_uops: 1,
         issue_uops: 1,
         port_uops: 1,
-        port_mask: clamp_port_mask(PORT_MASK_INT_ALU, active),
-        lat: 1,
         code_bytes: inst_b,
         ..FacileOpInfo::EMPTY
     };
 
-    match op {
-        MOp::ParallelCopy { .. } => {
-            info.decode_uops = 0;
+    let class = classify_op(op, vflag_def, vflag_use, &mut info.regs);
+    let (ports, lat) = match class {
+        OpClass::Alu | OpClass::RawBarrier => (PORT_MASK_INT_ALU, 1),
+        OpClass::ParallelCopy | OpClass::Nop => {
+            if matches!(class, OpClass::ParallelCopy) {
+                info.decode_uops = 0;
+                info.code_bytes = 0;
+            }
             info.issue_uops = 0;
             info.port_uops = 0;
-            info.port_mask = 0;
-            info.lat = 0;
-            info.code_bytes = 0;
+            (0, 0)
         }
-        MOp::Nop => {
-            info.issue_uops = 0;
-            info.port_uops = 0;
-            info.port_mask = 0;
-            info.lat = 0;
-        }
-        MOp::MovImm { dst, imm, wide } => {
-            info.add_def(dst);
+        OpClass::MovImm { imm, wide } => {
             let w = mov_imm_words(imm, wide);
             info.decode_uops = w;
             info.issue_uops = w;
             info.port_uops = w;
             info.code_bytes = inst_b.saturating_mul(w);
+            (PORT_MASK_INT_ALU, 1)
         }
-        MOp::Adrp { dst } | MOp::AdrTable { dst, .. } => {
-            info.add_def(dst);
+        OpClass::Step { reg, delta } => {
+            info.stride_update = Some((reg, delta));
+            (PORT_MASK_INT_ALU, 1)
         }
-        MOp::AddImm { dst, rn, imm12, shift12, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            if dst == rn {
-                let delta = if shift12 { i32::from(imm12) << 12 } else { i32::from(imm12) };
-                info.stride_update = Some((dst, delta));
-            }
+        OpClass::Mul => (PORT_INT_MUL, mul_lat),
+        OpClass::Div => (PORT_INT_MUL, mul_lat.saturating_mul(3)),
+        OpClass::Branch => (PORT_INT_BR, 1),
+        OpClass::Load { addr, bytes } => {
+            info.set_addr(addr, bytes, true);
+            (PORT_MASK_LOAD, load_lat)
         }
-        MOp::SubImm { dst, rn, imm12, shift12, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            if dst == rn {
-                let delta = if shift12 { i32::from(imm12) << 12 } else { i32::from(imm12) };
-                info.stride_update = Some((dst, delta.saturating_neg()));
-            }
+        OpClass::Store { addr, bytes } => {
+            info.set_addr(addr, bytes, false);
+            (PORT_MASK_STORE, 1)
         }
-        MOp::Mov { dst, src: rn, .. }
-        | MOp::MovSp { dst, src: rn }
-        | MOp::LogicalImm { dst, rn, .. }
-        | MOp::Ubfm { dst, rn, .. }
-        | MOp::Sbfm { dst, rn, .. }
-        | MOp::Rbit { dst, rn, .. }
-        | MOp::Clz { dst, rn, .. }
-        | MOp::Rev { dst, rn, .. }
-        | MOp::AddLo12 { dst, rn }
-        | MOp::Mvn { dst, rm: rn, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-        }
-        MOp::Bfxil { dst, rn, .. } => {
-            info.add_use(dst);
-            info.add_use(rn);
-            info.add_def(dst);
-        }
-        MOp::AddReg { dst, rn, rm, .. }
-        | MOp::SubReg { dst, rn, rm, .. }
-        | MOp::AddExt { dst, rn, rm, .. }
-        | MOp::SubExt { dst, rn, rm, .. }
-        | MOp::LogicalReg { dst, rn, rm, .. }
-        | MOp::ShiftVar { dst, rn, rm, .. }
-        | MOp::Extr { dst, rn, rm, .. }
-        | MOp::Umin { dst, rn, rm, .. }
-        | MOp::Umax { dst, rn, rm, .. }
-        | MOp::Smin { dst, rn, rm, .. }
-        | MOp::Smax { dst, rn, rm, .. }
-        | MOp::Csel { dst, rn, rm, .. }
-        | MOp::Csinc { dst, rn, rm, .. }
-        | MOp::Csinv { dst, rn, rm, .. }
-        | MOp::Csneg { dst, rn, rm, .. }
-        | MOp::CarryAddSub { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-        }
-        MOp::Mul { dst, rn, rm, .. }
-        | MOp::Umulh { dst, rn, rm }
-        | MOp::Smulh { dst, rn, rm } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.port_mask = clamp_port_mask(PORT_INT_MUL, active);
-            info.lat = mul_lat;
-        }
-        MOp::Madd { dst, rn, rm, ra, .. } | MOp::Msub { dst, rn, rm, ra, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.add_use(ra);
-            info.port_mask = clamp_port_mask(PORT_INT_MUL, active);
-            info.lat = mul_lat;
-        }
-        MOp::Udiv { dst, rn, rm, .. } | MOp::Sdiv { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.port_mask = clamp_port_mask(PORT_INT_MUL, active);
-            info.lat = mul_lat.saturating_mul(3);
-        }
-        MOp::CmpImm { rn, .. } | MOp::TstImm { rn, .. } | MOp::CcmpImm { rn, .. } => {
-            info.add_use(rn);
-        }
-        MOp::CmpReg { rn, rm, .. } | MOp::TstReg { rn, rm, .. } | MOp::CcmpReg { rn, rm, .. } => {
-            info.add_use(rn);
-            info.add_use(rm);
-        }
-        MOp::Blr { target: reg }
-        | MOp::Br { target: reg }
-        | MOp::Cbz { rt: reg, .. }
-        | MOp::Cbnz { rt: reg, .. }
-        | MOp::Tbz { rt: reg, .. }
-        | MOp::Tbnz { rt: reg, .. } => {
-            info.add_use(reg);
-            info.port_mask = clamp_port_mask(PORT_INT_BR, active);
-        }
-        MOp::Bl | MOp::BExt | MOp::B { .. } | MOp::BCond { .. } | MOp::Ret => {
-            info.port_mask = clamp_port_mask(PORT_INT_BR, active);
-        }
-        MOp::Brk { .. } | MOp::Udf => {
-            info.port_mask = clamp_port_mask(PORT_INT_BR, active);
-        }
-        MOp::Ldr { dst, addr, size, .. } => {
-            info.add_addr(addr, size.byte_size(), true, false);
-            info.add_def(dst);
-            info.port_mask = clamp_port_mask(PORT_MASK_LOAD, active);
-            info.lat = load_lat;
-        }
-        MOp::Str { src, addr, size } => {
-            info.add_use(src);
-            info.add_addr(addr, size.byte_size(), false, true);
-            info.port_mask = clamp_port_mask(PORT_MASK_STORE, active);
-            info.lat = 1;
-        }
-        MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
-            info.add_use(base);
-            info.add_def(dst0);
-            info.add_def(dst1);
-            let bytes = size.byte_size().saturating_mul(2);
+        OpClass::LoadPair { base, off, post_idx, pre_idx, bytes }
+        | OpClass::StorePair { base, off, post_idx, pre_idx, bytes } => {
+            let is_load = matches!(class, OpClass::LoadPair { .. });
             let eff_off = if post_idx { 0 } else { i32::from(off) };
             if post_idx || pre_idx {
-                info.add_def(base);
                 info.stride_update = Some((base, i32::from(off)));
             }
             info.mem = MemAccess {
-                is_load: true,
-                is_store: false,
-                base: Some(base),
-                off: Some(eff_off),
-                bytes,
+                is_load, is_store: !is_load, base: Some(base), off: Some(eff_off), bytes,
             };
             let ops = if bytes >= 32 { 2 } else { 1 };
             info.issue_uops = ops;
             info.port_uops = ops;
-            info.port_mask = clamp_port_mask(PORT_MASK_LOAD, active);
-            info.lat = load_lat;
+            if is_load { (PORT_MASK_LOAD, load_lat) } else { (PORT_MASK_STORE, 1) }
         }
-        MOp::Stp { src0, src1, base, off, size, post_idx, pre_idx } => {
-            info.add_use(src0);
-            info.add_use(src1);
-            info.add_use(base);
-            let bytes = size.byte_size().saturating_mul(2);
-            let eff_off = if post_idx { 0 } else { i32::from(off) };
-            if post_idx || pre_idx {
-                info.add_def(base);
-                info.stride_update = Some((base, i32::from(off)));
-            }
+        OpClass::Fp => (PORT_FP_SIMD, fp_lat),
+        OpClass::FpExtended => (PORT_FP_SIMD, fp_lat.saturating_add(1)),
+        OpClass::FpDivSqrt => (PORT_FP_SIMD, fp_lat.saturating_mul(3)),
+        OpClass::Prefetch => (PORT_MASK_LOAD, 1),
+        OpClass::Crc => (PORT_INT_MUL, 2),
+        OpClass::AtomicLoad { base, bytes } => {
+            info.set_addr(AddrMode::BaseOff { base, off: 0 }, bytes, true);
+            (PORT_MASK_LOAD, load_lat.saturating_add(1))
+        }
+        OpClass::ReleaseStore { base, bytes } | OpClass::ExclusiveStore { base, bytes } => {
+            info.set_addr(AddrMode::BaseOff { base, off: 0 }, bytes, false);
+            let lat = if matches!(class, OpClass::ExclusiveStore { .. }) { load_lat } else { 1 };
+            (PORT_MASK_STORE, lat)
+        }
+        OpClass::AtomicRmw { base, bytes } => {
             info.mem = MemAccess {
-                is_load: false,
-                is_store: true,
-                base: Some(base),
-                off: Some(eff_off),
-                bytes,
+                is_load: true, is_store: true, base: Some(base), off: Some(0), bytes,
             };
-            let ops = if bytes >= 32 { 2 } else { 1 };
-            info.issue_uops = ops;
-            info.port_uops = ops;
-            info.port_mask = clamp_port_mask(PORT_MASK_STORE, active);
-            info.lat = 1;
+            (PORT_MASK_MEM, load_lat.saturating_add(2))
         }
-        MOp::FpAlu { op: fp_op, dst, rn, rm, ra, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            if let Some(m) = rm {
-                info.add_use(m);
-            }
-            if let Some(a) = ra {
-                info.add_use(a);
-            }
-            info.port_mask = clamp_port_mask(PORT_FP_SIMD, active);
-            info.lat = if matches!(fp_op, FpAluOp::Div | FpAluOp::Sqrt) {
-                fp_lat.saturating_mul(3)
-            } else if matches!(fp_op, FpAluOp::Madd | FpAluOp::Msub) {
-                fp_lat.saturating_add(1)
-            } else {
-                fp_lat
-            };
-        }
-        MOp::FpCmp { rn, rm, .. } => {
-            info.add_use(rn);
-            info.add_use(rm);
-            info.port_mask = clamp_port_mask(PORT_FP_SIMD, active);
-            info.lat = fp_lat;
-        }
-        MOp::Fcsel { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.port_mask = clamp_port_mask(PORT_FP_SIMD, active);
-            info.lat = fp_lat;
-        }
-        MOp::VecAlu { op: vec_op, dst, rn, rm, .. } => {
-            if !matches!(vec_op, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
-                info.add_use(rn);
-            }
-            if let Some(m) = rm {
-                info.add_use(m);
-            }
-            if matches!(
-                vec_op,
-                VecAluOp::Bsl
-                    | VecAluOp::Bit
-                    | VecAluOp::Bif
-                    | VecAluOp::Mla
-                    | VecAluOp::Mls
-                    | VecAluOp::Fmla
-                    | VecAluOp::Fmls
-                    | VecAluOp::InsGpr { .. }
-                    | VecAluOp::InsElem0 { .. }
-                    | VecAluOp::Sdot
-                    | VecAluOp::Udot
-            ) {
-                info.add_use(dst);
-            }
-            info.add_def(dst);
-            info.port_mask = clamp_port_mask(PORT_FP_SIMD, active);
-            info.lat = if matches!(
-                vec_op,
-                VecAluOp::Mul
-                    | VecAluOp::Mla
-                    | VecAluOp::Mls
-                    | VecAluOp::Fmul
-                    | VecAluOp::Fmla
-                    | VecAluOp::Fmls
-                    | VecAluOp::Sdot
-                    | VecAluOp::Udot
-                    | VecAluOp::Umull2d
-                    | VecAluOp::Umull2_2d
-            ) {
-                fp_lat.saturating_add(1)
-            } else {
-                fp_lat
-            };
-        }
-        MOp::Prfm { base, .. } => {
-            info.add_use(base);
-            info.port_mask = clamp_port_mask(PORT_MASK_LOAD, active);
-            info.lat = 1;
-        }
-        MOp::Crc32 { dst, rn, rm, .. } => {
-            info.add_def(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.port_mask = clamp_port_mask(PORT_INT_MUL, active);
-            info.lat = 2;
-        }
-        MOp::Sha256H { dst, rn, rm }
-        | MOp::Sha256H2 { dst, rn, rm }
-        | MOp::Sha256Su1 { dst, rn, rm } => {
-            info.add_use(dst);
-            info.add_use(rn);
-            info.add_use(rm);
-            info.add_def(dst);
-            info.port_mask = clamp_port_mask(PORT_FP_SIMD, active);
-            info.lat = fp_lat.saturating_add(1);
-        }
-        MOp::Sha256Su0 { dst, rn } => {
-            info.add_use(dst);
-            info.add_use(rn);
-            info.add_def(dst);
-            info.port_mask = clamp_port_mask(PORT_FP_SIMD, active);
-            info.lat = fp_lat;
-        }
-        MOp::Ldar { dst, base, size } | MOp::Ldxr { dst, base, size, .. } => {
-            info.add_def(dst);
-            info.add_use(base);
-            info.mem = MemAccess {
-                is_load: true,
-                is_store: false,
-                base: Some(base),
-                off: Some(0),
-                bytes: size.byte_size(),
-            };
-            info.port_mask = clamp_port_mask(PORT_MASK_LOAD, active);
-            info.lat = load_lat.saturating_add(1);
-        }
-        MOp::Stlr { src, base, size } => {
-            info.add_use(src);
-            info.add_use(base);
-            info.mem = MemAccess {
-                is_load: false,
-                is_store: true,
-                base: Some(base),
-                off: Some(0),
-                bytes: size.byte_size(),
-            };
-            info.port_mask = clamp_port_mask(PORT_MASK_STORE, active);
-            info.lat = 1;
-        }
-        MOp::LseRmw { dst, val, base, size, .. } => {
-            info.add_def(dst);
-            info.add_use(val);
-            info.add_use(base);
-            info.mem = MemAccess {
-                is_load: true,
-                is_store: true,
-                base: Some(base),
-                off: Some(0),
-                bytes: size.byte_size(),
-            };
-            info.port_mask = clamp_port_mask(PORT_MASK_MEM, active);
-            info.lat = load_lat.saturating_add(2);
-        }
-        MOp::LseCas { dst_expected, new_val, base, size, .. } => {
-            info.add_use(dst_expected);
-            info.add_use(new_val);
-            info.add_use(base);
-            info.add_def(dst_expected);
-            info.mem = MemAccess {
-                is_load: true,
-                is_store: true,
-                base: Some(base),
-                off: Some(0),
-                bytes: size.byte_size(),
-            };
-            info.port_mask = clamp_port_mask(PORT_MASK_MEM, active);
-            info.lat = load_lat.saturating_add(2);
-        }
-        MOp::Stxr { status, src, base, size, .. } => {
-            info.add_use(src);
-            info.add_use(base);
-            info.add_def(status);
-            info.mem = MemAccess {
-                is_load: false,
-                is_store: true,
-                base: Some(base),
-                off: Some(0),
-                bytes: size.byte_size(),
-            };
-            info.port_mask = clamp_port_mask(PORT_MASK_STORE, active);
-            info.lat = load_lat;
-        }
-        MOp::RawWord { defs_gpr, uses_gpr, defs_fp, uses_fp, .. } => {
-            info.phys_gpr_defs = defs_gpr;
-            info.phys_gpr_uses = uses_gpr;
-            info.phys_fp_defs = defs_fp;
-            info.phys_fp_uses = uses_fp;
-        }
-    }
+    };
+    info.port_mask = if ports == 0 { 0 } else { clamp_port_mask(ports, active) };
+    info.lat = lat;
 
     if flags.contains(MInstFlags::MEM_WRITE) && !info.mem.is_store {
         info.mem.is_store = true;
@@ -1183,13 +761,13 @@ fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
     let mut vuse_masks = [0u128; FACILE_MAX_INSTS];
     for (i, ci) in infos.iter().enumerate().take(n) {
         let mut dm = 0u128;
-        for &v in ci.vreg_defs.get(..usize::from(ci.vreg_def_len)).unwrap_or(&[]) {
+        for &v in ci.regs.vreg_defs_slice() {
             if let Some(lid) = map_vreg(v, &mut vreg_ids, &mut n_vregs) {
                 dm |= 1u128 << lid;
             }
         }
         let mut um = 0u128;
-        for &v in ci.vreg_uses.get(..usize::from(ci.vreg_use_len)).unwrap_or(&[]) {
+        for &v in ci.regs.vreg_uses_slice() {
             if let Some(lid) = map_vreg(v, &mut vreg_ids, &mut n_vregs) {
                 um |= 1u128 << lid;
             }
@@ -1211,8 +789,8 @@ fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
     let mut unconsumed_v = 0u128;
 
     for (i, ci) in infos.iter().enumerate().take(n) {
-        let ug = ci.phys_gpr_uses & 0x7fff_ffff;
-        let uf = ci.phys_fp_uses;
+        let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
+        let uf = ci.regs.phys_fp_uses;
         let uv = vuse_masks[i];
         upward_gpr |= ug & !seen_def_gpr;
         upward_fp |= uf & !seen_def_fp;
@@ -1222,8 +800,8 @@ fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
         unconsumed_fp &= !uf;
         unconsumed_v &= !uv;
 
-        let dg = ci.phys_gpr_defs & 0x7fff_ffff;
-        let df = ci.phys_fp_defs;
+        let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
+        let df = ci.regs.phys_fp_defs;
         let dv = vdef_masks[i];
         seen_def_gpr |= dg;
         seen_def_fp |= df;
@@ -1244,11 +822,11 @@ fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
 
     for i in (0..n).rev() {
         let ci = infos[i];
-        let dg = ci.phys_gpr_defs & 0x7fff_ffff;
-        let df = ci.phys_fp_defs;
+        let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
+        let df = ci.regs.phys_fp_defs;
         let dv = vdef_masks[i];
-        let ug = ci.phys_gpr_uses & 0x7fff_ffff;
-        let uf = ci.phys_fp_uses;
+        let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
+        let uf = ci.regs.phys_fp_uses;
         let uv = vuse_masks[i];
 
         // Simultaneous live set while executing `i` (inputs read while outputs written).
@@ -1446,7 +1024,7 @@ fn analyze_indexed_ops(
         let iv = infos[v];
 
         // Physical GPR RAW edges from most recent defs.
-        let mut g_uses = iv.phys_gpr_uses;
+        let mut g_uses = iv.regs.phys_gpr_uses;
         while g_uses != 0 {
             let r = to_idx_u32(g_uses.trailing_zeros());
             g_uses &= g_uses - 1;
@@ -1455,7 +1033,7 @@ fn analyze_indexed_ops(
             }
         }
         // Physical FP/SIMD RAW edges from most recent defs.
-        let mut f_uses = iv.phys_fp_uses;
+        let mut f_uses = iv.regs.phys_fp_uses;
         while f_uses != 0 {
             let r = to_idx_u32(f_uses.trailing_zeros());
             f_uses &= f_uses - 1;
@@ -1464,15 +1042,15 @@ fn analyze_indexed_ops(
             }
         }
         // Architectural flag RAW edge.
-        if iv.reads_flags
+        if iv.regs.reads_flags
             && let Some(u) = last_flag_def
         {
             d0_reg_succs[u] |= 1u128 << v;
         }
         // Virtual register RAW edges (scan backward for most recent def of each used VReg).
-        for &vu in iv.vreg_uses.get(..usize::from(iv.vreg_use_len)).unwrap_or(&[]) {
+        for &vu in iv.regs.vreg_uses_slice() {
             for u in (0..v).rev() {
-                let defs = infos[u].vreg_defs.get(..usize::from(infos[u].vreg_def_len)).unwrap_or(&[]);
+                let defs = infos[u].regs.vreg_defs_slice();
                 if defs.contains(&vu) {
                     d0_reg_succs[u] |= 1u128 << v;
                     break;
@@ -1496,19 +1074,19 @@ fn analyze_indexed_ops(
         }
 
         // Update most recent defs after recording uses.
-        let mut g_defs = iv.phys_gpr_defs;
+        let mut g_defs = iv.regs.phys_gpr_defs;
         while g_defs != 0 {
             let r = to_idx_u32(g_defs.trailing_zeros());
             g_defs &= g_defs - 1;
             last_gpr_def[r] = Some(v);
         }
-        let mut f_defs = iv.phys_fp_defs;
+        let mut f_defs = iv.regs.phys_fp_defs;
         while f_defs != 0 {
             let r = to_idx_u32(f_defs.trailing_zeros());
             f_defs &= f_defs - 1;
             last_fp_def[r] = Some(v);
         }
-        if iv.writes_flags {
+        if iv.regs.writes_flags {
             last_flag_def = Some(v);
         }
     }
@@ -1573,7 +1151,7 @@ fn analyze_indexed_ops(
         let mut killed_fp = 0u32;
         for v in 0..n {
             let iv = infos[v];
-            let mut g_up = (iv.phys_gpr_uses & 0x7fff_ffff) & !killed_gpr;
+            let mut g_up = (iv.regs.phys_gpr_uses & 0x7fff_ffff) & !killed_gpr;
             while g_up != 0 {
                 let r = to_idx_u32(g_up.trailing_zeros());
                 g_up &= g_up - 1;
@@ -1581,7 +1159,7 @@ fn analyze_indexed_ops(
                     push_back(u, v, infos[u].lat.max(1), false);
                 }
             }
-            let mut f_up = iv.phys_fp_uses & !killed_fp;
+            let mut f_up = iv.regs.phys_fp_uses & !killed_fp;
             while f_up != 0 {
                 let r = to_idx_u32(f_up.trailing_zeros());
                 f_up &= f_up - 1;
@@ -1589,8 +1167,8 @@ fn analyze_indexed_ops(
                     push_back(u, v, infos[u].lat.max(1), false);
                 }
             }
-            killed_gpr |= iv.phys_gpr_defs & 0x7fff_ffff;
-            killed_fp |= iv.phys_fp_defs;
+            killed_gpr |= iv.regs.phys_gpr_defs & 0x7fff_ffff;
+            killed_fp |= iv.regs.phys_fp_defs;
         }
 
         // 5b. SSA latch `ParallelCopy` backedges (`(dst, src)` feeds upward-exposed `dst` reads).
@@ -1602,10 +1180,7 @@ fn analyze_indexed_ops(
                     if let (MReg::V(vd), MReg::V(vs)) = (dst, src) {
                         let mut producer = None;
                         for u in (0..p_idx).rev() {
-                            let defs = infos[u]
-                                .vreg_defs
-                                .get(..usize::from(infos[u].vreg_def_len))
-                                .unwrap_or(&[]);
+                            let defs = infos[u].regs.vreg_defs_slice();
                             if defs.contains(&vs.0) {
                                 producer = Some(u);
                                 break;
@@ -1613,10 +1188,7 @@ fn analyze_indexed_ops(
                         }
                         if let Some(u) = producer {
                             for (v, iv) in infos.iter().enumerate().take(n) {
-                                let uses = iv
-                                    .vreg_uses
-                                    .get(..usize::from(iv.vreg_use_len))
-                                    .unwrap_or(&[]);
+                                let uses = iv.regs.vreg_uses_slice();
                                 if uses.contains(&vd.0) {
                                     push_back(u, v, infos[u].lat.max(1), false);
                                 }
@@ -1659,11 +1231,8 @@ fn analyze_indexed_ops(
                 }
                 let reg = stride_regs[s];
                 let writes_reg = match reg {
-                    MReg::P(PReg::Gpr(r)) if r <= 30 => (ci.phys_gpr_defs & (1u32 << r)) != 0,
-                    MReg::V(v) => ci
-                        .vreg_defs
-                        .get(..usize::from(ci.vreg_def_len))
-                        .unwrap_or(&[])
+                    MReg::P(PReg::Gpr(r)) if r <= 30 => (ci.regs.phys_gpr_defs & (1u32 << r)) != 0,
+                    MReg::V(v) => ci.regs.vreg_defs_slice()
                         .contains(&v.0),
                     _ => false,
                 };

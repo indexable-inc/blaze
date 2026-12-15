@@ -19,13 +19,15 @@ use core::alloc::Allocator;
 use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
+    decode::{BoolMode, const_int},
     SimplifyError,
-    dce::{NONE, coalesce_cfg, dead, each, filled, Item},
+    dce::{NONE, coalesce_cfg, copy_remapped_checked, dead, each, filled, Item},
     value_info::{ValFact, ValueInfo, eval_icmp_facts, scalar_int_width, width_mask},
+    at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{compare, iconst_value, mask, wide_value},
+    arith::{compare, mask},
     cfg::CfgAnalysis,
     verify,
 };
@@ -50,38 +52,9 @@ struct RelFact {
     b: u32,
 }
 
-#[inline]
-fn to_idx(x: u32) -> usize {
-    usize::try_from(x).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(x: usize) -> u32 {
-    u32::try_from(x).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn cond_word(cond: IntCond) -> u32 {
-    IntCond::ALL
-        .iter()
-        .position(|&c| c == cond)
-        .and_then(|i| u32::try_from(i).ok())
-        .unwrap_or(0)
-}
-
 struct CfgInfo<'a, A: Allocator> {
     cfg: &'a CfgAnalysis<A>,
     inst_block: &'a [u32],
-}
-
-#[inline]
-fn at_u32(slice: &[u32], i: usize) -> u32 {
-    slice.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u16(slice: &[u16], i: usize) -> u16 {
-    slice.get(i).copied().unwrap_or(0)
 }
 
 #[inline]
@@ -96,45 +69,13 @@ fn set_at<T>(slice: &mut [T], i: usize, val: T) {
     }
 }
 
-#[inline]
-pub(super) const fn invert_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sge => IntCond::Slt,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-    }
-}
-
-#[inline]
-pub(super) const fn swap_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Eq,
-        IntCond::Ne => IntCond::Ne,
-        IntCond::Ult => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ult,
-        IntCond::Ule => IntCond::Uge,
-        IntCond::Uge => IntCond::Ule,
-        IntCond::Slt => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Slt,
-        IntCond::Sle => IntCond::Sge,
-        IntCond::Sge => IntCond::Sle,
-    }
-}
-
 /// Returns `Some(true)` if `known` logically implies `query`, `Some(false)` if `known` contradicts `query`.
 #[inline]
 pub(super) fn implies(known: IntCond, query: IntCond) -> Option<bool> {
     if known == query {
         return Some(true);
     }
-    if known == invert_cond(query) {
+    if known == query.invert() {
         return Some(false);
     }
     match (known, query) {
@@ -155,26 +96,6 @@ pub(super) fn implies(known: IntCond, query: IntCond) -> Option<bool> {
         (IntCond::Eq, IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt) => Some(false),
         _ => None,
     }
-}
-
-#[inline]
-fn const_int(view: &View<'_>, inst: usize) -> Option<(u128, u32)> {
-    let ty = Ty(*view.tys.get(inst)?);
-    if !ty.is_scalar() || !ty.is_int() {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let word = *view.data.get(inst)?;
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(word, width),
-        Op::IconstWide => {
-            let at = to_idx(word);
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    Some((v, width))
 }
 
 /// Evaluates whether a known relation `f` (`a f.cond b`) with a constant RHS implies `q_a q_cond q_c`.
@@ -431,93 +352,6 @@ fn decompose_midpoint(view: &View<'_>, val: u32) -> Option<(u32, u32)> {
     match_half(l, r).or_else(|| match_half(r, l))
 }
 
-/// Unwraps up to 4 boolean wrappers (`Not`, `Xor(_, 1)`, `Trunc(Zext(i1))`,
-/// `Icmp(Eq|Ne, i1|Zext(i1), 0|1)`) and returns `(inner_cond, flipped)`.
-fn unwrap_bool_cond(view: &View<'_>, mut cond_val: u32) -> (u32, bool) {
-    let mut flipped = false;
-    for _ in 0..4 {
-        let ci = to_idx(cond_val);
-        if ci >= view.len() {
-            break;
-        }
-        match view.op(ci) {
-            Op::Not if Ty(at_u16(view.tys, ci)) == Ty::I1 => {
-                cond_val = at_u32(view.data, ci);
-                flipped = !flipped;
-            }
-            Op::Xor if Ty(at_u16(view.tys, ci)) == Ty::I1 => {
-                let pos = to_idx(at_u32(view.data, ci));
-                let (Some(&l), Some(&r)) = (view.extra.get(pos), view.extra.get(pos + 1)) else {
-                    break;
-                };
-                if const_int(view, to_idx(r)).is_some_and(|(k, _)| k == 1) {
-                    cond_val = l;
-                    flipped = !flipped;
-                } else if const_int(view, to_idx(l)).is_some_and(|(k, _)| k == 1) {
-                    cond_val = r;
-                    flipped = !flipped;
-                } else {
-                    break;
-                }
-            }
-            Op::Icmp => {
-                let cat = to_idx(at_u32(view.data, ci));
-                let Some(ic) = view.extra.get(cat).copied().and_then(IntCond::from_word) else {
-                    break;
-                };
-                if ic != IntCond::Eq && ic != IntCond::Ne {
-                    break;
-                }
-                let (Some(&lhs), Some(&rhs)) = (view.extra.get(cat + 1), view.extra.get(cat + 2)) else {
-                    break;
-                };
-                let (val, c) = if let Some((k, _)) = const_int(view, to_idx(rhs)).filter(|&(k, _)| k <= 1) {
-                    (lhs, k)
-                } else if let Some((k, _)) = const_int(view, to_idx(lhs)).filter(|&(k, _)| k <= 1) {
-                    (rhs, k)
-                } else {
-                    break;
-                };
-                let vi = to_idx(val);
-                if vi >= view.len() {
-                    break;
-                }
-                let inner_i1 = if Ty(at_u16(view.tys, vi)) == Ty::I1 {
-                    val
-                } else if view.op(vi) == Op::Zext {
-                    let src = at_u32(view.data, vi);
-                    if to_idx(src) < view.len() && Ty(at_u16(view.tys, to_idx(src))) == Ty::I1 {
-                        src
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                };
-                let is_inv = (c == 0 && ic == IntCond::Eq) || (c == 1 && ic == IntCond::Ne);
-                cond_val = inner_i1;
-                if is_inv {
-                    flipped = !flipped;
-                }
-            }
-            Op::Trunc if Ty(at_u16(view.tys, ci)) == Ty::I1 => {
-                let src = at_u32(view.data, ci);
-                let si = to_idx(src);
-                if si < view.len() && view.op(si) == Op::Zext {
-                    let inner = at_u32(view.data, si);
-                    if to_idx(inner) < view.len() && Ty(at_u16(view.tys, to_idx(inner))) == Ty::I1 {
-                        cond_val = inner;
-                        continue;
-                    }
-                }
-                break;
-            }
-            _ => break,
-        }
-    }
-    (cond_val, flipped)
-}
-
 /// Returns `Some(max_val)` if `root` is statically proven to lie in `0..=max_val` (unsigned)
 /// purely from its defining operation (`Lshr` by constant, `And` with mask, or `Zext`),
 /// independent of control-flow facts.
@@ -704,7 +538,7 @@ fn is_proven_uge_const(
         } else if f.b == val {
             if let Some((fc, fw)) = const_int(view, to_idx(f.a)) {
                 if fw == width
-                    && eval_const_range(swap_cond(f.cond), fc, IntCond::Uge, k, width) == Some(true)
+                    && eval_const_range(f.cond.swap(), fc, IntCond::Uge, k, width) == Some(true)
                 {
                     return true;
                 }
@@ -762,7 +596,7 @@ fn is_proven_ule_direct(
             if f.b == a
                 && let Some((fc, fw)) = const_int(view, to_idx(f.a))
                 && fw == width
-                && eval_const_range(swap_cond(f.cond), fc, IntCond::Ule, bc, width) == Some(true)
+                && eval_const_range(f.cond.swap(), fc, IntCond::Ule, bc, width) == Some(true)
             {
                 return true;
             }
@@ -1036,7 +870,7 @@ fn eval_fact_extra<A: Allocator>(
                 return Some(res);
             }
         } else if f.a == q_b && f.b == q_a {
-            if let Some(res) = implies(swap_cond(f.cond), q_cond) {
+            if let Some(res) = implies(f.cond.swap(), q_cond) {
                 return Some(res);
             }
         }
@@ -1045,7 +879,7 @@ fn eval_fact_extra<A: Allocator>(
     let q_const = if let Some((qc, w)) = const_int(view, to_idx(q_b)) {
         Some((q_a, q_cond, qc, w))
     } else if let Some((qc, w)) = const_int(view, to_idx(q_a)) {
-        Some((q_b, swap_cond(q_cond), qc, w))
+        Some((q_b, q_cond.swap(), qc, w))
     } else {
         None
     };
@@ -1069,7 +903,7 @@ fn eval_fact_extra<A: Allocator>(
             } else if f.b == qx {
                 if let Some((fc, fw)) = const_int(view, to_idx(f.a)) {
                     if fw == qw {
-                        if let Some(res) = eval_const_range(swap_cond(f.cond), fc, qc_cond, qc, qw) {
+                        if let Some(res) = eval_const_range(f.cond.swap(), fc, qc_cond, qc, qw) {
                             return Some(res);
                         }
                     }
@@ -1093,7 +927,7 @@ fn eval_fact_extra<A: Allocator>(
                 } else if nf.b == rhs {
                     const_int(view, to_idx(nf.a))
                         .and_then(|(nc, nw)| {
-                            eval_const_range(swap_cond(nf.cond), nc, IntCond::Uge, k, nw)
+                            eval_const_range(nf.cond.swap(), nc, IntCond::Uge, k, nw)
                         })
                         == Some(true)
                 } else {
@@ -1152,7 +986,7 @@ fn eval_fact_extra<A: Allocator>(
     if let Some(res) = try_affine_ult(q_a, q_b, q_cond) {
         return Some(res);
     }
-    if let Some(res) = try_affine_ult(q_b, q_a, swap_cond(q_cond)) {
+    if let Some(res) = try_affine_ult(q_b, q_a, q_cond.swap()) {
         return Some(res);
     }
     // 4. Binary-search midpoint bounds proof:
@@ -1201,7 +1035,7 @@ fn eval_fact_extra<A: Allocator>(
                 } else if f.b == hi {
                     const_int(view, to_idx(f.a))
                         .filter(|&(_, fw)| fw == qw)
-                        .map(|(fc, _)| (swap_cond(f.cond), fc))
+                        .map(|(fc, _)| (f.cond.swap(), fc))
                 } else {
                     None
                 };
@@ -1223,7 +1057,7 @@ fn eval_fact_extra<A: Allocator>(
             let lower_rel = if f.a == rhs && f.b == lo {
                 Some(f.cond)
             } else if f.a == lo && f.b == rhs {
-                Some(swap_cond(f.cond))
+                Some(f.cond.swap())
             } else {
                 None
             };
@@ -1246,7 +1080,7 @@ fn eval_fact_extra<A: Allocator>(
     if let Some(res) = try_midpoint(q_a, q_b, q_cond) {
         return Some(res);
     }
-    if let Some(res) = try_midpoint(q_b, q_a, swap_cond(q_cond)) {
+    if let Some(res) = try_midpoint(q_b, q_a, q_cond.swap()) {
         return Some(res);
     }
     // 5. Downward-offset bounds proof:
@@ -1289,7 +1123,7 @@ fn eval_fact_extra<A: Allocator>(
     if let Some(res) = try_sub_const_bound(q_a, q_b, q_cond) {
         return Some(res);
     }
-    if let Some(res) = try_sub_const_bound(q_b, q_a, swap_cond(q_cond)) {
+    if let Some(res) = try_sub_const_bound(q_b, q_a, q_cond.swap()) {
         return Some(res);
     }
     // 5b. Bitwise-AND mask & unsigned-remainder bounds proof:
@@ -1320,7 +1154,7 @@ fn eval_fact_extra<A: Allocator>(
     if let Some(res) = try_masked_bound(q_a, q_b, q_cond) {
         return Some(res);
     }
-    if let Some(res) = try_masked_bound(q_b, q_a, swap_cond(q_cond)) {
+    if let Some(res) = try_masked_bound(q_b, q_a, q_cond.swap()) {
         return Some(res);
     }
     // 6. One-step unsigned transitivity (`a < m && m <= b => a < b`, `a <= m && m < b => a < b`,
@@ -1373,7 +1207,7 @@ fn eval_fact_extra<A: Allocator>(
         if let Some(res) = try_transitive(q_a, q_b, q_cond) {
             return Some(res);
         }
-        if let Some(res) = try_transitive(q_b, q_a, swap_cond(q_cond)) {
+        if let Some(res) = try_transitive(q_b, q_a, q_cond.swap()) {
             return Some(res);
         }
     }
@@ -1406,7 +1240,7 @@ fn edge_br_rel(view: &View<'_>, pred: u32, target: u32, ordinal: u32) -> Option<
     } else {
         return None;
     };
-    let (raw_cv, flipped) = unwrap_bool_cond(view, cv);
+    let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(view, cv);
     let eff_true = is_true ^ flipped;
     let cvi = to_idx(raw_cv);
     if cvi >= view.len() || view.op(cvi) != Op::Icmp {
@@ -1416,7 +1250,7 @@ fn edge_br_rel(view: &View<'_>, pred: u32, target: u32, ordinal: u32) -> Option<
     let cond = IntCond::from_word(*view.extra.get(cat)?)?;
     let a = *view.extra.get(cat + 1)?;
     let b = *view.extra.get(cat + 2)?;
-    let implied = if eff_true { cond } else { invert_cond(cond) };
+    let implied = if eff_true { cond } else { cond.invert() };
     Some(RelFact { cond: implied, a, b })
 }
 
@@ -1510,7 +1344,7 @@ fn is_proven_ule<A: Allocator>(
                     return false;
                 }
                 let (t_ef, f_ef) = if edge_fact.is_none() {
-                    let (raw_cv, flipped) = unwrap_bool_cond(view, cond_v);
+                    let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(view, cond_v);
                     let cvi = to_idx(raw_cv);
                     if cvi < view.len() && view.op(cvi) == Op::Icmp {
                         let cat = to_idx(at_u32(view.data, cvi));
@@ -1518,8 +1352,8 @@ fn is_proven_ule<A: Allocator>(
                             && let (Some(&ca), Some(&cb)) =
                                 (view.extra.get(cat + 1), view.extra.get(cat + 2))
                         {
-                            let t_cond = if flipped { invert_cond(ic) } else { ic };
-                            let f_cond = invert_cond(t_cond);
+                            let t_cond = if flipped { ic.invert() } else { ic };
+                            let f_cond = t_cond.invert();
                             (
                                 Some(RelFact { cond: t_cond, a: ca, b: cb }),
                                 Some(RelFact { cond: f_cond, a: ca, b: cb }),
@@ -1742,7 +1576,7 @@ fn extract_assume_facts(
             continue;
         }
         add_bool((cv, is_true));
-        let (raw_cv, flipped) = unwrap_bool_cond(view, cv);
+        let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(view, cv);
         let eff_true = is_true ^ flipped;
         if raw_cv != cv {
             add_bool((raw_cv, eff_true));
@@ -1783,7 +1617,7 @@ fn extract_assume_facts(
                 if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
                     let a = at_u32(view.extra, cat + 1);
                     let bv = at_u32(view.extra, cat + 2);
-                    let implied = if eff_true { cond } else { invert_cond(cond) };
+                    let implied = if eff_true { cond } else { cond.invert() };
                     add_rel(RelFact { cond: implied, a, b: bv });
                 }
             }
@@ -1821,7 +1655,7 @@ fn refine_val_fact_from_rels(
             && let Some((fc, fw)) = const_int(view, to_idx(f.a))
             && fw == width
         {
-            (swap_cond(f.cond), fc & wmask)
+            (f.cond.swap(), fc & wmask)
         } else {
             continue;
         };
@@ -2130,7 +1964,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                             if let Some(dst) = bool_facts.get_mut(b) {
                                 push_unique_bool(dst, (cv, is_true));
                             }
-                            let (raw_cv, flipped) = unwrap_bool_cond(&view, cv);
+                            let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(&view, cv);
                             let eff_true = is_true ^ flipped;
                             if raw_cv != cv {
                                 if let Some(dst) = bool_facts.get_mut(b) {
@@ -2143,7 +1977,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                                 if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
                                     let a = at_u32(view.extra, cat + 1);
                                     let bv = at_u32(view.extra, cat + 2);
-                                    let implied = if eff_true { cond } else { invert_cond(cond) };
+                                    let implied = if eff_true { cond } else { cond.invert() };
                                     if let Some(dst) = block_facts.get_mut(b) {
                                         push_unique_fact(dst, RelFact { cond: implied, a, b: bv });
                                     }
@@ -2664,7 +2498,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                 let at = to_idx(at_u32(view.data, inst));
                 let cv = at_u32(view.extra, at);
                 let folded_cv = folded_const.get(to_idx(cv)).copied().flatten().or_else(|| {
-                    let (raw_cv, flipped) = unwrap_bool_cond(&view, cv);
+                    let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(&view, cv);
                     if raw_cv != cv {
                         folded_const
                             .get(to_idx(raw_cv))
@@ -2803,7 +2637,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                                     if let Some((c, w)) = const_int(&view, a) {
                                         info = Some(ThreadTarget {
                                             param_pos: bv - params.start,
-                                            cond: Some((swap_cond(cond), c, w)),
+                                            cond: Some((cond.swap(), c, w)),
                                             br_inst: term,
                                             m_params_start: params.start,
                                             m_params_len: params.len(),
@@ -2925,7 +2759,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                         }
                     };
                     let cat = to_u32(func.extra.len());
-                    func.extra.push(cond_word(rw.cond));
+                    func.extra.push(rw.cond.word());
                     func.extra.push(at_u32(&val_map, to_idx(rw.bound)));
                     func.extra.push(zero_mapped);
                     func.ops.push(icmp_op);
@@ -2994,123 +2828,17 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                     }
                 }
             }
-            let _ = copy_inst(&view, inst, &val_map, &mut func);
+            let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let dce = dead(func.view(), alloc)?;
     let coalesced = coalesce_cfg(dce.view(), alloc)?;
     Ok(BceOutput {
         func: coalesced,
         stats: BceStats { checks_eliminated: eliminated },
     })
-}
-
-fn copy_inst<A: Allocator>(view: &View<'_>, inst: usize, val_map: &[u32], func: &mut Func<A>) -> u32 {
-    use crate::op::{Field, Layout};
-    let op_b = at_u8(view.ops, inst);
-    let op = view.op(inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at_u32(val_map, to_idx(at_u32(view.data, inst))),
-        Layout::Data(_) => at_u32(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at_u32(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at_u32(view.extra, p));
-                        let n = to_idx(at_u32(view.extra, p + 1));
-                        func.extra.push(to_u32(n));
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        let scrutinee = at_u32(view.extra, src);
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(at_u32(view.extra, p));
-                            let an = to_idx(at_u32(view.extra, p + 1));
-                            func.extra.push(to_u32(an));
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op_b);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
 }
 
 #[cfg(test)]

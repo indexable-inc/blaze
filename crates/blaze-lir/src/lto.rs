@@ -17,7 +17,6 @@
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
-use core::convert::Infallible;
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Erased, SharedAlloc, Vec as OwnVec};
@@ -31,7 +30,6 @@ use crate::{
         ImportedRef, InlineError, InlinePolicy, SiteWeights, SummaryLookup,
         inline_guided_with_base_cache, inline_guided_with_cache,
     },
-    op::{Field, Layout, Word, walk},
     pgo::{IndirectSiteEntry, PgoSiteTable},
     simplify::{
         AegraphOpts, AllocRole, EscapeSummary, IndirectTarget, RegBudget, SimplifyError, SsaRegPlan,
@@ -43,7 +41,7 @@ use crate::{
         eliminate_redundant_checks, fuse_streams, hoist_loop_invariants, if_convert,
         memssa::{optimize_memssa, scalarize_small_memops}, plan_opportunistic_inlining,
         plan_ssa_regalloc, promote_heap_to_stack, propagate, rewrite_local_aos_to_soa,
-        scalar_replace, schedule_dag, slp_vectorize, speculative_devirt, summarize_escape,
+        scalar_replace, schedule_dag, slp_vectorize, speculative_devirt,
         superopt_a64, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
         vectorize_memchr_loops,
     },
@@ -705,27 +703,6 @@ fn is_scalar_non_ptr(ty: Ty) -> bool {
     )
 }
 
-#[inline]
-fn propagate_escape_target(
-    view: View<'_>,
-    target: crate::op::Target<'_>,
-    taint: &mut [u64],
-    changed: &mut bool,
-) {
-    let params = view.params(target.block);
-    for (k, arg) in target.args.iter().enumerate() {
-        let param = params.start.saturating_add(k);
-        let arg_taint = taint.get(arg.index()).copied().unwrap_or(0);
-        if let Some(slot) = taint.get_mut(param) {
-            let next = *slot | arg_taint;
-            if next != *slot {
-                *slot = next;
-                *changed = true;
-            }
-        }
-    }
-}
-
 /// Computes an interprocedural bottom-up [`EscapeSummary`] over `view`, consulting finalized
 /// lower-SCC callee escape masks via `callee_escape_mask(ref_id) -> Option<u64>`.
 ///
@@ -748,261 +725,30 @@ pub fn summarize_escape_with_callees<A: Allocator + Copy>(
         return EscapeSummary { param_escapes: u64::MAX, returns_fresh_alloc: false };
     }
 
-    let base = summarize_escape(view, alloc);
-    if base.param_escapes == 0 || !has_direct_call_like(view) {
-        return base;
-    }
-
-    let mut taint: OwnVec<u64, A> = OwnVec::from_elem_in(0u64, len, alloc);
-    for (k, inst) in entry_params.enumerate() {
-        if k < 64
-            && let Some(slot) = taint.get_mut(inst)
-        {
-            *slot = 1u64 << k;
-        }
-    }
-
-    for _ in 0..=len {
-        let mut changed = false;
+    let sources = crate::simplify::escape::escape_sources(view, alloc);
+    let mut param_escapes = sources.local;
+    if (sources.local | sources.calls) != 0 {
         for inst in 0..len {
-            match view.op(inst) {
-                Op::PtrAdd | Op::PtrWithAddr => {
-                    let base_val = view.operands(inst).value();
-                    let next = taint.get(inst).copied().unwrap_or(0)
-                        | taint.get(base_val.index()).copied().unwrap_or(0);
-                    if let Some(slot) = taint.get_mut(inst)
-                        && next != *slot
-                    {
-                        *slot = next;
-                        changed = true;
-                    }
+            let op = view.op(inst);
+            if !matches!(op, Op::Call | Op::TailCall | Op::Invoke) {
+                continue;
+            }
+            let mut o = view.operands(inst);
+            let callee = o.reference();
+            let _sig = o.sig();
+            if op == Op::Invoke {
+                let _normal = o.block();
+                let _unwind = o.block();
+            }
+            let mask = callee_escape_mask(callee).unwrap_or(u64::MAX);
+            for (k, arg) in o.values().iter().enumerate() {
+                if k >= 64 || (mask & (1u64 << k)) != 0 {
+                    param_escapes |= sources.taint.get(arg.index()).copied().unwrap_or(0);
                 }
-                Op::Freeze => {
-                    let v = view.operands(inst).value();
-                    let next = taint.get(inst).copied().unwrap_or(0)
-                        | taint.get(v.index()).copied().unwrap_or(0);
-                    if let Some(slot) = taint.get_mut(inst)
-                        && next != *slot
-                    {
-                        *slot = next;
-                        changed = true;
-                    }
-                }
-                Op::Select => {
-                    let mut o = view.operands(inst);
-                    let _cond = o.value();
-                    let a = o.value();
-                    let b = o.value();
-                    let next = taint.get(inst).copied().unwrap_or(0)
-                        | taint.get(a.index()).copied().unwrap_or(0)
-                        | taint.get(b.index()).copied().unwrap_or(0);
-                    if let Some(slot) = taint.get_mut(inst)
-                        && next != *slot
-                    {
-                        *slot = next;
-                        changed = true;
-                    }
-                }
-                Op::Jump => {
-                    let mut o = view.operands(inst);
-                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
-                }
-                Op::Br => {
-                    let mut o = view.operands(inst);
-                    let _cond = o.value();
-                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
-                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
-                }
-                Op::Switch => {
-                    let mut o = view.operands(inst);
-                    let scrut = o.value();
-                    propagate_escape_target(view, o.target(), taint.as_mut_slice(), &mut changed);
-                    for (_, tgt) in o.cases(scrut) {
-                        propagate_escape_target(view, tgt, taint.as_mut_slice(), &mut changed);
-                    }
-                }
-                _ => {}
             }
         }
-        if !changed {
-            break;
-        }
     }
-
-    let mut param_escapes = 0u64;
-    for inst in 0..len {
-        let op = view.op(inst);
-        match op {
-            Op::Load | Op::AtomicLoad | Op::MaskedLoad => {}
-            Op::Store | Op::AtomicStore | Op::MaskedStore => {
-                let val = view.operands(inst).value();
-                param_escapes |= taint.get(val.index()).copied().unwrap_or(0);
-            }
-            Op::AtomicRmw => {
-                let mut o = view.operands(inst);
-                let _rmw = o.word();
-                let _addr = o.value();
-                let opnd = o.value();
-                param_escapes |= taint.get(opnd.index()).copied().unwrap_or(0);
-            }
-            Op::Cmpxchg => {
-                let mut o = view.operands(inst);
-                let _addr = o.value();
-                let _expected = o.value();
-                let new_val = o.value();
-                param_escapes |= taint.get(new_val.index()).copied().unwrap_or(0);
-            }
-            Op::Memcpy
-            | Op::Memmove
-            | Op::Memset
-            | Op::Memcmp
-            | Op::PtrAdd
-            | Op::Freeze
-            | Op::PtrWithAddr
-            | Op::Select
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Assume
-            | Op::Jump
-            | Op::Br
-            | Op::Switch
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd => {}
-            Op::Call | Op::TailCall => {
-                let mut o = view.operands(inst);
-                let callee = o.reference();
-                let _sig = o.sig();
-                let args = o.values();
-                if let Some(mask) = callee_escape_mask(callee) {
-                    for (k, arg) in args.iter().enumerate() {
-                        if k >= 64 || (mask & (1u64 << k)) != 0 {
-                            param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
-                        }
-                    }
-                } else {
-                    for arg in args.iter() {
-                        param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
-                    }
-                }
-            }
-            Op::Invoke => {
-                let mut o = view.operands(inst);
-                let callee = o.reference();
-                let _sig = o.sig();
-                let _norm = o.block();
-                let _unw = o.block();
-                let args = o.values();
-                if let Some(mask) = callee_escape_mask(callee) {
-                    for (k, arg) in args.iter().enumerate() {
-                        if k >= 64 || (mask & (1u64 << k)) != 0 {
-                            param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
-                        }
-                    }
-                } else {
-                    for arg in args.iter() {
-                        param_escapes |= taint.get(arg.index()).copied().unwrap_or(0);
-                    }
-                }
-            }
-            _ => match op.info().layout {
-                Layout::None => {}
-                Layout::Data(Field::Value) => {
-                    let v = to_idx(view.data.get(inst).copied().unwrap_or(0));
-                    param_escapes |= taint.get(v).copied().unwrap_or(0);
-                }
-                Layout::Data(_) => {}
-                Layout::Extra(fields) => {
-                    if let Some(start) = view.data.get(inst).copied().and_then(|d| usize::try_from(d).ok())
-                        && let Some(words) = view.extra.get(start..)
-                    {
-                        let _ = walk(
-                            words,
-                            fields,
-                            Ty(view.tys.get(inst).copied().unwrap_or(0)),
-                            view.tys,
-                            &mut |word| -> Result<(), Infallible> {
-                                if let Word::Value(v) = word {
-                                    param_escapes |= taint.get(to_idx(v)).copied().unwrap_or(0);
-                                }
-                                Ok(())
-                            },
-                        );
-                    }
-                }
-            },
-        }
-    }
-
-    EscapeSummary {
-        param_escapes: param_escapes & base.param_escapes,
-        returns_fresh_alloc: false,
-    }
+    EscapeSummary { param_escapes, returns_fresh_alloc: false }
 }
 
 /// Promotes fixed-size non-escaping heap allocations in `view` to local stack slots using
@@ -3041,7 +2787,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     opt_optimize_body(func.view(), opts, alloc)
 }
 
@@ -3088,111 +2834,7 @@ fn is_tail_trailing_allowed(view: &View<'_>, inst: usize) -> bool {
     if op.info().flags.meanings_only(view.flags(inst)).0 != 0 {
         return false;
     }
-    matches!(
-        op,
-        Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Vconst
-            | Op::Null
-            | Op::Uninit
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Select
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Freeze
-            | Op::PtrAdd
-            | Op::PtrAddr
-            | Op::FromExposed
-            | Op::PtrWithAddr
-            | Op::FuncAddr
-            | Op::DataAddr
-            | Op::TlsAddr
-            | Op::SlotAddr
-            | Op::Splat
-            | Op::Extract
-            | Op::Insert
-            | Op::Shuffle
-            | Op::Swizzle
-            | Op::ReduceAdd
-            | Op::ReduceMul
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax
-            | Op::ReduceFadd
-            | Op::ReduceFmul
-            | Op::ReduceFmin
-            | Op::ReduceFmax
-            | Op::Bitmask
-    )
+    crate::simplify::dce::removable(op) || matches!(op, Op::FromExposed | Op::TlsAddr | Op::Swizzle)
 }
 
 /// Returns `true` if any value operand of `inst` is tainted in `taint`.
@@ -3946,7 +3588,7 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
         }
     }
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(Some((func, SelfTceStats { tail_calls_eliminated: sites })))
 }
 

@@ -78,7 +78,7 @@ use crate::{
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotId},
     op::{Field, Layout, RewriteSink, rewrite_fields},
     ty::Form,
-    verify::{VerifyError, verify},
+    VerifyError, verify,
 };
 
 #[path = "coroutine_unwind.rs"]
@@ -498,7 +498,7 @@ fn split_inner<A: Allocator + Clone>(
     region: Option<(Region, &[SlotName])>,
     alloc: A,
 ) -> Result<Split<A>, CoroutineError> {
-    crate::verify::verify_in(view, &alloc).map_err(CoroutineError::Verify)?;
+    verify::verify_in(view, &alloc).map_err(CoroutineError::Verify)?;
     let scratch = &alloc;
     let body = read(view, shape, panics, &scratch)?;
     let live = overlap::addressed(&body, &scratch);
@@ -571,8 +571,8 @@ fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<
 }
 
 /// Calls `f` with each block the terminator `at` leads to, and whether the edge is a
-/// suspend's cancel edge. A body that [`read`] took has no other terminator with an edge.
-fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
+/// suspend's cancel edge. Machine analysis also visits `asm_br` before [`read`] rejects it.
+pub(crate) fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
     let mut o = view.operands(at);
     match view.op(at) {
         Op::Jump => f(o.target().block, false),
@@ -600,26 +600,43 @@ fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
             f(o.block(), false);
             f(o.block(), false);
         }
-        // `return`, `trap`, `unreachable`, `cancelled`, `resume`: no edge. The one terminator
-        // with other edges (`asm_br`) is refused by `read` before anything asks.
+        Op::AsmBr => {
+            o.asm();
+            f(o.block(), false);
+            for &lbl in o.blocks() {
+                f(Block(lbl), false);
+            }
+        }
         _ => {}
     }
 }
 
 /// The blocks reached from `roots`, with or without suspends' cancel edges.
-fn reach<A: Allocator + Copy>(view: &View<'_>, roots: &[u32], cancel_edges: bool, alloc: &A) -> Vec<bool, A> {
+pub(crate) fn reach<A: Allocator + Copy>(
+    view: &View<'_>,
+    roots: &[u32],
+    cancel_edges: bool,
+    alloc: &A,
+) -> Vec<bool, A> {
     let mut seen = filled(view.blocks(), false, alloc);
-    let mut work = Vec::new_in(*alloc);
+    let mut work = Vec::with_capacity_in(view.blocks(), *alloc);
     for &root in roots {
-        if !seen[root as usize] {
-            seen[root as usize] = true;
+        let idx = Block(root).index();
+        if let Some(slot) = seen.get_mut(idx)
+            && !*slot
+        {
+            *slot = true;
             work.push(root);
         }
     }
     while let Some(b) = work.pop() {
         successors(view, view.terminator(Block(b)), |to, cancel| {
-            if (cancel_edges || !cancel) && !seen[to.index()] {
-                seen[to.index()] = true;
+            let idx = to.index();
+            if (cancel_edges || !cancel)
+                && let Some(slot) = seen.get_mut(idx)
+                && !*slot
+            {
+                *slot = true;
                 work.push(to.0);
             }
         });
@@ -1409,7 +1426,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                 let start = self.func.extra.len() as u32;
                 self.func.extra.push(pending.len() as u32);
                 for value in pending.iter() {
-                    self.put_value(value.0);
+                    let Ok(()) = self.put_value(value.0);
                 }
                 self.raw(Op::Return, 0, Ty::NONE, start, 0, loc);
                 return;
@@ -1442,19 +1459,21 @@ impl<S: Allocator + Copy, A: Allocator> RewriteSink for Emit<'_, '_, S, A> {
     type Error = Infallible;
 
     /// Appends, to `extra`, the word that stands for the body's `value` in the current block.
-    fn put_value(&mut self, value: u32) {
+    fn put_value(&mut self, value: u32) -> Result<(), Self::Error> {
         if self.fetched_in[value as usize] == self.current {
             self.func.extra.push(self.fetched[value as usize]);
         } else {
             self.fixups.push((self.func.extra.len() as u32, false));
             self.func.extra.push(value);
         }
+        Ok(())
     }
 
-    fn put_block(&mut self, block: u32) {
+    fn put_block(&mut self, block: u32) -> Result<(), Self::Error> {
         let to = self.block_map[block as usize];
         debug_assert!(to != NONE, "an edge of a held block leads to a held block");
         self.func.extra.push(to);
+        Ok(())
     }
 
     fn put_slot(&mut self, slot: u32) -> Result<(), Infallible> {
@@ -1658,7 +1677,7 @@ fn emit<S: Allocator + Copy, A: Allocator + Clone>(
     }
     // As the builder does: the output is checked in debug builds.
     if cfg!(debug_assertions) {
-        crate::verify::verify_in(func.view(), func.allocator()).map_err(|error| CoroutineError::Output(which, error))?;
+        verify::verify_in(func.view(), func.allocator()).map_err(|error| CoroutineError::Output(which, error))?;
     }
     Ok(func)
 }

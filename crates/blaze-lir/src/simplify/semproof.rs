@@ -48,16 +48,17 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
-    set_at, to_idx, to_u32,
+    dce::{
+        EdgeEdit, EmitVal, NONE, ValFixup, apply_fixups_with, copy_recording_fixups,
+        dead, filled,
+    },
+    at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     cfg::CfgAnalysis,
     func::{ParamKind, SigId},
-    op::{Field, Layout},
-    verify,
 };
 
 /// Semantic proof attached to an entry parameter of a function.
@@ -453,27 +454,6 @@ enum FoldKind {
     NonZero,
     Range,
 }
-
-#[inline]
-fn swap_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Eq,
-        IntCond::Ne => IntCond::Ne,
-        IntCond::Ult => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ult,
-        IntCond::Ule => IntCond::Uge,
-        IntCond::Uge => IntCond::Ule,
-        IntCond::Slt => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Slt,
-        IntCond::Sle => IntCond::Sge,
-        IntCond::Sge => IntCond::Sle,
-    }
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 { s.get(i).copied().unwrap_or(0) }
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 { s.get(i).copied().unwrap_or(0) }
 
 #[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
@@ -1000,7 +980,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                         eval_semantic_icmp(
                             at_bool(&val_non_zero, rhs),
                             val_range.get(rhs).copied().flatten(),
-                            swap_cond(cond),
+                            cond.swap(),
                             k,
                             is_ptr,
                         )
@@ -1402,9 +1382,19 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     let cold_unreach_blk = to_u32(blocks);
 
     let mut val_map = filled(len, NONE, &alloc);
-    // Fixups for any value reference whose target hasn't been emitted yet (non-RPO layouts):
-    // `(index_in_column, in_data_col, original_val_id)`.
-    let mut val_fixups: Vec<(usize, bool, u32), A> = Vec::new_in(alloc);
+    let mut val_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    // Resolve aliases before deferring a use so the fixup names the surviving definition.
+    let mut copy = |inst: usize, val_map: &[u32], func: &mut Func<A>, edges: EdgeEdit<'_>| {
+        copy_recording_fixups(
+            &view,
+            inst,
+            |v| EmitVal::resolve(val_map, resolve_alias(&alias, v)),
+            None,
+            func,
+            |fix| val_fixups.push(fix),
+            edges,
+        )
+    };
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -1419,14 +1409,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 if let Some(hb) = hoist_into.get(b) {
                     for &h_inst in hb {
                         let hi = to_idx(h_inst);
-                        let new_idx = emit_copied_inst(
-                            &view,
-                            hi,
-                            &alias,
-                            &val_map,
-                            &mut val_fixups,
-                            &mut func,
-                        );
+                        let new_idx = copy(hi, &val_map, &mut func, EdgeEdit::Keep);
                         set_at(&mut val_map, hi, new_idx);
                     }
                 }
@@ -1448,21 +1431,13 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 continue;
             }
 
-            if at_bool(&elide_switch_default, inst) {
-                let idx = emit_switch_with_unreachable_default(
-                    &view,
-                    inst,
-                    cold_unreach_blk,
-                    &alias,
-                    &val_map,
-                    &mut val_fixups,
-                    &mut func,
-                );
-                set_at(&mut val_map, inst, idx);
-                continue;
-            }
-
-            let mapped = emit_copied_inst(&view, inst, &alias, &val_map, &mut val_fixups, &mut func);
+            let edges = if at_bool(&elide_switch_default, inst) {
+                // Only the default edge changes. The cold unreachable block takes no parameters.
+                EdgeEdit::Redirect { ordinal: 0, block: cold_unreach_blk, drop_args: true }
+            } else {
+                EdgeEdit::Keep
+            };
+            let mapped = copy(inst, &val_map, &mut func, edges);
             set_at(&mut val_map, inst, mapped);
         }
     }
@@ -1478,257 +1453,15 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         func.locs.push(0);
     }
 
-    // Patch any deferred value fixups.
-    for &(place, in_data, orig_v) in &val_fixups {
-        let resolved = resolve_alias(&alias, orig_v);
-        let mapped = at_u32(&val_map, to_idx(resolved));
-        if mapped == NONE {
-            return Err(SimplifyError::Refused {
-                inst: to_idx(orig_v),
-                what: "unresolved value reference after semantic proof rewrite",
-            });
-        }
-        if in_data {
-            set_at(&mut func.data, place, mapped);
-        } else {
-            set_at(&mut func.extra, place, mapped);
-        }
-    }
+    apply_fixups_with(&mut func, &val_map, &val_fixups, |fix| SimplifyError::Refused {
+        inst: to_idx(fix.old_val()),
+        what: "unresolved value reference after semantic proof rewrite",
+    })?;
 
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
     crate::verify::verify_in(cleaned.view(), cleaned.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SemProofOutput { func: cleaned, stats })
-}
-
-#[inline]
-fn map_val_or_fixup<A: Allocator>(
-    orig_v: u32,
-    alias: &[u32],
-    val_map: &[u32],
-    val_fixups: &mut Vec<(usize, bool, u32), A>,
-    place: usize,
-    in_data: bool,
-) -> u32 {
-    let resolved = resolve_alias(alias, orig_v);
-    let mapped = at_u32(val_map, to_idx(resolved));
-    if mapped == NONE {
-        val_fixups.push((place, in_data, resolved));
-        0
-    } else {
-        mapped
-    }
-}
-
-fn emit_copied_inst<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    alias: &[u32],
-    val_map: &[u32],
-    val_fixups: &mut Vec<(usize, bool, u32), A>,
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let next_idx = func.ops.len();
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            map_val_or_fixup(inst_data, alias, val_map, val_fixups, next_idx, true)
-        }
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            let mut scrutinee = None;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let ev = at_u32(view.extra, p);
-                        scrutinee = Some(ev);
-                        let place = func.extra.len();
-                        let mv = map_val_or_fixup(ev, alias, val_map, val_fixups, place, false);
-                        func.extra.push(mv);
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            let place = func.extra.len();
-                            let mv = map_val_or_fixup(
-                                at_u32(view.extra, p + k),
-                                alias,
-                                val_map,
-                                val_fixups,
-                                place,
-                                false,
-                            );
-                            func.extra.push(mv);
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at_u32(view.extra, p));
-                        let n_u32 = at_u32(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            let place = func.extra.len();
-                            let mv = map_val_or_fixup(
-                                at_u32(view.extra, p + k),
-                                alias,
-                                val_map,
-                                val_fixups,
-                                place,
-                                false,
-                            );
-                            func.extra.push(mv);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let s_val = scrutinee.unwrap_or_else(|| at_u32(view.extra, src));
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(s_val))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(at_u32(view.extra, p));
-                            let an_u32 = at_u32(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                let place = func.extra.len();
-                                let mv = map_val_or_fixup(
-                                    at_u32(view.extra, p + k),
-                                    alias,
-                                    val_map,
-                                    val_fixups,
-                                    place,
-                                    false,
-                                );
-                                func.extra.push(mv);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
-}
-
-/// Emits `Op::Switch` at `inst` with its default target redirected to `(cold_unreach_blk, &[])`.
-fn emit_switch_with_unreachable_default<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    cold_unreach_blk: u32,
-    alias: &[u32],
-    val_map: &[u32],
-    val_fixups: &mut Vec<(usize, bool, u32), A>,
-    func: &mut Func<A>,
-) -> u32 {
-    let src = to_idx(at_u32(view.data, inst));
-    let dst = to_u32(func.extra.len());
-    let scrutinee = at_u32(view.extra, src);
-    let place = func.extra.len();
-    let mv_scrut = map_val_or_fixup(scrutinee, alias, val_map, val_fixups, place, false);
-    func.extra.push(mv_scrut);
-
-    // Replace default target with `(cold_unreach_blk, 0 args)`.
-    let old_def_argc = to_idx(at_u32(view.extra, src + 2));
-    func.extra.push(cold_unreach_blk);
-    func.extra.push(0);
-
-    // Copy all explicit cases verbatim with remapped argument values.
-    let mut p = src + 3 + old_def_argc;
-    let n_cases_u32 = at_u32(view.extra, p);
-    let n_cases = to_idx(n_cases_u32);
-    func.extra.push(n_cases_u32);
-    p += 1;
-    let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-    for _ in 0..n_cases {
-        for k in 0..w {
-            func.extra.push(at_u32(view.extra, p + k));
-        }
-        p += w;
-        func.extra.push(at_u32(view.extra, p));
-        let an_u32 = at_u32(view.extra, p + 1);
-        let an = to_idx(an_u32);
-        func.extra.push(an_u32);
-        p += 2;
-        for k in 0..an {
-            let ap = func.extra.len();
-            let mv = map_val_or_fixup(at_u32(view.extra, p + k), alias, val_map, val_fixups, ap, false);
-            func.extra.push(mv);
-        }
-        p += an;
-    }
-
-    let idx = to_u32(func.ops.len());
-    func.ops.push(Op::Switch.to_byte());
-    func.flags.push(at_u8(view.flags, inst));
-    func.tys.push(at_u16(view.tys, inst));
-    func.data.push(dst);
-    func.attrs.push(at_u32(view.attrs, inst));
-    func.locs.push(at_u32(view.locs, inst));
-    idx
 }
 
 #[cfg(test)]
