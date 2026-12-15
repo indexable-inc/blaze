@@ -2,6 +2,20 @@
 
 use super::*;
 
+fn target_bytes(isa: Isa) -> [u8; 3] {
+    let os = match isa.os {
+        Os::MacOs => 1,
+        Os::Linux => 2,
+    };
+    let arch = match isa.arch {
+        blaze_emit::Arch::Arm64 => 1,
+        blaze_emit::Arch::X86_64 => 2,
+        blaze_emit::Arch::Nvptx64 => 3,
+        blaze_emit::Arch::Amdgpu => 4,
+    };
+    [os, arch, u8::from(isa.lse)]
+}
+
 /// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
 /// persisted `BLZLIR03` record so warm `BZEX01` runs hit `BLZLIR03` in O(1) with zero front-end work.
 const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
@@ -16,16 +30,12 @@ pub(super) fn blzlir_base_ptr_key(
     isa: Isa,
     features: u64,
 ) -> CasKey {
-    let os_byte: u8 = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
     let mut h = Hasher::new(BLZLIR_BASE_PTR_DOMAIN);
     h.part(&blaze_lir::persist::SCHEMA.0.0);
     h.part(&symbol);
     h.part(&base_key);
     h.part(producer.as_bytes());
-    h.part(&[os_byte, u8::from(isa.lse)]);
+    h.part(&target_bytes(isa));
     h.part(&features.to_le_bytes());
     CasKey(h.finish())
 }
@@ -39,26 +49,22 @@ pub(super) fn load_blzlir_by_base_key<'m, D: Driver>(
     producer: LtoProducerId,
     isa: Isa,
     features: u64,
-) -> Option<(&'m [u8], CasKey, CasKey)> {
+) -> Result<Option<(&'m [u8], CasKey, CasKey)>, LentError> {
     let ptr = blzlir_base_ptr_key(symbol, base_key, producer, isa, features);
-    let rec = optional_cas(lent.pointed(ReservedTag::Code.tag(), &ptr))?;
-    Some((cached_lir_bytes(lent, rec)?, ptr, rec))
+    let Some(rec) = opt_target(lent, ptr)? else { return Ok(None) };
+    Ok(cached_lir_bytes(lent, rec)?.map(|bytes| (bytes, ptr, rec)))
 }
 
-fn cached_lir_bytes<D: Driver>(lent: &Lent<D, StoreAlloc>, record: CasKey) -> Option<&[u8]> {
-    let held = optional_cas(lent.get(&record))?;
-    (held.tag == ReservedTag::Code.tag() && held.bytes.starts_with(BUILT_LIR_CACHE_MAGIC))
-        .then_some(held.bytes)
-}
-
-pub(super) fn optional_cas<T>(result: Result<Option<T>, LentError>) -> Option<T> {
-    match result {
-        Ok(value) => value,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::OptionalOptCas);
-            None
-        }
+pub(super) fn cached_lir_bytes<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    record: CasKey,
+) -> Result<Option<&[u8]>, LentError> {
+    let Some(held) = lent.get(&record)? else { return Ok(None) };
+    let tag = ReservedTag::Code.tag();
+    if held.tag != tag {
+        return Err(LentError::TargetTag { name: record, target: record, want: tag, found: held.tag });
     }
+    Ok(Some(held.bytes))
 }
 
 #[derive(Clone, Copy)]
@@ -86,29 +92,45 @@ impl<'m> CachedLir<'m> {
         machine: ExportLtoMachine,
     ) -> Option<Self> {
         let front = lazy.image_sources().0;
-        if let Some(key) = front.blzlir_key(&symbol) {
-            let record = CasKey(ContentId(key));
-            if let Some(bytes) = cached_lir_bytes(lent, record) {
-                return Some(Self { bytes, record, pointer: None });
+        let lookup = || -> Result<Option<Self>, LentError> {
+            if let Some(key) = front.blzlir_key(&symbol) {
+                let record = CasKey(ContentId(key));
+                if let Some(bytes) = cached_lir_bytes(lent, record)? {
+                    return Ok(Some(Self { bytes, record, pointer: None }));
+                }
+            }
+            let base = match source {
+                LirProbe::Root(key) => key,
+                LirProbe::Osr | LirProbe::Callee => {
+                    let Some((_, key)) = needs.symbol_slot_key(&symbol) else { return Ok(None) };
+                    key.0.0
+                }
+            };
+            let producer = front.producer();
+            if let Some((bytes, ptr, record)) =
+                load_blzlir_by_base_key(lent, symbol, base, producer, isa, machine.features)?
+            {
+                return Ok(Some(Self { bytes, record, pointer: Some(ptr) }));
+            }
+            // Root and OSR can reuse an already-started walk without waking the front end.
+            // Keep bounded callee scans independent of the walk.
+            if matches!(source, LirProbe::Callee) {
+                return Ok(None);
+            }
+            let Some(record) = lazy.cached_blzlir_key(symbol, base, producer, machine) else { return Ok(None) };
+            Ok(cached_lir_bytes(lent, record)?.map(|bytes| Self { bytes, record, pointer: None }))
+        };
+        match lookup() {
+            Ok(Some(hit)) if !hit.bytes.starts_with(BUILT_LIR_CACHE_MAGIC) => {
+                front.opt_malformed.set(front.opt_malformed.get().saturating_add(1));
+                None
+            }
+            Ok(hit) => hit,
+            Err(why) => {
+                front.record_lir_error(why);
+                None
             }
         }
-        let base = match source {
-            LirProbe::Root(key) => key,
-            LirProbe::Osr | LirProbe::Callee => needs.symbol_slot_key(&symbol)?.1.0.0,
-        };
-        let producer = front.producer();
-        if let Some((bytes, ptr, record)) =
-            load_blzlir_by_base_key(lent, symbol, base, producer, isa, machine.features)
-        {
-            return Some(Self { bytes, record, pointer: Some(ptr) });
-        }
-        // Root and OSR can reuse an already-started walk without waking the front end.
-        // Keep bounded callee scans independent of the walk.
-        if matches!(source, LirProbe::Callee) {
-            return None;
-        }
-        let (bytes, record) = lazy.fetch_cached_blzlir(symbol, base, producer, machine, lent)?;
-        Some(Self { bytes, record, pointer: None })
     }
 
     pub(super) fn retain(self, roots: &mut AVec<'_, CasKey>) -> &'m [u8] {
@@ -133,30 +155,29 @@ const OPT_CODE_TAG: &[u8] = b"sota-tier-up-v2";
 /// compatibility; Rule 21: disjoint from non-inlined records and covers every inlined callee's
 /// `(symbol, blzlir_digest)`).
 const OPT_INLINED_CODE_TAG: &[u8] = b"sota-tier-up-v2-inlined";
-/// CAS pointer domain mapping `(symbol, base_code_key, isa, features)` to a tiny `BZSI` manifest
+/// CAS pointer domain mapping `(symbol, base_code_key, isa, features, producer)` to a tiny `BZSI` manifest
 /// of `(callee_sym, callee_base_key, callee_blzlir_digest)` rows verified before serving an
 /// inlined opt `CodeRecord` (wire/CAS domain preserved for published/cache compatibility; see
 /// `docs/plan/design/caches.md`; Rule 21: guarantees zero stale inlined bodies after a callee edit).
 const OPT_DEPS_PTR_DOMAIN: &str = "blaze-cli sota inlined deps ptr 1";
 /// CAS payload domain for `BZSI` opt inline-dependency manifests (wire/CAS domain preserved for
 /// published/cache compatibility; see `docs/plan/design/caches.md`).
-const OPT_DEPS_REC_DOMAIN: &str = "blaze-cli sota inlined deps rec 1";
+pub(super) const OPT_DEPS_REC_DOMAIN: &str = "blaze-cli sota inlined deps rec 1";
 /// Magic header for `BZSI` opt inline-dependency manifests.
-const OPT_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZSI";
+pub(super) const OPT_INLINED_DEPS_MAGIC: [u8; 4] = *b"BZSI";
 /// Explicit upper bound on inlined callee dependencies persisted per opt record (Rule 18).
 const MAX_OPT_INLINED_DEPS: usize = 256;
 
 /// Portable baseline [`ExportLtoMachine`] for `isa` (no M4-only extensions like SME/SME2/CSSC/SHA3)
 /// so `TRUSTED_BUILDER` publishes `Namespace::PUBLIC` opt records usable on every machine of the
-/// target OS/ISA without SIGILL, while developer machines still hit them via [`load_opt_cas_for_machine`].
+/// target OS/ISA without SIGILL, while developers still hit them via [`load_opt_cas_for_machine_with_deps`].
 pub(crate) fn portable_opt_machine(isa: Isa) -> ExportLtoMachine {
-    let mut machine = export_machine(isa);
-    if isa.arch == blaze_emit::Arch::X86_64 {
-        machine.features = ExportLtoMachine::X64_LEVEL;
-        return machine;
+    // This runs per symbol. Never query the host's optional CPU features here.
+    let mut machine = blaze_emit::opt::portable_machine(isa);
+    if isa.arch == blaze_emit::Arch::Arm64 {
+        // The published ARM baseline predates SHA2 in the emitter's default set.
+        machine.features &= !ExportLtoMachine::SHA2;
     }
-    machine.features = (if isa.lse { ExportLtoMachine::LSE } else { 0 })
-        | (if isa.os == Os::MacOs { ExportLtoMachine::DOTPROD | ExportLtoMachine::CRC32 } else { 0 });
     machine
 }
 
@@ -179,7 +200,7 @@ enum OptPointer {
 }
 
 impl OptPointer {
-    fn hasher(self, symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> Hasher {
+    fn hasher(self, symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64, producer: LtoProducerId) -> Hasher {
         let (domain, tag) = match self {
             Self::Code => (OPT_CODE_KEY_DOMAIN, OPT_CODE_TAG),
             Self::InlinedCode => (OPT_CODE_KEY_DOMAIN, OPT_INLINED_CODE_TAG),
@@ -187,39 +208,33 @@ impl OptPointer {
         };
         let mut h = Hasher::new(domain);
         h.part(tag);
+        h.part(producer.as_bytes());
         h.part(&symbol);
         h.part(&base_code_key);
-        let os_byte: u8 = match isa.os {
-            Os::MacOs => 1,
-            Os::Linux => 2,
+        let [os_byte, arch_byte, lse] = target_bytes(isa);
+        let tier_byte = match TierName::Optimizer {
+            TierName::Reference => 0,
+            TierName::Fast => 1,
+            TierName::Optimizer => 2,
         };
-        // The manifest wire format omits both the tier and the optional x86_64 part.
-        match self {
-            Self::Dependencies => {
-                h.part(&[os_byte, u8::from(isa.lse)]);
-            }
-            Self::Code | Self::InlinedCode => {
-                let tier_byte: u8 = match TierName::Optimizer {
-                    TierName::Reference => 0,
-                    TierName::Fast => 1,
-                    TierName::Optimizer => 2,
-                };
-                h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
-                if isa.arch == blaze_emit::Arch::X86_64 {
-                    h.part(b"x86_64");
-                }
-            }
-        }
+        // Both the manifest and the executable address bind the complete target.
+        h.part(&[os_byte, arch_byte, lse, tier_byte]);
         h.part(&features.to_le_bytes());
         h
     }
 }
 
 /// Deterministic, input-complete CAS key for an opt-tiered `CodeRecord` (Rule 21),
-/// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
-/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimizer`.
-pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
-    CasKey(OptPointer::Code.hasher(symbol, base_code_key, isa, features).finish())
+/// covering `symbol`, the baseline identity, optimizer producer (even for content-keyed
+/// baselines), ISA, `features`, and `TierName::Optimizer`.
+pub(crate) fn opt_ptr_key(
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+    producer: LtoProducerId,
+) -> CasKey {
+    CasKey(OptPointer::Code.hasher(symbol, base_code_key, isa, features, producer).finish())
 }
 
 /// Rule 21 input-complete CAS key for an opt-tiered `CodeRecord` that spliced cross-function
@@ -234,12 +249,13 @@ pub(crate) fn opt_ptr_key_with_inlined(
     base_code_key: [u8; 32],
     isa: Isa,
     features: u64,
+    producer: LtoProducerId,
     inlined_callees: &[([u8; 32], [u8; 32])],
 ) -> CasKey {
     if inlined_callees.is_empty() {
-        return opt_ptr_key(symbol, base_code_key, isa, features);
+        return opt_ptr_key(symbol, base_code_key, isa, features, producer);
     }
-    let mut h = OptPointer::InlinedCode.hasher(symbol, base_code_key, isa, features);
+    let mut h = OptPointer::InlinedCode.hasher(symbol, base_code_key, isa, features, producer);
     let count_u32 = u32::try_from(inlined_callees.len()).unwrap_or(u32::MAX);
     h.part(&count_u32.to_le_bytes());
     for &(callee_sym, callee_digest) in inlined_callees {
@@ -249,14 +265,15 @@ pub(crate) fn opt_ptr_key_with_inlined(
     CasKey(h.finish())
 }
 
-/// CAS pointer key to the `BZSI` inline-dependency manifest for `(symbol, base_code_key, isa, features)`.
+/// CAS pointer key to the `BZSI` inline-dependency manifest for `(symbol, base_code_key, isa, features, producer)`.
 pub(crate) fn opt_deps_ptr_key(
     symbol: [u8; 32],
     base_code_key: [u8; 32],
     isa: Isa,
     features: u64,
+    producer: LtoProducerId,
 ) -> CasKey {
-    CasKey(OptPointer::Dependencies.hasher(symbol, base_code_key, isa, features).finish())
+    CasKey(OptPointer::Dependencies.hasher(symbol, base_code_key, isa, features, producer).finish())
 }
 
 /// One verified cross-function callee dependency persisted in a `BZSI` opt inline-deps manifest.
@@ -311,12 +328,13 @@ pub(super) fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> 
 /// and writing a verified `BZSI` dep-manifest whenever cross-function callees were spliced.
 /// Roots all pairs and reports whether the code or its dependency manifest changed.
 #[expect(clippy::too_many_arguments, reason = "Rule 21 opt CAS save over lent, key inputs, inlined callees, base-key lookup, and root accumulator")]
-pub(super) fn save_opt_cas_with_inlined<D: Driver>(
+pub(crate) fn save_opt_cas_with_inlined<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     symbol: [u8; 32],
     base_key: [u8; 32],
     isa: Isa,
     features: u64,
+    producer: LtoProducerId,
     code_bytes: &[u8],
     inlined_callees: &[([u8; 32], [u8; 32])],
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
@@ -336,20 +354,29 @@ pub(super) fn save_opt_cas_with_inlined<D: Driver>(
     if !deps.is_empty() && manifest.is_none() {
         return Ok(false);
     }
-    let ptr = opt_ptr_key_with_inlined(symbol, base_key, isa, features, inlined_callees);
+    let ptr = opt_ptr_key_with_inlined(symbol, base_key, isa, features, producer, inlined_callees);
     let (rec, code_changed) = save_opt_cas(lent, ptr, code_bytes)?;
     opt_cas_keys.push((ptr, rec));
     let Some(manifest) = manifest else { return Ok(code_changed) };
-    let ptr = opt_deps_ptr_key(symbol, base_key, isa, features);
-    let (rec, manifest_changed) = save_local_opt_record(lent, ptr, OPT_DEPS_REC_DOMAIN, &manifest)?;
+    let ptr = opt_deps_ptr_key(symbol, base_key, isa, features, producer);
+    let (rec, manifest_changed) = save_local_opt_record(lent, ptr, OptPointer::Dependencies, &manifest)?;
     opt_cas_keys.push((ptr, rec));
     Ok(code_changed || manifest_changed)
 }
 
-/// Loads a cached opt `CodeRecord` for `(symbol, base_code_key, isa, host_features)`, verifying
-/// any `BZSI` cross-function inline-dependency manifest against `base_key_of` first (Rule 21:
-/// if ANY spliced callee's current `base_key` changed, returns `Ok(None)` so stale inlined machine
-/// code is NEVER served!).
+/// A rejected dependency is a clean invalidation. Malformed records must not
+/// authorize a warm checkpoint, and storage errors travel separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptLookup<'m> {
+    Hit((CasKey, CasKey, &'m [u8])),
+    Miss,
+    RejectedDependency,
+    Malformed,
+}
+
+/// Probe exact and portable records using the same manifest verification on
+/// every path. A plain record binds no callees, so it remains usable even if
+/// an older inline manifest has gone stale.
 #[expect(clippy::too_many_arguments, reason = "opt lookup takes the store, target identity, callee lookup, roots and scratch allocator")]
 pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
@@ -357,90 +384,86 @@ pub(super) fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
     base_code_key: [u8; 32],
     isa: Isa,
     host_features: u64,
+    producer: LtoProducerId,
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
     opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
     alloc: Alloc<'_>,
-) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
-    let deps_ptr = opt_deps_ptr_key(symbol, base_code_key, isa, host_features);
-    if let Some(deps_rec) = opt_target(lent, deps_ptr)?
-        && let Some(held) = lent.get(&deps_rec)?
-    {
-        if ContentId::of(OPT_DEPS_REC_DOMAIN, held.bytes) != deps_rec.0 {
-            return Ok(None);
-        }
-        let Some(deps) = decode_opt_inlined_deps_in(held.bytes, alloc) else {
-            return Ok(None);
-        };
-        let mut pairs = with alloc = alloc { Scratch::with_capacity(deps.len()) };
-        for d in deps.iter() {
-            if base_key_of(&d.callee_sym) != Some(d.callee_base_key) {
-                // Rule 21 invalidation: at least one inlined callee changed since this opt record
-                // was compiled -> refuse stale record and force fresh Tier-1 recompilation!
-                return Ok(None);
+) -> Result<OptLookup<'m>, LentError> {
+    let portable = portable_opt_machine(isa).features;
+    let mut miss = OptLookup::Miss;
+    let fallback = (portable != host_features && portable & !host_features == 0).then_some(portable);
+    for features in [Some(host_features), fallback].into_iter().flatten() {
+        let deps_ptr = opt_deps_ptr_key(symbol, base_code_key, isa, features, producer);
+        if let Some(deps_rec) = opt_target(lent, deps_ptr)?
+            && let Some(held) = lent.get(&deps_rec)?
+        {
+            if held.tag != ReservedTag::Code.tag() || ContentId::of(OPT_DEPS_REC_DOMAIN, held.bytes) != deps_rec.0 {
+                return Ok(OptLookup::Malformed);
             }
-            with alloc = alloc {
-                pairs.push((d.callee_sym, d.callee_lir_digest));
+            let Some(deps) = decode_opt_inlined_deps_in(held.bytes, alloc) else {
+                return Ok(OptLookup::Malformed);
+            };
+            if deps.iter().all(|d| base_key_of(&d.callee_sym) == Some(d.callee_base_key)) {
+                let mut pairs = with alloc = alloc { Scratch::with_capacity(deps.len()) };
+                for d in deps.iter() {
+                    with alloc = alloc { pairs.push((d.callee_sym, d.callee_lir_digest)); }
+                }
+                let ptr = opt_ptr_key_with_inlined(symbol, base_code_key, isa, features, producer, pairs.as_slice());
+                match load_opt_cas(lent, ptr, isa)? {
+                    hit @ OptLookup::Hit(_) => {
+                        opt_cas_keys.push((deps_ptr, deps_rec));
+                        return Ok(hit);
+                    }
+                    OptLookup::Miss => {}
+                    rejected @ (OptLookup::Malformed | OptLookup::RejectedDependency) => return Ok(rejected),
+                }
+            } else {
+                miss = OptLookup::RejectedDependency;
             }
         }
-        let inlined_ptr =
-            opt_ptr_key_with_inlined(symbol, base_code_key, isa, host_features, pairs.as_slice());
-        if let Some(hit) = load_opt_cas(lent, inlined_ptr)? {
-            opt_cas_keys.push((deps_ptr, deps_rec));
-            return Ok(Some(hit));
+        let ptr = opt_ptr_key(symbol, base_code_key, isa, features, producer);
+        match load_opt_cas(lent, ptr, isa)? {
+            OptLookup::Miss => {}
+            result @ (OptLookup::Hit(_) | OptLookup::Malformed | OptLookup::RejectedDependency) => return Ok(result),
         }
-        return Ok(None);
     }
-    load_opt_cas_for_machine(lent, symbol, base_code_key, isa, host_features)
+    Ok(miss)
 }
 
-/// Looks up a previously cached opt `CodeRecord` in CAS under `ReservedTag::Code` and verifies
-/// its `CodeView` header before returning `(ptr_key, rec_key, bytes)`.
-///
-/// Supports BOTH direct `ReservedTag::Code` records stored at `ptr` (used for `Namespace::PUBLIC`
-/// R2-published `std` + `bstd` opt records, since `Lent::point` is `LOCAL`-only) and legacy
-/// `Namespace::LOCAL` pointer entries (`LentError::PointerTag`).
-pub(crate) fn load_opt_cas<'m, D: Driver>(
+pub(super) fn opt_target_matches(isa: Isa, is_x86_64: bool) -> bool {
+    match isa.arch {
+        blaze_emit::Arch::Arm64 => !is_x86_64,
+        blaze_emit::Arch::X86_64 => is_x86_64,
+        blaze_emit::Arch::Nvptx64 | blaze_emit::Arch::Amdgpu => false,
+    }
+}
+
+/// Public code is stored directly at the semantic key. A local pointer also
+/// authenticates the payload digest. A collected target is an ordinary miss.
+pub(super) fn load_opt_cas<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     ptr: CasKey,
-) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
-    let tag = ReservedTag::Code.tag();
-    match lent.get(&ptr) {
-        Ok(Some(held)) => {
-            if held.tag == tag && read_record(held.bytes).is_ok() {
-                return Ok(Some((ptr, ptr, held.bytes)));
-            }
-            return Ok(None);
-        }
-        Ok(None) => return Ok(None),
-        Err(LentError::PointerTag { .. }) => {}
-        Err(why) => return Err(why),
-    }
-    let Some(rec) = opt_target(lent, ptr)? else { return Ok(None) };
-    let Some(held) = lent.get(&rec)? else { return Ok(None) };
-    // Only local pointers address code by its payload digest. Direct public keys bind inputs.
-    Ok((ContentId::of(OPT_CODE_REC_DOMAIN, held.bytes) == rec.0 && read_record(held.bytes).is_ok())
-        .then_some((ptr, rec, held.bytes)))
-}
-
-/// Looks up an opt `CodeRecord` in CAS for `(symbol, base_code_key, isa)`: tries exact
-/// `host_features` first, then falls back to [`portable_opt_machine`]`(isa).features` so
-/// developer machines (e.g. Apple M4) hit portable R2-fetched `std` + `bstd` opt records.
-pub(crate) fn load_opt_cas_for_machine<'m, D: Driver>(
-    lent: &'m Lent<D, StoreAlloc>,
-    symbol: [u8; 32],
-    base_code_key: [u8; 32],
     isa: Isa,
-    host_features: u64,
-) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
-    let host_ptr = opt_ptr_key(symbol, base_code_key, isa, host_features);
-    if let Some(hit) = load_opt_cas(lent, host_ptr)? {
-        return Ok(Some(hit));
+) -> Result<OptLookup<'m>, LentError> {
+    let (rec, held) = match lent.get(&ptr) {
+        Ok(Some(held)) if held.namespace == Namespace::PUBLIC => (ptr, held),
+        Ok(Some(_)) => return Ok(OptLookup::Malformed),
+        Ok(None) => return Ok(OptLookup::Miss),
+        Err(LentError::PointerTag { .. }) => {
+            let Some(rec) = opt_target(lent, ptr)? else { return Ok(OptLookup::Miss) };
+            let Some(held) = lent.get(&rec)? else { return Ok(OptLookup::Miss) };
+            if ContentId::of(OPT_CODE_REC_DOMAIN, held.bytes) != rec.0 {
+                return Ok(OptLookup::Malformed);
+            }
+            (rec, held)
+        }
+        Err(why) => return Err(why),
+    };
+    let Ok(view) = read_record(held.bytes) else { return Ok(OptLookup::Malformed) };
+    if held.tag != ReservedTag::Code.tag() || !opt_target_matches(isa, view.is_x86_64()) {
+        return Ok(OptLookup::Malformed);
     }
-    let portable = portable_opt_machine(isa).features;
-    if portable == host_features {
-        return Ok(None);
-    }
-    load_opt_cas(lent, opt_ptr_key(symbol, base_code_key, isa, portable))
+    Ok(OptLookup::Hit((ptr, rec, held.bytes)))
 }
 
 /// Persists verified opt `CodeRecord` bytes directly at `ptr` in `Namespace::PUBLIC` under
@@ -472,19 +495,31 @@ pub(crate) fn save_opt_cas<D: Driver>(
     if crate::store::TRUSTED_BUILDER {
         return save_opt_cas_public(lent, ptr, code_bytes);
     }
-    save_local_opt_record(lent, ptr, OPT_CODE_REC_DOMAIN, code_bytes)
+    save_local_opt_record(lent, ptr, OptPointer::Code, code_bytes)
 }
 
 fn save_local_opt_record<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
-    domain: &'static str,
+    kind: OptPointer,
     bytes: &[u8],
 ) -> Result<(CasKey, bool), LentError> {
+    let domain = match kind {
+        OptPointer::Dependencies => OPT_DEPS_REC_DOMAIN,
+        OptPointer::Code | OptPointer::InlinedCode => OPT_CODE_REC_DOMAIN,
+    };
     let rec = CasKey(ContentId::of(domain, bytes));
     let tag = ReservedTag::Code.tag();
-    if opt_target(lent, ptr)? == Some(rec) {
-        return Ok((rec, false));
+    if let Some(previous) = opt_target(lent, ptr)? {
+        // Only BZSI is a mutable selector. A repeated code save must agree
+        // byte-for-byte with the first, including when the pointer is local.
+        if previous == rec || !matches!(kind, OptPointer::Dependencies) {
+            lent.put(&previous, Namespace::LOCAL, tag, bytes)?;
+            if previous == rec {
+                return Ok((rec, false));
+            }
+            // Equal bytes under a miskeyed old target. Repair the address.
+        }
     }
     lent.put(&rec, Namespace::LOCAL, tag, bytes)?;
     lent.point(tag, &ptr, &rec)?;
@@ -493,50 +528,48 @@ fn save_local_opt_record<D: Driver>(
 
 pub(super) struct ImageOptScan<'s, 'f, 'a> {
     pub(super) frame: &'f Frame,
-    pub(super) signature: Option<&'s mut Scratch<'a, ([u8; 32], [u8; 32])>>,
-    pub(super) prefer_promoted: bool,
     pub(super) scratch: &'s mut AVec<'a, u8>,
     pub(super) roots: &'s mut AVec<'a, (CasKey, CasKey)>,
     pub(super) overrides: &'s mut ByHash<[u8; 32], OptOverride<'f>, Alloc<'a>>,
 }
 
-/// An optional CAS error leaves a usable partial image but prevents checkpointing the scan.
-/// Only resolved overrides contribute code roots and signature entries.
+/// Malformed opt records prevent checkpointing the scan. Storage errors propagate.
+/// Only resolved overrides contribute code roots.
 pub(super) fn resolve_image_opt_override<'f, 'r, 'a, 'm: 'f, F: Front, D: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, D>, Chosen<'r, 'a>>,
     probes: impl Iterator<Item = ([u8; 32], [u8; 32])>,
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
     mut in_image: impl FnMut(CodeSymbol) -> bool,
     scan: ImageOptScan<'_, 'f, '_>,
-) -> bool {
-    let ImageOptScan { frame, scratch, roots, overrides, mut signature, prefer_promoted } = scan;
+) -> Result<bool, ParentError> {
+    let ImageOptScan { frame, scratch, roots, overrides } = scan;
     let alloc = *roots.allocator();
     let mut complete = true;
     for (symbol, base_key) in probes {
-        // Resolved live promotions take precedence over any cached version.
-        if prefer_promoted && overrides.contains_key(&symbol) {
-            continue;
-        }
         let front = lazy.image_sources().0;
         let (ptr, rec, code_bytes) = match load_opt_cas_for_machine_with_deps(
-            front.lent, symbol, base_key, front.isa, front.machine.features, &mut base_key_of, roots, alloc,
-        ) {
-            Ok(Some(hit)) => hit,
-            Ok(None) => continue,
-            Err(why) => {
+            front.lent, symbol, base_key, front.isa, front.machine.features, front.producer(),
+            &mut base_key_of, roots, alloc,
+        ).map_err(ParentError::OptStore)? {
+            OptLookup::Hit(hit) => hit,
+            OptLookup::Miss => continue,
+            OptLookup::RejectedDependency => {
+                front.opt_rejected_dependency.set(front.opt_rejected_dependency.get().saturating_add(1));
+                continue;
+            }
+            OptLookup::Malformed => {
                 complete = false;
-                bstd::error::ignored(why, Ignore::OptionalOptCas);
+                front.opt_malformed.set(front.opt_malformed.get().saturating_add(1));
                 continue;
             }
         };
-        if let Some(values) = resolve_opt_values_slice(lazy, symbol, code_bytes, &mut in_image, frame, scratch) {
+        if let Some(values) = resolve_opt_values_slice(lazy, symbol, code_bytes, &mut in_image, frame, scratch)? {
             let record_id = blaze_blake3::hash(code_bytes);
             roots.push((ptr, rec));
-            if let Some(entries) = signature.as_mut() {
-                with alloc = alloc { entries.push((symbol, record_id)); }
-            }
             overrides.insert(symbol, OptOverride { record_id, code_bytes, values });
+        } else {
+            lazy.image_sources().0.opt_rejected_target();
         }
     }
-    complete
+    Ok(complete)
 }

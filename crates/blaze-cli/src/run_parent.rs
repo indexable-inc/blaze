@@ -78,9 +78,9 @@ use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
 use bstd::path::{Path, PathError};
 use bstd::procs::Exit;
 
-use crate::code_pool::{BUILT_LIR_CACHE_MAGIC, LIR_SCRATCH_FRAME_RESERVE, LirKeyCtx};
+use crate::code_pool::{LIR_SCRATCH_FRAME_RESERVE, LirKeyCtx};
 use crate::guarded::Scratch as CapScratch;
-use crate::run_bytes::{Kept, Sent, SentWhy};
+use crate::run_bytes::{Baseline, Kept, Sent, SentWhy, VtableCache};
 use crate::run_ids::{NotRunnable, ReadableRunIds, Runnable};
 use crate::start_list::{self, Row, TodayGroup, TodayRows};
 
@@ -175,8 +175,6 @@ enum Ignore {
     SpeculativeOverlay,
     /// Background opt tier-up LIR build or cache read/write failed; execution continues on `-O0`.
     OptTierUp,
-    /// A `BZEX01` static table entry read failed inside `0..view.static_count()`.
-    BootImageStaticEntry,
 }
 
 impl bstd::error::Why for Ignore {
@@ -186,7 +184,6 @@ impl bstd::error::Why for Ignore {
             Ignore::SpeculativePrewarm => "speculative-prewarm: speculative start-list pre-warm failed; the child still resolves any called symbol on demand and surfaces its real refusal there",
             Ignore::SpeculativeOverlay => "speculative-overlay: speculative overlay pre-collection skipped a symbol that did not resolve cleanly from CAS; it stays stubbed and resolves on demand if called",
             Ignore::OptTierUp => "opt-tier-up: background optimizing LIR build or CAS lookup/put failed; the function continues running at -O0",
-            Ignore::BootImageStaticEntry => "boot-image-static-entry: reading a validated BZEX01 static entry within static_count failed; the static will be sent on demand if referenced",
         }
     }
 }
@@ -196,6 +193,11 @@ impl bstd::error::Why for Ignore {
 /// Each names the thing.
 #[derive(Debug)]
 pub enum ParentError {
+    /// Failed to read a cached optimized record or its dependency manifest.
+    OptStore(blaze_cas::plain::LentError),
+    /// The image's bound slots and the admitted start list must agree exactly.
+    BootGroups { what: &'static str },
+    BootStatic(blaze_launch_rt::bzex::BzexError),
     /// The program's edition or another input of its builder (the ladder's words).
     Build(RunError),
     /// One step of the record walk refused the instance of `symbol` (the store, its entry,
@@ -444,6 +446,9 @@ impl ParentError {
             | ParentError::NothingAsked
             | ParentError::TwoAsked { .. }
             | ParentError::NotReady { .. }
+            | ParentError::OptStore(_)
+            | ParentError::BootGroups { .. }
+            | ParentError::BootStatic(_)
             | ParentError::Sent { .. } => Scope::Suite,
         }
     }
@@ -510,6 +515,9 @@ impl fmt::Display for ParentError {
             ParentError::Store { symbol, why } => write!(f, "{rule}: the code entry of symbol {}: {why}", Hex(symbol)),
             ParentError::NotStored { symbol } => write!(f, "{rule}: the record walk found symbol {} and the store holds no entry under its key", Hex(symbol)),
             ParentError::Entry { symbol, why } => write!(f, "{rule}: the code entry of symbol {} does not read: {why}", Hex(symbol)),
+            ParentError::OptStore(why) => write!(f, "{rule}: optimized record lookup failed: {why}"),
+            ParentError::BootGroups { what } => write!(f, "{rule}: boot image disagrees with the start list: {what}"),
+            ParentError::BootStatic(why) => write!(f, "{rule}: boot image static: {why}"),
             ParentError::NoCodeTarget => write!(f, "{rule}: code records are made for arm64 and x86-64 Linux, and this machine is neither"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
@@ -919,9 +927,17 @@ pub(crate) trait Front: Publication {
     /// Checks CAS for an opt-compiled `CodeRecord` for `(symbol, base_key)` on first `Need`
     /// BEFORE falling back to the `-O0` JIT baseline entry. When present, appends the opt
     /// `CodeRecord` bytes to `out` and returns `true`.
-    fn opt_record_for(&mut self, _symbol: Symbol, _base_key: CodeKey, _out: &mut AVec<'_, u8>) -> bool {
-        false
+    fn opt_record_for(
+        &mut self,
+        _symbol: Symbol,
+        _base_key: CodeKey,
+        _baseline: &dyn Fn(&[u8; 32]) -> Option<[u8; 32]>,
+        _out: &mut AVec<'_, u8>,
+    ) -> Result<bool, ParentError> {
+        Ok(false)
     }
+    /// A cache hit named a target that cannot be bound at publication.
+    fn opt_rejected_target(&self) {}
     /// Marks a cached opt record selected for publication after its dependencies are checked.
     fn opt_selected(&self, _symbol: Symbol) {}
 
@@ -1590,6 +1606,12 @@ pub(crate) trait Folder {
     /// `record` filed (a file already there holds equal bytes and is not written again), or
     /// queued to be sent inline once a run: its id.
     fn file(&mut self, record: &[u8]) -> Result<RecordId, ParentError>;
+    /// Preserve the baseline of an optimized first answer for the next admission pass.
+    /// Files must keep it even though this run publishes only the replacement. Inline
+    /// delivery already has the baseline in CAS and only needs its id.
+    fn canonical_record(&mut self, record: &[u8]) -> Result<RecordId, ParentError> {
+        self.file(record)
+    }
     /// Like [`Folder::file`], carrying the entry's immutable CAS content key when known so an
     /// inline folder can look up a memoized `(CodeKey -> RecordId)` and skip re-hashing CAS hits.
     fn file_keyed(&mut self, _key: Option<CodeKey>, record: &[u8]) -> Result<RecordId, ParentError> {
@@ -1605,6 +1627,15 @@ pub(crate) trait Folder {
     /// ([`Folder::ahead`]) and a crash's read ([`Folder::read`]) find them by. The files
     /// control's file is its keeping.
     fn kept(&mut self, record: RecordId, kept: Kept, store: &mut dyn CodeStore) -> Result<(), ParentError>;
+    /// Validate the baseline before accepting dependencies on it, without sending its bytes.
+    /// Files only test existence in `ahead`. Inline delivery overrides this to avoid queueing.
+    fn probe_code<'s, F: Front>(&mut self, row: Row, front: &F, store: &'s dyn CodeStore) -> Result<Option<Baseline<'s>>, ParentError> {
+        Ok(self.ahead(row.symbol, &row.record, Some(row.key), front, store)?.then_some(Baseline::Filed))
+    }
+    /// Resolve a datum with a batch-local index of sibling vtables for inline delivery.
+    fn admit_datum<F: Front>(&mut self, datum: Datum, front: &F, store: &dyn CodeStore, _vtables: &mut VtableCache<'_>) -> Result<bool, ParentError> {
+        self.ahead(datum.symbol, &datum.record, None, front, store)
+    }
     /// A start-list record placed ahead: whether its bytes are there to place it (its file; or
     /// found through the store and queued). `code`: the code row's key; `None` for a datum,
     /// `symbol` its static's or vtable's.
@@ -1785,6 +1816,17 @@ pub(crate) struct RunTally {
     /// The run viewer's files in `.blaze/runs/`; `None` with telemetry off (own_process.rs).
     pub telemetry: Option<TelemetryFiles>,
     pub boot_image_hit: bool,
+    pub boot_image: crate::boot_image::BootImageOutcome,
+    pub boot_miss: Option<crate::boot_image::BootImageMissReason>,
+    pub boot_omitted: u32,
+    pub boot_first_omission: Option<crate::boot_image::BootImageMissReason>,
+    pub boot_publish: crate::boot_image::BootImagePublishOutcome,
+    pub opt_preloaded: u32,
+    pub opt_cas_replayed: u32,
+    pub opt_compiled: u32,
+    pub opt_rejected_target: u32,
+    pub opt_rejected_dependency: u32,
+    pub opt_malformed: u32,
     pub opt_hits: u32,
     pub opt_promoted: u32,
     /// Sub-phase wall times inside `program_run` (Rule 16): pre-spawn boot/front setup,
@@ -3997,21 +4039,20 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         record: &[u8],
         values: &mut AVec<'_, u8>,
     ) -> Result<(), ParentError> {
-        let _ = self.front.for_publication(symbol, record, false, values)?;
+        self.front.for_publication(symbol, record, false, values)?;
         Ok(())
     }
 
-    /// Fast, non-blocking O(1) CAS lookup for an already-persisted `BLZLIR03` payload when
+    /// Derives the CAS key of a `BLZLIR03` payload when
     /// `self.started` and `heavy` already exist and `sym` already has a row in the walk.
     /// NEVER calls `ensure`, `heavy`, `step`, or `build_blzlir` (strictly sub-millisecond).
-    pub(crate) fn fetch_cached_blzlir<'m, StoreD: blaze_core::Driver>(
+    pub(crate) fn cached_blzlir_key(
         &self,
         sym: [u8; 32],
         base_key: [u8; 32],
         producer: blaze_ladder::run::make_one::export_lto::LtoProducerId,
         machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
-        lent: &'m blaze_cas::plain::Lent<StoreD, crate::store::plain_place::StoreAlloc>,
-    ) -> Option<(&'m [u8], blaze_cas::Key)> {
+    ) -> Option<blaze_cas::Key> {
         let code = CodeSymbol(sym);
         let started = self.started.as_ref()?;
         let row = started.walk.row_of(&code)?;
@@ -4026,18 +4067,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
         let lir_key = LirKeyCtx::from_body(producer, machine, code, body)
             .key_for(CodeKey(blaze_ids::ContentId(base_key)));
-        let cas_key = blaze_cas::Key(blaze_ids::ContentId(lir_key));
-        let held_lir = match lent.get(&cas_key) {
-            Ok(Some(held_lir)) => held_lir,
-            Ok(None) => return None,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptTierUp);
-                return None;
-            }
-        };
-        (held_lir.tag == blaze_keyed::kind::ReservedTag::Code.tag()
-            && held_lir.bytes.starts_with(BUILT_LIR_CACHE_MAGIC))
-            .then_some((held_lir.bytes, cas_key))
+        Some(blaze_cas::Key(blaze_ids::ContentId(lir_key)))
     }
 
     /// Prepares an owned, `Send` [`BlzlirJob`] descriptor for background `TierUpJob::LowerAndOptimize`
@@ -4681,15 +4711,15 @@ pub(crate) fn opt_functions_known(
 
 /// A cached optimized record may use data already available to the child and functions the
 /// parent can resolve. Return the exact data targets checked by the wire writer.
-fn opt_publication<'b>(
+pub(crate) fn opt_publication<'b>(
     bytes: &'b [u8],
     function_known: impl FnMut(CodeSymbol) -> bool,
     mut placed: impl FnMut(Symbol) -> bool,
     mut named: impl FnMut(Symbol),
-) -> Option<blaze_tier::record::RecordView<'b>> {
-    let view = blaze_tier::record::read(bytes).ok()?;
+) -> Result<Option<blaze_tier::record::RecordView<'b>>, blaze_tier::record::FormError> {
+    let view = blaze_tier::record::read(bytes)?;
     if !opt_functions_known(&view, function_known) {
-        return None;
+        return Ok(None);
     }
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     let mut ready = true;
@@ -4698,7 +4728,7 @@ fn opt_publication<'b>(
         ready = ready && (symbol.0 == descriptor || placed(symbol));
         named(symbol);
     });
-    ready.then_some(view)
+    Ok(ready.then_some(view))
 }
 
 impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
@@ -4861,7 +4891,13 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         // An unkeyed instance's row in the next list: its entry's content key.
         let key = listed_key(&served, entry);
         opt_buf.clear();
-        let opt_candidate = front.opt_record_for(*symbol, key, opt_buf);
+        let baseline_key = |target: &[u8; 32]| {
+            match placed.binary_search_by_key(target, |p| p.0) {
+                Ok(i) => Some(placed[i].2.0.0),
+                Err(_) => started.walk.row_of(&CodeSymbol(*target)).and_then(|i| started.walk.key(i)).map(|key| key.0.0),
+            }
+        };
+        let opt_candidate = front.opt_record_for(*symbol, key, &baseline_key, opt_buf)?;
         front.statics_named(entry, named).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         callees(&started.walk, row, declares, told, statics);
         front.each_vtable(symbol.0, entry, &mut |vtable, datum| {
@@ -4919,13 +4955,22 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         let baseline = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         // The entire baseline data batch is now filed. An optimized record can use any of it
         // or previously sent data. Keep exact names for the wire, and baseline names for replay.
-        let opt_hit = opt_candidate
-            && opt_publication(
+        let personality = started.start.head().personality;
+        let opt_hit = if opt_candidate
+            && let Some(view) = opt_publication(
                 opt_buf.as_slice(),
-                |target| started.walk.row_of(&target).is_some(),
+                |target| started.walk.row_of(&target).is_some() || placed.binary_search_by_key(&target.0, |p| p.0).is_ok(),
                 |target| told.contains(&target.0),
                 |target| last_start_named.push(target),
-            ).is_some();
+            ).map_err(|why| ParentError::Decode { symbol: symbol.0, why })?
+        {
+            personality.is_some() || !view.unwind().map_err(|why| ParentError::Unwind { symbol: symbol.0, why })?.lands()
+        } else {
+            false
+        };
+        if opt_candidate && !opt_hit {
+            front.opt_rejected_target();
+        }
         let record_to_send = if opt_hit {
             last_start_named.extend_from_slice(&named[datum_names..]);
             core::mem::swap(named, last_start_named);
@@ -4935,15 +4980,13 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         } else {
             baseline
         };
-        prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
+        prepare_publication(&mut *front, personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
         let id = if opt_hit {
-            let o0_id = RecordId(blaze_blake3::hash(baseline));
+            let o0_id = folder.canonical_record(baseline)?;
             *last_start_record = Some(o0_id);
             let opt_id = folder.file(record_to_send)?;
-            if opt_id != o0_id
-                && blaze_tier::record::read(baseline).is_ok_and(|view| view.position_slots() != 0)
-            {
-                let _ = front.for_publication(symbol.0, baseline, false, last_start_values)?;
+            if opt_id != o0_id {
+                front.for_publication(symbol.0, baseline, false, last_start_values)?;
             }
             opt_id
         } else {
@@ -5149,7 +5192,7 @@ pub(crate) fn ahead_of<'b, F: Front, D: Folder, A: Allocator>(
     };
     let head = today.head();
     needs.name_personality(head.personality, out)?;
-    place_groups(today.groups(), lazy, needs, kept, out)?;
+    place_groups(today.groups(), head, lazy, needs, kept, out)?;
     Ok(head)
 }
 
@@ -5170,7 +5213,7 @@ pub(crate) fn ahead_of_closed<'b, F: Front, D: Folder, A: Allocator>(
     let head = lazy.head()?;
     needs.name_personality(head.personality, out)?;
     if !closed.is_empty() {
-        place_groups(symbols.closed_groups(closed), lazy, needs, kept, out)?;
+        place_groups(symbols.closed_groups(closed), head, lazy, needs, kept, out)?;
     }
     Ok(head)
 }
@@ -5183,102 +5226,128 @@ struct OptOverride<'a> {
 
 fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     groups: impl Iterator<Item = TodayGroup<'b>>,
+    head: StartHead,
     lazy: &mut Lazy<'_, '_, F, D>,
     needs: &mut Needs<'_>,
     kept: &mut CapVec<TodayGroup<'b>>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<(), ParentError> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
-    // The statics the groups kept so far send.
-    let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
-    // Optional opt overrides aligned 1:1 with `kept` for groups whose
-    // opt `CodeRecord` hits CAS (`Front::opt_record_for`), matching `Lazy::publication`.
     let alloc = lazy.alloc;
-    let mut record_overrides = with alloc = alloc {
-        let mut overrides = CapScratch::with_capacity(kept.len());
-        for _ in 0..kept.len() {
-            overrides.push(None);
-        }
-        overrides
-    };
+    let mut admitted: ByHash<[u8; 32], CodeKey, Alloc<'_>> = ByHash::new_in(alloc);
+    let mut data_at: ByHash<[u8; 32], usize, Alloc<'_>> = ByHash::new_in(alloc);
+    let first = kept.len();
+    let mut baselines = Vec::new_in(alloc);
+    let mut vtables = VtableCache::new(alloc);
+    // Admit whole baseline groups in start-list order. A datum can stand for this group
+    // and its successors only. A rejected group contributes neither bytes nor names.
+    let Lazy { folder, front, store, opt_buf, .. } = &mut *lazy;
     for group in groups {
+        let code = group.code();
         let view = group.view();
-        // Its names first: a group that does not stand is left out before any of its bytes
-        // is looked for.
-        let stands = |symbol: Symbol| symbol.0 == descriptor || needs.sent.contains(&symbol.0) || on.contains(&symbol.0) || view.data().any(|datum| datum.symbol == symbol);
-        if !view.named().all(stands) {
+        folder.begin();
+        if !crate::boot_image::standing(
+            |s| needs.sent.contains(s) || data_at.contains_key(s),
+            view.data(),
+            view.named(),
+            alloc,
+        ) {
             continue;
         }
-        // A positioned group's values are invariant (either today's certificate or closed
-        // toolchain/dep items under today's `closed_crates_digest`). Each record's bytes are
-        // looked for through the folder (its file; or the store, queued to be sent inline),
-        // the code row by its key (substituting a cached opt record — positioned or
-        // position-free — when present and its position values resolve cleanly).
-        let Lazy { folder, front, store, opt_buf, .. } = &mut *lazy;
-        folder.begin();
+        let Some(baseline) = folder.probe_code(code, &*front, &**store)? else {
+            continue;
+        };
         let mut whole = true;
         for datum in view.data() {
-            whole = whole && folder.ahead(datum.symbol, &datum.record, None, &*front, &**store)?;
-        }
-        let mut opt_override = None;
-        if whole {
-            let code = group.code();
-            opt_buf.clear();
-            if front.opt_record_for(code.symbol, code.key, opt_buf) {
-                let mut named = Vec::new_in(alloc);
-                if let Some(opt_view) = opt_publication(
-                    opt_buf.as_slice(),
-                    |target| needs.published_record(&target.0).is_some(),
-                    stands,
-                    |target| named.push(target),
-                ) {
-                    // The certified canonical names already verify the data batch. Preserve its
-                    // descriptor setup even when the opt record itself does not use it.
-                    if view.named().any(|target| target.0 == descriptor) {
-                        named.push(Symbol(descriptor));
-                    }
-                    let mut opt_vals: AVec<'_, u8> = Vec::new_in(alloc);
-                    let want = opt_view.position_slots().checked_mul(4);
-                    let vals_ok = if opt_view.position_slots() == 0 {
-                        true
-                    } else {
-                        match front.for_publication(code.symbol.0, opt_buf.as_slice(), false, &mut opt_vals) {
-                            Ok(_) => Some(opt_vals.len()) == want,
-                            Err(why) => {
-                                bstd::error::ignored(why, Ignore::OptTierUp);
-                                false
-                            }
-                        }
-                    };
-                    if vals_ok {
-                        let id = folder.file(opt_buf.as_slice())?;
-                        folder.kept(id, Kept::Unkept, &mut **store)?;
-                        front.opt_selected(code.symbol);
-                        opt_override = Some(OptOverride { record: id, values: opt_vals, named });
-                    }
-                }
-            }
-            if opt_override.is_none() {
-                whole = folder.ahead(code.symbol, &code.record, Some(code.key), &*front, &**store)?;
+            if !folder.admit_datum(datum, &*front, &**store, &mut vtables)? {
+                whole = false;
+                break;
             }
         }
         if !whole {
-            // What this group queued is dropped as not sent.
             folder.begin();
             continue;
         }
-        // The group's bytes on the wire before any frame names them (the one writer's).
         needs.send(folder.take(), out)?;
         for datum in view.data() {
-            on.insert(datum.symbol.0);
+            data_at.entry(datum.symbol.0).or_insert(baselines.len());
         }
+        if admitted.insert(code.symbol.0, code.key).is_some() || needs.is_settled(&code.symbol) {
+            return Err(ParentError::ResolvedTwice { symbol: code.symbol.0 });
+        }
+        baselines.push(baseline);
         with alloc = alloc {
             kept.push(group);
+        }
+    }
+
+    // Unlike statics, function slots are all declared before the first publication.
+    // Forward calls and cycles therefore see exactly the same keys as later tier-up.
+    let batch = &kept.as_slice()[first..];
+    let mut record_overrides = with alloc = alloc { CapScratch::with_capacity(batch.len()) };
+    for (index, (group, prepared)) in batch.iter().zip(baselines.iter()).enumerate() {
+        let view = group.view();
+        let code = group.code();
+        let baseline = |symbol: &[u8; 32]| {
+            admitted.get(symbol).copied().or_else(|| needs.symbol_slot_key(symbol).map(|(_, key)| key)).map(|key| key.0.0)
+        };
+        folder.begin();
+        opt_buf.clear();
+        let mut opt_override = None;
+        if front.opt_record_for(code.symbol, code.key, &baseline, opt_buf)? {
+            let mut named = Vec::new_in(alloc);
+            if let Some(opt_view) = opt_publication(
+                opt_buf.as_slice(),
+                |target| admitted.contains_key(&target.0) || needs.published_record(&target.0).is_some(),
+                |target| needs.has_static(target) || data_at.get(&target.0).is_some_and(|&at| at <= index),
+                |target| named.push(target),
+            ).map_err(|why| ParentError::Decode { symbol: code.symbol.0, why })?
+                && (head.personality.is_some()
+                    || !opt_view.unwind().map_err(|why| ParentError::Unwind { symbol: code.symbol.0, why })?.lands())
+            {
+                // A canonical datum can require the descriptor even if the replacement
+                // code does not name it. Keep that setup on the wire.
+                if view.named().any(|target| target.0 == descriptor) {
+                    named.push(Symbol(descriptor));
+                }
+                let mut values = Vec::new_in(alloc);
+                if opt_view.position_slots() != 0 {
+                    front.for_publication(code.symbol.0, opt_buf.as_slice(), false, &mut values)?;
+                }
+                if opt_view.position_slots().checked_mul(4) == Some(values.len()) {
+                    let record = folder.file(opt_buf.as_slice())?;
+                    opt_override = Some(OptOverride { record, values, named });
+                }
+            }
+            if opt_override.is_none() {
+                front.opt_rejected_target();
+            }
+        }
+        if opt_override.is_none()
+            && let Baseline::Inline { key, bytes } = prepared
+        {
+            folder.note_preloaded(code.record, Some(*key));
+            let record = folder.file_keyed(Some(*key), bytes)?;
+            if record != code.record {
+                return Err(ParentError::Store {
+                    symbol: code.symbol.0,
+                    why: StoreError::Failed { key: *key, what: "filed record differs from admitted baseline" },
+                });
+            }
+        }
+        needs.send(folder.take(), out)?;
+        with alloc = alloc {
             record_overrides.push(opt_override);
         }
     }
-    needs.place_ahead_with_records(kept.as_slice(), record_overrides.as_slice(), out)?;
-    lazy.placed(kept.as_slice());
+    needs.place_ahead_with_records(batch, record_overrides.as_slice(), out)?;
+    for (group, selected) in batch.iter().zip(record_overrides.iter()) {
+        if selected.is_some() {
+            front.opt_selected(group.code().symbol);
+        }
+    }
+    drop(baselines);
+    lazy.placed(batch);
     Ok(())
 }
 
@@ -5534,6 +5603,11 @@ impl<'a> Needs<'a> {
         matches!(self.met.get(&symbol.0), Some(Met::Published { .. } | Met::Unknown { .. }))
     }
 
+    /// A static, thread-local template or descriptor already delivered to the child.
+    pub(crate) fn has_static(&self, symbol: Symbol) -> bool {
+        self.sent.contains(&symbol.0)
+    }
+
     /// O(1) lookup of `(Slot, CodeKey)` for a published symbol (used by Tier-1 opt tier-up and
     /// proactive PGO promotion without scanning `self.first`).
     pub(crate) fn symbol_slot_key(&self, symbol: &[u8; 32]) -> Option<(Slot, CodeKey)> {
@@ -5763,6 +5837,7 @@ impl<'a> Needs<'a> {
         }
         let mut pull_batches: AVec<'_, usize> = Vec::new_in(self.alloc);
         if !self.spec_datum_batch.is_empty() {
+            let mut visited = Set::new(SetOpts { hasher: blaze_hash::FixedState, alloc: self.alloc, capacity: None });
             let mut work: AVec<'_, Symbol> = Vec::with_capacity_in(direct_named.len(), self.alloc);
             work.extend_from_slice(direct_named);
             let mut wi = 0usize;
@@ -5773,7 +5848,7 @@ impl<'a> Needs<'a> {
                     continue;
                 }
                 if let Some(&batch_idx) = self.spec_datum_batch.get(&sym.0)
-                    && !pull_batches.contains(&batch_idx)
+                    && visited.insert(batch_idx)
                 {
                     pull_batches.push(batch_idx);
                     for &dep in self.spec_batches[batch_idx].named.iter() {
@@ -5981,6 +6056,7 @@ impl<'a> Needs<'a> {
                 }
             }
             if let Some(opt) = override_entry
+                && opt.record != row.record
                 && !opt.values.is_empty()
             {
                 self.positioned.insert(opt.record.0, Vec::from_slice_in(opt.values.as_slice(), self.alloc));
@@ -6015,25 +6091,64 @@ impl<'a> Needs<'a> {
         view: &crate::boot_image::ImageView<'_>,
         groups: &[TodayGroup<'_>],
     ) -> Result<(), ParentError> {
-        self.load_boot_image_head(view)?;
-        // Record the pre-loaded groups into `self.first` and tallies so `start_list` written at
-        // exit and the profile counts match `place_ahead` identically.
-        for group in groups {
-            let (gview, row) = (group.view(), group.code());
-            if let Some(Met::Published { key, .. }) = self.met.get_mut(&row.symbol.0) {
-                *key = Some(row.key);
+        self.load_boot_rows(view, groups.iter().map(|g| {
+            let rows = g.view();
+            (g.code(), rows.data(), rows.named(), rows.values())
+        }))
+    }
+
+    /// A combined closed-prefix and unchanged-workspace image.
+    pub(crate) fn load_boot_image_groups<'g>(
+        &mut self,
+        view: &crate::boot_image::ImageView<'_>,
+        groups: impl Iterator<Item = start_list::Group<'g>>,
+    ) -> Result<(), ParentError> {
+        self.load_boot_rows(view, groups.map(|g| {
+            (g.code, g.data.iter().copied(), g.named.iter().copied(), core::iter::once(g.values))
+        }))
+    }
+
+    /// Each bound slot must consume exactly one canonical proof. Stubs stay unkeyed and
+    /// demand-resolvable. Only a slot explicitly marked optimized may replace a record.
+    fn load_boot_rows<'g, D, N, V>(
+        &mut self,
+        view: &crate::boot_image::ImageView<'_>,
+        groups: impl Iterator<Item = (Row, D, N, V)>,
+    ) -> Result<(), ParentError>
+    where
+        D: Iterator<Item = Datum>,
+        N: Iterator<Item = Symbol>,
+        V: Iterator<Item = &'g [u8]>,
+    {
+        let bound = self.load_boot_image_head(view)?;
+        let mut matched = 0;
+        for (row, data, names, chunks) in groups {
+            let Some(Met::Published { slot, record, key }) = self.met.get_mut(&row.symbol.0) else {
+                return Err(ParentError::BootGroups { what: "group has no bound slot" });
+            };
+            if key.is_some() {
+                return Err(ParentError::BootGroups { what: "duplicate group" });
             }
+            let index = usize::try_from(slot.0).map_err(|_| ParentError::Full)?;
+            if *record != row.record && view.slot(index).flags & crate::boot_image::SLOT_FLAG_OPT == 0 {
+                return Err(ParentError::BootGroups { what: "baseline record changed" });
+            }
+            *key = Some(row.key);
+            matched += 1;
             self.batch.clear();
-            for datum in gview.data() {
-                self.batch.push(datum);
-            }
+            self.batch.extend(data);
             self.group_named.clear();
-            self.group_named.extend(gview.named());
-            if gview.values().next().is_some() {
-                let mut values: AVec<'a, u8> = Vec::new_in(self.alloc);
-                for chunk in gview.values() {
-                    values.extend_from_slice(chunk);
-                }
+            self.group_named.extend(names);
+            if self.batch.iter().any(|d| !self.sent.contains(&d.symbol.0))
+                || self.group_named.iter().any(|s| !self.sent.contains(&s.0))
+            {
+                return Err(ParentError::BootGroups { what: "group references an absent static" });
+            }
+            let mut values = Vec::new_in(self.alloc);
+            for chunk in chunks {
+                values.extend_from_slice(chunk);
+            }
+            if !values.is_empty() {
                 self.positioned.insert(row.record.0, values);
                 self.placed_positioned += 1;
             }
@@ -6042,43 +6157,16 @@ impl<'a> Needs<'a> {
             self.group_named = named;
             res?;
             self.placed += 1;
-            self.placed_data += gview.data().len();
+            self.placed_data += self.batch.len();
+        }
+        if matched != bound {
+            return Err(ParentError::BootGroups { what: "bound slot without a group" });
         }
         Ok(())
     }
 
-    /// Variant of [`Self::load_boot_image`] taking [`start_list::Group`] items (used when a
-    /// `BZEX01` slab combines `Held::Other` closed groups with unchanged workspace overlay groups).
-    pub(crate) fn load_boot_image_groups<'g>(
-        &mut self,
-        view: &crate::boot_image::ImageView<'_>,
-        groups: impl Iterator<Item = start_list::Group<'g>>,
-    ) -> Result<(), ParentError> {
-        self.load_boot_image_head(view)?;
-        for group in groups {
-            if let Some(Met::Published { key, .. }) = self.met.get_mut(&group.code.symbol.0) {
-                *key = Some(group.code.key);
-            }
-            self.batch.clear();
-            self.batch.extend_from_slice(group.data);
-            self.group_named.clear();
-            self.group_named.extend_from_slice(group.named);
-            if !group.values.is_empty() {
-                let values = Vec::from_slice_in(group.values, self.alloc);
-                self.positioned.insert(group.code.record.0, values);
-                self.placed_positioned += 1;
-            }
-            let named = core::mem::replace(&mut self.group_named, Vec::new_in(self.alloc));
-            let res = self.first_answer(group.code, named.as_slice());
-            self.group_named = named;
-            res?;
-            self.placed += 1;
-            self.placed_data += group.data.len();
-        }
-        Ok(())
-    }
-
-    pub(crate) fn load_boot_image_head(&mut self, view: &crate::boot_image::ImageView<'_>) -> Result<(), ParentError> {
+    pub(crate) fn load_boot_image_head(&mut self, view: &crate::boot_image::ImageView<'_>) -> Result<usize, ParentError> {
+        let mut bound = 0;
         let slot_count = view.slot_count();
         for i in 0..slot_count {
             let entry = view.slot(i);
@@ -6089,6 +6177,7 @@ impl<'a> Needs<'a> {
             }
             self.slots.push(sym);
             let met = if entry.code_off != crate::boot_image::NONE_U32 {
+                bound += 1;
                 let record = RecordId(entry.record_id);
                 self.cleared.insert(record.0);
                 self.published = true;
@@ -6099,14 +6188,10 @@ impl<'a> Needs<'a> {
             self.enter(sym, met)?;
         }
         for i in 0..view.static_count() {
-            match view.static_entry(i) {
-                Ok(st) => {
-                    self.sent.insert(st.symbol);
-                }
-                Err(why) => bstd::error::ignored(why, Ignore::BootImageStaticEntry),
-            }
+            let st = view.inner.static_entry(i).map_err(ParentError::BootStatic)?;
+            self.sent.insert(st.symbol);
         }
-        Ok(())
+        Ok(bound)
     }
 
     /// Every whole frame at the start of `inbox` answered onto the end of `out`, asking
@@ -6467,15 +6552,16 @@ fn opt_publication_requires_walk_rows_for_every_function_target() {
     assert!(walk.row_of(&targets[0]).is_some());
     assert!(walk.row_of(&targets[1]).is_none());
     assert!(
-        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).is_none(),
+        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).expect("sealed record").is_none(),
         "an optimized record cannot publish a function target absent from the walk"
     );
 
     walk.root::<RunError>((ItemKey(2), &names[1]), MOST_WALKED).expect("root the missing target");
     assert!(
-        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).is_some(),
+        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).expect("sealed record").is_some(),
         "the same sealed record can publish once both function targets have walk rows"
     );
+    assert!(opt_publication(&[], |_| true, |_| true, |_| {}).is_err(), "malformed code is not a target miss");
 }
 
 #[cfg(test)]
